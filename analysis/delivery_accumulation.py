@@ -46,8 +46,9 @@ class CFAIReport:
     base_tightness_pct: float  # 20-day high-low range as % of price
     float_exhaustion_detected: bool  # True when float is cornered in tight base
     accumulation_score: int  # 0 to 100 composite score
-    verdict: str  # "HIGH_STEALTH_ACCUMULATION" | "MODERATE_ABSORPTION" | "NEUTRAL" | "DISTRIBUTION"
+    verdict: str  # "HIGH_STEALTH_ACCUMULATION" | "MODERATE_ABSORPTION" | "NEUTRAL" | "DISTRIBUTION" | "UNAVAILABLE"
     insights: list[str] = field(default_factory=list)
+    data_status: str = "AVAILABLE"  # "AVAILABLE" | "UNAVAILABLE"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -74,27 +75,27 @@ def compute_cfai(
 
     # 1. Resolve Price & Historical Data
     if df is None or len(df) < 5:
-        # Fallback minimal synthetic baseline if no history available
-        current_ltp = float(ltp or 1000.0)
-        tot_shares = int(total_shares or 100_000_000)
-        prom_pct = float(promoter_holding_pct or 55.0)
-        ff_shares = int(tot_shares * ((100.0 - prom_pct) / 100.0))
+        current_ltp = float(ltp) if (ltp is not None and float(ltp) > 0) else 0.0
+        tot_shares = int(total_shares or 0)
+        prom_pct = float(promoter_holding_pct) if promoter_holding_pct is not None else 0.0
+        ff_shares = int(tot_shares * ((100.0 - prom_pct) / 100.0)) if tot_shares > 0 else 0
         return CFAIReport(
             symbol=clean_sym,
             ltp=round(current_ltp, 2),
-            current_delivery_pct=35.0,
-            avg_delivery_pct_20d=35.0,
+            current_delivery_pct=0.0,
+            avg_delivery_pct_20d=0.0,
             is_delivery_spike=False,
             estimated_total_shares=tot_shares,
             promoter_holding_pct=prom_pct,
             estimated_free_float_shares=ff_shares,
             net_excess_delivery_20d=0,
             cfai_pct=0.0,
-            base_tightness_pct=8.0,
+            base_tightness_pct=0.0,
             float_exhaustion_detected=False,
-            accumulation_score=50,
-            verdict="NEUTRAL",
-            insights=["Insufficient historical delivery bars for full CFAI matrix."],
+            accumulation_score=0,
+            verdict="UNAVAILABLE",
+            insights=["Insufficient historical delivery bars for CFAI evaluation."],
+            data_status="UNAVAILABLE",
         )
 
     closes = df["close"].values

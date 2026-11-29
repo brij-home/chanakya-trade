@@ -177,7 +177,10 @@ def test_fyers_margin_check_offline():
         },
     }
 
-    with patch("requests.post", return_value=mock_resp):
+    mock_client = MagicMock()
+    mock_client.post.return_value = mock_resp
+
+    with patch("market.http_pool.get_shared_client", return_value=mock_client):
         res = fyers.check_order_margin(
             [
                 {

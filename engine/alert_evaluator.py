@@ -500,11 +500,7 @@ def evaluate_alert_invalidation(
                 init_sl_val = getattr(alert, "initial_stop_loss", None)
                 is_ratcheted = (
                     (opt_entry > 0 and alert.stop_loss >= opt_entry - 0.5)
-                    or (
-                        has_hit_target
-                        and init_sl_val is not None
-                        and alert.stop_loss > init_sl_val + 0.05
-                    )
+                    or (init_sl_val is not None and alert.stop_loss > init_sl_val + 0.05)
                     or has_hit_target
                 )
 

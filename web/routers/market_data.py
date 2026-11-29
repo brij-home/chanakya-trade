@@ -1740,6 +1740,7 @@ async def get_fyers_margin_check_endpoint(
 
 
 @router.post("/api/fyers/margin-check", tags=["Fyers Advanced", "Risk & Sizing"])
+@router.post("/skills/fyers/margin-check", tags=["Fyers Advanced", "Risk & Sizing"])
 async def post_fyers_margin_check_endpoint(req: dict[str, Any]):
     """
     Pre-flight multi-order margin calculation and net transaction charges estimation.
@@ -1779,6 +1780,7 @@ async def get_fyers_50_depth_endpoint(symbol: str):
 
 
 @router.post("/api/fyers/tbt-audit", tags=["Fyers 50-Depth TBT"])
+@router.post("/skills/fyers/tbt-audit", tags=["Fyers 50-Depth TBT"])
 async def post_fyers_tbt_audit_endpoint(req: dict[str, Any]):
     """
     Tier 2 Institutional Gatekeeper:

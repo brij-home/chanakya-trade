@@ -271,17 +271,38 @@ def detect_breakout_retest_setups(
     if not anchors:
         return []
 
-    # 5. Volume baseline for retest dry-up check
-    v_series = df[v_col].astype(float) if v_col in df.columns else pd.Series(1000.0, index=df.index)
-    avg_vol_20 = (
-        float(v_series.rolling(20, min_periods=3).mean().iloc[-1])
-        if len(v_series) >= 3
-        else float(v_series.mean())
-    )
-    last_vol = float(v_series.iloc[-1])
-    current_bar_rvol = (
-        rvol if rvol is not None else (last_vol / max(1.0, avg_vol_20) if avg_vol_20 > 0 else 1.0)
-    )
+    # 5. Volume baseline for retest dry-up check (never synthesize fake 1000.0 volume or 1.0x RVOL)
+    current_bar_rvol: Optional[float] = float(rvol) if rvol is not None else None
+    if current_bar_rvol is None and v_col in df.columns:
+        v_series = df[v_col].astype(float)
+        avg_vol_20 = (
+            float(v_series.rolling(20, min_periods=3).mean().iloc[-1])
+            if len(v_series) >= 3
+            else float(v_series.mean())
+        )
+        last_vol = float(v_series.iloc[-1])
+        if avg_vol_20 > 0 and last_vol >= 0:
+            current_bar_rvol = last_vol / avg_vol_20
+
+    # 5.a Shared FeatureBus + Choppiness Index telemetry
+    rt_feats: dict[str, Any] = {}
+    has_rt_fb = False
+    rt_chop = None
+    rt_slope_atr = 0.0
+    rt_norm_roc = 0.0
+    if len(df) >= 15:
+        try:
+            from engine.feature_bus import compute_shared_features
+
+            res_fb_rt = compute_shared_features(clean_sym, df)
+            if isinstance(res_fb_rt, dict) and res_fb_rt.get("status") == "AVAILABLE":
+                rt_feats = res_fb_rt
+                has_rt_fb = True
+                rt_chop = rt_feats.get("chop_14")
+                rt_slope_atr = float(rt_feats.get("ema20_slope_atr") or 0.0)
+                rt_norm_roc = float(rt_feats.get("normalized_roc") or 0.0)
+        except Exception as e_fb_rt:
+            logger.debug(f"[breakout_retest] FeatureBus skipped for {clean_sym}: {e_fb_rt}")
 
     # 5.b CVD Divergence computation for order flow absorption confirmation
     cvd_data = {}
@@ -338,13 +359,20 @@ def detect_breakout_retest_setups(
 
             # Retest Volume Dry-up Gate:
             # Retest volume should NOT be an aggressive institutional dumping spike
-            if current_bar_rvol > 1.80:
+            if current_bar_rvol is not None and current_bar_rvol > 1.80:
                 logger.debug(
                     f"[breakout_retest] {clean_sym} Bullish retest suppressed: RVOL {current_bar_rvol:.2f} > 1.80 (dumping risk into retest)"
                 )
                 continue
 
-            is_dryup = current_bar_rvol <= 0.90
+            has_bull_absorption = bool(cvd_data.get("is_bullish_absorption", False))
+            if has_rt_fb:
+                if rt_chop is not None and float(rt_chop) >= 65.0 and not has_bull_absorption:
+                    continue
+                if rt_slope_atr <= -0.18 and rt_norm_roc <= -0.90:
+                    continue
+
+            is_dryup = current_bar_rvol is not None and current_bar_rvol <= 0.90
 
             # Candlestick Re-ignition Detection:
             # 1. Hammer / Rejection Pin Bar: lower wick >= 2x body
@@ -384,7 +412,6 @@ def detect_breakout_retest_setups(
             if rr_t1 < 1.8 or rr_t2 < 3.2:
                 continue
 
-            has_bull_absorption = bool(cvd_data.get("is_bullish_absorption", False))
             if has_bull_absorption:
                 is_confirmed = True
                 confidence = min(98, score + 12 + (5 if is_dryup else 0))
@@ -399,9 +426,10 @@ def detect_breakout_retest_setups(
                 variant="bull",
             )
 
+            rvol_txt = f"{current_bar_rvol:.2f}x" if current_bar_rvol is not None else "UNAVAILABLE"
             summary = (
                 f"Bullish Breakout-Retest ({stage}, {confidence}% Conf): Price retesting broken resistance ₹{lvl:,.1f} "
-                f"({src}) as new support. Dry-up RVOL: {current_bar_rvol:.2f}x. Re-ignition: {candle_tag}. R:R 1:{rr_t1:.1f}."
+                f"({src}) as new support. Dry-up RVOL: {rvol_txt}. Re-ignition: {candle_tag}. R:R 1:{rr_t1:.1f}."
             )
 
             # Option contract resolution
@@ -435,8 +463,12 @@ def detect_breakout_retest_setups(
                 "anchor_source": src,
                 "anchor_type": anchor["type"],
                 "retest_type": "RESISTANCE_TURNED_SUPPORT",
-                "rvol": round(current_bar_rvol, 2),
+                "rvol": round(current_bar_rvol, 2) if current_bar_rvol is not None else None,
                 "is_volume_dryup": is_dryup,
+                "chop_14": round(float(rt_chop), 2) if rt_chop is not None else None,
+                "ema20_slope_atr": round(rt_slope_atr, 4) if has_rt_fb else None,
+                "normalized_roc": round(rt_norm_roc, 4) if has_rt_fb else None,
+                "feature_bus": dict(rt_feats) if has_rt_fb else {},
                 "cvd_absorption": has_bull_absorption,
                 "candlestick_trigger": candle_tag,
                 "is_confirmed": is_confirmed,
@@ -492,13 +524,20 @@ def detect_breakout_retest_setups(
             if recent_low > (lvl - 0.30 * atr_val):
                 continue
 
-            if current_bar_rvol > 1.80:
+            if current_bar_rvol is not None and current_bar_rvol > 1.80:
                 logger.debug(
                     f"[breakout_retest] {clean_sym} Bearish retest suppressed: RVOL {current_bar_rvol:.2f} > 1.80 (absorption risk into retest)"
                 )
                 continue
 
-            is_dryup = current_bar_rvol <= 0.90
+            has_bear_exhaustion = bool(cvd_data.get("is_bearish_exhaustion", False))
+            if has_rt_fb:
+                if rt_chop is not None and float(rt_chop) >= 65.0 and not has_bear_exhaustion:
+                    continue
+                if rt_slope_atr >= 0.18 and rt_norm_roc >= 0.90:
+                    continue
+
+            is_dryup = current_bar_rvol is not None and current_bar_rvol <= 0.90
 
             is_shooting_star = (
                 upper_wick >= 1.8 * max(body, 0.0001) and lower_wick <= 0.35 * b_range
@@ -531,7 +570,6 @@ def detect_breakout_retest_setups(
             if rr_t1 < 1.8 or rr_t2 < 3.2:
                 continue
 
-            has_bear_exhaustion = bool(cvd_data.get("is_bearish_exhaustion", False))
             if has_bear_exhaustion:
                 is_confirmed = True
                 confidence = min(98, score + 12 + (5 if is_dryup else 0))
@@ -546,9 +584,10 @@ def detect_breakout_retest_setups(
                 variant="bear",
             )
 
+            rvol_txt = f"{current_bar_rvol:.2f}x" if current_bar_rvol is not None else "UNAVAILABLE"
             summary = (
                 f"Bearish Breakdown-Retest ({stage}, {confidence}% Conf): Price retesting broken support ₹{lvl:,.1f} "
-                f"({src}) as new resistance. Dry-up RVOL: {current_bar_rvol:.2f}x. Re-ignition: {candle_tag}. R:R 1:{rr_t1:.1f}."
+                f"({src}) as new resistance. Dry-up RVOL: {rvol_txt}. Re-ignition: {candle_tag}. R:R 1:{rr_t1:.1f}."
             )
 
             is_idx = is_index_symbol(clean_sym)
@@ -581,8 +620,12 @@ def detect_breakout_retest_setups(
                 "anchor_source": src,
                 "anchor_type": anchor["type"],
                 "retest_type": "SUPPORT_TURNED_RESISTANCE",
-                "rvol": round(current_bar_rvol, 2),
+                "rvol": round(current_bar_rvol, 2) if current_bar_rvol is not None else None,
                 "is_volume_dryup": is_dryup,
+                "chop_14": round(float(rt_chop), 2) if rt_chop is not None else None,
+                "ema20_slope_atr": round(rt_slope_atr, 4) if has_rt_fb else None,
+                "normalized_roc": round(rt_norm_roc, 4) if has_rt_fb else None,
+                "feature_bus": dict(rt_feats) if has_rt_fb else {},
                 "cvd_exhaustion": has_bear_exhaustion,
                 "candlestick_trigger": candle_tag,
                 "is_confirmed": is_confirmed,

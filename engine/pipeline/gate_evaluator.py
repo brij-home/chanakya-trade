@@ -33,12 +33,14 @@ class UnifiedGateDecision:
     accepted: bool
     recommended_lots: int
     reason: str
+    tournament_governance: str = "UNCALIBRATED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "accepted": self.accepted,
             "recommended_lots": self.recommended_lots,
             "reason": self.reason,
+            "tournament_governance": self.tournament_governance,
             "policy_decision": self.policy_result.decision,
             "calibration": self.calibration_report.to_dict(),
             "meta_label": self.meta_prediction.to_dict(),
@@ -57,6 +59,15 @@ def evaluate_unified_candidate_gates(
     ctx = build_policy_context_from_alert(alert)
     pol_res = evaluate_candidate_policy(ctx, alert)
     cal_res = calibrate_alert_confidence(alert)
+    t_gov = "UNCALIBRATED"
+    try:
+        from engine.detector_tournament import get_tournament_governance_status
+
+        atype = str(getattr(alert, "alert_type", "") or "").upper()
+        if atype:
+            t_gov = str(get_tournament_governance_status(atype).get("governance") or "UNCALIBRATED")
+    except Exception:
+        t_gov = "UNCALIBRATED"
 
     feats = dict(meta_features or {})
     metrics = getattr(alert, "metrics", None)
@@ -96,4 +107,5 @@ def evaluate_unified_candidate_gates(
         accepted=accepted,
         recommended_lots=lots,
         reason=reason,
+        tournament_governance=t_gov,
     )

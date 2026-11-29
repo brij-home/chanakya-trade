@@ -3984,13 +3984,25 @@ class AlertScrutinyAuditor:
         # Disallow market chasing at the absolute tip of a vertical 3-bar blow-off
         move_3b = None
         if isinstance(metrics_dict, dict):
-            move_3b = metrics_dict.get("move_3b_atr") or metrics_dict.get("climax_velocity_atr")
+            move_3b = metrics_dict.get("move_3b_atr")
+            if move_3b is None:
+                move_3b = metrics_dict.get("climax_velocity_atr")
+        if move_3b is None:
+            fb_det = (getattr(alert, "details", {}) or {}).get("feature_bus")
+            if isinstance(fb_det, dict):
+                move_3b = fb_det.get("move_3b_atr")
         if move_3b is None and hasattr(alert, "move_3b_atr"):
             move_3b = getattr(alert, "move_3b_atr", None)
 
-        if move_3b is not None:
+        plan_dict = getattr(alert, "actionable_plan", None)
+        is_pullback_mandated = (
+            isinstance(plan_dict, dict)
+            and str(plan_dict.get("entry_mode", "") or "").upper() == "LIMIT_ON_PULLBACK"
+        )
+
+        if move_3b is not None and not is_pullback_mandated:
             try:
-                m_val = float(move_3b)
+                m_val = abs(float(move_3b))
                 if m_val > 2.0:
                     flags["velocity_sustainable"] = False
                     return (

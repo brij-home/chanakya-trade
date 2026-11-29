@@ -306,22 +306,52 @@ def test_one_signal_per_sector_daily_throttle():
         created_at=now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
     )
 
+    kotak_alert = AutoAlert(
+        alert_id="TEST-KOTAK",
+        alert_type="OPTIONS_MOMENTUM",
+        stage="IGNITED",
+        symbol="KOTAKBANK",
+        exchange="NFO",
+        direction="BULLISH",
+        headline="🟢 OPTIONS MOMENTUM [BANKING]: KOTAKBANK 1800 CE",
+        summary="Tertiary banking candidate suppressed by per-cycle cap",
+        ltp=25.0,
+        trigger_level=25.0,
+        target_level=33.0,
+        stop_loss=20.0,
+        strike=1800.0,
+        option_type="CE",
+        contract_symbol="KOTAKBANK1800CE",
+        segment="FNO_STOCK",
+        confidence=78,
+        metrics={
+            "sector_id": "banking",
+            "sector_name": "Banking & Financial Services",
+            "vol_oi_ratio": 1.3,
+            "sector_rs": 1.0,
+        },
+        actionable_plan={"fast_scalp": {"time_stop_mins": 20}},
+        created_at=now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+    )
+
     with mock.patch(
         "engine.detectors.options_momentum.detect_options_momentum_breakouts",
-        return_value=[h_alert, i_alert, it_alert],
+        return_value=[h_alert, i_alert, kotak_alert, it_alert],
     ):
         with mock.patch.object(engine, "record_alert", return_value=True):
             with mock.patch("engine.auto_alert_engine.datetime") as mock_dt:
                 mock_dt.now.return_value = now_dt
                 mock_dt.side_effect = lambda *args, **kwargs: datetime(*args, **kwargs)
 
-                # Cycle 1: Dispatches #1 Banking (HDFCBANK) and #1 IT (INFY); suppresses ICICIBANK
+                # Cycle 1: per-cycle cap=2 dispatches #1/#2 Banking (HDFCBANK, ICICIBANK) + #1 IT (INFY); suppresses 3rd Banking (KOTAKBANK)
                 found = engine.scan_options_momentum_breakouts()
 
-    assert len(found) == 2
+    assert len(found) == 3
     symbols_found = [a.symbol for a in found]
     assert "HDFCBANK" in symbols_found
+    assert "ICICIBANK" in symbols_found
     assert "INFY" in symbols_found
+    assert "KOTAKBANK" not in symbols_found
     assert "#1/" in found[0].headline or "LEADER" in found[0].headline
 
     assert "banking" in engine._sector_daily_dispatched[today_key]

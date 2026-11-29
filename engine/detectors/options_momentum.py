@@ -477,6 +477,27 @@ def detect_options_momentum_breakouts(
                 except Exception:
                     spot_atr = None
 
+            om_feats: dict[str, Any] = {}
+            om_roc = None
+            if df_5m is not None and len(df_5m) >= 4:
+                try:
+                    from engine.index_velocity import calculate_roc_momentum
+
+                    om_roc = calculate_roc_momentum(df_5m)
+                except Exception as e_om_roc:
+                    logger.debug(
+                        f"[OptionsBreakout] ROC compute skipped for {clean_sym}: {e_om_roc}"
+                    )
+                if len(df_5m) >= 15:
+                    try:
+                        from engine.feature_bus import compute_shared_features
+
+                        om_feats = compute_shared_features(clean_sym, df_5m) or {}
+                    except Exception as e_om_fb:
+                        logger.debug(
+                            f"[OptionsBreakout] FeatureBus compute skipped for {clean_sym}: {e_om_fb}"
+                        )
+
             upper_wick_ratio = 0.0
             lower_wick_ratio = 0.0
             candle_range = 0.0
@@ -1931,6 +1952,63 @@ def detect_options_momentum_breakouts(
                     else ""
                 )
 
+                # Symmetric ROC, ATR-normalized slope & Option Premium Velocity audit
+                prem_vel = 0.0
+                try:
+                    from engine.index_velocity import calculate_premium_velocity
+
+                    prem_vel = float(calculate_premium_velocity(contract_sym, opt_ltp))
+                except Exception as e_pv:
+                    logger.debug(
+                        f"[OptionsBreakout] Premium velocity skipped for {contract_sym}: {e_pv}"
+                    )
+
+                om_ema_slope = float(om_feats.get("ema20_slope_atr", 0.0) or 0.0)
+                om_norm_roc = float(om_feats.get("normalized_roc", 0.0) or 0.0)
+                om_move_3b = float(om_feats.get("move_3b_atr", 0.0) or 0.0)
+
+                if not is_test_env:
+                    if prem_vel <= -10.0:
+                        logger.debug(
+                            f"[OptionsBreakout] Suppressed {contract_sym}: Option liquidation bleed ({prem_vel:.1f} ₹/min <= -10.0)"
+                        )
+                        continue
+                    if om_roc is not None and not is_opening_drive:
+                        if (
+                            opt_type == "CE"
+                            and om_roc.is_accelerating_down
+                            and om_roc.roc_3bar <= -0.10
+                        ):
+                            logger.debug(
+                                f"[OptionsBreakout] Suppressed CE on {clean_sym}: Downside ROC acceleration ({om_roc.summary})"
+                            )
+                            continue
+                        if (
+                            opt_type == "PE"
+                            and om_roc.is_accelerating_up
+                            and om_roc.roc_3bar >= 0.10
+                        ):
+                            logger.debug(
+                                f"[OptionsBreakout] Suppressed PE on {clean_sym}: Upside ROC acceleration ({om_roc.summary})"
+                            )
+                            continue
+                    if (
+                        om_feats.get("status") == "AVAILABLE"
+                        and not is_opening_drive
+                        and not is_extreme_catalyst
+                        and vol_oi < 2.0
+                    ):
+                        if opt_type == "CE" and om_ema_slope <= -0.12 and om_norm_roc <= -0.80:
+                            logger.debug(
+                                f"[OptionsBreakout] Suppressed CE on {clean_sym}: Opposing EMA slope ({om_ema_slope:+.2f} ATR) & norm ROC ({om_norm_roc:+.2f})"
+                            )
+                            continue
+                        if opt_type == "PE" and om_ema_slope >= 0.12 and om_norm_roc >= 0.80:
+                            logger.debug(
+                                f"[OptionsBreakout] Suppressed PE on {clean_sym}: Opposing EMA slope ({om_ema_slope:+.2f} ATR) & norm ROC ({om_norm_roc:+.2f})"
+                            )
+                            continue
+
                 conf_score = 50
                 if vol_oi >= 3.0:
                     conf_score += 20
@@ -1954,6 +2032,17 @@ def detect_options_momentum_breakouts(
                     conf_score += 10
                 elif opt_pch >= 4.0:
                     conf_score += 5
+
+                if om_move_3b > 2.0:
+                    is_climax_extended = True
+
+                if om_feats.get("status") == "AVAILABLE":
+                    if (opt_type == "CE" and om_ema_slope >= 0.05 and om_norm_roc >= 0.50) or (
+                        opt_type == "PE" and om_ema_slope <= -0.05 and om_norm_roc <= -0.50
+                    ):
+                        conf_score += 4
+                if prem_vel >= 5.0:
+                    conf_score += 3
 
                 if spot_vwap and spot_vwap > 0:
                     vwap_dist_pct = abs(spot - spot_vwap) / spot_vwap * 100.0
@@ -2452,6 +2541,17 @@ def detect_options_momentum_breakouts(
                         "vsa_fake_breakout_risk": vsa_fake_risk,
                         "rvol": spot_rvol if spot_rvol > 0 else None,
                         "spot_atr": spot_atr,
+                        "premium_velocity": round(prem_vel, 2),
+                        "roc_momentum": om_roc.to_dict() if om_roc is not None else None,
+                        "roc_3bar": om_roc.roc_3bar
+                        if om_roc is not None
+                        else om_feats.get("roc_3bar"),
+                        "move_3b_atr": om_feats.get("move_3b_atr"),
+                        "ema20_slope_atr": om_feats.get("ema20_slope_atr"),
+                        "vwap_slope_atr": om_feats.get("vwap_slope_atr"),
+                        "normalized_roc": om_feats.get("normalized_roc"),
+                        "roc_acceleration": om_feats.get("roc_acceleration"),
+                        "bb_width_slope_pct": om_feats.get("bb_width_slope_pct"),
                         "adr_target_calibration": (
                             {
                                 "delta": _adr_cal.delta,
@@ -2575,6 +2675,9 @@ def detect_options_momentum_breakouts(
                             else None
                         ),
                     },
+                    details={"feature_bus": om_feats}
+                    if om_feats.get("status") == "AVAILABLE"
+                    else {},
                 )
 
                 decoupler_pts = (

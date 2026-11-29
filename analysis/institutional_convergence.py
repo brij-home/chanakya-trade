@@ -91,8 +91,13 @@ def evaluate_master_institutional_convergence(
 
     # 1. Pillar 1: CFAI & Delivery Accumulation
     cfai_rep = compute_cfai(clean_sym, df=df, ltp=price)
+    p1_available = getattr(cfai_rep, "data_status", "AVAILABLE") != "UNAVAILABLE"
     p1_score = cfai_rep.accumulation_score
-    p1_summary = f"CFAI: {cfai_rep.cfai_pct:.1f}% free-float absorbed (Delivery: {cfai_rep.current_delivery_pct:.1f}%, 20D Avg: {cfai_rep.avg_delivery_pct_20d:.1f}%)."
+    p1_summary = (
+        f"CFAI: {cfai_rep.cfai_pct:.1f}% free-float absorbed (Delivery: {cfai_rep.current_delivery_pct:.1f}%, 20D Avg: {cfai_rep.avg_delivery_pct_20d:.1f}%)."
+        if p1_available
+        else "CFAI: UNAVAILABLE (delivery/OHLCV telemetry unavailable)."
+    )
 
     # 2. Pillar 2: Order-Book & Book-to-Bill
     ob_rep = analyze_order_book_catalyst(clean_sym)
@@ -140,24 +145,25 @@ def evaluate_master_institutional_convergence(
     p6_score = insider_rep.skin_in_the_game_score
     p6_summary = f"Promoter Holding: {insider_rep.promoter_holding_pct:.1f}%, Pledged: {insider_rep.pledged_pct:.1f}%."
 
-    # Weighted Master Composite Score
-    # Weights:
-    #   Pillar 1 (CFAI): 20%
+    # Weighted Master Composite Score normalized across available data pillars
+    # Base Weights:
+    #   Pillar 1 (CFAI): 20% (excluded when delivery/OHLCV feed is UNAVAILABLE)
     #   Pillar 2 (Order Book): 20%
     #   Pillar 3 (Capex): 15%
     #   Pillar 4 (Block Deals): 15%
     #   Pillar 5 (RRG Convergence): 15%
     #   Pillar 6 (Insider Skin): 15%
-    composite = int(
-        round(
-            (p1_score * 0.20)
-            + (p2_score * 0.20)
-            + (p3_score * 0.15)
-            + (p4_score * 0.15)
-            + (p5_score * 0.15)
-            + (p6_score * 0.15)
-        )
+    w1 = 0.20 if p1_available else 0.0
+    weighted_sum = (
+        (p1_score * w1)
+        + (p2_score * 0.20)
+        + (p3_score * 0.15)
+        + (p4_score * 0.15)
+        + (p5_score * 0.15)
+        + (p6_score * 0.15)
     )
+    total_w = w1 + 0.80
+    composite = int(round(weighted_sum / total_w)) if total_w > 0 else 0
     composite = max(0, min(100, composite))
 
     # Count pillars with strong conviction (score >= 75)

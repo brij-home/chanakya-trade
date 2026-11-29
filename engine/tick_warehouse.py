@@ -477,23 +477,23 @@ class TickWarehouse:
         return len(self._visible_parts(parts_dir, merged_gen))
 
     def compact_all_symbols(self, date_str: Optional[str] = None) -> int:
-        """Compacts every symbol with pending segments. Returns segments absorbed.
+        """Compacts every symbol and option chain partition with pending segments.
 
         Called by the periodic maintenance scheduler so segment counts stay
         bounded even for symbols that stopped receiving ticks mid-session.
         """
         with self._compact_lock:
             d_str = date_str or self._get_current_date_partition()
-            parts_root = self._get_partition_path(d_str) / "parts"
-            if not parts_root.exists():
-                return 0
             total = 0
-            for symbol_dir in sorted(parts_root.iterdir()):
-                if not symbol_dir.is_dir():
-                    continue
-                if self._count_parts(symbol_dir.name, d_str) < 2:
-                    continue
-                total += self._compact_symbol(symbol_dir.name, d_str, lock_timeout_s=0.5)
+            parts_root = self._get_partition_path(d_str) / "parts"
+            if parts_root.exists():
+                for symbol_dir in sorted(parts_root.iterdir()):
+                    if not symbol_dir.is_dir():
+                        continue
+                    if self._count_parts(symbol_dir.name, d_str) < 2:
+                        continue
+                    total += self._compact_symbol(symbol_dir.name, d_str, lock_timeout_s=0.5)
+            total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=2)
             return total
 
     def compact_increments(
@@ -515,8 +515,23 @@ class TickWarehouse:
         return sum(self._compact_symbol(s, d_str, lock_timeout_s=2.0) for s in symbols)
 
     def _compact_symbol(self, symbol: str, date_str: str, lock_timeout_s: float = 2.0) -> int:
-        """Merges visible segments into merged-<gen>.parquet. Returns count absorbed."""
-        parts_dir = self._symbol_parts_dir(symbol, date_str)
+        """Merges visible tick segments into merged-<gen>.parquet. Returns count absorbed."""
+        return self._compact_parts_dir(
+            self._symbol_parts_dir(symbol, date_str),
+            lock_timeout_s=lock_timeout_s,
+            label=symbol,
+            schema=TICK_SCHEMA,
+        )
+
+    def _compact_parts_dir(
+        self,
+        parts_dir: Path,
+        lock_timeout_s: float = 2.0,
+        *,
+        label: str = "",
+        schema: Optional[pa.Schema] = None,
+    ) -> int:
+        """Merges visible segment files in parts_dir into merged-<gen>.parquet."""
         if not parts_dir.exists():
             return 0
 
@@ -525,7 +540,9 @@ class TickWarehouse:
         ) as got:
             if not got:
                 self._bump("compaction_skipped_locked")
-                logger.debug(f"[engine.tick_warehouse] Compaction skipped for {symbol}: lock busy")
+                logger.debug(
+                    f"[engine.tick_warehouse] Compaction skipped for {label or parts_dir.name}: lock busy"
+                )
                 return 0
 
             merged_gen, merged_path = self._latest_merged(parts_dir)
@@ -533,23 +550,28 @@ class TickWarehouse:
             if not parts and merged_path is None:
                 return 0
 
-            # Read everything first; never merge a segment we could not read.
             tables: list[pa.Table] = []
             absorbed: list[Path] = []
+            schema_names = set(schema.names) if schema is not None else None
+
+            def _align(tbl: pa.Table) -> pa.Table:
+                if schema is not None and schema_names is not None:
+                    extra = [c for c in tbl.column_names if c not in schema_names]
+                    if extra:
+                        tbl = tbl.drop(extra)
+                    tbl = tbl.cast(schema)
+                return tbl
+
             if merged_path is not None:
                 current = self._read_parquet_with_retry(merged_path)
                 if current is None:
                     logger.warning(
-                        f"[engine.tick_warehouse] Compaction skipped for {symbol}: "
+                        f"[engine.tick_warehouse] Compaction skipped for {label or parts_dir.name}: "
                         f"merged generation unreadable"
                     )
                     return 0
-                tables.append(current)
+                tables.append(_align(current))
 
-            # The watermark invariant is "merged-<gen> contains every segment with
-            # seq <= gen". Therefore only a CONTIGUOUS ascending prefix may be
-            # absorbed: on the first unreadable segment we stop, so the watermark
-            # can never advance past data that is not in the merged output.
             new_gen = merged_gen
             for part in parts:
                 table = self._read_parquet_with_retry(part)
@@ -560,7 +582,7 @@ class TickWarehouse:
                         f"{part.name} (unreadable); it stays visible"
                     )
                     break
-                tables.append(table)
+                tables.append(_align(table))
                 absorbed.append(part)
                 new_gen = self._parse_seq(part)
 
@@ -571,8 +593,6 @@ class TickWarehouse:
             combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
             self._write_table_atomic(combined, out_path)
 
-            # Cleanup is best-effort: readers filter by generation, so a failed
-            # delete can never cause double counting.
             removed = 0
             for part in absorbed:
                 try:
@@ -816,6 +836,54 @@ class TickWarehouse:
         self._bump("segments_written")
         return len(rows)
 
+    def _compact_option_chains_unlocked(
+        self,
+        underlying: Optional[str] = None,
+        date_str: Optional[str] = None,
+        *,
+        min_parts: int = 2,
+    ) -> int:
+        d_str = (
+            str(date_str).replace("-", "").strip()
+            if date_str
+            else self._get_current_date_partition()
+        )
+        oc_root = self._get_partition_path(d_str) / "option_chains"
+        if not oc_root.exists():
+            return 0
+        if underlying:
+            dirs = [self._option_chain_parts_dir(underlying, d_str)]
+        else:
+            dirs = [p for p in sorted(oc_root.iterdir()) if p.is_dir()]
+        total = 0
+        for pdir in dirs:
+            if not pdir.exists():
+                continue
+            merged_gen, merged_path = self._latest_merged(pdir)
+            vis = self._visible_parts(pdir, merged_gen)
+            if len(vis) < min_parts and not (merged_path is not None and len(vis) >= 1):
+                continue
+            total += self._compact_parts_dir(
+                pdir,
+                lock_timeout_s=0.5,
+                label=f"option_chain:{pdir.name}",
+                schema=OPTION_CHAIN_SCHEMA,
+            )
+        return total
+
+    def compact_option_chains(
+        self,
+        underlying: Optional[str] = None,
+        date_str: Optional[str] = None,
+        *,
+        min_parts: int = 2,
+    ) -> int:
+        """Compacts option-chain snapshot parts into merged-<gen>.parquet."""
+        with self._compact_lock:
+            return self._compact_option_chains_unlocked(
+                underlying=underlying, date_str=date_str, min_parts=min_parts
+            )
+
     def query_option_chain_snapshots(
         self,
         underlying: str,
@@ -823,7 +891,7 @@ class TickWarehouse:
         start_time_ms: Optional[int] = None,
         end_time_ms: Optional[int] = None,
     ) -> pd.DataFrame:
-        """Query archived point-in-time option chain snapshots for an underlying."""
+        """Query archived point-in-time option chain snapshots across merged generations & parts."""
         d_str = (
             str(date_str).replace("-", "").strip()
             if date_str
@@ -841,17 +909,25 @@ class TickWarehouse:
             if end_time_ms is not None:
                 pq_filters.append(("timestamp", "<=", end_time_ms))
 
+        schema_names = set(OPTION_CHAIN_SCHEMA.names)
         tables: list[pa.Table] = []
-        for part in sorted(parts_dir.glob("part-*.parquet"), key=self._parse_seq):
-            tbl = self._read_parquet_with_retry(part, filters=pq_filters)
+        merged_gen, merged_path = self._latest_merged(parts_dir)
+        sources = ([merged_path] if merged_path is not None else []) + self._visible_parts(
+            parts_dir, merged_gen
+        )
+        for src_path in sources:
+            tbl = self._read_parquet_with_retry(src_path, filters=pq_filters)
             if tbl is not None and tbl.num_rows > 0:
-                tables.append(tbl)
+                extra = [c for c in tbl.column_names if c not in schema_names]
+                if extra:
+                    tbl = tbl.drop(extra)
+                tables.append(tbl.cast(OPTION_CHAIN_SCHEMA))
 
         if not tables:
             return pa.Table.from_batches([], schema=OPTION_CHAIN_SCHEMA).to_pandas()
 
         combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
-        df = combined.to_pandas()
+        df = combined.to_pandas().drop_duplicates()
         if start_time_ms is not None:
             df = df[df["timestamp"] >= start_time_ms]
         if end_time_ms is not None:

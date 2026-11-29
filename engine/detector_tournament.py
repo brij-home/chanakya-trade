@@ -202,6 +202,19 @@ def _signals_level_state_machine_both(
     sq_on = ((bb_mid + 2.0 * bb_std) < (ema20 + 1.5 * atr_s)) & (
         (bb_mid - 2.0 * bb_std) > (ema20 - 1.5 * atr_s)
     )
+    vwap_s = _compute_session_vwap(bars)
+    ema20_slope_s = ((ema20 - ema20.shift(3)) / atr_s).fillna(0.0)
+    vwap_slope_s = ((vwap_s - vwap_s.shift(3)) / atr_s).fillna(0.0)
+    move_3b_s = ((close_s - close_s.shift(3)).abs() / atr_s).fillna(0.0)
+    bb_width_s = (
+        ((bb_mid + 2.0 * bb_std) - (bb_mid - 2.0 * bb_std)) / bb_mid.clip(lower=1e-6)
+    ) * 100.0
+    bb_width_slope_s = (bb_width_s - bb_width_s.shift(3)).fillna(0.0)
+
+    from analysis.technical import normalized_roc, roc_acceleration
+
+    norm_roc_s = normalized_roc(close_s, atr_s, period=12)
+    roc_acc_s = roc_acceleration(close_s, period=12)
 
     start_bar = max(20, len(bars) - max(60, int(max_eval_bars)))
     bull_entries: list[int] = []
@@ -215,6 +228,12 @@ def _signals_level_state_machine_both(
             "atr_14": float(atr_s.iloc[i]),
             "kc_squeeze_on": bool(sq_on.iloc[i]) if pd.notna(sq_on.iloc[i]) else False,
             "tod_rvol": float(tod_rvol.iloc[i]),
+            "ema20_slope_atr": round(float(ema20_slope_s.iloc[i]), 3),
+            "vwap_slope_atr": round(float(vwap_slope_s.iloc[i]), 3),
+            "move_3b_atr": round(float(move_3b_s.iloc[i]), 3),
+            "normalized_roc": round(float(norm_roc_s.iloc[i]), 3),
+            "roc_acceleration": round(float(roc_acc_s.iloc[i]), 3),
+            "bb_width_slope_pct": round(float(bb_width_slope_s.iloc[i]), 4),
         }
         st = evaluate_symbol_stage(
             symbol,
@@ -366,6 +385,8 @@ def run_detector_tournament(
     slippage_bps: float = 8.0,
     risk_mode: str = "ATR_5M",
     collect_meta_samples: bool = False,
+    breakeven_trigger_r: Optional[float] = None,
+    trail_lock_r: float = 0.0,
 ) -> dict[str, Any]:
     """
     Run Purged Walk-Forward Ablation Tournament across Index & Top Stock F&O symbols.
@@ -383,6 +404,7 @@ def run_detector_tournament(
             continue
 
         agg_oos_r: list[float] = []
+        agg_filtered_r: list[float] = []
         agg_oos_wins = 0
         agg_oos_losses = 0
         ablation_improved_votes = 0
@@ -408,6 +430,11 @@ def run_detector_tournament(
             tod_rvol = _compute_tod_rvol_series(df)
             vwap_s = _compute_session_vwap(df)
             close_s = df["close"].astype(float)
+            ema20_s = close_s.ewm(span=20, adjust=False).mean()
+            ema20_slope_s = ((ema20_s - ema20_s.shift(3)) / atr_s).fillna(0.0)
+            from analysis.technical import choppiness_index
+
+            chop_s = choppiness_index(df, period=14).fillna(50.0)
             if str(risk_mode).upper() == "STRUCTURAL_SWING":
                 risk_s = np.maximum(atr_s * 2.5, close_s * 0.0022)
             else:
@@ -454,22 +481,36 @@ def run_detector_tournament(
                 if not delayed_entries:
                     continue
 
-                # Enriched ablation filter: TOD-RVOL >= 1.25x AND price aligned with session VWAP
-                filtered_raw = [
-                    idx
-                    for idx in raw_entries
-                    if float(tod_rvol.iloc[idx]) >= 1.25
-                    and (
-                        (
-                            dir_label == "BULLISH"
-                            and float(close_s.iloc[idx]) >= float(vwap_s.iloc[idx])
+                # Enriched causal regime + TOD-RVOL + VWAP + CHOP ablation filter:
+                # Avoid severe chop (CHOP >= 61.8) and midday chop without strong volume+slope impulse
+                def _passes_causal_regime(idx_pos: int) -> bool:
+                    if float(tod_rvol.iloc[idx_pos]) < 1.25:
+                        return False
+                    if dir_label == "BULLISH" and float(close_s.iloc[idx_pos]) < float(
+                        vwap_s.iloc[idx_pos]
+                    ):
+                        return False
+                    if dir_label == "BEARISH" and float(close_s.iloc[idx_pos]) > float(
+                        vwap_s.iloc[idx_pos]
+                    ):
+                        return False
+                    if float(chop_s.iloc[idx_pos]) >= 61.8:
+                        return False
+                    if isinstance(df.index, pd.DatetimeIndex):
+                        t_bar = df.index[idx_pos].time()
+                        is_midday = (
+                            datetime.strptime("12:00", "%H:%M").time()
+                            <= t_bar
+                            < datetime.strptime("13:30", "%H:%M").time()
                         )
-                        or (
-                            dir_label == "BEARISH"
-                            and float(close_s.iloc[idx]) <= float(vwap_s.iloc[idx])
-                        )
-                    )
-                ]
+                        if is_midday and (
+                            float(tod_rvol.iloc[idx_pos]) < 1.50
+                            or abs(float(ema20_slope_s.iloc[idx_pos])) < 0.04
+                        ):
+                            return False
+                    return True
+
+                filtered_raw = [idx for idx in raw_entries if _passes_causal_regime(idx)]
                 delayed_filtered = _apply_execution_delay(
                     filtered_raw, len(df), delay_bars=delay_bars
                 )
@@ -515,7 +556,26 @@ def run_detector_tournament(
                     segment=replay_seg,
                     slippage_bps=slippage_bps,
                     quantity=eval_qty,
+                    breakeven_trigger_r=breakeven_trigger_r,
+                    trail_lock_r=trail_lock_r,
                 )
+                if delayed_filtered:
+                    tb_filt = evaluate_triple_barrier_outcomes(
+                        df,
+                        delayed_filtered,
+                        direction=dir_label,
+                        horizon_bars=horizon_bars,
+                        pt_r=pt_r,
+                        sl_r=sl_r,
+                        risk_series=risk_s,
+                        segment=replay_seg,
+                        slippage_bps=slippage_bps,
+                        quantity=eval_qty,
+                        breakeven_trigger_r=breakeven_trigger_r,
+                        trail_lock_r=trail_lock_r,
+                    )
+                    agg_filtered_r.extend(float(o["net_r"]) for o in tb_filt.get("outcomes", []))
+
                 outcomes = tb_full.get("outcomes", [])
                 r_list = [float(o["net_r"]) for o in outcomes]
                 if wf.get("heldout_trades", 0) > 0:
@@ -526,7 +586,7 @@ def run_detector_tournament(
                 per_direction[dir_label].extend(r_list)
 
                 mfe_mae = _compute_mfe_mae_metrics(
-                    df, outcomes, direction=dir_label, risk_series=atr_s
+                    df, outcomes, direction=dir_label, risk_series=risk_s
                 )
                 if mfe_mae["mfe_median_r"] is not None:
                     mfe_samples.append(float(mfe_mae["mfe_median_r"]))
@@ -558,18 +618,19 @@ def run_detector_tournament(
                         xi = int(o["exit_idx"])
                         sig_i = max(0, ei - max(0, int(delay_bars)))
                         unit_r = float(atr_s.iloc[sig_i]) if sig_i < len(atr_s) else 1.0
+                        trade_r = float(risk_s.iloc[sig_i]) if sig_i < len(risk_s) else unit_r
                         entry_px = float(close_s.iloc[ei])
                         mfe_v = 0.0
                         mae_v = 0.0
-                        if unit_r > 0 and xi > ei:
+                        if trade_r > 0 and xi > ei:
                             span_h = float(np.max(high_arr[ei + 1 : xi + 1]))
                             span_l = float(np.min(low_arr[ei + 1 : xi + 1]))
                             if is_short:
-                                mfe_v = max(0.0, (entry_px - span_l) / unit_r)
-                                mae_v = max(0.0, (span_h - entry_px) / unit_r)
+                                mfe_v = max(0.0, (entry_px - span_l) / trade_r)
+                                mae_v = max(0.0, (span_h - entry_px) / trade_r)
                             else:
-                                mfe_v = max(0.0, (span_h - entry_px) / unit_r)
-                                mae_v = max(0.0, (entry_px - span_l) / unit_r)
+                                mfe_v = max(0.0, (span_h - entry_px) / trade_r)
+                                mae_v = max(0.0, (entry_px - span_l) / trade_r)
 
                         trig_ts = (
                             df.index[sig_i].isoformat()
@@ -657,6 +718,11 @@ def run_detector_tournament(
 
         governance = _classify_tournament_governance(is_calibrated, net_exp)
 
+        filt_trades = len(agg_filtered_r)
+        filt_wins = sum(1 for r in agg_filtered_r if r > 0)
+        filt_exp = round(float(np.mean(agg_filtered_r)), 4) if filt_trades > 0 else None
+        filt_wr = round((filt_wins / filt_trades) * 100.0, 2) if filt_trades > 0 else None
+
         detector_reports[det_name] = {
             "status": "CALIBRATED" if is_calibrated else "UNCALIBRATED",
             "governance": governance,
@@ -665,6 +731,9 @@ def run_detector_tournament(
             "losses": losses,
             "win_rate_pct": win_rate,
             "net_expectancy_r": net_exp,
+            "filtered_trades": filt_trades,
+            "filtered_win_rate_pct": filt_wr,
+            "filtered_net_expectancy_r": filt_exp,
             "mfe_median_r": round(float(np.mean(mfe_samples)), 3) if mfe_samples else None,
             "mae_median_r": round(float(np.mean(mae_samples)), 3) if mae_samples else None,
             "tail_loss_p05_r": round(float(np.percentile(agg_oos_r, 5)), 3) if agg_oos_r else None,
@@ -884,6 +953,8 @@ def run_multi_profile_tournament(
         slippage_bps=6.0,
         risk_mode="STRUCTURAL_SWING",
         collect_meta_samples=collect_meta_samples,
+        breakeven_trigger_r=1.25,
+        trail_lock_r=0.25,
     )
     opt_res = _evaluate_option_atm_proxy_for_bars(
         bars_by_symbol,
@@ -893,8 +964,10 @@ def run_multi_profile_tournament(
 
     combined_samples: list[dict[str, Any]] = []
     if collect_meta_samples:
+        # Train purged meta-model exclusively on structural swing horizon so sub-cost
+        # 5m ATR noise stops don't bias feature weights toward spread_bps.
         combined_samples.extend(swing_res.pop("meta_samples", []))
-        combined_samples.extend(scalp_res.pop("meta_samples", []))
+        scalp_res.pop("meta_samples", None)
 
     out = {
         "provenance": "RESEARCH_ONLY_PURGED_WALK_FORWARD",
@@ -935,3 +1008,29 @@ def load_tournament_report(path: Optional[Path] = None) -> dict[str, Any]:
     except Exception as exc:
         logger.debug(f"[DetectorTournament] Load failed: {exc}")
         return {"status": "UNCALIBRATED", "reason": str(exc), "detectors": {}}
+
+
+def get_tournament_governance_status(
+    detector_type: str,
+    *,
+    profile: Optional[str] = None,
+    report: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Resolve causal OOS tournament governance classification for a detector family."""
+    clean = str(detector_type or "").upper().strip()
+    rep = report if isinstance(report, dict) else load_tournament_report()
+    det_map = rep.get("detectors") or {}
+    if profile and isinstance(rep.get("profiles"), dict):
+        prof = rep["profiles"].get(profile) or {}
+        if isinstance(prof.get("detectors"), dict):
+            det_map = prof["detectors"]
+    entry = det_map.get(clean)
+    if not isinstance(entry, dict):
+        return {"status": "UNCALIBRATED", "governance": "UNCALIBRATED", "trades": 0}
+    return {
+        "status": str(entry.get("status") or "UNCALIBRATED"),
+        "governance": str(entry.get("governance") or "UNCALIBRATED"),
+        "trades": int(entry.get("trades") or 0),
+        "win_rate_pct": entry.get("win_rate_pct"),
+        "net_expectancy_r": entry.get("net_expectancy_r"),
+    }

@@ -46,6 +46,11 @@ def enrich_alert_with_feature_bus(
     if not sym:
         return enriched
 
+    metrics = getattr(alert, "metrics", None)
+    if not isinstance(metrics, dict):
+        metrics = {}
+        alert.metrics = metrics
+
     if df_5m is not None:
         try:
             from engine.feature_bus import compute_shared_features
@@ -54,6 +59,21 @@ def enrich_alert_with_feature_bus(
             if isinstance(feats, dict) and feats.get("status") == "AVAILABLE":
                 alert.details["feature_bus"] = feats
                 enriched["feature_bus"] = feats
+                for m_key in (
+                    "move_3b_atr",
+                    "move_3b_signed_atr",
+                    "vwap_slope_atr",
+                    "ema20_slope_atr",
+                    "normalized_roc",
+                    "roc_acceleration",
+                    "bb_width_slope_pct",
+                    "roc_3bar",
+                    "session_bar_count",
+                ):
+                    if m_key in feats:
+                        metrics.setdefault(m_key, feats[m_key])
+                if float(feats.get("vwap") or 0.0) > 0:
+                    metrics.setdefault("vwap", feats["vwap"])
         except Exception as exc_fb:
             logger.debug("[SignalEnrichment] SharedFeatureBus enrichment skipped: %s", exc_fb)
 
@@ -71,10 +91,6 @@ def enrich_alert_with_feature_bus(
         logger.debug("[SignalEnrichment] Constituent lead-lag skipped: %s", exc_lead)
 
     # Ensure prev_close telemetry is populated from quotes_map or df_5m when absent
-    metrics = getattr(alert, "metrics", None)
-    if not isinstance(metrics, dict):
-        metrics = {}
-        alert.metrics = metrics
 
     if not metrics.get("prev_close"):
         resolved_pc = 0.0

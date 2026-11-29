@@ -1002,7 +1002,7 @@ MANIFEST: dict = {
         },
         {
             "name": "fyers_margin_check",
-            "path": "/api/fyers/margin-check",
+            "path": "/skills/fyers/margin-check",
             "method": "POST",
             "description": "Pre-flight SPAN/exposure margin and Apr-2026 statutory charges calculation via Fyers Multi-Order Margin API.",
             "input_schema": {
@@ -1020,7 +1020,7 @@ MANIFEST: dict = {
         },
         {
             "name": "fyers_tbt_audit",
-            "path": "/api/fyers/tbt-audit",
+            "path": "/skills/fyers/tbt-audit",
             "method": "POST",
             "description": "Audit 50-level TBT order book liquidity, OBI-50, Fortress/Spoof walls, and sweep slippage for a contract.",
             "input_schema": {

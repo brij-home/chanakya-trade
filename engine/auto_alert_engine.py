@@ -483,6 +483,8 @@ class AutoAlertEngine:
 
         self._cycle_quotes_ts: float = 0.0
 
+        self._synthetic_quote_symbols: set[str] = set()
+
         self._cycle_quotes_lock = threading.Lock()
 
         self._cycle_quotes_ttl = 60.0  # 60s cycle cache
@@ -2039,6 +2041,33 @@ class AutoAlertEngine:
 
         except Exception as e_fno:
             logger.debug(f"[AutoAlertEngine] F&O contract enrichment non-fatal exception: {e_fno}")
+
+    @staticmethod
+    def _resolve_intraday_option_runway(
+        alert: AutoAlert,
+        clean_target: str,
+        is_idx_alert: bool,
+        session_date: Any,
+    ) -> tuple[dtime, dtime, bool]:
+        """Resolve effective-dated (option_entry_cutoff, derivative_close, expiring_index)."""
+        from market.rule_schedule import derivative_close, expiry_weekday, intraday_entry_cutoff
+
+        exch_s = str(getattr(alert, "exchange", "") or "NSE").upper()
+        is_exp_idx = bool(
+            is_idx_alert
+            and (
+                str(getattr(alert, "expiry_date", "") or "")[:10] == session_date.isoformat()
+                or expiry_weekday(
+                    "BSE" if clean_target in ("SENSEX", "BANKEX") else exch_s, session_date
+                )
+                == session_date.weekday()
+            )
+        )
+        opt_entry_cutoff = intraday_entry_cutoff(
+            session_date, is_derivative=True, expiring_index=is_exp_idx
+        )
+        close_t = derivative_close(session_date, expiring_index=is_exp_idx)
+        return opt_entry_cutoff, close_t, is_exp_idx
 
     def record_alert(self, alert: AutoAlert) -> bool:
         """
@@ -4396,27 +4425,27 @@ class AutoAlertEngine:
 
                 return False
 
-            # Post-15:10 IST: Hard Closing Cutoff for domestic equity/NFO intraday options
+            _opt_entry_cutoff, _close_t, _is_exp_idx = self._resolve_intraday_option_runway(
+                alert, clean_target, is_idx_alert, datetime.now(IST).date()
+            )
+
+            # Effective-dated closing cutoff for domestic equity/NFO intraday options
 
             if (
-                alert.exchange in ("NSE", "BSE", "NFO", "")
+                alert.exchange in ("NSE", "BSE", "NFO", "BFO", "")
                 and alert.alert_type in ("OPTIONS_MOMENTUM", "GAMMA_BLAST")
-                and now_t >= dtime(15, 25)
+                and now_t >= _opt_entry_cutoff
             ):
                 logger.info(
                     f"[AutoAlertEngine] 🛑 Suppressed late-session intraday option alert for {clean_target} ({alert.alert_type}): "
-                    f"Post-15:10 IST cutoff active (MIS closed, terminal theta decay risk)."
+                    f"Post-{_opt_entry_cutoff.strftime('%H:%M')} IST cutoff active (close={_close_t.strftime('%H:%M')}, expiring_index={_is_exp_idx})."
                 )
 
                 return False
 
             # ── Intraday Session Runway Cutoff Gates ─────────────────────────
 
-            # Intraday trades must have sufficient session runway before the mandatory 15:15 IST broker MIS square-off.
-
-            # 1. 14:15 IST Cutoff for unignited EARLY_WARNING setups (takes 15-45m to trigger, leaving zero time to hit targets).
-
-            # 2. 14:30 IST Cutoff for active IGNITED momentum entries (< 45m runway guarantees premature cutoff).
+            # Intraday trades must have sufficient session runway before effective-dated segment close.
 
             _INTRADAY_STOCK_MOMENTUM_TYPES = (
                 "OPTIONS_MOMENTUM",
@@ -4438,7 +4467,7 @@ class AutoAlertEngine:
                 "MULTIBAGGER",
             )
 
-            _is_domestic_equity_nfo = alert.exchange in ("NSE", "BSE", "NFO", "")
+            _is_domestic_equity_nfo = alert.exchange in ("NSE", "BSE", "NFO", "BFO", "")
 
             _is_commodity_currency = alert.exchange in ("MCX", "CDS") or getattr(
                 alert, "segment", ""
@@ -4458,9 +4487,6 @@ class AutoAlertEngine:
             )
 
             # Runway Cutoff Gates dynamically aligned with effective-dated derivative close
-            from market.rule_schedule import derivative_close
-
-            _close_t = derivative_close(datetime.now(IST).date())
             _close_mins = _close_t.hour * 60 + _close_t.minute
             _ew_mins = max(14 * 60 + 15, _close_mins - 45)
             _ent_mins = max(14 * 60 + 45, _close_mins - 25)
@@ -7043,6 +7069,48 @@ class AutoAlertEngine:
             )
 
             if is_fresh_setup and not is_sim:
+                # Ensure RAM-cached 5m FeatureBus derivatives (slope, ROC, move_3b_atr) are populated
+                # BEFORE Tier-1 sanity gates run so Gate 15 and slope guards apply across all detectors.
+                try:
+                    if not isinstance(getattr(alert, "details", None), dict):
+                        alert.details = {}
+                    if "feature_bus" not in alert.details:
+                        from engine.market_matrix import get_market_matrix
+                        from engine.signal_enrichment import enrich_alert_with_feature_bus
+
+                        fb_sym = canonical_alert_symbol(
+                            str(getattr(alert, "symbol", "") or "")
+                        ).upper()
+                        df_5m_ram = None
+                        if fb_sym:
+                            cand_ram = get_market_matrix().get_candles_df(
+                                fb_sym, timeframe="5m", limit=80, fallback_to_warehouse=False
+                            )
+                            if cand_ram is not None and len(cand_ram) > 0:
+                                # Only attach RAM 5m candles if trailing bar is genuinely fresh (same IST date & <= 30m)
+                                try:
+                                    last_ts = cand_ram.index[-1]
+                                    if hasattr(last_ts, "to_pydatetime"):
+                                        last_dt = last_ts.to_pydatetime()
+                                    else:
+                                        last_dt = last_ts
+                                    if getattr(last_dt, "tzinfo", None) is None:
+                                        last_dt = last_dt.replace(tzinfo=IST)
+                                    else:
+                                        last_dt = last_dt.astimezone(IST)
+                                    now_ist = datetime.now(IST)
+                                    if (
+                                        last_dt.date() == now_ist.date()
+                                        and abs((now_ist - last_dt).total_seconds()) <= 1800.0
+                                    ):
+                                        df_5m_ram = cand_ram
+                                except Exception:
+                                    df_5m_ram = None
+                        if df_5m_ram is not None:
+                            enrich_alert_with_feature_bus(alert, df_5m=df_5m_ram)
+                except Exception as e_pre_fb:
+                    logger.debug(f"[AutoAlertEngine] Pre-sanity FeatureBus lookup note: {e_pre_fb}")
+
                 from engine.alert_scrutiny import alert_scrutiny_auditor
 
                 # Tier 1 Deterministic Mathematical Sanity Gate
@@ -7326,6 +7394,15 @@ class AutoAlertEngine:
 
                         enrich_alert_with_feature_bus(alert)
                         preflight_fno_setup_margin(alert)
+                        if not isinstance(getattr(alert, "details", None), dict):
+                            alert.details = {}
+                        if "unified_gate" not in alert.details:
+                            from engine.pipeline.gate_evaluator import (
+                                evaluate_unified_candidate_gates,
+                            )
+
+                            ug = evaluate_unified_candidate_gates(alert)
+                            alert.details["unified_gate"] = ug.to_dict()
                     except Exception as e_enrich:
                         logger.debug(
                             f"[AutoAlertEngine] Signal enrichment non-fatal note: {e_enrich}"
@@ -11689,7 +11766,9 @@ class AutoAlertEngine:
                         logger.warning(f"[AutoAlertEngine] Fail-open REST fallback failed: {e_fb}")
 
             # Phase 4 Resilience: Synthetic Black-Scholes Fallback for in-flight option contracts
-
+            # Explicitly tagged in self._synthetic_quote_symbols so terminal invalidation /
+            # detector outcome calibration never fires from synthetic BS estimates.
+            synth_added: set[str] = set()
             try:
                 from engine.greeks_manager import black_scholes_price_and_greeks
 
@@ -11772,6 +11851,10 @@ class AutoAlertEngine:
 
                                 res[clean_opt] = synth_p
 
+                                synth_added.add(opt_cand)
+
+                                synth_added.add(clean_opt)
+
                                 logger.info(
                                     f"[AutoAlertEngine] 🧠 Black-Scholes Synthetic Option Fallback populated for {opt_cand}: "
                                     f"₹{synth_p:.2f} (Spot={und_spot:,.1f}, Strike={parsed.strike}, Type={parsed.contract_type}, "
@@ -11781,6 +11864,7 @@ class AutoAlertEngine:
             except Exception as e_synth:
                 logger.debug(f"[AutoAlertEngine] Synthetic option fallback error: {e_synth}")
 
+            self._synthetic_quote_symbols = synth_added
             return res
 
         except Exception as exc:
@@ -12941,6 +13025,18 @@ class AutoAlertEngine:
             fresh_ltp = ltp_batch.get(lookup_sym)
 
             if fresh_ltp and fresh_ltp > 0:
+                synth_set = getattr(self, "_synthetic_quote_symbols", set())
+                is_synth_quote = bool(
+                    synth_set
+                    and (
+                        lookup_sym in synth_set
+                        or (":" in lookup_sym and lookup_sym.split(":", 1)[1] in synth_set)
+                    )
+                )
+                if is_synth_quote:
+                    setattr(alert, "_last_price_provenance", "SYNTHETIC_BS_PROXY")
+                    continue
+                setattr(alert, "_last_price_provenance", "REAL")
                 is_opt = bool(alert.strike or alert.option_type or alert.contract_symbol)
 
                 clean_lookup = lookup_sym.split(":", 1)[1] if ":" in lookup_sym else lookup_sym
@@ -25675,10 +25771,75 @@ class AutoAlertEngine:
                         if df_cached is not None and not df_cached.empty:
                             shadow_ohlcv[c_sym] = df_cached
                 if shadow_ohlcv:
+                    from types import SimpleNamespace
+                    from engine.daily_levels import calculate_intraday_cvd, get_daily_levels
+                    from market.fyers_tbt_manager import (
+                        fyers_tbt_manager,
+                        resolve_tradable_tbt_symbol,
+                    )
+
+                    arm_daily_levels: dict[str, Any] = {}
+                    arm_cvd: dict[str, Any] = {}
+                    arm_depth: dict[str, dict[str, Any]] = {}
+                    arm_internals: dict[str, Any] = {}
+
+                    for c_sym, df_5 in shadow_ohlcv.items():
+                        try:
+                            dl_s = get_daily_levels(c_sym)
+                            if dl_s is not None:
+                                arm_daily_levels[c_sym] = dl_s
+                        except Exception as e_dl_a:
+                            logger.debug(
+                                f"[AutoAlertEngine] Armed levels lookup skipped for {c_sym}: {e_dl_a}"
+                            )
+                        try:
+                            if df_5 is not None and len(df_5) >= 5:
+                                _, cvd_slp, cvd_div = calculate_intraday_cvd(df_5)
+                                arm_cvd[c_sym] = SimpleNamespace(
+                                    sample_count=len(df_5),
+                                    cvd_divergence=cvd_div,
+                                    cvd_bias=(
+                                        "BULLISH"
+                                        if cvd_slp > 0
+                                        else ("BEARISH" if cvd_slp < 0 else "NEUTRAL")
+                                    ),
+                                )
+                        except Exception as e_cvd_a:
+                            logger.debug(
+                                f"[AutoAlertEngine] Armed CVD compute skipped for {c_sym}: {e_cvd_a}"
+                            )
+                        try:
+                            tbt_k = resolve_tradable_tbt_symbol(c_sym) or c_sym
+                            dp = fyers_tbt_manager.get_50_depth(tbt_k)
+                            if isinstance(dp, dict) and dp.get("status") == "LIVE":
+                                arm_depth[c_sym] = dp
+                        except Exception as e_dp_a:
+                            logger.debug(
+                                f"[AutoAlertEngine] Armed TBT depth skipped for {c_sym}: {e_dp_a}"
+                            )
+
+                    try:
+                        from engine.market_internals import evaluate_market_internals
+
+                        for idx_i in ("NIFTY", "BANKNIFTY", "SENSEX"):
+                            if idx_i in shadow_ohlcv:
+                                rep_i = evaluate_market_internals(idx_i, quotes_map=quotes_map)
+                                if (
+                                    rep_i is not None
+                                    and getattr(rep_i, "status", None) == "AVAILABLE"
+                                ):
+                                    arm_internals[idx_i] = rep_i
+                    except Exception as e_mi_a:
+                        logger.debug(f"[AutoAlertEngine] Armed market internals skipped: {e_mi_a}")
+
                     armed_states = armed_radar.evaluate_universe(
                         shadow_syms,
                         ohlcv_5m_map=shadow_ohlcv,
+                        daily_levels_map=arm_daily_levels,
+                        internals_map=arm_internals,
                         quotes_map=quotes_map,
+                        cvd_map=arm_cvd,
+                        depth_map=arm_depth,
                         promote_tbt=True,
                     )
                     now_arm = datetime.now(IST)
@@ -25714,9 +25875,11 @@ class AutoAlertEngine:
                                 f"(dist={st.distance_atr:.2f} ATR). {', '.join(st.confirmation_reasons[:3])}"
                             ),
                             ltp=float(st.spot),
+                            underlying_spot=float(st.spot),
                             trigger_level=float(st.anchor_price),
                             stop_loss=float(st.stop_loss),
                             initial_stop_loss=float(st.stop_loss),
+                            structural_spot_sl=float(st.stop_loss),
                             target_level=float(st.target_1),
                             no_chase_boundary=float(st.no_chase_boundary)
                             if st.no_chase_boundary is not None
@@ -25738,6 +25901,24 @@ class AutoAlertEngine:
                                 "signals": list(st.confirmation_reasons),
                             },
                         )
+                        try:
+                            from engine.signal_enrichment import enrich_alert_with_feature_bus
+
+                            enrich_alert_with_feature_bus(
+                                arm_alert,
+                                df_5m=shadow_ohlcv.get(st.symbol),
+                                quotes_map=quotes_map,
+                            )
+                        except Exception as e_fb_arm:
+                            logger.debug(
+                                f"[AutoAlertEngine] Armed radar FeatureBus enrichment note: {e_fb_arm}"
+                            )
+                        try:
+                            self._enrich_fno_contract_if_applicable(arm_alert)
+                        except Exception as e_fno_arm:
+                            logger.debug(
+                                f"[AutoAlertEngine] Armed radar F&O enrichment note: {e_fno_arm}"
+                            )
                         if self.record_alert(arm_alert):
                             results.append(arm_alert)
             except Exception as e_arm:
@@ -26062,12 +26243,30 @@ class AutoAlertEngine:
 
                         t_years = max(1e-4, days_left / 365.0)
 
+                        bs_iv = 0.15
+                        try:
+                            m_vix = float(
+                                (getattr(alert, "metrics", {}) or {}).get("india_vix") or 0.0
+                            )
+                            if m_vix <= 0:
+                                from market.quotes import get_quote as _gq_iv
+
+                                q_vix_m = _gq_iv("NSE:INDIAVIX", ws_only=True) or {}
+                                q_vix = q_vix_m.get("NSE:INDIAVIX")
+                                m_vix = float(getattr(q_vix, "last_price", 0.0) or 0.0)
+                            if m_vix > 0:
+                                bs_iv = max(0.08, min(0.60, m_vix / 100.0))
+                        except Exception as e_iv_ss:
+                            logger.debug(
+                                f"[AutoAlertEngine] Sub-second VIX lookup skipped: {e_iv_ss}"
+                            )
+
                         bs_res = black_scholes_price_and_greeks(
                             spot=ltp,
                             strike=parsed.strike,
                             time_to_expiry_years=t_years,
                             risk_free_rate=0.065,
-                            volatility=0.15,
+                            volatility=bs_iv,
                             option_type=parsed.contract_type or "CE",
                         )
 

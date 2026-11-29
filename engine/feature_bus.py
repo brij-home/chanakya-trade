@@ -168,11 +168,51 @@ def compute_shared_features(
     rs = float(gain.iloc[-1]) / max(float(loss.iloc[-1]), 1e-9)
     rsi_14 = 100.0 - (100.0 / (1.0 + rs))
 
-    # Session VWAP approximation across available intraday bars
+    # Session VWAP approximation across available intraday bars (preserving existing contract)
     tp = (high + low + close) / 3.0
     cum_vol = float(vol.sum())
     vwap = float((tp * vol).sum() / cum_vol) if cum_vol > 0 else float(tp.mean())
     vwap_dist_atr = (last_close - vwap) / atr_14
+
+    # Latest-session causal VWAP slope (3 bars, ATR-normalized; skipped in first 15m of session)
+    if isinstance(df_intraday.index, pd.DatetimeIndex) and len(df_intraday) >= 2:
+        last_sess_d = df_intraday.index[-1].date()
+        sess_mask = df_intraday.index.date == last_sess_d
+        sess_tp = tp[sess_mask]
+        sess_vol = vol[sess_mask]
+    else:
+        sess_tp = tp
+        sess_vol = vol
+    session_bar_count = int(len(sess_tp))
+    vwap_slope_atr = 0.0
+    if session_bar_count >= 4:
+        if float(sess_vol.sum()) > 0:
+            cum_sv = sess_vol.cumsum().replace(0.0, float("nan"))
+            sess_vwap_s = ((sess_tp * sess_vol).cumsum() / cum_sv).bfill()
+        else:
+            cum_sn = pd.Series(range(1, session_bar_count + 1), index=sess_tp.index, dtype=float)
+            sess_vwap_s = sess_tp.cumsum() / cum_sn
+        if not pd.isna(sess_vwap_s.iloc[-1]) and not pd.isna(sess_vwap_s.iloc[-4]):
+            vwap_slope_atr = (float(sess_vwap_s.iloc[-1]) - float(sess_vwap_s.iloc[-4])) / atr_14
+
+    # Symmetric 3-bar EMA-20 slope, 3-bar ATR impulse, and ATR-normalized ROC derivatives
+    ema20_slope_atr = (float(ema_20_s.iloc[-1]) - float(ema_20_s.iloc[-4])) / atr_14
+    move_3b_signed_atr = (last_close - float(close.iloc[-4])) / atr_14
+    move_3b_atr = abs(move_3b_signed_atr)
+    c_prev3 = float(close.iloc[-4])
+    roc_3bar = ((last_close - c_prev3) / c_prev3) * 100.0 if c_prev3 > 0 else 0.0
+
+    from analysis.technical import choppiness_index, normalized_roc, roc_acceleration
+
+    atr_clean_s = atr_series.bfill().clip(lower=1e-6)
+    norm_roc_val = float(normalized_roc(close, atr_clean_s, period=12).iloc[-1])
+    roc_acc_val = float(roc_acceleration(close, period=12).iloc[-1])
+    chop_s = choppiness_index(df_intraday, period=14)
+    chop_val = (
+        round(float(chop_s.iloc[-1]), 2)
+        if chop_s is not None and len(chop_s) > 0 and not pd.isna(chop_s.iloc[-1])
+        else None
+    )
 
     # Bollinger-Keltner Squeeze & NR7 Compression
     bb_mid = close.rolling(20, min_periods=10).mean()
@@ -187,9 +227,15 @@ def compute_shared_features(
         and float(bb_upper.iloc[-1]) < float(kc_upper.iloc[-1])
         and float(bb_lower.iloc[-1]) > float(kc_lower.iloc[-1])
     )
-    bb_width_pct = (
-        float((bb_upper.iloc[-1] - bb_lower.iloc[-1]) / max(float(bb_mid.iloc[-1]), 1e-6)) * 100.0
-        if not pd.isna(bb_upper.iloc[-1])
+    bb_width_s = ((bb_upper - bb_lower) / bb_mid.clip(lower=1e-6)) * 100.0
+    bb_width_pct = float(bb_width_s.iloc[-1]) if not pd.isna(bb_width_s.iloc[-1]) else 0.0
+    bb_width_slope_pct = (
+        float(bb_width_s.iloc[-1] - bb_width_s.iloc[-4])
+        if (
+            len(bb_width_s) >= 4
+            and not pd.isna(bb_width_s.iloc[-1])
+            and not pd.isna(bb_width_s.iloc[-4])
+        )
         else 0.0
     )
 
@@ -246,12 +292,22 @@ def compute_shared_features(
         "natr_pct": round(natr_pct, 4),
         "vwap": round(vwap, 4),
         "vwap_dist_atr": round(vwap_dist_atr, 3),
+        "vwap_slope_atr": round(vwap_slope_atr, 3),
+        "ema20_slope_atr": round(ema20_slope_atr, 3),
+        "move_3b_atr": round(move_3b_atr, 3),
+        "move_3b_signed_atr": round(move_3b_signed_atr, 3),
+        "roc_3bar": round(roc_3bar, 4),
+        "normalized_roc": round(norm_roc_val, 3),
+        "roc_acceleration": round(roc_acc_val, 3),
+        "chop_14": chop_val,
         "bb_width_pct": round(bb_width_pct, 4),
+        "bb_width_slope_pct": round(bb_width_slope_pct, 4),
         "kc_squeeze_on": squeeze_on,
         "nr7": nr7,
         "vol_ratio": round(vol_ratio, 3),
         "tod_rvol": round(tod_rvol, 3),
         "ema20_dist_atr": round(ema_dist_atr, 3),
+        "session_bar_count": session_bar_count,
         "pre_breakout_stage": pre_breakout_stage,
     }
 

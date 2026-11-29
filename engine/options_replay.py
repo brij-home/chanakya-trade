@@ -83,6 +83,8 @@ def evaluate_triple_barrier_outcomes(
     segment: str = "FNO",
     slippage_bps: float = 5.0,
     quantity: int = 1,
+    breakeven_trigger_r: Optional[float] = None,
+    trail_lock_r: float = 0.0,
 ) -> dict[str, Any]:
     """Evaluate causal Triple-Barrier (+pt_r*R vs -sl_r*R vs horizon_bars) net of charges & slippage."""
     if bars is None or bars.empty or not entry_indices:
@@ -136,6 +138,8 @@ def evaluate_triple_barrier_outcomes(
         eff_entry = raw_entry * (1.0 - slip_frac if is_short else 1.0 + slip_frac)
         tp_level = eff_entry - pt_r * unit_risk if is_short else eff_entry + pt_r * unit_risk
         sl_level = eff_entry + sl_r * unit_risk if is_short else eff_entry - sl_r * unit_risk
+        active_sl = sl_level
+        be_locked = False
 
         end_bar = min(n_bars - 1, raw_idx + max(1, int(horizon_bars)))
         exit_bar = end_bar
@@ -146,19 +150,31 @@ def evaluate_triple_barrier_outcomes(
             hi = float(high_arr[b])
             lo = float(low_arr[b])
             if is_short:
-                if hi >= sl_level:
-                    exit_bar, raw_exit, barrier_hit = b, sl_level, "SL_HIT"
+                if hi >= active_sl:
+                    exit_bar = b
+                    raw_exit = active_sl
+                    barrier_hit = "BE_TRAIL_HIT" if be_locked else "SL_HIT"
                     break
                 if lo <= tp_level:
                     exit_bar, raw_exit, barrier_hit = b, tp_level, "PT_HIT"
                     break
+                if breakeven_trigger_r is not None and not be_locked:
+                    if lo <= eff_entry - float(breakeven_trigger_r) * unit_risk:
+                        active_sl = min(active_sl, eff_entry - float(trail_lock_r) * unit_risk)
+                        be_locked = True
             else:
-                if lo <= sl_level:
-                    exit_bar, raw_exit, barrier_hit = b, sl_level, "SL_HIT"
+                if lo <= active_sl:
+                    exit_bar = b
+                    raw_exit = active_sl
+                    barrier_hit = "BE_TRAIL_HIT" if be_locked else "SL_HIT"
                     break
                 if hi >= tp_level:
                     exit_bar, raw_exit, barrier_hit = b, tp_level, "PT_HIT"
                     break
+                if breakeven_trigger_r is not None and not be_locked:
+                    if hi >= eff_entry + float(breakeven_trigger_r) * unit_risk:
+                        active_sl = max(active_sl, eff_entry + float(trail_lock_r) * unit_risk)
+                        be_locked = True
 
         last_exit_bar = exit_bar
         eff_exit = raw_exit * (1.0 + slip_frac if is_short else 1.0 - slip_frac)

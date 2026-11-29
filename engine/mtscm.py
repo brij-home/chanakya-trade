@@ -252,15 +252,49 @@ def evaluate_mtscm(
         else:
             ltf_pts += 5.0
 
-    # 3b. Intraday VWAP Position & Reclaim (8 pts)
+    # 3b. Intraday VWAP Position & Slope (8 pts)
     vwap = float(m.get("vwap") or 0.0)
+    raw_vwap_slope = m.get("vwap_slope_atr")
+    if raw_vwap_slope is None:
+        raw_vwap_slope = m.get("vwap_slope")
+    vwap_slope_val: Optional[float] = None
+    if raw_vwap_slope is not None:
+        try:
+            vwap_slope_val = float(raw_vwap_slope)
+        except (TypeError, ValueError):
+            vwap_slope_val = None
+    sess_bars = int(m.get("session_bar_count") or 0)
+    slope_active = vwap_slope_val is not None and (sess_bars == 0 or sess_bars >= 4)
+
     if vwap > 0:
         if is_bull and ltp >= vwap:
-            ltf_pts += 8.0
-            confluences.append(f"Holding firmly above VWAP (₹{vwap:,.1f})")
+            if slope_active and vwap_slope_val <= -0.05:
+                ltf_pts += 4.0
+                headwinds.append(
+                    f"Session VWAP slope opposing bullish bias ({vwap_slope_val:+.2f} ATR)"
+                )
+            else:
+                ltf_pts += 8.0
+                slope_note = (
+                    f", slope {vwap_slope_val:+.2f} ATR"
+                    if (slope_active and vwap_slope_val >= 0.03)
+                    else ""
+                )
+                confluences.append(f"Holding firmly above VWAP (₹{vwap:,.1f}{slope_note})")
         elif not is_bull and ltp <= vwap:
-            ltf_pts += 8.0
-            confluences.append(f"Holding firmly below VWAP (₹{vwap:,.1f})")
+            if slope_active and vwap_slope_val >= 0.05:
+                ltf_pts += 4.0
+                headwinds.append(
+                    f"Session VWAP slope opposing bearish bias ({vwap_slope_val:+.2f} ATR)"
+                )
+            else:
+                ltf_pts += 8.0
+                slope_note = (
+                    f", slope {vwap_slope_val:+.2f} ATR"
+                    if (slope_active and vwap_slope_val <= -0.03)
+                    else ""
+                )
+                confluences.append(f"Holding firmly below VWAP (₹{vwap:,.1f}{slope_note})")
         else:
             headwinds.append("Trapped on wrong side of session VWAP")
     else:

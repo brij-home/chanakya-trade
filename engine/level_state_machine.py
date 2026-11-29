@@ -341,6 +341,49 @@ def evaluate_symbol_stage(
     if tod_rvol >= 1.2:
         confirmations.append(f"TOD_RVOL_{tod_rvol:.2f}x")
 
+    def _opt_float(key: str) -> Optional[float]:
+        val = feats.get(key)
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    ema20_slope_atr = _opt_float("ema20_slope_atr")
+    vwap_slope_atr = _opt_float("vwap_slope_atr")
+    norm_roc = _opt_float("normalized_roc")
+    roc_acc = _opt_float("roc_acceleration")
+    bb_width_slope = _opt_float("bb_width_slope_pct")
+    sess_bars = int(feats.get("session_bar_count") or 0)
+
+    if ema20_slope_atr is not None:
+        if (direction == "BULLISH" and ema20_slope_atr >= 0.05) or (
+            direction == "BEARISH" and ema20_slope_atr <= -0.05
+        ):
+            confirmations.append(f"EMA20_SLOPE_{ema20_slope_atr:+.2f}ATR")
+
+    if vwap_slope_atr is not None and (sess_bars == 0 or sess_bars >= 4):
+        if (direction == "BULLISH" and vwap_slope_atr >= 0.03) or (
+            direction == "BEARISH" and vwap_slope_atr <= -0.03
+        ):
+            confirmations.append(f"VWAP_SLOPE_{vwap_slope_atr:+.2f}ATR")
+
+    if norm_roc is not None:
+        if (direction == "BULLISH" and norm_roc >= 0.60) or (
+            direction == "BEARISH" and norm_roc <= -0.60
+        ):
+            confirmations.append(f"NORM_ROC_{norm_roc:+.2f}")
+
+    if bb_width_slope is not None and bb_width_slope > 0:
+        confirmations.append("BB_WIDTH_EXPANDING")
+
+    if roc_acc is not None:
+        if (direction == "BULLISH" and roc_acc > 0 and (norm_roc or 0.0) >= 0) or (
+            direction == "BEARISH" and roc_acc < 0 and (norm_roc or 0.0) <= 0
+        ):
+            confirmations.append("ROC_ACCEL_ALIGNED")
+
     # Constituent lead-lag for benchmark indices
     lead_info = {"status": "UNAVAILABLE", "lead_bias": "NEUTRAL"}
     if is_idx and constituent_quotes is not None:
@@ -414,6 +457,17 @@ def evaluate_symbol_stage(
         confirmations.append("SECONDS_BAR_ACCEPTANCE")
     elif bar_5m_crossed:
         confirmations.append("5M_BAR_CROSS")
+
+    if (
+        breakout_accepted
+        and not reversal_mode
+        and ema20_slope_atr is not None
+        and norm_roc is not None
+    ):
+        if direction == "BULLISH" and ema20_slope_atr <= -0.15 and norm_roc <= -0.80:
+            vetoes.append("COUNTER_SLOPE_FAKEOUT")
+        elif direction == "BEARISH" and ema20_slope_atr >= 0.15 and norm_roc >= 0.80:
+            vetoes.append("COUNTER_SLOPE_FAKEOUT")
 
     if vetoes:
         stage = "VETOED"

@@ -98,7 +98,13 @@ def audit_operational_readiness(
     live_qualified = os.environ.get("LIVE_EXECUTION_QUALIFIED", "0").strip() == "1"
 
     # 2. Broker & Transport Capabilities
-    has_fyers_sdk = importlib.util.find_spec("fyers_apiv3.fyersModel") is not None
+    try:
+        has_fyers_sdk = (
+            importlib.util.find_spec("fyers_apiv3") is not None
+            and importlib.util.find_spec("fyers_apiv3.fyersModel") is not None
+        )
+    except ModuleNotFoundError:
+        has_fyers_sdk = False
     fyers_plan = os.environ.get("FYERS_PLAN", "").strip()
     if not fyers_plan:
         try:

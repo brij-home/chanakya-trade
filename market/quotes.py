@@ -430,7 +430,8 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                 # Subscribe to missing symbols for next time in background to avoid blocking quote query
                 if missing:
                     filter_fn = getattr(ws_manager, "filter_unsubscribed", None)
-                    to_sub = filter_fn(missing) if callable(filter_fn) else missing
+                    filtered = filter_fn(missing) if callable(filter_fn) else None
+                    to_sub = list(filtered) if isinstance(filtered, (list, tuple, set)) else missing
                     if to_sub:
                         threading.Thread(
                             target=ws_manager.subscribe, args=(to_sub,), daemon=True
