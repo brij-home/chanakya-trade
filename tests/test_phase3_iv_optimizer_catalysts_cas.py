@@ -346,6 +346,7 @@ def test_stock_fno_catalysts_pead_delivery_mwpl_and_signal_policy_ban_gate(monke
     assert fragile_mat.quadrant == "FRAGILE_SHORT_COVERING"
 
     # 3. MWPL Squeeze & Ban Gate
+    monkeypatch.setattr("market.fno_ban.is_in_fno_ban", lambda sym: False)
     assert evaluate_mwpl_squeeze_state("NIFTY").regime == "INDEX_EXEMPT"
     squeeze = evaluate_mwpl_squeeze_state(
         "SAIL",

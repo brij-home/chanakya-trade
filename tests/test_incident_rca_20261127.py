@@ -33,7 +33,7 @@ def test_commodity_detector_filters_expired_mcx_option_contracts(monkeypatch) ->
     from brokers.base import Quote
     from engine.detectors.commodity import detect_commodity_breakouts
 
-    now_dt = datetime.now(IST)
+    now_dt = datetime(2026, 11, 27, 9, 20, tzinfo=IST)
     yesterday_str = (now_dt.date() - timedelta(days=2)).isoformat()
     next_month_str = (now_dt.date() + timedelta(days=20)).isoformat()
 
