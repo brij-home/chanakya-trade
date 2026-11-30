@@ -793,10 +793,20 @@ class DailyLevelsStore:
             from analysis.confluence_engine import find_confluence_clusters
 
             bull_clusters = find_confluence_clusters(
-                symbol=clean, ltp=spot_price, direction="BULLISH", df=df_day, exchange=exch
+                symbol=clean,
+                ltp=spot_price,
+                direction="BULLISH",
+                df=df_day,
+                chain=[] if is_test else None,
+                exchange=exch,
             )
             bear_clusters = find_confluence_clusters(
-                symbol=clean, ltp=spot_price, direction="BEARISH", df=df_day, exchange=exch
+                symbol=clean,
+                ltp=spot_price,
+                direction="BEARISH",
+                df=df_day,
+                chain=[] if is_test else None,
+                exchange=exch,
             )
             demand_blocks = [c.to_dict() for c in (bull_clusters or [])]
             supply_blocks = [c.to_dict() for c in (bear_clusters or [])]
@@ -1093,6 +1103,13 @@ class DailyLevelsStore:
         """Alias for get_levels to maintain unified API parity."""
         return self.get_levels(symbol, session_date=session_date)
 
+    def clear_memory_cache(self) -> int:
+        """Evict all cached DailyLevels from RAM and return count removed."""
+        with self._lock:
+            cnt = len(self._memory_cache)
+            self._memory_cache.clear()
+            return cnt
+
 
 # Global Singleton Instance
 daily_levels_store = DailyLevelsStore()
@@ -1131,10 +1148,17 @@ def compute_daily_levels_from_prices(
     cpr_width_pct = abs(cpr_tc - cpr_bc) / max(1.0, cpr_pivot) * 100.0
 
     is_index = clean in BENCHMARK_INDICES
-    is_narrow = cpr_width_pct <= (
-        0.22 if clean in ("BANKNIFTY", "SENSEX", "BANKEX") else (0.15 if is_index else 0.25)
-    )
-    is_wide = cpr_width_pct >= (0.35 if is_index else 0.60)
+    try:
+        from engine.index_calibration import get_calibrated_cpr_thresholds
+
+        narrow_thr, wide_thr = get_calibrated_cpr_thresholds(clean, is_index=is_index)
+    except Exception:
+        narrow_thr = (
+            0.22 if clean in ("BANKNIFTY", "SENSEX", "BANKEX") else (0.15 if is_index else 0.25)
+        )
+        wide_thr = 0.35 if is_index else 0.60
+    is_narrow = cpr_width_pct <= narrow_thr
+    is_wide = cpr_width_pct >= wide_thr
     cpr_type = "NARROW" if is_narrow else ("WIDE" if is_wide else "NORMAL")
     cpr_regime = (
         "NARROW_CPR (Trend Day Expected)"
@@ -1254,11 +1278,17 @@ def evaluate_cpr_gate(
     cpr_pivot = float(cpr_data.get("pivot", 0.0) or 0.0)
 
     is_idx = clean_sym in BENCHMARK_INDICES
-    is_narrow = bool(cpr_data.get("is_narrow")) or (
-        cpr_width_pct
-        <= (0.22 if clean_sym in ("BANKNIFTY", "SENSEX", "BANKEX") else (0.15 if is_idx else 0.25))
-    )
-    is_wide = bool(cpr_data.get("is_wide")) or (cpr_width_pct >= (0.35 if is_idx else 0.60))
+    try:
+        from engine.index_calibration import get_calibrated_cpr_thresholds
+
+        narrow_thr, wide_thr = get_calibrated_cpr_thresholds(clean_sym, is_index=is_idx)
+    except Exception:
+        narrow_thr = (
+            0.22 if clean_sym in ("BANKNIFTY", "SENSEX", "BANKEX") else (0.15 if is_idx else 0.25)
+        )
+        wide_thr = 0.35 if is_idx else 0.60
+    is_narrow = bool(cpr_data.get("is_narrow")) or (cpr_width_pct <= narrow_thr)
+    is_wide = bool(cpr_data.get("is_wide")) or (cpr_width_pct >= wide_thr)
     cpr_type = str(
         cpr_data.get("cpr_type", "NARROW" if is_narrow else ("WIDE" if is_wide else "NORMAL"))
     )
@@ -1775,11 +1805,7 @@ def get_daily_levels_store() -> DailyLevelsStore:
 
 def clear_daily_levels_cache() -> int:
     """Evicts all cached DailyLevels from RAM. Used by memory_guard."""
-    store = get_daily_levels_store()
-    with store._lock:
-        cnt = len(store._memory_cache)
-        store._memory_cache.clear()
-        return cnt
+    return get_daily_levels_store().clear_memory_cache()
 
 
 try:

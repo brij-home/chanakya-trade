@@ -211,6 +211,19 @@ def detect_institutional_reversals(
         "target_1": t1,
         "target_2": t2,
         "target_3": t3,
+        "structural_location": list(getattr(rev_sig, "location_tags", []) or []),
+        "location_score": int(getattr(rev_sig, "location_score", 0) or 0),
+        "ifvg_confirmed": bool(getattr(rev_sig, "ifvg_confirmed", False)),
+        "trigger_confirmed": bool(rev_sig.phase3_confirmation),
+        "follow_through_verified": bool(getattr(rev_sig, "follow_through_verified", False)),
+        "has_flow": bool(
+            getattr(rev_sig, "follow_through_verified", False) or rev_sig.phase1_exhaustion
+        ),
+        "signals": list(
+            {"REVERSAL", rev_sig.reversal_type}
+            | ({"CHoCH"} if rev_sig.choch_detected else set())
+            | ({"IFVG"} if getattr(rev_sig, "ifvg_confirmed", False) else set())
+        ),
     }
 
     act_plan = None

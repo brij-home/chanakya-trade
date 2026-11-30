@@ -548,8 +548,18 @@ def test_predatory_lifecycle_handshake_banks_runner_for_confirmed_reversal(monke
         detector_circuit_breaker, "evaluate_alert_allowed", lambda *args, **kwargs: (True, 1.0, "")
     )
 
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    today_slug = datetime.now(IST).strftime("%Y%m%d")
+    import engine.auto_alert_engine as _aae_mod
+
+    ref_today = datetime(2026, 11, 27, 11, 15, 0, tzinfo=IST)
+    today_str = ref_today.strftime("%Y-%m-%d")
+    today_slug = ref_today.strftime("%Y%m%d")
+
+    class _MockSessionDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ref_today if tz is None else ref_today.astimezone(tz)
+
+    monkeypatch.setattr(_aae_mod, "datetime", _MockSessionDt)
 
     morning_ce = AutoAlert(
         alert_id=f"aa-index-call-setup-banknifty-ce-56500-{today_slug}",
@@ -635,8 +645,18 @@ def test_predatory_lifecycle_handshake_blocks_non_derisked_trade(monkeypatch):
         detector_circuit_breaker, "evaluate_alert_allowed", lambda *args, **kwargs: (True, 1.0, "")
     )
 
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    today_slug = datetime.now(IST).strftime("%Y%m%d")
+    import engine.auto_alert_engine as _aae_mod
+
+    ref_today = datetime(2026, 11, 27, 11, 15, 0, tzinfo=IST)
+    today_str = ref_today.strftime("%Y-%m-%d")
+    today_slug = ref_today.strftime("%Y%m%d")
+
+    class _MockSessionDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ref_today if tz is None else ref_today.astimezone(tz)
+
+    monkeypatch.setattr(_aae_mod, "datetime", _MockSessionDt)
 
     active_ce = AutoAlert(
         alert_id=f"aa-index-call-setup-nifty-ce-22600-{today_slug}",

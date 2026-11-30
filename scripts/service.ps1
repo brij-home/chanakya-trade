@@ -257,13 +257,13 @@ if (-not $backendPid -or -not (Get-Process -Id $backendPid -ErrorAction Silently
 
 Write-Host " [+] FastAPI Sidecar is healthy and listening on http://${ApiHost}:${ApiPort} (PID: $backendPid)" -ForegroundColor Green
 
-# Foreground user protection: set process priority to BelowNormal so Office/Browser/Calls stay 100% fluid
+# Keep real-time trading sidecar at Normal priority so Windows does not starve WebSocket ping/pong heartbeats.
 try {
     if ($backendPid) {
         $pObj = Get-Process -Id $backendPid -ErrorAction SilentlyContinue
         if ($pObj) {
-            $pObj.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
-            Write-Host " [+] Process priority calibrated to BelowNormal (Foreground office & browser protected)" -ForegroundColor DarkGray
+            $pObj.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal
+            Write-Host " [+] Process priority calibrated to Normal (Real-time WebSocket & OMS responsiveness)" -ForegroundColor DarkGray
         }
     }
 } catch {}

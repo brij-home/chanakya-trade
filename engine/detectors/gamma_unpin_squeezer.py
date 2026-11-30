@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Optional
 
 from config.constants import IST
 from engine.alert_identity import canonical_alert_symbol, generate_alert_id
@@ -123,16 +123,119 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
         except Exception as e_tbt:
             logger.debug(f"[gamma_unpin_squeezer] TBT lookup exception: {e_tbt}")
 
-    # VWAP / ATP Confluence
-    vwap_ref = ctx.vwap if (ctx.vwap and ctx.vwap > 0) else spot
+    # 5b. Reference VWAP & ATR context (do not mask missing VWAP by echoing spot unless unavailable guard checked)
+    vwap_ref = ctx.vwap if (ctx.vwap and ctx.vwap > 0) else None
+    atr_14 = 0.0
+    if ctx.candles_5m is not None and len(ctx.candles_5m) >= 5:
+        try:
+            _h = ctx.candles_5m["high" if "high" in ctx.candles_5m.columns else "High"].astype(
+                float
+            )
+            _l = ctx.candles_5m["low" if "low" in ctx.candles_5m.columns else "Low"].astype(float)
+            _c = ctx.candles_5m["close" if "close" in ctx.candles_5m.columns else "Close"].astype(
+                float
+            )
+            _pc = _c.shift(1).fillna(_c)
+            _tr = (_h - _l).combine((_h - _pc).abs(), max).combine((_l - _pc).abs(), max)
+            atr_14 = float(_tr.rolling(min(14, len(_tr)), min_periods=1).mean().iloc[-1])
+        except Exception:
+            atr_14 = 0.0
+
+    def _select_unpin_option_levels(cand: Any, is_bull: bool) -> Optional[dict[str, Any]]:
+        strike_p = float(
+            getattr(cand, "strike", 0.0)
+            or (cand.get("strike", 0.0) if isinstance(cand, dict) else 0.0)
+        )
+        premium = float(
+            getattr(cand, "ltp", 0.0)
+            or getattr(cand, "last_price", 0.0)
+            or (cand.get("ltp", 0.0) if isinstance(cand, dict) else 0.0)
+            or (cand.get("last_price", 0.0) if isinstance(cand, dict) else 0.0)
+        )
+        # Fail closed when live/chain option LTP is missing or zero (never fabricate 25.0)
+        if strike_p <= 0 or premium <= 0:
+            return None
+        contract_sym = str(
+            getattr(cand, "contract_symbol", "")
+            or getattr(cand, "symbol", "")
+            or (cand.get("contract_symbol", "") if isinstance(cand, dict) else "")
+            or (cand.get("symbol", "") if isinstance(cand, dict) else "")
+        )
+        if not contract_sym:
+            from market.instruments import format_strike
+
+            opt_suffix = "CE" if is_bull else "PE"
+            contract_sym = f"{canonical_sym} {format_strike(strike_p)} {opt_suffix}"
+        raw_delta = abs(
+            float(
+                getattr(cand, "delta", 0.0)
+                or (cand.get("delta", 0.0) if isinstance(cand, dict) else 0.0)
+                or 0.0
+            )
+        )
+        if not (0.10 <= raw_delta <= 0.90):
+            cand_iv = float(
+                getattr(cand, "iv", 0.0)
+                or (cand.get("iv", 0.0) if isinstance(cand, dict) else 0.0)
+                or 0.0
+            )
+            if cand_iv > 1.0:
+                cand_iv = cand_iv / 100.0
+            if cand_iv > 0.01 and spot > 0 and strike_p > 0:
+                try:
+                    from config.constants import RISK_FREE_RATE
+                    from engine.greeks_manager import black_scholes_price_and_greeks
+
+                    bs = black_scholes_price_and_greeks(
+                        spot=spot,
+                        strike=strike_p,
+                        time_to_expiry_years=0.5 / 365.0,
+                        risk_free_rate=RISK_FREE_RATE,
+                        volatility=cand_iv,
+                        option_type="CE" if is_bull else "PE",
+                    )
+                    raw_delta = abs(float(bs.get("delta", 0.0) or 0.0))
+                except Exception:
+                    raw_delta = 0.0
+
+        eff_delta = raw_delta if 0.05 <= raw_delta <= 0.95 else 0.35
+        resolved_atr = atr_14
+        if resolved_atr <= 0:
+            try:
+                from engine.daily_levels import get_daily_levels
+
+                _dl_u = get_daily_levels(canonical_sym)
+                if _dl_u and getattr(_dl_u, "atr_14", 0.0):
+                    resolved_atr = float(_dl_u.atr_14) * 0.12
+            except Exception:
+                resolved_atr = 0.0
+        eff_atr = resolved_atr if resolved_atr > 0 else max(spot * 0.0025, 10.0)
+        raw_delta_risk = eff_delta * eff_atr * 0.8
+        # Bound option SL risk between 25% and 35% of option premium (respecting 45% sanity ceiling)
+        bounded_risk = min(premium * 0.35, max(premium * 0.25, raw_delta_risk))
+        opt_risk = max(0.5, round(bounded_risk, 2))
+        opt_sl = round(max(0.50, premium - opt_risk), 2)
+        actual_risk = max(0.50, premium - opt_sl)
+        opt_t1 = round(premium + (2.0 * actual_risk), 2)
+        opt_t2 = round(premium + (3.5 * actual_risk), 2)
+        opt_runner = round(premium + (6.0 * actual_risk), 2)
+        return {
+            "strike_p": strike_p,
+            "premium": premium,
+            "contract_sym": contract_sym,
+            "opt_sl": opt_sl,
+            "opt_t1": opt_t1,
+            "opt_t2": opt_t2,
+            "opt_runner": opt_runner,
+        }
 
     alerts: list[AutoAlert] = []
 
     # ─── DIRECTION 1: BULLISH 0DTE GAMMA SQUEEZE ────────────────────────────
-    # Spot unpins above Zero-Gamma Flip (+0.18%) and holds above VWAP
+    # Spot unpins above Zero-Gamma Flip (+0.18%) and holds above VWAP (when VWAP is known)
     is_bullish_unpin = (
         spot >= (gex_flip * 1.0018)
-        and spot >= vwap_ref
+        and (vwap_ref is None or spot >= vwap_ref)
         and (obi_50 >= -0.10)  # No severe seller book dominance
         and (micro_skew >= -1.0)  # Order flow not heavily dragging down
     )
@@ -175,32 +278,15 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
             )
 
         selected_opt = ce_candidates[0] if ce_candidates else None
-        if selected_opt:
-            strike_p = float(
-                getattr(selected_opt, "strike", 0.0)
-                or (selected_opt.get("strike", 0.0) if isinstance(selected_opt, dict) else 0.0)
-            )
-            premium = float(
-                getattr(selected_opt, "ltp", 0.0)
-                or getattr(selected_opt, "last_price", 0.0)
-                or (selected_opt.get("ltp", 0.0) if isinstance(selected_opt, dict) else 0.0)
-                or 25.0
-            )
-            contract_sym = str(
-                getattr(selected_opt, "contract_symbol", "")
-                or getattr(selected_opt, "symbol", "")
-                or (
-                    selected_opt.get("contract_symbol", "")
-                    if isinstance(selected_opt, dict)
-                    else ""
-                )
-            )
-
-            # Defined Risk: Max loss is 50% of entry premium or ₹10 pts
-            opt_sl = round(max(0.50, premium * 0.65), 2)
-            opt_t1 = round(premium * 2.0, 2)  # +100% (2x, scale 50% & SL to breakeven)
-            opt_t2 = round(premium * 3.5, 2)  # +250%
-            opt_runner = round(premium * 6.0, 2)  # +500%
+        opt_lvl = _select_unpin_option_levels(selected_opt, is_bull=True) if selected_opt else None
+        if opt_lvl:
+            strike_p = opt_lvl["strike_p"]
+            premium = opt_lvl["premium"]
+            c_sym = opt_lvl["contract_sym"]
+            opt_sl = opt_lvl["opt_sl"]
+            opt_t1 = opt_lvl["opt_t1"]
+            opt_t2 = opt_lvl["opt_t2"]
+            opt_runner = opt_lvl["opt_runner"]
 
             conf = 86
             if gamma_regime == "NEGATIVE_GAMMA_ACCELERATION":
@@ -211,8 +297,7 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                 conf += 2
             conf = min(96, conf)
 
-            alert_id = generate_alert_id("0dte-unpin", canonical_sym, variant="bull-squeeze")
-            c_sym = contract_sym or f"{canonical_sym}{strike_p:.0f}CE"
+            alert_id = generate_alert_id(canonical_sym, "0dte-unpin", variant="bull-squeeze")
             alerts.append(
                 AutoAlert(
                     alert_id=alert_id,
@@ -243,10 +328,14 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                         "spot_price": spot,
                         "vwap": vwap_ref,
                         "signals": ["VWAP_GEX_FLIP", "GAMMA_UNPIN_EXPANSION"],
-                        "structural_location": ["GEX_ZERO_GAMMA_FLIP", "VWAP"],
+                        "structural_location": [
+                            "GEX_ZERO_GAMMA_FLIP",
+                            *(["VWAP"] if vwap_ref else []),
+                        ],
                         "gex_flip_strike": gex_flip,
                         "net_gex": net_gex,
                         "gamma_regime": gamma_regime,
+                        "dealer_inventory_assumption": "STANDARD_UNSIGNED_OI_MODEL",
                         "obi_50": obi_50,
                         "micro_price_skew_bps": micro_skew,
                         "asymmetric_rr": "1:3.0+",
@@ -254,23 +343,23 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                     actionable_plan={
                         "instrument_type": "OPTION",
                         "action": "BUY CE",
-                        "contract": contract_sym or f"{canonical_sym}{strike_p:.0f}CE",
+                        "contract": c_sym,
                         "strike": strike_p,
                         "entry_range": f"₹{premium * 0.95:.2f} - ₹{premium * 1.05:.2f}",
                         "stop_loss": opt_sl,
                         "target_1": opt_t1,
                         "target_2": opt_t2,
                         "runner_target": opt_runner,
-                        "profit_rule": "Book 50% at Target 1 (+100%), trail Stop-Loss to Breakeven, hold runner for 3.5x-6x gamma explosion.",
+                        "profit_rule": "Book 50% at Target 1 (+2R), trail Stop-Loss to Breakeven, hold runner for gamma expansion.",
                     },
                 )
             )
 
     # ─── DIRECTION 2: BEARISH 0DTE GAMMA FLUSH ──────────────────────────────
-    # Spot unpins below Zero-Gamma Flip (-0.18%) and fails below VWAP
+    # Spot unpins below Zero-Gamma Flip (-0.18%) and holds below VWAP (when VWAP is known)
     is_bearish_unpin = (
         spot <= (gex_flip * 0.9982)
-        and spot <= vwap_ref
+        and (vwap_ref is None or spot <= vwap_ref)
         and (obi_50 <= 0.10)  # No severe buyer book dominance
         and (micro_skew <= 1.0)  # Order flow not heavily dragging up
     )
@@ -312,31 +401,15 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
             )
 
         selected_opt = pe_candidates[0] if pe_candidates else None
-        if selected_opt:
-            strike_p = float(
-                getattr(selected_opt, "strike", 0.0)
-                or (selected_opt.get("strike", 0.0) if isinstance(selected_opt, dict) else 0.0)
-            )
-            premium = float(
-                getattr(selected_opt, "ltp", 0.0)
-                or getattr(selected_opt, "last_price", 0.0)
-                or (selected_opt.get("ltp", 0.0) if isinstance(selected_opt, dict) else 0.0)
-                or 25.0
-            )
-            contract_sym = str(
-                getattr(selected_opt, "contract_symbol", "")
-                or getattr(selected_opt, "symbol", "")
-                or (
-                    selected_opt.get("contract_symbol", "")
-                    if isinstance(selected_opt, dict)
-                    else ""
-                )
-            )
-
-            opt_sl = round(max(0.50, premium * 0.65), 2)
-            opt_t1 = round(premium * 2.0, 2)
-            opt_t2 = round(premium * 3.5, 2)
-            opt_runner = round(premium * 6.0, 2)
+        opt_lvl = _select_unpin_option_levels(selected_opt, is_bull=False) if selected_opt else None
+        if opt_lvl:
+            strike_p = opt_lvl["strike_p"]
+            premium = opt_lvl["premium"]
+            c_sym = opt_lvl["contract_sym"]
+            opt_sl = opt_lvl["opt_sl"]
+            opt_t1 = opt_lvl["opt_t1"]
+            opt_t2 = opt_lvl["opt_t2"]
+            opt_runner = opt_lvl["opt_runner"]
 
             conf = 86
             if gamma_regime == "NEGATIVE_GAMMA_ACCELERATION":
@@ -347,8 +420,7 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                 conf += 2
             conf = min(96, conf)
 
-            alert_id = generate_alert_id("0dte-unpin", canonical_sym, variant="bear-flush")
-            c_sym = contract_sym or f"{canonical_sym}{strike_p:.0f}PE"
+            alert_id = generate_alert_id(canonical_sym, "0dte-unpin", variant="bear-flush")
             alerts.append(
                 AutoAlert(
                     alert_id=alert_id,
@@ -379,10 +451,14 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                         "spot_price": spot,
                         "vwap": vwap_ref,
                         "signals": ["VWAP_GEX_FLIP", "GAMMA_UNPIN_EXPANSION"],
-                        "structural_location": ["GEX_ZERO_GAMMA_FLIP", "VWAP"],
+                        "structural_location": [
+                            "GEX_ZERO_GAMMA_FLIP",
+                            *(["VWAP"] if vwap_ref else []),
+                        ],
                         "gex_flip_strike": gex_flip,
                         "net_gex": net_gex,
                         "gamma_regime": gamma_regime,
+                        "dealer_inventory_assumption": "STANDARD_UNSIGNED_OI_MODEL",
                         "obi_50": obi_50,
                         "micro_price_skew_bps": micro_skew,
                         "asymmetric_rr": "1:3.0+",
@@ -390,14 +466,14 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                     actionable_plan={
                         "instrument_type": "OPTION",
                         "action": "BUY PE",
-                        "contract": contract_sym or f"{canonical_sym}{strike_p:.0f}PE",
+                        "contract": c_sym,
                         "strike": strike_p,
                         "entry_range": f"₹{premium * 0.95:.2f} - ₹{premium * 1.05:.2f}",
                         "stop_loss": opt_sl,
                         "target_1": opt_t1,
                         "target_2": opt_t2,
                         "runner_target": opt_runner,
-                        "profit_rule": "Book 50% at Target 1 (+100%), trail Stop-Loss to Breakeven, hold runner for 3.5x-6x gamma explosion.",
+                        "profit_rule": "Book 50% at Target 1 (+2R), trail Stop-Loss to Breakeven, hold runner for gamma expansion.",
                     },
                 )
             )

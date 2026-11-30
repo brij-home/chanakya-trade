@@ -44,6 +44,7 @@ class SwingPoint:
     price: float
     type: str  # "HIGH" | "LOW"
     classification: str = ""  # "HH" | "LH" | "HL" | "LL"
+    confirmed_at_idx: int = 0
 
 
 @dataclass
@@ -60,6 +61,12 @@ class OrderBlock:
     is_unmitigated: bool = True
     has_fvg_confluence: bool = False
     quality_tier: str = "TIER_1_PRIME"  # "TIER_1_PRIME" | "TIER_2_VALID" | "TIER_3_WEAK"
+    formed_idx: int = 0
+    swept_liquidity: bool = False
+    caused_bos: bool = False
+    test_count: int = 0
+    is_breaker: bool = False
+    breaker_type: Optional[str] = None
 
 
 @dataclass
@@ -70,6 +77,10 @@ class FairValueGap:
     size: float
     formed_date: str
     filled: bool = False
+    formed_idx: int = 0
+    ce_midpoint: float = 0.0
+    ce_tapped: bool = False
+    state: str = "OPEN"  # "OPEN" | "CE_TAPPED" | "MITIGATED" | "INVERTED"
 
 
 @dataclass
@@ -81,6 +92,51 @@ class LiquiditySweep:
     reclaim_price: float
     date: str
     description: str
+
+
+@dataclass
+class InversionFVG:
+    type: str  # "BULLISH_IFVG" | "BEARISH_IFVG"
+    top: float
+    bottom: float
+    midpoint: float
+    formed_date: str
+    inverted_date: str
+    formed_idx: int = 0
+    inverted_idx: int = 0
+    retested: bool = False
+    invalidated: bool = False
+
+
+@dataclass
+class BalancedPriceRange:
+    top: float
+    bottom: float
+    midpoint: float
+    bias: str  # "BULLISH" | "BEARISH"
+    formed_date: str
+
+
+@dataclass
+class BreakerBlock:
+    type: str  # "BULLISH_BREAKER" | "BEARISH_BREAKER"
+    top: float
+    bottom: float
+    midpoint: float
+    formed_date: str
+    broken_date: str
+    volume_ratio: float = 1.0
+    retested: bool = False
+    invalidated: bool = False
+
+
+@dataclass
+class LiquidityPool:
+    type: str  # "EQH" | "EQL"
+    side: str  # "BSL" | "SSL"
+    level: float
+    touch_count: int = 2
+    swept: bool = False
 
 
 @dataclass
@@ -134,6 +190,12 @@ class MarketStructureReport:
 
     summary: str = ""
     actionable_trade_idea: str = ""
+
+    # Advanced SMC 2.0 extensions (defaulted for full backward compatibility)
+    inversion_fvgs: list[InversionFVG] = field(default_factory=list)
+    balanced_price_ranges: list[BalancedPriceRange] = field(default_factory=list)
+    breaker_blocks: list[BreakerBlock] = field(default_factory=list)
+    liquidity_pools: list[LiquidityPool] = field(default_factory=list)
 
     @property
     def order_blocks(self) -> list[OrderBlock]:
@@ -415,16 +477,44 @@ def find_swing_points(df: pd.DataFrame, window: int = 3) -> list[SwingPoint]:
     return swings
 
 
-def detect_order_blocks(
+def _count_retest_visits(
+    is_demand: bool,
+    lows: np.ndarray,
+    highs: np.ndarray,
+    ob_bottom: float,
+    ob_top: float,
+    start_idx: int,
+    end_idx: int,
+) -> int:
+    """Count distinct retest visits after price has displaced cleanly out of the OB zone."""
+    left_zone = False
+    in_zone = False
+    visits = 0
+    for j in range(start_idx, end_idx):
+        if is_demand:
+            is_outside = lows[j] > ob_top
+            is_touch = lows[j] <= ob_top
+        else:
+            is_outside = highs[j] < ob_bottom
+            is_touch = highs[j] >= ob_bottom
+        if not left_zone:
+            if is_outside:
+                left_zone = True
+            continue
+        if is_touch and not in_zone:
+            visits += 1
+            in_zone = True
+        elif is_outside:
+            in_zone = False
+    return visits
+
+
+def _scan_raw_order_blocks(
     df: pd.DataFrame, swings: list[SwingPoint]
-) -> tuple[list[OrderBlock], list[OrderBlock]]:
-    """
-    Identifies unmitigated Bullish Demand and Bearish Supply Order Blocks.
-    Demand OB: The last down-close candle before a high-momentum upward displacement move that broke structure.
-    Supply OB: The last up-close candle before an aggressive downward displacement move.
-    """
+) -> tuple[list[OrderBlock], list[OrderBlock], list[tuple[OrderBlock, int]]]:
+    """Shared raw OB scanner returning (demand_obs, supply_obs, mitigated_events)."""
     if df is None or len(df) < 5:
-        return [], []
+        return [], [], []
 
     opens = df["open"].values
     highs = df["high"].values
@@ -436,84 +526,153 @@ def detect_order_blocks(
 
     demand_obs: list[OrderBlock] = []
     supply_obs: list[OrderBlock] = []
+    mitigated_events: list[tuple[OrderBlock, int]] = []
 
-    # Detect displacement (momentum candle size > 1.3x average bar body)
     bodies = np.abs(closes - opens)
     avg_body = np.mean(bodies[-20:]) if len(bodies) >= 20 else np.mean(bodies)
-
     n = len(df)
+
     for i in range(2, n - 2):
-        # Bullish Displacement: Next 1-2 bars move up aggressively with large body
+        # Strictly causal prior swings (confirmed at least 3 bars before bar i)
+        prior_highs = [s.price for s in (swings or []) if s.type == "HIGH" and s.index + 3 < i]
+        prior_lows = [s.price for s in (swings or []) if s.type == "LOW" and s.index + 3 < i]
+        local_low = float(np.min(lows[max(0, i - 5) : i]))
+        local_high = float(np.max(highs[max(0, i - 5) : i]))
+        vol_ratio = float(vols[i] / avg_vol) if avg_vol > 0 else 1.0
+
+        # Bullish Displacement: Last down candle before strong upward move
         up_displacement = (closes[i + 1] > highs[i]) and (bodies[i + 1] > avg_body * 1.3)
-        if up_displacement and closes[i] <= opens[i]:  # Last down candle
+        if up_displacement and closes[i] <= opens[i]:
             ob_top = float(highs[i])
             ob_bottom = float(lows[i])
             ob_mid = (ob_top + ob_bottom) / 2.0
 
-            # Check if broken later (close below bottom invalidates demand OB)
             mitigated = False
+            mit_idx = n
             for j in range(i + 2, n):
                 if closes[j] < ob_bottom:
                     mitigated = True
+                    mit_idx = j
                     break
 
-            demand_obs.append(
-                OrderBlock(
-                    type="DEMAND",
-                    top=ob_top,
-                    bottom=ob_bottom,
-                    midpoint=ob_mid,
-                    formed_date=str(dates[i]),
-                    mitigated=mitigated,
-                    volume_ratio=float(vols[i] / avg_vol) if avg_vol > 0 else 1.0,
-                )
+            test_count = _count_retest_visits(True, lows, highs, ob_bottom, ob_top, i + 1, mit_idx)
+            ref_low = prior_lows[-1] if prior_lows else local_low
+            swept_liq = any(
+                lows[k] < ref_low and closes[k] >= ref_low for k in (i - 1, i) if k >= 0
             )
+            caused_bos = bool(
+                prior_highs and any(closes[j] > prior_highs[-1] for j in range(i + 1, mit_idx))
+            )
+            has_fvg = bool(i + 2 < n and highs[i] < lows[i + 2])
+            if (swept_liq or caused_bos) and has_fvg and vol_ratio >= 1.2 and test_count <= 2:
+                tier = "TIER_1_PRIME"
+            elif has_fvg or caused_bos or swept_liq or vol_ratio >= 1.1:
+                tier = "TIER_2_VALID"
+            else:
+                tier = "TIER_3_WEAK"
 
-        # Bearish Displacement: Next 1-2 bars move down aggressively
+            ob = OrderBlock(
+                type="DEMAND",
+                top=ob_top,
+                bottom=ob_bottom,
+                midpoint=ob_mid,
+                formed_date=str(dates[i]),
+                mitigated=mitigated,
+                volume_ratio=round(vol_ratio, 2),
+                ote_price=round(ob_mid, 2),
+                is_unmitigated=not mitigated,
+                has_fvg_confluence=has_fvg,
+                quality_tier=tier,
+                formed_idx=i,
+                swept_liquidity=swept_liq,
+                caused_bos=caused_bos,
+                test_count=test_count,
+            )
+            demand_obs.append(ob)
+            if mitigated:
+                mitigated_events.append((ob, mit_idx))
+
+        # Bearish Displacement: Last up candle before strong downward move
         down_displacement = (closes[i + 1] < lows[i]) and (bodies[i + 1] > avg_body * 1.3)
-        if down_displacement and closes[i] >= opens[i]:  # Last up candle
+        if down_displacement and closes[i] >= opens[i]:
             ob_top = float(highs[i])
             ob_bottom = float(lows[i])
             ob_mid = (ob_top + ob_bottom) / 2.0
 
-            # Check if broken later (close above top invalidates supply OB)
             mitigated = False
+            mit_idx = n
             for j in range(i + 2, n):
                 if closes[j] > ob_top:
                     mitigated = True
+                    mit_idx = j
                     break
 
-            supply_obs.append(
-                OrderBlock(
-                    type="SUPPLY",
-                    top=ob_top,
-                    bottom=ob_bottom,
-                    midpoint=ob_mid,
-                    formed_date=str(dates[i]),
-                    mitigated=mitigated,
-                    volume_ratio=float(vols[i] / avg_vol) if avg_vol > 0 else 1.0,
-                    confluence_count=1,
-                    ote_price=round(ob_mid, 2),
-                )
+            test_count = _count_retest_visits(False, lows, highs, ob_bottom, ob_top, i + 1, mit_idx)
+            ref_high = prior_highs[-1] if prior_highs else local_high
+            swept_liq = any(
+                highs[k] > ref_high and closes[k] <= ref_high for k in (i - 1, i) if k >= 0
             )
+            caused_bos = bool(
+                prior_lows and any(closes[j] < prior_lows[-1] for j in range(i + 1, mit_idx))
+            )
+            has_fvg = bool(i + 2 < n and lows[i] > highs[i + 2])
+            if (swept_liq or caused_bos) and has_fvg and vol_ratio >= 1.2 and test_count <= 2:
+                tier = "TIER_1_PRIME"
+            elif has_fvg or caused_bos or swept_liq or vol_ratio >= 1.1:
+                tier = "TIER_2_VALID"
+            else:
+                tier = "TIER_3_WEAK"
 
-    # Aggregate nearby and overlapping order blocks into unified confluence zones
+            ob = OrderBlock(
+                type="SUPPLY",
+                top=ob_top,
+                bottom=ob_bottom,
+                midpoint=ob_mid,
+                formed_date=str(dates[i]),
+                mitigated=mitigated,
+                volume_ratio=round(vol_ratio, 2),
+                confluence_count=1,
+                ote_price=round(ob_mid, 2),
+                is_unmitigated=not mitigated,
+                has_fvg_confluence=has_fvg,
+                quality_tier=tier,
+                formed_idx=i,
+                swept_liquidity=swept_liq,
+                caused_bos=caused_bos,
+                test_count=test_count,
+            )
+            supply_obs.append(ob)
+            if mitigated:
+                mitigated_events.append((ob, mit_idx))
+
+    return demand_obs, supply_obs, mitigated_events
+
+
+def detect_order_blocks(
+    df: pd.DataFrame, swings: list[SwingPoint]
+) -> tuple[list[OrderBlock], list[OrderBlock]]:
+    """
+    Identifies unmitigated Bullish Demand and Bearish Supply Order Blocks with causal
+    Sweep + BOS + FVG validation and test_count tracking.
+    """
+    demand_obs, supply_obs, _ = _scan_raw_order_blocks(df, swings)
+    if not demand_obs and not supply_obs:
+        return [], []
+
     agg_demand = aggregate_overlapping_order_blocks(demand_obs)
     agg_supply = aggregate_overlapping_order_blocks(supply_obs)
 
-    # Filter for strong, data-backed unmitigated blocks only (volume >= 1.1x or confluence >= 2x)
-    # and retain the top 2 nearest institutional zones to prevent chart clutter
     valid_demand = [
         d
         for d in agg_demand
         if not d.mitigated
         and (
-            d.volume_ratio >= 1.1
+            d.quality_tier in ("TIER_1_PRIME", "TIER_2_VALID")
+            or d.volume_ratio >= 1.1
             or d.confluence_count >= 2
             or (d.top - d.bottom) / (d.bottom or 1) >= 0.003
         )
     ]
-    # Sort demand: nearest below current price first, keep top 2
     valid_demand.sort(key=lambda x: x.top, reverse=True)
     top_demand = sorted(valid_demand[:2], key=lambda x: x.bottom)
 
@@ -522,16 +681,71 @@ def detect_order_blocks(
         for s in agg_supply
         if not s.mitigated
         and (
-            s.volume_ratio >= 1.1
+            s.quality_tier in ("TIER_1_PRIME", "TIER_2_VALID")
+            or s.volume_ratio >= 1.1
             or s.confluence_count >= 2
             or (s.top - s.bottom) / (s.bottom or 1) >= 0.003
         )
     ]
-    # Sort supply: nearest above current price first, keep top 2
     valid_supply.sort(key=lambda x: x.bottom)
     top_supply = valid_supply[:2]
 
     return top_demand, top_supply
+
+
+def detect_breaker_blocks(
+    df: pd.DataFrame, swings: Optional[list[SwingPoint]] = None
+) -> list[BreakerBlock]:
+    """Identify failed institutional OBs flipped into Breaker Blocks (Polarity Flip)."""
+    if df is None or len(df) < 5:
+        return []
+    if swings is None:
+        swings = find_swing_points(df)
+    _, _, mitigated_events = _scan_raw_order_blocks(df, swings)
+    highs = df["high"].values
+    lows = df["low"].values
+    closes = df["close"].values
+    dates = df["date"].astype(str).values if "date" in df.columns else [str(i) for i in df.index]
+    n = len(df)
+    breakers: list[BreakerBlock] = []
+    for ob, mit_idx in mitigated_events:
+        if not (
+            ob.swept_liquidity or ob.caused_bos or ob.has_fvg_confluence or ob.volume_ratio >= 1.1
+        ):
+            continue
+        if ob.type == "DEMAND":
+            retested = any(highs[k] >= ob.bottom for k in range(mit_idx + 1, n))
+            invalidated = any(closes[k] > ob.top for k in range(mit_idx + 1, n))
+            breakers.append(
+                BreakerBlock(
+                    type="BEARISH_BREAKER",
+                    top=ob.top,
+                    bottom=ob.bottom,
+                    midpoint=round(ob.midpoint, 4),
+                    formed_date=ob.formed_date,
+                    broken_date=str(dates[mit_idx]),
+                    volume_ratio=ob.volume_ratio,
+                    retested=retested,
+                    invalidated=invalidated,
+                )
+            )
+        else:
+            retested = any(lows[k] <= ob.top for k in range(mit_idx + 1, n))
+            invalidated = any(closes[k] < ob.bottom for k in range(mit_idx + 1, n))
+            breakers.append(
+                BreakerBlock(
+                    type="BULLISH_BREAKER",
+                    top=ob.top,
+                    bottom=ob.bottom,
+                    midpoint=round(ob.midpoint, 4),
+                    formed_date=ob.formed_date,
+                    broken_date=str(dates[mit_idx]),
+                    volume_ratio=ob.volume_ratio,
+                    retested=retested,
+                    invalidated=invalidated,
+                )
+            )
+    return breakers
 
 
 def aggregate_overlapping_order_blocks(
@@ -540,51 +754,56 @@ def aggregate_overlapping_order_blocks(
     """
     Combines nearby and overlapping unmitigated Order Blocks into unified institutional
     Confluence Zones (Clusters).
-
-    Why:
-    Multiple adjacent fractals or candles often produce separate overlapping blocks.
-    Aggregating them creates a high-conviction decision zone with a 50% Mean Threshold
-    (OTE sweet spot) for highest R:R entries and clean chart readability.
     """
     if not obs:
         return []
 
-    # Sort from low to high for demand, high to low for supply
     sorted_obs = sorted(obs, key=lambda x: x.bottom)
     merged: list[OrderBlock] = []
+
+    def _tier_rank(t: str) -> int:
+        return {"TIER_1_PRIME": 1, "TIER_2_VALID": 2, "TIER_3_WEAK": 3}.get(t, 3)
 
     for ob in sorted_obs:
         if ob.mitigated:
             continue
 
         if not merged:
-            merged_ob = OrderBlock(
-                type=ob.type,
-                top=ob.top,
-                bottom=ob.bottom,
-                midpoint=(ob.top + ob.bottom) / 2.0,
-                formed_date=ob.formed_date,
-                mitigated=False,
-                volume_ratio=ob.volume_ratio,
-                confluence_count=1,
-                ote_price=round((ob.top + ob.bottom) / 2.0, 2),
+            merged.append(
+                OrderBlock(
+                    type=ob.type,
+                    top=ob.top,
+                    bottom=ob.bottom,
+                    midpoint=(ob.top + ob.bottom) / 2.0,
+                    formed_date=ob.formed_date,
+                    mitigated=False,
+                    volume_ratio=ob.volume_ratio,
+                    confluence_count=1,
+                    ote_price=round((ob.top + ob.bottom) / 2.0, 2),
+                    is_unmitigated=True,
+                    has_fvg_confluence=ob.has_fvg_confluence,
+                    quality_tier=ob.quality_tier,
+                    formed_idx=ob.formed_idx,
+                    swept_liquidity=ob.swept_liquidity,
+                    caused_bos=ob.caused_bos,
+                    test_count=ob.test_count,
+                )
             )
-            merged.append(merged_ob)
             continue
 
         prev = merged[-1]
-
-        # Check overlap or tight proximity (within proximity_pct)
         overlap = not (ob.bottom > prev.top and (ob.bottom - prev.top) / prev.top > proximity_pct)
 
         if overlap:
-            # Merge into higher-conviction unified zone
             new_top = max(prev.top, ob.top)
             new_bottom = min(prev.bottom, ob.bottom)
             new_mid = (new_top + new_bottom) / 2.0
             new_vol = max(prev.volume_ratio, ob.volume_ratio)
-            new_confluence = prev.confluence_count + 1
-
+            best_tier = (
+                prev.quality_tier
+                if _tier_rank(prev.quality_tier) <= _tier_rank(ob.quality_tier)
+                else ob.quality_tier
+            )
             merged[-1] = OrderBlock(
                 type=prev.type,
                 top=new_top,
@@ -593,8 +812,15 @@ def aggregate_overlapping_order_blocks(
                 formed_date=prev.formed_date,
                 mitigated=False,
                 volume_ratio=round(new_vol, 2),
-                confluence_count=new_confluence,
+                confluence_count=prev.confluence_count + 1,
                 ote_price=round(new_mid, 2),
+                is_unmitigated=True,
+                has_fvg_confluence=bool(prev.has_fvg_confluence or ob.has_fvg_confluence),
+                quality_tier=best_tier,
+                formed_idx=max(prev.formed_idx, ob.formed_idx),
+                swept_liquidity=bool(prev.swept_liquidity or ob.swept_liquidity),
+                caused_bos=bool(prev.caused_bos or ob.caused_bos),
+                test_count=min(prev.test_count, ob.test_count),
             )
         else:
             merged.append(
@@ -608,6 +834,13 @@ def aggregate_overlapping_order_blocks(
                     volume_ratio=ob.volume_ratio,
                     confluence_count=1,
                     ote_price=round((ob.top + ob.bottom) / 2.0, 2),
+                    is_unmitigated=True,
+                    has_fvg_confluence=ob.has_fvg_confluence,
+                    quality_tier=ob.quality_tier,
+                    formed_idx=ob.formed_idx,
+                    swept_liquidity=ob.swept_liquidity,
+                    caused_bos=ob.caused_bos,
+                    test_count=ob.test_count,
                 )
             )
 
@@ -616,15 +849,15 @@ def aggregate_overlapping_order_blocks(
 
 def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
     """
-    Identifies 3-bar Fair Value Gaps (FVG) / Liquidity Imbalances.
-    Bullish FVG: Bar 1 High < Bar 3 Low (Gap in between).
-    Bearish FVG: Bar 1 Low > Bar 3 High.
+    Identifies 3-bar Fair Value Gaps (FVG) / Liquidity Imbalances with Consequent
+    Encroachment (50% CE midpoint) and lifecycle state tracking.
     """
     if df is None or len(df) < 3:
         return []
 
     highs = df["high"].values
     lows = df["low"].values
+    closes = df["close"].values
     dates = df["date"].astype(str).values if "date" in df.columns else [str(i) for i in df.index]
     fvgs: list[FairValueGap] = []
     n = len(df)
@@ -635,9 +868,16 @@ def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
             gap_bottom = float(highs[i])
             gap_top = float(lows[i + 2])
             gap_size = gap_top - gap_bottom
+            ce_mid = round((gap_top + gap_bottom) / 2.0, 4)
 
-            # Check if filled by subsequent candles
             filled = any(lows[j] <= gap_bottom for j in range(i + 3, n))
+            ce_tapped = any(lows[j] <= ce_mid for j in range(i + 3, n))
+            inverted = any(closes[j] < gap_bottom for j in range(i + 3, n))
+            state = (
+                "INVERTED"
+                if inverted
+                else ("MITIGATED" if filled else ("CE_TAPPED" if ce_tapped else "OPEN"))
+            )
 
             fvgs.append(
                 FairValueGap(
@@ -647,6 +887,10 @@ def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
                     size=gap_size,
                     formed_date=str(dates[i + 1]),
                     filled=filled,
+                    formed_idx=i + 1,
+                    ce_midpoint=ce_mid,
+                    ce_tapped=ce_tapped,
+                    state=state,
                 )
             )
 
@@ -655,8 +899,16 @@ def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
             gap_top = float(lows[i])
             gap_bottom = float(highs[i + 2])
             gap_size = gap_top - gap_bottom
+            ce_mid = round((gap_top + gap_bottom) / 2.0, 4)
 
             filled = any(highs[j] >= gap_top for j in range(i + 3, n))
+            ce_tapped = any(highs[j] >= ce_mid for j in range(i + 3, n))
+            inverted = any(closes[j] > gap_top for j in range(i + 3, n))
+            state = (
+                "INVERTED"
+                if inverted
+                else ("MITIGATED" if filled else ("CE_TAPPED" if ce_tapped else "OPEN"))
+            )
 
             fvgs.append(
                 FairValueGap(
@@ -666,10 +918,143 @@ def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
                     size=gap_size,
                     formed_date=str(dates[i + 1]),
                     filled=filled,
+                    formed_idx=i + 1,
+                    ce_midpoint=ce_mid,
+                    ce_tapped=ce_tapped,
+                    state=state,
                 )
             )
 
     return fvgs
+
+
+def detect_inversion_fvgs(
+    df: pd.DataFrame, fvgs: Optional[list[FairValueGap]] = None
+) -> list[InversionFVG]:
+    """
+    Detect Inversion Fair Value Gaps (IFVG): a Bullish FVG whose bottom is violated
+    by a subsequent candle close flips into Bearish resistance, and vice versa.
+    """
+    if df is None or len(df) < 4:
+        return []
+    if fvgs is None:
+        fvgs = detect_fair_value_gaps(df)
+    if not fvgs:
+        return []
+
+    highs = df["high"].values
+    lows = df["low"].values
+    closes = df["close"].values
+    dates = df["date"].astype(str).values if "date" in df.columns else [str(i) for i in df.index]
+    n = len(df)
+    ifvgs: list[InversionFVG] = []
+
+    for fvg in fvgs:
+        start_j = fvg.formed_idx + 2
+        if start_j >= n:
+            continue
+        if fvg.type == "BULLISH":
+            inv_idx = next((j for j in range(start_j, n) if closes[j] < fvg.bottom), None)
+            if inv_idx is not None:
+                retested = any(
+                    highs[k] >= fvg.bottom and lows[k] <= fvg.top for k in range(inv_idx + 1, n)
+                )
+                invalidated = any(closes[k] > fvg.top for k in range(inv_idx + 1, n))
+                ifvgs.append(
+                    InversionFVG(
+                        type="BEARISH_IFVG",
+                        top=fvg.top,
+                        bottom=fvg.bottom,
+                        midpoint=round((fvg.top + fvg.bottom) / 2.0, 4),
+                        formed_date=fvg.formed_date,
+                        inverted_date=str(dates[inv_idx]),
+                        formed_idx=fvg.formed_idx,
+                        inverted_idx=inv_idx,
+                        retested=retested,
+                        invalidated=invalidated,
+                    )
+                )
+        else:
+            inv_idx = next((j for j in range(start_j, n) if closes[j] > fvg.top), None)
+            if inv_idx is not None:
+                retested = any(
+                    lows[k] <= fvg.top and highs[k] >= fvg.bottom for k in range(inv_idx + 1, n)
+                )
+                invalidated = any(closes[k] < fvg.bottom for k in range(inv_idx + 1, n))
+                ifvgs.append(
+                    InversionFVG(
+                        type="BULLISH_IFVG",
+                        top=fvg.top,
+                        bottom=fvg.bottom,
+                        midpoint=round((fvg.top + fvg.bottom) / 2.0, 4),
+                        formed_date=fvg.formed_date,
+                        inverted_date=str(dates[inv_idx]),
+                        formed_idx=fvg.formed_idx,
+                        inverted_idx=inv_idx,
+                        retested=retested,
+                        invalidated=invalidated,
+                    )
+                )
+    return ifvgs
+
+
+def detect_balanced_price_ranges(fvgs: list[FairValueGap]) -> list[BalancedPriceRange]:
+    """Identify overlapping opposing open FVGs forming Balanced Price Ranges (BPR)."""
+    if not fvgs:
+        return []
+    bulls = [f for f in fvgs if f.type == "BULLISH" and f.state != "INVERTED"]
+    bears = [f for f in fvgs if f.type == "BEARISH" and f.state != "INVERTED"]
+    bprs: list[BalancedPriceRange] = []
+    for b in bulls:
+        for s in bears:
+            ov_bottom = max(b.bottom, s.bottom)
+            ov_top = min(b.top, s.top)
+            if ov_top > ov_bottom:
+                newer_bull = b.formed_idx >= s.formed_idx
+                bprs.append(
+                    BalancedPriceRange(
+                        top=round(ov_top, 4),
+                        bottom=round(ov_bottom, 4),
+                        midpoint=round((ov_top + ov_bottom) / 2.0, 4),
+                        bias="BULLISH" if newer_bull else "BEARISH",
+                        formed_date=b.formed_date if newer_bull else s.formed_date,
+                    )
+                )
+    return bprs
+
+
+def detect_liquidity_pools(
+    swings: list[SwingPoint], atr_val: float = 0.0, tolerance_pct: float = 0.0025
+) -> list[LiquidityPool]:
+    """Cluster nearby swing highs (EQH / BSL) and lows (EQL / SSL) into resting liquidity pools."""
+    if not swings:
+        return []
+    pools: list[LiquidityPool] = []
+    for stype, pool_type, side in (("HIGH", "EQH", "BSL"), ("LOW", "EQL", "SSL")):
+        pts = [s.price for s in swings if s.type == stype]
+        if len(pts) < 2:
+            continue
+        used: set[int] = set()
+        for idx, p in enumerate(pts):
+            if idx in used or p <= 0:
+                continue
+            tol = max(atr_val * 0.25 if atr_val > 0 else 0.0, p * tolerance_pct)
+            cluster = [p]
+            for j in range(idx + 1, len(pts)):
+                if j not in used and abs(pts[j] - p) <= tol:
+                    cluster.append(pts[j])
+                    used.add(j)
+            if len(cluster) >= 2:
+                used.add(idx)
+                pools.append(
+                    LiquidityPool(
+                        type=pool_type,
+                        side=side,
+                        level=round(float(np.mean(cluster)), 2),
+                        touch_count=len(cluster),
+                    )
+                )
+    return pools
 
 
 def detect_liquidity_sweeps(df: pd.DataFrame, swings: list[SwingPoint]) -> list[LiquiditySweep]:
@@ -970,6 +1355,15 @@ def analyze_market_structure(
         target_2 = ltp - (risk * 3.5)
         rr = round((ltp - target_1) / risk, 2) if risk > 0 else 2.0
 
+    # Advanced SMC 2.0 elements
+    breakers = detect_breaker_blocks(df, swings)
+    ifvgs = detect_inversion_fvgs(df, fvgs)
+    bprs = detect_balanced_price_ranges(fvgs)
+    last_atr = (
+        float(np.mean((df["high"].tail(14) - df["low"].tail(14)).values)) if len(df) >= 14 else 0.0
+    )
+    liq_pools = detect_liquidity_pools(swings, atr_val=last_atr)
+
     # 7. Summary Synthesis
     summary_parts = [f"Structure is {regime} (Score: {structure_score:+d}/100)."]
     if choch_detected:
@@ -1023,6 +1417,10 @@ def analyze_market_structure(
         active_supply_zones=active_supply,
         fair_value_gaps=fvgs,
         liquidity_sweeps=sweeps,
+        inversion_fvgs=ifvgs,
+        balanced_price_ranges=bprs,
+        breaker_blocks=breakers,
+        liquidity_pools=liq_pools,
         choch_detected=choch_detected,
         choch_type=choch_type,
         bos_detected=bos_detected,
@@ -1548,6 +1946,65 @@ def evaluate_structural_location(
                 tags.append("LIQ_SWEEP_LOW" if is_bull else "LIQ_SWEEP_HIGH")
                 score += 10
                 break
+
+        # 2b. Inversion FVGs (IFVG), Breaker Blocks, Balanced Price Ranges (BPR) & EQH/EQL
+        loc_fvgs = detect_fair_value_gaps(norm_df)
+        loc_ifvgs = detect_inversion_fvgs(norm_df, loc_fvgs)
+        want_ifvg = "BULLISH_IFVG" if is_bull else "BEARISH_IFVG"
+        for iv in reversed(loc_ifvgs[-4:]):
+            if not iv.invalidated and iv.type == want_ifvg:
+                if (iv.bottom * 0.998 <= probe_px <= iv.top * 1.002) or (
+                    iv.bottom * 0.998 <= spot <= iv.top * 1.002
+                ):
+                    in_fvg = True
+                    tags.append("IFVG_BULL_FLIP" if is_bull else "IFVG_BEAR_FLIP")
+                    score += 9
+                    break
+
+        loc_breakers = detect_breaker_blocks(norm_df, swings)
+        want_br = "BULLISH_BREAKER" if is_bull else "BEARISH_BREAKER"
+        for br in reversed(loc_breakers[-4:]):
+            if not br.invalidated and br.type == want_br:
+                if (br.bottom * 0.998 <= probe_px <= br.top * 1.002) or (
+                    br.bottom * 0.998 <= spot <= br.top * 1.002
+                ):
+                    at_ob = True
+                    tags.append(want_br)
+                    nearest_ob = nearest_ob or f"₹{br.bottom:.1f}-₹{br.top:.1f}"
+                    score += 8
+                    break
+
+        loc_bprs = detect_balanced_price_ranges(loc_fvgs)
+        for bpr in reversed(loc_bprs[-3:]):
+            if (bpr.bottom * 0.998 <= probe_px <= bpr.top * 1.002) or (
+                bpr.bottom * 0.998 <= spot <= bpr.top * 1.002
+            ):
+                tags.append("BPR_RETEST")
+                score += 7
+                break
+
+        loc_atr = (
+            float(np.mean((norm_df["high"].tail(14) - norm_df["low"].tail(14)).values))
+            if len(norm_df) >= 14
+            else 0.0
+        )
+        for lp in detect_liquidity_pools(swings, atr_val=loc_atr):
+            if (
+                is_bull
+                and lp.type == "EQH"
+                and lp.level > spot
+                and (lp.level - spot) / spot <= 0.004
+            ):
+                tags.append("EQH_TARGET_MAGNET")
+                break
+            if (
+                (not is_bull)
+                and lp.type == "EQL"
+                and lp.level < spot
+                and (spot - lp.level) / spot <= 0.004
+            ):
+                tags.append("EQL_TARGET_MAGNET")
+                break
     except Exception as e_smc:
         logger.debug(f"[analysis.market_structure] Structural location check skipped: {e_smc}")
 
@@ -1654,12 +2111,69 @@ def evaluate_structural_location(
                 tags.append("HTF_POC_REJECT")
                 score += 5
 
+    # 6. Auction Market Theory (Dalton 80% Rule, POC Migration & Poor High/Low) + Darvas Box
+    try:
+        rule80 = ""
+        poc_mig = ""
+        amt_snap = None
+        if isinstance(vp_obj, dict) and (
+            vp_obj.get("amt_80pct_rule") or vp_obj.get("amt_day_type")
+        ):
+            rule80 = str(vp_obj.get("amt_80pct_rule") or "").upper()
+            poc_mig = str(vp_obj.get("amt_poc_migration") or "").upper()
+        elif (
+            vp_src_df is not None
+            and len(vp_src_df) >= 12
+            and "volume" in vp_src_df.columns
+            and float(vp_src_df["volume"].sum()) > 0
+        ):
+            from analysis.auction_market_profile import (
+                analyze_market_profile,
+                evaluate_dalton_80_percent_rule,
+            )
+
+            amt_snap = analyze_market_profile(vp_src_df)
+            if vah > val > 0:
+                r80 = evaluate_dalton_80_percent_rule(
+                    vp_src_df.iloc[-min(len(vp_src_df), 12) :], vah, val, poc
+                )
+                if isinstance(r80, dict):
+                    rule80 = str(r80.get("direction") or r80.get("setup_type") or "").upper()
+
+        if (is_bull and ("BULLISH" in rule80 or "ROTATION_UP" in rule80)) or (
+            (not is_bull) and ("BEARISH" in rule80 or "ROTATION_DOWN" in rule80)
+        ):
+            tags.append("AMT_80PCT_ROTATION")
+            score += 7
+        if (is_bull and poc_mig == "UP") or ((not is_bull) and poc_mig == "DOWN"):
+            tags.append("AMT_POC_MIGRATION")
+            score += 4
+        if amt_snap is not None:
+            if is_bull and getattr(amt_snap, "has_buying_tail", False):
+                tags.append("AMT_EXCESS_BUY_TAIL")
+                score += 4
+            elif (not is_bull) and getattr(amt_snap, "has_selling_tail", False):
+                tags.append("AMT_EXCESS_SELL_TAIL")
+                score += 4
+
+        from analysis.darvas_box import detect_darvas_box
+
+        dbox = detect_darvas_box(norm_df, direction="BULLISH" if is_bull else "BEARISH")
+        if dbox.state in ("BOX_BREAKOUT_ACCEPTED", "BOX_BREAKDOWN_ACCEPTED") and not dbox.is_chased:
+            tags.append("DARVAS_BOX_ACCEPTANCE")
+            score += 7
+        elif dbox.state == "BOX_COILING" and dbox.box_top > 0:
+            tags.append("DARVAS_BOX_COIL")
+            score += 4
+    except (ImportError, ValueError, TypeError, AttributeError) as exc_dbox:
+        logger.debug(f"[market_structure] Darvas location scoring skipped: {exc_dbox}")
+
     has_strong = bool(
         at_ob
         or in_fib_ote
         or in_fvg
         or at_sweep
-        or any(t.startswith(("HTF_", "GEX_")) for t in tags)
+        or any(t.startswith(("HTF_", "GEX_", "IFVG_", "AMT_", "DARVAS_")) for t in tags)
     )
     return StructuralLocationConfluence(
         is_valid_location=bool(has_strong or score >= 5),

@@ -101,7 +101,22 @@ def analyse_vsa(
 
     curr_vol = float(vols.iloc[-1])
     avg_vol = float(vols.rolling(period, min_periods=min(10, len(vols))).mean().iloc[-1])
-    volume_ratio = curr_vol / max(1.0, avg_vol)
+    if curr_vol <= 0 or avg_vol <= 0:
+        return VSASnapshot(
+            symbol=symbol,
+            timeframe=timeframe,
+            spread=curr_spread,
+            avg_spread_20=avg_spread,
+            spread_ratio=spread_ratio,
+            volume_ratio=0.0,
+            close_in_range_pct=50.0,
+            vsa_signal="VSA_UNAVAILABLE",
+            bias="NEUTRAL",
+            conviction_modifier=0,
+            is_fake_breakout_risk=False,
+            summary="Zero traded volume recorded (spot index or missing feed) — VSA unavailable.",
+        )
+    volume_ratio = curr_vol / avg_vol
 
     c_curr = float(close.iloc[-1])
     h_curr = float(high.iloc[-1])

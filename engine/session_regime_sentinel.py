@@ -287,37 +287,57 @@ def check_alert_session_regime(
             except Exception:
                 ltp = 0.0
 
-    # Ensure daily levels are derived from genuine underlying data if missing
+    # Ensure daily levels & intraday highs/lows come strictly from genuine underlying data
     prev_h = float(metrics.get("prev_high") or metrics.get("pdh") or 0.0)
     prev_l = float(metrics.get("prev_low") or metrics.get("pdl") or 0.0)
     prev_c = float(metrics.get("prev_close") or metrics.get("pdc") or 0.0)
-    if prev_h <= 0 or prev_l <= 0:
+    dl_obj = None
+    if (
+        prev_h <= 0
+        or prev_l <= 0
+        or prev_c <= 0
+        or not (metrics.get("adr") or metrics.get("adr_5d"))
+    ):
         try:
             from engine.daily_levels import get_daily_levels
 
-            dl = get_daily_levels(underlying_sym)
-            if dl:
+            dl_obj = get_daily_levels(underlying_sym)
+            if dl_obj:
                 scale_ok = True
-                if ltp > 0 and getattr(dl, "pdc", 0.0) > 0:
-                    scale_ok = (abs(dl.pdc - ltp) / ltp) <= 0.25
+                if ltp > 0 and getattr(dl_obj, "pdc", 0.0) > 0:
+                    scale_ok = (abs(dl_obj.pdc - ltp) / ltp) <= 0.25
                 if scale_ok:
-                    prev_h = float(dl.pdh or 0.0)
-                    prev_l = float(dl.pdl or 0.0)
-                    prev_c = float(dl.pdc or 0.0)
+                    if prev_h <= 0:
+                        prev_h = float(dl_obj.pdh or 0.0)
+                    if prev_l <= 0:
+                        prev_l = float(dl_obj.pdl or 0.0)
+                    if prev_c <= 0:
+                        prev_c = float(dl_obj.pdc or 0.0)
         except Exception as e_dl:
             logger.debug(f"[session_regime_sentinel] Daily levels lookup suppressed: {e_dl}")
 
-    high = float(
-        metrics.get("high") or metrics.get("day_high") or (ltp * 1.005 if ltp > 0 else 0.0)
+    high = float(metrics.get("high") or metrics.get("day_high") or 0.0)
+    low = float(metrics.get("low") or metrics.get("day_low") or 0.0)
+    if (high <= 0 or low <= 0) and (underlying_sym or sym):
+        try:
+            from market.quotes import get_quote
+
+            q_und = get_quote(underlying_sym or sym) or {}
+            if high <= 0:
+                high = float(q_und.get("high") or 0.0)
+            if low <= 0:
+                low = float(q_und.get("low") or 0.0)
+        except Exception as e_q:
+            logger.debug(f"[session_regime_sentinel] Quote high/low lookup suppressed: {e_q}")
+
+    adr = float(
+        metrics.get("adr")
+        or metrics.get("adr_5d")
+        or getattr(dl_obj, "atr_14", 0.0)
+        or (abs(prev_h - prev_l) if prev_h > 0 and prev_l > 0 else 0.0)
     )
-    low = float(metrics.get("low") or metrics.get("day_low") or (ltp * 0.995 if ltp > 0 else 0.0))
-    if prev_h <= 0:
-        prev_h = ltp * 1.01 if ltp > 0 else 0.0
-    if prev_l <= 0:
-        prev_l = ltp * 0.99 if ltp > 0 else 0.0
-    if prev_c <= 0:
-        prev_c = ltp if ltp > 0 else 0.0
-    adr = float(metrics.get("adr") or metrics.get("adr_5d") or abs(prev_h - prev_l))
+    if ltp <= 0 or high <= 0 or low <= 0 or prev_h <= 0 or prev_l <= 0 or prev_c <= 0 or adr <= 0:
+        return None
 
     return evaluate_symbol_session_regime(
         symbol=underlying_sym or sym,

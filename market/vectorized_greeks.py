@@ -20,6 +20,8 @@ from typing import Any
 import numpy as np
 from scipy.special import ndtr
 
+from config.constants import RISK_FREE_RATE
+
 logger = logging.getLogger("market.vectorized_greeks")
 
 
@@ -28,7 +30,7 @@ def vectorized_black_scholes_greeks(
     strikes: np.ndarray,
     t_years: np.ndarray,
     sigmas: np.ndarray,
-    r: float = 0.065,
+    r: float = RISK_FREE_RATE,
     is_call: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """
@@ -186,16 +188,20 @@ def vectorized_compute_gex(
         if strike <= 0 or oi <= 0 or opt_type not in ("CE", "PE"):
             continue
 
-        # Parse expiry date into t_years anchored to 15:30 IST expiry close
+        # Parse expiry date into t_years anchored to settlement close from market.rule_schedule
         t_years = default_t_years
         if exp_str:
             from config.constants import IST
+            from market.rule_schedule import derivative_close
 
             now_ist = now.astimezone(IST)
             for fmt in ("%Y-%m-%d", "%d%b%y", "%d%b%Y", "%d-%b-%Y"):
                 try:
                     exp_naive = datetime.strptime(exp_str.strip().upper(), fmt)
-                    exp_dt = exp_naive.replace(hour=15, minute=30, tzinfo=IST)
+                    exp_close = derivative_close(exp_naive.date(), expiring_index=True)
+                    exp_dt = exp_naive.replace(
+                        hour=exp_close.hour, minute=exp_close.minute, tzinfo=IST
+                    )
                     t_days = max(0.05, (exp_dt - now_ist).total_seconds() / 86400.0)
                     t_years = t_days / 365.25
                     break
@@ -223,7 +229,7 @@ def vectorized_compute_gex(
 
     # Determine implied volatility in decimal (default 15% if 0)
     sigmas_arr = np.where(iv_arr > 0, np.clip(iv_arr / 100.0, 0.08, 2.5), 0.15)
-    r = 0.065
+    r = RISK_FREE_RATE
 
     # Compute vectorized Greeks for the entire chain
     greeks = vectorized_black_scholes_greeks(
@@ -347,7 +353,7 @@ def vectorized_black_scholes_prices(
     strikes: np.ndarray,
     dte: np.ndarray | float,
     sigmas: np.ndarray | float,
-    r: float = 0.065,
+    r: float = RISK_FREE_RATE,
     is_call: np.ndarray | bool = True,
 ) -> np.ndarray:
     """Compute vectorized European Black-Scholes option prices across arrays of contracts."""

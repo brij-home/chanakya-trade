@@ -112,10 +112,10 @@ def audit_trade_for_traps(
         vols = df_bars[col_v].astype(float).values
         avg_vol_20 = float(np.mean(vols[-20:-1])) if len(vols) > 20 else float(np.mean(vols))
         curr_vol = float(vols[-1])
-        rvol = curr_vol / max(1.0, avg_vol_20)
+        rvol = (curr_vol / avg_vol_20) if (avg_vol_20 > 0 and curr_vol > 0) else None
 
-        # If breakout setup attempted on dry volume (RVOL < 0.85x)
-        if rvol < 0.85:
+        # If breakout setup attempted on genuinely low positive volume (RVOL < 0.85x)
+        if rvol is not None and rvol < 0.85:
             trap_score += 35
             flags.append("DRY_VOLUME_BREAKOUT")
             evidence_points.append(
@@ -275,6 +275,34 @@ def audit_trade_for_traps(
                             action = "DEMOTE_TO_LIMIT_RETEST"
         except Exception as e_chain:
             logger.debug(f"[trap_invalidator] Non-fatal chain check error: {e_chain}")
+
+    # ── 5. Game-Theory Trapped Cohort & Crowding Check ──────────────
+    if df_bars is not None and len(df_bars) >= 12:
+        try:
+            from engine.game_theory_trap import analyze_game_theory_traps
+
+            gt = analyze_game_theory_traps(
+                symbol=clean_sym,
+                direction="BULLISH" if is_long else "BEARISH",
+                df_bars=df_bars,
+                spot=entry_price,
+            )
+            if gt.trap_detected:
+                trap_score += max(25, min(45, gt.trap_score)) if gt.trap_score >= 40 else 20
+                flags.extend(gt.flags[:3])
+                evidence_points.extend(gt.evidence[:2])
+                if gt.recommended_action == "HARD_VETO_TRAP":
+                    primary_trap_type = (
+                        primary_trap_type if primary_trap_type != "CLEAN" else "GAME_THEORY_TRAP"
+                    )
+                    severity = "CRITICAL_INVALIDATION"
+                    action = "HARD_VETO"
+                elif severity == "NONE":
+                    primary_trap_type = "GAME_THEORY_TRAP"
+                    severity = "MODERATE"
+                    action = "DEMOTE_TO_LIMIT_RETEST"
+        except Exception as e_gt:
+            logger.debug(f"[trap_invalidator] Non-fatal game-theory check skipped: {e_gt}")
 
     # Determine final verdict
     is_trap = (trap_score >= 40) or (severity in ("HIGH", "CRITICAL_INVALIDATION"))

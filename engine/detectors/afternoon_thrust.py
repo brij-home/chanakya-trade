@@ -170,19 +170,49 @@ def detect_afternoon_thrust(
     except Exception as e_mid:
         logger.debug(f"[AfternoonThrust] Midday coil computation note for {clean_sym}: {e_mid}")
 
-    # Volume & RVOL validation
-    rvol_val = rvol if (rvol and rvol > 0) else 1.2
+    # Volume & RVOL validation (no synthetic RVOL fabrication when telemetry is missing)
+    rvol_val: Optional[float] = float(rvol) if (rvol is not None and rvol > 0) else None
     if col_v in df_today.columns and len(df_today) >= 3:
         try:
-            vols = df_today[col_v].values
+            vols = df_today[col_v].astype(float).values
             cur_v = float(vols[-1])
             avg_v = float(np.mean(vols[:-1]))
-            if avg_v > 0:
-                rvol_val = max(rvol_val, round(cur_v / avg_v, 2))
+            if avg_v > 0 and cur_v > 0:
+                bar_rvol = round(cur_v / avg_v, 2)
+                rvol_val = max(rvol_val, bar_rvol) if rvol_val is not None else bar_rvol
         except Exception as e_suppressed:
             logger.debug(
                 f"[engine.detectors.afternoon_thrust] Non-fatal exception suppressed: {e_suppressed}"
             )
+    if rvol_val is None:
+        rvol_val = 0.0
+
+    # Shared FeatureBus + Choppiness Index telemetry
+    at_feats: dict[str, Any] = {}
+    has_at_fb = False
+    at_chop = None
+    at_slope_atr = 0.0
+    at_norm_roc = 0.0
+    if len(df_today) >= 15:
+        try:
+            from engine.feature_bus import compute_shared_features
+
+            res_fb_at = compute_shared_features(clean_sym, df_today)
+            if isinstance(res_fb_at, dict) and res_fb_at.get("status") == "AVAILABLE":
+                at_feats = res_fb_at
+                has_at_fb = True
+                at_chop = at_feats.get("chop_14")
+                at_slope_atr = float(at_feats.get("ema20_slope_atr") or 0.0)
+                at_norm_roc = float(at_feats.get("normalized_roc") or 0.0)
+        except Exception as e_fb_at:
+            logger.debug(f"[AfternoonThrust] FeatureBus check skipped for {clean_sym}: {e_fb_at}")
+
+    if has_at_fb and not is_tight_coil and at_chop is not None and float(at_chop) >= 61.8:
+        logger.debug(
+            f"[AfternoonThrust] Suppressed choppy afternoon setup on {clean_sym}: "
+            f"CHOP(14)={float(at_chop):.1f} >= 61.8 without tight midday coil."
+        )
+        return None
 
     # Recent candle momentum
     last_bar = df_today.iloc[-1]
@@ -225,6 +255,20 @@ def detect_afternoon_thrust(
             is_bull_thrust = False
 
     direction = "BULLISH" if is_bull_thrust else "BEARISH"
+
+    if has_at_fb:
+        if direction == "BULLISH" and at_slope_atr <= -0.15 and at_norm_roc <= -0.80:
+            logger.debug(
+                f"[AfternoonThrust] Suppressed counter-slope bullish thrust on {clean_sym}: "
+                f"slope={at_slope_atr:+.3f} ATR/bar, norm_roc={at_norm_roc:+.2f}"
+            )
+            return None
+        if direction == "BEARISH" and at_slope_atr >= 0.15 and at_norm_roc >= 0.80:
+            logger.debug(
+                f"[AfternoonThrust] Suppressed counter-slope bearish flush on {clean_sym}: "
+                f"slope={at_slope_atr:+.3f} ATR/bar, norm_roc={at_norm_roc:+.2f}"
+            )
+            return None
 
     # ── ROC Stalling Anti-Trap Filter ───────────────────────
     roc_metric = None
@@ -661,6 +705,10 @@ def detect_afternoon_thrust(
         "has_flow": has_flow,
         "obv_regime": obv_div,
         "dmi_triple_verdict": dmi_verdict,
+        "chop_14": round(float(at_chop), 2) if at_chop is not None else None,
+        "ema20_slope_atr": round(at_slope_atr, 4) if has_at_fb else None,
+        "normalized_roc": round(at_norm_roc, 4) if has_at_fb else None,
+        "feature_bus": dict(at_feats) if has_at_fb else {},
     }
 
     if has_opt and resolved_opt:

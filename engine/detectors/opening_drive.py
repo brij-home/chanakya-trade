@@ -119,14 +119,39 @@ def detect_opening_drive(
     if len(df_today) == 0:
         df_today = df_5m
 
-    # ── Multi-Bar Opening Ignition (Bars 0 to 3) ──────────────────
-    # Check if Bar 0 is textbook Open == Low/High, OR if Bar 1/2 ignites after an uncrossing base
-    if rvol is not None:
-        rvol_val = float(rvol)
-    elif is_index:
-        rvol_val = 1.0
-    else:
-        rvol_val = 1.8
+    # Compute real bar RVOL when missing instead of synthesizing 1.8x
+    rvol_val: Optional[float] = float(rvol) if (rvol is not None and rvol > 0) else None
+    if rvol_val is None and df_today is not None and len(df_today) >= 2:
+        _vcol = (
+            "volume"
+            if "volume" in df_today.columns
+            else ("Volume" if "Volume" in df_today.columns else None)
+        )
+        if _vcol:
+            _v_s = df_today[_vcol].astype(float)
+            _avg_prior = float(_v_s.iloc[:-1].mean()) if len(_v_s) > 1 else 0.0
+            _cur_v = float(_v_s.iloc[-1])
+            if _avg_prior > 0 and _cur_v > 0:
+                rvol_val = round(_cur_v / _avg_prior, 2)
+
+    od_feats: dict[str, Any] = {}
+    has_od_fb = False
+    od_chop = None
+    od_slope_atr = 0.0
+    od_norm_roc = 0.0
+    if df_5m is not None and len(df_5m) >= 15:
+        try:
+            from engine.feature_bus import compute_shared_features
+
+            res_fb_od = compute_shared_features(clean_sym, df_5m)
+            if isinstance(res_fb_od, dict) and res_fb_od.get("status") == "AVAILABLE":
+                od_feats = res_fb_od
+                has_od_fb = True
+                od_chop = od_feats.get("chop_14")
+                od_slope_atr = float(od_feats.get("ema20_slope_atr") or 0.0)
+                od_norm_roc = float(od_feats.get("normalized_roc") or 0.0)
+        except Exception as e_fb_od:
+            logger.debug(f"[OpeningDrive] FeatureBus check skipped for {clean_sym}: {e_fb_od}")
 
     matched_bar_idx = -1
     is_bull_drive = False
@@ -236,6 +261,19 @@ def detect_opening_drive(
         return None
     if is_bear_drive and ltp > bar_open:
         return None
+    if has_od_fb:
+        if is_bull_drive and od_slope_atr <= -0.18 and od_norm_roc <= -0.90:
+            logger.info(
+                f"[OpeningDrive] Suppressed counter-slope bullish drive on {clean_sym}: "
+                f"slope={od_slope_atr:+.3f} ATR/bar, norm_roc={od_norm_roc:+.2f}"
+            )
+            return None
+        if is_bear_drive and od_slope_atr >= 0.18 and od_norm_roc >= 0.90:
+            logger.info(
+                f"[OpeningDrive] Suppressed counter-slope bearish drive on {clean_sym}: "
+                f"slope={od_slope_atr:+.3f} ATR/bar, norm_roc={od_norm_roc:+.2f}"
+            )
+            return None
 
     # VWAP Strict Alignment Guard:
     # A true opening impulse MUST hold on the correct side of session VWAP.
@@ -453,7 +491,11 @@ def detect_opening_drive(
             logger.debug(f"[OpeningDrive] Sector alignment check bypassed for {clean_sym}: {e_sec}")
 
     direction = "BULLISH" if is_bull_drive else "BEARISH"
-    vol_desc = "Locomotives Aligned" if is_index else f"RVOL {rvol_val:.1f}x"
+    vol_desc = (
+        "Locomotives Aligned"
+        if is_index
+        else (f"RVOL {rvol_val:.1f}x" if rvol_val is not None else "Opening Impulse")
+    )
 
     # ── Minimum Stop-Loss Distance Floor (1.2x ATR / 20.5 pts) ───────────
     # Prevents Brownian noise micro-whipsaws on tight 1st 5-minute bar openings.
@@ -758,6 +800,10 @@ def detect_opening_drive(
         "has_flow": has_flow,
         "avwap_confluence": avwap_confluence,
         "obv_regime": obv_div,
+        "chop_14": round(float(od_chop), 2) if od_chop is not None else None,
+        "ema20_slope_atr": round(od_slope_atr, 4) if has_od_fb else None,
+        "normalized_roc": round(od_norm_roc, 4) if has_od_fb else None,
+        "feature_bus": dict(od_feats) if has_od_fb else {},
     }
 
     try:
@@ -784,7 +830,7 @@ def detect_opening_drive(
     except Exception as e_pb:
         logger.debug(f"[OpeningDrive] Pullback level resolver error for {clean_sym}: {e_pb}")
 
-    if rvol_val >= 1.5:
+    if rvol_val is not None and rvol_val >= 1.5:
         metrics_dict["decoupler_status"] = "VERIFIED_DECOUPLER"
 
     if has_opt and resolved_opt:

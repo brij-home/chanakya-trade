@@ -205,20 +205,20 @@ def coordinate_fractal_entry(
     prev_h = float(prev_bar[h_col])
     prev_l = float(prev_bar[l_col])
 
-    # Volume check on last bar (compared to prior baseline excluding current bar)
-    v_series = (
-        df_ltf[v_col].astype(float)
-        if v_col in df_ltf.columns
-        else pd.Series(1000.0, index=df_ltf.index)
-    )
-    prior_v = v_series.iloc[:-1] if len(v_series) > 1 else v_series
-    avg_vol = (
-        float(prior_v.rolling(20, min_periods=2).mean().iloc[-1])
-        if len(prior_v) >= 2
-        else float(prior_v.mean())
-    )
-    last_vol = float(v_series.iloc[-1])
-    rvol = last_vol / max(1.0, avg_vol)
+    # Volume check on last bar (fail-closed: never fabricate synthetic 1000.0 volume)
+    has_real_volume = v_col in df_ltf.columns and float(df_ltf[v_col].astype(float).sum()) > 0
+    if has_real_volume:
+        v_series = df_ltf[v_col].astype(float)
+        prior_v = v_series.iloc[:-1] if len(v_series) > 1 else v_series
+        avg_vol = (
+            float(prior_v.rolling(20, min_periods=2).mean().iloc[-1])
+            if len(prior_v) >= 2
+            else float(prior_v.mean())
+        )
+        last_vol = float(v_series.iloc[-1])
+        rvol = (last_vol / avg_vol) if avg_vol > 0 else 0.0
+    else:
+        rvol = 0.0
 
     if is_bullish:
         # Bullish displacement: Bull bar closing above prior bar high with strong body
@@ -251,8 +251,42 @@ def coordinate_fractal_entry(
 
     # Dynamic Hybrid Entry Formulation
     is_confirmed = has_micro_choch or has_micro_sweep
+    if not is_confirmed:
+        # No confirmed sweep or micro-CHoCH: stay UNCONFIRMED_STALK anchored cleanly at zone midpoint
+        initial_risk = max(0.5, abs(zone_top - zone_bottom))
+        stalk_sl = (
+            min(stop_loss, zone_bottom - 0.2 * initial_risk)
+            if is_bullish
+            else max(stop_loss, zone_top + 0.2 * initial_risk)
+        )
+        stalk_risk = max(0.5, abs(zone_mid - stalk_sl))
+        stalk_rr = abs(htf_target - zone_mid) / stalk_risk
+        return FractalExecutionBlueprint(
+            symbol=clean_sym,
+            direction=direction.upper(),
+            is_confirmed=False,
+            entry_type="UNCONFIRMED_STALK",
+            entry_price=zone_mid,
+            stop_loss=stalk_sl,
+            target_1=zone_mid + 2.0 * stalk_risk if is_bullish else zone_mid - 2.0 * stalk_risk,
+            target_2=zone_mid + 4.0 * stalk_risk if is_bullish else zone_mid - 4.0 * stalk_risk,
+            target_runner=htf_target,
+            risk_reward_ratio=stalk_rr,
+            micro_risk_pts=stalk_risk,
+            macro_reward_pts=max(1.0, abs(htf_target - zone_mid)),
+            has_micro_sweep=False,
+            has_micro_choch=False,
+            micro_sweep_level=micro_sweep_level,
+            displacement_bar_range=0.0,
+            summary="No LTF micro-sweep or micro-CHoCH confirmed; holding UNCONFIRMED_STALK at HTF zone midpoint.",
+        )
+
+    if not has_micro_choch:
+        impulse_high = float(recent_bars[h_col].max())
+        impulse_low = float(recent_bars[l_col].min())
+
     if is_bullish:
-        if rvol >= 2.0 and (last_body / last_range) >= 0.65:
+        if has_real_volume and rvol >= 2.0 and (last_body / last_range) >= 0.65:
             # Fast Impulse Mode: Consequent Encroachment (50% of displacement bar)
             entry_type = "LIMIT_FVG_50"
             entry_price = last_l + 0.50 * last_range
@@ -262,7 +296,7 @@ def coordinate_fractal_entry(
             impulse_span = max(0.5, impulse_high - impulse_low)
             entry_price = impulse_high - (0.618 * impulse_span)
     else:
-        if rvol >= 2.0 and (last_body / last_range) >= 0.65:
+        if has_real_volume and rvol >= 2.0 and (last_body / last_range) >= 0.65:
             entry_type = "LIMIT_FVG_50"
             entry_price = last_h - 0.50 * last_range
         else:

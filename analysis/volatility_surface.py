@@ -1,14 +1,12 @@
 """
 analysis/volatility_surface.py
 ──────────────────────────────
-IV Smile and Term Structure analysis.
+Chain IV Smile & Term-Structure Analytics / CLI Visualizer.
 
-IV Smile: IV across strikes for a given expiry (the skew).
-Term Structure: ATM IV across expiries (contango/backwardation).
-
-Usage:
-    iv-smile NIFTY
-    iv-term NIFTY
+Architecture Note (Vol Surface Boundary):
+  - `analysis/vol_surface.py`: Hagan SABR (2002) parametric smile calibration & mispricing detector.
+  - `engine/iv_surface.py`: Constant-tenor 30D/7D IV, Yang-Zhang RV20, 25D skew & VRP envelope SSOT.
+  - `analysis/volatility_surface.py` (this module): Live chain smile/term-structure computation & tables.
 """
 
 from __future__ import annotations

@@ -79,14 +79,22 @@ BANKEX_LOT_SIZE: int = 30
 
 #: Default operational focus mode during live trading sessions.
 #: 'FNO_ONLY': Strict domestic F&O discovery; preserve existing-exposure monitoring.
-#: 'FNO_PRIORITY': Legacy session-level prioritization (not a strict scope).
+#: 'FNO_PRIORITY': Prioritize NSE/BSE F&O while keeping cash/multi-asset discovery active.
 #: 'BALANCED': Standard multi-asset operation across all segments.
-SESSION_FOCUS_MODE: str = "FNO_ONLY"
+SESSION_FOCUS_MODE: str = "FNO_PRIORITY"
 
 # ── Alert & Analysis TTLs ─────────────────────────────────────────────────────
 
 #: Default analysis cache TTL in seconds (15 minutes)
 ANALYSIS_CACHE_TTL_SECONDS: int = 900
+
+# ── Interest Rate & Macro Valuation Benchmarks (SSOT) ─────────────────────────
+
+#: Canonical RBI risk-free rate in decimal form (6.50% repo / 91-day T-bill baseline)
+RISK_FREE_RATE: float = 0.065
+
+#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF)
+RBI_GSEC_YIELD_10Y_PCT: float = 7.0
 
 #: Alert dedup/cooldown window in seconds
 ALERT_DEDUP_TTL_SECONDS: int = 90

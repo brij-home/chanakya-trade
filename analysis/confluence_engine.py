@@ -1,19 +1,12 @@
 """
 analysis/confluence_engine.py
 ─────────────────────────────
-Institutional Multi-Factor Structural Confluence Engine.
+Institutional Multi-Factor Structural Confluence Engine (Price-Level Cluster Finder).
 
-Unifies disconnected structural, volume, and derivative levels into verified
-high-probability Institutional Confluence Clusters:
-  1. SMC Unmitigated Order Blocks (Demand & Supply) & Fair Value Gaps (FVG)
-  2. Volume Profile Virgin POCs (VPOC), High Volume Nodes (HVN), VAH/VAL boundaries
-  3. Event-Driven Anchored VWAP (Swing Low/High, Catalyst, Session Open)
-  4. Flanking Options Open Interest (OI) Writing Walls (Call & Put Walls, Max Pain)
-  5. Fibonacci Optimal Trade Entry (OTE: 61.8%–78.6% Retracement)
-
-Enforces the institutional invariant:
-  - Bull run entries must be anchored near verified DEMAND CLUSTERS.
-  - Bear run entries must be anchored near verified SUPPLY CLUSTERS.
+Architecture Boundary:
+  - `analysis/confluence_engine.py` (this module): Locates structural price zones (`ConfluenceCluster`)
+    by clustering SMC Order Blocks/FVGs, VPOC/VAH/VAL, Anchored VWAPs, OI Walls, and Fib OTE.
+  - `engine/confluence_engine.py`: Computes the 0-100 Directional Trade Qualification Score (`evaluate_confluence`).
 """
 
 from __future__ import annotations

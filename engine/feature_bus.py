@@ -28,12 +28,12 @@ _FEATURE_CACHE_LOCK = threading.Lock()
 _FEATURE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _MAX_FEATURE_CACHE = 1024
 
-# Representative free-float constituent weight priors (read-only predictor context, never order sizing)
+# Representative free-float constituent weight priors (SSOT across feature_bus, market_internals, index_contagion)
 INDEX_CONSTITUENT_WEIGHTS: dict[str, dict[str, float]] = {
     "NIFTY": {
         "HDFCBANK": 0.125,
-        "ICICIBANK": 0.085,
         "RELIANCE": 0.088,
+        "ICICIBANK": 0.085,
         "INFY": 0.058,
         "BHARTIARTL": 0.044,
         "LT": 0.042,
@@ -44,25 +44,43 @@ INDEX_CONSTITUENT_WEIGHTS: dict[str, dict[str, float]] = {
     },
     "BANKNIFTY": {
         "HDFCBANK": 0.285,
-        "ICICIBANK": 0.245,
-        "SBIN": 0.110,
-        "KOTAKBANK": 0.095,
+        "ICICIBANK": 0.240,
+        "SBIN": 0.105,
         "AXISBANK": 0.095,
+        "KOTAKBANK": 0.090,
         "INDUSINDBK": 0.045,
     },
     "MIDCPNIFTY": {
-        "MAXHEALTH": 0.218,
-        "PERSISTENT": 0.212,
-        "COFORGE": 0.196,
-        "DIXON": 0.190,
-        "FEDERALBNK": 0.184,
+        "PERSISTENT": 0.078,
+        "FEDERALBNK": 0.069,
+        "DIXON": 0.064,
+        "POLYCAB": 0.061,
+        "COFORGE": 0.058,
+        "AUBANK": 0.055,
+        "HDFCAMC": 0.052,
+        "ASHOKLEY": 0.049,
+        "MAXHEALTH": 0.047,
+        "CONCOR": 0.044,
     },
     "SENSEX": {
-        "HDFCBANK": 0.292,
-        "RELIANCE": 0.250,
-        "ICICIBANK": 0.199,
-        "INFY": 0.152,
-        "TCS": 0.107,
+        "HDFCBANK": 0.148,
+        "RELIANCE": 0.122,
+        "ICICIBANK": 0.105,
+        "INFY": 0.072,
+        "TCS": 0.052,
+        "LT": 0.049,
+        "BHARTIARTL": 0.045,
+        "SBIN": 0.039,
+        "AXISBANK": 0.038,
+        "KOTAKBANK": 0.032,
+    },
+    "FINNIFTY": {
+        "HDFCBANK": 0.280,
+        "ICICIBANK": 0.220,
+        "BAJFINANCE": 0.095,
+        "SBIN": 0.075,
+        "AXISBANK": 0.070,
+        "KOTAKBANK": 0.065,
     },
 }
 
@@ -150,11 +168,51 @@ def compute_shared_features(
     rs = float(gain.iloc[-1]) / max(float(loss.iloc[-1]), 1e-9)
     rsi_14 = 100.0 - (100.0 / (1.0 + rs))
 
-    # Session VWAP approximation across available intraday bars
+    # Session VWAP approximation across available intraday bars (preserving existing contract)
     tp = (high + low + close) / 3.0
     cum_vol = float(vol.sum())
     vwap = float((tp * vol).sum() / cum_vol) if cum_vol > 0 else float(tp.mean())
     vwap_dist_atr = (last_close - vwap) / atr_14
+
+    # Latest-session causal VWAP slope (3 bars, ATR-normalized; skipped in first 15m of session)
+    if isinstance(df_intraday.index, pd.DatetimeIndex) and len(df_intraday) >= 2:
+        last_sess_d = df_intraday.index[-1].date()
+        sess_mask = df_intraday.index.date == last_sess_d
+        sess_tp = tp[sess_mask]
+        sess_vol = vol[sess_mask]
+    else:
+        sess_tp = tp
+        sess_vol = vol
+    session_bar_count = int(len(sess_tp))
+    vwap_slope_atr = 0.0
+    if session_bar_count >= 4:
+        if float(sess_vol.sum()) > 0:
+            cum_sv = sess_vol.cumsum().replace(0.0, float("nan"))
+            sess_vwap_s = ((sess_tp * sess_vol).cumsum() / cum_sv).bfill()
+        else:
+            cum_sn = pd.Series(range(1, session_bar_count + 1), index=sess_tp.index, dtype=float)
+            sess_vwap_s = sess_tp.cumsum() / cum_sn
+        if not pd.isna(sess_vwap_s.iloc[-1]) and not pd.isna(sess_vwap_s.iloc[-4]):
+            vwap_slope_atr = (float(sess_vwap_s.iloc[-1]) - float(sess_vwap_s.iloc[-4])) / atr_14
+
+    # Symmetric 3-bar EMA-20 slope, 3-bar ATR impulse, and ATR-normalized ROC derivatives
+    ema20_slope_atr = (float(ema_20_s.iloc[-1]) - float(ema_20_s.iloc[-4])) / atr_14
+    move_3b_signed_atr = (last_close - float(close.iloc[-4])) / atr_14
+    move_3b_atr = abs(move_3b_signed_atr)
+    c_prev3 = float(close.iloc[-4])
+    roc_3bar = ((last_close - c_prev3) / c_prev3) * 100.0 if c_prev3 > 0 else 0.0
+
+    from analysis.technical import choppiness_index, normalized_roc, roc_acceleration
+
+    atr_clean_s = atr_series.bfill().clip(lower=1e-6)
+    norm_roc_val = float(normalized_roc(close, atr_clean_s, period=12).iloc[-1])
+    roc_acc_val = float(roc_acceleration(close, period=12).iloc[-1])
+    chop_s = choppiness_index(df_intraday, period=14)
+    chop_val = (
+        round(float(chop_s.iloc[-1]), 2)
+        if chop_s is not None and len(chop_s) > 0 and not pd.isna(chop_s.iloc[-1])
+        else None
+    )
 
     # Bollinger-Keltner Squeeze & NR7 Compression
     bb_mid = close.rolling(20, min_periods=10).mean()
@@ -169,9 +227,15 @@ def compute_shared_features(
         and float(bb_upper.iloc[-1]) < float(kc_upper.iloc[-1])
         and float(bb_lower.iloc[-1]) > float(kc_lower.iloc[-1])
     )
-    bb_width_pct = (
-        float((bb_upper.iloc[-1] - bb_lower.iloc[-1]) / max(float(bb_mid.iloc[-1]), 1e-6)) * 100.0
-        if not pd.isna(bb_upper.iloc[-1])
+    bb_width_s = ((bb_upper - bb_lower) / bb_mid.clip(lower=1e-6)) * 100.0
+    bb_width_pct = float(bb_width_s.iloc[-1]) if not pd.isna(bb_width_s.iloc[-1]) else 0.0
+    bb_width_slope_pct = (
+        float(bb_width_s.iloc[-1] - bb_width_s.iloc[-4])
+        if (
+            len(bb_width_s) >= 4
+            and not pd.isna(bb_width_s.iloc[-1])
+            and not pd.isna(bb_width_s.iloc[-4])
+        )
         else 0.0
     )
 
@@ -183,15 +247,35 @@ def compute_shared_features(
     vol_ma20 = float(vol.rolling(20, min_periods=5).mean().iloc[-1])
     vol_ratio = (float(vol.iloc[-1]) / vol_ma20) if vol_ma20 > 0 else 0.0
 
+    # Time-of-Day Normalized RVOL (TOD-RVOL): compares latest bar against prior sessions'
+    # same (hour, minute) volume baseline when multi-day intraday timestamps exist.
+    tod_rvol = vol_ratio
+    if hasattr(df_intraday.index, "time") and hasattr(df_intraday.index, "date") and len(vol) >= 2:
+        try:
+            cur_ts = df_intraday.index[-1]
+            cur_date = cur_ts.date()
+            cur_time = cur_ts.time()
+            same_tod = vol[
+                (df_intraday.index.time == cur_time) & (df_intraday.index.date < cur_date)
+            ]
+            same_tod_pos = same_tod[same_tod > 0]
+            if len(same_tod_pos) >= 1:
+                tod_base = float(same_tod_pos.median())
+                if tod_base > 0:
+                    tod_rvol = float(vol.iloc[-1]) / tod_base
+        except Exception:
+            tod_rvol = vol_ratio
+    eff_vol_ratio = max(vol_ratio, tod_rvol)
+
     # Universal STALK -> PRIMED -> IGNITED -> EXTENDED timing hint
     ema_dist_atr = abs(last_close - ema_20) / atr_14
     if ema_dist_atr > 1.75:
         pre_breakout_stage = "EXTENDED"
-    elif (squeeze_on or nr7) and ema_dist_atr <= 0.60 and vol_ratio < 1.3:
+    elif (squeeze_on or nr7) and ema_dist_atr <= 0.60 and eff_vol_ratio < 1.3:
         pre_breakout_stage = "STALK"
-    elif (squeeze_on or nr7 or ema_dist_atr <= 0.45) and vol_ratio >= 1.15:
+    elif (squeeze_on or nr7 or ema_dist_atr <= 0.45) and eff_vol_ratio >= 1.15:
         pre_breakout_stage = "PRIMED"
-    elif vol_ratio >= 1.50 and ema_dist_atr <= 1.35:
+    elif eff_vol_ratio >= 1.50 and ema_dist_atr <= 1.35:
         pre_breakout_stage = "IGNITED"
     else:
         pre_breakout_stage = "STALK" if ema_dist_atr <= 0.80 else "NEUTRAL"
@@ -208,13 +292,110 @@ def compute_shared_features(
         "natr_pct": round(natr_pct, 4),
         "vwap": round(vwap, 4),
         "vwap_dist_atr": round(vwap_dist_atr, 3),
+        "vwap_slope_atr": round(vwap_slope_atr, 3),
+        "ema20_slope_atr": round(ema20_slope_atr, 3),
+        "move_3b_atr": round(move_3b_atr, 3),
+        "move_3b_signed_atr": round(move_3b_signed_atr, 3),
+        "roc_3bar": round(roc_3bar, 4),
+        "normalized_roc": round(norm_roc_val, 3),
+        "roc_acceleration": round(roc_acc_val, 3),
+        "chop_14": chop_val,
         "bb_width_pct": round(bb_width_pct, 4),
+        "bb_width_slope_pct": round(bb_width_slope_pct, 4),
         "kc_squeeze_on": squeeze_on,
         "nr7": nr7,
         "vol_ratio": round(vol_ratio, 3),
+        "tod_rvol": round(tod_rvol, 3),
         "ema20_dist_atr": round(ema_dist_atr, 3),
+        "session_bar_count": session_bar_count,
         "pre_breakout_stage": pre_breakout_stage,
+        "amt_day_type": None,
+        "amt_poc": 0.0,
+        "amt_vah": 0.0,
+        "amt_val": 0.0,
+        "amt_poc_migration": "NONE",
+        "amt_poor_high": False,
+        "amt_poor_low": False,
+        "amt_80pct_rule": None,
+        "amt_opening_type": None,
     }
+    try:
+        if (
+            df_intraday is not None
+            and len(df_intraday) >= 12
+            and "volume" in df_intraday.columns
+            and float(df_intraday["volume"].sum()) > 0
+        ):
+            from analysis.auction_market_profile import (
+                analyze_market_profile,
+                classify_opening_auction_type,
+                evaluate_dalton_80_percent_rule,
+            )
+            from analysis.volume_profile import compute_volume_profile
+
+            def _unpack_vp(vp_res: Any) -> tuple[float, float, float]:
+                if isinstance(vp_res, (tuple, list)) and len(vp_res) >= 3:
+                    return (
+                        float(vp_res[0] or 0.0),
+                        float(vp_res[1] or 0.0),
+                        float(vp_res[2] or 0.0),
+                    )
+                if isinstance(vp_res, dict):
+                    return (
+                        float(vp_res.get("poc_price") or vp_res.get("poc") or 0.0),
+                        float(vp_res.get("vah_price") or vp_res.get("vah") or 0.0),
+                        float(vp_res.get("val_price") or vp_res.get("val") or 0.0),
+                    )
+                return (
+                    float(getattr(vp_res, "poc_price", 0.0) or getattr(vp_res, "poc", 0.0) or 0.0),
+                    float(getattr(vp_res, "vah_price", 0.0) or getattr(vp_res, "vah", 0.0) or 0.0),
+                    float(getattr(vp_res, "val_price", 0.0) or getattr(vp_res, "val", 0.0) or 0.0),
+                )
+
+            amt = analyze_market_profile(df_intraday, symbol=clean)
+            poc_val, vah_val, val_val = _unpack_vp(compute_volume_profile(df_intraday))
+
+            poc_mig = "NONE"
+            rule80_sig = None
+            if len(df_intraday) >= 24:
+                mid = len(df_intraday) // 2
+                prior_poc, prior_vah, prior_val = _unpack_vp(
+                    compute_volume_profile(df_intraday.iloc[:mid])
+                )
+                if prior_poc > 0 and poc_val > 0:
+                    if poc_val > prior_poc * 1.001:
+                        poc_mig = "UP"
+                    elif poc_val < prior_poc * 0.999:
+                        poc_mig = "DOWN"
+                if prior_vah > prior_val > 0:
+                    r80 = evaluate_dalton_80_percent_rule(
+                        df_intraday.iloc[mid:], prior_vah, prior_val, prior_poc
+                    )
+                    if isinstance(r80, dict):
+                        rule80_sig = r80.get("setup_type") or r80.get("direction")
+
+            open_info = classify_opening_auction_type(
+                df_intraday.iloc[: min(6, len(df_intraday))],
+                pdh=float(norm["high"].iloc[0]),
+                pdl=float(norm["low"].iloc[0]),
+                pdc=float(norm["close"].iloc[0]),
+                vah=vah_val,
+                val=val_val,
+            )
+
+            features["amt_day_type"] = getattr(amt, "day_type", None)
+            features["amt_poc"] = round(poc_val, 2)
+            features["amt_vah"] = round(vah_val, 2)
+            features["amt_val"] = round(val_val, 2)
+            features["amt_poc_migration"] = poc_mig
+            features["amt_poor_high"] = bool(getattr(amt, "has_poor_high", False))
+            features["amt_poor_low"] = bool(getattr(amt, "has_poor_low", False))
+            features["amt_80pct_rule"] = rule80_sig
+            features["amt_opening_type"] = (
+                open_info.get("opening_type") if isinstance(open_info, dict) else None
+            )
+    except Exception as _e_amt:
+        logger.debug(f"[feature_bus] AMT wiring skipped for {clean}: {_e_amt}")
 
     with _FEATURE_CACHE_LOCK:
         while len(_FEATURE_CACHE) >= _MAX_FEATURE_CACHE:
@@ -306,6 +487,44 @@ def compute_constituent_lead_lag(
         "bullish_vwap_weight_pct": round(bull_pct, 1),
         "bearish_vwap_weight_pct": round(bear_pct, 1),
         "lead_bias": bias,
+    }
+
+
+def evaluate_index_constituent_confluence(
+    index_symbol: str,
+    direction: str,
+    quotes_map: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Evaluate whether index heavyweight constituents lead or oppose a directional thesis."""
+    ll = compute_constituent_lead_lag(index_symbol, quotes_map=quotes_map)
+    if ll.get("status") != "AVAILABLE":
+        return {
+            **ll,
+            "aligned": False,
+            "strongly_aligned": False,
+            "opposed": False,
+        }
+
+    is_bull = str(direction or "BULLISH").upper() in ("BULLISH", "BUY", "LONG", "CE")
+    lb = ll.get("lead_bias", "NEUTRAL")
+    w_imp = float(ll.get("weighted_impulse_pct", 0.0) or 0.0)
+    bull_w = float(ll.get("bullish_vwap_weight_pct", 0.0) or 0.0)
+    bear_w = float(ll.get("bearish_vwap_weight_pct", 0.0) or 0.0)
+
+    if is_bull:
+        aligned = lb == "BULLISH_LEAD" or (w_imp >= 0.20 and bull_w >= 60.0)
+        strongly_aligned = lb == "BULLISH_LEAD" and w_imp >= 0.35 and bull_w >= 65.0
+        opposed = lb == "BEARISH_LEAD" and w_imp <= -0.30 and bear_w >= 65.0
+    else:
+        aligned = lb == "BEARISH_LEAD" or (w_imp <= -0.20 and bear_w >= 60.0)
+        strongly_aligned = lb == "BEARISH_LEAD" and w_imp <= -0.35 and bear_w >= 65.0
+        opposed = lb == "BULLISH_LEAD" and w_imp >= 0.30 and bull_w >= 65.0
+
+    return {
+        **ll,
+        "aligned": aligned,
+        "strongly_aligned": strongly_aligned,
+        "opposed": opposed,
     }
 
 

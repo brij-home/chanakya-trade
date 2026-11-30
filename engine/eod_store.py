@@ -93,23 +93,10 @@ def _get_connection() -> sqlite3.Connection:
 
 
 def _clean_eod_symbol(symbol: str) -> str:
-    """
-    Canonical symbol normalizer for SQLite EOD store.
-    Uniformly strips broker/exchange prefixes (NSE:, BSE:, MCX:, NFO:, BFO:, CDS:, CRYPTO:)
-    and data provider suffixes (.NS, .BO, .EX) while preserving alphanumeric uppercase ticker.
-    """
-    if not symbol:
-        return ""
-    s = str(symbol).strip().upper()
-    for pfx in ("NSE:", "BSE:", "MCX:", "NFO:", "BFO:", "CDS:", "CRYPTO:"):
-        if s.startswith(pfx):
-            s = s[len(pfx) :]
-            break
-    if s.endswith(".NS") or s.endswith(".BO"):
-        s = s[:-3]
-    if s.startswith("^"):
-        s = s[1:]
-    return s.strip()
+    """Canonical symbol normalizer for SQLite EOD store delegating to market.instruments."""
+    from market.instruments import strip_exchange_prefix
+
+    return strip_exchange_prefix(symbol)
 
 
 def reset_store_connections() -> None:

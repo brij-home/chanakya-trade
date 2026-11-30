@@ -137,6 +137,23 @@ def _find_next_structural_target(
     return t1, t2, runner, t1_rationale
 
 
+def _resolve_true_ltf_bars(
+    clean_sym: str, df: pd.DataFrame, is_intraday: bool
+) -> Optional[pd.DataFrame]:
+    """Resolve true intraday LTF bars for fractal entry; never alias daily HTF as LTF."""
+    if is_intraday:
+        return df
+    try:
+        from engine.market_matrix import get_market_matrix
+
+        ram_ltf = get_market_matrix().get_candles_df(clean_sym, timeframe="5m", limit=30)
+        if ram_ltf is not None and len(ram_ltf) >= 5:
+            return ram_ltf
+    except (ImportError, AttributeError, ValueError, TypeError) as exc_ltf:
+        logger.debug(f"[smc_orderblock_retest] RAM LTF fetch skipped: {exc_ltf}")
+    return None
+
+
 def detect_smc_orderblock_retest(
     symbol: str,
     df: Optional[pd.DataFrame] = None,
@@ -405,18 +422,20 @@ def detect_smc_orderblock_retest(
             variant="bull",
         )
 
-        # Coordinate lower-timeframe fractal entry and 3-tier scale-out plan
+        # Coordinate lower-timeframe fractal entry (true LTF bars only; never alias daily HTF as LTF)
         fractal_dict = {}
         scale_out_plan = {}
         try:
             from engine.fractal_entry_coordinator import coordinate_fractal_entry
+
+            ltf_bars = _resolve_true_ltf_bars(clean_sym, df, is_intraday)
 
             fractal_bp = coordinate_fractal_entry(
                 symbol=clean_sym,
                 direction="BULLISH",
                 htf_zone=(ob.top, ob.bottom),
                 htf_target=t1,
-                df_ltf=df,
+                df_ltf=ltf_bars,
                 ltp=ltp,
             )
             fractal_dict = fractal_bp.to_dict()
@@ -727,7 +746,7 @@ def detect_smc_orderblock_retest(
                 direction="BEARISH",
                 htf_zone=(ob.top, ob.bottom),
                 htf_target=t1,
-                df_ltf=df,
+                df_ltf=_resolve_true_ltf_bars(clean_sym, df, is_intraday),
                 ltp=ltp,
             )
             fractal_dict = fractal_bp.to_dict()

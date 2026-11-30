@@ -891,10 +891,12 @@ def register_default_detectors() -> None:
     from engine.detectors.order_flow import OrderFlowDivergenceDetector
     from engine.detectors.order_book_thrust import OrderBookThrustDetector
     from engine.detectors.gamma_unpin_squeezer import GammaUnpinSqueezerDetector
+    from engine.detectors.darvas_box import DarvasBoxDetector
 
     detector_registry.register(OrderFlowDivergenceDetector())
     detector_registry.register(OrderBookThrustDetector())
     detector_registry.register(GammaUnpinSqueezerDetector())
+    detector_registry.register(DarvasBoxDetector())
 
 
 # Auto-populate default institutional detectors into registry

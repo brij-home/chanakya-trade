@@ -1880,7 +1880,10 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                 from engine.risk_limits import get_pnl_tracker
 
                 _daily_pnl = get_pnl_tracker().get_daily_pnl(account_id=_account, mode="EXECUTE")
-            except Exception:
+            except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc_pnl:
+                logger.warning(
+                    f"[order_lifecycle] Daily PnL tracker unavailable for {_account}: {exc_pnl}"
+                )
                 _daily_pnl = None
 
         except Exception as _ctx_exc:
@@ -2616,7 +2619,10 @@ def modify_order_intent(
         charges = {}
         try:
             charges = json.loads(d.get("charges_json") or "{}")
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError) as exc_chg:
+            logger.warning(
+                f"[order_lifecycle] Corrupt charges_json for order {order_id}: {exc_chg}"
+            )
             charges = {}
         if new_trigger_price is not None:
             charges["trigger_price"] = float(new_trigger_price)
@@ -2710,7 +2716,10 @@ def modify_order_intent(
         charges = {}
         try:
             charges = json.loads(d.get("charges_json") or "{}")
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError) as exc_chg:
+            logger.warning(
+                f"[order_lifecycle] Corrupt charges_json for order {order_id}: {exc_chg}"
+            )
             charges = {}
         if new_trigger_price is not None:
             charges["trigger_price"] = float(new_trigger_price)
@@ -2959,7 +2968,7 @@ def record_execution_fill(
                     t1 = datetime.fromisoformat(str(ex_time).replace("Z", "+00:00"))
                     t2 = datetime.fromisoformat(str(fill_time_str).replace("Z", "+00:00"))
                     time_matches = abs((t1 - t2).total_seconds()) < 1.0
-                except Exception:
+                except (ValueError, TypeError):
                     time_matches = ex_time == fill_time_str
 
                 immutable_facts_match = (
@@ -3715,7 +3724,10 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
 
                 dt_fill = dt_fill.replace(tzinfo=IST).astimezone(timezone.utc)
             fill_time_str = dt_fill.isoformat()
-        except Exception:
+        except (ValueError, TypeError) as exc_ts:
+            logger.debug(
+                f"[order_lifecycle] Trade fill timestamp fallback for {raw_ts!r}: {exc_ts}"
+            )
             fill_time_str = datetime.now(timezone.utc).isoformat()
     else:
         fill_time_str = datetime.now(timezone.utc).isoformat()

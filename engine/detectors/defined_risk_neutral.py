@@ -48,7 +48,11 @@ def detect_defined_risk_neutral(
         return None
 
     # Filter out excessive panic volatility (Iron Condors need stable/contracting IV)
-    vix = float(ctx.vix) if ctx.vix and ctx.vix > 0 else 13.5
+    # Fail closed when live VIX is missing or non-positive (zero synthetic VIX fallback).
+    if ctx.vix is None or float(ctx.vix) <= 0:
+        logger.debug(f"[DefinedRiskNeutral] Skipped {symbol}: real India VIX unavailable.")
+        return None
+    vix = float(ctx.vix)
     if vix > 22.0:
         return None
 
@@ -65,6 +69,38 @@ def detect_defined_risk_neutral(
             f"ADX({adx_val:.1f}) >= 28.0 indicates active directional trend. Selling neutral credit spreads strictly vetoed."
         )
         return None
+
+    # 1b. FeatureBus squeeze & volatility-expansion protection: avoid selling condors into coiled breakouts
+    drn_feats: dict[str, Any] = {}
+    has_drn_fb = False
+    if candles is not None and len(candles) >= 15:
+        try:
+            from engine.feature_bus import compute_shared_features
+
+            res_fb = compute_shared_features(symbol, candles)
+            if isinstance(res_fb, dict) and res_fb.get("status") == "AVAILABLE":
+                drn_feats = res_fb
+                has_drn_fb = True
+        except Exception as e_fb:
+            logger.debug(f"[DefinedRiskNeutral] FeatureBus check skipped for {symbol}: {e_fb}")
+    if has_drn_fb:
+        fb_kc_squeeze = bool(drn_feats.get("kc_squeeze_on"))
+        fb_slope_atr = float(drn_feats.get("ema20_slope_atr") or 0.0)
+        fb_bb_slope = float(drn_feats.get("bb_width_slope_pct") or 0.0)
+        fb_norm_roc = float(drn_feats.get("normalized_roc") or 0.0)
+        if fb_kc_squeeze and fb_bb_slope > 0.0 and abs(fb_slope_atr) >= 0.10:
+            logger.info(
+                f"[DefinedRiskNeutral] Vetoed neutral spread for {symbol}: "
+                f"Active Keltner squeeze expanding (+{fb_bb_slope:.2f}% BB width) with directional EMA20 slope ({fb_slope_atr:+.3f} ATR/bar)."
+            )
+            return None
+        if fb_bb_slope >= 0.25 and abs(fb_norm_roc) >= 1.2:
+            logger.info(
+                f"[DefinedRiskNeutral] Vetoed neutral spread for {symbol}: "
+                f"Rapid BB expansion (+{fb_bb_slope:.2f}%) with momentum burst (norm_roc={fb_norm_roc:+.2f})."
+            )
+            return None
+
     is_low_adx = adx_val is not None and adx_val < 25.0
 
     # 2. Intraday price movement check (consolidating within narrow range)
@@ -76,7 +112,7 @@ def detect_defined_risk_neutral(
             f"Day change |{ctx.day_change_pct:.2f}%| > {max_neutral_chg:.2f}% indicates directional expansion."
         )
         return None
-    is_narrow_day = day_chg <= 0.85
+    is_narrow_day = day_chg <= (0.85 if getattr(ctx, "is_index", False) else 1.15)
 
     # 3. Open interest flanking walls check
     oi_walls_present = False
@@ -271,6 +307,43 @@ def detect_defined_risk_neutral(
     if not spread.legs or spread.max_profit <= 0 or spread.max_loss <= 0:
         return None
 
+    # 4-Leg Net-of-Cost Viability Gate (statutory charges + bid-ask slippage vs credit collected)
+    try:
+        from engine.charges import calculate_roundtrip_charges
+
+        gross_credit = abs(float(spread.net_debit_or_credit))
+        total_leg_fees = 0.0
+        total_leg_slippage = 0.0
+        for leg in spread.legs:
+            leg_prem = max(0.05, float(getattr(leg, "premium", 0.0) or 0.0))
+            leg_qty = max(1, int(getattr(leg, "quantity", lot_size) or lot_size or 1))
+            leg_side = "BUY" if str(getattr(leg, "side", "BUY")).upper() == "BUY" else "SELL"
+            _, _, rt_fee = calculate_roundtrip_charges(
+                entry_price=leg_prem,
+                exit_price=max(0.05, leg_prem * 0.5),
+                quantity=leg_qty,
+                segment="OPTIONS",
+                entry_side=leg_side,
+            )
+            total_leg_fees += float(rt_fee)
+            # Minimum 1 exchange tick (₹0.05) or 0.35% spread slippage per leg on options book
+            total_leg_slippage += max(0.05, leg_prem * 0.0035) * leg_qty
+
+        total_friction = total_leg_fees + total_leg_slippage
+        net_credit_after_cost = gross_credit - total_friction
+        if net_credit_after_cost <= 0 or (
+            gross_credit > 0 and (total_friction / gross_credit) > 0.35
+        ):
+            logger.info(
+                "[DefinedRiskNeutral] Rejected %s Iron Condor: 4-leg cost drag ₹%.0f exceeds 35%% of credit ₹%.0f.",
+                symbol,
+                total_friction,
+                gross_credit,
+            )
+            return None
+    except Exception as _e_cost_ic:
+        logger.debug("4-leg cost check skipped for %s: %s", symbol, _e_cost_ic)
+
     # Extract strikes for actionable blueprint
     put_legs = [l for l in spread.legs if l.option_type == "PE"]
     call_legs = [l for l in spread.legs if l.option_type == "CE"]
@@ -392,6 +465,17 @@ def detect_defined_risk_neutral(
             "dmi_triple_verdict": dmi_status,
             "avwap_confluence": avwap_status,
             "vsa_signal": vsa_status,
+            "ema20_slope_atr": round(float(drn_feats["ema20_slope_atr"]), 4)
+            if has_drn_fb and drn_feats.get("ema20_slope_atr") is not None
+            else None,
+            "normalized_roc": round(float(drn_feats["normalized_roc"]), 4)
+            if has_drn_fb and drn_feats.get("normalized_roc") is not None
+            else None,
+            "bb_width_slope_pct": round(float(drn_feats["bb_width_slope_pct"]), 4)
+            if has_drn_fb and drn_feats.get("bb_width_slope_pct") is not None
+            else None,
+            "kc_squeeze_on": bool(drn_feats.get("kc_squeeze_on")) if has_drn_fb else None,
+            "feature_bus": dict(drn_feats) if has_drn_fb else {},
             "hedged_spread": spread_dict,
         },
         actionable_plan={

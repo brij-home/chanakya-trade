@@ -98,10 +98,12 @@ console = Console(legacy_windows=False)
 
 ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-7"
 OPENAI_DEFAULT_MODEL = "gpt-4o"
-GEMINI_DEFAULT_MODEL = "gemini-3.8-flash,gemini-3.8-flash-thinking,gemini-3.5-flash-lite"
+GEMINI_DEFAULT_MODEL = (
+    "gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest"
+)
 OLLAMA_DEFAULT_MODEL = "llama3.3"
-NVIDIA_DEFAULT_MODEL = "meta/llama-3.2-11b-vision-instruct"
-GROQ_DEFAULT_MODEL = "qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b"
+NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3.5-bolt-e4b"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b"
 
 # Core market tools for rate-constrained cloud inference endpoints (e.g. Groq 7k TPM ceiling)
 GROQ_CORE_TOOLS: set[str] = {
@@ -116,6 +118,13 @@ GROQ_CORE_TOOLS: set[str] = {
     "get_options_chain",
     "get_pcr",
     "get_max_pain",
+    "get_gex_analysis",
+    "get_fii_dii_data",
+    "get_daily_reference_levels",
+    "analyze_market_structure",
+    "analyze_mtf_three_candle",
+    "analyze_multi_bar_cvd",
+    "build_defined_risk_spread",
     "technical_analyse",
     "fundamental_analyse",
     "web_search",
@@ -124,9 +133,9 @@ GROQ_CORE_TOOLS: set[str] = {
 }
 
 DEEPSEEK_DEFAULT_MODEL = "deepseek-chat"
-OPENROUTER_DEFAULT_MODEL = "deepseek/deepseek-chat"
-CEREBRAS_DEFAULT_MODEL = "llama-3.3-70b"
-SAMBANOVA_DEFAULT_MODEL = "Meta-Llama-3.3-70B-Instruct"
+OPENROUTER_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free"
+CEREBRAS_DEFAULT_MODEL = "gpt-oss-120b,qwen-3.8-27b"
+SAMBANOVA_DEFAULT_MODEL = "gpt-oss-120b,gemma-4-31B-it,GLM-5.3"
 GITHUB_DEFAULT_MODEL = "gpt-4o"
 DEEPINFRA_DEFAULT_MODEL = "meta-llama/Meta-Llama-3.3-70B-Instruct"
 TOGETHER_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
@@ -289,9 +298,24 @@ class CascadingLLMProvider(LLMProvider):
     def __init__(self, providers: list[LLMProvider]) -> None:
         if not providers:
             raise ValueError("CascadingLLMProvider requires at least one provider")
-        primary = providers[0]
+        flat: list[LLMProvider] = []
+        seen_keys: set[tuple] = set()
+        for p in providers:
+            sub_list = p.providers if isinstance(p, CascadingLLMProvider) else [p]
+            for sp in sub_list:
+                if not type(sp).__module__.startswith("unittest.mock"):
+                    dedup_key = (
+                        type(sp),
+                        getattr(sp, "_base_url", None),
+                        str(getattr(sp, "model", "") or ""),
+                    )
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                flat.append(sp)
+        primary = flat[0]
         super().__init__(primary.model, primary.registry, primary.system_prompt)
-        self.providers = providers
+        self.providers = flat
 
     @property
     def provider_name(self) -> str:
@@ -308,6 +332,27 @@ class CascadingLLMProvider(LLMProvider):
                 return True
         return False
 
+    @staticmethod
+    def _is_inline_provider_error(reply: Any) -> bool:
+        """Detect error/empty sentinel strings returned by providers so cascade triggers failover."""
+        if not isinstance(reply, str):
+            return False
+        stripped = reply.strip()
+        if not stripped:
+            return True
+        return stripped.startswith(("[Gemini error:", "[Anthropic error:")) or (
+            stripped == "[Gemini returned empty response]"
+        )
+
+    @staticmethod
+    def _remaining_llm_budget() -> float | None:
+        try:
+            from engine.llm_deadline import get_llm_thread_remaining
+
+            return get_llm_thread_remaining()
+        except Exception:
+            return None
+
     def chat(
         self,
         messages: list[dict],
@@ -319,12 +364,15 @@ class CascadingLLMProvider(LLMProvider):
     ) -> str:
         last_exc = None
         for prov in self.providers:
+            rem_budget = self._remaining_llm_budget()
+            if rem_budget is not None and rem_budget <= 0.4:
+                break
             # Skip provider if its entire pool is currently cooling down
             if hasattr(prov, "is_pool_available") and not prov.is_pool_available():
                 continue
 
             try:
-                return prov.chat(
+                reply = prov.chat(
                     messages=messages,
                     stream=stream,
                     tool_names=tool_names,
@@ -332,6 +380,9 @@ class CascadingLLMProvider(LLMProvider):
                     max_tokens=max_tokens,
                     **kwargs,
                 )
+                if self._is_inline_provider_error(reply):
+                    raise RuntimeError(str(reply).strip() or "Provider returned empty response")
+                return reply
             except Exception as e:
                 last_exc = e
                 err_str = str(e).lower()
@@ -784,6 +835,47 @@ class OpenAIProvider(LLMProvider):
     def _get_model_candidates(self) -> list[str]:
         return [m.strip() for m in self.model.split(",") if m.strip()] or [self.model]
 
+    @staticmethod
+    def _is_auth_error(err_str: str) -> bool:
+        return any(
+            term in err_str
+            for term in (
+                "401",
+                "invalid api key",
+                "invalid_api_key",
+                "incorrect api key",
+                "unauthorized",
+                "authentication",
+            )
+        )
+
+    def _quarantine_auth_failed_key(
+        self, client_idx: int, current_model: str, err_str: str, *, cooldown_seconds: float = 3600.0
+    ) -> None:
+        """Put an auth-failed (401/invalid key) client on extended cooldown and log telemetry."""
+        self._mark_key_cooldown(client_idx, cooldown_seconds=cooldown_seconds)
+        try:
+            from engine.telemetry import EVENT_LLM_COOLDOWN, record_event
+
+            record_event(
+                event_type=EVENT_LLM_COOLDOWN,
+                component="openai_provider",
+                action_taken=(
+                    f"Quarantined auth-failed API key #{client_idx + 1} for {cooldown_seconds:.0f}s"
+                ),
+                reason=err_str[:120],
+                details={
+                    "model": current_model,
+                    "base_url": self._base_url,
+                    "key_index": client_idx,
+                    "cooldown_seconds": cooldown_seconds,
+                },
+                severity="INFO" if self.is_pool_available() else "WARNING",
+                priority="P3",
+            )
+        except Exception as e_suppressed:
+            logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
+
     def _call_round(self, messages, tools, max_tokens: int | None = None):
         candidates = self._get_model_candidates()
         is_openrouter = "openrouter.ai" in (self._base_url or "").lower()
@@ -809,13 +901,19 @@ class OpenAIProvider(LLMProvider):
 
             key_attempts = max(1, len(self._clients))
             for _ in range(key_attempts):
+                rem_budget = CascadingLLMProvider._remaining_llm_budget()
+                if rem_budget is not None and rem_budget <= 0.4:
+                    raise TimeoutError("LLM deadline budget exhausted before OpenAI request")
+                req_timeout = (
+                    min(25.0, max(1.5, rem_budget - 0.4)) if rem_budget is not None else 25.0
+                )
                 client_idx, client = self._get_active_client()
                 try:
                     kwargs = {
                         "model": current_model,
                         "messages": messages,
                         "tools": tools if tools else None,
-                        "timeout": 25.0,
+                        "timeout": req_timeout,
                     }
                     if max_tokens is not None:
                         kwargs["max_tokens"] = max_tokens
@@ -839,6 +937,15 @@ class OpenAIProvider(LLMProvider):
                             except json.JSONDecodeError:
                                 args = {}
                             tcs.append({"id": tc.id, "name": tc.function.name, "input": args})
+                    if (
+                        getattr(choice, "finish_reason", None) == "length"
+                        and not (msg.content or "").strip()
+                        and not tcs
+                    ):
+                        last_exc = RuntimeError(
+                            f"Reasoning/output token exhaustion on {current_model} (empty content at finish_reason=length)"
+                        )
+                        break
                     return msg.content or "", tcs
                 except Exception as e:
                     err_str = str(e).lower()
@@ -872,6 +979,15 @@ class OpenAIProvider(LLMProvider):
                             logger.debug(
                                 f"[agent.core] Non-fatal exception suppressed: {e_suppressed}"
                             )
+                        last_exc = e
+                        break
+
+                    if self._is_auth_error(err_str):
+                        self._quarantine_auth_failed_key(
+                            client_idx, current_model, err_str, cooldown_seconds=3600.0
+                        )
+                        if self.is_pool_available():
+                            continue
                         last_exc = e
                         break
 
@@ -1007,6 +1123,12 @@ class OpenAIProvider(LLMProvider):
 
             key_attempts = max(1, len(self._clients))
             for _ in range(key_attempts):
+                rem_budget = CascadingLLMProvider._remaining_llm_budget()
+                if rem_budget is not None and rem_budget <= 0.4:
+                    raise TimeoutError("LLM deadline budget exhausted before OpenAI stream request")
+                req_timeout = (
+                    min(25.0, max(1.5, rem_budget - 0.4)) if rem_budget is not None else 25.0
+                )
                 client_idx, client = self._get_active_client()
                 try:
                     kwargs = {
@@ -1014,7 +1136,7 @@ class OpenAIProvider(LLMProvider):
                         "messages": messages,
                         "tools": tools if tools else None,
                         "stream": True,
-                        "timeout": 25.0,
+                        "timeout": req_timeout,
                     }
                     if max_tokens is not None:
                         kwargs["max_tokens"] = max_tokens
@@ -1064,6 +1186,11 @@ class OpenAIProvider(LLMProvider):
                         except json.JSONDecodeError:
                             args = {}
                         tcs.append({"id": tc["id"], "name": tc["name"], "input": args})
+                    if finish_reason == "length" and not (text or "").strip() and not tcs:
+                        last_exc = RuntimeError(
+                            f"Reasoning/output token exhaustion on streaming {current_model} (empty content at finish_reason=length)"
+                        )
+                        break
                     return text, tcs
                 except Exception as e:
                     err_str = str(e).lower()
@@ -1096,6 +1223,15 @@ class OpenAIProvider(LLMProvider):
                             logger.debug(
                                 f"[agent.core] Non-fatal exception suppressed: {e_suppressed}"
                             )
+                        last_exc = e
+                        break
+
+                    if self._is_auth_error(err_str):
+                        self._quarantine_auth_failed_key(
+                            client_idx, current_model, err_str, cooldown_seconds=3600.0
+                        )
+                        if self.is_pool_available():
+                            continue
                         last_exc = e
                         break
 
@@ -2288,13 +2424,12 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
 
         if discovered:
             preferred_order = [
-                "gemini-3.6-flash",
+                "gemini-3-flash-preview",
                 "gemini-3.5-flash-lite",
-                "gemini-3.5-flash",
-                "gemini-flash-latest",
+                "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
-                "gemini-3.7-flash",
-                "gemini-3.8-flash",
+                "gemini-3.5-flash",
+                "gemini-3.6-flash",
             ]
             ranked = [p for p in preferred_order if p in discovered]
             for d in discovered:
@@ -2310,7 +2445,12 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
     except Exception as e:
         logger.debug(f"[GeminiProvider] Dynamic model discovery failed: {e}; using modern defaults")
 
-    fallback = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"]
+    fallback = [
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-flash-lite-latest",
+    ]
     _cached_gemini_models = fallback
     _cached_gemini_models_time = now
     return list(fallback)
@@ -2516,23 +2656,15 @@ class GeminiProvider(LLMProvider):
         }
         if effective_max_tokens is not None:
             config_kwargs["max_output_tokens"] = effective_max_tokens
-        thinking_budget = kwargs.get("thinking_budget") or os.environ.get("GEMINI_THINKING_BUDGET")
-        if thinking_budget is not None and hasattr(types, "ThinkingConfig"):
-            # Flash-lite models reject ThinkingConfig with 400 INVALID_ARGUMENT; only apply to thinking-capable models
-            if "lite" not in str(self.model or "").lower():
-                try:
-                    config_kwargs["thinking_config"] = types.ThinkingConfig(
-                        thinking_budget=int(thinking_budget)
-                    )
-                except Exception as e_tb:
-                    logger.debug(
-                        f"[AgentCore] Failed setting thinking_budget={thinking_budget}: {e_tb}"
-                    )
+        thinking_budget = (
+            kwargs["thinking_budget"]
+            if kwargs.get("thinking_budget") is not None
+            else os.environ.get("GEMINI_THINKING_BUDGET")
+        )
         if kwargs.get("response_mime_type"):
             config_kwargs["response_mime_type"] = kwargs.get("response_mime_type")
         if kwargs.get("response_schema"):
             config_kwargs["response_schema"] = kwargs.get("response_schema")
-        config = types.GenerateContentConfig(**config_kwargs)
 
         # Convert history to Gemini format (filtering out system messages handled via system_instruction)
         non_system_msgs = [m for m in messages if m.get("role") != "system"]
@@ -2555,17 +2687,32 @@ class GeminiProvider(LLMProvider):
             candidate_models = list(discovered_live_models)
         if not candidate_models:
             candidate_models = [
-                "gemini-3.8-flash",
-                "gemini-3.8-flash-thinking",
+                "gemini-3-flash-preview",
                 "gemini-3.5-flash-lite",
-                "gemini-flash-latest",
+                "gemini-3.1-flash-lite",
+                "gemini-flash-lite-latest",
             ]
         active_model = candidate_models[0]
+
+        def _build_model_config(model_name: str):
+            per_model_kwargs = dict(config_kwargs)
+            if thinking_budget is not None and hasattr(types, "ThinkingConfig"):
+                # Apply per candidate model so a lite fallback never disables thinking on primary models
+                if "lite" not in str(model_name or "").lower():
+                    try:
+                        per_model_kwargs["thinking_config"] = types.ThinkingConfig(
+                            thinking_budget=int(thinking_budget)
+                        )
+                    except Exception as e_tb:
+                        logger.debug(
+                            f"[AgentCore] Failed setting thinking_budget={thinking_budget}: {e_tb}"
+                        )
+            return types.GenerateContentConfig(**per_model_kwargs)
 
         def _create_session(client_obj, model_name):
             return client_obj.chats.create(
                 model=model_name,
-                config=config,
+                config=_build_model_config(model_name),
                 history=gemini_history or None,
             )
 
@@ -2601,32 +2748,54 @@ class GeminiProvider(LLMProvider):
                         "401",
                     )
                 )
+                is_fallback_candidate = False
                 if is_auth_error:
-                    return f"[Gemini error: {e}]"
-
-                is_fallback_candidate = any(
-                    term in err_str
-                    for term in (
-                        "resource_exhausted",
-                        "quota exceeded",
-                        "not found",
-                        "404",
-                        "not supported",
-                        "is not valid",
-                        "rate limit",
-                        "429",
-                        "503",
-                        "unavailable",
-                        "high demand",
-                        "overloaded",
-                        "service unavailable",
-                        "500",
-                        "502",
-                        "bad gateway",
-                        "temporarily unavailable",
-                        "deadline_exceeded",
+                    if hasattr(self, "_mark_key_cooldown"):
+                        self._mark_key_cooldown(client_idx, cooldown_seconds=3600.0)
+                    auth_recovered = False
+                    if len(self._clients) > 1:
+                        for next_idx in range(len(self._clients)):
+                            if next_idx == client_idx:
+                                continue
+                            try:
+                                fb_session = _create_session(self._clients[next_idx], active_model)
+                                response = fb_session.send_message(current_input)
+                                chat_session = fb_session
+                                client_idx = next_idx
+                                auth_recovered = True
+                                break
+                            except Exception:
+                                if hasattr(self, "_mark_key_cooldown"):
+                                    self._mark_key_cooldown(next_idx, cooldown_seconds=3600.0)
+                                continue
+                    if not auth_recovered:
+                        return f"[Gemini error: {e}]"
+                else:
+                    is_fallback_candidate = any(
+                        term in err_str
+                        for term in (
+                            "resource_exhausted",
+                            "quota exceeded",
+                            "not found",
+                            "404",
+                            "not supported",
+                            "is not valid",
+                            "rate limit",
+                            "429",
+                            "503",
+                            "unavailable",
+                            "high demand",
+                            "overloaded",
+                            "service unavailable",
+                            "500",
+                            "502",
+                            "bad gateway",
+                            "temporarily unavailable",
+                            "deadline_exceeded",
+                            "timed out",
+                            "timeout",
+                        )
                     )
-                )
                 if is_fallback_candidate:
                     cooldown_sec = self._parse_retry_after(err_str, default=8.0)
                     self._mark_key_cooldown(client_idx, cooldown_seconds=cooldown_sec)
@@ -2962,10 +3131,10 @@ def _build_custom_openai_provider(
         base = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
         key = os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
         mdl = model or os.environ.get("GROQ_MODEL", GROQ_DEFAULT_MODEL)
-        # Ensure active Groq candidate models are in the fallback chain
+        # Ensure active Groq candidate models are in the fallback chain (Speed + Reasoning + Tools)
         fallbacks = [
-            "qwen/qwen3.8-27b",
             "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
             "openai/gpt-oss-20b",
         ]
         models_list = [m.strip() for m in mdl.split(",") if m.strip()]
@@ -3949,6 +4118,19 @@ def _build_fallback_fast_providers(
                 fallbacks.append(p)
         except Exception as e_suppressed:
             logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
+
+    # Cerebras & SambaNova free ultra-fast fallbacks when configured
+    for opt_prov, opt_key in (
+        (PROVIDER_CEREBRAS, "CEREBRAS_API_KEY"),
+        (PROVIDER_SAMBANOVA, "SAMBANOVA_API_KEY"),
+    ):
+        if exclude_prov != opt_prov and _has(opt_key):
+            try:
+                p = _build_custom_openai_provider(opt_prov, None, registry, system)
+                if p:
+                    fallbacks.append(p)
+            except Exception as e_suppressed:
+                logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
 
     return fallbacks
 

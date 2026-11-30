@@ -179,6 +179,19 @@ class UnifiedFlattradeRateGate:
 
         start = time.time()
         deadline = start + timeout
+        try:
+            from market.fyers_rate_gate import get_thread_rate_deadline
+
+            tls_dl = get_thread_rate_deadline()
+            if tls_dl is not None:
+                rem_tls = float(tls_dl) - time.monotonic()
+                if rem_tls <= 0.0:
+                    with self._lock:
+                        self._total_timeouts += 1
+                    return False
+                deadline = min(deadline, start + rem_tls)
+        except Exception as e_dl:
+            logger.debug(f"[FlattradeRateGate] Thread deadline check skipped: {e_dl}")
 
         event = threading.Event()
         tie_breaker = next(self._counter)

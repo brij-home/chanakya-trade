@@ -33,19 +33,11 @@ from rich.panel import Panel
 
 console = Console()
 
-RISK_FREE_RATE = 0.065  # 6.5% RBI repo rate
-
-
-# ── Black-Scholes Premium ────────────────────────────────────
-
-
-def _std_norm_cdf(x: float) -> float:
-    """Standard normal cumulative distribution function using fast C-level math.erf.
-
-    Identical to scipy.stats.norm.cdf(x) to 15 decimal places without requiring
-    the heavy scipy.stats package initialization overhead.
-    """
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+from config.constants import RISK_FREE_RATE  # 6.5% RBI repo rate SSOT
+from market.option_pricing_kernel import (
+    black_scholes_greeks_raw,
+    solve_implied_vol_spot,
+)
 
 
 def bs_premium(
@@ -56,50 +48,26 @@ def bs_premium(
     option_type: str,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes option premium.
-
-    Args:
-        spot: current underlying price
-        strike: option strike price
-        dte: days to expiry (0 = expiry day)
-        iv: implied volatility as decimal (e.g., 0.20 for 20%)
-        option_type: "CE" or "PE"
-        rate: risk-free rate
-
-    Returns:
-        Option premium (always >= 0).
-    """
+    """Compute Black-Scholes option premium delegating to canonical pricing kernel."""
+    is_call = option_type.upper() == "CE"
     if dte <= 0:
-        # At expiry: intrinsic value only
-        if option_type.upper() == "CE":
-            return max(0.0, spot - strike)
-        return max(0.0, strike - spot)
-
+        return max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.0
-
     try:
-        T = dte / 365.0
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * math.sqrt(T))
-        d2 = d1 - iv * math.sqrt(T)
-
-        if option_type.upper() == "CE":
-            return max(
-                0.0, spot * _std_norm_cdf(d1) - strike * math.exp(-rate * T) * _std_norm_cdf(d2)
-            )
-        else:
-            return max(
-                0.0, strike * math.exp(-rate * T) * _std_norm_cdf(-d2) - spot * _std_norm_cdf(-d1)
-            )
+        return black_scholes_greeks_raw(
+            spot,
+            strike,
+            float(dte) / 365.0,
+            iv,
+            rate=rate,
+            option_type=option_type,
+            min_t=1e-6,
+            min_sigma=None,
+        )["price"]
     except Exception:
-        # Fallback: intrinsic + rough time value
-        if option_type.upper() == "CE":
-            intrinsic = max(0.0, spot - strike)
-        else:
-            intrinsic = max(0.0, strike - spot)
-        time_value = spot * iv * math.sqrt(dte / 365.0) * 0.4
-        return intrinsic + time_value
+        intrinsic = max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
+        return intrinsic + spot * iv * math.sqrt(dte / 365.0) * 0.4
 
 
 def vectorized_bs_premium_grid(
@@ -134,45 +102,21 @@ def bs_iv(
     max_iter: int = 25,
     tolerance: float = 1e-4,
 ) -> Optional[float]:
-    """
-    Invert Black-Scholes formula using hybrid Newton-Raphson / bisection solver
-    to find implied volatility (as decimal, e.g. 0.165 for 16.5%).
-    Returns None if price is below intrinsic value or inputs are invalid.
-    """
-    if price <= 0.05 or spot <= 0 or strike <= 0 or dte <= 0:
-        return None
+    """Invert Black-Scholes formula delegating to canonical pricing kernel."""
+    return solve_implied_vol_spot(
+        price,
+        spot,
+        strike,
+        float(dte),
+        option_type=option_type,
+        risk_free_rate=rate,
+        max_iter=max_iter,
+        tol=tolerance,
+    )
 
-    opt = option_type.upper().strip()
-    intrinsic = max(0.0, (spot - strike) if opt == "CE" else (strike - spot))
-    if price < intrinsic * 0.995:
-        return None
 
-    sigma = 0.20
-    low = 0.005
-    high = 4.0
-
-    for _ in range(max_iter):
-        p = bs_premium(spot, strike, dte, sigma, opt, rate=rate)
-        diff = p - price
-        if abs(diff) < tolerance:
-            return round(sigma, 4)
-
-        v = bs_vega(spot, strike, dte, sigma, rate=rate)
-        if v > 1e-4:
-            new_sigma = sigma - diff / v
-            if low < new_sigma < high:
-                sigma = new_sigma
-                continue
-
-        if diff > 0:
-            high = sigma
-        else:
-            low = sigma
-        sigma = 0.5 * (low + high)
-        if abs(high - low) < tolerance:
-            return round(sigma, 4)
-
-    return round(sigma, 4) if (0.01 <= sigma <= 3.5) else None
+def _eff_dte(dte: int | float) -> float:
+    return 5.0 if dte < 0 else (0.5 if dte == 0 else float(dte))
 
 
 def bs_delta(
@@ -183,39 +127,28 @@ def bs_delta(
     option_type: str,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes option delta.
-
-    Returns:
-        float: Delta from 0.0 to 1.0 for CE, -1.0 to 0.0 for PE.
-    """
+    """Compute Black-Scholes option delta delegating to canonical pricing kernel."""
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.5 if option_type.upper() == "CE" else -0.5
-
-    # For expired past test mock dates (dte < 0), default to a 5-day weekly baseline.
-    # For 0DTE session trading (dte == 0), use 0.5-day intraday time.
-    if dte < 0:
-        effective_dte = 5.0
-    elif dte == 0:
-        effective_dte = 0.5
-    else:
-        effective_dte = float(dte)
+    effective_dte = _eff_dte(dte)
     try:
-        T = max(1e-4, effective_dte / 365.0)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * math.sqrt(T))
-        if option_type.upper() == "CE":
-            return round(_std_norm_cdf(d1), 4)
-        else:
-            return round(_std_norm_cdf(d1) - 1.0, 4)
+        return round(
+            black_scholes_greeks_raw(
+                spot,
+                strike,
+                effective_dte / 365.0,
+                iv,
+                rate=rate,
+                option_type=option_type,
+                min_t=1e-4,
+                min_sigma=None,
+            )["delta"],
+            4,
+        )
     except Exception:
         moneyness = (spot - strike) / max(1.0, (spot * iv * math.sqrt(effective_dte / 365.0)))
         approx = 1.0 / (1.0 + math.exp(-1.7 * moneyness))
         return round(approx if option_type.upper() == "CE" else approx - 1.0, 4)
-
-
-def _std_norm_pdf(x: float) -> float:
-    """Standard normal probability density function (PDF)."""
-    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
 
 
 def bs_gamma(
@@ -225,20 +158,23 @@ def bs_gamma(
     iv: float,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes option gamma (rate of change of delta per 1 pt move in underlying).
-    Identical for calls and puts.
-    """
+    """Compute Black-Scholes option gamma delegating to canonical pricing kernel."""
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.0
-    effective_dte = 5.0 if dte < 0 else (0.5 if dte == 0 else float(dte))
     try:
-        T = max(1e-4, effective_dte / 365.0)
-        sqrt_T = math.sqrt(T)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * sqrt_T)
-        pdf_d1 = _std_norm_pdf(d1)
-        gamma = pdf_d1 / (spot * iv * sqrt_T)
-        return round(gamma, 6)
+        return round(
+            black_scholes_greeks_raw(
+                spot,
+                strike,
+                _eff_dte(dte) / 365.0,
+                iv,
+                rate=rate,
+                option_type="CE",
+                min_t=1e-4,
+                min_sigma=None,
+            )["gamma"],
+            6,
+        )
     except Exception:
         return 0.0
 
@@ -250,20 +186,23 @@ def bs_vega(
     iv: float,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes option vega (rupee price change per 1% change in IV).
-    Identical for calls and puts.
-    """
+    """Compute Black-Scholes option vega delegating to canonical pricing kernel."""
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.0
-    effective_dte = 5.0 if dte < 0 else (0.5 if dte == 0 else float(dte))
     try:
-        T = max(1e-4, effective_dte / 365.0)
-        sqrt_T = math.sqrt(T)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * sqrt_T)
-        pdf_d1 = _std_norm_pdf(d1)
-        vega_1pct = (spot * sqrt_T * pdf_d1) / 100.0
-        return round(vega_1pct, 4)
+        return round(
+            black_scholes_greeks_raw(
+                spot,
+                strike,
+                _eff_dte(dte) / 365.0,
+                iv,
+                rate=rate,
+                option_type="CE",
+                min_t=1e-4,
+                min_sigma=None,
+            )["vega"],
+            4,
+        )
     except Exception:
         return 0.0
 
@@ -276,27 +215,23 @@ def bs_theta(
     option_type: str,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes 1-day calendar theta decay (in rupee points per share per day).
-    Always negative for long options.
-    """
+    """Compute Black-Scholes 1-day calendar theta decay delegating to canonical kernel."""
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.0
-    effective_dte = 5.0 if dte < 0 else (0.5 if dte == 0 else float(dte))
     try:
-        T = max(1e-4, effective_dte / 365.0)
-        sqrt_T = math.sqrt(T)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * sqrt_T)
-        d2 = d1 - iv * sqrt_T
-        pdf_d1 = _std_norm_pdf(d1)
-        discount = math.exp(-rate * T)
-
-        term1 = -(spot * pdf_d1 * iv) / (2.0 * sqrt_T)
-        if option_type.upper() in ("CE", "CALL", "C"):
-            theta_annual = term1 - rate * strike * discount * _std_norm_cdf(d2)
-        else:
-            theta_annual = term1 + rate * strike * discount * _std_norm_cdf(-d2)
-        return round(theta_annual / 365.0, 4)
+        return round(
+            black_scholes_greeks_raw(
+                spot,
+                strike,
+                _eff_dte(dte) / 365.0,
+                iv,
+                rate=rate,
+                option_type=option_type,
+                min_t=1e-4,
+                min_sigma=None,
+            )["theta"],
+            4,
+        )
     except Exception:
         return 0.0
 
@@ -308,22 +243,23 @@ def bs_vanna(
     iv: float,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes Vanna: d(Delta)/d(IV) = d(Vega)/d(Spot).
-    Measures sensitivity of delta to a 1% shift in IV (or delta drift under IV crush).
-    For OTM call (d2 < 0): vanna > 0, so IV drop reduces delta towards 0.
-    """
+    """Compute Black-Scholes Vanna delegating to canonical pricing kernel."""
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.0
-    effective_dte = 5.0 if dte < 0 else (0.5 if dte == 0 else float(dte))
     try:
-        T = max(1e-4, effective_dte / 365.0)
-        sqrt_T = math.sqrt(T)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * sqrt_T)
-        d2 = d1 - iv * sqrt_T
-        pdf_d1 = _std_norm_pdf(d1)
-        vanna_1pct = -(pdf_d1 * d2) / (iv * 100.0)
-        return round(vanna_1pct, 6)
+        return round(
+            black_scholes_greeks_raw(
+                spot,
+                strike,
+                _eff_dte(dte) / 365.0,
+                iv,
+                rate=rate,
+                option_type="CE",
+                min_t=1e-4,
+                min_sigma=None,
+            )["vanna"],
+            6,
+        )
     except Exception:
         return 0.0
 
@@ -336,27 +272,23 @@ def bs_charm(
     option_type: str,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """
-    Compute Black-Scholes Charm (delta decay per day: d(Delta)/dt).
-    Measures how much delta bleeds each day toward 0 (for OTM) or 1.0 (for ITM) solely due to passage of time.
-    """
+    """Compute Black-Scholes Charm delegating to canonical pricing kernel."""
     if iv <= 0 or spot <= 0 or strike <= 0:
         return 0.0
-    effective_dte = 5.0 if dte < 0 else (0.5 if dte == 0 else float(dte))
     try:
-        T = max(1e-4, effective_dte / 365.0)
-        sqrt_T = math.sqrt(T)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * iv**2) * T) / (iv * sqrt_T)
-        d2 = d1 - iv * sqrt_T
-        pdf_d1 = _std_norm_pdf(d1)
-
-        is_call = option_type.upper() in ("CE", "CALL", "C")
-        drift_term = rate / (iv * sqrt_T)
-        if is_call:
-            charm_annual = pdf_d1 * (d2 / (2.0 * T) - drift_term)
-        else:
-            charm_annual = pdf_d1 * (d2 / (2.0 * T) + drift_term)
-        return round(charm_annual / 365.0, 6)
+        return round(
+            black_scholes_greeks_raw(
+                spot,
+                strike,
+                _eff_dte(dte) / 365.0,
+                iv,
+                rate=rate,
+                option_type=option_type,
+                min_t=1e-4,
+                min_sigma=None,
+            )["charm"],
+            6,
+        )
     except Exception:
         return 0.0
 

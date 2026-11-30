@@ -74,6 +74,7 @@ class InstitutionalCatalystReport:
     catalyst_badges: list[str] = field(default_factory=list)
     executive_summary: str = ""
     is_multibagger_catalyst_qualified: bool = False
+    data_status: str = "AVAILABLE"  # "AVAILABLE" | "UNAVAILABLE"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -364,6 +365,7 @@ def get_institutional_catalysts(
     clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
 
     # 1. Check Canonical Ledger for high-fidelity institutional audit
+    data_status = "AVAILABLE"
     if clean_sym in CANONICAL_INSTITUTIONAL_CATALYSTS:
         c = CANONICAL_INSTITUTIONAL_CATALYSTS[clean_sym]
         credit = c["credit"]
@@ -377,31 +379,33 @@ def get_institutional_catalysts(
         dii_qoq = c["dii_qoq"]
         comp_name = c["name"]
     else:
-        # 2. Dynamic evaluation based on provided or cached fundamentals
-        promoter_h = promoter_holding if promoter_holding is not None else 50.0
-        pledge_p = pledged_pct if pledged_pct is not None else 0.0
+        # 2. Honest dynamic evaluation based strictly on supplied fundamentals (never synthesize AA- ratings or holdings)
+        has_supplied = (
+            promoter_holding is not None
+            or institutional_holding is not None
+            or pledged_pct is not None
+        )
+        if not has_supplied:
+            data_status = "UNAVAILABLE"
+        promoter_h = float(promoter_holding) if promoter_holding is not None else 0.0
+        pledge_p = float(pledged_pct) if pledged_pct is not None else None
         promoter_qoq = 0.0
         pledge_red = 0.0
-        fii_h = (institutional_holding or 20.0) * 0.5
-        dii_h = (institutional_holding or 20.0) * 0.5
-        fii_qoq = 0.5 if (institutional_holding or 0) > 25.0 else 0.0
-        dii_qoq = 0.5 if (institutional_holding or 0) > 25.0 else 0.0
-        comp_name = clean_sym
-
-        # Default synthetic credit profile for unlisted canonicals
-        credit = CreditRatingProfile(
-            agency="CRISIL",
-            current_rating="CRISIL AA-",
-            previous_rating="CRISIL AA-",
-            outlook="STABLE",
-            is_upgrade=False,
-            rationale="Investment grade institutional profile.",
-            borrowing_cost_impact_bps=0,
-            mf_mandate_eligible=True,
+        fii_h = (float(institutional_holding) * 0.5) if institutional_holding is not None else 0.0
+        dii_h = (float(institutional_holding) * 0.5) if institutional_holding is not None else 0.0
+        fii_qoq = (
+            0.5 if (institutional_holding is not None and institutional_holding > 25.0) else 0.0
         )
+        dii_qoq = (
+            0.5 if (institutional_holding is not None and institutional_holding > 25.0) else 0.0
+        )
+        comp_name = clean_sym
+        credit = None
 
     # ── De-Pledging Status ──────────────────────────────────────────────
-    if pledge_p <= 0.05:
+    if pledge_p is None:
+        de_pledge_status = "UNAVAILABLE"
+    elif pledge_p <= 0.05:
         de_pledge_status = "ZERO_PLEDGE_CLEAN"
     elif pledge_red >= 15.0 or (pledge_p < 20.0 and pledge_red >= 10.0):
         de_pledge_status = "AGGRESSIVE_DEPLEDGING"
@@ -412,7 +416,9 @@ def get_institutional_catalysts(
 
     # ── Institutional Footprint Verdict ─────────────────────────────────
     combined_inst_delta = fii_qoq + dii_qoq
-    if combined_inst_delta >= 1.5:
+    if data_status == "UNAVAILABLE":
+        inst_footprint = "UNAVAILABLE"
+    elif combined_inst_delta >= 1.5:
         inst_footprint = "SMART_MONEY_ACCELERATION"
     elif fii_qoq >= 1.0:
         inst_footprint = "FII_EXPANSION"
@@ -424,7 +430,10 @@ def get_institutional_catalysts(
         inst_footprint = "STEADY_HOLDING"
 
     # ── Credit Status ───────────────────────────────────────────────────
-    if credit.is_upgrade:
+    if credit is None:
+        credit_status = "UNRATED"
+        credit_verdict = f"Credit rating unavailable for {clean_sym} (not in canonical ledger)."
+    elif credit.is_upgrade:
         credit_status = f"{credit.agency}_UPGRADED"
         credit_verdict = f"🏆 {credit.agency} UPGRADED to {credit.current_rating} ({credit.outlook} Outlook). Borrowing relief: {credit.borrowing_cost_impact_bps} bps."
     elif "AAA" in credit.current_rating:
@@ -440,23 +449,24 @@ def get_institutional_catalysts(
         credit_verdict = f"🟢 Investment Grade {credit.agency} {credit.current_rating}."
 
     # ── Composite Catalyst Score & Badges (0 to 100) ────────────────────
-    score = 50
+    score = 0 if data_status == "UNAVAILABLE" else 50
     badges: list[str] = []
 
     # 1. Credit Rating component (max +25 pts)
-    if credit.is_upgrade:
-        score += 25
-        badges.append(f"🏆 {credit.agency} Upgraded ({credit.current_rating})")
-    elif "AAA" in credit.current_rating:
-        score += 18
-        badges.append(f"👑 {credit.agency} AAA Pristine")
-    elif "AA" in credit.current_rating:
-        score += 14
-        badges.append(f"🏛️ {credit.agency} {credit.current_rating}")
+    if credit is not None:
+        if credit.is_upgrade:
+            score += 25
+            badges.append(f"🏆 {credit.agency} Upgraded ({credit.current_rating})")
+        elif "AAA" in credit.current_rating:
+            score += 18
+            badges.append(f"👑 {credit.agency} AAA Pristine")
+        elif "AA" in credit.current_rating:
+            score += 14
+            badges.append(f"🏛️ {credit.agency} {credit.current_rating}")
 
-    if credit.outlook == "POSITIVE":
-        score += 5
-        badges.append("📈 Positive Rating Outlook")
+        if credit.outlook == "POSITIVE":
+            score += 5
+            badges.append("📈 Positive Rating Outlook")
 
     # 2. De-Pledging component (max +25 pts / -35 pts penalty)
     if de_pledge_status == "ZERO_PLEDGE_CLEAN":
@@ -465,7 +475,7 @@ def get_institutional_catalysts(
     elif de_pledge_status == "AGGRESSIVE_DEPLEDGING":
         score += 22  # Massive multiple expansion catalyst!
         badges.append(f"⚡ De-Pledging Turnaround (-{pledge_red:.0f}%)")
-    elif de_pledge_status == "DANGEROUS_HIGH_PLEDGE":
+    elif de_pledge_status == "DANGEROUS_HIGH_PLEDGE" and pledge_p is not None:
         score -= 35
         badges.append(f"⚠️ High Pledge Hazard ({pledge_p:.1f}%)")
 
@@ -485,12 +495,20 @@ def get_institutional_catalysts(
         score += 18
         badges.append(f"🏦 DII Mutual Fund Buying (+{dii_qoq:.1f}%)")
 
-    score = max(5, min(99, score))
-    is_qualified = score >= 75 and de_pledge_status != "DANGEROUS_HIGH_PLEDGE"
+    if data_status == "UNAVAILABLE":
+        score = 0
+        badges.append("⚠️ Fundamentals Unavailable")
+    else:
+        score = max(5, min(99, score))
+    is_qualified = (
+        data_status == "AVAILABLE"
+        and score >= 75
+        and de_pledge_status not in ("DANGEROUS_HIGH_PLEDGE", "UNAVAILABLE")
+    )
 
     # Executive Summary
     summary_parts = []
-    if credit.is_upgrade:
+    if credit is not None and credit.is_upgrade:
         summary_parts.append(f"Credit Upgraded to {credit.current_rating}")
     if de_pledge_status in ("ZERO_PLEDGE_CLEAN", "AGGRESSIVE_DEPLEDGING"):
         summary_parts.append(
@@ -502,6 +520,8 @@ def get_institutional_catalysts(
         summary_parts.append(f"FII+DII +{combined_inst_delta:.1f}% QoQ")
     if promoter_qoq > 0.2:
         summary_parts.append(f"Promoter Buying +{promoter_qoq:.1f}%")
+    if data_status == "UNAVAILABLE":
+        summary_parts.append("No verified ownership/credit data available")
 
     exec_summary = f"{clean_sym}: Institutional Catalyst Score {score}/100. " + " | ".join(
         summary_parts
@@ -515,7 +535,7 @@ def get_institutional_catalysts(
         credit_catalyst_verdict=credit_verdict,
         promoter_holding_pct=promoter_h,
         promoter_qoq_change_pct=promoter_qoq,
-        pledged_pct=pledge_p,
+        pledged_pct=pledge_p if pledge_p is not None else 0.0,
         pledge_reduction_1y_pct=pledge_red,
         de_pledging_status=de_pledge_status,
         fii_holding_pct=fii_h,
@@ -527,4 +547,5 @@ def get_institutional_catalysts(
         catalyst_badges=badges,
         executive_summary=exec_summary,
         is_multibagger_catalyst_qualified=is_qualified,
+        data_status=data_status,
     )

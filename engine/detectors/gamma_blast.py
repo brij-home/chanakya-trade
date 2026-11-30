@@ -863,18 +863,32 @@ def detect_gamma_blast(
                 tp_dict = tp.as_dict()
             except Exception as e_tp:
                 logger.debug(
-                    "[GammaBlast CE] Dynamic trade plan failed, using conservative fallback: %s",
+                    "[GammaBlast CE] Dynamic trade plan failed, verifying live option quote: %s",
                     e_tp,
                 )
+                if not opt_ltp or opt_ltp <= 0.0:
+                    try:
+                        from market.quotes import get_ltp
+
+                        fetched = get_ltp(contract_sym)
+                        if fetched and fetched > 0:
+                            opt_ltp = float(fetched)
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[engine.detectors.gamma_blast] Quote fallback skipped: {e_suppressed}"
+                        )
+                if not opt_ltp or opt_ltp <= 0.0:
+                    logger.debug(
+                        f"[GammaBlast CE] Fail-closed skip {contract_sym}: no live option LTP available."
+                    )
+                    continue
                 tp_dict = None
                 opt_plan = None
                 mkt_status = {"status": "SESSION_CLOSED", "label": "🌙 SESSION CLOSED"}
-                target_premium = (
-                    round(opt_ltp * 1.25, 1) if opt_ltp > 0 else round(strike * 0.012, 1)
-                )
-                t2_premium = round(opt_ltp * 1.45, 1) if opt_ltp > 0 else round(strike * 0.020, 1)
-                t3_premium = round(opt_ltp * 1.75, 1) if opt_ltp > 0 else round(strike * 0.035, 1)
-                sl_premium = round(max(0.05, opt_ltp * 0.72), 1) if opt_ltp > 0 else 1.0
+                target_premium = round(opt_ltp * 1.25, 1)
+                t2_premium = round(opt_ltp * 1.45, 1)
+                t3_premium = round(opt_ltp * 1.75, 1)
+                sl_premium = round(max(0.05, opt_ltp * 0.72), 1)
                 rr_str = "1:1.7"
                 t1_pct_str = "+25%"
                 confidence = (
@@ -962,6 +976,15 @@ def detect_gamma_blast(
 
             clean_und = canonical_alert_symbol(underlying or "")
             vix_val = locals().get("india_vix") or locals().get("vix_val")
+            if not (vix_val and float(vix_val) > 0):
+                try:
+                    from engine.market_regime_gate import get_cached_regime
+
+                    _reg_gb = get_cached_regime()
+                    if _reg_gb and getattr(_reg_gb, "vix", None) and float(_reg_gb.vix) > 0:
+                        vix_val = float(_reg_gb.vix)
+                except Exception:
+                    vix_val = None
             vix_scale = (
                 max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
                 if vix_val and float(vix_val) > 0
@@ -1688,18 +1711,32 @@ def detect_gamma_blast(
                 tp_dict = tp.as_dict()
             except Exception as e_tp:
                 logger.debug(
-                    "[GammaBlast PE] Dynamic trade plan failed, using conservative fallback: %s",
+                    "[GammaBlast PE] Dynamic trade plan failed, verifying live option quote: %s",
                     e_tp,
                 )
+                if not opt_ltp or opt_ltp <= 0.0:
+                    try:
+                        from market.quotes import get_ltp
+
+                        fetched = get_ltp(contract_sym)
+                        if fetched and fetched > 0:
+                            opt_ltp = float(fetched)
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[engine.detectors.gamma_blast] Quote fallback skipped: {e_suppressed}"
+                        )
+                if not opt_ltp or opt_ltp <= 0.0:
+                    logger.debug(
+                        f"[GammaBlast PE] Fail-closed skip {contract_sym}: no live option LTP available."
+                    )
+                    continue
                 tp_dict = None
                 opt_plan = None
                 mkt_status = {"status": "SESSION_CLOSED", "label": "🌙 SESSION CLOSED"}
-                target_premium = (
-                    round(opt_ltp * 1.25, 1) if opt_ltp > 0 else round(strike * 0.012, 1)
-                )
-                t2_premium = round(opt_ltp * 1.45, 1) if opt_ltp > 0 else round(strike * 0.020, 1)
-                t3_premium = round(opt_ltp * 1.75, 1) if opt_ltp > 0 else round(strike * 0.035, 1)
-                sl_premium = round(max(0.05, opt_ltp * 0.72), 1) if opt_ltp > 0 else 1.0
+                target_premium = round(opt_ltp * 1.25, 1)
+                t2_premium = round(opt_ltp * 1.45, 1)
+                t3_premium = round(opt_ltp * 1.75, 1)
+                sl_premium = round(max(0.05, opt_ltp * 0.72), 1)
                 rr_str = "1:1.7"
                 t1_pct_str = "+25%"
                 confidence = (
@@ -1789,6 +1826,15 @@ def detect_gamma_blast(
 
             clean_und = canonical_alert_symbol(underlying or "")
             vix_val = locals().get("india_vix") or locals().get("vix_val")
+            if not (vix_val and float(vix_val) > 0):
+                try:
+                    from engine.market_regime_gate import get_cached_regime
+
+                    _reg_gb = get_cached_regime()
+                    if _reg_gb and getattr(_reg_gb, "vix", None) and float(_reg_gb.vix) > 0:
+                        vix_val = float(_reg_gb.vix)
+                except Exception:
+                    vix_val = None
             vix_scale = (
                 max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
                 if vix_val and float(vix_val) > 0

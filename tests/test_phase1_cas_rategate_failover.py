@@ -161,7 +161,18 @@ def test_options_chain_fails_over_to_flattrade_when_fyers_cb_tripped(monkeypatch
 
 
 def test_pretrade_bse_holiday_and_live_option_market_requires_depth(monkeypatch):
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
     from engine.pretrade import _gate_bid_ask_spread, _gate_market_session
+
+    _ist = ZoneInfo("Asia/Kolkata")
+
+    class _WeekdayMarketDatetime(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return _dt(2026, 12, 3, 10, 30, 0, tzinfo=tz or _ist)
+
+    monkeypatch.setattr("engine.pretrade.datetime", _WeekdayMarketDatetime)
 
     seen_exchanges = []
 

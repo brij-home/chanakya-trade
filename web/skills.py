@@ -319,6 +319,15 @@ async def skill_quotes_batch(req: BatchQuotesRequest):
                     "source": getattr(q, "source", "REST"),
                     "received_at": getattr(q, "received_at", None),
                 }
+                for cas_field in (
+                    "reference_price",
+                    "indicative_price",
+                    "imbalance",
+                    "mkt_imbalance",
+                ):
+                    cas_val = getattr(q, cas_field, None)
+                    if cas_val is not None:
+                        quote_entry[cas_field] = float(cas_val)
                 out[sym_clean] = quote_entry
                 out[k] = quote_entry
         return _ok(out)
@@ -757,10 +766,12 @@ async def skill_payoff(req: PayoffSimRequest):
 
         exp_payoff = payoff(payoff_legs, spot_range=(lo, hi), steps=60)
 
+        from config.constants import RISK_FREE_RATE
+
         eval_dte = max(0, req.target_dte)
         eval_t = max(0.001, eval_dte / 365.0)
         eval_iv = max(0.01, (req.iv + req.iv_shock) / 100.0)
-        rate = 0.065
+        rate = RISK_FREE_RATE
 
         t0_points = []
         net_delta = 0.0
@@ -3384,11 +3395,25 @@ _SETTINGS_READABLE: list[tuple[str, bool]] = [
     ("AI_MODEL", False),
     ("AI_FAST_PROVIDER", False),
     ("AI_FAST_MODEL", False),
+    ("AI_DEEP_PROVIDER", False),
+    ("AI_DEEP_MODEL", False),
     ("ANTHROPIC_API_KEY", True),
     ("OPENAI_API_KEY", True),
     ("OPENAI_BASE_URL", False),
     ("OPENAI_MODEL", False),
     ("GEMINI_API_KEY", True),
+    ("GEMINI_MODEL", False),
+    ("GEMINI_FAST_MODEL", False),
+    ("GROQ_API_KEY", True),
+    ("GROQ_MODEL", False),
+    ("NVIDIA_API_KEY", True),
+    ("NVIDIA_MODEL", False),
+    ("OPENROUTER_API_KEY", True),
+    ("OPENROUTER_MODEL", False),
+    ("CEREBRAS_API_KEY", True),
+    ("CEREBRAS_MODEL", False),
+    ("SAMBANOVA_API_KEY", True),
+    ("SAMBANOVA_MODEL", False),
     ("TRADING_MODE", False),
     ("TOTAL_CAPITAL", False),
     ("TRADING_CAPITAL", False),

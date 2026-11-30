@@ -227,20 +227,24 @@ async def skill_gex_snapshot(
         atm_strike = (
             min(strikes, key=lambda k: abs(k - spot))
             if strikes and spot > 0
-            else (strikes[len(strikes) // 2] if strikes else 22000)
+            else (strikes[len(strikes) // 2] if strikes else 0.0)
         )
 
-        # Calculate DTE
-        dte_days = 4.0
-        try:
-            exp_dt = datetime.strptime(active_expiry, "%Y-%m-%d")
-            diff = (exp_dt.date() - datetime.now().date()).days
-            dte_days = max(1.0, float(diff))
-        except Exception as e_suppressed:
-            logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-        T = dte_days / 365.0
-        sqrtT = math.sqrt(T)
-        r = 0.065
+        # Calculate DTE from real expiry (never invent a synthetic 4-day DTE)
+        dte_days: Optional[float] = None
+        for _exp_fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%Y%m%d"):
+            try:
+                exp_dt = datetime.strptime(str(active_expiry or "").strip(), _exp_fmt)
+                diff = (exp_dt.date() - datetime.now().date()).days
+                dte_days = max(1.0, float(diff))
+                break
+            except Exception:
+                continue
+        from config.constants import RISK_FREE_RATE
+
+        T = (dte_days / 365.0) if (dte_days is not None and dte_days > 0) else 0.0
+        sqrtT = math.sqrt(T) if T > 0 else 0.0
+        r = RISK_FREE_RATE
 
         gex_profile = []
         chain_rows = []
@@ -251,16 +255,20 @@ async def skill_gex_snapshot(
             ce = row_legs.get("CE")
             pe = row_legs.get("PE")
 
-            ce_iv = (ce.iv if ce and ce.iv and ce.iv > 0 else 15.0) / 100.0
-            pe_iv = (pe.iv if pe and pe.iv and pe.iv > 0 else 15.0) / 100.0
-            avg_iv = (ce_iv + pe_iv) / 2.0
+            ce_iv_raw = float(ce.iv) if (ce and ce.iv and float(ce.iv) > 0) else 0.0
+            pe_iv_raw = float(pe.iv) if (pe and pe.iv and float(pe.iv) > 0) else 0.0
+            if ce_iv_raw > 0 and pe_iv_raw > 0:
+                avg_iv = ((ce_iv_raw + pe_iv_raw) / 2.0) / 100.0
+            elif ce_iv_raw > 0 or pe_iv_raw > 0:
+                avg_iv = max(ce_iv_raw, pe_iv_raw) / 100.0
+            else:
+                avg_iv = 0.0
 
-            sigma = max(0.01, avg_iv)
-            d1 = (math.log(max(1.0, spot) / max(1.0, k)) + (r + 0.5 * sigma * sigma) * T) / (
-                sigma * sqrtT
-            )
-            pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-            gamma = pdf_d1 / (spot * sigma * sqrtT) if (spot * sigma * sqrtT) > 0 else 0.0
+            gamma = 0.0
+            if avg_iv > 0 and spot > 0 and k > 0 and sqrtT > 0:
+                d1 = (math.log(spot / k) + (r + 0.5 * avg_iv * avg_iv) * T) / (avg_iv * sqrtT)
+                pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+                gamma = pdf_d1 / (spot * avg_iv * sqrtT)
 
             c_oi = ce.oi if ce else 0
             p_oi = pe.oi if pe else 0
@@ -279,13 +287,14 @@ async def skill_gex_snapshot(
                 }
             )
 
-            iv_skew.append(
-                {
-                    "strike": k,
-                    "iv": round(avg_iv * 100, 1),
-                    "is_atm": (k == atm_strike),
-                }
-            )
+            if avg_iv > 0:
+                iv_skew.append(
+                    {
+                        "strike": k,
+                        "iv": round(avg_iv * 100, 1),
+                        "is_atm": (k == atm_strike),
+                    }
+                )
 
         # ── Institutional Gamma Blast & Squeeze Detection (Top Outliers Only) ───
         raw_candidates_ce = []

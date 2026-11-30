@@ -94,7 +94,9 @@ def estimate_contract_delta(
     # Black-Scholes d1 calculation
     t = max(0.5, float(dte)) / 365.0
     vol = max(0.05, float(iv))
-    r = 0.065  # RBI risk-free rate ~6.5%
+    from config.constants import RISK_FREE_RATE
+
+    r = RISK_FREE_RATE  # Canonical RBI risk-free rate SSOT
 
     try:
         d1 = (math.log(spot_price / strike) + (r + 0.5 * vol**2) * t) / (vol * math.sqrt(t))
@@ -141,9 +143,11 @@ def calculate_portfolio_greeks(
             from market.contract_selection import fresh_underlying_price
 
             dyn_nifty = fresh_underlying_price("NIFTY")
-            nifty_spot = float(dyn_nifty) if dyn_nifty and dyn_nifty > 0 else 24500.0
+            nifty_spot = float(dyn_nifty) if dyn_nifty and dyn_nifty > 0 else 0.0
         except Exception:
-            nifty_spot = 24500.0
+            nifty_spot = 0.0
+        if nifty_spot <= 0 and spot_map:
+            nifty_spot = float(spot_map.get("NIFTY") or 0.0)
 
     spots = spot_map or {}
     parsed_positions: list[PositionGreek] = []
@@ -188,10 +192,10 @@ def calculate_portfolio_greeks(
         if not spot_p or spot_p <= 0:
             if strike and strike > 0:
                 spot_p = strike  # ATM proxy
-            elif "NIFTY" in underlying or "NIFTY" in sym:
+            elif ("NIFTY" in underlying or "NIFTY" in sym) and nifty_spot and nifty_spot > 0:
                 spot_p = nifty_spot
             else:
-                spot_p = ltp or nifty_spot
+                spot_p = ltp or nifty_spot or 1.0
 
         d, g, th, vg = estimate_contract_delta(
             instrument_type=inst_type,

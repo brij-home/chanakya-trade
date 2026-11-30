@@ -315,7 +315,11 @@ def resolve_segment_profile(symbol: str) -> tuple[str, int, bool]:
     if any(
         clean.startswith(c) for c in ("CRUDE", "GOLD", "NATGAS", "SILVER", "COPPER", "ZINC", "ALUM")
     ):
-        lot = STANDARD_LOT_SIZES.get(clean, 1)
+        from engine.position_sizer import get_lot_size
+
+        lot = get_lot_size(symbol)
+        if lot <= 1:
+            lot = STANDARD_LOT_SIZES.get(clean, 1)
         return "COMMODITY_MCX", lot, True
 
     # 2. Currency check (CDS)
@@ -324,7 +328,11 @@ def resolve_segment_profile(symbol: str) -> tuple[str, int, bool]:
 
     # 3. Index Derivative check
     if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
-        lot = STANDARD_LOT_SIZES.get(clean, 65)
+        from engine.position_sizer import get_lot_size
+
+        lot = get_lot_size(symbol)
+        if lot <= 1:
+            lot = STANDARD_LOT_SIZES.get(clean, 65)
         return "INDEX_DERIVATIVE", lot, True
 
     # 4. Stock F&O vs Cash Equity
@@ -334,6 +342,11 @@ def resolve_segment_profile(symbol: str) -> tuple[str, int, bool]:
     m = re.match(r"^([A-Z0-9_\-]+?)(?:\d{2}[A-Z]{3}|\d+(?:CE|PE)|FUT|$)", cleaned_und)
     und = m.group(1).rstrip("-") if m and m.group(1) else cleaned_und
 
+    from engine.position_sizer import get_lot_size
+
+    master_lot = get_lot_size(symbol)
+    if master_lot > 1:
+        return "STOCK_FNO", master_lot, True
     if und in STANDARD_LOT_SIZES:
         return "STOCK_FNO", STANDARD_LOT_SIZES[und], True
 

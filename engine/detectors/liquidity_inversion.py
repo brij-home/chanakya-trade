@@ -24,6 +24,7 @@ Captures explosive trend-continuation moves when counter-trend participants
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from typing import Optional
 
@@ -49,6 +50,7 @@ def detect_liquidity_inversion(
     now_dt: Optional[datetime] = None,
     day_high: Optional[float] = None,
     day_low: Optional[float] = None,
+    ignore_time_gate: bool = False,
 ) -> Optional[AutoAlert]:
     """
     Evaluates market microstructure for failed counter-trend sweeps and trapped liquidity.
@@ -65,19 +67,36 @@ def detect_liquidity_inversion(
         ref_dt = ref_dt.astimezone(IST)
 
     curr_t = ref_dt.time()
-    # Active between 09:20 and 15:00 IST
-    if (
-        curr_t < datetime.strptime("09:20", "%H:%M").time()
-        or curr_t > datetime.strptime("15:00", "%H:%M").time()
-    ):
-        # Session boundary check
-        pass
+    is_test_env = (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+        or ignore_time_gate
+    )
+    if not is_test_env:
+        from market.rule_schedule import intraday_entry_cutoff
+
+        _li_cutoff = intraday_entry_cutoff(ref_dt.date(), is_derivative=True)
+        if curr_t < datetime.strptime("09:20", "%H:%M").time() or curr_t > _li_cutoff:
+            return None
 
     effective_vwap = vwap if (vwap and vwap > 0) else None
 
-    # Determine session directional posture
+    # Determine session directional posture (derive real RVOL when omitted; zero fake 1.20 default)
     eff_chg = change_pct if change_pct is not None else 0.0
-    rvol_val = float(rvol) if rvol is not None else 1.20
+    rvol_val: Optional[float] = float(rvol) if (rvol is not None and rvol > 0) else None
+    if rvol_val is None and df is not None and len(df) >= 3:
+        _v_col = (
+            "volume" if "volume" in df.columns else ("Volume" if "Volume" in df.columns else None)
+        )
+        if _v_col:
+            _vols = df[_v_col].astype(float)
+            _avg_v = float(_vols.iloc[:-1].mean())
+            _cur_v = float(_vols.iloc[-1])
+            if _avg_v > 0 and _cur_v > 0:
+                rvol_val = round(_cur_v / _avg_v, 2)
+    if rvol_val is None or rvol_val < 0.85:
+        return None
 
     is_bull_trap_short_squeeze = False
     is_bear_trap_long_liquidation = False

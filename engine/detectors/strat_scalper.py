@@ -94,13 +94,26 @@ def detect_strat_scalp_setups(
     if not ltp or ltp <= 0:
         return []
 
+    htf_df = None
+    if not is_test:
+        try:
+            from engine.eod_store import get_eod_df
+
+            htf_df = get_eod_df(clean_sym, days=60)
+        except Exception:
+            htf_df = None
+
     try:
-        sig = analyze_bar_patterns(df, symbol=clean_sym)
+        sig = analyze_bar_patterns(df, symbol=clean_sym, htf_df=htf_df)
     except Exception as e_pat:
         logger.debug(f"[strat_scalper] Bar pattern analysis error on {clean_sym}: {e_pat}")
         return []
 
     if not sig or sig.bias == "NEUTRAL" or sig.confidence < 72:
+        return []
+
+    # Reject shape-only setups that neither close-confirm beyond inside bar nor show location/volume
+    if not getattr(sig, "trigger_confirmed", True) and not getattr(sig, "location_tags", []):
         return []
 
     now_dt = datetime.now(IST)
@@ -167,6 +180,14 @@ def detect_strat_scalp_setups(
         "target_2": t2,
         "risk_reward_ratio": rr,
         "timeframe": timeframe,
+        "structural_location": list(getattr(sig, "location_tags", []) or []),
+        "rvol": float(getattr(sig, "volume_ratio", 0.0) or 0.0),
+        "cvd_aligned": bool(getattr(sig, "cvd_aligned", False)),
+        "context_aligned": bool(getattr(sig, "context_aligned", False)),
+        "trigger_confirmed": bool(getattr(sig, "trigger_confirmed", False)),
+        "follow_through_verified": bool(getattr(sig, "follow_through_verified", False)),
+        "has_flow": bool(getattr(sig, "follow_through_verified", False)),
+        "signals": [sig.pattern_name, "BREAKOUT" if is_bullish else "BREAKDOWN"],
     }
 
     act_plan = None

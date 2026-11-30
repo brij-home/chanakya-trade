@@ -29,6 +29,7 @@ class TestWinnerFatigueCooldown:
 
     def test_post_target_winner_fatigue_suppresses_repeat_index_entry(self, monkeypatch):
         engine = AutoAlertEngine()
+        engine._winner_cooldowns.clear()
         monkeypatch.setattr(engine, "_save", lambda: None)
 
         # Manually set a winner cooldown on NIFTY BULLISH that occurred 2 minutes (120s) ago
@@ -60,6 +61,7 @@ class TestWinnerFatigueCooldown:
 
     def test_post_target_winner_fatigue_allows_opposite_reversal(self, monkeypatch):
         engine = AutoAlertEngine()
+        engine._winner_cooldowns.clear()
         monkeypatch.setattr(engine, "_save", lambda: None)
 
         # NIFTY BULLISH hit target 2 minutes ago

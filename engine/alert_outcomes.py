@@ -139,9 +139,10 @@ def record_terminal_forward_outcome(
     if (
         not bool(getattr(alert, "is_live", False))
         or str(getattr(alert, "environment", "")).upper() != "LIVE"
+        or getattr(alert, "_last_price_provenance", None) == "SYNTHETIC_BS_PROXY"
     ):
         logger.info(
-            "[AlertOutcomes] Detector calibration skipped for non-live alert %s at %s",
+            "[AlertOutcomes] Detector calibration skipped for non-live/synthetic alert %s at %s",
             getattr(alert, "alert_id", "unknown"),
             event,
         )
@@ -170,3 +171,47 @@ def record_terminal_forward_outcome(
             exc,
             exc_info=True,
         )
+
+    try:
+        from engine.meta_labeler import stage_telemetry_store
+
+        metrics_d = getattr(alert, "metrics", None)
+        metrics_d = dict(metrics_d) if isinstance(metrics_d, dict) else {}
+        fb_d = (getattr(alert, "details", None) or {}).get("feature_bus")
+        tel_feats: dict[str, Any] = {}
+        if isinstance(fb_d, dict):
+            tel_feats.update(
+                {
+                    k: fb_d[k]
+                    for k in (
+                        "vwap_dist_atr",
+                        "vwap_slope_atr",
+                        "ema20_slope_atr",
+                        "move_3b_atr",
+                        "normalized_roc",
+                        "roc_acceleration",
+                        "bb_width_slope_pct",
+                        "tod_rvol",
+                    )
+                    if k in fb_d
+                }
+            )
+        if metrics_d.get("rvol") is not None:
+            tel_feats.setdefault("tod_rvol", metrics_d.get("rvol"))
+        tel_feats["realized_r"] = round(float(realized_r), 4)
+        tel_feats["alert_type"] = str(getattr(alert, "alert_type", "") or "").upper()
+        stage_telemetry_store.record_stage_event(
+            alert_id=str(getattr(alert, "alert_id", "")),
+            symbol=str(getattr(alert, "symbol", "")),
+            stage=str(getattr(alert, "stage", event) or event),
+            features=tel_feats,
+            provenance_class="FORWARD_PATH_OBSERVATION",
+            armed_at=getattr(alert, "original_call_time", None),
+            triggered_at=getattr(alert, "triggered_at", None) or getattr(alert, "created_at", None),
+            spot_at_event=float(outcome.exit_price),
+            target_level=getattr(alert, "target_level", None),
+            stop_loss=outcome.initial_stop_loss,
+            reason_code=event,
+        )
+    except Exception as exc_tel:
+        logger.debug("[AlertOutcomes] Stage telemetry attribution skipped: %s", exc_tel)

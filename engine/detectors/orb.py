@@ -189,11 +189,33 @@ def detect_opening_range_breakout(
 
     # Dynamic Calibration from Governor
     min_rvol = 1.30 if is_index else 1.45
+    in_midday_lull = dtime(11, 45) <= curr_t <= dtime(13, 15) and not ignore_time_gate
     # Midday Dead-Zone Throttle (11:45 to 13:15 IST): Require institutional volume >= 2.2x to prevent false breakouts
-    if dtime(11, 45) <= curr_t <= dtime(13, 15) and not ignore_time_gate:
+    if in_midday_lull:
         min_rvol = max(min_rvol, 2.20)
     no_chase_buffer = round(0.35 * orb_range, 2)
     is_breakout_allowed = True
+
+    # Shared FeatureBus + Choppiness Index (causal regime & slope telemetry)
+    orb_feats: dict = {}
+    has_orb_fb = False
+    orb_chop = None
+    orb_slope_atr = 0.0
+    orb_norm_roc = 0.0
+    if df is not None and len(df) >= 15:
+        try:
+            from engine.feature_bus import compute_shared_features
+
+            res_fb_orb = compute_shared_features(symbol, df)
+            if isinstance(res_fb_orb, dict) and res_fb_orb.get("status") == "AVAILABLE":
+                orb_feats = res_fb_orb
+                has_orb_fb = True
+                orb_chop = orb_feats.get("chop_14")
+                orb_slope_atr = float(orb_feats.get("ema20_slope_atr") or 0.0)
+                orb_norm_roc = float(orb_feats.get("normalized_roc") or 0.0)
+        except Exception as e_fb_orb:
+            logger.debug(f"[ORB] FeatureBus/CHOP calculation skipped for {symbol}: {e_fb_orb}")
+
     try:
         from engine.market_dynamics_governor import get_market_dynamics_governor
 
@@ -204,6 +226,19 @@ def detect_opening_range_breakout(
         is_breakout_allowed = calib.is_breakout_allowed if not ignore_time_gate else True
     except Exception as e_calib:
         logger.debug(f"[ORB] Market Dynamics Governor calibration fallback for {symbol}: {e_calib}")
+
+    # Causal midday chop & flat-slope suppression (symmetric for bull and bear ORBs)
+    if in_midday_lull and has_orb_fb:
+        if orb_chop is not None and float(orb_chop) >= 61.8:
+            logger.info(
+                f"[ORB] Suppressed midday ORB on {symbol}: CHOP(14)={float(orb_chop):.1f} >= 61.8 sideways regime."
+            )
+            return None
+        if abs(orb_slope_atr) < 0.04:
+            logger.info(
+                f"[ORB] Suppressed midday ORB on {symbol}: flat EMA20 slope ({orb_slope_atr:+.3f} ATR/bar)."
+            )
+            return None
 
     max_bull_chase = round(orb_high + no_chase_buffer, 2)
     max_bear_chase = round(orb_low - no_chase_buffer, 2)
@@ -261,6 +296,9 @@ def detect_opening_range_breakout(
         if vwap and vwap > 0 and ltp < (vwap * (1.0 - vwap_tol)):
             # Fighting intraday VWAP, reject long
             is_bullish = False
+        elif has_orb_fb and orb_slope_atr <= -0.15 and orb_norm_roc <= -0.80:
+            # Counter-slope & counter-ROC fakeout guard
+            is_bullish = False
         elif ltp > max_bull_chase:
             # Extended past no-chase boundary
             is_bullish = False
@@ -276,6 +314,9 @@ def detect_opening_range_breakout(
     elif ltp <= orb_low:
         if vwap and vwap > 0 and ltp > (vwap * (1.0 + vwap_tol)):
             # Fighting intraday VWAP, reject short
+            is_bearish = False
+        elif has_orb_fb and orb_slope_atr >= 0.15 and orb_norm_roc >= 0.80:
+            # Counter-slope & counter-ROC fakeout guard
             is_bearish = False
         elif ltp < max_bear_chase:
             # Extended past short no-chase boundary
@@ -946,6 +987,10 @@ def detect_opening_range_breakout(
             "avwap_confluence": avwap_confluence,
             "obv_regime": obv_div,
             "vsa_signal": vsa_sig,
+            "chop_14": round(float(orb_chop), 2) if orb_chop is not None else None,
+            "ema20_slope_atr": round(orb_slope_atr, 4) if has_orb_fb else None,
+            "normalized_roc": round(orb_norm_roc, 4) if has_orb_fb else None,
+            "feature_bus": dict(orb_feats) if has_orb_fb else {},
             "fractal_blueprint": fractal_meta,
             "is_watch_only": bool(is_primed),
             "execution_ready": not is_primed,

@@ -69,7 +69,10 @@ def test_cfai_minimal_fallback_no_crash():
     report = compute_cfai(symbol="TRENT", df=None, ltp=7200.0)
     assert report.symbol == "TRENT"
     assert report.ltp == 7200.0
-    assert report.verdict == "NEUTRAL"
+    assert report.verdict == "UNAVAILABLE"
+    assert report.data_status == "UNAVAILABLE"
+    assert report.accumulation_score == 0
+    assert report.estimated_total_shares == 0
     assert report.float_exhaustion_detected is False
 
 

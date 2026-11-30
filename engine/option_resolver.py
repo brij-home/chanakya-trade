@@ -73,6 +73,9 @@ class ResolvedOptionPlan:
     delta: Optional[float] = None
     iv: Optional[float] = None
     is_next_month_routed: bool = False
+    horizon: str = "INTRADAY"
+    theta_drag_pct: Optional[float] = None
+    scenario_rr: Optional[float] = None
 
     def as_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -104,6 +107,9 @@ class ResolvedOptionPlan:
             "delta": round(self.delta, 4) if self.delta is not None else None,
             "iv": round(self.iv, 2) if self.iv is not None else None,
             "is_next_month_routed": self.is_next_month_routed,
+            "horizon": self.horizon,
+            "theta_drag_pct": self.theta_drag_pct,
+            "scenario_rr": self.scenario_rr,
             "order_type": "LIMIT",
             "execution_strategy": "LIMIT_WITH_PROTECTION",
             "limit_price": round(self.entry_premium * 1.005, 1),
@@ -188,16 +194,21 @@ def resolve_option_contract(
     roc_velocity: Optional[float] = None,
     contracts_override: Optional[list[Any]] = None,
     require_listed_contract: bool = False,
+    horizon: Optional[str] = None,
+    dte_days: Optional[int] = None,
 ) -> Optional[ResolvedOptionPlan]:
     """
     Resolves real option contract and premium levels for an index or F&O stock.
-    Supports VIX-regime aware automatic vertical spread construction and
-    dynamic strike tiering (ATM vs HIGH_GAMMA_ASYMMETRY vs DEEP_ITM).
+    Supports VIX-regime aware automatic vertical spread construction, horizon-calibrated
+    DTE/delta targeting, and Black-76 scenario pricing across SL/T1/T2 with theta decay.
     Returns None for non-F&O cash equities unless prefer_options is explicitly requested.
     """
     if spot <= 0:
         return None
 
+    from engine.horizon_policy import resolve_horizon_spec
+
+    h_spec = resolve_horizon_spec(horizon=horizon)
     clean_sym = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
     is_idx = is_index_symbol(clean_sym)
     tier_upper = (strike_tier or "ATM").upper().strip()
@@ -420,12 +431,48 @@ def resolve_option_contract(
             if liquid_matching:
                 matching = liquid_matching
 
+            # Horizon DTE filter: for Swing/Positional horizons, prefer expiries >= min_dte when available
+            if not h_spec.is_intraday and h_spec.min_dte > 0:
+                try:
+                    from config.constants import IST_ZONE as _IST_H
+
+                    today_d = datetime.now(_IST_H).date()
+                    swing_dte_matches = []
+                    for c in matching:
+                        exp_raw = str(getattr(c, "expiry", "") or "").strip()
+                        if not exp_raw:
+                            continue
+                        try:
+                            exp_d = datetime.strptime(exp_raw[:10], "%Y-%m-%d").date()
+                            if (exp_d - today_d).days >= h_spec.min_dte:
+                                swing_dte_matches.append(c)
+                        except ValueError:
+                            continue
+                    if swing_dte_matches:
+                        matching = swing_dte_matches
+                except (TypeError, ValueError, AttributeError) as exc_dte_flt:
+                    logger.debug(f"[option_resolver] Swing DTE filter skipped: {exc_dte_flt}")
+
             if matching:
                 # Pre-extract or compute deltas for near-the-money candidate contracts
                 for c in matching:
                     extract_contract_delta(c, spot, opt_type, getattr(c, "expiry", None))
 
-                if tier_upper == "HIGH_GAMMA_ASYMMETRY":
+                if tier_upper == "ATM" and not h_spec.is_intraday:
+                    d_lo, d_hi = h_spec.preferred_delta_band
+                    d_mid = (d_lo + d_hi) / 2.0
+                    swing_delta_cands = [
+                        c
+                        for c in matching
+                        if getattr(c, "delta", None) is not None
+                        and d_lo <= abs(float(c.delta)) <= d_hi
+                    ]
+                    if swing_delta_cands:
+                        swing_delta_cands.sort(key=lambda c: abs(abs(float(c.delta)) - d_mid))
+                        chosen = swing_delta_cands[0]
+                    else:
+                        chosen = matching[0]
+                elif tier_upper == "HIGH_GAMMA_ASYMMETRY":
                     # Target delta ~ 0.35 (range [0.20, 0.45]) on OTM side
                     otm_delta_candidates = [
                         c
@@ -513,32 +560,39 @@ def resolve_option_contract(
                             )
                         chosen = itm_candidates[0] if itm_candidates else matching[0]
                 else:  # Default "ATM"
-                    # Institutional Delta Sweet-Spot (0.40 - 0.55):
-                    # Prioritize sweet spot contracts, avoiding deep OTM lottery traps (|delta| < 0.35)
-                    sweet_spot_candidates = [
-                        c
-                        for c in matching
-                        if getattr(c, "delta", None) is not None
-                        and 0.40 <= abs(float(c.delta)) <= 0.55
-                    ]
-                    if sweet_spot_candidates:
-                        sweet_spot_candidates.sort(key=lambda c: abs(abs(float(c.delta)) - 0.50))
-                        chosen = sweet_spot_candidates[0]
+                    if not h_spec.is_intraday and chosen is not None:
+                        pass
                     else:
-                        atm_delta_candidates = [
+                        matching.sort(key=lambda c: abs(float(getattr(c, "strike", 0.0)) - spot))
+                        chosen = matching[0]
+                        # Institutional Delta Sweet-Spot (0.40 - 0.55):
+                        # Prioritize sweet spot contracts, avoiding deep OTM lottery traps (|delta| < 0.35)
+                        sweet_spot_candidates = [
                             c
                             for c in matching
                             if getattr(c, "delta", None) is not None
-                            and 0.35 <= abs(float(c.delta)) <= 0.65
+                            and 0.40 <= abs(float(c.delta)) <= 0.55
                         ]
-                        if atm_delta_candidates:
-                            atm_delta_candidates.sort(key=lambda c: abs(abs(float(c.delta)) - 0.50))
-                            chosen = atm_delta_candidates[0]
-                        else:
-                            matching.sort(
-                                key=lambda c: abs(float(getattr(c, "strike", 0.0)) - spot)
+                        if sweet_spot_candidates:
+                            sweet_spot_candidates.sort(
+                                key=lambda c: abs(abs(float(c.delta)) - 0.50)
                             )
-                            chosen = matching[0]
+                            chosen = sweet_spot_candidates[0]
+                        else:
+                            atm_delta_candidates = [
+                                c
+                                for c in matching
+                                if getattr(c, "delta", None) is not None
+                                and 0.35 <= abs(float(c.delta)) <= 0.65
+                            ]
+                            if atm_delta_candidates:
+                                atm_delta_candidates.sort(
+                                    key=lambda c: abs(abs(float(c.delta)) - 0.50)
+                                )
+                                chosen = atm_delta_candidates[0]
+
+                if chosen is None:
+                    chosen = matching[0]
 
                 opt_sym = chosen.symbol
                 opt_ltp = _contract_ltp(chosen)
@@ -605,16 +659,39 @@ def resolve_option_contract(
                 opt_strike = float((math.floor(spot / step) + 1) * step)
             else:
                 opt_strike = float((math.ceil(spot / step) - 1) * step)
-            base_prem = spot * 0.0035 if is_idx else max(8.0, spot * 0.008)
-            opt_ltp = round(max(18.0 if is_idx else 3.0, base_prem), 1)
-        elif tier_upper == "DEEP_ITM":
+            min_fb = 18.0 if is_idx else 3.0
+        elif tier_upper == "DEEP_ITM" or not h_spec.is_intraday:
             opt_strike = float(round(spot / step) * step - (step if is_bull else -step))
-            base_prem = spot * 0.012 if is_idx else max(25.0, spot * 0.025)
-            opt_ltp = round(max(35.0 if is_idx else 8.0, base_prem), 1)
+            min_fb = 35.0 if is_idx else 8.0
         else:
             opt_strike = float(round(spot / step) * step)
-            base_prem = spot * 0.007 if is_idx else max(15.0, spot * 0.015)
-            opt_ltp = round(max(20.0 if is_idx else 5.0, base_prem), 1)
+            min_fb = 20.0 if is_idx else 5.0
+
+        try:
+            from engine.iv_history_backfill import black76_option_price
+
+            eff_dte_fb = float(
+                max(
+                    1,
+                    dte_days
+                    if dte_days is not None
+                    else (max(10, h_spec.min_dte) if not h_spec.is_intraday else 3),
+                )
+            )
+            eff_iv_fb = max(0.08, min(1.5, float(vix_val) / 100.0))
+            from config.constants import RISK_FREE_RATE
+
+            carry_fb = math.exp(RISK_FREE_RATE * (eff_dte_fb / 365.0))
+            b76_px = black76_option_price(
+                spot * carry_fb,
+                opt_strike,
+                eff_dte_fb,
+                eff_iv_fb,
+                option_type=opt_type,
+            )
+            opt_ltp = round(max(min_fb, b76_px), 1)
+        except Exception:
+            opt_ltp = round(max(min_fb, spot * 0.007), 1)
 
         opt_sym = f"{clean_sym} {format_strike(opt_strike)} {opt_type}"
         is_est = True
@@ -669,29 +746,30 @@ def resolve_option_contract(
         # Index Options: disciplined intraday point + drawdown cap (prevents monthly 34-DTE swing targets)
         if clean_sym == "MIDCPNIFTY":
             _mid_risk = (
-                min(18.0, round(opt_ltp * 0.12, 2))
+                min(45.0, round(opt_ltp * 0.16, 2))
                 if opt_ltp >= 150.0
                 else round(opt_ltp * 0.18, 2)
             )
             disciplined_sl_floor = round(max(0.1, opt_ltp - _mid_risk), 2)
-            opt_t0_5 = round(opt_ltp + min(18.0, _mid_risk * 1.0), 2)
-            opt_t1 = round(opt_ltp + min(36.0, _mid_risk * 2.0), 2)
-            opt_t2 = round(opt_ltp + min(58.0, _mid_risk * 3.2), 2)
-            opt_t3 = round(opt_ltp + min(90.0, _mid_risk * 5.0), 2)
-            t1_ceiling = round(min(opt_ltp * 1.14, opt_ltp + 36.0), 2)
-            t2_ceiling = round(min(opt_ltp * 1.24, opt_ltp + 58.0), 2)
-            t3_ceiling = round(min(opt_ltp * 1.38, opt_ltp + 90.0), 2)
+            opt_t0_5 = round(opt_ltp + (_mid_risk * 1.0), 2)
+            opt_t1 = round(opt_ltp + (_mid_risk * 2.0), 2)
+            opt_t2 = round(opt_ltp + (_mid_risk * 3.2), 2)
+            opt_t3 = round(opt_ltp + (_mid_risk * 5.0), 2)
+            t1_ceiling = round(max(opt_ltp * 1.38, opt_ltp + (_mid_risk * 2.5)), 2)
+            t2_ceiling = round(max(opt_ltp * 1.65, opt_ltp + (_mid_risk * 4.0)), 2)
+            t3_ceiling = round(max(opt_ltp * 2.10, opt_ltp + (_mid_risk * 6.0)), 2)
         else:
             disciplined_sl_floor = round(max(0.1, opt_ltp * 0.82), 2)
             if opt_ltp >= 350:
-                # Expensive Index contracts (e.g. Bank Nifty ₹600-₹1200):
-                opt_t0_5 = round(opt_ltp * 1.08, 2)
-                opt_t1 = round(opt_ltp * 1.20, 2)
-                opt_t2 = round(opt_ltp * 1.36, 2)
-                opt_t3 = round(opt_ltp * 1.55, 2)
-                t1_ceiling = round(opt_ltp * 1.22, 2)
-                t2_ceiling = round(opt_ltp * 1.38, 2)
-                t3_ceiling = round(opt_ltp * 1.65, 2)
+                # Expensive Index contracts (e.g. Bank Nifty / Sensex ₹600-₹1200):
+                # Allow 2.0R+ target ceilings against -18% risk floor so Tier-2 scrutiny R:R is not clipped to 1.22
+                opt_t0_5 = round(opt_ltp * 1.12, 2)
+                opt_t1 = round(opt_ltp * 1.36, 2)
+                opt_t2 = round(opt_ltp * 1.65, 2)
+                opt_t3 = round(opt_ltp * 2.00, 2)
+                t1_ceiling = round(opt_ltp * 1.48, 2)
+                t2_ceiling = round(opt_ltp * 1.88, 2)
+                t3_ceiling = round(opt_ltp * 2.45, 2)
             else:
                 # Lower-premium Index contracts (e.g. Nifty ATM ₹80-₹200):
                 opt_t0_5 = round(opt_ltp * 1.10, 2)
@@ -708,13 +786,13 @@ def resolve_option_contract(
         # Stock Options: -15% floor for high-premium monthly (>= ₹150), -22% otherwise
         _stk_dd = 0.85 if opt_ltp >= 150.0 else 0.78
         disciplined_sl_floor = round(max(0.1, opt_ltp * _stk_dd), 2)
-        opt_t0_5 = round(opt_ltp * (1.08 if opt_ltp >= 150.0 else 1.10), 2)
-        opt_t1 = round(opt_ltp * (1.18 if opt_ltp >= 150.0 else 1.22), 2)
-        opt_t2 = round(opt_ltp * (1.30 if opt_ltp >= 150.0 else 1.38), 2)
-        opt_t3 = round(opt_ltp * (1.48 if opt_ltp >= 150.0 else 1.60), 2)
-        t1_ceiling = round(opt_ltp * (1.20 if opt_ltp >= 150.0 else 1.24), 2)
-        t2_ceiling = round(opt_ltp * (1.35 if opt_ltp >= 150.0 else 1.42), 2)
-        t3_ceiling = round(opt_ltp * (1.60 if opt_ltp >= 150.0 else 1.80), 2)
+        opt_t0_5 = round(opt_ltp * (1.08 if opt_ltp >= 150.0 else 1.12), 2)
+        opt_t1 = round(opt_ltp * (1.20 if opt_ltp >= 150.0 else 1.35), 2)
+        opt_t2 = round(opt_ltp * (1.35 if opt_ltp >= 150.0 else 1.58), 2)
+        opt_t3 = round(opt_ltp * (1.55 if opt_ltp >= 150.0 else 1.90), 2)
+        t1_ceiling = round(opt_ltp * (1.25 if opt_ltp >= 150.0 else 1.55), 2)
+        t2_ceiling = round(opt_ltp * (1.42 if opt_ltp >= 150.0 else 1.95), 2)
+        t3_ceiling = round(opt_ltp * (1.70 if opt_ltp >= 150.0 else 2.50), 2)
         exec_trig = f"CMP_OR_PULLBACK_₹{opt_ltp:,.1f}"
         conf_rule = "STANDARD_EXECUTION"
         exec_notes = f"Enter near ₹{opt_ltp:,.1f} on pullback or confirmation."
@@ -737,6 +815,11 @@ def resolve_option_contract(
         if 0 < estimated_prem_risk < opt_ltp:
             opt_sl = round(max(disciplined_sl_floor, opt_ltp - estimated_prem_risk), 2)
 
+    if not h_spec.is_intraday:
+        t1_ceiling = max(t1_ceiling, round(opt_ltp * 2.50, 2))
+        t2_ceiling = max(t2_ceiling, round(opt_ltp * 3.80, 2))
+        t3_ceiling = max(t3_ceiling, round(opt_ltp * 5.20, 2))
+
     if underlying_target and underlying_target > 0:
         spot_gain = abs(underlying_target - spot)
         estimated_prem_gain = spot_gain * delta_est
@@ -746,6 +829,34 @@ def resolve_option_contract(
             opt_t3 = round(
                 min(t3_ceiling, max(opt_t3, opt_t2 * 1.18, opt_ltp + 2.6 * estimated_prem_gain)), 2
             )
+
+    # Black-76 scenario calibration accounting for Gamma convexity & holding Theta decay
+    theta_drag_pct: Optional[float] = None
+    scenario_rr: Optional[float] = None
+    if underlying_sl and underlying_sl > 0 and underlying_target and underlying_target > 0:
+        try:
+            from engine.option_target_calibration import price_option_scenario_grid
+
+            scen = price_option_scenario_grid(
+                spot=spot,
+                strike=opt_strike,
+                opt_ltp=opt_ltp,
+                underlying_sl=underlying_sl,
+                underlying_t1=underlying_target,
+                option_type=opt_type,
+                dte_days=dte_days,
+                iv=contract_iv if contract_iv > 0 else vix_val,
+                horizon=h_spec.horizon,
+                iv_crush_pct=-0.10 if is_elevated_vix else 0.0,
+            )
+            theta_drag_pct = scen.theta_drag_pct
+            scenario_rr = scen.scenario_rr
+            if scen.scenario_t1_premium > opt_ltp:
+                opt_t1 = round(min(t1_ceiling, max(opt_t1, scen.scenario_t1_premium)), 2)
+            if scen.scenario_t2_premium > opt_t1:
+                opt_t2 = round(min(t2_ceiling, max(opt_t2, scen.scenario_t2_premium)), 2)
+        except (TypeError, ValueError, AttributeError) as exc_scen:
+            logger.debug(f"[option_resolver] Scenario grid refinement skipped: {exc_scen}")
 
     # Defensive guarantee: Strict ascending target hierarchy
     if opt_t2 <= opt_t1:
@@ -987,6 +1098,9 @@ def resolve_option_contract(
         delta=contract_delta if contract_delta > 0 else None,
         iv=contract_iv if contract_iv > 0 else None,
         is_next_month_routed=is_next_month,
+        horizon=h_spec.horizon,
+        theta_drag_pct=theta_drag_pct,
+        scenario_rr=scenario_rr,
     )
 
 

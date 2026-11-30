@@ -96,8 +96,6 @@ def _format_squeeze_alert(
     clean_sym = canonical_alert_symbol(symbol)
     if "spot" not in metrics:
         metrics["spot"] = ltp
-    if "vwap" not in metrics and "spot_vwap" not in metrics and ltp > 0:
-        metrics["vwap"] = ltp
     now_dt = None
     try:
         now_dt = datetime.fromisoformat(now_iso.replace(" IST", "").strip()).replace(tzinfo=IST)
@@ -544,6 +542,30 @@ def detect_squeeze_breakout(
             or ("PYTEST_CURRENT_TEST" in os.environ)
         )
 
+        clean_sym = canonical_alert_symbol(symbol)
+
+        # Shared FeatureBus + Choppiness Index (causal regime & slope telemetry)
+        sq_feats: dict = {}
+        has_sq_fb = False
+        sq_chop = None
+        sq_slope_atr = 0.0
+        sq_norm_roc = 0.0
+        if len(df) >= 15:
+            try:
+                from engine.feature_bus import compute_shared_features
+
+                res_fb_sq = compute_shared_features(clean_sym, df)
+                if isinstance(res_fb_sq, dict) and res_fb_sq.get("status") == "AVAILABLE":
+                    sq_feats = res_fb_sq
+                    has_sq_fb = True
+                    sq_chop = sq_feats.get("chop_14")
+                    sq_slope_atr = float(sq_feats.get("ema20_slope_atr") or 0.0)
+                    sq_norm_roc = float(sq_feats.get("normalized_roc") or 0.0)
+            except Exception as e_fb_sq:
+                logger.debug(
+                    f"[SqueezeBreakout] FeatureBus/CHOP calculation skipped for {clean_sym}: {e_fb_sq}"
+                )
+
         # Time-of-Day Gates for Squeezes
         if not is_test_env:
             # 1. Opening Auction Discovery Freeze (09:15 - 09:25 IST)
@@ -552,19 +574,32 @@ def detect_squeeze_breakout(
             # 2. Midday Volume Lull (11:45 - 13:15 IST)
             # Two-tier gate: genuine TTM squeeze (BB inside Keltner) is the SETUP for the PM explosion
             # and only needs moderate RVOL (>= 1.3x). Random non-squeeze moves during lunch need
-            # institutional confirmation (>= 2.0x RVOL) to avoid noise.
+            # institutional confirmation (>= 2.0x RVOL) plus trend-slope / non-chop clearance.
             if is_intraday and (
                 (now_dt.hour == 11 and now_dt.minute >= 45)
                 or (now_dt.hour == 12)
                 or (now_dt.hour == 13 and now_dt.minute < 15)
             ):
-                if is_squeeze_on:
-                    # Genuine TTM squeeze active: lower RVOL threshold; will be tagged EARLY_WARNING
+                is_coiling_in_range = is_squeeze_on and (pivot_low < ltp < pivot_high)
+                if is_coiling_in_range:
+                    # Genuine coiling TTM squeeze inside range: lower RVOL threshold; tagged EARLY_WARNING
                     if rvol < 1.3:
                         return None
                 else:
-                    # No squeeze: require strong institutional RVOL to prevent midday noise
+                    # Active breakout or non-squeeze midday move: require institutional RVOL + non-choppy directional slope
                     if rvol < 2.0:
+                        return None
+                    if sq_chop is not None and float(sq_chop) >= 61.8:
+                        logger.info(
+                            f"[SqueezeBreakout] Suppressed midday setup on {clean_sym}: "
+                            f"CHOP(14)={float(sq_chop):.1f} >= 61.8 sideways regime."
+                        )
+                        return None
+                    if has_sq_fb and abs(sq_slope_atr) < 0.04:
+                        logger.info(
+                            f"[SqueezeBreakout] Suppressed midday setup on {clean_sym}: "
+                            f"flat EMA20 slope ({sq_slope_atr:+.3f} ATR/bar)."
+                        )
                         return None
 
         # Compute 14-period ADX trend energy
@@ -592,7 +627,6 @@ def detect_squeeze_breakout(
         pref_vehicle = "SPREAD_ONLY" if (is_pm_theta and rvol < 2.0) else "NAKED_OPTION"
 
         # Sector RRG Alignment Gate (Institutional Predatory Edge)
-        clean_sym = canonical_alert_symbol(symbol)
         is_idx_sym = clean_sym in (
             "NIFTY",
             "BANKNIFTY",
@@ -1038,6 +1072,12 @@ def detect_squeeze_breakout(
             and not (upper_wick_ratio >= 0.40 and candle_range >= 0.40 * atr20)
             and (is_test_env or adx_val >= 21.0 or adx_slope > 1.0)
         ):
+            if has_sq_fb and sq_slope_atr <= -0.15 and sq_norm_roc <= -0.80:
+                logger.info(
+                    f"[SqueezeBreakout] Suppressed Bullish Breakout on {clean_sym}: "
+                    f"counter-slope={sq_slope_atr:+.3f} ATR/bar, norm_roc={sq_norm_roc:+.2f}"
+                )
+                return None
             if is_idx_sym:
                 if vwap and vwap > 0 and ltp < (vwap * 0.9985):
                     logger.info(
@@ -1175,6 +1215,10 @@ def detect_squeeze_breakout(
                 "rvol": rvol,
                 "adx": adx_val,
                 "adx_slope": adx_slope,
+                "chop_14": round(float(sq_chop), 2) if sq_chop is not None else None,
+                "ema20_slope_atr": round(sq_slope_atr, 4) if has_sq_fb else None,
+                "normalized_roc": round(sq_norm_roc, 4) if has_sq_fb else None,
+                "feature_bus": dict(sq_feats) if has_sq_fb else {},
                 "breakout_pct": round(((ltp - pivot_high) / pivot_high) * 100, 2),
             }
             metrics.update(flow_metrics_ig)
@@ -1219,6 +1263,12 @@ def detect_squeeze_breakout(
             and not (lower_wick_ratio >= 0.40 and candle_range >= 0.40 * atr20)
             and (is_test_env or adx_val >= 21.0 or adx_slope > 1.0)
         ):
+            if has_sq_fb and sq_slope_atr >= 0.15 and sq_norm_roc >= 0.80:
+                logger.info(
+                    f"[SqueezeBreakout] Suppressed Bearish Breakdown on {clean_sym}: "
+                    f"counter-slope={sq_slope_atr:+.3f} ATR/bar, norm_roc={sq_norm_roc:+.2f}"
+                )
+                return None
             if is_idx_sym:
                 if vwap and vwap > 0 and ltp > (vwap * 1.0015):
                     logger.info(
@@ -1374,6 +1424,10 @@ def detect_squeeze_breakout(
                 "rvol": rvol,
                 "adx": adx_val,
                 "adx_slope": adx_slope,
+                "chop_14": round(float(sq_chop), 2) if sq_chop is not None else None,
+                "ema20_slope_atr": round(sq_slope_atr, 4) if has_sq_fb else None,
+                "normalized_roc": round(sq_norm_roc, 4) if has_sq_fb else None,
+                "feature_bus": dict(sq_feats) if has_sq_fb else {},
                 "breakdown_pct": round(((pivot_low - ltp) / pivot_low) * 100, 2),
             }
             metrics.update(flow_metrics_big)

@@ -53,6 +53,40 @@ class CVDMetrics:
         return asdict(self)
 
 
+def classify_tick_aggressor(
+    price: float,
+    volume: float,
+    best_bid: float = 0.0,
+    best_ask: float = 0.0,
+    last_price: float = 0.0,
+    last_sign: float = 0.0,
+) -> tuple[float, float, float, str]:
+    """
+    Lee-Ready aggressor side classification helper shared by SymbolCVDTracker and LiveCandleWeaver.
+    Returns: (buy_volume, sell_volume, signed_delta, classification_method)
+    """
+    if price <= 0 or volume <= 0:
+        return 0.0, 0.0, 0.0, "ZERO_VOLUME"
+
+    vol_f = float(volume)
+    if best_ask > 0 and price >= best_ask:
+        return vol_f, 0.0, vol_f, "LEE_READY_QUOTE"
+    if best_bid > 0 and price <= best_bid:
+        return 0.0, vol_f, -vol_f, "LEE_READY_QUOTE"
+
+    if last_price > 0:
+        if price > last_price:
+            return vol_f, 0.0, vol_f, "TICK_RULE"
+        if price < last_price:
+            return 0.0, vol_f, -vol_f, "TICK_RULE"
+        if last_sign > 0:
+            return vol_f, 0.0, vol_f, "ZERO_TICK_INHERIT"
+        if last_sign < 0:
+            return 0.0, vol_f, -vol_f, "ZERO_TICK_INHERIT"
+
+    return vol_f * 0.5, vol_f * 0.5, 0.0, "MIDPOINT_UNCLASSIFIED"
+
+
 class SymbolCVDTracker:
     """Thread-safe, bounded circular tracker for a single symbol's CVD."""
 
@@ -87,25 +121,15 @@ class SymbolCVDTracker:
         ts = timestamp if timestamp is not None else time.time()
 
         with self._lock:
-            # 1. Aggressor side classification (Lee-Ready with Depth Quote Boundaries)
-            if best_ask > 0 and price >= best_ask:
-                # Trade at or above ask -> Buyer initiated
-                delta = float(volume)
-            elif best_bid > 0 and price <= best_bid:
-                # Trade at or below bid -> Seller initiated
-                delta = -float(volume)
-            else:
-                # Inside the spread: use tick test vs last recorded price
-                if self._last_price > 0:
-                    if price > self._last_price:
-                        delta = float(volume)
-                    elif price < self._last_price:
-                        delta = -float(volume)
-                    else:
-                        # Zero-tick: inherit prior tick sign if available, else 0
-                        delta = self._history[-1][2] if self._history else 0.0
-                else:
-                    delta = 0.0
+            last_sign = self._history[-1][2] if self._history else 0.0
+            _, _, delta, _ = classify_tick_aggressor(
+                price=price,
+                volume=volume,
+                best_bid=best_bid,
+                best_ask=best_ask,
+                last_price=self._last_price,
+                last_sign=last_sign,
+            )
 
             self._cum_delta += delta
             self._total_volume += float(volume)

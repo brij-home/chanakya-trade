@@ -44,7 +44,10 @@ def _is_nan_val(val) -> bool:
 
 # ── India-specific defaults ──────────────────────────────────
 
-RISK_FREE_RATE = 7.0  # India 10Y G-Sec yield (%)
+from config.constants import (
+    RBI_GSEC_YIELD_10Y_PCT as RISK_FREE_RATE,
+)  # India 10Y G-Sec yield (%) SSOT
+
 EQUITY_RISK_PREMIUM = 6.5  # India ERP (%)
 TERMINAL_GROWTH = 4.0  # Nominal GDP growth (%)
 CORPORATE_TAX = 25.17  # India corporate tax rate (%)

@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import re
+import threading
 from typing import Any, Optional
 
 from config.constants import IST
@@ -39,6 +40,21 @@ from engine.kill_switch import get_kill_switch_registry
 from engine.observability import new_correlation_id
 
 logger = logging.getLogger(__name__)
+
+_PRETRADE_TELEMETRY_LOCK = threading.Lock()
+_PRETRADE_EXCEPTION_COUNTS: dict[str, int] = {}
+
+
+def _record_pretrade_exception(gate: str) -> None:
+    """Increment structured per-gate exception counter for degraded-gate observability."""
+    with _PRETRADE_TELEMETRY_LOCK:
+        _PRETRADE_EXCEPTION_COUNTS[gate] = _PRETRADE_EXCEPTION_COUNTS.get(gate, 0) + 1
+
+
+def get_pretrade_exception_telemetry() -> dict[str, int]:
+    """Return a copy of per-gate degraded exception counts recorded since boot."""
+    with _PRETRADE_TELEMETRY_LOCK:
+        return dict(_PRETRADE_EXCEPTION_COUNTS)
 
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -326,7 +342,9 @@ def _gate_cas_window_transition(
                 "warning": "Order placed during SEBI Phase 2 CAS transition window (15:30–15:40 IST)."
             },
         )
-    except Exception as exc:
+    except (ImportError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
+        _record_pretrade_exception("cas_transition")
+        logger.warning(f"[pretrade] CAS transition check degraded for {symbol}: {exc}")
         return GateResult(
             gate="cas_transition",
             passed=True,
@@ -378,9 +396,20 @@ def _gate_fno_ban_period(
         return GateResult(gate="fno_ban_period", passed=True)
 
     try:
-        from market.fno_ban import is_in_fno_ban
+        from market.fno_ban import evaluate_mwpl_risk_tier, is_in_fno_ban
 
+        mwpl_tier = evaluate_mwpl_risk_tier(symbol)
         if not is_in_fno_ban(symbol):
+            if mwpl_tier.get("tier") in ("IMMINENT_BAN_RISK", "ELEVATED_MWPL_WATCH"):
+                return GateResult(
+                    gate="fno_ban_period",
+                    passed=True,
+                    reason=(
+                        f"Pre-Ban MWPL Watch ({mwpl_tier['tier']}: "
+                        f"{mwpl_tier['mwpl_utilization_pct']:.1f}%, scale={mwpl_tier['lot_scale']})"
+                    ),
+                    details=mwpl_tier,
+                )
             return GateResult(gate="fno_ban_period", passed=True)
 
         # Check if this order is purely reducing an existing position
@@ -405,9 +434,14 @@ def _gate_fno_ban_period(
             reason=f"F&O Ban Veto: Security {symbol} is in NSE Ban Period (MWPL > 95%). Fresh positions prohibited by exchange rules.",
             details={"symbol": symbol, "segment": seg},
         )
-    except Exception as exc:
-        logger.debug(f"[pretrade] Ban check bypassed due to exception: {exc}")
-        return GateResult(gate="fno_ban_period", passed=True)
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _record_pretrade_exception("fno_ban_period")
+        logger.warning(f"[pretrade] Ban/MWPL check degraded for {symbol}: {exc}")
+        return GateResult(
+            gate="fno_ban_period",
+            passed=True,
+            details={"degraded_warning": str(exc)},
+        )
 
 
 def _gate_lot_size(
@@ -592,7 +626,8 @@ def _gate_buying_power(
                 parsed = parse_option_symbol(symbol)
                 if parsed and parsed.get("strike"):
                     spot = float(parsed["strike"])
-            except Exception as e_sym:
+            except (ImportError, ValueError, TypeError, KeyError, AttributeError) as e_sym:
+                _record_pretrade_exception("option_symbol_parse")
                 logger.debug(
                     f"[pretrade] Error parsing option symbol {symbol} for strike fallback: {e_sym}"
                 )
@@ -725,6 +760,30 @@ def _gate_data_freshness(
     )
 
 
+_CORRELATED_INDEX_BANK_CLUSTER = frozenset(
+    {
+        "NIFTY",
+        "BANKNIFTY",
+        "FINNIFTY",
+        "SENSEX",
+        "BANKEX",
+        "HDFCBANK",
+        "ICICIBANK",
+        "SBIN",
+        "AXISBANK",
+        "KOTAKBANK",
+    }
+)
+
+
+def _extract_underlying_root(symbol: str) -> str:
+    clean = symbol.split(":")[-1].upper().replace("-INDEX", "").replace("-EQ", "").strip()
+    for root in sorted(_CORRELATED_INDEX_BANK_CLUSTER, key=len, reverse=True):
+        if clean == root or clean.startswith(root):
+            return root
+    return clean
+
+
 def _gate_portfolio_risk(
     side: str,
     symbol: str,
@@ -734,13 +793,21 @@ def _gate_portfolio_risk(
     daily_pnl: Optional[float],
     require_context: bool = False,
     is_live: bool = False,
+    open_positions: Optional[list[dict[str, Any]]] = None,
+    max_net_delta_nifty_eq: Optional[float] = None,
+    max_abs_vega_inr: Optional[float] = None,
+    max_correlated_cluster: int = 4,
+    underlying_spot: Optional[float] = None,
 ) -> tuple[GateResult, list[str]]:
     """
-    Gate 9: Portfolio risk advisory check.
+    Gate 9: Portfolio risk, correlated factor cluster, and Greek cap gate.
 
-    Returns (gate_result, warnings). Warnings are non-blocking advisories.
+    Returns (gate_result, warnings). Enforces daily loss cap, single-symbol
+    concentration, and post-trade Portfolio Greek / index-bank cluster limits when
+    open_positions context is provided.
     """
     warnings: list[str] = []
+    details: dict[str, Any] = {}
 
     if side.upper() != "BUY":
         return GateResult(gate="portfolio_risk", passed=True), warnings
@@ -765,7 +832,92 @@ def _gate_portfolio_risk(
                 return GateResult(gate="portfolio_risk", passed=False, reason=msg), warnings
             warnings.append(f"{msg} Consider pausing new positions.")
 
-    return GateResult(gate="portfolio_risk", passed=True), warnings
+    if open_positions is not None:
+        try:
+            from engine.portfolio_greeks import calculate_portfolio_greeks
+
+            cand_root = _extract_underlying_root(symbol)
+            cluster_count = sum(
+                1
+                for p in open_positions
+                if int(p.get("quantity") or p.get("shares") or 0) != 0
+                and _extract_underlying_root(str(p.get("underlying") or p.get("symbol") or ""))
+                in _CORRELATED_INDEX_BANK_CLUSTER
+            )
+            if cand_root in _CORRELATED_INDEX_BANK_CLUSTER:
+                cluster_count += 1
+            if cluster_count > max(1, int(max_correlated_cluster)):
+                msg = (
+                    f"Correlated Index/Bank factor cluster limit exceeded: "
+                    f"{cluster_count} open/proposed positions (max={max_correlated_cluster})."
+                )
+                details["cluster_count"] = cluster_count
+                if is_live or require_context:
+                    return (
+                        GateResult(
+                            gate="portfolio_risk", passed=False, reason=msg, details=details
+                        ),
+                        warnings,
+                    )
+                warnings.append(msg)
+
+            proposed_pos = {
+                "symbol": symbol,
+                "underlying": cand_root,
+                "quantity": quantity,
+                "ltp": float(ltp or 0.0),
+            }
+            spot_map = (
+                {cand_root: float(underlying_spot)}
+                if underlying_spot and underlying_spot > 0
+                else None
+            )
+            snap = calculate_portfolio_greeks(
+                list(open_positions) + [proposed_pos],
+                spot_map=spot_map,
+                nifty_spot=float(underlying_spot)
+                if cand_root == "NIFTY" and underlying_spot
+                else None,
+            )
+            details["portfolio_greeks"] = {
+                "net_delta_nifty_eq": snap.net_delta_nifty_eq,
+                "net_vega_inr": snap.net_vega_inr,
+                "net_theta_daily_inr": snap.net_theta_daily_inr,
+            }
+            if max_net_delta_nifty_eq is not None and abs(snap.net_delta_nifty_eq) > float(
+                max_net_delta_nifty_eq
+            ):
+                msg = (
+                    f"Portfolio Net Delta limit exceeded: {snap.net_delta_nifty_eq:.1f} NIFTY-eq "
+                    f"(cap ±{float(max_net_delta_nifty_eq):.1f})."
+                )
+                if is_live or require_context:
+                    return (
+                        GateResult(
+                            gate="portfolio_risk", passed=False, reason=msg, details=details
+                        ),
+                        warnings,
+                    )
+                warnings.append(msg)
+            if max_abs_vega_inr is not None and abs(snap.net_vega_inr) > float(max_abs_vega_inr):
+                msg = (
+                    f"Portfolio Net Vega shock limit exceeded: ₹{snap.net_vega_inr:,.0f}/pt "
+                    f"(cap ±₹{float(max_abs_vega_inr):,.0f})."
+                )
+                if is_live or require_context:
+                    return (
+                        GateResult(
+                            gate="portfolio_risk", passed=False, reason=msg, details=details
+                        ),
+                        warnings,
+                    )
+                warnings.append(msg)
+        except (ImportError, ValueError, TypeError, KeyError, RuntimeError, OSError) as exc_pg:
+            _record_pretrade_exception("portfolio_greek_cap")
+            logger.warning(f"[pretrade] Portfolio Greek cap check degraded: {exc_pg}")
+            warnings.append(f"Portfolio Greek cap degraded: {exc_pg}")
+
+    return GateResult(gate="portfolio_risk", passed=True, details=details), warnings
 
 
 def _gate_no_chase(
@@ -1109,8 +1261,10 @@ def _gate_sebi_physical_settlement(
             elif risk_check.get("warning"):
                 warnings.append(risk_check["warning"])
 
-    except Exception as _e_phys:
-        logger.debug(f"[pretrade] Physical settlement check note: {_e_phys}")
+    except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as _e_phys:
+        _record_pretrade_exception("sebi_physical_settlement")
+        logger.warning(f"[pretrade] Physical settlement check degraded: {_e_phys}")
+        warnings.append(f"Physical settlement check degraded: {_e_phys}")
 
     return GateResult(gate="sebi_physical_settlement", passed=True), warnings
 
@@ -1159,6 +1313,10 @@ def validate_pretrade(
     skip_session_check: bool = False,  # Set True in tests / after-hours paper
     require_context: bool = False,
     correlation_id: Optional[str] = None,
+    open_positions: Optional[list[dict[str, Any]]] = None,
+    max_net_delta_nifty_eq: Optional[float] = None,
+    max_abs_vega_inr: Optional[float] = None,
+    max_correlated_cluster: int = 4,
 ) -> PreTradeValidationResult:
     """
     Run all pre-trade validation gates and return a structured result.
@@ -1337,6 +1495,11 @@ def validate_pretrade(
         daily_pnl,
         require_context=require_context,
         is_live=not skip_session_check,
+        open_positions=open_positions,
+        max_net_delta_nifty_eq=max_net_delta_nifty_eq,
+        max_abs_vega_inr=max_abs_vega_inr,
+        max_correlated_cluster=max_correlated_cluster,
+        underlying_spot=underlying_spot,
     )
     gate_results["portfolio_risk"] = risk_gate
     if risk_gate.blocked:

@@ -72,6 +72,10 @@ class ReversalSignal:
         "NONE"  # "BUY_ATM_CALL" | "BULL_PUT_SPREAD" | "BUY_ATM_PUT" | "BEAR_CALL_SPREAD"
     )
     summary: str = ""
+    location_tags: list[str] = field(default_factory=list)
+    location_score: int = 0
+    follow_through_verified: bool = False
+    ifvg_confirmed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,6 +213,7 @@ def analyse_reversal(
     asset_class: str = "INDEX",
     vwap_series: Optional[pd.Series] = None,
     atr_val: Optional[float] = None,
+    htf_df: Optional[pd.DataFrame] = None,
 ) -> ReversalSignal:
     """
     Institutional Top & Bottom Reversal Engine.
@@ -327,12 +332,34 @@ def analyse_reversal(
             f"Turtle Soup liquidity sweep: swept swing low {swept_low:.2f} down to {extreme_low:.2f} and reclaimed {c_curr:.2f}"
         )
 
-    # Phase 3: Candlestick Confirmation & Micro-CHoCH (Bullish)
+    # Structural Location (OB / IFVG / Breaker / FVG / Sweep / AMT) & IFVG Flip Check
+    ifvg_bull = False
+    ifvg_bear = False
+    loc_tags_bull: list[str] = []
+    loc_tags_bear: list[str] = []
+    loc_score_bull = 0
+    loc_score_bear = 0
+    try:
+        from analysis.market_structure import detect_inversion_fvgs, evaluate_structural_location
+
+        ifvgs = detect_inversion_fvgs(df)
+        ifvg_bull = any((not iv.invalidated) and iv.type == "BULLISH_IFVG" for iv in ifvgs[-3:])
+        ifvg_bear = any((not iv.invalidated) and iv.type == "BEARISH_IFVG" for iv in ifvgs[-3:])
+        lb = evaluate_structural_location(df, spot=c_curr, direction="BULLISH", htf_df=htf_df)
+        ls = evaluate_structural_location(df, spot=c_curr, direction="BEARISH", htf_df=htf_df)
+        loc_tags_bull = list(lb.location_tags or [])
+        loc_tags_bear = list(ls.location_tags or [])
+        loc_score_bull = int(lb.location_score or 0)
+        loc_score_bear = int(ls.location_score or 0)
+    except (ImportError, ValueError, TypeError, AttributeError) as exc_loc:
+        logger.debug(f"[reversal_engine] Structural location evaluation skipped: {exc_loc}")
+
+    # Phase 3: Candlestick Confirmation, Micro-CHoCH & IFVG Flip (Bullish)
     candle_conf_bull = detect_confirmation_candle(df, direction="BULLISH")
     has_candle_bull = candle_conf_bull["confirmed"]
     choch_bull, choch_level_bull = _detect_micro_choch(df, direction="BULLISH", lookback=15)
 
-    p3_bull = has_candle_bull or choch_bull
+    p3_bull = has_candle_bull or choch_bull or ifvg_bull
     p3_bull_reasons: list[str] = []
     if has_candle_bull:
         p3_bull_reasons.append(
@@ -342,6 +369,8 @@ def analyse_reversal(
         p3_bull_reasons.append(
             f"Micro-CHoCH confirmed: breakout above prior swing high {choch_level_bull:.2f}"
         )
+    if ifvg_bull:
+        p3_bull_reasons.append("Bullish IFVG inversion flip confirmed on close")
 
     # --- BEARISH TOP EVALUATION ---
     p1_bear = False
@@ -388,12 +417,12 @@ def analyse_reversal(
             f"Turtle Soup liquidity sweep: swept swing high {swept_high:.2f} up to {extreme_high:.2f} and rejected back to {c_curr:.2f}"
         )
 
-    # Phase 3: Candlestick Confirmation & Micro-CHoCH (Bearish)
+    # Phase 3: Candlestick Confirmation, Micro-CHoCH & IFVG Flip (Bearish)
     candle_conf_bear = detect_confirmation_candle(df, direction="BEARISH")
     has_candle_bear = candle_conf_bear["confirmed"]
     choch_bear, choch_level_bear = _detect_micro_choch(df, direction="BEARISH", lookback=15)
 
-    p3_bear = has_candle_bear or choch_bear
+    p3_bear = has_candle_bear or choch_bear or ifvg_bear
     p3_bear_reasons: list[str] = []
     if has_candle_bear:
         p3_bear_reasons.append(
@@ -403,10 +432,15 @@ def analyse_reversal(
         p3_bear_reasons.append(
             f"Micro-CHoCH confirmed: breakdown below prior swing low {choch_level_bear:.2f}"
         )
+    if ifvg_bear:
+        p3_bear_reasons.append("Bearish IFVG inversion flip confirmed on close")
 
     # Decision Matrix: Bottom vs Top vs None
     bull_phase_count = sum([p1_bull, p2_bull, p3_bull])
     bear_phase_count = sum([p1_bear, p2_bear, p3_bear])
+    delta_3b = float(df[cols["delta"]].astype(float).iloc[-3:].sum()) if "delta" in cols else 0.0
+    follow_bull = bool(vsa_snap.volume_ratio >= 1.15 or delta_3b > 0)
+    follow_bear = bool(vsa_snap.volume_ratio >= 1.15 or delta_3b < 0)
 
     if bull_phase_count >= 2 and bull_phase_count >= bear_phase_count and p3_bull:
         # Confirmed Bullish Reversal (Bottom)
@@ -470,6 +504,10 @@ def analyse_reversal(
             market_regime=regime,
             recommended_strategy=rec_strategy,
             summary=summary,
+            location_tags=loc_tags_bull,
+            location_score=loc_score_bull,
+            follow_through_verified=follow_bull,
+            ifvg_confirmed=ifvg_bull,
         )
 
     elif bear_phase_count >= 2 and bear_phase_count > bull_phase_count and p3_bear:
@@ -533,6 +571,10 @@ def analyse_reversal(
             market_regime=regime,
             recommended_strategy=rec_strategy,
             summary=summary,
+            location_tags=loc_tags_bear,
+            location_score=loc_score_bear,
+            follow_through_verified=follow_bear,
+            ifvg_confirmed=ifvg_bear,
         )
 
     # If setup is coiling or pre-confirmation (Phase 1 + Phase 2 met, waiting for Phase 3 trigger)
