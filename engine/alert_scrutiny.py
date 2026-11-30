@@ -493,12 +493,25 @@ class AlertScrutinyAuditor:
             else (alert.get("metrics") or {})
         )
 
+        def _resolve_live_vix(m: Any) -> Optional[float]:
+            if isinstance(m, dict):
+                v = float(m.get("india_vix") or m.get("vix") or 0.0)
+                if v > 0:
+                    return v
+            try:
+                from engine.market_regime_gate import get_cached_regime
+
+                reg = get_cached_regime()
+                if reg and getattr(reg, "vix", None) and float(reg.vix) > 0:
+                    return float(reg.vix)
+            except Exception as e_reg_vix:
+                logger.debug(f"[AlertScrutiny] Cached regime VIX lookup skipped: {e_reg_vix}")
+            return None
+
         if clean_sym in INDEX_MIN_SL_FLOORS and not is_option_premium_levels:
-            idx_vix = float(
-                (metrics.get("india_vix") or metrics.get("vix") or 15.0)
-                if isinstance(metrics, dict)
-                else 15.0
-            )
+            idx_vix = _resolve_live_vix(metrics)
+            if idx_vix is None:
+                flags["vix_unavailable"] = True
             idx_atr = float(
                 (metrics.get("atr") or metrics.get("atr_14") or 0.0)
                 if isinstance(metrics, dict)
@@ -530,11 +543,9 @@ class AlertScrutinyAuditor:
             if spot_anchor > 0 and und_spot > 0:
                 spot_risk = abs(und_spot - spot_anchor)
                 target_sym = clean_sym if clean_sym in INDEX_MIN_SL_FLOORS else underlying_idx
-                idx_vix = float(
-                    (metrics.get("india_vix") or metrics.get("vix") or 15.0)
-                    if isinstance(metrics, dict)
-                    else 15.0
-                )
+                idx_vix = _resolve_live_vix(metrics)
+                if idx_vix is None:
+                    flags["vix_unavailable"] = True
                 idx_atr = float(
                     (metrics.get("atr") or metrics.get("atr_14") or 0.0)
                     if isinstance(metrics, dict)
@@ -5227,6 +5238,81 @@ class AlertScrutinyAuditor:
                     flags,
                 )
 
+        def _safe_level_float(raw_v: Any) -> float:
+            if raw_v is None:
+                return 0.0
+            if isinstance(raw_v, (int, float)):
+                return float(raw_v)
+            s = str(raw_v).strip()
+            if not s:
+                return 0.0
+            s_clean = s.split()[0].replace("₹", "").replace(",", "")
+            try:
+                return float(s_clean)
+            except (TypeError, ValueError):
+                return 0.0
+
+        # Resolve underlying spot coordinates once so both Trap Invalidator and Exhaustion Radar
+        # compare spot-to-spot against daily_levels instead of mixing option premiums with spot levels.
+        eval_entry = entry_anchor
+        eval_sl = sl
+        eval_t1 = t1
+        eval_ltp = ltp
+        if is_option_premium_levels:
+            spot_px = _safe_level_float(
+                (metrics.get("underlying_spot") if isinstance(metrics, dict) else None)
+                or (metrics.get("spot") if isinstance(metrics, dict) else None)
+                or getattr(alert, "underlying_spot", None)
+                or getattr(alert, "spot_price", None)
+            )
+            if spot_px > 0:
+                eval_entry = spot_px
+                eval_ltp = spot_px
+                plan = getattr(alert, "actionable_plan", {}) or {}
+                explicit_spot_sl = _safe_level_float(
+                    plan.get("spot_invalidation_anchor")
+                    or plan.get("underlying_sl")
+                    or (metrics.get("underlying_sl") if isinstance(metrics, dict) else None)
+                )
+                if explicit_spot_sl > 0:
+                    eval_sl = explicit_spot_sl
+                else:
+                    opt_risk = max(0.5, abs(entry_anchor - sl))
+                    est_spot_risk = opt_risk / 0.50
+                    eval_sl = (
+                        spot_px - est_spot_risk
+                        if direction in ("BULLISH", "LONG", "BUY")
+                        else spot_px + est_spot_risk
+                    )
+
+                explicit_spot_t1 = _safe_level_float(
+                    plan.get("spot_target_1")
+                    or plan.get("underlying_target")
+                    or (metrics.get("underlying_target") if isinstance(metrics, dict) else None)
+                    or plan.get("target_1")
+                )
+                is_bull = direction in ("BULLISH", "LONG", "BUY")
+                if (is_bull and explicit_spot_t1 > spot_px) or (
+                    not is_bull and 0 < explicit_spot_t1 < spot_px
+                ):
+                    eval_t1 = explicit_spot_t1
+                else:
+                    opt_reward = max(1.0, abs(t1 - entry_anchor))
+                    est_spot_reward = opt_reward / 0.50
+                    eval_t1 = spot_px + est_spot_reward if is_bull else spot_px - est_spot_reward
+
+        trap_df_bars = None
+        try:
+            from engine.market_matrix import get_market_matrix
+
+            mm_df = get_market_matrix().get_candles_df(clean_sym, timeframe="5m", limit=30)
+            if mm_df is not None and len(mm_df) >= 10:
+                trap_df_bars = mm_df
+        except Exception as e_mm_trap:
+            logger.debug(f"[AlertScrutiny] Trap MarketMatrix bars lookup skipped: {e_mm_trap}")
+
+        trap_chain = metrics.get("option_chain") if isinstance(metrics, dict) else None
+
         # ── 15. Institutional Adversarial Trap Invalidator Gate ─────────
         try:
             from engine.trap_invalidator import audit_trade_for_traps
@@ -5250,28 +5336,49 @@ class AlertScrutinyAuditor:
             trap_audit = audit_trade_for_traps(
                 symbol=clean_sym,
                 direction=direction,
-                entry_price=entry_anchor,
-                stop_loss=sl,
-                target_1=t1,
+                entry_price=eval_entry,
+                stop_loss=eval_sl,
+                target_1=eval_t1,
+                df_bars=trap_df_bars,
                 daily_levels=dl,
+                chain=trap_chain,
                 is_0dte=bool(metrics.get("is_0dte", False)),
             )
             if trap_audit.is_trap and trap_audit.severity == "CRITICAL_INVALIDATION":
-                # If collision is structural but setup is an explosive momentum breakout (RVOL >= 1.8x),
+                # If collision is structural but setup is an explosive momentum/squeeze breakout
+                # (RVOL >= 1.8x or active OI unwind punch-through right at the barrier),
                 # institutional flow punches through the barrier rather than bouncing off it.
                 rvol_val = (
                     float(metrics.get("rvol", 0.0) or 0.0) if isinstance(metrics, dict) else 0.0
+                )
+                sig_tags = (
+                    set(metrics.get("signals", []) or []) if isinstance(metrics, dict) else set()
+                )
+                has_squeeze_or_thrust = bool(
+                    (isinstance(metrics, dict) and metrics.get("is_institutional_thrust"))
+                    or (
+                        sig_tags
+                        & {
+                            "SHORT_SQUEEZE_UNWIND",
+                            "LONG_UNWINDING_FLUSH",
+                            "DAY_HIGH_BREAKOUT",
+                            "DAY_LOW_BREAKDOWN",
+                            "CAMARILLA_H4_BREAKOUT",
+                            "CAMARILLA_L4_BREAKDOWN",
+                            "INSTITUTIONAL_EXPANSION_THRUST",
+                            "INSTITUTIONAL_EXPANSION_BREAKDOWN",
+                        }
+                    )
                 )
                 is_spark_or_breakout = (
                     "SPARK" in atype
                     or "BREAKOUT" in atype
                     or "BREAKDOWN" in atype
                     or "ORB" in atype
+                    or has_squeeze_or_thrust
                 )
-                if (
-                    trap_audit.primary_trap_type == "RESISTANCE_COLLISION"
-                    and is_spark_or_breakout
-                    and rvol_val >= 1.8
+                if trap_audit.trap_type == "RESISTANCE_COLLISION" and (
+                    (is_spark_or_breakout and rvol_val >= 1.8) or has_squeeze_or_thrust
                 ):
                     flags["adversarial_trap_warning"] = True
                     if isinstance(metrics, dict):
@@ -5295,59 +5402,6 @@ class AlertScrutinyAuditor:
             from analysis.exhaustion_radar import evaluate_exhaustion
 
             eval_sym = underlying_idx if underlying_idx else clean_sym
-            eval_entry = entry_anchor
-            eval_sl = sl
-            eval_t1 = t1
-            eval_ltp = ltp
-
-            # If alert levels represent an option contract, evaluate underlying spot if available
-            if is_option_premium_levels:
-                spot_px = float(
-                    metrics.get("underlying_spot")
-                    or metrics.get("spot")
-                    or getattr(alert, "underlying_spot", 0.0)
-                    or getattr(alert, "spot_price", 0.0)
-                    or 0.0
-                )
-                if spot_px > 0:
-                    eval_entry = spot_px
-                    eval_ltp = spot_px
-                    # Use explicit underlying stop loss if provided, otherwise estimate from option risk via delta (~0.50)
-                    plan = getattr(alert, "actionable_plan", {}) or {}
-                    explicit_spot_sl = float(
-                        plan.get("spot_invalidation_anchor")
-                        or plan.get("underlying_sl")
-                        or (metrics.get("underlying_sl") if isinstance(metrics, dict) else 0.0)
-                        or 0.0
-                    )
-                    if explicit_spot_sl > 0:
-                        eval_sl = explicit_spot_sl
-                    else:
-                        opt_risk = max(0.5, abs(entry_anchor - sl))
-                        est_spot_risk = opt_risk / 0.50
-                        eval_sl = (
-                            spot_px - est_spot_risk
-                            if direction in ("BULLISH", "LONG", "BUY")
-                            else spot_px + est_spot_risk
-                        )
-
-                    explicit_spot_t1 = float(
-                        plan.get("target_1")
-                        or plan.get("underlying_target")
-                        or (metrics.get("underlying_target") if isinstance(metrics, dict) else 0.0)
-                        or 0.0
-                    )
-                    is_bull = direction in ("BULLISH", "LONG", "BUY")
-                    if (is_bull and explicit_spot_t1 > spot_px) or (
-                        not is_bull and 0 < explicit_spot_t1 < spot_px
-                    ):
-                        eval_t1 = explicit_spot_t1
-                    else:
-                        opt_reward = max(1.0, abs(t1 - entry_anchor))
-                        est_spot_reward = opt_reward / 0.50
-                        eval_t1 = (
-                            spot_px + est_spot_reward if is_bull else spot_px - est_spot_reward
-                        )
 
             is_pullback_setup = bool(
                 "PULLBACK" in atype or "RETEST" in atype or "DIP" in atype or "SMC_OB" in atype
@@ -5414,7 +5468,11 @@ class AlertScrutinyAuditor:
                         if isinstance(metrics, dict)
                         else False
                     )
-                    or any("REJECTION" in s or "BREAKDOWN" in s or "THRUST" in s for s in sig_list)
+                    or any(
+                        tok in s
+                        for s in sig_list
+                        for tok in ("REJECTION", "BREAKDOWN", "BREAKOUT", "THRUST", "UNWIND")
+                    )
                 )
                 is_hedged_spread = bool(
                     (getattr(alert, "actionable_plan", {}) or {}).get("hedged_spread")
@@ -5427,7 +5485,7 @@ class AlertScrutinyAuditor:
                     in ("OPTION_SPREAD", "SPREAD")
                     or "SPREAD" in str(getattr(alert, "headline", "") or "").upper()
                 )
-                # If collision is structural but breakout/thrust is aggressive, or trade is a defined-risk hedged spread, punch through
+                # If collision is structural but breakout/thrust/squeeze-unwind is aggressive, or trade is a defined-risk hedged spread, punch through
                 if exhaustion_verdict.trap_type == "CHOKED_HEADROOM" and (
                     is_hedged_spread
                     or (
@@ -5438,7 +5496,17 @@ class AlertScrutinyAuditor:
                                 isinstance(metrics, dict) and metrics.get("is_institutional_thrust")
                             )
                             or "REVERSAL" in atype
-                            or any("REJECTION" in s or "BREAKDOWN" in s for s in sig_list)
+                            or any(
+                                tok in s
+                                for s in sig_list
+                                for tok in (
+                                    "REJECTION",
+                                    "BREAKDOWN",
+                                    "BREAKOUT",
+                                    "THRUST",
+                                    "UNWIND",
+                                )
+                            )
                         )
                     )
                 ):
@@ -6229,6 +6297,14 @@ class AlertScrutinyAuditor:
                 is_apex=is_apex,
             )
             if not runway_eval.is_allowed:
+                from config.constants import now_ist
+                from market.rule_schedule import intraday_squareoff_cutoff
+
+                _seg_s = str(seg or "").upper()
+                _sq_s = intraday_squareoff_cutoff(
+                    now_ist().date(),
+                    is_derivative=("FNO" in _seg_s or "NFO" in _seg_s or "BFO" in _seg_s),
+                ).strftime("%H:%M")
                 logger.info(
                     f"[AlertScrutiny] 🛑 Session Runway VETO for {sym} ({atype}): {runway_eval.veto_reason}"
                 )
@@ -6238,7 +6314,7 @@ class AlertScrutinyAuditor:
                         score=20,
                         logic_confirmation="Session runway check failed.",
                         trap_risk_warning=f"Runway Veto: {runway_eval.veto_reason}",
-                        actionable_guidance="Do not enter intraday trades without viable runway before 15:15 IST cutoff.",
+                        actionable_guidance=f"Do not enter intraday trades without viable runway before {_sq_s} IST cutoff.",
                         sanctity_matrix=flags,
                         rejection_reason=runway_eval.veto_reason,
                         auditor_model="SESSION_RUNWAY_GATE",
@@ -6291,14 +6367,15 @@ class AlertScrutinyAuditor:
             return _commit_cache(quant_high)
 
         # Step 2: Tier 2 AI Chief Risk Officer Scrutiny (borderline setups needing adversary audit)
-        try:
-            llm_result = self._execute_fast_llm_scrutiny(
-                alert, flags, timeout=timeout, min_score=min_score
-            )
-            if llm_result:
-                return _commit_cache(llm_result)
-        except Exception as e:
-            logger.debug(f"[AlertScrutinyAuditor] Fast-LLM execution exception: {e}")
+        if timeout is not None and timeout > 0:
+            try:
+                llm_result = self._execute_fast_llm_scrutiny(
+                    alert, flags, timeout=timeout, min_score=min_score
+                )
+                if llm_result:
+                    return _commit_cache(llm_result)
+            except Exception as e:
+                logger.debug(f"[AlertScrutinyAuditor] Fast-LLM execution exception: {e}")
 
         # Step 3: Zero-Blackout Deterministic Quantitative Fallback
         return _commit_cache(self._generate_quantitative_fallback(alert, flags))
@@ -6408,7 +6485,7 @@ class AlertScrutinyAuditor:
         return data
 
     def _execute_fast_llm_scrutiny(
-        self, alert: Any, flags: dict[str, bool], timeout: float = 6.0, min_score: int = 70
+        self, alert: Any, flags: dict[str, bool], timeout: float = 8.5, min_score: int = 70
     ) -> Optional[ScrutinyResult]:
         """Invokes Fast-LLM with defensive timeout and strict JSON parsing."""
         import sys
@@ -6461,18 +6538,10 @@ class AlertScrutinyAuditor:
                 ],
                 "stream": False,
                 "enable_tools": False,
-                "max_tokens": 1400,
+                "max_tokens": 700,
                 "response_mime_type": "application/json",
+                "thinking_budget": 0,
             }
-            pname = ""
-            try:
-                pn = getattr(provider, "provider_name", None)
-                pname = str(pn() if callable(pn) else (pn or ""))
-            except Exception:
-                pname = ""
-            if "gemini" in pname.lower():
-                # Rapid JSON classification: set thinking budget to 0 for sub-second responses
-                chat_kwargs["thinking_budget"] = 0
             resp = provider.chat(**chat_kwargs)
             return str(resp or "").strip()
 
@@ -6945,6 +7014,39 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
             or "ORB" in alert_type
             or "BREAKDOWN" in alert_type
         )
+        _sigs_list = (
+            metrics.get("signals")
+            if isinstance(metrics, dict) and isinstance(metrics.get("signals"), list)
+            else []
+        )
+        _plan_style = (
+            str(
+                (metrics.get("trade_style") if isinstance(metrics, dict) else "")
+                or (
+                    (getattr(alert, "actionable_plan", {}) or {}).get("style")
+                    if isinstance(getattr(alert, "actionable_plan", None), dict)
+                    else ""
+                )
+                or ""
+            )
+            .strip()
+            .upper()
+        )
+        _has_cont_break_sig = any(
+            any(
+                kw in str(sig).upper()
+                for kw in (
+                    "DAY_LOW_PROXIMITY",
+                    "DAY_LOW_BREAKDOWN",
+                    "DAY_HIGH_PROXIMITY",
+                    "DAY_HIGH_BREAKOUT",
+                    "CAMARILLA_L4_PROXIMITY",
+                    "CAMARILLA_H4_PROXIMITY",
+                )
+            )
+            for sig in _sigs_list
+        )
+        is_continuation_style = bool(_plan_style == "CONTINUATION" or _has_cont_break_sig)
         is_fade = (
             alert_type
             in (
@@ -6956,25 +7058,26 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
             )
             or "REVERSAL" in alert_type
             or "FADE" in alert_type
-            or any(
-                any(
-                    kw in str(sig).upper()
-                    for kw in (
-                        "REVERSAL",
-                        "SUPPLY_REJECTION",
-                        "DEMAND_REJECTION",
-                        "FADE",
-                        "BOUNCE",
+            or (
+                not is_continuation_style
+                and (
+                    any(
+                        any(
+                            kw in str(sig).upper()
+                            for kw in (
+                                "REVERSAL",
+                                "SUPPLY_REJECTION",
+                                "DEMAND_REJECTION",
+                                "FADE",
+                                "BOUNCE",
+                            )
+                        )
+                        for sig in _sigs_list
                     )
-                )
-                for sig in (
-                    metrics.get("signals")
-                    if isinstance(metrics, dict) and isinstance(metrics.get("signals"), list)
-                    else []
+                    or "REVERSAL" in str(getattr(alert, "headline", "")).upper()
+                    or "REVERSAL" in str(getattr(alert, "summary", "")).upper()
                 )
             )
-            or "REVERSAL" in str(getattr(alert, "headline", "")).upper()
-            or "REVERSAL" in str(getattr(alert, "summary", "")).upper()
         )
         if reg_dict:
             is_hedged_spread = bool(
@@ -7023,12 +7126,18 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
                     )
                 )
             )
+            _adr_exh_pct = float(reg_dict.get("adr_exhaustion_pct", 0.0) or 0.0)
+            _terminal_continuation_exhausted = bool(
+                _adr_exh_pct >= 110.0 and is_continuation_style and is_breakout and not is_fade
+            )
             if (
                 is_breakout
                 and not is_fade
-                and not is_hedged_spread
-                and not is_retest_or_proximity
                 and reg_dict.get("veto_breakout_chase")
+                and (
+                    _terminal_continuation_exhausted
+                    or (not is_hedged_spread and not is_retest_or_proximity)
+                )
             ):
                 return ScrutinyResult(
                     status="REJECTED",
@@ -7042,7 +7151,7 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
                     rejection_reason=reg_dict.get("rationale"),
                     auditor_model="QUANT_FALLBACK",
                 )
-            elif is_hedged_spread and reg_dict.get("veto_breakout_chase"):
+            elif is_hedged_spread and reg_dict.get("veto_breakout_chase") and _adr_exh_pct < 110.0:
                 score = max(score, 82)
             elif is_fade and reg_dict.get("favor_mean_reversion"):
                 score += 6

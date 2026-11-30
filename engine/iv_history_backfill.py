@@ -76,58 +76,26 @@ def implied_volatility_black76(
     dte_days: float,
     *,
     option_type: str = "CE",
-    risk_free_rate: float = 0.065,
+    risk_free_rate: Optional[float] = None,
     min_sigma: float = 0.02,
     max_sigma: float = 3.00,
     tol: float = 1e-5,
 ) -> Optional[float]:
-    """Invert exact Black-76 price to decimal annualized IV via bounded bisection.
+    """Invert exact Black-76 price delegating to `market.option_pricing_kernel`."""
+    from config.constants import RISK_FREE_RATE
+    from market.option_pricing_kernel import solve_implied_vol_black76
 
-    Returns `None` fail-closed if `market_price` violates discounted intrinsic arbitrage bounds
-    or fails to bracket within `[min_sigma, max_sigma]`.
-    """
-    if (
-        not math.isfinite(market_price)
-        or not math.isfinite(forward)
-        or not math.isfinite(strike)
-        or not math.isfinite(dte_days)
-        or market_price <= 0
-        or forward <= 0
-        or strike <= 0
-        or dte_days < 1
-    ):
-        return None
-
-    t_years = float(dte_days) / 365.0
-    df = math.exp(-risk_free_rate * t_years)
-    is_call = str(option_type).upper().strip() in ("CE", "CALL", "C")
-    disc_intrinsic = df * (max(0.0, forward - strike) if is_call else max(0.0, strike - forward))
-    if market_price <= disc_intrinsic + 0.02:
-        return None
-
-    low = float(min_sigma)
-    high = float(max_sigma)
-    p_low = black76_option_price(
-        forward, strike, dte_days, low, option_type=option_type, risk_free_rate=risk_free_rate
+    return solve_implied_vol_black76(
+        market_price,
+        forward,
+        strike,
+        dte_days,
+        option_type=option_type,
+        risk_free_rate=RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate),
+        min_sigma=min_sigma,
+        max_sigma=max_sigma,
+        tol=tol,
     )
-    p_high = black76_option_price(
-        forward, strike, dte_days, high, option_type=option_type, risk_free_rate=risk_free_rate
-    )
-    if market_price < p_low or market_price > p_high:
-        return None
-
-    for _ in range(60):
-        mid = 0.5 * (low + high)
-        p_mid = black76_option_price(
-            forward, strike, dte_days, mid, option_type=option_type, risk_free_rate=risk_free_rate
-        )
-        if abs(p_mid - market_price) < tol or (high - low) < 1e-6:
-            return round(mid, 6)
-        if p_mid < market_price:
-            low = mid
-        else:
-            high = mid
-    return round(0.5 * (low + high), 6)
 
 
 def implied_volatility_bs(
@@ -137,20 +105,23 @@ def implied_volatility_bs(
     dte_days: float,
     *,
     option_type: str = "CE",
-    risk_free_rate: float = 0.065,
+    risk_free_rate: Optional[float] = None,
     dividend_yield: float = 0.012,
 ) -> Optional[float]:
     """Invert spot-referenced European Black-Scholes price to decimal annualized IV."""
+    from config.constants import RISK_FREE_RATE
+
+    rate_eff = RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate)
     if spot <= 0 or dte_days < 1:
         return None
-    forward = spot * math.exp((risk_free_rate - dividend_yield) * (float(dte_days) / 365.0))
+    forward = spot * math.exp((rate_eff - dividend_yield) * (float(dte_days) / 365.0))
     return implied_volatility_black76(
         market_price,
         forward,
         strike,
         dte_days,
         option_type=option_type,
-        risk_free_rate=risk_free_rate,
+        risk_free_rate=rate_eff,
     )
 
 
@@ -312,10 +283,13 @@ def _solve_expiry_atm_iv_for_date(
     expiry: date,
     strike_bars: dict[float, dict[str, dict[date, tuple[float, float, Optional[float]]]]],
     *,
-    risk_free_rate: float = 0.065,
+    risk_free_rate: Optional[float] = None,
     dividend_yield: float = 0.012,
 ) -> Optional[float]:
     """Solve near-ATM implied volatility (in percent) for one `(target_date, expiry)` slice."""
+    from config.constants import RISK_FREE_RATE
+
+    risk_free_rate = RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate)
     dte = (expiry - target_date).days
     if dte < 2 or spot_close <= 0:
         return None

@@ -28,7 +28,9 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
+from config.constants import RISK_FREE_RATE
 from market.instruments import canonical_symbol
+from market.option_pricing_kernel import black_scholes_greeks_raw
 
 logger = logging.getLogger("engine.options_optimizer")
 
@@ -65,7 +67,7 @@ def calculate_black_scholes_greeks(
     strike: float,
     dte_days: float,
     iv: float,
-    risk_free_rate: float = 0.065,  # RBI 91-day T-bill baseline (~6.5%)
+    risk_free_rate: float = RISK_FREE_RATE,  # Canonical RBI repo / T-bill baseline
     option_type: str = "CE",
 ) -> OptionGreeks:
     """
@@ -92,42 +94,25 @@ def calculate_black_scholes_greeks(
 
     t_years = max(dte_days, 0.5) / 365.0
     sigma = max(iv, 0.01)
-    r = risk_free_rate
-
-    sqrt_t = math.sqrt(t_years)
-    d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t_years) / (sigma * sqrt_t)
-    d2 = d1 - sigma * sqrt_t
-
-    pdf_d1 = _norm_pdf(d1)
-    exp_rt = math.exp(-r * t_years)
-
-    if is_call:
-        price = spot * _norm_cdf(d1) - strike * exp_rt * _norm_cdf(d2)
-        delta = _norm_cdf(d1)
-        theta = (
-            -(spot * pdf_d1 * sigma) / (2.0 * sqrt_t) - r * strike * exp_rt * _norm_cdf(d2)
-        ) / 365.0
-        rho = (strike * t_years * exp_rt * _norm_cdf(d2)) / 100.0
-    else:
-        price = strike * exp_rt * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
-        delta = _norm_cdf(d1) - 1.0
-        theta = (
-            -(spot * pdf_d1 * sigma) / (2.0 * sqrt_t) + r * strike * exp_rt * _norm_cdf(-d2)
-        ) / 365.0
-        rho = (-strike * t_years * exp_rt * _norm_cdf(-d2)) / 100.0
-
-    gamma = pdf_d1 / (spot * sigma * sqrt_t)
-    vega = (spot * sqrt_t * pdf_d1) / 100.0  # Per 1% change in vol
-
+    g = black_scholes_greeks_raw(
+        spot,
+        strike,
+        t_years,
+        sigma,
+        rate=risk_free_rate,
+        option_type=opt_type,
+        min_t=1e-5,
+        min_sigma=0.01,
+    )
     return OptionGreeks(
-        price=max(0.05, round(price, 2)),
-        delta=round(delta, 4),
-        gamma=round(gamma, 6),
-        vega=round(vega, 4),
-        theta=round(theta, 4),
-        rho=round(rho, 4),
-        d1=round(d1, 4),
-        d2=round(d2, 4),
+        price=max(0.05, round(g["price"], 2)),
+        delta=round(g["delta"], 4),
+        gamma=round(g["gamma"], 6),
+        vega=round(g["vega"], 4),
+        theta=round(g["theta"], 4),
+        rho=round(g["rho"], 4),
+        d1=round(g["d1"], 4),
+        d2=round(g["d2"], 4),
     )
 
 

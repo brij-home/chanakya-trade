@@ -93,7 +93,8 @@ def compute_anchored_vwap(
         # Variance and Standard Deviation Bands
         sq_diff = (typical_price - avwap_series) ** 2
         cum_sq_diff = (sq_diff * vol).cumsum()
-        stdev_series = np.sqrt(cum_sq_diff / cum_vol).fillna(0.0)
+        safe_var = (cum_sq_diff / cum_vol.replace(0.0, np.nan)).clip(lower=0.0)
+        stdev_series = np.sqrt(safe_var).fillna(0.0)
         cur_stdev = (
             float(stdev_series.iloc[-1]) if len(stdev_series) > 0 else (current_avwap * 0.015)
         )

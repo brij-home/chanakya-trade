@@ -263,12 +263,252 @@ def _signals_level_state_machine(
     return both.get(direction, [])
 
 
+def _signals_smc_valid_ob_ifvg(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
+    """Causal SMC IFVG inversion flip entries (vectorized pre-check + causal confirmation)."""
+    if len(bars) < 20:
+        return []
+    from analysis.market_structure import detect_fair_value_gaps, detect_inversion_fvgs
+
+    is_bull = str(direction).upper() == "BULLISH"
+    want_iv = "BULLISH_IFVG" if is_bull else "BEARISH_IFVG"
+    opens = bars["open"].astype(float).values
+    closes = bars["close"].astype(float).values
+    entries: list[int] = []
+    start_bar = max(18, len(bars) - 600)
+    for i in range(start_bar, len(bars)):
+        # Only a directional closing candle can flip an opposing FVG on bar i
+        if is_bull and closes[i] <= opens[i]:
+            continue
+        if (not is_bull) and closes[i] >= opens[i]:
+            continue
+        win = bars.iloc[max(0, i - 30) : i + 1]
+        fvgs = detect_fair_value_gaps(win)
+        ifvgs = detect_inversion_fvgs(win, fvgs)
+        last_idx = len(win) - 1
+        if any(
+            (not iv.invalidated) and iv.type == want_iv and iv.inverted_idx == last_idx
+            for iv in ifvgs
+        ):
+            entries.append(i)
+    return entries
+
+
+def _signals_darvas_box_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
+    """Causal symmetric Darvas Box accepted breakout / breakdown entries."""
+    if len(bars) < 20:
+        return []
+    from analysis.darvas_box import detect_darvas_box
+
+    dir_u = "BEARISH" if str(direction).upper() == "BEARISH" else "BULLISH"
+    is_bull = dir_u == "BULLISH"
+    want_state = "BOX_BREAKOUT_ACCEPTED" if is_bull else "BOX_BREAKDOWN_ACCEPTED"
+    opens = bars["open"].astype(float).values
+    closes = bars["close"].astype(float).values
+    entries: list[int] = []
+    start_bar = max(18, len(bars) - 600)
+    for i in range(start_bar, len(bars)):
+        if is_bull and closes[i] <= opens[i]:
+            continue
+        if (not is_bull) and closes[i] >= opens[i]:
+            continue
+        win = bars.iloc[max(0, i - 35) : i + 1]
+        rep = detect_darvas_box(win, direction=dir_u, symbol="BT")
+        if rep.state == want_state and not rep.is_chased:
+            entries.append(i)
+    return entries
+
+
+def _signals_three_candle_htf_ltf(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
+    """Causal Three-Candle (C1 Bias -> C2 Sweep/Reclaim -> C3 CISD) aligned with EMA20."""
+    if len(bars) < 22:
+        return []
+    dir_u = "BEARISH" if str(direction).upper() == "BEARISH" else "BULLISH"
+    is_bull = dir_u == "BULLISH"
+    opens = bars["open"].astype(float).values
+    highs = bars["high"].astype(float).values
+    lows = bars["low"].astype(float).values
+    closes = bars["close"].astype(float).values
+    ema20 = bars["close"].astype(float).ewm(span=20, adjust=False).mean().values
+    vols = bars["volume"].astype(float).values if "volume" in bars.columns else np.zeros(len(bars))
+
+    entries: list[int] = []
+    for i in range(20, len(bars)):
+        prior_low = float(np.min(lows[max(0, i - 8) : i - 1]))
+        prior_high = float(np.max(highs[max(0, i - 8) : i - 1]))
+        avg_v = float(np.mean(vols[max(0, i - 20) : i]))
+        if avg_v > 0 and vols[i] < avg_v * 1.05:
+            continue
+        if is_bull:
+            if (
+                closes[i] > ema20[i]
+                and lows[i - 1] < prior_low
+                and closes[i - 1] >= prior_low
+                and closes[i] > max(opens[i - 1], closes[i - 1])
+                and closes[i] > opens[i]
+            ):
+                entries.append(i)
+        else:
+            if (
+                closes[i] < ema20[i]
+                and highs[i - 1] > prior_high
+                and closes[i - 1] <= prior_high
+                and closes[i] < min(opens[i - 1], closes[i - 1])
+                and closes[i] < opens[i]
+            ):
+                entries.append(i)
+    return entries
+
+
+def _signals_institutional_reversal_v2(
+    bars: pd.DataFrame, *, direction: str = "BULLISH"
+) -> list[int]:
+    """Causal 3-phase Reversal V2 with structural sweep + RSI extremity + candle/CHoCH confirm."""
+    if len(bars) < 28:
+        return []
+    from analysis.reversal_engine import analyse_reversal
+    from analysis.technical import rsi
+
+    dir_u = "BEARISH" if str(direction).upper() == "BEARISH" else "BULLISH"
+    want_type = "BOTTOM_REVERSAL" if dir_u == "BULLISH" else "TOP_REVERSAL"
+    close_s = bars["close"].astype(float)
+    rsi_vals = rsi(close_s, period=14).fillna(50.0).values
+    highs = bars["high"].astype(float).values
+    lows = bars["low"].astype(float).values
+    entries: list[int] = []
+    start_bar = max(26, len(bars) - 600)
+    for i in range(start_bar, len(bars)):
+        if dir_u == "BULLISH":
+            if rsi_vals[i] > 42.0:
+                continue
+            if lows[i - 1] > float(np.min(lows[i - 15 : i - 1])) and lows[i] > float(
+                np.min(lows[i - 15 : i])
+            ):
+                continue
+        else:
+            if rsi_vals[i] < 58.0:
+                continue
+            if highs[i - 1] < float(np.max(highs[i - 15 : i - 1])) and highs[i] < float(
+                np.max(highs[i - 15 : i])
+            ):
+                continue
+        rep = analyse_reversal(bars.iloc[max(0, i - 35) : i + 1], symbol="BT")
+        if rep.reversal_type == want_type and rep.phase3_confirmation:
+            entries.append(i)
+    return entries
+
+
+def _signals_order_flow_multi_bar_cvd(
+    bars: pd.DataFrame, *, direction: str = "BULLISH"
+) -> list[int]:
+    """Causal multi-bar CVD absorption/exhaustion (skips zero-volume spot frames)."""
+    if len(bars) < 20 or "volume" not in bars.columns:
+        return []
+    vols = bars["volume"].astype(float).values
+    if float(np.sum(vols)) <= 0:
+        return []
+    highs = bars["high"].astype(float).values
+    lows = bars["low"].astype(float).values
+    closes = bars["close"].astype(float).values
+    if "delta" in bars.columns:
+        deltas = bars["delta"].astype(float).values
+    else:
+        rng = np.maximum(highs - lows, 1e-6)
+        clv = ((closes - lows) - (highs - closes)) / rng
+        deltas = clv * vols
+
+    is_bull = str(direction).upper() == "BULLISH"
+    entries: list[int] = []
+    for i in range(15, len(bars)):
+        if vols[i] <= 0:
+            continue
+        d3 = float(np.sum(deltas[i - 2 : i + 1]))
+        prev_d3 = float(np.sum(deltas[i - 5 : i - 2]))
+        if is_bull:
+            if (
+                lows[i] <= float(np.min(lows[i - 10 : i])) * 1.001
+                and closes[i] > closes[i - 1]
+                and d3 > 0
+                and d3 > prev_d3
+            ):
+                entries.append(i)
+        else:
+            if (
+                highs[i] >= float(np.max(highs[i - 10 : i])) * 0.999
+                and closes[i] < closes[i - 1]
+                and d3 < 0
+                and d3 < prev_d3
+            ):
+                entries.append(i)
+    return entries
+
+
+def _signals_strat_context_filtered(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
+    """Causal Strat 2-1-2 with close-confirmation beyond inside bar + EMA20 trend alignment."""
+    if len(bars) < 20:
+        return []
+    is_bull = str(direction).upper() == "BULLISH"
+    highs = bars["high"].astype(float).values
+    lows = bars["low"].astype(float).values
+    closes = bars["close"].astype(float).values
+    ema20 = bars["close"].astype(float).ewm(span=20, adjust=False).mean().values
+    vols = bars["volume"].astype(float).values if "volume" in bars.columns else np.zeros(len(bars))
+
+    entries: list[int] = []
+    for i in range(18, len(bars)):
+        is_inside_prev1 = highs[i - 1] <= highs[i - 2] and lows[i - 1] >= lows[i - 2]
+        if not is_inside_prev1:
+            continue
+        avg_v = float(np.mean(vols[max(0, i - 20) : i]))
+        if avg_v > 0 and vols[i] < avg_v:
+            continue
+        if is_bull:
+            if highs[i - 2] > highs[i - 3] and closes[i] > highs[i - 1] and closes[i] > ema20[i]:
+                entries.append(i)
+        else:
+            if lows[i - 2] < lows[i - 3] and closes[i] < lows[i - 1] and closes[i] < ema20[i]:
+                entries.append(i)
+    return entries
+
+
+def _signals_game_theory_trap_fade(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
+    """Causal Game-Theory Trapped-Breakout Fade (short trapped longs / long trapped shorts)."""
+    if len(bars) < 16:
+        return []
+    from engine.game_theory_trap import analyze_game_theory_traps
+
+    dir_u = "BEARISH" if str(direction).upper() == "BEARISH" else "BULLISH"
+    opp_dir = "BEARISH" if dir_u == "BULLISH" else "BULLISH"
+    highs = bars["high"].astype(float).values
+    lows = bars["low"].astype(float).values
+    entries: list[int] = []
+    for i in range(14, len(bars)):
+        prior_h = float(np.max(highs[i - 12 : i - 1]))
+        prior_l = float(np.min(lows[i - 12 : i - 1]))
+        if dir_u == "BULLISH" and lows[i] >= prior_l:
+            continue
+        if dir_u == "BEARISH" and highs[i] <= prior_h:
+            continue
+        gt = analyze_game_theory_traps(
+            "BT", direction=opp_dir, df_bars=bars.iloc[max(0, i - 20) : i + 1]
+        )
+        if gt.trap_detected and gt.fade_direction == dir_u:
+            entries.append(i)
+    return entries
+
+
 DETECTOR_FAMILIES: dict[str, Callable[..., list[int]]] = {
     "ORB_BREAKOUT": _signals_orb_breakout,
     "SQUEEZE_BREAKOUT": _signals_squeeze_breakout,
     "VWAP_PULLBACK": _signals_vwap_pullback,
     "FAILED_SWEEP_REVERSAL": _signals_failed_sweep_reversal,
     "LEVEL_ARMED_TRIGGER": _signals_level_state_machine,
+    "SMC_VALID_OB_IFVG": _signals_smc_valid_ob_ifvg,
+    "DARVAS_BOX_BREAKOUT": _signals_darvas_box_breakout,
+    "THREE_CANDLE_HTF_LTF": _signals_three_candle_htf_ltf,
+    "INSTITUTIONAL_REVERSAL_V2": _signals_institutional_reversal_v2,
+    "ORDER_FLOW_MULTI_BAR_CVD": _signals_order_flow_multi_bar_cvd,
+    "STRAT_CONTEXT_FILTERED": _signals_strat_context_filtered,
+    "GAME_THEORY_TRAP_FADE": _signals_game_theory_trap_fade,
 }
 
 

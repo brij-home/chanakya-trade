@@ -209,6 +209,29 @@ class OutboxWorker:
                 logger.error(f"[OutboxWorker] Telegram delivery error: {e_tg}")
                 raise
 
+        elif channel == "FREE_TELEGRAM":
+            # FreeIndexRouter dispatches synchronously and stages FREE_TELEGRAM for durable audit parity.
+            # If OutboxWorker claims a pending entry before/after synchronous delivery, verify or complete it cleanly.
+            try:
+                aid = str(payload.get("alert_id") or entry.get("alert_id") or "").strip()
+                if not aid:
+                    return True
+                from engine.auto_alert_engine import auto_alert_engine
+
+                alert_obj = auto_alert_engine.get_alert_by_id(aid)
+                if alert_obj is None:
+                    return True
+                dispatched_ch = getattr(alert_obj, "dispatched_channels", []) or []
+                if "free_telegram" in dispatched_ch:
+                    return True
+                from engine.free_index_router import free_index_router
+
+                free_index_router.dispatch_setup(alert_obj, repository=self.store)
+                return True
+            except Exception as e_free:
+                logger.error(f"[OutboxWorker] FREE_TELEGRAM delivery error: {e_free}")
+                raise
+
         else:
             logger.error(f"[OutboxWorker] Unknown channel {channel}; rejecting outbox entry")
             raise ValueError(f"Unsupported outbox channel: {channel}")

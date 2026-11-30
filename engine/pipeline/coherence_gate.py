@@ -209,7 +209,7 @@ class CoherenceGate:
         sl = float(getattr(alert, "stop_loss", 0.0) or 0.0)
         conf = float(getattr(alert, "confidence", 0.0) or 0.0)
 
-        rr_ratio = 2.0
+        rr_ratio = 0.0
         try:
             if ltp > 0 and t1 > 0 and sl > 0:
                 rr_ratio = abs(t1 - ltp) / max(0.01, abs(ltp - sl))
@@ -427,12 +427,30 @@ class CoherenceGate:
                         f"[engine.pipeline.coherence_gate] Non-fatal exception suppressed: {e_suppressed}"
                     )
 
-        cutoff_time = dtime(13, 45) if is_0dte else dtime(14, 0)
+        from market.rule_schedule import derivative_close, intraday_squareoff_cutoff
+        from datetime import date as ddate
+
+        is_post_cas = now_dt.date() >= ddate(2026, 12, 7)
+        if is_post_cas:
+            close_t = derivative_close(now_dt.date(), expiring_index=is_0dte)
+            # Effective-dated runway extension: non-expiring derivatives gain +15m when closing at 15:45 IST
+            cutoff_time = (
+                dtime(13, 45)
+                if is_0dte
+                else (dtime(14, 15) if close_t >= dtime(15, 45) else dtime(14, 0))
+            )
+            sqoff_t = intraday_squareoff_cutoff(
+                now_dt.date(), is_derivative=True, expiring_index=is_0dte
+            )
+        else:
+            cutoff_time = dtime(13, 45) if is_0dte else dtime(14, 0)
+            sqoff_t = dtime(15, 15)
+
         if now_time >= cutoff_time:
             msg = (
                 f"🛑 Terminal Session Cutoff: Suppressed new {clean_target} ({alert_type}) at {now_time.strftime('%H:%M:%S')} IST. "
                 f"Intraday option cutoff is {cutoff_time.strftime('%H:%M')} IST ({'0-DTE Expiry' if is_0dte else 'Standard'}). "
-                f"Inadequate runway before 15:15 IST broker auto-square-off."
+                f"Inadequate runway before {sqoff_t.strftime('%H:%M')} IST broker auto-square-off."
             )
             logger.info(f"[CoherenceGate] {msg}")
             return False, msg

@@ -896,10 +896,11 @@ def calculate_trade_plan(
     asymmetry_note: str = ""
 
     opposing_collision = False
+    _collision_mult = 0.25 if has_active_blast else 0.70
     if opposing_barrier:
         barrier_price, barrier_desc = opposing_barrier
         headroom_pts = abs(barrier_price - ltp)
-        min_blast_headroom = stop_distance_pts * (0.40 if has_active_blast else 0.70)
+        min_blast_headroom = stop_distance_pts * _collision_mult
         if headroom_pts < min_blast_headroom:
             opposing_collision = True
 
@@ -918,7 +919,7 @@ def calculate_trade_plan(
         asymmetry_verdict = "OPPOSING_ZONE_COLLISION_REJECTED"
         asymmetry_note = (
             f"Opposing zone collision: {barrier_desc} is only {headroom_pts:,.1f} pts from spot "
-            f"(< {0.40 if has_active_blast else 0.70:.2f}x stop risk {stop_distance_pts:,.1f} pts). "
+            f"(< {_collision_mult:.2f}x stop risk {stop_distance_pts:,.1f} pts). "
             f"Headroom truncated; wait for clean breakout/retest."
         )
     elif rr_t2 >= 2.5 and (rr_t1 >= 1.2 or (has_active_blast and rr_t2 >= 2.0) or rr_t1 >= 0.8):
@@ -1494,10 +1495,16 @@ def calculate_option_execution_plan(
     if option_ltp > 0:
         if tf == "INTRADAY":
             # Cap maximum intraday option drawdown:
-            # Indices: disciplined -18% floor (prevents massive Rupee drawdown on ₹500–₹1200 index premiums)
+            # MIDCPNIFTY: strict ₹42 / -11.5% risk floor aligned with its +36/+58 intraday T1/T2 envelope
+            # Other indices: disciplined -18% floor (prevents massive Rupee drawdown on ₹500–₹1200 index premiums)
             # Stocks: -15% floor when >= ₹150 (monthly contracts), -22% floor otherwise
-            max_dd = 0.82 if is_index_contract else (0.85 if option_ltp >= 150.0 else 0.78)
-            disciplined_sl_floor = round(max(0.05, option_ltp * max_dd), 2)
+            if "MIDCPNIFTY" in clean_contract:
+                disciplined_sl_floor = round(
+                    max(0.05, max(option_ltp * 0.885, option_ltp - 42.0)), 2
+                )
+            else:
+                max_dd = 0.82 if is_index_contract else (0.85 if option_ltp >= 150.0 else 0.78)
+                disciplined_sl_floor = round(max(0.05, option_ltp * max_dd), 2)
             sl_prem = max(raw_sl_prem, disciplined_sl_floor)
         elif tf == "SWING_SHORT":
             # Cap swing short (2-5 days) option drawdown at -28.0%

@@ -90,6 +90,10 @@ class LiveCandleWeaver:
         self._active_bars: dict[tuple[str, str], dict[str, Any]] = {}
         # Key: canonical_symbol -> last known day-cumulative volume
         self._last_day_volume: dict[str, int] = {}
+        # Key: canonical_symbol -> per-session running CVD & last tick state for Lee-Ready classification
+        self._last_tick_price: dict[str, float] = {}
+        self._last_tick_sign: dict[str, float] = {}
+        self._running_cvd: dict[str, float] = {}
 
     def on_tick(
         self,
@@ -97,9 +101,14 @@ class LiveCandleWeaver:
         ltp: float,
         day_volume: int = 0,
         tick_ts: Optional[float] = None,
+        *,
+        best_bid: float = 0.0,
+        best_ask: float = 0.0,
+        delta_vol_override: Optional[int] = None,
     ) -> None:
         """
         Process a single tick to update building bars and roll over completed bars.
+        Accumulates real Lee-Ready buy_volume, sell_volume, bar delta, and running CVD OHLC.
         Option contracts are pruned to only synthesize 1m, 3m, and 5m bars in RAM.
         """
         if ltp <= 0:
@@ -110,19 +119,51 @@ class LiveCandleWeaver:
         is_opt = is_option_symbol(sym)
 
         with self._lock:
-            # Calculate delta volume if exchange provides day cumulative volume
+            # Calculate delta volume if exchange provides day cumulative volume or explicit trade delta
             prev_day_vol = self._last_day_volume.get(sym, 0)
-            delta_vol = 0
-            if day_volume > 0:
-                if prev_day_vol > 0 and day_volume >= prev_day_vol:
-                    delta_vol = day_volume - prev_day_vol
-                elif prev_day_vol == 0:
-                    delta_vol = 0  # Initial tick, baseline established
-                self._last_day_volume[sym] = day_volume
+            if delta_vol_override is not None and delta_vol_override > 0:
+                delta_vol = int(delta_vol_override)
+                if day_volume > 0:
+                    self._last_day_volume[sym] = max(prev_day_vol, int(day_volume))
+            else:
+                delta_vol = 0
+                if day_volume > 0:
+                    if prev_day_vol > 0 and day_volume >= prev_day_vol:
+                        delta_vol = day_volume - prev_day_vol
+                    elif prev_day_vol == 0:
+                        delta_vol = 0  # Initial tick, baseline established
+                    self._last_day_volume[sym] = day_volume
+
+            # Classify trade tick via Lee-Ready shared helper (zero fabrication on volume == 0)
+            tick_buy_vol = 0.0
+            tick_sell_vol = 0.0
+            tick_signed_delta = 0.0
+            is_classified_tick = False
+            if delta_vol > 0:
+                from engine.cvd_engine import classify_tick_aggressor
+
+                last_px = self._last_tick_price.get(sym, 0.0)
+                last_sgn = self._last_tick_sign.get(sym, 0.0)
+                tick_buy_vol, tick_sell_vol, tick_signed_delta, method = classify_tick_aggressor(
+                    price=ltp,
+                    volume=float(delta_vol),
+                    best_bid=float(best_bid or 0.0),
+                    best_ask=float(best_ask or 0.0),
+                    last_price=last_px,
+                    last_sign=last_sgn,
+                )
+                if method != "MIDPOINT_UNCLASSIFIED":
+                    is_classified_tick = True
+                if tick_signed_delta != 0.0:
+                    self._last_tick_sign[sym] = 1.0 if tick_signed_delta > 0 else -1.0
+
+            self._last_tick_price[sym] = ltp
+            prev_cvd = self._running_cvd.get(sym, 0.0)
+            new_cvd = prev_cvd + tick_signed_delta
+            self._running_cvd[sym] = new_cvd
 
             for tf, interval_sec in _TIMEFRAME_SECONDS.items():
                 # Institutional RAM Pruning: Option contracts only weave 1m, 3m, 5m bars.
-                # Higher timeframes (10m, 15m, 30m, 1h) are skipped for option contracts.
                 if is_opt and tf not in ("1m", "3m", "5m"):
                     continue
 
@@ -136,20 +177,8 @@ class LiveCandleWeaver:
                         if key not in self._completed_bars:
                             cap = TIMEFRAME_CAPACITIES.get(tf, self.max_bars)
                             self._completed_bars[key] = deque(maxlen=cap)
-                        self._completed_bars[key].append(
-                            {
-                                "timestamp": active["timestamp"],
-                                "open": active["open"],
-                                "high": active["high"],
-                                "low": active["low"],
-                                "close": active["close"],
-                                "volume": active["volume"],
-                                "trades": active["trades"],
-                            }
-                        )
+                        self._completed_bars[key].append(dict(active))
 
-                    # Initialize new active bar
-                    # Convert bucket_start epoch to IST naive datetime
                     dt_naive = (
                         datetime.fromtimestamp(bucket_start, tz=timezone.utc)
                         .astimezone(IST)
@@ -165,9 +194,16 @@ class LiveCandleWeaver:
                         "close": ltp,
                         "volume": delta_vol,
                         "trades": 1,
+                        "buy_volume": tick_buy_vol,
+                        "sell_volume": tick_sell_vol,
+                        "delta": tick_signed_delta,
+                        "cvd_open": new_cvd,
+                        "cvd_high": new_cvd,
+                        "cvd_low": new_cvd,
+                        "cvd_close": new_cvd,
+                        "delta_provenance": "REAL_TICK_CVD" if is_classified_tick else "OHLCV_ONLY",
                     }
                 elif bucket_start == active["bucket_ts"]:
-                    # Update envelope of the currently building bar
                     if ltp > active["high"]:
                         active["high"] = ltp
                     if ltp < active["low"]:
@@ -175,6 +211,36 @@ class LiveCandleWeaver:
                     active["close"] = ltp
                     active["volume"] += delta_vol
                     active["trades"] += 1
+                    active["buy_volume"] += tick_buy_vol
+                    active["sell_volume"] += tick_sell_vol
+                    active["delta"] += tick_signed_delta
+                    if new_cvd > active["cvd_high"]:
+                        active["cvd_high"] = new_cvd
+                    if new_cvd < active["cvd_low"]:
+                        active["cvd_low"] = new_cvd
+                    active["cvd_close"] = new_cvd
+                    if is_classified_tick:
+                        active["delta_provenance"] = "REAL_TICK_CVD"
+
+    @staticmethod
+    def _serialize_bar(bar: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "timestamp": bar["timestamp"],
+            "open": bar["open"],
+            "high": bar["high"],
+            "low": bar["low"],
+            "close": bar["close"],
+            "volume": bar["volume"],
+            "trades": bar["trades"],
+            "buy_volume": bar.get("buy_volume", 0.0),
+            "sell_volume": bar.get("sell_volume", 0.0),
+            "delta": bar.get("delta", 0.0),
+            "cvd_open": bar.get("cvd_open", 0.0),
+            "cvd_high": bar.get("cvd_high", 0.0),
+            "cvd_low": bar.get("cvd_low", 0.0),
+            "cvd_close": bar.get("cvd_close", 0.0),
+            "delta_provenance": bar.get("delta_provenance", "OHLCV_ONLY"),
+        }
 
     def get_candles(
         self,
@@ -186,7 +252,7 @@ class LiveCandleWeaver:
         min_bars: int = 0,
     ) -> list[dict[str, Any]]:
         """
-        Returns chronological list of OHLCV bars.
+        Returns chronological list of OHLCV(+CVD) bars.
         Optionally falls back to HistoricalWarehouse on cache miss or insufficient bars.
         """
         sym = canonical_alert_symbol(symbol)
@@ -196,19 +262,9 @@ class LiveCandleWeaver:
             completed = list(self._completed_bars.get(key, []))
             active = self._active_bars.get(key)
 
-            candles = list(completed)
+            candles = [self._serialize_bar(c) for c in completed]
             if include_active and active is not None:
-                candles.append(
-                    {
-                        "timestamp": active["timestamp"],
-                        "open": active["open"],
-                        "high": active["high"],
-                        "low": active["low"],
-                        "close": active["close"],
-                        "volume": active["volume"],
-                        "trades": active["trades"],
-                    }
-                )
+                candles.append(self._serialize_bar(active))
 
         if fallback_to_warehouse and (not candles or (min_bars > 0 and len(candles) < min_bars)):
             try:
@@ -220,19 +276,9 @@ class LiveCandleWeaver:
                     with self._lock:
                         completed = list(self._completed_bars.get(key, []))
                         active = self._active_bars.get(key)
-                        candles = list(completed)
+                        candles = [self._serialize_bar(c) for c in completed]
                         if include_active and active is not None:
-                            candles.append(
-                                {
-                                    "timestamp": active["timestamp"],
-                                    "open": active["open"],
-                                    "high": active["high"],
-                                    "low": active["low"],
-                                    "close": active["close"],
-                                    "volume": active["volume"],
-                                    "trades": active["trades"],
-                                }
-                            )
+                            candles.append(self._serialize_bar(active))
             except Exception as e_wh:
                 logger.debug(f"[LiveCandleWeaver] Warehouse fallback note: {e_wh}")
 
@@ -248,11 +294,13 @@ class LiveCandleWeaver:
         include_active: bool = True,
         fallback_to_warehouse: bool = False,
         min_bars: int = 0,
+        include_delta: bool = False,
     ) -> pd.DataFrame:
         """
         Returns OHLCV bars formatted as a pandas DataFrame matching market.history.get_ohlcv.
         Index: timezone-naive datetime in IST.
-        Columns: open, high, low, close, volume.
+        Base columns: open, high, low, close, volume.
+        When `include_delta=True`, includes buy_volume, sell_volume, delta, cvd, cvd_open, cvd_high, cvd_low, delta_provenance.
         """
         candles = self.get_candles(
             symbol,
@@ -262,26 +310,69 @@ class LiveCandleWeaver:
             fallback_to_warehouse=fallback_to_warehouse,
             min_bars=min_bars,
         )
+        base_cols = ["open", "high", "low", "close", "volume"]
+        delta_cols = [
+            "buy_volume",
+            "sell_volume",
+            "delta",
+            "cvd",
+            "cvd_open",
+            "cvd_high",
+            "cvd_low",
+            "delta_provenance",
+        ]
         if not candles:
-            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+            return pd.DataFrame(columns=base_cols + delta_cols if include_delta else base_cols)
 
         rows = []
         indices = []
         for c in candles:
             indices.append(c["timestamp"])
-            rows.append(
-                {
-                    "open": float(c["open"]),
-                    "high": float(c["high"]),
-                    "low": float(c["low"]),
-                    "close": float(c["close"]),
-                    "volume": float(c["volume"]),
-                }
-            )
+            row_d: dict[str, Any] = {
+                "open": float(c["open"]),
+                "high": float(c["high"]),
+                "low": float(c["low"]),
+                "close": float(c["close"]),
+                "volume": float(c["volume"]),
+            }
+            if include_delta:
+                row_d.update(
+                    {
+                        "buy_volume": float(c.get("buy_volume", 0.0)),
+                        "sell_volume": float(c.get("sell_volume", 0.0)),
+                        "delta": float(c.get("delta", 0.0)),
+                        "cvd": float(c.get("cvd_close", 0.0)),
+                        "cvd_open": float(c.get("cvd_open", 0.0)),
+                        "cvd_high": float(c.get("cvd_high", 0.0)),
+                        "cvd_low": float(c.get("cvd_low", 0.0)),
+                        "delta_provenance": str(c.get("delta_provenance", "OHLCV_ONLY")),
+                    }
+                )
+            rows.append(row_d)
 
         df = pd.DataFrame(rows, index=indices)
         df.index.name = "date"
         return df
+
+    def get_candles_cvd_df(
+        self,
+        symbol: str,
+        timeframe: str = "1m",
+        limit: int = 100,
+        include_active: bool = True,
+        fallback_to_warehouse: bool = False,
+        min_bars: int = 0,
+    ) -> pd.DataFrame:
+        """Convenience wrapper returning multi-bar OHLCV + Lee-Ready delta & CVD series."""
+        return self.get_candles_df(
+            symbol,
+            timeframe=timeframe,
+            limit=limit,
+            include_active=include_active,
+            fallback_to_warehouse=fallback_to_warehouse,
+            min_bars=min_bars,
+            include_delta=True,
+        )
 
     def seed_candles(
         self,
@@ -310,6 +401,11 @@ class LiveCandleWeaver:
                 if hasattr(ts, "tzinfo") and ts.tzinfo is not None:
                     ts = ts.tz_convert(IST).tz_localize(None)
 
+                raw_bv = float(row.get("buy_volume", 0.0) or 0.0)
+                raw_sv = float(row.get("sell_volume", 0.0) or 0.0)
+                raw_d = float(row.get("delta", 0.0) or 0.0)
+                raw_cvd = float(row.get("cvd", 0.0) or 0.0)
+                has_pre_delta = raw_d != 0.0 or raw_bv != 0.0 or raw_sv != 0.0
                 c_dict = {
                     "timestamp": ts,
                     "open": float(row.get("open", 0.0) or 0.0),
@@ -318,6 +414,17 @@ class LiveCandleWeaver:
                     "close": float(row.get("close", 0.0) or 0.0),
                     "volume": float(row.get("volume", 0.0) or 0.0),
                     "trades": int(row.get("trades", 0) or 0),
+                    "buy_volume": raw_bv,
+                    "sell_volume": raw_sv,
+                    "delta": raw_d,
+                    "cvd_open": raw_cvd,
+                    "cvd_high": raw_cvd,
+                    "cvd_low": raw_cvd,
+                    "cvd_close": raw_cvd,
+                    "delta_provenance": str(
+                        row.get("delta_provenance")
+                        or ("REAL_TICK_CVD" if has_pre_delta else "OHLCV_ONLY")
+                    ),
                 }
                 # Append if strictly newer than last completed bar
                 if not self._completed_bars[key] or self._completed_bars[key][-1]["timestamp"] < ts:
@@ -331,6 +438,9 @@ class LiveCandleWeaver:
             self._completed_bars.clear()
             self._active_bars.clear()
             self._last_day_volume.clear()
+            self._last_tick_price.clear()
+            self._last_tick_sign.clear()
+            self._running_cvd.clear()
 
 
 class MarketMatrix:
@@ -516,8 +626,21 @@ class MarketMatrix:
         # Thread-safe buffer append
         buf.append(price=ltp, volume=volume, timestamp=ts)
 
-        # Feed to candle weaver
-        self.candle_weaver.on_tick(symbol=clean, ltp=ltp, day_volume=volume, tick_ts=ts)
+        # Feed to candle weaver with BBO context for real Lee-Ready bar CVD
+        tick_delta_v = (
+            int(tick.get("delta_volume") or 0)
+            if isinstance(tick, dict)
+            else int(getattr(tick, "delta_volume", 0) or 0)
+        )
+        self.candle_weaver.on_tick(
+            symbol=clean,
+            ltp=ltp,
+            day_volume=volume,
+            tick_ts=ts,
+            best_bid=bid,
+            best_ask=ask,
+            delta_vol_override=tick_delta_v if tick_delta_v > 0 else None,
+        )
 
         # Step 1: Automatic JIT TBT Promotion when approaching native ATP/VWAP inflection zone
         if atp > 0 and abs(ltp - atp) / atp <= 0.0025:
@@ -729,8 +852,29 @@ class MarketMatrix:
         include_active: bool = True,
         fallback_to_warehouse: bool = False,
         min_bars: int = 0,
+        include_delta: bool = False,
     ) -> pd.DataFrame:
         return self.candle_weaver.get_candles_df(
+            symbol,
+            timeframe=timeframe,
+            limit=limit,
+            include_active=include_active,
+            fallback_to_warehouse=fallback_to_warehouse,
+            min_bars=min_bars,
+            include_delta=include_delta,
+        )
+
+    def get_candles_cvd_df(
+        self,
+        symbol: str,
+        timeframe: str = "1m",
+        limit: int = 100,
+        include_active: bool = True,
+        fallback_to_warehouse: bool = False,
+        min_bars: int = 0,
+    ) -> pd.DataFrame:
+        """Returns Multi-Bar OHLCV + Lee-Ready delta & CVD columns directly from RAM LiveCandleWeaver."""
+        return self.candle_weaver.get_candles_cvd_df(
             symbol,
             timeframe=timeframe,
             limit=limit,

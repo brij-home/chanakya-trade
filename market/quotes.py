@@ -381,6 +381,39 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                             float(getattr(tick, "atp", 0.0) or getattr(tick, "vwap", 0.0) or 0.0)
                             or None
                         )
+                        ws_open = getattr(tick, "open", None)
+                        ws_high = getattr(tick, "high", None)
+                        ws_low = getattr(tick, "low", None)
+                        ws_close = getattr(tick, "close", None)
+                        ws_ch = float(getattr(tick, "change", 0.0) or 0.0)
+                        ws_chp = float(getattr(tick, "change_pct", 0.0) or 0.0)
+                        if is_index and ws_chp == 0.0:
+                            # Fyers index HSM stream packets frequently omit prev_close/chp; recover from daily_levels.pdc.
+                            try:
+                                from engine.daily_levels import daily_levels_store
+
+                                _idx_clean = (
+                                    inst.split(":")[-1]
+                                    .replace("-INDEX", "")
+                                    .replace(" 50", "")
+                                    .replace(" BANK", "")
+                                    .replace("NIFTY MID SELECT", "MIDCPNIFTY")
+                                    .replace("NIFTY FIN SERVICE", "FINNIFTY")
+                                    .strip()
+                                    .upper()
+                                )
+                                _dl_q = daily_levels_store.get_levels(
+                                    _idx_clean, compute_if_missing=False
+                                )
+                                _pdc_q = float(getattr(_dl_q, "pdc", 0.0) or 0.0) if _dl_q else 0.0
+                                if _pdc_q > 0:
+                                    ws_close = ws_close or _pdc_q
+                                    ws_ch = round(float(tick.ltp) - _pdc_q, 2)
+                                    ws_chp = round((ws_ch / _pdc_q) * 100.0, 2)
+                            except Exception as e_pdc:
+                                logger.debug(
+                                    f"[Quotes] WS index PDC fallback skipped for {inst}: {e_pdc}"
+                                )
                         ws_bid = float(getattr(tick, "bid", 0.0) or 0.0) or None
                         ws_ask = float(getattr(tick, "ask", 0.0) or 0.0) or None
                         enriched = _enrich_quote(
@@ -389,15 +422,15 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                                 if ":" in tick.symbol
                                 else tick.symbol,
                                 last_price=tick.ltp,
-                                open=tick.open,
-                                high=tick.high,
-                                low=tick.low,
-                                close=tick.close,
+                                open=ws_open,
+                                high=ws_high,
+                                low=ws_low,
+                                close=ws_close,
                                 volume=tick.volume,
                                 bid=ws_bid,
                                 ask=ws_ask,
-                                change=tick.change,
-                                change_pct=tick.change_pct,
+                                change=ws_ch,
+                                change_pct=ws_chp,
                                 vwap=ws_vwap,
                                 exchange_timestamp=(
                                     datetime.fromtimestamp(
@@ -857,8 +890,10 @@ def _calculate_cost_of_carry_factor(
         nm = now.month + 1 if now.month < 12 else 1
         ny = now.year if now.month < 12 else now.year + 1
         exp_date = _calc_monthly_expiry_date("NSE", underlying, ny, nm)
+    from config.constants import RISK_FREE_RATE
+
     days_to_expiry = max(1, (exp_date - curr_date).days)
-    repo_rate = 0.065  # RBI base repo rate (6.50%)
+    repo_rate = RISK_FREE_RATE  # Canonical RBI base repo rate SSOT
     return 1.0 + (repo_rate * (days_to_expiry / 365.0))
 
 

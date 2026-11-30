@@ -97,7 +97,7 @@ def detect_smt_sweep(
     if not is_test_env and (curr_t < dtime(9, 20) or curr_t > _cutoff_smt):
         return []
 
-    eff_vwap = vwap if (vwap and vwap > 0) else spot
+    eff_vwap: Optional[float] = float(vwap) if (vwap and float(vwap) > 0) else None
     alerts: list[AutoAlert] = []
 
     # Market regime & Locomotive Polarization evaluation
@@ -250,7 +250,7 @@ def detect_smt_sweep(
 
                         t1_spot = (
                             round(eff_vwap, 1)
-                            if eff_vwap < spot
+                            if (eff_vwap is not None and eff_vwap < spot)
                             else round(spot - (2.0 * risk_pts), 1)
                         )
                         t2_spot = (
@@ -356,10 +356,14 @@ def detect_smt_sweep(
 
                                 f_res = coordinate_fractal_entry(
                                     symbol=clean_sym,
-                                    htf_zone_high=max(spot, day_high or spot),
-                                    htf_zone_low=min(spot, day_high or spot),
                                     direction="BEARISH",
+                                    htf_zone=(
+                                        max(spot, day_high or spot),
+                                        min(spot, day_high or spot),
+                                    ),
+                                    htf_target=t1_spot,
                                     df_ltf=ohlcv_5m,
+                                    ltp=spot,
                                 )
                                 if f_res:
                                     a.metrics["fractal_blueprint"] = f_res.to_dict()
@@ -465,7 +469,7 @@ def detect_smt_sweep(
 
                         t1_spot = (
                             round(eff_vwap, 1)
-                            if eff_vwap > spot
+                            if (eff_vwap is not None and eff_vwap > spot)
                             else round(spot + (2.0 * risk_pts), 1)
                         )
                         t2_spot = (

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Optional
 
-from config.constants import IST
+from config.constants import IST, RISK_FREE_RATE
 from market.instruments import format_strike
 
 from rich.console import Console
@@ -507,67 +507,31 @@ def black_76_price_and_greeks(
     futures_price: float,
     strike: float,
     time_to_expiry_years: float,
-    risk_free_rate: float = 0.065,
+    risk_free_rate: float = RISK_FREE_RATE,
     volatility: float = 0.30,
     option_type: str = "CE",
 ) -> dict[str, float]:
-    """
-    Computes theoretical option price and Greeks using the Black-76 model for options on futures.
-    Standard pricing model for MCX Commodity options and futures options worldwide.
+    """Computes theoretical option price and Greeks via the canonical Black-76 pricing kernel."""
+    from market.option_pricing_kernel import black76_greeks_raw
 
-    Formulas:
-      d1 = [ln(F/K) + 0.5 * sigma^2 * T] / (sigma * sqrt(T))
-      d2 = d1 - sigma * sqrt(T)
-      Call = e^(-rT) * [F * N(d1) - K * N(d2)]
-      Put  = e^(-rT) * [K * N(-d2) - F * N(-d1)]
-    """
-    F = max(0.001, float(futures_price))
-    K = max(0.001, float(strike))
-    T = max(1e-5, float(time_to_expiry_years))
-    r = float(risk_free_rate)
-    sigma = max(0.01, float(volatility))
-    is_call = str(option_type).upper() in ("CE", "CALL")
-
-    sqrt_T = math.sqrt(T)
-    sigma_sqrt_T = sigma * sqrt_T
-
-    d1 = (math.log(F / K) + 0.5 * (sigma**2) * T) / sigma_sqrt_T
-    d2 = d1 - sigma_sqrt_T
-
-    def norm_cdf(x: float) -> float:
-        return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-
-    def norm_pdf(x: float) -> float:
-        return (1.0 / math.sqrt(2.0 * math.pi)) * math.exp(-0.5 * (x**2))
-
-    discount = math.exp(-r * T)
-    pdf_d1 = norm_pdf(d1)
-
-    if is_call:
-        price = discount * (F * norm_cdf(d1) - K * norm_cdf(d2))
-        delta = discount * norm_cdf(d1)
-        theta_annual = -(discount * F * sigma * pdf_d1) / (2.0 * sqrt_T) - r * discount * (
-            F * norm_cdf(d1) - K * norm_cdf(d2)
-        )
-    else:
-        price = discount * (K * norm_cdf(-d2) - F * norm_cdf(-d1))
-        delta = -discount * norm_cdf(-d1)
-        theta_annual = -(discount * F * sigma * pdf_d1) / (2.0 * sqrt_T) - r * discount * (
-            K * norm_cdf(-d2) - F * norm_cdf(-d1)
-        )
-
-    gamma = (discount * pdf_d1) / (F * sigma_sqrt_T)
-    vega = (discount * F * sqrt_T * pdf_d1) / 100.0  # per 1% change in IV
-    theta_daily = theta_annual / 365.0
-
+    g = black76_greeks_raw(
+        futures_price,
+        strike,
+        time_to_expiry_years,
+        volatility,
+        rate=risk_free_rate,
+        option_type=option_type,
+        min_t=1e-5,
+        min_sigma=0.01,
+    )
     return {
-        "price": max(0.05, round(price, 2)),
-        "delta": round(delta, 4),
-        "gamma": round(gamma, 6),
-        "theta": round(theta_daily, 2),
-        "vega": round(vega, 2),
-        "d1": round(d1, 4),
-        "d2": round(d2, 4),
+        "price": max(0.05, round(g["price"], 2)),
+        "delta": round(g["delta"], 4),
+        "gamma": round(g["gamma"], 6),
+        "theta": round(g["theta"], 2),
+        "vega": round(g["vega"], 2),
+        "d1": round(g["d1"], 4),
+        "d2": round(g["d2"], 4),
     }
 
 
@@ -575,75 +539,42 @@ def black_scholes_price_and_greeks(
     spot: float,
     strike: float,
     time_to_expiry_years: float,
-    risk_free_rate: float = 0.065,
+    risk_free_rate: float = RISK_FREE_RATE,
     volatility: float = 0.15,
     option_type: str = "CE",
 ) -> dict[str, float]:
-    """
-    Computes theoretical option price and Greeks using the standard Black-Scholes-Merton model
-    for European cash/index options (NSE NIFTY, BANKNIFTY, BSE SENSEX).
-    """
-    import math
+    """Computes European BS price and 1st/2nd-order Greeks via the canonical pricing kernel."""
+    from market.option_pricing_kernel import black_scholes_greeks_raw
 
     S = max(0.001, float(spot))
     K = max(0.001, float(strike))
-    T = max(1e-5, float(time_to_expiry_years))
-    r = float(risk_free_rate)
-    sigma = max(0.01, float(volatility))
     is_call = option_type.upper() in ("CE", "CALL", "C")
-
-    def norm_cdf(x: float) -> float:
-        return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-
-    def norm_pdf(x: float) -> float:
-        return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
-
-    sqrt_T = math.sqrt(T)
-    sigma_sqrt_T = sigma * sqrt_T
-    d1 = (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / sigma_sqrt_T
-    d2 = d1 - sigma_sqrt_T
-
-    pdf_d1 = norm_pdf(d1)
-    discount = math.exp(-r * T)
-
-    if is_call:
-        price = S * norm_cdf(d1) - K * discount * norm_cdf(d2)
-        delta = norm_cdf(d1)
-        theta_annual = -(S * pdf_d1 * sigma) / (2.0 * sqrt_T) - r * K * discount * norm_cdf(d2)
-    else:
-        price = K * discount * norm_cdf(-d2) - S * norm_cdf(-d1)
-        delta = norm_cdf(d1) - 1.0
-        theta_annual = -(S * pdf_d1 * sigma) / (2.0 * sqrt_T) + r * K * discount * norm_cdf(-d2)
-
-    gamma = pdf_d1 / (S * sigma_sqrt_T)
-    vega = (S * sqrt_T * pdf_d1) / 100.0  # per 1% change in IV
-    theta_daily = theta_annual / 365.0
-
-    # Second-Order Cross Greeks (Vanna & Charm)
-    vanna = -(pdf_d1 * d2) / (sigma * 100.0)  # per 1% change in IV
-    charm_drift = r / sigma_sqrt_T
-    charm_annual = pdf_d1 * (
-        d2 / (2.0 * T) - charm_drift if is_call else d2 / (2.0 * T) + charm_drift
+    g = black_scholes_greeks_raw(
+        S,
+        K,
+        time_to_expiry_years,
+        volatility,
+        rate=risk_free_rate,
+        option_type=option_type,
+        min_t=1e-5,
+        min_sigma=0.01,
     )
-    charm_daily = charm_annual / 365.0
-
+    charm_daily = g["charm"]
+    vanna = g["vanna"]
     is_otm = (S < K * 0.985) if is_call else (S > K * 1.015)
-    charm_decay_risk = is_otm and abs(charm_daily) >= 0.01
-    vanna_collapse_risk = is_otm and vanna > 0.005
-
     return {
-        "price": max(0.05, round(price, 2)),
-        "delta": round(delta, 4),
-        "gamma": round(gamma, 6),
-        "theta": round(theta_daily, 2),
-        "vega": round(vega, 2),
+        "price": max(0.05, round(g["price"], 2)),
+        "delta": round(g["delta"], 4),
+        "gamma": round(g["gamma"], 6),
+        "theta": round(g["theta"], 2),
+        "vega": round(g["vega"], 2),
         "vanna": round(vanna, 6),
         "charm": round(charm_daily, 6),
         "is_otm": is_otm,
-        "charm_decay_risk": charm_decay_risk,
-        "vanna_collapse_risk": vanna_collapse_risk,
-        "d1": round(d1, 4),
-        "d2": round(d2, 4),
+        "charm_decay_risk": is_otm and abs(charm_daily) >= 0.01,
+        "vanna_collapse_risk": is_otm and vanna > 0.005,
+        "d1": round(g["d1"], 4),
+        "d2": round(g["d2"], 4),
     }
 
 
@@ -735,8 +666,12 @@ def build_commodity_option_chain_synthetic(
         "COPPER": 0.22,
         "ZINC": 0.20,
     }
+    from engine.position_sizer import get_lot_size
+
     vol = iv if iv is not None else base_iv_map.get(sym, 0.30)
-    lot_size = STANDARD_LOT_SIZES.get(sym, 1)
+    lot_size = get_lot_size(sym)
+    if lot_size <= 1:
+        lot_size = STANDARD_LOT_SIZES.get(sym, 1)
 
     if not expiry_date:
         target_exp, calc_dte = get_mcx_prompt_expiry_and_dte(sym)

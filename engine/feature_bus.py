@@ -309,7 +309,93 @@ def compute_shared_features(
         "ema20_dist_atr": round(ema_dist_atr, 3),
         "session_bar_count": session_bar_count,
         "pre_breakout_stage": pre_breakout_stage,
+        "amt_day_type": None,
+        "amt_poc": 0.0,
+        "amt_vah": 0.0,
+        "amt_val": 0.0,
+        "amt_poc_migration": "NONE",
+        "amt_poor_high": False,
+        "amt_poor_low": False,
+        "amt_80pct_rule": None,
+        "amt_opening_type": None,
     }
+    try:
+        if (
+            df_intraday is not None
+            and len(df_intraday) >= 12
+            and "volume" in df_intraday.columns
+            and float(df_intraday["volume"].sum()) > 0
+        ):
+            from analysis.auction_market_profile import (
+                analyze_market_profile,
+                classify_opening_auction_type,
+                evaluate_dalton_80_percent_rule,
+            )
+            from analysis.volume_profile import compute_volume_profile
+
+            def _unpack_vp(vp_res: Any) -> tuple[float, float, float]:
+                if isinstance(vp_res, (tuple, list)) and len(vp_res) >= 3:
+                    return (
+                        float(vp_res[0] or 0.0),
+                        float(vp_res[1] or 0.0),
+                        float(vp_res[2] or 0.0),
+                    )
+                if isinstance(vp_res, dict):
+                    return (
+                        float(vp_res.get("poc_price") or vp_res.get("poc") or 0.0),
+                        float(vp_res.get("vah_price") or vp_res.get("vah") or 0.0),
+                        float(vp_res.get("val_price") or vp_res.get("val") or 0.0),
+                    )
+                return (
+                    float(getattr(vp_res, "poc_price", 0.0) or getattr(vp_res, "poc", 0.0) or 0.0),
+                    float(getattr(vp_res, "vah_price", 0.0) or getattr(vp_res, "vah", 0.0) or 0.0),
+                    float(getattr(vp_res, "val_price", 0.0) or getattr(vp_res, "val", 0.0) or 0.0),
+                )
+
+            amt = analyze_market_profile(df_intraday, symbol=clean)
+            poc_val, vah_val, val_val = _unpack_vp(compute_volume_profile(df_intraday))
+
+            poc_mig = "NONE"
+            rule80_sig = None
+            if len(df_intraday) >= 24:
+                mid = len(df_intraday) // 2
+                prior_poc, prior_vah, prior_val = _unpack_vp(
+                    compute_volume_profile(df_intraday.iloc[:mid])
+                )
+                if prior_poc > 0 and poc_val > 0:
+                    if poc_val > prior_poc * 1.001:
+                        poc_mig = "UP"
+                    elif poc_val < prior_poc * 0.999:
+                        poc_mig = "DOWN"
+                if prior_vah > prior_val > 0:
+                    r80 = evaluate_dalton_80_percent_rule(
+                        df_intraday.iloc[mid:], prior_vah, prior_val, prior_poc
+                    )
+                    if isinstance(r80, dict):
+                        rule80_sig = r80.get("setup_type") or r80.get("direction")
+
+            open_info = classify_opening_auction_type(
+                df_intraday.iloc[: min(6, len(df_intraday))],
+                pdh=float(norm["high"].iloc[0]),
+                pdl=float(norm["low"].iloc[0]),
+                pdc=float(norm["close"].iloc[0]),
+                vah=vah_val,
+                val=val_val,
+            )
+
+            features["amt_day_type"] = getattr(amt, "day_type", None)
+            features["amt_poc"] = round(poc_val, 2)
+            features["amt_vah"] = round(vah_val, 2)
+            features["amt_val"] = round(val_val, 2)
+            features["amt_poc_migration"] = poc_mig
+            features["amt_poor_high"] = bool(getattr(amt, "has_poor_high", False))
+            features["amt_poor_low"] = bool(getattr(amt, "has_poor_low", False))
+            features["amt_80pct_rule"] = rule80_sig
+            features["amt_opening_type"] = (
+                open_info.get("opening_type") if isinstance(open_info, dict) else None
+            )
+    except Exception as _e_amt:
+        logger.debug(f"[feature_bus] AMT wiring skipped for {clean}: {_e_amt}")
 
     with _FEATURE_CACHE_LOCK:
         while len(_FEATURE_CACHE) >= _MAX_FEATURE_CACHE:

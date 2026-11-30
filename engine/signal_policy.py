@@ -363,11 +363,13 @@ def evaluate_three_pillar_confluence(
     ctx: SignalPolicyEvaluationContext,
 ) -> tuple[bool, list[str], str]:
     """
-    Universal 3-Pillar Confluence Floor (>= 2 of 3 independent pillars required):
-      - LOCATION: OB, Fib OTE, FVG, Sweep, PDH/PDL, VAH/VAL/POC, VWAP, CPR, Pivot, S1/R1, GEX Wall.
-      - TRIGGER:  Breakout, Breakdown, Reclaim, Rejection, CHoCH, Sweep, Expansion, Thrust, Coiling.
-      - FLOW:     RVOL >= 1.25, Vol/OI >= 1.2, OBV, VSA, AVWAP, OBI-50, Writer Panic, Triple-DMI.
-    Neutral range strategies and sparse synthetic test fixtures lacking signal telemetry bypass gracefully.
+    Universal 4-Pillar Institutional Confluence Check (CONTEXT + LOCATION + TRIGGER + FOLLOW_THROUGH_FLOW):
+      - CONTEXT:  HTF/MTF bias alignment, trend alignment, dealing zone, macro/index alignment.
+      - LOCATION: OB, IFVG, Breaker, BPR, FVG, Fib OTE, Sweep, Darvas Box, AMT VAH/VAL/POC, PDH/PDL, VWAP, GEX Wall.
+      - TRIGGER:  Breakout, Breakdown, Reclaim, Rejection, CHoCH, IFVG Flip, 3-Candle CISD, Sweep, Expansion, Thrust.
+      - FOLLOW_THROUGH_FLOW: Real RVOL >= 1.25, Multi-Bar CVD aligned, Vol/OI >= 1.2, OBV, VSA, AVWAP, OBI-50, Triple-DMI.
+    Preserves non-breaking 2-of-3 Location+Trigger+Flow floor on legacy detectors while recording
+    4-pillar shadow-audit telemetry and enforcing full 4-pillar gating when `enforce_four_pillar=True`.
     """
     dir_u = str(getattr(alert, "direction", "") or ctx.direction or "").upper()
     atype_u = str(getattr(alert, "alert_type", "") or "").upper()
@@ -382,14 +384,18 @@ def evaluate_three_pillar_confluence(
         return (
             True,
             ["NEUTRAL_DEFINED_RISK"],
-            "Neutral / system alert exempt from directional 3-pillar floor",
+            "Neutral / system alert exempt from directional confluence floor",
         )
 
     metrics = getattr(alert, "metrics", None)
     metrics = metrics if isinstance(metrics, dict) else {}
 
     explicit_pillars = metrics.get("confluence_pillars")
-    if isinstance(explicit_pillars, (list, tuple)) and len(explicit_pillars) >= 2:
+    if (
+        isinstance(explicit_pillars, (list, tuple))
+        and len(explicit_pillars) >= 2
+        and not metrics.get("enforce_four_pillar")
+    ):
         return True, [str(p) for p in explicit_pillars], "Explicit multi-pillar confluence attached"
 
     sigs = [str(s).upper() for s in (metrics.get("signals") or []) if s]
@@ -397,6 +403,21 @@ def evaluate_three_pillar_confluence(
     vp_tags = [str(s).upper() for s in (metrics.get("volume_profile_tags") or []) if s]
     text_blob = (
         f"{getattr(alert, 'headline', '') or ''} {getattr(alert, 'summary', '') or ''}".upper()
+    )
+
+    htf_bias_m = str(metrics.get("htf_bias") or "").upper()
+    mtf_cnt = int(metrics.get("mtf_alignment_count") or 0)
+    has_context = bool(
+        metrics.get("context_aligned")
+        or (htf_bias_m in ("BULLISH", "BEARISH") and htf_bias_m == dir_u)
+        or mtf_cnt >= 2
+        or metrics.get("index_alignment") is True
+        or "CONTEXT" in [str(p).upper() for p in (explicit_pillars or ())]
+        or any(
+            k in tok
+            for tok in sigs
+            for k in ("HTF_", "TREND_", "REGIME_", "MTF_", "AMT_POC_MIGRATION")
+        )
     )
 
     has_loc = bool(
@@ -407,6 +428,8 @@ def evaluate_three_pillar_confluence(
         or metrics.get("cpr_type") in ("NARROW", "AVERAGE")
         or metrics.get("gex_call_wall")
         or metrics.get("gex_put_wall")
+        or metrics.get("box_top")
+        or "LOCATION" in [str(p).upper() for p in (explicit_pillars or ())]
         or any(
             k in tok
             for tok in sigs
@@ -415,6 +438,11 @@ def evaluate_three_pillar_confluence(
                 "FIB",
                 "OTE",
                 "FVG",
+                "IFVG",
+                "BREAKER",
+                "BPR",
+                "DARVAS",
+                "AMT_",
                 "SWEEP",
                 "PDH",
                 "PDL",
@@ -435,6 +463,9 @@ def evaluate_three_pillar_confluence(
             k in text_blob
             for k in (
                 "ORDER BLOCK",
+                "IFVG",
+                "BREAKER",
+                "DARVAS",
                 "FIB",
                 "OTE",
                 "VWAP",
@@ -455,6 +486,9 @@ def evaluate_three_pillar_confluence(
         str(getattr(alert, "stage", "") or "").upper()
         in ("TRAILING_UPDATE", "T0_5_ACHIEVED", "T1_ACHIEVED")
         or metrics.get("trigger_confirmed")
+        or metrics.get("c3_cisd_confirmed")
+        or metrics.get("ifvg_confirmed")
+        or "TRIGGER" in [str(p).upper() for p in (explicit_pillars or ())]
         or any(
             k in tok
             for tok in sigs
@@ -464,6 +498,8 @@ def evaluate_three_pillar_confluence(
                 "RECLAIM",
                 "REJECTION",
                 "CHOCH",
+                "IFVG",
+                "CISD",
                 "SWEEP",
                 "RETEST",
                 "THRUST",
@@ -476,6 +512,8 @@ def evaluate_three_pillar_confluence(
                 "OPENING_DRIVE",
                 "WRITER_PANIC",
                 "MOMENTUM",
+                "BOX_BREAKOUT",
+                "BOX_BREAKDOWN",
             )
         )
         or any(
@@ -492,6 +530,9 @@ def evaluate_three_pillar_confluence(
                 "CROSS",
                 "SURGE",
                 "COILING",
+                "CISD",
+                "2-1-2",
+                "HIKKAKE",
             )
         )
     )
@@ -502,15 +543,20 @@ def evaluate_three_pillar_confluence(
         rvol_val >= 1.25
         or voi_val >= 1.2
         or metrics.get("has_flow")
+        or metrics.get("follow_through_verified")
+        or metrics.get("cvd_aligned")
+        or metrics.get("multi_bar_delta_turn")
         or metrics.get("is_volume_dryup")
         or metrics.get("obi_50") is not None
+        or "FLOW" in [str(p).upper() for p in (explicit_pillars or ())]
+        or "FOLLOW_THROUGH_FLOW" in [str(p).upper() for p in (explicit_pillars or ())]
         or (
             metrics.get("obv_divergence")
             and str(metrics.get("obv_divergence")).upper() not in ("NONE", "NEUTRAL")
         )
         or (
             metrics.get("vsa_signal")
-            and str(metrics.get("vsa_signal")).upper() not in ("NONE", "NEUTRAL")
+            and str(metrics.get("vsa_signal")).upper() not in ("NONE", "NEUTRAL", "VSA_UNAVAILABLE")
         )
         or (
             metrics.get("dmi_triple_verdict")
@@ -524,15 +570,58 @@ def evaluate_three_pillar_confluence(
         or any(
             k in tok
             for tok in sigs
-            for k in ("OI_UNWIND", "WRITER_PANIC", "VOL_OI", "SHORT_COVERING", "LONG_UNWINDING")
+            for k in (
+                "OI_UNWIND",
+                "WRITER_PANIC",
+                "VOL_OI",
+                "SHORT_COVERING",
+                "LONG_UNWINDING",
+                "CVD",
+            )
         )
     )
 
-    pillars = [
+    core_pillars = [
         p for p, ok in (("LOCATION", has_loc), ("TRIGGER", has_trig), ("FLOW", has_flow)) if ok
     ]
+    four_pillars = [
+        p
+        for p, ok in (
+            ("CONTEXT", has_context),
+            ("LOCATION", has_loc),
+            ("TRIGGER", has_trig),
+            ("FOLLOW_THROUGH_FLOW", has_flow),
+        )
+        if ok
+    ]
+    missing_4 = [
+        p
+        for p in ("CONTEXT", "LOCATION", "TRIGGER", "FOLLOW_THROUGH_FLOW")
+        if p not in four_pillars
+    ]
+    try:
+        metrics["_pillar_audit"] = {
+            "core_pillars": list(core_pillars),
+            "four_pillars": list(four_pillars),
+            "shadow_missing": missing_4,
+            "context_ok": has_context,
+            "location_ok": has_loc,
+            "trigger_ok": has_trig,
+            "follow_through_ok": has_flow,
+        }
+    except (TypeError, KeyError, AttributeError) as exc_audit:
+        logger.debug(f"[signal_policy] Pillar audit attachment note: {exc_audit}")
 
-    # Single-indicator guard: if signal/indicator telemetry is attached and fewer than 2 pillars pass, reject.
+    if metrics.get("enforce_four_pillar"):
+        if not (has_context and has_loc and has_trig and has_flow):
+            return (
+                False,
+                four_pillars,
+                f"4-Pillar gate failed ({len(four_pillars)}/4 pillars: missing {missing_4})",
+            )
+        return True, four_pillars, f"4-Pillar confluence passed ({four_pillars})"
+
+    # Single-indicator guard: if signal/indicator telemetry is attached and fewer than 2 core pillars pass, reject.
     has_indicator_markers = bool(
         sigs
         or metrics.get("dmi_triple_verdict")
@@ -543,13 +632,17 @@ def evaluate_three_pillar_confluence(
         or metrics.get("structural_location") is not None
         or metrics.get("volume_profile_tags") is not None
     )
-    if len(pillars) < 2 and has_indicator_markers:
+    if len(core_pillars) < 2 and has_indicator_markers:
         return (
             False,
-            pillars,
-            f"Insufficient confluence ({len(pillars)}/3 pillars: {pillars or ['NONE']}; require >=2 of Location + Trigger + Flow)",
+            core_pillars,
+            f"Insufficient confluence ({len(core_pillars)}/3 pillars: {core_pillars or ['NONE']}; require >=2 of Location + Trigger + Flow)",
         )
-    return True, pillars, f"Confluence passed ({len(pillars)}/3 pillars: {pillars})"
+    return (
+        True,
+        core_pillars,
+        f"Confluence passed ({len(core_pillars)}/3 pillars; 4-pillar={len(four_pillars)}/4)",
+    )
 
 
 def evaluate_expected_move_runway(

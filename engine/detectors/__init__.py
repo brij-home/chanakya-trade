@@ -42,6 +42,7 @@ from engine.detectors.breakout_retest import detect_breakout_retest_setups
 from engine.detectors.institutional_reversal import detect_institutional_reversals
 from engine.detectors.chart_pattern_detector import detect_chart_pattern_setups
 from engine.detectors.strat_scalper import detect_strat_scalp_setups
+from engine.detectors.darvas_box import detect_darvas_box_setups, DarvasBoxDetector
 
 from engine.detection_context import (
     BaseDetector,
@@ -101,4 +102,6 @@ __all__ = [
     "detect_institutional_reversals",
     "detect_chart_pattern_setups",
     "detect_strat_scalp_setups",
+    "detect_darvas_box_setups",
+    "DarvasBoxDetector",
 ]

@@ -2518,6 +2518,214 @@ def build_registry() -> ToolRegistry:
         fn=_calculate_span_margin,
     )
 
+    def _get_symbol_bars(symbol: str, interval: str = "15m", days: int = 10):
+        try:
+            from engine.alert_identity import canonical_alert_symbol
+            from engine.market_matrix import get_market_matrix
+
+            clean = canonical_alert_symbol(symbol)
+            if interval in ("5m", "15m"):
+                ram_df = get_market_matrix().get_candles_cvd_df(
+                    clean, timeframe=interval, limit=120
+                )
+                if ram_df is not None and len(ram_df) >= 12:
+                    return ram_df
+            from market.history import get_ohlcv
+
+            return get_ohlcv(clean, interval=interval, days=days)
+        except Exception:
+            return None
+
+    def _tool_analyze_auction_profile(symbol: str, interval: str = "15m") -> dict:
+        df = _get_symbol_bars(symbol, interval=interval, days=5)
+        if df is None or len(df) < 12:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": symbol,
+                "message": "Insufficient intraday OHLCV bars",
+            }
+        from analysis.auction_market_profile import analyze_market_profile
+        from analysis.volume_profile import compute_volume_profile
+
+        amt = analyze_market_profile(df, symbol=symbol)
+        vp = compute_volume_profile(df)
+        poc = float(vp[0]) if isinstance(vp, (tuple, list)) and len(vp) >= 3 else 0.0
+        vah = float(vp[1]) if isinstance(vp, (tuple, list)) and len(vp) >= 3 else 0.0
+        val = float(vp[2]) if isinstance(vp, (tuple, list)) and len(vp) >= 3 else 0.0
+        out = amt.to_dict() if amt else {}
+        out.update(
+            {
+                "status": "AVAILABLE",
+                "poc": round(poc, 2),
+                "vah": round(vah, 2),
+                "val": round(val, 2),
+            }
+        )
+        return out
+
+    reg.register(
+        name="analyze_auction_profile",
+        description="Analyze Dalton Auction Market Theory day type, Initial Balance, poor highs/lows, and Volume Profile Value Area (POC/VAH/VAL).",
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "Instrument symbol (e.g. NIFTY, RELIANCE)",
+                },
+                "interval": {"type": "string", "description": "Intraday timeframe (5m or 15m)"},
+            },
+            "required": ["symbol"],
+        },
+        fn=_tool_analyze_auction_profile,
+    )
+
+    def _tool_analyze_darvas_box(symbol: str, interval: str = "15m") -> dict:
+        df = _get_symbol_bars(symbol, interval=interval, days=15 if interval != "day" else 120)
+        if df is None or len(df) < 12:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": symbol,
+                "message": "Insufficient bars for Darvas Box",
+            }
+        from analysis.darvas_box import detect_darvas_boxes
+
+        res = detect_darvas_boxes(df, symbol=symbol)
+        return {
+            "status": "AVAILABLE",
+            "symbol": symbol,
+            "bullish": res["BULLISH"].to_dict(),
+            "bearish": res["BEARISH"].to_dict(),
+        }
+
+    reg.register(
+        name="analyze_darvas_box",
+        description="Analyze causal symmetric Bullish/Bearish Darvas Boxes, trailing box stop/ceiling, chase distance, and R:R.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Instrument symbol"},
+                "interval": {"type": "string", "description": "Bar interval (5m, 15m, day)"},
+            },
+            "required": ["symbol"],
+        },
+        fn=_tool_analyze_darvas_box,
+    )
+
+    def _tool_analyze_multi_bar_cvd(symbol: str, timeframe: str = "5m") -> dict:
+        from engine.alert_identity import canonical_alert_symbol
+        from engine.market_matrix import get_market_matrix
+        from engine.option_resolver import is_index_symbol
+
+        clean = canonical_alert_symbol(symbol)
+        df = get_market_matrix().get_candles_cvd_df(clean, timeframe=timeframe, limit=60)
+        if df is not None and len(df) >= 5 and "cvd" in df.columns:
+            return {
+                "status": "AVAILABLE",
+                "symbol": clean,
+                "timeframe": timeframe,
+                "latest_delta": round(float(df["delta"].iloc[-1]), 2),
+                "delta_3bar_sum": round(float(df["delta"].iloc[-3:].sum()), 2),
+                "cvd": round(float(df["cvd"].iloc[-1]), 2),
+                "provenance": str(df["delta_provenance"].iloc[-1])
+                if "delta_provenance" in df.columns
+                else "REAL_TICK_CVD",
+            }
+        if is_index_symbol(clean):
+            from engine.index_flow_proxy import get_index_flow_proxy
+
+            proxy = get_index_flow_proxy(clean, timeframe=timeframe)
+            return {"status": proxy.get("status", "UNAVAILABLE"), **proxy}
+        return {
+            "status": "UNAVAILABLE",
+            "symbol": clean,
+            "message": "No real-time tick CVD or proxy flow available",
+        }
+
+    reg.register(
+        name="analyze_multi_bar_cvd",
+        description="Retrieve real multi-bar Lee-Ready tick CVD and spot-index futures+constituent flow proxy with strict provenance.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Instrument symbol"},
+                "timeframe": {"type": "string", "description": "1m or 5m"},
+            },
+            "required": ["symbol"],
+        },
+        fn=_tool_analyze_multi_bar_cvd,
+    )
+
+    def _tool_analyze_mtf_three_candle(symbol: str, direction: str = "AUTO") -> dict:
+        htf = _get_symbol_bars(symbol, interval="day", days=60)
+        mtf = _get_symbol_bars(symbol, interval="15m", days=10)
+        ltf = _get_symbol_bars(symbol, interval="5m", days=5)
+        if htf is None and mtf is None and ltf is None:
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": symbol,
+                "message": "No multi-timeframe bars available",
+            }
+        from engine.mtf_context_engine import evaluate_mtf_hierarchy, evaluate_three_candle_setup
+
+        hier = evaluate_mtf_hierarchy(htf, mtf, ltf, symbol=symbol, direction=direction)
+        tc = evaluate_three_candle_setup(htf, mtf, ltf, symbol=symbol, direction=direction)
+        return {"status": "AVAILABLE", "hierarchy": hier.to_dict(), "three_candle": tc.to_dict()}
+
+    reg.register(
+        name="analyze_mtf_three_candle",
+        description="Run top-down HTF -> MTF -> LTF hierarchy and Three-Candle Theory (C1 Bias -> C2 Sweep -> C3 CISD) evaluation.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Instrument symbol"},
+                "direction": {"type": "string", "description": "AUTO, BULLISH, or BEARISH"},
+            },
+            "required": ["symbol"],
+        },
+        fn=_tool_analyze_mtf_three_candle,
+    )
+
+    def _tool_analyze_participant_positioning() -> dict:
+        from market.participant_oi import get_latest_participant_oi
+
+        snap = get_latest_participant_oi()
+        return snap.to_dict() if hasattr(snap, "to_dict") else {"status": "UNAVAILABLE"}
+
+    reg.register(
+        name="analyze_participant_positioning",
+        description="Retrieve NSE Participant-wise Open Interest (FII/Pro/Client/DII) positioning and crowding metrics.",
+        parameters={"type": "object", "properties": {}},
+        fn=_tool_analyze_participant_positioning,
+    )
+
+    def _tool_analyze_game_theory_traps(symbol: str, direction: str = "BULLISH") -> dict:
+        df = _get_symbol_bars(symbol, interval="5m", days=5) or _get_symbol_bars(
+            symbol, interval="15m", days=10
+        )
+        from engine.game_theory_trap import analyze_game_theory_traps
+        from market.participant_oi import get_latest_participant_oi
+
+        poi = get_latest_participant_oi()
+        rep = analyze_game_theory_traps(
+            symbol=symbol, direction=direction, df_bars=df, participant_oi=poi
+        )
+        return {"status": "AVAILABLE" if df is not None else "PARTIAL", **rep.to_dict()}
+
+    reg.register(
+        name="analyze_game_theory_traps",
+        description="Detect bull/bear liquidity traps, trapped breakout cohorts, participant crowding, and assumption-tagged GEX pin hazards.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Instrument symbol"},
+                "direction": {"type": "string", "description": "BULLISH or BEARISH"},
+            },
+            "required": ["symbol"],
+        },
+        fn=_tool_analyze_game_theory_traps,
+    )
+
     # ── Tag all registered tools as read-only + concurrency-safe ──
     # Every tool in the base registry is a read/analyse tool — none place orders.
     # Destructive tools (execute_trade) are added separately by the harness.

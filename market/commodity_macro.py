@@ -86,96 +86,64 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
 
         yf = _get_yf()
 
+        ok_legs = 0
+        total_legs = 7
+
+        def _fetch_yf_pair(ticker: str, chg_is_bps: bool = False) -> tuple[float, float, bool]:
+            try:
+                t_obj = yf.Ticker(ticker)
+                info_obj = t_obj.fast_info
+                px = float(info_obj.get("lastPrice", 0) or info_obj.get("last_price", 0) or 0.0)
+                if px <= 0.0:
+                    return 0.0, 0.0, False
+                prev_px = float(
+                    info_obj.get("previousClose", 0) or info_obj.get("previous_close", 0) or 0.0
+                )
+                chg_v = 0.0
+                if prev_px > 0.0:
+                    chg_v = (
+                        round((px - prev_px) * 100, 1)
+                        if chg_is_bps
+                        else round((px - prev_px) / prev_px * 100, 2)
+                    )
+                return px, chg_v, True
+            except Exception as e_leg:
+                logger.debug(f"[CommodityMacro] {ticker} fetch exception: {e_leg}")
+                return 0.0, 0.0, False
+
         # 1. DXY (Dollar Index)
-        dxy_p, dxy_chg = 104.0, 0.0
-        try:
-            t_dxy = yf.Ticker("DX-Y.NYB")
-            info = t_dxy.fast_info
-            dxy_p = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 104.0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or dxy_p)
-            if prev > 0:
-                dxy_chg = round((dxy_p - prev) / prev * 100, 2)
-        except Exception as e:
-            logger.debug(f"[CommodityMacro] DXY fetch exception: {e}")
+        dxy_p, dxy_chg, ok_dxy = _fetch_yf_pair("DX-Y.NYB")
+        ok_legs += int(ok_dxy)
 
         # 2. Gold & Silver (COMEX prompt)
-        gold_p, gold_chg = 2650.0, 0.0
-        silver_p, silver_chg = 31.50, 0.0
-        try:
-            t_gc = yf.Ticker("GC=F")
-            info_gc = t_gc.fast_info
-            gold_p = float(info_gc.get("lastPrice", 0) or info_gc.get("last_price", 0) or 2650.0)
-            prev_gc = float(
-                info_gc.get("previousClose", 0) or info_gc.get("previous_close", 0) or gold_p
-            )
-            if prev_gc > 0:
-                gold_chg = round((gold_p - prev_gc) / prev_gc * 100, 2)
-
-            t_si = yf.Ticker("SI=F")
-            info_si = t_si.fast_info
-            silver_p = float(info_si.get("lastPrice", 0) or info_si.get("last_price", 0) or 31.50)
-            prev_si = float(
-                info_si.get("previousClose", 0) or info_si.get("previous_close", 0) or silver_p
-            )
-            if prev_si > 0:
-                silver_chg = round((silver_p - prev_si) / prev_si * 100, 2)
-        except Exception as e:
-            logger.debug(f"[CommodityMacro] Bullion prompt fetch exception: {e}")
+        gold_p, gold_chg, ok_gc = _fetch_yf_pair("GC=F")
+        silver_p, silver_chg, ok_si = _fetch_yf_pair("SI=F")
+        ok_legs += int(ok_gc) + int(ok_si)
 
         # Gold / Silver Ratio
-        gsr = round(gold_p / max(1.0, silver_p), 2)
-        gsr_chg = round(gold_chg - silver_chg, 2)
+        gsr = round(gold_p / silver_p, 2) if (gold_p > 0 and silver_p > 0) else 0.0
+        gsr_chg = round(gold_chg - silver_chg, 2) if (ok_gc and ok_si) else 0.0
 
         # 3. US 10Y Yield
-        us10y_p, us10y_bps = 4.25, 0.0
-        try:
-            t_tnx = yf.Ticker("^TNX")
-            info_tnx = t_tnx.fast_info
-            us10y_p = float(info_tnx.get("lastPrice", 0) or info_tnx.get("last_price", 0) or 4.25)
-            prev_tnx = float(
-                info_tnx.get("previousClose", 0) or info_tnx.get("previous_close", 0) or us10y_p
-            )
-            if prev_tnx > 0:
-                us10y_bps = round((us10y_p - prev_tnx) * 100, 1)
-        except Exception as e:
-            logger.debug(f"[CommodityMacro] US10Y fetch exception: {e}")
+        us10y_p, us10y_bps, ok_tnx = _fetch_yf_pair("^TNX", chg_is_bps=True)
+        ok_legs += int(ok_tnx)
 
         # 4. Energy (Brent & WTI)
-        brent_p, brent_chg = 78.0, 0.0
-        wti_p, wti_chg = 74.0, 0.0
-        try:
-            t_bz = yf.Ticker("BZ=F")
-            info_bz = t_bz.fast_info
-            brent_p = float(info_bz.get("lastPrice", 0) or info_bz.get("last_price", 0) or 78.0)
-            prev_bz = float(
-                info_bz.get("previousClose", 0) or info_bz.get("previous_close", 0) or brent_p
-            )
-            if prev_bz > 0:
-                brent_chg = round((brent_p - prev_bz) / prev_bz * 100, 2)
-
-            t_cl = yf.Ticker("CL=F")
-            info_cl = t_cl.fast_info
-            wti_p = float(info_cl.get("lastPrice", 0) or info_cl.get("last_price", 0) or 74.0)
-            prev_cl = float(
-                info_cl.get("previousClose", 0) or info_cl.get("previous_close", 0) or wti_p
-            )
-            if prev_cl > 0:
-                wti_chg = round((wti_p - prev_cl) / prev_cl * 100, 2)
-        except Exception as e:
-            logger.debug(f"[CommodityMacro] Energy prompt fetch exception: {e}")
-
-        brent_wti_spread = round(brent_p - wti_p, 2)
+        brent_p, brent_chg, ok_bz = _fetch_yf_pair("BZ=F")
+        wti_p, wti_chg, ok_cl = _fetch_yf_pair("CL=F")
+        ok_legs += int(ok_bz) + int(ok_cl)
+        brent_wti_spread = round(brent_p - wti_p, 2) if (brent_p > 0 and wti_p > 0) else 0.0
 
         # 5. Doctor Copper / Gold Ratio (Economic Barometer)
-        copper_p = 4.40
-        try:
-            t_hg = yf.Ticker("HG=F")
-            info_hg = t_hg.fast_info
-            copper_p = float(info_hg.get("lastPrice", 0) or info_hg.get("last_price", 0) or 4.40)
-        except Exception as e:
-            logger.debug(f"[CommodityMacro] Copper prompt fetch exception: {e}")
+        copper_p, _, ok_hg = _fetch_yf_pair("HG=F")
+        ok_legs += int(ok_hg)
+        copper_gold_ratio = (
+            round((copper_p * 1000.0) / gold_p, 4) if (copper_p > 0 and gold_p > 0) else 0.0
+        )
 
-        copper_gold_ratio = round((copper_p * 1000.0) / max(1.0, gold_p), 4)
+        macro_status = (
+            "ONLINE" if ok_legs == total_legs else ("DEGRADED" if ok_legs > 0 else "UNAVAILABLE")
+        )
 
         # Bullion Transmission Synthesis
         b_notes: list[str] = []
@@ -237,7 +205,7 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
                 notes=e_notes,
             ),
             doctor_copper_gold_ratio=copper_gold_ratio,
-            status="ONLINE",
+            status=macro_status,
             as_of_ts=now_ts,
         )
 
@@ -248,15 +216,14 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
 
     except Exception as e_all:
         logger.warning(f"[CommodityMacro] Snapshot compilation exception: {e_all}")
-        fallback = CommodityMacroSnapshot(
+        return CommodityMacroSnapshot(
             bullion=BullionTransmission(
-                104.0, 0.0, 84.0, 0.0, 4.25, 0.0, "NEUTRAL", False, ["Fallback baseline"]
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "UNAVAILABLE", False, ["Macro feed unavailable"]
             ),
             energy=EnergyTransmission(
-                78.0, 0.0, 74.0, 0.0, 4.0, "NEUTRAL", "CLEAR", ["Fallback baseline"]
+                0.0, 0.0, 0.0, 0.0, 0.0, "UNAVAILABLE", "UNAVAILABLE", ["Macro feed unavailable"]
             ),
-            doctor_copper_gold_ratio=1.65,
-            status="FALLBACK",
+            doctor_copper_gold_ratio=0.0,
+            status="UNAVAILABLE",
             as_of_ts=now_ts,
         )
-        return fallback

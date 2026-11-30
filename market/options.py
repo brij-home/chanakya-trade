@@ -404,6 +404,50 @@ def enrich_options_chain_deltas(
     return chain
 
 
+def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str) -> None:
+    """Map secondary-broker contract symbols (e.g. Flattrade Noren tsym) to canonical exchange-master tickers."""
+    if not chain:
+        return
+    try:
+        from datetime import datetime as _dt
+        from market.contract_selection import get_listed_contracts
+
+        listed = get_listed_contracts(underlying)
+        if not listed:
+            return
+        lookup = {
+            (lc.expiry, round(float(lc.strike), 4), str(lc.option_type).upper()): lc
+            for lc in listed
+            if lc.strike is not None and lc.option_type in ("CE", "PE")
+        }
+        if not lookup:
+            return
+
+        for c in chain:
+            raw_exp = str(getattr(c, "expiry", "") or "").strip()
+            exp_d = None
+            for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%Y%m%d"):
+                try:
+                    exp_d = _dt.strptime(raw_exp, fmt).date()
+                    break
+                except ValueError:
+                    continue
+            if exp_d is None:
+                continue
+            stk = round(float(getattr(c, "strike", 0.0) or 0.0), 4)
+            opt_t = str(getattr(c, "option_type", "") or "").upper()
+            lc = lookup.get((exp_d, stk, opt_t))
+            if lc:
+                c.symbol = lc.symbol
+                c.expiry = lc.expiry.isoformat()
+                if lc.lot_size > 0:
+                    c.lot_size = lc.lot_size
+    except Exception as e_canon:
+        logger.debug(
+            f"[market.options] Secondary chain canonicalization skipped for {underlying}: {e_canon}"
+        )
+
+
 def get_options_chain(
     underlying: str,
     expiry: Optional[str] = None,
@@ -571,6 +615,7 @@ def get_options_chain(
                             if sec_chain and any(
                                 float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in sec_chain
                             ):
+                                _canonicalize_secondary_chain(sec_chain, clean_sym)
                                 record_source("options", sec_key)
                                 sec_chain = enrich_options_chain_deltas(
                                     sec_chain, underlying, expiry
@@ -1604,7 +1649,6 @@ def compute_chain_gex(
     Gamma Flip Strike:
       - The strike price where cumulative net GEX transitions between positive and negative.
     """
-    import math
     from collections import defaultdict
     from datetime import datetime, timezone
 
@@ -1672,36 +1716,49 @@ def compute_chain_gex(
         if strike <= 0 or oi <= 0 or opt_type not in ("CE", "PE"):
             continue
 
-        # Compute expiry time-to-maturity in IST (15:30 IST settlement close) and Black-Scholes d1
+        # Compute expiry time-to-maturity in IST (settlement close from market.rule_schedule) and Black-Scholes d1
         t_years = 4.0 / 365.25  # default near-term ~4 days
         if exp_str:
             from config.constants import IST
+            from market.rule_schedule import derivative_close
 
             now_ist = now.astimezone(IST)
             for fmt in ("%Y-%m-%d", "%d%b%y", "%d%b%Y", "%d-%b-%Y"):
                 try:
                     exp_naive = datetime.strptime(exp_str.strip().upper(), fmt)
-                    exp_dt = exp_naive.replace(hour=15, minute=30, tzinfo=IST)
+                    exp_close = derivative_close(exp_naive.date(), expiring_index=True)
+                    exp_dt = exp_naive.replace(
+                        hour=exp_close.hour, minute=exp_close.minute, tzinfo=IST
+                    )
                     t_days = max(0.05, (exp_dt - now_ist).total_seconds() / 86400.0)
                     t_years = t_days / 365.25
                     break
                 except Exception as e:
                     logger.debug(f"[market.options] Exp parsing suppressed: {e}")
 
-        sigma = max(0.08, min(2.5, iv / 100.0)) if iv > 0 else 0.15
-        r = 0.065  # 6.5% standard RBI rate
+        from config.constants import RISK_FREE_RATE
+        from market.option_pricing_kernel import black_scholes_greeks_raw
 
-        d1 = None
+        sigma = max(0.08, min(2.5, iv / 100.0)) if iv > 0 else 0.15
+        r = RISK_FREE_RATE  # Canonical RBI risk-free rate SSOT
+
+        kernel_g = None
         if spot > 0 and strike > 0:
             try:
-                d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t_years) / (
-                    sigma * math.sqrt(t_years)
+                kernel_g = black_scholes_greeks_raw(
+                    spot,
+                    strike,
+                    t_years,
+                    sigma,
+                    rate=r,
+                    option_type=opt_type,
+                    min_t=1e-6,
+                    min_sigma=0.05,
                 )
                 if gamma_val <= 0:
-                    pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-                    gamma_val = pdf_d1 / (spot * sigma * math.sqrt(t_years))
+                    gamma_val = kernel_g["gamma"]
             except (ValueError, ZeroDivisionError, OverflowError):
-                d1 = None
+                kernel_g = None
                 if gamma_val <= 0:
                     gamma_val = 0.0
 
@@ -1714,10 +1771,8 @@ def compute_chain_gex(
         # Analytical Black-Scholes Dealer Delta Exposure (DEX in Crores)
         # Dealer is net short customer options: CE dealer_delta = -delta (<0), PE dealer_delta = -delta (>0 since put delta < 0)
         try:
-            if d1 is not None:
-                cdf_d1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
-                delta_val = cdf_d1 if opt_type == "CE" else (cdf_d1 - 1.0)
-                dealer_delta = -delta_val
+            if kernel_g is not None:
+                dealer_delta = -kernel_g["delta"]
                 dex_cr = (dealer_delta * spot * oi * resolved_lot) / 1e7
             else:
                 dex_cr = 0.0

@@ -380,7 +380,8 @@ def detect_commodity_breakouts(
         trough_recent = 0.0
         nearest_round_high = 0.0
         nearest_round_low = 0.0
-        rvol = 1.0
+        rvol = 0.0
+        has_real_rvol = False
 
         roc_15m = 0.0
         if df_5m is not None and len(df_5m) >= 4:
@@ -393,29 +394,32 @@ def detect_commodity_breakouts(
                     f"[engine.detectors.commodity] Non-fatal exception suppressed: {e_suppressed}"
                 )
 
-        # Compute Relative Volume (RVOL) early against 20-bar rolling average
+        # Compute Relative Volume (RVOL) strictly against 20-bar rolling average (never fabricate 1.0)
         if df_5m is not None and len(df_5m) >= 20:
             try:
                 vols_s = df_5m["volume"] if "volume" in df_5m.columns else df_5m.get("Volume")
                 if vols_s is not None and len(vols_s) >= 20:
                     avg_v = float(vols_s.iloc[-21:-1].mean())
-                    cur_v = float(df_5m.iloc[-1].get("volume", 0.0) or 0.0)
-                    prev_v = (
-                        float(df_5m.iloc[-2].get("volume", 0.0) or 0.0)
-                        if len(df_5m) >= 2
-                        else cur_v
-                    )
-                    prev2_v = (
-                        float(df_5m.iloc[-3].get("volume", 0.0) or 0.0)
-                        if len(df_5m) >= 3
-                        else cur_v
-                    )
-                    rvol_cur = cur_v / max(1.0, avg_v) if avg_v > 0 else 1.0
-                    rvol_prev = prev_v / max(1.0, avg_v) if avg_v > 0 else 1.0
-                    rvol_prev2 = prev2_v / max(1.0, avg_v) if avg_v > 0 else 1.0
-                    rvol = round(max(rvol_prev2, rvol_prev, rvol_cur), 2)
+                    if avg_v > 0:
+                        cur_v = float(df_5m.iloc[-1].get("volume", 0.0) or 0.0)
+                        prev_v = (
+                            float(df_5m.iloc[-2].get("volume", 0.0) or 0.0)
+                            if len(df_5m) >= 2
+                            else cur_v
+                        )
+                        prev2_v = (
+                            float(df_5m.iloc[-3].get("volume", 0.0) or 0.0)
+                            if len(df_5m) >= 3
+                            else cur_v
+                        )
+                        rvol_cur = cur_v / avg_v
+                        rvol_prev = prev_v / avg_v
+                        rvol_prev2 = prev2_v / avg_v
+                        rvol = round(max(rvol_prev2, rvol_prev, rvol_cur), 2)
+                        has_real_rvol = True
             except Exception:
-                rvol = 1.0
+                rvol = 0.0
+                has_real_rvol = False
 
         # Golden Hours Session Momentum: catches US Open breakout / VWAP reclaim (17:30 - 22:30 IST)
         # without requiring full-day 1.0% move from 09:00 AM close
@@ -423,12 +427,14 @@ def detect_commodity_breakouts(
             is_golden_hours
             and (vwap > 0 and ltp >= vwap * 1.001)
             and roc_15m >= 0.25
+            and has_real_rvol
             and rvol >= 1.10
         )
         is_golden_thrust_bear = (
             is_golden_hours
             and (vwap > 0 and ltp <= vwap * 0.999)
             and roc_15m <= -0.25
+            and has_real_rvol
             and rvol >= 1.10
         )
 
@@ -2533,7 +2539,7 @@ def detect_commodity_breakouts(
                 "val_price": val_price,
                 "atr": atr,
                 "atr_14d": atr,
-                "rvol": rvol,
+                "rvol": rvol if has_real_rvol else None,
                 "rsi_5m": rsi_5m,
                 "lot_size": lot_sz,
                 "segment": "COMMODITY",

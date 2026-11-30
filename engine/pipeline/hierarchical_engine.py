@@ -859,8 +859,11 @@ class HierarchicalSignalPipeline:
                 res.executable_indicative_rr = round(max(0.0, (reward * 0.95) / (risk * 1.05)), 2)
 
             if res.executable_indicative_rr < self.min_indicative_rr_floor:
-                # If underlying structural R:R meets institutional 1.8:1 target (and friction-adjusted R:R >= 1.55), allow as EXECUTABLE
-                if res.underlying_structural_rr >= 1.8 and res.executable_indicative_rr >= 1.55:
+                # Never overwrite a hard CHASED_ENTRY veto via R:R grace exception.
+                if res.is_chased or res.status == "CHASED_ENTRY":
+                    res.passed = False
+                elif res.underlying_structural_rr >= 1.8 and res.executable_indicative_rr >= 1.55:
+                    # If underlying structural R:R meets institutional 1.8:1 target (and friction-adjusted R:R >= 1.55), allow as EXECUTABLE
                     res.passed = True
                     res.status = "EXECUTABLE"
                     res.coaching_notes.append(

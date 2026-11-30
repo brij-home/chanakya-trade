@@ -289,7 +289,121 @@ def enrich_alert_with_feature_bus(
     except Exception as exc_conf:
         logger.debug("[SignalEnrichment] Confluence enrichment skipped: %s", exc_conf)
 
+    # Standardize typed 4-pillar, horizon, and effective-dated CAS metadata
+    try:
+        schema_info = normalize_alert_metrics_schema(alert, df_5m=df_5m)
+        enriched["typed_schema"] = schema_info
+    except Exception as exc_schema:
+        logger.debug("[SignalEnrichment] Typed schema normalization skipped: %s", exc_schema)
+
     return enriched
+
+
+def normalize_alert_metrics_schema(
+    alert: Any,
+    *,
+    df_5m: Optional[Any] = None,
+    horizon: Optional[str] = None,
+) -> dict[str, Any]:
+    """Attach canonical horizon, 4-pillar typed telemetry, and effective-dated CAS status."""
+    from config.constants import IST
+    from engine.horizon_policy import resolve_horizon_spec
+
+    metrics = getattr(alert, "metrics", None)
+    if not isinstance(metrics, dict):
+        metrics = {}
+        try:
+            alert.metrics = metrics
+        except (AttributeError, TypeError) as exc_set_m:
+            logger.debug(f"[signal_enrichment] Alert metrics assignment skipped: {exc_set_m}")
+
+    sym = str(getattr(alert, "symbol", "") or "").upper()
+    tf = str(metrics.get("timeframe") or getattr(alert, "timeframe", "") or "")
+    h_raw = horizon or metrics.get("horizon")
+    if not h_raw:
+        raw_th = getattr(alert, "time_horizon", None)
+        if tf and (not raw_th or str(raw_th).upper() == "INTRADAY"):
+            h_raw = None
+        else:
+            h_raw = raw_th
+    h_spec = resolve_horizon_spec(
+        horizon=str(h_raw) if h_raw else None,
+        timeframe=tf or None,
+        alert_type=str(getattr(alert, "alert_type", "") or ""),
+    )
+
+    metrics.setdefault("horizon", h_spec.horizon)
+    metrics.setdefault("is_intraday", h_spec.is_intraday)
+    metrics.setdefault("target_cap_mode", h_spec.target_cap_mode)
+    metrics.setdefault("horizon_min_dte", h_spec.min_dte)
+
+    # Multi-bar / MTF context & location enrichment if bars provided and not yet evaluated
+    if df_5m is not None and len(df_5m) >= 12 and "htf_bias" not in metrics:
+        try:
+            from engine.mtf_context_engine import evaluate_mtf_hierarchy
+
+            eod_df = None
+            try:
+                from engine.eod_store import get_eod_df
+
+                eod_df = get_eod_df(sym, days=60)
+            except Exception:
+                eod_df = None
+            hier = evaluate_mtf_hierarchy(
+                htf_df=eod_df,
+                mtf_df=df_5m,
+                ltf_df=df_5m,
+                symbol=sym,
+                direction=str(getattr(alert, "direction", "AUTO") or "AUTO"),
+                ltp=float(
+                    getattr(alert, "underlying_spot", 0.0) or getattr(alert, "ltp", 0.0) or 0.0
+                ),
+            )
+            metrics.setdefault("htf_bias", hier.htf_bias)
+            metrics.setdefault("dealing_zone", hier.dealing_zone)
+            metrics.setdefault("context_aligned", hier.context_aligned)
+            if hier.mtf_location_tags and not metrics.get("structural_location"):
+                metrics["structural_location"] = list(hier.mtf_location_tags)
+            metrics.setdefault("follow_through_verified", hier.follow_through_verified)
+            if hier.pillars and not metrics.get("confluence_pillars"):
+                metrics["confluence_pillars"] = list(hier.pillars)
+        except (ImportError, ValueError, TypeError, AttributeError) as exc_hier:
+            logger.debug(f"[signal_enrichment] Hierarchical schema normalization note: {exc_hier}")
+
+    # Effective-dated CAS / Expiry VWAP window guard (strictly inactive before Dec 7, 2026)
+    try:
+        from engine.cas_dispersion import assess_expiry_vwap_tracking
+
+        exp_dt = _extract_expiry_date(alert)
+        now_dt = datetime.now(IST)
+        is_exp = bool(exp_dt is not None and exp_dt == now_dt.date())
+        spot_val = float(
+            metrics.get("underlying_spot")
+            or getattr(alert, "underlying_spot", 0.0)
+            or getattr(alert, "ltp", 0.0)
+            or 0.0
+        )
+        if is_exp and spot_val > 0:
+            cas_rep = assess_expiry_vwap_tracking(
+                sym,
+                spot=spot_val,
+                bars_intraday=df_5m,
+                as_of=now_dt,
+                is_expiry=True,
+                gex_pin_strike=metrics.get("gex_call_wall") or metrics.get("gex_put_wall"),
+            )
+            metrics["cas_expiry_vwap"] = cas_rep
+    except (ImportError, ValueError, TypeError, AttributeError) as exc_cas:
+        logger.debug(f"[signal_enrichment] CAS expiry VWAP attachment skipped: {exc_cas}")
+
+    metrics.setdefault("data_provenance", str(metrics.get("provenance") or "REAL_OHLCV"))
+    return {
+        "horizon": metrics.get("horizon"),
+        "is_intraday": metrics.get("is_intraday"),
+        "htf_bias": metrics.get("htf_bias"),
+        "structural_location": metrics.get("structural_location"),
+        "data_provenance": metrics.get("data_provenance"),
+    }
 
 
 def preflight_fno_setup_margin(alert: Any, *, broker: Any = None) -> dict[str, Any]:

@@ -1167,10 +1167,11 @@ def _telegram_notify(
         return None
 
     try:
-        from bot.telegram_bot import send_push
+        from bot.telegram_bot import dispatch_audited_system_push
 
-        return send_push(
+        return dispatch_audited_system_push(
             message,
+            channel_source="engine.alerts",
             chat_id=chat_id,
             reply_to_message_id=reply_to_message_id,
             disable_notification=disable_notification,

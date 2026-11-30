@@ -743,3 +743,82 @@ def build_iv_surface_from_warehouse(
     if persist and snap.status == "AVAILABLE":
         record_iv_observation(snap, session_date=snap_dt.date().isoformat())
     return snap
+
+
+def classify_vrp_strategy_envelope(snap: Optional[IVSurfaceSnapshot]) -> dict[str, Any]:
+    """Unified VRP + Term-Structure + Skew guidance from the canonical IV surface."""
+    if snap is None or snap.status != "AVAILABLE" or snap.atm_iv_30d is None:
+        return {
+            "status": "UNAVAILABLE",
+            "strategy_bias": "STANDARD_DEFINED_RISK",
+            "prefer_spread": False,
+            "vrp_regime": "UNKNOWN",
+            "iv_rank_status": "UNAVAILABLE",
+        }
+
+    vrp = snap.vrp
+    slope = snap.term_structure_slope
+    skew = snap.skew_25d
+    ivr_status = "CALIBRATED" if snap.iv_rank is not None else "UNAVAILABLE"
+
+    if vrp is not None and vrp >= 4.0:
+        vrp_reg = "HIGH_VRP_RICH"
+    elif vrp is not None and vrp <= -2.0:
+        vrp_reg = "CHEAP_GAMMA_EXPANSION"
+    else:
+        vrp_reg = "BALANCED"
+
+    is_backw = slope is not None and slope < -1.5
+    prefer_spread = bool(vrp_reg == "HIGH_VRP_RICH" or is_backw)
+    if prefer_spread:
+        strat = "VERTICAL_OR_CREDIT_SPREAD"
+    elif vrp_reg == "CHEAP_GAMMA_EXPANSION":
+        strat = "DIRECTIONAL_DEBIT_OR_CALENDAR"
+    else:
+        strat = "ATM_DIRECTIONAL_OR_DEBIT_SPREAD"
+
+    return {
+        "status": "AVAILABLE",
+        "strategy_bias": strat,
+        "prefer_spread": prefer_spread,
+        "vrp_regime": vrp_reg,
+        "vrp": vrp,
+        "term_structure_state": "BACKWARDATION"
+        if is_backw
+        else ("CONTANGO" if (slope is not None and slope > 1.5) else "FLAT"),
+        "skew_25d": skew,
+        "iv_rank": snap.iv_rank,
+        "iv_rank_status": ivr_status,
+    }
+
+
+def fit_sabr_smile_for_surface(
+    underlying: str,
+    forward_price: float,
+    dte_days: float,
+    strikes: list[float],
+    market_ivs: list[float],
+) -> Optional[dict[str, Any]]:
+    """Canonical bridge to `analysis.vol_surface.calibrate_sabr_smile` for wing mispricing."""
+    try:
+        from analysis.vol_surface import calibrate_sabr_smile
+
+        res = calibrate_sabr_smile(
+            underlying=underlying,
+            forward_price=forward_price,
+            dte_days=dte_days,
+            strikes=strikes,
+            market_ivs=market_ivs,
+        )
+        return {
+            "underlying": res.underlying,
+            "skew_verdict": res.skew_verdict,
+            "alpha": res.parameters.alpha,
+            "rho": res.parameters.rho,
+            "nu": res.parameters.nu,
+            "rmse": res.parameters.rmse,
+            "mispricings_count": len(res.mispricings),
+        }
+    except Exception as exc:
+        logger.debug(f"[iv_surface] SABR fit skipped for {underlying}: {exc}")
+        return None

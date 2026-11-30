@@ -1177,7 +1177,12 @@ class AutoAlert:
                 if exch == "MCX":
                     self.eta_label = "Today 23:15 IST"
                 else:
-                    self.eta_label = "Today 15:15 IST"
+                    from config.constants import now_ist
+                    from market.rule_schedule import intraday_squareoff_cutoff
+
+                    _is_deriv = exch in ("NFO", "BFO", "FNO", "CDS") or bool(self.contract_symbol)
+                    _sq = intraday_squareoff_cutoff(now_ist().date(), is_derivative=_is_deriv)
+                    self.eta_label = f"Today {_sq.strftime('%H:%M')} IST"
             elif th == "SWING_SHORT":
                 if self.expiry_date and self.segment in ("FNO", "OPTIONS"):
                     self.eta_label = f"2–5 Sessions ({self.expiry_type or 'Weekly'} Exp)"
@@ -1195,7 +1200,16 @@ class AutoAlert:
             elif th == "ROLLING_24H":
                 self.eta_label = "24h Rolling"
             else:
-                self.eta_label = "Today 15:15 IST"
+                from config.constants import now_ist
+                from market.rule_schedule import intraday_squareoff_cutoff
+
+                _sq_d = intraday_squareoff_cutoff(
+                    now_ist().date(),
+                    is_derivative=(
+                        exch in ("NFO", "BFO", "FNO", "CDS") or bool(self.contract_symbol)
+                    ),
+                )
+                self.eta_label = f"Today {_sq_d.strftime('%H:%M')} IST"
 
         # Standardize product routing (MIS vs NRML vs CNC) based on time horizon and instrument type
         if self.actionable_plan and isinstance(self.actionable_plan, dict):

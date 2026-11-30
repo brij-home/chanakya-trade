@@ -2402,7 +2402,7 @@ class MultiAgentAnalyzer:
 
         def _run_bull_r1():
             res = self._safe_chat(
-                bull_prompt, bull_fallback, timeout=12.0, llm=fast_llm, max_tokens=600
+                bull_prompt, bull_fallback, timeout=12.0, llm=fast_llm, max_tokens=1500
             )
             if self.progress_callback:
                 self.progress_callback(
@@ -2417,7 +2417,7 @@ class MultiAgentAnalyzer:
 
         def _run_bear_r1():
             res = self._safe_chat(
-                bear_prompt, bear_fallback, timeout=12.0, llm=fast_llm, max_tokens=600
+                bear_prompt, bear_fallback, timeout=12.0, llm=fast_llm, max_tokens=1500
             )
             if self.progress_callback:
                 self.progress_callback(
@@ -2478,7 +2478,7 @@ class MultiAgentAnalyzer:
                 bull_reb_fallback,
                 timeout=12.0,
                 llm=fast_llm,
-                max_tokens=650,
+                max_tokens=1500,
             )
             if self.progress_callback:
                 self.progress_callback(
@@ -2497,7 +2497,7 @@ class MultiAgentAnalyzer:
                 bear_reb_fallback,
                 timeout=12.0,
                 llm=fast_llm,
-                max_tokens=650,
+                max_tokens=1500,
             )
             if self.progress_callback:
                 self.progress_callback(
@@ -2555,7 +2555,7 @@ class MultiAgentAnalyzer:
             fac_fallback,
             timeout=14.0,
             llm=deep_llm,
-            max_tokens=850,
+            max_tokens=1600,
         )
         if self.progress_callback:
             self.progress_callback(
@@ -2679,10 +2679,10 @@ class MultiAgentAnalyzer:
                     fut.cancel()
         else:
             aggressive_view = self._safe_chat(
-                agg_prompt, agg_fallback, 18.0, fast_llm, max_tokens=550
+                agg_prompt, agg_fallback, 18.0, fast_llm, max_tokens=1500
             )
             conservative_view = self._safe_chat(
-                cons_prompt, cons_fallback, 18.0, fast_llm, max_tokens=550
+                cons_prompt, cons_fallback, 18.0, fast_llm, max_tokens=1500
             )
 
         # Neutral debater
@@ -2696,7 +2696,7 @@ class MultiAgentAnalyzer:
         )
         neut_fallback = "Neutral View: Calibrated sizing at 1.5% capital risk budget."
         neutral_view = self._safe_chat(
-            neutral_prompt, neut_fallback, 20.0, deep_llm, max_tokens=600
+            neutral_prompt, neut_fallback, 20.0, deep_llm, max_tokens=1500
         )
 
         # Extract consensus sizing from neutral view (first line with % or ₹)

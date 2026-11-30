@@ -450,6 +450,30 @@ _INDEX_CANONICAL_MAP: dict[str, str] = {
 
 
 @lru_cache(maxsize=4096)
+def strip_exchange_prefix(raw_symbol: str, *, replace_slash: bool = False) -> str:
+    """
+    Canonical lightweight ticker sanitizer for storage keys (EOD / historical warehouse).
+    Strips exchange/venue prefixes (`NSE:`, `BSE:`, `NFO:`, `MCX:`, `BFO:`, `CDS:`,
+    `CRYPTO:`, etc.), `.NS`/`.BO` suffixes, and leading `^` without mutating corporate
+    or index aliases.
+    """
+    if not raw_symbol:
+        return ""
+    s = str(raw_symbol).strip().upper()
+    for pfx in _KNOWN_VENUE_PREFIXES:
+        if s.startswith(pfx):
+            s = s[len(pfx) :]
+            break
+    if s.endswith(".NS") or s.endswith(".BO"):
+        s = s[:-3]
+    if s.startswith("^"):
+        s = s[1:]
+    if replace_slash:
+        s = s.replace("/", "_")
+    return s.strip()
+
+
+@lru_cache(maxsize=4096)
 def canonical_symbol(raw_symbol: str) -> str:
     """
     Universal Institutional Symbol Normalizer (SSOT).

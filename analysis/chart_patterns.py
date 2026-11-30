@@ -310,4 +310,193 @@ def detect_chart_patterns(
 
     # Sort patterns: highest confidence first
     patterns.sort(key=lambda p: p.confidence, reverse=True)
+    # ── 6. High-Tight Bear Flag (Continuation) ──────────────────
+    if len(sub_c) >= 12:
+        pole_start = sub_h[-12]
+        pole_trough = sub_l[-12:-4].min()
+        pole_drop_pct = ((pole_start - pole_trough) / pole_start) * 100.0 if pole_start > 0 else 0.0
+        if pole_drop_pct >= 4.0:
+            flag_high = sub_h[-5:].max()
+            flag_low = sub_l[-5:].min()
+            flag_range_pct = ((flag_high - flag_low) / flag_low) * 100.0 if flag_low > 0 else 0.0
+            vol_dry = float(sub_v[-4:].mean()) < float(sub_v[-12:-4].mean()) * 0.90
+            if flag_range_pct <= 4.5 and curr_p <= flag_high * 1.008 and vol_dry:
+                pole_height = pole_start - pole_trough
+                target = flag_low - (pole_height * 0.8)
+                stop_loss = flag_high * 1.005
+                if target < curr_p < stop_loss:
+                    risk = max(1.0, stop_loss - curr_p)
+                    rr = round((curr_p - target) / risk, 2) if risk > 0 else 2.0
+                    status = "CONFIRMED" if curr_p <= flag_low else "COILING"
+                    patterns.append(
+                        ChartPattern(
+                            name="BEAR_FLAG",
+                            bias="BEARISH",
+                            pattern_type="CONTINUATION",
+                            confidence=80 if status == "CONFIRMED" else 74,
+                            neckline_or_pivot=flag_low,
+                            breakout_level=flag_low,
+                            measured_target=target,
+                            invalidation_stop=stop_loss,
+                            risk_reward_ratio=rr,
+                            status=status,
+                            summary=(
+                                f"High-Tight Bear Flag (-{pole_drop_pct:.1f}% impulse pole, "
+                                f"dry-vol drift); Breakdown below ₹{flag_low:.1f}, Target ₹{target:.1f}"
+                            ),
+                        )
+                    )
+
+    # ── 7. Ascending, Descending & Symmetrical Triangles ─────────
+    if len(peaks) >= 2 and len(troughs) >= 2:
+        p1, p2 = peaks[-2], peaks[-1]
+        t1, t2 = troughs[-2], troughs[-1]
+        flat_res = abs(p2[1] - p1[1]) / max(p1[1], 1e-6) <= 0.012
+        flat_sup = abs(t2[1] - t1[1]) / max(t1[1], 1e-6) <= 0.012
+        rising_lows = t2[1] > t1[1] * 1.005
+        falling_highs = p2[1] < p1[1] * 0.995
+        base_height = max(0.0, max(p1[1], p2[1]) - min(t1[1], t2[1]))
+
+        if base_height > 0 and flat_res and rising_lows and curr_p >= t2[1] * 0.99:
+            res_lvl = max(p1[1], p2[1])
+            target = res_lvl + base_height * 0.85
+            stop_loss = t2[1] * 0.995
+            if target > curr_p > stop_loss:
+                risk = max(1.0, curr_p - stop_loss)
+                rr = round((target - curr_p) / risk, 2)
+                status = "CONFIRMED" if curr_p >= res_lvl else "COILING"
+                patterns.append(
+                    ChartPattern(
+                        name="ASCENDING_TRIANGLE",
+                        bias="BULLISH",
+                        pattern_type="CONTINUATION",
+                        confidence=81 if status == "CONFIRMED" else 73,
+                        neckline_or_pivot=res_lvl,
+                        breakout_level=res_lvl,
+                        measured_target=target,
+                        invalidation_stop=stop_loss,
+                        risk_reward_ratio=rr,
+                        status=status,
+                        summary=(
+                            f"Ascending Triangle coiling under ₹{res_lvl:.1f} with rising higher lows; "
+                            f"Target ₹{target:.1f}"
+                        ),
+                    )
+                )
+        elif base_height > 0 and flat_sup and falling_highs and curr_p <= p2[1] * 1.01:
+            sup_lvl = min(t1[1], t2[1])
+            target = sup_lvl - base_height * 0.85
+            stop_loss = p2[1] * 1.005
+            if target < curr_p < stop_loss:
+                risk = max(1.0, stop_loss - curr_p)
+                rr = round((curr_p - target) / risk, 2)
+                status = "CONFIRMED" if curr_p <= sup_lvl else "COILING"
+                patterns.append(
+                    ChartPattern(
+                        name="DESCENDING_TRIANGLE",
+                        bias="BEARISH",
+                        pattern_type="CONTINUATION",
+                        confidence=81 if status == "CONFIRMED" else 73,
+                        neckline_or_pivot=sup_lvl,
+                        breakout_level=sup_lvl,
+                        measured_target=target,
+                        invalidation_stop=stop_loss,
+                        risk_reward_ratio=rr,
+                        status=status,
+                        summary=(
+                            f"Descending Triangle compressing on ₹{sup_lvl:.1f} floor with lower highs; "
+                            f"Target ₹{target:.1f}"
+                        ),
+                    )
+                )
+        elif base_height > 0 and falling_highs and rising_lows:
+            # Symmetrical triangle: resolve directional breakout/coil
+            if curr_p >= p2[1]:
+                target = p2[1] + base_height * 0.80
+                stop_loss = t2[1] * 0.995
+                if target > curr_p > stop_loss:
+                    risk = max(1.0, curr_p - stop_loss)
+                    patterns.append(
+                        ChartPattern(
+                            name="SYMMETRICAL_TRIANGLE",
+                            bias="BULLISH",
+                            pattern_type="CONTINUATION",
+                            confidence=78,
+                            neckline_or_pivot=p2[1],
+                            breakout_level=p2[1],
+                            measured_target=target,
+                            invalidation_stop=stop_loss,
+                            risk_reward_ratio=round((target - curr_p) / risk, 2),
+                            status="CONFIRMED",
+                            summary=f"Symmetrical Triangle upside resolution > ₹{p2[1]:.1f}; Target ₹{target:.1f}",
+                        )
+                    )
+            elif curr_p <= t2[1]:
+                target = t2[1] - base_height * 0.80
+                stop_loss = p2[1] * 1.005
+                if target < curr_p < stop_loss:
+                    risk = max(1.0, stop_loss - curr_p)
+                    patterns.append(
+                        ChartPattern(
+                            name="SYMMETRICAL_TRIANGLE",
+                            bias="BEARISH",
+                            pattern_type="CONTINUATION",
+                            confidence=78,
+                            neckline_or_pivot=t2[1],
+                            breakout_level=t2[1],
+                            measured_target=target,
+                            invalidation_stop=stop_loss,
+                            risk_reward_ratio=round((curr_p - target) / risk, 2),
+                            status="CONFIRMED",
+                            summary=f"Symmetrical Triangle downside breakdown < ₹{t2[1]:.1f}; Target ₹{target:.1f}",
+                        )
+                    )
+
+        # ── 8. Horizontal Consolidation Box / Rectangle ───────────
+        elif flat_res and flat_sup and base_height / max(t1[1], 1e-6) >= 0.015:
+            box_hi = max(p1[1], p2[1])
+            box_lo = min(t1[1], t2[1])
+            if curr_p >= box_hi * 0.992:
+                target = box_hi + base_height
+                stop_loss = box_lo * 0.995
+                if target > curr_p > stop_loss:
+                    risk = max(1.0, curr_p - stop_loss)
+                    status = "CONFIRMED" if curr_p > box_hi else "COILING"
+                    patterns.append(
+                        ChartPattern(
+                            name="HORIZONTAL_BOX",
+                            bias="BULLISH",
+                            pattern_type="CONTINUATION",
+                            confidence=79 if status == "CONFIRMED" else 71,
+                            neckline_or_pivot=box_hi,
+                            breakout_level=box_hi,
+                            measured_target=target,
+                            invalidation_stop=stop_loss,
+                            risk_reward_ratio=round((target - curr_p) / risk, 2),
+                            status=status,
+                            summary=f"Consolidation Rectangle breakout above ₹{box_hi:.1f}; Target ₹{target:.1f}",
+                        )
+                    )
+            elif curr_p <= box_lo * 1.008:
+                target = box_lo - base_height
+                stop_loss = box_hi * 1.005
+                if target < curr_p < stop_loss:
+                    risk = max(1.0, stop_loss - curr_p)
+                    status = "CONFIRMED" if curr_p < box_lo else "COILING"
+                    patterns.append(
+                        ChartPattern(
+                            name="HORIZONTAL_BOX",
+                            bias="BEARISH",
+                            pattern_type="CONTINUATION",
+                            confidence=79 if status == "CONFIRMED" else 71,
+                            neckline_or_pivot=box_lo,
+                            breakout_level=box_lo,
+                            measured_target=target,
+                            invalidation_stop=stop_loss,
+                            risk_reward_ratio=round((curr_p - target) / risk, 2),
+                            status=status,
+                            summary=f"Consolidation Rectangle breakdown below ₹{box_lo:.1f}; Target ₹{target:.1f}",
+                        )
+                    )
+
     return patterns

@@ -164,8 +164,30 @@ class IndexContagionEngine:
         if idx_ltp <= 0:
             return None
 
-        idx_vwap = float(getattr(idx_q, "vwap", 0.0) or idx_ltp)
+        idx_vwap = float(getattr(idx_q, "vwap", 0.0) or 0.0)
+        if idx_vwap <= 0:
+            try:
+                from market.quotes import get_computed_vwap
+
+                idx_exch = "BSE" if clean_idx in ("SENSEX", "BANKEX") else "NSE"
+                idx_vwap = float(get_computed_vwap(clean_idx, exchange=idx_exch) or 0.0)
+            except Exception:
+                idx_vwap = 0.0
+        if idx_vwap <= 0:
+            idx_vwap = idx_ltp
         idx_chg = float(getattr(idx_q, "change_pct", 0.0) or 0.0)
+        if idx_chg == 0.0 and idx_ltp > 0:
+            try:
+                from engine.daily_levels import daily_levels_store
+
+                dl_idx = daily_levels_store.get_levels(clean_idx, compute_if_missing=False)
+                pdc_val = float(getattr(dl_idx, "pdc", 0.0) or 0.0) if dl_idx else 0.0
+                if pdc_val > 0:
+                    idx_chg = round(((idx_ltp - pdc_val) / pdc_val) * 100.0, 2)
+            except Exception as e_pdc:
+                logger.debug(
+                    f"[IndexContagion] DailyLevels PDC fallback skipped for {clean_idx}: {e_pdc}"
+                )
 
         # 2. Evaluate each constituent
         total_tracked_weight = sum(weights.values())

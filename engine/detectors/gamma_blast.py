@@ -976,6 +976,15 @@ def detect_gamma_blast(
 
             clean_und = canonical_alert_symbol(underlying or "")
             vix_val = locals().get("india_vix") or locals().get("vix_val")
+            if not (vix_val and float(vix_val) > 0):
+                try:
+                    from engine.market_regime_gate import get_cached_regime
+
+                    _reg_gb = get_cached_regime()
+                    if _reg_gb and getattr(_reg_gb, "vix", None) and float(_reg_gb.vix) > 0:
+                        vix_val = float(_reg_gb.vix)
+                except Exception:
+                    vix_val = None
             vix_scale = (
                 max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
                 if vix_val and float(vix_val) > 0
@@ -1817,6 +1826,15 @@ def detect_gamma_blast(
 
             clean_und = canonical_alert_symbol(underlying or "")
             vix_val = locals().get("india_vix") or locals().get("vix_val")
+            if not (vix_val and float(vix_val) > 0):
+                try:
+                    from engine.market_regime_gate import get_cached_regime
+
+                    _reg_gb = get_cached_regime()
+                    if _reg_gb and getattr(_reg_gb, "vix", None) and float(_reg_gb.vix) > 0:
+                        vix_val = float(_reg_gb.vix)
+                except Exception:
+                    vix_val = None
             vix_scale = (
                 max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
                 if vix_val and float(vix_val) > 0

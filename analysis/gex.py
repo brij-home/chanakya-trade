@@ -26,7 +26,6 @@ import logging
 logger = logging.getLogger("analysis.gex")
 
 
-import math
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,46 +34,38 @@ from rich.panel import Panel
 
 console = Console()
 
-RISK_FREE_RATE = 0.065  # 6.5% RBI repo rate benchmark
+from config.constants import RISK_FREE_RATE  # 6.5% RBI repo rate benchmark SSOT
+from market.option_pricing_kernel import black_scholes_greeks_raw
 
 
 def _bs_gamma(
     spot: float, strike: float, dte_days: int, iv_pct: float, rate: float = RISK_FREE_RATE
 ) -> float:
-    """Analytical Black-Scholes gamma calculation (100% deterministic, zero C-dep failure)."""
+    """Analytical Black-Scholes gamma delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
     t_years = max(1.0 / 365.0, dte_days / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
-    sqrt_t = math.sqrt(t_years)
-
-    denom = sigma * sqrt_t
-    if denom <= 0:
-        return 0.0
-
-    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma * sigma) * t_years) / denom
-    pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-    gamma = pdf_d1 / (spot * sigma * sqrt_t) if (spot * sigma * sqrt_t) > 0 else 0.0
-    return gamma
+    return black_scholes_greeks_raw(
+        spot, strike, t_years, sigma, rate=rate, option_type="CE", min_t=1e-5, min_sigma=0.05
+    )["gamma"]
 
 
 def _bs_vanna(
     spot: float, strike: float, dte_days: int, iv_pct: float, rate: float = RISK_FREE_RATE
 ) -> float:
-    """Analytical Black-Scholes Vanna (dDelta/dVol = dVega/dSpot)."""
+    """Analytical Black-Scholes Vanna (dDelta/dVol) delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
     t_years = max(1.0 / 365.0, dte_days / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
-    sqrt_t = math.sqrt(t_years)
-    denom = sigma * sqrt_t
-    if denom <= 0:
-        return 0.0
-    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma * sigma) * t_years) / denom
-    d2 = d1 - denom
-    pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-    vanna = -pdf_d1 * (d2 / sigma)
-    return vanna
+    # Kernel returns vanna per +1% IV move; scale back by 100 for dDelta/dSigma unit convention
+    return (
+        black_scholes_greeks_raw(
+            spot, strike, t_years, sigma, rate=rate, option_type="CE", min_t=1e-5, min_sigma=0.05
+        )["vanna"]
+        * 100.0
+    )
 
 
 def _bs_charm(
@@ -85,26 +76,21 @@ def _bs_charm(
     is_call: bool,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """Analytical Black-Scholes Charm (delta bleed / time decay of delta per calendar day)."""
+    """Analytical Black-Scholes Charm delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
     t_years = max(1.0 / 365.0, dte_days / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
-    sqrt_t = math.sqrt(t_years)
-    denom = sigma * sqrt_t
-    if denom <= 0:
-        return 0.0
-    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma * sigma) * t_years) / denom
-    d2 = d1 - denom
-    pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-    term1 = rate / denom
-    term2 = d2 / (2.0 * t_years)
-    call_charm = pdf_d1 * (term1 - term2)
-    if is_call:
-        return call_charm / 365.0
-    else:
-        put_charm = call_charm - rate * math.exp(-rate * t_years)
-        return put_charm / 365.0
+    return black_scholes_greeks_raw(
+        spot,
+        strike,
+        t_years,
+        sigma,
+        rate=rate,
+        option_type="CE" if is_call else "PE",
+        min_t=1e-5,
+        min_sigma=0.05,
+    )["charm"]
 
 
 def _bs_delta(
@@ -115,18 +101,21 @@ def _bs_delta(
     is_call: bool,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """Analytical Black-Scholes Delta calculation."""
+    """Analytical Black-Scholes Delta delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
     t_years = max(1.0 / 365.0, dte_days / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
-    sqrt_t = math.sqrt(t_years)
-    denom = sigma * sqrt_t
-    if denom <= 0:
-        return 0.0
-    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma * sigma) * t_years) / denom
-    cdf_d1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
-    return cdf_d1 if is_call else (cdf_d1 - 1.0)
+    return black_scholes_greeks_raw(
+        spot,
+        strike,
+        t_years,
+        sigma,
+        rate=rate,
+        option_type="CE" if is_call else "PE",
+        min_t=1e-5,
+        min_sigma=0.05,
+    )["delta"]
 
 
 def compute_dex_at_strike(

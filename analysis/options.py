@@ -40,8 +40,7 @@ except Exception:
 from market.options import get_options_chain
 
 
-# ── Risk-free rate (RBI repo rate) ────────────────────────────
-RISK_FREE_RATE = 0.065  # 6.5%
+from config.constants import RISK_FREE_RATE  # 6.5% RBI repo rate SSOT
 
 
 # ── Greeks dataclass ─────────────────────────────────────────
@@ -231,63 +230,28 @@ def _bs_greeks_manual(
     price: float,
     option_type: str,
 ) -> Greeks:
-    """Minimal Black-Scholes implementation as fallback."""
-    from scipy.stats import norm
+    """Black-Scholes Greeks fallback delegating to canonical pricing kernel."""
+    from market.option_pricing_kernel import black_scholes_greeks_raw, solve_implied_vol_spot
 
-    # Estimate sigma from price via Newton-Raphson with adaptive dampening
-    sigma = 0.30  # initial guess (slightly higher for deep ITM)
-    for _ in range(100):
-        try:
-            d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * math.sqrt(T))
-            d2 = d1 - sigma * math.sqrt(T)
-            if option_type.upper() == "CE":
-                theo = S * norm.cdf(d1) - K * math.exp(-r * T) * norm.cdf(d2)
-                vega = S * norm.pdf(d1) * math.sqrt(T)
-                delta = norm.cdf(d1)
-            else:
-                theo = K * math.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
-                vega = S * norm.pdf(d1) * math.sqrt(T)
-                delta = norm.cdf(d1) - 1
-
-            # Convergence check
-            if abs(theo - price) < 0.01:
-                break
-
-            if abs(vega) < 1e-10:
-                break
-
-            # Adaptive step dampening to avoid overshoot
-            adjustment = (theo - price) / vega
-            adjustment = max(-0.05, min(0.05, adjustment))
-            sigma -= adjustment
-
-            # Clamp sigma to valid bounds
-            sigma = max(0.001, min(5.0, sigma))
-        except Exception:
-            break
-
-    try:
-        d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * math.sqrt(T))
-        d2 = d1 - sigma * math.sqrt(T)
-        gamma = norm.pdf(d1) / (S * sigma * math.sqrt(T))
-        if option_type.upper() == "CE":
-            theta_val = -(S * norm.pdf(d1) * sigma) / (2 * math.sqrt(T)) - r * K * math.exp(
-                -r * T
-            ) * norm.cdf(d2)
-        else:
-            theta_val = -(S * norm.pdf(d1) * sigma) / (2 * math.sqrt(T)) + r * K * math.exp(
-                -r * T
-            ) * norm.cdf(-d2)
-        return Greeks(
-            delta=round(delta, 4),
-            gamma=round(gamma, 6),
-            theta=round(theta_val / 365, 4),
-            vega=round(vega / 100, 4),
-            iv=round(sigma, 4),
-            iv_pct=round(sigma * 100, 2),
-        )
-    except Exception:
-        return Greeks(iv=sigma, iv_pct=round(sigma * 100, 2))
+    if S <= 0 or K <= 0 or T <= 0:
+        return Greeks()
+    dte_days = max(1e-4, T * 365.0)
+    solved_iv = solve_implied_vol_spot(
+        price, S, K, dte_days, option_type=option_type, risk_free_rate=r
+    )
+    sigma = solved_iv if (solved_iv is not None and solved_iv > 0) else 0.30
+    g = black_scholes_greeks_raw(
+        S, K, T, sigma, rate=r, option_type=option_type, min_t=1e-6, min_sigma=0.001
+    )
+    return Greeks(
+        delta=round(g["delta"], 4),
+        gamma=round(g["gamma"], 6),
+        theta=round(g["theta"], 4),
+        vega=round(g["vega"], 4),
+        rho=round(g["rho"], 4),
+        iv=round(sigma, 4),
+        iv_pct=round(sigma * 100, 2),
+    )
 
 
 # ── IV Rank ───────────────────────────────────────────────────
@@ -418,25 +382,19 @@ def black_scholes_price(
     vol: float,
     option_type: str,
 ) -> float:
-    """Computes theoretical Black-Scholes price for European / Indian index options."""
-    from scipy.stats import norm
+    """Computes theoretical Black-Scholes price delegating to canonical pricing kernel."""
+    from market.option_pricing_kernel import black_scholes_greeks_raw
 
-    if t_years <= 0 or vol <= 0:
-        return max(0.0, spot - strike) if option_type.upper() == "CE" else max(0.0, strike - spot)
-
-    try:
-        d1 = (math.log(spot / strike) + (rate + 0.5 * vol**2) * t_years) / (
-            vol * math.sqrt(t_years)
-        )
-        d2 = d1 - vol * math.sqrt(t_years)
-        if option_type.upper() == "CE":
-            return max(0.0, spot * norm.cdf(d1) - strike * math.exp(-rate * t_years) * norm.cdf(d2))
-        else:
-            return max(
-                0.0, strike * math.exp(-rate * t_years) * norm.cdf(-d2) - spot * norm.cdf(-d1)
-            )
-    except Exception:
-        return max(0.0, spot - strike) if option_type.upper() == "CE" else max(0.0, strike - spot)
+    return black_scholes_greeks_raw(
+        spot,
+        strike,
+        t_years,
+        vol,
+        rate=rate,
+        option_type=option_type,
+        min_t=None,
+        min_sigma=None,
+    )["price"]
 
 
 def payoff(

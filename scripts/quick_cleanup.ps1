@@ -50,18 +50,20 @@ try {
         }
     }
 
-    # 2b. Terminate runaway language-server/jedi processes exceeding 300 CPU seconds (locked CPU core)
-    $stuckLsProcs = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
+    # 2b. Only terminate genuinely orphaned language-server/jedi processes whose parent IDE process exited.
+    # Never kill live IDE-owned language servers based on cumulative KernelModeTime+UserModeTime!
+    $orphanedLsProcs = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.ProcessId -ne $currentPid -and
             ($_.CommandLine -match "jedi|language-server") -and
-            (($_.KernelModeTime + $_.UserModeTime) / 10000000 -gt 300)
+            $_.ParentProcessId -and
+            -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue)
         }
-    foreach ($proc in $stuckLsProcs) {
+    foreach ($proc in $orphanedLsProcs) {
         try {
             & taskkill.exe /PID $proc.ProcessId /T /F 2>$null | Out-Null
             Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-            Write-Host " [+] Purged runaway language-server process: PID $($proc.ProcessId) (CPU > 300s)" -ForegroundColor Yellow
+            Write-Host " [+] Purged orphaned language-server process: PID $($proc.ProcessId) (dead parent PID $($proc.ParentProcessId))" -ForegroundColor Yellow
             $killedCount++
         } catch {}
     }

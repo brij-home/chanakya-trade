@@ -74,6 +74,9 @@ _GLOBAL_AUTH_BACKOFF_UNTIL: float = 0.0
 _GLOBAL_AUTH_FAILURE_COUNT: int = 0
 _GLOBAL_AUTH_LAST_ERROR: str = ""
 _GLOBAL_AUTH_LAST_WARNING_TS: float = 0.0
+_GLOBAL_QUOTES_V2_LOCK = threading.Lock()
+_GLOBAL_QUOTES_V2_BLOCKED_UNTIL: float = 0.0
+_FYERS_SDK_TLS = threading.local()
 
 
 def _get_auth_backoff_remaining() -> float:
@@ -660,6 +663,118 @@ def _is_real_sdk_method(sdk_obj: Any, method_name: str) -> bool:
     return True
 
 
+def _is_real_fyers_model(sdk_obj: Any) -> bool:
+    """Return True when sdk_obj is an authentic fyers_apiv3 SDK client instance."""
+    mod = getattr(type(sdk_obj), "__module__", "")
+    return isinstance(mod, str) and mod.startswith("fyers_apiv3")
+
+
+def _log_rate_gate_denied(operation: str, *, default_level: int = logging.WARNING) -> None:
+    """Log rate-gate denials at DEBUG when caused by expired thread scan deadline."""
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
+
+        deadline = get_thread_rate_deadline()
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.debug(
+                f"[FyersAPI] Rate gate denied permit for {operation} (scan budget expired)."
+            )
+            return
+    except Exception as e:
+        logger.debug("[FyersAPI] Failed checking thread rate deadline for %s: %s", operation, e)
+    logger.log(default_level, f"[FyersAPI] Rate gate denied permit for {operation}.")
+
+
+class _FyersApiProbeNoiseFilter(logging.Filter):
+    """Suppress expected SDK error logs during a thread-local quotes_v2 WAF probe."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(_FYERS_SDK_TLS, "suppress_v2_probe_error", False):
+            return False
+        return True
+
+
+def _attach_safe_json_hook(session: Any) -> None:
+    """Attach an idempotent requests response hook so non-JSON error bodies never raise JSONDecodeError."""
+    if session is None:
+        return
+    headers = getattr(session, "headers", None)
+    if isinstance(headers, dict) or (hasattr(headers, "get") and hasattr(headers, "__setitem__")):
+        try:
+            cur_accept = str(headers.get("Accept") or "").strip()
+            if not cur_accept or cur_accept == "*/*":
+                headers["Accept"] = "application/json"
+        except Exception as e:
+            logger.debug("[FyersAPI] Unable to inspect/update Accept header on session: %s", e)
+    hooks = getattr(session, "hooks", None)
+    if not isinstance(hooks, dict):
+        return
+    resp_hooks = hooks.setdefault("response", [])
+    if any(getattr(h, "_chanakya_safe_json_hook", False) for h in resp_hooks):
+        return
+
+    def _safe_json_response_hook(resp: Any, *args: Any, **kwargs: Any) -> Any:
+        orig_json = getattr(resp, "json", None)
+        if not callable(orig_json) or getattr(orig_json, "_chanakya_guarded_json", False):
+            return resp
+
+        def _guarded_json(**jkw: Any) -> Any:
+            try:
+                return orig_json(**jkw)
+            except ValueError as json_err:
+                status = int(getattr(resp, "status_code", 0) or -99)
+                resp_headers = getattr(resp, "headers", {}) or {}
+                ctype = str(resp_headers.get("content-type", "") or "").split(";")[0].strip()
+                raw_text = str(getattr(resp, "text", "") or "")
+                snippet = " ".join(raw_text[:120].split())
+                msg = f"HTTP {status} non-JSON response ({ctype or 'empty'})"
+                if snippet and not snippet.lstrip().startswith("<"):
+                    msg = f"{msg}: {snippet}"
+                return {
+                    "s": "error",
+                    "code": status,
+                    "message": msg,
+                    "_non_json_error": str(json_err),
+                }
+
+        setattr(_guarded_json, "_chanakya_guarded_json", True)
+        resp.json = _guarded_json
+        return resp
+
+    setattr(_safe_json_response_hook, "_chanakya_safe_json_hook", True)
+    resp_hooks.append(_safe_json_response_hook)
+
+
+def _patch_fyers_rest_service(fyers_obj: Any) -> None:
+    """Harden FyersModel.service REST transport against non-JSON errors and shared-dict races."""
+    if fyers_obj is None:
+        return
+    sdk_logger = logging.getLogger("FyersAPI")
+    if not any(isinstance(f, _FyersApiProbeNoiseFilter) for f in sdk_logger.filters):
+        sdk_logger.addFilter(_FyersApiProbeNoiseFilter())
+    service = getattr(fyers_obj, "service", None)
+    if service is None or getattr(service, "_chanakya_rest_patched", False):
+        return
+    _attach_safe_json_hook(getattr(service, "session", None))
+    for method_name in ("get_call", "post_call", "delete_call"):
+        orig_method = getattr(service, method_name, None)
+        if not callable(orig_method):
+            continue
+
+        def _make_safe_call(fn: Any) -> Any:
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                res = fn(*args, **kwargs)
+                err_template = getattr(service, "error_resp", None)
+                if isinstance(res, dict) and err_template is not None and res is err_template:
+                    return dict(res)
+                return res
+
+            return _wrapped
+
+        setattr(service, method_name, _make_safe_call(orig_method))
+    setattr(service, "_chanakya_rest_patched", True)
+
+
 def _get_sdk():
     """Lazy import fyers SDK."""
     try:
@@ -726,13 +841,21 @@ def _is_fyers_rate_limit_error(data: Any = None, err_msg: str = "") -> bool:
 
 
 def _is_fyers_transport_error(data: Any) -> bool:
-    """Return True when fyers_apiv3 returns its SDK catch-all -99 transport error."""
-    if not isinstance(data, dict) or data.get("code") != -99:
+    """Return True when fyers_apiv3 returns its SDK catch-all -99 or transient 5xx transport error."""
+    if not isinstance(data, dict):
         return False
+    code = data.get("code")
     if _is_fyers_auth_error(data):
         return False
+    if code in (502, 503, 504):
+        return True
+    if code != -99:
+        return False
     msg = str(data.get("message", "")).strip().lower()
-    return msg in ("bad request", "invalid input please check your input", "")
+    return (
+        msg in ("bad request", "invalid input please check your input", "")
+        or "non-json response" in msg
+    )
 
 
 def _extract_fy_id_from_token(token: str) -> Optional[str]:
@@ -914,6 +1037,7 @@ class FyersAPI(BrokerAPI):
         self._holdings_cache: Optional[tuple[float, list[Holding]]] = None
         self._positions_cache: Optional[tuple[float, list[Position]]] = None
         self._portfolio_cache_lock = threading.Lock()
+        self._quotes_v2_lock = threading.Lock()
         self._quotes_v2_blocked_until: float = 0.0
         self._quotes_v2_blocked: bool = False
         self.name: str = "fyers"
@@ -948,6 +1072,7 @@ class FyersAPI(BrokerAPI):
                 client_id=self._app_id,
                 log_path="",
             )
+            _patch_fyers_rest_service(self._fyers)
             # The SDK attaches an unbounded cwd FileHandler on construction and each
             # new client appends another one to the same logger. Bound and dedupe.
             try:
@@ -1028,7 +1153,6 @@ class FyersAPI(BrokerAPI):
                     prev_tok = self._access_token
                     self._access_token = data.get("access_token", "")
                     self._token_ts = ts
-                    self._quotes_v2_blocked = False
                     if not self._fy_id and self._access_token:
                         self._fy_id = _extract_fy_id_from_token(self._access_token)
                     if not self._app_id and data.get("app_id"):
@@ -1745,7 +1869,7 @@ class FyersAPI(BrokerAPI):
         if get_fyers_circuit_breaker().is_tripped():
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
-            logger.warning("[FyersAPI] Rate gate denied permit for holdings query.")
+            _log_rate_gate_denied("holdings query", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
         if not fyers:
@@ -1802,7 +1926,7 @@ class FyersAPI(BrokerAPI):
         if not self.is_authenticated():
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
-            logger.warning("[FyersAPI] Rate gate denied permit for positions query.")
+            _log_rate_gate_denied("positions query", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
         if not fyers:
@@ -1902,7 +2026,23 @@ class FyersAPI(BrokerAPI):
 
         use_quotes_v2 = _is_real_sdk_method(fyers, "quotes_v2")
         plan_chunk = int(getattr(_fyers_rate_limiter, "quotes_chunk_size", 1000) or 1000)
-        if use_quotes_v2:
+
+        def _is_v2_blocked_for(client_obj: Any) -> bool:
+            if os.environ.get("FYERS_FORCE_QUOTES_V2") == "1":
+                return False
+            if bool(getattr(self, "_quotes_v2_blocked", False)):
+                return True
+            if (
+                _is_real_fyers_model(client_obj)
+                and time.monotonic() < _GLOBAL_QUOTES_V2_BLOCKED_UNTIL
+            ):
+                self._quotes_v2_blocked = True
+                self._quotes_v2_blocked_until = _GLOBAL_QUOTES_V2_BLOCKED_UNTIL
+                return True
+            return False
+
+        v2_active = use_quotes_v2 and not _is_v2_blocked_for(fyers)
+        if v2_active:
             max_symbols = min(plan_chunk, 1000)
             chunks = chunk_symbols_for_quotes(
                 unique_fyers_symbols, max_symbols=max_symbols, max_chars=1_000_000
@@ -1913,30 +2053,64 @@ class FyersAPI(BrokerAPI):
                 unique_fyers_symbols, max_symbols=max_symbols, max_chars=SAFE_URL_MAX_CHARS
             )
 
+        def _mark_v2_blocked(client_obj: Any, resp_code: Any, resp_msg: str) -> None:
+            global _GLOBAL_QUOTES_V2_BLOCKED_UNTIL
+            blocked_until = time.monotonic() + 86400.0
+            self._quotes_v2_blocked = True
+            self._quotes_v2_blocked_until = blocked_until
+            if _is_real_fyers_model(client_obj):
+                _GLOBAL_QUOTES_V2_BLOCKED_UNTIL = max(
+                    _GLOBAL_QUOTES_V2_BLOCKED_UNTIL, blocked_until
+                )
+            logger.info(
+                "[FyersAPI] quotes_v2 unavailable (%s: %s); falling back cleanly to GET quotes() for this session.",
+                resp_code,
+                resp_msg or "error",
+            )
+
         def _dispatch_quotes_chunk(client_obj: Any, sym_chunk: list[str]) -> Any:
-            force_v2 = os.environ.get("FYERS_FORCE_QUOTES_V2") == "1"
-            is_v2_blocked = bool(getattr(self, "_quotes_v2_blocked", False)) and not force_v2
-            if use_quotes_v2 and len(sym_chunk) > 0 and not is_v2_blocked:
+            global _GLOBAL_QUOTES_V2_BLOCKED_UNTIL
+            if use_quotes_v2 and len(sym_chunk) > 0 and not _is_v2_blocked_for(client_obj):
+                is_real = _is_real_fyers_model(client_obj)
+                probe_lock = (
+                    _GLOBAL_QUOTES_V2_LOCK if is_real else getattr(self, "_quotes_v2_lock", None)
+                )
                 try:
-                    resp = client_obj.quotes_v2({"symbols": sym_chunk})
-                    if isinstance(resp, dict) and resp.get("s") == "ok":
-                        return resp
-                    resp_code = resp.get("code") if isinstance(resp, dict) else None
-                    resp_msg = (
-                        str(resp.get("message", "")).strip().lower()
-                        if isinstance(resp, dict)
-                        else ""
+                    # Serialize initial probe so concurrent threads do not stampede blocked POST /quotes.
+                    need_lock = probe_lock is not None and not getattr(
+                        self, "_quotes_v2_confirmed_ok", False
                     )
-                    if resp_code in (403, 404, 405, 500) or resp_msg == "bad request":
-                        self._quotes_v2_blocked = True
-                        self._quotes_v2_blocked_until = time.monotonic() + 86400.0
-                        logger.info(
-                            "[FyersAPI] quotes_v2 unavailable (%s: %s); falling back cleanly to GET quotes() for this session.",
-                            resp_code,
-                            resp_msg or "error",
-                        )
-                    elif isinstance(resp, dict):
-                        return resp
+                    if need_lock:
+                        probe_lock.acquire()
+                    try:
+                        if _is_v2_blocked_for(client_obj):
+                            resp = None
+                        else:
+                            prev_suppress = getattr(
+                                _FYERS_SDK_TLS, "suppress_v2_probe_error", False
+                            )
+                            _FYERS_SDK_TLS.suppress_v2_probe_error = True
+                            try:
+                                resp = client_obj.quotes_v2({"symbols": sym_chunk})
+                            finally:
+                                _FYERS_SDK_TLS.suppress_v2_probe_error = prev_suppress
+                            if isinstance(resp, dict) and resp.get("s") == "ok":
+                                self._quotes_v2_confirmed_ok = True
+                                return resp
+                    finally:
+                        if need_lock:
+                            probe_lock.release()
+                    if isinstance(resp, dict):
+                        resp_code = resp.get("code")
+                        resp_msg = str(resp.get("message", "")).strip().lower()
+                        if (
+                            resp_code in (403, 404, 405, 500)
+                            or resp_msg == "bad request"
+                            or "non-json response" in resp_msg
+                        ):
+                            _mark_v2_blocked(client_obj, resp_code, resp_msg)
+                        else:
+                            return resp
                 except Exception as exc_v2:
                     logger.debug(
                         f"[FyersAPI] quotes_v2 fallback to GET quotes() for {len(sym_chunk)} symbols: {exc_v2}"
@@ -1963,8 +2137,9 @@ class FyersAPI(BrokerAPI):
             try:
                 if not rate_gate_acquired:
                     if not _fyers_rate_limiter.acquire(category=category):
-                        logger.info(
-                            f"[FyersAPI] Rate gate denied permit for {category.name} chunk ({len(chunk)} symbols)."
+                        _log_rate_gate_denied(
+                            f"{category.name} chunk ({len(chunk)} symbols)",
+                            default_level=logging.INFO,
                         )
                         continue
                 else:
@@ -2327,8 +2502,9 @@ class FyersAPI(BrokerAPI):
                         params["timestamp"] = str(exp_ts)
 
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
-                logger.info(
-                    f"[FyersAPI] Rate gate denied permit for DEPTH_CHAIN optionchain ({underlying})."
+                _log_rate_gate_denied(
+                    f"DEPTH_CHAIN optionchain ({underlying})",
+                    default_level=logging.INFO,
                 )
                 return []
             data = fyers.optionchain(params)
@@ -2466,7 +2642,7 @@ class FyersAPI(BrokerAPI):
 
         try:
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
-                logger.warning(f"[FyersAPI] Rate gate denied permit for expiries ({fyers_sym}).")
+                _log_rate_gate_denied(f"expiries ({fyers_sym})", default_level=logging.INFO)
                 return []
             data = fyers.optionchain({"symbol": fyers_sym, "strikecount": 1})
             expiry_data = data.get("data", {}).get("expiryData", [])
@@ -2725,7 +2901,10 @@ class FyersAPI(BrokerAPI):
             "plan": gate_diag.get("plan", "UNKNOWN"),
             "quotes_v2_ready": bool(fyers and _is_real_sdk_method(fyers, "quotes_v2")) or True,
             "quotes_v2_blocked": time.monotonic()
-            < float(getattr(self, "_quotes_v2_blocked_until", 0.0) or 0.0),
+            < max(
+                float(getattr(self, "_quotes_v2_blocked_until", 0.0) or 0.0),
+                float(_GLOBAL_QUOTES_V2_BLOCKED_UNTIL or 0.0),
+            ),
             "span_margin_ready": True,
             "futures_chain_ready": bool(fyers and _is_real_sdk_method(fyers, "futures_chain"))
             or True,
@@ -3288,7 +3467,7 @@ class FyersAPI(BrokerAPI):
         if not fyers:
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
-            logger.warning("[FyersAPI] Rate gate denied permit for orderbook query.")
+            _log_rate_gate_denied("orderbook query", default_level=logging.WARNING)
             return []
         data = fyers.orderbook()
         if _is_fyers_auth_error(data):
@@ -3340,7 +3519,7 @@ class FyersAPI(BrokerAPI):
         fyers = self._get_fyers()
         try:
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
-                logger.warning(f"[FyersAPI] Rate gate denied permit for cancel_order({order_id}).")
+                _log_rate_gate_denied(f"cancel_order({order_id})", default_level=logging.WARNING)
                 return False
             data = fyers.cancel_order({"id": order_id})
             ok = data.get("s") == "ok"
@@ -3531,8 +3710,9 @@ class FyersAPI(BrokerAPI):
                 partial_chunks = True
                 break
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.HISTORICAL):
-                logger.info(
-                    f"[FyersAPI] Rate gate denied permit for HISTORICAL chunk ({fyers_sym}, {c_from} to {c_to})."
+                _log_rate_gate_denied(
+                    f"HISTORICAL chunk ({fyers_sym}, {c_from} to {c_to})",
+                    default_level=logging.INFO,
                 )
                 partial_chunks = True
                 break
@@ -3913,7 +4093,7 @@ class FyersAPI(BrokerAPI):
     def get_gtt_orders(self) -> list[dict]:
         """Fetch active server-side GTT orders."""
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
-            logger.warning("[FyersAPI] Rate gate denied permit for gtt_orderbook.")
+            _log_rate_gate_denied("gtt_orderbook", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
         try:
@@ -3941,7 +4121,7 @@ class FyersAPI(BrokerAPI):
     def cancel_gtt_order(self, order_id: str) -> bool:
         """Cancel an active GTT order."""
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
-            logger.warning(f"[FyersAPI] Rate gate denied permit for cancel_gtt_order({order_id}).")
+            _log_rate_gate_denied(f"cancel_gtt_order({order_id})", default_level=logging.WARNING)
             return False
         fyers = self._get_fyers()
         try:
@@ -4375,7 +4555,7 @@ class FyersAPI(BrokerAPI):
         if get_fyers_circuit_breaker().is_tripped():
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
-            logger.warning("[FyersAPI] Rate gate denied permit for tradebook.")
+            _log_rate_gate_denied("tradebook", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
         if not fyers:

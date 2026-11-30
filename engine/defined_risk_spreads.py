@@ -173,6 +173,70 @@ def _lookup_chain_premium(
         return None
 
 
+def _select_debit_spread_short_wing(
+    sym: str,
+    spot: float,
+    dte: int,
+    eff_iv: float,
+    option_type: Literal["CE", "PE"],
+    buy_strike: float,
+    buy_prem: float,
+    step: float,
+    *,
+    short_strike: Optional[float] = None,
+    short_premium: Optional[float] = None,
+    expiry_date: Optional[str] = None,
+) -> tuple[float, float]:
+    """Select an OTM short hedge strike and premium with strictly positive debit < width."""
+    is_call = option_type == "CE"
+    default_step = (2 * step) if is_call else -(2 * step)
+    has_valid_pinned_strike = bool(
+        short_strike
+        and ((short_strike > buy_strike) if is_call else (0 < short_strike < buy_strike))
+    )
+    best_sell = (
+        float(short_strike) if has_valid_pinned_strike else max(step, buy_strike + default_step)
+    )
+
+    def _resolve_leg_premium(strike_val: float) -> float:
+        bs_est = bs_premium(spot, strike_val, dte, eff_iv, option_type)
+        chain_est = _lookup_chain_premium(sym, strike_val, option_type, expiry_date=expiry_date)
+        if chain_est and chain_est > 0:
+            # Reject stale/inverted OTM quotes exceeding long leg premium when BS est is coherent.
+            if chain_est >= buy_prem and 0 < bs_est < buy_prem:
+                return bs_est
+            return chain_est
+        return bs_est
+
+    best_sell_prem = (
+        float(short_premium)
+        if short_premium and short_premium > 0
+        else _resolve_leg_premium(best_sell)
+    )
+
+    if not has_valid_pinned_strike and not (short_premium and short_premium > 0):
+        fallback_positive: Optional[tuple[float, float]] = None
+        for mult in (2, 3, 4, 5):
+            cand_s = buy_strike + (mult * step if is_call else -(mult * step))
+            if cand_s <= 0:
+                continue
+            cand_p = _resolve_leg_premium(cand_s)
+            width_c = (cand_s - buy_strike) if is_call else (buy_strike - cand_s)
+            net_debit = buy_prem - cand_p
+            if width_c > 0 and net_debit > 0:
+                if fallback_positive is None:
+                    fallback_positive = (cand_s, cand_p)
+                if net_debit < (width_c * 0.85):
+                    best_sell = cand_s
+                    best_sell_prem = cand_p
+                    break
+        else:
+            if best_sell_prem >= buy_prem and fallback_positive is not None:
+                best_sell, best_sell_prem = fallback_positive
+
+    return best_sell, best_sell_prem
+
+
 def build_defined_risk_spread(
     underlying: str,
     spot_price: float,
@@ -244,36 +308,19 @@ def build_defined_risk_spread(
             else iv
         )
 
-        best_sell = (
-            float(short_strike)
-            if short_strike and short_strike > buy_strike
-            else buy_strike + (2 * step)
+        sell_strike, sell_prem = _select_debit_spread_short_wing(
+            sym,
+            spot,
+            dte,
+            eff_iv,
+            "CE",
+            buy_strike,
+            buy_prem,
+            step,
+            short_strike=short_strike,
+            short_premium=short_premium,
+            expiry_date=expiry_date,
         )
-        best_sell_prem = (
-            float(short_premium)
-            if short_premium and short_premium > 0
-            else (
-                _lookup_chain_premium(sym, best_sell, "CE", expiry_date=expiry_date)
-                or bs_premium(spot, best_sell, dte, eff_iv, "CE")
-            )
-        )
-        # If tight 2*step debit spread yields >= 90% cost/width (near-zero max profit), widen wing cleanly
-        if not (short_strike and short_strike > buy_strike) and not (
-            short_premium and short_premium > 0
-        ):
-            for mult in (2, 3, 4):
-                cand_s = buy_strike + (mult * step)
-                cand_p = _lookup_chain_premium(
-                    sym, cand_s, "CE", expiry_date=expiry_date
-                ) or bs_premium(spot, cand_s, dte, eff_iv, "CE")
-                width_c = cand_s - buy_strike
-                if width_c > 0 and (buy_prem - cand_p) < (width_c * 0.85):
-                    best_sell = cand_s
-                    best_sell_prem = cand_p
-                    break
-
-        sell_strike = best_sell
-        sell_prem = best_sell_prem
 
         legs.append(SpreadLeg(sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte))
         legs.append(SpreadLeg(sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte))
@@ -305,37 +352,19 @@ def build_defined_risk_spread(
             if primary_premium and primary_premium > 0
             else iv
         )
-        best_sell = (
-            float(short_strike)
-            if short_strike and 0 < short_strike < buy_strike
-            else max(step, buy_strike - (2 * step))
+        sell_strike, sell_prem = _select_debit_spread_short_wing(
+            sym,
+            spot,
+            dte,
+            eff_iv,
+            "PE",
+            buy_strike,
+            buy_prem,
+            step,
+            short_strike=short_strike,
+            short_premium=short_premium,
+            expiry_date=expiry_date,
         )
-        best_sell_prem = (
-            float(short_premium)
-            if short_premium and short_premium > 0
-            else (
-                _lookup_chain_premium(sym, best_sell, "PE", expiry_date=expiry_date)
-                or bs_premium(spot, best_sell, dte, eff_iv, "PE")
-            )
-        )
-        if not (short_strike and 0 < short_strike < buy_strike) and not (
-            short_premium and short_premium > 0
-        ):
-            for mult in (2, 3, 4):
-                cand_s = buy_strike - (mult * step)
-                if cand_s <= 0:
-                    continue
-                cand_p = _lookup_chain_premium(
-                    sym, cand_s, "PE", expiry_date=expiry_date
-                ) or bs_premium(spot, cand_s, dte, eff_iv, "PE")
-                width_c = buy_strike - cand_s
-                if width_c > 0 and (buy_prem - cand_p) < (width_c * 0.85):
-                    best_sell = cand_s
-                    best_sell_prem = cand_p
-                    break
-
-        sell_strike = best_sell
-        sell_prem = best_sell_prem
 
         legs.append(SpreadLeg(sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte))
         legs.append(SpreadLeg(sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte))

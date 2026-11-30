@@ -213,8 +213,10 @@ def compute_intraday_futeq_utilization(
             "warning_level": "UNKNOWN",
         }
 
+    from config.constants import RISK_FREE_RATE
+
     total_futeq = max(0.0, float(fut_oi or 0.0))
-    now_r = 0.065
+    now_r = RISK_FREE_RATE
 
     for c in option_chain:
         if isinstance(c, dict):
@@ -507,3 +509,62 @@ def update_intraday_futeq_for_symbol(
     if res.get("status") == "AVAILABLE" and res.get("mwpl_utilization_pct") is not None:
         update_mwpl_utilization_for_symbol(clean, float(res["mwpl_utilization_pct"]))
     return res
+
+
+def evaluate_mwpl_risk_tier(
+    symbol: str,
+    *,
+    futeq_util_pct: Optional[float] = None,
+) -> dict[str, Any]:
+    """Classify proactive pre-ban MWPL tier (WATCH >=75%, IMMINENT >=85%, BANNED >=95%)."""
+    clean = canonical_symbol(symbol).upper()
+    if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+        return {
+            "symbol": clean,
+            "tier": "INDEX_EXEMPT",
+            "mwpl_utilization_pct": None,
+            "lot_scale": 1.0,
+            "allow_fresh_entry": True,
+        }
+
+    banned = is_in_fno_ban(clean)
+    util = float(futeq_util_pct) if futeq_util_pct is not None else get_mwpl_utilization(clean)
+    if banned or (util is not None and util >= 95.0):
+        return {
+            "symbol": clean,
+            "tier": "BANNED",
+            "mwpl_utilization_pct": util,
+            "lot_scale": 0.0,
+            "allow_fresh_entry": False,
+        }
+    if util is None:
+        return {
+            "symbol": clean,
+            "tier": "UNAVAILABLE",
+            "mwpl_utilization_pct": None,
+            "lot_scale": 1.0,
+            "allow_fresh_entry": True,
+        }
+    if util >= 85.0:
+        return {
+            "symbol": clean,
+            "tier": "IMMINENT_BAN_RISK",
+            "mwpl_utilization_pct": round(util, 2),
+            "lot_scale": 0.50,
+            "allow_fresh_entry": True,
+        }
+    if util >= 75.0:
+        return {
+            "symbol": clean,
+            "tier": "ELEVATED_MWPL_WATCH",
+            "mwpl_utilization_pct": round(util, 2),
+            "lot_scale": 0.75,
+            "allow_fresh_entry": True,
+        }
+    return {
+        "symbol": clean,
+        "tier": "NORMAL",
+        "mwpl_utilization_pct": round(util, 2),
+        "lot_scale": 1.0,
+        "allow_fresh_entry": True,
+    }

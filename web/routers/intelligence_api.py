@@ -403,9 +403,9 @@ async def skill_strategy_manifest(req: StrategyManifestRequest):
 
 class ChainIntegrityRequest(BaseModel):
     symbol: str = "NIFTY"
-    expiry: str = "2027-09-25"
-    underlying_price: float = 22000.0
-    chain_rows: list[dict] = []
+    expiry: Optional[str] = None
+    underlying_price: Optional[float] = None
+    chain_rows: Optional[list[dict]] = None
     chain_timestamp_utc: Optional[str] = None
 
 
@@ -413,14 +413,53 @@ class ChainIntegrityRequest(BaseModel):
 async def skill_options_chain_integrity(req: ChainIntegrityRequest):
     """Validate an options chain snapshot against institutional data quality standards."""
     try:
+        from datetime import datetime, timezone
         from engine.options_chain_integrity import validate_options_chain
+
+        chain_rows = req.chain_rows
+        expiry = req.expiry
+        underlying_price = req.underlying_price
+        chain_ts = req.chain_timestamp_utc
+
+        if chain_rows is None:
+            from market.options import get_options_chain
+
+            live_contracts = get_options_chain(req.symbol, expiry=expiry)
+            if live_contracts:
+                chain_rows = [
+                    {
+                        "strike": float(getattr(c, "strike", 0.0) or 0.0),
+                        "option_type": str(getattr(c, "option_type", "") or "").upper(),
+                        "bid": float(getattr(c, "bid", 0.0) or 0.0),
+                        "ask": float(getattr(c, "ask", 0.0) or 0.0),
+                        "iv_pct": float(getattr(c, "iv", 0.0) or 0.0),
+                        "oi": int(getattr(c, "oi", 0) or 0),
+                        "volume": int(getattr(c, "volume", 0) or 0),
+                    }
+                    for c in live_contracts
+                ]
+                if not expiry:
+                    expiry = str(getattr(live_contracts[0], "expiry", "") or "")
+                if chain_ts is None:
+                    chain_ts = datetime.now(timezone.utc).isoformat()
+            else:
+                chain_rows = []
+
+        if underlying_price is None or float(underlying_price) <= 0:
+            try:
+                from market.quotes import get_ltp
+
+                live_px = float(get_ltp(req.symbol) or 0.0)
+                underlying_price = live_px if live_px > 0 else 0.0
+            except Exception:
+                underlying_price = 0.0
 
         report = validate_options_chain(
             symbol=req.symbol,
-            expiry=req.expiry,
-            underlying_price=req.underlying_price,
-            chain_rows=req.chain_rows,
-            chain_timestamp_utc=req.chain_timestamp_utc,
+            expiry=str(expiry or ""),
+            underlying_price=float(underlying_price or 0.0),
+            chain_rows=chain_rows,
+            chain_timestamp_utc=chain_ts,
         )
         return _ok(report.to_dict())
     except Exception as e:

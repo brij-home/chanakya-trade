@@ -3851,6 +3851,75 @@ def send_push(
 send_message = send_push
 
 
+def dispatch_audited_system_push(
+    message: str,
+    *,
+    channel_source: str,
+    parse_mode: str = "HTML",
+    bypass_dedup: bool = False,
+    chat_id: Optional[str] = None,
+    reply_to_message_id: Optional[int] = None,
+    disable_notification: Optional[bool] = None,
+    signal_id: Optional[str] = None,
+    message_thread_id: Optional[int] = None,
+    on_success: Optional[Callable[[int], None]] = None,
+    alert_id: Optional[str] = None,
+    is_update: Optional[bool] = None,
+    reply_markup: Optional[dict[str, Any]] = None,
+    wait: bool = False,
+) -> Optional[bool]:
+    """
+    Canonical audited delivery wrapper for non-alert-setup Telegram pushes
+    (pre-market radars, ORB radars, API manual triggers, broker circuit-breaker alerts).
+
+    Trade setups MUST still go through `auto_alert_engine` / `alert_manager` -> outbox_worker.
+    """
+    import os
+    import sys
+
+    if os.environ.get("CHANAKYA_TESTING") == "1" or os.environ.get("DEPLOY_MODE") == "test":
+        # Allow unit tests that explicitly monkeypatch `bot.telegram_bot.send_push`
+        if getattr(send_push, "__module__", "") == __name__:
+            return None
+
+    if (
+        sys.argv
+        and sys.argv[0] == "-c"
+        and os.environ.get("ALLOW_MANUAL_TELEGRAM_DISPATCH", "0").lower() not in ("1", "true")
+    ):
+        return None
+
+    logger.debug(
+        "[TG_AUDIT] Dispatching audited push source=%s alert_id=%s signal_id=%s",
+        channel_source,
+        alert_id or "-",
+        signal_id or "-",
+    )
+    try:
+        return send_push(
+            message,
+            parse_mode=parse_mode,
+            bypass_dedup=bypass_dedup,
+            chat_id=chat_id,
+            reply_to_message_id=reply_to_message_id,
+            disable_notification=disable_notification,
+            signal_id=signal_id,
+            message_thread_id=message_thread_id,
+            on_success=on_success,
+            alert_id=alert_id,
+            is_update=is_update,
+            reply_markup=reply_markup,
+            wait=wait,
+        )
+    except TypeError:
+        return send_push(
+            message,
+            parse_mode=parse_mode,
+            bypass_dedup=bypass_dedup,
+            chat_id=chat_id,
+        )
+
+
 def push_alert(alert_desc: str) -> None:
     """Push an alert trigger notification."""
     send_push(f"🔔 <b>ALERT TRIGGERED</b>\n\n{alert_desc}")

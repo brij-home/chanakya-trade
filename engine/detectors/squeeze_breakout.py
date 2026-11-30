@@ -96,8 +96,6 @@ def _format_squeeze_alert(
     clean_sym = canonical_alert_symbol(symbol)
     if "spot" not in metrics:
         metrics["spot"] = ltp
-    if "vwap" not in metrics and "spot_vwap" not in metrics and ltp > 0:
-        metrics["vwap"] = ltp
     now_dt = None
     try:
         now_dt = datetime.fromisoformat(now_iso.replace(" IST", "").strip()).replace(tzinfo=IST)

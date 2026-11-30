@@ -185,11 +185,11 @@ def evaluate_itf_location(
     if df_itf is None or len(df_itf) < 20:
         return ITFValueLocation(
             timeframe="15M",
-            location="EQUILIBRIUM",
+            location="UNAVAILABLE",
             in_golden_pocket=False,
             nearest_key_level="None",
             distance_to_level_pct=0.0,
-            is_safe_entry_zone=True,
+            is_safe_entry_zone=False,
         )
 
     cols = {c.lower(): c for c in df_itf.columns}
@@ -206,9 +206,17 @@ def evaluate_itf_location(
     fib = compute_fib_levels(recent_high, recent_low, direction=direction)
     prox = evaluate_fib_proximity(c_curr, fib, proximity_pct=0.60)
 
-    # Check proximity to demand or supply
-    dist_demand = abs(c_curr - (key_demand_level or fib.level_618)) / c_curr * 100.0
-    dist_supply = abs(c_curr - (key_supply_level or fib.level_618)) / c_curr * 100.0
+    # Check proximity ONLY against explicit demand or supply levels (never alias both to fib.level_618)
+    dist_demand = (
+        abs(c_curr - key_demand_level) / c_curr * 100.0
+        if (key_demand_level and key_demand_level > 0)
+        else 999.0
+    )
+    dist_supply = (
+        abs(c_curr - key_supply_level) / c_curr * 100.0
+        if (key_supply_level and key_supply_level > 0)
+        else 999.0
+    )
 
     in_gp = prox["in_golden_pocket"]
 
@@ -222,15 +230,20 @@ def evaluate_itf_location(
     if is_overextended:
         loc = "OVEREXTENDED"
         safe = False
-    elif in_gp or dist_demand <= 0.60:
-        loc = "AT_STRONG_DEMAND" if direction == "BULLISH" else "IN_DISCOUNT_OTE"
-        safe = True
-    elif dist_supply <= 0.60:
+    elif direction == "BULLISH" and dist_supply <= 0.60:
         loc = "AT_STRONG_SUPPLY"
-        safe = False if direction == "BULLISH" else True
+        safe = False
+    elif direction == "BEARISH" and dist_demand <= 0.60:
+        loc = "AT_STRONG_DEMAND"
+        safe = False
+    elif (direction == "BULLISH" and (in_gp or dist_demand <= 0.60)) or (
+        direction == "BEARISH" and (in_gp or dist_supply <= 0.60)
+    ):
+        loc = "AT_STRONG_DEMAND" if direction == "BULLISH" else "AT_STRONG_SUPPLY"
+        safe = True
     else:
         loc = "EQUILIBRIUM"
-        safe = True
+        safe = False
 
     return ITFValueLocation(
         timeframe="15M",
@@ -250,7 +263,7 @@ def evaluate_ltf_trigger(df_ltf: pd.DataFrame, symbol: str = "UNKNOWN") -> LTFEx
             trigger="AWAITING_TRIGGER",
             candlestick_pattern="NONE",
             has_micro_choch=False,
-            rvol=1.0,
+            rvol=0.0,
             entry_price=0.0,
             stop_loss=0.0,
             target_1=0.0,
@@ -258,27 +271,27 @@ def evaluate_ltf_trigger(df_ltf: pd.DataFrame, symbol: str = "UNKNOWN") -> LTFEx
         )
 
     cols = {c.lower(): c for c in df_ltf.columns}
-    c_curr = float(df_ltf[cols["close"]].iloc[-1])
-    h_curr = float(df_ltf[cols["high"]].iloc[-1])
-    l_curr = float(df_ltf[cols["low"]].iloc[-1])
+    has_vol = "volume" in cols and float(df_ltf[cols["volume"]].astype(float).sum()) > 0
+    if has_vol:
+        v_s = df_ltf[cols["volume"]].astype(float)
+        avg_vol = float(v_s.iloc[:-1].rolling(15, min_periods=3).mean().iloc[-1])
+        curr_vol = float(v_s.iloc[-1])
+        rvol = round(curr_vol / avg_vol, 2) if avg_vol > 0 else 0.0
+    else:
+        rvol = 0.0
 
-    v_s = (
-        df_ltf[cols["volume"]].astype(float)
-        if "volume" in cols
-        else pd.Series(1000.0, index=df_ltf.index)
-    )
-    avg_vol = float(v_s.rolling(15, min_periods=3).mean().iloc[-1])
-    curr_vol = float(v_s.iloc[-1])
-    rvol = round(curr_vol / max(avg_vol, 1.0), 2)
-
+    # Derive real micro-CHoCH check instead of hardcoding True
+    h_s = df_ltf[cols["high"]].astype(float)
+    l_s = df_ltf[cols["low"]].astype(float)
+    c_s = df_ltf[cols["close"]].astype(float)
     pat = analyze_bar_patterns(df_ltf, symbol=symbol)
-
     if pat is not None and pat.bias == "BULLISH":
+        has_mchoch = bool(len(c_s) >= 2 and float(c_s.iloc[-1]) > float(h_s.iloc[-2]))
         return LTFExecutionTrigger(
             timeframe="5M",
-            trigger="CONFIRMED_BUY",
+            trigger="CONFIRMED_BUY" if has_mchoch else "AWAITING_TRIGGER",
             candlestick_pattern=pat.pattern_name,
-            has_micro_choch=True,
+            has_micro_choch=has_mchoch,
             rvol=rvol,
             entry_price=pat.entry_trigger,
             stop_loss=pat.stop_loss,
@@ -286,11 +299,12 @@ def evaluate_ltf_trigger(df_ltf: pd.DataFrame, symbol: str = "UNKNOWN") -> LTFEx
             risk_reward_ratio=pat.risk_reward_ratio,
         )
     elif pat is not None and pat.bias == "BEARISH":
+        has_mchoch = bool(len(c_s) >= 2 and float(c_s.iloc[-1]) < float(l_s.iloc[-2]))
         return LTFExecutionTrigger(
             timeframe="5M",
-            trigger="CONFIRMED_SELL",
+            trigger="CONFIRMED_SELL" if has_mchoch else "AWAITING_TRIGGER",
             candlestick_pattern=pat.pattern_name,
-            has_micro_choch=True,
+            has_micro_choch=has_mchoch,
             rvol=rvol,
             entry_price=pat.entry_trigger,
             stop_loss=pat.stop_loss,
@@ -311,7 +325,10 @@ def evaluate_ltf_trigger(df_ltf: pd.DataFrame, symbol: str = "UNKNOWN") -> LTFEx
         )
 
     # Fallback to simple bar continuation if green/red
-    c_prev = float(df_ltf[cols["close"]].iloc[-2])
+    c_curr = float(c_s.iloc[-1])
+    h_curr = float(h_s.iloc[-1])
+    l_curr = float(l_s.iloc[-1])
+    c_prev = float(c_s.iloc[-2])
     is_bull = c_curr > c_prev
     entry = round(c_curr, 2)
     sl = round(l_curr * 0.995 if is_bull else h_curr * 1.005, 2)

@@ -747,7 +747,7 @@ def _call_llm(
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_message},
                 ],
-                max_tokens=650,
+                max_tokens=1500,
             )
         # Generic: try __call__
         if callable(llm_provider):

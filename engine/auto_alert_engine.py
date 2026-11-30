@@ -81,7 +81,7 @@ import numpy as np
 
 logger = logging.getLogger("engine.auto_alert_engine")
 
-from config.constants import IST, SESSION_FOCUS_MODE
+from config.constants import IST
 
 from config.discovery_policy import discovery_desk, get_discovery_policy
 
@@ -840,28 +840,14 @@ class AutoAlertEngine:
 
     def _should_run_detector(self, name: str, cadence_sec: float) -> bool:
         """Determines if a detector is eligible to run based on institutional cadence pacing."""
+        from engine.scan_scheduler import should_run_detector
 
-        import os
-
-        is_test = (
-            os.environ.get("CHANAKYA_TESTING") == "1"
-            or os.environ.get("DEPLOY_MODE") == "test"
-            or ("PYTEST_CURRENT_TEST" in os.environ)
+        return should_run_detector(
+            self._detector_last_run,
+            name,
+            cadence_sec,
+            lock=getattr(self, "_lock", None),
         )
-
-        if is_test:
-            return True
-
-        now_epoch = time.time()
-
-        last = self._detector_last_run.get(name, 0.0)
-
-        if (now_epoch - last) >= cadence_sec:
-            self._detector_last_run[name] = now_epoch
-
-            return True
-
-        return False
 
     @property
     def watched_crypto(self) -> list[str]:
@@ -4088,14 +4074,48 @@ class AutoAlertEngine:
 
                         incoming_score = _calc_score(alert)
 
+                        # Un-triggered proximity watches (PRIMED / EARLY_WARNING / RADAR / is_watch_only)
+                        # must NEVER invalidate or supersede an already-triggered active opposing trade.
+                        _untriggered_watch_stages = ("EARLY_WARNING", "RADAR", "PRIMED", "WATCH")
+                        _triggered_active_stages = (
+                            "CONFIRMED",
+                            "IGNITED",
+                            "T0_5_ACHIEVED",
+                            "T1_ACHIEVED",
+                            "T2_ACHIEVED",
+                            "DE_RISK_0_5R",
+                            "BREAKEVEN_LOCKED",
+                            "TRAILING_UPDATE",
+                            "SPREAD_PROFIT_70",
+                            "SPREAD_FREE_ROLL",
+                            "PARTIAL_PROFIT",
+                            "RUNNER",
+                        )
+                        _incoming_is_untriggered_watch = str(
+                            getattr(alert, "stage", "") or ""
+                        ).upper() in _untriggered_watch_stages or bool(
+                            (getattr(alert, "actionable_plan", None) or {}).get(
+                                "is_watch_only", False
+                            )
+                        )
+                        _existing_is_triggered = str(
+                            getattr(active_a, "stage", "") or ""
+                        ).upper() in _triggered_active_stages or bool(
+                            getattr(active_a, "has_triggered", False)
+                        )
+
                         # Minimum 10m directional soak window before superseding an active in-flight trade
                         min_supremacy_age = 600.0 if is_idx_target else 300.0
-                        has_supremacy = (age_sec >= min_supremacy_age) and (
-                            (has_rev and incoming_score >= active_score)
-                            or incoming_score >= (active_score + 30)
-                            or (
-                                alert.confidence >= active_a.confidence + 8
-                                and incoming_score >= (active_score + 15)
+                        has_supremacy = (
+                            (not (_incoming_is_untriggered_watch and _existing_is_triggered))
+                            and (age_sec >= min_supremacy_age)
+                            and (
+                                (has_rev and incoming_score >= active_score)
+                                or incoming_score >= (active_score + 30)
+                                or (
+                                    alert.confidence >= active_a.confidence + 8
+                                    and incoming_score >= (active_score + 15)
+                                )
                             )
                         )
 
@@ -6741,20 +6761,24 @@ class AutoAlertEngine:
                                     )
 
                                 else:
-                                    # Resolve primary strike & premium from the alert's own option leg
+                                    # Resolve primary strike & premium ONLY when this alert actually carries
+                                    # an options contract leg — never pass underlying stock/futures entry_price
+                                    # as an ATM option premium.
 
                                     _primary_strike = (
                                         float(getattr(alert, "strike", None) or 0) or None
                                     )
 
-                                    _primary_prem = (
-                                        float(
-                                            getattr(alert, "option_premium", None)
-                                            or getattr(alert, "entry_price", None)
-                                            or 0
+                                    _opt_prem_raw = getattr(alert, "option_premium", None)
+                                    if _opt_prem_raw and float(_opt_prem_raw) > 0:
+                                        _primary_prem = float(_opt_prem_raw)
+                                    elif _primary_strike and getattr(alert, "entry_price", None):
+                                        _ep = float(getattr(alert, "entry_price", 0) or 0)
+                                        _primary_prem = (
+                                            _ep if (_ep > 0 and _ep < spot_p * 0.45) else None
                                         )
-                                        or None
-                                    )
+                                    else:
+                                        _primary_prem = None
 
                                     _spread_exp = getattr(alert, "expiry_date", None)
                                     _spread_dte = 7
@@ -6766,7 +6790,10 @@ class AutoAlertEngine:
                                             _spread_dte = max(
                                                 1, (_exp_d - datetime.now(IST).date()).days
                                             )
-                                        except Exception:
+                                        except Exception as e_exp_parse:
+                                            logger.debug(
+                                                f"[AutoAlertEngine] Spread expiry parse fallback: {e_exp_parse}"
+                                            )
                                             _spread_dte = 7
 
                                     spread_obj = build_defined_risk_spread(
@@ -6796,8 +6823,9 @@ class AutoAlertEngine:
                                         )
                                     elif spread_obj:
                                         alert.metrics["hedged_spread_unviable"] = True
-                                        logger.warning(
-                                            f"[AutoAlertEngine] Rejected unviable hedged spread for {alert.alert_id}: "
+                                        _log_fn = logger.info if is_idx_spot else logger.debug
+                                        _log_fn(
+                                            f"[AutoAlertEngine] Skipped unviable optional hedged spread for {alert.alert_id}: "
                                             f"max_profit={spread_obj.max_profit:.2f}, rr={spread_obj.risk_reward_ratio:.2f}"
                                         )
 
@@ -7176,7 +7204,20 @@ class AutoAlertEngine:
                 )
 
                 if is_gated:
-                    scrutiny = alert_scrutiny_auditor.scrutinize_alert(alert, timeout=7.5)
+                    _scrutiny_timeout = 7.5
+                    _outer_dl = getattr(getattr(self, "_pool_tls", None), "deadline", None)
+                    if _outer_dl is not None:
+                        _rem_outer = _outer_dl - time.monotonic()
+                        if _rem_outer < 2.5:
+                            logger.debug(
+                                f"[AutoAlertEngine] Bounding scrutiny to quantitative Tier-1+fallback for {alert.symbol}: outer scan budget low ({_rem_outer:.1f}s)"
+                            )
+                            _scrutiny_timeout = 0.0
+                        else:
+                            _scrutiny_timeout = min(7.5, max(1.5, _rem_outer - 1.5))
+                    scrutiny = alert_scrutiny_auditor.scrutinize_alert(
+                        alert, timeout=_scrutiny_timeout
+                    )
 
                     if scrutiny.status == "REJECTED" or scrutiny.score < 70:
                         logger.info(
@@ -11835,11 +11876,13 @@ class AutoAlertEngine:
                                     f"[AutoAlertEngine] VIX lookup for BS fallback: {e_vix}"
                                 )
 
+                            from config.constants import RISK_FREE_RATE
+
                             bs_res = black_scholes_price_and_greeks(
                                 spot=und_spot,
                                 strike=parsed.strike,
                                 time_to_expiry_years=t_years,
-                                risk_free_rate=0.065,
+                                risk_free_rate=RISK_FREE_RATE,
                                 volatility=vol,
                                 option_type=parsed.contract_type or "CE",
                             )
@@ -13627,12 +13670,21 @@ class AutoAlertEngine:
                     alert.entry_type
                     or (getattr(alert, "actionable_plan", None) or {}).get("entry_type", "")
                 ).upper()
+                _plan_d = getattr(alert, "actionable_plan", None) or {}
+                _sig_tags = (getattr(alert, "metrics", None) or {}).get("signals") or []
+                _is_proximity_watch = str(
+                    getattr(alert, "stage", "") or ""
+                ).upper() == "PRIMED" and (
+                    bool(_plan_d.get("is_watch_only", False))
+                    or "PROXIMITY" in str(getattr(alert, "headline", "") or "").upper()
+                    or any(s in ("DAY_LOW_PROXIMITY", "DAY_HIGH_PROXIMITY") for s in _sig_tags)
+                )
 
-                is_pullback = entry_style in (
-                    "LIMIT_ON_PULLBACK",
-                    "PULLBACK",
-                    "LIMIT",
-                ) and alert.alert_type not in ("ORB_PRIMED", "ORB_BREAKOUT", "ORB_BREAKDOWN")
+                is_pullback = (
+                    entry_style in ("LIMIT_ON_PULLBACK", "PULLBACK", "LIMIT")
+                    and alert.alert_type not in ("ORB_PRIMED", "ORB_BREAKOUT", "ORB_BREAKDOWN")
+                    and not _is_proximity_watch
+                )
 
                 has_ignited = False
 
@@ -14690,24 +14742,13 @@ class AutoAlertEngine:
             return dispatched
 
         from engine.alert_preferences import classify_alert_segment
+        from engine.scan_scheduler import (
+            compute_segment_burst_cooldown,
+            select_pacing_retry_candidates,
+        )
 
         with self._lock:
-            candidates = [
-                a
-                for a in self._alerts
-                if not a.is_invalidated
-                and not a.is_archived
-                and a.stage in ("IGNITED", "PRIMED", "EARLY_WARNING")
-                and not getattr(a, "telegram_dispatched", False)
-                and (
-                    str(getattr(a, "telegram_suppression_reason", "") or "").startswith(
-                        "Telegram pacing throttle active"
-                    )
-                    or "Ad-hoc script run"
-                    in str(getattr(a, "telegram_suppression_reason", "") or "")
-                )
-                and (not a.created_at or a.created_at[:10] == now_date_str)
-            ]
+            candidates = select_pacing_retry_candidates(self._alerts, now_date_str)
 
         for alert in candidates:
             is_pure_eq_fit = self.fits_pure_equity_setup(alert)
@@ -14722,14 +14763,11 @@ class AutoAlertEngine:
 
             last_pace_t = self._dispatch_cooldowns.get(pacing_key, 0.0)
 
-            if is_pure_eq_fit:
-                burst_cooldown = 0.0
-
-            elif seg == "FNO_INDEX":
-                burst_cooldown = 0.0 if alert.confidence >= 90 else 15.0
-
-            else:
-                burst_cooldown = 15.0 if alert.confidence >= 90 else 45.0
+            burst_cooldown = compute_segment_burst_cooldown(
+                segment=str(seg or ""),
+                confidence=int(getattr(alert, "confidence", 0) or 0),
+                is_pure_equity_fit=is_pure_eq_fit,
+            )
 
             is_cooled = (now_ts - last_pace_sym_t) >= burst_cooldown
 
@@ -17485,17 +17523,69 @@ class AutoAlertEngine:
         if quotes_map is None:
             quotes_map = self._get_cycle_quotes(targets)
 
-        eval_targets: list[tuple[str, str, str, float, Any, bool, float, float, float]] = []
+        eval_targets: list[
+            tuple[str, str, str, float, Any, bool, float, float, float, Any, Any]
+        ] = []
         is_testing_env = (
             (os.environ.get("CHANAKYA_TESTING") == "1")
             or (os.environ.get("DEPLOY_MODE") == "test")
             or ("PYTEST_CURRENT_TEST" in os.environ)
         )
 
+        # Pre-filter equities by quote velocity BEFORE slow REST/VWAP lookups and batch-load EOD cache once
+        ranked_targets: list[str] = []
+        raw_stocks: list[tuple[float, str]] = []
+        _index_syms_set = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
         for sym in targets:
-            clean_sym = (
-                sym.upper().replace(".NS", "").replace("NSE:", "").replace("NFO:", "").strip()
+            clean_s = sym.upper().replace(".NS", "").replace("NSE:", "").replace("NFO:", "").strip()
+            if clean_s in _index_syms_set:
+                ranked_targets.append(sym)
+                continue
+            if not fno_stock_allowed:
+                continue
+            if not is_testing_env:
+                from engine.position_sizer import get_lot_size
+
+                if get_lot_size(clean_s) <= 1:
+                    continue
+            exch_s = self._resolve_index_exchange(sym)
+            q_s = (
+                (
+                    quotes_map.get(f"{exch_s}:{sym}" if ":" not in sym else sym)
+                    or quotes_map.get(sym)
+                    or quotes_map.get(clean_s)
+                )
+                if quotes_map
+                else None
             )
+            chg_s = abs(float(getattr(q_s, "change_pct", 0.0) or 0.0)) if q_s else 0.0
+            if (
+                not is_testing_env
+                and q_s is not None
+                and getattr(q_s, "change_pct", None) is not None
+                and chg_s < 0.35
+            ):
+                continue
+            raw_stocks.append((chg_s, sym))
+
+        if not is_testing_env and len(raw_stocks) > 16:
+            raw_stocks.sort(key=lambda item: item[0], reverse=True)
+            raw_stocks = raw_stocks[:16]
+        ranked_targets.extend(sym for _, sym in raw_stocks)
+
+        try:
+            from engine.eod_store import get_cached_ohlcv_batch
+
+            _gamma_clean = [canonical_alert_symbol(s) for s in ranked_targets]
+            _gamma_eod_cache = get_cached_ohlcv_batch(_gamma_clean, days=5) if _gamma_clean else {}
+        except Exception as e_eod_batch:
+            logger.debug(f"[AutoAlertEngine] Gamma batch EOD cache load skipped: {e_eod_batch}")
+            _gamma_eod_cache = {}
+
+        for sym in ranked_targets:
+            if not self._pool_has_budget(2.0):
+                break
+            clean_sym = canonical_alert_symbol(sym)
 
             is_sym_index = clean_sym in (
                 "NIFTY",
@@ -17528,34 +17618,19 @@ class AutoAlertEngine:
                     else 0.0
                 )
 
-                if spot <= 0:
+                if spot <= 0 and self._pool_has_budget(2.5):
                     spot = get_ltp(lookup_sym) or 0.0
 
                 if spot <= 0:
                     continue
 
-                # Pre-filter for single-stock F&O equities BEFORE any fallback history REST lookups:
-                # 1. Skip non-F&O cash equities (lot size <= 1)
-                # 2. Skip flat equities (< 0.35% change)
-
-                if not is_sym_index:
-                    from engine.position_sizer import get_lot_size
-
-                    if get_lot_size(clean_sym) <= 1:
-                        continue
-
-                    chg = abs(float(getattr(q_obj, "change_pct", 0.0) or 0.0)) if q_obj else 0.0
-
-                    if (
-                        q_obj is not None
-                        and getattr(q_obj, "change_pct", None) is not None
-                        and chg < 0.35
-                    ):
-                        continue
-
                 vwap_val = float(getattr(q_obj, "vwap", 0.0) or 0.0) if q_obj else 0.0
 
-                if vwap_val <= 0:
+                if (
+                    vwap_val <= 0
+                    and (is_sym_index or not is_testing_env)
+                    and self._pool_has_budget(2.5)
+                ):
                     from market.quotes import get_computed_vwap
 
                     vwap_val = get_computed_vwap(clean_sym, exchange=exch) or 0.0
@@ -17588,14 +17663,22 @@ class AutoAlertEngine:
 
                 if prev_day_low_val <= 0 or prev_day_high_val <= 0:
                     try:
-                        df_d = None
-                        try:
-                            from engine.eod_store import get_eod_df
+                        df_d = self._pick_df(_gamma_eod_cache, clean_sym, sym)
+                        if df_d is None or len(df_d) < 2:
+                            try:
+                                from engine.eod_store import get_eod_df
 
-                            df_d = get_eod_df(clean_sym, days=5)
-                        except Exception:
-                            df_d = None
-                        if (df_d is None or len(df_d) < 2) and (is_sym_index or not is_testing_env):
+                                df_d = get_eod_df(clean_sym, days=5)
+                            except Exception as e_eod_single:
+                                logger.debug(
+                                    f"[AutoAlertEngine] EOD cache miss for {clean_sym}: {e_eod_single}"
+                                )
+                                df_d = None
+                        if (
+                            (df_d is None or len(df_d) < 2)
+                            and (is_sym_index or not is_testing_env)
+                            and self._pool_has_budget(2.5)
+                        ):
                             from market.history import get_ohlcv
 
                             df_d = get_ohlcv(sym, exchange=exch, interval="day", days=5)
@@ -17806,13 +17889,36 @@ class AutoAlertEngine:
             except Exception:
                 regime_info = None
 
+            pool_tls = getattr(self, "_pool_tls", None)
+            outer_deadline = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+            gamma_pool_timeout = 14.0
+            if outer_deadline is not None:
+                gamma_pool_timeout = max(1.0, min(14.0, outer_deadline - time.monotonic() - 2.0))
+            gamma_eval_deadline = time.monotonic() + gamma_pool_timeout
+
+            def _eval_gamma_bounded(item):
+                if time.monotonic() >= gamma_eval_deadline:
+                    return ([], [])
+                prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+                if pool_tls is not None:
+                    pool_tls.deadline = gamma_eval_deadline
+                try:
+                    return _eval_gamma_sym(item)
+                finally:
+                    if pool_tls is not None:
+                        pool_tls.deadline = prev_dl
+
             executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(12, len(eval_targets)),
                 thread_name_prefix="chanakya-gamma-pool",
             )
             try:
-                future_to_tgt = {executor.submit(_eval_gamma_sym, tgt): tgt for tgt in eval_targets}
-                for fut in concurrent.futures.as_completed(future_to_tgt, timeout=14.0):
+                future_to_tgt = {
+                    executor.submit(_eval_gamma_bounded, tgt): tgt for tgt in eval_targets
+                }
+                for fut in concurrent.futures.as_completed(
+                    future_to_tgt, timeout=gamma_pool_timeout
+                ):
                     try:
                         idx_alerts, stk_alerts = fut.result()
                     except Exception as e_g:
@@ -17822,12 +17928,16 @@ class AutoAlertEngine:
                         idx_alerts = [a for a in idx_alerts if a.direction != "BULLISH"]
                         stk_alerts = [a for a in stk_alerts if a.direction != "BULLISH"]
                     for a in idx_alerts:
+                        if outer_deadline is not None and time.monotonic() >= (
+                            outer_deadline - 1.5
+                        ):
+                            break
                         if self.record_alert(a):
                             found.append(a)
                     stock_candidates.extend(stk_alerts)
             except concurrent.futures.TimeoutError:
                 logger.info(
-                    f"[AutoAlertEngine] Gamma blast pool timeout (14s) reached; proceeding with {len(found)} index and {len(stock_candidates)} stock candidates."
+                    f"[AutoAlertEngine] Gamma blast pool timeout ({gamma_pool_timeout:.1f}s) reached; proceeding with {len(found)} index and {len(stock_candidates)} stock candidates."
                 )
             finally:
                 _shutdown_executor_nonblocking(executor)
@@ -17842,7 +17952,11 @@ class AutoAlertEngine:
 
         if stock_candidates:
             today_key = now_ist.strftime("%Y-%m-%d")
+            pool_tls = getattr(self, "_pool_tls", None)
+            outer_deadline = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
             gamma_record_deadline = time.monotonic() + 20.0
+            if outer_deadline is not None:
+                gamma_record_deadline = min(gamma_record_deadline, outer_deadline - 1.0)
 
             stock_by_sec: dict[str, list[AutoAlert]] = defaultdict(list)
 
@@ -18124,31 +18238,17 @@ class AutoAlertEngine:
 
                 eval_squeeze_targets = idx_sq + stk_sq[:10]
 
-            import concurrent.futures
-
-            executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(12, len(eval_squeeze_targets)),
-                thread_name_prefix="chanakya-squeeze-pool",
+            sq_batches = self._map_nonblocking(
+                eval_squeeze_targets,
+                _eval_squeeze_sym,
+                max_workers=12,
+                timeout_sec=14.0,
+                label="Squeeze breakout pool",
             )
-            try:
-                future_to_sq = {
-                    executor.submit(_eval_squeeze_sym, tgt): tgt for tgt in eval_squeeze_targets
-                }
-                for fut in concurrent.futures.as_completed(future_to_sq, timeout=14.0):
-                    try:
-                        sq_alerts = fut.result() or []
-                    except Exception as e_sq:
-                        logger.debug(f"[AutoAlertEngine] Squeeze worker error: {e_sq}")
-                        continue
-                    for a in sq_alerts:
-                        if self.record_alert(a):
-                            found.append(a)
-            except concurrent.futures.TimeoutError:
-                logger.info(
-                    f"[AutoAlertEngine] Squeeze breakout pool timeout (14s) reached; proceeding with {len(found)} alerts."
-                )
-            finally:
-                _shutdown_executor_nonblocking(executor)
+            for sq_alerts in sq_batches:
+                for a in sq_alerts or []:
+                    if self.record_alert(a):
+                        found.append(a)
 
         return found
 
@@ -18294,7 +18394,9 @@ class AutoAlertEngine:
         return found
 
     def _run_detector_singleflight(self, name: str, fn: Any) -> list[AutoAlert]:
-        """Execute a named detector unless the exact detector is already in flight."""
+        """Execute a named detector unless already in flight or outer scan budget expired."""
+        if not self._pool_has_budget(1.0):
+            return []
         sf_map = getattr(self, "_detector_inflight_locks", None)
         if sf_map is None:
             sf_map = {}
@@ -18433,19 +18535,37 @@ class AutoAlertEngine:
         if not targets:
             return []
 
-        deadline = time.monotonic() + float(timeout_sec)
         pool_tls = getattr(self, "_pool_tls", None)
+        outer_deadline = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+        effective_timeout = float(timeout_sec)
+        if outer_deadline is not None:
+            effective_timeout = max(
+                0.5, min(effective_timeout, outer_deadline - time.monotonic() - 1.5)
+            )
+        deadline = time.monotonic() + effective_timeout
 
         def _bounded_eval(sym: str) -> Any:
             if time.monotonic() >= deadline:
                 return []
+            prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+            prev_rate_dl = None
+            set_rate_dl = None
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_rate_dl
+
+                set_rate_dl = _set_rate_dl
+                prev_rate_dl = _set_rate_dl(deadline)
+            except Exception:
+                set_rate_dl = None
             if pool_tls is not None:
                 pool_tls.deadline = deadline
             try:
                 return eval_fn(sym)
             finally:
                 if pool_tls is not None:
-                    pool_tls.deadline = None
+                    pool_tls.deadline = prev_dl
+                if set_rate_dl is not None:
+                    set_rate_dl(prev_rate_dl)
 
         candidates: list[AutoAlert] = []
         executor = concurrent.futures.ThreadPoolExecutor(
@@ -18455,7 +18575,9 @@ class AutoAlertEngine:
         try:
             future_to_sym = {executor.submit(_bounded_eval, sym): sym for sym in targets}
             try:
-                for fut in concurrent.futures.as_completed(future_to_sym, timeout=timeout_sec):
+                for fut in concurrent.futures.as_completed(
+                    future_to_sym, timeout=effective_timeout
+                ):
                     try:
                         alerts = fut.result()
                         if alerts:
@@ -18467,7 +18589,7 @@ class AutoAlertEngine:
                         logger.debug(f"[AutoAlertEngine] {label} worker error on {sym}: {e_fut}")
             except concurrent.futures.TimeoutError:
                 logger.info(
-                    f"[AutoAlertEngine] {label} timeout ({timeout_sec:.0f}s) reached. Proceeding with {len(candidates)} candidate alerts."
+                    f"[AutoAlertEngine] {label} timeout ({effective_timeout:.1f}s) reached. Proceeding with {len(candidates)} candidate alerts."
                 )
         finally:
             _shutdown_executor_nonblocking(executor)
@@ -18477,8 +18599,15 @@ class AutoAlertEngine:
             # Record highest-conviction setups first within a strict post-pool budget
             # so downstream F&O/regime/scrutiny checks cannot breach the outer scan SLA.
             candidates.sort(key=lambda a: float(getattr(a, "confidence", 0) or 0), reverse=True)
-            record_deadline = time.monotonic() + max(5.0, float(timeout_sec) * 0.75)
+            record_deadline = time.monotonic() + max(5.0, effective_timeout * 0.75)
+            if outer_deadline is not None:
+                record_deadline = min(record_deadline, outer_deadline - 7.0)
             for idx_cand, alert in enumerate(candidates):
+                if outer_deadline is not None and time.monotonic() >= (outer_deadline - 7.0):
+                    logger.debug(
+                        f"[AutoAlertEngine] {label} outer scan budget guard reached before {idx_cand}/{len(candidates)} candidates"
+                    )
+                    break
                 if idx_cand > 0 and time.monotonic() >= record_deadline:
                     logger.debug(
                         f"[AutoAlertEngine] {label} recording budget reached after {idx_cand}/{len(candidates)} candidates"
@@ -18503,21 +18632,55 @@ class AutoAlertEngine:
 
         if not items:
             return []
+        pool_tls = getattr(self, "_pool_tls", None)
+        outer_deadline = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+        effective_timeout = float(timeout_sec)
+        if outer_deadline is not None:
+            effective_timeout = max(
+                0.5, min(effective_timeout, outer_deadline - time.monotonic() - 1.5)
+            )
+        map_deadline = time.monotonic() + effective_timeout
+
+        def _bounded_map_fn(item: Any) -> Any:
+            if time.monotonic() >= map_deadline:
+                return None
+            prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+            prev_rate_dl = None
+            set_rate_dl = None
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_rate_dl
+
+                set_rate_dl = _set_rate_dl
+                prev_rate_dl = _set_rate_dl(map_deadline)
+            except Exception:
+                set_rate_dl = None
+            if pool_tls is not None:
+                pool_tls.deadline = map_deadline
+            try:
+                return fn(item)
+            finally:
+                if pool_tls is not None:
+                    pool_tls.deadline = prev_dl
+                if set_rate_dl is not None:
+                    set_rate_dl(prev_rate_dl)
+
         outputs: list[Any] = []
         executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=min(max_workers, max(1, len(items))),
             thread_name_prefix="chanakya-map-pool",
         )
         try:
-            future_to_item = {executor.submit(fn, item): item for item in items}
-            for fut in concurrent.futures.as_completed(future_to_item, timeout=timeout_sec):
+            future_to_item = {executor.submit(_bounded_map_fn, item): item for item in items}
+            for fut in concurrent.futures.as_completed(future_to_item, timeout=effective_timeout):
                 try:
-                    outputs.append(fut.result())
+                    res = fut.result()
+                    if res is not None:
+                        outputs.append(res)
                 except Exception as exc:
                     logger.debug(f"[AutoAlertEngine] {label} worker error: {exc}")
         except concurrent.futures.TimeoutError:
             logger.info(
-                f"[AutoAlertEngine] {label} timeout ({timeout_sec:.1f}s) reached; proceeding with {len(outputs)} completed items."
+                f"[AutoAlertEngine] {label} timeout ({effective_timeout:.1f}s) reached; proceeding with {len(outputs)} completed items."
             )
         finally:
             _shutdown_executor_nonblocking(executor)
@@ -19028,6 +19191,75 @@ class AutoAlertEngine:
             max_workers=6,
         )
 
+    def scan_darvas_boxes(self, quotes_map: Optional[dict[str, Any]] = None) -> list[AutoAlert]:
+        """Scans active F&O indices and liquid movers for causal symmetric Darvas Box setups."""
+        from engine.detectors.darvas_box import detect_darvas_box_setups
+        from engine.eod_store import get_cached_ohlcv_batch
+        from market.history import get_ohlcv
+
+        base_indices = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"]
+        targets = self._select_early_mover_targets(
+            quotes_map,
+            base_targets=base_indices,
+            max_total_targets=30,
+            anchor_count=12,
+            max_pool_depth=60,
+            counter_attr="_darvas_cycle_counter",
+        )
+        clean_targets = [canonical_alert_symbol(s) for s in targets]
+        eod_cache: dict[str, Any] = {}
+        try:
+            eod_cache = get_cached_ohlcv_batch(clean_targets, days=60)
+        except Exception:
+            eod_cache = {}
+
+        is_test_env = (
+            (os.environ.get("CHANAKYA_TESTING") == "1")
+            or (os.environ.get("DEPLOY_MODE") == "test")
+            or ("PYTEST_CURRENT_TEST" in os.environ)
+        )
+
+        def _eval_sym(sym: str) -> list[AutoAlert]:
+            try:
+                clean = canonical_alert_symbol(sym)
+                exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+                ltp = self.resolve_quote_ltp(clean, quotes_map=quotes_map)
+                df_15m = self._get_shared_intraday_df(
+                    clean, exch, interval="15m", days=7, min_bars=15, is_test_env=is_test_env
+                )
+                if df_15m is not None and len(df_15m) >= 15:
+                    alerts_15m = detect_darvas_box_setups(
+                        clean,
+                        df=df_15m,
+                        ltp=ltp,
+                        exchange=exch,
+                        timeframe="15m",
+                        quotes_map=quotes_map,
+                    )
+                    if alerts_15m:
+                        return alerts_15m
+                df_day = self._pick_df(eod_cache, clean, sym)
+                if (
+                    (df_day is None or len(df_day) < 15)
+                    and not is_test_env
+                    and self._pool_has_budget(1.0)
+                ):
+                    df_day = get_ohlcv(sym, exchange=exch, interval="day", days=60)
+                return detect_darvas_box_setups(
+                    clean, df=df_day, ltp=ltp, exchange=exch, timeframe="day", quotes_map=quotes_map
+                )
+            except Exception as exc:
+                logger.debug(f"[AutoAlertEngine] Darvas box error on {sym}: {exc}")
+                return []
+
+        return self._run_nonblocking_symbol_pool(
+            targets,
+            _eval_sym,
+            timeout_sec=12.0,
+            label="Darvas boxes",
+            max_workers=6,
+        )
+
     def _rank_candidates_by_velocity(
         self, candidates: list[str], quotes_map: Optional[dict[str, Any]] = None
     ) -> list[str]:
@@ -19183,8 +19415,6 @@ class AutoAlertEngine:
 
         """
 
-        import concurrent.futures
-
         from engine.detectors.liquidity_sweep import detect_predator_liquidity_sweep
 
         from market.history import get_ohlcv
@@ -19254,25 +19484,16 @@ class AutoAlertEngine:
 
                 return None
 
-        executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(6, max(1, len(targets))),
-            thread_name_prefix="chanakya-predator-pool",
+        pred_alerts = self._map_nonblocking(
+            targets,
+            _evaluate_sym,
+            max_workers=6,
+            timeout_sec=12.0,
+            label="Predator sweep pool",
         )
-        try:
-            future_to_sym = {executor.submit(_evaluate_sym, sym): sym for sym in targets}
-            for fut in concurrent.futures.as_completed(future_to_sym, timeout=12.0):
-                try:
-                    alert = fut.result()
-                    if alert and self.record_alert(alert):
-                        found.append(alert)
-                except Exception as e_p:
-                    logger.debug(f"[AutoAlertEngine] Predator sweep worker error: {e_p}")
-        except concurrent.futures.TimeoutError:
-            logger.info(
-                f"[AutoAlertEngine] Predator sweep pool timeout (12s) reached; proceeding with {len(found)} alerts."
-            )
-        finally:
-            _shutdown_executor_nonblocking(executor)
+        for alert in pred_alerts:
+            if alert and self.record_alert(alert):
+                found.append(alert)
 
         return found
 
@@ -19481,8 +19702,6 @@ class AutoAlertEngine:
 
         """
 
-        import concurrent.futures
-
         from engine.detectors.initial_balance import detect_initial_balance_setups
 
         from market.history import get_ohlcv
@@ -19545,27 +19764,16 @@ class AutoAlertEngine:
 
                 return []
 
-        executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(4, max(1, len(targets))),
-            thread_name_prefix="chanakya-ib-pool",
+        ib_batches = self._map_nonblocking(
+            targets,
+            _evaluate_sym,
+            max_workers=4,
+            timeout_sec=12.0,
+            label="Initial balance pool",
         )
-        try:
-            future_to_ib = {executor.submit(_evaluate_sym, sym): sym for sym in targets}
-            for fut in concurrent.futures.as_completed(future_to_ib, timeout=12.0):
-                try:
-                    res = fut.result()
-
-                    if res:
-                        found.extend(res)
-
-                except Exception as e:
-                    logger.warning(f"[AutoAlertEngine] ThreadPool error in initial balance: {e}")
-        except concurrent.futures.TimeoutError:
-            logger.info(
-                f"[AutoAlertEngine] Initial balance pool timeout (12s) reached; proceeding with {len(found)} alerts."
-            )
-        finally:
-            _shutdown_executor_nonblocking(executor)
+        for res in ib_batches:
+            if res:
+                found.extend(res)
 
         # Ingest alerts
 
@@ -19587,8 +19795,6 @@ class AutoAlertEngine:
         reversing false breakouts at Previous Day High / Low or swing pivots.
 
         """
-
-        import concurrent.futures
 
         from engine.detectors.turtle_soup import detect_turtle_soup_sweep
 
@@ -19678,25 +19884,16 @@ class AutoAlertEngine:
 
                 return None
 
-        executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(6, max(1, len(targets))),
-            thread_name_prefix="chanakya-predator-pool",
+        pred_alerts = self._map_nonblocking(
+            targets,
+            _evaluate_sym,
+            max_workers=6,
+            timeout_sec=12.0,
+            label="Predator sweep pool",
         )
-        try:
-            future_to_sym = {executor.submit(_evaluate_sym, sym): sym for sym in targets}
-            for fut in concurrent.futures.as_completed(future_to_sym, timeout=12.0):
-                try:
-                    alert = fut.result()
-                    if alert and self.record_alert(alert):
-                        found.append(alert)
-                except Exception as e_p:
-                    logger.debug(f"[AutoAlertEngine] Predator sweep worker error: {e_p}")
-        except concurrent.futures.TimeoutError:
-            logger.info(
-                f"[AutoAlertEngine] Predator sweep pool timeout (12s) reached; proceeding with {len(found)} alerts."
-            )
-        finally:
-            _shutdown_executor_nonblocking(executor)
+        for alert in pred_alerts:
+            if alert and self.record_alert(alert):
+                found.append(alert)
 
         return found
 
@@ -20126,7 +20323,11 @@ class AutoAlertEngine:
         found: list[AutoAlert] = []
         if alerts:
             alerts.sort(key=lambda a: float(getattr(a, "confidence", 0) or 0), reverse=True)
+            pool_tls = getattr(self, "_pool_tls", None)
+            outer_deadline = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
             deadline = time.monotonic() + 8.0
+            if outer_deadline is not None:
+                deadline = min(deadline, outer_deadline - 1.0)
             for idx_a, a in enumerate(alerts):
                 if idx_a > 0 and time.monotonic() >= deadline:
                     logger.debug(
@@ -20489,6 +20690,8 @@ class AutoAlertEngine:
             logger.debug(f"[AutoAlertEngine] Batch EOD load error in pre-inflection: {e_eod}")
 
         for sym in target_list:
+            if not self._pool_has_budget(2.0):
+                break
             try:
                 clean_sym = canonical_alert_symbol(sym)
 
@@ -20524,7 +20727,7 @@ class AutoAlertEngine:
                     prev_close=sym_prev_c,
                 )
 
-                if alert and self.record_alert(alert):
+                if alert and self._pool_has_budget(1.5) and self.record_alert(alert):
                     found.append(alert)
 
             except Exception as e:
@@ -21093,9 +21296,13 @@ class AutoAlertEngine:
             # 2. Telegram Broadcast
 
             try:
-                from bot.telegram_bot import send_push
+                from bot.telegram_bot import dispatch_audited_system_push
 
-                send_push(radar_text, parse_mode="HTML")
+                dispatch_audited_system_push(
+                    radar_text,
+                    channel_source="engine.auto_alert_engine.radar",
+                    parse_mode="HTML",
+                )
 
             except Exception as _tg_err:
                 logger.debug(
@@ -21158,9 +21365,13 @@ class AutoAlertEngine:
             # 2. Telegram Broadcast
 
             try:
-                from bot.telegram_bot import send_push
+                from bot.telegram_bot import dispatch_audited_system_push
 
-                send_push(radar_text, parse_mode="HTML")
+                dispatch_audited_system_push(
+                    radar_text,
+                    channel_source="engine.auto_alert_engine.radar",
+                    parse_mode="HTML",
+                )
 
             except Exception as _tg_err:
                 logger.debug(
@@ -22578,53 +22789,37 @@ class AutoAlertEngine:
                 return None
 
         if eval_pullback_targets:
-            import concurrent.futures
-
-            executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(10, len(eval_pullback_targets)),
-                thread_name_prefix="chanakya-pullback-pool",
+            pb_alerts = self._map_nonblocking(
+                eval_pullback_targets,
+                _eval_pullback_sym,
+                max_workers=10,
+                timeout_sec=14.0,
+                label="Trend pullback pool",
             )
-            try:
-                future_to_pb = {
-                    executor.submit(_eval_pullback_sym, item): item
-                    for item in eval_pullback_targets
-                }
-                for fut in concurrent.futures.as_completed(future_to_pb, timeout=14.0):
-                    try:
-                        alert = fut.result()
-                    except Exception as e_pb:
-                        logger.debug(f"[AutoAlertEngine] Trend pullback worker error: {e_pb}")
-                        continue
-                    if alert:
-                        clean_sym = (
-                            alert.symbol.upper()
-                            .replace(".NS", "")
-                            .replace("NSE:", "")
-                            .replace("NFO:", "")
-                            .strip()
-                        )
+            for alert in pb_alerts:
+                if alert:
+                    clean_sym = (
+                        alert.symbol.upper()
+                        .replace(".NS", "")
+                        .replace("NSE:", "")
+                        .replace("NFO:", "")
+                        .strip()
+                    )
 
-                        is_sym_index = clean_sym in (
-                            "NIFTY",
-                            "BANKNIFTY",
-                            "FINNIFTY",
-                            "MIDCPNIFTY",
-                            "SENSEX",
-                            "BANKEX",
-                        )
+                    is_sym_index = clean_sym in (
+                        "NIFTY",
+                        "BANKNIFTY",
+                        "FINNIFTY",
+                        "MIDCPNIFTY",
+                        "SENSEX",
+                        "BANKEX",
+                    )
 
-                        if is_sym_index:
-                            if self.record_alert(alert):
-                                found.append(alert)
-
-                        else:
-                            stock_candidates.append(alert)
-            except concurrent.futures.TimeoutError:
-                logger.info(
-                    f"[AutoAlertEngine] Trend pullback pool timeout (14s) reached; proceeding with {len(found)} index and {len(stock_candidates)} stock candidates."
-                )
-            finally:
-                _shutdown_executor_nonblocking(executor)
+                    if is_sym_index:
+                        if self.record_alert(alert):
+                            found.append(alert)
+                    else:
+                        stock_candidates.append(alert)
 
         if stock_candidates:
             stock_candidates.sort(
@@ -23069,15 +23264,39 @@ class AutoAlertEngine:
                 return None
 
         if eval_orb_targets:
-            for alert in self._map_nonblocking(
-                eval_orb_targets,
-                _eval_orb_sym,
-                max_workers=12,
-                timeout_sec=12.0,
-                label="ORB",
-            ):
-                if alert and self.record_alert(alert):
-                    found.append(alert)
+            orb_candidates = [
+                a
+                for a in self._map_nonblocking(
+                    eval_orb_targets,
+                    _eval_orb_sym,
+                    max_workers=10,
+                    timeout_sec=12.0,
+                    label="ORB",
+                )
+                if a is not None
+            ]
+            if orb_candidates:
+                orb_candidates.sort(
+                    key=lambda a: float(getattr(a, "confidence", 0) or 0), reverse=True
+                )
+                pool_tls = getattr(self, "_pool_tls", None)
+                outer_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+                orb_rec_deadline = time.monotonic() + 10.0
+                if outer_dl is not None:
+                    orb_rec_deadline = min(orb_rec_deadline, outer_dl - 7.0)
+                for idx_orb, alert in enumerate(orb_candidates):
+                    if outer_dl is not None and time.monotonic() >= (outer_dl - 7.0):
+                        logger.debug(
+                            f"[AutoAlertEngine] ORB outer scan budget guard reached before {idx_orb}/{len(orb_candidates)} alerts"
+                        )
+                        break
+                    if idx_orb > 0 and time.monotonic() >= orb_rec_deadline:
+                        logger.debug(
+                            f"[AutoAlertEngine] ORB recording budget reached after {idx_orb}/{len(orb_candidates)} alerts"
+                        )
+                        break
+                    if self.record_alert(alert):
+                        found.append(alert)
 
         return found
 
@@ -23647,7 +23866,14 @@ class AutoAlertEngine:
 
                         a.actionable_plan["time_horizon"] = "INTRADAY_SCALP_ONLY"
 
-                        a.actionable_plan["mandatory_exit"] = "15:15 IST (Strict Zero-Overnight)"
+                        from market.rule_schedule import intraday_squareoff_cutoff
+
+                        _sq_exit = intraday_squareoff_cutoff(
+                            datetime.now(IST).date(), is_derivative=True
+                        ).strftime("%H:%M")
+                        a.actionable_plan["mandatory_exit"] = (
+                            f"{_sq_exit} IST (Strict Zero-Overnight)"
+                        )
 
                         a.actionable_plan["overnight_carry"] = False
 
@@ -23775,9 +24001,17 @@ class AutoAlertEngine:
                         }
 
                     else:
-                        # Routine Trend Setup: Inject pullback limit order data
-
-                        if pullback_entry:
+                        # Routine Trend Setup: Inject pullback limit order data (preserve proximity watches cleanly)
+                        _is_watch_setup = str(
+                            getattr(a, "stage", "") or ""
+                        ).upper() == "PRIMED" and (
+                            bool(a.actionable_plan.get("is_watch_only", False))
+                            or "DAY_HIGH_PROXIMITY" in sig_list
+                            or "PROXIMITY" in str(getattr(a, "headline", "") or "").upper()
+                        )
+                        if _is_watch_setup:
+                            a.entry_type = "SPOT_BREAKOUT_WATCH"
+                        elif pullback_entry:
                             a.actionable_plan["pullback_limit_order"] = pullback_entry
 
                             a.entry_type = "LIMIT_ON_PULLBACK"
@@ -24439,7 +24673,14 @@ class AutoAlertEngine:
 
                         a.actionable_plan["time_horizon"] = "INTRADAY_SCALP_ONLY"
 
-                        a.actionable_plan["mandatory_exit"] = "15:15 IST (Strict Zero-Overnight)"
+                        from market.rule_schedule import intraday_squareoff_cutoff
+
+                        _sq_exit = intraday_squareoff_cutoff(
+                            datetime.now(IST).date(), is_derivative=True
+                        ).strftime("%H:%M")
+                        a.actionable_plan["mandatory_exit"] = (
+                            f"{_sq_exit} IST (Strict Zero-Overnight)"
+                        )
 
                         a.actionable_plan["overnight_carry"] = False
 
@@ -24564,9 +24805,17 @@ class AutoAlertEngine:
                         }
 
                     else:
-                        # Routine Trend Setup: Inject pullback limit order data
-
-                        if pullback_entry:
+                        # Routine Trend Setup: Inject pullback limit order data (preserve proximity watches cleanly)
+                        _is_watch_setup = str(
+                            getattr(a, "stage", "") or ""
+                        ).upper() == "PRIMED" and (
+                            bool(a.actionable_plan.get("is_watch_only", False))
+                            or "DAY_LOW_PROXIMITY" in sig_list
+                            or "PROXIMITY" in str(getattr(a, "headline", "") or "").upper()
+                        )
+                        if _is_watch_setup:
+                            a.entry_type = "SPOT_BREAKDOWN_WATCH"
+                        elif pullback_entry:
                             a.actionable_plan["pullback_limit_order"] = pullback_entry
 
                             a.entry_type = "LIMIT_ON_PULLBACK"
@@ -25313,12 +25562,36 @@ class AutoAlertEngine:
                     target=_bg_warm_15m, daemon=True, name="chanakya-intraday-prewarm"
                 ).start()
 
-        # Step 2: Concurrent evaluation of all orthogonal detectors (bounded max_workers=12)
+        # Step 2: Concurrent evaluation of all orthogonal detectors (bounded soft deadline inside 45s SLA)
 
         import concurrent.futures
 
+        _scan_sla_sec = 45.0
+        _worker_soft_deadline = time.monotonic() + (_scan_sla_sec - 8.0)
+
         def _safe_run(name: str, fn) -> list[AutoAlert]:
-            return self._run_detector_singleflight(name, fn)
+            tls = getattr(self, "_pool_tls", None)
+            prev_deadline = getattr(tls, "deadline", None) if tls is not None else None
+            if time.monotonic() >= (_worker_soft_deadline - 1.0):
+                return []
+            if tls is not None:
+                tls.deadline = _worker_soft_deadline
+            prev_rate_dl = None
+            set_rate_dl = None
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_rate_dl
+
+                set_rate_dl = _set_rate_dl
+                prev_rate_dl = _set_rate_dl(_worker_soft_deadline)
+            except Exception:
+                set_rate_dl = None
+            try:
+                return self._run_detector_singleflight(name, fn)
+            finally:
+                if tls is not None:
+                    tls.deadline = prev_deadline
+                if set_rate_dl is not None:
+                    set_rate_dl(prev_rate_dl)
 
         # Fast Tier: Core real-time detectors (executed every cycle: 10s - 15s)
 
@@ -25474,6 +25747,14 @@ class AutoAlertEngine:
                 )
             )
 
+        if self._should_run_detector("darvas_box", 60.0):
+            tasks.append(
+                (
+                    "darvas_box",
+                    lambda: self.scan_darvas_boxes(quotes_map=quotes_map),
+                )
+            )
+
         if self._should_run_detector("order_flow_divergence", 45.0):
             tasks.append(
                 (
@@ -25533,7 +25814,7 @@ class AutoAlertEngine:
                 )
             )
 
-        session_focus = os.environ.get("SESSION_FOCUS_MODE", SESSION_FOCUS_MODE).upper()
+        session_focus = get_discovery_policy().profile
 
         if self._should_run_detector("precursor", 120.0):
             # Prioritize top liquid targets during active session to preserve 18s SLA
@@ -25555,8 +25836,6 @@ class AutoAlertEngine:
         # Operational Focus Gate: Under FNO_PRIORITY, bypass cash-only distracting detectors
 
         # during active market hours to preserve broker API rate limits & eliminate UI clutter:
-
-        session_focus = os.environ.get("SESSION_FOCUS_MODE", SESSION_FOCUS_MODE).upper()
 
         if session_focus == "FNO_PRIORITY" and not is_test:
             cash_distracting_detectors = {"circuits", "incubation_triggers", "pairs_arbitrage"}
@@ -25695,8 +25974,8 @@ class AutoAlertEngine:
 
         results: list[AutoAlert] = []
 
-        # Run all active I/O-bound detectors concurrently without head-of-line queue starvation
-        pool_workers = min(32, max(12, len(tasks)))
+        # Allow all ~26 active detectors to launch concurrently at t=0s without head-of-line queue wait
+        pool_workers = min(28, max(16, len(tasks)))
 
         executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=pool_workers, thread_name_prefix="chanakya-scan-worker"
@@ -26261,11 +26540,13 @@ class AutoAlertEngine:
                                 f"[AutoAlertEngine] Sub-second VIX lookup skipped: {e_iv_ss}"
                             )
 
+                        from config.constants import RISK_FREE_RATE
+
                         bs_res = black_scholes_price_and_greeks(
                             spot=ltp,
                             strike=parsed.strike,
                             time_to_expiry_years=t_years,
-                            risk_free_rate=0.065,
+                            risk_free_rate=RISK_FREE_RATE,
                             volatility=bs_iv,
                             option_type=parsed.contract_type or "CE",
                         )
@@ -26764,7 +27045,7 @@ class AutoAlertEngine:
 
         session = get_current_ist_session()
 
-        session_focus = os.environ.get("SESSION_FOCUS_MODE", SESSION_FOCUS_MODE).upper()
+        session_focus = policy.profile
 
         is_test_runner = (
             (os.environ.get("CHANAKYA_TESTING") == "1")

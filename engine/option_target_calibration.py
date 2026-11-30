@@ -9,13 +9,31 @@ from typing import Any, Optional
 
 from config.constants import IST
 from engine.charges import SegmentType, calculate_net_expectancy
+from engine.horizon_policy import resolve_horizon_spec
+from engine.iv_history_backfill import black76_option_price
 from engine.options_backtest import bs_delta, bs_gamma
 from market.rule_schedule import derivative_close
 
 
 @dataclass(frozen=True)
+class OptionScenarioResult:
+    """Black-76 option payoff scenarios accounting for holding theta decay & IV shift."""
+
+    horizon: str
+    holding_days_est: float
+    scenario_sl_premium: float
+    scenario_t1_premium: float
+    scenario_t2_premium: float
+    theta_drag_pct: float
+    scenario_rr: float
+    theta_viable: bool
+    iv_used: float
+    iv_assumed: bool
+
+
+@dataclass(frozen=True)
 class OptionTargetCalibrationResult:
-    """Calibrated intraday option levels bounded by underlying ADR headroom and Greeks."""
+    """Calibrated option levels bounded by horizon ATR/ADR headroom, Theta, and Greeks."""
 
     delta: float
     gamma: float
@@ -28,6 +46,94 @@ class OptionTargetCalibrationResult:
     calibrated_rr: float
     was_adr_capped: bool
     viable_rr: bool
+    horizon: str = "INTRADAY"
+    theta_drag_pct: float = 0.0
+    theta_viable: bool = True
+
+
+def price_option_scenario_grid(
+    *,
+    spot: float,
+    strike: float,
+    opt_ltp: float,
+    underlying_sl: float,
+    underlying_t1: float,
+    option_type: str,
+    dte_days: Optional[int] = None,
+    iv: Optional[float] = None,
+    horizon: Optional[str] = None,
+    iv_crush_pct: float = 0.0,
+    rate: Optional[float] = None,
+) -> OptionScenarioResult:
+    """Evaluate Black-76 option premium across SL/T1/T2 with holding-period theta & IV shock."""
+    from config.constants import RISK_FREE_RATE
+
+    rate = RISK_FREE_RATE if rate is None else float(rate)
+    spec = resolve_horizon_spec(horizon=horizon)
+    clean_type = (
+        "PE" if str(option_type).upper().strip() in ("PE", "PUT", "BEARISH", "BEAR") else "CE"
+    )
+    eff_dte = float(max(0.25, 1.0 if dte_days is None else float(max(0, int(dte_days)))))
+    if dte_days == 0:
+        eff_dte = 0.50
+
+    iv_assumed = bool(iv is None or float(iv) <= 0)
+    eff_iv = float(iv) if not iv_assumed else 0.16
+    if eff_iv > 3.0:
+        eff_iv = eff_iv / 100.0
+    eff_iv = max(0.05, min(2.5, eff_iv))
+
+    hold_days = min(spec.holding_days_est, max(0.05, eff_dte * 0.65))
+    rem_dte = max(0.05, eff_dte - hold_days)
+    shocked_iv = max(0.05, eff_iv * (1.0 + float(iv_crush_pct)))
+
+    carry_now = math.exp(rate * (eff_dte / 365.0))
+    model_now = max(
+        0.05,
+        black76_option_price(
+            spot * carry_now, strike, eff_dte, eff_iv, option_type=clean_type, risk_free_rate=rate
+        ),
+    )
+    scale = opt_ltp / model_now if (opt_ltp > 0 and model_now > 0.05) else 1.0
+    scale = max(0.4, min(2.5, scale))
+
+    def _scaled(target_spot: float, dt: float, sig: float) -> float:
+        c = math.exp(rate * (dt / 365.0))
+        val = black76_option_price(
+            target_spot * c, strike, dt, sig, option_type=clean_type, risk_free_rate=rate
+        )
+        return max(0.05, round(val * scale, 2))
+
+    # Underlying T2 extrapolated as 1.75x distance of T1 from spot
+    spot_t2 = spot + 1.75 * (underlying_t1 - spot) if underlying_t1 > 0 else spot
+    scen_sl = _scaled(
+        underlying_sl, max(0.05, eff_dte - min(hold_days * 0.5, eff_dte * 0.4)), eff_iv
+    )
+    scen_same = _scaled(spot, rem_dte, shocked_iv)
+    scen_t1 = _scaled(underlying_t1, rem_dte, shocked_iv)
+    scen_t2 = _scaled(spot_t2, rem_dte, shocked_iv)
+
+    # Ensure sensible ordering vs current premium
+    scen_sl = min(scen_sl, round(max(0.05, opt_ltp * 0.92), 2))
+    theta_bleed = max(0.0, opt_ltp - scen_same)
+    proj_gain = max(0.05, scen_t1 - opt_ltp)
+    theta_drag_pct = round((theta_bleed / max(0.05, proj_gain + theta_bleed)) * 100.0, 2)
+    risk = max(0.05, opt_ltp - scen_sl)
+    scen_rr = round(max(0.0, scen_t1 - opt_ltp) / risk, 2)
+    return OptionScenarioResult(
+        horizon=spec.horizon,
+        holding_days_est=hold_days,
+        scenario_sl_premium=scen_sl,
+        scenario_t1_premium=max(scen_t1, round(opt_ltp + 0.05, 2))
+        if underlying_t1 != spot
+        else opt_ltp,
+        scenario_t2_premium=max(scen_t2, scen_t1),
+        theta_drag_pct=theta_drag_pct,
+        scenario_rr=scen_rr,
+        theta_viable=theta_drag_pct <= spec.theta_decay_budget_pct,
+        iv_used=round(eff_iv * 100.0, 2),
+        iv_assumed=iv_assumed,
+    )
 
 
 def _compute_remaining_session_factor(
@@ -103,16 +209,22 @@ def compute_option_adr_headroom_targets(
     now_dt: Optional[datetime] = None,
     segment: str = "FNO_STOCK",
     min_rr: float = 1.25,
+    horizon: Optional[str] = None,
 ) -> OptionTargetCalibrationResult:
-    """Scale and bound option T1/T2/T3 against realistic remaining intraday ADR & Delta/Gamma.
+    """Scale and bound option T1/T2/T3 by horizon (intraday ADR vs swing multi-day ATR) & Theta.
 
-    Prevents systemic 45m stagnation exits caused by anchoring option buyers to multi-day ATR targets
-    late in the session or after the stock has already consumed most of its Average Daily Range.
+    Prevents systemic 45m stagnation exits on intraday trades while allowing multi-day
+    ATR expansion targets on SWING / POSITIONAL horizons.
     """
+    spec = resolve_horizon_spec(horizon=horizon)
     risk_pts = max(0.05, opt_ltp - opt_sl)
     delta, gamma = _resolve_option_greeks(spot, strike, dte_days, iv, option_type)
     is_commodity = str(segment).upper().strip() == "COMMODITY"
-    time_factor = _compute_remaining_session_factor(now_dt, is_commodity=is_commodity)
+    time_factor = (
+        _compute_remaining_session_factor(now_dt, is_commodity=is_commodity)
+        if spec.is_intraday
+        else max(1.0, math.sqrt(spec.holding_days_est))
+    )
 
     eff_iv = float(iv) if (iv is not None and iv > 0) else 0.22
     if eff_iv > 3.0:
@@ -125,25 +237,43 @@ def compute_option_adr_headroom_targets(
         base_adr = max(1.0, spot * (eff_iv / math.sqrt(252.0)) * 1.15)
 
     used_range = 0.0
-    if day_high is not None and day_low is not None and day_high > day_low > 0:
+    if spec.is_intraday and day_high is not None and day_low is not None and day_high > day_low > 0:
         used_range = float(day_high - day_low)
 
-    # Allow expansion up to 1.35x ADR on breakout days, less already-consumed intraday travel
-    remaining_spot = max(base_adr * 0.35, (base_adr * 1.35) - (used_range * 0.65)) * time_factor
+    if spec.is_intraday:
+        remaining_spot = max(base_adr * 0.35, (base_adr * 1.35) - (used_range * 0.65)) * time_factor
+    else:
+        remaining_spot = max(base_adr * 1.25, base_adr * 1.35 * time_factor)
 
-    # Projected option gain for that realistic remaining spot move, guarding OTM gamma explosion
+    # Projected option gain for that horizon's realistic spot envelope
     linear_opt_gain = delta * remaining_spot
     gamma_bonus = 0.5 * gamma * (remaining_spot**2)
     capped_opt_gain = min(
         linear_opt_gain + min(gamma_bonus, linear_opt_gain * 0.45),
         remaining_spot * max(0.32, min(0.88, delta + 0.16)),
     )
-    # Near-term minimum movement envelope so cheap options still clear realistic spread/fees
     max_adr_opt_gain = round(max(risk_pts * 1.25, capped_opt_gain), 2)
     max_adr_t1 = round(opt_ltp + max_adr_opt_gain, 2)
 
-    was_adr_capped = bool(raw_t1 > max_adr_t1)
+    was_adr_capped = bool(spec.is_intraday and raw_t1 > max_adr_t1)
     cal_t1 = max_adr_t1 if was_adr_capped else round(raw_t1, 2)
+
+    # Evaluate Black-76 holding-period theta drag cleanly
+    is_bull_opt = str(option_type).upper().strip() in ("CE", "CALL", "C", "BULLISH", "BULL")
+    est_spot_t1 = spot + (remaining_spot if is_bull_opt else -remaining_spot)
+    est_spot_sl = spot - (base_adr if is_bull_opt else -base_adr)
+    scen = price_option_scenario_grid(
+        spot=spot,
+        strike=strike,
+        opt_ltp=opt_ltp,
+        underlying_sl=est_spot_sl,
+        underlying_t1=est_spot_t1,
+        option_type=option_type,
+        dte_days=dte_days,
+        iv=iv,
+        horizon=spec.horizon,
+    )
+
     t1_gain = max(0.05, cal_t1 - opt_ltp)
     cal_t2 = round(max(cal_t1 + risk_pts * 0.75, opt_ltp + t1_gain * 1.55), 2)
     cal_t3 = round(max(cal_t2 + risk_pts * 0.95, opt_ltp + t1_gain * 2.25), 2)
@@ -161,6 +291,9 @@ def compute_option_adr_headroom_targets(
         calibrated_rr=cal_rr,
         was_adr_capped=was_adr_capped,
         viable_rr=cal_rr >= min_rr,
+        horizon=spec.horizon,
+        theta_drag_pct=scen.theta_drag_pct,
+        theta_viable=scen.theta_viable,
     )
 
 

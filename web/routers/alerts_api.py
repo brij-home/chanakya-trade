@@ -439,28 +439,20 @@ async def send_alert_to_telegram(payload: dict):
     reply_to = getattr(target, "telegram_root_message_id", None) if is_milestone else None
 
     try:
-        from bot.telegram_bot import send_push
+        from bot.telegram_bot import dispatch_audited_system_push
 
-        try:
-            await asyncio.to_thread(
-                send_push,
-                rendered_msg,
-                parse_mode="HTML",
-                bypass_dedup=True,
-                chat_id=chat_id,
-                reply_to_message_id=reply_to,
-                signal_id=getattr(target, "signal_ref", None),
-                alert_id=getattr(target, "alert_id", None),
-                is_update=is_milestone,
-            )
-        except TypeError:
-            await asyncio.to_thread(
-                send_push,
-                rendered_msg,
-                parse_mode="HTML",
-                bypass_dedup=True,
-                chat_id=chat_id,
-            )
+        await asyncio.to_thread(
+            dispatch_audited_system_push,
+            rendered_msg,
+            channel_source="web.routers.alerts_api",
+            parse_mode="HTML",
+            bypass_dedup=True,
+            chat_id=chat_id,
+            reply_to_message_id=reply_to,
+            signal_id=getattr(target, "signal_ref", None),
+            alert_id=getattr(target, "alert_id", None),
+            is_update=is_milestone,
+        )
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:

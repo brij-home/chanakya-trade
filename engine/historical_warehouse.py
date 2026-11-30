@@ -68,15 +68,10 @@ def get_warehouse_dir() -> Path:
 
 
 def _clean_symbol(symbol: str) -> str:
-    return (
-        symbol.upper()
-        .replace("NSE:", "")
-        .replace("BSE:", "")
-        .replace("NFO:", "")
-        .replace("MCX:", "")
-        .replace("/", "_")
-        .strip()
-    )
+    """Canonical symbol sanitizer for Parquet bar warehouse delegating to market.instruments."""
+    from market.instruments import strip_exchange_prefix
+
+    return strip_exchange_prefix(symbol, replace_slash=True)
 
 
 class HistoricalWarehouse:

@@ -45,6 +45,22 @@ logger = logging.getLogger(__name__)
 
 _ENABLE_CALLER_TRACKING = os.environ.get("FYERS_CALLER_TRACKING", "0") == "1"
 
+# Thread-local monotonic deadline for cooperating scanner pools so timed-out background workers
+# exit FyersRateGate immediately instead of queueing stale HISTORICAL/DEPTH_CHAIN requests.
+_rate_budget_tls = threading.local()
+
+
+def set_thread_rate_deadline(deadline_monotonic: Optional[float]) -> Optional[float]:
+    """Bind a monotonic deadline to the current worker thread and return its prior deadline."""
+    prev = getattr(_rate_budget_tls, "deadline", None)
+    _rate_budget_tls.deadline = deadline_monotonic
+    return prev
+
+
+def get_thread_rate_deadline() -> Optional[float]:
+    """Return the active monotonic rate-gate deadline for the current thread, if any."""
+    return getattr(_rate_budget_tls, "deadline", None)
+
 
 def _get_quota_file() -> Path:
     from config.paths import app_data_path
@@ -501,6 +517,17 @@ class UnifiedFyersRateGate:
                         self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
             except Exception as e_suppressed:
                 logger.debug(f"[market.fyers_rate_gate] Caller tracking error: {e_suppressed}")
+        # Cooperate with scanner worker-pool monotonic deadlines so timed-out background threads
+        # abort immediately instead of queueing stale HISTORICAL/DEPTH_CHAIN REST calls.
+        if category not in (FyersCallCategory.ORDER, FyersCallCategory.URGENT_QUOTE):
+            budget_dl = get_thread_rate_deadline()
+            if budget_dl is not None:
+                budget_rem = budget_dl - time.monotonic()
+                if budget_rem <= 0.25:
+                    return False
+                cap_timeout = max(0.2, budget_rem - 0.35)
+                timeout = cap_timeout if timeout is None else min(timeout, cap_timeout)
+
         event = threading.Event()
         start_wait = time.time()
         tie_breaker = next(self._counter)

@@ -1513,6 +1513,45 @@ class FyersTbtManager:
                     with _quote_cache_lock:
                         _QUOTE_CACHE[symbol] = (now_w, q_obj)
                         _QUOTE_CACHE[clean_sym] = (now_w, q_obj)
+
+                    # Forward genuine traded volume delta when present on TBT packet (never fabricate volume=0)
+                    tbt_raw_vol = int(
+                        getattr(depth_obj, "volume", 0)
+                        or getattr(depth_obj, "vol_traded_today", 0)
+                        or 0
+                    )
+                    if tbt_raw_vol > 0:
+                        last_v_map = getattr(self, "_tbt_last_vol", None)
+                        if last_v_map is None:
+                            self._tbt_last_vol = {}
+                            last_v_map = self._tbt_last_vol
+                        prev_tbt_v = last_v_map.get(symbol, 0)
+                        delta_tbt_v = (
+                            (tbt_raw_vol - prev_tbt_v)
+                            if (prev_tbt_v > 0 and tbt_raw_vol >= prev_tbt_v)
+                            else 0
+                        )
+                        last_v_map[symbol] = tbt_raw_vol
+                        if delta_tbt_v > 0:
+                            from market.order_book import get_depth_book
+                            from engine.market_matrix import get_market_matrix
+
+                            get_depth_book(clean_sym, max_depth=50).record_tick(
+                                price=ltp_val,
+                                volume=delta_tbt_v,
+                                timestamp=now_w,
+                                best_bid=top_b,
+                                best_ask=top_a,
+                            )
+                            get_market_matrix().candle_weaver.on_tick(
+                                symbol=clean_sym,
+                                ltp=ltp_val,
+                                day_volume=tbt_raw_vol,
+                                tick_ts=now_w,
+                                best_bid=top_b or 0.0,
+                                best_ask=top_a or 0.0,
+                                delta_vol_override=delta_tbt_v,
+                            )
             except Exception as e_suppressed:
                 logger.debug(
                     f"[market.fyers_tbt_manager] Non-fatal exception suppressed: {e_suppressed}"
@@ -1741,7 +1780,9 @@ class FyersTbtManager:
         )
 
         # Audit wall durability, resting absorption, and fleeing/spoof behavior
-        wall_audit = self._audit_wall_durability(symbol, ref_px, bid_walls, ask_walls)
+        wall_audit = self._audit_wall_durability(
+            symbol, ref_px, bid_walls, ask_walls, bids=bids, asks=asks
+        )
 
         return {
             "symbol": symbol,
@@ -1783,6 +1824,8 @@ class FyersTbtManager:
         ltp: float,
         bid_walls: list[dict[str, Any]],
         ask_walls: list[dict[str, Any]],
+        bids: Optional[list[dict[str, Any]]] = None,
+        asks: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """
         Audits wall duration, resting absorption, and fleeing/spoof behavior.
@@ -1795,6 +1838,29 @@ class FyersTbtManager:
                 "active_walls": {},  # key: f"{side}:{price}" -> dict
                 "recent_fleeing": [],  # list of recent fleeing events
             },
+        )
+        sym_u = str(symbol or "").upper()
+        # Index futures have far higher per-level liquidity (lot sizes 30-120); require institutional size (>= ~100 lots)
+        if "FUT" in sym_u:
+            if "MIDCPNIFTY" in sym_u:
+                spoof_min_qty = 10000
+            elif "NIFTY" in sym_u or "FINNIFTY" in sym_u:
+                spoof_min_qty = 6500
+            elif "BANKNIFTY" in sym_u or "SENSEX" in sym_u or "BANKEX" in sym_u:
+                spoof_min_qty = 3000
+            else:
+                spoof_min_qty = 2500
+        else:
+            spoof_min_qty = 2000
+        top2_bid_floor = (
+            min(float(r["price"]) for r in (bids or [])[:2] if float(r.get("price", 0) or 0) > 0)
+            if bids
+            else None
+        )
+        top2_ask_ceil = (
+            max(float(r["price"]) for r in (asks or [])[:2] if float(r.get("price", 0) or 0) > 0)
+            if asks
+            else None
         )
 
         active = state["active_walls"]
@@ -1862,8 +1928,19 @@ class FyersTbtManager:
         disappeared_keys = [k for k in list(active.keys()) if k not in current_keys]
         for k in disappeared_keys:
             rec = active[k]
-            # If the disappeared wall had substantial size and was near spot (<= 0.15%), it's a fleeing wall
-            if rec["peak_qty"] >= 2000 and rec.get("distance_pct", 1.0) <= 0.15:
+            w_side = rec.get("side", "")
+            w_price = float(rec.get("price", 0.0) or 0.0)
+            # If a level-3+ wall stepped up into levels 1-2 (excluded by _classify_wall),
+            # it moved toward top-of-book rather than fleeing backward.
+            promoted_to_top2 = (
+                w_side == "BID" and top2_bid_floor is not None and w_price >= top2_bid_floor
+            ) or (w_side == "ASK" and top2_ask_ceil is not None and w_price <= top2_ask_ceil)
+            # If the disappeared wall had substantial institutional size and was near spot (<= 0.15%), it's a fleeing wall
+            if (
+                not promoted_to_top2
+                and rec["peak_qty"] >= spoof_min_qty
+                and rec.get("distance_pct", 1.0) <= 0.15
+            ):
                 flee_evt = {
                     "side": rec["side"],
                     "price": rec["price"],

@@ -3,6 +3,11 @@ engine/confluence_engine.py
 ───────────────────────────
 Institutional Multi-Factor Confluence Engine for Indian Derivatives (NSE / BSE).
 
+Architecture Boundary:
+  - `engine/confluence_engine.py` (this module): Computes a weighted 0-100 Directional Trade
+    Qualification Score (`evaluate_confluence` -> `ConfluenceReport`).
+  - `analysis/confluence_engine.py`: Locates price-anchored structural zones (`find_confluence_clusters`).
+
 Replaces defensive binary vetoes with an affirmative, weighted 0-100 Confluence Score.
 Identifies high-conviction asymmetric trading opportunities by validating that
 direction, timing, and levels are mutually reinforcing:

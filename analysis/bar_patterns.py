@@ -49,6 +49,12 @@ class BarPatternSignal:
     target_2: float = 0.0
     risk_reward_ratio: float = 0.0
     summary: str = ""
+    follow_through_verified: bool = False
+    location_tags: list[str] = field(default_factory=list)
+    volume_ratio: float = 0.0
+    cvd_aligned: bool = False
+    context_aligned: bool = False
+    trigger_confirmed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +72,12 @@ class BarPatternSignal:
             "target_2": self.target_2,
             "risk_reward_ratio": round(self.risk_reward_ratio, 2),
             "summary": self.summary,
+            "follow_through_verified": self.follow_through_verified,
+            "location_tags": list(self.location_tags),
+            "volume_ratio": round(self.volume_ratio, 2),
+            "cvd_aligned": self.cvd_aligned,
+            "context_aligned": self.context_aligned,
+            "trigger_confirmed": self.trigger_confirmed,
         }
 
 
@@ -156,10 +168,78 @@ def detect_nr_compression(df: pd.DataFrame) -> tuple[bool, bool]:
     return is_nr4, is_nr7
 
 
+def _enrich_bar_signal(
+    sig: Optional[BarPatternSignal],
+    df: pd.DataFrame,
+    htf_df: Optional[pd.DataFrame] = None,
+    *,
+    close_confirmed: bool = True,
+) -> Optional[BarPatternSignal]:
+    """Attach Context + Structural Location + Volume/CVD Follow-Through telemetry cleanly."""
+    if sig is None:
+        return None
+    cols = {str(c).lower(): c for c in df.columns}
+    ltp = float(df[cols["close"]].iloc[-1])
+    is_bull = sig.bias == "BULLISH"
+    vols = df[cols["volume"]].astype(float).values if "volume" in cols else np.zeros(len(df))
+    avg_v = float(np.mean(vols[-min(len(vols), 21) : -1])) if len(vols) >= 6 else 0.0
+    vol_ratio = round(float(vols[-1]) / avg_v, 2) if (avg_v > 0 and vols[-1] > 0) else 0.0
+
+    cvd_aligned = False
+    if "delta" in cols and len(df) >= 3:
+        d3 = float(df[cols["delta"]].astype(float).iloc[-3:].sum())
+        cvd_aligned = (d3 > 0) if is_bull else (d3 < 0)
+
+    follow_ok = (
+        bool((avg_v > 0 and vol_ratio >= 1.15) or cvd_aligned) if sig.bias != "NEUTRAL" else False
+    )
+
+    loc_tags: list[str] = []
+    if sig.bias in ("BULLISH", "BEARISH") and len(df) >= 8:
+        try:
+            from analysis.market_structure import evaluate_structural_location
+
+            loc = evaluate_structural_location(df, spot=ltp, direction=sig.bias, htf_df=htf_df)
+            loc_tags = list(loc.location_tags or [])
+        except Exception:
+            loc_tags = []
+
+    context_ok = False
+    if htf_df is not None and len(htf_df) >= 10 and sig.bias in ("BULLISH", "BEARISH"):
+        try:
+            hcols = {str(c).lower(): c for c in htf_df.columns}
+            hc = htf_df[hcols["close"]].astype(float)
+            hema = float(hc.ewm(span=min(20, len(hc)), adjust=False).mean().iloc[-1])
+            context_ok = (float(hc.iloc[-1]) >= hema) if is_bull else (float(hc.iloc[-1]) <= hema)
+        except Exception:
+            context_ok = False
+
+    adj = 0
+    if close_confirmed and sig.bias != "NEUTRAL":
+        if follow_ok:
+            adj += 4
+        elif avg_v > 0 and vol_ratio < 0.75 and not loc_tags:
+            adj -= 10
+        if loc_tags:
+            adj += 4
+    elif sig.bias != "NEUTRAL":
+        adj -= 8
+
+    sig.confidence = max(50, min(96, sig.confidence + adj))
+    sig.follow_through_verified = follow_ok
+    sig.location_tags = loc_tags
+    sig.volume_ratio = vol_ratio
+    sig.cvd_aligned = cvd_aligned
+    sig.context_aligned = context_ok
+    sig.trigger_confirmed = bool(close_confirmed and sig.bias != "NEUTRAL")
+    return sig
+
+
 def analyze_bar_patterns(
     df: pd.DataFrame,
     symbol: str = "UNKNOWN",
     atr_val: Optional[float] = None,
+    htf_df: Optional[pd.DataFrame] = None,
 ) -> Optional[BarPatternSignal]:
     """
     Evaluates candlestick sequences for institutional Strat, NR compression, and Hikkake patterns.
@@ -230,20 +310,25 @@ def analyze_bar_patterns(
         t1 = round(entry + (2.0 * risk), 2)
         t2 = round(entry + (3.5 * risk), 2)
         rr = round((t1 - entry) / risk, 2)
-        return BarPatternSignal(
-            symbol=symbol,
-            pattern_name="HIKKAKE_BULLISH",
-            bias="BULLISH",
-            confidence=85,
-            strat_sequence=seq_str,
-            mother_bar_high=p2_h,
-            mother_bar_low=p2_l,
-            entry_trigger=entry,
-            stop_loss=sl,
-            target_1=t1,
-            target_2=t2,
-            risk_reward_ratio=rr,
-            summary=f"Bullish Hikkake Trap Reversal: Trapped bears at {p1_l:.2f}. Immediate reclaim above mother bar {p2_h:.2f} confirms squeeze.",
+        return _enrich_bar_signal(
+            BarPatternSignal(
+                symbol=symbol,
+                pattern_name="HIKKAKE_BULLISH",
+                bias="BULLISH",
+                confidence=85,
+                strat_sequence=seq_str,
+                mother_bar_high=p2_h,
+                mother_bar_low=p2_l,
+                entry_trigger=entry,
+                stop_loss=sl,
+                target_1=t1,
+                target_2=t2,
+                risk_reward_ratio=rr,
+                summary=f"Bullish Hikkake Trap Reversal: Trapped bears at {p1_l:.2f}. Immediate reclaim above mother bar {p2_h:.2f} confirms squeeze.",
+            ),
+            df,
+            htf_df,
+            close_confirmed=(c_c > p2_h),
         )
 
     # Bearish Hikkake:
@@ -257,20 +342,25 @@ def analyze_bar_patterns(
         t1 = round(entry - (2.0 * risk), 2)
         t2 = round(entry - (3.5 * risk), 2)
         rr = round((entry - t1) / risk, 2)
-        return BarPatternSignal(
-            symbol=symbol,
-            pattern_name="HIKKAKE_BEARISH",
-            bias="BEARISH",
-            confidence=85,
-            strat_sequence=seq_str,
-            mother_bar_high=p2_h,
-            mother_bar_low=p2_l,
-            entry_trigger=entry,
-            stop_loss=sl,
-            target_1=t1,
-            target_2=t2,
-            risk_reward_ratio=rr,
-            summary=f"Bearish Hikkake Trap Reversal: Trapped bulls at {p1_h:.2f}. Immediate breakdown below mother bar {p2_l:.2f} confirms liquidation.",
+        return _enrich_bar_signal(
+            BarPatternSignal(
+                symbol=symbol,
+                pattern_name="HIKKAKE_BEARISH",
+                bias="BEARISH",
+                confidence=85,
+                strat_sequence=seq_str,
+                mother_bar_high=p2_h,
+                mother_bar_low=p2_l,
+                entry_trigger=entry,
+                stop_loss=sl,
+                target_1=t1,
+                target_2=t2,
+                risk_reward_ratio=rr,
+                summary=f"Bearish Hikkake Trap Reversal: Trapped bulls at {p1_h:.2f}. Immediate breakdown below mother bar {p2_l:.2f} confirms liquidation.",
+            ),
+            df,
+            htf_df,
+            close_confirmed=(c_c < p2_l),
         )
 
     # ─────────────────────────────────────────────────────────
@@ -291,21 +381,26 @@ def analyze_bar_patterns(
         t2 = round(entry + (3.5 * risk), 2)
         rr = round((t1 - entry) / risk, 2)
         conf = 88 if is_nr4 or is_nr7 else 80
-        return BarPatternSignal(
-            symbol=symbol,
-            pattern_name="STRAT_2_1_2_BULLISH",
-            bias="BULLISH",
-            confidence=conf,
-            strat_sequence=seq_str,
-            is_coiled_compression=(is_nr4 or is_nr7),
-            mother_bar_high=p1_h,
-            mother_bar_low=p1_l,
-            entry_trigger=entry,
-            stop_loss=sl,
-            target_1=t1,
-            target_2=t2,
-            risk_reward_ratio=rr,
-            summary=f"The Strat 2-1-2 Bullish Continuation: Breakout above Inside Bar {p1_h:.2f} continuing prior impulse.",
+        return _enrich_bar_signal(
+            BarPatternSignal(
+                symbol=symbol,
+                pattern_name="STRAT_2_1_2_BULLISH",
+                bias="BULLISH",
+                confidence=conf,
+                strat_sequence=seq_str,
+                is_coiled_compression=(is_nr4 or is_nr7),
+                mother_bar_high=p1_h,
+                mother_bar_low=p1_l,
+                entry_trigger=entry,
+                stop_loss=sl,
+                target_1=t1,
+                target_2=t2,
+                risk_reward_ratio=rr,
+                summary=f"The Strat 2-1-2 Bullish Continuation: Breakout above Inside Bar {p1_h:.2f} continuing prior impulse.",
+            ),
+            df,
+            htf_df,
+            close_confirmed=(c_c > p1_h),
         )
 
     # Bearish 2-1-2: Directional 2 Down -> Inside Bar (1) -> Directional 2 Down Breakdown
@@ -323,21 +418,26 @@ def analyze_bar_patterns(
         t2 = round(entry - (3.5 * risk), 2)
         rr = round((entry - t1) / risk, 2)
         conf = 88 if is_nr4 or is_nr7 else 80
-        return BarPatternSignal(
-            symbol=symbol,
-            pattern_name="STRAT_2_1_2_BEARISH",
-            bias="BEARISH",
-            confidence=conf,
-            strat_sequence=seq_str,
-            is_coiled_compression=(is_nr4 or is_nr7),
-            mother_bar_high=p1_h,
-            mother_bar_low=p1_l,
-            entry_trigger=entry,
-            stop_loss=sl,
-            target_1=t1,
-            target_2=t2,
-            risk_reward_ratio=rr,
-            summary=f"The Strat 2-1-2 Bearish Continuation: Breakdown below Inside Bar {p1_l:.2f} continuing prior markdown.",
+        return _enrich_bar_signal(
+            BarPatternSignal(
+                symbol=symbol,
+                pattern_name="STRAT_2_1_2_BEARISH",
+                bias="BEARISH",
+                confidence=conf,
+                strat_sequence=seq_str,
+                is_coiled_compression=(is_nr4 or is_nr7),
+                mother_bar_high=p1_h,
+                mother_bar_low=p1_l,
+                entry_trigger=entry,
+                stop_loss=sl,
+                target_1=t1,
+                target_2=t2,
+                risk_reward_ratio=rr,
+                summary=f"The Strat 2-1-2 Bearish Continuation: Breakdown below Inside Bar {p1_l:.2f} continuing prior markdown.",
+            ),
+            df,
+            htf_df,
+            close_confirmed=(c_c < p1_l),
         )
 
     # ─────────────────────────────────────────────────────────
@@ -354,18 +454,23 @@ def analyze_bar_patterns(
             t1 = round(entry + (2.0 * risk), 2)
             t2 = round(entry + (3.5 * risk), 2)
             rr = round((t1 - entry) / risk, 2)
-            return BarPatternSignal(
-                symbol=symbol,
-                pattern_name="OUTSIDE_BAR_BULLISH_ABSORPTION",
-                bias="BULLISH",
-                confidence=82,
-                strat_sequence=seq_str,
-                entry_trigger=entry,
-                stop_loss=sl,
-                target_1=t1,
-                target_2=t2,
-                risk_reward_ratio=rr,
-                summary=f"Outside Bar Bullish Absorption: Dual liquidity sweep closed at {close_pos * 100:.0f}% of range. Smart money absorbed supply.",
+            return _enrich_bar_signal(
+                BarPatternSignal(
+                    symbol=symbol,
+                    pattern_name="OUTSIDE_BAR_BULLISH_ABSORPTION",
+                    bias="BULLISH",
+                    confidence=82,
+                    strat_sequence=seq_str,
+                    entry_trigger=entry,
+                    stop_loss=sl,
+                    target_1=t1,
+                    target_2=t2,
+                    risk_reward_ratio=rr,
+                    summary=f"Outside Bar Bullish Absorption: Dual liquidity sweep closed at {close_pos * 100:.0f}% of range. Smart money absorbed supply.",
+                ),
+                df,
+                htf_df,
+                close_confirmed=True,
             )
 
         # Bearish Distribution Outside Bar: swept prior high, closed at bottom quartile (<30%)
@@ -376,18 +481,23 @@ def analyze_bar_patterns(
             t1 = round(entry - (2.0 * risk), 2)
             t2 = round(entry - (3.5 * risk), 2)
             rr = round((entry - t1) / risk, 2)
-            return BarPatternSignal(
-                symbol=symbol,
-                pattern_name="OUTSIDE_BAR_BEARISH_DISTRIBUTION",
-                bias="BEARISH",
-                confidence=82,
-                strat_sequence=seq_str,
-                entry_trigger=entry,
-                stop_loss=sl,
-                target_1=t1,
-                target_2=t2,
-                risk_reward_ratio=rr,
-                summary=f"Outside Bar Bearish Distribution: Dual liquidity sweep closed at {close_pos * 100:.0f}% of range. Institutional distribution into retail breakout.",
+            return _enrich_bar_signal(
+                BarPatternSignal(
+                    symbol=symbol,
+                    pattern_name="OUTSIDE_BAR_BEARISH_DISTRIBUTION",
+                    bias="BEARISH",
+                    confidence=82,
+                    strat_sequence=seq_str,
+                    entry_trigger=entry,
+                    stop_loss=sl,
+                    target_1=t1,
+                    target_2=t2,
+                    risk_reward_ratio=rr,
+                    summary=f"Outside Bar Bearish Distribution: Dual liquidity sweep closed at {close_pos * 100:.0f}% of range. Institutional distribution into retail breakout.",
+                ),
+                df,
+                htf_df,
+                close_confirmed=True,
             )
 
     # ─────────────────────────────────────────────────────────

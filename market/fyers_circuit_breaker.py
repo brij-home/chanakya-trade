@@ -263,7 +263,7 @@ class FyersCircuitBreaker:
         if now - self._last_tg_alert_at >= debounce_window:
             self._last_tg_alert_at = now
             try:
-                from bot.telegram_bot import send_push
+                from bot.telegram_bot import dispatch_audited_system_push
 
                 if self._daily_quota_exhausted:
                     tg_msg = (
@@ -281,7 +281,12 @@ class FyersCircuitBreaker:
                         f"mode using last-known cached values for {int(self._active_cooldown_sec)}s to prevent account ban.\n"
                         f"<b>Time:</b> {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
                     )
-                send_push(tg_msg, parse_mode="HTML", bypass_dedup=True)
+                dispatch_audited_system_push(
+                    tg_msg,
+                    channel_source="market.fyers_circuit_breaker",
+                    parse_mode="HTML",
+                    bypass_dedup=True,
+                )
             except Exception as exc:
                 logger.warning(
                     f"[CircuitBreaker] Telegram notification failed: {exc}", exc_info=True

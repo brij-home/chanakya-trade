@@ -7002,18 +7002,33 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
         primed_order_str = ""
         sl_lim_trig = actionable_plan.get("sl_limit_trigger")
         sl_lim_px = actionable_plan.get("sl_limit_price")
-        if (
-            (
-                getattr(alert, "stage", "") == "PRIMED"
-                or "PRIMED" in str(getattr(alert, "headline", "")).upper()
+        is_primed_watch = (
+            getattr(alert, "stage", "") == "PRIMED"
+            or "PRIMED" in str(getattr(alert, "headline", "")).upper()
+        )
+        is_prox_breakout_watch = bool(
+            is_primed_watch
+            and (
+                bool(actionable_plan.get("is_watch_only", False))
+                or "PROXIMITY" in str(getattr(alert, "headline", "")).upper()
+                or str(getattr(alert, "entry_type", "") or "").upper()
+                in ("SPOT_BREAKDOWN_WATCH", "SPOT_BREAKOUT_WATCH")
             )
-            and sl_lim_trig
-            and sl_lim_px
-        ):
+        )
+        if is_primed_watch and sl_lim_trig and sl_lim_px:
             primed_order_str = (
                 f"• ⚡ <b>Broker Pre-Order:</b> <code>BUY SL-LIMIT @ Trigger: {sl_lim_trig} | Limit: {sl_lim_px}</code>\n"
                 f"  └ <i>Stage pending order in broker now. Auto-fills on trigger breach with zero manual latency!</i>\n"
             )
+            if is_prox_breakout_watch:
+                # Avoid contradicting SL-LIMIT Trigger with a simultaneous pullback OTE buy range in Action & Discipline
+                entry = f"{sl_lim_trig} <i>(On Trigger Breach)</i>"
+                if opt_cmp and opt_cmp > 0:
+                    opt_cmp_str = f" (Opt CMP: ₹{opt_cmp:,.2f})"
+                if wait_str and (
+                    "LIMIT order in OTE" in wait_str or "pullback" in wait_str.lower()
+                ):
+                    wait_str = ""
 
         fric_badge = actionable_plan.get("execution_friction_badge") or (
             alert.metrics.get("execution_friction_badge")
@@ -9016,7 +9031,15 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                     sigs.append(dmi_label)
 
         vsa_sig = metrics_d.get("vsa_signal")
-        if vsa_sig and str(vsa_sig).upper() not in ("NONE", "NEUTRAL", "NULL"):
+        if vsa_sig and str(vsa_sig).upper() not in (
+            "NONE",
+            "NEUTRAL",
+            "NULL",
+            "VSA_UNAVAILABLE",
+            "UNAVAILABLE",
+            "NA",
+            "N/A",
+        ):
             vsa_u = str(vsa_sig).upper()
             if _flow_aligned(vsa_u):
                 sigs.append(f"VSA: {str(vsa_sig).replace('_', ' ').title()}")
@@ -9065,6 +9088,10 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                     )
                     lc_str = re.sub(r"\s+", " ", lc_str).strip()
                     c_excerpt = _clean_sig_phrase(lc_str, 110)
+                    if c_excerpt and len(c_excerpt) < len(lc_str) and ". " in c_excerpt:
+                        last_sent_end = c_excerpt.rfind(". ")
+                        if last_sent_end >= 25:
+                            c_excerpt = c_excerpt[:last_sent_end].strip()
                     if c_excerpt and c_excerpt not in clean_summary and c_excerpt not in plan_str:
                         sigs.append(f"AI: {c_excerpt}")
 
