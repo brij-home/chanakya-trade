@@ -229,11 +229,31 @@ def test_orb_detector_volatility_noise_floor():
     assert alert.alert_type == "ORB_BREAKOUT"
     # Spot is 1002, range is 3.0, mid is 1000.
     # Without floor, stop_loss would be 1000.0 (only 2 pts risk, 0.2%).
-    # With min_orb_risk = max(1.0, 0.25 * atr, 0.004 * 1002 = 4.0 pts):
-    # stop_loss must be <= 1002 - 4.0 = 998.0 (at least 4.0 pts risk).
-    assert (alert.trigger_level - alert.stop_loss) >= 3.0
+    # With min_orb_risk = max(abs_min_risk, 0.35 * atr, 0.008 * 1002 = 8.02 pts):
+    # underlying spot stop_loss must provide >= 3.0 pts noise cushion even when
+    # F&O stocks map trigger_level/stop_loss into option premium space.
     assert "atr" in alert.metrics
     assert "min_noise_sl_pts" in alert.metrics
+    assert float(alert.metrics["min_noise_sl_pts"]) >= 3.0
+    if alert.contract_symbol:
+        assert alert.underlying_spot is not None and alert.underlying_sl is not None
+        assert (alert.underlying_spot - alert.underlying_sl) >= 3.0
+        assert 0 < alert.stop_loss < alert.trigger_level < alert.target_level
+    else:
+        assert (alert.trigger_level - alert.stop_loss) >= 3.0
+
+    # Also verify pure cash equity (non-F&O, lot_size=1) directly enforces >= 3.0 pts spot risk.
+    cash_alert = detect_opening_range_breakout(
+        symbol="MRF",
+        df=df,
+        ltp=1002.0,
+        vwap=1000.0,
+        rvol=1.8,
+        ref_time=ref_time,
+    )
+    assert cash_alert is not None
+    assert cash_alert.contract_symbol is None
+    assert (cash_alert.trigger_level - cash_alert.stop_loss) >= 3.0
 
 
 def test_postmortem_runner_preserves_active_multi_session_swing():
