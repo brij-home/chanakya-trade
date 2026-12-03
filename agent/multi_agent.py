@@ -1624,7 +1624,7 @@ class MultiAgentAnalyzer:
             self.registry,
             parallel=self.parallel,
             progress_callback=self.progress_callback,
-            fast_llm_provider=self.fast_llm,
+            fast_llm_provider=getattr(self, "fast_llm", None) or getattr(self, "llm", None),
         )
         reports = ctx.reports
         analyst_time = time.time() - t0

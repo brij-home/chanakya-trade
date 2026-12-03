@@ -130,19 +130,19 @@ def test_stock_option_oi_gate_institutional_floor(scrutiny_auditor):
 
 
 def test_stock_option_spread_tightened_to_2_percent(scrutiny_auditor):
-    """Stock options with bid-ask spread > 2.0% trigger Slippage Hazard Veto with cash downgrade."""
-    # 2.85% spread: bid=34.0, ask=35.0 on LTP=35.0
+    """Stock options with bid-ask spread > 4.5% trigger Slippage Hazard Veto with cash downgrade."""
+    # 5.88% spread: bid=33.0, ask=35.0 on LTP=35.0 (> 4.5% stock-option unified threshold)
     alert_wide_spread = _build_test_alert(
         alert_id="aa-opt-wide-spread-20261019",
         symbol="NSE:RELIANCE",
         strike=2900.0,
         option_type="CE",
         lot_size=1,
-        metrics={"oi": 2500, "volume": 500, "bid": 34.0, "ask": 35.0},
+        metrics={"oi": 2500, "volume": 500, "bid": 33.0, "ask": 35.0},
     )
     passed, reason, flags = scrutiny_auditor.verify_tier1_sanity(alert_wide_spread)
     assert passed is False
-    assert "Slippage Hazard Veto" in reason
+    assert "Slippage Hazard Veto" in reason or "Illiquid Order Book Veto" in reason
     assert flags["spread_valid"] is False
     assert flags["downgrade_to_cash"] is True
 

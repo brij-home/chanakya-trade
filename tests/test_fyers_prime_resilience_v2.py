@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from config.constants import IST
 
 
@@ -136,15 +138,17 @@ def test_order_socket_paused_in_data_mode_and_5ws_arbiter(monkeypatch):
 
 
 def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch):
-    import market.fyers_socket_patch  # noqa: F401
     from market.fyers_sdk_hardening import _O1MessageDeque, install_fyers_sdk_hardening
-    from fyers_apiv3.FyersWebsocket import data_ws
-
-    assert install_fyers_sdk_hardening() is True
 
     q = _O1MessageDeque(["a", "b", "c"])
     assert q.pop(0) == "a"
     assert list(q) == ["b", "c"]
+
+    pytest.importorskip("fyers_apiv3", reason="fyers_apiv3 is an optional broker SDK")
+    import market.fyers_socket_patch  # noqa: F401
+    from fyers_apiv3.FyersWebsocket import data_ws
+
+    assert install_fyers_sdk_hardening() is True
 
     # Channel 11 + Channel 12 simultaneous non-pause
     from market.fyers_ws_arbiter import get_fyers_ws_arbiter

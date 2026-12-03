@@ -729,8 +729,11 @@ def get_options_chain(
         _mcx_trading_mode = os.environ.get("TRADING_MODE", "").upper()
         _mcx_broker_key = ""
         try:
+            from brokers.session import get_data_broker_key
+
             _mcx_broker_key = get_data_broker_key()
-        except Exception:
+        except Exception as e_mcx_key:
+            logger.debug(f"[market.options] MCX broker key lookup skipped: {e_mcx_key}")
             _mcx_broker_key = ""
         _mcx_allow_synthetic = _mcx_broker_key == "mock" and _mcx_trading_mode in (
             "DEMO",

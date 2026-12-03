@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from config.constants import IST
+
 from bot import telegram_bot as tg_bot
 from bot.alert_templates import render_auto_alert
 from engine.alert_model import AutoAlert
@@ -274,7 +276,7 @@ def test_render_auto_alert_readability_summary_gex_signals_and_completed():
         target_level=405.80,
         stop_loss=265.40,
         confidence=94,
-        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S IST"),
+        created_at=datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         environment="LIVE",
         is_live=True,
     )

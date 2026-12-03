@@ -411,7 +411,7 @@ def detect_index_micro_scalp(
                 _pe_rebound_confirmed = spot_chg_from_low >= 0.30 or (
                     spot_chg_from_low >= 0.12
                     and (
-                        (effective_vwap > 0 and spot >= effective_vwap * 0.999)
+                        (effective_vwap > 0 and spot >= effective_vwap * 0.9995)
                         or (_live_obi_val is not None and _live_obi_val >= 0.10)
                         or is_last_bar_green_reversal
                         or is_recent_momentum_bullish

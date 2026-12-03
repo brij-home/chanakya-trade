@@ -18440,7 +18440,15 @@ class AutoAlertEngine:
 
                     effective_move = max(chg, intraday_chg)
                     q_vol = float(getattr(cached_q, "volume", 0.0) or 0.0) if cached_q else 0.0
-                    rvol_val = 0.0
+                    rvol_val = (
+                        float(
+                            getattr(cached_q, "rvol", 0.0)
+                            or getattr(cached_q, "bar_rvol", 0.0)
+                            or 0.0
+                        )
+                        if cached_q
+                        else 0.0
+                    )
                     if q_vol > 0:
                         try:
                             from engine.detectors.intraday_spark import (
@@ -18456,8 +18464,10 @@ class AutoAlertEngine:
                                     _cached_av[1],
                                     ref_dt=now_ist if "now_ist" in locals() else None,
                                 )
-                        except Exception:
-                            rvol_val = 0.0
+                        except Exception as e_rvol_cache:
+                            logger.debug(
+                                f"[AutoAlertEngine] Session avg-vol RVOL fallback for {clean}: {e_rvol_cache}"
+                            )
 
                     if effective_move >= 3.0 or rvol_val >= 2.2:
                         surge_set.add(s)

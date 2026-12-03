@@ -1403,16 +1403,19 @@ def test_telegram_apex_gate_allows_ignited_index_micro_scalp_at_80_while_holding
 
 def test_fyers_tbt_socket_non_singleton_and_l2_obi_polarity_symmetry(monkeypatch):
     """FyersTbtSocket must allocate isolated instances per worker and _build_l2_decision_intel must match OBI sign accurately."""
-    import market.fyers_sdk_hardening as hardening
+    import importlib.util
 
-    assert hardening.install_fyers_sdk_hardening() is True
+    if importlib.util.find_spec("fyers_apiv3") is not None:
+        import market.fyers_sdk_hardening as hardening
 
-    from fyers_apiv3.FyersWebsocket import tbt_ws
+        assert hardening.install_fyers_sdk_hardening() is True
 
-    monkeypatch.setattr(tbt_ws, "getUrl", lambda tok: "wss://example.invalid/versova")
-    ws1 = tbt_ws.FyersTbtSocket(access_token="tok_1", reconnect=False)
-    ws2 = tbt_ws.FyersTbtSocket(access_token="tok_2", reconnect=False)
-    assert ws1 is not ws2
+        from fyers_apiv3.FyersWebsocket import tbt_ws
+
+        monkeypatch.setattr(tbt_ws, "getUrl", lambda tok: "wss://example.invalid/versova")
+        ws1 = tbt_ws.FyersTbtSocket(access_token="tok_1", reconnect=False)
+        ws2 = tbt_ws.FyersTbtSocket(access_token="tok_2", reconnect=False)
+        assert ws1 is not ws2
 
     from market.universe_depth_radar import _build_l2_decision_intel
 

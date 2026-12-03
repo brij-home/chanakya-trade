@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
+import pytest
 
 
 def test_signal_enrichment_populates_vwap_rvol_obi_poc_and_tbt_provenance():
@@ -221,7 +222,8 @@ def test_options_skips_flattrade_when_primary_healthy_empty():
 
 
 def test_fyers_socket_patch_skips_versova_tbt_ping_injection():
-    import websocket
+    websocket = pytest.importorskip("websocket", reason="websocket-client is an optional SDK")
+    pytest.importorskip("fyers_apiv3", reason="fyers_apiv3 is an optional broker SDK")
     from market.fyers_socket_patch import patch_fyers_websocket_daemon_threads
 
     patch_fyers_websocket_daemon_threads()

@@ -1859,7 +1859,7 @@ async def cmd_dryup(update, context) -> None:
                 f"  🎯 <code>{entry_rng}</code> | SL <code>₹{a.stop_loss:,.2f}</code> | T1 <code>{p.get('target_1', f'₹{a.target_level:,.2f}')}</code> ({rr_str})"
             )
             dryup_details.append(
-                f"• <b>{a.symbol}:</b> Vol <code>{vol_pct}%</code> of 50-SMA | Range <code>{range_pct:.1f}%</code> | Anchor ₹{fv_price:,.2f} ({fv_name}) | T2 <code>{p.get('target_2', '—')}</code> | No-Chase: {no_chase}"
+                f"• <b>{a.symbol}:</b> Volume Dry-Up: <code>{vol_pct}%</code> of 50-SMA | Range <code>{range_pct:.1f}%</code> | Anchor ₹{fv_price:,.2f} ({fv_name}) | T2 <code>{p.get('target_2', '—')}</code> | Anti-FOMO Boundary: {no_chase}"
             )
         if dryup_details:
             lines.append("")

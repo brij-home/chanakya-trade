@@ -2019,6 +2019,9 @@ class AlertScrutinyAuditor:
             if spread_pct is not None:
                 max_spr = 2.5 if is_index_sym else 4.5
                 if spread_pct > max_spr:
+                    flags["spread_valid"] = False
+                    if not is_index_sym:
+                        flags["downgrade_to_cash"] = True
                     return (
                         False,
                         f"Illiquid Order Book Veto: Bid-Ask spread ({spread_pct:.1f}%) exceeds maximum slippage tolerance ({max_spr:.1f}%).",

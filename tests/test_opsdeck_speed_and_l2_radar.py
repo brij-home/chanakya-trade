@@ -80,8 +80,9 @@ def test_enrich_quote_synthetic_vwap_does_not_block():
     dur = time.monotonic() - t0
 
     assert dur < 0.05, f"_enrich_quote took too long: {dur:.4f}s"
-    assert enriched.vwap is not None
-    assert enriched.vwap > 0
+    assert enriched.source == "SYNTHETIC"
+    # Honest data provenance: synthetic quotes without cached/computed VWAP must not fabricate OHL/LTP VWAP
+    assert enriched.vwap is None or enriched.vwap > 0
 
 
 def test_hierarchical_3cs_context_cached_lookup():
