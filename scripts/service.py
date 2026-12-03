@@ -57,14 +57,25 @@ if IS_WINDOWS and sys.stdout and hasattr(sys.stdout, "reconfigure"):
 
 
 def get_python_exe() -> str:
-    """Resolve the appropriate Python executable for current OS."""
-    if IS_WINDOWS:
-        venv_py = ROOT_DIR / ".venv" / "Scripts" / "python.exe"
-    else:
-        venv_py = ROOT_DIR / ".venv" / "bin" / "python"
-
-    if venv_py.is_file() and os.access(venv_py, os.X_OK):
-        return str(venv_py)
+    """Resolve the appropriate Python executable with uvicorn available."""
+    venv_py = (
+        ROOT_DIR / ".venv" / "Scripts" / "python.exe"
+        if IS_WINDOWS
+        else ROOT_DIR / ".venv" / "bin" / "python"
+    )
+    for candidate in (str(venv_py), sys.executable):
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "import uvicorn, fastapi"],
+                capture_output=True,
+                timeout=5,
+            )
+            if probe.returncode == 0:
+                return candidate
+        except Exception as e_probe:
+            logger.debug(f"[scripts.service] Python probe skipped for {candidate}: {e_probe}")
     return sys.executable
 
 
