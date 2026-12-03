@@ -64,17 +64,34 @@ def is_lunchtime_theta_window(dt: Optional[datetime] = None) -> bool:
     return dtime(11, 30) <= t < dtime(13, 15)
 
 
-def is_eod_close_window(dt: Optional[datetime] = None) -> bool:
+def is_eod_close_window(
+    dt: Optional[datetime] = None,
+    *,
+    is_derivative: bool = True,
+    expiring_index: bool = False,
+) -> bool:
     """
-    Returns True after 15:00 IST when intraday directional option buying
-    faces terminal pin-risk and MTM auction distortion.
+    Returns True during the terminal 30-min pin-risk / auction distortion window
+    before effective-dated segment close (e.g. >=15:00 pre-Dec 7 or expiring index / cash;
+    >=15:15 for non-expiring derivatives post-Dec 7, 2026 closing at 15:45 IST).
     """
     now = dt or datetime.now(IST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)
     if now.weekday() >= 5:
         return False
-    return now.time() >= dtime(15, 0)
+    try:
+        from market.rule_schedule import intraday_squareoff_cutoff
+
+        sq_t = intraday_squareoff_cutoff(
+            now.date(), is_derivative=is_derivative, expiring_index=expiring_index
+        )
+        # 15m prior to intraday square-off cutoff = 30m prior to active close (15:00 pre-Dec7 / 15:15 non-exp post-Dec7)
+        cutoff_min = max(0, (sq_t.hour * 60 + sq_t.minute) - 15)
+        eod_t = dtime(cutoff_min // 60, cutoff_min % 60)
+        return now.time() >= eod_t
+    except Exception:
+        return now.time() >= dtime(15, 0)
 
 
 def is_mcx_golden_hours_window(dt: Optional[datetime] = None) -> bool:
@@ -213,16 +230,23 @@ def evaluate_institutional_quality_gate(
             or plan_dict.get("target_2")
             or (plan_dict.get("option_alternative", {}) or {}).get("target_2")
         )
+        t2_is_synthetic = False
         if raw_t2:
             try:
                 import re
 
                 m = re.findall(r"[\d.]+", str(raw_t2).replace(",", ""))
-                target2 = float(m[0]) if m else (entry + (abs(target1 - entry) * 1.8))
+                if m:
+                    target2 = float(m[0])
+                else:
+                    target2 = None
+                    t2_is_synthetic = True
             except Exception:
-                target2 = entry + (abs(target1 - entry) * 1.8)
+                target2 = None
+                t2_is_synthetic = True
         else:
-            target2 = entry + (abs(target1 - entry) * 1.8)
+            target2 = None
+            t2_is_synthetic = True
     else:
         # Underlying spot coordinate frame
         entry = float(
@@ -266,11 +290,44 @@ def evaluate_institutional_quality_gate(
             elif max_p > 0:
                 spread_rr = 2.0
 
-        if spread_rr > 0 and spread_rr < 0.60:
+        _qg_strat = (
+            str((metrics_d or {}).get("strategy") or "").upper()
+            if isinstance(metrics_d, dict)
+            else ""
+        )
+        _qg_cash = (
+            float(
+                (metrics_d or {}).get("net_cashflow_rupees")
+                or (
+                    ((getattr(alert, "actionable_plan", {}) or {}).get("hedged_spread") or {}).get(
+                        "net_cashflow"
+                    )
+                )
+                or 0.0
+            )
+            if isinstance(metrics_d, dict)
+            else 0.0
+        )
+        is_credit_neutral = bool(
+            getattr(alert, "direction", "") in ("NEUTRAL", "IRON_CONDOR")
+            or getattr(alert, "alert_type", "")
+            in (
+                "DEFINED_RISK_NEUTRAL",
+                "IRON_CONDOR",
+                "IRON_FLY",
+                "CREDIT_VERTICAL_SPREAD",
+                "CREDIT_SPREAD",
+            )
+            or _qg_strat in ("BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CONDOR", "IRON_FLY")
+            or (isinstance(metrics_d, dict) and float(metrics_d.get("net_credit") or 0.0) > 0.0)
+            or _qg_cash < 0.0
+        )
+        min_spread_rr = 0.25 if is_credit_neutral else 0.60
+        if spread_rr > 0 and spread_rr < min_spread_rr:
             verdict_metrics["spread_rr"] = spread_rr
             return VetoVerdict(
                 is_vetoed=True,
-                veto_reason=f"Poor Spread R:R: Risk/Reward ratio {spread_rr:.2f} is below 0.60 floor for defined-risk multi-leg spread.",
+                veto_reason=f"Poor Spread R:R: Risk/Reward ratio {spread_rr:.2f} is below {min_spread_rr:.2f} floor for defined-risk multi-leg spread.",
                 execution_mandate="VETOED",
                 conviction_tier="REJECTED",
                 metrics=verdict_metrics,
@@ -319,15 +376,22 @@ def evaluate_institutional_quality_gate(
 
             if stop_dist > 0:
                 rr_t1 = round(t1_dist / stop_dist, 2)
-                rr_t2 = round(t2_dist / stop_dist, 2)
+                rr_t2 = round(t2_dist / stop_dist, 2) if (target2 and target2 > 0) else None
+                t2_synth_flag = bool(
+                    locals().get("t2_is_synthetic", False) or not (target2 and target2 > 0)
+                )
                 verdict_metrics["rr_t1"] = rr_t1
                 verdict_metrics["rr_t2"] = rr_t2
+                verdict_metrics["t2_is_synthetic"] = t2_synth_flag
 
-                # Hard Veto: If primary target provides < 1.0R and T2 provides < 1.8R, R:R is unviable
-                if rr_t2 < 1.8:
+                # Hard Veto: When explicit T2 < 1.8R OR missing T2 fails even a 1.0R T1 check, reject cleanly
+                poor_explicit_t2 = rr_t2 is not None and rr_t2 < 1.8
+                poor_unbacked_t1 = rr_t2 is None and rr_t1 < 1.0
+                if poor_explicit_t2 or poor_unbacked_t1:
+                    eff_shown = rr_t2 if rr_t2 is not None else rr_t1
                     return VetoVerdict(
                         is_vetoed=True,
-                        veto_reason=f"Poor Structural R:R: Target 2 provides only {rr_t2:.1f}:1 R:R (< 1.8:1 floor) against Stop risk {stop_dist:,.1f} pts.",
+                        veto_reason=f"Poor Structural R:R: {'Target 2' if rr_t2 is not None else 'Target 1 (no T2)'} provides only {eff_shown:.1f}:1 R:R against Stop risk {stop_dist:,.1f} pts.",
                         execution_mandate="VETOED",
                         conviction_tier="REJECTED",
                         metrics=verdict_metrics,
@@ -697,9 +761,23 @@ def evaluate_institutional_quality_gate(
         from engine.mtscm import evaluate_mtscm
 
         sym = getattr(alert, "symbol", "") or ""
-        ltp = float(getattr(alert, "ltp", 0.0) or 0.0)
-        direction = getattr(alert, "direction", "BULLISH") or "BULLISH"
+        is_opt_mtscm = bool(
+            getattr(alert, "option_type", None) in ("CE", "PE")
+            or getattr(alert, "strike", None)
+            or getattr(alert, "contract_symbol", None)
+        )
         m_dict = getattr(alert, "metrics", {}) or {}
+        spot_for_mtscm = getattr(alert, "underlying_spot", None) or m_dict.get("spot")
+        ltp = float(
+            (
+                spot_for_mtscm
+                if (is_opt_mtscm and spot_for_mtscm and float(spot_for_mtscm) > 0)
+                else None
+            )
+            or getattr(alert, "ltp", 0.0)
+            or 0.0
+        )
+        direction = getattr(alert, "direction", "BULLISH") or "BULLISH"
         if sym and ltp > 0:
             mtscm_res = evaluate_mtscm(symbol=sym, ltp=ltp, direction=direction, metrics=m_dict)
             verdict_metrics["mtscm"] = mtscm_res.to_dict()
@@ -721,7 +799,28 @@ def evaluate_institutional_quality_gate(
             ],
         )
 
-    # 2. Multi-Timeframe Structural Caution Downgrade:
+    # 2. Multi-Timeframe Structural Caution & Scalp Veto:
+    # 1m micro-scalps cannot be rescued into multi-minute vertical debit spreads when MTSCM flags
+    # DEFENSIVE_VETO with active headwinds (e.g. STAGNANT_HIGH POC / wrong side of VWAP).
+    _qg_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
+    _qg_atype = str(getattr(alert, "alert_type", "") or "").upper()
+    _is_scalp_setup = _qg_horizon == "SCALP" or "MICRO_SCALP" in _qg_atype
+    if mtscm_res and mtscm_res.tier == "DEFENSIVE_VETO" and _is_scalp_setup and mtscm_res.headwinds:
+        return VetoVerdict(
+            is_vetoed=True,
+            veto_reason=(
+                f"MTSCM Defensive Veto on 1m Scalp ({mtscm_res.total_score:.1f}/100): "
+                f"{'; '.join(mtscm_res.headwinds[:2])}"
+            ),
+            execution_mandate="VETOED",
+            conviction_tier="REJECTED",
+            metrics=verdict_metrics,
+            coaching_notes=[
+                "Micro-scalps require aligned intraday structure/VWAP and cannot be salvaged via debit spreads under DEFENSIVE_VETO.",
+                "Wait for VWAP alignment and migrating POC acceptance.",
+            ],
+        )
+
     # If MTSCM detects defensive posture (DEFENSIVE_VETO or DEFENSIVE_CAUTION),
     # it strictly blocks APEX_CONFLUENCE and forces defined-risk spread mandate.
     if mtscm_res and mtscm_res.tier in ("DEFENSIVE_VETO", "DEFENSIVE_CAUTION"):

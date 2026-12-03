@@ -444,13 +444,23 @@ def detect_options_momentum_breakouts(
             spot_atr: Optional[float] = None
             if df_5m is not None and len(df_5m) >= 5:
                 try:
+                    flow_df = df_5m
                     _col_v = (
                         "volume"
-                        if "volume" in df_5m.columns
-                        else ("Volume" if "Volume" in df_5m.columns else None)
+                        if "volume" in flow_df.columns
+                        else ("Volume" if "Volume" in flow_df.columns else None)
                     )
+                    if is_idx and (not _col_v or float(flow_df[_col_v].astype(float).sum()) <= 0):
+                        from engine.index_flow_proxy import resolve_index_flow_dataframe
+
+                        _aug_om, _, _ = resolve_index_flow_dataframe(
+                            clean_sym, flow_df, timeframe="5m", allow_rest_futures=False
+                        )
+                        if _aug_om is not None and "volume" in _aug_om.columns:
+                            flow_df = _aug_om
+                            _col_v = "volume"
                     if _col_v:
-                        _vols = df_5m[_col_v].astype(float)
+                        _vols = flow_df[_col_v].astype(float)
                         _last_v = float(_vols.iloc[-1] or 0.0)
                         _med_v = float(_vols.iloc[:-1].median() or 0.0)
                         if _med_v > 0 and _last_v > 0:
@@ -649,7 +659,27 @@ def detect_options_momentum_breakouts(
                 return None
 
             if is_idx:
-                atm_contracts.sort(key=lambda c: abs(getattr(c, "strike", 0.0) - spot))
+                from engine.detectors.index_directional_core import (
+                    score_index_option_contract_quality,
+                )
+                from market.fyers_screener_funnel import get_cached_screener_symbol_context
+
+                _scr_ctx_idx = get_cached_screener_symbol_context(clean_sym)
+                _hot_set_idx = {
+                    str(h or "").upper().split(":")[-1]
+                    for h in (_scr_ctx_idx.get("hot_contracts") or [])
+                }
+
+                def _idx_om_score(c_cand: Any) -> float:
+                    base_s = score_index_option_contract_quality(
+                        c_cand, spot=spot, clean_sym=clean_sym, now_dt=now_dt
+                    )
+                    cs = str(getattr(c_cand, "symbol", "") or "").upper().split(":")[-1]
+                    if cs and cs in _hot_set_idx:
+                        base_s += 10.0
+                    return base_s
+
+                atm_contracts.sort(key=_idx_om_score, reverse=True)
             else:
                 # Institutional Single-Stock High-Torque Sweet-Spot Scoring (Delta 0.35 - 0.50):
                 # Prioritizes ATM and immediate near-the-money contracts (for both Calls and Puts)
@@ -1676,22 +1706,22 @@ def detect_options_momentum_breakouts(
                     try:
                         from analysis.volume_profile import compute_volume_profile
 
-                        vp = compute_volume_profile(df_5m)
-                        if vp and getattr(vp, "poc", 0) > 0:
-                            poc_dist = abs(spot - vp.poc) / max(1.0, spot)
-                            if opt_type == "CE" and spot >= vp.vah * 0.998:
+                        vp_poc, vp_vah, vp_val, _ = compute_volume_profile(df_5m)
+                        if vp_poc > 0:
+                            poc_dist = abs(spot - vp_poc) / max(1.0, spot)
+                            if opt_type == "CE" and vp_vah > 0 and spot >= vp_vah * 0.998:
                                 vp_bonus += 5
                                 vp_tags.append("VAH_BREAKOUT")
-                                if spot > vp.vah * 1.002:
+                                if spot > vp_vah * 1.002:
                                     vp_bonus += 3
                                     vp_tags.append("LVN_VACUUM_AIRSPACE")
                             elif opt_type == "CE" and poc_dist <= 0.003:
                                 vp_bonus += 4
                                 vp_tags.append("POC_SUPPORT_BOUNCE")
-                            elif opt_type == "PE" and spot <= vp.val * 1.002:
+                            elif opt_type == "PE" and vp_val > 0 and spot <= vp_val * 1.002:
                                 vp_bonus += 5
                                 vp_tags.append("VAL_BREAKDOWN")
-                                if spot < vp.val * 0.998:
+                                if spot < vp_val * 0.998:
                                     vp_bonus += 3
                                     vp_tags.append("LVN_VACUUM_AIRSPACE")
                             elif opt_type == "PE" and poc_dist <= 0.003:
@@ -1703,7 +1733,8 @@ def detect_options_momentum_breakouts(
                         )
 
                 # 2b. Midday Lull Multi-Factor Confluence Filter (10:30 - 13:15 IST):
-                # Require genuine structural confluence + volume participation during midday chop
+                # Require genuine structural confluence + volume participation during midday chop,
+                # and reject exhausted late-flush index chases right into reversal pivots.
                 if not is_test_env and is_midday_lull and not is_extreme_catalyst:
                     has_midday_structure = bool(
                         mtf_15m_trend == direction
@@ -1721,6 +1752,26 @@ def detect_options_momentum_breakouts(
                             f"structure={has_midday_structure}, vol={has_midday_volume} (rvol={spot_rvol}, vol_oi={vol_oi})"
                         )
                         continue
+                    if is_idx:
+                        _om_m3b_pre = float(om_feats.get("move_3b_signed_atr", 0.0) or 0.0)
+                        if opt_type == "PE" and (
+                            (rsi_5m is not None and rsi_5m <= 31.0 and lower_wick_ratio >= 0.30)
+                            or (_om_m3b_pre <= -1.6 and lower_wick_ratio >= 0.25)
+                        ):
+                            logger.debug(
+                                f"[OptionsBreakout] Suppressed midday exhaustion bottom PE chase on {clean_sym}: "
+                                f"rsi={rsi_5m}, move_3b={_om_m3b_pre:.2f}, lower_wick={lower_wick_ratio:.2f}"
+                            )
+                            continue
+                        if opt_type == "CE" and (
+                            (rsi_5m is not None and rsi_5m >= 69.0 and upper_wick_ratio >= 0.30)
+                            or (_om_m3b_pre >= 1.6 and upper_wick_ratio >= 0.25)
+                        ):
+                            logger.debug(
+                                f"[OptionsBreakout] Suppressed midday exhaustion top CE chase on {clean_sym}: "
+                                f"rsi={rsi_5m}, move_3b={_om_m3b_pre:.2f}, upper_wick={upper_wick_ratio:.2f}"
+                            )
+                            continue
 
                 from engine.alert_identity import (
                     generate_alert_id,
@@ -2094,6 +2145,20 @@ def detect_options_momentum_breakouts(
                 conf_score += decoupler_bonus
                 conf_score += flow_bonus
 
+                try:
+                    from engine.detectors.index_directional_core import (
+                        get_cached_screener_alignment,
+                    )
+
+                    _scr_om = get_cached_screener_alignment(
+                        clean_sym=clean_sym, direction=direction, contract_sym=contract_sym
+                    )
+                    conf_score += int(_scr_om.get("conf_delta") or 0)
+                except Exception as e_suppressed:
+                    logger.debug(
+                        f"[options_momentum] Non-fatal exception suppressed: {e_suppressed}"
+                    )
+
                 confidence = min(96, max(50, conf_score))
                 if not is_test_env and confidence < 60 and vol_oi < 2.2:
                     logger.debug(
@@ -2115,6 +2180,28 @@ def detect_options_momentum_breakouts(
                         logger.debug(
                             f"[OptionsBreakout] Order book L2 fallback skipped for {contract_sym}: {_e_ob_fb}"
                         )
+                # Index & Stock L2 Underlying/Futures OBI Adverse Wall Check (in-RAM only)
+                if not is_test_env:
+                    try:
+                        from market.order_book import get_depth_book
+
+                        _u_bk = get_depth_book(clean_sym)
+                        if _u_bk and (_u_bk.total_bid_qty + _u_bk.total_ask_qty) > 0:
+                            _u_obi = float(_u_bk.obi(5))
+                            if opt_type == "PE" and _u_obi >= 0.30 and not is_writer_panic:
+                                logger.debug(
+                                    f"[OptionsBreakout] Suppressed PE on {clean_sym} ({contract_sym}): "
+                                    f"Underlying L2 bid wall OBI={_u_obi:+.2f}"
+                                )
+                                continue
+                            if opt_type == "CE" and _u_obi <= -0.30 and not is_writer_panic:
+                                logger.debug(
+                                    f"[OptionsBreakout] Suppressed CE on {clean_sym} ({contract_sym}): "
+                                    f"Underlying L2 ask wall OBI={_u_obi:+.2f}"
+                                )
+                                continue
+                    except Exception as _e_uob:
+                        logger.debug(f"[OptionsBreakout] Underlying L2 check skipped: {_e_uob}")
                 if not is_test_env and not is_idx and best_bid > 0 and opt_ltp > (best_bid * 1.15):
                     logger.debug(
                         f"[OptionsBreakout] Rejected stale/off-quote stock option {contract_sym}: "
@@ -2348,6 +2435,16 @@ def detect_options_momentum_breakouts(
                     )
                     continue
 
+                if (
+                    is_idx
+                    and not is_test_env
+                    and spot_vwap
+                    and spot_vwap > 0
+                    and abs(spot - spot_vwap) / spot_vwap > 0.015
+                    and not is_opening_drive
+                ):
+                    is_climax_extended = True
+
                 _has_early_confluence = bool(
                     vol_oi >= 0.85
                     and (
@@ -2357,15 +2454,48 @@ def detect_options_momentum_breakouts(
                         or is_confirmed
                     )
                 )
-                if vol_oi >= 2.0 or (is_opening_drive and (vol_oi >= 0.50 or vol >= 6000)):
-                    _om_stage = "IGNITED"
-                    _om_trigger = opt_ltp
-                elif _has_early_confluence:
+                _om_entry_type = "MOMENTUM_BREAKOUT"
+                _om_ttl = 0
+                _om_ask_anchor = (
+                    round(best_ask, 2)
+                    if (best_ask > 0 and opt_ltp > 0 and best_ask <= opt_ltp * 1.03)
+                    else opt_ltp
+                )
+                if (
+                    is_climax_extended
+                    and opt_ltp > 0
+                    and pullback_entry_limit > (float(opt_sl or 0.0) + max(2.0, opt_ltp * 0.04))
+                ):
                     _om_stage = "PRIMED"
-                    _om_trigger = round(opt_ltp * 1.02, 2)
+                    _om_entry_type = "LIMIT_ON_PULLBACK"
+                    _om_trigger = pullback_entry_limit
+                    _om_ttl = 900
+                elif vol_oi >= 2.0 or (is_opening_drive and (vol_oi >= 0.50 or vol >= 6000)):
+                    _om_stage = "IGNITED"
+                    _om_trigger = _om_ask_anchor
                 else:
-                    _om_stage = "EARLY_WARNING"
-                    _om_trigger = round(opt_ltp * 1.02, 2)
+                    _om_stage = "PRIMED" if _has_early_confluence else "EARLY_WARNING"
+                    if is_idx and opt_ltp > 0:
+                        from engine.detectors.index_directional_core import (
+                            build_delta_translated_spot_trigger,
+                        )
+
+                        _om_pivot = float(
+                            (spot_high if opt_type == "CE" else spot_low) or spot_vwap or 0.0
+                        )
+                        _om_delta = abs(float(getattr(c, "delta", 0.0) or 0.50)) or 0.50
+                        _om_gamma = float(getattr(c, "gamma", 0.0) or 0.0)
+                        _om_trigger, _, _ = build_delta_translated_spot_trigger(
+                            spot=spot,
+                            spot_pivot=_om_pivot,
+                            direction=direction,
+                            opt_ltp=opt_ltp,
+                            ask=best_ask,
+                            eff_delta=_om_delta,
+                            opt_gamma=_om_gamma,
+                        )
+                    else:
+                        _om_trigger = round(_om_ask_anchor * 1.02, 2)
 
                 if (
                     not is_test_env
@@ -2390,6 +2520,8 @@ def detect_options_momentum_breakouts(
                     summary=summary,
                     ltp=opt_ltp,
                     trigger_level=_om_trigger,
+                    entry_type=_om_entry_type,
+                    ttl_seconds=_om_ttl,
                     target_level=opt_t1,
                     stop_loss=opt_sl,
                     no_chase_boundary=max_chase,

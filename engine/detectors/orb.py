@@ -112,6 +112,33 @@ def extract_opening_range(
     return None
 
 
+def _is_fresh_breakout_bar(
+    df: Optional[pd.DataFrame],
+    orb_high: float,
+    orb_low: float,
+    now_dt: datetime,
+    is_bull: bool,
+) -> bool:
+    """Return True if prior post-ORB (09:30+) closed 5m bars stayed inside the opening range."""
+    if df is None or len(df) < 4 or not isinstance(df.index, pd.DatetimeIndex):
+        return False
+    cols = {c.lower(): c for c in df.columns}
+    c_col = cols.get("close")
+    if not c_col:
+        return False
+    dt_idx = df.index.tz_localize(IST) if df.index.tz is None else df.index.tz_convert(IST)
+    today_mask = dt_idx.date == now_dt.date()
+    if not np.any(today_mask):
+        today_mask = dt_idx.date == dt_idx.date[-1]
+    post_orb = df.loc[today_mask & (dt_idx.time >= dtime(9, 30))]
+    if len(post_orb) <= 1:
+        return True
+    prior_closes = post_orb.iloc[:-1][c_col].astype(float)
+    if is_bull:
+        return bool((prior_closes <= orb_high).all())
+    return bool((prior_closes >= orb_low).all())
+
+
 def detect_opening_range_breakout(
     symbol: str,
     df: Optional[pd.DataFrame],
@@ -242,6 +269,13 @@ def detect_opening_range_breakout(
 
     max_bull_chase = round(orb_high + no_chase_buffer, 2)
     max_bear_chase = round(orb_low - no_chase_buffer, 2)
+    fresh_bull_chase = round(
+        max(max_bull_chase, min(orb_high + (0.65 * orb_range), orb_high * 1.0075)), 2
+    )
+    fresh_bear_chase = round(
+        min(max_bear_chase, max(orb_low - (0.65 * orb_range), orb_low * 0.9925)), 2
+    )
+    is_fresh_pullback_entry = False
 
     vol_confirmed = None
     if rvol is not None:
@@ -300,8 +334,19 @@ def detect_opening_range_breakout(
             # Counter-slope & counter-ROC fakeout guard
             is_bullish = False
         elif ltp > max_bull_chase:
-            # Extended past no-chase boundary
-            is_bullish = False
+            # Allow a fresh high-RVOL initial breakout candle up to fresh_bull_chase, staged as Limit-on-Pullback
+            can_stage_fresh = (
+                rvol_val >= 1.75
+                and ltp <= fresh_bull_chase
+                and _is_fresh_breakout_bar(df, orb_high, orb_low, now_dt, is_bull=True)
+            )
+            if not can_stage_fresh:
+                is_bullish = False
+            elif not is_breakout_allowed and not vol_confirmed:
+                is_bullish = False
+            else:
+                is_bullish = True
+                is_fresh_pullback_entry = True
         elif not is_breakout_allowed and not vol_confirmed:
             # Midday chop or MOC freeze suppresses unconfirmed breakouts
             is_bullish = False
@@ -319,8 +364,19 @@ def detect_opening_range_breakout(
             # Counter-slope & counter-ROC fakeout guard
             is_bearish = False
         elif ltp < max_bear_chase:
-            # Extended past short no-chase boundary
-            is_bearish = False
+            # Allow a fresh high-RVOL initial breakdown candle down to fresh_bear_chase, staged as Limit-on-Pullback
+            can_stage_fresh = (
+                rvol_val >= 1.75
+                and ltp >= fresh_bear_chase
+                and _is_fresh_breakout_bar(df, orb_high, orb_low, now_dt, is_bull=False)
+            )
+            if not can_stage_fresh:
+                is_bearish = False
+            elif not is_breakout_allowed and not vol_confirmed:
+                is_bearish = False
+            else:
+                is_bearish = True
+                is_fresh_pullback_entry = True
         elif not is_breakout_allowed and not vol_confirmed:
             is_bearish = False
         elif rvol_val < min_rvol and not vol_confirmed:
@@ -613,7 +669,13 @@ def detect_opening_range_breakout(
             if is_bull_setup
             else round(min(orb_low - (3.5 * orb_range), trigger_level - (5.0 * risk_pts)), 2)
         )
-        no_chase_lvl = max_bull_chase if is_bull_setup else max_bear_chase
+        no_chase_lvl = (
+            fresh_bull_chase
+            if is_fresh_pullback_entry
+            else max_bull_chase
+            if is_bull_setup
+            else max_bear_chase
+        )
         entry_min = orb_high if is_bull_setup else max_bear_chase
         entry_max = max_bull_chase if is_bull_setup else orb_low
         rr_ratio = round(abs(target_1 - trigger_level) / max(0.01, risk_pts), 1)
@@ -628,6 +690,7 @@ def detect_opening_range_breakout(
         )
     elif is_bullish:
         direction = "BULLISH"
+        is_bull_setup = True
         alert_type = "ORB_BREAKOUT"
         trigger_level = orb_high
         stop_loss = round(min(orb_mid, trigger_level - min_orb_risk), 2)
@@ -635,9 +698,18 @@ def detect_opening_range_breakout(
         target_1 = round(max(orb_high + (1.0 * orb_range), ltp + (1.8 * risk_pts)), 2)
         target_2 = round(max(orb_high + (2.0 * orb_range), ltp + (3.2 * risk_pts)), 2)
         target_3 = round(max(orb_high + (3.5 * orb_range), ltp + (5.0 * risk_pts)), 2)
-        no_chase_lvl = max_bull_chase
-        entry_min = round(max(stop_loss + abs_min_risk, ltp * 0.998), 2)
-        entry_max = round(min(target_1 - abs_min_risk, no_chase_lvl), 2)
+        no_chase_lvl = fresh_bull_chase if is_fresh_pullback_entry else max_bull_chase
+        if is_fresh_pullback_entry:
+            entry_min = round(orb_high, 2)
+            entry_max = round(min(no_chase_lvl, orb_high + 0.25 * orb_range), 2)
+            when_buy = (
+                f"Fresh ORB expansion candle closed past chase cap; stage Limit on Retest near "
+                f"₹{entry_min:,.1f}–₹{entry_max:,.1f} holding above VWAP."
+            )
+        else:
+            entry_min = round(max(stop_loss + abs_min_risk, ltp * 0.998), 2)
+            entry_max = round(min(target_1 - abs_min_risk, no_chase_lvl), 2)
+            when_buy = f"Enter on Ask or 5m retest of ₹{orb_high:,.1f} holding above VWAP."
         rr_ratio = round((target_1 - ltp) / max(0.01, risk_pts), 1)
         headline = (
             f"⚡ ORB-15 BREAKOUT: {symbol} at ₹{ltp:,.1f} (Crossed Range High ₹{orb_high:,.1f})"
@@ -646,12 +718,12 @@ def detect_opening_range_breakout(
             f"15-min Opening Range Breakout confirmed! High ₹{orb_high:,.1f} reclaimed with "
             f"{rvol_val:.1f}x RVOL and VWAP support. Stop-Loss at ₹{stop_loss:,.1f}."
         )
-        when_buy = f"Enter on Ask or 5m retest of ₹{orb_high:,.1f} holding above VWAP."
         when_wait = (
             f"DO NOT CHASE above ₹{no_chase_lvl:,.1f}; wait for retest of Opening Range High."
         )
     else:
         direction = "BEARISH"
+        is_bull_setup = False
         alert_type = "ORB_BREAKDOWN"
         trigger_level = orb_low
         stop_loss = round(max(orb_mid, trigger_level + min_orb_risk), 2)
@@ -659,16 +731,24 @@ def detect_opening_range_breakout(
         target_1 = round(min(orb_low - (1.0 * orb_range), ltp - (1.8 * risk_pts)), 2)
         target_2 = round(min(orb_low - (2.0 * orb_range), ltp - (3.2 * risk_pts)), 2)
         target_3 = round(min(orb_low - (3.5 * orb_range), ltp - (5.0 * risk_pts)), 2)
-        no_chase_lvl = max_bear_chase
-        entry_max = round(min(stop_loss - abs_min_risk, ltp * 1.002), 2)
-        entry_min = round(max(target_1 + abs_min_risk, no_chase_lvl), 2)
+        no_chase_lvl = fresh_bear_chase if is_fresh_pullback_entry else max_bear_chase
+        if is_fresh_pullback_entry:
+            entry_max = round(orb_low, 2)
+            entry_min = round(max(no_chase_lvl, orb_low - 0.25 * orb_range), 2)
+            when_buy = (
+                f"Fresh ORB breakdown candle closed past short chase cap; stage Limit on Retest near "
+                f"₹{entry_min:,.1f}–₹{entry_max:,.1f} staying below VWAP."
+            )
+        else:
+            entry_max = round(min(stop_loss - abs_min_risk, ltp * 1.002), 2)
+            entry_min = round(max(target_1 + abs_min_risk, no_chase_lvl), 2)
+            when_buy = f"Short on Bid or 5m retest of ₹{orb_low:,.1f} staying below VWAP."
         rr_ratio = round((ltp - target_1) / max(0.01, risk_pts), 1)
         headline = f"⚡ ORB-15 BREAKDOWN: {symbol} at ₹{ltp:,.1f} (Broke Range Low ₹{orb_low:,.1f})"
         summary = (
             f"15-min Opening Range Breakdown confirmed! Low ₹{orb_low:,.1f} breached with "
             f"{rvol_val:.1f}x RVOL and sub-VWAP pressure. Stop-Loss at ₹{stop_loss:,.1f}."
         )
-        when_buy = f"Short on Bid or 5m retest of ₹{orb_low:,.1f} staying below VWAP."
         when_wait = (
             f"DO NOT CHASE below ₹{no_chase_lvl:,.1f}; wait for retest of Opening Range Low."
         )
@@ -700,19 +780,25 @@ def detect_opening_range_breakout(
             from analysis.anchored_vwap import detect_intraday_anchors
 
             avwap_pack = detect_intraday_anchors(df, ltp)
-            if avwap_pack:
-                avwap_confluence = avwap_pack.confluence
+            if isinstance(avwap_pack, dict):
+                avwap_bias = avwap_pack.get("bias")
+                dist_sess = float(avwap_pack.get("dist_session_pct") or 0.0)
+                avwap_confluence = (
+                    "BULLISH_ABOVE_BOTH"
+                    if avwap_bias == "BULLISH"
+                    else ("BEARISH_BELOW_BOTH" if avwap_bias == "BEARISH" else avwap_bias)
+                )
                 if is_bullish or (is_primed and direction == "BULLISH"):
-                    if avwap_pack.confluence == "BULLISH_ABOVE_BOTH":
+                    if avwap_confluence == "BULLISH_ABOVE_BOTH":
                         confidence += 5
                         has_flow = True
-                    elif avwap_pack.dist_to_session_open_vwap_pct < -0.20 and not is_primed:
+                    elif dist_sess < -0.20 and not is_primed:
                         confidence -= 8
                 elif is_bearish or (is_primed and direction == "BEARISH"):
-                    if avwap_pack.confluence == "BEARISH_BELOW_BOTH":
+                    if avwap_confluence == "BEARISH_BELOW_BOTH":
                         confidence += 5
                         has_flow = True
-                    elif avwap_pack.dist_to_session_open_vwap_pct > 0.20 and not is_primed:
+                    elif dist_sess > 0.20 and not is_primed:
                         confidence -= 8
         except Exception as e_avwap:
             logger.debug(f"[ORB] AVWAP calculation non-fatal: {e_avwap}")
@@ -851,12 +937,18 @@ def detect_opening_range_breakout(
             "retest_invalidation_sl": round(max(orb_mid, orb_high - 0.28 * orb_range), 1)
             if (is_bullish or (is_primed and direction == "BULLISH"))
             else round(min(orb_mid, orb_low + 0.28 * orb_range), 1),
-            "entry_type": "LIMIT_ON_PULLBACK" if is_primed else "BREAKOUT_STOP",
+            "entry_type": "LIMIT_ON_PULLBACK"
+            if (is_primed or is_fresh_pullback_entry)
+            else "BREAKOUT_STOP",
             "asymmetric_rr": f"1:{max(3.0, rr_ratio):.1f}",
             "when_to_buy": (
                 f"WATCHLIST SURVEILLANCE ONLY. Await 5m candle close {'above ₹' + str(orb_high) if direction == 'BULLISH' else 'below ₹' + str(orb_low)} to trigger ORB_BREAKOUT. Do not front-run."
                 if is_primed
-                else f"Buy {opt_plan.contract_symbol} on retest while {clean_sym} spot holds {'above' if direction == 'BULLISH' else 'below'} ₹{trigger_level:,.1f}."
+                else (
+                    when_buy
+                    if is_fresh_pullback_entry
+                    else f"Buy {opt_plan.contract_symbol} on retest while {clean_sym} spot holds {'above' if direction == 'BULLISH' else 'below'} ₹{trigger_level:,.1f}."
+                )
             ),
             "when_to_wait": when_wait,
             "profit_rule": "Scale Blueprint: Book 50% at T1 (+2.0R to +3.0R), move Stop-Loss to Breakeven (+0.2% fee cushion). Risk becomes ₹0.00 (Free-Roll). Hold 25% for T2, trail 25% runner on 5m 9-EMA.",
@@ -891,7 +983,7 @@ def detect_opening_range_breakout(
             created_at=now_iso,
             is_live=not is_primed,
             environment="LIVE",
-            entry_type="BREAKOUT_STOP",
+            entry_type="LIMIT_ON_PULLBACK" if is_fresh_pullback_entry else "BREAKOUT_STOP",
             setup_style="SURVEILLANCE" if is_primed else "CONTINUATION",
             metrics={
                 "orb_high": orb_high,
@@ -962,7 +1054,7 @@ def detect_opening_range_breakout(
         created_at=now_iso,
         is_live=not is_primed,
         environment="LIVE",
-        entry_type="BREAKOUT_STOP",
+        entry_type="LIMIT_ON_PULLBACK" if is_fresh_pullback_entry else "BREAKOUT_STOP",
         setup_style="SURVEILLANCE" if is_primed else "CONTINUATION",
         metrics={
             "orb_high": orb_high,
@@ -1022,7 +1114,7 @@ def detect_opening_range_breakout(
             "autoSubmit": False if is_primed else True,
             "is_watch_only": bool(is_primed),
             "execution_ready": not is_primed,
-            "entry_type": "LIMIT_ON_PULLBACK",
+            "entry_type": "LIMIT_ON_PULLBACK" if is_fresh_pullback_entry else "BREAKOUT_STOP",
             "optimal_entry_limit": trigger_level,
             "optimal_entry_range": f"₹{entry_min:,.1f} – ₹{entry_max:,.1f}",
             "entry_range": f"₹{entry_min:,.1f} – ₹{entry_max:,.1f}",

@@ -805,10 +805,11 @@ class MStockWebSocket:
                     if a.price > 0
                 ]
                 book.batch_update(bids_list, asks_list)
-                if tick.ltp > 0:
+                ltq_val = int(tick.last_traded_qty or 0)
+                if tick.ltp > 0 and ltq_val > 0:
                     book.record_tick(
                         price=tick.ltp,
-                        volume=tick.last_traded_qty or 1,
+                        volume=ltq_val,
                         timestamp=tick.timestamp,
                     )
             except Exception as e_depth:
@@ -817,11 +818,13 @@ class MStockWebSocket:
             try:
                 from market.order_book import get_depth_book
 
-                get_depth_book(tick.symbol).record_tick(
-                    price=tick.ltp,
-                    volume=tick.last_traded_qty or 1,
-                    timestamp=tick.timestamp,
-                )
+                ltq_val = int(tick.last_traded_qty or 0)
+                if ltq_val > 0:
+                    get_depth_book(tick.symbol).record_tick(
+                        price=tick.ltp,
+                        volume=ltq_val,
+                        timestamp=tick.timestamp,
+                    )
             except Exception as e_suppressed:
                 logger.debug(
                     f"[market.mstock_websocket] Non-fatal exception suppressed: {e_suppressed}"

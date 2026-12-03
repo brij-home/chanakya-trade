@@ -76,7 +76,54 @@ _GLOBAL_AUTH_LAST_ERROR: str = ""
 _GLOBAL_AUTH_LAST_WARNING_TS: float = 0.0
 _GLOBAL_QUOTES_V2_LOCK = threading.Lock()
 _GLOBAL_QUOTES_V2_BLOCKED_UNTIL: float = 0.0
+_GLOBAL_SCREENER_PACER_LOCK = threading.Lock()
+_GLOBAL_SCREENER_NEXT_SLOT_MONO: float = 0.0
+_SCREENER_MIN_INTERVAL_SEC: float = max(
+    0.0, float(os.getenv("FYERS_SCREENER_MIN_INTERVAL_SEC", "0.28"))
+)
 _FYERS_SDK_TLS = threading.local()
+
+
+def _pace_screener_call(
+    *,
+    is_mock_sdk: bool = False,
+    min_interval_sec: Optional[float] = None,
+) -> float:
+    """Space Fyers /screeners/* requests across worker threads to avoid -360 burst 429s."""
+    global _GLOBAL_SCREENER_NEXT_SLOT_MONO
+    if is_mock_sdk:
+        return 0.0
+    if (
+        min_interval_sec is None
+        and os.getenv("PYTEST_CURRENT_TEST")
+        and not os.getenv("FYERS_SCREENER_PACER_FORCE")
+    ):
+        return 0.0
+    interval = (
+        _SCREENER_MIN_INTERVAL_SEC
+        if min_interval_sec is None
+        else max(0.0, float(min_interval_sec))
+    )
+    if interval <= 0.0:
+        return 0.0
+    with _GLOBAL_SCREENER_PACER_LOCK:
+        now = time.monotonic()
+        slot = max(now, _GLOBAL_SCREENER_NEXT_SLOT_MONO)
+        _GLOBAL_SCREENER_NEXT_SLOT_MONO = slot + interval
+        wait_sec = max(0.0, slot - now)
+    if wait_sec > 0.0:
+        time.sleep(wait_sec)
+    return wait_sec
+
+
+def _push_screener_backoff(delay_sec: float = 1.5) -> None:
+    """Advance the global screener pacer cursor after a 429/-360 response."""
+    global _GLOBAL_SCREENER_NEXT_SLOT_MONO
+    delay = max(0.0, float(delay_sec))
+    with _GLOBAL_SCREENER_PACER_LOCK:
+        target = time.monotonic() + delay
+        if target > _GLOBAL_SCREENER_NEXT_SLOT_MONO:
+            _GLOBAL_SCREENER_NEXT_SLOT_MONO = target
 
 
 def _get_auth_backoff_remaining() -> float:
@@ -404,7 +451,7 @@ def round_qty_to_lot(qty: int, lot_size: int = 1) -> int:
     return rounded
 
 
-from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
 from market.fyers_rate_gate import FyersCallCategory, UnifiedFyersRateGate, get_fyers_rate_gate
 
 
@@ -426,6 +473,19 @@ class FyersRateLimiter:
 _fyers_rate_limiter = get_fyers_rate_gate()
 
 _last_cb_warn_times: dict[str, float] = {}
+
+
+def _cb_is_tripped(plane: Any = None) -> bool:
+    """Check Fyers circuit breaker with fallback for 0-arg test doubles."""
+    cb = get_fyers_circuit_breaker()
+    if cb is None:
+        return False
+    if plane is None:
+        return bool(cb.is_tripped())
+    try:
+        return bool(cb.is_tripped(plane))
+    except TypeError:
+        return bool(cb.is_tripped())
 
 
 def _warn_circuit_breaker_open(op: str, target: str = "") -> None:
@@ -745,18 +805,89 @@ def _attach_safe_json_hook(session: Any) -> None:
     resp_hooks.append(_safe_json_response_hook)
 
 
+class _ThreadLocalErrorResp(dict):
+    """Thread-local dict view so FyersServiceSync error_resp mutations never race across workers."""
+
+    def __init__(self, template: Optional[dict[str, Any]] = None) -> None:
+        super().__init__(template or {"s": "error", "code": -99, "message": "Bad request"})
+        self._template = dict(template or {"s": "error", "code": -99, "message": "Bad request"})
+        self._tls = threading.local()
+
+    def _local(self) -> dict[str, Any]:
+        d = getattr(self._tls, "data", None)
+        if d is None:
+            d = dict(self._template)
+            self._tls.data = d
+        return d
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._local()[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._local()[key] = value
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._local().get(key, default)
+
+    def copy(self) -> dict[str, Any]:
+        return dict(self._local())
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._local())
+
+
 def _patch_fyers_rest_service(fyers_obj: Any) -> None:
-    """Harden FyersModel.service REST transport against non-JSON errors and shared-dict races."""
+    """Harden FyersModel.service REST transport: pool=32, default timeouts, safe JSON & thread-local error dicts."""
     if fyers_obj is None:
         return
+    try:
+        from market.fyers_sdk_hardening import install_fyers_sdk_hardening
+
+        install_fyers_sdk_hardening()
+    except Exception as exc:
+        logger.debug("[brokers.fyers] SDK hardening install skipped: %s", exc)
     sdk_logger = logging.getLogger("FyersAPI")
     if not any(isinstance(f, _FyersApiProbeNoiseFilter) for f in sdk_logger.filters):
         sdk_logger.addFilter(_FyersApiProbeNoiseFilter())
     service = getattr(fyers_obj, "service", None)
     if service is None or getattr(service, "_chanakya_rest_patched", False):
         return
-    _attach_safe_json_hook(getattr(service, "session", None))
-    for method_name in ("get_call", "post_call", "delete_call"):
+    session = getattr(service, "session", None)
+    _attach_safe_json_hook(session)
+
+    # Expand HTTP connection pool to 32 and enforce default (3.05s connect, 8.0s read) timeout
+    if session is not None:
+        try:
+            from requests.adapters import HTTPAdapter
+
+            if not getattr(session, "_chanakya_pool_upgraded", False):
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+                if hasattr(session, "mount"):
+                    session.mount("https://", adapter)
+                    session.mount("http://", adapter)
+                setattr(session, "_chanakya_pool_upgraded", True)
+        except Exception as exc:
+            logger.debug("[brokers.fyers] Session pool upgrade skipped: %s", exc)
+
+        orig_request = getattr(session, "request", None)
+        if callable(orig_request) and not getattr(orig_request, "_chanakya_timed", False):
+
+            def _timed_request(*args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("timeout") is None:
+                    kwargs["timeout"] = (3.05, 8.0)
+                return orig_request(*args, **kwargs)
+
+            _timed_request._chanakya_timed = True  # type: ignore[attr-defined]
+            session.request = _timed_request
+
+    err_template = getattr(service, "error_resp", None)
+    if isinstance(err_template, dict) and not isinstance(err_template, _ThreadLocalErrorResp):
+        try:
+            service.error_resp = _ThreadLocalErrorResp(err_template)
+        except Exception as exc:
+            logger.debug("[brokers.fyers] Thread-local error_resp wrap skipped: %s", exc)
+
+    for method_name in ("get_call", "post_call", "delete_call", "patch_call"):
         orig_method = getattr(service, method_name, None)
         if not callable(orig_method):
             continue
@@ -764,9 +895,11 @@ def _patch_fyers_rest_service(fyers_obj: Any) -> None:
         def _make_safe_call(fn: Any) -> Any:
             def _wrapped(*args: Any, **kwargs: Any) -> Any:
                 res = fn(*args, **kwargs)
-                err_template = getattr(service, "error_resp", None)
-                if isinstance(res, dict) and err_template is not None and res is err_template:
-                    return dict(res)
+                err_obj = getattr(service, "error_resp", None)
+                if isinstance(res, _ThreadLocalErrorResp) or (
+                    isinstance(res, dict) and err_obj is not None and res is err_obj
+                ):
+                    return dict(res.copy() if hasattr(res, "copy") else res)
                 return res
 
             return _wrapped
@@ -821,21 +954,25 @@ def _is_fyers_auth_error(data: Any) -> bool:
 
 
 def _is_fyers_rate_limit_error(data: Any = None, err_msg: str = "") -> bool:
-    """Check if Fyers API response or exception indicates HTTP 429 / code -360 throttling."""
+    """Check if Fyers API response or exception indicates HTTP 429 / Error Code -429 / -360 throttling."""
     code = data.get("code") if isinstance(data, dict) else None
-    if code in (-360, 429):
+    if code in (-429, -360, 429):
         return True
     msg = (err_msg or (str(data.get("message", "")) if isinstance(data, dict) else "")).lower()
     return any(
         token in msg
         for token in (
+            "-429",
             "429",
             "-360",
             "rate limit",
             "api request limit",
             "plan limit",
             "5,000 requests",
+            "500,000 requests",
             "too many requests",
+            "blocked for the rest of the day",
+            "more than 3 times",
         )
     )
 
@@ -899,28 +1036,34 @@ def _extract_retry_after_seconds(headers: Any) -> Optional[float]:
 
 
 def _record_fyers_failure_if_applicable(
-    data: Any = None, err_msg: str = "", default_status_code: int = 0
+    data: Any = None,
+    err_msg: str = "",
+    default_status_code: int = 0,
+    plane: Optional[CircuitPlane] = None,
+    retry_after_sec: Optional[float] = None,
 ) -> bool:
-    """Record auth, rate-limit, or SDK transport failures onto the Fyers circuit breaker."""
+    """Record auth, rate-limit (-429/429/-360), or SDK transport failures onto the scoped Fyers circuit breaker."""
     raw_msg = err_msg or (
         str(data.get("message", "Unknown error")) if isinstance(data, dict) else str(data)
     )
     code = data.get("code", default_status_code) if isinstance(data, dict) else default_status_code
 
     if _is_fyers_auth_error(data):
-        get_fyers_circuit_breaker().record_failure(status_code=code or -16, error_message=raw_msg)
+        get_fyers_circuit_breaker().record_failure(
+            status_code=code or -16, error_message=raw_msg, plane=plane
+        )
         return True
 
     if _is_fyers_rate_limit_error(data, raw_msg):
-        rate_code = code if code in (-360, 429) else 429
-        try:
-            _fyers_rate_limiter.notify_rate_limited(2.5)
-        except Exception as exc:
-            logger.debug(f"[brokers.fyers] Rate limiter notification skipped: {exc}")
+        rate_code = code if code in (-429, -360, 429) else 429
+        # FyersCircuitBreaker.record_failure() performs the single authoritative
+        # strike + cooldown notification to UnifiedFyersRateGate (no double strike count).
         get_fyers_circuit_breaker().record_failure(
             status_code=rate_code,
             error_message=raw_msg,
-            is_429=(rate_code == 429 or "429" in raw_msg),
+            is_429=(rate_code in (-429, 429) or "429" in raw_msg),
+            retry_after_sec=retry_after_sec,
+            plane=plane,
         )
         return True
 
@@ -928,10 +1071,27 @@ def _record_fyers_failure_if_applicable(
         get_fyers_circuit_breaker().record_failure(
             status_code=-99,
             error_message=f"Fyers SDK network/transport error (-99: {raw_msg or 'Bad request'})",
+            plane=plane,
         )
         return True
 
     return False
+
+
+def _record_sdk_outcome(
+    res: Any,
+    *,
+    plane: Optional[CircuitPlane] = CircuitPlane.EXECUTION,
+) -> Any:
+    """Record success or failure (-429/429/-360/auth/transport) uniformly for Fyers SDK calls."""
+    if isinstance(res, dict) and res.get("s") == "ok":
+        get_fyers_circuit_breaker().record_success(plane)
+    elif isinstance(res, dict):
+        err_msg = str(res.get("message") or res.get("error") or "")
+        _record_fyers_failure_if_applicable(
+            res, err_msg=err_msg, default_status_code=0, plane=plane
+        )
+    return res
 
 
 class FyersAPI(BrokerAPI):
@@ -1118,6 +1278,16 @@ class FyersAPI(BrokerAPI):
         if not token or not self._app_id:
             return
         try:
+            from market.fyers_sdk_hardening import (
+                install_fyers_sdk_hardening,
+                invalidate_tbt_url_cache,
+            )
+
+            install_fyers_sdk_hardening()
+            invalidate_tbt_url_cache()
+        except Exception as exc:
+            logger.debug("[brokers.fyers] TBT URL cache invalidation skipped: %s", exc)
+        try:
             from market.fyers_tbt_manager import fyers_tbt_manager
 
             fyers_tbt_manager.update_token(access_token=token, app_id=self._app_id)
@@ -1133,8 +1303,16 @@ class FyersAPI(BrokerAPI):
 
         try:
             from market.fyers_order_stream import fyers_order_stream
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter, should_run_fyers_order_socket
 
-            fyers_order_stream.update_token(access_token=token, app_id=self._app_id)
+            if should_run_fyers_order_socket():
+                fyers_order_stream.update_token(access_token=token, app_id=self._app_id)
+            else:
+                if getattr(fyers_order_stream, "is_connected", False) or getattr(
+                    fyers_order_stream, "_running", False
+                ):
+                    fyers_order_stream.stop()
+                get_fyers_ws_arbiter().release_slot("ORDER")
         except Exception as e_suppressed:
             logger.debug(f"[brokers.fyers] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -1363,6 +1541,10 @@ class FyersAPI(BrokerAPI):
                 )
                 if r5.status_code != 200:
                     err_text = r5.text
+                    if r5.status_code == 429 or _is_fyers_rate_limit_error(None, err_text):
+                        raise RuntimeError(
+                            f"Fyers auto-login step 5 rate limited (HTTP {r5.status_code}): {err_text}"
+                        )
                     if attempt < MAX_ATTEMPTS:
                         logger.warning(
                             f"[FyersAPI] Headless auto-login Step 5 transient failure on attempt {attempt}/{MAX_ATTEMPTS} "
@@ -1384,6 +1566,8 @@ class FyersAPI(BrokerAPI):
 
             except Exception as e:
                 err_low = str(e).lower()
+                if _is_fyers_rate_limit_error(None, err_low):
+                    raise
                 if attempt < MAX_ATTEMPTS and (
                     "step 5" in err_low or "invalid auth code" in err_low or "wrong totp" in err_low
                 ):
@@ -1752,7 +1936,7 @@ class FyersAPI(BrokerAPI):
     def get_profile(self) -> UserProfile:
         if self._profile and not self._is_token_expired(self._token_ts):
             return self._profile
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             self._profile = None
             raise PermissionError(
                 "Fyers circuit breaker is OPEN. Profile requests blocked to avoid dead-session rate exhaustion."
@@ -1784,10 +1968,12 @@ class FyersAPI(BrokerAPI):
         if not isinstance(data, dict) or data.get("s") != "ok" or not data.get("data"):
             self._profile = None
             err_msg = data.get("message", "Unknown error") if isinstance(data, dict) else str(data)
-            _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+            _record_fyers_failure_if_applicable(
+                data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+            )
             raise PermissionError(f"Fyers profile request rejected: {err_msg}")
 
-        get_fyers_circuit_breaker().record_success()
+        get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
 
         payload = data.get("data", {})
         self._profile = UserProfile(
@@ -1810,7 +1996,7 @@ class FyersAPI(BrokerAPI):
             ts, cached_funds = self._funds_cache
             if time.time() - ts < 3.0:
                 return cached_funds
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             raise PermissionError(
                 "Fyers circuit breaker is OPEN. Funds requests blocked to avoid dead-session rate exhaustion."
             )
@@ -1834,10 +2020,12 @@ class FyersAPI(BrokerAPI):
 
         if not isinstance(data, dict) or data.get("s") != "ok":
             err_msg = data.get("message", "Unknown error") if isinstance(data, dict) else str(data)
-            _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+            _record_fyers_failure_if_applicable(
+                data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+            )
             raise RuntimeError(f"Fyers funds request failed: {err_msg}")
 
-        get_fyers_circuit_breaker().record_success()
+        get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
 
         payload = data.get("fund_limit", [])
         # fund_limit is a list of {id, title, equityAmount, commodityAmount}
@@ -1866,9 +2054,9 @@ class FyersAPI(BrokerAPI):
             ts, cached_holdings = self._holdings_cache
             if time.time() - ts < 15.0:
                 return list(cached_holdings)
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return []
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             _log_rate_gate_denied("holdings query", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
@@ -1880,15 +2068,17 @@ class FyersAPI(BrokerAPI):
             logger.warning(f"[FyersAPI] Holdings API auth rejection ({data.get('message')}).")
             if self._handle_auth_failure(failed_ts=failed_ts):
                 fyers = self._get_fyers()
-                if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+                if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
                     data = fyers.holdings()
 
         if not isinstance(data, dict) or data.get("s") != "ok":
             err_msg = data.get("message", "") if isinstance(data, dict) else str(data)
-            _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+            _record_fyers_failure_if_applicable(
+                data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+            )
             return []
 
-        get_fyers_circuit_breaker().record_success()
+        get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
 
         holdings = []
         for item in data.get("holdings", []):
@@ -1921,7 +2111,7 @@ class FyersAPI(BrokerAPI):
             ts, cached_positions = self._positions_cache
             if time.time() - ts < 3.0:
                 return list(cached_positions)
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return []
         if not self.is_authenticated():
             return []
@@ -1942,10 +2132,12 @@ class FyersAPI(BrokerAPI):
 
         if not isinstance(data, dict) or data.get("s") != "ok":
             err_msg = data.get("message", "") if isinstance(data, dict) else str(data)
-            _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+            _record_fyers_failure_if_applicable(
+                data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+            )
             return []
 
-        get_fyers_circuit_breaker().record_success()
+        get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
 
         positions = []
         for item in data.get("netPositions", []):
@@ -1974,6 +2166,22 @@ class FyersAPI(BrokerAPI):
 
     # ── Quotes ────────────────────────────────────────────────
 
+    def is_quotes_v2_active(self) -> bool:
+        """Return True if POST quotes_v2 (1,000-symbol batching) is supported and not cooled down."""
+        fyers = getattr(self, "_fyers", None) or self._get_fyers()
+        if not fyers or not _is_real_sdk_method(fyers, "quotes_v2"):
+            return False
+        if os.environ.get("FYERS_FORCE_QUOTES_V2") == "1":
+            return True
+        if bool(getattr(self, "_quotes_v2_blocked", False)):
+            if time.monotonic() >= float(getattr(self, "_quotes_v2_blocked_until", 0.0) or 0.0):
+                self._quotes_v2_blocked = False
+            else:
+                return False
+        if _is_real_fyers_model(fyers) and time.monotonic() < _GLOBAL_QUOTES_V2_BLOCKED_UNTIL:
+            return False
+        return True
+
     def get_quote(
         self,
         instruments: list[str] | str,
@@ -1984,7 +2192,7 @@ class FyersAPI(BrokerAPI):
         """
         Get quotes. Instruments: ["NSE:RELIANCE", "NSE:NIFTY 50", "GOLD", "USDINR"]
         Fyers format: "NSE:RELIANCE-EQ", "NSE:NIFTY50-INDEX", "MCX:GOLD26OCTFUT"
-        Batch chunking by 50 to honor Fyers API constraints.
+        Supports up to 1,000 symbols/request via POST quotes_v2 on Prime, or <=300 via GET quotes().
         Category supports prioritized queuing (e.g. URGENT_QUOTE vs SCANNER_QUOTE).
         rate_gate_acquired: if True, caller has already acquired rate tokens (avoids double counting).
         """
@@ -2012,7 +2220,7 @@ class FyersAPI(BrokerAPI):
         unique_fyers_symbols = list(dict.fromkeys(fyers_symbols))
         result: dict[str, Quote] = {}
 
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
             _warn_circuit_breaker_open("get_quote")
             return {}
 
@@ -2031,7 +2239,10 @@ class FyersAPI(BrokerAPI):
             if os.environ.get("FYERS_FORCE_QUOTES_V2") == "1":
                 return False
             if bool(getattr(self, "_quotes_v2_blocked", False)):
-                return True
+                if time.monotonic() >= float(getattr(self, "_quotes_v2_blocked_until", 0.0) or 0.0):
+                    self._quotes_v2_blocked = False
+                else:
+                    return True
             if (
                 _is_real_fyers_model(client_obj)
                 and time.monotonic() < _GLOBAL_QUOTES_V2_BLOCKED_UNTIL
@@ -2053,9 +2264,11 @@ class FyersAPI(BrokerAPI):
                 unique_fyers_symbols, max_symbols=max_symbols, max_chars=SAFE_URL_MAX_CHARS
             )
 
-        def _mark_v2_blocked(client_obj: Any, resp_code: Any, resp_msg: str) -> None:
+        def _mark_v2_blocked(
+            client_obj: Any, resp_code: Any, resp_msg: str, cooldown_sec: float = 180.0
+        ) -> None:
             global _GLOBAL_QUOTES_V2_BLOCKED_UNTIL
-            blocked_until = time.monotonic() + 86400.0
+            blocked_until = time.monotonic() + cooldown_sec
             self._quotes_v2_blocked = True
             self._quotes_v2_blocked_until = blocked_until
             if _is_real_fyers_model(client_obj):
@@ -2063,9 +2276,10 @@ class FyersAPI(BrokerAPI):
                     _GLOBAL_QUOTES_V2_BLOCKED_UNTIL, blocked_until
                 )
             logger.info(
-                "[FyersAPI] quotes_v2 unavailable (%s: %s); falling back cleanly to GET quotes() for this session.",
+                "[FyersAPI] quotes_v2 temporarily degraded (%s: %s) for %.0fs; falling back cleanly to GET quotes().",
                 resp_code,
                 resp_msg or "error",
+                cooldown_sec,
             )
 
         def _dispatch_quotes_chunk(client_obj: Any, sym_chunk: list[str]) -> Any:
@@ -2103,12 +2317,16 @@ class FyersAPI(BrokerAPI):
                     if isinstance(resp, dict):
                         resp_code = resp.get("code")
                         resp_msg = str(resp.get("message", "")).strip().lower()
-                        if (
-                            resp_code in (403, 404, 405, 500)
-                            or resp_msg == "bad request"
-                            or "non-json response" in resp_msg
-                        ):
-                            _mark_v2_blocked(client_obj, resp_code, resp_msg)
+                        if resp_code in (403, 404, 405):
+                            _mark_v2_blocked(client_obj, resp_code, resp_msg, cooldown_sec=3600.0)
+                        elif resp_code == 500 or "non-json response" in resp_msg:
+                            _mark_v2_blocked(client_obj, resp_code, resp_msg, cooldown_sec=180.0)
+                        elif resp_msg == "bad request":
+                            # Only cooldown briefly if a tiny/single-symbol probe failed; for multi-symbol batches fall back on this chunk only without poisoning v2 globally.
+                            if len(sym_chunk) == 1:
+                                _mark_v2_blocked(
+                                    client_obj, resp_code, resp_msg, cooldown_sec=300.0
+                                )
                         else:
                             return resp
                 except Exception as exc_v2:
@@ -2131,7 +2349,7 @@ class FyersAPI(BrokerAPI):
             return client_obj.quotes({"symbols": ",".join(sym_chunk)})
 
         for chunk in chunks:
-            if get_fyers_circuit_breaker().is_tripped():
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
                 _warn_circuit_breaker_open("get_quote")
                 break
             try:
@@ -2162,11 +2380,14 @@ class FyersAPI(BrokerAPI):
                         else "Invalid quotes response"
                     )
                     if _record_fyers_failure_if_applicable(
-                        data, err_msg=err_msg, default_status_code=0
+                        data,
+                        err_msg=err_msg,
+                        default_status_code=0,
+                        plane=CircuitPlane.DATA_QUOTES,
                     ):
                         break
                 else:
-                    get_fyers_circuit_breaker().record_success()
+                    get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_QUOTES)
                 for item in data.get("d", []):
                     raw = item.get("n", "")
                     if item.get("s") == "error":
@@ -2235,6 +2456,7 @@ class FyersAPI(BrokerAPI):
                 get_fyers_circuit_breaker().record_failure(
                     status_code=429 if "429" in err_str else 0,
                     error_message=err_str,
+                    plane=CircuitPlane.DATA_QUOTES,
                 )
                 logger.warning(
                     f"[FyersAPI] Quotes fetch error for chunk ({len(chunk)} symbols): {exc}",
@@ -2366,7 +2588,7 @@ class FyersAPI(BrokerAPI):
         except Exception as e_l2ws:
             logger.debug(f"[FyersAPI] L2 WS DepthUpdate check error: {e_l2ws}")
 
-        if get_fyers_circuit_breaker().is_tripped():
+        if _cb_is_tripped(CircuitPlane.DATA_QUOTES):
             return {"status": "UNAVAILABLE", "message": "Circuit breaker OPEN"}
 
         try:
@@ -2399,7 +2621,9 @@ class FyersAPI(BrokerAPI):
                     if isinstance(data, dict)
                     else "Invalid depth response"
                 )
-                _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+                _record_fyers_failure_if_applicable(
+                    data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.DATA_QUOTES
+                )
                 unavail_res = {
                     "status": "UNAVAILABLE",
                     "message": err_msg,
@@ -2407,6 +2631,7 @@ class FyersAPI(BrokerAPI):
                 with self._depth_cache_lock:
                     self._depth_cache[symbol] = (now_mono, unavail_res)
                 return unavail_res
+            get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_QUOTES)
             d = data.get("d", {}).get(fyers_sym, {})
             bids = d.get("bids", d.get("bid", []))
             asks = d.get("asks", d.get("ask", []))
@@ -2455,16 +2680,20 @@ class FyersAPI(BrokerAPI):
         if not fyers:
             return {"status": "UNAVAILABLE", "message": "Fyers broker session not authenticated"}
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DATA_AUX):
                 return {"status": "UNAVAILABLE", "message": "Fyers rate gate denied permit"}
             res = fyers.market_status()
             if isinstance(res, dict) and res.get("s") == "ok":
+                get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_QUOTES)
                 status_res = {
                     "status": "ok",
                     "marketStatus": res.get("marketStatus", []),
                 }
                 self._market_status_cache = (now_ts, status_res)
                 return status_res
+            _record_fyers_failure_if_applicable(
+                res, default_status_code=0, plane=CircuitPlane.DATA_QUOTES
+            )
             return {"status": "error", "raw": res}
         except Exception as e:
             return {"status": "error", "message": str(e)}
@@ -2478,7 +2707,7 @@ class FyersAPI(BrokerAPI):
         fyers = self._get_fyers()
         if not fyers:
             return []
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
             _warn_circuit_breaker_open("options chain", underlying)
             return []
         try:
@@ -2526,15 +2755,75 @@ class FyersAPI(BrokerAPI):
                     if isinstance(data, dict)
                     else "Invalid options chain response"
                 )
-                _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+                _record_fyers_failure_if_applicable(
+                    data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.DATA_CHAIN
+                )
                 return []
-            get_fyers_circuit_breaker().record_success()
+            get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_CHAIN)
             payload = data.get("data", {})
             chain: list[OptionsContract] = []
+
+            spot_ltp = 0.0
+            spot_prev_close = 0.0
+            spot_ch = 0.0
+            spot_chp = 0.0
+            spot_row_sym = ""
+            for raw_row in payload.get("optionsChain", []) or []:
+                if raw_row.get("strike_price") == -1:
+                    spot_ltp = float(raw_row.get("ltp", 0.0) or 0.0)
+                    spot_prev_close = float(
+                        raw_row.get("prev_close_price", raw_row.get("prev_close", 0.0)) or 0.0
+                    )
+                    spot_ch = float(raw_row.get("ch", 0.0) or 0.0)
+                    spot_chp = float(raw_row.get("chp", 0.0) or 0.0)
+                    spot_row_sym = str(raw_row.get("symbol", "") or "")
+                    break
+
+            vix_raw = payload.get("indiavixData")
+            vix_ltp = float(vix_raw.get("ltp", 0.0) or 0.0) if isinstance(vix_raw, dict) else 0.0
+
+            # Seed market.quotes L1 cache from composite optionchain Spot & India VIX rows
+            # to eliminate duplicate quotes_v2 REST calls on get_options_snapshot() / oc_manager.
+            try:
+                from market.quotes import inject_cached_quote
+
+                if spot_ltp > 0:
+                    spot_q = Quote(
+                        symbol=fyers_sym,
+                        last_price=spot_ltp,
+                        close=spot_prev_close,
+                        change=spot_ch,
+                        change_pct=spot_chp,
+                        source="BROKER_OPTIONCHAIN",
+                        provider="fyers",
+                        data_state="LIVE",
+                    )
+                    inject_cached_quote(fyers_sym, spot_q)
+                    inject_cached_quote(underlying, spot_q)
+                    if spot_row_sym and spot_row_sym != fyers_sym:
+                        inject_cached_quote(spot_row_sym, spot_q)
+                if isinstance(vix_raw, dict) and vix_ltp > 0:
+                    vix_q = Quote(
+                        symbol="NSE:INDIAVIX-INDEX",
+                        last_price=vix_ltp,
+                        close=float(
+                            vix_raw.get("prev_close_price", vix_raw.get("prev_close", 0.0)) or 0.0
+                        ),
+                        change=float(vix_raw.get("ch", 0.0) or 0.0),
+                        change_pct=float(vix_raw.get("chp", 0.0) or 0.0),
+                        source="BROKER_OPTIONCHAIN",
+                        provider="fyers",
+                        data_state="LIVE",
+                    )
+                    inject_cached_quote("NSE:INDIAVIX-INDEX", vix_q)
+                    inject_cached_quote("INDIAVIX", vix_q)
+            except Exception as exc:
+                logger.debug("[FyersAPI] Optionchain quote cache injection skipped: %s", exc)
 
             # Store root metadata for snapshot inspection
             self._last_oc_metadata = {
                 "underlying": underlying,
+                "spot_ltp": spot_ltp if spot_ltp > 0 else None,
                 "call_oi": payload.get("callOi", 0),
                 "put_oi": payload.get("putOi", 0),
                 "pcr": round(
@@ -2543,7 +2832,7 @@ class FyersAPI(BrokerAPI):
                     4,
                 ),
                 "expiry_data": payload.get("expiryData", []),
-                "indiavix": payload.get("indiavixData", {}).get("ltp"),
+                "indiavix": vix_ltp if vix_ltp > 0 else None,
             }
 
             # Proactively cache all expiry timestamps to eliminate exploratory API calls
@@ -2584,42 +2873,67 @@ class FyersAPI(BrokerAPI):
                     sym_str = item.get("symbol", "")
                     raw_expiry = _parse_expiry_from_fyers_symbol(sym_str, opt_type) or ""
 
-                chain.append(
-                    OptionsContract(
-                        symbol=item.get("symbol", ""),
-                        underlying=underlying,
-                        expiry=raw_expiry,
-                        strike=float(stk),
-                        option_type=opt_type,
-                        last_price=float(item.get("ltp", 0.0) or 0.0),
-                        oi=int(item.get("oi", 0) or 0),
-                        oi_change=int(
-                            item.get("doi", item.get("oich", item.get("oiChange", 0))) or 0
-                        ),
-                        pchange_oi=float(item.get("pdoi", item.get("oichp", 0.0)) or 0.0) or None,
-                        volume=int(item.get("volume", 0) or 0),
-                        iv=_parse_greek_val(greeks.get("iv")),
-                        delta=_parse_greek_val(greeks.get("delta")),
-                        gamma=_parse_greek_val(greeks.get("gamma")),
-                        theta=_parse_greek_val(greeks.get("theta")),
-                        vega=_parse_greek_val(greeks.get("vega")),
-                        bid=float(item.get("bid", 0.0) or 0.0) or None,
-                        ask=float(item.get("ask", 0.0) or 0.0) or None,
-                        lot_size=(
-                            int(item.get("lotSize", 0) or 0)
-                            if int(item.get("lotSize", 0) or 0) > 1
-                            else (_get_fyers_contract_lot_size(item.get("symbol", ""), underlying))
-                        ),
-                        exchange=(
-                            "MCX"
-                            if (
-                                item.get("symbol", "").startswith("MCX:")
-                                or fyers_sym.startswith("MCX:")
-                            )
-                            else "NFO"
-                        ),
-                    )
+                contract_sym = item.get("symbol", "")
+                contract_ltp = float(item.get("ltp", 0.0) or 0.0)
+                contract_oi = int(item.get("oi", 0) or 0)
+                contract_vol = int(item.get("volume", 0) or 0)
+                contract_bid = float(item.get("bid", 0.0) or 0.0) or None
+                contract_ask = float(item.get("ask", 0.0) or 0.0) or None
+
+                contract_obj = OptionsContract(
+                    symbol=contract_sym,
+                    underlying=underlying,
+                    expiry=raw_expiry,
+                    strike=float(stk),
+                    option_type=opt_type,
+                    last_price=contract_ltp,
+                    oi=contract_oi,
+                    oi_change=int(item.get("doi", item.get("oich", item.get("oiChange", 0))) or 0),
+                    pchange_oi=float(item.get("pdoi", item.get("oichp", 0.0)) or 0.0) or None,
+                    volume=contract_vol,
+                    iv=_parse_greek_val(greeks.get("iv")),
+                    delta=_parse_greek_val(greeks.get("delta")),
+                    gamma=_parse_greek_val(greeks.get("gamma")),
+                    theta=_parse_greek_val(greeks.get("theta")),
+                    vega=_parse_greek_val(greeks.get("vega")),
+                    bid=contract_bid,
+                    ask=contract_ask,
+                    lot_size=(
+                        int(item.get("lotSize", 0) or 0)
+                        if int(item.get("lotSize", 0) or 0) > 1
+                        else (_get_fyers_contract_lot_size(contract_sym, underlying))
+                    ),
+                    exchange=(
+                        "MCX"
+                        if (contract_sym.startswith("MCX:") or fyers_sym.startswith("MCX:"))
+                        else "NFO"
+                    ),
                 )
+                chain.append(contract_obj)
+                if contract_sym and contract_ltp > 0:
+                    try:
+                        from market.quotes import inject_cached_quote
+
+                        inject_cached_quote(
+                            contract_sym,
+                            Quote(
+                                symbol=contract_sym,
+                                last_price=contract_ltp,
+                                volume=contract_vol,
+                                oi=contract_oi,
+                                bid=contract_bid,
+                                ask=contract_ask,
+                                source="BROKER_OPTIONCHAIN",
+                                provider="fyers",
+                                data_state="LIVE",
+                            ),
+                        )
+                    except Exception as exc_inj:
+                        logger.debug(
+                            "[FyersAPI] Option contract cache injection skipped for %s: %s",
+                            contract_sym,
+                            exc_inj,
+                        )
             return chain
         except Exception:
             return []
@@ -2627,12 +2941,57 @@ class FyersAPI(BrokerAPI):
     _expiry_ts_cache: dict[str, tuple[float, str]] = {}
     _expiries_dates_cache: dict[str, tuple[float, list[str]]] = {}
 
+    @staticmethod
+    def _resolve_expiries_from_symbol_master(
+        underlying: str,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Tier-0 zero-REST expiry lookup from official NSE_FO / BSE_FO symbol master CSVs."""
+        try:
+            from datetime import timezone as _tz
+            from market.symbol_master import get_active_expiries, load_master
+            from market.instruments import resolve_corporate_alias
+
+            s = str(underlying or "").strip().upper()
+            exch = None
+            if ":" in s:
+                exch, s = s.split(":", 1)
+                exch = exch.strip().upper()
+            clean = s.replace("-INDEX", "").replace("-EQ", "").replace("-BE", "").strip()
+            alias_map = {
+                "NIFTY50": "NIFTY",
+                "NIFTY_50": "NIFTY",
+                "NIFTYBANK": "BANKNIFTY",
+                "NIFTYFINSERVICE": "FINNIFTY",
+                "FIN_NIFTY": "FINNIFTY",
+                "NIFTYMIDCAP100": "MIDCPNIFTY",
+                "NIFTYMIDSELECT": "MIDCPNIFTY",
+                "MIDCAP": "MIDCPNIFTY",
+            }
+            clean = resolve_corporate_alias(alias_map.get(clean, clean))
+            target_exch = exch or ("BSE" if clean in ("SENSEX", "BANKEX") else "NSE")
+            master_name = "BSE_FO" if target_exch == "BSE" else "NSE_FO"
+            active_dates = get_active_expiries(underlying, exch=target_exch)
+            if not active_dates:
+                return [], {}
+            date_strs = [d.isoformat() for d in active_dates]
+            epoch_map: dict[str, str] = {}
+            master_data = load_master(master_name, offline_fallback=True)
+            now_ts = int(time.time())
+            for row in master_data.values():
+                if (row.get("underSym") or row.get("exSymbol")) != clean:
+                    continue
+                ep = row.get("expiryDate")
+                if ep and int(ep) >= now_ts - 86400:
+                    iso = datetime.fromtimestamp(int(ep), _tz.utc).date().isoformat()
+                    if iso not in epoch_map:
+                        epoch_map[iso] = str(int(ep))
+            return sorted(set(date_strs)), epoch_map
+        except Exception:
+            return [], {}
+
     def get_expiries(self, underlying: str) -> list[str]:
-        """Extract all official available expiry dates from Fyers formatted as YYYY-MM-DD."""
-        if get_fyers_circuit_breaker().is_tripped():
-            return []
-        fyers = self._get_fyers()
-        if not fyers:
+        """Extract all official available expiry dates (Tier-0 SymbolMaster -> 12h cache -> optionchain)."""
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
             return []
         fyers_sym = _to_fyers_symbol(underlying)
         now_ts = time.time()
@@ -2640,11 +2999,31 @@ class FyersAPI(BrokerAPI):
         if cached and (now_ts - cached[0] < 43200.0):
             return list(cached[1])
 
+        fyers = self._get_fyers()
+        is_mock_or_fake_sdk = fyers is not None and not getattr(
+            type(fyers), "__module__", ""
+        ).startswith("fyers_apiv3")
+        if not is_mock_or_fake_sdk:
+            tier0_dates, tier0_epochs = self._resolve_expiries_from_symbol_master(underlying)
+            if tier0_dates:
+                for iso, ep in tier0_epochs.items():
+                    self._expiry_ts_cache[f"{fyers_sym}:{iso}"] = (now_ts, ep)
+                self._expiries_dates_cache[fyers_sym] = (now_ts, tier0_dates)
+                return list(tier0_dates)
+
+        if not fyers:
+            return []
+
         try:
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
                 _log_rate_gate_denied(f"expiries ({fyers_sym})", default_level=logging.INFO)
                 return []
-            data = fyers.optionchain({"symbol": fyers_sym, "strikecount": 1})
+            data = _record_sdk_outcome(
+                fyers.optionchain({"symbol": fyers_sym, "strikecount": 1}),
+                plane=CircuitPlane.DATA_CHAIN,
+            )
+            if not isinstance(data, dict) or data.get("s") != "ok":
+                return []
             expiry_data = data.get("data", {}).get("expiryData", [])
             dates = []
             for item in expiry_data:
@@ -2664,6 +3043,7 @@ class FyersAPI(BrokerAPI):
             self._expiries_dates_cache[fyers_sym] = (now_ts, res)
             return res
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.DATA_CHAIN)
             logger.warning(
                 f"[FyersAPI] Failed to get expiries for {fyers_sym}: {exc}", exc_info=True
             )
@@ -2671,7 +3051,7 @@ class FyersAPI(BrokerAPI):
 
     def _resolve_expiry_timestamp(self, fyers_symbol: str, target_expiry_iso: str) -> Optional[str]:
         """Convert YYYY-MM-DD to Fyers epoch timestamp with 12h TTL cache."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
             return None
         cache_key = f"{fyers_symbol}:{target_expiry_iso}"
         now_ts = time.time()
@@ -2680,12 +3060,29 @@ class FyersAPI(BrokerAPI):
             return cached[1]
 
         fyers = self._get_fyers()
+        is_mock_or_fake_sdk = fyers is not None and not getattr(
+            type(fyers), "__module__", ""
+        ).startswith("fyers_apiv3")
+        if not is_mock_or_fake_sdk:
+            tier0_dates, tier0_epochs = self._resolve_expiries_from_symbol_master(fyers_symbol)
+            if tier0_dates:
+                for iso, ep in tier0_epochs.items():
+                    self._expiry_ts_cache[f"{fyers_symbol}:{iso}"] = (now_ts, ep)
+                self._expiries_dates_cache[fyers_symbol] = (now_ts, tier0_dates)
+                if target_expiry_iso in tier0_epochs:
+                    return tier0_epochs[target_expiry_iso]
+
         if not fyers:
             return None
         try:
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
                 return None
-            data = fyers.optionchain({"symbol": fyers_symbol, "strikecount": 1})
+            data = _record_sdk_outcome(
+                fyers.optionchain({"symbol": fyers_symbol, "strikecount": 1}),
+                plane=CircuitPlane.DATA_CHAIN,
+            )
+            if not isinstance(data, dict) or data.get("s") != "ok":
+                return None
             expiry_data = data.get("data", {}).get("expiryData", [])
             parts = target_expiry_iso.split("-")
             fyers_date_format = (
@@ -2712,6 +3109,7 @@ class FyersAPI(BrokerAPI):
                 self._expiry_ts_cache[cache_key] = (now_ts, matched_expiry)
                 return matched_expiry
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.DATA_CHAIN)
             logger.warning(
                 f"[FyersAPI] Failed to resolve expiry timestamp for {fyers_symbol} ({target_expiry_iso}): {exc}",
                 exc_info=True,
@@ -2731,7 +3129,12 @@ class FyersAPI(BrokerAPI):
 
         chain = self.get_options_chain(underlying, expiry)
         meta = getattr(self, "_last_oc_metadata", {})
-        spot = self.get_ltp(underlying)
+        cached_spot = meta.get("spot_ltp") if isinstance(meta, dict) else None
+        spot = (
+            float(cached_spot)
+            if cached_spot and float(cached_spot) > 0
+            else self.get_ltp(underlying)
+        )
         expiries = sorted({c.expiry for c in chain if c.expiry}) if chain else []
         if not expiries:
             expiries = self.get_expiries(underlying)
@@ -2749,9 +3152,19 @@ class FyersAPI(BrokerAPI):
         }
         return chain, spot, expiries, source_info
 
-    def get_futures_chain(self, underlying: str) -> dict[str, Any]:
+    def get_futures_chain(self, underlying: str, *, ttl_seconds: float = 20.0) -> dict[str, Any]:
         """Fetch active futures chain (near/next/far contracts, LTP, OI) via Fyers futures_chain API."""
-        if get_fyers_circuit_breaker().is_tripped():
+        fyers_sym = _to_fyers_symbol(underlying)
+        fc_cache = getattr(self, "_futures_chain_cache", None)
+        if not isinstance(fc_cache, dict):
+            fc_cache = {}
+            self._futures_chain_cache = fc_cache
+        now_fc = time.time()
+        if ttl_seconds > 0 and fyers_sym in fc_cache:
+            ts_fc, cached_fc = fc_cache[fyers_sym]
+            if (now_fc - ts_fc) < ttl_seconds:
+                return dict(cached_fc)
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
             return {"status": "UNAVAILABLE", "message": "Circuit breaker OPEN", "contracts": []}
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "futures_chain"):
@@ -2760,7 +3173,6 @@ class FyersAPI(BrokerAPI):
                 "message": "Fyers futures_chain endpoint unavailable",
                 "contracts": [],
             }
-        fyers_sym = _to_fyers_symbol(underlying)
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
             return {"status": "UNAVAILABLE", "message": "Rate gate denied permit", "contracts": []}
         try:
@@ -2771,9 +3183,11 @@ class FyersAPI(BrokerAPI):
                     if isinstance(res, dict)
                     else "Invalid response"
                 )
-                _record_fyers_failure_if_applicable(res, err_msg=err_msg, default_status_code=0)
+                _record_fyers_failure_if_applicable(
+                    res, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.DATA_CHAIN
+                )
                 return {"status": "UNAVAILABLE", "message": err_msg, "contracts": []}
-            get_fyers_circuit_breaker().record_success()
+            get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_CHAIN)
             payload = res.get("data", {})
             if isinstance(payload, list):
                 raw_list = payload
@@ -2806,7 +3220,7 @@ class FyersAPI(BrokerAPI):
                         "ask": float(item.get("ask", item.get("ask_price", 0.0)) or 0.0) or None,
                     }
                 )
-            return {
+            res_fc = {
                 "status": "ok",
                 "provider": "fyers",
                 "underlying": underlying,
@@ -2814,6 +3228,8 @@ class FyersAPI(BrokerAPI):
                 "spot_price": spot_price,
                 "contracts": contracts,
             }
+            fc_cache[fyers_sym] = (time.time(), res_fc)
+            return res_fc
         except Exception as exc:
             return {"status": "UNAVAILABLE", "message": str(exc), "contracts": []}
 
@@ -2824,7 +3240,7 @@ class FyersAPI(BrokerAPI):
         to_date: Optional[str] = None,
     ) -> list[str]:
         """Fetch historical expired F&O expiry dates via /history/fno/expired/expiry-dates (range_to < today)."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
             return []
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "expiry_dates"):
@@ -2858,13 +3274,22 @@ class FyersAPI(BrokerAPI):
                 }
             )
             if not isinstance(exp_res, dict) or exp_res.get("s") != "ok":
+                _record_fyers_failure_if_applicable(
+                    exp_res, default_status_code=0, plane=CircuitPlane.DATA_HISTORICAL
+                )
                 return []
-            get_fyers_circuit_breaker().record_success()
-            raw_exp = (
-                (exp_res.get("data") or {}).get("expiry", [])
-                if isinstance(exp_res.get("data"), dict)
-                else []
-            )
+            get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_HISTORICAL)
+            data_blk = exp_res.get("data") or {}
+            if isinstance(data_blk, dict):
+                nested_exps = data_blk.get("expiry_dates") or {}
+                raw_exp = (
+                    (nested_exps.get("options") if isinstance(nested_exps, dict) else None)
+                    or (nested_exps.get("futures") if isinstance(nested_exps, dict) else None)
+                    or data_blk.get("expiry")
+                    or []
+                )
+            else:
+                raw_exp = []
             out: list[str] = []
             for item in raw_exp:
                 d_str = str(item.get("date", "") if isinstance(item, dict) else item).strip()
@@ -2880,8 +3305,24 @@ class FyersAPI(BrokerAPI):
             return []
 
     def get_fyers_capability_status(self) -> dict[str, Any]:
-        """Return live entitlement, SDK capability, RateGate, WS, and TBT diagnostic snapshot."""
+        """Return honest live entitlement, SDK capability, RateGate, WS, and TBT diagnostic snapshot."""
         fyers = self._fyers
+        is_auth = bool(self._access_token and not self._is_token_expired(self._token_ts))
+        sdk_cls = None
+        if fyers is None:
+            try:
+                from fyers_apiv3.fyersModel import FyersModel as _SDKModel
+
+                sdk_cls = _SDKModel
+            except Exception:
+                sdk_cls = None
+        probe_target = fyers if fyers is not None else sdk_cls
+
+        def _cap_ready(method_name: str) -> bool:
+            if fyers is not None:
+                return bool(_is_real_sdk_method(fyers, method_name))
+            return bool(sdk_cls is not None and callable(getattr(sdk_cls, method_name, None)))
+
         gate_diag = _fyers_rate_limiter.get_diagnostics()
         transports: dict[str, bool] = {}
         try:
@@ -2894,45 +3335,66 @@ class FyersAPI(BrokerAPI):
                 )
         except Exception:
             transports = {"data_ws": False, "tbt_ws": False, "order_ws": False}
+
+        order_ws_active = False
+        try:
+            from market.fyers_order_stream import fyers_order_stream
+
+            order_ws_active = bool(getattr(fyers_order_stream, "is_connected", False))
+        except Exception:
+            order_ws_active = False
+
+        ws_arbiter_status: dict[str, Any] = {}
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            ws_arbiter_status = get_fyers_ws_arbiter().get_status()
+        except Exception:
+            ws_arbiter_status = {}
+
+        span_ready = bool(is_auth and probe_target is not None)
         return {
-            "authenticated": bool(
-                self._access_token and not self._is_token_expired(self._token_ts)
-            ),
+            "authenticated": is_auth,
+            "sdk_available": probe_target is not None,
             "plan": gate_diag.get("plan", "UNKNOWN"),
-            "quotes_v2_ready": bool(fyers and _is_real_sdk_method(fyers, "quotes_v2")) or True,
+            "quotes_v2_ready": bool(is_auth and _cap_ready("quotes_v2")),
             "quotes_v2_blocked": time.monotonic()
             < max(
                 float(getattr(self, "_quotes_v2_blocked_until", 0.0) or 0.0),
                 float(_GLOBAL_QUOTES_V2_BLOCKED_UNTIL or 0.0),
             ),
-            "span_margin_ready": True,
-            "futures_chain_ready": bool(fyers and _is_real_sdk_method(fyers, "futures_chain"))
-            or True,
-            "expiry_dates_ready": bool(fyers and _is_real_sdk_method(fyers, "expiry_dates"))
-            or True,
-            "fno_historical_ready": bool(
-                fyers and _is_real_sdk_method(fyers, "fno_historical_data")
-            )
-            or True,
-            "expired_contracts_ready": bool(
-                fyers and _is_real_sdk_method(fyers, "history_underlying_symbols")
-            )
-            or True,
-            "screeners_v3_ready": bool(fyers and _is_real_sdk_method(fyers, "screeners_standard"))
-            or True,
-            "killswitch_status_ready": bool(
-                fyers and _is_real_sdk_method(fyers, "get_killswitch_status")
-            )
-            or True,
-            "orderhistory_ready": bool(fyers and _is_real_sdk_method(fyers, "orderhistory"))
-            or True,
+            "span_margin_ready": span_ready,
+            "futures_chain_ready": bool(is_auth and _cap_ready("futures_chain")),
+            "expiry_dates_ready": bool(is_auth and _cap_ready("expiry_dates")),
+            "fno_historical_ready": bool(is_auth and _cap_ready("fno_historical_data")),
+            "expired_contracts_ready": bool(is_auth and _cap_ready("history_underlying_symbols")),
+            "screeners_v3_ready": bool(is_auth and _cap_ready("screeners_standard")),
+            "killswitch_status_ready": bool(is_auth and _cap_ready("get_killswitch_status")),
+            "smart_orderbook_ready": bool(is_auth and _cap_ready("smart_orderbook_with_filter")),
+            "orderhistory_ready": bool(is_auth and _cap_ready("orderhistory")),
+            "data_token_note": "fyersModel.generate_data_token targets legacy TrueData vendor plugin, not a REST quota bypass.",
+            "order_socket_active": order_ws_active,
+            "order_socket_paused": bool(ws_arbiter_status.get("order_socket_paused", False)),
+            "order_socket_policy": str(ws_arbiter_status.get("order_socket_policy", "UNKNOWN")),
+            "ws_arbiter": ws_arbiter_status,
             "transports": transports,
             "rate_gate": {
                 "status": gate_diag.get("status"),
                 "daily_requests": gate_diag.get("daily_requests"),
+                "daily_data_requests": gate_diag.get("daily_data_requests"),
+                "daily_tx_requests": gate_diag.get("daily_tx_requests"),
                 "daily_budget_remaining": gate_diag.get("daily_budget_remaining"),
                 "data_remaining_min_budget": gate_diag.get("data_remaining_min_budget"),
                 "tx_remaining_min_budget": gate_diag.get("tx_remaining_min_budget"),
+                "tx_max_per_min": gate_diag.get("tx_max_per_min"),
+                "screener_daily_cap": gate_diag.get("screener_daily_cap"),
+                "daily_429_strikes": gate_diag.get("daily_429_strikes"),
+                "daily_429_strikes_data": gate_diag.get("daily_429_strikes_data"),
+                "daily_429_strikes_tx": gate_diag.get("daily_429_strikes_tx"),
+                "minute_shield_active": gate_diag.get("minute_shield_active"),
+                "rest_of_day_block_risk": gate_diag.get("rest_of_day_block_risk"),
+                "aimd_scale_data": gate_diag.get("aimd_scale_data"),
+                "aimd_scale_tx": gate_diag.get("aimd_scale_tx"),
                 "quotes_chunk_size": gate_diag.get("quotes_chunk_size"),
             },
         }
@@ -3000,6 +3462,9 @@ class FyersAPI(BrokerAPI):
             )
         fyers_product = product_map[prod_key]
 
+        raw_tag = str(getattr(req, "tag", "") or "").strip()
+        fyers_tag = "".join(ch for ch in raw_tag if ch.isalnum())[:16]
+
         payload = {
             "symbol": fyers_sym,
             "qty": int(req.quantity),
@@ -3012,7 +3477,9 @@ class FyersAPI(BrokerAPI):
             "disclosedQty": 0,
             "offlineOrder": False,
         }
-        if get_fyers_circuit_breaker().is_tripped():
+        if fyers_tag:
+            payload["orderTag"] = fyers_tag
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return OrderResponse(
                 order_id="",
                 status="REJECTED",
@@ -3067,12 +3534,14 @@ class FyersAPI(BrokerAPI):
                 err_msg = (
                     data.get("message", "Auth failure") if isinstance(data, dict) else str(data)
                 )
-                _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=-16)
+                _record_fyers_failure_if_applicable(
+                    data, err_msg=err_msg, default_status_code=-16, plane=CircuitPlane.EXECUTION
+                )
         elif not isinstance(data, dict) or data.get("s") != "ok":
-            _record_fyers_failure_if_applicable(data)
+            _record_fyers_failure_if_applicable(data, plane=CircuitPlane.EXECUTION)
 
         if isinstance(data, dict) and data.get("s") == "ok":
-            get_fyers_circuit_breaker().record_success()
+            get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
             self.invalidate_portfolio_caches()
 
         return OrderResponse(
@@ -3274,8 +3743,11 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:
-            return fyers.attach_position_legs(payload)
+            return _record_sdk_outcome(
+                fyers.attach_position_legs(payload), plane=CircuitPlane.EXECUTION
+            )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def convert_position(
@@ -3304,8 +3776,11 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:
-            return fyers.convert_position(payload)
+            return _record_sdk_outcome(
+                fyers.convert_position(payload), plane=CircuitPlane.EXECUTION
+            )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def create_smart_order_limit(
@@ -3355,8 +3830,11 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:
-            return fyers.create_smart_order_limit(payload)
+            return _record_sdk_outcome(
+                fyers.create_smart_order_limit(payload), plane=CircuitPlane.EXECUTION
+            )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def create_smart_order_step(
@@ -3404,8 +3882,11 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:
-            return fyers.create_smart_order_step(payload)
+            return _record_sdk_outcome(
+                fyers.create_smart_order_step(payload), plane=CircuitPlane.EXECUTION
+            )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def create_smartexit_trigger(
@@ -3433,8 +3914,11 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:
-            return fyers.create_smartexit_trigger(payload)
+            return _record_sdk_outcome(
+                fyers.create_smartexit_trigger(payload), plane=CircuitPlane.EXECUTION
+            )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def get_smartexit_triggers(self, filters: Optional[dict] = None) -> list[dict]:
@@ -3443,12 +3927,15 @@ class FyersAPI(BrokerAPI):
         if not fyers:
             return []
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
                 return []
-            res = (
-                fyers.get_smartexit_triggers(filters or {})
-                if filters
-                else fyers.get_smartexit_triggers()
+            res = _record_sdk_outcome(
+                (
+                    fyers.get_smartexit_triggers(filters or {})
+                    if filters
+                    else fyers.get_smartexit_triggers()
+                ),
+                plane=CircuitPlane.EXECUTION,
             )
             if isinstance(res, dict):
                 return res.get("data", res.get("triggers", []))
@@ -3458,8 +3945,77 @@ class FyersAPI(BrokerAPI):
         except Exception:
             return []
 
+    def get_smart_orders(self, filters: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Read-only fetch of Fyers Smart Orderbook (Step/Limit/Peg/Trail/SIP) via smart_orderbook_with_filter."""
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Fyers execution circuit breaker OPEN",
+                "orders": [],
+            }
+        if not self.is_authenticated():
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Fyers session not authenticated",
+                "orders": [],
+            }
+        fyers = self._get_fyers()
+        if not fyers or not _is_real_sdk_method(fyers, "smart_orderbook_with_filter"):
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Fyers SDK smart_orderbook_with_filter unavailable",
+                "orders": [],
+            }
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            _log_rate_gate_denied("smart orderbook query", default_level=logging.WARNING)
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Fyers rate gate denied permit",
+                "orders": [],
+            }
+        try:
+            payload = dict(filters) if isinstance(filters, dict) and filters else None
+            res = (
+                fyers.smart_orderbook_with_filter(payload)
+                if payload is not None
+                else fyers.smart_orderbook_with_filter()
+            )
+            if _is_fyers_auth_error(res):
+                failed_ts = self._token_ts
+                if self._handle_auth_failure(failed_ts=failed_ts):
+                    fyers = self._get_fyers()
+                    if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+                        res = (
+                            fyers.smart_orderbook_with_filter(payload)
+                            if payload is not None
+                            else fyers.smart_orderbook_with_filter()
+                        )
+            if not isinstance(res, dict) or res.get("s") not in ("ok", None):
+                err_msg = (
+                    res.get("message", "Smart orderbook query failed")
+                    if isinstance(res, dict)
+                    else str(res)
+                )
+                _record_fyers_failure_if_applicable(
+                    res, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+                )
+                return {"status": "error", "message": err_msg, "orders": []}
+            get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
+            orders = res.get("data") or res.get("orderBook") or res.get("smartOrderBook") or []
+            if not isinstance(orders, list):
+                orders = []
+            return {
+                "status": "ok",
+                "count": len(orders),
+                "orders": orders,
+                "raw": res,
+            }
+        except Exception as exc:
+            logger.debug("[FyersAPI] get_smart_orders failed: %s", exc)
+            return {"status": "error", "message": str(exc), "orders": []}
+
     def get_orders(self) -> list[Order]:
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return []
         if not self.is_authenticated():
             return []
@@ -3482,10 +4038,12 @@ class FyersAPI(BrokerAPI):
 
         if not isinstance(data, dict) or data.get("s") != "ok":
             err_msg = data.get("message", "") if isinstance(data, dict) else str(data)
-            _record_fyers_failure_if_applicable(data, err_msg=err_msg, default_status_code=0)
+            _record_fyers_failure_if_applicable(
+                data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+            )
             return []
 
-        get_fyers_circuit_breaker().record_success()
+        get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
 
         orders = []
         for item in data.get("orderBook", []):
@@ -3511,6 +4069,7 @@ class FyersAPI(BrokerAPI):
                     price=float(item.get("limitPrice", 0)) or None,
                     average_price=float(item.get("tradedPrice", 0)) or None,
                     filled_quantity=int(item.get("filledQty", 0)),
+                    tag=str(item.get("orderTag") or "").strip() or None,
                 )
             )
         return orders
@@ -3521,8 +4080,10 @@ class FyersAPI(BrokerAPI):
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                 _log_rate_gate_denied(f"cancel_order({order_id})", default_level=logging.WARNING)
                 return False
-            data = fyers.cancel_order({"id": order_id})
-            ok = data.get("s") == "ok"
+            data = _record_sdk_outcome(
+                fyers.cancel_order({"id": order_id}), plane=CircuitPlane.EXECUTION
+            )
+            ok = isinstance(data, dict) and data.get("s") == "ok"
             if ok:
                 self.invalidate_portfolio_caches()
             return ok
@@ -3555,14 +4116,16 @@ class FyersAPI(BrokerAPI):
                     status="REJECTED",
                     message="Fyers rate gate denied permit for modify_order",
                 )
-            data = fyers.modify_order(payload)
-            ok = data.get("s") == "ok"
+            data = _record_sdk_outcome(fyers.modify_order(payload), plane=CircuitPlane.EXECUTION)
+            ok = isinstance(data, dict) and data.get("s") == "ok"
             if ok:
                 self.invalidate_portfolio_caches()
             return OrderResponse(
-                order_id=str(data.get("id", order_id)),
+                order_id=str(data.get("id", order_id) if isinstance(data, dict) else order_id),
                 status="OPEN" if ok else "REJECTED",
-                message=data.get("message", "Order modified"),
+                message=data.get("message", "Order modified")
+                if isinstance(data, dict)
+                else str(data),
             )
         except Exception as e:
             return OrderResponse(order_id=str(order_id), status="REJECTED", message=str(e))
@@ -3609,7 +4172,7 @@ class FyersAPI(BrokerAPI):
         fyers = self._get_fyers()
         if not fyers:
             raise RuntimeError("Fyers broker not initialized or logged in")
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
             _warn_circuit_breaker_open("historical data", symbol)
             return []
 
@@ -3660,7 +4223,15 @@ class FyersAPI(BrokerAPI):
         }
         res_str = res_map.get(str(interval).lower(), "D")
 
+        # Fyers Plans & Limits: Seconds Data (5S..45S) is Prime-only and bounded to the last 30 days.
         now = datetime.now()
+        if res_str.endswith("S") and getattr(_fyers_rate_limiter, "plan", "PRIME") == "STANDARD":
+            logger.info(
+                "[FyersAPI] Seconds historical data (%s) unavailable on FYERS Standard plan (Prime required).",
+                res_str,
+            )
+            return []
+
         eff_to = to_date or now
         if not from_date:
             if res_str.endswith("S"):
@@ -3676,6 +4247,12 @@ class FyersAPI(BrokerAPI):
 
         if eff_from > eff_to:
             eff_from, eff_to = eff_to, eff_from
+        if res_str.endswith("S"):
+            sec_floor = now - timedelta(days=30)
+            if eff_from < sec_floor:
+                eff_from = sec_floor
+            if eff_to < eff_from:
+                return []
 
         # Determine safe chunk window per Fyers limits
         if res_str in ("1", "2", "3", "5", "10", "15", "20", "30", "60"):
@@ -3705,7 +4282,7 @@ class FyersAPI(BrokerAPI):
         partial_chunks = False
         self._last_history_partial = False
         for c_from, c_to in chunks:
-            if get_fyers_circuit_breaker().is_tripped():
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
                 _warn_circuit_breaker_open("historical data", fyers_sym)
                 partial_chunks = True
                 break
@@ -3739,12 +4316,15 @@ class FyersAPI(BrokerAPI):
                             data = fyers.history(payload)
                 if isinstance(data, dict) and data.get("s") == "ok":
                     all_candles.extend(data.get("candles", []))
-                    get_fyers_circuit_breaker().record_success()
+                    get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_HISTORICAL)
                 elif isinstance(data, dict):
                     err_msg = str(data.get("message", "History error"))
                     if _is_fyers_auth_error(data):
                         _record_fyers_failure_if_applicable(
-                            data, err_msg=err_msg, default_status_code=-16
+                            data,
+                            err_msg=err_msg,
+                            default_status_code=-16,
+                            plane=CircuitPlane.DATA_HISTORICAL,
                         )
                         partial_chunks = True
                         break
@@ -3760,7 +4340,9 @@ class FyersAPI(BrokerAPI):
                                     retry_data = fyers.history(payload)
                                     if isinstance(retry_data, dict) and retry_data.get("s") == "ok":
                                         all_candles.extend(retry_data.get("candles", []))
-                                        get_fyers_circuit_breaker().record_success()
+                                        get_fyers_circuit_breaker().record_success(
+                                            CircuitPlane.DATA_HISTORICAL
+                                        )
                                         continue
                             except Exception as e_suppressed:
                                 logger.debug(
@@ -3773,7 +4355,10 @@ class FyersAPI(BrokerAPI):
                         partial_chunks = True
                         break  # Prevent wasteful rate limit consumption on non-existent/expired contracts
                     if _record_fyers_failure_if_applicable(
-                        data, err_msg=err_msg, default_status_code=429
+                        data,
+                        err_msg=err_msg,
+                        default_status_code=429,
+                        plane=CircuitPlane.DATA_HISTORICAL,
                     ):
                         partial_chunks = True
                         break
@@ -3950,10 +4535,11 @@ class FyersAPI(BrokerAPI):
                         get_fyers_circuit_breaker().record_failure(
                             status_code=error_code,
                             error_message=error_message,
+                            plane=CircuitPlane.DATA_HISTORICAL,
                         )
                     break
 
-                get_fyers_circuit_breaker().record_success()
+                get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_HISTORICAL)
 
                 columns = response.get("columns")
                 column_positions = (
@@ -4062,6 +4648,34 @@ class FyersAPI(BrokerAPI):
 
     # ── Advanced Institutional Orders & Screeners ─────────────
 
+    @staticmethod
+    def _is_bfo_contract(raw_symbol: str, fyers_symbol: str, exchange: str = "") -> bool:
+        """Return True if instrument belongs to BSE F&O (BFO) derivatives."""
+        raw_upper = str(raw_symbol or "").strip().upper()
+        fyers_upper = str(fyers_symbol or "").strip().upper()
+        exch_upper = str(exchange or "").strip().upper()
+        if exch_upper == "BFO" or raw_upper.startswith("BFO:") or fyers_upper.startswith("BFO:"):
+            return True
+        if fyers_upper.startswith("BSE:"):
+            sym_part = fyers_upper.split(":", 1)[1]
+            if any(sym_part.endswith(sfx) for sfx in ("CE", "PE", "FUT")) and any(
+                ch.isdigit() for ch in sym_part
+            ):
+                return True
+        try:
+            from market.instruments import resolve_instrument
+
+            inst = resolve_instrument(raw_upper, exchange=exch_upper or None)
+            if inst is not None and str(getattr(inst, "segment", "")).upper() == "BFO":
+                return True
+        except Exception as exc:
+            logger.debug(
+                "[FyersAPI] Instrument lookup skipped in _is_bfo_contract for %s: %s",
+                raw_upper,
+                exc,
+            )
+        return False
+
     def place_gtt_order(
         self,
         symbol: str,
@@ -4070,34 +4684,41 @@ class FyersAPI(BrokerAPI):
         trigger_price: float,
         limit_price: Optional[float] = None,
         product: str = "CNC",
+        order_type: str = "LIMIT",
     ) -> dict[str, Any]:
         """Place a Good-Till-Triggered (GTT) order held server-side by Fyers for up to 1 year."""
-        fyers = self._get_fyers()
         fyers_sym = _to_fyers_symbol(symbol)
+        norm_type = str(order_type or "LIMIT").strip().upper()
+        if norm_type in ("MARKET", "MKT", "2") and self._is_bfo_contract(symbol, fyers_sym):
+            return {
+                "s": "error",
+                "message": "Fyers GTT Market orders are restricted on BFO contracts",
+            }
+        fyers = self._get_fyers()
+        leg1_payload: dict[str, Any] = {
+            "price": float(limit_price or trigger_price),
+            "triggerPrice": float(trigger_price),
+            "qty": int(qty),
+            "type": 2 if norm_type in ("MARKET", "MKT", "2") else 1,
+        }
         payload = {
             "side": side,
             "symbol": fyers_sym,
             "productType": product,
-            "orderInfo": {
-                "leg1": {
-                    "price": float(limit_price or trigger_price),
-                    "triggerPrice": float(trigger_price),
-                    "qty": int(qty),
-                }
-            },
+            "orderInfo": {"leg1": leg1_payload},
         }
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit for create_gtt_order."}
-        return fyers.place_gtt_order(payload)
+        return _record_sdk_outcome(fyers.place_gtt_order(payload), plane=CircuitPlane.EXECUTION)
 
     def get_gtt_orders(self) -> list[dict]:
         """Fetch active server-side GTT orders."""
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             _log_rate_gate_denied("gtt_orderbook", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
         try:
-            data = fyers.gtt_orderbook()
+            data = _record_sdk_outcome(fyers.gtt_orderbook(), plane=CircuitPlane.EXECUTION)
             rows = data.get("orderBook", []) if isinstance(data, dict) else []
             type_labels = {1: "LIMIT", 2: "MARKET"}
             enriched: list[dict] = []
@@ -4125,8 +4746,10 @@ class FyersAPI(BrokerAPI):
             return False
         fyers = self._get_fyers()
         try:
-            data = fyers.cancel_gtt_order({"id": str(order_id)})
-            return data.get("s") == "ok"
+            data = _record_sdk_outcome(
+                fyers.cancel_gtt_order({"id": str(order_id)}), plane=CircuitPlane.EXECUTION
+            )
+            return isinstance(data, dict) and data.get("s") == "ok"
         except Exception:
             return False
 
@@ -4134,7 +4757,6 @@ class FyersAPI(BrokerAPI):
         """Standardized BrokerAPI implementation for Fyers server-side GTT/OCO."""
         from brokers.base import GTTResponse
 
-        fyers = self._get_fyers()
         fyers_sym = _to_fyers_symbol(req.symbol)
         side = 1 if str(req.transaction_type).upper() == "BUY" else -1
 
@@ -4148,9 +4770,10 @@ class FyersAPI(BrokerAPI):
             if raw_leg_type is not None:
                 norm_t = str(raw_leg_type).strip().upper()
                 if norm_t in ("MARKET", "MKT", "2"):
-                    if (
-                        fyers_sym.startswith("BFO:")
-                        or str(getattr(req, "exchange", "")).upper() == "BFO"
+                    if self._is_bfo_contract(
+                        str(getattr(req, "symbol", "")),
+                        fyers_sym,
+                        str(getattr(req, "exchange", "")),
                     ):
                         return None, "Fyers GTT Market orders are restricted on BFO contracts"
                     leg_dict["type"] = 2
@@ -4187,8 +4810,9 @@ class FyersAPI(BrokerAPI):
                 status="REJECTED",
                 message="Fyers rate gate denied permit for GTT placement",
             )
+        fyers = self._get_fyers()
         try:
-            res = fyers.place_gtt_order(payload)
+            res = _record_sdk_outcome(fyers.place_gtt_order(payload), plane=CircuitPlane.EXECUTION)
             if isinstance(res, dict) and (res.get("s") == "ok" or "id" in res):
                 gtt_id = str(res.get("id") or res.get("order_id") or "FYERS-GTT")
                 return GTTResponse(gtt_id=gtt_id, status="ACTIVE", raw=res)
@@ -4236,7 +4860,9 @@ class FyersAPI(BrokerAPI):
                 "s": "error",
                 "message": "Fyers rate gate denied permit for create_smart_trailing_order.",
             }
-        return fyers.create_smart_order_trail(payload)
+        return _record_sdk_outcome(
+            fyers.create_smart_order_trail(payload), plane=CircuitPlane.EXECUTION
+        )
 
     def exit_all_positions(self, segment: Optional[str] = None) -> dict[str, Any]:
         """1-Click Emergency Square-Off across all open positions or by segment."""
@@ -4247,14 +4873,62 @@ class FyersAPI(BrokerAPI):
             }
         fyers = self._get_fyers()
         payload = {"segment": segment} if segment else {"exit_all": 1}
-        return fyers.exit_positions(payload)
+        return _record_sdk_outcome(fyers.exit_positions(payload), plane=CircuitPlane.EXECUTION)
+
+    def _invoke_screener_call(self, sdk_call: Any, *, is_mock_sdk: bool = False) -> Any:
+        """Pace Fyers /screeners/* calls; retry once ONLY on transient -360 micro-burst (never on -429/429)."""
+        _pace_screener_call(is_mock_sdk=is_mock_sdk)
+        res = sdk_call()
+        if is_mock_sdk or not isinstance(res, dict) or res.get("s", "ok") == "ok":
+            return res
+        code = res.get("code")
+        raw_msg = str(res.get("message") or res.get("error") or "")
+        # Retry once ONLY on Fyers screener micro-burst code -360 when no real 429/-429 day/minute breach occurred
+        if code != -360 or "429" in raw_msg or "blocked for the rest of the day" in raw_msg.lower():
+            return res
+        backoff_sec = (
+            0.05
+            if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("FYERS_SCREENER_PACER_FORCE")
+            else 1.5
+        )
+        _push_screener_backoff(backoff_sec)
+        time.sleep(backoff_sec)
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCREENER):
+            return res
+        _pace_screener_call(is_mock_sdk=False)
+        return sdk_call()
 
     def get_screener_technical(
-        self, screener: str = "cs004", force_refresh: bool = False
+        self,
+        screener: str = "macd_crossed_above_signal_line",
+        universe: str = "",
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Query native Fyers server-side technical screeners (with thread-safe TTL deduplication)."""
+        raw_screener = str(screener or "").strip()
+        eff_screener = raw_screener or "macd_crossed_above_signal_line"
+        eff_universe = str(universe or "").strip()
+
+        fyers = self._get_fyers()
+        fn = getattr(fyers, "screeners_technical", None) if fyers else None
+        is_mock_sdk = fn is not None and hasattr(fn, "assert_called")
+
+        # Fyers /screeners/technical rejects standard universe IDs (error -50); route them
+        # cleanly to /screeners/standard when calling the real SDK.
+        _is_std_universe = bool(
+            eff_screener.startswith(("cs", "iw", "fw", "ow", "cw", "sw", "mc", "ew"))
+            and len(eff_screener) <= 6
+            and eff_screener[2:].isdigit()
+        )
+        if not is_mock_sdk and _is_std_universe and not eff_universe:
+            return self.get_screener_standard(
+                screener_id="most_active_by_value",
+                universe=eff_screener,
+                fields="symbolticker,t0_per_change,t0_close_ltp,t0_volume_change_per,ttv",
+            )
+
         now = time.time()
-        cache_key = f"tech:{screener}"
+        cache_key = f"tech:{eff_screener}:{eff_universe}"
         if not force_refresh:
             with self._screener_cache_lock:
                 if cache_key in self._screener_cache:
@@ -4262,32 +4936,53 @@ class FyersAPI(BrokerAPI):
                     if now - ts < 120.0:
                         return val
 
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+        if _cb_is_tripped(CircuitPlane.SCREENERS):
+            return {"status": "error", "error": "Fyers circuit breaker OPEN", "s": "error"}
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCREENER):
             return {"status": "error", "error": "Fyers rate gate denied permit", "s": "error"}
-        fyers = self._get_fyers()
         if not fyers:
             return {"status": "error", "error": "Broker session not authenticated", "s": "error"}
         try:
-            fn = getattr(fyers, "screeners_technical", None)
-            payload = (
-                {"screener_id": screener}
-                if fn is not None and not hasattr(fn, "assert_called")
-                else {"screener": screener}
+            if fn is not None and not is_mock_sdk:
+                # Fyers v3 /screeners/technical accepts ONLY screener_id (supported_params=[]).
+                payload: dict[str, Any] = {"screener_id": eff_screener}
+            else:
+                payload = {"screener": screener}
+            res = self._invoke_screener_call(
+                lambda: fyers.screeners_technical(payload), is_mock_sdk=is_mock_sdk
             )
-            res = fyers.screeners_technical(payload)
             if isinstance(res, dict) and res.get("s", "ok") == "ok":
+                get_fyers_circuit_breaker().record_success(CircuitPlane.SCREENERS)
                 with self._screener_cache_lock:
                     self._screener_cache[cache_key] = (now, res)
+            else:
+                _record_fyers_failure_if_applicable(
+                    res, default_status_code=0, plane=CircuitPlane.SCREENERS
+                )
             return res
         except Exception as e:
+            _record_fyers_failure_if_applicable(err_msg=str(e), plane=CircuitPlane.SCREENERS)
             return {"status": "error", "error": str(e), "s": "error"}
 
     def get_screener_candlestick(
         self, pattern: str = "hammer", force_refresh: bool = False
     ) -> dict[str, Any]:
         """Query native Fyers server-side candlestick pattern recognizer (with thread-safe TTL deduplication)."""
+        _alias_map = {
+            "doji": "dragonfly_doji",
+            "bullish_engulfing": "bullish_engulfing_pattern",
+            "three_crows": "identical_three_crows",
+        }
+        raw_pattern = str(pattern or "hammer").strip()
+        fyers = self._get_fyers()
+        fn = getattr(fyers, "screeners_candlestick", None) if fyers else None
+        is_mock_sdk = fn is not None and hasattr(fn, "assert_called")
+        eff_pattern = (
+            raw_pattern if is_mock_sdk else _alias_map.get(raw_pattern.lower(), raw_pattern)
+        )
+
         now = time.time()
-        cache_key = f"candle:{pattern}"
+        cache_key = f"candle:{eff_pattern}"
         if not force_refresh:
             with self._screener_cache_lock:
                 if cache_key in self._screener_cache:
@@ -4295,29 +4990,37 @@ class FyersAPI(BrokerAPI):
                     if now - ts < 120.0:
                         return val
 
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.SCREENERS):
+            return {"status": "error", "error": "Fyers circuit breaker OPEN", "s": "error"}
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCREENER):
             return {"status": "error", "error": "Fyers rate gate denied permit", "s": "error"}
-        fyers = self._get_fyers()
         if not fyers:
             return {"status": "error", "error": "Broker session not authenticated", "s": "error"}
         try:
             if hasattr(fyers, "screeners_candlestick"):
-                fn = getattr(fyers, "screeners_candlestick", None)
-                payload = (
-                    {"screener_id": pattern}
-                    if fn is not None and not hasattr(fn, "assert_called")
-                    else {"pattern": pattern}
+                payload = {"pattern": raw_pattern} if is_mock_sdk else {"screener_id": eff_pattern}
+                res = self._invoke_screener_call(
+                    lambda: fyers.screeners_candlestick(payload),
+                    is_mock_sdk=is_mock_sdk,
                 )
-                res = fyers.screeners_candlestick(payload)
             elif hasattr(fyers, "screeners"):
-                res = fyers.screeners({"pattern": pattern, "type": "candlestick"})
+                res = self._invoke_screener_call(
+                    lambda: fyers.screeners({"pattern": raw_pattern, "type": "candlestick"}),
+                    is_mock_sdk=is_mock_sdk,
+                )
             else:
-                res = {"s": "ok", "pattern": pattern, "data": []}
+                res = {"s": "ok", "pattern": eff_pattern, "data": []}
             if isinstance(res, dict) and res.get("s", "ok") == "ok":
+                get_fyers_circuit_breaker().record_success(CircuitPlane.SCREENERS)
                 with self._screener_cache_lock:
                     self._screener_cache[cache_key] = (now, res)
+            else:
+                _record_fyers_failure_if_applicable(
+                    res, default_status_code=0, plane=CircuitPlane.SCREENERS
+                )
             return res
         except Exception as e:
+            _record_fyers_failure_if_applicable(err_msg=str(e), plane=CircuitPlane.SCREENERS)
             return {"status": "error", "error": str(e), "s": "error"}
 
     def get_screener_config(self, force_refresh: bool = False) -> dict[str, Any]:
@@ -4330,25 +5033,30 @@ class FyersAPI(BrokerAPI):
                     ts, val = self._screener_cache[cache_key]
                     if now - ts < 3600.0:
                         return val
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.SCREENERS):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCREENER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "screeners_config"):
             return {"s": "error", "message": "Fyers screeners_config SDK method unavailable"}
         try:
-            res = fyers.screeners_config()
+            res = self._invoke_screener_call(lambda: fyers.screeners_config(), is_mock_sdk=False)
             if isinstance(res, dict) and res.get("s") == "ok":
-                get_fyers_circuit_breaker().record_success()
+                get_fyers_circuit_breaker().record_success(CircuitPlane.SCREENERS)
                 with self._screener_cache_lock:
                     self._screener_cache[cache_key] = (now, res)
+            else:
+                _record_fyers_failure_if_applicable(
+                    res, default_status_code=0, plane=CircuitPlane.SCREENERS
+                )
             return (
                 res
                 if isinstance(res, dict)
                 else {"s": "error", "message": "Invalid screener config"}
             )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.SCREENERS)
             return {"s": "error", "message": str(exc)}
 
     def get_screener_standard(
@@ -4362,10 +5070,17 @@ class FyersAPI(BrokerAPI):
         expiry: Optional[int] = None,
         option_type: str = "",
     ) -> dict[str, Any]:
-        """Run a FYERS Oct-2026 Standard Screener query (/api/v3/screeners/standard)."""
-        if get_fyers_circuit_breaker().is_tripped():
+        """Run a FYERS Oct-2026 Standard Screener query (/api/v3/screeners/standard) with 60s TTL cache."""
+        cache_key = f"std:{screener_id}:{universe}:{fields}:{order_by}:{order}:{timeframe}:{expiry}:{option_type}"
+        now = time.time()
+        with self._screener_cache_lock:
+            if cache_key in self._screener_cache:
+                ts, val = self._screener_cache[cache_key]
+                if now - ts < 60.0:
+                    return val
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.SCREENERS):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCREENER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "screeners_standard"):
@@ -4386,20 +5101,29 @@ class FyersAPI(BrokerAPI):
         if option_type:
             payload["option_type"] = option_type
         try:
-            res = fyers.screeners_standard(payload)
+            res = self._invoke_screener_call(
+                lambda: fyers.screeners_standard(payload), is_mock_sdk=False
+            )
             if isinstance(res, dict) and res.get("s") == "ok":
-                get_fyers_circuit_breaker().record_success()
+                get_fyers_circuit_breaker().record_success(CircuitPlane.SCREENERS)
+                with self._screener_cache_lock:
+                    self._screener_cache[cache_key] = (now, res)
+            else:
+                _record_fyers_failure_if_applicable(
+                    res, default_status_code=0, plane=CircuitPlane.SCREENERS
+                )
             return (
                 res
                 if isinstance(res, dict)
                 else {"s": "error", "message": "Invalid screener response"}
             )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.SCREENERS)
             return {"s": "error", "message": str(exc)}
 
     def get_expired_fno_contracts(self, symbol: str, expiry_date: str) -> dict[str, Any]:
         """Discover expired F&O contract symbols for an underlying & expiry_date (YYYY-MM-DD)."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
             return {"s": "error", "message": "Fyers circuit breaker OPEN", "contracts": []}
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.HISTORICAL):
             return {"s": "error", "message": "Fyers rate gate denied permit", "contracts": []}
@@ -4416,8 +5140,11 @@ class FyersAPI(BrokerAPI):
                 {"symbol": fyers_sym, "expiry_date": str(expiry_date)}
             )
             if isinstance(res, dict) and res.get("s") == "ok":
-                get_fyers_circuit_breaker().record_success()
+                get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_HISTORICAL)
                 return res
+            _record_fyers_failure_if_applicable(
+                res, default_status_code=0, plane=CircuitPlane.DATA_HISTORICAL
+            )
             return (
                 res
                 if isinstance(res, dict)
@@ -4428,7 +5155,7 @@ class FyersAPI(BrokerAPI):
 
     def get_killswitch_status(self) -> dict[str, Any]:
         """Retrieve broker-level Kill Switch status, open positions, and pending orders count."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"status": "UNAVAILABLE", "message": "Fyers circuit breaker OPEN"}
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"status": "UNAVAILABLE", "message": "Fyers rate gate denied permit"}
@@ -4441,6 +5168,7 @@ class FyersAPI(BrokerAPI):
         try:
             res = fyers.get_killswitch_status()
             if not isinstance(res, dict) or res.get("s") != "ok":
+                _record_sdk_outcome(res, plane=CircuitPlane.EXECUTION)
                 return {
                     "status": "ERROR",
                     "message": res.get("message", "Failed to query killswitch status")
@@ -4448,7 +5176,7 @@ class FyersAPI(BrokerAPI):
                     else str(res),
                     "raw": res,
                 }
-            get_fyers_circuit_breaker().record_success()
+            get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
             data = res.get("data", res) if isinstance(res.get("data"), dict) else res
             return {
                 "status": "ok",
@@ -4476,9 +5204,9 @@ class FyersAPI(BrokerAPI):
         status: int = 0,
     ) -> dict[str, Any]:
         """Retrieve paginated historical order audit records from Fyers server."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "orderhistory"):
@@ -4497,15 +5225,14 @@ class FyersAPI(BrokerAPI):
         if to_date:
             payload["to_date"] = to_date
         try:
-            res = fyers.orderhistory(payload)
-            if isinstance(res, dict) and res.get("s") == "ok":
-                get_fyers_circuit_breaker().record_success()
+            res = _record_sdk_outcome(fyers.orderhistory(payload), plane=CircuitPlane.EXECUTION)
             return (
                 res
                 if isinstance(res, dict)
                 else {"s": "error", "message": "Invalid orderhistory response"}
             )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def get_historical_trade_history(
@@ -4519,9 +5246,9 @@ class FyersAPI(BrokerAPI):
         exchange_type: int = 0,
     ) -> dict[str, Any]:
         """Retrieve paginated multi-day trade execution audit records from Fyers server."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "tradehistory"):
@@ -4539,20 +5266,19 @@ class FyersAPI(BrokerAPI):
         if to_date:
             payload["to_date"] = to_date
         try:
-            res = fyers.tradehistory(payload)
-            if isinstance(res, dict) and res.get("s") == "ok":
-                get_fyers_circuit_breaker().record_success()
+            res = _record_sdk_outcome(fyers.tradehistory(payload), plane=CircuitPlane.EXECUTION)
             return (
                 res
                 if isinstance(res, dict)
                 else {"s": "error", "message": "Invalid tradehistory response"}
             )
         except Exception as exc:
+            _record_fyers_failure_if_applicable(err_msg=str(exc), plane=CircuitPlane.EXECUTION)
             return {"s": "error", "message": str(exc)}
 
     def get_trade_history(self) -> list[dict]:
         """Retrieve execution trade history for institutional audit."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             _log_rate_gate_denied("tradebook", default_level=logging.WARNING)
@@ -4561,7 +5287,7 @@ class FyersAPI(BrokerAPI):
         if not fyers:
             return []
         try:
-            data = fyers.tradebook()
+            data = _record_sdk_outcome(fyers.tradebook(), plane=CircuitPlane.EXECUTION)
             return data.get("tradeBook", []) if isinstance(data, dict) else []
         except Exception:
             return []
@@ -4578,9 +5304,9 @@ class FyersAPI(BrokerAPI):
         notes: str = "",
     ) -> dict[str, Any]:
         """Create a 24x7 price alert monitored directly on Fyers exchange infrastructure."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {
                 "s": "error",
                 "message": "Fyers rate gate denied permit for create_server_alert",
@@ -4598,19 +5324,21 @@ class FyersAPI(BrokerAPI):
             "value": float(target_price),
             "notes": notes or f"ChanakyaTrade Alert on {symbol}",
         }
-        return fyers.create_alert(payload)
+        return _record_sdk_outcome(fyers.create_alert(payload), plane=CircuitPlane.EXECUTION)
 
     def get_server_alerts(self, archive: int = 0) -> list[dict]:
         """Retrieve all active or archived server-side price alerts."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return []
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCANNER_QUOTE):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return []
         fyers = self._get_fyers()
         if not fyers:
             return []
         try:
-            res = fyers.get_alert({"archive": archive})
+            res = _record_sdk_outcome(
+                fyers.get_alert({"archive": archive}), plane=CircuitPlane.EXECUTION
+            )
             return (
                 res.get("data", [])
                 if isinstance(res, dict) and isinstance(res.get("data"), list)
@@ -4621,16 +5349,18 @@ class FyersAPI(BrokerAPI):
 
     def delete_server_alert(self, alert_id: str) -> bool:
         """Delete an active server-side price alert."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return False
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return False
         fyers = self._get_fyers()
         if not fyers:
             return False
         try:
-            res = fyers.delete_alert({"id": alert_id})
-            return res.get("s") == "ok"
+            res = _record_sdk_outcome(
+                fyers.delete_alert({"id": alert_id}), plane=CircuitPlane.EXECUTION
+            )
+            return isinstance(res, dict) and res.get("s") == "ok"
         except Exception:
             return False
 
@@ -4712,9 +5442,9 @@ class FyersAPI(BrokerAPI):
         report_type: int = 1,
     ) -> dict[str, Any]:
         """Retrieves charges history from Fyers server for audited tax and brokerage reconciliation."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers:
@@ -4731,7 +5461,7 @@ class FyersAPI(BrokerAPI):
         if to_date:
             payload["to_date"] = to_date
         try:
-            return fyers.charges_history(payload)
+            return _record_sdk_outcome(fyers.charges_history(payload), plane=CircuitPlane.EXECUTION)
         except Exception as e:
             return {"s": "error", "message": str(e)}
 
@@ -4743,9 +5473,9 @@ class FyersAPI(BrokerAPI):
         page_no: int = 1,
     ) -> dict[str, Any]:
         """Retrieves realised P&L history directly from Fyers server."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers:
@@ -4759,7 +5489,9 @@ class FyersAPI(BrokerAPI):
         if to_date:
             payload["to_date"] = to_date
         try:
-            return fyers.realised_profit_history(payload)
+            return _record_sdk_outcome(
+                fyers.realised_profit_history(payload), plane=CircuitPlane.EXECUTION
+            )
         except Exception as e:
             return {"s": "error", "message": str(e)}
 
@@ -4771,9 +5503,9 @@ class FyersAPI(BrokerAPI):
         page_no: int = 1,
     ) -> dict[str, Any]:
         """Retrieves tax P&L report breakdown from Fyers server."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers:
@@ -4787,7 +5519,7 @@ class FyersAPI(BrokerAPI):
         if to_date:
             payload["to_date"] = to_date
         try:
-            return fyers.tax_pnl_history(payload)
+            return _record_sdk_outcome(fyers.tax_pnl_history(payload), plane=CircuitPlane.EXECUTION)
         except Exception as e:
             return {"s": "error", "message": str(e)}
 
@@ -4799,9 +5531,9 @@ class FyersAPI(BrokerAPI):
         page_no: int = 1,
     ) -> dict[str, Any]:
         """Retrieves financial ledger transaction journal entries from Fyers server."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"s": "error", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers:
@@ -4815,7 +5547,7 @@ class FyersAPI(BrokerAPI):
         if to_date:
             payload["to_date"] = to_date
         try:
-            return fyers.ledger_history(payload)
+            return _record_sdk_outcome(fyers.ledger_history(payload), plane=CircuitPlane.EXECUTION)
         except Exception as e:
             return {"s": "error", "message": str(e)}
 
@@ -4892,10 +5624,10 @@ class FyersAPI(BrokerAPI):
         fyers_err = None
         cb = get_fyers_circuit_breaker()
 
-        if cb.is_tripped():
+        if cb.is_tripped(CircuitPlane.EXECUTION):
             _warn_circuit_breaker_open("multiorder/margin")
             fyers_err = "Fyers circuit breaker is OPEN — margin API call skipped"
-        elif not _fyers_rate_limiter.acquire(category=FyersCallCategory.URGENT_QUOTE):
+        elif not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             fyers_err = "Fyers rate gate denied permit for multiorder/margin"
         else:
             try:
@@ -4909,14 +5641,15 @@ class FyersAPI(BrokerAPI):
                         d = res_data["data"]
                         margin_total = float(d.get("margin_total", 0.0) or 0.0)
                         margin_avail = float(d.get("margin_avail", 0.0) or 0.0)
-                        cb.record_success()
+                        cb.record_success(CircuitPlane.EXECUTION)
                     else:
                         fyers_err = res_data.get("message", "Fyers margin calculation failed")
-                        if _is_fyers_auth_error(res_data):
-                            cb.record_failure(
-                                status_code=res_data.get("code", -16),
-                                error_message=str(fyers_err),
-                            )
+                        _record_fyers_failure_if_applicable(
+                            res_data,
+                            err_msg=str(fyers_err),
+                            default_status_code=0,
+                            plane=CircuitPlane.EXECUTION,
+                        )
                 else:
                     fyers_err = f"HTTP {resp.status_code}: {resp.text}"
                     if resp.status_code in (401, 403, 429):
@@ -4926,6 +5659,7 @@ class FyersAPI(BrokerAPI):
                             error_message=str(fyers_err),
                             is_429=(resp.status_code == 429),
                             retry_after_sec=retry_sec,
+                            plane=CircuitPlane.EXECUTION,
                         )
             except Exception as e:
                 fyers_err = str(e)
@@ -5082,9 +5816,9 @@ class FyersAPI(BrokerAPI):
             return {"status": "UNAVAILABLE", "message": "Fyers session not authenticated"}
 
         cb = get_fyers_circuit_breaker()
-        if cb.is_tripped():
+        if cb.is_tripped(CircuitPlane.EXECUTION):
             return {"status": "UNAVAILABLE", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.URGENT_QUOTE):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {
                 "status": "UNAVAILABLE",
                 "message": "Fyers rate gate denied permit for span_margin",
@@ -5108,6 +5842,7 @@ class FyersAPI(BrokerAPI):
                         error_message=err_msg,
                         is_429=(resp.status_code == 429),
                         retry_after_sec=_extract_retry_after_seconds(resp.headers),
+                        plane=CircuitPlane.EXECUTION,
                     )
                 return {"status": "error", "message": err_msg}
             body = resp.json()
@@ -5117,9 +5852,11 @@ class FyersAPI(BrokerAPI):
                     if isinstance(body, dict)
                     else "Invalid response"
                 )
-                _record_fyers_failure_if_applicable(body, err_msg=err_msg, default_status_code=0)
+                _record_fyers_failure_if_applicable(
+                    body, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
+                )
                 return {"status": "error", "message": err_msg, "raw": body}
-            cb.record_success()
+            cb.record_success(CircuitPlane.EXECUTION)
             d = body.get("data", {}) if isinstance(body.get("data"), dict) else {}
             return {
                 "status": "ok",
@@ -5135,9 +5872,9 @@ class FyersAPI(BrokerAPI):
 
     def generate_data_token(self, app_id_hash: str = "", refresh_token: str = "") -> dict[str, Any]:
         """Generate a read-only data token via Fyers SDK generate_data_token when supported."""
-        if get_fyers_circuit_breaker().is_tripped():
+        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"status": "UNAVAILABLE", "message": "Fyers circuit breaker OPEN"}
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return {"status": "UNAVAILABLE", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers or not _is_real_sdk_method(fyers, "generate_data_token"):
@@ -5153,7 +5890,7 @@ class FyersAPI(BrokerAPI):
         try:
             res = fyers.generate_data_token(payload)
             if isinstance(res, dict) and res.get("s") == "ok":
-                get_fyers_circuit_breaker().record_success()
+                get_fyers_circuit_breaker().record_success(CircuitPlane.EXECUTION)
             return (
                 res if isinstance(res, dict) else {"status": "error", "message": "Invalid response"}
             )

@@ -813,6 +813,18 @@ def test_inplace_lifecycle_ratcheting_sequence(monkeypatch):
     # Record initial root message
     record_signal_message_id(sig, 7701, chat_id=chat_id, text=root_text)
 
+    # Immutable default prevents editing the original alert
+    assert (
+        update_root_signal_status(
+            signal_id=sig, chat_id=chat_id, status_badge="[🏆 T1 HIT · SL TO COST]"
+        )
+        is False
+    )
+    assert edited_messages == []
+
+    # Opt-in legacy mode retains in-place badge ratcheting
+    monkeypatch.setenv("TELEGRAM_IMMUTABLE_MESSAGES", "0")
+
     # 1. Major Milestone: Target 1 Hit
     ok = update_root_signal_status(
         signal_id=sig,
@@ -863,6 +875,7 @@ def test_inplace_lifecycle_ratcheting_with_test_environment(monkeypatch):
     root_text = "<b>[TEST] 🔴 BANKNIFTY 52000 PE</b> · <code>Test Mode</code>"
     record_signal_message_id(sig, 8801, text=root_text)
 
+    monkeypatch.setenv("TELEGRAM_IMMUTABLE_MESSAGES", "0")
     ok = update_root_signal_status(signal_id=sig, status_badge="[🛑 INVALIDATED / STOPPED OUT]")
     assert ok is True
     assert len(edited) == 1
@@ -1002,3 +1015,172 @@ async def test_cmd_pnl_html_rendering(monkeypatch):
     assert "<b>Portfolio Snapshot</b>" in rendered
     assert "<code>₹500,000</code>" in rendered
     assert "<code>+₹25,000</code>" in rendered
+
+
+@pytest.mark.anyio
+async def test_cmd_conviction_and_readiness_use_expandable_blockquotes(monkeypatch):
+    """Verify /conviction and /readiness collapse secondary rationales and open gates."""
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+    from bot.telegram_bot import cmd_conviction, cmd_readiness
+
+    mock_conv = SimpleNamespace(
+        total_score=84,
+        verdict="HIGH",
+        recommended_position_size="1.0x Standard",
+        bullish_count=9,
+        bearish_count=2,
+        unavailable_count=1,
+        veto=None,
+        as_of="2026-12-03 14:30 IST",
+        factors=[
+            SimpleNamespace(
+                axis="INSTITUTIONAL",
+                label="FII Flow",
+                score=8.0,
+                signal="BULLISH",
+                detail="Net buying in index futures",
+            ),
+        ],
+        trade_plan=SimpleNamespace(
+            direction="LONG",
+            entry_price=25000.0,
+            invalidation_stop=24900.0,
+            stop_distance_pts=100.0,
+            sl_rationale="Below VWAP & 15m OB",
+            target_1=25200.0,
+            t1_distance_pts=200.0,
+            rr_t1=2.0,
+            t1_rationale="Call wall magnet",
+            eta_t1_str="45m",
+            target_2=25400.0,
+            t2_distance_pts=400.0,
+            rr_t2=4.0,
+            t2_rationale="Weekly high extension",
+            eta_t2_str="2h",
+            is_asymmetry_viable=True,
+            asymmetry_verdict="STRONG",
+            structure_advice="Prefer vertical bull call spread",
+            session_clock_note="Midday expansion window",
+        ),
+    )
+    monkeypatch.setattr("market.quotes.get_quote", lambda syms: {})
+    monkeypatch.setattr("engine.conviction_score.get_conviction_score", lambda **kw: mock_conv)
+
+    update = MagicMock()
+    update.message.reply_text = AsyncMock()
+    ctx = MagicMock()
+    ctx.args = ["NIFTY"]
+    await cmd_conviction(update, ctx)
+    conv_text = update.message.reply_text.call_args[0][0]
+    assert conv_text.count("<blockquote expandable>") == 2
+    assert "SL Rationale:" in conv_text.split("<blockquote expandable>")[2]
+
+    mock_rep = {
+        "execution_safety": {"trading_mode": "PAPER", "live_orders_blocked": True},
+        "discovery_policy": {"profile": "FNO_ONLY"},
+        "broker_and_feed": {"fyers_token": {"fresh_since_0630_ist": True}},
+        "calibration_and_research": {
+            "tournament_status": "OK",
+            "meta_model_status": "READY",
+            "meta_model_samples": 120,
+            "iv_rank_ready": True,
+        },
+        "open_gaps": ["Gate A pending", "Gate B pending"],
+    }
+    monkeypatch.setattr(
+        "engine.operational_readiness.audit_operational_readiness", lambda **kw: mock_rep
+    )
+    update2 = MagicMock()
+    update2.effective_message = MagicMock()
+    update2.effective_message.reply_text = AsyncMock()
+    await cmd_readiness(update2, MagicMock())
+    readiness_text = update2.effective_message.reply_text.call_args[0][0]
+    assert "<blockquote expandable>" in readiness_text
+    assert "Open Gates (2):" in readiness_text
+
+
+@pytest.mark.anyio
+async def test_cmd_desk_start_and_quote_index_resolution(monkeypatch):
+    """Verify /desk unified card, grouped /start card, and index resolution in /quote."""
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+    from bot.telegram_bot import cmd_desk, cmd_start, cmd_quote
+
+    # 1. /start grouped HTML + collapsible examples
+    upd_start = MagicMock()
+    upd_start.effective_chat.type = "private"
+    upd_start.effective_chat.id = 12345
+    upd_start.message.reply_text = AsyncMock()
+    monkeypatch.setattr("bot.telegram_bot._save_chat_id", lambda cid: None)
+    await cmd_start(upd_start, MagicMock())
+    start_txt = upd_start.message.reply_text.call_args[0][0]
+    assert "/desk" in start_txt
+    assert "<blockquote expandable>" in start_txt
+
+    # 2. /quote NIFTY resolves via normalize_instrument (not hardcoded NSE:NIFTY)
+    mock_idx_q = SimpleNamespace(
+        last_price=25120.5,
+        change=110.5,
+        change_pct=0.44,
+        open=25010.0,
+        high=25150.0,
+        low=24990.0,
+        volume=0,
+        vwap=None,
+    )
+    monkeypatch.setattr(
+        "market.quotes.get_quote",
+        lambda syms: {syms[0]: mock_idx_q},
+    )
+    upd_q = MagicMock()
+    upd_q.message.reply_text = AsyncMock()
+    ctx_q = MagicMock()
+    ctx_q.args = ["NIFTY"]
+    await cmd_quote(upd_q, ctx_q)
+    q_txt = upd_q.message.reply_text.call_args[0][0]
+    assert "NIFTY 50" in q_txt
+    assert "₹25,120.50" in q_txt
+
+    # 3. /desk unified cockpit card
+    monkeypatch.setattr(
+        "engine.operational_readiness.audit_operational_readiness",
+        lambda **kw: {
+            "execution_safety": {"trading_mode": "PAPER"},
+            "discovery_policy": {"profile": "FNO_ONLY"},
+            "broker_and_feed": {"fyers_token": {"fresh_since_0630_ist": True}},
+            "open_gaps": ["Live gate A"],
+        },
+    )
+    monkeypatch.setattr(
+        "engine.portfolio.get_portfolio_summary",
+        lambda: SimpleNamespace(
+            day_pnl=12500.0,
+            risk=SimpleNamespace(deployment_pct=25.0),
+        ),
+    )
+    monkeypatch.setattr(
+        "market.indices.get_market_snapshot",
+        lambda: SimpleNamespace(
+            nifty=SimpleNamespace(ltp=25100.0, change_pct=0.4),
+            vix=SimpleNamespace(ltp=13.5),
+            posture="RISK_ON",
+        ),
+    )
+    monkeypatch.setattr(
+        "engine.auto_alert_engine.auto_alert_engine.get_alerts",
+        lambda **kw: [SimpleNamespace(symbol="NIFTY")],
+    )
+    monkeypatch.setattr(
+        "engine.level_state_machine.armed_radar.snapshot",
+        lambda: [{"symbol": "NIFTY"}],
+    )
+    upd_desk = MagicMock()
+    upd_desk.effective_message = MagicMock()
+    upd_desk.effective_message.reply_text = AsyncMock()
+    await cmd_desk(upd_desk)
+    desk_txt = upd_desk.effective_message.reply_text.call_args[0][0]
+    assert "CHANAKYATRADE DESK PULSE" in desk_txt
+    assert "PAPER" in desk_txt
+    assert "+₹12,500" in desk_txt
+    assert "<blockquote expandable>" in desk_txt

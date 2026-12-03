@@ -16,6 +16,7 @@ Institutional Guardrail for Index Breakout & Breakdown Alerts:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -77,11 +78,16 @@ HBCM_CONSTITUENTS: dict[str, list[dict[str, Any]]] = {
         {"symbol": "KOTAKBANK", "weight_pct": 9.0},
     ],
     "MIDCPNIFTY": [
-        {"symbol": "PERSISTENT", "weight_pct": 3.8},
-        {"symbol": "COFORGE", "weight_pct": 3.5},
-        {"symbol": "DIXON", "weight_pct": 3.4},
-        {"symbol": "MAXHEALTH", "weight_pct": 3.9},
-        {"symbol": "FEDERALBNK", "weight_pct": 3.3},
+        {"symbol": "PERSISTENT", "weight_pct": 7.8},
+        {"symbol": "FEDERALBNK", "weight_pct": 6.9},
+        {"symbol": "DIXON", "weight_pct": 6.4},
+        {"symbol": "POLYCAB", "weight_pct": 6.1},
+        {"symbol": "COFORGE", "weight_pct": 5.8},
+        {"symbol": "AUBANK", "weight_pct": 5.5},
+        {"symbol": "HDFCAMC", "weight_pct": 5.2},
+        {"symbol": "ASHOKLEY", "weight_pct": 4.9},
+        {"symbol": "MAXHEALTH", "weight_pct": 4.7},
+        {"symbol": "CONCOR", "weight_pct": 4.4},
     ],
 }
 
@@ -288,6 +294,8 @@ def evaluate_hbcm(
         # 5m candle close vs open
         c_5m = None
         o_5m = None
+        recent_2bar_green = False
+        recent_2bar_red = False
         if mock_5m_candles:
             c_data = (
                 mock_5m_candles.get(sym)
@@ -304,16 +312,46 @@ def evaluate_hbcm(
             if c_data:
                 c_5m = c_data.get("close")
                 o_5m = c_data.get("open")
+                if c_5m is not None and o_5m is not None and float(o_5m) > 0:
+                    recent_2bar_green = (float(c_5m) - float(o_5m)) / float(o_5m) >= 0.0012
+                    recent_2bar_red = (float(o_5m) - float(c_5m)) / float(o_5m) >= 0.0012
         elif not is_testing and ltp > 0:
             try:
-                from market.history import get_ohlcv
+                df_5m = None
+                try:
+                    from engine.market_matrix import get_market_matrix
 
-                df_5m = get_ohlcv(sym, interval="5m", days=1)
+                    mm_df = get_market_matrix().get_candles_df(sym, timeframe="5m", limit=4)
+                    if mm_df is not None and len(mm_df) > 0:
+                        df_5m = mm_df
+                except Exception as e_mm:
+                    logger.debug(f"[engine.hbcm] MarketMatrix 5m lookup skipped: {e_mm}")
+
+                if df_5m is None or len(df_5m) == 0:
+                    from market.history import get_ohlcv
+
+                    df_5m = get_ohlcv(sym, interval="5m", days=1, include_live_candle=True)
+
                 if df_5m is not None and len(df_5m) > 0:
                     col_c = "close" if "close" in df_5m.columns else "Close"
                     col_o = "open" if "open" in df_5m.columns else "Open"
                     c_5m = float(df_5m[col_c].iloc[-1])
                     o_5m = float(df_5m[col_o].iloc[-1])
+                    if o_5m > 0:
+                        bar1_ret = (c_5m - o_5m) / o_5m
+                        recent_2bar_green = bar1_ret >= 0.0010
+                        recent_2bar_red = (-bar1_ret) >= 0.0010
+                        if len(df_5m) >= 2:
+                            prev_o = float(df_5m[col_o].iloc[-2])
+                            prev_c = float(df_5m[col_c].iloc[-2])
+                            if prev_o > 0 and prev_c > 0:
+                                ret_2b = (c_5m - prev_o) / prev_o
+                                recent_2bar_green = recent_2bar_green or (
+                                    c_5m > o_5m and c_5m > prev_c and ret_2b >= 0.0010
+                                )
+                                recent_2bar_red = recent_2bar_red or (
+                                    c_5m < o_5m and c_5m < prev_c and (-ret_2b) >= 0.0010
+                                )
             except Exception as e_suppressed:
                 logger.debug(f"[engine.hbcm] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -345,11 +383,17 @@ def evaluate_hbcm(
             is_deeply_bearish = (vwap > 0 and (vwap - ltp) / vwap >= 0.006) or chg_pct <= -1.0
             is_deeply_bullish = (vwap > 0 and (ltp - vwap) / vwap >= 0.006) or chg_pct >= 1.0
 
-            # A constituent can only be BEARISH if trading below VWAP (and not surging green, unless deeply bearish)
-            is_bear = is_below_vwap and (not candle_is_strongly_green or is_deeply_bearish)
+            # A constituent can only be BEARISH if trading below VWAP (and not surging/recovering green off lows)
+            is_bear = is_below_vwap and (
+                not (candle_is_strongly_green or recent_2bar_green)
+                or (is_deeply_bearish and not recent_2bar_green)
+            )
 
-            # A constituent can only be BULLISH if trading above VWAP (and not dumping red, unless deeply bullish)
-            is_bull = is_above_vwap and (not candle_is_strongly_red or is_deeply_bullish)
+            # A constituent can only be BULLISH if trading above VWAP (and not dumping/fading red)
+            is_bull = is_above_vwap and (
+                not (candle_is_strongly_red or recent_2bar_red)
+                or (is_deeply_bullish and not recent_2bar_red)
+            )
 
             if is_bull and not is_bear:
                 posture = "BULLISH"
@@ -381,34 +425,44 @@ def evaluate_hbcm(
     neu_count = len(neutral_symbols)
     total_n = len(symbols)
 
+    unweighted_min = (
+        MIN_CONFLUENCE_THRESHOLD
+        if total_n <= 5
+        else max(MIN_CONFLUENCE_THRESHOLD, int(math.ceil(total_n * 0.6)))
+    )
+    weighted_min_count = 3 if total_n <= 5 else max(4, int(math.ceil(total_n * 0.5)))
+    fallback_min_count = 2 if total_n <= 5 else max(3, int(math.ceil(total_n * 0.4)))
+    max_opposing_std = 1 if total_n <= 5 else 2
+
     if dir_norm == "BULLISH":
-        confluence_pass = b_count >= MIN_CONFLUENCE_THRESHOLD
+        confluence_pass = b_count >= unweighted_min
         bull_weight = sum(weights_map.get(s, 0.0) for s in bullish_symbols)
         bull_weight_pct = (bull_weight / max(1.0, tot_weight)) * 100.0
 
         # ── Weighted Confluence (Market-Cap Institutional Alignment) ─────────
-        # 1. Standard unweighted pass: >= 4/5 heavyweights bullish
-        # 2. Weighted institutional pass: >= 3/5 heavyweights bullish AND combined weight >= 55% AND opposing <= 1
-        # 3. Momentum fallback pass (allow_weighted_fallback): >= 2/5 heavyweights bullish AND combined weight >= 55% AND opposing <= 2
         _bullish_weighted_pass = False
         if not confluence_pass:
-            if b_count >= 3 and bull_weight_pct >= MIN_WEIGHTED_CONFLUENCE_PCT and bear_count <= 1:
+            if (
+                b_count >= weighted_min_count
+                and bull_weight_pct >= MIN_WEIGHTED_CONFLUENCE_PCT
+                and bear_count <= max_opposing_std
+            ):
                 _bullish_weighted_pass = True
                 logger.info(
                     f"[HBCM] BULLISH weighted institutional confluence PASS for {clean_und}: "
-                    f"{b_count}/5 heavyweights ({', '.join(bullish_symbols)}) cover "
+                    f"{b_count}/{total_n} heavyweights ({', '.join(bullish_symbols)}) cover "
                     f"{bull_weight_pct:.1f}% >= {MIN_WEIGHTED_CONFLUENCE_PCT}% weight threshold."
                 )
             elif (
                 allow_weighted_fallback
-                and b_count >= 2
+                and b_count >= fallback_min_count
                 and bull_weight_pct >= MIN_WEIGHTED_CONFLUENCE_PCT
-                and bear_count <= 2
+                and bear_count <= (max_opposing_std + 1)
             ):
                 _bullish_weighted_pass = True
                 logger.info(
                     f"[HBCM] BULLISH weighted-fallback PASS for {clean_und}: "
-                    f"{b_count}/5 heavyweights ({', '.join(bullish_symbols)}) cover "
+                    f"{b_count}/{total_n} heavyweights ({', '.join(bullish_symbols)}) cover "
                     f"{bull_weight_pct:.1f}% >= {MIN_WEIGHTED_CONFLUENCE_PCT}% weight threshold."
                 )
         if _bullish_weighted_pass:
@@ -420,43 +474,44 @@ def evaluate_hbcm(
             f"✅ HBCM BULLISH CONFLUENCE PASS ({b_count}/{total_n} heavyweights above VWAP, ~{tot_weight:.1f}% weight represented). "
             f"Aligned: {', '.join(aligned)}."
             if confluence_pass
-            else f"🛑 HBCM CONFLUENCE FAILED: Only {b_count}/{total_n} heavyweights bullish above VWAP (requires >= 4/5 or >= 55% weight with 3/5). "
+            else f"🛑 HBCM CONFLUENCE FAILED: Only {b_count}/{total_n} heavyweights bullish above VWAP (requires >= {unweighted_min}/{total_n} or >= 55% weight). "
             f"Lagging: {', '.join(unaligned)}."
         )
         rejection_reason = (
             None
             if confluence_pass
-            else f"Heavyweight breadth unaligned: only {b_count}/{total_n} constituents ({', '.join(aligned) or 'None'}) bullish above VWAP (institutional breakout requires >= 4/5 or >= 55% weight with 3/5)."
+            else f"Heavyweight breadth unaligned: only {b_count}/{total_n} constituents ({', '.join(aligned) or 'None'}) bullish above VWAP (institutional breakout requires >= {unweighted_min}/{total_n} or >= 55% weight)."
         )
 
     else:
-        confluence_pass = bear_count >= MIN_CONFLUENCE_THRESHOLD
+        confluence_pass = bear_count >= unweighted_min
         bear_weight = sum(weights_map.get(s, 0.0) for s in bearish_symbols)
         bear_weight_pct = (bear_weight / max(1.0, tot_weight)) * 100.0
 
         # ── Weighted Confluence (Market-Cap Institutional Alignment) ──────────
-        # 1. Standard unweighted pass: >= 4/5 heavyweights bearish
-        # 2. Weighted institutional pass: >= 3/5 heavyweights bearish AND combined weight >= 55% AND opposing <= 1
-        # 3. Momentum fallback pass (allow_weighted_fallback): >= 2/5 heavyweights bearish AND combined weight >= 55% AND opposing <= 2
         _weighted_fallback_pass = False
         if not confluence_pass:
-            if bear_count >= 3 and bear_weight_pct >= MIN_WEIGHTED_CONFLUENCE_PCT and b_count <= 1:
+            if (
+                bear_count >= weighted_min_count
+                and bear_weight_pct >= MIN_WEIGHTED_CONFLUENCE_PCT
+                and b_count <= max_opposing_std
+            ):
                 _weighted_fallback_pass = True
                 logger.info(
                     f"[HBCM] BEARISH weighted institutional confluence PASS for {clean_und}: "
-                    f"{bear_count}/5 heavyweights ({', '.join(bearish_symbols)}) cover "
+                    f"{bear_count}/{total_n} heavyweights ({', '.join(bearish_symbols)}) cover "
                     f"{bear_weight_pct:.1f}% >= {MIN_WEIGHTED_CONFLUENCE_PCT}% weight threshold."
                 )
             elif (
                 allow_weighted_fallback
-                and bear_count >= 2
+                and bear_count >= fallback_min_count
                 and bear_weight_pct >= MIN_WEIGHTED_CONFLUENCE_PCT
-                and b_count <= 2
+                and b_count <= (max_opposing_std + 1)
             ):
                 _weighted_fallback_pass = True
                 logger.info(
                     f"[HBCM] BEARISH weighted-fallback PASS for {clean_und}: "
-                    f"{bear_count}/5 heavyweights ({', '.join(bearish_symbols)}) cover "
+                    f"{bear_count}/{total_n} heavyweights ({', '.join(bearish_symbols)}) cover "
                     f"{bear_weight_pct:.1f}% >= {MIN_WEIGHTED_CONFLUENCE_PCT}% weight threshold."
                 )
 
@@ -469,13 +524,13 @@ def evaluate_hbcm(
             f"✅ HBCM BEARISH CONFLUENCE PASS ({bear_count}/{total_n} heavyweights below VWAP, ~{tot_weight:.1f}% weight represented). "
             f"Aligned: {', '.join(aligned)}."
             if confluence_pass
-            else f"🛑 HBCM CONFLUENCE FAILED: Only {bear_count}/{total_n} heavyweights bearish below VWAP (requires >= 4/5 or >= 55% weight with 3/5). "
+            else f"🛑 HBCM CONFLUENCE FAILED: Only {bear_count}/{total_n} heavyweights bearish below VWAP (requires >= {unweighted_min}/{total_n} or >= 55% weight). "
             f"Resisting: {', '.join(unaligned)}."
         )
         rejection_reason = (
             None
             if confluence_pass
-            else f"Heavyweight breadth unaligned: only {bear_count}/{total_n} constituents ({', '.join(aligned) or 'None'}) bearish below VWAP (institutional breakdown requires >= 4/5 or >= 55% weight with 3/5)."
+            else f"Heavyweight breadth unaligned: only {bear_count}/{total_n} constituents ({', '.join(aligned) or 'None'}) bearish below VWAP (institutional breakdown requires >= {unweighted_min}/{total_n} or >= 55% weight)."
         )
 
     # In synthetic test environments where constituent quotes were not provided:

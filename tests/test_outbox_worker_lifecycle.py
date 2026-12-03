@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from engine.alert_model import AutoAlert
+from config.constants import IST
 from engine.auto_alert_engine import AutoAlertEngine
 from engine.outbox_worker import OutboxWorker
 from engine.sqlite_store import SQLiteAlertStore
@@ -45,7 +46,7 @@ def test_staging_failure_fails_closed_in_auto_alert_engine(clean_outbox_env):
     engine = AutoAlertEngine(repository=repo)
     engine._alerts = []
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+    now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     alert = AutoAlert(
         alert_id=f"aa-test-fail-staging-{uuid.uuid4().hex[:6]}",
         alert_type="OPTIONS_MOMENTUM",
@@ -470,7 +471,7 @@ def test_outbox_gate_suppression_and_chat_id_routing(clean_outbox_env):
         target_level=9.6,
         stop_loss=4.2,
         confidence=75,
-        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S IST"),
+        created_at=datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         environment="LIVE",
         is_live=True,
     )
@@ -547,7 +548,7 @@ def test_outbox_gate_suppression_and_chat_id_routing(clean_outbox_env):
         target_level=10.0,
         stop_loss=4.2,
         confidence=92,
-        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S IST"),
+        created_at=datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         environment="LIVE",
         is_live=True,
     )

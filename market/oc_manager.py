@@ -57,13 +57,37 @@ class OptionsChainManager:
         self._thread: Optional[threading.Thread] = None
         self._last_refresh_ts: dict[str, float] = {}
 
-    def subscribe(self, underlying: str) -> None:
-        """Subscribe an underlying symbol (index or stock) for background chain refreshes."""
+    def subscribe(self, underlying: str, *, allow_out_of_scope: bool = False) -> None:
+        """Subscribe an underlying symbol (index, commodity, or F&O stock) for background chain refreshes."""
         clean = (
-            underlying.upper().replace("NSE:", "").replace("BSE:", "").replace("-INDEX", "").strip()
+            underlying.upper()
+            .replace("MCX:", "")
+            .replace("CDS:", "")
+            .replace("NFO:", "")
+            .replace("BSE:", "")
+            .replace("NSE:", "")
+            .replace("-INDEX", "")
+            .strip()
         )
         if not clean:
             return
+        if clean not in _DEFAULT_INDEX_SUBSCRIPTIONS and not allow_out_of_scope:
+            try:
+                from config.discovery_policy import get_discovery_policy
+                from config.market_universes import MCX_COMMODITY_SYMBOLS
+                from market.instruments import is_derivative_eligible, resolve_corporate_alias
+
+                policy = get_discovery_policy()
+                is_comm = clean in MCX_COMMODITY_SYMBOLS or underlying.upper().startswith("MCX:")
+                if is_comm:
+                    if not policy.allows("COMMODITY"):
+                        return
+                else:
+                    canonical = resolve_corporate_alias(clean)
+                    if not policy.allows("FNO_STOCK") or not is_derivative_eligible(canonical):
+                        return
+            except Exception as exc_gate:
+                logger.debug(f"[OCM] Scope gate fallback for {clean}: {exc_gate}")
         now = time.time()
         with self._lock:
             self._subscribed.add(clean)
@@ -223,6 +247,44 @@ class OptionsChainManager:
         except Exception as exc_iv:
             logger.debug(f"[OCM] IV surface recording skipped for {symbol}: {exc_iv}")
 
+    @staticmethod
+    def _prioritize_refresh_symbols(symbols: list[str]) -> list[str]:
+        """Order refresh queue: Benchmark indices -> Fyers Screener hot F&O equities -> others."""
+        indices: list[str] = []
+        equities: list[str] = []
+        others: list[str] = []
+        try:
+            from config.market_universes import MCX_COMMODITY_SYMBOLS
+        except Exception as exc_univ:
+            logger.debug(f"[OCM] Commodity universe lookup skipped: {exc_univ}")
+            MCX_COMMODITY_SYMBOLS = frozenset()
+
+        for sym in symbols:
+            clean = (
+                sym.upper()
+                .replace("MCX:", "")
+                .replace("NSE:", "")
+                .replace("BSE:", "")
+                .replace("-INDEX", "")
+                .strip()
+            )
+            if clean in _DEFAULT_INDEX_SUBSCRIPTIONS:
+                indices.append(sym)
+            elif clean in MCX_COMMODITY_SYMBOLS or sym.upper().startswith("MCX:"):
+                others.append(sym)
+            else:
+                equities.append(sym)
+
+        if equities:
+            try:
+                from market.fyers_screener_funnel import merge_screener_priority
+
+                equities = merge_screener_priority(equities, top_screener_n=len(equities))
+            except Exception as exc_scr:
+                logger.debug(f"[OCM] Screener prioritization skipped: {exc_scr}")
+
+        return sorted(indices) + equities + others
+
     def _refresh_worker(self) -> None:
         """Sequential background loop refreshing all subscribed underlyings with rate-pacing."""
         while self._running:
@@ -240,7 +302,7 @@ class OptionsChainManager:
                     for s in expired_eq:
                         self._dynamic_equity_ts.pop(s, None)
                         self._subscribed.discard(s)
-                    symbols_to_refresh = list(self._subscribed)
+                    symbols_to_refresh = self._prioritize_refresh_symbols(list(self._subscribed))
 
                 for sym in symbols_to_refresh:
                     if not self._running:
@@ -261,17 +323,40 @@ class OptionsChainManager:
                         if is_commodity
                         else (is_market_open("NFO") or is_market_open("NSE"))
                     )
+                    try:
+                        from market.fyers_rate_gate import get_fyers_rate_gate
+
+                        gate_diag = get_fyers_rate_gate().get_diagnostics()
+                        strikes_data = int(gate_diag.get("daily_429_strikes_data", 0) or 0)
+                        minute_shield = bool(gate_diag.get("minute_shield_active", False))
+                    except Exception:
+                        strikes_data = 0
+                        minute_shield = False
+
+                    is_index_bench = clean_sym in _DEFAULT_INDEX_SUBSCRIPTIONS
+                    # Conserve DATA budget under -429 strike pressure: pause dynamic equities immediately
+                    if (strikes_data >= 2 or minute_shield) and not is_index_bench:
+                        continue
+
+                    last_ts = self._last_refresh_ts.get(sym, 0.0)
                     if market_open:
                         interval = (
                             self._refresh_interval_live
-                            if clean_sym in _DEFAULT_INDEX_SUBSCRIPTIONS
+                            if is_index_bench
                             else self._equity_refresh_interval_live
                         )
+                        if strikes_data >= 1:
+                            interval *= 2.0
                     else:
-                        interval = self._refresh_interval_closed
+                        # Off-market: allow initial cache warmup, then space subsequent overnight checks cleanly
+                        if last_ts > 0.0 and not is_index_bench:
+                            interval = max(self._refresh_interval_closed, 900.0)
+                        elif last_ts > 0.0 and self._refresh_interval_closed == 180.0:
+                            interval = 600.0
+                        else:
+                            interval = self._refresh_interval_closed
 
                     now = time.time()
-                    last_ts = self._last_refresh_ts.get(sym, 0.0)
                     if now - last_ts >= interval:
                         self.refresh_symbol(sym)
                         # Micro-pacing between consecutive options chains (0.5s)

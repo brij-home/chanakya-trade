@@ -54,7 +54,11 @@ def find_virgin_pocs(
     highs = records[high_col].values
     lows = records[low_col].values
     closes = records[close_col].values
-    vols = records[vol_col].values if vol_col in records.columns else np.ones(n)
+    if vol_col not in records.columns:
+        return []
+    vols = records[vol_col].values
+    if float(np.nansum(np.clip(vols, 0.0, None))) <= 0.0:
+        return []
     dates = [str(d)[:10] for d in records.index]
 
     vpocs: list[dict[str, Any]] = []

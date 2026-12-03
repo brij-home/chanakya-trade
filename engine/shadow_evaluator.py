@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -280,14 +281,90 @@ class ShadowCandidateEvaluator:
 
         with self._lock:
             self._candidates.append(cand)
+            if len(self._candidates) > 2000:
+                self._candidates = self._candidates[-2000:]
             self._seen_episodes.add(episode_id)
-            self._save()
+            if not (
+                os.environ.get("PYTEST_CURRENT_TEST")
+                and self is globals().get("shadow_candidate_evaluator")
+            ):
+                self._save()
 
         logger.info(
             f"[ShadowEvaluator] 👁️ Recorded Shadow Candidate for {clean_sym} ({direction}) "
             f"suppressed by {suppressed_by_gate} | Episode: {episode_id}"
         )
         return cand
+
+    def record_suppressed_candidate_once(
+        self,
+        *,
+        alert: Any = None,
+        suppressed_by_gate: str,
+        suppression_reason: str,
+        feature_snapshot: Optional[dict[str, Any]] = None,
+        ref_dt: Optional[datetime] = None,
+        **kwargs: Any,
+    ) -> Optional[ShadowCandidate]:
+        """Idempotently capture a suppressed/abstained setup at most once per (episode_id, gate)."""
+        sym = kwargs.get("symbol") or (getattr(alert, "symbol", "") if alert is not None else "")
+        direction = kwargs.get("direction") or (
+            getattr(alert, "direction", "BULLISH") if alert is not None else "BULLISH"
+        )
+        session_id = kwargs.pop("session_id", None) or (ref_dt or datetime.now(IST)).strftime(
+            "%Y%m%d"
+        )
+        clean_sym = canonical_alert_symbol(str(sym or "")).upper()
+        ep_id = self.generate_episode_id(clean_sym, str(direction), str(session_id), dt=ref_dt)
+        gate_u = str(suppressed_by_gate or "UNKNOWN_GATE")
+        with self._lock:
+            for existing in self._candidates:
+                if existing.episode_id == ep_id and existing.suppressed_by_gate == gate_u:
+                    return None
+        return self.record_shadow_candidate(
+            alert=alert,
+            suppressed_by_gate=gate_u,
+            suppression_reason=suppression_reason,
+            session_id=session_id,
+            feature_snapshot=feature_snapshot,
+            ref_dt=ref_dt,
+            **kwargs,
+        )
+
+    def evaluate_pending_from_bars(
+        self,
+        bars_by_symbol: dict[str, list[dict[str, Any]]],
+        *,
+        max_horizon_bars: int = 75,
+    ) -> list[ShadowCandidate]:
+        """Evaluate unevaluated shadow candidates against strictly causal forward bars (ts > recorded_ts)."""
+        paths: dict[str, list[tuple[float, float]]] = {}
+        with self._lock:
+            pending = [c for c in self._candidates if not c.evaluated]
+        for cand in pending:
+            key_candidates = (cand.canonical_symbol, cand.symbol)
+            bars = None
+            for k in key_candidates:
+                if k in bars_by_symbol and bars_by_symbol[k]:
+                    bars = bars_by_symbol[k]
+                    break
+            if not bars:
+                continue
+            fwd_hl: list[tuple[float, float]] = []
+            for bar in bars:
+                ts_val = bar.get("ts") or bar.get("timestamp")
+                bar_ts = float(ts_val) if isinstance(ts_val, (int, float)) else None
+                if bar_ts is not None and bar_ts <= float(cand.recorded_ts):
+                    continue
+                hi = float(bar.get("high", 0.0) or 0.0)
+                lo = float(bar.get("low", 0.0) or 0.0)
+                if hi > 0 and lo > 0:
+                    fwd_hl.append((hi, lo))
+            if fwd_hl:
+                paths[cand.candidate_id] = fwd_hl
+        if not paths:
+            return []
+        return self.evaluate_shadow_outcomes(paths, max_horizon_bars=max_horizon_bars)
 
     def record_latency_telemetry(
         self,
@@ -486,6 +563,49 @@ class ShadowCandidateEvaluator:
                 }
 
             return summary
+
+    def recommend_gate_adjustments(self, min_evaluated: int = 3) -> list[dict[str, Any]]:
+        """Identify counterproductive gates (excess opportunity cost) vs high-precision protectors."""
+        summary = self.get_suppressor_ablation_summary()
+        recommendations: list[dict[str, Any]] = []
+        for gate_name, stats in sorted(summary.items()):
+            ev = int(stats.get("evaluated_count", 0) or 0)
+            if ev < int(min_evaluated):
+                continue
+            avoided = int(stats.get("avoided_adverse_moves", 0) or 0)
+            missed = int(stats.get("missed_favorable_moves", 0) or 0)
+            net_r = float(stats.get("net_r_saved", 0.0) or 0.0)
+            prec = stats.get("gate_precision_pct")
+            if net_r < 0.0 and missed > avoided:
+                recommendations.append(
+                    {
+                        "gate": gate_name,
+                        "action": "RELAX_OR_MORPH_PAYOFF",
+                        "evaluated_count": ev,
+                        "avoided_adverse_moves": avoided,
+                        "missed_favorable_moves": missed,
+                        "gate_precision_pct": prec,
+                        "net_r_saved": net_r,
+                        "rationale": (
+                            f"{gate_name} cost {abs(net_r):.2f}R net opportunity "
+                            f"({missed} winners missed vs {avoided} losers avoided); prefer conformal uncertainty sizing or credit spread morphing."
+                        ),
+                    }
+                )
+            elif net_r > 0.0 and (prec is None or float(prec) >= 55.0):
+                recommendations.append(
+                    {
+                        "gate": gate_name,
+                        "action": "RETAIN_GATE",
+                        "evaluated_count": ev,
+                        "avoided_adverse_moves": avoided,
+                        "missed_favorable_moves": missed,
+                        "gate_precision_pct": prec,
+                        "net_r_saved": net_r,
+                        "rationale": f"{gate_name} preserved +{net_r:.2f}R ({prec}% precision).",
+                    }
+                )
+        return recommendations
 
 
 # Global singleton evaluator

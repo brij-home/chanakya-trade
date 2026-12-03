@@ -164,8 +164,8 @@ INDEX_BENCHMARKS: frozenset[str] = frozenset(
 )
 
 # ── 6. Official Indian Derivatives (F&O) Universes (SSOT) ─────────────────────
-# Canonical active derivatives underlying list (NSE/BSE Master October 2026).
-# Invariant: 7 indices + 221 single-stock equities = 228 total liquid F&O underlyings.
+# Canonical active derivatives underlying list (reconciled with live Fyers cs004 master).
+# Invariant: 7 indices + 218 single-stock equities = 225 total active liquid F&O underlyings.
 FNO_INDEX_SYMBOLS: frozenset[str] = frozenset(
     {
         "NIFTY",
@@ -183,7 +183,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "360ONE",
         "ABB",
         "ABCAPITAL",
-        "ABREL",
+        "ACUTAAS",
         "ADANIENSOL",
         "ADANIENT",
         "ADANIGREEN",
@@ -194,6 +194,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "AMBUJACEM",
         "ANANDRATHI",
         "ANGELONE",
+        "APARINDS",
         "APLAPOLLO",
         "APOLLOHOSP",
         "ASHOKLEY",
@@ -205,7 +206,6 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "AXISBANK",
         "BAJAJ-AUTO",
         "BAJAJFINSV",
-        "BAJAJHLDNG",
         "BAJFINANCE",
         "BANDHANBNK",
         "BANKBARODA",
@@ -224,7 +224,6 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "CAMS",
         "CANBK",
         "CDSL",
-        "CENTURYTEX",
         "CGPOWER",
         "CHOLAFIN",
         "CIPLA",
@@ -233,9 +232,12 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "COFORGE",
         "COLPAL",
         "CONCOR",
+        "COROMANDEL",
         "CROMPTON",
+        "CUB",
         "CUMMINSIND",
         "DABUR",
+        "DATAPATTNS",
         "DELHIVERY",
         "DIVISLAB",
         "DIXON",
@@ -271,10 +273,8 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "ICICIBANK",
         "ICICIGI",
         "ICICILIFE",
-        "ICICIPRULI",
         "IDEA",
         "IDFCFIRSTB",
-        "IEX",
         "INDHOTEL",
         "INDIANB",
         "INDIGO",
@@ -283,7 +283,6 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "INFY",
         "INOXWIND",
         "IOC",
-        "IREDA",
         "IRFC",
         "ITC",
         "JINDALSTEL",
@@ -292,6 +291,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "JSWSTEEL",
         "JUBLFOOD",
         "KALYANKJIL",
+        "KARURVYSYA",
         "KAYNES",
         "KEI",
         "KFINTECH",
@@ -322,6 +322,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "NAM-INDIA",
         "NATIONALUM",
         "NAUKRI",
+        "NAVINFLUOR",
         "NBCC",
         "NESTLEIND",
         "NHPC",
@@ -370,9 +371,9 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "SUPREMEIND",
         "SUZLON",
         "SWIGGY",
+        "SYRMA",
         "TATACONSUM",
         "TATAELXSI",
-        "TATAMOTORS",
         "TATAPOWER",
         "TATASTEEL",
         "TCS",

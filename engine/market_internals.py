@@ -119,7 +119,7 @@ _INTERNALS_LOCK = threading.Lock()
 _CACHE_TTL_SECS = 15.0
 
 
-def compute_index_internals(index: str = "NIFTY") -> IndexInternalsReport:
+def compute_index_internals(index: str = "NIFTY", *, ws_only: bool = False) -> IndexInternalsReport:
     """
     Computes real-time market internals (A/D ratio, % > VWAP, and weighted point contributions)
     for NIFTY 50, BANKNIFTY, SENSEX, MIDCPNIFTY, or FINNIFTY.
@@ -169,12 +169,13 @@ def compute_index_internals(index: str = "NIFTY") -> IndexInternalsReport:
     try:
         from market.quotes import get_ltp, get_quote
 
-        spot = float(get_ltp(index_sym) or 0.0)
         formatted_symbols = [f"NSE:{s}" for s in constituents]
-        quotes_map = get_quote(formatted_symbols + [index_sym]) or {}
+        quotes_map = get_quote(formatted_symbols + [index_sym], ws_only=ws_only) or {}
         idx_q = quotes_map.get(index_sym) or quotes_map.get(target_idx)
-        if spot <= 0 and idx_q is not None:
+        if idx_q is not None:
             spot = float(getattr(idx_q, "last_price", 0.0) or getattr(idx_q, "ltp", 0.0) or 0.0)
+        if spot <= 0 and not ws_only:
+            spot = float(get_ltp(index_sym) or 0.0)
         official_idx_chg = float(getattr(idx_q, "change_pct", 0.0) or 0.0)
     except Exception as exc:
         logger.warning(f"[compute_index_internals] Quote resolution note for {target_idx}: {exc}")

@@ -230,8 +230,9 @@ def test_alert_evaluator_2r_milestone_auto_partial():
     assert res.new_milestone == "T1_ACHIEVED"
     assert res.trailing_decision == "BOOK_50_TRAIL_BREAKEVEN"
     assert res.should_trail is True
-    # Breakeven stop: 100 * 1.002 = 100.2
-    assert res.recommended_stop == pytest.approx(100.2, abs=0.1)
+    # Cost-aware Breakeven stop covers entry + 2026 statutory STT + brokerage + slippage (~1.05%)
+    assert res.recommended_stop == pytest.approx(101.05, abs=0.25)
+    assert res.recommended_stop > 100.2
     assert "+2R Milestone" in res.trailing_rationale
     assert "BOOK 50% PARTIAL PROFIT" in res.trailing_rationale
 

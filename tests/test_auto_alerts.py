@@ -716,13 +716,14 @@ def test_put_option_target_and_trailing():
     assert res_t0_5.should_trail is True
     assert res_t0_5.trailing_decision == "SCALE_35_TRAIL_BREAKEVEN"
 
-    # Option premium expands to 28.1 -> reaches T1
+    # Option premium expands to 28.1 -> reaches T1 with Cost-Aware Breakeven (> 1.002 * entry)
     res_t1 = evaluate_alert_targets_and_trailing(alert, current_ltp=28.1)
     assert res_t1 is not None
     assert res_t1.new_milestone == "T1_ACHIEVED"
     assert res_t1.should_trail is True
     assert res_t1.trailing_decision == "BOOK_50_TRAIL_BREAKEVEN"
-    assert res_t1.recommended_stop == round(16.55 * 1.002, 2)  # breakeven above entry
+    assert res_t1.recommended_stop > round(16.55 * 1.002, 2)
+    assert res_t1.recommended_stop == alert.metrics.get("cost_be_price")
     assert res_t1.pnl_pct > 0
 
     # Final target reached at 37.0
@@ -2445,7 +2446,17 @@ def test_index_directional_supremacy_gate():
     from zoneinfo import ZoneInfo
 
     _ist = ZoneInfo("Asia/Kolkata")
+    ref_now = datetime(2026, 12, 3, 10, 30, 0, tzinfo=_ist)
+
+    class _MockActiveDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ref_now if tz is None else ref_now.astimezone(tz)
+
     with (
+        patch("engine.auto_alert_engine.datetime", _MockActiveDt),
+        patch("engine.session_runway.datetime", _MockActiveDt),
+        patch("engine.market_dynamics_governor.datetime", _MockActiveDt),
         patch(
             "engine.alert_scrutiny.alert_scrutiny_auditor._execute_fast_llm_scrutiny",
             return_value=None,
@@ -2458,7 +2469,7 @@ def test_index_directional_supremacy_gate():
         engine = AutoAlertEngine()
         engine._alerts = []
 
-        # BULLISH CE alert fires first (confidence=82, R:R ~ 2.5 → score ~ 205), aged >= 10m soak window
+        # BULLISH CE alert fires first (confidence=82, R:R ~ 2.5 → score ~ 205), then ages >= 10m soak window
         nifty_ce = AutoAlert(
             alert_id="idx-sup-ce-1",
             alert_type="GAMMA_BLAST",
@@ -2472,9 +2483,7 @@ def test_index_directional_supremacy_gate():
             trigger_level=155.0,
             target_level=215.0,  # R:R ~ 2.5
             stop_loss=115.0,
-            created_at=(datetime.now(_ist) - timedelta(minutes=11)).strftime(
-                "%Y-%m-%d %H:%M:%S IST"
-            ),
+            created_at=ref_now.strftime("%Y-%m-%d %H:%M:%S IST"),
             option_type="CE",
             strike=23050,
             contract_symbol="NIFTY23050CE",
@@ -2483,6 +2492,8 @@ def test_index_directional_supremacy_gate():
             environment="LIVE",
         )
         assert engine.record_alert(nifty_ce) is True
+        # Age CE alert >= 10m soak window before incoming PE challenger arrives
+        nifty_ce.created_at = (ref_now - timedelta(minutes=11)).strftime("%Y-%m-%d %H:%M:%S IST")
         assert len(engine._alerts) == 1
         assert engine._alerts[0].direction == "BULLISH"
 
@@ -2501,6 +2512,7 @@ def test_index_directional_supremacy_gate():
             trigger_level=69.4,
             target_level=98.0,  # R:R = (98-69.4)/(69.4-52) = 1.64
             stop_loss=52.0,
+            created_at=ref_now.strftime("%Y-%m-%d %H:%M:%S IST"),
             option_type="PE",
             strike=23000,
             contract_symbol="NIFTY23000PE",
@@ -2529,6 +2541,7 @@ def test_index_directional_supremacy_gate():
             trigger_level=100.0,
             target_level=175.0,  # R:R = (175-95)/(95-75) = 80/20 = 4.0 on premium gain
             stop_loss=75.0,  # 21% SL below entry — proper premium risk floor
+            created_at=ref_now.strftime("%Y-%m-%d %H:%M:%S IST"),
             option_type="PE",
             strike=22900,
             contract_symbol="NIFTY22900PE",
@@ -2679,11 +2692,12 @@ def test_options_target_1_and_target_2_keys_parsed_correctly():
     assert res_t0_5.new_milestone == "T0_5_ACHIEVED"
     assert res_t0_5.new_milestone != "T1_ACHIEVED"
 
-    # At Target 1 (45.80): MUST trigger T1_ACHIEVED with breakeven stop at 30.61
+    # At Target 1 (45.80): MUST trigger T1_ACHIEVED with Cost-Aware Breakeven stop (> 30.61)
     res_t1 = evaluate_alert_targets_and_trailing(alert, current_ltp=45.80)
     assert res_t1 is not None
     assert res_t1.new_milestone == "T1_ACHIEVED"
-    assert res_t1.recommended_stop == 30.61
+    assert res_t1.recommended_stop > 30.61
+    assert res_t1.recommended_stop == alert.metrics.get("cost_be_price")
 
 
 def test_no_target_milestone_when_in_loss():
@@ -2923,13 +2937,27 @@ def test_symbol_consolidation_respects_session_date(tmp_path, monkeypatch):
     from zoneinfo import ZoneInfo
 
     ist = ZoneInfo("Asia/Kolkata")
-    yesterday = datetime.now(ist) - timedelta(days=1)
+    ref_today = datetime(2026, 12, 3, 10, 30, 0, tzinfo=ist)
+    yesterday = ref_today - timedelta(days=1)
     yesterday_str = yesterday.strftime("%Y-%m-%d %H:%M:%S IST")
-    now_str = datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S IST")
+    now_str = ref_today.strftime("%Y-%m-%d %H:%M:%S IST")
+
+    class _MockYestDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return yesterday if tz is None else yesterday.astimezone(tz)
+
+    class _MockTodayDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ref_today if tz is None else ref_today.astimezone(tz)
 
     data_file = tmp_path / "auto_alerts.json"
     monkeypatch.setattr("engine.auto_alert_engine.get_auto_alerts_file", lambda: data_file)
     monkeypatch.setattr("engine.auto_alert_engine.AutoAlertEngine._dispatch", lambda self, a: None)
+    monkeypatch.setattr("engine.auto_alert_engine.datetime", _MockYestDt)
+    monkeypatch.setattr("engine.session_runway.datetime", _MockYestDt)
+    monkeypatch.setattr("engine.market_dynamics_governor.datetime", _MockYestDt)
     engine = AutoAlertEngine(max_buffer=20)
     engine.clear_alerts()
 
@@ -2954,7 +2982,11 @@ def test_symbol_consolidation_respects_session_date(tmp_path, monkeypatch):
         metrics={"volume": 5000000, "oi": 5000000},
         created_at=yesterday_str,
     )
-    engine.record_alert(yest_alert)
+    assert engine.record_alert(yest_alert) is True
+
+    monkeypatch.setattr("engine.auto_alert_engine.datetime", _MockTodayDt)
+    monkeypatch.setattr("engine.session_runway.datetime", _MockTodayDt)
+    monkeypatch.setattr("engine.market_dynamics_governor.datetime", _MockTodayDt)
 
     # Today's fresh trade for HDFCBANK (different strike or same)
     today_alert = AutoAlert(
@@ -3120,9 +3152,19 @@ def test_offmarket_intraday_suppressed_while_swing_allowed(tmp_path, monkeypatch
         trigger_level=10.0,
         target_level=14.0,
         stop_loss=8.0,
+        underlying_spot=150.0,
         option_type="PE",
         contract_symbol="TATASTEEL26DEC300PE",
-        metrics={"rvol": 2.5, "volume": 5000000, "oi": 5000000},
+        metrics={
+            "rvol": 2.5,
+            "has_flow": True,
+            "volume": 5000000,
+            "oi": 5000000,
+            "vwap": 151.0,
+            "nearest_supply_ob": {"low": 149.0, "high": 152.0},
+            "structural_location": ["SUPPLY_OB", "VWAP_RESISTANCE"],
+            "trigger_confirmed": True,
+        },
         environment="PAPER",
         is_live=False,
         created_at=now_str,

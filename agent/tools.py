@@ -639,10 +639,27 @@ def build_registry() -> ToolRegistry:
         ),
     )
 
+    def _get_iv_rank_payload(symbol: str) -> dict[str, Any]:
+        from analysis.options import compute_iv_rank_from_history
+
+        rank = compute_iv_rank_from_history(symbol)
+        if rank is None:
+            return {
+                "iv_rank": None,
+                "iv_status": "UNAVAILABLE",
+                "reason": "Fewer than 20 authentic constant-30D option-IV sessions persisted for this symbol",
+                "method": "IV rank requires >=20 historical constant-30D option IV sessions",
+            }
+        return {
+            "iv_rank": round(float(rank), 2),
+            "iv_status": "AVAILABLE",
+            "method": "Constant-30D persisted option IV surface",
+        }
+
     reg.register(
         name="get_iv_rank",
         description=(
-            "Get historical implied-volatility rank only when a verified option-IV history source is available. "
+            "Get historical implied-volatility rank from persisted constant-30D option-IV history (>=20 sessions). "
             "Underlying realized volatility is a separate measure and is never returned as IV rank."
         ),
         parameters={
@@ -652,14 +669,7 @@ def build_registry() -> ToolRegistry:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol: {
-            "iv_rank": __import__(
-                "analysis.options", fromlist=["compute_iv_rank_from_history"]
-            ).compute_iv_rank_from_history(symbol),
-            "iv_status": "UNAVAILABLE",
-            "reason": "No verified historical option implied-volatility source is integrated",
-            "method": "IV rank requires historical option IV observations",
-        },
+        fn=_get_iv_rank_payload,
     )
 
     reg.register(
@@ -983,7 +993,18 @@ def build_registry() -> ToolRegistry:
     )
 
     # ── Portfolio Greeks ──────────────────────────────────────
-    from engine.portfolio import get_position_greeks
+    def _get_portfolio_greeks_snapshot() -> dict[str, Any]:
+        from engine.portfolio import get_position_greeks as _get_pg
+
+        g = _get_pg()
+        return {
+            "net_delta": g.net_delta,
+            "net_theta": g.net_theta,
+            "net_vega": g.net_vega,
+            "net_gamma": g.net_gamma,
+            "by_underlying": g.by_underlying,
+            "positions": len(g.positions_with_greeks),
+        }
 
     reg.register(
         name="get_portfolio_greeks",
@@ -993,14 +1014,7 @@ def build_registry() -> ToolRegistry:
             "Positive delta = net long, negative = net short. Negative theta = time decay cost."
         ),
         parameters={"type": "object", "properties": {}, "required": []},
-        fn=lambda: {
-            "net_delta": get_position_greeks().net_delta,
-            "net_theta": get_position_greeks().net_theta,
-            "net_vega": get_position_greeks().net_vega,
-            "net_gamma": get_position_greeks().net_gamma,
-            "by_underlying": get_position_greeks().by_underlying,
-            "positions": len(get_position_greeks().positions_with_greeks),
-        },
+        fn=_get_portfolio_greeks_snapshot,
     )
 
     # ── India Intelligence ─────────────────────────────────────
@@ -1435,7 +1449,7 @@ def build_registry() -> ToolRegistry:
             c.to_dict()
             for c in __import__(
                 "engine.incubation_radar", fromlist=["get_incubated_candidates"]
-            ).get_incubated_candidates(horizon=horizon, cycle_state=cycle_state)
+            ).get_incubated_candidates(horizon_filter=horizon, cycle_state_filter=cycle_state)
         ],
     )
 
@@ -2004,7 +2018,7 @@ def build_registry() -> ToolRegistry:
                     "qty": getattr(h, "qty", 0),
                     "ltp": getattr(h, "ltp", 0.0),
                     "pnl": getattr(h, "pnl", 0.0),
-                    "days_held": 90,
+                    "days_held": getattr(h, "days_held", None),
                 }
                 for h in __import__("engine.portfolio", fromlist=["get_portfolio_summary"])
                 .get_portfolio_summary()
@@ -2012,6 +2026,39 @@ def build_registry() -> ToolRegistry:
             ]
         ),
     )
+
+    def _build_defined_risk_spread_tool(
+        underlying: str,
+        strategy: str,
+        spot_price: Optional[float] = None,
+        dte: int = 7,
+        num_lots: int = 1,
+    ) -> dict[str, Any]:
+        resolved_spot = float(spot_price) if spot_price and float(spot_price) > 0 else 0.0
+        if resolved_spot <= 0:
+            try:
+                from market.quotes import get_ltp
+
+                exch = "BSE" if str(underlying).strip().upper() in ("SENSEX", "BANKEX") else "NSE"
+                resolved_spot = float(
+                    get_ltp(str(underlying).strip().upper(), exchange=exch) or 0.0
+                )
+            except Exception:
+                resolved_spot = 0.0
+        if resolved_spot <= 0:
+            return {
+                "status": "UNAVAILABLE",
+                "error": f"Live spot price unavailable for {underlying}; pass explicit spot_price.",
+            }
+        from engine.defined_risk_spreads import build_defined_risk_spread
+
+        return build_defined_risk_spread(
+            underlying=underlying,
+            spot_price=resolved_spot,
+            strategy=strategy,
+            dte=dte,
+            num_lots=num_lots,
+        ).to_dict()
 
     reg.register(
         name="build_defined_risk_spread",
@@ -2040,17 +2087,7 @@ def build_registry() -> ToolRegistry:
             },
             "required": ["underlying", "strategy"],
         },
-        fn=lambda underlying, strategy, spot_price=None, dte=7, num_lots=1: (
-            __import__("engine.defined_risk_spreads", fromlist=["build_defined_risk_spread"])
-            .build_defined_risk_spread(
-                underlying=underlying,
-                spot_price=spot_price or (24500.0 if "NIFTY" in underlying.upper() else 1500.0),
-                strategy=strategy,
-                dte=dte,
-                num_lots=num_lots,
-            )
-            .to_dict()
-        ),
+        fn=_build_defined_risk_spread_tool,
     )
 
     reg.register(
@@ -2126,34 +2163,36 @@ def build_registry() -> ToolRegistry:
     reg.register(
         name="fyers_technical_screener",
         description=(
-            "Query Fyers native server-side technical screener (e.g. 'cs004' for momentum, "
-            "breakouts, oversold/overbought). Returns qualifying NSE/BSE symbols instantly "
-            "without scanning historical candles. Bounded TTL deduplicated."
+            "Query Fyers native server-side EOD technical screener (Nifty 500): "
+            "'macd_crossed_above_signal_line', 'macd_crossed_below_signal_line', "
+            "'golden_crossover_end_of_day', 'death_crossover_end_of_day', 'mfi_overbought', 'mfi_oversold'."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "screener": {
                     "type": "string",
-                    "default": "cs004",
-                    "description": "Screener code (e.g. 'cs004' for breakout/momentum)",
+                    "default": "macd_crossed_above_signal_line",
+                    "description": "Technical screener_id (e.g. 'macd_crossed_above_signal_line')",
                 },
             },
             "required": [],
         },
-        fn=lambda screener="cs004": (
+        fn=lambda screener="macd_crossed_above_signal_line": (
             _bs.get_data_broker().get_screener_technical(screener)
             if _bs.get_data_broker() and hasattr(_bs.get_data_broker(), "get_screener_technical")
             else {"status": "error", "error": "Data broker does not support technical screeners"}
         ),
+        is_read_only=True,
+        is_destructive=False,
     )
 
     reg.register(
         name="fyers_candlestick_screener",
         description=(
             "Query Fyers native server-side candlestick pattern recognizer. "
-            "Detects patterns like 'hammer', 'doji', 'bullish_engulfing', 'morning_star' "
-            "across the market today. Bounded TTL deduplicated."
+            "Detects patterns like 'hammer', 'dragonfly_doji', 'bullish_engulfing_pattern', 'morning_star' "
+            "across EOD Nifty 500. Bounded TTL deduplicated."
         ),
         parameters={
             "type": "object",
@@ -2161,7 +2200,7 @@ def build_registry() -> ToolRegistry:
                 "pattern": {
                     "type": "string",
                     "default": "hammer",
-                    "description": "Candlestick pattern name (e.g. 'hammer', 'doji', 'bullish_engulfing')",
+                    "description": "Candlestick pattern name (e.g. 'hammer', 'dragonfly_doji', 'bullish_engulfing_pattern')",
                 },
             },
             "required": [],
@@ -2171,6 +2210,8 @@ def build_registry() -> ToolRegistry:
             if _bs.get_data_broker() and hasattr(_bs.get_data_broker(), "get_screener_candlestick")
             else {"status": "error", "error": "Data broker does not support candlestick screeners"}
         ),
+        is_read_only=True,
+        is_destructive=False,
     )
 
     reg.register(
@@ -2315,11 +2356,14 @@ def build_registry() -> ToolRegistry:
         from market.fyers_tbt_manager import fyers_tbt_manager
         from market.ws_subscription_manager import get_ws_subscription_manager
 
-        brk = _bs.get_data_broker()
+        try:
+            brk = _bs.get_data_broker()
+        except Exception:
+            brk = None
         cap = (
             brk.get_fyers_capability_status()
             if brk and hasattr(brk, "get_fyers_capability_status")
-            else {}
+            else {"status": "UNAVAILABLE", "authenticated": False}
         )
         return {
             "capabilities": cap,
@@ -2395,7 +2439,7 @@ def build_registry() -> ToolRegistry:
 
     reg.register(
         name="get_fyers_screener_config",
-        description="Inspect available FYERS Screeners API v3 screener_ids, universes, fields, and timeframes.",
+        description="Inspect available FYERS Screeners API v3 screener_ids, universes, expiries, fields, and timeframes.",
         parameters={
             "type": "object",
             "properties": {
@@ -2407,13 +2451,16 @@ def build_registry() -> ToolRegistry:
             if _bs.get_data_broker() and hasattr(_bs.get_data_broker(), "get_screener_config")
             else {"s": "error", "message": "Data broker does not support screener config"}
         ),
+        is_read_only=True,
+        is_destructive=False,
     )
 
     reg.register(
         name="fyers_standard_screener",
         description=(
-            "Run FYERS Oct-2026 Standard Screener (/api/v3/screeners/standard) across equities, "
-            "futures, or options universes using screener_ids from get_fyers_screener_config."
+            "Run FYERS Oct-2026 Standard Screener (/api/v3/screeners/standard) across equities (cs004=F&O), "
+            "futures (fw001/fw002), commodities (cw001), or options (ow001/ow002) using screener_ids and "
+            "expiry epochs from get_fyers_screener_config."
         ),
         parameters={
             "type": "object",
@@ -2427,11 +2474,15 @@ def build_registry() -> ToolRegistry:
                 "order_by": {"type": "string", "default": ""},
                 "order": {"type": "string", "default": ""},
                 "timeframe": {"type": "string", "default": ""},
+                "expiry": {
+                    "type": "integer",
+                    "description": "Optional expiry epoch from get_fyers_screener_config expiries map",
+                },
                 "option_type": {"type": "string", "default": ""},
             },
             "required": ["screener_id"],
         },
-        fn=lambda screener_id, universe="", fields="", order_by="", order="", timeframe="", option_type="": (
+        fn=lambda screener_id, universe="", fields="", order_by="", order="", timeframe="", expiry=None, option_type="": (
             _bs.get_data_broker().get_screener_standard(
                 screener_id=screener_id,
                 universe=universe,
@@ -2439,11 +2490,70 @@ def build_registry() -> ToolRegistry:
                 order_by=order_by,
                 order=order,
                 timeframe=timeframe,
+                expiry=expiry,
                 option_type=option_type,
             )
             if _bs.get_data_broker() and hasattr(_bs.get_data_broker(), "get_screener_standard")
             else {"s": "error", "message": "Data broker does not support standard screeners"}
         ),
+        is_read_only=True,
+        is_destructive=False,
+    )
+
+    def _get_fyers_focus_shortlist(
+        bucket: str = "intraday_movers", top_n: int = 25, force_refresh: bool = False
+    ) -> dict:
+        from market.fyers_screener_funnel import (
+            get_fyers_focus_targets,
+            get_fyers_screener_focus_snapshot,
+        )
+
+        snap = get_fyers_screener_focus_snapshot(force_refresh=force_refresh, include_eod=True)
+        selected = get_fyers_focus_targets(bucket, top_n=max(1, min(50, int(top_n))))
+        details = [snap.candidates[s].to_dict() for s in selected if s in snap.candidates]
+        return {
+            "provenance": snap.provenance,
+            "as_of": snap.as_of,
+            "bucket": bucket,
+            "count": len(selected),
+            "symbols": selected,
+            "details": details,
+            "bullish_count": snap.bullish_count,
+            "bearish_count": snap.bearish_count,
+        }
+
+    reg.register(
+        name="get_fyers_focus_shortlist",
+        description=(
+            "Return today's Fyers Screener v3 mission-curated F&O Focus Shortlist (~25-35 high-signal names) "
+            "instead of scanning all 218 F&O stocks. Buckets: intraday_movers, liquid_leaders, "
+            "derivatives_oi_leaders, coiling_near_pivot, options_hot_underlyings, commodity_movers, eod_swing_candidates."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "bucket": {
+                    "type": "string",
+                    "default": "intraday_movers",
+                    "enum": [
+                        "intraday_movers",
+                        "liquid_leaders",
+                        "opening_drive_candidates",
+                        "coiling_near_pivot",
+                        "neutral_range_candidates",
+                        "derivatives_oi_leaders",
+                        "options_hot_underlyings",
+                        "commodity_movers",
+                        "eod_swing_candidates",
+                    ],
+                },
+                "top_n": {"type": "integer", "default": 25},
+                "force_refresh": {"type": "boolean", "default": False},
+            },
+        },
+        fn=_get_fyers_focus_shortlist,
+        is_read_only=True,
+        is_destructive=False,
     )
 
     reg.register(
@@ -2629,13 +2739,13 @@ def build_registry() -> ToolRegistry:
                 "cvd": round(float(df["cvd"].iloc[-1]), 2),
                 "provenance": str(df["delta_provenance"].iloc[-1])
                 if "delta_provenance" in df.columns
-                else "REAL_TICK_CVD",
+                else "UNKNOWN_PROVENANCE",
             }
         if is_index_symbol(clean):
             from engine.index_flow_proxy import get_index_flow_proxy
 
             proxy = get_index_flow_proxy(clean, timeframe=timeframe)
-            return {"status": proxy.get("status", "UNAVAILABLE"), **proxy}
+            return {**proxy, "status": proxy.get("status", "UNAVAILABLE")}
         return {
             "status": "UNAVAILABLE",
             "symbol": clean,
@@ -2700,9 +2810,9 @@ def build_registry() -> ToolRegistry:
     )
 
     def _tool_analyze_game_theory_traps(symbol: str, direction: str = "BULLISH") -> dict:
-        df = _get_symbol_bars(symbol, interval="5m", days=5) or _get_symbol_bars(
-            symbol, interval="15m", days=10
-        )
+        df = _get_symbol_bars(symbol, interval="5m", days=5)
+        if df is None or (hasattr(df, "empty") and df.empty):
+            df = _get_symbol_bars(symbol, interval="15m", days=10)
         from engine.game_theory_trap import analyze_game_theory_traps
         from market.participant_oi import get_latest_participant_oi
 
@@ -2726,13 +2836,261 @@ def build_registry() -> ToolRegistry:
         fn=_tool_analyze_game_theory_traps,
     )
 
-    # ── Tag all registered tools as read-only + concurrency-safe ──
-    # Every tool in the base registry is a read/analyse tool — none place orders.
-    # Destructive tools (execute_trade) are added separately by the harness.
-    for tool in reg._tools.values():
-        tool["is_read_only"] = True
-        tool["is_concurrency_safe"] = True
-        tool["is_destructive"] = False
-        tool["permission"] = "auto"
+    def _safe_exec_broker():
+        try:
+            return _bs.get_execution_broker()
+        except Exception:
+            return None
+
+    def _get_fyers_smart_orders(
+        flowtype: Optional[list[int]] = None,
+        exchange: Optional[list[str]] = None,
+        search: str = "",
+        page_no: int = 1,
+        page_size: int = 25,
+    ) -> dict:
+        brk = _safe_exec_broker()
+        if not brk or not hasattr(brk, "get_smart_orders"):
+            return {
+                "status": "UNAVAILABLE",
+                "message": "Execution broker does not support smart orderbook lookup",
+                "orders": [],
+            }
+        flt: dict[str, Any] = {
+            "page_no": int(page_no),
+            "page_size": max(1, min(100, int(page_size))),
+        }
+        if flowtype:
+            flt["flowtype"] = [int(x) for x in flowtype]
+        if exchange:
+            flt["exchange"] = [str(x).upper() for x in exchange]
+        if search:
+            flt["search"] = str(search).strip()
+        return brk.get_smart_orders(filters=flt)
+
+    reg.register(
+        name="get_fyers_smart_orders",
+        description="Read-only audit of FYERS Smart Orderbook (Step, Limit, Peg, Trail, SIP orders) with optional filters.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "flowtype": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "3=Step, 4=Limit, 5=Peg, 6=Trail, 7=SIP",
+                },
+                "exchange": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "NSE, BSE, MCX",
+                },
+                "search": {"type": "string", "default": ""},
+                "page_no": {"type": "integer", "default": 1},
+                "page_size": {"type": "integer", "default": 25},
+            },
+        },
+        fn=_get_fyers_smart_orders,
+    )
+
+    def _get_fyers_gtt_orders() -> dict:
+        brk = _safe_exec_broker()
+        if brk and hasattr(brk, "get_gtt_orders"):
+            return {"status": "ok", "orders": brk.get_gtt_orders()}
+        return {
+            "status": "UNAVAILABLE",
+            "message": "Execution broker does not support GTT audit",
+            "orders": [],
+        }
+
+    reg.register(
+        name="get_fyers_gtt_orders",
+        description="Read-only audit of server-side GTT orders held on FYERS.",
+        parameters={"type": "object", "properties": {}},
+        fn=_get_fyers_gtt_orders,
+    )
+
+    def _get_fyers_smartexit_triggers() -> dict:
+        brk = _safe_exec_broker()
+        if brk and hasattr(brk, "get_smartexit_triggers"):
+            return {"status": "ok", "triggers": brk.get_smartexit_triggers()}
+        return {
+            "status": "UNAVAILABLE",
+            "message": "Execution broker does not support smart exit audit",
+            "triggers": [],
+        }
+
+    reg.register(
+        name="get_fyers_smartexit_triggers",
+        description="Read-only audit of active server-side FYERS Smart Exit triggers.",
+        parameters={"type": "object", "properties": {}},
+        fn=_get_fyers_smartexit_triggers,
+    )
+
+    def _get_deployment_qualification() -> dict:
+        from market.deployment_qualification import get_deployment_qualification_snapshot
+
+        return get_deployment_qualification_snapshot()
+
+    reg.register(
+        name="get_deployment_qualification",
+        description="Inspect runtime code provenance, policy version, and effective-dated broker/venue/order-type qualification matrix.",
+        parameters={"type": "object", "properties": {}},
+        fn=_get_deployment_qualification,
+    )
+
+    def _get_iv_surface_snapshot(symbol: str = "NIFTY", date_str: str = "") -> dict:
+        from engine.iv_surface import (
+            build_iv_surface_from_warehouse,
+            classify_vrp_strategy_envelope,
+        )
+
+        snap = build_iv_surface_from_warehouse(
+            symbol,
+            date_str=date_str or None,
+            persist=False,
+        )
+        env = classify_vrp_strategy_envelope(snap)
+        return {
+            "surface": snap.to_dict() if hasattr(snap, "to_dict") else snap,
+            "vrp_envelope": env,
+        }
+
+    reg.register(
+        name="get_iv_surface_snapshot",
+        description=(
+            "Build an honest as-of option IV surface & VRP strategy envelope from archived TickWarehouse "
+            "snapshots. Fails closed with UNAVAILABLE when empirical option-chain history is absent."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "default": "NIFTY"},
+                "date_str": {"type": "string", "description": "Optional YYYY-MM-DD partition"},
+            },
+        },
+        fn=_get_iv_surface_snapshot,
+    )
+
+    def _get_fno_desk_edge_brief(
+        symbols: Optional[list[str]] = None,
+        top_n: int = 10,
+        include_eod_screener: bool = False,
+    ) -> dict:
+        from engine.fno_edge_synthesis import synthesize_fno_desk_edge
+
+        return synthesize_fno_desk_edge(
+            symbols=symbols,
+            top_n=top_n,
+            include_eod_screener=include_eod_screener,
+        )
+
+    reg.register(
+        name="get_fno_desk_edge_brief",
+        description=(
+            "Synthesize causal multi-layer F&O desk confluence (Screener v3 + NFO 50-depth TBT / BFO L2 + "
+            "as-of IV/VRP envelope + effective-dated session & live VIX regime + active alerts) honoring FNO_ONLY."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbols": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional F&O root symbols (defaults to index options first, then Screener v3 leaders)",
+                },
+                "top_n": {"type": "integer", "default": 10},
+                "include_eod_screener": {"type": "boolean", "default": False},
+            },
+        },
+        fn=_get_fno_desk_edge_brief,
+    )
+
+    def _get_event_risk_shield(
+        symbols: Optional[list[str]] = None,
+        include_network_calendar: bool = False,
+    ) -> dict:
+        from engine.event_risk_shield import get_market_event_shield_overview
+
+        return get_market_event_shield_overview(
+            symbols=symbols,
+            include_network_calendar=include_network_calendar,
+        )
+
+    reg.register(
+        name="get_event_risk_shield",
+        description=(
+            "Evaluate free official-exchange risk gates Fyers API omits: NSE F&O ban/MWPL tier, "
+            "physical-delivery settlement quarantine, confirmed NSE events, RBI calendar, and Participant OI."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbols": {"type": "array", "items": {"type": "string"}},
+                "include_network_calendar": {"type": "boolean", "default": False},
+            },
+        },
+        fn=_get_event_risk_shield,
+    )
+
+    def _check_feed_watchdog(
+        instruments: Optional[list[str]] = None,
+        divergence_bps_threshold: float = 25.0,
+    ) -> dict:
+        from market.feed_watchdog import check_feed_watchdog
+
+        return check_feed_watchdog(
+            instruments=instruments,
+            divergence_bps_threshold=divergence_bps_threshold,
+        )
+
+    reg.register(
+        name="check_feed_watchdog",
+        description=(
+            "Compare primary data broker (Fyers) vs authenticated standby broker on exact instruments "
+            "for outage or divergence detection without averaging feeds or switching execution."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "instruments": {"type": "array", "items": {"type": "string"}},
+                "divergence_bps_threshold": {"type": "number", "default": 25.0},
+            },
+        },
+        fn=_check_feed_watchdog,
+    )
+
+    # ── Tag tools with explicit read-only vs mutating/notification permissions ──
+    # Pure analysis tools default to read-only + auto; stateful alert/Telegram
+    # dispatch tools require confirmation so MCP read-only boundaries hold.
+    _MUTATING_OR_DISPATCH_TOOLS = frozenset(
+        {
+            "set_price_alert",
+            "set_technical_alert",
+            "remove_alert",
+            "set_conditional_alert",
+            "evaluate_execution_gate",
+            "scan_and_alert_execution_candidates",
+        }
+    )
+    for name, tool in reg._tools.items():
+        if name in _MUTATING_OR_DISPATCH_TOOLS:
+            tool["is_read_only"] = False
+            tool["is_concurrency_safe"] = False
+            tool["is_destructive"] = False
+            tool["permission"] = "confirm"
+        else:
+            tool["is_read_only"] = True
+            tool["is_concurrency_safe"] = True
+            tool["is_destructive"] = False
+            tool["permission"] = "auto"
+
+    # Auto-discover drop-in Python skills (skills/*.py & ~/.trading_platform/skills/)
+    # after core permission tagging so external skills retain explicit safety flags.
+    try:
+        from engine.skill_loader import auto_register_skills
+
+        auto_register_skills(reg, skip_existing=True)
+    except Exception as exc_sk:
+        logger.debug(f"[ToolRegistry] External skill auto-registration skipped: {exc_sk}")
 
     return reg

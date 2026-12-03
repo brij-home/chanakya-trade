@@ -66,8 +66,8 @@ def test_drc_pillar_1_pre_t1_step_ladder_half_r():
 
 
 def test_drc_pillar_1_pre_t1_breakeven_lock():
-    """Verify that at +0.8R, stop-loss is ratcheted to Breakeven (+0.2% buffer), eliminating 100% downside."""
-    # Entry = 100.0, SL = 85.0 (Risk = 15.0 pts, 0.8R = +12.0 pts at 112.0, below T0.5 default 116.0)
+    """Verify that option breakeven lock waits until +1.15R and locks Cost-Aware BE (covering Apr-2026 fees)."""
+    # Entry = 100.0, SL = 85.0 (Risk = 15.0 pts; +0.867R = 113.0 must NOT choke to BE; +1.2R = 118.0 locks Cost-BE)
     alert = AutoAlert(
         alert_id="test-drc-002",
         alert_type="OPTIONS_MOMENTUM",
@@ -93,20 +93,23 @@ def test_drc_pillar_1_pre_t1_breakeven_lock():
         },
     )
 
-    # At LTP = 113.0: PnL = +13.0 pts. R-multiple = 13 / 15 = +0.867R (>= 0.8R, < 1.5R)
-    res = evaluate_alert_targets_and_trailing(alert, current_ltp=113.0)
+    # At LTP = 113.0 (+0.867R): option runner MUST NOT be choked to breakeven yet
+    res_early = evaluate_alert_targets_and_trailing(alert, current_ltp=113.0)
+    assert res_early is None or res_early.new_milestone is None
+
+    # At LTP = 118.0 (+1.20R >= +1.15R): locks Cost-Aware Breakeven above 100.20 (Apr-2026 statutory charges + slip)
+    res = evaluate_alert_targets_and_trailing(alert, current_ltp=118.0)
     assert res is not None
     assert res.new_milestone in ("BREAKEVEN_LOCKED", "T0_5_ACHIEVED")
     assert res.should_trail is True
     assert res.is_risk_compression is True
-    # Breakeven stop = Entry * 1.002 = 100.20
-    assert res.recommended_stop == 100.20
+    assert res.recommended_stop > 100.20
     assert res.risk_reduction_pct == 100.0
     assert "BREAKEVEN" in res.trailing_rationale
 
 
 def test_drc_pillar_1_t0_5_scale_hit_also_compresses_risk():
-    """Verify that when structural T0.5 target is reached, it also acts as a 100% risk compression event."""
+    """Verify that option T0.5 (+1.15R) acts as a 100% Cost-Aware BE compression event."""
     alert = AutoAlert(
         alert_id="test-drc-002b",
         alert_type="OPTIONS_MOMENTUM",
@@ -130,14 +133,14 @@ def test_drc_pillar_1_t0_5_scale_hit_also_compresses_risk():
         },
     )
 
-    # At LTP = 117.0: Crosses T0.5 default level (116.0)
-    res = evaluate_alert_targets_and_trailing(alert, current_ltp=117.0)
+    # At LTP = 123.5 (+1.175R >= +1.15R T0.5 threshold)
+    res = evaluate_alert_targets_and_trailing(alert, current_ltp=123.5)
     assert res is not None
     assert res.new_milestone == "T0_5_ACHIEVED"
     assert res.should_trail is True
     assert res.is_risk_compression is True
     assert res.risk_reduction_pct == 100.0
-    assert res.recommended_stop == 100.20
+    assert res.recommended_stop > 100.20
 
 
 def test_drc_pillar_2_smc_post_sweep_trailing():

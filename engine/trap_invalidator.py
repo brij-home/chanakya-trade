@@ -51,10 +51,11 @@ class TrapAuditResult:
     trap_type: str  # "CLEAN" | "VOLUME_EXHAUSTION_BREAKOUT" | "SWING_FAILURE_WICK" | "OI_PINNING_WALL" | "RESISTANCE_COLLISION"
     severity: str  # "NONE" | "LOW" | "MODERATE" | "HIGH" | "CRITICAL_INVALIDATION"
     falsification_evidence: str
-    recommended_action: str  # "PROCEED" | "DEMOTE_TO_LIMIT_RETEST" | "TIGHTEN_SL" | "HARD_VETO"
+    recommended_action: str  # "PROCEED" | "DEMOTE_TO_LIMIT_RETEST" | "HOLD_OR_RESIZE" | "HARD_VETO"
     headroom_pts: float
     headroom_r: float
     flags: list[str] = field(default_factory=list)
+    headroom_source: str = "UNAVAILABLE_NO_BARRIER"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +68,7 @@ class TrapAuditResult:
             "recommended_action": self.recommended_action,
             "headroom_pts": round(self.headroom_pts, 2),
             "headroom_r": round(self.headroom_r, 2),
+            "headroom_source": self.headroom_source,
             "flags": self.flags,
         }
 
@@ -87,7 +89,22 @@ def audit_trade_for_traps(
     Performs adversarial multi-factor trap audit on a candidate trade setup.
     """
     clean_sym = symbol.upper().replace("NSE:", "").replace("BSE:", "").replace(".NS", "").strip()
-    is_long = direction.upper() in ("LONG", "BULLISH", "BUY", "CE")
+    dir_upper = str(direction or "").upper().strip()
+    if dir_upper in ("NEUTRAL", "IRON_CONDOR", "RANGE", "SIDEWAYS"):
+        return TrapAuditResult(
+            symbol=clean_sym,
+            is_trap=False,
+            trap_score=0,
+            trap_type="CLEAN",
+            severity="NONE",
+            falsification_evidence="Neutral defined-risk spread exempt from directional breakout traps.",
+            recommended_action="PROCEED",
+            headroom_pts=0.0,
+            headroom_r=0.0,
+            flags=["NEUTRAL_SPREAD_EXEMPT"],
+            headroom_source="EXEMPT_NEUTRAL_SPREAD",
+        )
+    is_long = dir_upper in ("LONG", "BULLISH", "BUY", "CE")
     initial_risk = max(0.5, abs(entry_price - stop_loss))
 
     trap_score = 0
@@ -97,9 +114,11 @@ def audit_trade_for_traps(
     severity = "NONE"
     action = "PROCEED"
 
-    # Default headroom is the distance to Target 1
-    headroom_pts = abs(target_1 - entry_price) if target_1 > 0 else (initial_risk * 2.0)
-    headroom_r = headroom_pts / initial_risk
+    # Default headroom is None/unmeasured unless an observed structural barrier is identified;
+    # never pretend target_1 or a 2R fallback is observed barrier headroom.
+    headroom_pts = 0.0
+    headroom_r = 0.0
+    headroom_measured = False
 
     # ── 1. Check Volume Exhaustion Breakout (Dry Breakout Trap) ───────
     if df_bars is not None and len(df_bars) >= 20:
@@ -112,10 +131,44 @@ def audit_trade_for_traps(
         vols = df_bars[col_v].astype(float).values
         avg_vol_20 = float(np.mean(vols[-20:-1])) if len(vols) > 20 else float(np.mean(vols))
         curr_vol = float(vols[-1])
-        rvol = (curr_vol / avg_vol_20) if (avg_vol_20 > 0 and curr_vol > 0) else None
+
+        # Normalize partial forming bar volume by elapsed fraction of bar duration
+        effective_curr_vol = curr_vol
+        bar_incomplete_early = False
+        try:
+            idx = df_bars.index
+            if len(idx) >= 2 and isinstance(idx, pd.DatetimeIndex):
+                t_last = idx[-1].to_pydatetime()
+                t_prev = idx[-2].to_pydatetime()
+                bar_sec = max(60.0, float((t_last - t_prev).total_seconds()))
+                if bar_sec <= 900.0:
+                    from datetime import datetime
+                    from config.constants import IST
+
+                    now_ref = datetime.now(IST)
+                    t_last_ist = (
+                        t_last.replace(tzinfo=IST)
+                        if t_last.tzinfo is None
+                        else t_last.astimezone(IST)
+                    )
+                    elapsed_sec = (now_ref - t_last_ist).total_seconds()
+                    if 0.0 <= elapsed_sec < bar_sec:
+                        if elapsed_sec < 45.0:
+                            bar_incomplete_early = True
+                        else:
+                            frac = max(0.25, min(1.0, elapsed_sec / bar_sec))
+                            effective_curr_vol = curr_vol / frac
+        except Exception as e_suppressed:
+            logger.debug(f"[trap_invalidator] Non-fatal exception suppressed: {e_suppressed}")
+
+        rvol = (
+            (effective_curr_vol / avg_vol_20)
+            if (avg_vol_20 > 0 and effective_curr_vol > 0)
+            else None
+        )
 
         # If breakout setup attempted on genuinely low positive volume (RVOL < 0.85x)
-        if rvol is not None and rvol < 0.85:
+        if not bar_incomplete_early and rvol is not None and rvol < 0.85:
             trap_score += 35
             flags.append("DRY_VOLUME_BREAKOUT")
             evidence_points.append(
@@ -215,6 +268,7 @@ def audit_trade_for_traps(
         if closest_barrier_name and min_dist < float("inf"):
             headroom_pts = min_dist
             headroom_r = round(headroom_pts / initial_risk, 2)
+            headroom_measured = True
 
             # If headroom is less than 0.5R, trade collides directly into resistance
             if headroom_r < 0.50:
@@ -224,7 +278,9 @@ def audit_trade_for_traps(
                     f"Structural wall collision: {closest_barrier_name} rests only {headroom_pts:.1f} pts away "
                     f"({headroom_r:.2f}R headroom vs 0.50R required). Insufficient runway before resistance."
                 )
-                primary_trap_type = "RESISTANCE_COLLISION"
+                # Preserve an independent SWING_FAILURE_WICK primary veto so downstream collision exceptions cannot waive it.
+                if primary_trap_type != "SWING_FAILURE_WICK":
+                    primary_trap_type = "RESISTANCE_COLLISION"
                 severity = "CRITICAL_INVALIDATION"
                 action = "HARD_VETO"
             elif headroom_r < 1.0:
@@ -234,7 +290,7 @@ def audit_trade_for_traps(
                     f"Tight headroom: {closest_barrier_name} is situated {headroom_pts:.1f} pts away ({headroom_r:.2f}R)."
                 )
                 if action == "PROCEED":
-                    action = "TIGHTEN_SL"
+                    action = "HOLD_OR_RESIZE"
                     severity = "MODERATE"
 
     # ── 4. Check Delta-Neutral OI Pinning Wall Trap ───────────────────
@@ -323,4 +379,5 @@ def audit_trade_for_traps(
         headroom_pts=headroom_pts,
         headroom_r=headroom_r,
         flags=flags,
+        headroom_source="OBSERVED_BARRIER" if headroom_measured else "UNAVAILABLE_NO_BARRIER",
     )

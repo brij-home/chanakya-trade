@@ -210,6 +210,8 @@ async def get_market_regime():
                 "classified_at": gov.classified_at,
                 "data_status": gov.data_status,
                 "unavailable_reasons": gov.unavailable_reasons,
+                "regime_posteriors": getattr(gov, "regime_posteriors", {}),
+                "regime_confidence": getattr(gov, "regime_confidence", None),
             }
         except Exception as e_suppressed:
             logger.debug(
@@ -744,14 +746,15 @@ async def get_fyers_trades_endpoint():
 async def get_fyers_screener_endpoint(
     screener_id: Optional[str] = None, screener: Optional[str] = None
 ):
-    """Query Fyers native server-side screener (e.g. cs004 for F&O stocks)."""
+    """Query Fyers native server-side technical screener (e.g. macd_crossed_above_signal_line)."""
     from brokers.session import get_data_broker
 
     brk = get_data_broker()
-    eff_screener = screener or screener_id or "cs004"
+    eff_screener = screener or screener_id or "macd_crossed_above_signal_line"
     if brk and hasattr(brk, "get_screener_technical"):
         data = await asyncio.to_thread(brk.get_screener_technical, eff_screener)
-        return {"status": "ok", "data": data, "s": "ok"}
+        ok = not isinstance(data, dict) or data.get("s", "ok") == "ok"
+        return {"status": "ok" if ok else "error", "data": data, "s": "ok" if ok else "error"}
     return {"status": "error", "error": "Data broker does not support Fyers screeners"}
 
 
@@ -824,8 +827,9 @@ async def get_fyers_candlestick_screener_endpoint(pattern: Optional[str] = "hamm
     if brk and hasattr(brk, "get_screener_candlestick"):
         data = await asyncio.to_thread(brk.get_screener_candlestick, eff_pattern)
         if isinstance(data, dict):
-            return {**data, "status": "ok", "s": data.get("s", "ok")}
-        return {"status": "ok", "data": data, "s": "ok"}
+            s_val = data.get("s", "ok")
+            return {"status": "ok" if s_val == "ok" else "error", "s": s_val, "data": data}
+        return {"status": "ok", "s": "ok", "data": data}
     return {"status": "error", "error": "Data broker does not support candlestick screeners"}
 
 
@@ -837,7 +841,9 @@ async def get_fyers_sector_heatmap_endpoint():
     brk = get_data_broker()
     if brk and hasattr(brk, "get_sector_heatmap"):
         heatmap = await asyncio.to_thread(brk.get_sector_heatmap)
-        return heatmap
+        if heatmap is not None:
+            return heatmap
+    return {"status": "unavailable", "error": "Data broker does not support sector heatmap"}
 
 
 @router.post("/api/fyers/positions/attach-legs", tags=["Fyers Advanced"])
@@ -1015,6 +1021,14 @@ async def get_fyers_standard_screener_endpoint(
 ):
     """Run a FYERS Oct-2026 Standard Screener query (/api/v3/screeners/standard)."""
     from brokers.session import get_data_broker
+    from config.discovery_policy import get_discovery_policy
+
+    policy = get_discovery_policy()
+    if policy.fno_only and str(universe or "").lower().startswith("cw"):
+        return {
+            "status": "error",
+            "error": "Commodity universe blocked under strict FNO_ONLY discovery policy",
+        }
 
     brk = get_data_broker()
     if brk and hasattr(brk, "get_screener_standard"):
@@ -1031,6 +1045,27 @@ async def get_fyers_standard_screener_endpoint(
         )
         return {"status": "ok" if data.get("s") == "ok" else "error", "data": data}
     return {"status": "error", "error": "Data broker does not support Fyers standard screeners"}
+
+
+@router.get("/api/fyers/screeners/focus", tags=["Fyers Advanced"])
+async def get_fyers_screener_focus_endpoint(
+    force_refresh: bool = False,
+    top_n: int = 120,
+    bucket: Optional[str] = None,
+):
+    """Return the mission-partitioned Fyers Screener v3 Focus Shortlist & live telemetry."""
+    from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
+
+    snap = await asyncio.to_thread(
+        get_fyers_screener_focus_snapshot,
+        force_refresh=force_refresh,
+        include_eod=True,
+    )
+    payload = snap.to_dict(top_candidates=max(5, min(200, int(top_n))), bucket=bucket)
+    return {
+        "status": "ok" if snap.provenance != "UNAVAILABLE" else "unavailable",
+        "data": payload,
+    }
 
 
 @router.get("/api/fyers/expired-contracts", tags=["Fyers Advanced", "F&O Research"])
@@ -1586,22 +1621,33 @@ async def get_volatility_skew_endpoint(symbol: str, expiry: Optional[str] = None
 @router.post("/api/risk/position-size/episodic-kelly", tags=["Risk & Governance", "Capital Sizing"])
 async def post_episodic_kelly_position_size_endpoint(req: dict[str, Any]):
     """
-    Computes Quarter-Kelly optimal position sizing grounded in Episodic Memory empirical win rates.
+    Computes research Quarter-Kelly position sizing grounded in Episodic Memory empirical outcomes
+    using explicit caller inputs without fabricating missing capital/price/stop inputs.
     """
+    from fastapi import HTTPException
     from engine.position_sizer import calculate_episodic_kelly_position_size
 
-    symbol = str(req.get("symbol", "NIFTY"))
-    direction = str(req.get("direction", "BULLISH"))
-    entry_price = float(req.get("entry_price", 0.0) or 100.0)
-    stop_loss = float(req.get("stop_loss", 0.0) or (entry_price * 0.98))
-    target_price = float(req.get("target_price", 0.0)) if req.get("target_price") else None
-    capital = float(req.get("capital", 100000.0) or 100000.0)
-    day_archetype = str(req.get("day_archetype", "NORMAL_DAY"))
-    vix_regime = str(req.get("vix_regime", "NORMAL_IV"))
-    vpin_regime = str(req.get("vpin_regime", "LOW_TOXICITY"))
-    max_risk_pct = float(req.get("max_risk_pct", 1.5) or 1.5)
+    symbol = str(req.get("symbol") or "").strip()
+    if (
+        not symbol
+        or req.get("entry_price") is None
+        or req.get("stop_loss") is None
+        or req.get("capital") is None
+    ):
+        raise HTTPException(
+            status_code=400, detail="symbol, entry_price, stop_loss, and capital are required"
+        )
+    direction = str(req.get("direction") or "BULLISH")
+    entry_price = float(req["entry_price"])
+    stop_loss = float(req["stop_loss"])
+    target_price = float(req["target_price"]) if req.get("target_price") is not None else None
+    capital = float(req["capital"])
+    day_archetype = str(req.get("day_archetype") or "NORMAL_DAY")
+    vix_regime = str(req.get("vix_regime") or "NORMAL_IV")
+    vpin_regime = str(req.get("vpin_regime") or "LOW_TOXICITY")
+    max_risk_pct = float(req["max_risk_pct"]) if req.get("max_risk_pct") is not None else 1.5
     is_fno = bool(req.get("is_fno", False))
-    alert_type = str(req.get("alert_type", "MOMENTUM"))
+    alert_type = str(req.get("alert_type") or "MOMENTUM")
 
     res = await asyncio.to_thread(
         calculate_episodic_kelly_position_size,
@@ -2054,8 +2100,10 @@ async def get_depth_radar_endpoint(
     Includes OBI, micro-price skew, spread friction, depth notional (₹ Cr),
     resting walls, and actionable decision blueprints.
     """
+    from config.discovery_policy import get_discovery_policy
     from market.universe_depth_radar import get_universe_depth_radar
 
+    policy = get_discovery_policy()
     rows = await asyncio.to_thread(
         get_universe_depth_radar,
         segment=segment or "ALL",
@@ -2066,6 +2114,8 @@ async def get_depth_radar_endpoint(
     return {
         "status": "ok",
         "segment": segment,
+        "discovery_profile": policy.profile,
+        "fno_only": policy.fno_only,
         "count": len(rows),
         "data": rows,
     }
@@ -2117,3 +2167,92 @@ async def get_smt_benchmark_endpoint(
         "status": "ok",
         "data": benchmark.to_dict(),
     }
+
+
+@router.get("/api/fyers/smart-orders", tags=["Fyers Advanced", "Audit & Accounting"])
+async def get_fyers_smart_orders_endpoint(
+    search: str = "",
+    page_no: int = 1,
+    page_size: int = 25,
+):
+    """Read-only audit of Fyers Smart Orderbook (Step, Limit, Peg, Trail, SIP)."""
+    from brokers.session import get_execution_broker
+
+    try:
+        brk = get_execution_broker()
+    except Exception as exc:
+        return {
+            "status": "UNAVAILABLE",
+            "message": str(exc),
+            "orders": [],
+        }
+    if brk and hasattr(brk, "get_smart_orders"):
+        flt: dict[str, Any] = {"page_no": page_no, "page_size": max(1, min(100, page_size))}
+        if search.strip():
+            flt["search"] = search.strip()
+        return await asyncio.to_thread(brk.get_smart_orders, filters=flt)
+    return {
+        "status": "UNAVAILABLE",
+        "message": "Execution broker does not support smart orderbook lookup",
+        "orders": [],
+    }
+
+
+@router.get("/api/fyers/qualification", tags=["Fyers Advanced", "Safety"])
+async def get_fyers_qualification_endpoint():
+    """Return runtime code provenance and effective-dated broker/venue qualification matrix."""
+    from market.deployment_qualification import get_deployment_qualification_snapshot
+
+    snap = await asyncio.to_thread(get_deployment_qualification_snapshot)
+    return {"status": "ok", "data": snap}
+
+
+@router.get("/api/fyers/edge-brief", tags=["Fyers Advanced", "Market Intelligence"])
+async def get_fyers_edge_brief_endpoint(
+    symbols: Optional[str] = None,
+    top_n: int = 10,
+    include_eod: bool = False,
+):
+    """Causal multi-layer F&O desk confluence brief (Screener v3 + TBT/L2 + IV/VRP + Regime)."""
+    from engine.fno_edge_synthesis import synthesize_fno_desk_edge
+
+    sym_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    brief = await asyncio.to_thread(
+        synthesize_fno_desk_edge,
+        symbols=sym_list,
+        top_n=max(1, min(30, top_n)),
+        include_eod_screener=include_eod,
+    )
+    return brief
+
+
+@router.get("/api/market/event-shield", tags=["Market Data", "Safety"])
+async def get_market_event_shield_endpoint(
+    symbols: Optional[str] = None,
+    include_network: bool = False,
+):
+    """Official-exchange & regulatory risk shield (NSE F&O ban/MWPL, quarantine, Participant OI, RBI/NSE)."""
+    from engine.event_risk_shield import get_market_event_shield_overview
+
+    sym_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    return await asyncio.to_thread(
+        get_market_event_shield_overview,
+        symbols=sym_list,
+        include_network_calendar=include_network,
+    )
+
+
+@router.get("/api/market/feed-watchdog", tags=["Market Data", "Broker Diagnostics"])
+async def get_feed_watchdog_endpoint(
+    instruments: Optional[str] = None,
+    divergence_bps: float = 25.0,
+):
+    """Cross-feed outage & reference-price divergence watchdog (never averages or switches execution)."""
+    from market.feed_watchdog import check_feed_watchdog
+
+    inst_list = [s.strip() for s in instruments.split(",") if s.strip()] if instruments else None
+    return await asyncio.to_thread(
+        check_feed_watchdog,
+        instruments=inst_list,
+        divergence_bps_threshold=divergence_bps,
+    )

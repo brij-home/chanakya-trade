@@ -205,18 +205,53 @@ def coordinate_fractal_entry(
     prev_h = float(prev_bar[h_col])
     prev_l = float(prev_bar[l_col])
 
+    # Hydrate read-only front-month Futures flow for zero-volume spot indices (RAM only, zero fake volumes)
+    if v_col not in df_ltf.columns or float(df_ltf[v_col].astype(float).sum()) <= 0:
+        try:
+            from engine.option_resolver import is_index_symbol
+            from engine.index_flow_proxy import resolve_index_flow_dataframe
+
+            if is_index_symbol(symbol):
+                inferred_tf = "1m"
+                try:
+                    if hasattr(df_ltf.index, "to_series") and len(df_ltf) >= 2:
+                        dt_s = df_ltf.index.to_series().diff().dropna().dt.total_seconds().median()
+                        if dt_s and float(dt_s) >= 240.0:
+                            inferred_tf = "5m"
+                except Exception:
+                    inferred_tf = "5m"
+                aug_df, flow_prov, _ = resolve_index_flow_dataframe(
+                    symbol, df_ltf, timeframe=inferred_tf, allow_rest_futures=False
+                )
+                if (
+                    aug_df is not None
+                    and not getattr(aug_df, "empty", True)
+                    and "volume" in aug_df.columns
+                    and float(aug_df["volume"].astype(float).dropna().sum()) > 0
+                ):
+                    df_ltf = aug_df
+                    v_col = "volume"
+        except Exception as e_suppressed:
+            logger.debug(
+                f"[fractal_entry_coordinator] Non-fatal exception suppressed: {e_suppressed}"
+            )
+
     # Volume check on last bar (fail-closed: never fabricate synthetic 1000.0 volume)
-    has_real_volume = v_col in df_ltf.columns and float(df_ltf[v_col].astype(float).sum()) > 0
+    has_real_volume = (
+        v_col in df_ltf.columns and float(df_ltf[v_col].astype(float).dropna().sum()) > 0
+    )
     if has_real_volume:
-        v_series = df_ltf[v_col].astype(float)
+        v_series = df_ltf[v_col].astype(float).dropna()
         prior_v = v_series.iloc[:-1] if len(v_series) > 1 else v_series
         avg_vol = (
             float(prior_v.rolling(20, min_periods=2).mean().iloc[-1])
             if len(prior_v) >= 2
-            else float(prior_v.mean())
+            else (float(prior_v.mean()) if len(prior_v) >= 1 else 0.0)
         )
-        last_vol = float(v_series.iloc[-1])
-        rvol = (last_vol / avg_vol) if avg_vol > 0 else 0.0
+        last_vol = (
+            float(df_ltf[v_col].astype(float).iloc[-1]) if pd.notna(df_ltf[v_col].iloc[-1]) else 0.0
+        )
+        rvol = (last_vol / avg_vol) if (avg_vol > 0 and last_vol > 0) else 0.0
     else:
         rvol = 0.0
 

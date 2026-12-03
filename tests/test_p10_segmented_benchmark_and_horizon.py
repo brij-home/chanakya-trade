@@ -32,7 +32,8 @@ def _make_trend_pullback_bars(n: int = 160, base: float = 25000.0, seed: int = 1
 
 
 def test_p10_multi_profile_tournament_supports_all_12_families():
-    assert len(DETECTOR_FAMILIES) == 12
+    assert len(DETECTOR_FAMILIES) == 13
+    assert "GAME_THEORY_TRAP_FADE" in DETECTOR_FAMILIES
     bars_map = {
         "NIFTY": _make_trend_pullback_bars(n=150, base=25000.0, seed=11),
         "RELIANCE": _make_trend_pullback_bars(n=150, base=1350.0, seed=22),

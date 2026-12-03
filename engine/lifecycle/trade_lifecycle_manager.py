@@ -407,7 +407,8 @@ class TradeLifecycleManager:
         and registers the outcome with the pattern learning engine.
         """
         alert.updated_at = now_str
-        alert.triggered_at = now_str
+        if not getattr(alert, "triggered_at", None):
+            alert.triggered_at = now_str
         alert.current_ltp = cur_quote_ltp
         alert.ltp = cur_quote_ltp
         alert.should_trail = eval_res.should_trail
@@ -427,12 +428,26 @@ class TradeLifecycleManager:
                 "BREAKEVEN_LOCKED",
                 "DEAD_MONEY_BREAKEVEN",
             ):
-                opt_prem = getattr(alert, "option_premium", None)
-                ref_entry = float(
-                    opt_prem
-                    if (is_alert_option_premium_level(alert) and opt_prem is not None)
-                    else (alert.trigger_level or getattr(alert, "entry_price", None) or 0.0)
-                )
+                if is_alert_option_premium_level(alert):
+                    # Option breakeven floor MUST anchor to immutable entry premium,
+                    # NEVER mutable alert.option_premium (which tracks live LTP on every tick).
+                    plan_d = getattr(alert, "actionable_plan", None) or {}
+                    opt_plan_d = plan_d.get("option_plan") if isinstance(plan_d, dict) else None
+                    opt_plan_entry = (
+                        opt_plan_d.get("entry_premium") if isinstance(opt_plan_d, dict) else None
+                    )
+                    ref_entry = float(
+                        getattr(alert, "initial_entry_premium", None)
+                        or opt_plan_entry
+                        or alert.trigger_level
+                        or getattr(alert, "entry_price", None)
+                        or getattr(alert, "option_premium", None)
+                        or 0.0
+                    )
+                else:
+                    ref_entry = float(
+                        alert.trigger_level or getattr(alert, "entry_price", None) or 0.0
+                    )
                 if ref_entry > 0:
                     dir_str = str(getattr(alert, "direction", "BULLISH")).upper()
                     if dir_str == "BEARISH" and not is_alert_option_premium_level(alert):

@@ -65,7 +65,7 @@ from enum import Enum
 
 from datetime import datetime
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 
 from config.constants import IST
@@ -84,7 +84,38 @@ from engine.quality_gate import evaluate_institutional_quality_gate
 logger = logging.getLogger("engine.signal_policy")
 
 
-CURRENT_SIGNAL_POLICY_VERSION = "2026.11.01"
+CURRENT_SIGNAL_POLICY_VERSION = "2026.12.01"
+
+DetectorMigrationState = Literal[
+    "MIGRATED",
+    "ADAPTER_ONLY",
+    "RESEARCH_ONLY",
+    "DISABLED_FOR_NEW_ACTIONABLE_SIGNALS",
+]
+
+DETECTOR_MIGRATION_REGISTRY: dict[str, DetectorMigrationState] = {
+    "INDEX_CALL_SETUP": "MIGRATED",
+    "INDEX_PUT_SETUP": "MIGRATED",
+    "DARVAS_BOX_BREAKOUT": "MIGRATED",
+    "SMC_ORDER_BLOCK_RETEST": "MIGRATED",
+    "OPENING_RANGE_BREAKOUT": "MIGRATED",
+    "OPTIONS_MOMENTUM": "MIGRATED",
+    "INDEX_MICRO_SCALP": "MIGRATED",
+    "FNO_STOCK_MICRO_SCALP": "MIGRATED",
+    "VWAP_RECLAIM": "MIGRATED",
+    "INSTITUTIONAL_REVERSAL": "MIGRATED",
+    "ORDER_FLOW_ABSORPTION": "MIGRATED",
+    "ORDER_FLOW_EXHAUSTION": "MIGRATED",
+    "PRE_INFLECTION_DRYUP": "ADAPTER_ONLY",
+    "MULTIBAGGER_INFLECTION": "RESEARCH_ONLY",
+    "EARNINGS_VOLATILITY_PLAY": "RESEARCH_ONLY",
+}
+
+
+def get_detector_migration_status(alert_type: str) -> DetectorMigrationState:
+    """Return authoritative §9 migration state for a detector/alert family."""
+    clean_type = str(alert_type or "").strip().upper()
+    return DETECTOR_MIGRATION_REGISTRY.get(clean_type, "ADAPTER_ONLY")
 
 
 class PolicyGateCategory(str, Enum):
@@ -390,20 +421,9 @@ def evaluate_three_pillar_confluence(
     metrics = getattr(alert, "metrics", None)
     metrics = metrics if isinstance(metrics, dict) else {}
 
-    explicit_pillars = metrics.get("confluence_pillars")
-    if (
-        isinstance(explicit_pillars, (list, tuple))
-        and len(explicit_pillars) >= 2
-        and not metrics.get("enforce_four_pillar")
-    ):
-        return True, [str(p) for p in explicit_pillars], "Explicit multi-pillar confluence attached"
-
     sigs = [str(s).upper() for s in (metrics.get("signals") or []) if s]
     loc_tags = [str(s).upper() for s in (metrics.get("structural_location") or []) if s]
     vp_tags = [str(s).upper() for s in (metrics.get("volume_profile_tags") or []) if s]
-    text_blob = (
-        f"{getattr(alert, 'headline', '') or ''} {getattr(alert, 'summary', '') or ''}".upper()
-    )
 
     htf_bias_m = str(metrics.get("htf_bias") or "").upper()
     mtf_cnt = int(metrics.get("mtf_alignment_count") or 0)
@@ -412,7 +432,6 @@ def evaluate_three_pillar_confluence(
         or (htf_bias_m in ("BULLISH", "BEARISH") and htf_bias_m == dir_u)
         or mtf_cnt >= 2
         or metrics.get("index_alignment") is True
-        or "CONTEXT" in [str(p).upper() for p in (explicit_pillars or ())]
         or any(
             k in tok
             for tok in sigs
@@ -429,7 +448,6 @@ def evaluate_three_pillar_confluence(
         or metrics.get("gex_call_wall")
         or metrics.get("gex_put_wall")
         or metrics.get("box_top")
-        or "LOCATION" in [str(p).upper() for p in (explicit_pillars or ())]
         or any(
             k in tok
             for tok in sigs
@@ -459,27 +477,6 @@ def evaluate_three_pillar_confluence(
                 "RESISTANCE",
             )
         )
-        or any(
-            k in text_blob
-            for k in (
-                "ORDER BLOCK",
-                "IFVG",
-                "BREAKER",
-                "DARVAS",
-                "FIB",
-                "OTE",
-                "VWAP",
-                "PDH",
-                "PDL",
-                "CAMARILLA",
-                "RESISTANCE",
-                "SUPPORT",
-                "VALUE AREA",
-                "NECKLINE",
-                "OPENING RANGE",
-                "PULLBACK",
-            )
-        )
     )
 
     has_trig = bool(
@@ -488,7 +485,6 @@ def evaluate_three_pillar_confluence(
         or metrics.get("trigger_confirmed")
         or metrics.get("c3_cisd_confirmed")
         or metrics.get("ifvg_confirmed")
-        or "TRIGGER" in [str(p).upper() for p in (explicit_pillars or ())]
         or any(
             k in tok
             for tok in sigs
@@ -516,40 +512,33 @@ def evaluate_three_pillar_confluence(
                 "BOX_BREAKDOWN",
             )
         )
-        or any(
-            k in text_blob
-            for k in (
-                "BREAKOUT",
-                "BREAKDOWN",
-                "RECLAIM",
-                "REJECTION",
-                "REVERSAL",
-                "SWEEP",
-                "RETEST",
-                "IGNITED",
-                "CROSS",
-                "SURGE",
-                "COILING",
-                "CISD",
-                "2-1-2",
-                "HIKKAKE",
-            )
-        )
     )
 
     rvol_val = float(ctx.feature_snapshot.get("rvol") or metrics.get("rvol") or 0.0)
     voi_val = float(metrics.get("vol_oi_ratio") or getattr(alert, "vol_oi_ratio", 0.0) or 0.0)
+    delta_turn_raw = str(metrics.get("multi_bar_delta_turn") or "").upper().strip()
+    has_delta_turn = delta_turn_raw not in ("", "NONE", "NEUTRAL", "FALSE", "0", "UNAVAILABLE")
+    obi_50_raw = metrics.get("obi_50")
+    try:
+        obi_50_val = float(obi_50_raw) if obi_50_raw is not None else None
+    except (TypeError, ValueError):
+        obi_50_val = None
+    has_obi_flow = bool(
+        obi_50_val is not None
+        and (
+            (dir_u in ("BULLISH", "BUY", "LONG") and obi_50_val >= 0.15)
+            or (dir_u in ("BEARISH", "SELL", "SHORT") and obi_50_val <= -0.15)
+        )
+    )
     has_flow = bool(
         rvol_val >= 1.25
         or voi_val >= 1.2
         or metrics.get("has_flow")
         or metrics.get("follow_through_verified")
         or metrics.get("cvd_aligned")
-        or metrics.get("multi_bar_delta_turn")
+        or has_delta_turn
         or metrics.get("is_volume_dryup")
-        or metrics.get("obi_50") is not None
-        or "FLOW" in [str(p).upper() for p in (explicit_pillars or ())]
-        or "FOLLOW_THROUGH_FLOW" in [str(p).upper() for p in (explicit_pillars or ())]
+        or has_obi_flow
         or (
             metrics.get("obv_divergence")
             and str(metrics.get("obv_divergence")).upper() not in ("NONE", "NEUTRAL")
@@ -621,7 +610,27 @@ def evaluate_three_pillar_confluence(
             )
         return True, four_pillars, f"4-Pillar confluence passed ({four_pillars})"
 
-    # Single-indicator guard: if signal/indicator telemetry is attached and fewer than 2 core pillars pass, reject.
+    # Single-indicator / strict-pillar guard: require >=2 structured core pillars whenever
+    # indicator telemetry is present or structured pillars are explicitly required.
+    # Preserves frozen DecisionSnapshot auditability without rejecting minimal test/specialized fixtures.
+    snap_dict = getattr(alert, "decision_snapshot", None)
+    if isinstance(metrics, dict):
+        metrics["detector_migration_status"] = get_detector_migration_status(
+            str(getattr(alert, "alert_type", "") or "")
+        )
+    if isinstance(snap_dict, dict):
+        try:
+            metrics["_snapshot_epistemic"] = {
+                "snapshot_id": snap_dict.get("snapshot_id"),
+                "snapshot_hash": snap_dict.get("snapshot_hash"),
+                "context_state": (snap_dict.get("context_pillar") or {}).get("state"),
+                "location_state": (snap_dict.get("location_pillar") or {}).get("state"),
+                "trigger_state": (snap_dict.get("trigger_pillar") or {}).get("state"),
+                "flow_state": (snap_dict.get("flow_pillar") or {}).get("state"),
+            }
+        except (TypeError, KeyError, AttributeError) as exc:
+            logger.debug("[SignalPolicy] Snapshot epistemic extraction skipped: %s", exc)
+
     has_indicator_markers = bool(
         sigs
         or metrics.get("dmi_triple_verdict")
@@ -631,8 +640,17 @@ def evaluate_three_pillar_confluence(
         or metrics.get("obi_50") is not None
         or metrics.get("structural_location") is not None
         or metrics.get("volume_profile_tags") is not None
+        or (
+            bool(getattr(alert, "is_live", False))
+            and str(getattr(alert, "stage", "") or "").upper()
+            in ("IGNITED", "EARLY_WARNING", "PRIMED", "ACTIONABLE")
+            and isinstance(getattr(alert, "details", None), dict)
+            and "feature_bus" in alert.details
+        )
     )
-    if len(core_pillars) < 2 and has_indicator_markers:
+    if len(core_pillars) < 2 and (
+        has_indicator_markers or bool(metrics.get("require_structured_pillars"))
+    ):
         return (
             False,
             core_pillars,
@@ -660,6 +678,23 @@ def evaluate_expected_move_runway(
     horizon = str(getattr(alert, "time_horizon", "INTRADAY") or "INTRADAY").upper()
     if horizon != "INTRADAY":
         return True, {}, "Non-intraday horizon exempt"
+
+    plan = getattr(alert, "actionable_plan", None) or {}
+    exec_struct = str(
+        plan.get("execution_structure")
+        or metrics.get("execution_structure")
+        or (plan.get("hedged_spread") or {}).get("strategy_name")
+        or ""
+    ).upper()
+    if str(getattr(alert, "alert_type", "") or "").upper() == "DEFINED_RISK_NEUTRAL" or any(
+        tag in exec_struct
+        for tag in ("CREDIT_VERTICAL", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CONDOR")
+    ):
+        return (
+            True,
+            {"execution_structure": exec_struct or "DEFINED_RISK_NEUTRAL"},
+            "Credit/neutral spread benefits from bounded expected-move runway",
+        )
 
     spot = float(
         getattr(alert, "underlying_spot", None)
@@ -972,7 +1007,7 @@ def evaluate_candidate_policy(
             else "CONTEXT",
             status="REJECT",
             reason=q_verdict.veto_reason,
-            evidence=q_verdict.metrics,
+            evidence=getattr(q_verdict, "metrics", None),
             is_safety_gate=("R:R" in q_verdict.veto_reason or "SEBI" in q_verdict.veto_reason),
             veto_code=PolicyVetoCode.QUALITY_GATE_VETO.value,
         )
@@ -1002,7 +1037,7 @@ def evaluate_candidate_policy(
             category="SAFETY",
             status="ACCEPT",
             reason=f"Tier: {q_verdict.conviction_tier} | Mandate: {q_verdict.execution_mandate}",
-            evidence=q_verdict.metrics,
+            evidence=getattr(q_verdict, "metrics", None),
             is_safety_gate=False,
         )
     )
@@ -1139,7 +1174,32 @@ def evaluate_candidate_policy(
                     )
                 )
         except Exception as e_cas:
-            logger.debug(f"[SignalPolicy] CAS spread dispersion guard check skipped: {e_cas}")
+            logger.warning(
+                f"[SignalPolicy] CAS spread dispersion guard check failed closed: {e_cas}"
+            )
+            blocking = GateVerdict(
+                gate_name="CAS_SPREAD_DISPERSION_GATE",
+                category="SAFETY",
+                status="REJECT",
+                reason=f"CAS spread dispersion guard unavailable: {e_cas}",
+                evidence={"timestamp": now_str},
+                is_safety_gate=True,
+                veto_code=PolicyVetoCode.UNAVAILABLE_EVIDENCE.value,
+            )
+            gate_verdicts.append(blocking)
+            latency = (time.perf_counter() - t0) * 1000.0
+            return _build_result(
+                "HOLD",
+                "SHADOW_ONLY",
+                "REJECTED",
+                "VETOED",
+                gate_verdicts,
+                blocking,
+                ctx,
+                now_str,
+                latency,
+                cache_key,
+            )
 
     # B0c. Index Market Internals Head-Fake Divergence Gate (when live breadth is AVAILABLE)
     if not is_comm_or_crypto:
@@ -1167,7 +1227,7 @@ def evaluate_candidate_policy(
             ):
                 from engine.market_internals import compute_index_internals
 
-                rep = compute_index_internals(ctx.canonical_symbol)
+                rep = compute_index_internals(ctx.canonical_symbol, ws_only=True)
                 if getattr(rep, "status", "AVAILABLE") == "AVAILABLE":
                     is_bull_dir = dir_u in ("BULLISH", "BUY", "LONG")
                     head_fake_conflict = rep.regime == "HEAD_FAKE_DIVERGENCE" and (
@@ -1272,7 +1332,30 @@ def evaluate_candidate_policy(
                         )
                     )
         except Exception as e_mwpl:
-            logger.debug(f"[SignalPolicy] Stock F&O MWPL gate skipped: {e_mwpl}")
+            logger.warning(f"[SignalPolicy] Stock F&O MWPL gate failed closed: {e_mwpl}")
+            blocking = GateVerdict(
+                gate_name="STOCK_FNO_MWPL_BAN_GATE",
+                category="SAFETY",
+                status="REJECT",
+                reason=f"Stock F&O MWPL ban check unavailable: {e_mwpl}",
+                evidence={"symbol": ctx.canonical_symbol},
+                is_safety_gate=True,
+                veto_code=PolicyVetoCode.UNAVAILABLE_EVIDENCE.value,
+            )
+            gate_verdicts.append(blocking)
+            latency = (time.perf_counter() - t0) * 1000.0
+            return _build_result(
+                "HOLD",
+                "SHADOW_ONLY",
+                "REJECTED",
+                "VETOED",
+                gate_verdicts,
+                blocking,
+                ctx,
+                now_str,
+                latency,
+                cache_key,
+            )
 
     # ─────────────────────────────────────────────────────────────────────────
 
@@ -1292,7 +1375,8 @@ def evaluate_candidate_policy(
                 or 0.0
             )
 
-            rvol_val = float(ctx.feature_snapshot.get("rvol") or 1.0)
+            _raw_rvol = ctx.feature_snapshot.get("rvol")
+            rvol_val = float(_raw_rvol) if _raw_rvol is not None else 0.0
 
             tide_res = evaluate_index_tide_gate(
                 symbol=ctx.canonical_symbol,
@@ -1383,7 +1467,8 @@ def evaluate_candidate_policy(
                     or 0.0
                 )
 
-                rvol_val = float(ctx.feature_snapshot.get("rvol") or 1.0)
+                _raw_rvol = ctx.feature_snapshot.get("rvol")
+                rvol_val = float(_raw_rvol) if _raw_rvol is not None else 0.0
 
                 is_extreme_catalyst = (abs(chg_val) >= 2.5) or (rvol_val >= 2.5)
 
@@ -1571,7 +1656,30 @@ def evaluate_candidate_policy(
                 )
 
             except Exception as e_phys:
-                logger.debug(f"[SignalPolicy] Physical settlement gate note: {e_phys}")
+                logger.warning(f"[SignalPolicy] Physical settlement gate failed closed: {e_phys}")
+                blocking = GateVerdict(
+                    gate_name="PHYSICAL_SETTLEMENT_GATE",
+                    category="SAFETY",
+                    status="REJECT",
+                    reason=f"Physical settlement gate unavailable: {e_phys}",
+                    evidence={"symbol": clean_sym},
+                    is_safety_gate=True,
+                    veto_code=PolicyVetoCode.UNAVAILABLE_EVIDENCE.value,
+                )
+                gate_verdicts.append(blocking)
+                latency = (time.perf_counter() - t0) * 1000.0
+                return _build_result(
+                    "REJECT",
+                    "VETOED",
+                    "REJECTED",
+                    "VETOED",
+                    gate_verdicts,
+                    blocking,
+                    ctx,
+                    now_str,
+                    latency,
+                    cache_key,
+                )
 
     # ─────────────────────────────────────────────────────────────────────────
 

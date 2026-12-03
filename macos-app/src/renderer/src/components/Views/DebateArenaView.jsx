@@ -89,30 +89,30 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
       },
     })
 
-    setStreamingSteps([`⚡ Initializing Multi-Agent Pipeline for ${targetSymbol}...`])
+    setStreamingSteps([`⚡ Fetching live quote & snapshot for ${targetSymbol}...`])
 
     const stepTimer1 = setTimeout(() => {
       setStreamingSteps((prev) => [
         ...prev,
-        `🔍 Extracting Minervini VCP, Wyckoff accumulation & SMC Order Blocks...`,
+        `🔍 Computing market structure, volume profile & flows...`,
       ])
-    }, 450)
+    }, 800)
     const stepTimer2 = setTimeout(() => {
       setStreamingSteps((prev) => [
         ...prev,
-        `🔬 Persona agents debating invalidation and risk parameters...`,
+        `🔬 Evaluating invalidation & risk-reward boundaries...`,
       ])
-    }, 1100)
+    }, 2800)
     const stepTimer3 = setTimeout(() => {
       setStreamingSteps((prev) => [
         ...prev,
-        `⚖️ Synthesizing high-conviction consensus score...`,
+        `⏳ Market data responding slowly — bounded 18s timeout active...`,
       ])
-    }, 2000)
+    }, 8500)
 
-    const t1 = setTimeout(() => updateActivity({ details: `🔍 Specialists extracting quantitative edge metrics for ${targetSymbol}...` }), 300)
-    const t2 = setTimeout(() => updateActivity({ details: `🔬 Persona agents debating invalidation and risk parameters...` }), 750)
-    const t3 = setTimeout(() => updateActivity({ details: `⚖️ Synthesizing high-conviction consensus score...` }), 1200)
+    const t1 = setTimeout(() => updateActivity({ details: `🔍 Computing market structure & flows for ${targetSymbol}...` }), 800)
+    const t2 = setTimeout(() => updateActivity({ details: `⚖️ Synthesizing verdict & key levels for ${targetSymbol}...` }), 3200)
+    const t3 = setTimeout(() => updateActivity({ details: `⏳ Feed response slow — auto-timeout at 18s...` }), 8500)
 
     try {
       const targetExchange = getSymbolExchange(targetSymbol)

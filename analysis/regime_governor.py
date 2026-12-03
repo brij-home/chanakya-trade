@@ -47,6 +47,8 @@ class MarketRegimeClassification:
     )
     data_status: str = "AVAILABLE"
     unavailable_reasons: list[str] = field(default_factory=list)
+    regime_posteriors: dict[str, float] = field(default_factory=dict)
+    regime_confidence: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +64,8 @@ class MarketRegimeClassification:
             "classified_at": self.classified_at,
             "data_status": self.data_status,
             "unavailable_reasons": self.unavailable_reasons,
+            "regime_posteriors": dict(self.regime_posteriors),
+            "regime_confidence": self.regime_confidence,
         }
 
 
@@ -138,7 +142,7 @@ def _fresh_live_vix(max_age_seconds: float = 30.0) -> Optional[float]:
         return None
 
 
-def classify_market_regime(
+def _classify_discrete_market_regime(
     vix: Optional[float] = None,
     nifty_spot: Optional[float] = None,
     orb_high: Optional[float] = None,
@@ -383,6 +387,157 @@ def classify_market_regime(
         ],
         suppressed_detectors=[],
     )
+
+
+def compute_causal_regime_posteriors(
+    *,
+    vix: Optional[float],
+    adx_14: Optional[float] = None,
+    chop_14: Optional[float] = None,
+    realized_vol_pct: Optional[float] = None,
+    nifty_chg_pct: Optional[float] = None,
+    is_orb_trapped: bool = False,
+    feature_history: Optional[list[dict[str, float]]] = None,
+) -> dict[str, float]:
+    """Compute causal posterior probabilities across {TREND_EXPANSION, PINNED_RANGE, HIGH_VOL_SHOCK}.
+
+    Returns {} when live VIX is missing (fail-closed UNAVAILABLE semantics). Uses a causal
+    GaussianMixture fit strictly on `feature_history` when >= 30 historical observations exist,
+    or a diagonal Mahalanobis Gaussian log-likelihood softmax over standardized continuous state.
+    """
+    if vix is None or not math.isfinite(float(vix)) or float(vix) <= 0.0:
+        return {}
+    vix_f = float(vix)
+    adx_f = (
+        float(adx_14)
+        if adx_14 is not None and math.isfinite(float(adx_14))
+        else (16.0 if is_orb_trapped else 24.0)
+    )
+    chop_f = (
+        float(chop_14)
+        if chop_14 is not None and math.isfinite(float(chop_14))
+        else (58.0 if is_orb_trapped else 45.0)
+    )
+    rv_f = (
+        float(realized_vol_pct)
+        if realized_vol_pct is not None and math.isfinite(float(realized_vol_pct))
+        else vix_f * 0.9
+    )
+    chg_f = (
+        abs(float(nifty_chg_pct))
+        if nifty_chg_pct is not None and math.isfinite(float(nifty_chg_pct))
+        else (0.15 if is_orb_trapped else 0.45)
+    )
+
+    obs = [vix_f, adx_f, chop_f, rv_f, chg_f]
+
+    # Causal rolling GMM when caller supplies strictly backward history >= 30 bars
+    if feature_history and len(feature_history) >= 30:
+        try:
+            import numpy as np
+            from sklearn.mixture import GaussianMixture
+
+            rows = [
+                [
+                    float(h.get("vix", vix_f)),
+                    float(h.get("adx_14", adx_f)),
+                    float(h.get("chop_14", chop_f)),
+                    float(h.get("realized_vol_pct", rv_f)),
+                    abs(float(h.get("nifty_chg_pct", chg_f))),
+                ]
+                for h in feature_history
+                if h.get("vix") is not None
+            ]
+            if len(rows) >= 30:
+                X = np.asarray(rows, dtype=float)
+                mu_x = X.mean(axis=0)
+                sd_x = np.where(X.std(axis=0) > 1e-6, X.std(axis=0), 1.0)
+                Z = (X - mu_x) / sd_x
+                gmm = GaussianMixture(
+                    n_components=3, covariance_type="diag", reg_covar=1e-4, random_state=42
+                )
+                gmm.fit(Z)
+                # Map fitted clusters cleanly by raw centroid domain characteristics
+                raw_means = gmm.means_ * sd_x + mu_x
+                shock_idx = int(np.argmax(raw_means[:, 0] + 0.5 * raw_means[:, 3]))
+                rem = [i for i in range(3) if i != shock_idx]
+                range_idx = int(max(rem, key=lambda i: raw_means[i, 2] - raw_means[i, 1]))
+                trend_idx = [i for i in rem if i != range_idx][0]
+                z_obs = ((np.asarray(obs, dtype=float) - mu_x) / sd_x).reshape(1, -1)
+                probs = gmm.predict_proba(z_obs)[0]
+                out = {
+                    "TREND_EXPANSION": round(float(probs[trend_idx]), 4),
+                    "PINNED_RANGE": round(float(probs[range_idx]), 4),
+                    "HIGH_VOL_SHOCK": round(float(probs[shock_idx]), 4),
+                }
+                total = sum(out.values())
+                if total > 0:
+                    return {k: round(v / total, 4) for k, v in out.items()}
+        except Exception as e_suppressed:
+            logger.debug(f"[regime_governor] Non-fatal exception suppressed: {e_suppressed}")
+
+    # Fallback: continuous diagonal Gaussian log-likelihood softmax over empirical NSE anchors
+    # Feature tuple: (vix, adx_14, chop_14, realized_vol_pct, abs_nifty_chg_pct)
+    clusters = {
+        "TREND_EXPANSION": ((15.0, 29.0, 40.0, 14.5, 0.75), (3.5, 7.0, 8.0, 4.0, 0.45)),
+        "PINNED_RANGE": ((12.0, 15.0, 59.0, 10.5, 0.20), (2.5, 5.5, 7.0, 3.0, 0.25)),
+        "HIGH_VOL_SHOCK": ((21.0, 24.0, 46.0, 22.0, 1.35), (4.5, 9.0, 10.0, 5.0, 0.70)),
+    }
+    log_likes: dict[str, float] = {}
+    for name, (means, sigmas) in clusters.items():
+        ll = -0.5 * sum(((x - m) / s) ** 2 + math.log(s) for x, m, s in zip(obs, means, sigmas))
+        log_likes[name] = ll
+    max_ll = max(log_likes.values())
+    weights = {k: math.exp(v - max_ll) for k, v in log_likes.items()}
+    denom = sum(weights.values()) or 1.0
+    posteriors = {k: round(v / denom, 4) for k, v in weights.items()}
+    # Exact 1.0000 simplex closure on dominant component
+    top_k = max(posteriors, key=posteriors.get)  # type: ignore[arg-type]
+    posteriors[top_k] = round(
+        max(0.0, 1.0 - sum(v for k, v in posteriors.items() if k != top_k)), 4
+    )
+    return posteriors
+
+
+def classify_market_regime(
+    vix: Optional[float] = None,
+    nifty_spot: Optional[float] = None,
+    orb_high: Optional[float] = None,
+    orb_low: Optional[float] = None,
+    global_macro_score: Optional[float] = None,
+    ref_dt: Optional[datetime] = None,
+    *,
+    adx_14: Optional[float] = None,
+    chop_14: Optional[float] = None,
+    realized_vol_pct: Optional[float] = None,
+    nifty_chg_pct: Optional[float] = None,
+    feature_history: Optional[list[dict[str, float]]] = None,
+) -> MarketRegimeClassification:
+    """Classify market regime and attach causal continuous posterior probabilities."""
+    cls_res = _classify_discrete_market_regime(
+        vix=vix,
+        nifty_spot=nifty_spot,
+        orb_high=orb_high,
+        orb_low=orb_low,
+        global_macro_score=global_macro_score,
+        ref_dt=ref_dt,
+    )
+    if cls_res.data_status == "AVAILABLE" and cls_res.vix is not None:
+        post = compute_causal_regime_posteriors(
+            vix=cls_res.vix,
+            adx_14=adx_14,
+            chop_14=chop_14,
+            realized_vol_pct=realized_vol_pct,
+            nifty_chg_pct=nifty_chg_pct,
+            is_orb_trapped=cls_res.is_orb_trapped,
+            feature_history=feature_history,
+        )
+        cls_res.regime_posteriors = post
+        cls_res.regime_confidence = max(post.values()) if post else None
+    else:
+        cls_res.regime_posteriors = {}
+        cls_res.regime_confidence = None
+    return cls_res
 
 
 def is_detector_eligible_for_regime(

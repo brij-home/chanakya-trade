@@ -435,3 +435,114 @@ def test_send_push_ultimate_barebones_fail_safe(monkeypatch):
     assert attempts[2]["text"] == "CRITICAL Alert message unclosed tag"
     assert "parse_mode" not in attempts[2]
     assert success_called == [7777]
+
+
+def test_keyboard_row2_utilities_and_callbacks(monkeypatch):
+    """Verify Row 2 utility buttons (Live CMP, Risk Size, Mute 1h), /snooze, and No-Chase guard."""
+    import asyncio
+    from types import SimpleNamespace
+    import bot.telegram_bot as tb
+    from bot.telegram_bot import cmd_snooze, unsnooze_symbol
+
+    long_aid = "aa-options-momentum-nifty-25000ce-20261203"
+    kb = build_alert_execution_keyboard(long_aid)
+    assert len(kb["inline_keyboard"]) == 2
+    row2 = kb["inline_keyboard"][1]
+    assert len(row2) == 3
+    for btn in row2:
+        assert len(btn["callback_data"].encode("utf-8")) <= 64
+
+    alert_obj = AutoAlert(
+        alert_id=long_aid,
+        alert_type="OPTIONS_MOMENTUM",
+        symbol="NIFTY",
+        stage="IGNITED",
+        exchange="NFO",
+        direction="BULLISH",
+        summary="Call surge",
+        ltp=150.0,
+        trigger_level=150.0,
+        target_level=220.0,
+        stop_loss=115.0,
+        lot_size=75,
+        contract_symbol="NIFTY 25000 CE",
+        headline="NIFTY 25000 CE",
+        actionable_plan={"action": "BUY", "no_chase_boundary": 160.0},
+    )
+    mock_engine = MagicMock()
+    mock_engine.get_alert.return_value = alert_obj
+
+    async def _run():
+        with patch("engine.auto_alert_engine.get_auto_alert_engine", return_value=mock_engine):
+            # 1. Live CMP check
+            monkeypatch.setattr(
+                "market.quotes.get_quote",
+                lambda syms: {"NFO:NIFTY 25000 CE": SimpleNamespace(last_price=155.0)},
+            )
+            upd = MagicMock()
+            upd.callback_query.data = build_alert_callback_data("live_cmp", long_aid)
+            upd.callback_query.answer = AsyncMock()
+            upd.callback_query.message.reply_text = AsyncMock()
+            await handle_alert_callback(upd, MagicMock())
+            cmp_msg = upd.callback_query.message.reply_text.call_args[0][0]
+            assert "LIVE CHECK" in cmp_msg
+            assert "IN ZONE" in cmp_msg
+
+            # 2. Risk Size check
+            monkeypatch.setattr(
+                "engine.portfolio.get_portfolio_summary",
+                lambda: SimpleNamespace(total_value=500000.0),
+            )
+            upd_sz = MagicMock()
+            upd_sz.callback_query.data = build_alert_callback_data("risk_size", long_aid)
+            upd_sz.callback_query.answer = AsyncMock()
+            upd_sz.callback_query.message.reply_text = AsyncMock()
+            await handle_alert_callback(upd_sz, MagicMock())
+            sz_msg = upd_sz.callback_query.message.reply_text.call_args[0][0]
+            assert "RISK &amp; SIZING" in sz_msg
+            assert "Capital / Lot:" in sz_msg
+            assert "Max Risk / Lot:" in sz_msg
+
+            # 3. No-chase guard blocks stale paper execution
+            monkeypatch.setattr(
+                "market.quotes.get_quote",
+                lambda syms: {"NFO:NIFTY 25000 CE": SimpleNamespace(last_price=175.0)},
+            )
+            upd_nc = MagicMock()
+            upd_nc.callback_query.data = build_alert_callback_data("exec_paper", long_aid)
+            upd_nc.callback_query.answer = AsyncMock()
+            upd_nc.callback_query.message.reply_text = AsyncMock()
+            await handle_alert_callback(upd_nc, MagicMock())
+            nc_msg = upd_nc.callback_query.message.reply_text.call_args[0][0]
+            assert "NO-CHASE WARNING" in nc_msg
+
+            # 4. Mute 1h callback snoozes NIFTY new calls (not milestones)
+            upd_sn = MagicMock()
+            upd_sn.callback_query.data = build_alert_callback_data("snooze_1h", long_aid)
+            upd_sn.callback_query.answer = AsyncMock()
+            upd_sn.callback_query.message.reply_text = AsyncMock()
+            await handle_alert_callback(upd_sn, MagicMock())
+            assert tb.is_symbol_snoozed("NIFTY")[0] is True
+
+            # Verify send_push suppresses new call for snoozed symbol
+            monkeypatch.setattr(tb, "_load_chat_id", lambda: "-1004320002599")
+            monkeypatch.setattr(tb, "_get_bot_token", lambda: "fake-token")
+            res = send_push(
+                "🟢 <b>[LIVE] NEW CALL</b>\nNIFTY",
+                symbol="NIFTY",
+                is_update=False,
+                wait=True,
+            )
+            assert res is False
+
+            # Clear via /snooze clear NIFTY
+            upd_clr = MagicMock()
+            upd_clr.effective_message = MagicMock()
+            upd_clr.effective_message.reply_text = AsyncMock()
+            ctx_clr = MagicMock()
+            ctx_clr.args = ["clear", "NIFTY"]
+            await cmd_snooze(upd_clr, ctx_clr)
+            assert tb.is_symbol_snoozed("NIFTY")[0] is False
+            unsnooze_symbol("NIFTY")
+
+    asyncio.run(_run())

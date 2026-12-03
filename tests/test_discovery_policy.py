@@ -164,7 +164,7 @@ def test_subscription_bootstrap_omits_commodity_discovery_but_retains_legacy_tra
     )
     manager = module.WsSubscriptionManager()
     assert "MCX:GOLD" not in manager.get_all_desired_subscriptions()
-    monkeypatch.setattr(module, "get_active_index_options_grid", lambda: [])
+    monkeypatch.setattr(module, "get_active_index_options_grid", lambda *args, **kwargs: [])
     monkeypatch.setattr(
         module,
         "get_active_commodity_grid",
@@ -278,8 +278,14 @@ def test_fno_only_ingestion_rejects_cash_desk_and_keeps_derivative_contracts(
         stop_loss=18,
         target_level=26,
         option_type="CE",
-        contract_symbol="SBIN26NOV800CE",
-        metrics={"volume": 100000, "oi": 100000},
+        contract_symbol="SBIN26DEC800CE",
+        metrics={
+            "volume": 1_500_000,
+            "oi": 1_500_000,
+            "rvol": 2.0,
+            "nearest_ob_zone": {"low": 19.0, "high": 21.0},
+            "trigger_confirmed": True,
+        },
         environment="PAPER",
         is_live=False,
     )
@@ -292,3 +298,47 @@ def test_fno_only_ingestion_rejects_cash_desk_and_keeps_derivative_contracts(
     )
     assert engine.record_alert(alert) is False
     alert.record_audit.assert_called_once()
+
+
+def test_reconcile_and_prune_out_of_scope_preserves_exposures_and_fails_closed_on_execute_error(
+    strict_scope, monkeypatch, tmp_path
+):
+    from market import ws_subscription_manager as module
+
+    path = tmp_path / "subscriptions.json"
+    monkeypatch.setattr(module, "_get_cache_path", lambda: path)
+    monkeypatch.setattr(module, "CORE_BASE_SYMBOLS", ["NSE:NIFTY50-INDEX", "NSE:SBIN-EQ"])
+    path.write_text(
+        json.dumps(
+            {
+                "core": ["MCX:CRUDEOIL26DEC7500CE", "MCX:GOLD26DECFUT"],
+                "dynamic": ["NSE:EURINR26DECFUT"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mgr = module.WsSubscriptionManager()
+    assert len(mgr.get_diagnostics()["retained_out_of_scope_symbols"]) == 3
+
+    # In EXECUTE mode without explicit exposures, fail closed if execution broker fails.
+    monkeypatch.setenv("TRADING_MODE", "EXECUTE")
+    monkeypatch.setattr(
+        "brokers.session.get_execution_broker",
+        Mock(side_effect=RuntimeError("broker unreachable")),
+    )
+    skipped = mgr.reconcile_and_prune_out_of_scope()
+    assert skipped["status"] == "SKIPPED_BROKER_UNAVAILABLE"
+    assert len(mgr.get_diagnostics()["retained_out_of_scope_symbols"]) == 3
+
+    # Reconciling with explicit open exposure keeps CRUDEOIL and prunes unexposed GOLD & EURINR.
+    res = mgr.reconcile_and_prune_out_of_scope(active_exposure_symbols=["MCX:CRUDEOIL26DEC7500CE"])
+    assert res["status"] == "RECONCILED"
+    assert res["pruned_count"] == 2
+    assert set(res["pruned_symbols"]) == {"MCX:GOLD26DECFUT", "NSE:EURINR26DECFUT"}
+    desired = mgr.get_all_desired_subscriptions()
+    assert "MCX:CRUDEOIL26DEC7500CE" in desired
+    assert "MCX:GOLD26DECFUT" not in desired
+    assert "NSE:EURINR26DECFUT" not in desired
+    diag = mgr.get_diagnostics()
+    assert diag["by_purpose"].get("EXPOSURE") == 1

@@ -1739,16 +1739,11 @@ def calculate_intraday_cvd(
     df_5m: Optional[pd.DataFrame],
 ) -> tuple[float, float, str]:
     """
-    Computes Cumulative Volume Delta (CVD) and institutional absorption/exhaustion tags
-    from intraday 5m candle microstructure.
+    Computes OHLCV Close-Location-Value (CLV) volume-delta proxy (NOT tick-level CVD)
+    and directional divergence tags ('BULLISH_ABSORPTION', 'BEARISH_EXHAUSTION', 'NEUTRAL').
 
-    Formula:
-        Delta_i = Volume_i * ((Close - Low) - (High - Close)) / max(0.01, High - Low)
-        CVD_t = Sum(Delta_i)
-
-    Returns:
-        (current_cvd, cvd_5bar_slope, cvd_divergence_tag)
-        where cvd_divergence_tag is 'BULLISH_ABSORPTION', 'BEARISH_EXHAUSTION', or 'NEUTRAL'.
+    Provenance: OHLCV_CLV_PROXY — Delta_i = Volume_i * ((Close - Low) - (High - Close)) / max(0.01, High - Low).
+    Returns neutral (0.0, 0.0, 'NEUTRAL') if volume series is missing or non-positive.
     """
     if df_5m is None or len(df_5m) < 3:
         return 0.0, 0.0, "NEUTRAL"
@@ -1767,6 +1762,8 @@ def calculate_intraday_cvd(
     lows = df_5m[col_l].astype(float).values
     closes = df_5m[col_c].astype(float).values
     volumes = df_5m[col_v].astype(float).values
+    if float(np.nansum(np.clip(volumes, 0.0, None))) <= 0.0:
+        return 0.0, 0.0, "NEUTRAL"
 
     ranges = np.maximum(0.01, highs - lows)
     # Price close relative to bar extremes: -1.0 at absolute low, +1.0 at absolute high

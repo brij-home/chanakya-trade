@@ -237,9 +237,9 @@ def test_level_state_machine_slope_confirmations_and_counter_slope_fakeout_veto(
 def test_options_momentum_attaches_slope_roc_and_escalates_pullback_on_3b_climax():
     from engine.detectors.options_momentum import detect_options_momentum_breakouts
 
-    now_dt = datetime(2026, 9, 23, 10, 30, tzinfo=IST)
+    now_dt = datetime(2026, 9, 15, 10, 30, tzinfo=IST)
     # Steady downtick drift then brisk 3-bar reclaim (> 2.0 ATR) so 5m RSI stays < 76 while move_3b_atr > 2.0
-    idx_om = pd.date_range("2026-09-23 09:15", periods=25, freq="5min")
+    idx_om = pd.date_range("2026-09-15 09:15", periods=25, freq="5min")
     closes_arr = np.array(
         [
             1502.0,

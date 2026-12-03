@@ -40,9 +40,52 @@ class CircuitState(str, Enum):
     HALF_OPEN = "HALF_OPEN"
 
 
+class CircuitPlane(str, Enum):
+    """Independent Fyers endpoint failure domains so Data errors never block Execution."""
+
+    GLOBAL = "GLOBAL"
+    EXECUTION = "EXECUTION"
+    DATA_QUOTES = "DATA_QUOTES"
+    DATA_CHAIN = "DATA_CHAIN"
+    DATA_HISTORICAL = "DATA_HISTORICAL"
+    SCREENERS = "SCREENERS"
+
+
+_DATA_PLANES = frozenset(
+    {CircuitPlane.DATA_QUOTES, CircuitPlane.DATA_CHAIN, CircuitPlane.DATA_HISTORICAL}
+)
+
+
+def _coerce_plane(plane: Optional[CircuitPlane | str]) -> Optional[CircuitPlane]:
+    if plane is None:
+        return None
+    if isinstance(plane, CircuitPlane):
+        return plane
+    norm = str(plane).strip().upper()
+    if not norm:
+        return None
+    try:
+        return CircuitPlane(norm)
+    except ValueError:
+        return None
+
+
+def _new_plane_record(cooldown_sec: float) -> dict[str, Any]:
+    return {
+        "state": CircuitState.CLOSED,
+        "daily_quota_exhausted": False,
+        "active_cooldown_sec": cooldown_sec,
+        "failure_timestamps": [],
+        "tripped_at": 0.0,
+        "trip_reason": "",
+    }
+
+
 class FyersCircuitBreaker:
     """
     Thread-safe circuit breaker protecting Fyers API against multi-strike lockouts.
+    Supports independent failure planes (EXECUTION, DATA_QUOTES, DATA_CHAIN,
+    DATA_HISTORICAL, SCREENERS) plus shared AUTH/GLOBAL protection.
     """
 
     def __init__(
@@ -63,6 +106,9 @@ class FyersCircuitBreaker:
         self._tripped_at: float = 0.0
         self._trip_reason: str = ""
         self._last_tg_alert_at: float = 0.0
+        self._planes: dict[CircuitPlane, dict[str, Any]] = {
+            p: _new_plane_record(cooldown_sec) for p in CircuitPlane if p != CircuitPlane.GLOBAL
+        }
 
     @property
     def state(self) -> CircuitState:
@@ -70,31 +116,80 @@ class FyersCircuitBreaker:
             self._evaluate_state_locked()
             return self._state
 
+    def _evaluate_plane_locked(self, rec: dict[str, Any], now: float, label: str = "") -> None:
+        if rec["state"] == CircuitState.OPEN:
+            if now - rec["tripped_at"] >= rec["active_cooldown_sec"]:
+                rec["state"] = CircuitState.HALF_OPEN
+                if label:
+                    logger.info(
+                        "[CircuitBreaker:%s] Cooldown elapsed; transitioning OPEN -> HALF_OPEN",
+                        label,
+                    )
+
     def _evaluate_state_locked(self) -> None:
         now = time.time()
         if self._state == CircuitState.OPEN:
             if now - self._tripped_at >= self._active_cooldown_sec:
                 self._state = CircuitState.HALF_OPEN
                 logger.info("[CircuitBreaker] Cooldown elapsed; transitioning OPEN -> HALF_OPEN")
+        for p, rec in self._planes.items():
+            self._evaluate_plane_locked(rec, now, label=p.value)
 
-    def is_tripped(self) -> bool:
-        """Return True if circuit breaker is currently OPEN (blocking requests)."""
+    def is_tripped(self, plane: Optional[CircuitPlane | str] = None) -> bool:
+        """Return True if GLOBAL circuit or requested failure plane (or any plane when unspecified) is currently OPEN."""
+        target = _coerce_plane(plane)
         with self._lock:
             self._evaluate_state_locked()
-            return self._state == CircuitState.OPEN
+            if self._state == CircuitState.OPEN:
+                return True
+            if target is None:
+                return any(rec["state"] == CircuitState.OPEN for rec in self._planes.values())
+            if target != CircuitPlane.GLOBAL:
+                return self._planes[target]["state"] == CircuitState.OPEN
+            return False
 
-    def record_success(self) -> None:
+    def record_success(self, plane: Optional[CircuitPlane | str] = None) -> None:
         """Record successful Fyers call. Clears failures and resets HALF_OPEN -> CLOSED."""
+        target = _coerce_plane(plane)
+        recovered_global = False
         with self._lock:
-            if self._state == CircuitState.HALF_OPEN:
-                logger.info("[CircuitBreaker] Probe succeeded; resetting HALF_OPEN -> CLOSED")
-                self._notify_recovery()
-            self._state = CircuitState.CLOSED
-            self._active_cooldown_sec = self._cooldown_sec
-            self._failure_timestamps.clear()
+            if target is not None and target != CircuitPlane.GLOBAL:
+                rec = self._planes[target]
+                if rec["state"] == CircuitState.HALF_OPEN:
+                    logger.info(
+                        "[CircuitBreaker:%s] Probe succeeded; resetting HALF_OPEN -> CLOSED",
+                        target.value,
+                    )
+                rec["state"] = CircuitState.CLOSED
+                rec["active_cooldown_sec"] = self._cooldown_sec
+                rec["failure_timestamps"].clear()
+                if self._state == CircuitState.HALF_OPEN:
+                    self._state = CircuitState.CLOSED
+                    self._active_cooldown_sec = self._cooldown_sec
+                    self._failure_timestamps.clear()
+                    if hasattr(self, "_global_failure_timestamps"):
+                        self._global_failure_timestamps.clear()
+                    recovered_global = True
+            else:
+                if self._state == CircuitState.HALF_OPEN:
+                    logger.info("[CircuitBreaker] Probe succeeded; resetting HALF_OPEN -> CLOSED")
+                    recovered_global = True
+                self._state = CircuitState.CLOSED
+                self._active_cooldown_sec = self._cooldown_sec
+                self._failure_timestamps.clear()
+                if hasattr(self, "_global_failure_timestamps"):
+                    self._global_failure_timestamps.clear()
+                for rec in self._planes.values():
+                    if not rec["daily_quota_exhausted"] and rec["state"] != CircuitState.CLOSED:
+                        rec["state"] = CircuitState.CLOSED
+                        rec["active_cooldown_sec"] = self._cooldown_sec
+                        rec["failure_timestamps"].clear()
+        if recovered_global:
+            self._notify_recovery()
 
     def record_auth_success(self) -> None:
         """Called when Fyers re-authentication succeeds. Immediately closes circuit breaker if open due to token expiry."""
+        cleared = False
         with self._lock:
             if self._state != CircuitState.CLOSED and not self._daily_quota_exhausted:
                 logger.info(
@@ -103,9 +198,89 @@ class FyersCircuitBreaker:
                 self._state = CircuitState.CLOSED
                 self._active_cooldown_sec = self._cooldown_sec
                 self._failure_timestamps.clear()
+                if hasattr(self, "_global_failure_timestamps"):
+                    self._global_failure_timestamps.clear()
                 self._tripped_at = 0.0
                 self._trip_reason = ""
-                self._notify_recovery()
+                cleared = True
+            for rec in self._planes.values():
+                if rec["state"] != CircuitState.CLOSED and not rec["daily_quota_exhausted"]:
+                    rec["state"] = CircuitState.CLOSED
+                    rec["active_cooldown_sec"] = self._cooldown_sec
+                    rec["failure_timestamps"].clear()
+                    rec["tripped_at"] = 0.0
+                    rec["trip_reason"] = ""
+        if cleared:
+            self._notify_recovery()
+
+    @staticmethod
+    def _classify_failure(
+        status_code: int, error_message: str, is_429: bool
+    ) -> tuple[bool, bool, bool]:
+        """Classify failure strictly to avoid false trips on validation text containing 'limit'."""
+        err_lower = (error_message or "").lower()
+        is_daily_limit = any(
+            marker in err_lower
+            for marker in (
+                "standard plan limit",
+                "prime plan limit",
+                "5,000 requests",
+                "5000 requests",
+                "500,000 requests",
+                "500000 requests",
+                "requests/day",
+                "reqs/day",
+                "daily quota",
+                "daily limit exceeded",
+                "per day limit",
+                "per-day limit",
+                "blocked for the rest of the day",
+                "exceeded more than 3 times",
+            )
+        )
+        has_explicit_auth_msg = any(
+            marker in err_lower
+            for marker in (
+                "token is invalid",
+                "token expired",
+                "invalid token",
+                "invalid or expired",
+                "could not authenticate",
+                "authentication failed",
+            )
+        )
+        # Never treat a generic Cloudflare/transport "Bad request" 403 as session expiry
+        is_token_expired = (
+            status_code in (-8, -14, -15, -16, -17, 401)
+            or (status_code == 403 and err_lower.strip() != "bad request")
+            or has_explicit_auth_msg
+        )
+        # Strict rate-limit detection: include Fyers Error Code -429 / HTTP 429 / -360
+        is_rate_limit = (
+            is_429
+            or status_code in (429, -429, -360, 360)
+            or str(status_code) in ("429", "-429", "-360")
+            or "-429" in err_lower
+            or "-360" in err_lower
+            or any(
+                marker in err_lower
+                for marker in (
+                    "rate limit",
+                    "rate limited",
+                    "too many requests",
+                    "request limit exceeded",
+                    "api request limit",
+                    "api limit exceeded",
+                    "plan limit",
+                    "requests/min",
+                    "req/min",
+                    "req/sec",
+                    "requests/day",
+                    "throttl",
+                )
+            )
+        )
+        return is_daily_limit, is_token_expired, is_rate_limit
 
     def record_failure(
         self,
@@ -113,55 +288,35 @@ class FyersCircuitBreaker:
         error_message: str = "",
         is_429: bool = False,
         retry_after_sec: Optional[float] = None,
+        plane: Optional[CircuitPlane | str] = None,
     ) -> None:
         """
         Record failed Fyers call.
-        Trips immediately on HTTP 429, -360 rate limits, or token expiry (-8/-15/-16/-17), or when failure threshold is reached.
+        Trips only the affected failure plane on scoped DATA/SCREENER/EXECUTION errors;
+        AUTH failures or unqualified calls trip GLOBAL.
         """
         now = time.time()
+        target = _coerce_plane(plane)
         trip_needed = False
         reason = ""
         with self._lock:
-            err_lower = (error_message or "").lower()
-            is_daily_limit = (
-                "standard plan limit" in err_lower
-                or "5,000 requests" in err_lower
-                or "5000 requests" in err_lower
-                or "requests/day" in err_lower
-                or "daily limit" in err_lower
-                or "per day" in err_lower
+            is_daily_limit, is_token_expired, is_rate_limit = self._classify_failure(
+                status_code, error_message, is_429
             )
 
-            # Check token expiration / invalid token errors (e.g. daily session reset at 06:30 IST)
-            has_explicit_auth_msg = (
-                "token is invalid" in err_lower
-                or "token expired" in err_lower
-                or "invalid token" in err_lower
-                or "invalid or expired" in err_lower
-                or "could not authenticate" in err_lower
-                or "authentication failed" in err_lower
-            )
-            # Never treat a generic Cloudflare/transport "Bad request" 403 as session expiry
-            is_token_expired = (
-                status_code in (-8, -14, -15, -16, -17, 401)
-                or (status_code == 403 and err_lower.strip() != "bad request")
-                or has_explicit_auth_msg
+            # Shared rate/cooldown computation
+            bounded_retry = (
+                max(1.0, min(float(retry_after_sec), 300.0))
+                if retry_after_sec is not None and float(retry_after_sec) > 0
+                else 0.0
             )
 
-            # Check 429 Too Many Requests or -360 Rate Limit (10 req/s or 500 req/min rolling window on Prime)
-            is_rate_limit = (
-                is_429
-                or status_code in (429, -360, 360)
-                or "429" in str(status_code)
-                or "-360" in str(status_code)
-                or "-360" in str(error_message)
-                or "rate limit" in err_lower
-                or "limit" in err_lower
-            )
+            # Determine scope: AUTH or unqualified plane trips GLOBAL; scoped non-auth failures trip only that plane
+            scope_is_global = is_token_expired or target is None or target == CircuitPlane.GLOBAL
+
             if is_daily_limit:
                 trip_needed = True
-                self._daily_quota_exhausted = True
-                self._active_cooldown_sec = _seconds_until_midnight_ist()
+                midnight_sec = _seconds_until_midnight_ist()
                 try:
                     from market.fyers_rate_gate import get_fyers_rate_gate
 
@@ -175,24 +330,48 @@ class FyersCircuitBreaker:
                     logger.debug(
                         f"[market.fyers_circuit_breaker] Non-fatal exception suppressed: {e_suppressed}"
                     )
+
+                if target in _DATA_PLANES:
+                    # Data daily exhaustion trips all DATA planes while leaving EXECUTION unblocked
+                    for dp in _DATA_PLANES:
+                        rec = self._planes[dp]
+                        rec["state"] = CircuitState.OPEN
+                        rec["daily_quota_exhausted"] = True
+                        rec["active_cooldown_sec"] = midnight_sec
+                        rec["tripped_at"] = now
+                        rec["trip_reason"] = reason
+                    self._trip_reason = reason
+                else:
+                    self._daily_quota_exhausted = True
+                    self._active_cooldown_sec = midnight_sec
+                    if self._state != CircuitState.OPEN:
+                        self._state = CircuitState.OPEN
+                        self._tripped_at = now
+                        self._trip_reason = reason
             elif is_token_expired:
                 trip_needed = True
                 self._active_cooldown_sec = 300.0  # 5-min suppression until reauth or next probe
                 reason = f"Fyers Token Invalid or Expired (code {status_code}): {error_message}"
+                if self._state != CircuitState.OPEN:
+                    self._state = CircuitState.OPEN
+                    self._tripped_at = now
+                    self._trip_reason = reason
             elif is_rate_limit:
                 trip_needed = True
-                bounded_retry = (
-                    max(1.0, min(float(retry_after_sec), 300.0))
-                    if retry_after_sec is not None and float(retry_after_sec) > 0
-                    else 0.0
-                )
-                self._active_cooldown_sec = max(self._cooldown_sec, bounded_retry)
+                cooldown_eff = max(self._cooldown_sec, bounded_retry)
                 try:
                     from market.fyers_rate_gate import get_fyers_rate_gate
 
                     gate = get_fyers_rate_gate()
-                    if bounded_retry > 0:
-                        gate.notify_rate_limited(cooldown_sec=bounded_retry)
+                    gate_cooldown = (
+                        bounded_retry
+                        if bounded_retry > 0
+                        else (None if self._cooldown_sec >= 60.0 else self._cooldown_sec)
+                    )
+                    gate.notify_rate_limited(
+                        cooldown_sec=gate_cooldown,
+                        bucket="TX" if target == CircuitPlane.EXECUTION else "DATA",
+                    )
                     plan_name = gate.plan
                     limit_desc = (
                         f"10 req/s or 500 req/min ({plan_name} Plan)"
@@ -201,34 +380,81 @@ class FyersCircuitBreaker:
                     )
                 except Exception:
                     limit_desc = "10 req/s or rolling window"
+                err_lower = (error_message or "").lower()
                 if "auth" in err_lower or "login" in err_lower or "totp" in err_lower:
                     reason = (
                         f"Fyers Auth Endpoint Throttled (Headless Login Backoff): {error_message}"
                     )
                 else:
                     reason = f"Fyers REST Rate Limit Exceeded ({limit_desc}): {error_message}"
+
+                if scope_is_global:
+                    self._active_cooldown_sec = cooldown_eff
+                    if self._state != CircuitState.OPEN:
+                        self._state = CircuitState.OPEN
+                        self._tripped_at = now
+                        self._trip_reason = reason
+                else:
+                    rec = self._planes[target]  # type: ignore[index]
+                    rec["active_cooldown_sec"] = cooldown_eff
+                    if rec["state"] != CircuitState.OPEN:
+                        rec["state"] = CircuitState.OPEN
+                        rec["tripped_at"] = now
+                        rec["trip_reason"] = reason
             else:
                 self._failure_timestamps = [
                     t for t in self._failure_timestamps if now - t <= self._failure_window_sec
                 ]
                 self._failure_timestamps.append(now)
+                if scope_is_global:
+                    global_failures = getattr(self, "_global_failure_timestamps", None)
+                    if not isinstance(global_failures, list):
+                        global_failures = []
+                    global_failures = [
+                        t for t in global_failures if now - t <= self._failure_window_sec
+                    ]
+                    global_failures.append(now)
+                    self._global_failure_timestamps = global_failures
+                    if self._state == CircuitState.HALF_OPEN:
+                        trip_needed = True
+                        reason = f"Fyers probe call failed in HALF_OPEN: {error_message}"
+                    elif len(global_failures) >= self._failure_threshold:
+                        trip_needed = True
+                        reason = (
+                            f"{len(global_failures)} consecutive Fyers failures in "
+                            f"{self._failure_window_sec}s: {error_message}"
+                        )
+                    if trip_needed and self._state != CircuitState.OPEN:
+                        self._state = CircuitState.OPEN
+                        self._tripped_at = now
+                        self._trip_reason = reason
+                else:
+                    rec = self._planes[target]  # type: ignore[index]
+                    rec["failure_timestamps"] = [
+                        t for t in rec["failure_timestamps"] if now - t <= self._failure_window_sec
+                    ]
+                    rec["failure_timestamps"].append(now)
+                    if rec["state"] == CircuitState.HALF_OPEN:
+                        trip_needed = True
+                        reason = (
+                            f"Fyers [{target.value}] probe failed in HALF_OPEN: {error_message}"  # type: ignore[union-attr]
+                        )
+                    elif len(rec["failure_timestamps"]) >= self._failure_threshold:
+                        trip_needed = True
+                        reason = (
+                            f"{len(rec['failure_timestamps'])} consecutive Fyers [{target.value}] failures in "  # type: ignore[union-attr]
+                            f"{self._failure_window_sec}s: {error_message}"
+                        )
+                    if trip_needed and rec["state"] != CircuitState.OPEN:
+                        rec["state"] = CircuitState.OPEN
+                        rec["tripped_at"] = now
+                        rec["trip_reason"] = reason
 
-                if self._state == CircuitState.HALF_OPEN:
-                    trip_needed = True
-                    reason = f"Fyers probe call failed in HALF_OPEN: {error_message}"
-                elif len(self._failure_timestamps) >= self._failure_threshold:
-                    trip_needed = True
-                    reason = (
-                        f"{len(self._failure_timestamps)} consecutive Fyers failures in "
-                        f"{self._failure_window_sec}s: {error_message}"
-                    )
-
-            if trip_needed and self._state != CircuitState.OPEN:
-                self._state = CircuitState.OPEN
-                self._tripped_at = now
-                self._trip_reason = reason
+            if trip_needed:
                 logger.error(
-                    f"[CircuitBreaker] TRIPPED! Reason: {reason}. Cooldown: {self._active_cooldown_sec:.1f}s"
+                    "[CircuitBreaker%s] TRIPPED! Reason: %s",
+                    f":{target.value}" if target and target != CircuitPlane.GLOBAL else "",
+                    reason,
                 )
 
         if trip_needed:
@@ -266,11 +492,12 @@ class FyersCircuitBreaker:
                 from bot.telegram_bot import dispatch_audited_system_push
 
                 if self._daily_quota_exhausted:
+                    quota_desc = self._trip_reason or "Daily REST quota exhausted"
                     tg_msg = (
-                        f"🚨 <b>FYERS API DAILY REST QUOTA EXHAUSTED (5,000 req/day)</b> 🚨\n\n"
-                        f"<b>Reason:</b> {reason}\n"
-                        f"<b>Failsafe Action:</b> Blocking outbound Fyers REST calls until midnight IST. System running in <b>DEGRADED</b> "
-                        f"mode using WebSocket ticker stream and cached feeds. Upgrade to Fyers Prime or enable secondary data broker (Shoonya/Angel One).\n"
+                        f"🚨 <b>FYERS API DAILY REST QUOTA / SHIELD ACTIVE</b> 🚨\n\n"
+                        f"<b>Reason:</b> {quota_desc}\n"
+                        f"<b>Failsafe Action:</b> Blocking outbound non-emergency Fyers REST calls until midnight IST. System running in <b>DEGRADED</b> "
+                        f"mode using WebSocket streams and cached feeds.\n"
                         f"<b>Time:</b> {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
                     )
                 else:
@@ -310,33 +537,58 @@ class FyersCircuitBreaker:
         except Exception as exc:
             logger.warning(f"[CircuitBreaker] SSE recovery broadcast failed: {exc}", exc_info=True)
 
-    def reset(self) -> None:
-        """Manually reset circuit breaker to CLOSED state and clear failure counters."""
+    def reset(self, plane: Optional[CircuitPlane | str] = None) -> None:
+        """Manually reset global or scoped circuit breaker plane to CLOSED state."""
+        target = _coerce_plane(plane)
         with self._lock:
-            self._state = CircuitState.CLOSED
-            self._daily_quota_exhausted = False
-            self._active_cooldown_sec = self._cooldown_sec
-            self._failure_timestamps.clear()
-            self._tripped_at = 0.0
-            self._trip_reason = ""
-            logger.info("[CircuitBreaker] Manually reset to CLOSED")
+            if target is not None and target != CircuitPlane.GLOBAL:
+                self._planes[target] = _new_plane_record(self._cooldown_sec)
+                logger.info("[CircuitBreaker:%s] Manually reset to CLOSED", target.value)
+            else:
+                self._state = CircuitState.CLOSED
+                self._daily_quota_exhausted = False
+                self._active_cooldown_sec = self._cooldown_sec
+                self._failure_timestamps.clear()
+                if hasattr(self, "_global_failure_timestamps"):
+                    self._global_failure_timestamps.clear()
+                self._tripped_at = 0.0
+                self._trip_reason = ""
+                for p in list(self._planes):
+                    self._planes[p] = _new_plane_record(self._cooldown_sec)
+                logger.info("[CircuitBreaker] Manually reset to CLOSED")
         self._notify_recovery()
 
-    def probe(self) -> None:
-        """Manually advance circuit breaker to HALF_OPEN state to permit immediate probe call."""
+    def probe(self, plane: Optional[CircuitPlane | str] = None) -> None:
+        """Manually advance global or open planes to HALF_OPEN state to permit probing."""
+        target = _coerce_plane(plane)
         with self._lock:
-            self._state = CircuitState.HALF_OPEN
-            self._tripped_at = 0.0
-            logger.info("[CircuitBreaker] Manually advanced to HALF_OPEN for probing")
+            if target is not None and target != CircuitPlane.GLOBAL:
+                rec = self._planes[target]
+                rec["state"] = CircuitState.HALF_OPEN
+                rec["tripped_at"] = 0.0
+                logger.info(
+                    "[CircuitBreaker:%s] Manually advanced to HALF_OPEN for probing", target.value
+                )
+            else:
+                self._state = CircuitState.HALF_OPEN
+                self._tripped_at = 0.0
+                for p, rec in self._planes.items():
+                    if rec["state"] == CircuitState.OPEN:
+                        rec["state"] = CircuitState.HALF_OPEN
+                        rec["tripped_at"] = 0.0
+                logger.info("[CircuitBreaker] Manually advanced to HALF_OPEN for probing")
 
     @property
     def is_daily_quota_exhausted(self) -> bool:
-        """Return True if Fyers REST 5,000 requests/day quota was exceeded."""
+        """Return True if Fyers REST daily quota was exceeded on global or any data plane."""
         with self._lock:
-            return self._daily_quota_exhausted
+            return bool(
+                self._daily_quota_exhausted
+                or any(rec["daily_quota_exhausted"] for rec in self._planes.values())
+            )
 
     def get_diagnostics(self) -> dict[str, Any]:
-        """Return circuit breaker status for diagnostics endpoint."""
+        """Return circuit breaker status and per-plane diagnostics."""
         with self._lock:
             self._evaluate_state_locked()
             now = time.time()
@@ -345,14 +597,76 @@ class FyersCircuitBreaker:
                 if self._state == CircuitState.OPEN
                 else 0.0
             )
+            planes_diag: dict[str, Any] = {}
+            open_planes: list[str] = []
+            for p, rec in self._planes.items():
+                p_rem = (
+                    max(0.0, rec["active_cooldown_sec"] - (now - rec["tripped_at"]))
+                    if rec["state"] == CircuitState.OPEN
+                    else 0.0
+                )
+                if rec["state"] == CircuitState.OPEN:
+                    open_planes.append(p.value)
+                planes_diag[p.value] = {
+                    "state": rec["state"].value,
+                    "is_tripped": rec["state"] == CircuitState.OPEN,
+                    "daily_quota_exhausted": rec["daily_quota_exhausted"],
+                    "cooldown_seconds": rec["active_cooldown_sec"],
+                    "remaining_cooldown_seconds": round(p_rem, 1),
+                    "last_trip_reason": rec["trip_reason"],
+                    "recent_failures_count": len(rec["failure_timestamps"]),
+                }
+            open_plane_cooldowns = [
+                float(rec["active_cooldown_sec"])
+                for rec in self._planes.values()
+                if rec["state"] == CircuitState.OPEN
+            ]
+            open_plane_remaining = [
+                float(planes_diag[p_name]["remaining_cooldown_seconds"]) for p_name in open_planes
+            ]
+            effective_is_tripped = bool(self._state == CircuitState.OPEN or open_planes)
+            if self._state == CircuitState.OPEN or open_planes:
+                effective_state = CircuitState.OPEN.value
+            elif self._state == CircuitState.HALF_OPEN or any(
+                rec["state"] == CircuitState.HALF_OPEN for rec in self._planes.values()
+            ):
+                effective_state = CircuitState.HALF_OPEN.value
+            else:
+                effective_state = CircuitState.CLOSED.value
+            effective_cooldown = (
+                max(
+                    [self._active_cooldown_sec if self._state == CircuitState.OPEN else 0.0]
+                    + open_plane_cooldowns
+                )
+                if effective_is_tripped
+                else self._active_cooldown_sec
+            )
+            effective_remaining = max([remaining_cooldown] + open_plane_remaining)
+            effective_reason = self._trip_reason or next(
+                (
+                    rec["trip_reason"]
+                    for rec in self._planes.values()
+                    if rec["state"] == CircuitState.OPEN and rec["trip_reason"]
+                ),
+                "",
+            )
+            effective_failures = max(
+                [len(self._failure_timestamps)]
+                + [len(rec["failure_timestamps"]) for rec in self._planes.values()]
+            )
             return {
-                "state": self._state.value,
-                "is_tripped": self._state == CircuitState.OPEN,
-                "daily_quota_exhausted": self._daily_quota_exhausted,
-                "cooldown_seconds": self._active_cooldown_sec,
-                "remaining_cooldown_seconds": round(remaining_cooldown, 1),
-                "last_trip_reason": self._trip_reason,
-                "recent_failures_count": len(self._failure_timestamps),
+                "state": effective_state,
+                "is_tripped": effective_is_tripped,
+                "daily_quota_exhausted": bool(
+                    self._daily_quota_exhausted
+                    or any(rec["daily_quota_exhausted"] for rec in self._planes.values())
+                ),
+                "cooldown_seconds": effective_cooldown,
+                "remaining_cooldown_seconds": round(effective_remaining, 1),
+                "last_trip_reason": effective_reason,
+                "recent_failures_count": effective_failures,
+                "open_planes": open_planes,
+                "planes": planes_diag,
             }
 
 

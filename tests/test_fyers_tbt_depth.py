@@ -62,6 +62,7 @@ def listed_grid_feed(monkeypatch):
         now = tbt.datetime.now(IST)
         if now.tzinfo is None:
             now = now.replace(tzinfo=IST)
+        received_ts = (now - timedelta(seconds=1)).isoformat()
         result = {}
         for instrument in instruments:
             clean = canonical_symbol(instrument)
@@ -74,7 +75,7 @@ def listed_grid_feed(monkeypatch):
                     provider="FYERS",
                     source="STREAM",
                     data_state="LIVE",
-                    received_at=now.isoformat(),
+                    received_at=received_ts,
                 )
         return result
 

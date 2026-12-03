@@ -170,13 +170,11 @@ class QuickScanner:
         if self._provider:
             return self._provider
         try:
-            from agent.core import build_provider_from_env
-            from agent.harness import ToolRegistry
+            from agent.core import get_provider
+            from agent.tools import build_registry
 
-            registry = self._registry or ToolRegistry()
-            return build_provider_from_env(
-                registry, system_prompt="You are a concise trading analyst."
-            )
+            registry = self._registry or build_registry()
+            return get_provider(registry=registry)
         except Exception as e:
             raise RuntimeError(f"No LLM provider available: {e}")
 
@@ -184,9 +182,10 @@ class QuickScanner:
         if self._registry:
             return self._registry
         try:
-            from agent.harness import ToolRegistry
+            from agent.tools import build_registry
 
-            return ToolRegistry()
+            self._registry = build_registry()
+            return self._registry
         except Exception:
             return None
 
@@ -208,7 +207,7 @@ class QuickScanner:
         try:
             registry = self._get_registry()
             if registry:
-                return registry.execute("fundamental_data", {"symbol": symbol}) or {}
+                return registry.execute("fundamental_analyse", {"symbol": symbol}) or {}
         except Exception as e_suppressed:
             logger.debug(f"[agent.quick_scan] Non-fatal exception suppressed: {e_suppressed}")
         return {}

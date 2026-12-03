@@ -43,6 +43,7 @@ import pandas as pd
 
 from engine.eod_store import (
     _clean_eod_symbol,
+    _download_chunk_fyers_prime,
     _download_chunk_yfinance,
     _get_db_path,
     get_cached_ohlcv,
@@ -175,12 +176,26 @@ def seed_historical_data(
     failed: list[str] = []
 
     def _download_chunk(syms: list[str]) -> dict[str, pd.DataFrame]:
+        days_req = PERIOD_TO_DAYS.get(period, 3650)
+        collected: dict[str, pd.DataFrame] = {}
         try:
-            result = _download_chunk_yfinance(syms, period=period, exchange=exchange)
-            return result or {}
-        except Exception as e:
-            logger.warning(f"[HistDataMgr] Chunk download failed for {syms[:3]}...: {e}")
-            return {}
+            fyers_res = _download_chunk_fyers_prime(syms, days=days_req, exchange=exchange)
+            if fyers_res:
+                collected.update(fyers_res)
+        except Exception as e_fyers:
+            logger.debug(f"[HistDataMgr] Fyers Prime chunk fallback: {e_fyers}")
+
+        missing_syms = [s for s in syms if _clean_eod_symbol(s) not in collected]
+        if missing_syms:
+            try:
+                yf_res = _download_chunk_yfinance(missing_syms, period=period, exchange=exchange)
+                if yf_res:
+                    collected.update(yf_res)
+            except Exception as e:
+                logger.warning(
+                    f"[HistDataMgr] Chunk fallback failed for {missing_syms[:3]}...: {e}"
+                )
+        return collected
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as executor:
         future_map = {executor.submit(_download_chunk, ch): ch for ch in chunks}

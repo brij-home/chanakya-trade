@@ -310,19 +310,36 @@ class TestHarnessRun:
 
 
 class TestToolFlags:
+    _EXPECTED_MUTATING_OR_DISPATCH = frozenset(
+        {
+            "set_price_alert",
+            "set_technical_alert",
+            "remove_alert",
+            "set_conditional_alert",
+            "evaluate_execution_gate",
+            "scan_and_alert_execution_candidates",
+        }
+    )
+
     def test_base_registry_tools_are_read_only(self):
         from agent.tools import build_registry
 
         reg = build_registry()
         for name in reg.names:
-            assert reg.is_read_only(name), f"{name} should be read-only"
+            if name in self._EXPECTED_MUTATING_OR_DISPATCH:
+                assert not reg.is_read_only(name), f"{name} should require confirmation"
+            else:
+                assert reg.is_read_only(name), f"{name} should be read-only"
 
     def test_base_registry_tools_are_concurrency_safe(self):
         from agent.tools import build_registry
 
         reg = build_registry()
         for name in reg.names:
-            assert reg.is_concurrency_safe(name), f"{name} should be concurrency-safe"
+            if name in self._EXPECTED_MUTATING_OR_DISPATCH:
+                assert not reg.is_concurrency_safe(name), f"{name} should not be concurrency-safe"
+            else:
+                assert reg.is_concurrency_safe(name), f"{name} should be concurrency-safe"
 
     def test_base_registry_no_destructive_tools(self):
         from agent.tools import build_registry

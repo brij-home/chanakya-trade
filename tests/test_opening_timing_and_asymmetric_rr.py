@@ -278,7 +278,7 @@ def test_apex_gate_strictly_blocks_low_rr_or_low_conf():
     assert not passed
     assert "below minimum 1:1.5 threshold" in reason
 
-    # Low confidence alert (82% for index, where floor is 88%)
+    # Low confidence alert (76% for index, below calibrated 80% R:R-aligned floor)
     alert_low_conf = _make_test_alert(
         alert_id="aa-nifty-low-conf-20261009",
         alert_type="INDEX_CALL_SETUP",
@@ -288,7 +288,7 @@ def test_apex_gate_strictly_blocks_low_rr_or_low_conf():
         trigger_level=100.0,
         stop_loss=85.0,  # Risk = 15 pts
         target_level=130.0,  # Reward = 30 pts (R:R = 2.0 >= 1.6)
-        confidence=82,  # Confidence = 82 < 88
+        confidence=76,  # Confidence = 76 < 80
         segment="FNO_INDEX",
     )
     passed, reason = engine._eval_telegram_apex_gate(alert_low_conf, in_market=True)

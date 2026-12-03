@@ -86,7 +86,9 @@ class OrderConfirmRequest(OrderExecuteRequest):
 
 
 class OrderBatchExecuteRequest(BaseModel):
-    order_ids: list[str]
+    model_config = ConfigDict(extra="forbid")
+
+    order_ids: list[str] = Field(min_length=1)
 
 
 class OrderModifyRequest(BaseModel):
@@ -191,6 +193,8 @@ async def api_order_confirm(req: OrderConfirmRequest, request: Request):
     except ValueError as exc:
         status_code = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
     await asyncio.to_thread(
         record_audit_event,
@@ -235,6 +239,8 @@ async def api_order_execute(req: OrderExecuteRequest, request: Request):
     except ValueError as exc:
         status_code = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/api/orders/cancel")
@@ -296,6 +302,8 @@ async def api_order_batch_execute(req: OrderBatchExecuteRequest, request: Reques
     except ValueError as exc:
         status_code = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/api/orders/modify")
@@ -335,6 +343,8 @@ async def api_order_modify(req: OrderModifyRequest, request: Request):
     except ValueError as exc:
         status_code = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
 
@@ -529,7 +539,15 @@ async def api_get_gtts():
     if mode.is_execute:
         broker = get_execution_broker()
         if broker is None or not hasattr(broker, "get_gtts"):
-            return {"status": "ok", "mode": "LIVE", "gtts": []}
+            return JSONResponse(
+                {
+                    "status": "unavailable",
+                    "mode": "LIVE",
+                    "gtts": None,
+                    "reason": "Live execution broker GTT feed unavailable",
+                },
+                status_code=503,
+            )
         gtts = await asyncio.to_thread(broker.get_gtts)
         return {"status": "ok", "mode": "LIVE", "gtts": gtts}
     else:
@@ -632,6 +650,26 @@ async def api_orders_flatten_all(request: Request, req: Optional[FlattenAllReque
         raise HTTPException(403, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(500, str(exc)) from exc
+
+
+@router.get("/api/orders/spreads")
+async def api_list_spread_orders(limit: int = 50):
+    """List durable multi-leg spread executions and their child leg intents."""
+    from engine.order_lifecycle import get_spread_orders
+
+    spreads = await asyncio.to_thread(get_spread_orders, limit)
+    return JSONResponse({"spreads": spreads, "count": len(spreads)})
+
+
+@router.get("/api/orders/spreads/{spread_id}")
+async def api_get_spread_order(spread_id: str):
+    """Retrieve a single durable multi-leg spread envelope with child legs."""
+    from engine.order_lifecycle import get_spread_order
+
+    spread = await asyncio.to_thread(get_spread_order, spread_id)
+    if not spread:
+        raise HTTPException(status_code=404, detail=f"Spread {spread_id} not found.")
+    return JSONResponse(spread)
 
 
 @router.get("/api/orders/{order_id}")

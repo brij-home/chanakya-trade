@@ -1032,11 +1032,13 @@ def scan_inflections_universe(
     exchange: str = "NSE",
     parallel_workers: int = 24,
     df_cache: Optional[dict[str, pd.DataFrame]] = None,
+    screener_prefilter: bool = False,
 ) -> InflectionScanResult:
     """
     Executes a parallel multi-threaded scan across the requested universe,
     identifying high-asymmetry inflection setups and ranking candidates.
-    Supports instant local SQLite EOD reading across 500+ stocks.
+    Supports instant local SQLite EOD reading across 500+ stocks, plus optional
+    Fyers Screener v3 EOD prioritization/prefiltering.
     """
     t0 = time.perf_counter()
     timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -1053,6 +1055,32 @@ def scan_inflections_universe(
                 "symbols", ["TRENT", "DIXON", "HAL", "BEL", "BSE", "COFORGE"]
             )
         u_name = THEMATIC_PRESETS.get(universe.lower(), {}).get("name", universe_desc)
+
+        if len(symbols) > 40 and "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from market.fyers_screener_funnel import (
+                    get_fyers_focus_targets,
+                    merge_screener_priority,
+                )
+
+                if screener_prefilter:
+                    eod_hits = get_fyers_focus_targets(
+                        "eod_swing_candidates", top_n=40, candidate_pool=symbols
+                    )
+                    coil_hits = get_fyers_focus_targets(
+                        "coiling_near_pivot", top_n=25, candidate_pool=symbols
+                    )
+                    merged_eod = list(dict.fromkeys(eod_hits + coil_hits))
+                    if merged_eod:
+                        symbols = merged_eod
+                else:
+                    symbols = merge_screener_priority(
+                        symbols, top_screener_n=40, bucket="eod_swing_candidates"
+                    )
+            except Exception as e_inf_scr:
+                logger.debug(
+                    f"[InflectionScanner] EOD screener prioritization skipped: {e_inf_scr}"
+                )
 
     norm_archetype = archetype_filter.upper().strip()
     norm_timing = timing_filter.upper().strip()

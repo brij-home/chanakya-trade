@@ -251,9 +251,10 @@ def compute_order_flow_cvd_divergence(
         elif has_recent_sell_impulse:
             is_bear = True
 
-    if has_real_delta:
+    is_proxy_prov = "PROXY" in str(flow_prov or "").upper()
+    if has_real_delta and not is_proxy_prov:
         delta_source = "REAL_TAKER_DELTA"
-        delta_prov = flow_prov or "REAL_TICK_CVD"
+        delta_prov = flow_prov or "REAL_TAKER_DELTA"
     else:
         delta_source = "ESTIMATED_WICK_MICROSTRUCTURE"
         delta_prov = flow_prov or "OHLCV_CLV_PROXY"
@@ -369,7 +370,10 @@ def detect_order_flow_divergence(ctx: DetectionContext) -> list[AutoAlert]:
             alert_type="ORDER_FLOW_DIVERGENCE",
         )
         conf_base = 86.0 if is_bull_sig else 84.0
-        if of_data.get("delta_source") == "OHLCV_CLV_PROXY":
+        if (
+            of_data.get("delta_provenance") in ("OHLCV_CLV_PROXY", "UNAVAILABLE")
+            or of_data.get("delta_source") == "ESTIMATED_WICK_MICROSTRUCTURE"
+        ):
             conf_base -= 4.0
 
         alert_id = generate_alert_id(canonical_sym, "ORDER_FLOW_DIVERGENCE", variant=variant)

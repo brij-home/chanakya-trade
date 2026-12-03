@@ -340,9 +340,16 @@ class CascadingLLMProvider(LLMProvider):
         stripped = reply.strip()
         if not stripped:
             return True
-        return stripped.startswith(("[Gemini error:", "[Anthropic error:")) or (
-            stripped == "[Gemini returned empty response]"
-        )
+        return stripped.startswith(
+            (
+                "[Gemini error:",
+                "[Anthropic error:",
+                "[Vertex AI error:",
+                "[ChatGPT",
+                "[Claude CLI error:",
+                "[OpenAI error:",
+            )
+        ) or (stripped == "[Gemini returned empty response]")
 
     @staticmethod
     def _remaining_llm_budget() -> float | None:
@@ -795,12 +802,31 @@ class OpenAIProvider(LLMProvider):
                         ],
                     }
                 )
-                for tc in tcs:
-                    _print_tool_call(tc["name"], tc["input"])
-                    result = self.registry.execute(tc["name"], tc["input"])
-                    oai.append(
-                        {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result)}
+                if len(tcs) > 1 and hasattr(self.registry, "execute_parallel"):
+                    for tc in tcs:
+                        _print_tool_call(tc["name"], tc["input"])
+                    results = self.registry.execute_parallel(
+                        [(tc["name"], tc["input"]) for tc in tcs]
                     )
+                    for tc, result in zip(tcs, results):
+                        oai.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": json.dumps(result),
+                            }
+                        )
+                else:
+                    for tc in tcs:
+                        _print_tool_call(tc["name"], tc["input"])
+                        result = self.registry.execute(tc["name"], tc["input"])
+                        oai.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": json.dumps(result),
+                            }
+                        )
             else:
                 final = text
                 break
@@ -876,6 +902,16 @@ class OpenAIProvider(LLMProvider):
         except Exception as e_suppressed:
             logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
 
+    @staticmethod
+    def _effective_max_tokens(model_name: str, max_tokens: int | None) -> int | None:
+        """Ensure reasoning models get sufficient token headroom so internal chain-of-thought never truncates output."""
+        if max_tokens is None:
+            return None
+        low = (model_name or "").lower()
+        if any(tag in low for tag in ("gpt-oss", "o1", "o3", "o4-mini", "deepseek-r1")):
+            return max(int(max_tokens), 1600)
+        return max_tokens
+
     def _call_round(self, messages, tools, max_tokens: int | None = None):
         candidates = self._get_model_candidates()
         is_openrouter = "openrouter.ai" in (self._base_url or "").lower()
@@ -909,14 +945,15 @@ class OpenAIProvider(LLMProvider):
                 )
                 client_idx, client = self._get_active_client()
                 try:
+                    eff_tokens = self._effective_max_tokens(current_model, max_tokens)
                     kwargs = {
                         "model": current_model,
                         "messages": messages,
                         "tools": tools if tools else None,
                         "timeout": req_timeout,
                     }
-                    if max_tokens is not None:
-                        kwargs["max_tokens"] = max_tokens
+                    if eff_tokens is not None:
+                        kwargs["max_tokens"] = eff_tokens
                     if extra_body:
                         kwargs["extra_body"] = extra_body
                     self._pace_request()
@@ -1071,9 +1108,10 @@ class OpenAIProvider(LLMProvider):
                     ):
                         try:
                             flat = self._flatten_messages(messages)
+                            eff_tokens = self._effective_max_tokens(current_model, max_tokens)
                             kwargs = {"model": current_model, "messages": flat}
-                            if max_tokens is not None:
-                                kwargs["max_tokens"] = max_tokens
+                            if eff_tokens is not None:
+                                kwargs["max_tokens"] = eff_tokens
                             if extra_body:
                                 kwargs["extra_body"] = extra_body
                             r = _retry_api_call(client.chat.completions.create, **kwargs)
@@ -1131,6 +1169,7 @@ class OpenAIProvider(LLMProvider):
                 )
                 client_idx, client = self._get_active_client()
                 try:
+                    eff_tokens = self._effective_max_tokens(current_model, max_tokens)
                     kwargs = {
                         "model": current_model,
                         "messages": messages,
@@ -1138,8 +1177,8 @@ class OpenAIProvider(LLMProvider):
                         "stream": True,
                         "timeout": req_timeout,
                     }
-                    if max_tokens is not None:
-                        kwargs["max_tokens"] = max_tokens
+                    if eff_tokens is not None:
+                        kwargs["max_tokens"] = eff_tokens
                     if extra_body:
                         kwargs["extra_body"] = extra_body
                     self._pace_request()
@@ -2930,19 +2969,35 @@ class GeminiProvider(LLMProvider):
                 if text:
                     console.print(text, highlight=False)
 
-                # Execute tools, build function response parts
+                # Execute tools cleanly (parallel when multiple independent calls exist)
                 fn_responses = []
-                for tc in tool_calls:
-                    _print_tool_call(tc["name"], tc["input"])
-                    result = self.registry.execute(tc["name"], tc["input"])
-                    fn_responses.append(
-                        types.Part(
-                            function_response=types.FunctionResponse(
-                                name=tc["name"],
-                                response={"result": result},
+                if len(tool_calls) > 1 and hasattr(self.registry, "execute_parallel"):
+                    for tc in tool_calls:
+                        _print_tool_call(tc["name"], tc["input"])
+                    results = self.registry.execute_parallel(
+                        [(tc["name"], tc["input"]) for tc in tool_calls]
+                    )
+                    for tc, result in zip(tool_calls, results):
+                        fn_responses.append(
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    name=tc["name"],
+                                    response={"result": result},
+                                )
                             )
                         )
-                    )
+                else:
+                    for tc in tool_calls:
+                        _print_tool_call(tc["name"], tc["input"])
+                        result = self.registry.execute(tc["name"], tc["input"])
+                        fn_responses.append(
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    name=tc["name"],
+                                    response={"result": result},
+                                )
+                            )
+                        )
 
                 # Next iteration feeds function responses
                 current_input = fn_responses
@@ -4164,14 +4219,15 @@ def get_fast_provider(
     fast_prov = os.environ.get("AI_FAST_PROVIDER", "")
     fast_model = os.environ.get("AI_FAST_MODEL", "")
 
-    # Fast-path cache when invoked with default arguments
-    if registry is None and deep_provider is None:
+    # Fast-path cache when deep_provider is not custom-injected
+    if deep_provider is None:
         cache_key = (
             fast_prov,
             fast_model,
             os.environ.get("AI_PROVIDER", ""),
             os.environ.get("GROQ_MODEL", ""),
             os.environ.get("GEMINI_MODEL", ""),
+            id(registry) if registry is not None else 0,
         )
         if _fast_provider_cache is not None and _fast_provider_cache[0] == cache_key:
             return _fast_provider_cache[1]
@@ -4214,7 +4270,7 @@ def get_fast_provider(
             fallbacks.append(deep_provider)
 
         result_provider = CascadingLLMProvider([primary] + fallbacks) if fallbacks else primary
-        if registry is None and deep_provider is None:
+        if deep_provider is None:
             _fast_provider_cache = (cache_key, result_provider)
         return result_provider
     except Exception:

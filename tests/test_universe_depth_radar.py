@@ -141,9 +141,32 @@ def test_api_depth_radar_endpoint():
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "ok"
+    assert "discovery_profile" in data
+    assert "fno_only" in data
     assert "data" in data
     assert isinstance(data["data"], list)
     assert len(data["data"]) > 0
+
+
+def test_screener_focus_snapshot_bucket_filter_and_total_count():
+    """ScreenerFocusSnapshot.to_dict exposes total_candidates and supports bucket filtering."""
+    from market.fyers_screener_funnel import ScreenerFocusCandidate, ScreenerFocusSnapshot
+
+    snap = ScreenerFocusSnapshot(
+        provenance="TEST_MOCK",
+        intraday_movers=["RELIANCE"],
+        coiling_near_pivot=["TCS"],
+        candidates={
+            "RELIANCE": ScreenerFocusCandidate(symbol="RELIANCE", score=25.0, direction="BULLISH"),
+            "TCS": ScreenerFocusCandidate(symbol="TCS", score=12.0, direction="NEUTRAL"),
+        },
+    )
+    all_payload = snap.to_dict(top_candidates=120)
+    assert all_payload["total_candidates"] == 2
+    assert [c["symbol"] for c in all_payload["top_candidates"]] == ["RELIANCE", "TCS"]
+
+    coil_payload = snap.to_dict(top_candidates=120, bucket="coiling_near_pivot")
+    assert [c["symbol"] for c in coil_payload["top_candidates"]] == ["TCS"]
 
 
 def test_l2_l3_wall_correlation_and_trap_avoidance():

@@ -94,9 +94,7 @@ class DynamicCalibrationContext:
     target_1_rr: float
     target_2_rr: float
     max_chase_pct: float
-    preferred_vehicle: (
-        str  # "NAKED_OPTION_BUY" | "DEBIT_SPREAD" | "DEEP_ITM_OR_FUTURES" | "FUTURES_ONLY"
-    )
+    preferred_vehicle: str  # "NAKED_OPTION_BUY" | "DEBIT_SPREAD" | "DEEP_ITM_OPTION" | "FAR_MONTH_OPTION_ONLY" | "NO_TRADE_SESSION_CUTOFF"
     mandate: (
         str  # "POUNCE_MOMENTUM" | "STALK_PRESERVE_CAPITAL" | "FADE_SPRING" | "SUPPRESS_NEW_ENTRIES"
     )
@@ -104,6 +102,8 @@ class DynamicCalibrationContext:
     is_mean_reversion_favored: bool
     stock_options_quarantined: bool
     rationale: str
+    vix_unavailable: bool = False
+    vix_provenance: str = "LIVE"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -144,10 +144,23 @@ def get_intraday_phase(dt: Optional[datetime] = None) -> str:
     return "OFF_MARKET_POSTCLOSE"
 
 
+def get_volatility_regime_strict(vix: Optional[float] = None) -> tuple[str, Optional[float], bool]:
+    """Classify India VIX honestly without fabricating 14.0 when unavailable."""
+    if vix is None or vix <= 0.0:
+        return "VIX_UNAVAILABLE", None, True
+    if vix < 12.0:
+        return "LOW_VIX", vix, False
+    if vix <= 16.5:
+        return "NORMAL_VIX", vix, False
+    if vix <= 22.0:
+        return "ELEVATED_VIX", vix, False
+    return "CRISIS_VIX", vix, False
+
+
 def get_volatility_regime(vix: Optional[float] = None) -> tuple[str, float]:
     """Classify the macro volatility environment using India VIX."""
     if vix is None or vix <= 0.0:
-        # Default baseline if VIX is unavailable
+        # Default baseline if VIX is unavailable (prefer get_volatility_regime_strict for truthful provenance)
         return "NORMAL_VIX", 14.0
 
     if vix < 12.0:
@@ -345,7 +358,14 @@ class MarketDynamicsGovernor:
 
         # 2. Evaluate Volatility Regime
         vix_val = vix_override if vix_override is not None else self._fetch_live_vix()
+        strict_regime, strict_vix, vix_unavail = get_volatility_regime_strict(vix_val)
         vol_regime, safe_vix = get_volatility_regime(vix_val)
+        vix_prov = (
+            "UNAVAILABLE" if vix_unavail else ("OVERRIDE" if vix_override is not None else "LIVE")
+        )
+        if vix_unavail:
+            vol_regime = strict_regime
+            safe_vix = 0.0
 
         # 3. Evaluate Instrument Tier & Physical Delivery Quarantine
         tier = get_instrument_tier(clean_sym)
@@ -428,8 +448,8 @@ class MarketDynamicsGovernor:
             mandate = "POUNCE_MOMENTUM"
             is_breakout_allowed = True
             is_mean_rev_favored = False
-            preferred_vehicle = "FUTURES_OR_FAR_MONTH"  # Physical delivery quarantine
-            rationale = "SEBI Expiry Week Quarantine: single-stock options frozen to eliminate physical settlement delivery risk."
+            preferred_vehicle = "FAR_MONTH_OPTION_ONLY"  # Physical delivery quarantine (ZERO_FUTURES_GATE compliant)
+            rationale = "SEBI Expiry Week Quarantine: current-expiry single-stock options frozen; use far-month option or defined-risk spread."
         elif vol_regime == "LOW_VIX":
             mandate = (
                 "POUNCE_MOMENTUM"
@@ -448,15 +468,13 @@ class MarketDynamicsGovernor:
             mandate = "POUNCE_MOMENTUM"
             is_breakout_allowed = True
             is_mean_rev_favored = False
-            preferred_vehicle = "DEEP_ITM_OR_FUTURES"
-            rationale = (
-                "Crisis VIX (>22.0): deep ITM or futures recommended to limit Vega collapse."
-            )
+            preferred_vehicle = "DEEP_ITM_OPTION"
+            rationale = "Crisis VIX (>22.0): deep ITM option or defined-risk spread recommended to limit Vega collapse."
         elif phase == "SESSION_MOC_HARDBOARD_CUTOFF" or phase.startswith("OFF_MARKET"):
             mandate = "SUPPRESS_NEW_ENTRIES"
             is_breakout_allowed = False
             is_mean_rev_favored = False
-            preferred_vehicle = "FUTURES_ONLY"
+            preferred_vehicle = "NO_TRADE_SESSION_CUTOFF"
             rationale = "Session cutoff or off-market hours: zero new entries permitted."
         elif (
             adr_exhaustion_pct and adr_exhaustion_pct >= 85.0 and phase != "EXPIRY_0DTE_GAMMA_UNPIN"
@@ -497,6 +515,8 @@ class MarketDynamicsGovernor:
             is_mean_reversion_favored=is_mean_rev_favored,
             stock_options_quarantined=delivery_quarantine,
             rationale=rationale,
+            vix_unavailable=vix_unavail,
+            vix_provenance=vix_prov,
         )
 
         if cache_eligible:
@@ -511,12 +531,27 @@ class MarketDynamicsGovernor:
             cached_count = len(self._cache)
             _, current_vix = self._vix_cache
 
-        current_phase = get_intraday_phase()
+        now_ist = datetime.now(IST)
+        current_phase = get_intraday_phase(now_ist)
         has_live_vix = current_vix is not None and float(current_vix) > 0
         if not has_live_vix:
             # Trigger non-blocking background refresh; never block /api/system/health-hub on REST
             self.get_live_vix()
         vol_regime = get_volatility_regime(float(current_vix))[0] if has_live_vix else "UNKNOWN"
+
+        from market.rule_schedule import (
+            cas_phase,
+            cash_continuous_close,
+            derivative_close,
+            intraday_squareoff_cutoff,
+            is_cas_window,
+        )
+
+        d = now_ist.date()
+        sq_cutoff = intraday_squareoff_cutoff(d, is_derivative=True)
+        deriv_close = derivative_close(d, expiring_index=False)
+        exp_idx_close = derivative_close(d, expiring_index=True)
+        cash_close = cash_continuous_close(d, cas_eligible=False)
 
         return {
             "status": "HEALTHY" if has_live_vix else "DEGRADED",
@@ -525,6 +560,14 @@ class MarketDynamicsGovernor:
             "india_vix": round(float(current_vix), 2) if has_live_vix else None,
             "cached_calibrations": cached_count,
             "cache_ttl_seconds": self._cache_ttl,
+            "schedule": {
+                "squareoff_cutoff": sq_cutoff.strftime("%H:%M IST"),
+                "derivative_close": deriv_close.strftime("%H:%M IST"),
+                "expiring_index_close": exp_idx_close.strftime("%H:%M IST"),
+                "cash_close": cash_close.strftime("%H:%M IST"),
+                "is_cas_window": is_cas_window(now_ist),
+                "cas_phase": cas_phase(now_ist),
+            },
             "sample_index_calibration": self.get_calibration(
                 "NIFTY", vix_override=(float(current_vix) if has_live_vix else 0.0)
             ).to_dict(),

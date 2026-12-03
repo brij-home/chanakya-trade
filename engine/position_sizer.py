@@ -88,9 +88,18 @@ def estimate_market_impact(
 
     if top_depth <= 0:
         if avg_5m_vol and avg_5m_vol > 0:
-            top_depth = max(500, int(avg_5m_vol * 0.08))
+            top_depth = max(1, int(avg_5m_vol * 0.08))
         else:
-            top_depth = 5000  # Default baseline for liquid F&O equities
+            return MarketImpactEstimate(
+                order_shares=shares,
+                top_depth_shares=0,
+                depth_coverage_pct=0.0,
+                expected_slippage_bps=round((spread_pts / entry_price) * 5000.0, 1),
+                expected_slippage_pts=round(spread_pts * 0.5, 2),
+                impact_tier="UNAVAILABLE",
+                execution_mode="LIMIT",
+                recommendation="Order-book depth unavailable; slippage impact unmeasured (LIMIT execution enforced).",
+            )
 
     depth_coverage = (shares / max(1, top_depth)) * 100.0
     spread_bps = (spread_pts / entry_price) * 10000.0
@@ -270,9 +279,11 @@ def check_sebi_physical_settlement_risk(
     dte: Optional[int] = None,
     capital: Optional[float] = None,
     price: Optional[float] = None,
+    quantity: Optional[int] = None,
+    in_e4_window: bool = False,
 ) -> dict[str, Any]:
     """
-    Evaluates SEBI physical settlement delivery risk for single-stock derivatives in expiry week (DTE <= 4).
+    Evaluates SEBI physical settlement delivery risk for single-stock derivatives in expiry week (DTE <= 4 or E-4 window).
     Uses a conservative full-delivery-value capital check for stock derivatives; missing inputs block the risk decision.
     """
     if not is_physical_delivery_fno(symbol):
@@ -302,7 +313,7 @@ def check_sebi_physical_settlement_risk(
             "warning": f"Physical settlement check refused for {symbol}: contract expiry is in the past.",
             "required_delivery_capital": None,
         }
-    if dte > 4:
+    if dte > 4 and not in_e4_window:
         return {
             "applicable": True,
             "blocked": False,
@@ -351,7 +362,12 @@ def check_sebi_physical_settlement_risk(
             ),
             "required_delivery_capital": None,
         }
-    required_capital = lot_size * current_price
+    eval_units = (
+        max(lot_size, abs(int(quantity)))
+        if quantity is not None and int(quantity) > 0
+        else lot_size
+    )
+    required_capital = eval_units * current_price
 
     has_full_margin = available_capital >= required_capital
     if not has_full_margin:
@@ -513,6 +529,7 @@ def calculate_position_size(
     payoff_type: str = "LONG_ASSET",
     margin_required_per_lot: Optional[float] = None,
     max_risk_rupees: Optional[float] = None,
+    payoff_ratio: Optional[float] = None,
 ) -> PositionSizeResult:
     """
     Calculate optimal position size based on institutional risk parameters.
@@ -527,23 +544,22 @@ def calculate_position_size(
         max_capital_pct: Hard ceiling for total capital allocated to this position
         atr: 14-day Average True Range (if available)
         sizing_model: "atr_volatility" | "fixed_fractional" | "half_kelly"
-        win_rate: Historical win rate for Kelly calculation
-        profit_factor: Historical win/loss ratio for Kelly calculation
+        win_rate: Empirical win rate for Kelly calculation
+        profit_factor: Deprecated alias for payoff_ratio (avg win / avg loss); use payoff_ratio explicitly
         is_fno: True if trading F&O derivative contracts with lot multipliers
         vix: Current India VIX level for dynamic regime-adaptive risk scaling
+        payoff_ratio: Explicit empirical avg_win / avg_loss ratio (must come from reconciled outcomes or research)
     """
-    clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
+    from market.instruments import INDEX_SYMBOLS
+
+    clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").replace("BSE:", "").strip()
 
     # Auto-detect indices as F&O derivatives
     raw_body = str(symbol or "").upper().split(":", 1)[-1]
     is_derivative_contract = raw_body.endswith(("CE", "PE", "FUT")) and any(
         char.isdigit() for char in raw_body
     )
-    if (
-        is_fno
-        or clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
-        or is_derivative_contract
-    ):
+    if is_fno or clean_sym in INDEX_SYMBOLS or is_derivative_contract:
         lot_size = get_lot_size(symbol)
     else:
         lot_size = 1
@@ -853,32 +869,40 @@ def calculate_position_size(
     except Exception as e_suppressed:
         logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
 
-    # Dollar risk budget
-    risk_budget = capital * (effective_risk_pct / 100.0) if capital else (max_risk_rupees or 1000.0)
-    if max_risk_rupees is not None and max_risk_rupees > 0:
-        vix_factor = (effective_risk_pct / max_risk_pct) if max_risk_pct > 0 else 1.0
-        capped_rupees = max_risk_rupees * vix_factor
-        if capital:
-            risk_budget = min(risk_budget, capped_rupees)
+    # Dollar risk budget (strict zero-budget preservation: never invent 1000.0)
+    if effective_risk_pct <= 0 or capital <= 0:
+        risk_budget = 0.0
+    else:
+        risk_budget = capital * (effective_risk_pct / 100.0)
+    if max_risk_rupees is not None:
+        if max_risk_rupees <= 0:
+            risk_budget = 0.0
         else:
-            risk_budget = capped_rupees
+            vix_factor = (effective_risk_pct / max_risk_pct) if max_risk_pct > 0 else 1.0
+            capped_rupees = max_risk_rupees * vix_factor
+            risk_budget = min(risk_budget, capped_rupees)
 
     # 1. Compute Raw Shares based on chosen model
     if sizing_model == "atr_volatility":
         effective_atr = atr if atr and atr > 0 else (stop_distance * 0.8)
         vol_stop = max(stop_distance, effective_atr * 1.5)
-        raw_shares = int(risk_budget / vol_stop)
+        raw_shares = int(risk_budget / vol_stop) if risk_budget > 0 else 0
         notes = f"Sized using ATR Volatility Parity ({vol_stop:.1f} pts risk per share).{vix_note}"
 
     elif sizing_model == "half_kelly":
-        if win_rate is None or profit_factor is None:
+        eff_payoff = payoff_ratio if payoff_ratio is not None else profit_factor
+        if win_rate is None or eff_payoff is None:
             raise ValueError(
-                "sizing_model='half_kelly' requires empirical win_rate and profit_factor; static defaults are prohibited."
+                "sizing_model='half_kelly' requires empirical win_rate and payoff_ratio; static defaults are prohibited."
             )
-        b = max(0.01, profit_factor)
-        p = max(0.0, min(1.0, win_rate))
+        has_reconciled = bool(
+            is_research
+            or (isinstance(account_snapshot, dict) and account_snapshot.get("reconciled_fills"))
+        )
+        b = max(0.01, float(eff_payoff))
+        p = max(0.0, min(1.0, float(win_rate)))
         full_kelly = (p * b - (1.0 - p)) / b
-        if full_kelly <= 0:
+        if full_kelly <= 0 or risk_budget <= 0:
             half_kelly_frac = 0.0
             allocated = 0.0
             raw_shares = 0
@@ -888,10 +912,13 @@ def calculate_position_size(
             half_kelly_frac = min(cap_fraction, full_kelly * 0.5)
             allocated = capital * half_kelly_frac
             raw_shares = int(allocated / entry_price)
-            notes = f"Sized via Half-Kelly ({half_kelly_frac * 100:.1f}% capital allocation for {p * 100:.0f}% win-rate).{vix_note}"
+            qual_note = (
+                "" if has_reconciled else " [UNVERIFIED_KELLY_PAYOFF: not reconciled account fills]"
+            )
+            notes = f"Sized via Half-Kelly ({half_kelly_frac * 100:.1f}% capital allocation for {p * 100:.0f}% win-rate).{vix_note}{qual_note}"
 
     else:  # fixed_fractional
-        raw_shares = int(risk_budget / stop_distance)
+        raw_shares = int(risk_budget / stop_distance) if risk_budget > 0 else 0
         notes = f"Sized strictly on stop distance ({stop_distance:.2f} pts) at {effective_risk_pct}% risk.{vix_note}"
 
     # 2. Apply Capital Ceiling if configured
@@ -1026,10 +1053,36 @@ def calculate_volatility_risk_parity_size(
     regardless of whether the instrument is a volatile midcap or a low-beta heavyweight.
     Automatically fetches 14-period daily ATR, live LTP, and available margin if omitted.
     """
-    clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
+    clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").replace("BSE:", "").strip()
 
-    # 1. Resolve Capital from Broker Funds if omitted
-    if capital is None or capital <= 0:
+    def _unavailable_vrp(status_code: str, msg: str, px: float = 0.0) -> PositionSizeResult:
+        return PositionSizeResult(
+            symbol=clean_sym,
+            shares=0,
+            lots=0,
+            lot_size=get_lot_size(clean_sym) if is_fno else 1,
+            capital_allocated=0.0,
+            capital_pct=0.0,
+            risk_amount=0.0,
+            risk_pct=0.0,
+            entry_price=px,
+            stop_loss=stop_loss or 0.0,
+            target_price=0.0,
+            r_multiple=0.0,
+            sizing_model="atr_volatility",
+            notes=msg,
+            status=status_code,
+            capital_basis="UNAVAILABLE",
+            reason=msg,
+        )
+
+    if capital is not None and capital <= 0:
+        return _unavailable_vrp(
+            "ZERO_CAPITAL_BUDGET", "Explicit zero/non-positive capital budget supplied."
+        )
+
+    # 1. Resolve Capital from Broker Funds if omitted (never fabricate 100,000)
+    if capital is None:
         try:
             from brokers.session import get_execution_broker
 
@@ -1047,9 +1100,11 @@ def calculate_volatility_risk_parity_size(
         except Exception as e_suppressed:
             logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
         if capital is None or capital <= 0:
-            capital = 100000.0
+            return _unavailable_vrp(
+                "UNAVAILABLE_ACCOUNT_FUNDS", "Account capital unavailable from broker funds."
+            )
 
-    # 2. Resolve live entry price if omitted
+    # 2. Resolve live entry price if omitted (never fabricate 100.0)
     if entry_price is None or entry_price <= 0:
         try:
             from market.quotes import get_ltp
@@ -1058,9 +1113,11 @@ def calculate_volatility_risk_parity_size(
         except Exception as e_suppressed:
             logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
         if entry_price is None or entry_price <= 0:
-            entry_price = 100.0
+            return _unavailable_vrp(
+                "UNAVAILABLE_MARKET_DATA", f"Live entry quote unavailable for {clean_sym}."
+            )
 
-    # 3. Resolve 14-period ATR if omitted
+    # 3. Resolve 14-period ATR if omitted (never fabricate 1.5% ATR)
     if atr is None or atr <= 0:
         try:
             from market.history import get_historical_data
@@ -1076,18 +1133,23 @@ def calculate_volatility_risk_parity_size(
         except Exception as e_suppressed:
             logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
         if atr is None or atr <= 0:
-            atr = max(round(entry_price * 0.015, 2), 1.0)
+            return _unavailable_vrp(
+                "UNAVAILABLE_MARKET_DATA",
+                f"Historical 14-period ATR unavailable for {clean_sym}.",
+                px=entry_price,
+            )
 
-    # 4. Resolve stop-loss if omitted (1.5 x ATR structural trailing floor)
+    # 4. Require coherent stop-loss or derive strictly from measured historical ATR
     if stop_loss is None or stop_loss <= 0 or stop_loss >= entry_price:
         stop_loss = round(max(0.05, entry_price - (atr * 1.5)), 2)
 
-    # 5. Auto-detect F&O eligibility (derivatives / indices default to lots, stocks default to cash equity)
+    # 5. Auto-detect F&O eligibility (canonical INDEX_SYMBOLS + derivative pattern)
     if is_fno is None:
         import re
+        from market.instruments import INDEX_SYMBOLS
 
         is_derivative_contract = bool(re.search(r"(?:FUT|\d+(?:CE|PE))$", clean_sym))
-        is_index = clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX")
+        is_index = clean_sym in INDEX_SYMBOLS
         is_fno = is_derivative_contract or is_index
 
     # 6. Execute core ATR volatility parity calculation
@@ -1236,6 +1298,9 @@ def calculate_position_size_for_alert(
     payoff_type: str = "LONG_ASSET",
     margin_required_per_lot: Optional[float] = None,
     max_risk_rupees: Optional[float] = None,
+    committed_exposure_lots: int = 0,
+    expiry_date: Optional[Any] = None,
+    account_id: Optional[str] = None,
 ) -> PositionSizeResult:
     """
     Detector-aware and conviction-tier-calibrated position sizing.
@@ -1288,22 +1353,56 @@ def calculate_position_size_for_alert(
         elif "POWER_HOUR" in sc_upper or "GAMMA_POWER" in sc_upper:
             clock_mult = 1.10  # Power hour institutional breakout thrust
 
+    # 3. Resolve combined non-expiry conviction modifier first, then enforce non-offsettable
+    # SEBI Physical Delivery Settlement Protection (50% cap) after all positive multipliers.
+    from market.instruments import INDEX_SYMBOLS, canonical_symbol as _canon_sym
+
     combined_multiplier = round(
         detector_multiplier * tier_multiplier * cheetah_mult * clock_mult, 2
     )
-
-    # 3. SEBI Physical Delivery Settlement Protection for single-stock options
     physical_discount_applied = False
-    is_index = any(
-        idx in symbol.upper()
-        for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+    _clean_base_sym = _canon_sym(symbol)
+    is_index = _clean_base_sym in INDEX_SYMBOLS or any(
+        idx in symbol.upper() for idx in INDEX_SYMBOLS
     )
-    if is_physical_expiry_week and is_fno and not is_index:
-        combined_multiplier = round(combined_multiplier * 0.50, 2)
-        physical_discount_applied = True
+    if not is_physical_expiry_week and is_fno and not is_index and expiry_date is not None:
+        try:
+            from datetime import date, datetime
+            from config.constants import IST
+            from engine.alert_expiry import (
+                is_date_in_e4_physical_expiry_window,
+                is_monthly_physical_expiry_week,
+            )
 
-    # 4. No adjustment needed for standard multiplier (1.0×)
-    if combined_multiplier == 1.0:
+            is_physical_expiry_week = is_monthly_physical_expiry_week(
+                expiry_str=expiry_date,
+                symbol=_clean_base_sym,
+            )
+            if not is_physical_expiry_week:
+                exp_str = str(expiry_date).strip()[:10]
+                exp_dt = date.fromisoformat(exp_str)
+                is_physical_expiry_week = is_date_in_e4_physical_expiry_window(
+                    exp_dt,
+                    datetime.now(IST).date(),
+                    exchange="NSE",
+                )
+        except Exception as e_exp_w:
+            logger.debug(f"[engine.position_sizer] Expiry window resolution skipped: {e_exp_w}")
+    apply_physical_cap = bool(is_physical_expiry_week and is_fno and not is_index)
+    if apply_physical_cap and account_id and committed_exposure_lots == 0:
+        try:
+            from engine.order_lifecycle import get_account_commitment_summary
+
+            comm = get_account_commitment_summary(account_id, symbol, lot_size=base.lot_size or 1)
+            committed_exposure_lots = max(
+                committed_exposure_lots,
+                int(comm.get("H_lots") or 0) + int(comm.get("P_buy_lots") or 0),
+            )
+        except Exception as e_comm:
+            logger.debug(f"[engine.position_sizer] Account commitment summary skipped: {e_comm}")
+
+    # 4. No adjustment needed for standard multiplier (1.0×) without physical expiry cap
+    if combined_multiplier == 1.0 and not apply_physical_cap:
         return base
     if base.lots <= 0:
         if combined_multiplier != 1.0:
@@ -1312,7 +1411,7 @@ def calculate_position_size_for_alert(
                 f"{combined_multiplier:.2f}x; risk budget remains zero lots, "
                 "so no minimum lot is forced.]"
             )
-        if physical_discount_applied:
+        if apply_physical_cap:
             base.notes = (
                 f"{base.notes} | [SEBI Physical Settlement] 50% lot discount applied; "
                 "risk budget already sizes to zero lots."
@@ -1322,6 +1421,14 @@ def calculate_position_size_for_alert(
     # 4. Apply combined multiplier to lots (always round down to whole contracts)
     raw_lots = base.lots * combined_multiplier
     adjusted_lots = max(0, int(raw_lots))  # Zero lots when the risk budget cannot fund one lot
+
+    # Non-offsettable physical-expiry cap over cumulative committed + candidate lots (H + P + candidate <= floor(N_base / 2))
+    if apply_physical_cap:
+        total_cap_lots = max(0, int(base.lots * 0.50))
+        remaining_cap_lots = max(0, total_cap_lots - max(0, int(committed_exposure_lots or 0)))
+        adjusted_lots = min(adjusted_lots, remaining_cap_lots)
+        combined_multiplier = round(combined_multiplier * 0.50, 2)
+        physical_discount_applied = True
 
     # Bound by exact rupee risk cap if specified
     if max_risk_rupees is not None and max_risk_rupees > 0:
@@ -1490,8 +1597,30 @@ def generate_execution_ticket(
             f_note = f"Pegged to midpoint limit ₹{midpoint_price:,.2f} ({spread_pct:.1f}% B/A spread) to eliminate slippage"
             ticket_notes = f"{ticket_notes} | {f_note}" if ticket_notes else f_note
 
-    # Tick-size quantization (0.05 standard NSE/NFO)
-    final_limit_price = round(round(final_limit_price / 0.05) * 0.05, 2)
+    # Tick-size quantization: resolve canonical contract master tick or NSE/FAOP/70382 option tick
+    resolved_tick = 0.05
+    try:
+        from market.rule_schedule import effective_option_tick_size
+
+        master_tick = None
+        if contract_like:
+            master_tick = (locals().get("contract_info") or {}).get("tickSize")
+        eff_t = effective_option_tick_size(
+            raw_symbol,
+            master_tick=float(master_tick) if master_tick else None,
+        )
+        if eff_t and eff_t > 0:
+            resolved_tick = eff_t
+    except Exception:
+        resolved_tick = 0.05
+    if side == "BUY":
+        final_limit_price = round(
+            math.floor(final_limit_price / resolved_tick + 1e-9) * resolved_tick, 4
+        )
+    else:
+        final_limit_price = round(
+            math.ceil(final_limit_price / resolved_tick - 1e-9) * resolved_tick, 4
+        )
 
     # A zero-lot result is a blocked sizing outcome, never a forced minimum
     # order. Keep the setup visible for review without creating an executable
@@ -1520,6 +1649,38 @@ def generate_execution_ticket(
         )
         sor_payload = sor_plan.to_dict()
 
+    staged_rr_payload: Optional[dict[str, Any]] = None
+    if (
+        res.lots > 0
+        and res.lot_size > 0
+        and (is_bullish or is_opt)
+        and target_price > entry_price > stop_loss
+    ):
+        try:
+            from engine.executable_risk_reward import calculate_staged_net_rr
+
+            t1_est = round(entry_price + (target_price - entry_price) * 0.5, 4)
+            rr_seg = (
+                "OPTIONS" if is_opt else ("FUTURES" if "FUT" in raw_body else "EQUITY_INTRADAY")
+            )
+            rr_exch = (
+                "BSE"
+                if raw_symbol.upper().startswith(("BSE:", "BFO:", "SENSEX", "BANKEX"))
+                else "NSE"
+            )
+            staged_rr_payload = calculate_staged_net_rr(
+                lots=res.lots,
+                lot_size=res.lot_size,
+                entry_price=entry_price,
+                stop_price=stop_loss,
+                t1_price=t1_est,
+                t2_price=target_price,
+                segment=rr_seg,  # type: ignore[arg-type]
+                exchange=rr_exch,
+            )
+        except Exception as exc_srr:
+            logger.debug(f"[engine.position_sizer] Staged net R:R calculation skipped: {exc_srr}")
+
     return {
         "symbol": clean_sym,
         "side": side,
@@ -1538,6 +1699,7 @@ def generate_execution_ticket(
         "capital_pct": round(res.capital_pct, 2),
         "risk_pct": round(res.risk_pct, 2),
         "risk_reward_ratio": round(res.r_multiple, 2),
+        "staged_net_rr": staged_rr_payload,
         "sizing_model": res.sizing_model,
         "execution_status": execution_status,
         "auto_submit_ready": auto_submit_ready,
@@ -1636,6 +1798,8 @@ class EpisodicKellySizingResult:
             "confidence_calibration": self.confidence_calibration,
             "heuristic_guidance": self.heuristic_guidance,
             "base_position_size": self.base_result.as_dict(),
+            "is_research_only": True,
+            "provenance_warning": "RESEARCH_EXCURSION_ESTIMATE_NOT_ACCOUNT_KELLY",
         }
 
 
@@ -1790,7 +1954,18 @@ def calculate_meta_cost_gated_kelly_size(
         is_fno=is_fno,
     )
     risk_dist = abs(float(entry_price) - float(stop_loss))
-    sl_r = round(risk_dist / max(1e-6, risk_dist), 2) if risk_dist > 0 else 1.0
+    ref_atr = float(
+        (meta_features or {}).get("atr_14")
+        or (meta_features or {}).get("atr")
+        or (meta_features or {}).get("sl_ref_dist")
+        or risk_dist
+        or 1.0
+    )
+    sl_r = (
+        round(max(0.25, risk_dist / max(1e-6, ref_atr)), 2)
+        if (risk_dist > 0 and ref_atr > 0)
+        else 1.0
+    )
     budget_lots = int(base.lots if is_fno else max(0, base.shares))
     pred = score_meta_label_and_kelly(
         meta_features,
@@ -1806,6 +1981,9 @@ def calculate_meta_cost_gated_kelly_size(
         "lots": final_lots,
         "shares": final_shares,
         "lot_size": base.lot_size,
-        "cost_gate_passed": pred.cost_gate_passed,
-        "meta_prediction": pred.to_dict(),
+        "cost_gate_passed": getattr(pred, "cost_gate_passed", True),
+        "conformal_p_lower": getattr(pred, "conformal_p_lower", None),
+        "conformal_p_upper": getattr(pred, "conformal_p_upper", None),
+        "abstain_recommended": bool(getattr(pred, "abstain_recommended", False)),
+        "meta_prediction": pred.to_dict() if hasattr(pred, "to_dict") else {},
     }

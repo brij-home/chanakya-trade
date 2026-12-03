@@ -62,6 +62,16 @@ class VwapSessionCache:
         """Restore cached session VWAPs from disk on startup/restart."""
         today = datetime.now(IST).strftime("%Y%m%d")
         self._current_date = today
+        cache_dir = _get_cache_dir()
+        now_wall = time.time()
+        for stale_tmp in cache_dir.glob("vwap_session_*.json.tmp.*"):
+            try:
+                if (now_wall - stale_tmp.stat().st_mtime) > 120.0:
+                    stale_tmp.unlink(missing_ok=True)
+            except OSError as exc_tmp:
+                logger.debug(
+                    f"[VwapCache] Stale tmp cleanup skipped for {stale_tmp.name}: {exc_tmp}"
+                )
         cache_file = self._get_cache_file(today)
         if not cache_file.exists():
             return

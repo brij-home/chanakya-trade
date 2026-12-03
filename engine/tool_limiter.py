@@ -20,18 +20,17 @@ Usage:
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 
 
 class ToolLimiter:
-    """Tracks tool calls per session and detects loops.
-
-    Thread-safe for single-threaded use. Not intended for concurrent tool execution.
-    """
+    """Thread-safe tool call tracker per session and loop detector."""
 
     def __init__(self, soft_limit_per_tool: int = 5, hard_limit_total: int = 30) -> None:
         self.soft_limit_per_tool = soft_limit_per_tool
         self.hard_limit_total = hard_limit_total
+        self._lock = threading.Lock()
         self._counts: dict[str, int] = {}
         self._recent: deque[str] = deque(maxlen=10)  # last 10 tool names for loop detection
 
@@ -47,35 +46,32 @@ class ToolLimiter:
         Returns:
             Warning string if a limit is hit, None otherwise.
         """
-        # Record the call
-        self._counts[tool_name] = self._counts.get(tool_name, 0) + 1
-        self._recent.append(tool_name)
+        with self._lock:
+            self._counts[tool_name] = self._counts.get(tool_name, 0) + 1
+            self._recent.append(tool_name)
 
-        total = sum(self._counts.values())
-        count_for_tool = self._counts[tool_name]
+            total = sum(self._counts.values())
+            count_for_tool = self._counts[tool_name]
 
-        # Hard limit check (highest priority)
-        if total > self.hard_limit_total:
-            return (
-                f"HARD LIMIT: {total} total tool calls this session exceeds "
-                f"hard_limit_total={self.hard_limit_total}. "
-                "Stop calling tools and synthesise your final answer now."
-            )
+            if total > self.hard_limit_total:
+                return (
+                    f"HARD LIMIT: {total} total tool calls this session exceeds "
+                    f"hard_limit_total={self.hard_limit_total}. "
+                    "Stop calling tools and synthesise your final answer now."
+                )
 
-        # Loop detection: check last 6 calls for A-B-A-B-A-B pattern
-        loop_warning = self._detect_loop()
-        if loop_warning:
-            return loop_warning
+            loop_warning = self._detect_loop()
+            if loop_warning:
+                return loop_warning
 
-        # Per-tool soft limit
-        if count_for_tool > self.soft_limit_per_tool:
-            return (
-                f"SOFT LIMIT: '{tool_name}' called {count_for_tool}x this session "
-                f"(soft_limit_per_tool={self.soft_limit_per_tool}). "
-                "Consider whether you need to call it again."
-            )
+            if count_for_tool > self.soft_limit_per_tool:
+                return (
+                    f"SOFT LIMIT: '{tool_name}' called {count_for_tool}x this session "
+                    f"(soft_limit_per_tool={self.soft_limit_per_tool}). "
+                    "Consider whether you need to call it again."
+                )
 
-        return None
+            return None
 
     def _detect_loop(self) -> str | None:
         """Detect A-B-A-B-A-B alternating loop in the last 6 tool calls."""

@@ -101,7 +101,11 @@ def compute_volume_profile(
     highs = df["high"].values
     lows = df["low"].values
     closes = df["close"].values
-    vols = df["volume"].values if "volume" in df.columns else np.ones(len(df))
+    if "volume" not in df.columns:
+        return 0.0, 0.0, 0.0, []
+    vols = df["volume"].values
+    if float(np.nansum(np.clip(vols, 0.0, None))) <= 0.0:
+        return 0.0, 0.0, 0.0, []
 
     if len(df) == 0:
         return 0.0, 0.0, 0.0, []
@@ -205,7 +209,11 @@ def analyze_vsa(df: pd.DataFrame) -> list[VSASignal]:
     highs = df["high"].values
     lows = df["low"].values
     closes = df["close"].values
-    vols = df["volume"].values if "volume" in df.columns else np.ones(len(df))
+    if "volume" not in df.columns:
+        return []
+    vols = df["volume"].values
+    if float(np.nansum(np.clip(vols, 0.0, None))) <= 0.0:
+        return []
     dates = df["date"].astype(str).values if "date" in df.columns else [str(i) for i in df.index]
 
     spreads = highs - lows
@@ -313,29 +321,61 @@ def analyze_volume_profile(
         return VolumeProfileReport(
             symbol=symbol,
             ltp=0.0,
-            rvol_20d=1.0,
-            rvol_50d=1.0,
-            volume_tier="NORMAL",
-            footprint_bias="NEUTRAL",
+            rvol_20d=0.0,
+            rvol_50d=0.0,
+            volume_tier="UNAVAILABLE",
+            footprint_bias="UNAVAILABLE",
             footprint_score=0,
             poc_price=0.0,
             vah_price=0.0,
             val_price=0.0,
-            price_vs_value_area="INSIDE_VALUE_AREA",
-            summary="Insufficient volume data.",
+            price_vs_value_area="UNAVAILABLE",
+            summary="Insufficient volume history.",
             takeaway="Awaiting active volume history.",
         )
 
     ltp = float(df["close"].iloc[-1])
-    vols = df["volume"].values if "volume" in df.columns else np.ones(len(df))
+    if "volume" not in df.columns:
+        return VolumeProfileReport(
+            symbol=symbol,
+            ltp=ltp,
+            rvol_20d=0.0,
+            rvol_50d=0.0,
+            volume_tier="UNAVAILABLE",
+            footprint_bias="UNAVAILABLE",
+            footprint_score=0,
+            poc_price=0.0,
+            vah_price=0.0,
+            val_price=0.0,
+            price_vs_value_area="UNAVAILABLE",
+            summary="Volume column unavailable.",
+            takeaway="Volume profile unavailable without verified volume series.",
+        )
+    vols = df["volume"].values
+    if float(np.nansum(np.clip(vols, 0.0, None))) <= 0.0:
+        return VolumeProfileReport(
+            symbol=symbol,
+            ltp=ltp,
+            rvol_20d=0.0,
+            rvol_50d=0.0,
+            volume_tier="UNAVAILABLE",
+            footprint_bias="UNAVAILABLE",
+            footprint_score=0,
+            poc_price=0.0,
+            vah_price=0.0,
+            val_price=0.0,
+            price_vs_value_area="UNAVAILABLE",
+            summary="Zero cumulative volume in series.",
+            takeaway="Volume profile unavailable when traded volume is zero.",
+        )
 
     # 1. RVOL
     current_vol = float(vols[-1])
     avg_20 = float(np.mean(vols[-21:-1])) if len(vols) >= 21 else float(np.mean(vols))
     avg_50 = float(np.mean(vols[-51:-1])) if len(vols) >= 51 else float(np.mean(vols))
 
-    rvol_20 = current_vol / avg_20 if avg_20 > 0 else 1.0
-    rvol_50 = current_vol / avg_50 if avg_50 > 0 else 1.0
+    rvol_20 = current_vol / avg_20 if avg_20 > 0 else 0.0
+    rvol_50 = current_vol / avg_50 if avg_50 > 0 else 0.0
 
     if rvol_20 >= 3.0:
         vol_tier = "ULTRA_HIGH"

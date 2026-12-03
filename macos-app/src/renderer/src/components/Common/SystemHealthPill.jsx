@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useChatStore, getBaseUrl } from '../../store/chatStore'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
+import { getCompactDegradedTag, normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
 
 /**
  * SystemHealthPill — Institutional proactive health badge in top navigation.
@@ -13,6 +14,7 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
 
   const [healthData, setHealthData] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [fetchError, setFetchError] = useState(null)
   const [cooldownRemaining, setCooldownRemaining] = useState(0)
   const timerRef = useRef(null)
 
@@ -26,14 +28,17 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
       if (res.ok) {
         const data = await res.json()
         setHealthData(data)
+        setFetchError(null)
         if (data.circuit_breaker?.remaining_cooldown_seconds > 0) {
           setCooldownRemaining(Math.ceil(data.circuit_breaker.remaining_cooldown_seconds))
         } else {
           setCooldownRemaining(0)
         }
+      } else {
+        setFetchError(`Health telemetry HTTP ${res.status}`)
       }
     } catch (_) {
-      // Degraded or transient network fetch failure
+      setFetchError('Health telemetry unreachable')
     } finally {
       setLoading(false)
     }
@@ -109,7 +114,15 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
   const tbt = healthData?.tbt || {}
   const tbtActive = Number(tbt?.active_total || 0)
   const tbtMax = Number(tbt?.max_slots || 15)
-  const overall = healthData?.overall_status || (isCbTripped || activeP0 > 0 ? 'CRITICAL' : activeP1 > 0 ? 'DEGRADED' : 'HEALTHY')
+  const statusDiagnostics = normalizeStatusDiagnostics(healthData, fetchError)
+  const degradedTag = getCompactDegradedTag(statusDiagnostics)
+  const overall =
+    healthData?.overall_status ||
+    (isCbTripped || activeP0 > 0
+      ? 'CRITICAL'
+      : activeP1 > 0 || fetchError
+        ? 'DEGRADED'
+        : 'HEALTHY')
 
   let badgeColor = 'var(--color-emerald)'
   let badgeBg = 'rgba(0, 214, 143, 0.12)'
@@ -140,9 +153,20 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
     badgeColor = 'var(--color-gold)'
     badgeBg = 'rgba(245, 166, 35, 0.15)'
     badgeBorder = 'var(--color-gold)'
-    label = cbState === 'HALF_OPEN' ? 'PROBING' : activeP1 > 0 ? `DEGRADED (${activeP1})` : 'DEGRADED'
+    label =
+      cbState === 'HALF_OPEN'
+        ? 'PROBING'
+        : activeP1 > 0
+          ? `DEGRADED (${activeP1})`
+          : degradedTag
+            ? `DEGRADED • ${degradedTag}`
+            : 'DEGRADED'
   }
 
+  const reasonsTooltip =
+    statusDiagnostics.length > 0
+      ? `\nReasons:\n${statusDiagnostics.map((d) => `• ${d.title}`).join('\n')}`
+      : ''
   const routingTooltip = failover.primary_data_broker
     ? `\nData: ${failover.primary_data_broker} | Exec: ${failover.execution_broker || 'fyers'} | Standby: ${failover.flattrade_standby_ready ? 'FLATTRADE READY' : 'OFFLINE'} | Depth: ${failover.active_depth_tier || '5-DEPTH'}`
     : ''
@@ -159,7 +183,7 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
           borderColor: badgeBorder,
           color: badgeColor,
         }}
-        title={`OpsDeck Health Status: ${overall}\nP0 Critical: ${p0Count} | P1 High: ${p1Count} | Breaker: ${cbState}${routingTooltip}\n• Click to open Ops Drawer\n• Double-click for full OpsDeck`}
+        title={`OpsDeck Health Status: ${overall}\nP0 Critical: ${p0Count} | P1 High: ${p1Count} | Breaker: ${cbState}${reasonsTooltip}${routingTooltip}\n• Click to open Ops Drawer\n• Double-click for full OpsDeck`}
       >
         <span
           className={`w-2 h-2 rounded-full ${overall !== 'HEALTHY' ? 'animate-pulse' : ''}`}

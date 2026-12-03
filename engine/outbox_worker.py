@@ -46,6 +46,119 @@ class OutboxWorker:
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
+    def _revalidate_entry_before_send(self, alert_id: str, channel: str) -> None:
+        """Fail closed if a queued new-entry alert became stale, chased, or invalidated."""
+        if not alert_id:
+            return
+        try:
+            from engine.auto_alert_engine import auto_alert_engine
+
+            alert_obj = auto_alert_engine.get_alert_by_id(alert_id)
+            if alert_obj is None and hasattr(self.store, "get_alert"):
+                raw_stored = self.store.get_alert(alert_id)
+                if isinstance(raw_stored, dict):
+                    from engine.alert_model import AutoAlert
+
+                    alert_obj = (
+                        AutoAlert.from_dict(raw_stored) if hasattr(AutoAlert, "from_dict") else None
+                    )
+            if alert_obj is None:
+                return
+
+            def _normalize_quote_dict(raw_q: Any, target_sym: str) -> Optional[dict[str, Any]]:
+                q_obj = (
+                    raw_q.get(target_sym)
+                    or raw_q.get(str(target_sym).upper())
+                    or next(iter(raw_q.values()), None)
+                    if isinstance(raw_q, dict) and "ltp" not in raw_q and "last_price" not in raw_q
+                    else raw_q
+                )
+                if isinstance(q_obj, dict):
+                    ltp_v = q_obj.get("ltp") or q_obj.get("last_price")
+                    if ltp_v:
+                        out_q = dict(q_obj)
+                        out_q.setdefault("ltp", float(ltp_v))
+                        if not out_q.get("timestamp"):
+                            out_q["timestamp"] = (
+                                out_q.get("exchange_timestamp")
+                                or out_q.get("last_trade_time")
+                                or out_q.get("received_at")
+                                or None
+                            )
+                        return out_q
+                    return None
+                if q_obj is not None:
+                    ltp_v = getattr(q_obj, "ltp", None) or getattr(q_obj, "last_price", 0)
+                    if ltp_v:
+                        exch_ts = getattr(q_obj, "exchange_timestamp", None)
+                        ts_val = getattr(q_obj, "timestamp", None)
+                        recv_at = getattr(q_obj, "received_at", None)
+                        return {
+                            "ltp": float(ltp_v),
+                            "ask": getattr(q_obj, "ask", None),
+                            "bid": getattr(q_obj, "bid", None),
+                            "exchange_timestamp": exch_ts or None,
+                            "timestamp": (exch_ts or ts_val or recv_at) or None,
+                            "received_at": recv_at or None,
+                        }
+                return None
+
+            is_test_alert = bool(
+                getattr(alert_obj, "is_test", False)
+                or str(getattr(alert_obj, "environment", "")).upper() == "TEST"
+            )
+            is_live_prod = bool(
+                getattr(alert_obj, "is_live", False)
+                and str(getattr(alert_obj, "environment", "")).upper() == "LIVE"
+            )
+            in_market_now = False
+            try:
+                from market.instruments import get_market_session_state
+
+                exch = str(getattr(alert_obj, "exchange", "NFO") or "NFO").upper()
+                if exch not in ("NSE", "BSE", "MCX", "CDS", "NFO", "BFO", "NSE_IFSC"):
+                    exch = "NSE"
+                in_market_now = bool(get_market_session_state(exch).is_open)
+            except Exception:
+                in_market_now = False
+
+            live_quote = None
+            sym = getattr(alert_obj, "contract_symbol", None) or getattr(alert_obj, "symbol", None)
+            if sym:
+                try:
+                    from market.quotes import get_quote
+
+                    live_quote = _normalize_quote_dict(get_quote(sym, ws_only=True), sym)
+                    if live_quote is None and not is_test_alert and in_market_now:
+                        live_quote = _normalize_quote_dict(get_quote(sym, ws_only=False), sym)
+                    if isinstance(live_quote, dict) and getattr(alert_obj, "option_type", None) in (
+                        "CE",
+                        "PE",
+                    ):
+                        u_sym = str(getattr(alert_obj, "symbol", "") or "").upper()
+                        if u_sym:
+                            u_norm = _normalize_quote_dict(get_quote(u_sym, ws_only=True), u_sym)
+                            if isinstance(u_norm, dict) and u_norm.get("ltp"):
+                                live_quote.setdefault("underlying_spot", float(u_norm["ltp"]))
+                except Exception as exc_q:
+                    logger.debug(f"[OutboxWorker] Quote lookup skipped for {sym}: {exc_q}")
+
+            ok, reason = auto_alert_engine.revalidate_pre_dispatch(
+                alert_obj,
+                live_quote,
+                require_quote=bool(not is_test_alert and is_live_prod and in_market_now),
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"Pre-dispatch revalidation held {channel} outbox entry {alert_id}: {reason}"
+                )
+        except RuntimeError:
+            raise
+        except ImportError as exc_imp:
+            logger.debug(
+                f"[OutboxWorker] Revalidation skipped due to import note for {alert_id}: {exc_imp}"
+            )
+
     def dispatch_channel_entry(self, entry: dict[str, Any]) -> bool:
         """Deliver a claimed outbox entry to its target transport."""
         channel = str(entry.get("channel") or "").upper().strip()
@@ -131,6 +244,9 @@ class OutboxWorker:
                     except Exception as e_chk:
                         logger.debug(f"[OutboxWorker] Persisted dispatch check note: {e_chk}")
 
+                if alert_id_kw and not is_milestone_payload:
+                    self._revalidate_entry_before_send(str(alert_id_kw), "TELEGRAM")
+
                 # Render the alert payload dict into a Telegram-formatted string.
                 # send_push() expects a str as its first argument; passing the raw
                 # dict causes "expected string or bytes-like object, got 'dict'".
@@ -181,8 +297,11 @@ class OutboxWorker:
                         disable_notification=dis_notif,
                     )
                     try:
-                        if "wait" in inspect.signature(fn).parameters:
+                        sig_params = inspect.signature(fn).parameters
+                        if "wait" in sig_params:
                             kw["wait"] = True
+                        if "symbol" in sig_params and payload.get("symbol"):
+                            kw["symbol"] = payload.get("symbol")
                     except (TypeError, ValueError) as e_sig:
                         logger.debug(f"[OutboxWorker] Signature inspection skipped: {e_sig}")
                     return fn(rendered_text, **kw)
@@ -210,23 +329,35 @@ class OutboxWorker:
                 raise
 
         elif channel == "FREE_TELEGRAM":
-            # FreeIndexRouter dispatches synchronously and stages FREE_TELEGRAM for durable audit parity.
-            # If OutboxWorker claims a pending entry before/after synchronous delivery, verify or complete it cleanly.
+            # Never silently ACK missing alerts or failed dispatches (fail closed).
             try:
                 aid = str(payload.get("alert_id") or entry.get("alert_id") or "").strip()
                 if not aid:
-                    return True
+                    raise ValueError("FREE_TELEGRAM outbox entry missing alert_id")
                 from engine.auto_alert_engine import auto_alert_engine
 
                 alert_obj = auto_alert_engine.get_alert_by_id(aid)
+                if alert_obj is None and hasattr(self.store, "get_alert"):
+                    raw_stored = self.store.get_alert(aid)
+                    if isinstance(raw_stored, dict):
+                        from engine.alert_model import AutoAlert
+
+                        alert_obj = (
+                            AutoAlert.from_dict(raw_stored)
+                            if hasattr(AutoAlert, "from_dict")
+                            else None
+                        )
                 if alert_obj is None:
-                    return True
+                    raise RuntimeError(f"Cannot dispatch FREE_TELEGRAM outbox {aid}: alert missing")
                 dispatched_ch = getattr(alert_obj, "dispatched_channels", []) or []
                 if "free_telegram" in dispatched_ch:
                     return True
+                self._revalidate_entry_before_send(aid, "FREE_TELEGRAM")
                 from engine.free_index_router import free_index_router
 
-                free_index_router.dispatch_setup(alert_obj, repository=self.store)
+                sent = free_index_router.dispatch(alert_obj, repository=self.store)
+                if not sent:
+                    raise RuntimeError(f"FreeIndexRouter dispatch returned False for {aid}")
                 return True
             except Exception as e_free:
                 logger.error(f"[OutboxWorker] FREE_TELEGRAM delivery error: {e_free}")

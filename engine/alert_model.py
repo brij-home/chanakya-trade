@@ -344,6 +344,9 @@ class AutoAlert:
     is_breakeven_ratcheted: bool = (
         False  # Set to True when 60-min dead-money or T1 ratchets stop to BE
     )
+    episode_id: Optional[str] = None
+    decision_version: int = 1
+    decision_snapshot: Optional[dict[str, Any]] = None
 
     def record_audit(
         self,
@@ -987,6 +990,7 @@ class AutoAlert:
                     "INDEX_CALL_SETUP",
                     "INDEX_PUT_SETUP",
                     "INDEX_MICRO_SCALP",
+                    "FNO_STOCK_MICRO_SCALP",
                 )
             )
             if is_opt_order:
@@ -1114,6 +1118,7 @@ class AutoAlert:
                 self.time_horizon = "ROLLING_24H"
             elif atype in (
                 "INDEX_MICRO_SCALP",
+                "FNO_STOCK_MICRO_SCALP",
                 "INTRADAY_SCALP_ONLY",
                 "FAST_SCALP",
                 "MICRO_SCALP",
@@ -1236,6 +1241,7 @@ class AutoAlert:
                             "INDEX_CALL_SETUP",
                             "INDEX_PUT_SETUP",
                             "INDEX_MICRO_SCALP",
+                            "FNO_STOCK_MICRO_SCALP",
                         )
                     )
                 )
@@ -1499,7 +1505,10 @@ class AutoAlert:
             from engine.alert_expiry import is_alert_option_premium_level
 
             is_opt = is_alert_option_premium_level(self)
-        except Exception:
+        except Exception as _opt_chk_err:
+            logger.debug(
+                f"[engine.alert_model] Option coordinate level fallback triggered: {_opt_chk_err}"
+            )
             is_opt = bool(
                 self.alert_type in ("OPTIONS_MOMENTUM", "OPTION_WRITE")
                 or (
@@ -1885,7 +1894,10 @@ class AutoAlert:
             from engine.alert_expiry import is_alert_option_premium_level
 
             is_opt = is_alert_option_premium_level(self)
-        except Exception:
+        except Exception as _opt_chk_err:
+            logger.debug(
+                f"[engine.alert_model] Option coordinate level fallback triggered: {_opt_chk_err}"
+            )
             is_opt = bool(
                 self.alert_type in ("OPTIONS_MOMENTUM", "OPTION_WRITE")
                 or (

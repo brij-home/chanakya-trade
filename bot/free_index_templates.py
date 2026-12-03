@@ -38,6 +38,7 @@ from bot.alert_templates import (
     _format_call_time_and_elapsed,
     _resolve_monotonic_display_targets,
     MilestoneAlertData,
+    wrap_expandable_blockquote,
 )
 
 logger = logging.getLogger("bot.free_index_templates")
@@ -167,73 +168,29 @@ def render_free_index_milestone(
         mv_icon = "🚀" if d.pnl_pts >= 0 else "📉"
         move_str = f" · {mv_icon} <b>{sign}₹{d.pnl_pts:,.2f} ({sign}{d.pnl_pct:.1f}%{r_str})</b>"
 
-    # Determine if this trade's payoff direction is downward (short/sell)
-    # Option contracts: Buyers (both Call CE and Put PE) profit on premium expansion (UPWARD); Writers profit on decay (DOWNWARD).
-    # Cash/Futures: Short positions profit on price decline (DOWNWARD).
-    is_opt = bool(
-        getattr(d, "option_type", None)
-        or "PE" in str(d.contract or "").upper()
-        or "CE" in str(d.contract or "").upper()
-        or getattr(d, "alert_type", "")
-        in ("OPTIONS MOMENTUM", "GAMMA BLAST", "INDEX CALL SETUP", "INDEX PUT SETUP")
-    )
-    if is_opt:
-        is_option_seller = not getattr(d, "is_payoff_bullish", True)
-        is_downward_target = is_option_seller
-    else:
-        if d.target_1 and d.entry_price and d.entry_price > 0:
-            is_downward_target = d.target_1 < d.entry_price
-        else:
-            is_downward_target = str(d.direction).upper() in ("BEARISH", "SHORT", "SELL")
-
     # Invariant Guard: Defense-in-depth physical price reach validation (Rules 6, 10, & 23).
     # Prevent rendering false target achievements if market price has not physically reached target level.
-    if d.milestone_type in ("TARGET_2", "TARGET_2_HIT", "T2_ACHIEVED"):
-        is_t2_downward = is_downward_target
-        has_hit_t2 = (
-            d.target_2 is not None
-            and d.target_2 > 0
-            and d.ltp > 0
-            and (
-                (not is_t2_downward and d.ltp >= d.target_2 * 0.998)
-                or (is_t2_downward and d.ltp <= d.target_2 * 1.002)
-            )
-        )
-        if not has_hit_t2:
-            logger.warning(
-                f"[FreeIndexTemplates] Defensively vetoed false TARGET_2 render for {d.symbol}: "
-                f"LTP={d.ltp} vs T2={d.target_2} (downward={is_t2_downward}). Checking T1 reach."
-            )
-            has_hit_t1 = (
-                d.target_1 is not None
-                and d.target_1 > 0
-                and d.ltp > 0
-                and (
-                    (not is_downward_target and d.ltp >= d.target_1 * 0.998)
-                    or (is_downward_target and d.ltp <= d.target_1 * 1.002)
-                )
-            )
-            if has_hit_t1:
-                d.milestone_type = "TARGET_1"
-            else:
-                d.milestone_type = "TARGET_0_5"
+    if d.milestone_type in (
+        "TARGET_2",
+        "TARGET_2_HIT",
+        "T2_ACHIEVED",
+        "TARGET_1",
+        "TARGET_1_HIT",
+        "T1_ACHIEVED",
+    ):
+        from engine.alert_view_model import verify_milestone_physical_reach
 
-    if d.milestone_type in ("TARGET_1", "TARGET_1_HIT", "T1_ACHIEVED"):
-        has_hit_t1 = (
-            d.target_1 is not None
-            and d.target_1 > 0
-            and d.ltp > 0
-            and (
-                (not is_downward_target and d.ltp >= d.target_1 * 0.998)
-                or (is_downward_target and d.ltp <= d.target_1 * 1.002)
+        resolved_m, reach_info = verify_milestone_physical_reach(d, d.milestone_type)
+        if resolved_m != str(d.milestone_type or "").upper().strip():
+            target_chk = (
+                reach_info.get("t2") if "2" in str(d.milestone_type) else reach_info.get("t1")
             )
-        )
-        if not has_hit_t1:
             logger.warning(
-                f"[FreeIndexTemplates] Defensively vetoed false TARGET_1 render for {d.symbol}: "
-                f"LTP={d.ltp} vs T1={d.target_1} (downward={is_downward_target}). Re-routing to TARGET_0_5."
+                f"[FreeIndexTemplates] Defensively vetoed false {d.milestone_type} render for {d.symbol}: "
+                f"LTP={d.ltp} vs target={target_chk} (downward={reach_info.get('is_downward')}). "
+                f"Re-routing to {resolved_m}."
             )
-            d.milestone_type = "TARGET_0_5"
+            d.milestone_type = resolved_m
 
     # 1. Target 1 Achieved
     if d.milestone_type in ("TARGET_1", "TARGET_1_HIT", "T1_ACHIEVED"):
@@ -552,167 +509,18 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
         ):
             m_type = "TRAIL_RATCHET"
 
-        # Physical reach validation guard for TARGET_1 and TARGET_2
+        # Physical reach validation guard delegated to SSOT alert_view_model (Rules 6, 10, & 23)
         if m_type in ("TARGET_1", "TARGET_2"):
-            cur_p = float(getattr(alert, "ltp", 0.0) or getattr(alert, "current_ltp", 0.0) or 0.0)
-            entry_p = getattr(alert, "entry_price", None) or getattr(
-                alert, "initial_entry_premium", None
-            )
-            act_p = getattr(alert, "actionable_plan", {}) or {}
-            if not entry_p and isinstance(act_p, dict):
-                rec_e = act_p.get("recommended_entry")
-                if rec_e:
-                    m_e = re.search(r"[\d,]+(?:\.\d+)?", str(rec_e))
-                    if m_e:
-                        entry_p = float(m_e.group(0).replace(",", ""))
-            if entry_p:
-                try:
-                    entry_p = float(entry_p)
-                except (ValueError, TypeError):
-                    entry_p = None
+            from engine.alert_view_model import verify_milestone_physical_reach
 
-            # Determine downward target payoff accurately
-            alert_type_raw = str(getattr(alert, "alert_type", "") or "").upper()
-            is_opt = bool(
-                getattr(alert, "option_type", None)
-                or getattr(alert, "strike", None)
-                or "PE" in str(getattr(alert, "contract_symbol", "") or "")
-                or "CE" in str(getattr(alert, "contract_symbol", "") or "")
-                or alert_type_raw
-                in ("OPTIONS_MOMENTUM", "GAMMA_BLAST", "INDEX_CALL_SETUP", "INDEX_PUT_SETUP")
-            )
-            if is_opt:
-                from engine.alert_expiry import is_option_seller
-
-                is_option_seller = is_option_seller(alert)
-                is_downward = is_option_seller
-            else:
-                if entry_p and entry_p > 0 and getattr(alert, "target_1", None):
-                    t1_cand = None
-                    try:
-                        t1_cand = float(alert.target_1)
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[bot.free_index_templates] Non-fatal exception suppressed: {e_suppressed}"
-                        )
-                    if t1_cand:
-                        is_downward = t1_cand < entry_p
-                    else:
-                        is_downward = str(getattr(alert, "direction", "BULLISH")).upper() in (
-                            "BEARISH",
-                            "SHORT",
-                            "SELL",
-                        )
-                else:
-                    is_downward = str(getattr(alert, "direction", "BULLISH")).upper() in (
-                        "BEARISH",
-                        "SHORT",
-                        "SELL",
-                    )
-
-            if m_type == "TARGET_1":
-                t1_raw = (
-                    getattr(alert, "target_1", None)
-                    or (act_p.get("target_1") if isinstance(act_p, dict) else None)
-                    or getattr(alert, "target_level", None)
+            resolved_m, reach_info = verify_milestone_physical_reach(alert, m_type)
+            if resolved_m != m_type:
+                tgt_chk = reach_info.get("t2") if m_type == "TARGET_2" else reach_info.get("t1")
+                logger.warning(
+                    f"[FreeIndexTemplates] Defensively vetoed false {m_type} in render_free_index_alert for {symbol}: "
+                    f"LTP={reach_info.get('ltp')} vs target={tgt_chk} (downward={reach_info.get('is_downward')})."
                 )
-                t1_num = None
-                if t1_raw:
-                    m_t1 = re.search(r"[\d,]+(?:\.\d+)?", str(t1_raw))
-                    if m_t1:
-                        try:
-                            t1_num = float(m_t1.group(0).replace(",", ""))
-                        except ValueError as e_suppressed:
-                            logger.debug(
-                                f"[bot.free_index_templates] Non-fatal exception suppressed: {e_suppressed}"
-                            )
-                if not t1_num and entry_p and getattr(alert, "stop_loss", None):
-                    try:
-                        sl_val = float(alert.stop_loss)
-                        r_val = abs(entry_p - sl_val)
-                        if r_val > 0:
-                            t1_num = round(
-                                entry_p + (r_val * 2.0)
-                                if not is_downward
-                                else entry_p - (r_val * 2.0),
-                                2,
-                            )
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[bot.free_index_templates] Non-fatal exception suppressed: {e_suppressed}"
-                        )
-
-                has_hit_t1 = (
-                    t1_num is not None
-                    and t1_num > 0
-                    and cur_p > 0
-                    and (
-                        (not is_downward and cur_p >= t1_num * 0.998)
-                        or (is_downward and cur_p <= t1_num * 1.002)
-                    )
-                )
-
-                if not has_hit_t1:
-                    logger.warning(
-                        f"[FreeIndexTemplates] Defensively vetoed false TARGET_1 in render_free_index_alert for {symbol}: "
-                        f"LTP={cur_p} vs T1={t1_num} (downward={is_downward})."
-                    )
-                    m_type = "TARGET_0_5"
-
-            elif m_type == "TARGET_2":
-                t2_raw = getattr(alert, "target_2", None) or (
-                    act_p.get("target_2") if isinstance(act_p, dict) else None
-                )
-                t2_num = None
-                if t2_raw:
-                    m_t2 = re.search(r"[\d,]+(?:\.\d+)?", str(t2_raw))
-                    if m_t2:
-                        try:
-                            t2_num = float(m_t2.group(0).replace(",", ""))
-                        except ValueError as e_suppressed:
-                            logger.debug(
-                                f"[bot.free_index_templates] Non-fatal exception suppressed: {e_suppressed}"
-                            )
-                has_hit_t2 = (
-                    t2_num is not None
-                    and t2_num > 0
-                    and cur_p > 0
-                    and (
-                        (not is_downward and cur_p >= t2_num * 0.998)
-                        or (is_downward and cur_p <= t2_num * 1.002)
-                    )
-                )
-                if not has_hit_t2:
-                    logger.warning(
-                        f"[FreeIndexTemplates] Defensively vetoed false TARGET_2 in render_free_index_alert for {symbol}: "
-                        f"LTP={cur_p} vs T2={t2_num} (downward={is_downward})."
-                    )
-                    t1_raw = getattr(alert, "target_1", None) or (
-                        act_p.get("target_1") if isinstance(act_p, dict) else None
-                    )
-                    t1_num = None
-                    if t1_raw:
-                        m_t1 = re.search(r"[\d,]+(?:\.\d+)?", str(t1_raw))
-                        if m_t1:
-                            try:
-                                t1_num = float(m_t1.group(0).replace(",", ""))
-                            except ValueError as e_suppressed:
-                                logger.debug(
-                                    f"[bot.free_index_templates] Non-fatal exception suppressed: {e_suppressed}"
-                                )
-                    has_hit_t1 = (
-                        t1_num is not None
-                        and t1_num > 0
-                        and cur_p > 0
-                        and (
-                            (not is_downward and cur_p >= t1_num * 0.998)
-                            or (is_downward and cur_p <= t1_num * 1.002)
-                        )
-                    )
-                    if has_hit_t1:
-                        m_type = "TARGET_1"
-                    else:
-                        m_type = "TARGET_0_5"
+                m_type = "TARGET_0_5" if resolved_m == "TRAIL_RATCHET" else resolved_m
 
         data = MilestoneAlertData.from_alert(alert, m_type, in_market=in_market)
         return render_free_index_milestone(data, in_market=in_market)
@@ -849,12 +657,15 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
         price_info_parts.append(f"Spot: <b>₹{spot_p:,.2f}</b>")
     price_meta = f" ({' | '.join(price_info_parts)})" if price_info_parts else ""
 
-    # Confluence (clean, short 1-line)
-    confluence = (
+    # Confluence (clean, short 1-line, SEBI-safe educational framing)
+    from engine.alert_view_model import format_free_channel_bias
+
+    raw_confluence = (
         actionable_plan.get("setup_confluence")
         or getattr(alert, "summary", "")
         or "Institutional order flow buildup with VWAP support and momentum expansion."
     )
+    confluence = format_free_channel_bias(raw_confluence)
     confluence = re.sub(
         r"^(?:T-0\s+)?Explosive\s+(?:Up|Down)side\s+Mover:\s*", "", confluence, flags=re.IGNORECASE
     )
@@ -877,9 +688,19 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
         created_at=now_ts_str,
     )
 
-    alert_tag = "OPTIONS MOMENTUM" if is_put else "BREAKOUT IGNITED"
-    if getattr(alert, "alert_type", "") in ("GAMMA_BLAST", "OPTIONS_MOMENTUM"):
+    _atype_u = str(getattr(alert, "alert_type", "") or "").upper()
+    _stage_u = str(getattr(alert, "stage", "") or "").upper()
+    _is_watch = _stage_u in ("PRIMED", "EARLY_WARNING", "STALK")
+    if _atype_u == "GAMMA_BLAST":
         alert_tag = "GAMMA BLAST"
+    elif _atype_u == "OPTIONS_MOMENTUM":
+        alert_tag = "OPTIONS MOMENTUM"
+    else:
+        alert_tag = "OPTIONS MOMENTUM" if is_put else "BREAKOUT IGNITED"
+
+    if _is_watch:
+        icon = "⚡"
+        alert_tag = f"WATCH ONLY · {alert_tag} [{_stage_u}]"
 
     spot_anchor = (
         actionable_plan.get("spot_invalidation_anchor")
@@ -887,13 +708,20 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
         or getattr(alert, "structural_spot_sl", None)
         or actionable_plan.get("underlying_sl")
     )
-    disaster_floor = getattr(alert, "disaster_stop_floor", None)
+    from bot.cards.option_setup import format_disaster_floor_tag
+
+    disaster_floor = getattr(alert, "disaster_stop_floor", None) or (
+        (getattr(alert, "metrics", {}) or {}).get("disaster_stop_floor")
+    )
     if not disaster_floor and entry_val_num and entry_val_num > 0:
         disaster_floor = round(entry_val_num * 0.68, 2)
 
     if spot_anchor and str(spot_anchor) not in str(sl_val):
-        disaster_note = (
-            f" [Disaster Floor: -32% @ ₹{disaster_floor:,.1f}]" if disaster_floor else ""
+        disaster_note = format_disaster_floor_tag(
+            entry_val_num,
+            disaster_floor,
+            fallback_pct=-32,
+            decimals=1,
         )
         sl_block = [
             f"• <b>🛑 Safe SL (Tactical):</b> <code>{sl_val}</code> <i>(1m close — filters freak wicks)</i>",
@@ -902,15 +730,24 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
     else:
         sl_block = [f"• <b>SL:</b> <code>{sl_val}</code>"]
 
+    spread_line = ""
+    hp_dict = actionable_plan.get("hedge_plan") or actionable_plan.get("hedged_spread")
+    if isinstance(hp_dict, dict) and hp_dict:
+        from bot.cards.spread_setup import format_spread_summary_line
+
+        spread_line = format_spread_summary_line(hp_dict)
+
+    hdr_call_word = "ADVANCE RADAR" if _is_watch else "NEW CALL"
+    extra_block = wrap_expandable_blockquote([spread_line, f"• <b>Bias:</b> <i>{confluence}</i>"])
     lines = [
-        f"{icon} <b>{env_tag} NEW CALL · {setup_label} · {alert_tag}</b>",
+        f"{icon} <b>{env_tag} {hdr_call_word} · {setup_label} · {alert_tag}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"🎯 <b>{display_contract}</b>{price_meta}",
         f"• <b>Entry:</b> <code>{entry_range}</code>",
         *sl_block,
         targets_line,
         f"• <b>R:R:</b> <b>{rr_val}</b>{lot_str}{no_chase_str}",
-        f"• <b>Bias:</b> <i>{confluence}</i>",
+        *([extra_block] if extra_block else []),
         f"\n{SEBI_COMPACT_DISCLAIMER}",
         f"{COMMUNITY_CTA_BLOCK}",
         f"🏷️ <code>{sig_ref}</code>",

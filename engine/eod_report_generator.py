@@ -492,14 +492,11 @@ class EODReport:
             f"• <b>Macro Snapshot:</b> NIFTY ₹{self.nifty_ltp:,.1f} ({self.nifty_change_pct:+.2f}%) | VIX {self.vix_ltp:.1f}",
             f"• <b>FII / DII Net:</b> FII {self.fii_net_cr:+,.0f} Cr | DII {self.dii_net_cr:+,.0f} Cr",
         ]
+        from bot.alert_templates import wrap_expandable_blockquote
+
+        p1_details: list[str] = []
         if self.ai_cio_synthesis:
-            p1_lines.extend(
-                [
-                    "",
-                    "🧠 <b>CIO Executive Debrief:</b>",
-                    self.ai_cio_synthesis,
-                ]
-            )
+            p1_details.append(f"🧠 <b>CIO Executive Debrief:</b>\n{self.ai_cio_synthesis}")
         p1_lines.extend(
             [
                 "",
@@ -537,26 +534,34 @@ class EODReport:
             table_lines.append("</pre>")
             p1_lines.extend(table_lines)
 
+        setup_bullets: list[str] = []
         if self.star_setups:
             for s in self.star_setups[:5]:
                 ms = "/".join(s.milestones) if s.milestones else "T1"
                 chan_tag = "📱TG" if s.telegram_dispatched else "🖥️UI"
-                p1_lines.append(
+                setup_bullets.append(
                     f"• 🟢 <b>[{chan_tag}] {html.escape(s.symbol)}</b> ({s.direction[:4]} · {s.segment}): ₹{s.entry_level:,.1f} ➔ "
                     f"<b>+{s.peak_gain_pct:.1f}%</b> (<b>{s.realized_r:+.2f}R</b>) [<code>{ms}</code>]"
                 )
         if self.stopped_setups:
             for s in self.stopped_setups[:3]:
                 chan_tag = "📱TG" if s.telegram_dispatched else "🖥️UI"
-                p1_lines.append(
+                setup_bullets.append(
                     f"• 🔴 <b>[{chan_tag}] {html.escape(s.symbol)}</b> ({s.direction[:4]} · {s.segment}): ₹{s.entry_level:,.1f} ➔ "
                     f"<b>{s.realized_r:+.2f}R</b> [<code>SL HIT</code>]"
                 )
+        if setup_bullets:
+            p1_details.append("📋 <b>Setup Details:</b>\n" + "\n".join(setup_bullets))
 
-        p1_lines.extend(["", "🟢 <b>What Went Well:</b>"])
-        for pt in self.what_went_well_points[:3]:
-            # Strip <b> tags if already plain text, or keep safe formatting
-            p1_lines.append(f"• {pt}")
+        if self.what_went_well_points:
+            well_lines = ["🟢 <b>What Went Well:</b>"] + [
+                f"• {pt}" for pt in self.what_went_well_points[:3]
+            ]
+            p1_details.append("\n".join(well_lines))
+
+        if p1_details:
+            p1_lines.append("")
+            p1_lines.append(wrap_expandable_blockquote(p1_details, sep="\n\n"))
 
         part1 = "\n".join(p1_lines)
 
@@ -579,22 +584,30 @@ class EODReport:
                     f"• <code>{d['detector']}</code>: {d['count']} signals ➔ <b>{d['win_rate']:.1f}% WR</b>"
                 )
 
-        p2_lines.extend(["", "⚠️ <b>What Went Bad:</b>"])
-        for pt in self.what_went_bad_points[:3]:
-            p2_lines.append(f"• {pt}")
+        p2_details: list[str] = []
+        if self.what_went_bad_points:
+            bad_lines = ["⚠️ <b>What Went Bad:</b>"] + [
+                f"• {pt}" for pt in self.what_went_bad_points[:3]
+            ]
+            p2_details.append("\n".join(bad_lines))
 
         if self.rca_breakdown:
-            p2_lines.extend(["", "🔬 <b>Root Cause Analysis (RCA):</b>"])
+            rca_lines = ["🔬 <b>Root Cause Analysis (RCA):</b>"]
             for rca in self.rca_breakdown[:4]:
                 syms = ", ".join(rca.symbols[:3]) if rca.symbols else "N/A"
                 cat_title = rca.category.replace("_", " ").title()
-                p2_lines.extend(
+                rca_lines.extend(
                     [
                         f"🔴 <b>{html.escape(cat_title)} ({rca.count} setups: {html.escape(syms)}):</b>",
                         f"  <i>Cause:</i> {html.escape(rca.root_cause)}",
                         f"  <i>Fix:</i> {html.escape(rca.corrective_action)}",
                     ]
                 )
+            p2_details.append("\n".join(rca_lines))
+
+        if p2_details:
+            p2_lines.append("")
+            p2_lines.append(wrap_expandable_blockquote(p2_details, sep="\n\n"))
 
         part2 = "\n".join(p2_lines)
 
@@ -603,26 +616,8 @@ class EODReport:
             "🛠️ <b>3. SIGNAL QUALITY UPGRADES & TOMORROW'S BLUEPRINT</b>",
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
             "",
-            "💡 <b>Execution Alpha & What Could Have Been Better:</b>",
+            f"🎯 <b>Recommendations for Tomorrow ({html.escape(self.tomorrow_day_name)}):</b>",
         ]
-        for pt in self.could_have_been_better_points[:3]:
-            p3_lines.append(f"• {pt}")
-
-        p3_lines.extend(
-            [
-                "",
-                "⚙️ <b>Concrete Signal Quality & System Optimizations:</b>",
-            ]
-        )
-        for pt in self.system_improvement_points[:4]:
-            p3_lines.append(f"• {pt}")
-
-        p3_lines.extend(
-            [
-                "",
-                f"🎯 <b>Recommendations for Tomorrow ({html.escape(self.tomorrow_day_name)}):</b>",
-            ]
-        )
         if self.tomorrow_expiry_index:
             p3_lines.append(
                 f"• ⚡ <b>Expiry Focus:</b> <b>{html.escape(self.tomorrow_expiry_index)}</b> Weekly Settlement."
@@ -630,6 +625,21 @@ class EODReport:
 
         for pt in self.tomorrow_recommendations[:3]:
             p3_lines.append(f"• {pt}")
+
+        p3_details: list[str] = []
+        if self.could_have_been_better_points:
+            p3_details.append(
+                "💡 <b>Execution Alpha & What Could Have Been Better:</b>\n"
+                + "\n".join(f"• {pt}" for pt in self.could_have_been_better_points[:3])
+            )
+        if self.system_improvement_points:
+            p3_details.append(
+                "⚙️ <b>Concrete Signal Quality & System Optimizations:</b>\n"
+                + "\n".join(f"• {pt}" for pt in self.system_improvement_points[:4])
+            )
+        if p3_details:
+            p3_lines.append("")
+            p3_lines.append(wrap_expandable_blockquote(p3_details, sep="\n\n"))
 
         p3_lines.extend(
             [

@@ -52,14 +52,21 @@ def detect_pre_inflection_dryup(
         closes = df["close"].values if "close" in df.columns else df["Close"].values
         highs = df["high"].values if "high" in df.columns else df["High"].values
         lows = df["low"].values if "low" in df.columns else df["Low"].values
-        volumes = df["volume"].values if "volume" in df.columns else np.ones(len(df))
+        vol_col = (
+            "volume" if "volume" in df.columns else ("Volume" if "Volume" in df.columns else None)
+        )
+        if vol_col is None:
+            return None
+        volumes = df[vol_col].values
         n = len(df)
         is_intraday_tf = str(timeframe).upper() in ("5M", "15M", "5MINUTE", "15MINUTE")
 
         # 1. Volume Dry-Up Verification (Last 3 bars vs 50-bar average)
         vol_50 = float(np.mean(volumes[-50:])) if n >= 50 else float(np.mean(volumes))
+        if vol_50 <= 0:
+            return None
         vol_recent_3 = float(np.mean(volumes[-3:])) if n >= 3 else float(volumes[-1])
-        vol_dryup_ratio = vol_recent_3 / vol_50 if vol_50 > 0 else 1.0
+        vol_dryup_ratio = vol_recent_3 / vol_50
 
         max_dryup = 0.65 if is_intraday_tf else 0.55
         if vol_dryup_ratio > max_dryup:
@@ -292,7 +299,7 @@ def detect_pre_inflection_dryup(
             "BFO" if clean_sym in ("SENSEX", "BANKEX") else ("NFO" if is_fno_eligible else exchange)
         )
         opt_plan = None
-        if is_fno_eligible:
+        if is_fno_eligible and not is_intraday_tf:
             try:
                 opt_plan = resolve_option_contract(
                     symbol=clean_sym,
@@ -398,6 +405,8 @@ def detect_pre_inflection_dryup(
                 "timeframe": timeframe,
                 "vol_dryup_ratio": round(vol_dryup_ratio, 2),
                 "rvol": round(vol_dryup_ratio, 2),
+                "pivot_trigger": pivot_trigger_val,
+                "is_watch_only": True,
                 "is_pullback": True,
                 "is_volume_dryup": True,
                 "setup_archetype": "ABSORPTION_DRYUP"

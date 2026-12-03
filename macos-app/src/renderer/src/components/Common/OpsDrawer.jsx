@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { useChatStore, getBaseUrl } from '../../store/chatStore'
 import { useToastStore } from '../../hooks/useToast'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
+import { normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
 
 /**
  * OpsDrawer — Slide-out triage and operations drawer.
@@ -14,6 +15,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
 
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [fetchError, setFetchError] = useState(null)
   const [actionInProgress, setActionInProgress] = useState('')
   const [expandedIncident, setExpandedIncident] = useState(null)
   const [copiedIncidentId, setCopiedIncidentId] = useState(null)
@@ -50,9 +52,12 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
       if (res.ok) {
         const json = await res.json()
         setData(json)
+        setFetchError(null)
+      } else {
+        setFetchError(`Health telemetry unreachable (HTTP ${res.status})`)
       }
-    } catch (_) {
-      // Degraded
+    } catch (err) {
+      setFetchError(err?.name === 'TimeoutError' ? 'Health telemetry timed out (>10s)' : 'Health telemetry unreachable')
     } finally {
       setLoading(false)
     }
@@ -151,6 +156,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const flattradeWs = flattrade.websocket || {}
   const counts = data?.incident_counts || { P0: 0, P1: 0, P2: 0, P3: 0 }
   const incidents = data?.incidents || []
+  const statusDiagnostics = normalizeStatusDiagnostics(data, fetchError)
 
   const statusColor =
     overall === 'HEALTHY' || overall === 'NOMINAL'
@@ -223,51 +229,71 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
         <div className="flex-1 overflow-y-auto p-4 space-y-4 no-scrollbar">
           {/* Status Ribbon */}
           <div
-            className="p-3 rounded-xl border flex items-center justify-between"
+            className="p-3 rounded-xl border space-y-2"
             style={{
               background: 'var(--color-surface)',
               borderColor: 'var(--color-border)',
             }}
           >
-            <div>
-              <span className="text-[10px] font-mono uppercase text-muted tracking-wider block">
-                Overall Health
-              </span>
-              <div className="flex items-center gap-2 mt-0.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-mono uppercase text-muted tracking-wider block">
+                  Overall Health
+                </span>
+                <div className="flex items-center gap-2 mt-0.5">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${loading ? 'animate-pulse' : ''}`}
+                    style={{ background: statusColor, boxShadow: `0 0 8px ${statusColor}` }}
+                  />
+                  <span className="text-sm font-mono font-black" style={{ color: statusColor }}>
+                    {overall}
+                  </span>
+                </div>
+              </div>
+
+              {/* Priority Counts */}
+              <div className="flex items-center gap-1.5">
                 <span
-                  className={`w-2.5 h-2.5 rounded-full ${loading ? 'animate-pulse' : ''}`}
-                  style={{ background: statusColor, boxShadow: `0 0 8px ${statusColor}` }}
-                />
-                <span className="text-sm font-mono font-black" style={{ color: statusColor }}>
-                  {overall}
+                  className="px-2 py-0.5 rounded font-mono text-xs font-bold"
+                  style={{ background: 'rgba(255, 79, 123, 0.15)', color: 'var(--color-rose)' }}
+                  title="P0 Critical Issues"
+                >
+                  P0: {counts.P0 || 0}
+                </span>
+                <span
+                  className="px-2 py-0.5 rounded font-mono text-xs font-bold"
+                  style={{ background: 'rgba(245, 166, 35, 0.15)', color: 'var(--color-gold)' }}
+                  title="P1 High / Degraded Issues"
+                >
+                  P1: {counts.P1 || 0}
+                </span>
+                <span
+                  className="px-2 py-0.5 rounded font-mono text-xs font-bold"
+                  style={{ background: 'rgba(77, 155, 255, 0.15)', color: 'var(--color-sapphire)' }}
+                  title="P2/P3 Operational Events"
+                >
+                  P2: {counts.P2 || 0}
                 </span>
               </div>
             </div>
 
-            {/* Priority Counts */}
-            <div className="flex items-center gap-1.5">
-              <span
-                className="px-2 py-0.5 rounded font-mono text-xs font-bold"
-                style={{ background: 'rgba(255, 79, 123, 0.15)', color: 'var(--color-rose)' }}
-                title="P0 Critical Issues"
+            {statusDiagnostics.length > 0 && (
+              <ul
+                data-testid="drawer-status-reasons"
+                className="pt-2 border-t border-border/50 space-y-1 text-[11px] font-mono"
               >
-                P0: {counts.P0 || 0}
-              </span>
-              <span
-                className="px-2 py-0.5 rounded font-mono text-xs font-bold"
-                style={{ background: 'rgba(245, 166, 35, 0.15)', color: 'var(--color-gold)' }}
-                title="P1 High / Degraded Issues"
-              >
-                P1: {counts.P1 || 0}
-              </span>
-              <span
-                className="px-2 py-0.5 rounded font-mono text-xs font-bold"
-                style={{ background: 'rgba(77, 155, 255, 0.15)', color: 'var(--color-sapphire)' }}
-                title="P2/P3 Operational Events"
-              >
-                P2: {counts.P2 || 0}
-              </span>
-            </div>
+                {statusDiagnostics.map((d) => (
+                  <li
+                    key={d.code + d.title}
+                    className="leading-snug"
+                    style={{ color: d.severity === 'CRITICAL' ? 'var(--color-rose)' : 'var(--color-gold)' }}
+                  >
+                    • {d.title}
+                    {d.detail ? <span className="text-muted ml-1">({d.detail})</span> : null}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* Fyers Circuit Breaker Card */}

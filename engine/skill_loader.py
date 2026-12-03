@@ -118,14 +118,24 @@ def load_skill(path: Path) -> Optional[dict]:
     return skill
 
 
-def auto_register_skills(registry: Any, extra_dirs: Optional[list[Path]] = None) -> list[str]:
+def auto_register_skills(
+    registry: Any,
+    extra_dirs: Optional[list[Path]] = None,
+    *,
+    skip_existing: bool = True,
+) -> list[str]:
     """
     Discover all skills and register them in the ToolRegistry.
+
+    External skills cannot overwrite already-registered core tools when
+    ``skip_existing=True``. Any non-read-only or destructive external skill
+    is automatically gated behind ``permission="ask"`` (never ``"auto"``).
 
     Returns the list of successfully registered skill names.
     """
     paths = discover_skills(extra_dirs=extra_dirs)
     registered: list[str] = []
+    existing_tools = getattr(registry, "_tools", {})
 
     for path in paths:
         skill = load_skill(path)
@@ -133,15 +143,35 @@ def auto_register_skills(registry: Any, extra_dirs: Optional[list[Path]] = None)
             continue
 
         name = skill["name"]
+        if skip_existing and isinstance(existing_tools, dict) and name in existing_tools:
+            _warn(f"Skill '{name}' collides with existing tool — skipping")
+            continue
+
+        is_read_only = bool(skill.get("is_read_only", False))
+        is_destructive = bool(skill.get("is_destructive", False))
+        raw_perm = (
+            str(
+                skill.get("permission")
+                or ("auto" if is_read_only and not is_destructive else "ask")
+            )
+            .strip()
+            .lower()
+        )
+        if raw_perm not in ("auto", "ask", "deny"):
+            raw_perm = "ask"
+        if (not is_read_only or is_destructive) and raw_perm == "auto":
+            raw_perm = "ask"
+
         try:
             registry.register(
                 name=name,
                 description=skill["description"],
                 parameters=skill["parameters"],
                 fn=skill["fn"],
-                is_read_only=skill.get("is_read_only", False),
-                is_destructive=skill.get("is_destructive", False),
-                is_concurrency_safe=skill.get("is_concurrency_safe", False),
+                is_read_only=is_read_only,
+                is_destructive=is_destructive,
+                is_concurrency_safe=bool(skill.get("is_concurrency_safe", is_read_only)),
+                permission=raw_perm,
             )
             registered.append(name)
         except Exception as exc:

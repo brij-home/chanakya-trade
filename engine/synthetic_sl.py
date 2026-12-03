@@ -523,6 +523,10 @@ def evaluate_synthetic_spot_sl(
     # Determine timeframe / horizon
     time_horizon = str(_safe_get(alert, "time_horizon", "") or "").upper()
     alert_type = str(_safe_get(alert, "alert_type", "") or "").upper()
+    is_scalp = time_horizon == "SCALP" or alert_type in (
+        "INDEX_MICRO_SCALP",
+        "FNO_STOCK_MICRO_SCALP",
+    )
     is_intraday = time_horizon in ("INTRADAY", "T0", "SCALP") or alert_type in (
         "TREND_DAY_PULLBACK",
         "ORB_BREAKOUT",
@@ -533,10 +537,14 @@ def evaluate_synthetic_spot_sl(
         "OPENING_RANGE_BREAKOUT",
         "GAMMA_BLAST",
         "INDEX_MICRO_SCALP",
+        "FNO_STOCK_MICRO_SCALP",
         "AFTERNOON_THRUST",
+        "OPTIONS_MOMENTUM",
     )
 
-    # Determine whether position has achieved profit milestones / de-risked
+    # Determine whether position has achieved breakeven+ profit milestones / full de-risking.
+    # NOTE: DE_RISK_0_5R (-0.35R compression) and TRAILING_UPDATE (e.g. COMPRESS_STALL_RISK)
+    # still have stops BELOW entry and must NOT trigger Case 2's 2% breakeven protection kill.
     achieved_m = getattr(alert, "achieved_milestones", None) or []
     curr_stage = str(_safe_get(alert, "stage", "") or "").upper()
     curr_target_status = str(_safe_get(alert, "target_status", "") or "").upper()
@@ -545,8 +553,8 @@ def evaluate_synthetic_spot_sl(
             m in achieved_m
             for m in (
                 "T0_5_ACHIEVED",
-                "DE_RISK_0_5R",
                 "BREAKEVEN_LOCKED",
+                "DEAD_MONEY_BREAKEVEN",
                 "T1_ACHIEVED",
                 "TARGET_ACHIEVED",
                 "RUNNER",
@@ -556,10 +564,8 @@ def evaluate_synthetic_spot_sl(
         or curr_stage
         in (
             "T0_5_ACHIEVED",
-            "DE_RISK_0_5R",
             "BREAKEVEN_LOCKED",
             "T1_ACHIEVED",
-            "TRAILING_UPDATE",
             "RUNNER_EXIT",
         )
         or curr_target_status in ("T0_5_ACHIEVED", "T1_ACHIEVED", "TARGET_ACHIEVED")
@@ -568,9 +574,11 @@ def evaluate_synthetic_spot_sl(
     # Dynamic survivable drawdown floor:
     # 1. 0-DTE Expiry Day: Rapid gamma and theta decay mean an option cannot absorb deep dips.
     #    Cap max tolerable drawdown at 18% (or 0.85x designed risk).
-    # 2. De-risked position (T0.5 / T1 banked): Cannot be allowed to round-trip into loss.
+    # 2. De-risked position (T0.5 / T1 / Breakeven locked): Cannot round-trip into loss.
     #    Cap at 5% below entry (scratch/breakeven tolerance).
-    # 3. Normal multi-day swing/monthly option: defaults to 32%, up to 42% for wide setups.
+    # 3. Intraday single-stock equity option: cap shielding at 1.35x designed risk (18%-25%)
+    #    so illiquid/IV-crushed premiums cannot bleed -35% to -58% past initial SL.
+    # 4. Normal multi-day / index option: defaults to 32%, up to 42% for wide setups.
     designed_risk_ratio = (
         ((opt_entry - nominal_sl) / opt_entry) if (opt_entry > nominal_sl > 0) else 0.25
     )
@@ -579,15 +587,22 @@ def evaluate_synthetic_spot_sl(
         catastrophic_dd_threshold = min(0.18, max(0.12, designed_risk_ratio * 0.85))
     elif has_derisked:
         catastrophic_dd_threshold = 0.05
+    elif is_scalp:
+        catastrophic_dd_threshold = min(0.18, max(0.09, designed_risk_ratio * 1.15))
     elif not is_idx and is_intraday:
         # Intraday single-stock equity option:
-        # If the underlying spot is completely holding its structural anchor, provide room
-        # for normal derivative bid-ask spread and noise wicks up to 38%.
-        # If spot anchor is not holding or unanchored, maintain the tighter 25% safety ceiling.
+        # Scale ceiling proportionally to designed risk (1.35x when spot holds anchor, 1.10x unanchored)
+        # with an 18% (or 14%) floor so tight-SL stock options (12%-15% risk) cannot bleed -28% to -58%,
+        # while wider-SL setups (e.g. 30%-35% risk) still retain space above their nominal SL.
         if spot_is_holding and live_spot > 0 and spot_anchor > 0:
-            catastrophic_dd_threshold = min(0.38, max(0.28, designed_risk_ratio * 1.45))
+            catastrophic_dd_threshold = min(0.38, max(0.18, designed_risk_ratio * 1.35))
         else:
-            catastrophic_dd_threshold = min(0.25, max(0.16, designed_risk_ratio * 1.15))
+            catastrophic_dd_threshold = min(0.35, max(0.14, designed_risk_ratio * 1.10))
+    elif is_idx and is_intraday:
+        if spot_is_holding and live_spot > 0 and spot_anchor > 0:
+            catastrophic_dd_threshold = min(0.32, max(0.22, designed_risk_ratio * 1.45))
+        else:
+            catastrophic_dd_threshold = min(0.28, max(0.16, designed_risk_ratio * 1.15))
     else:
         catastrophic_dd_threshold = max(0.32, min(0.42, designed_risk_ratio * 1.25))
 
@@ -657,10 +672,17 @@ def evaluate_synthetic_spot_sl(
         logger.debug(f"[engine.synthetic_sl] Non-fatal trailed-SL check skipped: {e_trailed}")
 
     # Case 4: Nominal Option SL Hit while spot is holding
+    has_compressed_sl = ("DE_RISK_0_5R" in achieved_m) or (curr_stage == "DE_RISK_0_5R")
     if option_sl_hit and spot_is_holding:
-        # Strict Trailed / De-risked SL Gate: NEVER freak-wick-shield a trailed profit or breakeven stop!
-        # Defer cleanly to AlertEvaluator so Trailing Breakeven / Runner Stop exits trigger immediately.
-        if has_derisked or is_trailed_sl:
+        # Strict Trailed / De-risked SL Gate: NEVER freak-wick-shield a trailed profit,
+        # breakeven, or explicit DE_RISK_0_5R stop! Also never freak-wick-shield 1m SCALP setups
+        # once premium drops >= 1.5% past nominal SL. Defer cleanly to AlertEvaluator.
+        if (
+            has_derisked
+            or is_trailed_sl
+            or has_compressed_sl
+            or (is_scalp and current_option_ltp < (nominal_sl * 0.985))
+        ):
             return SyntheticSLEvaluation(
                 is_invalidated=False,
                 rejection_reason=None,

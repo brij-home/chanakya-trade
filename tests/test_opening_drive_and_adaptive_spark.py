@@ -95,15 +95,34 @@ def test_intraday_spark_adaptive_rvol_on_trend_markup(monkeypatch):
 
 def test_index_call_setup_bypasses_breadth_on_strong_vwap_trend():
     """Verify IndexCallSetup overrides negative broad breadth when index itself is firmly above VWAP."""
-    contract = MagicMock()
-    contract.symbol = "NIFTY26N0323000CE"
-    contract.strike = 23000.0
-    contract.option_type = "CE"
-    contract.last_price = 120.0
-    contract.volume = 150000
-    contract.oi = 100000
-    contract.oi_change = -5000
-    contract.pchange = 18.0
+    from types import SimpleNamespace
+
+    contract = SimpleNamespace(
+        symbol="NIFTY26N0323000CE",
+        strike=23000.0,
+        option_type="CE",
+        last_price=120.0,
+        volume=150000,
+        oi=100000,
+        oi_change=-5000,
+        pchange=18.0,
+        expiry="2026-11-03",
+        bid=119.5,
+        ask=120.5,
+    )
+    contract_hedge = SimpleNamespace(
+        symbol="NIFTY26N0323200CE",
+        strike=23200.0,
+        option_type="CE",
+        last_price=45.0,
+        volume=80000,
+        oi=50000,
+        oi_change=-1000,
+        pchange=12.0,
+        expiry="2026-11-03",
+        bid=44.5,
+        ask=45.5,
+    )
 
     # Mock negative breadth (A/D ratio 0.45)
     mb_mock = MagicMock()
@@ -112,11 +131,15 @@ def test_index_call_setup_bypasses_breadth_on_strong_vwap_trend():
     mb_mock.advances = 150
     mb_mock.declines = 350
 
-    with patch("market.sentiment.get_market_breadth", return_value=mb_mock):
+    with (
+        patch("market.sentiment.get_market_breadth", return_value=mb_mock),
+        patch("market.indices.get_index_polarization", return_value=MagicMock(is_polarized=False)),
+        patch("market.quotes.get_quote", return_value={}),
+    ):
         alerts = detect_index_call_setup(
             underlying="NIFTY",
             spot=23050.0,
-            chain=[contract],
+            chain=[contract, contract_hedge],
             vwap=23000.0,  # Spot is +0.22% above VWAP
             day_high=23060.0,
             day_low=22905.0,  # Bounced from low

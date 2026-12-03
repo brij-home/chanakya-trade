@@ -100,3 +100,38 @@ def test_p5_purged_tournament_and_options_replay_execution():
     assert isinstance(outcomes, dict)
     assert "status" in outcomes
     assert "trades" in outcomes
+
+
+def test_p5_purged_walk_forward_direction_and_causal_full_vs_prefix_invariance():
+    from engine.options_replay import purged_walk_forward_score, run_detector_ablation_comparison
+
+    df_full = _make_wave_bars(n=130, base=25000.0, seed=101)
+    cutoff = 75
+    df_pref = df_full.iloc[:cutoff].copy()
+    # Wild tail mutation after cutoff must not alter ANY detector output inside [0:cutoff]
+    df_tail_mut = df_full.copy()
+    df_tail_mut.iloc[cutoff:, df_tail_mut.columns.get_loc("close")] *= 0.65
+    df_tail_mut.iloc[cutoff:, df_tail_mut.columns.get_loc("low")] *= 0.60
+
+    for name, fn in DETECTOR_FAMILIES.items():
+        for direction in ("BULLISH", "BEARISH"):
+            in_pref = [i for i in fn(df_pref, direction=direction) if i < cutoff]
+            in_full_mut = [i for i in fn(df_tail_mut, direction=direction) if i < cutoff]
+            assert in_pref == in_full_mut, f"Lookahead tail leakage in {name} ({direction})"
+
+    # Explicit BEARISH purged walk-forward honors bearish payoff vs bullish
+    bear_sigs = DETECTOR_FAMILIES["DARVAS_BOX_BREAKOUT"](df_full, direction="BEARISH")
+    wf_bull = purged_walk_forward_score(
+        df_full, bear_sigs, direction="BULLISH", n_folds=3, horizon_bars=8, embargo_bars=2
+    )
+    wf_bear = purged_walk_forward_score(
+        df_full, bear_sigs, direction="BEARISH", n_folds=3, horizon_bars=8, embargo_bars=2
+    )
+    assert "outcomes" in wf_bear
+    assert wf_bull.get("outcomes") != wf_bear.get("outcomes") or not bear_sigs
+
+    ab = run_detector_ablation_comparison(
+        df_full, [10, 40, 70], [40], direction="BEARISH", horizon_bars=8
+    )
+    assert ab["status"] == "UNCALIBRATED"
+    assert "baseline" in ab and "enriched" in ab

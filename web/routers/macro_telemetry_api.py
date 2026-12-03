@@ -147,12 +147,55 @@ async def skill_global_macro(req: Optional[GlobalMacroRequest] = None):
         raise _err(str(e))
 
 
+def _fetch_rrg_sectors_bounded(timeout_s: float = 6.0) -> list[dict]:
+    """Fetch and format RRG sectors under a hard non-blocking Future timeout."""
+    import concurrent.futures as _cf
+    from analysis.sector_rotation import get_sector_rrg_matrix
+
+    _ex = _cf.ThreadPoolExecutor(max_workers=1)
+    try:
+        _fut = _ex.submit(get_sector_rrg_matrix, use_cache=True)
+        try:
+            rrg = _fut.result(timeout=timeout_s)
+        except Exception:
+            rrg = []
+    finally:
+        _ex.shutdown(wait=False, cancel_futures=True)
+
+    sectors: list[dict] = []
+    for entry in rrg or []:
+        if isinstance(entry, dict):
+            name = entry.get("sector", "")
+            phase = entry.get("quadrant")
+            chg = entry.get("change_pct") or entry.get("momentum")
+        else:
+            name = getattr(entry, "sector", "") or ""
+            phase = getattr(entry, "quadrant", None)
+            chg = getattr(entry, "change_pct", None) or getattr(entry, "momentum", None)
+        if name:
+            sectors.append(
+                {
+                    "name": str(name),
+                    "phase": str(phase) if phase else None,
+                    "change_pct": round(float(chg), 2) if chg is not None else None,
+                }
+            )
+    return sectors
+
+
 def _compute_market_overview_sync() -> dict:
     try:
         from engine.analysis_cache import analysis_cache
 
         cached = analysis_cache.get_macro("market_overview_snapshot_v2")
         if cached and isinstance(cached, dict) and cached.get("_status") == "cached_fresh":
+            if cached.get("sectors"):
+                return cached
+            # Self-heal legacy or partial cached overview that lacked sectors
+            hydrated = _fetch_rrg_sectors_bounded(timeout_s=8.0)
+            if hydrated:
+                cached["sectors"] = hydrated
+                analysis_cache.save_macro("market_overview_snapshot_v2", cached, ttl_minutes=15)
             return cached
     except Exception as e_suppressed:
         logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
@@ -247,39 +290,8 @@ def _compute_market_overview_sync() -> dict:
         logger.debug(f"[web.skills] Market internals enrichment note: {e_internals}")
 
     try:
-        import concurrent.futures as _cf
-
-        _ex = _cf.ThreadPoolExecutor(max_workers=1)
-        from analysis.sector_rotation import get_sector_rrg_matrix
-
-        try:
-            _fut = _ex.submit(get_sector_rrg_matrix, use_cache=True)
-            try:
-                rrg = _fut.result(timeout=3.5)
-            except Exception:
-                rrg = []
-        finally:
-            _ex.shutdown(wait=False, cancel_futures=True)
-
-        if rrg and len(rrg) > 0:
-            sectors = []
-            for entry in rrg:
-                if isinstance(entry, dict):
-                    name = entry.get("sector", "")
-                    phase = entry.get("quadrant")
-                    chg = entry.get("change_pct") or entry.get("momentum")
-                else:
-                    name = getattr(entry, "sector", "") or ""
-                    phase = getattr(entry, "quadrant", None)
-                    chg = getattr(entry, "change_pct", None) or getattr(entry, "momentum", None)
-                if name:
-                    sectors.append(
-                        {
-                            "name": str(name),
-                            "phase": str(phase) if phase else None,
-                            "change_pct": round(float(chg), 2) if chg is not None else None,
-                        }
-                    )
+        sectors = _fetch_rrg_sectors_bounded(timeout_s=6.0)
+        if sectors:
             result["sectors"] = sectors
             fetched_any = True
     except Exception as e_suppressed:
@@ -292,7 +304,8 @@ def _compute_market_overview_sync() -> dict:
         try:
             from engine.analysis_cache import analysis_cache
 
-            analysis_cache.save_macro("market_overview_snapshot_v2", result, ttl_minutes=15)
+            ttl_min = 15 if result.get("sectors") else 1
+            analysis_cache.save_macro("market_overview_snapshot_v2", result, ttl_minutes=ttl_min)
         except Exception as e_suppressed:
             logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 

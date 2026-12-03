@@ -150,6 +150,8 @@ def test_camarilla_l4_clean_bearish_breakdown_accepted():
     # Range = 150. L4 = 25000 - 150 * 1.1 / 2 = 25000 - 82.5 = 24917.5
     # Since spot (24900) < L4 (24917.5), Camarilla L4 breakdown is active!
 
+    from unittest.mock import MagicMock, patch
+
     chain = [
         MockOptionContract(
             "NSE:NIFTY26O1324900PE", 24900.0, "PE", 125.0, volume=22000, oi=11000, pchange=20.0
@@ -157,24 +159,31 @@ def test_camarilla_l4_clean_bearish_breakdown_accepted():
         MockOptionContract(
             "NSE:NIFTY26O1324950PE", 24950.0, "PE", 155.0, volume=14000, oi=9000, pchange=16.0
         ),
+        MockOptionContract(
+            "NSE:NIFTY26O1324700PE", 24700.0, "PE", 48.0, volume=14000, oi=9000, pchange=14.0
+        ),
     ]
     ohlcv = _make_dummy_5m_ohlcv(bars=15, base_price=24980.0, trend="DOWN", date_str="2026-10-07")
     ref_t = datetime(2026, 10, 7, 10, 30, tzinfo=IST)
 
-    alerts = detect_index_put_setup(
-        underlying="NIFTY",
-        spot=spot,
-        chain=chain,
-        vwap=24950.0,
-        day_high=25000.0,
-        day_low=24890.0,
-        prev_day_high=pdh,
-        prev_day_low=pdl,
-        prev_close=prev_close,
-        ohlcv_5m=ohlcv,
-        ref_time=ref_t,
-        ignore_time_gate=True,
-    )
+    with (
+        patch("market.indices.get_index_polarization", return_value=MagicMock(is_polarized=False)),
+        patch("market.quotes.get_quote", return_value={}),
+    ):
+        alerts = detect_index_put_setup(
+            underlying="NIFTY",
+            spot=spot,
+            chain=chain,
+            vwap=24950.0,
+            day_high=25000.0,
+            day_low=24890.0,
+            prev_day_high=pdh,
+            prev_day_low=pdl,
+            prev_close=prev_close,
+            ohlcv_5m=ohlcv,
+            ref_time=ref_t,
+            ignore_time_gate=True,
+        )
 
     assert len(alerts) >= 1
     alert = alerts[0]
@@ -560,6 +569,8 @@ def test_predatory_lifecycle_handshake_banks_runner_for_confirmed_reversal(monke
             return ref_today if tz is None else ref_today.astimezone(tz)
 
     monkeypatch.setattr(_aae_mod, "datetime", _MockSessionDt)
+    monkeypatch.setattr("engine.session_runway.datetime", _MockSessionDt)
+    monkeypatch.setattr("engine.market_dynamics_governor.datetime", _MockSessionDt)
 
     morning_ce = AutoAlert(
         alert_id=f"aa-index-call-setup-banknifty-ce-56500-{today_slug}",
@@ -657,6 +668,8 @@ def test_predatory_lifecycle_handshake_blocks_non_derisked_trade(monkeypatch):
             return ref_today if tz is None else ref_today.astimezone(tz)
 
     monkeypatch.setattr(_aae_mod, "datetime", _MockSessionDt)
+    monkeypatch.setattr("engine.session_runway.datetime", _MockSessionDt)
+    monkeypatch.setattr("engine.market_dynamics_governor.datetime", _MockSessionDt)
 
     active_ce = AutoAlert(
         alert_id=f"aa-index-call-setup-nifty-ce-22600-{today_slug}",
@@ -675,7 +688,7 @@ def test_predatory_lifecycle_handshake_blocks_non_derisked_trade(monkeypatch):
         environment="LIVE",
         is_live=True,
         underlying_spot=22620.0,
-        created_at=f"{today_str} 10:00:00 IST",
+        created_at=f"{today_str} 11:14:00 IST",
     )
     assert engine.record_alert(active_ce) is True
 

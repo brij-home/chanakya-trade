@@ -26,6 +26,7 @@ P0 Invariants & Guarantees:
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -36,9 +37,12 @@ from engine.defined_risk_spreads import DefinedRiskSpread
 from engine.order_lifecycle import (
     OrderIntent,
     OrderStatus,
-    preview_order_intent,
     confirm_order_intent,
+    create_spread_order_record,
     execute_order_intent,
+    link_child_order_to_spread,
+    preview_order_intent,
+    update_spread_order_status,
 )
 from engine.security_audit import record_audit_event
 
@@ -141,6 +145,18 @@ def execute_defined_risk_spread(
     start_t = time.monotonic()
     start_iso = datetime.now(timezone.utc).isoformat()
 
+    # Fail-closed live multi-leg safety boundary when using real broker execution path
+    if executor_fn is None:
+        from engine.modes import assert_live_execution_allowed, get_trading_mode
+
+        if get_trading_mode().is_execute:
+            assert_live_execution_allowed()
+            if os.environ.get("LIVE_MULTI_LEG_QUALIFIED") != "1":
+                raise PermissionError(
+                    "Live multi-leg spread placement requires explicit owner-controlled LIVE_MULTI_LEG_QUALIFIED=1 "
+                    "alongside LIVE_EXECUTION_QUALIFIED=1. Use PAPER/SIMULATE mode or reviewed single-leg OMS."
+                )
+
     child_legs: list[ChildLegExecution] = []
     for idx, leg in enumerate(spread.legs):
         child_legs.append(
@@ -182,12 +198,47 @@ def execute_defined_risk_spread(
         {"spread_id": spread_id, "strategy": spread.strategy_name, "legs_count": len(child_legs)},
     )
 
+    def _legs_snapshot() -> list[dict[str, Any]]:
+        return [
+            {
+                "leg_index": lg.leg_index,
+                "symbol": lg.symbol,
+                "option_type": lg.option_type,
+                "strike": lg.strike,
+                "side": lg.side,
+                "quantity": lg.quantity,
+                "limit_price": lg.limit_price,
+                "order_id": lg.order_id,
+                "broker_order_id": lg.broker_order_id,
+                "status": lg.status,
+                "fill_price": round(float(lg.fill_price or 0.0), 2),
+                "error_message": lg.error_message,
+            }
+            for lg in child_legs
+        ]
+
+    try:
+        create_spread_order_record(
+            spread_id=spread_id,
+            strategy_name=spread.strategy_name,
+            underlying=spread.underlying,
+            product=product,
+            legs_snapshot=_legs_snapshot(),
+        )
+    except Exception as e_persist:
+        logger.debug("[multi_leg_executor] Spread envelope persistence skipped: %s", e_persist)
+
     # Partition into BUY legs (hedges) and SELL legs (short strikes)
     buy_legs = [l for l in child_legs if l.side == "BUY"]
     sell_legs = [l for l in child_legs if l.side == "SELL"]
 
     # ── Phase 1: Submit and Confirm All BUY (Hedge) Legs First ─────────────
     result.status = "SUBMITTING_HEDGES"
+    try:
+        update_spread_order_status(spread_id, "SUBMITTING_HEDGES", legs_snapshot=_legs_snapshot())
+    except Exception as e_st1:
+        logger.debug("[multi_leg_executor] Status update skipped: %s", e_st1)
+
     for leg in buy_legs:
         try:
             # 1. Create order intent preview
@@ -210,6 +261,14 @@ def execute_defined_risk_spread(
                 product=product,
             )
             leg.order_id = intent.order_id
+            try:
+                link_child_order_to_spread(
+                    intent.order_id, spread_id, leg.leg_index, len(child_legs)
+                )
+            except Exception as e_lnk:
+                logger.debug(
+                    "[multi_leg_executor] Child link skipped for %s: %s", intent.order_id, e_lnk
+                )
 
             # 2. Confirm preview hash
             confirm_order_intent(intent.order_id, intent.preview_hash)
@@ -239,11 +298,25 @@ def execute_defined_risk_spread(
             result.rejection_reason = f"Hedge leg {leg.symbol} rejected: {e_hedge}"
             result.execution_end_time = datetime.now(timezone.utc).isoformat()
             result.total_duration_ms = (time.monotonic() - start_t) * 1000.0
+            try:
+                update_spread_order_status(
+                    spread_id,
+                    "REJECTED",
+                    legs_snapshot=_legs_snapshot(),
+                    rejection_reason=result.rejection_reason,
+                )
+            except Exception as e_u1:
+                logger.debug("[multi_leg_executor] Rejection update skipped: %s", e_u1)
             _log_event("FAILED_AT_HEDGE", {"error": str(e_hedge)})
             return result
 
     # ── Phase 2: Submit Short (SELL) Legs with Auto-Unwind Guard ───────────
     result.status = "SUBMITTING_SHORTS"
+    try:
+        update_spread_order_status(spread_id, "SUBMITTING_SHORTS", legs_snapshot=_legs_snapshot())
+    except Exception as e_st2:
+        logger.debug("[multi_leg_executor] Status update skipped: %s", e_st2)
+
     for leg in sell_legs:
         try:
             # Check elapsed time against legging timeout
@@ -272,6 +345,15 @@ def execute_defined_risk_spread(
                 product=product,
             )
             leg.order_id = intent.order_id
+            try:
+                link_child_order_to_spread(
+                    intent.order_id, spread_id, leg.leg_index, len(child_legs)
+                )
+            except Exception as e_lnk2:
+                logger.debug(
+                    "[multi_leg_executor] Child link skipped for %s: %s", intent.order_id, e_lnk2
+                )
+
             confirm_order_intent(intent.order_id, intent.preview_hash)
 
             exec_res = exec_intent(intent.order_id)
@@ -296,7 +378,13 @@ def execute_defined_risk_spread(
             result.rejection_reason = f"Short leg failed ({e_short}). Auto-unwind executed."
 
             # ── Emergency Auto-Unwind: Liquidate Filled BUY Legs ───────────
-            unwind_ok = _unwind_filled_hedges(buy_legs, unwind_fn)
+            unwind_ok = _unwind_filled_hedges(
+                buy_legs,
+                unwind_fn,
+                spread_id=spread_id,
+                base_leg_count=len(child_legs),
+                product=product,
+            )
             result.unwind_performed = unwind_ok
             if unwind_ok:
                 result.status = "LEGGING_FAILED_UNWOUND"
@@ -310,6 +398,17 @@ def execute_defined_risk_spread(
                 _log_event(
                     "EMERGENCY_UNWIND_FAILED", {"unwound_legs": [l.symbol for l in buy_legs]}
                 )
+
+            try:
+                update_spread_order_status(
+                    spread_id,
+                    result.status,
+                    unwind_performed=result.unwind_performed,
+                    legs_snapshot=_legs_snapshot(),
+                    rejection_reason=result.rejection_reason,
+                )
+            except Exception as e_u2:
+                logger.debug("[multi_leg_executor] Unwind update skipped: %s", e_u2)
 
             result.execution_end_time = datetime.now(timezone.utc).isoformat()
             result.total_duration_ms = (time.monotonic() - start_t) * 1000.0
@@ -327,6 +426,17 @@ def execute_defined_risk_spread(
         net_val += sign * leg.fill_price * leg.quantity
     result.net_fill_price = net_val
 
+    try:
+        update_spread_order_status(
+            spread_id,
+            "FILLED",
+            net_fill_price=net_val,
+            unwind_performed=False,
+            legs_snapshot=_legs_snapshot(),
+        )
+    except Exception as e_u3:
+        logger.debug("[multi_leg_executor] Completion update skipped: %s", e_u3)
+
     _log_event(
         "SPREAD_COMPLETED",
         {"status": "FILLED", "net_cashflow": net_val, "duration_ms": result.total_duration_ms},
@@ -337,13 +447,17 @@ def execute_defined_risk_spread(
 def _unwind_filled_hedges(
     filled_buy_legs: list[ChildLegExecution],
     custom_unwind_fn: Optional[Callable[[str, int, str], bool]] = None,
+    *,
+    spread_id: Optional[str] = None,
+    base_leg_count: int = 0,
+    product: str = "MIS",
 ) -> bool:
     """
     Emergency liquidation of already-filled long hedge legs to neutralize naked exposure.
     Returns True if ALL filled legs were successfully liquidated, False if any failed.
     """
     all_ok = True
-    for leg in filled_buy_legs:
+    for u_idx, leg in enumerate(filled_buy_legs):
         if leg.status in ("FILLED", "FILLED_PAPER") and leg.order_id:
             try:
                 if custom_unwind_fn:
@@ -366,8 +480,22 @@ def _unwind_filled_hedges(
                         quantity=leg.quantity,
                         price=round(ref_px, 2),
                         order_type="MARKET",
-                        product="MIS",
+                        product=product,
                     )
+                    if spread_id:
+                        try:
+                            link_child_order_to_spread(
+                                unwind_intent.order_id,
+                                spread_id,
+                                base_leg_count + u_idx,
+                                base_leg_count + len(filled_buy_legs),
+                            )
+                        except Exception as e_ulnk:
+                            logger.debug(
+                                "[multi_leg_executor] Unwind child link skipped for %s: %s",
+                                unwind_intent.order_id,
+                                e_ulnk,
+                            )
                     confirm_order_intent(unwind_intent.order_id, unwind_intent.preview_hash)
                     u_exec = execute_order_intent(unwind_intent.order_id)
                     if u_exec.status not in ("FILLED", "FILLED_PAPER"):

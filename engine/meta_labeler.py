@@ -57,7 +57,19 @@ META_FEATURE_NAMES: tuple[str, ...] = (
     "vrp",
     "session_bucket_num",
     "is_event_window",
+    "ofi_imbalance",
+    "vpin_toxicity",
+    "charm_decay_pressure",
+    "iv_skew_25d",
 )
+
+EXTENDED_META_FEATURE_NAMES: tuple[str, ...] = (
+    "adx_14",
+    "chop_14",
+    "er_12",
+    "htf_ema_diff_atr",
+)
+ALL_META_FEATURE_NAMES: tuple[str, ...] = META_FEATURE_NAMES + EXTENDED_META_FEATURE_NAMES
 
 MIN_META_CALIBRATION_TRADES = 30
 MIN_SIDE_COUNT = 5
@@ -101,6 +113,35 @@ def extract_meta_feature_vector(features: dict[str, Any]) -> tuple[np.ndarray, f
             }
             if sb in bucket_map:
                 raw = bucket_map[sb]
+        if raw is None:
+            if name == "ofi_imbalance":
+                raw = (
+                    features.get("order_book_imbalance")
+                    if features.get("order_book_imbalance") is not None
+                    else (
+                        features.get("ofi")
+                        if features.get("ofi") is not None
+                        else features.get("obi_5")
+                    )
+                )
+            elif name == "vpin_toxicity":
+                raw = (
+                    features.get("vpin")
+                    if features.get("vpin") is not None
+                    else features.get("flow_toxicity")
+                )
+            elif name == "charm_decay_pressure":
+                raw = (
+                    features.get("charm_risk")
+                    if features.get("charm_risk") is not None
+                    else features.get("theta_pct")
+                )
+            elif name == "iv_skew_25d":
+                raw = (
+                    features.get("iv_skew")
+                    if features.get("iv_skew") is not None
+                    else features.get("put_call_skew")
+                )
         if raw is None or isinstance(raw, bool) and name != "is_event_window":
             if isinstance(raw, bool) and name == "is_event_window":
                 vec[idx] = 1.0 if raw else 0.0
@@ -121,6 +162,166 @@ def extract_meta_feature_vector(features: dict[str, Any]) -> tuple[np.ndarray, f
     return vec, coverage
 
 
+def extract_extended_meta_feature_vector(features: dict[str, Any]) -> np.ndarray:
+    """Extract 27-dim feature vector (23 canonical + 4 regime/HTF) for non-linear GBDT scoring."""
+    base_vec, _ = extract_meta_feature_vector(features)
+    ext = np.full(len(EXTENDED_META_FEATURE_NAMES), np.nan, dtype=float)
+    for idx, name in enumerate(EXTENDED_META_FEATURE_NAMES):
+        raw = features.get(name)
+        if name == "adx_14" and raw is None:
+            raw = features.get("adx")
+        elif name == "chop_14" and raw is None:
+            raw = features.get("chop")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            f = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f):
+            ext[idx] = f
+    return np.concatenate([base_vec, ext])
+
+
+def _export_gbdt_model(clf: Any) -> dict[str, Any]:
+    """Export sklearn GradientBoostingClassifier into pure JSON tree arrays (no pickle)."""
+    p_prior = float(np.clip(clf.init_.class_prior_[1], 1e-6, 1.0 - 1e-6))
+    init_lo = math.log(p_prior / (1.0 - p_prior))
+    trees = []
+    for est in clf.estimators_[:, 0]:
+        tr = est.tree_
+        trees.append(
+            {
+                "cl": [int(x) for x in tr.children_left.tolist()],
+                "cr": [int(x) for x in tr.children_right.tolist()],
+                "f": [int(x) for x in tr.feature.tolist()],
+                "th": [round(float(x), 6) for x in tr.threshold.tolist()],
+                "v": [round(float(x), 6) for x in tr.value[:, 0, 0].tolist()],
+            }
+        )
+    return {
+        "init_log_odds": round(init_lo, 6),
+        "learning_rate": float(clf.learning_rate),
+        "trees": trees,
+    }
+
+
+def _eval_gbdt_model(exported: dict[str, Any], row: np.ndarray) -> float:
+    """Evaluate exported JSON tree ensemble on a single imputed 1D feature array."""
+    lo = float(exported.get("init_log_odds", 0.0))
+    lr = float(exported.get("learning_rate", 0.05))
+    acc = 0.0
+    for tree in exported.get("trees") or ():
+        cl = tree["cl"]
+        cr = tree["cr"]
+        f_idx = tree["f"]
+        th = tree["th"]
+        node = 0
+        while cl[node] != -1:
+            feat_v = row[f_idx[node]]
+            node = cl[node] if feat_v <= th[node] else cr[node]
+        acc += float(tree["v"][node])
+    lo += lr * acc
+    return float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, lo)))))
+
+
+def _fit_gbdt_isotonic_bundle(
+    X_raw_tr: np.ndarray,
+    y_tr: np.ndarray,
+    regimes_tr: Sequence[str],
+    means_ext: np.ndarray,
+) -> Optional[dict[str, Any]]:
+    """Train dual-depth GradientBoosting + Isotonic calibrator + Mondrian Split Conformal quantiles."""
+    n_tr = len(y_tr)
+    if n_tr < 50 or len(np.unique(y_tr[: max(30, int(n_tr * 0.78))])) < 2:
+        return None
+    try:
+        from sklearn.ensemble import GradientBoostingClassifier
+        from sklearn.isotonic import IsotonicRegression
+    except Exception:
+        return None
+
+    X_imp = np.where(np.isfinite(X_raw_tr), X_raw_tr, means_ext)
+    fit_end = max(35, int(n_tr * 0.78))
+    if fit_end >= n_tr - 8 or len(np.unique(y_tr[fit_end:])) < 2:
+        fit_end = n_tr
+
+    gb1 = GradientBoostingClassifier(
+        max_depth=3,
+        n_estimators=55,
+        learning_rate=0.05,
+        subsample=0.8,
+        min_samples_leaf=max(5, fit_end // 20),
+        random_state=42,
+    )
+    gb2 = GradientBoostingClassifier(
+        max_depth=2,
+        n_estimators=40,
+        learning_rate=0.05,
+        subsample=0.8,
+        min_samples_leaf=max(6, fit_end // 18),
+        random_state=99,
+    )
+    gb1.fit(X_imp[:fit_end], y_tr[:fit_end])
+    gb2.fit(X_imp[:fit_end], y_tr[:fit_end])
+
+    iso_x: list[float] = [0.0, 1.0]
+    iso_y: list[float] = [0.0, 1.0]
+    conformal_q_by_regime: dict[str, float] = {"GLOBAL": 0.14}
+
+    if fit_end < n_tr:
+        p1_cal = gb1.predict_proba(X_imp[fit_end:])[:, 1]
+        p2_cal = gb2.predict_proba(X_imp[fit_end:])[:, 1]
+        iso = IsotonicRegression(out_of_bounds="clip")
+        iso.fit(p1_cal, y_tr[fit_end:])
+        iso_x = [round(float(v), 6) for v in iso.X_thresholds_.tolist()]
+        iso_y = [round(float(v), 6) for v in iso.y_thresholds_.tolist()]
+        p_cal = 0.7 * np.interp(p1_cal, iso_x, iso_y) + 0.3 * p2_cal
+        # Nonconformity residual combines calibration residual + epistemic disagreement
+        nonconf = np.abs(y_tr[fit_end:] - p_cal) * 0.35 + np.abs(p1_cal - p2_cal) * 0.65
+        conformal_q_by_regime["GLOBAL"] = round(
+            float(np.clip(np.quantile(nonconf, 0.80), 0.04, 0.35)), 4
+        )
+        cal_regs = [str(r or "GLOBAL").upper() for r in regimes_tr[fit_end:]]
+        for reg_name in ("TREND", "CHOP", "BALANCED"):
+            idx_r = [k for k, rv in enumerate(cal_regs) if rv == reg_name]
+            if len(idx_r) >= 10:
+                q_r = float(np.quantile(nonconf[idx_r], 0.80))
+                conformal_q_by_regime[reg_name] = round(float(np.clip(q_r, 0.04, 0.35)), 4)
+
+    return {
+        "gb1": _export_gbdt_model(gb1),
+        "gb2": _export_gbdt_model(gb2),
+        "iso_x": iso_x,
+        "iso_y": iso_y,
+        "means_ext": [round(float(v), 6) for v in means_ext.tolist()],
+        "conformal_q_by_regime": conformal_q_by_regime,
+    }
+
+
+def _score_gbdt_isotonic_bundle(
+    bundle: dict[str, Any], ext_vec: np.ndarray, *, regime: str = "GLOBAL"
+) -> tuple[float, float, float]:
+    """Return (calibrated_prob, p_lower, p_upper) using pure-JSON GBDT + Isotonic + Split Conformal."""
+    means = np.array(bundle.get("means_ext") or [0.0] * len(ext_vec), dtype=float)
+    if len(means) != len(ext_vec):
+        means = np.zeros(len(ext_vec), dtype=float)
+    row = np.where(np.isfinite(ext_vec), ext_vec, means)
+    p1_raw = _eval_gbdt_model(bundle["gb1"], row)
+    p2_raw = _eval_gbdt_model(bundle["gb2"], row)
+    iso_x = bundle.get("iso_x") or [0.0, 1.0]
+    iso_y = bundle.get("iso_y") or [0.0, 1.0]
+    p1_cal = float(np.interp(p1_raw, iso_x, iso_y))
+    prob = float(np.clip(0.7 * p1_cal + 0.3 * p2_raw, 0.02, 0.98))
+    q_map = bundle.get("conformal_q_by_regime") or {}
+    q_reg = float(q_map.get(str(regime or "GLOBAL").upper(), q_map.get("GLOBAL", 0.14)))
+    epistemic = abs(p1_cal - p2_raw)
+    half_band = float(np.clip(max(q_reg, epistemic * 0.75), 0.03, 0.35))
+    p_lo = float(np.clip(prob - half_band, 0.01, prob))
+    p_hi = float(np.clip(prob + half_band, prob, 0.99))
+    return round(prob, 4), round(p_lo, 4), round(p_hi, 4)
+
+
 @dataclass
 class MetaLabelPrediction:
     status: str  # "CALIBRATED" | "UNCALIBRATED" | "DEGRADED"
@@ -138,6 +339,12 @@ class MetaLabelPrediction:
     feature_coverage: float
     reason: str
     as_of: str = ""
+    provenance: str = "RESEARCH_ONLY_PURGED_WALK_FORWARD"
+    is_research_only: bool = True
+    conformal_p_lower: Optional[float] = None
+    conformal_p_upper: Optional[float] = None
+    conformal_uncertainty: Optional[float] = None
+    abstain_recommended: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -145,7 +352,7 @@ class MetaLabelPrediction:
 
 @dataclass
 class PurgedMetaModel:
-    """Trained purged walk-forward L2 logistic meta-model artifact."""
+    """Trained purged walk-forward Meta-Model artifact (L2 Logistic + GBDT Isotonic Conformal)."""
 
     weights: list[float]
     bias: float
@@ -162,13 +369,19 @@ class PurgedMetaModel:
     status: str  # "CALIBRATED" | "UNCALIBRATED"
     trained_at: str
     provenance: str = "RESEARCH_ONLY_PURGED_WALK_FORWARD"
+    oos_folds_evaluated: int = 0
+    model_family: str = "l2_logistic"
+    linear_baseline_oos_brier: Optional[float] = None
+    conformal_q_global: float = 0.14
+    gbdt_bundle: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PurgedMetaModel":
-        return cls(**data)
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
 
 
 def _fit_l2_logistic(
@@ -203,23 +416,47 @@ def train_purged_meta_model(
     embargo_bars: int = 2,
     min_samples: int = MIN_META_CALIBRATION_TRADES,
     now_dt: Optional[datetime] = None,
+    provenance: str = "RESEARCH_ONLY_PURGED_WALK_FORWARD",
 ) -> PurgedMetaModel:
     """Train a strictly chronological, purged & embargoed walk-forward Meta-Labeling scorer.
 
     Expected `records` fields:
       - `features`: dict matching META_FEATURE_NAMES
-      - `net_r`: float realized net R-multiple after Apr-2026 charges + spread
+      - `net_r`: finite realized float net R-multiple after Apr-2026 charges + spread
       - `mae_r` (optional): float >= 0 adverse excursion in R
       - `mfe_r` (optional): float >= 0 favorable excursion in R
       - `timestamp` / `trigger_time` (optional): ISO string or epoch for sorting
     """
     ref_now = (now_dt or datetime.now(IST)).isoformat()
+    n_feat = len(META_FEATURE_NAMES)
+
+    # Reject censored/open records or missing/NaN net_r rather than imputing 0.0
+    valid_records: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("censored") or str(rec.get("status") or "").upper() in (
+            "OPEN",
+            "PENDING",
+            "CENSORED",
+        ):
+            continue
+        raw_nr = rec.get("net_r")
+        if raw_nr is None or isinstance(raw_nr, bool):
+            continue
+        try:
+            nr_val = float(raw_nr)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(nr_val):
+            continue
+        valid_records.append(rec)
+
     ordered = sorted(
-        list(records),
+        valid_records,
         key=lambda r: str(r.get("trigger_time") or r.get("timestamp") or ""),
     )
     n = len(ordered)
-    n_feat = len(META_FEATURE_NAMES)
 
     if n < min_samples:
         return PurgedMetaModel(
@@ -237,9 +474,14 @@ def train_purged_meta_model(
             oos_brier_score=1.0,
             status="UNCALIBRATED",
             trained_at=ref_now,
+            provenance=provenance,
+            oos_folds_evaluated=0,
         )
 
+    n_ext = len(ALL_META_FEATURE_NAMES)
     X_raw = np.zeros((n, n_feat), dtype=float)
+    X_ext_raw = np.zeros((n, n_ext), dtype=float)
+    regimes_ordered: list[str] = []
     y = np.zeros(n, dtype=float)
     net_rs = np.zeros(n, dtype=float)
     maes: list[float] = []
@@ -249,7 +491,11 @@ def train_purged_meta_model(
         feat_dict = rec.get("features") if isinstance(rec.get("features"), dict) else rec
         vec, _ = extract_meta_feature_vector(feat_dict)
         X_raw[i] = vec
-        nr = float(rec.get("net_r", 0.0) or 0.0)
+        X_ext_raw[i] = extract_extended_meta_feature_vector(feat_dict)
+        regimes_ordered.append(
+            str(rec.get("regime") or feat_dict.get("regime") or "GLOBAL").upper()
+        )
+        nr = float(rec["net_r"])
         net_rs[i] = nr
         y[i] = 1.0 if nr > 0.0 else 0.0
         if rec.get("mae_r") is not None:
@@ -276,23 +522,28 @@ def train_purged_meta_model(
             oos_brier_score=1.0,
             status="UNCALIBRATED",
             trained_at=ref_now,
+            provenance=provenance,
+            oos_folds_evaluated=0,
         )
 
-    # Compute causal column means / stds safely over finite entries (zero empty-slice warnings)
-    valid_mask = np.isfinite(X_raw)
-    col_cnt = valid_mask.sum(axis=0)
-    col_sums = np.where(valid_mask, X_raw, 0.0).sum(axis=0)
-    means = np.where(col_cnt > 0, col_sums / np.maximum(col_cnt, 1), 0.0)
-    X_imp = np.where(valid_mask, X_raw, means)
-    stds = np.std(X_imp, axis=0)
-    stds = np.where(stds > 1e-6, stds, 1.0)
-    X_norm = (X_imp - means) / stds
+    def _fit_impute_scale(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        v_mask = np.isfinite(arr)
+        c_cnt = v_mask.sum(axis=0)
+        c_sum = np.where(v_mask, arr, 0.0).sum(axis=0)
+        f_means = np.where(c_cnt > 0, c_sum / np.maximum(c_cnt, 1), 0.0)
+        imp_arr = np.where(v_mask, arr, f_means)
+        f_stds = np.std(imp_arr, axis=0)
+        f_stds = np.where(f_stds > 1e-6, f_stds, 1.0)
+        return f_means, f_stds, (imp_arr - f_means) / f_stds
 
-    # Chronological Purged & Embargoed Walk-Forward OOS Brier Validation
+    # Chronological Purged & Embargoed Walk-Forward OOS Brier Validation (per-fold imputation & scaling)
     splits = max(2, min(n_splits, n // 10))
     fold_size = n // splits
     oos_probs: list[float] = []
+    oos_lin_probs: list[float] = []
     oos_targets: list[float] = []
+    oos_folds_evaluated = 0
+    use_gbdt = bool(n >= 80 and win_cnt >= 10 and loss_cnt >= 10)
 
     for f_idx in range(1, splits):
         val_start = f_idx * fold_size
@@ -303,19 +554,81 @@ def train_purged_meta_model(
         y_tr = y[:train_end]
         if len(np.unique(y_tr)) < 2:
             continue
-        w_f, b_f = _fit_l2_logistic(X_norm[:train_end], y_tr)
-        p_val = _sigmoid(X_norm[val_start:val_end] @ w_f + b_f)
-        oos_probs.extend([float(x) for x in p_val])
+        means_f, stds_f, X_tr_norm = _fit_impute_scale(X_raw[:train_end])
+        X_val_raw = X_raw[val_start:val_end]
+        X_val_imp = np.where(np.isfinite(X_val_raw), X_val_raw, means_f)
+        X_val_norm = (X_val_imp - means_f) / stds_f
+        w_f, b_f = _fit_l2_logistic(X_tr_norm, y_tr)
+        p_lin_val = _sigmoid(X_val_norm @ w_f + b_f)
+        oos_lin_probs.extend([float(x) for x in p_lin_val])
+
+        fold_gb_bundle = None
+        if use_gbdt and train_end >= 50:
+            means_ext_f, _, _ = _fit_impute_scale(X_ext_raw[:train_end])
+            fold_gb_bundle = _fit_gbdt_isotonic_bundle(
+                X_ext_raw[:train_end], y_tr, regimes_ordered[:train_end], means_ext_f
+            )
+        if fold_gb_bundle is not None:
+            p_gb_val = [
+                _score_gbdt_isotonic_bundle(
+                    fold_gb_bundle, X_ext_raw[idx_v], regime=regimes_ordered[idx_v]
+                )[0]
+                for idx_v in range(val_start, val_end)
+            ]
+            oos_probs.extend(p_gb_val)
+        else:
+            oos_probs.extend([float(x) for x in p_lin_val])
         oos_targets.extend([float(x) for x in y[val_start:val_end]])
+        oos_folds_evaluated += 1
 
-    if oos_probs:
-        brier = float(np.mean((np.array(oos_probs) - np.array(oos_targets)) ** 2))
-    else:
-        brier = 0.5
-
-    w_full, b_full = _fit_l2_logistic(X_norm, y)
     avg_win = float(np.mean(net_rs[y > 0.5]))
     avg_loss = float(np.mean(net_rs[y <= 0.5]))
+    if oos_folds_evaluated < 1 or len(oos_probs) < 5:
+        return PurgedMetaModel(
+            weights=[0.0] * n_feat,
+            bias=0.0,
+            means=[0.0] * n_feat,
+            stds=[1.0] * n_feat,
+            sample_count=n,
+            win_count=win_cnt,
+            loss_count=loss_cnt,
+            avg_win_r=round(avg_win, 4),
+            avg_loss_r=round(avg_loss, 4),
+            mae_p50_r=round(float(np.median(maes)), 3) if maes else 0.0,
+            mfe_p50_r=round(float(np.median(mfes)), 3) if mfes else 0.0,
+            oos_brier_score=1.0,
+            status="UNCALIBRATED",
+            trained_at=ref_now,
+            provenance=provenance,
+            oos_folds_evaluated=0,
+        )
+
+    brier = float(np.mean((np.array(oos_probs) - np.array(oos_targets)) ** 2))
+    lin_brier = (
+        float(np.mean((np.array(oos_lin_probs) - np.array(oos_targets)) ** 2))
+        if oos_lin_probs
+        else brier
+    )
+    means, stds, X_norm = _fit_impute_scale(X_raw)
+    w_full, b_full = _fit_l2_logistic(X_norm, y)
+
+    full_gbdt_bundle = None
+    model_family = "l2_logistic"
+    conf_q_global = float(
+        np.clip(
+            np.quantile(np.abs(np.array(oos_targets) - np.array(oos_probs)), 0.75) * 0.30,
+            0.04,
+            0.25,
+        )
+    )
+    if use_gbdt and n >= 80:
+        means_ext_full, _, _ = _fit_impute_scale(X_ext_raw)
+        full_gbdt_bundle = _fit_gbdt_isotonic_bundle(X_ext_raw, y, regimes_ordered, means_ext_full)
+        if full_gbdt_bundle is not None:
+            model_family = "gbdt_isotonic_conformal"
+            conf_q_global = float(
+                (full_gbdt_bundle.get("conformal_q_by_regime") or {}).get("GLOBAL", conf_q_global)
+            )
 
     return PurgedMetaModel(
         weights=[round(float(v), 6) for v in w_full],
@@ -332,6 +645,12 @@ def train_purged_meta_model(
         oos_brier_score=round(brier, 4),
         status="CALIBRATED",
         trained_at=ref_now,
+        provenance=provenance,
+        oos_folds_evaluated=oos_folds_evaluated,
+        model_family=model_family,
+        linear_baseline_oos_brier=round(lin_brier, 4),
+        conformal_q_global=round(conf_q_global, 4),
+        gbdt_bundle=full_gbdt_bundle,
     )
 
 
@@ -362,11 +681,16 @@ def score_meta_label_and_kelly(
     sl_r_distance: float = 1.0,
     min_calibrated_prob: float = 0.48,
     now_dt: Optional[datetime] = None,
+    require_reconciled_fills: bool = False,
 ) -> MetaLabelPrediction:
     """Evaluate calibrated P(Net Win), expected net R, MAE/MFE bounds & Half-Kelly 0-lot gate."""
     ref_now = (now_dt or datetime.now(IST)).isoformat()
     vec, coverage = extract_meta_feature_vector(features)
     active_model = model if model is not None else load_meta_model()
+    model_prov = str(
+        getattr(active_model, "provenance", "RESEARCH_ONLY_PURGED_WALK_FORWARD") or "RESEARCH_ONLY"
+    )
+    is_research = "RECONCILED_ACCOUNT_FILLS" not in model_prov.upper()
 
     if (
         active_model is None
@@ -374,8 +698,15 @@ def score_meta_label_and_kelly(
         or active_model.sample_count < MIN_META_CALIBRATION_TRADES
         or active_model.win_count < MIN_SIDE_COUNT
         or active_model.loss_count < MIN_SIDE_COUNT
+        or int(getattr(active_model, "oos_folds_evaluated", 0) or 0) < 1
+        or (require_reconciled_fills and is_research)
     ):
         cnt = active_model.sample_count if active_model is not None else 0
+        why = (
+            f"RESEARCH_ONLY model ({model_prov}) blocked from live sizing without RECONCILED_ACCOUNT_FILLS."
+            if (active_model is not None and require_reconciled_fills and is_research)
+            else f"UNCALIBRATED meta-model (samples={cnt} < {MIN_META_CALIBRATION_TRADES}, folds={getattr(active_model, 'oos_folds_evaluated', 0) if active_model else 0} or one-sided): zero alpha bonus."
+        )
         return MetaLabelPrediction(
             status="UNCALIBRATED",
             calibrated_win_probability=None,
@@ -390,29 +721,68 @@ def score_meta_label_and_kelly(
             sample_count=cnt,
             oos_brier_score=None,
             feature_coverage=coverage,
-            reason=f"UNCALIBRATED meta-model (samples={cnt} < {MIN_META_CALIBRATION_TRADES} or one-sided): zero alpha bonus.",
+            reason=why,
             as_of=ref_now,
+            provenance=model_prov,
+            is_research_only=is_research,
         )
 
-    means = np.array(active_model.means, dtype=float)
-    stds = np.array(active_model.stds, dtype=float)
-    weights = np.array(active_model.weights, dtype=float)
-    imp = np.where(np.isfinite(vec), vec, means)
-    x_norm = (imp - means) / np.where(stds > 1e-6, stds, 1.0)
-    raw_prob = float(_sigmoid(float(x_norm @ weights + active_model.bias)))
-    prob = round(float(np.clip(raw_prob, 0.02, 0.98)), 4)
+    n_v = len(vec)
+
+    def _align_arr(vals: Sequence[float], fill: float) -> np.ndarray:
+        arr = np.array(vals, dtype=float)
+        if len(arr) == n_v:
+            return arr
+        if len(arr) < n_v:
+            return np.pad(arr, (0, n_v - len(arr)), mode="constant", constant_values=fill)
+        return arr[:n_v]
+
+    gb_bundle = getattr(active_model, "gbdt_bundle", None)
+    if (
+        getattr(active_model, "model_family", "l2_logistic") == "gbdt_isotonic_conformal"
+        and isinstance(gb_bundle, dict)
+        and "gb1" in gb_bundle
+        and "gb2" in gb_bundle
+    ):
+        ext_vec = extract_extended_meta_feature_vector(features)
+        reg_u = str(features.get("regime") or "GLOBAL").upper()
+        prob, p_lo, p_hi = _score_gbdt_isotonic_bundle(gb_bundle, ext_vec, regime=reg_u)
+        conf_unc = round(p_hi - p_lo, 4)
+        prob_for_kelly = float(0.65 * prob + 0.35 * p_lo)
+    else:
+        means = _align_arr(active_model.means, 0.0)
+        stds = _align_arr(active_model.stds, 1.0)
+        weights = _align_arr(active_model.weights, 0.0)
+        imp = np.where(np.isfinite(vec), vec, means)
+        x_norm = (imp - means) / np.where(stds > 1e-6, stds, 1.0)
+        raw_prob = float(_sigmoid(float(x_norm @ weights + active_model.bias)))
+        prob = round(float(np.clip(raw_prob, 0.02, 0.98)), 4)
+        conf_q = float(getattr(active_model, "conformal_q_global", 0.14) or 0.14)
+        p_lo = round(float(np.clip(prob - conf_q, 0.01, prob)), 4)
+        p_hi = round(float(np.clip(prob + conf_q, prob, 0.99)), 4)
+        conf_unc = round(p_hi - p_lo, 4)
+        prob_for_kelly = prob
 
     avg_win = max(0.01, float(active_model.avg_win_r))
     avg_loss = max(0.01, abs(float(active_model.avg_loss_r)))
     b_payoff = avg_win / avg_loss
     exp_net_r = round(prob * avg_win - (1.0 - prob) * avg_loss, 4)
+    breakeven_wr = avg_loss / max(1e-6, avg_win + avg_loss)
+    is_gbdt_model = (
+        getattr(active_model, "model_family", "l2_logistic") == "gbdt_isotonic_conformal"
+    )
+    conformal_abstain = bool(is_gbdt_model and p_lo < (breakeven_wr - 0.04) and conf_unc >= 0.18)
 
-    raw_kelly = ((prob * b_payoff) - (1.0 - prob)) / b_payoff
+    raw_kelly = ((prob_for_kelly * b_payoff) - (1.0 - prob_for_kelly)) / b_payoff
     half_kelly = round(max(0.0, min(0.25, 0.5 * raw_kelly)), 4)
 
     noise_trap = active_model.mae_p50_r > 0 and sl_r_distance < active_model.mae_p50_r * 0.65
     passed = bool(
-        exp_net_r > 0.0 and prob >= min_calibrated_prob and half_kelly > 0.0 and not noise_trap
+        exp_net_r > 0.0
+        and prob >= min_calibrated_prob
+        and half_kelly > 0.0
+        and not noise_trap
+        and not conformal_abstain
     )
 
     if passed and budget_lots > 0:
@@ -425,14 +795,16 @@ def score_meta_label_and_kelly(
         rec_lots = 0
 
     if not passed:
-        if noise_trap:
+        if conformal_abstain:
+            reason = f"CONFORMAL_ABSTAIN: uncertainty band [{p_lo:.1%}, {p_hi:.1%}] spans below breakeven ({breakeven_wr:.1%})."
+        elif noise_trap:
             reason = f"0-lot noise gate: stop {sl_r_distance:.2f}R inside median MAE ({active_model.mae_p50_r:.2f}R)."
         elif exp_net_r <= 0.0 or half_kelly <= 0.0:
             reason = f"0-lot cost gate: net expectancy E={exp_net_r:+.3f}R <= 0 (P={prob:.2%})."
         else:
             reason = f"0-lot cost gate: P(Net Win)={prob:.2%} < floor {min_calibrated_prob:.2%}."
     else:
-        reason = f"Calibrated Half-Kelly {half_kelly:.2%} -> {rec_lots} lot(s) (P={prob:.2%}, E={exp_net_r:+.3f}R)."
+        reason = f"Calibrated Half-Kelly {half_kelly:.2%} -> {rec_lots} lot(s) (P={prob:.2%} [{p_lo:.1%}..{p_hi:.1%}], E={exp_net_r:+.3f}R)."
 
     return MetaLabelPrediction(
         status="CALIBRATED",
@@ -450,6 +822,12 @@ def score_meta_label_and_kelly(
         feature_coverage=coverage,
         reason=reason,
         as_of=ref_now,
+        provenance=model_prov,
+        is_research_only=is_research,
+        conformal_p_lower=p_lo,
+        conformal_p_upper=p_hi,
+        conformal_uncertainty=conf_unc,
+        abstain_recommended=conformal_abstain,
     )
 
 
@@ -545,6 +923,31 @@ class StageTelemetryStore:
                 for st in sorted({str(r.get("stage") or "UNKNOWN") for r in rows})
             },
         }
+
+
+def evaluate_meta_promotion_gate(
+    model: Optional[PurgedMetaModel] = None,
+    *,
+    min_expectancy_r: float = 0.15,
+    max_brier: float = 0.20,
+) -> tuple[bool, str]:
+    """Verify strict OOS quality hurdle before promoting a meta-model/family beyond shadow."""
+    m = model if model is not None else load_meta_model()
+    if m is None or m.status != "CALIBRATED":
+        return False, "Meta-model is UNCALIBRATED"
+    if (
+        m.sample_count < MIN_META_CALIBRATION_TRADES
+        or int(getattr(m, "oos_folds_evaluated", 0) or 0) < 1
+    ):
+        return False, f"Insufficient OOS samples/folds ({m.sample_count})"
+    if float(m.oos_brier_score) >= max_brier:
+        return False, f"OOS Brier {m.oos_brier_score:.4f} >= threshold {max_brier:.2f}"
+    total = max(1, m.win_count + m.loss_count)
+    win_p = m.win_count / float(total)
+    exp_r = (win_p * float(m.avg_win_r)) - ((1.0 - win_p) * abs(float(m.avg_loss_r)))
+    if exp_r <= min_expectancy_r:
+        return False, f"Expected net R {exp_r:+.3f}R <= threshold +{min_expectancy_r:.2f}R"
+    return True, f"Meta promotion cleared (E={exp_r:+.3f}R, Brier={m.oos_brier_score:.4f})"
 
 
 stage_telemetry_store = StageTelemetryStore()

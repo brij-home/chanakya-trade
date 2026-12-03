@@ -258,3 +258,6 @@ def test_api_market_dynamics_endpoint(monkeypatch):
     assert "min_required_rvol" in data["calibration"]
     assert "atr_sl_multiplier" in data["calibration"]
     assert "target_1_rr" in data["calibration"]
+    assert "schedule" in data
+    assert "derivative_close" in data["schedule"]
+    assert "cash_close" in data["schedule"]

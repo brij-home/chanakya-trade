@@ -144,7 +144,10 @@ DEFAULT_ANALYST_WEIGHTS = {
 }
 
 
-def compute_scorecard(reports: list[AnalystReport]) -> AnalystScorecard:
+def compute_scorecard(
+    reports: list[AnalystReport],
+    weights_override: Optional[dict[str, float]] = None,
+) -> AnalystScorecard:
     """Compute a weighted scorecard from analyst reports."""
     # Exclude analysts with no real data (error or UNAVAILABLE)
     _EXCLUDED_VERDICTS = {"UNKNOWN", "UNAVAILABLE"}
@@ -156,7 +159,10 @@ def compute_scorecard(reports: list[AnalystReport]) -> AnalystScorecard:
 
     weights = {}
     for name in scores:
-        weights[name] = DEFAULT_ANALYST_WEIGHTS.get(name, 0.1)
+        if weights_override and name in weights_override:
+            weights[name] = max(0.0, float(weights_override[name]))
+        else:
+            weights[name] = DEFAULT_ANALYST_WEIGHTS.get(name, 0.1)
 
     # Normalize weights to sum to 1 (only across analysts with real data)
     total_weight = sum(weights.values())
@@ -1434,13 +1440,26 @@ class RiskAnalyst(BaseAnalyst):
                     else:
                         points.append(f"VIX: {vix:.1f} — Normal range")
 
-            # Current quote for the symbol
+            # Current quote for the symbol (handle both dict[str, Quote|dict] and legacy list)
             quote = self.registry.execute("get_quote", {"instruments": [f"{exchange}:{symbol}"]})
-            if isinstance(quote, list) and quote:
-                ltp = quote[0].get("last_price") or quote[0].get("ltp")
+            q_item = None
+            if isinstance(quote, dict):
+                q_item = (
+                    quote.get(f"{exchange}:{symbol}")
+                    or quote.get(symbol)
+                    or next(iter(quote.values()), None)
+                )
+            elif isinstance(quote, list) and quote:
+                q_item = quote[0]
+            if q_item is not None:
+                ltp = (
+                    (q_item.get("last_price") or q_item.get("ltp"))
+                    if isinstance(q_item, dict)
+                    else (getattr(q_item, "last_price", None) or getattr(q_item, "ltp", None))
+                )
                 if ltp:
-                    data["ltp"] = ltp
-                    points.append(f"Current price: {ltp:,.2f}")
+                    data["ltp"] = float(ltp)
+                    points.append(f"Current price: {float(ltp):,.2f}")
 
             # Portfolio exposure check
             try:
@@ -1559,12 +1578,35 @@ class MultiAgentAnalyzer:
             RiskAnalyst(registry),
         ]
 
-    def analyze(self, symbol: str, exchange: str = "NSE", skip_debate: bool = False) -> str:
+    def analyze(
+        self,
+        symbol: str,
+        exchange: str = "NSE",
+        skip_debate: bool = False,
+        prime_context: Optional[dict[str, Any]] = None,
+    ) -> str:
         """
         Run the multi-agent pipeline and return the final synthesis text.
         """
         symbol = symbol.upper()
         exchange = exchange.upper()
+        if isinstance(prime_context, dict) and prime_context:
+            try:
+                parts: list[str] = []
+                if prime_context.get("futures_basis"):
+                    parts.append(f"futures_basis={prime_context['futures_basis']}")
+                if prime_context.get("tbt_depth") or prime_context.get("l2_depth"):
+                    parts.append(
+                        f"depth={prime_context.get('tbt_depth') or prime_context.get('l2_depth')}"
+                    )
+                if prime_context.get("cas_quote"):
+                    parts.append(f"cas={prime_context['cas_quote']}")
+                if parts:
+                    self.user_hints.put(
+                        f"[Prefetched Prime Context for {symbol}]: " + " | ".join(parts)
+                    )
+            except Exception as e_suppressed:
+                logger.debug(f"[multi_agent] Non-fatal exception suppressed: {e_suppressed}")
 
         console.print()
         console.rule(
@@ -1582,6 +1624,7 @@ class MultiAgentAnalyzer:
             self.registry,
             parallel=self.parallel,
             progress_callback=self.progress_callback,
+            fast_llm_provider=getattr(self, "fast_llm", None) or getattr(self, "llm", None),
         )
         reports = ctx.reports
         analyst_time = time.time() - t0

@@ -28,9 +28,76 @@ class ActiveStock:
     change_pct: float
 
 
+def _get_most_active_via_fyers_screener(by: str = "volume", limit: int = 20) -> list[ActiveStock]:
+    """Query Fyers Screener v3 (TX_AUX bucket) for active institutional leaders without scraping."""
+    try:
+        from brokers.session import get_data_broker
+        from config.discovery_policy import get_discovery_policy
+        from market.fyers_screener_funnel import (
+            _extract_candidate_rows,
+            _extract_symbol_clean,
+            _safe_float,
+        )
+
+        broker = get_data_broker()
+        if broker is None or getattr(broker, "_is_mock", False):
+            return []
+        get_std = getattr(broker, "get_screener_standard", None)
+        if not callable(get_std):
+            return []
+
+        policy = get_discovery_policy()
+        universe = "iw010" if policy.profile == "BALANCED" else "cs004"
+        if by in ("value", "turnover"):
+            from market.fyers_screener_funnel import _EQUITY_DAILY_FIELDS
+
+            res = get_std(
+                screener_id="most_active_by_value",
+                universe=universe,
+                fields=_EQUITY_DAILY_FIELDS,
+            )
+        else:
+            res = get_std(
+                screener_id="most_active_by_value",
+                universe=universe,
+                fields="symbolticker,t0_close_ltp,t0_per_change,t0_volume,ttv",
+                order_by="t0_volume",
+                order="desc",
+            )
+        rows = _extract_candidate_rows(res)
+        if not rows:
+            return []
+
+        out: list[ActiveStock] = []
+        seen: set[str] = set()
+        for row in rows:
+            sym = _extract_symbol_clean(row)
+            if not sym or sym in seen:
+                continue
+            seen.add(sym)
+            ltp = _safe_float(row.get("t0_close_ltp") or row.get("ltp"))
+            vol = int(_safe_float(row.get("t0_volume")))
+            ttv = _safe_float(row.get("ttv"))
+            value_cr = round(ttv / 1e7, 1) if ttv > 0 else round((ltp * vol) / 1e7, 1)
+            out.append(
+                ActiveStock(
+                    symbol=sym,
+                    volume=vol,
+                    value_cr=value_cr,
+                    ltp=ltp,
+                    change_pct=round(_safe_float(row.get("t0_per_change")), 2),
+                )
+            )
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
 def get_most_active(by: str = "volume", limit: int = 20) -> list[ActiveStock]:
     """
-    Fetch most active stocks from NSE.
+    Fetch most active stocks — Fyers Screener v3 TX_AUX primary, NSE India HTTP fallback.
 
     Args:
         by: "volume" or "value"
@@ -39,6 +106,10 @@ def get_most_active(by: str = "volume", limit: int = 20) -> list[ActiveStock]:
     Returns:
         List of ActiveStock, sorted by activity. Empty list on failure.
     """
+    fyers_rows = _get_most_active_via_fyers_screener(by=by, limit=limit)
+    if fyers_rows:
+        return fyers_rows
+
     try:
         headers = {
             "User-Agent": "Mozilla/5.0",

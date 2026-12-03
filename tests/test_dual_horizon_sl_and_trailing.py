@@ -202,8 +202,10 @@ def test_evaluate_target_1_spot_trail_and_lifecycle():
     assert eval_res is not None
     assert eval_res.new_milestone == "T1_ACHIEVED"
     assert eval_res.should_trail is True
-    # Option Breakeven stop: 150 * 1.002 = 150.3
-    assert eval_res.recommended_stop == 150.3
+    # Option Cost-Aware Breakeven stop (> 150.30, covers Apr-2026 STT/GST/brokerage + tick buffer)
+    assert eval_res.recommended_stop > 150.3
+    expected_be = alert.metrics.get("cost_be_price")
+    assert expected_be is not None and eval_res.recommended_stop == expected_be
     # Recommended spot stop trailed to spot entry level (24880.0)
     assert eval_res.recommended_spot_stop == 24880.0
     assert "Spot Trail: 24,880.0" in eval_res.trailing_rationale
@@ -217,7 +219,7 @@ def test_evaluate_target_1_spot_trail_and_lifecycle():
         now_ts=1728700000.0,
         now_str="2026-10-12 10:15:00 IST",
     )
-    assert alert.trailing_stop == 150.3
+    assert alert.trailing_stop == expected_be
     assert alert.trailing_spot_sl == 24880.0
     assert alert.metrics["spot_invalidation_anchor"] == 24880.0
     assert alert.actionable_plan["underlying_sl"] == 24880.0

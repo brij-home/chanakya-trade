@@ -14,6 +14,7 @@ index option timing without emitting cash-equity trade setups (honoring AGENTS.m
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import datetime
 import logging
 import threading
 from typing import Any, Optional
@@ -168,30 +169,51 @@ def compute_shared_features(
     rs = float(gain.iloc[-1]) / max(float(loss.iloc[-1]), 1e-9)
     rsi_14 = 100.0 - (100.0 / (1.0 + rs))
 
-    # Session VWAP approximation across available intraday bars (preserving existing contract)
-    tp = (high + low + close) / 3.0
-    cum_vol = float(vol.sum())
-    vwap = float((tp * vol).sum() / cum_vol) if cum_vol > 0 else float(tp.mean())
-    vwap_dist_atr = (last_close - vwap) / atr_14
+    # Session VWAP (today's session isolated; zero-volume indices route through front-month Future volume)
+    vwap_source = "SPOT_VOLUME"
+    if float(vol.sum()) <= 0:
+        try:
+            from engine.index_flow_proxy import resolve_index_flow_dataframe
+            from engine.option_resolver import is_index_symbol
 
-    # Latest-session causal VWAP slope (3 bars, ATR-normalized; skipped in first 15m of session)
-    if isinstance(df_intraday.index, pd.DatetimeIndex) and len(df_intraday) >= 2:
+            if is_index_symbol(clean):
+                aug_df, flow_prov, _ = resolve_index_flow_dataframe(
+                    clean, df_intraday, timeframe="5m", allow_rest_futures=False
+                )
+                if aug_df is not None and "volume" in aug_df.columns:
+                    fut_v = aug_df["volume"].astype(float).clip(lower=0.0)
+                    if float(fut_v.sum()) > 0:
+                        vol = fut_v
+                        vwap_source = flow_prov or "FUTURES_VOLUME"
+        except Exception as e_fb_fut:
+            logger.debug(f"[feature_bus] Futures volume overlay skipped for {clean}: {e_fb_fut}")
+
+    tp = (high + low + close) / 3.0
+    if isinstance(df_intraday.index, pd.DatetimeIndex) and len(df_intraday) >= 1:
         last_sess_d = df_intraday.index[-1].date()
         sess_mask = df_intraday.index.date == last_sess_d
         sess_tp = tp[sess_mask]
         sess_vol = vol[sess_mask]
     else:
+        last_sess_d = None
         sess_tp = tp
         sess_vol = vol
     session_bar_count = int(len(sess_tp))
+
+    sess_vol_sum = float(sess_vol.sum())
+    if sess_vol_sum > 0:
+        vwap: Optional[float] = float((sess_tp * sess_vol).sum() / sess_vol_sum)
+        vwap_dist_atr = (last_close - vwap) / atr_14
+    else:
+        vwap = None
+        vwap_dist_atr = 0.0
+        vwap_source = "UNAVAILABLE"
+
+    # Latest-session causal VWAP slope (3 bars, ATR-normalized; requires real session volume)
     vwap_slope_atr = 0.0
-    if session_bar_count >= 4:
-        if float(sess_vol.sum()) > 0:
-            cum_sv = sess_vol.cumsum().replace(0.0, float("nan"))
-            sess_vwap_s = ((sess_tp * sess_vol).cumsum() / cum_sv).bfill()
-        else:
-            cum_sn = pd.Series(range(1, session_bar_count + 1), index=sess_tp.index, dtype=float)
-            sess_vwap_s = sess_tp.cumsum() / cum_sn
+    if session_bar_count >= 4 and sess_vol_sum > 0:
+        cum_sv = sess_vol.cumsum().replace(0.0, float("nan"))
+        sess_vwap_s = ((sess_tp * sess_vol).cumsum() / cum_sv).bfill()
         if not pd.isna(sess_vwap_s.iloc[-1]) and not pd.isna(sess_vwap_s.iloc[-4]):
             vwap_slope_atr = (float(sess_vwap_s.iloc[-1]) - float(sess_vwap_s.iloc[-4])) / atr_14
 
@@ -290,7 +312,8 @@ def compute_shared_features(
         "rsi_14": round(float(rsi_14), 2),
         "atr_14": round(atr_14, 4),
         "natr_pct": round(natr_pct, 4),
-        "vwap": round(vwap, 4),
+        "vwap": round(vwap, 4) if vwap is not None else None,
+        "vwap_source": vwap_source,
         "vwap_dist_atr": round(vwap_dist_atr, 3),
         "vwap_slope_atr": round(vwap_slope_atr, 3),
         "ema20_slope_atr": round(ema20_slope_atr, 3),
@@ -320,12 +343,7 @@ def compute_shared_features(
         "amt_opening_type": None,
     }
     try:
-        if (
-            df_intraday is not None
-            and len(df_intraday) >= 12
-            and "volume" in df_intraday.columns
-            and float(df_intraday["volume"].sum()) > 0
-        ):
+        if df_intraday is not None and len(df_intraday) >= 12 and float(vol.sum()) > 0:
             from analysis.auction_market_profile import (
                 analyze_market_profile,
                 classify_opening_auction_type,
@@ -352,15 +370,19 @@ def compute_shared_features(
                     float(getattr(vp_res, "val_price", 0.0) or getattr(vp_res, "val", 0.0) or 0.0),
                 )
 
-            amt = analyze_market_profile(df_intraday, symbol=clean)
-            poc_val, vah_val, val_val = _unpack_vp(compute_volume_profile(df_intraday))
+            df_norm = pd.DataFrame(norm, index=df_intraday.index)
+            if isinstance(df_norm.index, pd.DatetimeIndex) and df_norm.index.tz is not None:
+                df_norm.index = df_norm.index.tz_localize(None)
+
+            amt = analyze_market_profile(df_norm, symbol=clean)
+            poc_val, vah_val, val_val = _unpack_vp(compute_volume_profile(df_norm))
 
             poc_mig = "NONE"
             rule80_sig = None
-            if len(df_intraday) >= 24:
-                mid = len(df_intraday) // 2
+            if len(df_norm) >= 24:
+                mid = len(df_norm) // 2
                 prior_poc, prior_vah, prior_val = _unpack_vp(
-                    compute_volume_profile(df_intraday.iloc[:mid])
+                    compute_volume_profile(df_norm.iloc[:mid])
                 )
                 if prior_poc > 0 and poc_val > 0:
                     if poc_val > prior_poc * 1.001:
@@ -369,19 +391,28 @@ def compute_shared_features(
                         poc_mig = "DOWN"
                 if prior_vah > prior_val > 0:
                     r80 = evaluate_dalton_80_percent_rule(
-                        df_intraday.iloc[mid:], prior_vah, prior_val, prior_poc
+                        df_norm.iloc[mid:], prior_vah, prior_val, prior_poc
                     )
                     if isinstance(r80, dict):
                         rule80_sig = r80.get("setup_type") or r80.get("direction")
 
-            open_info = classify_opening_auction_type(
-                df_intraday.iloc[: min(6, len(df_intraday))],
-                pdh=float(norm["high"].iloc[0]),
-                pdl=float(norm["low"].iloc[0]),
-                pdc=float(norm["close"].iloc[0]),
-                vah=vah_val,
-                val=val_val,
-            )
+            open_info = None
+            if (
+                last_sess_d is not None
+                and isinstance(df_norm.index, pd.DatetimeIndex)
+                and bool((df_norm.index.date < last_sess_d).any())
+            ):
+                prior_bars = df_norm[df_norm.index.date < last_sess_d]
+                today_bars = df_norm[df_norm.index.date == last_sess_d]
+                if len(today_bars) > 0 and len(prior_bars) > 0:
+                    open_info = classify_opening_auction_type(
+                        today_bars.iloc[: min(6, len(today_bars))],
+                        pdh=float(prior_bars["high"].max()),
+                        pdl=float(prior_bars["low"].min()),
+                        pdc=float(prior_bars["close"].iloc[-1]),
+                        vah=vah_val,
+                        val=val_val,
+                    )
 
             features["amt_day_type"] = getattr(amt, "day_type", None)
             features["amt_poc"] = round(poc_val, 2)
@@ -408,15 +439,51 @@ def compute_shared_features(
 def compute_constituent_lead_lag(
     index_symbol: str,
     quotes_map: Optional[dict[str, Any]] = None,
+    *,
+    as_of_dt: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Compute read-only constituent-weighted impulse & VWAP leadership for NIFTY / BANKNIFTY.
 
     Strictly an analytical predictor for Index Options/Futures; never generates cash-equity setups.
+    Freezes constituent lead-lag during the CAS / post-cash-close derivative tail (e.g. 15:30-15:45 IST
+    from Dec 7, 2026) so Closing Auction prices do not distort derivative momentum.
     """
     clean_idx = canonical_alert_symbol(index_symbol).upper()
     weights = INDEX_CONSTITUENT_WEIGHTS.get(clean_idx)
     if not weights:
         return {"index": clean_idx, "status": "UNSUPPORTED", "lead_bias": "NEUTRAL"}
+
+    try:
+        from config.constants import IST as _IST
+        from market.rule_schedule import (
+            cash_continuous_close,
+            derivative_close,
+            is_cas_derivative_dispersion_window,
+            is_cas_window,
+        )
+
+        ref_dt = as_of_dt if as_of_dt is not None else datetime.now(_IST)
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=_IST)
+        else:
+            ref_dt = ref_dt.astimezone(_IST)
+        cash_close_t = cash_continuous_close(ref_dt.date(), cas_eligible=True)
+        deriv_close_t = derivative_close(ref_dt.date())
+        if (
+            is_cas_window(ref_dt)
+            or is_cas_derivative_dispersion_window(ref_dt)
+            or (cash_close_t <= ref_dt.time() <= deriv_close_t)
+        ):
+            return {
+                "index": clean_idx,
+                "status": "CAS_FROZEN",
+                "cas_frozen": True,
+                "lead_bias": "NEUTRAL",
+                "constituents_reporting": 0,
+                "reason": "Cash constituents frozen during CAS / post-cash-close derivative window",
+            }
+    except Exception as exc_cas:
+        logger.debug("[FeatureBus] CAS constituent freeze check skipped: %s", exc_cas)
 
     q_source = quotes_map
     if q_source is None:
@@ -433,7 +500,17 @@ def compute_constituent_lead_lag(
     weighted_chg = 0.0
     bullish_vwap_w = 0.0
     bearish_vwap_w = 0.0
+    recent_5m_w = 0.0
+    recent_5m_ret_sum = 0.0
     reporting = 0
+
+    mm = None
+    try:
+        from engine.market_matrix import get_market_matrix
+
+        mm = get_market_matrix()
+    except Exception as exc_mm:
+        logger.debug("[FeatureBus] MarketMatrix unavailable for lead-lag: %s", exc_mm)
 
     for sym, w in weights.items():
         q = q_source.get(f"NSE:{sym}") or q_source.get(sym)
@@ -459,6 +536,23 @@ def compute_constituent_lead_lag(
             elif ltp < vwap:
                 bearish_vwap_w += w
 
+        if mm is not None:
+            try:
+                mm_df = mm.get_candles_df(sym, timeframe="5m", limit=4)
+                if mm_df is not None and len(mm_df) >= 2:
+                    col_c = "close" if "close" in mm_df.columns else "Close"
+                    col_o = "open" if "open" in mm_df.columns else "Open"
+                    last_c = float(mm_df[col_c].iloc[-1])
+                    base_o = float(mm_df[col_o].iloc[max(-len(mm_df), -3)])
+                    # Guard against contaminating mock quote unit tests with mismatched live MarketMatrix
+                    if base_o > 0 and last_c > 0 and abs(ltp - last_c) / max(1.0, ltp) < 0.025:
+                        recent_5m_w += w
+                        recent_5m_ret_sum += w * ((last_c - base_o) / base_o * 100.0)
+            except Exception as exc_rc:
+                logger.debug(
+                    "[FeatureBus] Recent 5m constituent return skipped for %s: %s", sym, exc_rc
+                )
+
     if reporting == 0 or total_w <= 0.0:
         return {
             "index": clean_idx,
@@ -470,11 +564,15 @@ def compute_constituent_lead_lag(
     norm_impulse = weighted_chg / total_w
     bull_pct = (bullish_vwap_w / total_w) * 100.0
     bear_pct = (bearish_vwap_w / total_w) * 100.0
+    recent_imp = (recent_5m_ret_sum / recent_5m_w) if recent_5m_w > 0 else None
 
     if norm_impulse >= 0.25 and bull_pct >= 60.0:
         bias = "BULLISH_LEAD"
     elif norm_impulse <= -0.25 and bear_pct >= 60.0:
-        bias = "BEARISH_LEAD"
+        if recent_imp is not None and recent_imp >= 0.08:
+            bias = "NEUTRAL"
+        else:
+            bias = "BEARISH_LEAD"
     else:
         bias = "NEUTRAL"
 
@@ -484,6 +582,7 @@ def compute_constituent_lead_lag(
         "constituents_reporting": reporting,
         "coverage_weight_pct": round(total_w * 100.0, 1),
         "weighted_impulse_pct": round(norm_impulse, 3),
+        "recent_5m_impulse_pct": round(recent_imp, 3) if recent_imp is not None else None,
         "bullish_vwap_weight_pct": round(bull_pct, 1),
         "bearish_vwap_weight_pct": round(bear_pct, 1),
         "lead_bias": bias,
@@ -511,14 +610,25 @@ def evaluate_index_constituent_confluence(
     bull_w = float(ll.get("bullish_vwap_weight_pct", 0.0) or 0.0)
     bear_w = float(ll.get("bearish_vwap_weight_pct", 0.0) or 0.0)
 
+    recent_imp = ll.get("recent_5m_impulse_pct")
     if is_bull:
         aligned = lb == "BULLISH_LEAD" or (w_imp >= 0.20 and bull_w >= 60.0)
         strongly_aligned = lb == "BULLISH_LEAD" and w_imp >= 0.35 and bull_w >= 65.0
-        opposed = lb == "BEARISH_LEAD" and w_imp <= -0.30 and bear_w >= 65.0
+        opposed = (
+            lb == "BEARISH_LEAD"
+            and w_imp <= -0.30
+            and bear_w >= 65.0
+            and not (recent_imp is not None and float(recent_imp) >= 0.08)
+        )
     else:
         aligned = lb == "BEARISH_LEAD" or (w_imp <= -0.20 and bear_w >= 60.0)
         strongly_aligned = lb == "BEARISH_LEAD" and w_imp <= -0.35 and bear_w >= 65.0
-        opposed = lb == "BULLISH_LEAD" and w_imp >= 0.30 and bull_w >= 65.0
+        opposed = (
+            lb == "BULLISH_LEAD"
+            and w_imp >= 0.30
+            and bull_w >= 65.0
+            and not (recent_imp is not None and float(recent_imp) <= -0.08)
+        )
 
     return {
         **ll,

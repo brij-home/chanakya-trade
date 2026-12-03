@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from config.constants import IST
+
 from bot import telegram_bot as tg_bot
 from bot.alert_templates import render_auto_alert
 from engine.alert_model import AutoAlert
@@ -107,9 +109,22 @@ def test_playbook_target_1_does_not_promote_root_call_badge(monkeypatch):
         is_update=True,
         wait=True,
     )
+    # By default (immutable append-only policy), prior root messages are NEVER edited in-place.
+    assert badge_calls == []
+
+    # Legacy opt-in mode (TELEGRAM_IMMUTABLE_MESSAGES=0) preserves the header-only safeguard
+    monkeypatch.setenv("TELEGRAM_IMMUTABLE_MESSAGES", "0")
+    tg_bot.send_push(
+        spread_upd,
+        chat_id="-100999",
+        signal_id="SIG_MIDCPNIFTY_14275PE_25NOV_1206",
+        is_update=True,
+        bypass_dedup=True,
+        wait=True,
+    )
     assert badge_calls == ["[🛡️ SPREAD FREE-ROLL]"]
 
-    # Genuine T1 hit in header MUST still stamp [🏆 T1 HIT · SL TO COST]
+    # Genuine T1 hit in header stamps [🏆 T1 HIT · SL TO COST] only when legacy edit mode is opted in
     badge_calls.clear()
     t1_upd = (
         "🎯 <b>[LIVE] UPDATE #2 · TARGET 1 HIT</b>\n"
@@ -125,6 +140,71 @@ def test_playbook_target_1_does_not_promote_root_call_badge(monkeypatch):
         wait=True,
     )
     assert badge_calls == ["[🏆 T1 HIT · SL TO COST]"]
+
+
+@pytest.mark.live_telegram
+def test_telegram_root_call_never_edited_on_runner_closed_update(monkeypatch):
+    """Original NEW CALL remains untouched (zero editMessageText); RUNNER CLOSED sends as threaded reply."""
+    with tg_bot._push_dedup_lock:
+        tg_bot._recent_push_digests.clear()
+
+    tg_bot.clear_signal_message_ids()
+    send_calls = []
+    edit_calls = []
+    monkeypatch.delenv("TELEGRAM_IMMUTABLE_MESSAGES", raising=False)
+    monkeypatch.setenv("CHANAKYA_TESTING", "0")
+    monkeypatch.setattr(tg_bot, "_ALLOW_TEST_DISPATCH", True)
+    monkeypatch.setattr(tg_bot, "_get_bot_token", lambda: "12345:test-token")
+    monkeypatch.setattr(tg_bot, "_load_chat_id", lambda: "-100999")
+    monkeypatch.setattr(
+        "bot.telegram_bot.edit_message_text", lambda **kw: edit_calls.append(kw) or True
+    )
+
+    def _fake_post(url, json=None, timeout=10.0):
+        send_calls.append({"url": url, "json": json})
+        resp = MagicMock()
+        resp.is_success = True
+        resp.status_code = 200
+        resp.json.return_value = {"ok": True, "result": {"message_id": 8000 + len(send_calls)}}
+        return resp
+
+    monkeypatch.setattr("httpx.post", _fake_post)
+
+    sig = "SIG_CROMPTON_205PE_03DEC_0950"
+    new_call = (
+        "🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n"
+        "🔴 <b>[LIVE] NEW CALL · OPTIONS PUT SURGE</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<b>CROMPTON 205 PE</b> @ <b>₹8.93</b>\n"
+        f"🕒 2026-12-03 09:50:29 IST · 🏷️ <code>#{sig}</code>"
+    )
+    runner_exit = (
+        "🏁 <b>[LIVE] UPDATE #2 · RUNNER CLOSED (PROFIT SECURED)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<b>CROMPTON 205 PE</b> · Exit ₹18.40 (+106.0%)\n"
+        f"🕒 2026-12-03 14:42:10 IST · 🏷️ <code>#{sig}</code>"
+    )
+
+    assert (
+        tg_bot.send_push(new_call, chat_id="-100999", signal_id=sig, is_update=False, wait=True)
+        is True
+    )
+    assert (
+        tg_bot.send_push(runner_exit, chat_id="-100999", signal_id=sig, is_update=True, wait=True)
+        is True
+    )
+
+    assert len(send_calls) == 2
+    assert "reply_to_message_id" not in send_calls[0]["json"]
+    assert send_calls[1]["json"].get("reply_to_message_id") == 8001
+    assert edit_calls == []
+    assert (
+        tg_bot.update_root_signal_status(
+            signal_id=sig, status_badge="[🏁 RUNNER CLOSED]", chat_id="-100999"
+        )
+        is False
+    )
+    assert edit_calls == []
 
 
 def test_outbox_worker_skips_initial_when_already_dispatched_and_acknowledges(tmp_path):
@@ -196,7 +276,7 @@ def test_render_auto_alert_readability_summary_gex_signals_and_completed():
         target_level=405.80,
         stop_loss=265.40,
         confidence=94,
-        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S IST"),
+        created_at=datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         environment="LIVE",
         is_live=True,
     )

@@ -49,6 +49,7 @@ from bot.alert_templates import (
     render_equity_alert,
     render_precursor_alert,
     render_asymmetric_alert,
+    wrap_expandable_blockquote,
 )
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -398,51 +399,44 @@ def _load_chat_id() -> Optional[int]:
 
 
 async def cmd_start(update, context) -> None:
-    """Handle /start command."""
+    """Handle /start and /help commands with grouped HTML reference."""
     chat = update.effective_chat
     if chat and chat.type == "private":
         _save_chat_id(chat.id)
-        await update.message.reply_text(
-            "Welcome to ChanakyaTrade CLI Bot!\n\n"
-            "Commands:\n"
-            "/quote RELIANCE — live price\n"
-            "/analyze RELIANCE — full analysis (3-4 min)\n"
-            "/deepanalyze RELIANCE — deep LLM analysis (7-10 min)\n"
-            "/brief — morning market brief\n"
-            "/eod [DATE] — daily post-market audit (what went well, bad, RCA & tomorrow's gameplan)\n"
-            "/conviction [SYMBOL] — 12-factor trade conviction score (0–100)\n"
-            "/movers — daily top gainers & losers forensic autopsy\n"
-            "/precursors — high-conviction coiling setups before breakout\n"
-            "/dryup [FNO|ALL] — pre-inflection volume dry-up & fair-value accumulation (anti-FOMO, 1:4+ R:R)\n"
-            "/squeeze [N] — top F&O stocks coiled in TTM Squeeze for explosive expansion\n"
-            "/recalibrate — trigger 95-day historical model calibration in background\n"
-            "/asymmetric — scan low risk : big reward setups (1:3+ R:R)\n"
-            "/scan [UNIVERSE] — scan top liquid/F&O list for breakouts & gamma blasts\n"
-            "/radar — quick market radar on today's top liquid setups\n"
-            "/flows — FII/DII flow signals\n"
-            "/earnings — upcoming results\n"
-            "/events — event strategies\n"
-            "/macro — USD/INR, crude, gold\n"
-            "/alert RELIANCE above 2800\n"
-            "/alerts — list alerts\n"
-            "/channels — multi-channel routing destinations & status\n"
-            "/ping_all — diagnostic heartbeat test across all channels\n"
-            "/filter [SEGMENTS] — view or update allowed alert segments\n"
-            "/mute — quiet mode: silence audible alerts during meetings/zoom calls\n"
-            "/unmute — enable audible chime alerts\n"
-            "/memory — recent analyses\n"
-            "/pnl — portfolio P&L\n"
-            "/flatten — 1-click emergency square-off all positions & cancel orders\n"
-            "/help — this message\n\n"
-            "Alerts will be pushed here automatically."
+        summary_card = (
+            "🏛️ <b>ChanakyaTrade Terminal Bot</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "⚡ <b>Cockpit &amp; Execution:</b>\n"
+            "  • /desk — Unified mode, token, P&amp;L, VIX &amp; radar pulse\n"
+            "  • /pnl · /alerts · /flatten — Portfolio, active alerts &amp; emergency exit\n\n"
+            "🔍 <b>Scanners &amp; Research:</b>\n"
+            "  • /quote SYM · /conviction SYM · /analyze SYM\n"
+            "  • /scan · /precursors · /dryup · /squeeze · /asymmetric\n"
+            "  • /strikes · /orb · /quantradar · /movers\n\n"
+            "🌍 <b>Macro, EOD &amp; Controls:</b>\n"
+            "  • /brief · /flows · /macro · /earnings · /events · /eod\n"
+            "  • /readiness · /filter · /snooze · /mute · /unmute"
         )
+        details = wrap_expandable_blockquote(
+            [
+                "<b>Command Examples &amp; Details:</b>",
+                "• <code>/quote NIFTY</code> or <code>/quote RELIANCE</code> — Live quote, day range &amp; VWAP",
+                "• <code>/conviction NIFTY</code> — 12-factor score + zero-guesswork trade plan",
+                "• <code>/eod [YYYY-MM-DD]</code> — 3-part EOD audit + 5-tab Excel workbook",
+                "• <code>/dryup [FNO|ALL]</code> — Seller exhaustion accumulation radar",
+                "• <code>/snooze NIFTY 60</code> — Silence new alert pushes for a symbol (mins)",
+                "• <code>/alert RELIANCE above 2800</code> — Set custom price trigger",
+                "• <code>/channels</code> · <code>/ping_all</code> · <code>/recalibrate</code> · <code>/memory</code>",
+            ]
+        )
+        await update.message.reply_text(f"{summary_card}\n{details}", parse_mode="HTML")
     else:
         title = (chat.title if chat else "") or "Telegram Group"
         cid = chat.id if chat else "unknown"
         await update.message.reply_text(
             f"⚡ <b>{title}</b> connected to ChanakyaTrade Terminal!\n\n"
             f"Group Chat ID: <code>{cid}</code>\n"
-            "Institutional F&O signals and alerts are configured to stream here.",
+            "Institutional F&amp;O signals and alerts are configured to stream here.",
             parse_mode="HTML",
         )
 
@@ -452,18 +446,28 @@ async def cmd_help(update, context) -> None:
 
 
 async def cmd_quote(update, context) -> None:
-    """Handle /quote SYMBOL."""
+    """Handle /quote SYMBOL — supports equities, indices, F&O contracts, and MCX."""
     if not context.args:
-        await update.message.reply_text("Usage: /quote RELIANCE")
+        await update.message.reply_text("Usage: /quote RELIANCE (or NIFTY, BANKNIFTY, CRUDEOIL)")
         return
 
-    symbol = context.args[0].upper()
+    raw_input = " ".join(context.args).strip().upper()
     try:
-        from market.quotes import get_quote
+        from market.quotes import get_quote, normalize_instrument
 
-        quotes = get_quote([f"NSE:{symbol}"])
-        q = quotes.get(f"NSE:{symbol}")
+        inst = normalize_instrument(raw_input) if ":" not in raw_input else raw_input
+        quotes = get_quote([inst])
+        q = quotes.get(inst) or (next(iter(quotes.values())) if quotes else None)
+        if (not q or not q.last_price) and ":" in inst and not inst.startswith("NSE:"):
+            fallback_inst = f"NSE:{raw_input}"
+            quotes = get_quote([fallback_inst])
+            q = quotes.get(fallback_inst)
+            if q and q.last_price:
+                inst = fallback_inst
+
         if q and q.last_price:
+            venue = inst.split(":", 1)[0] if ":" in inst else "NSE"
+            disp_sym = inst.split(":", 1)[1] if ":" in inst else raw_input
             chg = q.change or 0.0
             chg_pct = q.change_pct or 0.0
             chg_icon = "🟢" if chg >= 0 else "🔴"
@@ -479,17 +483,19 @@ async def cmd_quote(update, context) -> None:
             range_bar = "─" * dot_pos + "●" + "─" * (bar_len - dot_pos)
 
             card_lines = [
-                f"📊 <b>{symbol}</b> · <code>NSE</code>",
+                f"📊 <b>{disp_sym}</b> · <code>{venue}</code>",
                 f"<b>LTP:</b> <code>₹{ltp:,.2f}</code> ({chg_icon} <b>{sign}{chg_pct:.2f}%</b> · <code>{sign}{chg:,.2f}</code>)\n",
                 f"<b>Day Range:</b> <code>₹{low:,.1f}</code> [{range_bar}] <code>₹{high:,.1f}</code>",
                 f"<b>Open:</b> <code>₹{q.open:,.2f}</code> | <b>Vol:</b> <code>{q.volume:,.0f}</code>",
             ]
             if hasattr(q, "vwap") and q.vwap:
                 card_lines.append(f"<b>VWAP:</b> <code>₹{q.vwap:,.2f}</code>")
+            if getattr(q, "oi", None):
+                card_lines.append(f"<b>OI:</b> <code>{int(q.oi):,}</code>")
 
             await update.message.reply_text("\n".join(card_lines), parse_mode="HTML")
         else:
-            await update.message.reply_text(f"Could not get quote for {symbol}")
+            await update.message.reply_text(f"Could not get quote for {raw_input}")
     except Exception as e:
         await update.message.reply_text(f"Error: {e}")
 
@@ -560,37 +566,67 @@ async def cmd_analyze(update, context) -> None:
 
             # ── Message 1: analyst scorecard ─────────────────────
             score_emoji = verdict_emoji.get(scorecard.verdict, "🟡")
-            msg1 = (
+            msg1_head = (
                 f"📊 {symbol} — Full Analysis\n\n"
-                + "\n".join(analyst_lines)
-                + f"\n\n{score_emoji} Scorecard: {scorecard.verdict} ({scorecard.weighted_total:+.1f})\n"
+                f"{score_emoji} Scorecard: {scorecard.verdict} ({scorecard.weighted_total:+.1f})\n"
                 f"Agreement: {scorecard.agreement:.0f}%"
             )
             if scorecard.conflicts:
-                msg1 += f"\nConflicts: {', '.join(scorecard.conflicts)}"
+                msg1_head += f"\nConflicts: {', '.join(scorecard.conflicts)}"
+            msg1_html = _md_to_html(msg1_head)
+            if analyst_lines:
+                analyst_block = wrap_expandable_blockquote(_md_to_html("\n".join(analyst_lines)))
+                msg1 = f"{msg1_html}\n{analyst_block}"[:4000]
+            else:
+                msg1 = msg1_html[:4000]
 
             # ── Message 2: debate ─────────────────────────────────
             msg2 = ""
             if debate:
-                parts = ["🥊 Bull vs Bear Debate\n"]
-                if debate.bull_argument:
-                    parts.append(f"🟢 BULL (Round 1)\n{debate.bull_argument.strip()[:800]}")
-                if debate.bear_argument:
-                    parts.append(f"\n🔴 BEAR (Round 1)\n{debate.bear_argument.strip()[:800]}")
-                if debate.bull_rebuttal:
-                    parts.append(f"\n🟢 BULL (Rebuttal)\n{debate.bull_rebuttal.strip()[:600]}")
-                if debate.bear_rebuttal:
-                    parts.append(f"\n🔴 BEAR (Rebuttal)\n{debate.bear_rebuttal.strip()[:600]}")
-                if debate.facilitator:
-                    parts.append(f"\n🎙 Facilitator\n{debate.facilitator.strip()[:600]}")
+                debate_head = ["🥊 Bull vs Bear Debate"]
                 if debate.winner:
                     win_e = "🟢" if debate.winner == "BULL" else "🔴"
-                    parts.append(f"\nVerdict: {win_e} {debate.winner} prevailed")
-                msg2 = "\n".join(parts)[:3800]
+                    debate_head.append(f"Verdict: {win_e} {debate.winner} prevailed")
+                debate_details: list[str] = []
+                if debate.bull_argument:
+                    debate_details.append(
+                        f"🟢 BULL (Round 1)\n{debate.bull_argument.strip()[:800]}"
+                    )
+                if debate.bear_argument:
+                    debate_details.append(
+                        f"🔴 BEAR (Round 1)\n{debate.bear_argument.strip()[:800]}"
+                    )
+                if debate.bull_rebuttal:
+                    debate_details.append(
+                        f"🟢 BULL (Rebuttal)\n{debate.bull_rebuttal.strip()[:600]}"
+                    )
+                if debate.bear_rebuttal:
+                    debate_details.append(
+                        f"🔴 BEAR (Rebuttal)\n{debate.bear_rebuttal.strip()[:600]}"
+                    )
+                if debate.facilitator:
+                    debate_details.append(f"🎙 Facilitator\n{debate.facilitator.strip()[:600]}")
+                head_html = _md_to_html("\n".join(debate_head))
+                if debate_details:
+                    details_html = wrap_expandable_blockquote(
+                        _md_to_html("\n\n".join(debate_details))
+                    )
+                    msg2 = f"{head_html}\n{details_html}"[:4000]
+                else:
+                    msg2 = head_html[:4000]
 
             # ── Message 3: synthesis ──────────────────────────────
-            synth_text = (synthesis or "").strip()[:3800]
-            msg3 = f"🧠 Synthesis\n\n{synth_text}" if synth_text else ""
+            synth_text = (synthesis or "").strip()[:3600]
+            if synth_text:
+                synth_lines = synth_text.splitlines()
+                if len(synth_lines) > 4:
+                    lead = _md_to_html("\n".join(synth_lines[:3]))
+                    rest = wrap_expandable_blockquote(_md_to_html("\n".join(synth_lines[3:])))
+                    msg3 = f"🧠 <b>Synthesis</b>\n\n{lead}\n{rest}"[:4000]
+                else:
+                    msg3 = _md_to_html(f"🧠 Synthesis\n\n{synth_text}")[:4000]
+            else:
+                msg3 = ""
 
             os.environ.pop("_CLI_BATCH_MODE", None)
             _log(f"Returning msgs: {len(msg1)} / {len(msg2)} / {len(msg3)} chars")
@@ -614,13 +650,13 @@ async def cmd_analyze(update, context) -> None:
         msg1, msg2, msg3 = (
             result if isinstance(result, tuple) and len(result) == 3 else (str(result), "", "")
         )
-        # Telegram limit is 4096 chars per message.
+        # Telegram limit is 4096 chars per message (HTML already prepared above).
         if msg1:
-            await update.message.reply_text(_md_to_html(msg1[:4000]), parse_mode="HTML")
+            await update.message.reply_text(msg1[:4000], parse_mode="HTML")
         if msg2:
-            await update.message.reply_text(_md_to_html(msg2[:4000]), parse_mode="HTML")
+            await update.message.reply_text(msg2[:4000], parse_mode="HTML")
         if msg3:
-            await update.message.reply_text(_md_to_html(msg3[:4000]), parse_mode="HTML")
+            await update.message.reply_text(msg3[:4000], parse_mode="HTML")
         if not msg1:
             await update.message.reply_text("Analysis completed but produced no output.")
     except asyncio.TimeoutError:
@@ -685,21 +721,45 @@ async def cmd_deepanalyze(update, context) -> None:
             for i, part in enumerate(parts):
                 stripped = part.strip()
                 if stripped.startswith("LLM ANALYST REPORTS"):
-                    # Next section is the analyst reports
                     if i + 1 < len(parts):
-                        msg1 += parts[i + 1].strip()[:3800]
+                        body = parts[i + 1].strip()[:3500]
+                        msg1 = (
+                            f"🔬 <b>{symbol} — Deep Analysis (Full LLM)</b>\n\n"
+                            + wrap_expandable_blockquote(_md_to_html(body))
+                        )[:4000]
                 elif stripped.startswith("BULL/BEAR DEBATE"):
                     if i + 1 < len(parts):
-                        msg2 = f"🥊 Deep Debate\n\n{parts[i + 1].strip()[:3800]}"
+                        body = parts[i + 1].strip()[:3500]
+                        msg2 = (
+                            "🥊 <b>Deep Debate</b>\n\n"
+                            + wrap_expandable_blockquote(_md_to_html(body))
+                        )[:4000]
                 elif stripped.startswith("FUND MANAGER SYNTHESIS"):
                     if i + 1 < len(parts):
-                        msg3 = f"🧠 Deep Synthesis\n\n{parts[i + 1].strip()[:3800]}"
+                        body = parts[i + 1].strip()[:3500]
+                        body_lines = body.splitlines()
+                        if len(body_lines) > 4:
+                            lead = _md_to_html("\n".join(body_lines[:3]))
+                            rest = wrap_expandable_blockquote(
+                                _md_to_html("\n".join(body_lines[3:]))
+                            )
+                            msg3 = f"🧠 <b>Deep Synthesis</b>\n\n{lead}\n{rest}"[:4000]
+                        else:
+                            msg3 = f"🧠 <b>Deep Synthesis</b>\n\n{_md_to_html(body)}"[:4000]
 
             # Fallback: if parsing didn't split well, send as chunks
             if not msg1 or msg1 == f"🔬 {symbol} — Deep Analysis (Full LLM)\n\n":
-                msg1 = full_report[:4000]
-                msg2 = full_report[4000:8000] if len(full_report) > 4000 else ""
-                msg3 = full_report[8000:12000] if len(full_report) > 8000 else ""
+                msg1 = _md_to_html(full_report[:3800])
+                msg2 = (
+                    wrap_expandable_blockquote(_md_to_html(full_report[3800:7400]))
+                    if len(full_report) > 3800
+                    else ""
+                )
+                msg3 = (
+                    wrap_expandable_blockquote(_md_to_html(full_report[7400:11000]))
+                    if len(full_report) > 7400
+                    else ""
+                )
 
             os.environ.pop("_CLI_BATCH_MODE", None)
             return msg1, msg2, msg3
@@ -723,11 +783,11 @@ async def cmd_deepanalyze(update, context) -> None:
             result if isinstance(result, tuple) and len(result) == 3 else (str(result), "", "")
         )
         if msg1:
-            await update.message.reply_text(_md_to_html(msg1[:4000]), parse_mode="HTML")
+            await update.message.reply_text(msg1[:4000], parse_mode="HTML")
         if msg2:
-            await update.message.reply_text(_md_to_html(msg2[:4000]), parse_mode="HTML")
+            await update.message.reply_text(msg2[:4000], parse_mode="HTML")
         if msg3:
-            await update.message.reply_text(_md_to_html(msg3[:4000]), parse_mode="HTML")
+            await update.message.reply_text(msg3[:4000], parse_mode="HTML")
         if not msg1:
             await update.message.reply_text("Deep analysis completed but produced no output.")
     except asyncio.TimeoutError:
@@ -797,7 +857,7 @@ async def cmd_orb_radar(update, context) -> None:
 
 
 async def cmd_eod(update, context) -> None:
-    """Handle /eod [date] — daily institutional post-market audit & strategic report."""
+    """Handle /eod [date] — daily institutional post-market audit & strategic report + Excel workbook."""
     target_date = context.args[0].strip() if (context.args and len(context.args) > 0) else None
     prompt_date = target_date or "today"
     await update.message.reply_text(
@@ -807,14 +867,20 @@ async def cmd_eod(update, context) -> None:
         loop = asyncio.get_running_loop()
 
         def _run_eod():
-            from engine.eod_report_generator import EODReportGenerator
+            from engine.eod_report_generator import EODReportGenerator, get_reports_dir
 
             gen = EODReportGenerator()
             rep = gen.generate(target_date)
             gen.save_to_disk(rep)
-            return rep.to_telegram_chunks()
+            xlsx_path = get_reports_dir() / f"eod_{rep.date_str}.xlsx"
+            return rep.to_telegram_chunks(), xlsx_path, rep.date_str
 
-        chunks = await loop.run_in_executor(None, _run_eod)
+        result = await loop.run_in_executor(None, _run_eod)
+        chunks, xlsx_path, rep_date = (
+            result
+            if isinstance(result, tuple) and len(result) == 3
+            else (result, None, prompt_date)
+        )
         for chunk in chunks:
             try:
                 await update.message.reply_text(chunk, parse_mode="HTML")
@@ -823,6 +889,17 @@ async def cmd_eod(update, context) -> None:
 
                 clean = _re.sub(r"<[^>]+>", "", chunk)
                 await update.message.reply_text(clean)
+
+        if xlsx_path and xlsx_path.exists() and hasattr(update.message, "reply_document"):
+            try:
+                with open(xlsx_path, "rb") as f_xlsx:
+                    await update.message.reply_document(
+                        document=f_xlsx,
+                        filename=xlsx_path.name,
+                        caption=f"📊 ChanakyaTrade EOD Workbook ({rep_date})",
+                    )
+            except Exception as e_doc:
+                logger.debug(f"[TelegramBot] EOD Excel attachment skipped: {e_doc}")
     except Exception as e:
         await update.message.reply_text(f"❌ Failed to generate EOD report: {e}")
 
@@ -985,7 +1062,10 @@ async def cmd_alerts(update, context) -> None:
 
         if auto_active:
             lines.append(f"⚡ <b>Autonomous Radar ({len(auto_active)})</b>")
-            for a in auto_active[:12]:
+            visible_auto = auto_active[:4]
+            extra_auto = auto_active[4:12]
+
+            def _fmt_auto_row(a: Any) -> str:
                 sym = a.symbol
                 atype = (a.alert_type or "SETUP").replace("_", " ")
                 conf = getattr(a, "confidence", 0)
@@ -1003,19 +1083,33 @@ async def cmd_alerts(update, context) -> None:
                     else (f"₹{a.target_1:,.1f}" if getattr(a, "target_1", 0) > 0 else "-")
                 )
                 sl = f"₹{a.stop_loss:,.1f}" if a.stop_loss > 0 else "-"
-
-                lines.append(
+                return (
                     f"• {tg_tag} {dir_icon} <b>{sym}</b> [{atype}] · {conf}%\n"
                     f"  Entry: <code>{entry}</code> | SL: <code>{sl}</code> | T1: <code>{t1}</code> ({stage})"
                 )
-            if len(auto_active) > 12:
-                lines.append(f"  <i>...and {len(auto_active) - 12} more on Terminal UI</i>")
+
+            for a in visible_auto:
+                lines.append(_fmt_auto_row(a))
+            if extra_auto:
+                extra_rows = [_fmt_auto_row(a) for a in extra_auto]
+                if len(auto_active) > 12:
+                    extra_rows.append(f"<i>...and {len(auto_active) - 12} more on Terminal UI</i>")
+                lines.append(wrap_expandable_blockquote(extra_rows))
             lines.append("")
 
         if manual_active:
             lines.append(f"📌 <b>Manual Price Alerts ({len(manual_active)})</b>")
-            for m in manual_active:
-                lines.append(f"• <code>[{m.id}]</code> {m.describe()}")
+            if len(manual_active) <= 3:
+                for m in manual_active:
+                    lines.append(f"• <code>[{m.id}]</code> {m.describe()}")
+            else:
+                for m in manual_active[:2]:
+                    lines.append(f"• <code>[{m.id}]</code> {m.describe()}")
+                lines.append(
+                    wrap_expandable_blockquote(
+                        [f"• <code>[{m.id}]</code> {m.describe()}" for m in manual_active[2:]]
+                    )
+                )
             lines.append("")
 
         lines.append("<i>Legend: 📱 Telegram Dispatched | 🔒 Terminal UI Only</i>")
@@ -1386,22 +1480,27 @@ async def cmd_conviction(update, context) -> None:
             lines.append(
                 f"  • Invalidation (SL): <code>₹{tp.invalidation_stop:,.1f}</code> (-{tp.stop_distance_pts:,.1f} pts)"
             )
-            lines.append(f"    <i>{tp.sl_rationale}</i>")
             lines.append(
-                f"  • Target 1: <code>₹{tp.target_1:,.1f}</code> (+{tp.t1_distance_pts:,.1f} pts | <b>{tp.rr_t1}:1 R:R</b>)"
+                f"  • Target 1: <code>₹{tp.target_1:,.1f}</code> (+{tp.t1_distance_pts:,.1f} pts | <b>{tp.rr_t1}:1 R:R</b>) · ⏱️ {tp.eta_t1_str}"
             )
-            lines.append(f"    <i>{tp.t1_rationale}</i>")
-            lines.append(f"    ⏱️ <b>ETA T1:</b> {tp.eta_t1_str}")
             lines.append(
-                f"  • Target 2: <code>₹{tp.target_2:,.1f}</code> (+{tp.t2_distance_pts:,.1f} pts | <b>{tp.rr_t2}:1 R:R</b>)"
+                f"  • Target 2: <code>₹{tp.target_2:,.1f}</code> (+{tp.t2_distance_pts:,.1f} pts | <b>{tp.rr_t2}:1 R:R</b>) · ⏱️ {tp.eta_t2_str}"
             )
-            lines.append(f"    <i>{tp.t2_rationale}</i>")
-            lines.append(f"    ⏱️ <b>ETA T2:</b> {tp.eta_t2_str}")
             lines.append(f"  • Expectancy: {asym_icon} <b>{tp.asymmetry_verdict}</b>")
+
+            plan_notes: list[str] = []
+            if tp.sl_rationale:
+                plan_notes.append(f"• <b>SL Rationale:</b> <i>{tp.sl_rationale}</i>")
+            if tp.t1_rationale:
+                plan_notes.append(f"• <b>T1 Rationale:</b> <i>{tp.t1_rationale}</i>")
+            if tp.t2_rationale:
+                plan_notes.append(f"• <b>T2 Rationale:</b> <i>{tp.t2_rationale}</i>")
             if tp.structure_advice:
-                lines.append(f"  • Structure: <i>{tp.structure_advice}</i>")
+                plan_notes.append(f"• <b>Structure:</b> <i>{tp.structure_advice}</i>")
             if tp.session_clock_note:
-                lines.append(f"  • Clock: <i>{tp.session_clock_note}</i>")
+                plan_notes.append(f"• <b>Clock:</b> <i>{tp.session_clock_note}</i>")
+            if plan_notes:
+                lines.append(wrap_expandable_blockquote(plan_notes))
 
         lines.append(f"\n<i>Calibrated as of: {conviction.as_of}</i>")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -1463,6 +1562,7 @@ async def cmd_scan(update, context) -> None:
         ]
 
         top_picks = candidates[:5]
+        extra_details: list[str] = []
         for i, (sym, q, gate, tp) in enumerate(top_picks, 1):
             st_badge = (
                 "🚀 READY"
@@ -1470,24 +1570,28 @@ async def cmd_scan(update, context) -> None:
                 else ("🎯 STALK" if gate.execution_status == "STALK" else "👀 WATCH")
             )
             chg_sign = "+" if (q.change_pct or 0) >= 0 else ""
+            lvl_summary = ""
+            if tp and tp.invalidation_stop > 0:
+                lvl_summary = f" | SL <code>₹{tp.invalidation_stop:,.1f}</code> · T1 <code>₹{tp.target_1:,.1f}</code> ({tp.rr_t1}:1)"
             lines.append(
-                f"<b>{i}. {sym}</b> · ₹{q.last_price:,.1f} ({chg_sign}{q.change_pct or 0:.2f}%) · <b>{st_badge}</b>"
+                f"<b>{i}. {sym}</b> · ₹{q.last_price:,.1f} ({chg_sign}{q.change_pct or 0:.2f}%) · <b>{st_badge}</b>{lvl_summary}"
             )
-            lines.append(
-                f"   📊 Strat: {gate.strategic_score}/100 | Tact: {gate.tactical_score}/100 | RVOL: {gate.rvol:.1f}x"
-            )
+            detail_parts = [
+                f"<b>{i}. {sym}:</b> Strat {gate.strategic_score}/100 | Tact {gate.tactical_score}/100 | RVOL {gate.rvol:.1f}x"
+            ]
             if tp and tp.invalidation_stop > 0:
                 sl_sign = "-" if tp.direction == "LONG" else "+"
-                lines.append(
-                    f"   🛑 SL: <b>₹{tp.invalidation_stop:,.1f}</b> ({sl_sign}{tp.stop_distance_pts:,.1f} pts) | T1: <b>₹{tp.target_1:,.1f}</b> ({tp.rr_t1}:1 R:R)"
+                detail_parts.append(
+                    f"   SL Dist: {sl_sign}{tp.stop_distance_pts:,.1f} pts | ETA: {tp.eta_t1_str} | Flow: <i>{gate.options_oi_regime}</i>"
                 )
-                lines.append(
-                    f"   ⏱️ ETA: <b>{tp.eta_t1_str}</b> | Flow: <i>{gate.options_oi_regime}</i>"
-                )
+            extra_details.extend(detail_parts)
+
+        if extra_details:
             lines.append("")
+            lines.append(wrap_expandable_blockquote(extra_details))
 
         lines.append(
-            "<i>Use /conviction [SYMBOL] for 12-factor deep audit and exact invalidation levels.</i>"
+            "\n<i>Use /conviction [SYMBOL] for 12-factor deep audit and exact invalidation levels.</i>"
         )
         return "\n".join(lines)
 
@@ -1554,34 +1658,43 @@ async def cmd_movers(update, context) -> None:
             ]
 
         valid_gainers = [g for g in all_gainers if not g.is_trap][:5]
+        gainer_details: list[str] = []
         for g in valid_gainers:
             clean_arch = g.archetype.replace("ARCHETYPE_", "").replace("_", " ").title()
             factors_short = (
                 "; ".join(g.deciding_factors[:2]) if g.deciding_factors else "Momentum expansion"
             )
             lines.append(
-                f"• <b>{g.symbol} [{g.segment}]</b>: <b>+{g.change_pct:.1f}%</b> (RVOL: {g.rvol:.1f}x)\n"
-                f"  🏷️ <i>{clean_arch}</i>\n"
-                f"  💡 {factors_short}"
+                f"• <b>{g.symbol} [{g.segment}]</b>: <b>+{g.change_pct:.1f}%</b> (RVOL: {g.rvol:.1f}x) · <i>{clean_arch}</i>"
             )
+            gainer_details.append(f"• <b>{g.symbol}:</b> {factors_short}")
 
-        lines.append("\n🩸 <b>TOP LOSERS (Breakdown Breakdown):</b>")
+        lines.append("\n🩸 <b>TOP LOSERS:</b>")
         valid_losers = [l for l in all_losers if not l.is_trap][:3]
         for l in valid_losers:
             lines.append(
                 f"• <b>{l.symbol} [{l.segment}]</b>: <b>{l.change_pct:.1f}%</b> (RVOL: {l.rvol:.1f}x) | <i>{l.derivative_verdict}</i>"
             )
 
+        forensic_extra: list[str] = []
+        if gainer_details:
+            forensic_extra.append("<b>Causal Drivers (Gainers):</b>")
+            forensic_extra.extend(gainer_details)
         if autopsy.top_predictive_precursors:
-            lines.append("\n🧠 <b>TOP STATISTICAL PRECURSORS (Signal vs Noise):</b>")
+            forensic_extra.append("\n🧠 <b>Top Statistical Precursors:</b>")
             for p in autopsy.top_predictive_precursors[:3]:
-                lines.append(f"• <b>{p}</b>")
+                forensic_extra.append(f"• {p}")
 
         traps = [m for m in (autopsy.gainers + autopsy.losers) if m.is_trap]
         if traps:
-            lines.append(f"\n🛡️ <b>TRAPS FILTERED OUT ({len(traps)}):</b>")
+            forensic_extra.append(f"\n🛡️ <b>Traps Filtered Out ({len(traps)}):</b>")
             for t in traps[:2]:
-                lines.append(f"• <b>{t.symbol}</b> ({t.change_pct:+.1f}%): <i>{t.trap_reason}</i>")
+                forensic_extra.append(
+                    f"• <b>{t.symbol}</b> ({t.change_pct:+.1f}%): <i>{t.trap_reason}</i>"
+                )
+        if forensic_extra:
+            lines.append("")
+            lines.append(wrap_expandable_blockquote(forensic_extra))
 
         return "\n".join(lines)
 
@@ -1636,17 +1749,24 @@ async def cmd_precursors(update, context) -> None:
 
         from bot.alert_templates import shorten_sector_name
 
+        precursor_details: list[str] = []
         for c in candidates:
             icon = "🔥" if c.conviction_score >= 85 else "✅"
-            factors_brief = "\n  • ".join(c.matched_factors[:2])
+            factors_brief = "; ".join(c.matched_factors[:2])
             sec_disp = shorten_sector_name(c.sector_name) or c.sector_name
             lines.append(
-                f"{icon} <b>{c.symbol} [{c.segment}]</b> — 🧠 <b>Score: {c.conviction_score}/100</b> ({c.verdict})\n"
-                f"  💰 <b>LTP:</b> ₹{c.ltp:,.2f} | <b>Sector:</b> {sec_disp} ({c.rrg_quadrant})\n"
-                f"  🎯 <b>Entry Zone:</b> <code>{c.entry_range}</code>\n"
-                f"  🛑 <b>SL:</b> <code>₹{c.stop_loss:,.2f}</code> | 🎯 <b>T1:</b> <code>₹{c.target_1:,.2f}</code> ({c.risk_reward} R:R)\n"
-                f"  📊 <b>Pre-Move Precursors:</b>\n  • {factors_brief}\n"
-                f"  💡 <b>Execution Rule:</b> <i>{c.when_to_wait}</i>\n"
+                f"{icon} <b>{c.symbol} [{c.segment}]</b> · 🧠 <b>{c.conviction_score}/100</b> | LTP ₹{c.ltp:,.2f}\n"
+                f"  🎯 <code>{c.entry_range}</code> | SL <code>₹{c.stop_loss:,.2f}</code> | T1 <code>₹{c.target_1:,.2f}</code> ({c.risk_reward})"
+            )
+            precursor_details.append(
+                f"• <b>{c.symbol}</b> ({sec_disp} · {c.rrg_quadrant}): {factors_brief} — <i>{c.when_to_wait}</i>"
+            )
+        if precursor_details:
+            lines.append("")
+            lines.append(
+                wrap_expandable_blockquote(
+                    ["<b>Pre-Move DNA &amp; Execution Rules:</b>", *precursor_details]
+                )
             )
 
         return "\n".join(lines)
@@ -1718,6 +1838,7 @@ async def cmd_dryup(update, context) -> None:
             f"<i>Quiet institutional accumulation bases detected ON OR BEFORE ignition:</i>\n",
         ]
 
+        dryup_details: list[str] = []
         for a in top_candidates:
             p = a.actionable_plan or {}
             m = a.metrics or {}
@@ -1734,14 +1855,18 @@ async def cmd_dryup(update, context) -> None:
 
             icon = "🔥" if a.confidence >= 90 else "🤫"
             lines.append(
-                f"{icon} <b>{a.symbol}</b> — 🧠 <b>Score: {a.confidence}/100</b> [PRE-INFLECTION DRY-UP]\n"
-                f"  💰 <b>LTP:</b> ₹{a.ltp:,.2f} | <b>Anchor:</b> ₹{fv_price:,.2f} ({fv_name})\n"
-                f"  📦 <b>Volume Dry-Up:</b> <code>{vol_pct}% of 50-SMA</code> (Seller Exhaustion)\n"
-                f"  📏 <b>Range Compression:</b> <code>{range_pct:.1f}% Daily Spread</code> (Coiling Base)\n"
-                f"  🎯 <b>Accumulation Zone:</b> <code>{entry_rng}</code>\n"
-                f"  🛑 <b>SL:</b> <code>₹{a.stop_loss:,.2f}</code> | 🎯 <b>T1 (+2R):</b> <code>{p.get('target_1', f'₹{a.target_level:,.2f}')}</code>\n"
-                f"  🎯 <b>T2 (+4R):</b> <code>{p.get('target_2', '—')}</code> | ⚖️ <b>R:R:</b> <code>{rr_str}</code>\n"
-                f"  🚫 <b>Anti-FOMO Boundary:</b> <i>DO NOT CHASE ABOVE {no_chase}</i>\n"
+                f"{icon} <b>{a.symbol}</b> · 🧠 <b>{a.confidence}/100</b> | LTP ₹{a.ltp:,.2f}\n"
+                f"  🎯 <code>{entry_rng}</code> | SL <code>₹{a.stop_loss:,.2f}</code> | T1 <code>{p.get('target_1', f'₹{a.target_level:,.2f}')}</code> ({rr_str})"
+            )
+            dryup_details.append(
+                f"• <b>{a.symbol}:</b> Volume Dry-Up: <code>{vol_pct}%</code> of 50-SMA | Range <code>{range_pct:.1f}%</code> | Anchor ₹{fv_price:,.2f} ({fv_name}) | T2 <code>{p.get('target_2', '—')}</code> | Anti-FOMO Boundary: {no_chase}"
+            )
+        if dryup_details:
+            lines.append("")
+            lines.append(
+                wrap_expandable_blockquote(
+                    ["<b>Dry-Up Diagnostics &amp; Anti-FOMO Bounds:</b>", *dryup_details]
+                )
             )
 
         return "\n".join(lines)
@@ -1820,6 +1945,7 @@ async def cmd_squeeze(update, context) -> None:
                 f"🗜️ <b>TOP COILING SQUEEZE RADAR — {len(top_coilers)} SETUPS</b>",
                 "<i>Stocks coiled in high compression primed for volatility expansion:</i>\n",
             ]
+            squeeze_extra: list[str] = []
             for idx, c in enumerate(top_coilers, 1):
                 sym = c.get("symbol", "")
                 bars = c.get("bars", 0)
@@ -1827,13 +1953,15 @@ async def cmd_squeeze(update, context) -> None:
                 adr = c.get("adr_pct", 0.0)
                 atr_5m = c.get("atr_5m_pts", 0.0)
                 icon = "🔥" if bars >= 25 else "⚡"
-                lines.append(
-                    f"{icon} <b>{idx}. {sym}</b> — ⏱️ <b>{bars} bars coiled</b>\n"
-                    f"   📊 <b>Bias:</b> <code>{momentum}</code> | <b>ADR:</b> {adr:.2f}%\n"
-                    f"   🛑 <b>5m ATR:</b> ₹{atr_5m:.2f} (Minimum noise stop anchor)\n"
-                )
+                row = f"{icon} <b>{idx}. {sym}</b> — <b>{bars}b</b> | <code>{momentum}</code> | ADR {adr:.2f}% | 5m ATR ₹{atr_5m:.2f}"
+                if idx <= 4:
+                    lines.append(row)
+                else:
+                    squeeze_extra.append(row)
+            if squeeze_extra:
+                lines.append(wrap_expandable_blockquote(squeeze_extra))
             lines.append(
-                "<i>Execution Rule: Wait for opening volume surge (RVOL ≥ 1.5x) or ORB break before entry.</i>"
+                "\n<i>Execution Rule: Wait for opening volume surge (RVOL ≥ 1.5x) or ORB break before entry.</i>"
             )
             return "\n".join(lines)
         except Exception as e:
@@ -1885,6 +2013,7 @@ async def cmd_asymmetric(update, context) -> None:
             f"<i>Strictly filtered for Minimum 1:3.0 Risk:Reward & Pre-Ignition Edge:</i>\n",
         ]
 
+        asym_details: list[str] = []
         for o in opps[:5]:
             setup_icon = {
                 "POCKET_PIVOT": "🚀",
@@ -1914,19 +2043,25 @@ async def cmd_asymmetric(update, context) -> None:
                 spe = m.get("short_pe", o.stop_loss)
                 sce = m.get("short_ce", o.target_1)
                 levels_line = (
-                    f"  🎯 <b>Corridor:</b> <code>₹{spe:,.1f} – ₹{sce:,.1f}</code> (Pin Zone)\n"
+                    f"  🎯 <b>Corridor:</b> <code>₹{spe:,.1f} – ₹{sce:,.1f}</code> (Pin Zone)"
                 )
-            elif o.direction == "BEARISH":
-                levels_line = f"  🎯 <b>Entry:</b> <code>{o.entry_range}</code> (Ref: ₹{o.ltp:,.2f})\n  🛑 <b>SL (Above):</b> <code>₹{o.stop_loss:,.2f}</code> | <b>T1 (Down):</b> <code>₹{o.target_1:,.2f}</code> | <b>Moonshot:</b> <code>₹{o.moonshot_target:,.2f}</code>\n"
             else:
-                levels_line = f"  🎯 <b>Entry:</b> <code>{o.entry_range}</code> (Ref: ₹{o.ltp:,.2f})\n  🛑 <b>SL:</b> <code>₹{o.stop_loss:,.2f}</code> | <b>T1:</b> <code>₹{o.target_1:,.2f}</code> | <b>Moonshot:</b> <code>₹{o.moonshot_target:,.2f}</code>\n"
+                levels_line = f"  🎯 <code>{o.entry_range}</code> | SL <code>₹{o.stop_loss:,.2f}</code> | T1 <code>₹{o.target_1:,.2f}</code> | Moon <code>₹{o.moonshot_target:,.2f}</code>"
 
             lines.append(
-                f"{setup_icon} <b>{o.symbol} [{o.segment}]</b>{dir_tag} — <b>{o.setup_type.replace('_', ' ')}</b>\n"
-                f"  🧠 <b>Score: {o.conviction_score}/100</b> ({o.verdict}) | <b>1:{o.risk_reward_ratio:.1f} R:R</b>\n"
+                f"{setup_icon} <b>{o.symbol} [{o.segment}]</b>{dir_tag} · 🧠 <b>{o.conviction_score}/100</b> | <b>1:{o.risk_reward_ratio:.1f} R:R</b>\n"
                 f"{levels_line}"
-                f"  📊 <i>{conf_short}</i>\n"
-                f"  ⚠️ <b>Rule:</b> <i>{o.no_chase_rule}</i>\n"
+            )
+            asym_details.append(
+                f"• <b>{o.symbol} ({o.setup_type.replace('_', ' ')}):</b> {conf_short} | ⚠️ <i>{o.no_chase_rule}</i>"
+            )
+
+        if asym_details:
+            lines.append("")
+            lines.append(
+                wrap_expandable_blockquote(
+                    ["<b>Setup Confluences &amp; No-Chase Rules:</b>", *asym_details]
+                )
             )
 
         return "\n".join(lines)
@@ -1967,6 +2102,79 @@ async def cmd_quantradar(update, context) -> None:
         await msg.reply_text(f"Quant radar check failed: {exc}")
 
 
+async def cmd_desk(update, context=None) -> None:
+    """Handle /desk or /pulse — unified mobile cockpit card (Mode, Token, P&L, Nifty/VIX, Radar)."""
+    msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    if not msg:
+        return
+    try:
+        from engine.operational_readiness import audit_operational_readiness
+        from engine.portfolio import get_portfolio_summary
+        from market.indices import get_market_snapshot
+        from engine.auto_alert_engine import auto_alert_engine
+        from engine.level_state_machine import armed_radar
+
+        rep = audit_operational_readiness(check_warehouse_bars=False)
+        saf = rep.get("execution_safety", {})
+        mode_name = saf.get("trading_mode", "PAPER")
+        mode_disp = (
+            "LIVE" if mode_name == "EXECUTE" else ("DEMO" if mode_name == "OBSERVE" else mode_name)
+        )
+        token_fresh = (
+            rep.get("broker_and_feed", {}).get("fyers_token", {}).get("fresh_since_0630_ist")
+        )
+        token_badge = "✅ Fresh" if token_fresh else "⚠️ Refresh"
+
+        try:
+            summary = get_portfolio_summary()
+            day_pnl = float(summary.day_pnl or 0.0)
+            day_icon = "🟢" if day_pnl >= 0 else "🔴"
+            day_str = f"{'+' if day_pnl > 0 else ('-' if day_pnl < 0 else '')}₹{abs(day_pnl):,.0f}"
+            deploy_str = f"{summary.risk.deployment_pct:.0f}% deployed"
+        except Exception:
+            day_icon, day_str, deploy_str = "⚪", "Unavailable", "—"
+
+        try:
+            snap = get_market_snapshot()
+            mkt_line = (
+                f"📈 <b>NIFTY:</b> <code>{snap.nifty.ltp:,.0f}</code> ({snap.nifty.change_pct:+.2f}%) · "
+                f"⚡ <b>VIX:</b> <code>{snap.vix.ltp:.1f}</code> · <i>{snap.posture}</i>"
+            )
+        except Exception:
+            mkt_line = "📈 <b>Market Snapshot:</b> <i>Unavailable</i>"
+
+        active_alerts = auto_alert_engine.get_alerts(view_mode="ACTIVE", limit=20)
+        staged_items = armed_radar.snapshot()
+        snoozed = get_snoozed_symbols()
+
+        lines = [
+            f"🖥️ <b>CHANAKYATRADE DESK PULSE</b> · <code>{mode_disp}</code>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"🔐 <b>Broker Token:</b> {token_badge} | <b>Scope:</b> <code>{rep.get('discovery_policy', {}).get('profile', 'FNO_ONLY')}</code>",
+            f"💼 <b>Day P&amp;L:</b> {day_icon} <code>{day_str}</code> ({deploy_str})",
+            mkt_line,
+            f"🔔 <b>Radar:</b> <code>{len(active_alerts)}</code> Active Alerts · <code>{len(staged_items)}</code> Armed Levels",
+        ]
+
+        extra_bits: list[str] = []
+        gaps = rep.get("open_gaps") or []
+        if gaps:
+            extra_bits.append("<b>Open Gates:</b>\n" + "\n".join(f"• {g}" for g in gaps[:6]))
+        if snoozed:
+            snz_txt = ", ".join(f"{s} ({m}m)" for s, m in sorted(snoozed.items()))
+            extra_bits.append(f"🔕 <b>Snoozed Symbols:</b> {snz_txt}")
+        if active_alerts:
+            top_syms = ", ".join(f"{a.symbol}" for a in active_alerts[:5])
+            extra_bits.append(f"⚡ <b>Top Active:</b> {top_syms}")
+        extra_block = wrap_expandable_blockquote(extra_bits, sep="\n\n")
+        if extra_block:
+            lines.append(extra_block)
+
+        await msg.reply_text("\n".join(lines), parse_mode="HTML")
+    except Exception as exc:
+        await msg.reply_text(f"Desk pulse failed: {exc}")
+
+
 async def cmd_readiness(update, context) -> None:
     """Display honest runtime calibration, feed capability & qualification blockers."""
     msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
@@ -1987,8 +2195,11 @@ async def cmd_readiness(update, context) -> None:
             f"• IV Rank Ready: <code>{cal['iv_rank_ready']}</code>",
         ]
         if gaps:
-            lines.append("<b>Open Gates:</b>")
-            lines.extend(f"  - {g}" for g in gaps[:5])
+            lines.append(
+                wrap_expandable_blockquote(
+                    [f"<b>Open Gates ({len(gaps)}):</b>", *[f"• {g}" for g in gaps[:8]]]
+                )
+            )
         await msg.reply_text("\n".join(lines), parse_mode="HTML")
     except Exception as exc:
         await msg.reply_text(f"Readiness check failed: {exc}")
@@ -2663,8 +2874,10 @@ def resolve_alert_callback_data(raw_data: str) -> tuple[str, str]:
 
 def build_alert_execution_keyboard(alert_id: str) -> dict[str, Any]:
     """
-    Construct 1-tap mobile execution buttons (⚡ Execute Live, 🛡️ Paper Trade, ❌ Dismiss)
-    with bounded callback_data guaranteed never to trigger BUTTON_DATA_INVALID.
+    Construct 1-tap mobile execution & trader utility buttons:
+      Row 1: ⚡ Execute Live, 🛡️ Paper Trade, ❌ Dismiss
+      Row 2: 🔄 Live CMP, 📐 Risk Size, 🔕 Mute 1h
+    All callback_data payloads are bounded <= 64 bytes.
     """
     return {
         "inline_keyboard": [
@@ -2681,7 +2894,21 @@ def build_alert_execution_keyboard(alert_id: str) -> dict[str, Any]:
                     "text": "❌ Dismiss",
                     "callback_data": build_alert_callback_data("dismiss", alert_id),
                 },
-            ]
+            ],
+            [
+                {
+                    "text": "🔄 Live CMP",
+                    "callback_data": build_alert_callback_data("live_cmp", alert_id),
+                },
+                {
+                    "text": "📐 Risk Size",
+                    "callback_data": build_alert_callback_data("risk_size", alert_id),
+                },
+                {
+                    "text": "🔕 Mute 1h",
+                    "callback_data": build_alert_callback_data("snooze_1h", alert_id),
+                },
+            ],
         ]
     }
 
@@ -2727,6 +2954,115 @@ def sanitize_reply_markup(reply_markup: Optional[dict[str, Any]]) -> Optional[di
     res = dict(reply_markup)
     res["inline_keyboard"] = sanitized_rows
     return res
+
+
+# ── Symbol Snooze Registry (Temporary New-Setup Mute) ─────────
+
+_snoozed_symbols: dict[str, float] = {}
+_snooze_lock = threading.Lock()
+
+
+def snooze_symbol(symbol: str, minutes: int = 60) -> float:
+    """Temporarily mute new Telegram push alerts for `symbol` for `minutes`."""
+    import time
+
+    clean = str(symbol or "").strip().upper().split(":")[-1]
+    if not clean:
+        return 0.0
+    ttl_sec = max(1, min(1440, int(minutes))) * 60
+    until = time.time() + ttl_sec
+    with _snooze_lock:
+        _snoozed_symbols[clean] = until
+    return until
+
+
+def unsnooze_symbol(symbol: str) -> bool:
+    """Clear a temporary symbol snooze."""
+    clean = str(symbol or "").strip().upper().split(":")[-1]
+    with _snooze_lock:
+        return _snoozed_symbols.pop(clean, None) is not None
+
+
+def is_symbol_snoozed(symbol: Optional[str]) -> tuple[bool, int]:
+    """Return (True, remaining_minutes) if `symbol` is currently snoozed."""
+    import time
+
+    if not symbol:
+        return (False, 0)
+    clean = str(symbol).strip().upper().split(":")[-1]
+    now = time.time()
+    with _snooze_lock:
+        until = _snoozed_symbols.get(clean)
+        if until is None:
+            return (False, 0)
+        if until <= now:
+            _snoozed_symbols.pop(clean, None)
+            return (False, 0)
+        rem_mins = max(1, int((until - now + 59) // 60))
+        return (True, rem_mins)
+
+
+def get_snoozed_symbols() -> dict[str, int]:
+    """Return active snoozed symbols mapped to remaining minutes."""
+    import time
+
+    now = time.time()
+    active: dict[str, int] = {}
+    with _snooze_lock:
+        expired = [k for k, v in _snoozed_symbols.items() if v <= now]
+        for k in expired:
+            _snoozed_symbols.pop(k, None)
+        for k, v in _snoozed_symbols.items():
+            active[k] = max(1, int((v - now + 59) // 60))
+    return active
+
+
+async def cmd_snooze(update, context=None) -> None:
+    """Handle /snooze [SYMBOL [MINUTES] | clear SYMBOL | list] — temporarily mute new alerts per symbol."""
+    msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    if not msg:
+        return
+    args = getattr(context, "args", None) or []
+    if not args or args[0].lower() == "list":
+        active = get_snoozed_symbols()
+        if not active:
+            await msg.reply_text(
+                "🔔 <b>No symbols currently snoozed.</b>\n"
+                "Usage: <code>/snooze NIFTY 60</code> or <code>/snooze clear NIFTY</code>",
+                parse_mode="HTML",
+            )
+            return
+        rows = [f"• <b>{s}</b>: <code>{m}m</code> remaining" for s, m in sorted(active.items())]
+        await msg.reply_text(
+            "🔕 <b>Snoozed Symbols (New Calls Muted):</b>\n" + "\n".join(rows),
+            parse_mode="HTML",
+        )
+        return
+
+    first = args[0].strip().upper()
+    if first in ("CLEAR", "UNMUTE", "OFF") and len(args) >= 2:
+        sym = args[1].strip().upper()
+        removed = unsnooze_symbol(sym)
+        reply = (
+            f"🔔 <b>Snooze Cleared:</b> <code>{sym}</code> will receive new alerts again."
+            if removed
+            else f"ℹ️ <code>{sym}</code> was not snoozed."
+        )
+        await msg.reply_text(reply, parse_mode="HTML")
+        return
+
+    mins = 60
+    if len(args) >= 2:
+        try:
+            mins = max(1, min(1440, int(args[1])))
+        except ValueError:
+            mins = 60
+    snooze_symbol(first, minutes=mins)
+    await msg.reply_text(
+        f"🔕 <b>Snoozed {first}</b> for <code>{mins}m</code>.\n"
+        f"<i>New trade calls for {first} are muted; active trade milestones/SL updates still deliver.</i>",
+        parse_mode="HTML",
+    )
 
 
 # ── Quiet Mode & 1-Tap Execution Handlers ──────────────────────
@@ -2823,7 +3159,8 @@ async def cmd_flatten(update, context=None) -> None:
         from engine.order_lifecycle import emergency_flatten_all_positions
         from engine.modes import get_trading_mode
 
-        result = emergency_flatten_all_positions(
+        result = await asyncio.to_thread(
+            emergency_flatten_all_positions,
             actor="TELEGRAM_BOT",
             reason="TELEGRAM_EMERGENCY_FLATTEN",
         )
@@ -2899,7 +3236,8 @@ async def handle_alert_callback(update, context=None) -> None:
                 from engine.order_lifecycle import emergency_flatten_all_positions
                 from engine.modes import get_trading_mode
 
-                result = emergency_flatten_all_positions(
+                result = await asyncio.to_thread(
+                    emergency_flatten_all_positions,
                     actor="TELEGRAM_BOT",
                     reason="TELEGRAM_EMERGENCY_FLATTEN",
                 )
@@ -2964,12 +3302,13 @@ async def handle_alert_callback(update, context=None) -> None:
             )
         return
 
-    if action == "exec_paper":
+    if action == "live_cmp":
         try:
             from engine.auto_alert_engine import get_auto_alert_engine
+            from market.quotes import get_quote, normalize_instrument
 
             engine = get_auto_alert_engine()
-            alert = engine.get_alert(alert_id)
+            alert = await asyncio.to_thread(engine.get_alert, alert_id)
             if not alert:
                 if query.message:
                     await query.message.reply_text(
@@ -2978,6 +3317,222 @@ async def handle_alert_callback(update, context=None) -> None:
                 return
 
             plan = getattr(alert, "actionable_plan", {}) or {}
+            contract = (
+                getattr(alert, "contract_symbol", None)
+                or plan.get("contract_symbol")
+                or plan.get("contract")
+                or getattr(alert, "symbol", "")
+            )
+            inst = normalize_instrument(str(contract))
+            quotes = await asyncio.to_thread(get_quote, [inst])
+            q = quotes.get(inst) or (next(iter(quotes.values())) if quotes else None)
+            if not q or not q.last_price:
+                if query.message:
+                    await query.message.reply_text(
+                        f"⚠️ <b>Live Quote Unavailable</b> for <code>{contract}</code>",
+                        parse_mode="HTML",
+                    )
+                return
+
+            live_ltp = float(q.last_price)
+            entry_ref = float(
+                getattr(alert, "entry_price", 0.0)
+                or getattr(alert, "trigger_level", 0.0)
+                or getattr(alert, "ltp", 0.0)
+                or 0.0
+            )
+            sl_val = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+            t1_val = float(
+                getattr(alert, "target_level", 0.0) or getattr(alert, "target_1", 0.0) or 0.0
+            )
+            no_chase = float(
+                getattr(alert, "no_chase_boundary", 0.0) or plan.get("no_chase_boundary") or 0.0
+            )
+
+            diff_pct = ((live_ltp - entry_ref) / entry_ref * 100.0) if entry_ref > 0 else 0.0
+            status_badge = "✅ IN ZONE"
+            if sl_val > 0 and (
+                (entry_ref > sl_val and live_ltp <= sl_val)
+                or (entry_ref < sl_val and live_ltp >= sl_val)
+            ):
+                status_badge = "🛑 SL BREACHED"
+            elif no_chase > 0 and live_ltp > no_chase:
+                status_badge = f"⚠️ EXTENDED (Past No-Chase ₹{no_chase:,.1f})"
+
+            if query.message:
+                await query.message.reply_text(
+                    f"🔄 <b>LIVE CHECK · {contract}</b>\n"
+                    f"• <b>Live CMP:</b> <code>₹{live_ltp:,.2f}</code> ({diff_pct:+.1f}% vs Entry)\n"
+                    f"• <b>Status:</b> <b>{status_badge}</b>\n"
+                    f"• <b>Levels:</b> Entry <code>₹{entry_ref:,.1f}</code> | SL <code>₹{sl_val:,.1f}</code> | T1 <code>₹{t1_val:,.1f}</code>",
+                    parse_mode="HTML",
+                )
+        except Exception as e:
+            if query.message:
+                await query.message.reply_text(f"⚠️ Live CMP check failed: {e}", parse_mode="HTML")
+        return
+
+    if action == "risk_size":
+        try:
+            from engine.auto_alert_engine import get_auto_alert_engine
+
+            engine = get_auto_alert_engine()
+            alert = await asyncio.to_thread(engine.get_alert, alert_id)
+            if not alert:
+                if query.message:
+                    await query.message.reply_text(
+                        f"⚠️ <b>Alert Not Found:</b> <code>{alert_id}</code>", parse_mode="HTML"
+                    )
+                return
+
+            plan = getattr(alert, "actionable_plan", {}) or {}
+            sym = getattr(alert, "contract_symbol", None) or getattr(alert, "symbol", "SYMBOL")
+            lot_sz = int(getattr(alert, "lot_size", 0) or plan.get("lot_size") or 1)
+            entry_px = float(
+                getattr(alert, "entry_price", 0.0)
+                or getattr(alert, "trigger_level", 0.0)
+                or getattr(alert, "ltp", 0.0)
+                or 0.0
+            )
+            sl_px = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+            t1_px = float(
+                getattr(alert, "target_level", 0.0) or getattr(alert, "target_1", 0.0) or 0.0
+            )
+            risk_per_unit = abs(entry_px - sl_px) if (entry_px > 0 and sl_px > 0) else 0.0
+            reward_per_unit = abs(t1_px - entry_px) if (entry_px > 0 and t1_px > 0) else 0.0
+            lot_cap = entry_px * lot_sz
+            lot_risk = risk_per_unit * lot_sz
+            lot_reward = reward_per_unit * lot_sz
+
+            rec_line = ""
+            try:
+                from engine.portfolio import get_portfolio_summary
+
+                cap = float(get_portfolio_summary().total_value or 0.0)
+                if cap > 0 and lot_risk > 0:
+                    one_pct = cap * 0.01
+                    rec_lots = max(1, int(one_pct // lot_risk))
+                    rec_line = f"\n• <b>1% Risk Sizing (₹{one_pct:,.0f} budget):</b> <b>{rec_lots} lot(s)</b> (<code>{rec_lots * lot_sz} qty</code>)"
+            except Exception as e_port:
+                logger.debug(f"[TelegramBot] Portfolio risk-size lookup skipped: {e_port}")
+
+            if query.message:
+                await query.message.reply_text(
+                    f"📐 <b>RISK &amp; SIZING · {sym}</b>\n"
+                    f"• <b>1 Lot / Unit:</b> <code>{lot_sz} qty</code> @ ₹{entry_px:,.2f}\n"
+                    f"• <b>Capital / Lot:</b> <code>₹{lot_cap:,.0f}</code>\n"
+                    f"• <b>Max Risk / Lot:</b> <code>₹{lot_risk:,.0f}</code> | <b>T1 Reward:</b> <code>₹{lot_reward:,.0f}</code>"
+                    f"{rec_line}",
+                    parse_mode="HTML",
+                )
+        except Exception as e:
+            if query.message:
+                await query.message.reply_text(f"⚠️ Risk sizing failed: {e}", parse_mode="HTML")
+        return
+
+    if action == "snooze_1h":
+        try:
+            from engine.auto_alert_engine import get_auto_alert_engine
+
+            engine = get_auto_alert_engine()
+            alert = await asyncio.to_thread(engine.get_alert, alert_id)
+            sym = getattr(alert, "symbol", "") if alert else ""
+            if sym:
+                snooze_symbol(sym, minutes=60)
+                if query.message:
+                    await query.message.reply_text(
+                        f"🔕 <b>Snoozed {sym} for 60m</b>\n"
+                        f"<i>New signals for {sym} muted. Use <code>/snooze clear {sym}</code> to resume early.</i>",
+                        parse_mode="HTML",
+                    )
+            elif query.message:
+                await query.message.reply_text(
+                    f"⚠️ <b>Alert Not Found:</b> <code>{alert_id}</code>", parse_mode="HTML"
+                )
+        except Exception as e:
+            if query.message:
+                await query.message.reply_text(f"⚠️ Snooze failed: {e}", parse_mode="HTML")
+        return
+
+    if action in ("exec_paper", "exec_paper_force"):
+        try:
+            from engine.modes import get_trading_mode
+
+            m_info = get_trading_mode()
+            if m_info.is_execute or m_info.is_observe:
+                if query.message:
+                    await query.message.reply_text(
+                        f"⚠️ <b>[🛡️ Paper Trade] Blocked in {m_info.mode.name} Mode</b>\n"
+                        "Paper execution cannot dispatch while <code>TRADING_MODE</code> is "
+                        f"<code>{m_info.mode.name}</code>. Switch to <code>PAPER</code> mode first.",
+                        parse_mode="HTML",
+                    )
+                return
+
+            from engine.auto_alert_engine import get_auto_alert_engine
+
+            engine = get_auto_alert_engine()
+            alert = await asyncio.to_thread(engine.get_alert, alert_id)
+            if not alert:
+                if query.message:
+                    await query.message.reply_text(
+                        f"⚠️ <b>Alert Not Found:</b> <code>{alert_id}</code>", parse_mode="HTML"
+                    )
+                return
+
+            plan = getattr(alert, "actionable_plan", {}) or {}
+            # Live No-Chase Guard on mobile tap (prevents chasing stale alerts unless forced)
+            if action == "exec_paper":
+                no_chase_val = float(
+                    getattr(alert, "no_chase_boundary", 0.0) or plan.get("no_chase_boundary") or 0.0
+                )
+                if no_chase_val > 0:
+                    try:
+                        from market.quotes import get_quote, normalize_instrument
+
+                        chk_sym = (
+                            getattr(alert, "contract_symbol", None)
+                            or plan.get("contract_symbol")
+                            or plan.get("contract")
+                            or getattr(alert, "symbol", "")
+                        )
+                        q_map = await asyncio.to_thread(
+                            get_quote, [normalize_instrument(str(chk_sym))]
+                        )
+                        q_obj = next(iter(q_map.values()), None) if q_map else None
+                        live_px = float(getattr(q_obj, "last_price", 0.0) or 0.0)
+                        if live_px > no_chase_val * 1.005:
+                            if query.message:
+                                kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {
+                                                "text": "⚠️ Force Paper Entry",
+                                                "callback_data": build_alert_callback_data(
+                                                    "exec_paper_force", alert_id
+                                                ),
+                                            },
+                                            {
+                                                "text": "❌ Cancel",
+                                                "callback_data": build_alert_callback_data(
+                                                    "dismiss", alert_id
+                                                ),
+                                            },
+                                        ]
+                                    ]
+                                }
+                                await query.message.reply_text(
+                                    f"🛑 <b>NO-CHASE WARNING · {chk_sym}</b>\n"
+                                    f"Live CMP <code>₹{live_px:,.2f}</code> is above the No-Chase boundary "
+                                    f"<code>₹{no_chase_val:,.2f}</code>.\n"
+                                    f"<i>Tap Force Paper Entry only if you intentionally accept slippage.</i>",
+                                    parse_mode="HTML",
+                                    reply_markup=sanitize_reply_markup(kb),
+                                )
+                            return
+                    except Exception as e_nc:
+                        logger.debug(f"[TelegramBot] Live no-chase check skipped: {e_nc}")
+
             hedge_plan = plan.get("hedge_plan") or getattr(alert, "hedge_plan", None)
             if hedge_plan and isinstance(hedge_plan, dict) and hedge_plan.get("legs"):
                 from engine.multi_leg_executor import execute_defined_risk_spread
@@ -3012,7 +3567,9 @@ async def handle_alert_callback(update, context=None) -> None:
                     sentiment="BULLISH" if "BULL" in strat_name.upper() else "BEARISH",
                     thesis="Telegram mobile execution",
                 )
-                res = execute_defined_risk_spread(spread=spread_obj, product="MIS")
+                res = await asyncio.to_thread(
+                    execute_defined_risk_spread, spread=spread_obj, product="MIS"
+                )
                 try:
                     await query.edit_message_reply_markup(reply_markup=None)
                 except Exception as e_suppressed:
@@ -3099,17 +3656,20 @@ async def handle_alert_callback(update, context=None) -> None:
                 order_type = plan.get("order_type") or "LIMIT"
                 import uuid
 
-                intent = preview_order_intent(
-                    symbol=sym,
-                    side=side,
-                    quantity=qty,
-                    price=px,
-                    order_type=order_type,
-                    product=product,
-                    idempotency_key=f"TG-PAPER-{alert_id}-{uuid.uuid4().hex[:8]}",
-                )
-                conf = confirm_order_intent(intent.order_id, intent.preview_hash)
-                exec_res = execute_order_intent(conf.order_id)
+                def _run_paper_oms():
+                    intent = preview_order_intent(
+                        symbol=sym,
+                        side=side,
+                        quantity=qty,
+                        price=px,
+                        order_type=order_type,
+                        product=product,
+                        idempotency_key=f"TG-PAPER-{alert_id}-{uuid.uuid4().hex[:8]}",
+                    )
+                    conf = confirm_order_intent(intent.order_id, intent.preview_hash)
+                    return execute_order_intent(conf.order_id)
+
+                exec_res = await asyncio.to_thread(_run_paper_oms)
                 try:
                     await query.edit_message_reply_markup(reply_markup=None)
                 except Exception as e_suppressed:
@@ -3137,22 +3697,60 @@ async def handle_alert_callback(update, context=None) -> None:
                 await query.message.reply_text(f"❌ <b>Execution Error:</b> {e}", parse_mode="HTML")
         return
 
-    if action == "exec_live":
-        if os.environ.get("ALLOW_LIVE_TRADING") != "1":
+    if action in ("exec_live", "exec_live_confirm"):
+        from engine.modes import get_trading_mode
+
+        m_info = get_trading_mode()
+        if (
+            not m_info.is_execute
+            or os.environ.get("ALLOW_LIVE_TRADING") != "1"
+            or os.environ.get("LIVE_EXECUTION_QUALIFIED") != "1"
+        ):
             if query.message:
                 await query.message.reply_text(
                     "⚠️ <b>LIVE EXECUTION LOCKED (Safety Guardrail)</b>\n"
-                    "Live trading is guarded by <code>ALLOW_LIVE_TRADING=1</code>.\n"
-                    "Tap <b>[🛡️ Paper Trade]</b> to execute in simulation mode.",
+                    "Requires <code>TRADING_MODE=EXECUTE</code>, <code>ALLOW_LIVE_TRADING=1</code>, "
+                    "and owner-controlled <code>LIVE_EXECUTION_QUALIFIED=1</code>.\n"
+                    "Tap <b>[🛡️ Paper Trade]</b> in PAPER mode for simulation.",
                     parse_mode="HTML",
                 )
+            return
+
+        if action == "exec_live_confirm" and not is_telegram_authorized(update):
+            logger.warning("[TelegramBot] Unauthorized exec_live_confirm callback blocked.")
+            return
+
+        if action == "exec_live":
+            try:
+                from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "✅ CONFIRM LIVE ORDER",
+                                callback_data=f"exec_live_confirm:{alert_id}",
+                            ),
+                            InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss:{alert_id}"),
+                        ]
+                    ]
+                )
+                if query.message:
+                    await query.message.reply_text(
+                        f"⚠️ <b>2-Step Live Order Confirmation Required</b>\n"
+                        f"Tap <b>CONFIRM LIVE ORDER</b> to submit real capital for <code>{alert_id}</code>.",
+                        parse_mode="HTML",
+                        reply_markup=kb,
+                    )
+            except Exception as e_kb:
+                logger.warning(f"[TelegramBot] 2-step confirmation prompt failed: {e_kb}")
             return
 
         try:
             from engine.auto_alert_engine import get_auto_alert_engine
 
             engine = get_auto_alert_engine()
-            alert = engine.get_alert(alert_id)
+            alert = await asyncio.to_thread(engine.get_alert, alert_id)
             if not alert:
                 if query.message:
                     await query.message.reply_text(
@@ -3207,17 +3805,20 @@ async def handle_alert_callback(update, context=None) -> None:
             order_type = plan.get("order_type") or "LIMIT"
             import uuid
 
-            intent = preview_order_intent(
-                symbol=sym,
-                side=side,
-                quantity=qty,
-                price=px,
-                order_type=order_type,
-                product=product,
-                idempotency_key=f"TG-LIVE-{alert_id}-{uuid.uuid4().hex[:8]}",
-            )
-            conf = confirm_order_intent(intent.order_id, intent.preview_hash)
-            exec_res = execute_order_intent(conf.order_id)
+            def _run_live_oms():
+                intent = preview_order_intent(
+                    symbol=sym,
+                    side=side,
+                    quantity=qty,
+                    price=px,
+                    order_type=order_type,
+                    product=product,
+                    idempotency_key=f"TG-LIVE-{alert_id}-{uuid.uuid4().hex[:8]}",
+                )
+                conf = confirm_order_intent(intent.order_id, intent.preview_hash)
+                return execute_order_intent(conf.order_id)
+
+            exec_res = await asyncio.to_thread(_run_live_oms)
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception as e_suppressed:
@@ -3289,6 +3890,7 @@ def format_telegram_push_payload(
     alert_id: Optional[str] = None,
     is_update: Optional[bool] = None,
     reply_markup: Optional[dict[str, Any]] = None,
+    symbol: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Construct the canonical Telegram sendMessage payload.
@@ -3321,9 +3923,21 @@ def format_telegram_push_payload(
     fno_idx_env_id = os.environ.get("TELEGRAM_FNO_INDEX_CHAT_ID", "-1004380788314").strip()
     free_idx_env_id = os.environ.get("TELEGRAM_FREE_INDEX_CHAT_ID", "-1004298387260").strip()
     if target_chat_id and str(target_chat_id) in (fno_idx_env_id, free_idx_env_id):
+        from engine.alert_preferences import is_fno_index_channel_allowed
+
+        if symbol and not is_fno_index_channel_allowed(symbol):
+            return {}
+        # Check ONLY header/contract lines (top 3 non-empty lines) with HTML stripped,
+        # never body bias prose (so a valid NIFTY alert mentioning NIFTYIT leadership passes).
+        _hdr_lines = [
+            re.sub(r"<[^>]+>", " ", ln).strip()
+            for ln in str(message or "").splitlines()
+            if ln.strip()
+        ][:3]
+        header_text = "\n".join(_hdr_lines)
         m_blocked = re.search(
             r"\b(FINNIFTY|BANKEX|NIFTYNXT50|CNXIT|NIFTYIT|NIFTYAUTO|NIFTYPHARMA|NIFTYMETAL|NIFTYENERGY)\b",
-            message,
+            header_text,
             re.IGNORECASE,
         )
         if m_blocked:
@@ -3396,20 +4010,47 @@ def format_telegram_push_payload(
 
     # Audio / Tone Differentiator:
     # Silent (disable_notification=True): TRAIL RATCHET, PRECURSOR RADAR, EOD, morning brief
-    # Audible (disable_notification=False): NEW CALL, TARGET 1/2/FINAL, STOP LOSS EXIT, INVALIDATED
+    # Audible (disable_notification=False): NEW CALL (non-precursor), TARGET 1/2/FINAL, STOP LOSS EXIT, INVALIDATED
     if disable_notification is None:
-        msg_upper = message.upper()
-        if (
-            "TRAIL_RATCHET" in msg_upper
-            or "TRAILING STOP RATCHET" in msg_upper
-            or "PRECURSOR RADAR" in msg_upper
-            or "MORNING BRIEF" in msg_upper
-            or "EOD REPORT" in msg_upper
-            or "[SILENT]" in msg_upper
-        ):
-            disable_notification = True
-        else:
-            disable_notification = False
+        header_lines = [ln.strip().upper() for ln in message.splitlines() if ln.strip()][:3]
+        header_upper = "\n".join(header_lines) if header_lines else message.upper()
+        _is_always_quiet = any(
+            q in header_upper
+            for q in (
+                "PRECURSOR RADAR",
+                "EARLY WARNING",
+                "ADVANCE CALL",
+                "WATCH ONLY",
+                "MORNING BRIEF",
+                "EOD REPORT",
+                "POST-MARKET EOD WATCHLIST",
+                "EOD WATCHLIST",
+                "[SILENT]",
+            )
+        )
+        _is_high_urgency = any(
+            u in header_upper
+            for u in (
+                "TARGET 1 HIT",
+                "TARGET 2 HIT",
+                "T1 HIT",
+                "T2 HIT",
+                "FINAL TARGET HIT",
+                "SL HIT",
+                "INVALIDATED",
+            )
+        ) or ("NEW CALL" in header_upper and not _is_always_quiet)
+        _is_quiet_card = _is_always_quiet or any(
+            q in header_upper
+            for q in (
+                "TRAIL_RATCHET",
+                "TRAILING STOP RATCHET",
+                "RISK_COMPRESSED",
+                "RISK COMPRESSED",
+                "BREAKEVEN_LOCKED",
+            )
+        )
+        disable_notification = bool(_is_quiet_card and not _is_high_urgency)
 
     if disable_notification:
         payload["disable_notification"] = True
@@ -3434,6 +4075,7 @@ def send_push(
     is_update: Optional[bool] = None,
     reply_markup: Optional[dict[str, Any]] = None,
     wait: bool = False,
+    symbol: Optional[str] = None,
 ) -> Optional[bool]:
     """
     Send a push notification to the configured Telegram chat, group, or channel.
@@ -3485,6 +4127,14 @@ def send_push(
             )
 
     now = time.time()
+    if symbol and not is_update_flag:
+        snoozed, rem_mins = is_symbol_snoozed(symbol)
+        if snoozed:
+            logger.info(
+                f"[TelegramPush] Suppressed new alert push for snoozed symbol {symbol} ({rem_mins}m left)"
+            )
+            return False if wait else None
+
     if not bypass_dedup:
         normalized = _normalize_push_message(message)
         digest = hashlib.sha256(f"{target_chat_id}:{normalized}".encode("utf-8")).hexdigest()
@@ -3556,6 +4206,7 @@ def send_push(
         reply_to_message_id=reply_to_message_id,
         disable_notification=disable_notification,
         signal_id=signal_id,
+        symbol=symbol,
         message_thread_id=message_thread_id,
         parse_mode=parse_mode,
         alert_id=alert_id,
@@ -3596,7 +4247,7 @@ def send_push(
                                 overwrite=not bool(is_update_flag),
                                 text=message if not bool(is_update_flag) else None,
                             )
-                        if is_update_flag:
+                        if is_update_flag and not _is_immutable_alerts_enabled():
                             # Scan ONLY the alert's header lines so footer Playbook/Original Plan
                             # text (e.g. "Book 50% at Target 1") never falsely promotes the root call.
                             head_upper = "\n".join((message or "").splitlines()[:3]).upper()
@@ -3703,6 +4354,11 @@ def send_push(
                 logger.debug("[TelegramPush] Non-JSON error response from Telegram: %s", e_json)
 
             # Respect Telegram 429 Retry-After backoff without triggering barebones flood spam
+            if resp.status_code in (401, 403):
+                logger.warning(
+                    f"[TelegramPush] Telegram auth/permission error (HTTP {resp.status_code}) for chat {target_chat_id}; aborting retries."
+                )
+                return False
             if resp.status_code == 429:
                 retry_after = float((err_data.get("parameters") or {}).get("retry_after", 5) or 5)
                 capped_wait = max(1.0, min(retry_after, 15.0))
@@ -3843,7 +4499,11 @@ def send_push(
 
     fut = _get_push_executor().submit(_send)
     if wait:
-        return bool(fut.result(timeout=25.0))
+        try:
+            return bool(fut.result(timeout=25.0))
+        except Exception as exc_wait:
+            logger.warning(f"[TelegramPush] Push timed out/failed waiting for delivery: {exc_wait}")
+            return False
     return None
 
 
@@ -3962,10 +4622,13 @@ def send_blast_push(
     chat_id: Optional[str] = None,
 ) -> bool:
     """
+    [DEPRECATED direct shadow helper] Prefer routing via auto_alert_engine.record_alert().
     Send an actionable Blast alert notification to Telegram.
-    If conviction_score is not provided, computes a live score automatically.
-    Routes to TELEGRAM_FNO_CHAT_ID or TELEGRAM_CHANNEL_ID if configured.
     """
+    logger.warning(
+        f"[TelegramBot] Deprecated direct shadow push send_blast_push invoked for {underlying}; "
+        "route production blasts via auto_alert_engine.record_alert()."
+    )
     try:
         # Compute live conviction score if not provided
         if conviction_score is None:
@@ -4003,7 +4666,11 @@ def format_precursor_alert(candidate_dict: dict) -> str:
 
 
 def send_precursor_push(candidate_dict: dict) -> bool:
-    """Send an actionable Precursor Radar alert notification to Telegram."""
+    """[DEPRECATED direct shadow helper] Send an actionable Precursor Radar alert notification."""
+    logger.warning(
+        "[TelegramBot] Deprecated direct shadow push send_precursor_push invoked; "
+        "prefer auto_alert_engine.record_alert()."
+    )
     try:
         from engine.alert_preferences import alert_preferences, classify_alert_segment
 
@@ -4023,7 +4690,11 @@ def format_asymmetric_alert(opp_dict: dict) -> str:
 
 
 def send_asymmetric_push(opp_dict: dict) -> bool:
-    """Send an actionable Asymmetric Opportunity alert notification to Telegram."""
+    """[DEPRECATED direct shadow helper] Send an actionable Asymmetric Opportunity alert notification."""
+    logger.warning(
+        "[TelegramBot] Deprecated direct shadow push send_asymmetric_push invoked; "
+        "prefer auto_alert_engine.record_alert()."
+    )
     try:
         from engine.alert_preferences import alert_preferences, classify_alert_segment
 
@@ -4108,6 +4779,9 @@ def run_bot() -> None:
     app.add_handler(CommandHandler("quantradar", _track_command(cmd_quantradar)))
     app.add_handler(CommandHandler("armed", _track_command(cmd_quantradar)))
     app.add_handler(CommandHandler("readiness", _track_command(cmd_readiness)))
+    app.add_handler(CommandHandler("desk", _track_command(cmd_desk)))
+    app.add_handler(CommandHandler("pulse", _track_command(cmd_desk)))
+    app.add_handler(CommandHandler("snooze", _track_command(cmd_snooze)))
     app.add_handler(CommandHandler("flows", _track_command(cmd_flows)))
     app.add_handler(CommandHandler("earnings", _track_command(cmd_earnings)))
     app.add_handler(CommandHandler("events", _track_command(cmd_events)))
@@ -4171,6 +4845,35 @@ def run_bot() -> None:
     async def _run() -> None:
         async with app:
             await app.start()
+            try:
+                from telegram import BotCommand
+
+                await app.bot.set_my_commands(
+                    [
+                        BotCommand("desk", "Unified desk pulse (mode, token, P&L, VIX, radar)"),
+                        BotCommand("quote", "Live quote for stock, index, F&O or commodity"),
+                        BotCommand("conviction", "12-factor conviction score & trade plan"),
+                        BotCommand("alerts", "Active autonomous & manual alerts"),
+                        BotCommand("scan", "Scan liquid universe for breakouts"),
+                        BotCommand("precursors", "Pre-ignition coiling setups"),
+                        BotCommand("dryup", "Pre-inflection volume dry-up radar"),
+                        BotCommand("squeeze", "TTM squeeze coiling F&O radar"),
+                        BotCommand("asymmetric", "1:3+ R:R asymmetric radar"),
+                        BotCommand("strikes", "Pre-market index strike radar"),
+                        BotCommand("orb", "Opening range breakout radar"),
+                        BotCommand("quantradar", "Staged WATCH/ARMED/TRIGGERED radar"),
+                        BotCommand("flows", "FII/DII institutional flows"),
+                        BotCommand("macro", "Global macro dashboard"),
+                        BotCommand("eod", "Post-market EOD report + Excel workbook"),
+                        BotCommand("pnl", "Portfolio P&L snapshot"),
+                        BotCommand("snooze", "Mute new alerts for a symbol temporarily"),
+                        BotCommand("readiness", "Operational readiness & live gates"),
+                        BotCommand("flatten", "Emergency flatten all positions"),
+                        BotCommand("help", "Command reference"),
+                    ]
+                )
+            except Exception as e_cmd:
+                logger.debug(f"[TelegramBot] set_my_commands non-fatal error: {e_cmd}")
             await app.updater.start_polling()
             logger.info("Telegram bot polling started successfully.")
             # Keep running until cancelled or process exit
@@ -4217,6 +4920,16 @@ def run_bot_background() -> threading.Thread:
 
 
 # ── CLI entry point ──────────────────────────────────────────
+
+
+def _is_immutable_alerts_enabled() -> bool:
+    """Return True when original/prior Telegram alerts are immutable (append-only threaded replies)."""
+    return os.environ.get("TELEGRAM_IMMUTABLE_MESSAGES", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def edit_message_text(
@@ -4290,7 +5003,16 @@ def update_root_signal_status(
     """
     Locates the recorded root alert message in Telegram for a signal/alert and
     updates its status badge in-place via edit_message_text.
+
+    Disabled by default when TELEGRAM_IMMUTABLE_MESSAGES=1 (append-only audit ledger).
     """
+    if _is_immutable_alerts_enabled():
+        logger.debug(
+            "[TelegramImmutable] Refusing in-place badge edit for %s (%s); original alerts are immutable.",
+            signal_id or alert_id,
+            status_badge,
+        )
+        return False
     cand = (signal_id or alert_id or "").strip()
     if not cand:
         return False

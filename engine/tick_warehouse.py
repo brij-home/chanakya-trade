@@ -40,6 +40,7 @@ Institutional invariants:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -62,6 +63,7 @@ DEFAULT_WAREHOUSE_DIR = Path("data/warehouse")
 
 # Segment count per symbol/date that triggers opportunistic compaction.
 _SEGMENT_COMPACT_THRESHOLD = 8
+_OPTION_CHAIN_COMPACT_THRESHOLD = 8
 
 # ── Cross-process lock (shared primitive) ────────────────────────────────────
 from engine.file_lock import file_lock as _file_lock  # noqa: E402  (after defaults)
@@ -186,6 +188,10 @@ class TickWarehouse:
         # O(subscribed symbols) in the hottest path of the feed.
         self._buffered_rows = 0
         self._last_flush_time = time.monotonic()
+        self._async_flush_event = threading.Event()
+        self._async_flush_stop = threading.Event()
+        self._async_flush_lock = threading.Lock()
+        self._async_flush_thread: Optional[threading.Thread] = None
 
         # Lightweight operational counters surfaced by get_storage_stats().
         self._counter_lock = threading.Lock()
@@ -293,6 +299,12 @@ class TickWarehouse:
         for attempt in range(max_retries):
             try:
                 return pq.read_table(file_path, partitioning=None, filters=filters)
+            except FileNotFoundError:
+                # Concurrent compaction absorbed and removed this part segment; caller re-snapshots merged file.
+                logger.debug(
+                    f"[engine.tick_warehouse] Part already compacted/removed before read: {file_path}"
+                )
+                return None
             except (PermissionError, OSError) as e:
                 last_error = e
                 if attempt < max_retries - 1:
@@ -325,10 +337,45 @@ class TickWarehouse:
                 best_gen, best_path = gen, p
         return best_gen, best_path
 
-    def _visible_parts(self, parts_dir: Path, merged_gen: int) -> list[Path]:
-        """Segments not covered by the merged generation watermark."""
+    @staticmethod
+    def _manifest_path(merged_path: Path) -> Path:
+        return merged_path.with_suffix(".manifest.json")
+
+    def _load_absorbed_manifest(self, merged_path: Optional[Path]) -> Optional[set[str]]:
+        """Load the exact set of part filenames absorbed into merged_path, or None if unavailable."""
+        if merged_path is None:
+            return None
+        mpath = self._manifest_path(merged_path)
+        if not mpath.exists():
+            return None
+        try:
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            items = data.get("absorbed")
+            if isinstance(items, list):
+                return {str(x) for x in items}
+        except Exception as exc:
+            logger.debug(
+                f"[engine.tick_warehouse] Could not read compaction manifest {mpath.name}: {exc}"
+            )
+        return None
+
+    def _visible_parts(
+        self,
+        parts_dir: Path,
+        merged_gen: int,
+        merged_path: Optional[Path] = None,
+    ) -> list[Path]:
+        """Segments not yet absorbed by merged_path (manifest-backed when present, watermark fallback)."""
         if not parts_dir.exists():
             return []
+        if merged_path is None and merged_gen > 0:
+            _, merged_path = self._latest_merged(parts_dir)
+        absorbed = self._load_absorbed_manifest(merged_path)
+        if absorbed is not None:
+            return sorted(
+                (p for p in parts_dir.glob("part-*.parquet") if p.name not in absorbed),
+                key=self._parse_seq,
+            )
         return sorted(
             (p for p in parts_dir.glob("part-*.parquet") if self._parse_seq(p) > merged_gen),
             key=self._parse_seq,
@@ -381,6 +428,94 @@ class TickWarehouse:
                 should_flush = True
         if should_flush:
             self.flush()
+
+    def _ensure_async_flusher_running(self) -> None:
+        with self._async_flush_lock:
+            if self._async_flush_thread is not None and self._async_flush_thread.is_alive():
+                return
+            self._async_flush_stop.clear()
+            self._async_flush_thread = threading.Thread(
+                target=self._run_async_flush_loop,
+                daemon=True,
+                name="TickWarehouseAsyncFlusher",
+            )
+            self._async_flush_thread.start()
+
+    def _run_async_flush_loop(self) -> None:
+        while not self._async_flush_stop.is_set():
+            self._async_flush_event.wait(timeout=2.0)
+            self._async_flush_event.clear()
+            if self._async_flush_stop.is_set():
+                break
+            try:
+                with self._buffer_lock:
+                    rows_pending = self._buffered_rows
+                    age_s = time.monotonic() - self._last_flush_time
+                if rows_pending >= self.auto_flush_threshold or (rows_pending > 0 and age_s >= 5.0):
+                    self.flush()
+            except Exception as exc:
+                logger.debug(f"[engine.tick_warehouse] Async flush error: {exc}")
+
+    def stop_async_flusher(self, timeout: float = 1.5, flush_remaining: bool = True) -> None:
+        self._async_flush_stop.set()
+        self._async_flush_event.set()
+        t = self._async_flush_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        self._async_flush_thread = None
+        if flush_remaining:
+            try:
+                self.flush()
+            except Exception as exc:
+                logger.debug(f"[engine.tick_warehouse] Final flush error: {exc}")
+
+    def record_tick_async(
+        self,
+        symbol: str,
+        ltp: float,
+        bid: float = 0.0,
+        ask: float = 0.0,
+        bid_qty: int = 0,
+        ask_qty: int = 0,
+        volume: int = 0,
+        oi: int = 0,
+        iv: Optional[float] = None,
+        delta: Optional[float] = None,
+        gamma: Optional[float] = None,
+        theta: Optional[float] = None,
+        vega: Optional[float] = None,
+        flag: str = "QUOTE",
+        timestamp_ms: Optional[int] = None,
+    ) -> None:
+        """Non-blocking variant for WebSocket threads: buffers tick in RAM and wakes background flusher."""
+        ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
+        clean_sym = symbol.upper().strip()
+        tick = TickRecord(
+            timestamp=ts,
+            symbol=clean_sym,
+            ltp=ltp,
+            bid=bid,
+            ask=ask,
+            bid_qty=bid_qty,
+            ask_qty=ask_qty,
+            volume=volume,
+            oi=oi,
+            iv=iv,
+            delta=delta,
+            gamma=gamma,
+            theta=theta,
+            vega=vega,
+            flag=flag,
+        )
+        should_signal = False
+        with self._buffer_lock:
+            self._buffers.setdefault(clean_sym, []).append(tick)
+            self._buffered_rows += 1
+            if self._buffered_rows >= self.auto_flush_threshold:
+                should_signal = True
+        self._ensure_async_flusher_running()
+        if should_signal:
+            self._async_flush_event.set()
 
     def record_ticks_batch(self, ticks: Sequence[TickRecord]) -> None:
         """Buffers a batch of pre-constructed tick records."""
@@ -490,11 +625,26 @@ class TickWarehouse:
                 for symbol_dir in sorted(parts_root.iterdir()):
                     if not symbol_dir.is_dir():
                         continue
-                    if self._count_parts(symbol_dir.name, d_str) < 2:
+                    merged_gen, merged_path = self._latest_merged(symbol_dir)
+                    vis_cnt = len(self._visible_parts(symbol_dir, merged_gen))
+                    if vis_cnt < 2 and not (merged_path is not None and vis_cnt >= 1):
                         continue
                     total += self._compact_symbol(symbol_dir.name, d_str, lock_timeout_s=0.5)
             total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=2)
             return total
+
+    def compact_all_partitions(self) -> int:
+        """Compact pending segments across every non-expired date partition on disk."""
+        total = 0
+        stats = self.get_storage_stats()
+        partitions = stats.get("date_partitions") or []
+        for part_name in sorted(partitions):
+            d_part = str(part_name).replace("date=", "").strip()
+            if d_part:
+                total += self.compact_all_symbols(date_str=d_part)
+        if not partitions:
+            total += self.compact_all_symbols()
+        return total
 
     def compact_increments(
         self, symbol: Optional[str] = None, date_str: Optional[str] = None
@@ -546,7 +696,7 @@ class TickWarehouse:
                 return 0
 
             merged_gen, merged_path = self._latest_merged(parts_dir)
-            parts = self._visible_parts(parts_dir, merged_gen)
+            parts = self._visible_parts(parts_dir, merged_gen, merged_path=merged_path)
             if not parts and merged_path is None:
                 return 0
 
@@ -589,8 +739,27 @@ class TickWarehouse:
             if not absorbed:
                 return 0
 
+            new_gen = max(merged_gen, *(self._parse_seq(p) for p in absorbed))
             out_path = parts_dir / f"merged-{new_gen:020d}.parquet"
             combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+            prior_absorbed = self._load_absorbed_manifest(merged_path) or set()
+            all_absorbed = sorted(prior_absorbed | {p.name for p in absorbed})
+            m_out = self._manifest_path(out_path)
+            m_tmp = m_out.with_name(f"{m_out.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            try:
+                m_tmp.write_text(
+                    json.dumps({"merged_gen": new_gen, "absorbed": all_absorbed}),
+                    encoding="utf-8",
+                )
+                os.replace(m_tmp, m_out)
+            finally:
+                if m_tmp.exists():
+                    try:
+                        m_tmp.unlink(missing_ok=True)
+                    except OSError as exc_m_tmp:
+                        logger.debug(
+                            f"[engine.tick_warehouse] Manifest temp cleanup skipped: {exc_m_tmp}"
+                        )
             self._write_table_atomic(combined, out_path)
 
             removed = 0
@@ -605,8 +774,12 @@ class TickWarehouse:
                     )
             self._bump("compaction_runs")
             self._bump("segments_compacted", removed)
+            self._storage_stats_cache = None
+            self._today_part_ttl_cache = None
+            self._partition_stats_cache = {}
             if merged_path is not None and merged_path != out_path:
                 try:
+                    self._manifest_path(merged_path).unlink(missing_ok=True)
                     merged_path.unlink(missing_ok=True)
                 except OSError as e_unlink:
                     logger.warning(
@@ -650,21 +823,30 @@ class TickWarehouse:
             if base_table is not None:
                 tables.append(base_table)
 
-        # Newest merged generation.
-        if merged_path is not None:
-            merged_table = self._read_parquet_with_retry(merged_path, filters=pq_filters)
-            if merged_table is not None:
-                tables.append(merged_table)
+        # Newest merged generation + unabsorbed segments (retry once if concurrent compaction removes a part).
+        for _snap_try in range(2):
+            snap_tables: list[pa.Table] = []
+            merged_gen, merged_path = self._latest_merged(parts_dir)
+            if merged_path is not None:
+                merged_table = self._read_parquet_with_retry(merged_path, filters=pq_filters)
+                if merged_table is not None:
+                    snap_tables.append(merged_table)
 
-        # Segments newer than the merged watermark.
-        for part in self._visible_parts(parts_dir, merged_gen):
-            part_table = self._read_parquet_with_retry(part, filters=pq_filters)
-            if part_table is None:
-                logger.warning(
-                    f"[engine.tick_warehouse] Segment {part.name} unreadable during query"
-                )
-                continue
-            tables.append(part_table)
+            vanished_compacted = False
+            for part in self._visible_parts(parts_dir, merged_gen, merged_path=merged_path):
+                part_table = self._read_parquet_with_retry(part, filters=pq_filters)
+                if part_table is None:
+                    if not part.exists() and _snap_try == 0:
+                        vanished_compacted = True
+                        break
+                    logger.warning(
+                        f"[engine.tick_warehouse] Segment {part.name} unreadable during query"
+                    )
+                    continue
+                snap_tables.append(part_table)
+            if not vanished_compacted:
+                tables.extend(snap_tables)
+                break
 
         if not tables:
             empty_table = pa.Table.from_batches([], schema=TICK_SCHEMA)
@@ -834,6 +1016,19 @@ class TickWarehouse:
         table = pa.Table.from_pylist(rows, schema=OPTION_CHAIN_SCHEMA)
         self._write_table_atomic(table, target)
         self._bump("segments_written")
+        try:
+            merged_gen, _ = self._latest_merged(parts_dir)
+            if len(self._visible_parts(parts_dir, merged_gen)) >= _OPTION_CHAIN_COMPACT_THRESHOLD:
+                self._compact_parts_dir(
+                    parts_dir,
+                    lock_timeout_s=0.25,
+                    label=f"option_chain:{clean_und}",
+                    schema=OPTION_CHAIN_SCHEMA,
+                )
+        except Exception as e_oc_compact:
+            logger.debug(
+                f"[engine.tick_warehouse] Opportunistic option-chain compaction skipped for {clean_und}: {e_oc_compact}"
+            )
         return len(rows)
 
     def _compact_option_chains_unlocked(
@@ -911,17 +1106,28 @@ class TickWarehouse:
 
         schema_names = set(OPTION_CHAIN_SCHEMA.names)
         tables: list[pa.Table] = []
-        merged_gen, merged_path = self._latest_merged(parts_dir)
-        sources = ([merged_path] if merged_path is not None else []) + self._visible_parts(
-            parts_dir, merged_gen
-        )
-        for src_path in sources:
-            tbl = self._read_parquet_with_retry(src_path, filters=pq_filters)
-            if tbl is not None and tbl.num_rows > 0:
-                extra = [c for c in tbl.column_names if c not in schema_names]
-                if extra:
-                    tbl = tbl.drop(extra)
-                tables.append(tbl.cast(OPTION_CHAIN_SCHEMA))
+        for _snap_try in range(2):
+            snap_tables: list[pa.Table] = []
+            merged_gen, merged_path = self._latest_merged(parts_dir)
+            sources = ([merged_path] if merged_path is not None else []) + self._visible_parts(
+                parts_dir, merged_gen, merged_path=merged_path
+            )
+            vanished_compacted = False
+            for src_path in sources:
+                tbl = self._read_parquet_with_retry(src_path, filters=pq_filters)
+                if tbl is None:
+                    if merged_path != src_path and not src_path.exists() and _snap_try == 0:
+                        vanished_compacted = True
+                        break
+                    continue
+                if tbl.num_rows > 0:
+                    extra = [c for c in tbl.column_names if c not in schema_names]
+                    if extra:
+                        tbl = tbl.drop(extra)
+                    snap_tables.append(tbl.cast(OPTION_CHAIN_SCHEMA))
+            if not vanished_compacted:
+                tables = snap_tables
+                break
 
         if not tables:
             return pa.Table.from_batches([], schema=OPTION_CHAIN_SCHEMA).to_pandas()
@@ -974,31 +1180,80 @@ class TickWarehouse:
         file_count = 0
         partitions: list[str] = []
         segments = 0
+        part_cache: dict[str, tuple[int, int, int, int]] = getattr(
+            self, "_partition_stats_cache", {}
+        )
+        if not isinstance(part_cache, dict):
+            part_cache = {}
+        from config.constants import IST
+        from datetime import datetime as _dt
+
+        today_part = f"date={_dt.now(IST).strftime('%Y%m%d')}"
 
         if self.base_dir.exists():
-            stack: list[str] = []
             try:
                 with os.scandir(self.base_dir) as top_it:
-                    for entry in top_it:
-                        if entry.is_dir(follow_symlinks=False) and entry.name.startswith("date="):
-                            partitions.append(entry.name)
-                            stack.append(entry.path)
-                while stack:
-                    cur_dir = stack.pop()
-                    with os.scandir(cur_dir) as it:
-                        for entry in it:
-                            if entry.is_dir(follow_symlinks=False):
-                                stack.append(entry.path)
-                            elif entry.name.endswith(".parquet"):
-                                file_count += 1
-                                try:
-                                    total_bytes += entry.stat(follow_symlinks=False).st_size
-                                except OSError as e_stat:
-                                    logger.debug(
-                                        f"[engine.tick_warehouse] Stat skipped for {entry.name}: {e_stat}"
-                                    )
-                                if entry.name.startswith(("part-", "merged-")):
-                                    segments += 1
+                    top_entries = [
+                        e
+                        for e in top_it
+                        if e.is_dir(follow_symlinks=False) and e.name.startswith("date=")
+                    ]
+                for entry in top_entries:
+                    partitions.append(entry.name)
+                    try:
+                        dir_mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+                    except OSError:
+                        dir_mtime_ns = 0
+                    cached_part = part_cache.get(entry.name)
+                    if (
+                        max_cache_sec > 0
+                        and cached_part is not None
+                        and cached_part[0] == dir_mtime_ns
+                        and dir_mtime_ns > 0
+                    ):
+                        total_bytes += cached_part[1]
+                        file_count += cached_part[2]
+                        segments += cached_part[3]
+                        continue
+                    # Fast 30s TTL even if today_part mtime changes during burst flushes
+                    if entry.name == today_part and max_cache_sec > 0:
+                        today_cached = getattr(self, "_today_part_ttl_cache", None)
+                        if today_cached and (now_mono - today_cached[0]) <= min(
+                            30.0, max_cache_sec
+                        ):
+                            total_bytes += today_cached[1]
+                            file_count += today_cached[2]
+                            segments += today_cached[3]
+                            continue
+
+                    p_bytes = 0
+                    p_files = 0
+                    p_segs = 0
+                    stack = [entry.path]
+                    while stack:
+                        cur_dir = stack.pop()
+                        with os.scandir(cur_dir) as it:
+                            for sub in it:
+                                if sub.is_dir(follow_symlinks=False):
+                                    stack.append(sub.path)
+                                elif sub.name.endswith(".parquet"):
+                                    p_files += 1
+                                    try:
+                                        p_bytes += sub.stat(follow_symlinks=False).st_size
+                                    except OSError as e_stat:
+                                        logger.debug(
+                                            f"[engine.tick_warehouse] Stat skipped for {sub.name}: {e_stat}"
+                                        )
+                                    if sub.name.startswith(("part-", "merged-")):
+                                        p_segs += 1
+                    total_bytes += p_bytes
+                    file_count += p_files
+                    segments += p_segs
+                    if entry.name == today_part:
+                        self._today_part_ttl_cache = (time.monotonic(), p_bytes, p_files, p_segs)
+                    elif dir_mtime_ns > 0:
+                        part_cache[entry.name] = (dir_mtime_ns, p_bytes, p_files, p_segs)
+                self._partition_stats_cache = part_cache
             except OSError as e_walk:
                 logger.debug(f"[engine.tick_warehouse] Stats walk error: {e_walk}")
 

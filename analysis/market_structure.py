@@ -45,6 +45,8 @@ class SwingPoint:
     type: str  # "HIGH" | "LOW"
     classification: str = ""  # "HH" | "LH" | "HL" | "LL"
     confirmed_at_idx: int = 0
+    occurred_date: str = ""
+    known_at_date: str = ""
 
 
 @dataclass
@@ -78,6 +80,9 @@ class FairValueGap:
     formed_date: str
     filled: bool = False
     formed_idx: int = 0
+    confirmed_idx: int = 0
+    occurred_date: str = ""
+    known_at_date: str = ""
     ce_midpoint: float = 0.0
     ce_tapped: bool = False
     state: str = "OPEN"  # "OPEN" | "CE_TAPPED" | "MITIGATED" | "INVERTED"
@@ -436,8 +441,17 @@ def find_swing_points(df: pd.DataFrame, window: int = 3) -> list[SwingPoint]:
                 is_high = False
                 break
         if is_high:
+            conf_idx = i + window
             swings.append(
-                SwingPoint(index=i, date=str(dates[i]), price=float(highs[i]), type="HIGH")
+                SwingPoint(
+                    index=i,
+                    date=str(dates[i]),
+                    price=float(highs[i]),
+                    type="HIGH",
+                    confirmed_at_idx=conf_idx,
+                    occurred_date=str(dates[i]),
+                    known_at_date=str(dates[conf_idx]),
+                )
             )
 
         # Swing Low
@@ -447,7 +461,18 @@ def find_swing_points(df: pd.DataFrame, window: int = 3) -> list[SwingPoint]:
                 is_low = False
                 break
         if is_low:
-            swings.append(SwingPoint(index=i, date=str(dates[i]), price=float(lows[i]), type="LOW"))
+            conf_idx = i + window
+            swings.append(
+                SwingPoint(
+                    index=i,
+                    date=str(dates[i]),
+                    price=float(lows[i]),
+                    type="LOW",
+                    confirmed_at_idx=conf_idx,
+                    occurred_date=str(dates[i]),
+                    known_at_date=str(dates[conf_idx]),
+                )
+            )
 
     # Sort chronologically by bar index
     swings.sort(key=lambda s: s.index)
@@ -520,8 +545,13 @@ def _scan_raw_order_blocks(
     highs = df["high"].values
     lows = df["low"].values
     closes = df["close"].values
-    vols = df["volume"].values if "volume" in df.columns else np.ones(len(df))
-    avg_vol = np.mean(vols[-20:]) if len(vols) >= 20 else np.mean(vols)
+    has_volume = "volume" in df.columns
+    vols = df["volume"].values if has_volume else np.zeros(len(df), dtype=float)
+    avg_vol = (
+        float(np.mean(vols[-20:]))
+        if has_volume and len(vols) >= 20
+        else (float(np.mean(vols)) if has_volume else 0.0)
+    )
     dates = df["date"].astype(str).values if "date" in df.columns else [str(i) for i in df.index]
 
     demand_obs: list[OrderBlock] = []
@@ -538,7 +568,7 @@ def _scan_raw_order_blocks(
         prior_lows = [s.price for s in (swings or []) if s.type == "LOW" and s.index + 3 < i]
         local_low = float(np.min(lows[max(0, i - 5) : i]))
         local_high = float(np.max(highs[max(0, i - 5) : i]))
-        vol_ratio = float(vols[i] / avg_vol) if avg_vol > 0 else 1.0
+        vol_ratio = float(vols[i] / avg_vol) if (has_volume and avg_vol > 0) else 0.0
 
         # Bullish Displacement: Last down candle before strong upward move
         up_displacement = (closes[i + 1] > highs[i]) and (bodies[i + 1] > avg_body * 1.3)
@@ -888,6 +918,9 @@ def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
                     formed_date=str(dates[i + 1]),
                     filled=filled,
                     formed_idx=i + 1,
+                    confirmed_idx=i + 2,
+                    occurred_date=str(dates[i + 1]),
+                    known_at_date=str(dates[i + 2]),
                     ce_midpoint=ce_mid,
                     ce_tapped=ce_tapped,
                     state=state,
@@ -919,6 +952,9 @@ def detect_fair_value_gaps(df: pd.DataFrame) -> list[FairValueGap]:
                     formed_date=str(dates[i + 1]),
                     filled=filled,
                     formed_idx=i + 1,
+                    confirmed_idx=i + 2,
+                    occurred_date=str(dates[i + 1]),
+                    known_at_date=str(dates[i + 2]),
                     ce_midpoint=ce_mid,
                     ce_tapped=ce_tapped,
                     state=state,

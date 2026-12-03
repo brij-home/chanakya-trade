@@ -234,7 +234,10 @@ from web.schemas import (
 
 
 class FyersTechnicalScreenerRequest(BaseModel):
-    screener: str = Field(default="cs004", description="Technical screener identifier, e.g. cs004")
+    screener: str = Field(
+        default="macd_crossed_above_signal_line",
+        description="Technical screener_id, e.g. macd_crossed_above_signal_line, golden_crossover_end_of_day",
+    )
 
 
 class FyersCandlestickScreenerRequest(BaseModel):
@@ -733,7 +736,7 @@ async def skill_history(req: HistoryRequest):
 
 
 @router.post("/payoff")
-async def skill_payoff(req: PayoffSimRequest):
+def skill_payoff(req: PayoffSimRequest):
     """
     Compute multi-leg strategy payoff curve at expiry and T+target_dte,
     along with Max Profit, Max Loss, Breakeven points, and aggregate Greeks.
@@ -914,7 +917,7 @@ async def skill_fyers_technical_screener(req: Optional[FyersTechnicalScreenerReq
         import asyncio
 
         brk = get_data_broker()
-        screener_code = req.screener if req else "cs004"
+        screener_code = req.screener if req else "macd_crossed_above_signal_line"
         if brk and hasattr(brk, "get_screener_technical"):
             data = await asyncio.to_thread(brk.get_screener_technical, screener_code)
             return _ok(data)
@@ -1040,7 +1043,7 @@ async def skill_flows():
 
 
 @router.post("/earnings")
-async def skill_earnings(req: EarningsRequest):
+def skill_earnings(req: EarningsRequest):
     """Upcoming earnings calendar, optionally filtered by symbol list."""
     try:
         from market.earnings import get_earnings_calendar
@@ -1433,7 +1436,7 @@ async def skill_analyze_stream(symbol: str, exchange: str = "NSE", force: bool =
 
 
 @router.post("/analyze/hint")
-async def skill_analyze_hint(req: HintRequest):
+def skill_analyze_hint(req: HintRequest):
     """
     Inject user context into a running analysis (#113).
 
@@ -1677,7 +1680,7 @@ class ChatResetRequest(BaseModel):
 
 
 @router.post("/chat/reset")
-async def skill_chat_reset(req: ChatResetRequest):
+def skill_chat_reset(req: ChatResetRequest):
     """Clear conversation history for a session (start fresh)."""
     _chat_sessions.delete(req.session_id)
     return {"status": "ok", "data": {"session_id": req.session_id, "cleared": True}}
@@ -1687,7 +1690,7 @@ async def skill_chat_reset(req: ChatResetRequest):
 
 
 @router.post("/alerts/add")
-async def skill_alerts_add(req: AlertAddRequest):
+def skill_alerts_add(req: AlertAddRequest):
     """
     Create a price, technical, or conditional alert.
 
@@ -1781,7 +1784,7 @@ async def skill_alerts_add(req: AlertAddRequest):
 
 
 @router.post("/alerts/list")
-async def skill_alerts_list():
+def skill_alerts_list():
     """List all active (not yet triggered) alerts."""
     try:
         from engine.alerts import alert_manager
@@ -1879,7 +1882,7 @@ async def skill_auto_alerts_list(req: Optional[AutoAlertsListRequest] = None):
 
 @router.get("/alerts/preferences")
 @router.get("/alerts/auto/preferences")
-async def skill_alert_preferences_get():
+def skill_alert_preferences_get():
     """Get active alert routing and segment subscription matrix."""
     try:
         from engine.alert_preferences import alert_preferences
@@ -1891,7 +1894,7 @@ async def skill_alert_preferences_get():
 
 @router.post("/alerts/preferences")
 @router.post("/alerts/auto/preferences")
-async def skill_alert_preferences_post(req: Optional[AlertPreferencesUpdateRequest] = None):
+def skill_alert_preferences_post(req: Optional[AlertPreferencesUpdateRequest] = None):
     """Update alert routing and segment subscription matrix. Emits SSE broadcast."""
     try:
         from engine.alert_preferences import alert_preferences
@@ -2028,7 +2031,7 @@ async def skill_auto_alerts_scan_fno_swing(req: Optional[dict[str, Any]] = None)
 
 
 @router.post("/alerts/auto/cleanup")
-async def skill_auto_alerts_cleanup(
+def skill_auto_alerts_cleanup(
     req: Optional[Union[AutoAlertCleanupRequest, dict[str, Any]]] = None,
 ):
     """Prune archived records older than max_age_days and reap expired contracts."""
@@ -2058,7 +2061,7 @@ async def skill_auto_alerts_cleanup(
 
 
 @router.post("/alerts/auto/cleanup_expired")
-async def skill_auto_alerts_cleanup_expired(req: Optional[dict] = None):
+def skill_auto_alerts_cleanup_expired(req: Optional[dict] = None):
     """Reap and archive (or permanently purge) all expired derivative contracts."""
     try:
         from engine.auto_alert_engine import auto_alert_engine
@@ -2084,7 +2087,7 @@ async def skill_auto_alerts_cleanup_expired(req: Optional[dict] = None):
 
 
 @router.post("/alerts/auto/purge_expired")
-async def skill_auto_alerts_purge_expired():
+def skill_auto_alerts_purge_expired():
     """Permanently purge all expired derivative contracts from the store."""
     try:
         from engine.auto_alert_engine import auto_alert_engine
@@ -2161,7 +2164,7 @@ async def skill_auto_alerts_clear_test():
 
 
 @router.post("/alerts/clear_test")
-async def skill_manual_alerts_clear_test():
+def skill_manual_alerts_clear_test():
     """Clear all test/simulated manual price alerts from alert manager."""
     try:
         from engine.alerts import alert_manager
@@ -2173,7 +2176,7 @@ async def skill_manual_alerts_clear_test():
 
 
 @router.post("/alerts/auto/test")
-async def skill_auto_alerts_test(req: Optional[AutoAlertTestRequest] = None):
+def skill_auto_alerts_test(req: Optional[AutoAlertTestRequest] = None):
     """
     Trigger a simulated test alert clearly tagged as [TEST].
     Can simulate a regular early-warning/ignited alert or an invalidation alert.
@@ -2198,7 +2201,7 @@ async def skill_auto_alerts_test(req: Optional[AutoAlertTestRequest] = None):
 
 
 @router.post("/alerts/auto/test_target")
-async def skill_auto_alerts_test_target(req: Optional[AutoAlertTargetTestRequest] = None):
+def skill_auto_alerts_test_target(req: Optional[AutoAlertTargetTestRequest] = None):
     """
     Trigger a simulated test target achieved or trailing stop alert clearly tagged as [TEST].
     Valid milestones: 'T1' (50% booking & breakeven trail), 'FINAL' (full profit exit vs ATR trail), 'TRAIL' (ratchet).
@@ -2221,7 +2224,7 @@ async def skill_auto_alerts_test_target(req: Optional[AutoAlertTargetTestRequest
 
 
 @router.post("/alerts/auto/check_invalidations")
-async def skill_auto_alerts_check_invalidations():
+def skill_auto_alerts_check_invalidations():
     """Check active alerts for structural or stop-loss invalidations and broadcast warnings."""
     try:
         from engine.auto_alert_engine import auto_alert_engine
@@ -2239,7 +2242,7 @@ async def skill_auto_alerts_check_invalidations():
 
 
 @router.post("/alerts/auto/check_targets")
-async def skill_auto_alerts_check_targets():
+def skill_auto_alerts_check_targets():
     """Check active alerts for target milestone progression and dynamic trailing stop updates."""
     try:
         from engine.auto_alert_engine import auto_alert_engine
@@ -2257,7 +2260,7 @@ async def skill_auto_alerts_check_targets():
 
 
 @router.post("/alerts/auto/invalidate")
-async def skill_auto_alerts_invalidate(req: AlertInvalidateRequest):
+def skill_auto_alerts_invalidate(req: AlertInvalidateRequest):
     """Manually invalidate an active alert by ID and broadcast the invalidation warning."""
     try:
         from engine.auto_alert_engine import auto_alert_engine
@@ -2330,7 +2333,7 @@ async def skill_auto_alerts_archive_all_invalidated():
 
 @router.get("/alerts/auto/post_mortems")
 @router.post("/alerts/auto/post_mortems")
-async def skill_auto_alerts_post_mortems():
+def skill_auto_alerts_post_mortems():
     """Returns retrospective forensic post-mortems and learning analytics on invalidated trade setups."""
     try:
         from engine.learning_engine import pattern_learning_engine
@@ -2345,20 +2348,22 @@ async def skill_auto_alerts_post_mortems():
 
 
 @router.post("/alerts/auto/lockouts/clear")
-async def skill_auto_alerts_clear_lockouts(req: Optional[dict[str, Any]] = None):
-    """Clears invalidation lockouts for a specific symbol or all symbols."""
+def skill_auto_alerts_clear_lockouts(req: Optional[dict[str, Any]] = None):
+    """Clears invalidation lockouts and moves degraded detectors to audited PROBATION."""
     try:
         from engine.learning_engine import pattern_learning_engine
 
         sym = (req or {}).get("symbol")
         pattern_learning_engine.clear_symbol_lockout(symbol=sym)
-        if not sym or (req or {}).get("reset_detectors"):
+        if (req or {}).get("reset_detectors") or (req or {}).get("requalify_detectors"):
             from engine.detector_circuit_breaker import detector_circuit_breaker
 
-            detector_circuit_breaker.reset_all()
+            reviewer = str((req or {}).get("reviewer") or "operator")
+            reason = str((req or {}).get("reason") or "Audited skill lockout clear")
+            detector_circuit_breaker.requalify_all(reviewer=reviewer, reason=reason)
         return {
             "status": "ok",
-            "message": f"Lockouts cleared for {sym or 'all symbols and detectors'}",
+            "message": f"Lockouts cleared for {sym or 'all symbols (detectors entered audited PROBATION)'}",
             "active_lockouts": pattern_learning_engine.get_locked_out_symbols(),
         }
     except Exception as e:
@@ -2366,18 +2371,20 @@ async def skill_auto_alerts_clear_lockouts(req: Optional[dict[str, Any]] = None)
 
 
 @router.post("/alerts/auto/circuit-breakers/reset")
-async def skill_auto_alerts_reset_circuit_breakers(req: Optional[dict[str, Any]] = None):
-    """Resets detector circuit breaker degradation for a specific alert type or all detectors."""
+def skill_auto_alerts_reset_circuit_breakers(req: Optional[dict[str, Any]] = None):
+    """Enters an audited requalification epoch in PROBATION while preserving history."""
     try:
         from engine.detector_circuit_breaker import detector_circuit_breaker
 
         atype = (req or {}).get("alert_type")
+        reviewer = str((req or {}).get("reviewer") or "operator")
+        reason = str((req or {}).get("reason") or "Audited operator requalification")
         if atype:
-            detector_circuit_breaker.reset_detector(atype)
-            msg = f"Detector circuit breaker reset for '{atype}'"
+            detector_circuit_breaker.requalify_detector(atype, reviewer=reviewer, reason=reason)
+            msg = f"Detector '{atype}' entered audited PROBATION epoch (history preserved)"
         else:
-            detector_circuit_breaker.reset_all()
-            msg = "All detector circuit breakers reset to NORMAL"
+            detector_circuit_breaker.requalify_all(reviewer=reviewer, reason=reason)
+            msg = "All detectors entered audited PROBATION epoch (history preserved)"
 
         return {
             "status": "ok",
@@ -2389,7 +2396,7 @@ async def skill_auto_alerts_reset_circuit_breakers(req: Optional[dict[str, Any]]
 
 
 @router.get("/alerts/auto/circuit-breakers/status")
-async def skill_auto_alerts_circuit_breakers_status():
+def skill_auto_alerts_circuit_breakers_status():
     """Returns current status and metrics of all detector circuit breakers."""
     try:
         from engine.detector_circuit_breaker import detector_circuit_breaker
@@ -2403,7 +2410,7 @@ async def skill_auto_alerts_circuit_breakers_status():
 
 
 @router.post("/alerts/cleanup")
-async def skill_alerts_cleanup(req: Optional[AutoAlertCleanupRequest] = None):
+def skill_alerts_cleanup(req: Optional[AutoAlertCleanupRequest] = None):
     """Prunes old triggered/invalidated manual price alerts older than max_age_days (default 3 days)."""
     try:
         from engine.alerts import alert_manager
@@ -2422,7 +2429,7 @@ async def skill_alerts_cleanup(req: Optional[AutoAlertCleanupRequest] = None):
 
 
 @router.post("/alerts/test")
-async def skill_manual_alerts_test(req: Optional[ManualAlertTestRequest] = None):
+def skill_manual_alerts_test(req: Optional[ManualAlertTestRequest] = None):
     """Trigger a simulated test manual price alert clearly tagged as [TEST]."""
     try:
         from engine.alerts import alert_manager
@@ -2453,7 +2460,7 @@ async def skill_holdings():
             broker = get_broker()
         except RuntimeError:
             return {"status": "ok", "data": {"holdings": [], "demo": True}}
-        holdings = broker.get_holdings()
+        holdings = await asyncio.to_thread(broker.get_holdings)
         return {"status": "ok", "data": {"holdings": _serialise(holdings)}}
     except Exception as e:
         raise _err(str(e))
@@ -2469,7 +2476,7 @@ async def skill_positions():
             broker = get_broker()
         except RuntimeError:
             return {"status": "ok", "data": {"positions": [], "demo": True}}
-        positions = broker.get_positions()
+        positions = await asyncio.to_thread(broker.get_positions)
         return {"status": "ok", "data": {"positions": _serialise(positions)}}
     except Exception as e:
         raise _err(str(e))
@@ -2505,7 +2512,8 @@ async def skill_profile():
             broker = get_broker()
         except RuntimeError:
             return {"status": "ok", "data": _DEMO_PROFILE}
-        return {"status": "ok", "data": _serialise(broker.get_profile())}
+        prof = await asyncio.to_thread(broker.get_profile)
+        return {"status": "ok", "data": _serialise(prof)}
     except Exception as e:
         raise _err(str(e))
 
@@ -2520,7 +2528,8 @@ async def skill_funds():
             broker = get_broker()
         except RuntimeError:
             return {"status": "ok", "data": _DEMO_FUNDS}
-        return {"status": "ok", "data": _serialise(broker.get_funds())}
+        funds = await asyncio.to_thread(broker.get_funds)
+        return {"status": "ok", "data": _serialise(funds)}
     except Exception as e:
         raise _err(str(e))
 
@@ -2538,7 +2547,8 @@ async def skill_orders():
                 "status": "ok",
                 "data": {"orders": [], "demo": True, "note": "No broker connected."},
             }
-        return {"status": "ok", "data": {"orders": _serialise(broker.get_orders())}}
+        orders = await asyncio.to_thread(broker.get_orders)
+        return {"status": "ok", "data": {"orders": _serialise(orders)}}
     except Exception as e:
         raise _err(str(e))
 
@@ -2560,7 +2570,7 @@ async def skill_oi_profile(req: OIProfileRequest):
     try:
         from market.oi_profile import get_oi_profile
 
-        data = get_oi_profile(req.symbol.upper())
+        data = await asyncio.to_thread(get_oi_profile, req.symbol.upper())
         if "error" in data:
             raise _err(data["error"], 502)
         return _ok(data)
@@ -2584,7 +2594,7 @@ async def skill_patterns(req: PatternsRequest):
     try:
         from engine.patterns import get_active_patterns
 
-        patterns = get_active_patterns()
+        patterns = await asyncio.to_thread(get_active_patterns)
         return _ok([_serialise(p) for p in patterns])
     except Exception as e:
         raise _err(str(e))
@@ -2622,7 +2632,7 @@ async def skill_greeks(req: GreeksRequest):
         from engine.portfolio import get_position_greeks
         from engine.greeks_manager import build_dashboard
 
-        pg = get_position_greeks()
+        pg = await asyncio.to_thread(get_position_greeks)
         dash = build_dashboard(pg.net_delta, pg.net_theta, pg.net_vega, pg.net_gamma)
         return {
             "status": "ok",
@@ -2674,7 +2684,7 @@ async def skill_scan(req: ScanRequest):
 
 
 @router.post("/alerts/check")
-async def skill_alerts_check():
+def skill_alerts_check():
     """
     Manually evaluate all active alerts right now.
     Returns any alerts that just triggered during this check.
@@ -2709,7 +2719,7 @@ async def skill_iv_smile(req: IVSmileRequest):
     try:
         from analysis.volatility_surface import compute_iv_smile
 
-        df = compute_iv_smile(req.symbol.upper(), req.expiry)
+        df = await asyncio.to_thread(compute_iv_smile, req.symbol.upper(), req.expiry)
         if df is None:
             return {
                 "status": "ok",
@@ -2738,7 +2748,7 @@ async def skill_gex(req: GEXRequest):
     try:
         from analysis.gex import get_gex_analysis
 
-        result = get_gex_analysis(req.symbol.upper(), req.expiry)
+        result = await asyncio.to_thread(get_gex_analysis, req.symbol.upper(), req.expiry)
         return {"status": "ok", "data": result}
     except Exception as e:
         raise _err(str(e))
@@ -2763,7 +2773,7 @@ async def skill_delta_hedge():
         if broker_connected:
             from engine.portfolio import get_position_greeks
 
-            pg = get_position_greeks()
+            pg = await asyncio.to_thread(get_position_greeks)
             hedge = compute_delta_hedge(
                 net_delta=pg.net_delta,
                 target_delta=0.0,
@@ -2772,18 +2782,28 @@ async def skill_delta_hedge():
             data_dict["demo"] = False
             return {"status": "ok", "data": data_dict}
         else:
-            # Realistic baseline simulation (1 lot Long Call exposure)
-            lot_size = LOT_SIZES.get("NIFTY", 75)
-            spot = 24250.0
+            # Realistic baseline simulation (1 lot Long Call exposure with real lot size & live quote if available)
+            from market.instruments import get_fno_lot_size
+            from market.quotes import get_ltp
+
+            lot_size = int(get_fno_lot_size("NIFTY") or 65)
+            live_spot = 0.0
+            try:
+                live_spot = float(
+                    (await asyncio.to_thread(get_ltp, "NIFTY", exchange="NSE")) or 0.0
+                )
+            except Exception:
+                live_spot = 0.0
             hedge = compute_delta_hedge(
-                net_delta=31.5,  # +0.42 unit delta * 75 lot size
+                net_delta=round(0.42 * lot_size, 2),
                 target_delta=0.0,
                 lot_size=lot_size,
                 underlying="NIFTY",
-                spot_price=spot,
+                spot_price=live_spot if live_spot > 0 else 0.0,
             )
             data_dict = _serialise(hedge)
             data_dict["demo"] = True
+            data_dict["provenance"] = "PAPER_BASELINE_SIMULATION"
             data_dict["message"] = (
                 "Paper simulation mode: showing 1-lot institutional baseline hedge."
             )
@@ -2810,7 +2830,7 @@ async def skill_risk_report():
             }
         from engine.risk_metrics import compute_portfolio_risk
 
-        report = compute_portfolio_risk()
+        report = await asyncio.to_thread(compute_portfolio_risk)
         return {"status": "ok", "data": _serialise(report)}
     except Exception as e:
         raise _err(str(e))
@@ -2829,7 +2849,7 @@ class ReconcileRequest(BaseModel):
 
 @router.post("/reconcile", operation_id="skill_reconcile_post")
 @router.get("/reconcile", operation_id="skill_reconcile_get")
-async def skill_reconcile(req: Optional[ReconcileRequest] = None):
+def skill_reconcile(req: Optional[ReconcileRequest] = None):
     """Reconcile two explicitly supplied, independently sourced snapshots.
 
     This skill is intentionally not a convenience self-comparison.  The normal
@@ -2894,7 +2914,8 @@ async def skill_walkforward(req: WalkForwardRequest):
     try:
         from engine.backtest import walk_forward_test
 
-        result = walk_forward_test(
+        result = await asyncio.to_thread(
+            walk_forward_test,
             symbol=req.symbol.upper(),
             strategy_name=req.strategy,
             total_period=req.total_period,
@@ -2917,7 +2938,7 @@ class WhatIfRequest(BaseModel):
 
 
 @router.post("/whatif")
-async def skill_whatif(req: WhatIfRequest):
+def skill_whatif(req: WhatIfRequest):
     """What-if scenario analysis on your portfolio."""
     try:
         from brokers.session import get_broker
@@ -2971,10 +2992,11 @@ async def skill_strategy(req: StrategyRequest):
         from market.quotes import get_ltp
         from engine.strategy import recommend
 
-        spot = get_ltp(f"NSE:{req.symbol.upper()}")
+        spot = await asyncio.to_thread(get_ltp, f"NSE:{req.symbol.upper()}")
         if spot <= 0:
             raise _err(f"Could not get spot price for {req.symbol}")
-        report = recommend(
+        report = await asyncio.to_thread(
+            recommend,
             symbol=req.symbol.upper(),
             view=req.view.upper(),
             spot=spot,
@@ -2997,7 +3019,7 @@ async def skill_drift():
     try:
         from engine.drift import detect_drift
 
-        report = detect_drift()
+        report = await asyncio.to_thread(detect_drift)
         return {"status": "ok", "data": _serialise(report)}
     except Exception as e:
         raise _err(str(e))
@@ -3014,7 +3036,7 @@ class MemoryQueryRequest(BaseModel):
 
 
 @router.post("/memory")
-async def skill_memory():
+def skill_memory():
     """Trade memory stats and recent analyses."""
     try:
         from engine.memory import trade_memory
@@ -3027,7 +3049,7 @@ async def skill_memory():
 
 
 @router.post("/memory/query")
-async def skill_memory_query(req: MemoryQueryRequest):
+def skill_memory_query(req: MemoryQueryRequest):
     """Query trade memory with filters."""
     try:
         from engine.memory import trade_memory
@@ -3051,7 +3073,7 @@ class AuditRequest(BaseModel):
 
 
 @router.post("/audit")
-async def skill_audit(req: AuditRequest):
+def skill_audit(req: AuditRequest):
     """Post-mortem audit of a specific trade from memory."""
     try:
         from engine.audit import audit_trade
@@ -3071,7 +3093,7 @@ class QuickAnalyzeRequest(BaseModel):
 
 
 @router.post("/quick_analyze")
-async def skill_quick_analyze(req: QuickAnalyzeRequest):
+def skill_quick_analyze(req: QuickAnalyzeRequest):
     """
     Fast single-agent analysis — 1 LLM call, 3-5 seconds.
     Returns verdict, confidence, reasons, entry/SL/target.
@@ -3104,7 +3126,7 @@ async def skill_quick_analyze(req: QuickAnalyzeRequest):
 
 
 @router.get("/telegram/status")
-async def skill_telegram_status():
+def skill_telegram_status():
     """Get Telegram bot connection status."""
     try:
         import os
@@ -3134,7 +3156,7 @@ async def skill_telegram_status():
 
 
 @router.post("/provider")
-async def skill_provider():
+def skill_provider():
     """Get current AI provider information."""
     try:
         import os
@@ -3163,7 +3185,7 @@ class ProviderSwitchRequest(BaseModel):
 
 
 @router.post("/provider/switch")
-async def skill_provider_switch(req: ProviderSwitchRequest):
+def skill_provider_switch(req: ProviderSwitchRequest):
     """Switch the active AI provider (takes effect for next request)."""
     try:
         import os
@@ -3318,7 +3340,7 @@ class ExportPdfRequest(BaseModel):
 
 
 @router.post("/export-pdf")
-async def skill_export_pdf(req: ExportPdfRequest):
+def skill_export_pdf(req: ExportPdfRequest):
     """
     Export analysis text to a PDF and return binary download.
     Returns 503 if fpdf2 is not installed.
@@ -3362,7 +3384,7 @@ class ExplainRequest(BaseModel):
 
 
 @router.post("/explain")
-async def skill_explain(req: ExplainRequest):
+def skill_explain(req: ExplainRequest):
     """
     Explain complex analysis in simple, plain-English terms.
     Uses LLM if configured; falls back to rule-based simplification.
@@ -3431,7 +3453,7 @@ class SettingsUpdateRequest(BaseModel):
 
 
 @router.get("/settings")
-async def skill_settings_get():
+def skill_settings_get():
     """Return current app configuration. Secrets are masked."""
 
     result: dict[str, object] = {}
@@ -3447,7 +3469,7 @@ async def skill_settings_get():
 
 
 @router.post("/settings")
-async def skill_settings_post(req: SettingsUpdateRequest):
+def skill_settings_post(req: SettingsUpdateRequest):
     """Update app settings. Writes to os.environ + keychain."""
 
     disallowed = [k for k in req.settings if k not in _SETTINGS_ALLOWED_WRITE]
@@ -3635,15 +3657,22 @@ async def skill_position_size(req: PositionSizeSkillRequest):
         entry = req.entry_price
         if entry is None or entry <= 0:
             try:
-                from market.quotes import get_live_quote
+                from market.quotes import get_ltp
 
-                q = get_live_quote(req.symbol)
-                if q and hasattr(q, "ltp") and q.ltp and q.ltp > 0:
-                    entry = float(q.ltp)
+                exch = "BSE" if str(req.symbol).upper() in ("SENSEX", "BANKEX") else "NSE"
+                ltp_val = await asyncio.to_thread(get_ltp, req.symbol, exchange=exch)
+                if ltp_val and float(ltp_val) > 0:
+                    entry = float(ltp_val)
             except Exception as e_suppressed:
                 logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
         if not entry or entry <= 0:
-            entry = 100.0
+            return _ok(
+                {
+                    "status": "UNAVAILABLE",
+                    "symbol": req.symbol,
+                    "error": f"Live entry price unavailable for {req.symbol}; provide entry_price explicitly.",
+                }
+            )
 
         sl = req.stop_loss if req.stop_loss is not None else round(entry * 0.98, 2)
         res = calculate_position_size(
@@ -3704,8 +3733,11 @@ async def skill_market_structure(req: MarketStructureSkillRequest):
     try:
         from analysis.market_structure import analyze_market_structure
 
-        report = analyze_market_structure(
-            req.symbol, exchange=req.exchange, timeframe=req.timeframe
+        report = await asyncio.to_thread(
+            analyze_market_structure,
+            req.symbol,
+            exchange=req.exchange,
+            timeframe=req.timeframe,
         )
         return _ok(report.to_dict())
     except Exception as e:
@@ -3729,7 +3761,9 @@ async def skill_volume_profile(req: VolumeProfileSkillRequest):
     try:
         from analysis.volume_profile import analyze_volume_profile
 
-        report = analyze_volume_profile(req.symbol, exchange=req.exchange, timeframe=req.timeframe)
+        report = await asyncio.to_thread(
+            analyze_volume_profile, req.symbol, exchange=req.exchange, timeframe=req.timeframe
+        )
         return _ok(report.to_dict())
     except Exception as e:
         raise _err(str(e))
@@ -3797,7 +3831,7 @@ async def skill_multibagger_scan(req: MultibaggerScanSkillRequest):
 
 @router.get("/multibagger_universes")
 @router.post("/multibagger_universes")
-async def skill_multibagger_universes():
+def skill_multibagger_universes():
     """
     Returns available universe presets for multibagger scanning.
     """
@@ -3821,7 +3855,7 @@ async def skill_multibagger_universes():
 
 @router.get("/multibagger_alerts")
 @router.post("/multibagger_alerts")
-async def skill_multibagger_alerts(horizon: Optional[str] = None, limit: int = 50):
+def skill_multibagger_alerts(horizon: Optional[str] = None, limit: int = 50):
     """
     Retrieves triggered real-time multibagger catalyst alerts.
     """
@@ -3837,7 +3871,7 @@ async def skill_multibagger_alerts(horizon: Optional[str] = None, limit: int = 5
 
 @router.get("/multibagger/accumulation_radar")
 @router.post("/multibagger/accumulation_radar")
-async def skill_accumulation_radar(symbols: Optional[str] = None, limit: int = 30):
+def skill_accumulation_radar(symbols: Optional[str] = None, limit: int = 30):
     """
     Scans for institutional stealth accumulation & floating supply exhaustion (CFAI).
     """
@@ -3883,9 +3917,7 @@ async def skill_accumulation_radar(symbols: Optional[str] = None, limit: int = 3
 
 @router.get("/multibagger/order_inflows")
 @router.post("/multibagger/order_inflows")
-async def skill_order_inflows(
-    symbol: Optional[str] = None, announcement_text: Optional[str] = None
-):
+def skill_order_inflows(symbol: Optional[str] = None, announcement_text: Optional[str] = None):
     """
     Retrieves Book-to-Bill order-book titans and evaluates contract win impact ratios.
     """
@@ -3915,8 +3947,22 @@ async def skill_block_deals(symbol: str, days: int = 30):
         from analysis.block_deal_analyzer import analyze_block_deal_absorption
         from market.quotes import get_quote
 
-        q = get_quote(symbol)
-        ltp = getattr(q, "last_price", 1000.0) if q else 1000.0
+        exch = "BSE" if symbol.upper() in ("SENSEX", "BANKEX") else "NSE"
+        q_map = await asyncio.to_thread(get_quote, [f"{exch}:{symbol}", symbol])
+        q_obj = (
+            q_map.get(f"{exch}:{symbol}") or q_map.get(symbol) or next(iter(q_map.values()), None)
+            if isinstance(q_map, dict)
+            else None
+        )
+        ltp = float(getattr(q_obj, "ltp", 0.0) or getattr(q_obj, "last_price", 0.0) or 0.0)
+        if ltp <= 0:
+            return _ok(
+                {
+                    "status": "UNAVAILABLE",
+                    "symbol": symbol,
+                    "error": f"Live quote unavailable for block deal anchoring on {symbol}.",
+                }
+            )
         rep = await asyncio.to_thread(
             analyze_block_deal_absorption, symbol, current_price=ltp, days=days
         )
@@ -3990,7 +4036,7 @@ async def skill_insider_radar(symbol: Optional[str] = None):
 
 @router.get("/multibagger/institutional_edge_radar")
 @router.post("/multibagger/institutional_edge_radar")
-async def skill_institutional_edge_radar(symbol: Optional[str] = None):
+def skill_institutional_edge_radar(symbol: Optional[str] = None):
     """
     Unified Master Institutional Edge Matrix combining all 6 pillars into a single conviction ranker.
     """
@@ -4209,7 +4255,7 @@ async def skill_inflection_precompute(req: Optional[InflectionPrecomputeSkillReq
 
 @router.get("/eod_store_status")
 @router.post("/eod_store_status")
-async def skill_eod_store_status():
+def skill_eod_store_status():
     """
     Returns high-level statistics and health of the local SQLite EOD & Fundamentals store.
     """
@@ -4224,7 +4270,7 @@ async def skill_eod_store_status():
 
 @router.get("/inflection_universes")
 @router.post("/inflection_universes")
-async def skill_inflection_universes():
+def skill_inflection_universes():
     """
     Returns available universe presets for inflection scanning with stock counts.
     """
@@ -4324,7 +4370,7 @@ class InstitutionalCatalystSkillRequest(BaseModel):
 
 @router.get("/incubation_pipeline")
 @router.post("/incubation_pipeline")
-async def skill_incubation_pipeline(req: Optional[IncubationPipelineSkillRequest] = None):
+def skill_incubation_pipeline(req: Optional[IncubationPipelineSkillRequest] = None):
     """
     Retrieves all retained setups in the persistent cycle incubation pipeline,
     optionally filtered by Horizon (Short, Mid, Long) or Cycle State.
@@ -4346,7 +4392,7 @@ async def skill_incubation_pipeline(req: Optional[IncubationPipelineSkillRequest
 
 
 @router.post("/incubation_add")
-async def skill_incubation_add(req: IncubationAddSkillRequest):
+def skill_incubation_add(req: IncubationAddSkillRequest):
     """
     1-Click retains or updates a candidate setup in the persistent cycle incubation pipeline.
     """
@@ -4360,7 +4406,7 @@ async def skill_incubation_add(req: IncubationAddSkillRequest):
 
 
 @router.post("/incubation_remove")
-async def skill_incubation_remove(req: IncubationRemoveSkillRequest):
+def skill_incubation_remove(req: IncubationRemoveSkillRequest):
     """
     Removes a setup from the persistent cycle incubation pipeline.
     """
@@ -4374,7 +4420,7 @@ async def skill_incubation_remove(req: IncubationRemoveSkillRequest):
 
 
 @router.post("/incubation_evaluate")
-async def skill_incubation_evaluate():
+def skill_incubation_evaluate():
     """
     Evaluates all incubated candidates against latest price/volume milestones,
     auto-promoting coiling candidates to TRIGGER_READY upon breakout.
@@ -4390,7 +4436,7 @@ async def skill_incubation_evaluate():
 
 @router.get("/institutional_catalysts/{symbol}")
 @router.post("/institutional_catalysts")
-async def skill_institutional_catalysts(
+def skill_institutional_catalysts(
     symbol: Optional[str] = None,
     req: Optional[InstitutionalCatalystSkillRequest] = None,
 ):
@@ -4579,7 +4625,7 @@ class ThematicBasketScanSkillRequest(BaseModel):
 
 
 @router.post("/magic_trend")
-async def skill_magic_trend(req: MagicTrendSkillRequest):
+def skill_magic_trend(req: MagicTrendSkillRequest):
     """
     3-Axis (X: Quality, Y: Growth, Z: Timing/Value) Super-Investor & Magic Trend evaluation.
     """
@@ -4593,7 +4639,7 @@ async def skill_magic_trend(req: MagicTrendSkillRequest):
 
 
 @router.post("/thematic_baskets/scan")
-async def skill_thematic_baskets_scan(req: ThematicBasketScanSkillRequest):
+def skill_thematic_baskets_scan(req: ThematicBasketScanSkillRequest):
     """
     Scans institutional thematic baskets (100-Baggers, Lynch GARP, Jhunjhunwala Capex, CAN SLIM).
     """
@@ -4613,7 +4659,7 @@ async def skill_thematic_baskets_scan(req: ThematicBasketScanSkillRequest):
 
 @router.get("/thematic_baskets/list")
 @router.post("/thematic_baskets/list")
-async def skill_thematic_baskets_list():
+def skill_thematic_baskets_list():
     """
     Lists all 6 institutional thematic baskets with philosophy, target CAGR, and criteria.
     """
@@ -4654,7 +4700,7 @@ async def skill_portfolio_doctor():
 
 @router.get("/prompts/proven")
 @router.post("/prompts/proven")
-async def skill_prompts_proven():
+def skill_prompts_proven():
     """
     Returns curated, proven institutional super-investor prompts for 1-click terminal execution.
     """
@@ -4715,7 +4761,7 @@ class LifecycleSkillRequest(BaseModel):
 
 
 @router.post("/lifecycle")
-async def skill_lifecycle(req: LifecycleSkillRequest):
+def skill_lifecycle(req: LifecycleSkillRequest):
     """
     Audit active trade health, R-multiple payoff, 2R breakeven shift, and Chandelier ATR / Structure Trailing Stops.
     """
@@ -4762,7 +4808,7 @@ class RatchetTrailSkillRequest(BaseModel):
 
 
 @router.post("/lifecycle/ratchet_trail")
-async def skill_lifecycle_ratchet_trail(req: RatchetTrailSkillRequest):
+def skill_lifecycle_ratchet_trail(req: RatchetTrailSkillRequest):
     """
     Automated multi-stage trailing stop-loss ratchet:
     T1 -> Breakeven, T2 -> Locks T1, Runner -> Chandelier ATR trailing stop.
@@ -4831,7 +4877,7 @@ async def skill_top_conviction(req: TopConvictionSkillRequest):
 @router.get("/taxonomy")
 @router.post("/universe_categories")
 @router.post("/taxonomy")
-async def skill_universe_categories():
+def skill_universe_categories():
     """
     Get all structured institutional equity sectors and thematic presets with counts and icons.
     """
@@ -4853,7 +4899,7 @@ class BigMoveSkillRequest(BaseModel):
 
 
 @router.post("/big_move")
-async def skill_big_move(req: BigMoveSkillRequest):
+def skill_big_move(req: BigMoveSkillRequest):
     """
     Predict high-probability large move direction using TTM Squeeze, Options OI, and Volume Expansion.
     Evaluated on real-time live market ticks.
@@ -4888,7 +4934,8 @@ async def skill_execution_gate(req: ExecutionGateSkillRequest):
     try:
         from analysis.execution_gate import evaluate_execution_gate
 
-        report = evaluate_execution_gate(
+        report = await asyncio.to_thread(
+            evaluate_execution_gate,
             symbol=req.symbol.upper(),
             exchange=req.exchange,
             notify_telegram=req.notify_telegram,
@@ -4913,7 +4960,8 @@ async def skill_scan_and_alert(req: ScanAlertSkillRequest):
     try:
         from analysis.execution_gate import scan_and_alert_execution_candidates
 
-        candidates = scan_and_alert_execution_candidates(
+        candidates = await asyncio.to_thread(
+            scan_and_alert_execution_candidates,
             universe=req.universe,
             top_n=req.top_n,
             exchange=req.exchange,
@@ -4943,18 +4991,38 @@ async def skill_send_opportunity_telegram(req: SendOpportunityTelegramRequest):
     """
     try:
         from engine.auto_alert_engine import auto_alert_engine
-        from bot.telegram_bot import push_execution_alert
+        from bot.telegram_bot import dispatch_audited_system_push
 
+        ingested = None
         try:
-            auto_alert_engine.ingest_execution_gate_report(req.opportunity)
+            ingested = await asyncio.to_thread(
+                auto_alert_engine.ingest_execution_gate_report, req.opportunity
+            )
         except Exception as e_suppressed:
-            logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+            logger.debug(
+                f"[web.skills] AutoAlert ingestion skipped on manual opportunity push: {e_suppressed}"
+            )
 
-        push_execution_alert(req.opportunity)
+        sym = req.opportunity.get("symbol", "")
+        summary_msg = (
+            f"🎯 <b>High-Conviction Opportunity</b>: <code>{sym}</code> | "
+            f"Bias={req.opportunity.get('direction') or req.opportunity.get('verdict', 'N/A')} | "
+            f"Entry={req.opportunity.get('entry_price') or req.opportunity.get('entry', 'N/A')} | "
+            f"SL={req.opportunity.get('stop_loss', 'N/A')} | "
+            f"Target={req.opportunity.get('target_1') or req.opportunity.get('target', 'N/A')}"
+        )
+        sent = await asyncio.to_thread(
+            dispatch_audited_system_push,
+            summary_msg,
+            channel_source="web.skills.send_opportunity_telegram",
+            parse_mode="HTML",
+            alert_id=getattr(ingested, "alert_id", None),
+        )
         return _ok(
             {
-                "status": "sent",
-                "symbol": req.opportunity.get("symbol"),
+                "status": "sent" if sent else "suppressed",
+                "symbol": sym,
+                "alert_id": getattr(ingested, "alert_id", None),
             }
         )
     except Exception as e:
@@ -5084,7 +5152,7 @@ async def skill_trending(req: Optional[TrendingSkillRequest] = None):
             if cached and isinstance(cached, list) and len(cached) > 0:
                 return _ok({"items": cached[:limit]})
 
-        # 1. Candidate symbols list
+        # 1. Dynamic candidate symbols (live Fyers screener v3 leaders + index anchors)
         candidates_meta = [
             {
                 "symbol": "NIFTY",
@@ -5102,55 +5170,54 @@ async def skill_trending(req: Optional[TrendingSkillRequest] = None):
                 "tag": "INDEX",
                 "is_index": True,
             },
-            {
-                "symbol": "COFORGE",
-                "inst": "NSE:COFORGE",
-                "name": "Coforge",
-                "cmd": "analyze COFORGE",
-                "tag": "READY",
-                "is_index": False,
-            },
-            {
-                "symbol": "TRENT",
-                "inst": "NSE:TRENT",
-                "name": "Trent Ltd",
-                "cmd": "analyze TRENT",
-                "tag": "STAGE 2",
-                "is_index": False,
-            },
-            {
-                "symbol": "HCLTECH",
-                "inst": "NSE:HCLTECH",
-                "name": "HCL Tech",
-                "cmd": "analyze HCLTECH",
-                "tag": "RVOL 2.5x",
-                "is_index": False,
-            },
-            {
-                "symbol": "DIVISLAB",
-                "inst": "NSE:DIVISLAB",
-                "name": "Divis Labs",
-                "cmd": "analyze DIVISLAB",
-                "tag": "READY",
-                "is_index": False,
-            },
-            {
-                "symbol": "TECHM",
-                "inst": "NSE:TECHM",
-                "name": "Tech Mahindra",
-                "cmd": "analyze TECHM",
-                "tag": "LEADING",
-                "is_index": False,
-            },
-            {
-                "symbol": "RELIANCE",
-                "inst": "NSE:RELIANCE",
-                "name": "Reliance Ind",
-                "cmd": "analyze RELIANCE",
-                "tag": "LARGE CAP",
-                "is_index": False,
-            },
         ]
+        try:
+            from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
+
+            scr_snap = await asyncio.to_thread(get_fyers_screener_focus_snapshot, include_eod=False)
+            if scr_snap and scr_snap.provenance != "UNAVAILABLE":
+                for sym in list(scr_snap.intraday_movers or [])[: max(limit, 8)]:
+                    if sym in ("NIFTY", "BANKNIFTY"):
+                        continue
+                    cand = (scr_snap.candidates or {}).get(sym)
+                    tag = (
+                        cand.fut_oi_bias.replace("_", " ")
+                        if (cand and getattr(cand, "fut_oi_bias", ""))
+                        else (cand.direction if cand else "MOVER")
+                    )
+                    candidates_meta.append(
+                        {
+                            "symbol": sym,
+                            "inst": f"NSE:{sym}",
+                            "name": sym,
+                            "cmd": f"analyze {sym}",
+                            "tag": tag,
+                            "is_index": False,
+                        }
+                    )
+        except Exception as e_scr:
+            logger.debug(f"[web.skills] Trending live screener lookup skipped: {e_scr}")
+
+        if len(candidates_meta) <= 2:
+            try:
+                from market.active_stocks import get_most_active
+
+                act = await asyncio.to_thread(get_most_active, by="turnover", limit=6)
+                for a in act or []:
+                    sym = getattr(a, "symbol", "")
+                    if sym and sym not in ("NIFTY", "BANKNIFTY"):
+                        candidates_meta.append(
+                            {
+                                "symbol": sym,
+                                "inst": f"NSE:{sym}",
+                                "name": sym,
+                                "cmd": f"analyze {sym}",
+                                "tag": "MOST ACTIVE",
+                                "is_index": False,
+                            }
+                        )
+            except Exception as e_act:
+                logger.debug(f"[web.skills] Trending active_stocks fallback skipped: {e_act}")
 
         # 2. Parallel Batched Quotes Fetch (Instant via In-Memory Cache)
         instruments = [c["inst"] for c in candidates_meta]
@@ -7014,12 +7081,16 @@ class DebateSnapshotRequest(BaseModel):
     exchange: Optional[str] = "NSE"
 
 
+@router.post("/debate")
 @router.get("/debate_snapshot")
 @router.post("/debate_snapshot")
 async def skill_debate_snapshot(req: Optional[DebateSnapshotRequest] = None):
     import asyncio
 
-    return await asyncio.to_thread(_debate_snapshot_sync, req)
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_debate_snapshot_sync, req), timeout=16.0)
+    except asyncio.TimeoutError:
+        raise _err("Debate snapshot timed out waiting for market data feeds.", 504)
 
 
 def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
@@ -7031,12 +7102,15 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
     try:
         from datetime import datetime
         from market.quotes import get_ltp, get_quote
+        from market.indices import INDEX_INSTRUMENTS
         from analysis.market_structure import analyze_market_structure
         from analysis.volume_profile import analyze_volume_profile
         from analysis.forensic import audit_forensics
 
         sym = (req.symbol if req and req.symbol else "RELIANCE").upper().strip()
         exch = (req.exchange if req and req.exchange else "NSE").upper().strip()
+        is_index = sym in INDEX_INSTRUMENTS
+        quote_sym = INDEX_INSTRUMENTS.get(sym, f"{exch}:{sym}")
 
         cache_key = f"debate_snapshot_{sym}_{exch}"
         try:
@@ -7048,12 +7122,18 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
         except Exception as e_suppressed:
             logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 
-        quote = get_quote(f"{exch}:{sym}") or {}
-        ltp = (
-            quote.get("ltp")
-            or get_ltp(f"{exch}:{sym}")
-            or (quote.get("last_price") if quote else 0.0)
+        quote_map = get_quote(quote_sym) or {}
+        q_obj = (
+            quote_map.get(quote_sym)
+            or quote_map.get(f"{exch}:{sym}")
+            or quote_map.get(sym)
+            or (next(iter(quote_map.values()), None) if isinstance(quote_map, dict) else quote_map)
         )
+        ltp = (
+            (q_obj.get("ltp") or q_obj.get("last_price"))
+            if isinstance(q_obj, dict)
+            else (getattr(q_obj, "ltp", 0.0) or getattr(q_obj, "last_price", 0.0))
+        ) or get_ltp(quote_sym)
         if not ltp or ltp <= 0:
             from market.indices import get_index
 
@@ -7077,7 +7157,9 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
                 404,
             )
 
-        # Run quantitative evaluations in parallel (concurrent workers eliminate serial 10s latency)
+        # Run quantitative evaluations in parallel without blocking shutdown(wait=True)
+        # if any upstream thread stalls past its budget.
+        import time as _time
         from concurrent.futures import ThreadPoolExecutor
         from analysis.multibagger import scan_multibagger_opportunity
         from market.sentiment import get_fii_dii_data
@@ -7088,35 +7170,52 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
         mb = None
         flows = None
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        executor = ThreadPoolExecutor(max_workers=5)
+        try:
+            deadline = _time.monotonic() + 5.5
             fut_ms = executor.submit(analyze_market_structure, sym, exchange=exch)
             fut_vp = executor.submit(analyze_volume_profile, sym, exchange=exch)
-            fut_fa = executor.submit(audit_forensics, sym)
-            fut_mb = executor.submit(scan_multibagger_opportunity, sym, exchange=exch)
+            fut_fa = None if is_index else executor.submit(audit_forensics, sym)
+            fut_mb = (
+                None
+                if is_index
+                else executor.submit(scan_multibagger_opportunity, sym, exchange=exch)
+            )
             fut_flows = executor.submit(get_fii_dii_data, days=1)
 
-            try:
-                ms = fut_ms.result(timeout=4.5)
-            except Exception as e_suppressed:
-                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-            try:
-                vp = fut_vp.result(timeout=4.5)
-            except Exception as e_suppressed:
-                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-            try:
-                fa = fut_fa.result(timeout=4.5)
-            except Exception as e_suppressed:
-                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-            try:
-                mb = fut_mb.result(timeout=4.5)
-            except Exception as e_suppressed:
-                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-            try:
-                flow_list = fut_flows.result(timeout=3.0)
-                if flow_list:
-                    flows = flow_list[0]
-            except Exception as e_suppressed:
-                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+            def _wait(fut, cap=4.5):
+                if fut is None:
+                    return None
+                rem = max(0.05, min(cap, deadline - _time.monotonic()))
+                return fut.result(timeout=rem)
+
+            for attr_name, fut, cap in (
+                ("ms", fut_ms, 4.5),
+                ("vp", fut_vp, 4.5),
+                ("fa", fut_fa, 4.0),
+                ("mb", fut_mb, 4.0),
+                ("flows", fut_flows, 3.0),
+            ):
+                if fut is None:
+                    continue
+                try:
+                    res = _wait(fut, cap)
+                    if attr_name == "ms":
+                        ms = res
+                    elif attr_name == "vp":
+                        vp = res
+                    elif attr_name == "fa":
+                        fa = res
+                    elif attr_name == "mb":
+                        mb = res
+                    elif attr_name == "flows" and res:
+                        flows = res[0]
+                except Exception as e_suppressed:
+                    logger.debug(
+                        f"[web.skills] Non-fatal {attr_name} timeout/error suppressed: {e_suppressed}"
+                    )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         # Compute dynamic conviction score
         base_score = 65
@@ -7419,3 +7518,190 @@ from web.routers.intelligence_api import (
 )
 
 router.include_router(_intelligence_router)
+
+
+# ── Fyers Prime, IV Surface & Causal F&O Edge Parity Skills ──
+
+
+@router.post("/fyers_focus_shortlist")
+async def skill_fyers_focus_shortlist(req: Optional[dict[str, Any]] = None):
+    """Mission-partitioned Fyers Screener v3 F&O Focus Shortlist."""
+    from market.fyers_screener_funnel import (
+        get_fyers_focus_targets,
+        get_fyers_screener_focus_snapshot,
+    )
+
+    body = req or {}
+    bucket = str(body.get("bucket") or "intraday_movers")
+    top_n = max(1, min(50, int(body.get("top_n", 25))))
+    force_refresh = bool(body.get("force_refresh", False))
+    snap = await asyncio.to_thread(
+        get_fyers_screener_focus_snapshot, force_refresh=force_refresh, include_eod=True
+    )
+    selected = await asyncio.to_thread(get_fyers_focus_targets, bucket, top_n=top_n)
+    details = [snap.candidates[s].to_dict() for s in selected if s in snap.candidates]
+    return {
+        "status": "ok" if snap.provenance != "UNAVAILABLE" else "unavailable",
+        "data": {
+            "provenance": snap.provenance,
+            "as_of": snap.as_of,
+            "bucket": bucket,
+            "count": len(selected),
+            "symbols": selected,
+            "details": details,
+        },
+    }
+
+
+@router.post("/fyers_telemetry")
+async def skill_fyers_telemetry():
+    """Fyers Prime RateGate budgets, WebSocket slots, and 50-level TBT allocation."""
+    from brokers.session import get_data_broker
+    from market.fyers_rate_gate import get_fyers_rate_gate
+    from market.fyers_tbt_manager import fyers_tbt_manager
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    try:
+        brk = get_data_broker()
+    except Exception:
+        brk = None
+    cap = (
+        await asyncio.to_thread(brk.get_fyers_capability_status)
+        if brk and hasattr(brk, "get_fyers_capability_status")
+        else {"status": "UNAVAILABLE", "authenticated": False}
+    )
+    return {
+        "status": "ok",
+        "data": {
+            "capabilities": cap,
+            "rate_gate": get_fyers_rate_gate().get_diagnostics(),
+            "ws_subscriptions": get_ws_subscription_manager().get_diagnostics(),
+            "tbt_slots": fyers_tbt_manager.get_active_slots_status(),
+        },
+    }
+
+
+@router.post("/fyers_killswitch_status")
+async def skill_fyers_killswitch_status():
+    """Read-only check of Fyers account kill-switch status, open positions, and pending orders."""
+    from brokers.session import get_execution_broker
+
+    try:
+        brk = get_execution_broker()
+    except Exception as exc:
+        return {"status": "unavailable", "data": {"status": "UNAVAILABLE", "message": str(exc)}}
+    if brk and hasattr(brk, "get_killswitch_status"):
+        res = await asyncio.to_thread(brk.get_killswitch_status)
+        return {"status": "ok", "data": res}
+    return {
+        "status": "unavailable",
+        "data": {"status": "UNAVAILABLE", "message": "Killswitch status unsupported"},
+    }
+
+
+@router.post("/fyers_smart_orders")
+async def skill_fyers_smart_orders(req: Optional[dict[str, Any]] = None):
+    """Read-only audit of Fyers Smart Orderbook (Step, Limit, Peg, Trail, SIP)."""
+    from brokers.session import get_execution_broker
+
+    body = req or {}
+    try:
+        brk = get_execution_broker()
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "data": {"status": "UNAVAILABLE", "message": str(exc), "orders": []},
+        }
+    if brk and hasattr(brk, "get_smart_orders"):
+        flt: dict[str, Any] = {
+            "page_no": int(body.get("page_no", 1)),
+            "page_size": max(1, min(100, int(body.get("page_size", 25)))),
+        }
+        if body.get("search"):
+            flt["search"] = str(body["search"]).strip()
+        res = await asyncio.to_thread(brk.get_smart_orders, filters=flt)
+        return {"status": res.get("status", "ok"), "data": res}
+    return {"status": "unavailable", "data": {"status": "UNAVAILABLE", "orders": []}}
+
+
+@router.post("/iv_surface")
+async def skill_iv_surface(req: Optional[dict[str, Any]] = None):
+    """As-of option IV surface & VRP strategy envelope from TickWarehouse snapshots."""
+    from engine.iv_surface import build_iv_surface_from_warehouse, classify_vrp_strategy_envelope
+
+    body = req or {}
+    sym = str(body.get("symbol") or "NIFTY").strip().upper()
+    date_str = str(body.get("date_str") or "").strip() or None
+    snap = await asyncio.to_thread(
+        build_iv_surface_from_warehouse, sym, date_str=date_str, persist=False
+    )
+    env = classify_vrp_strategy_envelope(snap)
+    return {
+        "status": "ok" if snap.status == "AVAILABLE" else "unavailable",
+        "data": {
+            "surface": snap.to_dict() if hasattr(snap, "to_dict") else snap,
+            "vrp_envelope": env,
+        },
+    }
+
+
+@router.post("/fno_edge_brief")
+async def skill_fno_edge_brief(req: Optional[dict[str, Any]] = None):
+    """Causal multi-layer F&O desk confluence brief (Screener v3 + TBT/L2 + IV/VRP + Regime)."""
+    from engine.fno_edge_synthesis import synthesize_fno_desk_edge
+
+    body = req or {}
+    raw_syms = body.get("symbols")
+    sym_list = [str(s).strip() for s in raw_syms] if isinstance(raw_syms, list) else None
+    top_n = max(1, min(30, int(body.get("top_n", 10))))
+    include_eod = bool(body.get("include_eod_screener", False))
+    brief = await asyncio.to_thread(
+        synthesize_fno_desk_edge,
+        symbols=sym_list,
+        top_n=top_n,
+        include_eod_screener=include_eod,
+    )
+    return {"status": "ok", "data": brief}
+
+
+@router.post("/deployment_qualification")
+async def skill_deployment_qualification():
+    """Runtime code revision, policy version, and effective-dated venue qualification matrix."""
+    from market.deployment_qualification import get_deployment_qualification_snapshot
+
+    snap = await asyncio.to_thread(get_deployment_qualification_snapshot)
+    return {"status": "ok", "data": snap}
+
+
+@router.post("/event_risk_shield")
+async def skill_event_risk_shield(req: Optional[dict[str, Any]] = None):
+    """Official-exchange F&O ban/MWPL tier, settlement quarantine, Participant OI, and RBI/NSE shield."""
+    from engine.event_risk_shield import get_market_event_shield_overview
+
+    body = req or {}
+    raw_syms = body.get("symbols")
+    sym_list = [str(s).strip() for s in raw_syms] if isinstance(raw_syms, list) else None
+    include_net = bool(body.get("include_network_calendar", False))
+    res = await asyncio.to_thread(
+        get_market_event_shield_overview,
+        symbols=sym_list,
+        include_network_calendar=include_net,
+    )
+    return {"status": "ok", "data": res}
+
+
+@router.post("/feed_watchdog")
+async def skill_feed_watchdog(req: Optional[dict[str, Any]] = None):
+    """Compare Fyers Primary vs authenticated standby broker for outage/divergence detection."""
+    from market.feed_watchdog import check_feed_watchdog
+
+    body = req or {}
+    raw_inst = body.get("instruments")
+    inst_list = [str(s).strip() for s in raw_inst] if isinstance(raw_inst, list) else None
+    bps = float(body.get("divergence_bps_threshold", 25.0))
+    res = await asyncio.to_thread(
+        check_feed_watchdog,
+        instruments=inst_list,
+        divergence_bps_threshold=bps,
+    )
+    return {"status": "ok", "data": res}

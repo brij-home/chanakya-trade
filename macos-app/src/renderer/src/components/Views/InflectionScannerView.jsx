@@ -2055,6 +2055,14 @@ export default function InflectionScannerView({
               ({storeStats.cached_symbols_count} cached)
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setActiveView('live_radar')}
+            className="text-[10px] px-2 py-0.5 rounded-md border border-cyan/40 bg-cyan/10 text-cyan-400 hover:bg-cyan/20 font-mono font-bold cursor-pointer transition-colors"
+            title="Switch to Live Intraday F&O Screener & L2/L3 Microstructure Radar"
+          >
+            🌊 Live F&amp;O Radar ↗
+          </button>
         </div>
 
         {/* Center/Right Controls */}

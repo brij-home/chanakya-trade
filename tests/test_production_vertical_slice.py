@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 from engine.alert_model import AutoAlert
+from config.constants import IST
 from engine.auto_alert_engine import AutoAlertEngine
 from engine.order_lifecycle import (
     record_execution_fill,
@@ -47,7 +48,7 @@ def test_production_vertical_slice_veto_flow(clean_engine):
     engine, store, repo = clean_engine
 
     # 1. Candidate lacking verified option volume & OI should fail policy
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+    now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     unique_suffix = uuid.uuid4().hex[:6]
     veto_alert = AutoAlert(
         alert_id=f"aa-veto-{unique_suffix}",
@@ -95,7 +96,7 @@ def test_production_vertical_slice_acceptance_flow(clean_engine, tmp_path, monke
     engine, store, repo = clean_engine
 
     # 1. Create a well-formed confirmed option candidate with verified volume & OI
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+    now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     unique_suffix = uuid.uuid4().hex[:6]
     alert_id = f"aa-slice-nifty-{unique_suffix}"
 

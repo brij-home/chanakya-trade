@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from config.constants import IST
 from config.paths import app_data_path
+from engine.alert_expiry import is_alert_option_premium_level, is_option_seller
 from engine.learning_engine import pattern_learning_engine
 
 logger = logging.getLogger("engine.alert_postmortem_runner")
@@ -38,7 +39,6 @@ PROFIT_TARGET_MILESTONES = {
     "RUNNER_EXIT",
     "RUNNER",
     "PROFIT",
-    "DE_RISK",
     "BREAKEVEN_LOCKED",
     "SPREAD_PROFIT_70",
 }
@@ -53,22 +53,64 @@ WINNING_STAGES = {
     "SPREAD_PROFIT_70",
 }
 
+_STRICT_TARGET_TOKENS = ("T0_5", "T0.5", "T1", "T2", "T3", "TARGET", "SPREAD_PROFIT_70")
+
+
+def _is_payoff_long(alert: Any) -> bool:
+    """Return True when payoff increases as the tracked price/premium rises (includes PE option buyers)."""
+    if is_alert_option_premium_level(alert):
+        return not is_option_seller(alert)
+    direction = str(getattr(alert, "direction", "BULLISH") or "BULLISH").upper()
+    return direction in ("BULLISH", "LONG", "BUY")
+
+
+def _is_non_sl_expiry_invalidation(alert: Any) -> bool:
+    """Return True when invalidation was a session-cutoff or time-stop rather than an SL hit."""
+    reason = (
+        f"{getattr(alert, 'invalidation_reason', '') or ''} "
+        f"{getattr(alert, 'archive_reason', '') or ''} "
+        f"{getattr(alert, 'stage', '') or ''} "
+        f"{getattr(alert, 'target_status', '') or ''}"
+    ).lower()
+    return any(
+        tok in reason
+        for tok in (
+            "session expired",
+            "cutoff reached",
+            "time-stop",
+            "velocity stagnation",
+            "stagnation scratch",
+        )
+    )
+
 
 def is_target_or_profit_achieved(alert: Any, r_val: float = 0.0) -> bool:
     """
     Evaluates whether an alert achieved a profitable milestone, target exit, or runner scale.
     Guarantees that T0.5 scale-outs, runner exits, and profit milestones are recognized as wins
-    rather than being discarded as unfulfilled setups.
+    rather than being discarded as unfulfilled setups, while preventing losing session closes
+    and sub-entry protection exits from being falsely counted as wins.
     """
+    if r_val < -0.3:
+        return False
     milestones = getattr(alert, "achieved_milestones", []) or []
+    target_st = str(getattr(alert, "target_status", "") or "").upper()
+    stage = str(getattr(alert, "stage", "") or "").upper()
+
+    if target_st in ("BREAKEVEN_CLOSED", "STAGNATION_SCRATCH", "TIME_STOP_EXIT"):
+        return (
+            any(any(tok in str(m).upper() for tok in _STRICT_TARGET_TOKENS) for m in milestones)
+            or r_val >= 0.35
+        )
+
     for m in milestones:
         m_str = str(m).upper()
         if any(tm in m_str for tm in PROFIT_TARGET_MILESTONES):
             return True
-    stage = str(getattr(alert, "stage", "") or "").upper()
+    if target_st == "EXPIRED_SESSION_END":
+        return r_val >= 0.35
     if stage in WINNING_STAGES:
         return True
-    target_st = str(getattr(alert, "target_status", "") or "").upper()
     if any(tm in target_st for tm in PROFIT_TARGET_MILESTONES):
         return True
     return r_val >= 0.35
@@ -187,8 +229,6 @@ def generate_session_scorecard(
 
         is_inv = getattr(alert, "is_invalidated", False)
         milestones = getattr(alert, "achieved_milestones", []) or []
-        target_hit = is_target_or_profit_achieved(alert)
-        t1_reached = target_hit
 
         has_triggered = getattr(alert, "has_triggered", True)
         is_disqualified = (
@@ -212,6 +252,13 @@ def generate_session_scorecard(
             )
             or is_disqualified
             or (
+                not getattr(alert, "triggered_at", None)
+                and str(getattr(alert, "alert_type", "") or "").upper()
+                in ("PRE_INFLECTION_DRYUP", "ORB_PRIMED", "PRECURSOR_RADAR", "PATTERN_COILING")
+                and str(getattr(alert, "stage", "") or "").upper()
+                in ("EARLY_WARNING", "STALK", "PRIMED", "EXPIRED", "INVALIDATED", "CANCELLED")
+            )
+            or (
                 getattr(alert, "stage", "") == "INVALIDATED"
                 and not getattr(alert, "triggered_at", None)
                 and "hierarchical veto"
@@ -226,24 +273,37 @@ def generate_session_scorecard(
         elif r_mult is not None:
             r_val = float(r_mult)
         else:
+            is_opt_sc = is_alert_option_premium_level(alert)
             entry = float(
-                getattr(alert, "entry_price", 0.0)
-                or getattr(alert, "trigger_level", 0.0)
+                (
+                    getattr(alert, "initial_entry_premium", 0.0)
+                    or getattr(alert, "trigger_level", 0.0)
+                    or getattr(alert, "entry_price", 0.0)
+                    or getattr(alert, "option_premium", 0.0)
+                    if is_opt_sc
+                    else (
+                        getattr(alert, "entry_price", 0.0) or getattr(alert, "trigger_level", 0.0)
+                    )
+                )
                 or getattr(alert, "ltp", 0.0)
                 or 0.0
             )
             sl = float(
                 getattr(alert, "initial_stop_loss", None) or getattr(alert, "stop_loss", 0.0) or 0.0
             )
-            cur = float(getattr(alert, "ltp", 0.0) or entry)
-            risk = abs(entry - sl) if sl > 0 and sl != entry else (entry * 0.015)
-            is_bull = (
-                getattr(alert, "direction", "BULLISH") in ("BULLISH", "LONG", "BUY")
-                or getattr(alert, "option_type", "") == "CE"
+            cur = float(
+                (getattr(alert, "option_premium", 0.0) if is_opt_sc else 0.0)
+                or getattr(alert, "ltp", 0.0)
+                or entry
             )
-            if is_inv and sl > 0:
+            risk = abs(entry - sl) if sl > 0 and sl != entry else (entry * 0.015)
+            is_bull = _is_payoff_long(alert)
+            if is_inv and sl > 0 and not _is_non_sl_expiry_invalidation(alert):
                 cur = sl
             r_val = round(((cur - entry) if is_bull else (entry - cur)) / max(0.01, risk), 2)
+
+        target_hit = is_target_or_profit_achieved(alert, r_val=r_val)
+        t1_reached = target_hit
 
         # Scorecard Calibration Invariant:
         # If an alert has no achieved profit milestones/winning stages and is not invalidated, any report of R > 0.5
@@ -555,6 +615,18 @@ def format_eod_scorecard_telegram(scorecard: dict[str, Any]) -> str:
         else ""
     )
 
+    from bot.alert_templates import wrap_expandable_blockquote
+
+    extra_details = wrap_expandable_blockquote(
+        [
+            f"📋 <b>Strategy Attribution:</b>\n{bd_str}",
+            dim_str.strip(),
+            micro_str.strip(),
+            recs_str.strip(),
+        ],
+        sep="\n\n",
+    )
+
     return (
         f"🏁 <b>[EOD QUANTITATIVE SESSION SCORECARD]</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -566,11 +638,7 @@ def format_eod_scorecard_telegram(scorecard: dict[str, Any]) -> str:
         f"🎯 <b>Win Rate:</b> <b>{wr:.1f}%</b> | <b>Profit Factor:</b> <b>{pf:.2f}x</b>\n"
         f"{r_icon} <b>Net Realized PnL:</b> <b>{r_sign}{net_r:.1f}R</b>\n\n"
         f"🏆 <b>Best Setup:</b> {best_str}\n\n"
-        f"📋 <b>Strategy Attribution:</b>\n"
-        f"{bd_str}\n"
-        + (f"\n{dim_str}" if dim_str else "")
-        + (f"\n{micro_str}" if micro_str else "")
-        + (f"\n{recs_str}" if recs_str else "")
+        + (f"{extra_details}\n" if extra_details else "")
         + "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "🧠 <i>Factor weights recalibrated in Pattern Learning Engine.</i>"
     )
@@ -698,10 +766,17 @@ def run_eod_alert_postmortems(
         alerts = []
 
     today_date = session_date or now_ist.strftime("%Y-%m-%d")
+    today_slug = today_date.replace("-", "")
     today_alerts = []
     for a in alerts:
-        created_at = getattr(a, "created_at", "") or ""
-        if created_at.startswith(today_date) or not created_at:
+        created_at = str(getattr(a, "created_at", "") or "").strip()
+        if created_at:
+            if created_at.startswith(today_date):
+                today_alerts.append(a)
+            continue
+        trig_at = str(getattr(a, "triggered_at", "") or "").strip()
+        aid = str(getattr(a, "alert_id", "") or "").strip()
+        if trig_at.startswith(today_date) or aid.endswith(f"-{today_slug}"):
             today_alerts.append(a)
 
     report["processed_count"] = len(today_alerts)
@@ -723,14 +798,20 @@ def run_eod_alert_postmortems(
     except Exception as e_sc:
         logger.warning(f"[AlertPostMortem] Could not persist daily scorecard to app_data: {e_sc}")
 
-    try:
-        local_dir = Path("data/postmortem")
-        local_dir.mkdir(parents=True, exist_ok=True)
-        (local_dir / scorecard_filename).write_text(
-            json.dumps(scorecard, indent=2), encoding="utf-8"
-        )
-    except Exception as e_local:
-        logger.debug(f"[AlertPostMortem] Optional local scorecard save note: {e_local}")
+    is_test_run = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_run:
+        try:
+            local_dir = Path("data/postmortem")
+            local_dir.mkdir(parents=True, exist_ok=True)
+            (local_dir / scorecard_filename).write_text(
+                json.dumps(scorecard, indent=2), encoding="utf-8"
+            )
+        except Exception as e_local:
+            logger.debug(f"[AlertPostMortem] Optional local scorecard save note: {e_local}")
 
     if broadcast and len(today_alerts) > 0:
         broadcast_eod_scorecard(scorecard, force=force)
@@ -783,6 +864,13 @@ def run_eod_alert_postmortems(
                 )
             )
             or is_disqualified
+            or (
+                not getattr(alert, "triggered_at", None)
+                and str(getattr(alert, "alert_type", "") or "").upper()
+                in ("PRE_INFLECTION_DRYUP", "ORB_PRIMED", "PRECURSOR_RADAR", "PATTERN_COILING")
+                and str(getattr(alert, "stage", "") or "").upper()
+                in ("EARLY_WARNING", "STALK", "PRIMED", "EXPIRED", "INVALIDATED", "CANCELLED")
+            )
             or (
                 getattr(alert, "stage", "") == "INVALIDATED"
                 and not getattr(alert, "triggered_at", None)
@@ -957,28 +1045,41 @@ def run_eod_alert_postmortems(
             if not has_trig or is_dq or not clean_sym:
                 continue
 
+            is_opt_ep = is_alert_option_premium_level(alert)
             entry_p = float(
-                getattr(alert, "entry_price", 0.0)
-                or getattr(alert, "trigger_level", 0.0)
+                (
+                    getattr(alert, "initial_entry_premium", 0.0)
+                    or getattr(alert, "trigger_level", 0.0)
+                    or getattr(alert, "entry_price", 0.0)
+                    or getattr(alert, "option_premium", 0.0)
+                    if is_opt_ep
+                    else (
+                        getattr(alert, "entry_price", 0.0) or getattr(alert, "trigger_level", 0.0)
+                    )
+                )
                 or getattr(alert, "ltp", 0.0)
                 or 0.0
             )
-            sl_p = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+            sl_p = float(
+                getattr(alert, "initial_stop_loss", None) or getattr(alert, "stop_loss", 0.0) or 0.0
+            )
             t1_p = float(
                 getattr(alert, "target_level", 0.0) or getattr(alert, "target_1", 0.0) or 0.0
             )
             if entry_p <= 0:
                 continue
 
-            cur_p = float(getattr(alert, "ltp", 0.0) or entry_p)
+            cur_p = float(
+                (getattr(alert, "option_premium", 0.0) if is_opt_ep else 0.0)
+                or getattr(alert, "ltp", 0.0)
+                or entry_p
+            )
             is_inv = getattr(alert, "is_invalidated", False)
-            if is_inv and sl_p > 0:
+            if is_inv and sl_p > 0 and not _is_non_sl_expiry_invalidation(alert):
                 cur_p = sl_p
 
             direction = str(getattr(alert, "direction", "BULLISH")).upper()
-            is_long = (
-                direction in ("BULLISH", "LONG", "BUY") or getattr(alert, "option_type", "") == "CE"
-            )
+            is_long = _is_payoff_long(alert)
             risk = abs(entry_p - sl_p) if sl_p > 0 and sl_p != entry_p else (entry_p * 0.015)
             realized_r = round(
                 ((cur_p - entry_p) if is_long else (entry_p - cur_p)) / max(0.01, risk),

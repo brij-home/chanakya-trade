@@ -231,9 +231,9 @@ def detect_predator_liquidity_sweep(
     # Check CVD (Cumulative Volume Delta) confirmation if available
     cvd_div = None
     try:
-        from analysis.order_flow import compute_order_flow
+        from analysis.order_flow import analyze_order_flow
 
-        of_res = compute_order_flow(clean_sym, df=df, ltp=curr_ltp, exchange=exchange)
+        of_res = analyze_order_flow(clean_sym, timeframe="5m", allow_rest_depth=False)
         if of_res and hasattr(of_res, "cvd_divergence"):
             cvd_div = of_res.cvd_divergence
             if (

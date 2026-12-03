@@ -44,6 +44,7 @@ class MTFHierarchyReport:
     pillars: list[str] = field(default_factory=list)
     alignment_score: int = 0
     summary: str = ""
+    same_frame_fallback: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -145,6 +146,9 @@ def evaluate_mtf_hierarchy(
         if (l_df is not None and len(l_df) >= 5)
         else (m_df if (m_df is not None and len(m_df) >= 5) else h_df)
     )
+    same_frame_fallback = bool(
+        l_df is None or len(l_df) < 5 or (mtf_df is not None and ltf_df is mtf_df)
+    )
     loc_df = (
         m_df
         if (m_df is not None and len(m_df) >= 12)
@@ -160,6 +164,7 @@ def evaluate_mtf_hierarchy(
             context_aligned=False,
             mtf_location_valid=False,
             summary="Insufficient multi-timeframe data.",
+            same_frame_fallback=same_frame_fallback,
         )
 
     px = float(ltp if ltp > 0 else exec_df["close"].iloc[-1])
@@ -301,6 +306,7 @@ def evaluate_mtf_hierarchy(
             f"Loc={loc_tags[:2]}, Trig={trig_reason or 'PENDING'}, "
             f"Flow={'VERIFIED' if follow_through else 'UNVERIFIED'}, Pillars={len(pillars)}/4"
         ),
+        same_frame_fallback=same_frame_fallback,
     )
 
 

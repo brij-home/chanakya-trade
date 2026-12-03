@@ -22,6 +22,11 @@ from market.instruments import canonical_symbol
 
 AS_OF = datetime(2026, 11, 8, 20, 0, tzinfo=IST)
 EXPIRY = date.today() + timedelta(days=14)
+NEXT_MONTH_EXPIRY_EPOCH = str(
+    datetime.combine(EXPIRY + timedelta(days=30), datetime.min.time(), tzinfo=IST)
+    .replace(hour=19, minute=30)
+    .timestamp()
+)
 EXPIRY_EPOCH = str(
     datetime.combine(EXPIRY, datetime.min.time(), tzinfo=IST)
     .replace(hour=19, minute=30)
@@ -68,7 +73,7 @@ def _master() -> dict:
             "underSym": "CRUDEOIL",
             "optType": "XX",
             "strikePrice": -1.0,
-            "expiryDate": str(datetime(2026, 12, 17, 19, 30, tzinfo=IST).timestamp()),
+            "expiryDate": NEXT_MONTH_EXPIRY_EPOCH,
             "minLotSize": 1,
             "tickSize": 0.1,
             "fyToken": "1120261217000001",

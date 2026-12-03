@@ -402,26 +402,34 @@ def test_index_call_setup_ignites_on_thrust_in_chop():
     )
     df_with_thrust = pd.concat([df_trend, thrust_row])
 
+    from unittest.mock import MagicMock, patch
+
     spot = thrust_close
     strike = round(spot / 50.0) * 50.0
     chain = [
         _MockContract(strike, "CE", 140.0, volume=40000, oi=10000),
         _MockContract(strike - 50.0, "CE", 175.0, volume=30000, oi=10000),
+        _MockContract(strike + 200.0, "CE", 55.0, volume=20000, oi=8000),
     ]
     chain[0].pchange = 22.0
     chain[1].pchange = 18.0
+    chain[2].pchange = 14.0
 
-    alerts = detect_index_call_setup(
-        underlying="NIFTY",
-        spot=spot,
-        chain=chain,
-        vwap=round(spot - 70.0, 1),
-        day_high=round(last_c + 5.0, 1),
-        day_low=24950.0,
-        ohlcv_5m=df_with_thrust,
-        ref_time=dt_midday,
-        ignore_time_gate=False,
-    )
+    with (
+        patch("market.indices.get_index_polarization", return_value=MagicMock(is_polarized=False)),
+        patch("market.quotes.get_quote", return_value={}),
+    ):
+        alerts = detect_index_call_setup(
+            underlying="NIFTY",
+            spot=spot,
+            chain=chain,
+            vwap=round(spot - 70.0, 1),
+            day_high=round(last_c + 5.0, 1),
+            day_low=24950.0,
+            ohlcv_5m=df_with_thrust,
+            ref_time=dt_midday,
+            ignore_time_gate=False,
+        )
 
     assert len(alerts) >= 1
     alert = alerts[0]

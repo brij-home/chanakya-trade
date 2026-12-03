@@ -48,6 +48,8 @@ class CVDMetrics:
     absorption_note: str
     sample_count: int
     as_of: str
+    unknown_volume: float = 0.0
+    classified_fraction: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -98,6 +100,7 @@ class SymbolCVDTracker:
         # Cumulative counters
         self._cum_delta: float = 0.0
         self._total_volume: float = 0.0
+        self._unclassified_volume: float = 0.0
         self._last_price: float = 0.0
 
         # Rolling history of (timestamp, price, delta, cum_delta)
@@ -122,7 +125,7 @@ class SymbolCVDTracker:
 
         with self._lock:
             last_sign = self._history[-1][2] if self._history else 0.0
-            _, _, delta, _ = classify_tick_aggressor(
+            _, _, delta, cls_method = classify_tick_aggressor(
                 price=price,
                 volume=volume,
                 best_bid=best_bid,
@@ -133,6 +136,8 @@ class SymbolCVDTracker:
 
             self._cum_delta += delta
             self._total_volume += float(volume)
+            if cls_method in ("MIDPOINT_UNCLASSIFIED", "ZERO_VOLUME"):
+                self._unclassified_volume += float(volume)
             self._last_price = price
             self._history.append((ts, price, delta, self._cum_delta))
 
@@ -143,6 +148,13 @@ class SymbolCVDTracker:
         with self._lock:
             sample_count = len(self._history)
             now_iso = time.strftime("%Y-%m-%d %H:%M:%S IST", time.localtime())
+            classified_frac: Optional[float] = (
+                round(
+                    max(0.0, self._total_volume - self._unclassified_volume) / self._total_volume, 4
+                )
+                if self._total_volume > 0
+                else None
+            )
 
             if sample_count < 2:
                 return CVDMetrics(
@@ -158,6 +170,8 @@ class SymbolCVDTracker:
                     absorption_note="Insufficient tick samples for microstructure CVD profiling.",
                     sample_count=sample_count,
                     as_of=now_iso,
+                    unknown_volume=round(self._unclassified_volume, 2),
+                    classified_fraction=classified_frac,
                 )
 
             # Delta ratio
@@ -227,6 +241,8 @@ class SymbolCVDTracker:
                 absorption_note=note,
                 sample_count=sample_count,
                 as_of=now_iso,
+                unknown_volume=round(self._unclassified_volume, 2),
+                classified_fraction=classified_frac,
             )
 
     def reset(self) -> None:

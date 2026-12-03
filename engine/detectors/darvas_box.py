@@ -139,6 +139,7 @@ def detect_darvas_box_setups(
                     underlying_sl=stop_loss,
                     underlying_target=target,
                     prefer_options=True,
+                    require_listed_contract=True,
                 )
             except Exception as e_opt:
                 logger.debug(f"[darvas_box] Option resolution failed for {clean_sym}: {e_opt}")

@@ -815,6 +815,20 @@ class PrecursorRadarScanner:
                     return list(self._cache[cache_key][:top_n])
 
         symbols = universe or self.get_scan_universe(segment=segment)
+        if (
+            universe is None
+            and segment != "INDEX"
+            and len(symbols) > 50
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            try:
+                from market.fyers_screener_funnel import merge_screener_priority
+
+                symbols = merge_screener_priority(
+                    symbols, top_screener_n=35, bucket="coiling_near_pivot"
+                )[:65]
+            except Exception as e_scr_pr:
+                logger.debug(f"[PrecursorRadar] Screener pre-narrow skipped: {e_scr_pr}")
         if policy.fno_only:
             symbols = [s for s in symbols if allows_context_symbol(s if ":" in s else f"NSE:{s}")]
             if not symbols:

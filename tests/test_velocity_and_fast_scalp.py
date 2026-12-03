@@ -510,11 +510,20 @@ def test_0dte_post_t0_5_stagnation_triggers_time_stop_scratch():
     assert "0-DTE Theta Expiry" in res.trailing_rationale
 
 
-def test_stagnation_time_stop_negative_5pct_not_called_scratch():
+def test_stagnation_time_stop_negative_5pct_not_called_scratch(monkeypatch):
     """Alert 10 RCA: A -5.0% / -0.42R stagnation exit must report early CMP cut (/pt) rather than 'scratch level'."""
+    import engine.alert_evaluator as ae_mod
     from engine.alert_evaluator import evaluate_alert_invalidation
 
-    created_time = (datetime.now(IST) - timedelta(minutes=62)).strftime("%Y-%m-%d %H:%M:%S IST")
+    fixed_now = datetime(2026, 12, 2, 20, 2, 0, tzinfo=IST)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(ae_mod, "datetime", _FixedDatetime)
+    created_time = (fixed_now - timedelta(minutes=62)).strftime("%Y-%m-%d %H:%M:%S IST")
     alert = AutoAlert(
         alert_id="aa-crude-stagnation-cut",
         alert_type="OPTIONS_MOMENTUM",

@@ -75,9 +75,10 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     # ── NSE Single-Stock F&O Equities ─────────────────────────────────────────
     "360ONE": 500,
     "ABB": 125,
-    "ABCAPITAL": 3100,
+    "ABCAPITAL": 1550,
     "ABREL": 450,
     "CENTURYTEX": 450,
+    "ACUTAAS": 150,
     "ADANIENSOL": 675,
     "ADANIENT": 309,
     "ADANIGREEN": 600,
@@ -88,13 +89,14 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "AMBUJACEM": 1200,
     "ANANDRATHI": 250,
     "ANGELONE": 2500,
+    "APARINDS": 50,
     "APLAPOLLO": 350,
     "APOLLOHOSP": 125,
     "ASHOKLEY": 5000,
     "ASIANPAINT": 250,
     "ASTRAL": 425,
     "ATHERENERG": 375,
-    "AUBANK": 1000,
+    "AUBANK": 500,
     "AUROPHARMA": 550,
     "AXISBANK": 625,
     "BAJAJ-AUTO": 75,
@@ -126,9 +128,12 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "COFORGE": 475,
     "COLPAL": 275,
     "CONCOR": 1250,
+    "COROMANDEL": 300,
     "CROMPTON": 2150,
-    "CUMMINSIND": 200,
+    "CUB": 2325,
+    "CUMMINSIND": 100,
     "DABUR": 1250,
+    "DATAPATTNS": 125,
     "DELHIVERY": 2075,
     "DIVISLAB": 100,
     "DIXON": 50,
@@ -185,12 +190,13 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "JSWSTEEL": 675,
     "JUBLFOOD": 1250,
     "KALYANKJIL": 1350,
+    "KARURVYSYA": 1550,
     "KAYNES": 150,
     "KEI": 175,
     "KFINTECH": 575,
     "KOTAKBANK": 2000,
     "KPITTECH": 775,
-    "LAURUSLABS": 850,
+    "LAURUSLABS": 425,
     "LICHSGFIN": 1000,
     "LICI": 1400,
     "LODHA": 625,
@@ -215,6 +221,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "NAM-INDIA": 625,
     "NATIONALUM": 1875,
     "NAUKRI": 550,
+    "NAVINFLUOR": 75,
     "NBCC": 6500,
     "NESTLEIND": 500,
     "NHPC": 6950,
@@ -222,7 +229,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "NTPC": 1500,
     "NYKAA": 3125,
     "OBEROIRLTY": 350,
-    "OFSS": 100,
+    "OFSS": 50,
     "OIL": 1400,
     "ONGC": 2250,
     "PAGEIND": 20,
@@ -256,20 +263,21 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "SHREECEM": 25,
     "SHRIRAMFIN": 825,
     "SIEMENS": 175,
-    "SOLARINDS": 50,
+    "SOLARINDS": 25,
     "SONACOMS": 1225,
     "SRF": 200,
     "SUNPHARMA": 350,
     "SUPREMEIND": 175,
     "SUZLON": 12700,
     "SWIGGY": 1825,
+    "SYRMA": 325,
     "TATACONSUM": 550,
     "TATAELXSI": 125,
     "TATAMOTORS": 575,
     "TATAPOWER": 1450,
     "TATASTEEL": 2750,
     "TCS": 225,
-    "TECHM": 600,
+    "TECHM": 1200,
     "TIINDIA": 200,
     "TITAN": 175,
     "TMPV": 1600,
@@ -289,7 +297,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "WAAREEENER": 175,
     "WIPRO": 3000,
     "YESBANK": 31100,
-    "ZYDUSLIFE": 900,
+    "ZYDUSLIFE": 450,
 }
 
 # Canonical Corporate Restructuring, Demerger, and Renaming Aliases (October 2026 Master)
@@ -896,6 +904,9 @@ INDEX_SYMBOLS = {
     "^NSEBANK",
     "FINNIFTY",
     "MIDCPNIFTY",
+    "NIFTYNXT50",
+    "NIFTY NEXT 50",
+    "NIFTYNEXT50",
     "NIFTY IT",
     "^CNXIT",
     "NIFTY AUTO",
@@ -1266,37 +1277,67 @@ def get_market_session_state(
 @lru_cache(maxsize=1024)
 def get_fno_lot_size(symbol: str, expiry_date: Optional[date] = None) -> int:
     """
-    Return the canonical institutional F&O contract lot size for a symbol.
-    Applies effective-dated contract revisions (e.g. SENSEX 20 -> 25 for Jan 25, 2027+ expiries)
-    on top of the centralized STANDARD_LOT_SIZES master (SSOT).
+    Return the canonical institutional F&O contract lot size for a symbol or derivative ticker.
+    Parses derivative contract underlying and expiry when a full contract ticker is passed,
+    and applies effective-dated contract revisions on top of STANDARD_LOT_SIZES (SSOT).
     Falls back to 1 for equities without F&O contracts.
     """
-    clean = canonical_symbol(symbol)
+    parsed = parse_derivative_contract(symbol)
+    base_symbol = parsed.underlying if parsed is not None and parsed.underlying else symbol
+    eff_expiry = expiry_date or (parsed.expiry_date if parsed is not None else None)
+    clean = canonical_symbol(base_symbol)
     base_lot = STANDARD_LOT_SIZES.get(clean, 1)
-    if expiry_date is not None:
+    if eff_expiry is not None:
         from market.rule_schedule import effective_lot_size
 
-        return effective_lot_size(clean, expiry_date=expiry_date, default_lot=base_lot)
+        return effective_lot_size(clean, expiry_date=eff_expiry, default_lot=base_lot)
     return base_lot
 
 
+# Effective-dated NSE/BSE F&O exclusions (contracts cease after final allowed expiry;
+# e.g. BAJAJHLDNG exited after Oct 2026 expiry -> ceased trading from 2026-10-28 per NSE/FAOP/75912;
+# IEX & IREDA exited after Nov 2026 expiry -> ceased trading from 2026-11-25;
+# POLYCAB exclusion was revoked on 2026-11-02 per NSE/FAOP/77218).
+_FNO_EXCLUSIONS_EFFECTIVE: dict[str, date] = {
+    "BAJAJHLDNG": date(2026, 10, 28),
+    "IEX": date(2026, 11, 25),
+    "IREDA": date(2026, 11, 25),
+}
+
+
 @lru_cache(maxsize=2048)
-def is_derivative_eligible(symbol: str) -> bool:
-    """
-    Return True if the instrument is an approved derivative underlying (F&O equity, index, MCX commodity, or currency).
-    Queries the centralized STANDARD_LOT_SIZES and COMMODITY_SYMBOLS exchange masters (SSOT).
-    Cash-only equities without derivative contracts return False.
-    """
-    clean = canonical_symbol(symbol)
+def _is_derivative_eligible_cached(clean: str, ref_date: date) -> bool:
     if not clean:
         return False
 
-    if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+    if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"):
         return True
-    if clean in COMMODITY_SYMBOLS or (symbol or "").upper().startswith("MCX:"):
+    if clean in COMMODITY_SYMBOLS:
         return True
 
+    excl_date = _FNO_EXCLUSIONS_EFFECTIVE.get(clean)
+    if excl_date is not None and ref_date >= excl_date:
+        return False
+
     return clean in STANDARD_LOT_SIZES
+
+
+def is_derivative_eligible(symbol: str, *, as_of: Optional[date] = None) -> bool:
+    """
+    Return True if the instrument (or its parsed derivative underlying) is an approved
+    derivative underlying as of ``as_of``.
+    Queries the centralized STANDARD_LOT_SIZES, COMMODITY_SYMBOLS, and effective-dated exclusions (SSOT).
+    Cash-only equities without active derivative contracts return False.
+    """
+    parsed = parse_derivative_contract(symbol)
+    base_symbol = parsed.underlying if parsed is not None and parsed.underlying else symbol
+    clean = canonical_symbol(base_symbol)
+    if not clean:
+        return False
+    if (symbol or "").upper().startswith("MCX:"):
+        return True
+    ref_date = as_of or datetime.now(IST).date()
+    return _is_derivative_eligible_cached(clean, ref_date)
 
 
 def format_strike(strike: float | int | str | None) -> str:

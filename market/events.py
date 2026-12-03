@@ -230,6 +230,33 @@ def get_earnings_calendar(
 RBI_RSS = "https://rbi.org.in/scripts/RSSFeedMonetary.aspx"
 
 
+def _parse_rss_pub_date(raw_pub: str) -> tuple[str, Optional[str]]:
+    """Parse RSS RFC-822 or ISO published timestamp into (YYYY-MM-DD, ISO-8601 UTC)."""
+    txt = str(raw_pub or "").strip()
+    if not txt:
+        return "", None
+    try:
+        from email.utils import parsedate_to_datetime
+        from datetime import timezone
+
+        dt = parsedate_to_datetime(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        iso_utc = dt.astimezone(timezone.utc).isoformat()
+        return dt.date().isoformat(), iso_utc
+    except Exception as exc_rfc:
+        logger.debug("[market.events] RFC-822 pubDate parse fallback for %r: %s", txt, exc_rfc)
+    try:
+        from datetime import timezone
+
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.date().isoformat(), dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return "", None
+
+
 def get_rbi_calendar() -> list[RBIEvent]:
     """
     RBI Monetary Policy Committee upcoming dates.
@@ -240,14 +267,17 @@ def get_rbi_calendar() -> list[RBIEvent]:
     try:
         feed = feedparser.parse(RBI_RSS)
         events = []
-        for entry in feed.entries[:10]:
+        for entry in feed.entries[:15]:
             title = entry.get("title", "")
             if "monetary" in title.lower() or "policy" in title.lower() or "repo" in title.lower():
                 published = entry.get("published", "")
+                date_iso, pub_iso = _parse_rss_pub_date(published)
                 events.append(
                     RBIEvent(
-                        date=published[:10] if published else "",
+                        date=date_iso,
                         event=title,
+                        published_at=pub_iso,
+                        first_seen_at=pub_iso,
                     )
                 )
         if events:

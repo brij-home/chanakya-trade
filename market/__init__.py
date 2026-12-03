@@ -2,8 +2,9 @@
 Market data, calendar, feeds, quotes, and intelligence modules.
 """
 
-# Ensure fyers_apiv3 WebSocket background threads are always daemon=True
+# Ensure fyers_apiv3 WebSocket background threads and SDK hardening load early
 import market.fyers_socket_patch  # noqa: F401
+import market.fyers_sdk_hardening  # noqa: F401
 
 from market.calendar import (
     is_trading_holiday,

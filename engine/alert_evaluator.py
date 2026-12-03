@@ -64,14 +64,38 @@ def evaluate_alert_invalidation(
             "STALK",
             "PRIMED",
         ):
-            from market.rule_schedule import intraday_squareoff_cutoff
+            from market.rule_schedule import (
+                intraday_squareoff_cutoff,
+                is_expiring_index_contract,
+            )
 
             exch = (getattr(alert, "exchange", "NSE") or "NSE").upper()
             _seg_u = str(getattr(alert, "segment", "") or "").upper()
             _is_deriv = (
                 exch in ("NFO", "BFO") or "FNO" in _seg_u or is_alert_option_premium_level(alert)
             )
-            _sq_t = intraday_squareoff_cutoff(now_ist.date(), is_derivative=_is_deriv)
+            _exp_dt = None
+            _raw_exp = getattr(alert, "expiry_date", None) or (
+                (getattr(alert, "metrics", {}) or {}).get("expiry")
+                if isinstance(getattr(alert, "metrics", None), dict)
+                else None
+            )
+            if _raw_exp:
+                try:
+                    _exp_dt = datetime.fromisoformat(str(_raw_exp).strip()[:10]).date()
+                except Exception:
+                    _exp_dt = None
+            _is_exp_idx = bool(
+                _is_deriv
+                and is_expiring_index_contract(
+                    str(getattr(alert, "contract_symbol", None) or getattr(alert, "symbol", "")),
+                    now_ist.date(),
+                    expiry_date=_exp_dt,
+                )
+            )
+            _sq_t = intraday_squareoff_cutoff(
+                now_ist.date(), is_derivative=_is_deriv, expiring_index=_is_exp_idx
+            )
             cutoff_time = "23:15" if exch == "MCX" else _sq_t.strftime("%H:%M")
             cutoff_reached = False
             if exch in ("CRYPTO", "BINANCE", "DERIBIT"):
@@ -278,7 +302,28 @@ def evaluate_alert_invalidation(
 
             if not is_sl_breached and not is_deep_drawdown:
                 if ref_entry > 0 and current_ltp <= (ref_entry * 1.02):
-                    peak_high = float(session_high or current_ltp)
+                    metrics_d = getattr(alert, "metrics", None)
+                    if not isinstance(metrics_d, dict):
+                        metrics_d = {}
+                        try:
+                            alert.metrics = metrics_d
+                        except Exception as e_suppressed:
+                            logger.debug(
+                                f"[alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                            )
+                    prev_peak = metrics_d.get("high_since_entry")
+                    try:
+                        prev_peak_f = float(prev_peak) if prev_peak is not None else 0.0
+                    except (TypeError, ValueError):
+                        prev_peak_f = 0.0
+                    # Track peak strictly after entry (never confuse an earlier morning session_high with post-entry gain)
+                    peak_high = max(prev_peak_f, float(current_ltp), float(ref_entry))
+                    try:
+                        metrics_d["high_since_entry"] = round(peak_high, 2)
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                        )
                     max_gain_pct = (
                         ((peak_high - ref_entry) / ref_entry) * 100.0 if ref_entry > 0 else 0.0
                     )
@@ -1062,6 +1107,86 @@ def resolve_iceberg_trailing_anchor(
     return None, None
 
 
+def _resolve_cost_aware_breakeven_stop(
+    alert: Any,
+    entry: float,
+    *,
+    is_option: bool,
+    is_bullish: bool,
+    tick_buffer: int = 1,
+) -> float:
+    """Compute breakeven stop net of statutory charges (Apr-2026 STT/GST/brokerage) and slippage ticks."""
+    if not entry or entry <= 0:
+        return 0.0
+    if not (is_option and is_bullish):
+        return round(entry * 1.002 if is_bullish else max(0.05, entry * 0.998), 2)
+
+    tick = 0.05
+    exch_raw = str(getattr(alert, "exchange", "NFO") or "NFO").upper()
+    exch = "BSE" if exch_raw in ("BSE", "BFO") else "NSE"
+    sym = str(getattr(alert, "symbol", "") or "")
+    lot_sz = 0
+    try:
+        lot_sz = int(getattr(alert, "lot_size", 0) or 0)
+    except (TypeError, ValueError):
+        lot_sz = 0
+    if lot_sz <= 0:
+        try:
+            plan_d = getattr(alert, "actionable_plan", None) or {}
+            lot_sz = int(plan_d.get("lot_size") or 0)
+        except (TypeError, ValueError):
+            lot_sz = 0
+    if lot_sz <= 0:
+        try:
+            from engine.alert_identity import canonical_alert_symbol
+            from engine.position_sizer import resolve_option_lot_size
+
+            clean_u = canonical_alert_symbol(sym)
+            lot_sz = int(resolve_option_lot_size(clean_u, exchange=exch_raw) or 0)
+        except Exception:
+            lot_sz = 0
+    if lot_sz <= 0:
+        lot_sz = 65
+
+    try:
+        from engine.charges import calculate_transaction_charges
+        from engine.executable_risk_reward import calculate_cost_aware_breakeven_tick
+
+        buy_charges = float(
+            calculate_transaction_charges(
+                price=entry,
+                quantity=lot_sz,
+                side="BUY",
+                segment="OPTIONS",
+                exchange=exch,
+            ).total_charges
+        )
+        total_entry_cost = (entry * lot_sz) + buy_charges
+        cost_be = calculate_cost_aware_breakeven_tick(
+            remaining_qty=lot_sz,
+            remaining_cost_basis=total_entry_cost,
+            total_entry_cost=total_entry_cost,
+            prior_net_exit_proceeds=0.0,
+            tick_size=tick,
+            segment="OPTIONS",
+            exchange=exch,
+        )
+        if cost_be is not None and cost_be > entry:
+            be_with_slip = round(float(cost_be) + max(0, int(tick_buffer)) * tick, 2)
+            metrics_d = getattr(alert, "metrics", None)
+            if isinstance(metrics_d, dict):
+                metrics_d["cost_be_price"] = be_with_slip
+            return be_with_slip
+    except Exception as exc_be:
+        logger.debug(f"[AlertEvaluator] Cost-BE fallback for {sym}: {exc_be}")
+
+    fallback_be = round(entry * 1.008 + max(0, int(tick_buffer)) * tick, 2)
+    metrics_d = getattr(alert, "metrics", None)
+    if isinstance(metrics_d, dict):
+        metrics_d["cost_be_price"] = fallback_be
+    return fallback_be
+
+
 def evaluate_alert_targets_and_trailing(
     alert: Any,
     current_ltp: Optional[float] = None,
@@ -1152,14 +1277,80 @@ def evaluate_alert_targets_and_trailing(
         is_bullish = not is_option_sell
 
         # Canonical entry resolution for options:
+        # Prioritize immutable creation-time premium anchors (`initial_entry_premium`,
+        # `option_plan.entry_premium`, `trigger_level`, `entry_price`) BEFORE OTE pullback
+        # suggestions (`plan.recommended_entry` / `entry_range`) and mutable live quotes
+        # (`option_premium`, `alert.ltp`).
         entry = None
         plan = getattr(alert, "actionable_plan", None)
-        if plan:
+        spot_ref_entry = float(getattr(alert, "underlying_spot", 0.0) or 0.0)
+        strike_ref = getattr(alert, "strike", None)
+
+        def _is_coherent_opt_entry(val: Optional[float]) -> bool:
+            if not val or val <= 0:
+                return False
+            if strike_ref and abs(val - float(strike_ref)) < 1e-6:
+                return False
+            if spot_ref_entry > 0 and abs(val - spot_ref_entry) / spot_ref_entry < 0.15:
+                return False
+            return True
+
+        if isinstance(plan, dict):
+            opt_plan = plan.get("option_plan")
+            if isinstance(opt_plan, dict) and opt_plan.get("entry_premium") is not None:
+                try:
+                    op_ent = float(opt_plan["entry_premium"])
+                    if _is_coherent_opt_entry(op_ent):
+                        entry = op_ent
+                except (TypeError, ValueError) as e_suppressed:
+                    logger.debug(
+                        f"[alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                    )
+
+        if not entry:
+            trig = getattr(alert, "trigger_level", None)
+            if trig is not None:
+                try:
+                    trig_f = float(trig)
+                    if _is_coherent_opt_entry(trig_f):
+                        entry = trig_f
+                except (TypeError, ValueError) as e_suppressed:
+                    logger.debug(
+                        f"[alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                    )
+
+        if not entry:
+            init_prem = getattr(alert, "initial_entry_premium", None)
+            if init_prem is not None:
+                try:
+                    init_prem_f = float(init_prem)
+                    if _is_coherent_opt_entry(init_prem_f):
+                        entry = init_prem_f
+                except (TypeError, ValueError) as e_suppressed:
+                    logger.debug(
+                        f"[alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                    )
+
+        if not entry:
+            ep_attr = getattr(alert, "entry_price", None)
+            if ep_attr is not None:
+                try:
+                    ep_f = float(ep_attr)
+                    if _is_coherent_opt_entry(ep_f):
+                        entry = ep_f
+                except (TypeError, ValueError) as e_suppressed:
+                    logger.debug(
+                        f"[alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                    )
+
+        if not entry and plan:
             rec_entry = plan.get("recommended_entry", "")
             m = re.search(r"[\d,]+(?:\.\d+)?", str(rec_entry))
             if m:
                 try:
-                    entry = float(m.group(0).replace(",", ""))
+                    cand = float(m.group(0).replace(",", ""))
+                    if _is_coherent_opt_entry(cand):
+                        entry = cand
                 except ValueError as e_suppressed:
                     logger.debug(
                         f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
@@ -1168,7 +1359,7 @@ def evaluate_alert_targets_and_trailing(
                 matches = re.findall(r"[\d,]+(?:\.\d+)?", str(plan["entry_range"]))
                 if len(matches) >= 2:
                     try:
-                        entry = round(
+                        cand = round(
                             (
                                 float(matches[0].replace(",", ""))
                                 + float(matches[1].replace(",", ""))
@@ -1176,25 +1367,23 @@ def evaluate_alert_targets_and_trailing(
                             / 2.0,
                             2,
                         )
+                        if _is_coherent_opt_entry(cand):
+                            entry = cand
                     except ValueError as e_suppressed:
                         logger.debug(
                             f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
                         )
                 elif len(matches) == 1:
                     try:
-                        entry = float(matches[0].replace(",", ""))
+                        cand = float(matches[0].replace(",", ""))
+                        if _is_coherent_opt_entry(cand):
+                            entry = cand
                     except ValueError as e_suppressed:
                         logger.debug(
                             f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
                         )
         if not entry:
-            # For pure option setups (OPTIONS_MOMENTUM, GAMMA_BLAST, INDEX_CALL_SETUP, etc.), trigger_level
-            # is the immutable entry premium recorded at creation time and is far more reliable than
-            # option_premium or alert.ltp (which are refreshed to current market price in the background).
-            trig = getattr(alert, "trigger_level", None)
-            if trig and trig > 0 and (not getattr(alert, "strike", None) or trig != alert.strike):
-                entry = trig
-            elif getattr(alert, "option_premium", None) and alert.option_premium > 0:
+            if getattr(alert, "option_premium", None) and alert.option_premium > 0:
                 entry = alert.option_premium
             elif (
                 alert.ltp
@@ -1202,15 +1391,13 @@ def evaluate_alert_targets_and_trailing(
                 and (not getattr(alert, "strike", None) or alert.ltp != alert.strike)
             ):
                 entry = alert.ltp
-            elif alert.stop_loss and alert.stop_loss > 0:
-                entry = round(alert.stop_loss * 1.4, 2)
             else:
-                # Last resort: entry = current_ltp will make pnl_pts = 0 and block T1 evaluation.
+                # Honest missing-entry handling: never fabricate entry from stop_loss * 1.4.
                 logger.warning(
-                    f"[AlertEvaluator] Option entry fallback to current_ltp={current_ltp:.2f} for "
+                    f"[AlertEvaluator] Option entry unavailable (current_ltp={current_ltp:.2f}) for "
                     f"{getattr(alert, 'symbol', '')} ({getattr(alert, 'alert_id', '')}): "
-                    f"option_premium, trigger_level, and ltp are all unset. "
-                    f"This will suppress T1 evaluation. Set option_premium on alert creation."
+                    f"initial_entry_premium, option_premium, trigger_level, and ltp are unset. "
+                    f"Setting entry=current_ltp to keep pnl_pts=0 and avoid synthetic target fabrication."
                 )
                 entry = current_ltp
     else:
@@ -1647,16 +1834,27 @@ def evaluate_alert_targets_and_trailing(
             if target_final < t1_level and t2_level <= target_final:
                 t2_level = round(t1_level - (t1_level - target_final) * 0.5, 2)
 
-    # 3. Target 0.5 (Scale 1 / Early De-Risk at +0.75R to +0.8R):
+    # Track monotonic post-entry high/low excursion and true Cost-BE anchor in alert.metrics
+    _m_ref = getattr(alert, "metrics", None)
+    if isinstance(_m_ref, dict) and entry and entry > 0:
+        if is_bullish:
+            _prev_hi = _m_ref.get("high_since_entry")
+            try:
+                _prev_hi_f = float(_prev_hi) if _prev_hi is not None else 0.0
+            except (TypeError, ValueError):
+                _prev_hi_f = 0.0
+            _m_ref["high_since_entry"] = round(max(_prev_hi_f, float(current_ltp), float(entry)), 2)
+        if is_option and is_bullish:
+            _resolve_cost_aware_breakeven_stop(
+                alert, float(entry), is_option=True, is_bullish=True, tick_buffer=1
+            )
+
+    # 3. Target 0.5 (Scale 1 / De-Risk): Delay option breakeven trigger to +1.15R so normal
+    # 1m pullbacks do not suffocate winners before T1 (+2.0R).
     t0_5_level = plan_t0_5
     if not t0_5_level:
-        t0_5_r = 0.70 if is_chop_regime else 0.80
-        if is_option and entry > 0:
-            opt_t0_5_pct = 1.10 if is_chop_regime else 1.15
-            t0_5_level = round(
-                entry * opt_t0_5_pct if is_bullish else max(0.05, entry * (2.0 - opt_t0_5_pct)), 2
-            )
-        elif is_bullish:
+        t0_5_r = 1.15 if (is_option and is_bullish) else (0.70 if is_chop_regime else 0.80)
+        if is_bullish:
             t0_5_level = round(entry + (initial_risk * t0_5_r), 2)
         else:
             t0_5_level = round(entry - (initial_risk * t0_5_r), 2)
@@ -1675,11 +1873,17 @@ def evaluate_alert_targets_and_trailing(
     if getattr(alert, "target_status", None):
         achieved.add(alert.target_status)
 
-    # Volume / Momentum check for extension
-    vol_ratio = current_volume_ratio or (
-        alert.metrics.get("vol_oi_ratio", alert.metrics.get("rvol", 1.0)) if alert.metrics else 1.0
-    )
-    conf = getattr(alert, "confidence", 75)
+    # Volume / Momentum check for extension (guard against explicit None values in metrics)
+    _raw_vol_ratio = current_volume_ratio
+    if _raw_vol_ratio is None and alert.metrics:
+        _raw_vol_ratio = alert.metrics.get("vol_oi_ratio")
+        if _raw_vol_ratio is None:
+            _raw_vol_ratio = alert.metrics.get("rvol")
+    try:
+        vol_ratio = float(_raw_vol_ratio) if _raw_vol_ratio is not None else 1.0
+    except (TypeError, ValueError):
+        vol_ratio = 1.0
+    conf = getattr(alert, "confidence", 75) or 75
     is_superperforming = (vol_ratio >= 2.0) or (conf >= 88 and r_multiple >= 2.5)
 
     # Hard Profitability Invariant: A target milestone (T1, T2 or Final) CAN NEVER be reached
@@ -1916,10 +2120,12 @@ def evaluate_alert_targets_and_trailing(
                 locked_pts = entry - rec_stop
             locked_pct = round((locked_pts / entry) * 100, 2)
         else:
-            be_stop = round(entry * 1.002 if is_bullish else entry * 0.998, 2)
+            be_stop = _resolve_cost_aware_breakeven_stop(
+                alert, entry, is_option=is_option, is_bullish=is_bullish, tick_buffer=1
+            )
             rec_stop = be_stop
             locked_pts = abs(rec_stop - entry)
-            locked_pct = 0.2
+            locked_pct = round((locked_pts / entry) * 100, 2) if entry > 0 else 0.0
 
         # Dynamic TBT Resting Iceberg Liquidity Wall Stop Anchoring
         iceberg_stop, iceberg_note = resolve_iceberg_trailing_anchor(
@@ -1995,8 +2201,8 @@ def evaluate_alert_targets_and_trailing(
             target_level=t1_level,
         )
 
-    # 4. Target 0.5 (T0.5 / Scale 1) Check - De-risks trades early at +0.70R to +0.80R
-    min_t0_5_r = 0.65 if is_chop_regime else 0.75
+    # 4. Target 0.5 (T0.5 / Scale 1) Check - Delay option BE choke to +1.15R; sub-1.15R compresses SL to -0.25R
+    min_t0_5_r = 1.15 if (is_option and is_bullish) else (0.65 if is_chop_regime else 0.75)
     if (
         (is_t0_5_hit or r_multiple >= min_t0_5_r)
         and pnl_pts > 0
@@ -2005,16 +2211,28 @@ def evaluate_alert_targets_and_trailing(
         and "T2_ACHIEVED" not in achieved
         and "TARGET_ACHIEVED" not in achieved
     ):
-        be_stop = round(entry * 1.002 if is_bullish else entry * 0.998, 2)
-        rec_stop = be_stop
-        locked_pts = abs(rec_stop - entry)
-        locked_pct = 0.2
+        if is_option and is_bullish and r_multiple < 1.15:
+            # Cushion explicit sub-1.15R T0.5 option triggers at -0.25R; >= +1.15R locks Cost-Aware BE.
+            cushioned_sl = round(entry - (initial_risk * 0.25), 2)
+            rec_stop = max(float(stop or 0.0), cushioned_sl)
+            locked_pts = 0.0
+            locked_pct = 0.0
+            sl_desc = f"-0.25R RISK COMPRESSED (₹{rec_stop:,.2f})"
+            red_pct = 75.0
+        else:
+            rec_stop = _resolve_cost_aware_breakeven_stop(
+                alert, entry, is_option=is_option, is_bullish=is_bullish, tick_buffer=1
+            )
+            locked_pts = abs(rec_stop - entry)
+            locked_pct = round((locked_pts / entry) * 100, 2) if entry > 0 else 0.0
+            sl_desc = f"COST-AWARE BREAKEVEN (₹{rec_stop:,.2f})"
+            red_pct = 100.0
         next_tgt = t1_level or target_final
         regime_tag = " [CHOP/WIDE-CPR REGIME: Early De-Risk]" if is_chop_regime else ""
         rationale = (
             f"Target 0.5 (Scale 1) reached at ₹{current_ltp:,.2f} (+{pnl_pct:.1f}%, +{r_multiple:.1f}R){regime_tag}. "
-            f"DECISION: SCALE 35% PARTIAL PROFIT & TRAIL STOP-LOSS TO BREAKEVEN (₹{rec_stop:,.2f}). "
-            f"Trade is now de-risked to 100% free trade. Hold remaining 65% runner for Target 1 (₹{next_tgt:,.2f})."
+            f"DECISION: SCALE 35% PARTIAL PROFIT & TRAIL STOP-LOSS TO {sl_desc}. "
+            f"Hold remaining 65% runner for Target 1 (₹{next_tgt:,.2f})."
         )
         return TargetTrailingEvaluation(
             new_milestone="T0_5_ACHIEVED",
@@ -2029,7 +2247,7 @@ def evaluate_alert_targets_and_trailing(
             pnl_pct=round(pnl_pct, 2),
             is_superperforming=is_superperforming,
             is_risk_compression=True,
-            risk_reduction_pct=100.0,
+            risk_reduction_pct=red_pct,
             target_level=t0_5_level,
         )
 
@@ -2064,8 +2282,8 @@ def evaluate_alert_targets_and_trailing(
             elif r_multiple >= 1.8:
                 # Up 1.8R+: lock in at least +0.5R
                 guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.5), 2))
-            elif r_multiple >= 1.0 and is_option:
-                # Option up 1.0R+ (T0.5 expansion): lock in at least +0.25R hard profit floor
+            elif r_multiple >= 1.55 and is_option:
+                # Option up 1.55R+: lock in at least +0.25R hard profit floor without choking +1.0R..+1.5R waves
                 guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.25), 2))
 
             higher_trail = round(max(guaranteed_floor, current_ltp - trail_dist), 2)
@@ -2170,17 +2388,20 @@ def evaluate_alert_targets_and_trailing(
         cur_trail = getattr(alert, "trailing_stop", None) or stop
 
         de_risk_thresh = 0.50 if is_option else 0.65
+        be_lock_thresh = 1.15 if (is_option and is_bullish) else 0.80
         if (
-            0.8 <= r_multiple < 1.5
+            be_lock_thresh <= r_multiple < 1.5
             and "BREAKEVEN_LOCKED" not in achieved
             and "T0_5_ACHIEVED" not in achieved
             and "T1_ACHIEVED" not in achieved
         ):
-            be_stop = round(entry * 1.002 if is_bullish else entry * 0.998, 2)
+            be_stop = _resolve_cost_aware_breakeven_stop(
+                alert, entry, is_option=is_option, is_bullish=is_bullish, tick_buffer=1
+            )
             # Only trail if be_stop is tighter than current stop
             if (is_bullish and be_stop > cur_trail) or (not is_bullish and be_stop < cur_trail):
                 locked_pts = abs(be_stop - entry)
-                locked_pct = 0.2
+                locked_pct = round((locked_pts / entry) * 100, 2) if entry > 0 else 0.0
                 curr_sym = (
                     "$"
                     if (
@@ -2194,8 +2415,8 @@ def evaluate_alert_targets_and_trailing(
                 )
                 rationale = (
                     f"Payoff reached +{r_multiple:.1f}R (+{pnl_pct:.1f}%). "
-                    f"DECISION: LOCK BREAKEVEN ({curr_sym}{be_stop:,.2f}). "
-                    f"Trade is now de-risked to 100% free trade. Downside risk eliminated!"
+                    f"DECISION: LOCK COST-AWARE BREAKEVEN ({curr_sym}{be_stop:,.2f}). "
+                    f"Charges & slippage buffered. Downside risk eliminated!"
                 )
                 return TargetTrailingEvaluation(
                     new_milestone="BREAKEVEN_LOCKED",
@@ -2214,7 +2435,7 @@ def evaluate_alert_targets_and_trailing(
                 )
 
         elif (
-            de_risk_thresh <= r_multiple < 0.8
+            de_risk_thresh <= r_multiple < be_lock_thresh
             and "DE_RISK_0_5R" not in achieved
             and "BREAKEVEN_LOCKED" not in achieved
             and "T0_5_ACHIEVED" not in achieved
@@ -2378,6 +2599,8 @@ def evaluate_alert_targets_and_trailing(
         not in ("T1_ACHIEVED", "T2_ACHIEVED", "TARGET_ACHIEVED", "FINAL_TARGET", "COMPLETED")
         and r_multiple < 0.40
         and pnl_pct < 5.0
+        and r_multiple > -1.0
+        and pnl_pct > -15.0
     ):
         created_str = getattr(alert, "triggered_at", None) or getattr(alert, "created_at", "")
         if created_str:
@@ -2395,16 +2618,31 @@ def evaluate_alert_targets_and_trailing(
                         is_micro_explicit = bool(
                             fast_scalp.get("is_micro_scalp")
                             or getattr(alert, "alert_type", "")
-                            in ("INDEX_MICRO_SCALP", "FAST_SCALP", "INTRADAY_SPARK")
+                            in (
+                                "INDEX_MICRO_SCALP",
+                                "FNO_STOCK_MICRO_SCALP",
+                                "FAST_SCALP",
+                                "INTRADAY_SPARK",
+                            )
                         )
                         is_explicit_scalp = is_micro_explicit or bool(
                             fast_scalp.get("time_stop_mins")
                         )
-                        raw_time_stop = float(
+                        raw_ts_val = (
                             fast_scalp.get("time_stop_mins")
                             if is_explicit_scalp
-                            else (plan.get("time_stop_limit") or 45.0)
+                            else (plan.get("time_stop_limit") if isinstance(plan, dict) else None)
                         )
+                        if raw_ts_val is None and isinstance(plan, dict):
+                            raw_ts_val = plan.get("time_stop_limit")
+                        try:
+                            raw_time_stop = (
+                                float(raw_ts_val)
+                                if raw_ts_val is not None
+                                else (20.0 if is_micro_explicit else 45.0)
+                            )
+                        except (TypeError, ValueError):
+                            raw_time_stop = 20.0 if is_micro_explicit else 45.0
 
                         # Structural health check
                         spot = float(alert.underlying_spot or 0.0)

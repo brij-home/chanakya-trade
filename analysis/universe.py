@@ -93,6 +93,8 @@ SECTOR_TAXONOMY: dict[str, dict[str, Any]] = {
             "RBLBANK",
             "YESBANK",
             "UJJIVANSFB",
+            "CUB",
+            "KARURVYSYA",
             "ABCAPITAL",
             "BAJAJHLDNG",
             "LICHSGFIN",
@@ -433,6 +435,7 @@ SECTOR_TAXONOMY: dict[str, dict[str, Any]] = {
             "LT",
             "POLYCAB",
             "KEI",
+            "APARINDS",
             "RRKABEL",
             "ABB",
             "SIEMENS",
@@ -488,6 +491,7 @@ SECTOR_TAXONOMY: dict[str, dict[str, Any]] = {
             "PIIND",
             "SRF",
             "NAVINFLUOR",
+            "ACUTAAS",
             "DEEPAKNTR",
             "ATUL",
             "COROMANDEL",
@@ -613,7 +617,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "TCS",
             "SBIN",
             "BHARTIARTL",
-            "TATAMOTORS",
+            "TMPV",
             "LT",
             "AXISBANK",
             "BAJFINANCE",
@@ -731,7 +735,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
                 "LT",
                 "KOTAKBANK",
                 "AXISBANK",
-                "TATAMOTORS",
+                "TMPV",
                 "MARUTI",
                 "SUNPHARMA",
                 "BAJFINANCE",
@@ -1192,6 +1196,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "DIXON",
             "POLYCAB",
             "KEI",
+            "APARINDS",
             "RRKABEL",
             "KAYNES",
             "SYRMA",
@@ -1257,6 +1262,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "BDL",
             "POLYCAB",
             "KEI",
+            "APARINDS",
             "RRKABEL",
             "PERSISTENT",
             "COFORGE",
@@ -1377,6 +1383,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "360ONE",
             "ABB",
             "ABCAPITAL",
+            "ACUTAAS",
             "ADANIENSOL",
             "ADANIENT",
             "ADANIGREEN",
@@ -1387,6 +1394,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "AMBUJACEM",
             "ANANDRATHI",
             "ANGELONE",
+            "APARINDS",
             "APLAPOLLO",
             "APOLLOHOSP",
             "ASHOKLEY",
@@ -1398,7 +1406,6 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "AXISBANK",
             "BAJAJ-AUTO",
             "BAJAJFINSV",
-            "BAJAJHLDNG",
             "BAJFINANCE",
             "BANDHANBNK",
             "BANKBARODA",
@@ -1427,9 +1434,12 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "COFORGE",
             "COLPAL",
             "CONCOR",
+            "COROMANDEL",
             "CROMPTON",
+            "CUB",
             "CUMMINSIND",
             "DABUR",
+            "DATAPATTNS",
             "DELHIVERY",
             "DIVISLAB",
             "DIXON",
@@ -1465,10 +1475,10 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "HYUNDAI",
             "ICICIBANK",
             "ICICIGI",
+            "ICICILIFE",
             "ICICIPRULI",
             "IDEA",
             "IDFCFIRSTB",
-            "IEX",
             "INDHOTEL",
             "INDIANB",
             "INDIGO",
@@ -1477,7 +1487,6 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "INFY",
             "INOXWIND",
             "IOC",
-            "IREDA",
             "IRFC",
             "ITC",
             "JINDALSTEL",
@@ -1486,6 +1495,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "JSWSTEEL",
             "JUBLFOOD",
             "KALYANKJIL",
+            "KARURVYSYA",
             "KAYNES",
             "KEI",
             "KFINTECH",
@@ -1498,6 +1508,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "LT",
             "LTF",
             "LTIM",
+            "LTM",
             "LUPIN",
             "M&M",
             "MAHABANK",
@@ -1517,6 +1528,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "NAM-INDIA",
             "NATIONALUM",
             "NAUKRI",
+            "NAVINFLUOR",
             "NBCC",
             "NESTLEIND",
             "NHPC",
@@ -1568,6 +1580,7 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "SUPREMEIND",
             "SUZLON",
             "SWIGGY",
+            "SYRMA",
             "TATACONSUM",
             "TATAELXSI",
             "TATAMOTORS",
@@ -2451,6 +2464,15 @@ COMPANY_NAMES: dict[str, str] = {
     "KFINTECH": "KFin Technologies Ltd",
     "KALYANKJIL": "Kalyan Jewellers India Ltd",
     "PGEL": "PG Electroplast Ltd",
+    "ACUTAAS": "Acutaas Chemicals Ltd",
+    "APARINDS": "Apar Industries Ltd",
+    "COROMANDEL": "Coromandel International Ltd",
+    "CUB": "City Union Bank Ltd",
+    "DATAPATTNS": "Data Patterns (India) Ltd",
+    "ICICILIFE": "ICICI Prudential Life Insurance Co Ltd",
+    "KARURVYSYA": "Karur Vysya Bank Ltd",
+    "LTM": "LTIMindtree Ltd",
+    "NAVINFLUOR": "Navin Fluorine International Ltd",
 }
 
 # Update company names from bundled official index constituent datasets
@@ -2835,11 +2857,25 @@ def resolve_dynamic_universe(
             for s_id in target_sectors:
                 symbols_set.update(SECTOR_TAXONOMY[s_id]["symbols"][:5])
 
-            # Always add high volume surge candidates
-            symbols_set.update(THEMATIC_PRESETS["volume_surges_rvol"]["symbols"][:4])
+            # Always include live Fyers Screener v3 movers (offline fallback to static preset)
+            screener_surges: list[str] = []
+            try:
+                from market.fyers_screener_funnel import get_fyers_focus_targets
+
+                screener_surges = get_fyers_focus_targets("intraday_movers", top_n=6)
+            except Exception as _scr_err:
+                logger.debug(
+                    f"[universe] Screener focus lookup skipped in market-aware fallback: {_scr_err}"
+                )
+                screener_surges = []
+            symbols_set.update(
+                screener_surges[:6]
+                if screener_surges
+                else THEMATIC_PRESETS["volume_surges_rvol"]["symbols"][:4]
+            )
 
             resolved = list(symbols_set)[:max_stocks]
-            reason = f"Top-down routed to leading sectors ({', '.join([s.upper() for s in target_sectors])}) + volume surge leaders."
+            reason = f"Top-down routed to leading sectors ({', '.join([s.upper() for s in target_sectors])}) + Fyers screener leaders."
             return resolved, reason
 
         except Exception as e:
@@ -2848,6 +2884,21 @@ def resolve_dynamic_universe(
                 [],
                 f"Market-aware universe unavailable: sector rotation data could not be verified ({e}).",
             )
+
+    # Dynamic Fyers Screener v3 Focus shortcuts
+    if key in ("fno_focus", "smart_fno_leaders", "screener_focus"):
+        try:
+            from market.fyers_screener_funnel import get_fyers_focus_targets
+
+            live_focus = get_fyers_focus_targets("intraday_movers", top_n=min(35, max_stocks))
+            if live_focus:
+                return (
+                    live_focus,
+                    f"Fyers Screener v3 Focus Shortlist ({len(live_focus)} active F&O leaders)",
+                )
+        except Exception as e_foc:
+            logger.debug(f"[universe] Screener focus preset fallback: {e_foc}")
+        key = "fno_universe"
 
     # 2. Thematic Presets & Aliases
     preset_alias = {
@@ -2903,6 +2954,19 @@ def resolve_dynamic_universe(
         "nifty": "nifty50",
     }
     canon_preset = preset_alias.get(key, key)
+    if canon_preset in ("most_liquid_today", "volume_surges_rvol"):
+        try:
+            from market.fyers_screener_funnel import get_fyers_focus_targets
+
+            bucket = "liquid_leaders" if canon_preset == "most_liquid_today" else "intraday_movers"
+            live_list = get_fyers_focus_targets(bucket, top_n=min(35, max_stocks))
+            if live_list:
+                return (
+                    live_list,
+                    f"Live Fyers Screener v3 ({THEMATIC_PRESETS[canon_preset]['name']})",
+                )
+        except Exception as e_scr_p:
+            logger.debug(f"[universe] Dynamic preset screener lookup skipped: {e_scr_p}")
     if canon_preset in THEMATIC_PRESETS:
         symbols = THEMATIC_PRESETS[canon_preset]["symbols"]
         return symbols, f"Thematic preset: {THEMATIC_PRESETS[canon_preset]['name']}"

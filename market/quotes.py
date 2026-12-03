@@ -57,6 +57,26 @@ def clear_quote_cache() -> int:
     return cnt
 
 
+def inject_cached_quote(instrument: str, quote: Quote) -> None:
+    """Seed the short-TTL L1 quote cache directly from composite payloads (e.g. optionchain)."""
+    if not instrument or quote is None or float(getattr(quote, "last_price", 0.0) or 0.0) <= 0:
+        return
+    try:
+        canonical = normalize_instrument(instrument)
+    except Exception:
+        canonical = str(instrument).strip().upper()
+    now_wall = time.time()
+    keys = {canonical, str(instrument).strip().upper()}
+    with _quote_cache_lock:
+        for k in keys:
+            if not k:
+                continue
+            _QUOTE_CACHE[k] = (now_wall, quote)
+            _QUOTE_CACHE.move_to_end(k)
+        while len(_QUOTE_CACHE) > _MAX_QUOTE_CACHE_ITEMS:
+            _QUOTE_CACHE.popitem(last=False)
+
+
 # Register with memory guard sentinel
 try:
     from engine.memory_guard import register_trim_callback
@@ -125,12 +145,29 @@ def _compute_raw_vwap(clean_sym: str, exchange: str = "NSE") -> Optional[float]:
         total_vol = v.sum()
 
         if total_vol <= 0:
-            # Indices have zero volume in the exchange feed — fall back to simple
-            # time-weighted average price (equal-weight TWAP) as best proxy.
-            vwap_val = float(typical.mean()) if len(typical) > 0 else 0.0
-        else:
-            vwap_val = float((typical * v).sum() / total_vol)
+            # Zero-volume spot indices must resolve aligned front-month Index Future volume
+            # rather than fabricating equal-weight TWAP. Return None if Futures volume unavailable.
+            try:
+                from engine.index_flow_proxy import resolve_index_flow_dataframe
+                from engine.option_resolver import is_index_symbol
 
+                if is_index_symbol(clean_sym):
+                    aug_df, _, _ = resolve_index_flow_dataframe(
+                        clean_sym, df, timeframe="5m", allow_rest_futures=True
+                    )
+                    if aug_df is not None and "volume" in aug_df.columns:
+                        fut_v = aug_df["volume"].astype(float).clip(lower=0.0)
+                        fut_tot = float(fut_v.sum())
+                        if fut_tot > 0:
+                            vwap_val = float((typical * fut_v).sum() / fut_tot)
+                            return vwap_val if vwap_val > 0 else None
+            except Exception as e_fut_vw:
+                logger.debug(
+                    f"[Quotes] Futures VWAP resolution skipped for {clean_sym}: {e_fut_vw}"
+                )
+            return None
+
+        vwap_val = float((typical * v).sum() / total_vol)
         return vwap_val if vwap_val > 0 else None
     except Exception as exc:
         logger.warning(
@@ -230,16 +267,6 @@ def _enrich_quote(
                 if vwap_val and vwap_val > 0:
                     cache.put(clean_sym, vwap_val)
                     cache.put(canonical_sym, vwap_val)
-
-        # 4. Fast OHL / LTP proxy fallback for streaming and synthetic quotes
-        if not vwap_val:
-            q_o = float(getattr(quote, "open", 0.0) or 0.0)
-            q_h = float(getattr(quote, "high", 0.0) or 0.0)
-            q_l = float(getattr(quote, "low", 0.0) or 0.0)
-            if q_o > 0 and q_h > 0 and q_l > 0:
-                vwap_val = round((q_o + q_h + q_l + price) / 4.0, 2)
-            elif price > 0:
-                vwap_val = price
 
     return replace(
         quote,
@@ -1202,7 +1229,7 @@ def get_quote(
                                 change_pct=0.0,
                                 bid=bid_p,
                                 ask=ask_p,
-                                vwap=float(depth_obj.get("rolling_tick_vwap") or 0.0) or None,
+                                vwap=None,
                                 source="STREAM",
                                 provider="FYERS_TBT_50",
                                 data_state="LIVE",
@@ -1258,9 +1285,21 @@ def get_quote(
         fetched_external: dict[str, Quote] = {}
         if leaders:
             try:
-                # 3a. Try broker REST API
+                # 3a. Try broker REST API (skipping primary immediately if Fyers DATA_QUOTES is OPEN)
+                provider = get_data_broker_key() or "broker"
                 try:
-                    provider = get_data_broker_key() or "broker"
+                    skip_primary_fyers = False
+                    if provider == "fyers":
+                        try:
+                            from market.fyers_circuit_breaker import (
+                                CircuitPlane,
+                                get_fyers_circuit_breaker,
+                            )
+
+                            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
+                                skip_primary_fyers = True
+                        except Exception:
+                            skip_primary_fyers = False
                     call_category = category
                     if call_category is None and priority == "URGENT":
                         from market.fyers_rate_gate import FyersCallCategory
@@ -1268,7 +1307,9 @@ def get_quote(
                         call_category = FyersCallCategory.URGENT_QUOTE
 
                     broker = get_data_broker()
-                    if call_category is not None:
+                    if skip_primary_fyers:
+                        broker_quotes = {}
+                    elif call_category is not None:
                         try:
                             broker_quotes = broker.get_quote(
                                 leaders,

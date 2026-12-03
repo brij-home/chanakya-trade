@@ -27,6 +27,7 @@ import { createVisibilityInterval } from './utils/visibilityPoll'
 const TerminalView = lazy(() => import('./components/Views/TerminalView'))
 const ChartStudioView = lazy(() => import('./components/Views/ChartStudioView'))
 const InflectionScannerView = lazy(() => import('./components/Views/InflectionScannerView'))
+const LiveRadarView = lazy(() => import('./components/Views/LiveRadarView'))
 const DebateArenaView = lazy(() => import('./components/Views/DebateArenaView'))
 const OptionsDeskView = lazy(() => import('./components/Views/OptionsDeskView'))
 const OverviewView = lazy(() => import('./components/Views/OverviewView'))
@@ -569,6 +570,12 @@ export default function App() {
         }
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault()
+        setActiveView('live_radar')
+        return
+      }
+
       if (e.metaKey || e.ctrlKey) {
         const handlers = {
           '1': () => setActiveView('terminal'),
@@ -665,12 +672,13 @@ export default function App() {
           className="no-drag flex items-center p-1 rounded-xl gap-0.5 text-xs"
           style={{ background: 'var(--color-elevated)', border: '1px solid var(--color-border)' }}
         >
-          <WorkspaceTab id="terminal"  icon="📊" label="Terminal"    active={activeView === 'terminal'}  color="gold"     onClick={() => document.startViewTransition?.(() => setActiveView('terminal'))  ?? setActiveView('terminal')} shortcut="^1" />
-          <WorkspaceTab id="charts"    icon="📈" label="Charts"      active={activeView === 'charts'}    color="cyan"     onClick={() => document.startViewTransition?.(() => setActiveView('charts'))    ?? setActiveView('charts')} shortcut="^C" />
-          <WorkspaceTab id="scanner"   icon="🎯" label="Inflection"  active={activeView === 'scanner'}   color="amber"    onClick={() => document.startViewTransition?.(() => setActiveView('scanner'))   ?? setActiveView('scanner')} shortcut="^0" />
-          <WorkspaceTab id="debate"    icon="⚔️" label="Debate"      active={activeView === 'debate'}    color="emerald"  onClick={() => document.startViewTransition?.(() => setActiveView('debate'))    ?? setActiveView('debate')} shortcut="^2" />
-          <WorkspaceTab id="options"   icon="⚡" label="Options"     active={activeView === 'options'}   color="violet"   onClick={() => document.startViewTransition?.(() => setActiveView('options'))   ?? setActiveView('options')} shortcut="^3" />
-          <WorkspaceTab id="copilot"   icon="💬" label="Copilot"     active={activeView === 'copilot'}   color="sapphire" onClick={() => document.startViewTransition?.(() => setActiveView('copilot'))   ?? setActiveView('copilot')} shortcut="^4" />
+          <WorkspaceTab id="terminal"   icon="📊" label="Terminal"   active={activeView === 'terminal'}   color="gold"     onClick={() => document.startViewTransition?.(() => setActiveView('terminal'))   ?? setActiveView('terminal')} shortcut="^1" />
+          <WorkspaceTab id="charts"     icon="📈" label="Charts"     active={activeView === 'charts'}     color="cyan"     onClick={() => document.startViewTransition?.(() => setActiveView('charts'))     ?? setActiveView('charts')} shortcut="^C" />
+          <WorkspaceTab id="live_radar" icon="🌊" label="Live Radar" active={activeView === 'live_radar'} color="cyan"     onClick={() => document.startViewTransition?.(() => setActiveView('live_radar')) ?? setActiveView('live_radar')} shortcut="^⇧L" />
+          <WorkspaceTab id="scanner"    icon="🎯" label="Inflection" active={activeView === 'scanner'}    color="amber"    onClick={() => document.startViewTransition?.(() => setActiveView('scanner'))    ?? setActiveView('scanner')} shortcut="^0" />
+          <WorkspaceTab id="debate"     icon="⚔️" label="Debate"     active={activeView === 'debate'}     color="emerald"  onClick={() => document.startViewTransition?.(() => setActiveView('debate'))     ?? setActiveView('debate')} shortcut="^2" />
+          <WorkspaceTab id="options"    icon="⚡" label="Options"    active={activeView === 'options'}    color="violet"   onClick={() => document.startViewTransition?.(() => setActiveView('options'))    ?? setActiveView('options')} shortcut="^3" />
+          <WorkspaceTab id="copilot"    icon="💬" label="Copilot"    active={activeView === 'copilot'}    color="sapphire" onClick={() => document.startViewTransition?.(() => setActiveView('copilot'))    ?? setActiveView('copilot')} shortcut="^4" />
         </div>
 
         {/* Right: Status cluster */}
@@ -768,7 +776,7 @@ export default function App() {
       )}
 
       {/* ── Main Content Area ────────────────────────────────────────────── */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
 
         {/* Left Activity Bar — always present */}
         <ActivityBar alertCount={unreadAlertCount} />
@@ -777,7 +785,7 @@ export default function App() {
         {isCopilot && <Sidebar />}
 
         {/* View Container */}
-        <div className="workspace-content flex flex-col flex-1 overflow-hidden">
+        <div className="workspace-content flex flex-col flex-1 min-h-0 overflow-hidden">
           <ErrorBoundary title="Workspace View">
             <Suspense fallback={<ViewLoader label={`Loading ${activeView}...`} />}>
               {activeView === 'terminal' && (
@@ -811,6 +819,10 @@ export default function App() {
                     setActiveView('debate')
                   }}
                 />
+              )}
+
+              {activeView === 'live_radar' && (
+                <LiveRadarView onOpenOrderTicket={handleOpenOrderTicket} />
               )}
 
               {activeView === 'debate' && (
@@ -922,6 +934,8 @@ export default function App() {
 function WorkspaceTab({ icon, label, active, color, onClick, shortcut }) {
   const colorMap = {
     gold:     { bg: 'var(--color-gold)',    text: '#000', ring: 'rgba(245,166,35,0.4)' },
+    cyan:     { bg: 'var(--color-cyan)',    text: '#000', ring: 'rgba(0,223,224,0.4)' },
+    amber:    { bg: 'var(--color-gold)',    text: '#000', ring: 'rgba(245,166,35,0.4)' },
     emerald:  { bg: 'var(--color-emerald)', text: '#000', ring: 'rgba(0,214,143,0.4)' },
     violet:   { bg: 'var(--color-violet)',  text: '#fff', ring: 'rgba(157,125,255,0.4)' },
     sapphire: { bg: 'var(--color-sapphire)',text: '#fff', ring: 'rgba(77,155,255,0.4)' },

@@ -308,6 +308,8 @@ class WebSocketManager:
         self._ticks: dict[str, Tick] = {}  # symbol → latest tick
         self._depth_5_cache: dict[str, dict] = {}  # symbol → latest 5-level DepthUpdate snapshot
         self._depth_subscribed: set[str] = set()
+        self._depth_ws = None
+        self._depth_connected: bool = False
         self._callbacks: list[Callable] = []
         self._subscribed: set[str] = set()
         self._lock = threading.Lock()
@@ -315,6 +317,8 @@ class WebSocketManager:
         self._thread: Optional[threading.Thread] = None
         self._dispatch_queue: queue.Queue[Optional[Tick]] = queue.Queue(maxsize=32768)
         self._dispatch_thread: Optional[threading.Thread] = None
+        self._depth_queue: queue.Queue[Any] = queue.Queue(maxsize=16384)
+        self._depth_thread: Optional[threading.Thread] = None
         self._running = False
         self._reconnect_lock = threading.Lock()
         self._is_reconnecting: bool = False
@@ -324,6 +328,17 @@ class WebSocketManager:
         self._last_packet_at: float = 0.0
         self._watchdog_thread: Optional[threading.Thread] = None
         self._last_day_volume: dict[str, int] = {}
+
+    @staticmethod
+    def _get_data_socket_cap() -> int:
+        """Resolve per-user global DataSocket symbol ceiling from active Fyers plan."""
+        try:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            raw_cap = int(getattr(get_fyers_rate_gate(), "data_socket_symbols", 5000) or 5000)
+        except Exception:
+            raw_cap = 5000
+        return (raw_cap - 1) if raw_cap > 100 else max(1, raw_cap)
 
     @property
     def connected(self) -> bool:
@@ -338,18 +353,62 @@ class WebSocketManager:
         self._lite_mode = bool(enabled)
 
     def _ensure_dispatcher_running(self) -> None:
-        """Starts background tick fan-out worker to ensure callbacks never stall the socket."""
+        """Starts background tick & depth workers so socket receive callbacks never stall."""
         if self._dispatch_thread is None or not self._dispatch_thread.is_alive():
             self._running = True
             self._dispatch_thread = threading.Thread(
                 target=self._run_dispatch_worker, daemon=True, name="WsTickDispatcher"
             )
             self._dispatch_thread.start()
+        if self._depth_thread is None or not self._depth_thread.is_alive():
+            self._running = True
+            self._depth_thread = threading.Thread(
+                target=self._run_depth_worker, daemon=True, name="WsDepthWorker"
+            )
+            self._depth_thread.start()
         if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
             self._watchdog_thread = threading.Thread(
                 target=self._run_connection_watchdog, daemon=True, name="WsConnectionWatchdog"
             )
             self._watchdog_thread.start()
+
+    @staticmethod
+    def _apply_depth_book_update(clean_sym: str, b_raw: Any, a_raw: Any, tick: Tick) -> None:
+        """Update in-memory BisectDepthBook without blocking WS receive loop."""
+        try:
+            from market.order_book import get_depth_book
+
+            book = get_depth_book(clean_sym)
+            if b_raw or a_raw:
+                book.batch_update(b_raw or [], a_raw or [])
+            elif tick.bid > 0 and tick.ask > 0 and (tick.bid_qty > 0 or tick.ask_qty > 0):
+                if tick.bid_qty > 0:
+                    book.update_level("BUY", tick.bid, tick.bid_qty)
+                if tick.ask_qty > 0:
+                    book.update_level("SELL", tick.ask, tick.ask_qty)
+
+            if tick.ltp > 0 and tick.delta_volume > 0:
+                book.record_tick(
+                    price=tick.ltp,
+                    volume=tick.delta_volume,
+                    timestamp=tick.timestamp,
+                    best_bid=tick.bid if tick.bid > 0 else None,
+                    best_ask=tick.ask if tick.ask > 0 else None,
+                )
+        except Exception as e_book:
+            logger.debug(f"Failed updating BisectDepthBook for {clean_sym}: {e_book}")
+
+    def _run_depth_worker(self) -> None:
+        """Dedicated background worker draining BisectDepthBook sorting off the WS thread."""
+        while self._running:
+            try:
+                item = self._depth_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            clean_sym, b_raw, a_raw, tick = item
+            self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
 
     def _check_connection_health(self) -> bool:
         """Evaluates connection health. Returns False and initiates reconnect if connection is a zombie."""
@@ -423,7 +482,7 @@ class WebSocketManager:
                 ts_ms = (
                     int(tick.timestamp * 1000) if tick.timestamp and tick.timestamp > 0 else None
                 )
-                get_tick_warehouse().record_tick(
+                get_tick_warehouse().record_tick_async(
                     symbol=tick.symbol,
                     ltp=tick.ltp,
                     bid=getattr(tick, "bid", 0.0) or 0.0,
@@ -489,11 +548,53 @@ class WebSocketManager:
     # Method alias for backward compatibility
     connect = start
 
+    def _close_ws_handle_sync(self, ws_to_close: Any, timeout: float = 1.0) -> None:
+        """Close a FyersDataSocket handle and wait up to `timeout` for socket teardown."""
+        if not ws_to_close:
+            return
+
+        def _close() -> None:
+            try:
+                setattr(ws_to_close, "restart_flag", False)
+                stop_ev = getattr(ws_to_close, "message_thread_stop_event", None)
+                if stop_ev:
+                    stop_ev.set()
+                cond = getattr(ws_to_close, "message_condition", None)
+                if cond:
+                    try:
+                        lock = getattr(ws_to_close, "message_lock", None)
+                        if lock:
+                            with lock:
+                                cond.notify_all()
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
+                        )
+                ws_obj = getattr(ws_to_close, "_FyersDataSocket__ws_object", None)
+                if ws_obj and hasattr(ws_obj, "close"):
+                    try:
+                        ws_obj.close()
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
+                        )
+                setattr(ws_to_close, "_FyersDataSocket__ws_object", None)
+            except Exception as e_suppressed:
+                logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
+
+        t = threading.Thread(target=_close, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+
     def stop(self, timeout: float = 1.0) -> None:
         """Disconnect the WebSocket and gracefully shut down without blocking."""
         self._running = False
         try:
             self._dispatch_queue.put_nowait(None)
+        except Exception as e_suppressed:
+            logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
+        try:
+            self._depth_queue.put_nowait(None)
         except Exception as e_suppressed:
             logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
         if self._dispatch_thread and self._dispatch_thread.is_alive():
@@ -502,52 +603,35 @@ class WebSocketManager:
             except Exception as e_suppressed:
                 logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
         self._dispatch_thread = None
+        if self._depth_thread and self._depth_thread.is_alive():
+            try:
+                self._depth_thread.join(timeout=timeout)
+            except Exception as e_suppressed:
+                logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
+        self._depth_thread = None
 
         ws_to_close = self._ws
+        depth_ws_to_close = getattr(self, "_depth_ws", None)
         self._connected = False
+        self._depth_connected = False
         with self._lock:
             self._subscribed.clear()
         self._ws = None
+        self._depth_ws = None
 
         if ws_to_close:
+            self._close_ws_handle_sync(ws_to_close, timeout=timeout)
+        if depth_ws_to_close:
+            self._close_ws_handle_sync(depth_ws_to_close, timeout=timeout)
 
-            def _close():
-                try:
-                    setattr(ws_to_close, "restart_flag", False)
-                    # Unblock message processing loop
-                    stop_ev = getattr(ws_to_close, "message_thread_stop_event", None)
-                    if stop_ev:
-                        stop_ev.set()
-                    cond = getattr(ws_to_close, "message_condition", None)
-                    if cond:
-                        try:
-                            lock = getattr(ws_to_close, "message_lock", None)
-                            if lock:
-                                with lock:
-                                    cond.notify_all()
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
-                            )
-                    # Close underlying websocket
-                    ws_obj = getattr(ws_to_close, "_FyersDataSocket__ws_object", None)
-                    if ws_obj and hasattr(ws_obj, "close"):
-                        try:
-                            ws_obj.close()
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
-                            )
-                    # Clear reference so ping thread exits its while loop
-                    setattr(ws_to_close, "_FyersDataSocket__ws_object", None)
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
-                    )
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
 
-            t = threading.Thread(target=_close, daemon=True)
-            t.start()
-            t.join(timeout=timeout)
+            arbiter = get_fyers_ws_arbiter()
+            arbiter.release_slot("L1_DATA")
+            arbiter.release_slot("L2_DEPTH")
+        except Exception as exc:
+            logger.debug("[market.websocket] Arbiter slot release on disconnect skipped: %s", exc)
 
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
@@ -686,13 +770,16 @@ class WebSocketManager:
                 ]
                 # Deduplicate within the incoming batch while preserving order
                 new_symbols = list(dict.fromkeys(new_symbols))
-                effective_used = max(len(self._subscribed), sdk_sym_tok, sdk_chan_lst)
-                # Fyers Data Socket enforces strictly < 5,000 total subscribed symbols (code -99)
-                remaining_cap = max(0, 4999 - effective_used)
+                # Per Fyers Docs: symbol limits (5,000 Prime / 100 Standard) apply per user
+                # globally across all Data Socket connections (Ch11 L1 + Ch12 DepthUpdate).
+                depth_only = len(self._depth_subscribed - self._subscribed)
+                effective_used = max(len(self._subscribed), sdk_sym_tok, sdk_chan_lst) + depth_only
+                ws_cap = self._get_data_socket_cap()
+                remaining_cap = max(0, ws_cap - effective_used)
                 if len(new_symbols) > remaining_cap:
                     logger.warning(
                         f"[WebSocket] Capping subscription batch from {len(new_symbols)} to {remaining_cap} "
-                        f"(effective_used={effective_used}, Fyers limit=<5000)"
+                        f"(effective_used={effective_used}, per-user Fyers DataSocket cap={ws_cap})"
                     )
                     new_symbols = new_symbols[:remaining_cap]
 
@@ -710,8 +797,12 @@ class WebSocketManager:
                         self._sanitize_sdk_subscription_state()
                     )
                     with self._lock:
-                        effective_used = max(len(self._subscribed), sdk_sym_tok, sdk_chan_lst)
-                        chunk_cap = max(0, 4999 - effective_used)
+                        depth_only = len(self._depth_subscribed - self._subscribed)
+                        effective_used = (
+                            max(len(self._subscribed), sdk_sym_tok, sdk_chan_lst) + depth_only
+                        )
+                        ws_cap = self._get_data_socket_cap()
+                        chunk_cap = max(0, ws_cap - effective_used)
                         batch = [
                             s
                             for s in new_symbols[i : i + CHUNK_SIZE]
@@ -748,12 +839,16 @@ class WebSocketManager:
             return []
         with self._lock:
             already = set(self._depth_subscribed)
+            ws_cap = self._get_data_socket_cap()
+            used_l1 = len(self._subscribed)
+            depth_only = len(already - self._subscribed)
+            global_rem = max(0, ws_cap - (used_l1 + depth_only))
         targets = [
             s
             for s in dict.fromkeys(_to_ws_symbol(x) for x in symbols)
             if s and is_valid_ws_symbol(s) and s not in already
         ]
-        remaining = max(0, max_depth_symbols - len(already))
+        remaining = min(max(0, max_depth_symbols - len(already)), global_rem)
         targets = targets[:remaining]
         if not targets:
             return []
@@ -764,16 +859,98 @@ class WebSocketManager:
         sub_lock = getattr(self, "_sub_lock", None) or self._lock
         with sub_lock:
             try:
-                self._ws.subscribe(targets, data_type="DepthUpdate", channel=12)
+                use_multiplex = True
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    use_multiplex = get_fyers_ws_arbiter().is_multiplex_depth_supported()
+                except Exception:
+                    use_multiplex = True
+
+                if use_multiplex:
+                    self._ws.subscribe(targets, data_type="DepthUpdate", channel=12)
+                else:
+                    if not self._subscribe_dedicated_depth(targets):
+                        return []
                 with self._lock:
                     self._depth_subscribed.update(targets)
                 logger.info(
-                    f"[WebSocket] Subscribed {len(targets)} symbols to 5-level DepthUpdate (channel 12)"
+                    f"[WebSocket] Subscribed {len(targets)} symbols to 5-level DepthUpdate (channel 12, multiplex={use_multiplex})"
                 )
                 return targets
             except Exception as exc:
                 logger.debug(f"[WebSocket] subscribe_depth failed: {exc}")
                 return []
+
+    def _subscribe_dedicated_depth(self, targets: list[str]) -> bool:
+        """Fallback dedicated FyersDataSocket for Channel 12 DepthUpdate when server rejects Ch11+12 mux."""
+        if not targets or not self._access_token or not self._app_id:
+            return False
+        try:
+            from market.fyers_sdk_hardening import install_fyers_sdk_hardening
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+            from fyers_apiv3.FyersWebsocket import data_ws
+
+            install_fyers_sdk_hardening()
+            arbiter = get_fyers_ws_arbiter()
+            if self._depth_ws is None or not self._depth_connected:
+                prev_depth = self._depth_ws
+                self._depth_ws = None
+                self._depth_connected = False
+                if not arbiter.acquire_slot(
+                    "L2_DEPTH",
+                    close_prev_fn=(
+                        (lambda: self._close_ws_handle_sync(prev_depth, timeout=1.0))
+                        if prev_depth is not None
+                        else None
+                    ),
+                ):
+                    return False
+
+                def _on_depth_connect() -> None:
+                    self._depth_connected = True
+                    with self._lock:
+                        pending = list(self._depth_subscribed)
+                    if pending and self._depth_ws is not None:
+                        try:
+                            self._depth_ws.subscribe(pending, data_type="DepthUpdate", channel=12)
+                        except Exception as exc:
+                            logger.debug(f"[WebSocket] Dedicated depth initial subscribe: {exc}")
+
+                def _on_depth_close(*_args: Any, **_kwargs: Any) -> None:
+                    self._depth_connected = False
+                    arbiter.release_slot("L2_DEPTH")
+
+                self._depth_ws = data_ws.FyersDataSocket(
+                    access_token=f"{self._app_id}:{self._access_token}",
+                    log_path="",
+                    litemode=False,
+                    write_to_file=True,
+                    reconnect=False,
+                    on_connect=_on_depth_connect,
+                    on_close=_on_depth_close,
+                    on_error=self._on_error,
+                    on_message=self._on_message,
+                )
+                self._depth_ws.connect()
+                for _ in range(12):
+                    if self._depth_connected:
+                        break
+                    time.sleep(0.1)
+            if self._depth_ws is not None and self._depth_connected:
+                self._depth_ws.subscribe(targets, data_type="DepthUpdate", channel=12)
+                return True
+            return bool(self._depth_ws is not None)
+        except Exception as exc:
+            self._depth_connected = False
+            try:
+                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                get_fyers_ws_arbiter().release_slot("L2_DEPTH")
+            except Exception as exc_rel:
+                logger.debug(f"[WebSocket] L2_DEPTH arbiter release skipped: {exc_rel}")
+            logger.debug(f"[WebSocket] Dedicated depth socket fallback failed: {exc}")
+            return False
 
     def get_l2_depth(self, instrument: str, max_age_seconds: float = 15.0) -> Optional[dict]:
         """Return fresh 5-level DepthUpdate snapshot if streaming and within max_age_seconds."""
@@ -942,9 +1119,28 @@ class WebSocketManager:
     # ── Private ──────────────────────────────────────────────
 
     def _connect(self) -> None:
-        """Establish WebSocket connection using Fyers SDK."""
+        """Establish WebSocket connection using Fyers SDK under global 5-WS slot arbiter."""
         try:
+            from market.fyers_sdk_hardening import install_fyers_sdk_hardening
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
             from fyers_apiv3.FyersWebsocket import data_ws
+
+            install_fyers_sdk_hardening()
+            old_ws = self._ws
+            self._ws = None
+            self._connected = False
+            arbiter = get_fyers_ws_arbiter()
+            if not arbiter.acquire_slot(
+                "L1_DATA",
+                close_prev_fn=(
+                    (lambda: self._close_ws_handle_sync(old_ws, timeout=1.5))
+                    if old_ws is not None
+                    else None
+                ),
+                meta={"mode": "lite" if self._lite_mode else "full"},
+            ):
+                logger.warning("[WebSocket] Aborting L1_DATA connect: 5-WS arbiter capacity full")
+                return
 
             self._ws = data_ws.FyersDataSocket(
                 access_token=f"{self._app_id}:{self._access_token}",
@@ -965,8 +1161,21 @@ class WebSocketManager:
                 logger.warning(f"[WebSocket] SDK log rotation unavailable: {exc}")
             self._ws.connect()
         except ImportError:
+            try:
+                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                get_fyers_ws_arbiter().release_slot("L1_DATA")
+            except Exception as e_suppressed:
+                logger.debug(f"[websocket] Non-fatal exception suppressed: {e_suppressed}")
             logger.error("fyers-apiv3 not installed — WebSocket unavailable")
         except Exception as e:
+            self._connected = False
+            try:
+                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                get_fyers_ws_arbiter().release_slot("L1_DATA")
+            except Exception as exc_rel:
+                logger.debug(f"[WebSocket] L1_DATA arbiter release skipped: {exc_rel}")
             logger.error(f"WebSocket connection failed: {e}")
 
     def _on_connect(self) -> None:
@@ -1105,6 +1314,12 @@ class WebSocketManager:
         self._connected = False
         with self._lock:
             self._subscribed.clear()
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            get_fyers_ws_arbiter().release_slot("L1_DATA")
+        except Exception as exc:
+            logger.debug("[market.websocket] Arbiter L1_DATA release on close skipped: %s", exc)
         logger.info("WebSocket: disconnected")
         if getattr(self, "_running", False) and getattr(self, "_access_token", ""):
             self._schedule_proactive_reconnect()
@@ -1157,6 +1372,21 @@ class WebSocketManager:
                     )
 
             err_str = str(err).lower()
+            if (
+                ("mode change failed" in err_str or "channel" in err_str or "depth" in err_str)
+                and self._depth_subscribed
+                and "invalid_symbols" not in err_str
+            ):
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    arbiter = get_fyers_ws_arbiter()
+                    if arbiter.is_multiplex_depth_supported():
+                        arbiter.mark_multiplex_depth_rejected(err_str[:120])
+                except Exception as exc:
+                    logger.debug(
+                        "[market.websocket] Multiplex rejection recording skipped: %s", exc
+                    )
             is_token_expired = (
                 "token is expired" in err_str
                 or "token expired" in err_str
@@ -1421,40 +1651,27 @@ class WebSocketManager:
                         for a in ("NSE:INDIA VIX", "INDIA VIX", "NSE:INDIAVIX", "INDIAVIX", "VIX"):
                             self._ticks[a] = tick
 
-                # Update live BisectDepthBook in RAM
-                try:
-                    from market.order_book import get_depth_book
+                # Offload BisectDepthBook sorting onto dedicated WsDepthWorker when running
+                clean_sym = symbol.split(":", 1)[1] if ":" in symbol else symbol
+                if "-" in clean_sym:
+                    clean_sym = clean_sym.split("-")[0]
+                clean_sym = clean_sym.strip().upper()
+                b_raw = depth_bids_5 or data.get("bids") or (data.get("depth", {}).get("buy", []))
+                a_raw = depth_asks_5 or data.get("asks") or (data.get("depth", {}).get("sell", []))
 
-                    clean_sym = symbol.split(":", 1)[1] if ":" in symbol else symbol
-                    if "-" in clean_sym:
-                        clean_sym = clean_sym.split("-")[0]
-                    clean_sym = clean_sym.strip().upper()
-
-                    book = get_depth_book(clean_sym)
-                    b_raw = (
-                        depth_bids_5 or data.get("bids") or (data.get("depth", {}).get("buy", []))
-                    )
-                    a_raw = (
-                        depth_asks_5 or data.get("asks") or (data.get("depth", {}).get("sell", []))
-                    )
-                    if b_raw or a_raw:
-                        book.batch_update(b_raw or [], a_raw or [])
-                    elif tick.bid > 0 and tick.ask > 0 and (tick.bid_qty > 0 or tick.ask_qty > 0):
-                        if tick.bid_qty > 0:
-                            book.update_level("BUY", tick.bid, tick.bid_qty)
-                        if tick.ask_qty > 0:
-                            book.update_level("SELL", tick.ask, tick.ask_qty)
-
-                    if tick.ltp > 0 and tick.delta_volume > 0:
-                        book.record_tick(
-                            price=tick.ltp,
-                            volume=tick.delta_volume,
-                            timestamp=tick.timestamp,
-                            best_bid=tick.bid if tick.bid > 0 else None,
-                            best_ask=tick.ask if tick.ask > 0 else None,
-                        )
-                except Exception as e_book:
-                    logger.debug(f"Failed updating BisectDepthBook for {symbol}: {e_book}")
+                if self._depth_thread is not None and self._depth_thread.is_alive():
+                    try:
+                        self._depth_queue.put_nowait((clean_sym, b_raw, a_raw, tick))
+                    except queue.Full:
+                        try:
+                            _ = self._depth_queue.get_nowait()
+                            self._depth_queue.put_nowait((clean_sym, b_raw, a_raw, tick))
+                        except Exception as exc:
+                            logger.debug(
+                                "[market.websocket] Depth queue drop/re-enqueue skipped: %s", exc
+                            )
+                else:
+                    self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
 
                 if depth_bids_5 or depth_asks_5:
                     tot_b5 = sum(int(x.get("qty", 0) or 0) for x in depth_bids_5)

@@ -138,7 +138,11 @@ def detect_index_micro_scalp(
 
         lot_sz = get_lot_size(clean_sym) or 1
     except Exception:
-        lot_sz = 65 if clean_sym == "NIFTY" else (15 if clean_sym == "BANKNIFTY" else 1)
+        lot_sz = (
+            65
+            if clean_sym == "NIFTY"
+            else (30 if clean_sym == "BANKNIFTY" else (20 if clean_sym == "SENSEX" else 1))
+        )
 
     # Collect liquid ATM & 1-to-2 strike ITM contracts
     min_vol = 500 if clean_sym in ("MIDCPNIFTY", "FINNIFTY", "SENSEX", "BANKEX") else 1000
@@ -184,8 +188,19 @@ def detect_index_micro_scalp(
         elif dist <= (step_val * 0.6):
             itm_bonus = 15.0
 
+        from engine.detectors.index_directional_core import (
+            compute_index_contract_precision_adjustment,
+        )
+
+        precision_adj = compute_index_contract_precision_adjustment(
+            c, spot=spot, clean_sym=clean_sym, now_dt=ref_time
+        )
         return (
-            itm_bonus + (v_oi * 8.0) + (min(10.0, c_v / 1000.0)) - (dist / max(1.0, step_val) * 5.0)
+            itm_bonus
+            + (v_oi * 8.0)
+            + (min(10.0, c_v / 1000.0))
+            - (dist / max(1.0, step_val) * 5.0)
+            + precision_adj
         )
 
     valid_contracts.sort(key=_rank_contract, reverse=True)
@@ -228,15 +243,43 @@ def detect_index_micro_scalp(
     )
     is_recent_momentum_bullish = False
     is_recent_momentum_bearish = False
+    has_two_bar_confirm = False
+    is_last_bar_green_reversal = False
+    is_last_bar_red_reversal = False
     if bars_df is not None and len(bars_df) >= 2:
         try:
             last_two = bars_df.iloc[-2:]
+            o1 = float(last_two.iloc[0]["open"])
             c1, c2 = float(last_two.iloc[0]["close"]), float(last_two.iloc[1]["close"])
-            o2 = float(last_two.iloc[1]["open"])
-            if c2 > o2 and c2 >= c1:
+            h1, l1 = float(last_two.iloc[0]["high"]), float(last_two.iloc[0]["low"])
+            o2, h2, l2 = (
+                float(last_two.iloc[1]["open"]),
+                float(last_two.iloc[1]["high"]),
+                float(last_two.iloc[1]["low"]),
+            )
+            bar_rng2 = max(0.01, h2 - l2)
+            body_ratio2 = abs(c2 - o2) / bar_rng2
+            lower_wick2 = (min(o2, c2) - l2) / bar_rng2
+            upper_wick2 = (h2 - max(o2, c2)) / bar_rng2
+            # Require genuine breakout/follow-through structure (>=30% body breaking prior bar extreme or higher close progression)
+            if c2 > o2 and c2 > h1 and body_ratio2 >= 0.30:
                 is_recent_momentum_bullish = True
-            elif c2 < o2 and c2 <= c1:
+                has_two_bar_confirm = True
+            elif c2 > o2 and c2 > c1 and body_ratio2 >= 0.45:
+                is_recent_momentum_bullish = True
+            elif c2 < o2 and c2 < l1 and body_ratio2 >= 0.30:
                 is_recent_momentum_bearish = True
+                has_two_bar_confirm = True
+            elif c2 < o2 and c2 < c1 and body_ratio2 >= 0.45:
+                is_recent_momentum_bearish = True
+            is_last_bar_green_reversal = bool(
+                (c2 > o2 and c2 >= c1 and (body_ratio2 >= 0.30 or lower_wick2 >= 0.35))
+                or (c2 > c1 and c1 > o1 and c2 > o2)
+            )
+            is_last_bar_red_reversal = bool(
+                (c2 < o2 and c2 <= c1 and (body_ratio2 >= 0.30 or upper_wick2 >= 0.35))
+                or (c2 < c1 and c1 < o1 and c2 < o2)
+            )
         except Exception as e_suppressed:
             logger.debug(
                 f"[engine.detectors.index_micro_scalp] Non-fatal exception suppressed: {e_suppressed}"
@@ -253,6 +296,48 @@ def detect_index_micro_scalp(
         except Exception as _e_ims_ll:
             logger.debug(f"[IndexMicroScalp] Constituent lead lookup skipped: {_e_ims_ll}")
 
+    # Institutional Microstructure Layer: VPIN Toxicity + Developing POC Migration + Futures/Index Depth
+    _ims_vpin_val: Optional[float] = None
+    _ims_vpin_regime: Optional[str] = None
+    _ims_vpin_bias: Optional[str] = None
+    _ims_poc_mig: Optional[str] = None
+    flow_bars = (
+        ohlcv_5m
+        if (ohlcv_5m is not None and len(ohlcv_5m) >= 6)
+        else (bars_df if (bars_df is not None and len(bars_df) >= 6) else None)
+    )
+    if flow_bars is not None:
+        try:
+            _vsum = (
+                float(flow_bars["volume"].astype(float).sum())
+                if "volume" in flow_bars.columns
+                else 0.0
+            )
+            if _vsum <= 0:
+                from engine.index_flow_proxy import resolve_index_flow_dataframe
+
+                _aug_ms, _, _ = resolve_index_flow_dataframe(
+                    clean_sym, flow_bars, timeframe="5m", allow_rest_futures=False
+                )
+                if _aug_ms is not None:
+                    flow_bars = _aug_ms
+            if "volume" in flow_bars.columns and float(flow_bars["volume"].astype(float).sum()) > 0:
+                from analysis.order_flow import compute_vpin
+                from analysis.volume_profile import compute_developing_poc_migration
+
+                _vp_res = compute_vpin(clean_sym, flow_bars)
+                if _vp_res is not None:
+                    _ims_vpin_val = round(float(getattr(_vp_res, "vpin", 0.0) or 0.0), 4)
+                    _ims_vpin_regime = str(getattr(_vp_res, "toxicity_regime", "") or "")
+                    _ims_vpin_bias = str(getattr(_vp_res, "directional_bias", "") or "").upper()
+                _poc_res = compute_developing_poc_migration(flow_bars)
+                if isinstance(_poc_res, dict) and _poc_res.get("poc_migration"):
+                    _ims_poc_mig = str(_poc_res["poc_migration"])
+        except Exception as _e_micro:
+            logger.debug(
+                f"[IndexMicroScalp] VPIN/POC enrichment skipped for {clean_sym}: {_e_micro}"
+            )
+
     for c in candidate_contracts:
         try:
             c_strk = float(getattr(c, "strike", 0.0) or 0.0)
@@ -265,26 +350,88 @@ def detect_index_micro_scalp(
             c_sym = getattr(c, "symbol", f"{clean_sym}{int(c_strk)}{c_opt}")
             c_exp = getattr(c, "expiry", None) or getattr(c, "expiry_date", None) or session_date
 
+            # Live Order-Book Spread & OBI Gate on target option / underlying book
+            _c_bid = float(getattr(c, "bid", 0.0) or 0.0)
+            _c_ask = float(getattr(c, "ask", 0.0) or 0.0)
+            _live_spr_pct: Optional[float] = None
+            _live_obi_val: Optional[float] = None
+            if _c_bid > 0 and _c_ask >= _c_bid:
+                _c_mid = (_c_bid + _c_ask) / 2.0
+                if _c_mid > 0:
+                    _live_spr_pct = round(((_c_ask - _c_bid) / _c_mid) * 100.0, 3)
+            try:
+                from market.order_book import get_depth_book
+
+                _opt_book = get_depth_book(c_sym)
+                _und_book = get_depth_book(clean_sym)
+                _bk = (
+                    _opt_book
+                    if (_opt_book and (_opt_book.total_bid_qty + _opt_book.total_ask_qty) > 0)
+                    else _und_book
+                )
+                if _bk and (_bk.total_bid_qty + _bk.total_ask_qty) > 0:
+                    _live_obi_val = round(float(_bk.obi(n=5)), 4)
+                    if _live_spr_pct is None and _bk.best_bid > 0 and _bk.best_ask >= _bk.best_bid:
+                        _b_mid = (_bk.best_bid + _bk.best_ask) / 2.0
+                        if _b_mid > 0:
+                            _live_spr_pct = round(
+                                ((_bk.best_ask - _bk.best_bid) / _b_mid) * 100.0, 3
+                            )
+            except Exception as e_suppressed:
+                logger.debug(f"[index_micro_scalp] Non-fatal exception suppressed: {e_suppressed}")
+            if _live_spr_pct is not None and _live_spr_pct > 2.2:
+                continue
+            if _live_obi_val is not None and c_vol_oi < 1.5:
+                if c_opt == "CE" and _live_obi_val <= -0.45:
+                    continue
+                if c_opt == "PE" and _live_obi_val >= 0.45:
+                    continue
+            if (
+                _ims_vpin_regime == "EXTREME_TOXICITY"
+                and _ims_vpin_val
+                and _ims_vpin_val >= 0.80
+                and c_vol_oi < 2.0
+            ):
+                vpin_aligned = (c_opt == "CE" and _ims_vpin_bias == "BUY_DOMINATED") or (
+                    c_opt == "PE" and _ims_vpin_bias == "SELL_DOMINATED"
+                )
+                if not vpin_aligned:
+                    continue
+
             # Directional alignment check with spot
             if c_opt == "PE":
                 if _ims_lead_bear.get("opposed"):
                     continue
-                # Short-Squeeze / Bear-Trap Guard: Reject Puts if spot is surging off lows, above VWAP, or printing green candles
+                # Short-Squeeze / Bear-Trap Guard: Reject Puts if spot is at/above VWAP,
+                # bouncing off session lows, printing green reversal bars, or facing bid-dominated STAGNANT_HIGH structure
+                _stagnant_high_trap = _ims_poc_mig == "STAGNANT_HIGH" and (
+                    (_live_obi_val is not None and _live_obi_val >= 0.12)
+                    or (effective_vwap > 0 and spot >= effective_vwap * 0.9995)
+                )
+                _pe_rebound_confirmed = spot_chg_from_low >= 0.30 or (
+                    spot_chg_from_low >= 0.12
+                    and (
+                        (effective_vwap > 0 and spot >= effective_vwap * 0.9995)
+                        or (_live_obi_val is not None and _live_obi_val >= 0.10)
+                        or is_last_bar_green_reversal
+                        or is_recent_momentum_bullish
+                    )
+                )
                 if (
                     is_spot_surging
-                    or spot_chg_from_low >= 0.25
+                    or _pe_rebound_confirmed
                     or is_recent_momentum_bullish
-                    or (effective_vwap > 0 and spot > effective_vwap * 1.0005)
+                    or is_last_bar_green_reversal
+                    or _stagnant_high_trap
+                    or (effective_vwap > 0 and spot > effective_vwap)
                 ):
                     continue
                 if not is_spot_flushing and c_pch < 12.0 and c_vol_oi < 1.5:
                     continue
             elif c_opt == "CE":
-                if _ims_lead_bull.get("opposed"):
-                    continue
                 # Dynamic V-Reversal / Bottom Bounce Engine:
                 # If spot has staged a structural bounce >= 0.28% off session low with bullish momentum,
-                # permit the CE micro-breakout even if spot began below VWAP or is off the morning high!
+                # permit the CE micro-breakout even if spot began below VWAP or lagging day constituents!
                 is_v_reversal_thrust = (
                     spot_chg_from_low >= 0.28 and is_recent_momentum_bullish
                 ) or (
@@ -292,12 +439,31 @@ def detect_index_micro_scalp(
                     and spot >= effective_vwap * 0.9995
                     and is_recent_momentum_bullish
                 )
+                if _ims_lead_bull.get("opposed") and not (
+                    is_v_reversal_thrust and is_recent_momentum_bullish
+                ):
+                    continue
+                _stagnant_low_trap = _ims_poc_mig == "STAGNANT_LOW" and (
+                    (_live_obi_val is not None and _live_obi_val <= -0.12)
+                    or (effective_vwap > 0 and spot <= effective_vwap * 1.0005)
+                )
+                _ce_pullback_confirmed = spot_chg_from_high >= 0.30 or (
+                    spot_chg_from_high >= 0.15
+                    and (
+                        (effective_vwap > 0 and spot <= effective_vwap * 1.001)
+                        or (_live_obi_val is not None and _live_obi_val <= -0.10)
+                        or is_last_bar_red_reversal
+                        or is_recent_momentum_bearish
+                    )
+                )
                 if not is_v_reversal_thrust:
                     if (
                         is_spot_flushing
-                        or spot_chg_from_high >= 0.25
+                        or _ce_pullback_confirmed
                         or is_recent_momentum_bearish
-                        or (effective_vwap > 0 and spot < effective_vwap * 0.9980)
+                        or is_last_bar_red_reversal
+                        or _stagnant_low_trap
+                        or (effective_vwap > 0 and spot < effective_vwap * 0.9985)
                     ):
                         continue
                 if (
@@ -308,31 +474,69 @@ def detect_index_micro_scalp(
                 ):
                     continue
 
-            # Check option price action momentum
-            # Micro-Trigger calculation:
-            # 1. Trigger level: slightly above current LTP or rounded to resistance level
-            # 2. Stop Loss: 8% to 11% below trigger (10-14 pts on NIFTY, 25-40 pts on BANKNIFTY)
+            # Net-After-Cost Calibrated Micro-Scalp Levels (Apr-2026 Charges + Spread Check)
+            from engine.detectors.index_option_common import (
+                score_micro_scalp_confidence,
+            )
+
             pct_risk = 0.09 if clean_sym in ("NIFTY", "FINNIFTY", "MIDCPNIFTY") else 0.085
             min_risk = (
                 6.0
                 if clean_sym == "MIDCPNIFTY"
                 else (10.0 if clean_sym in ("NIFTY", "FINNIFTY") else 24.0)
             )
-            # Remove artificial upper cap that produced razor-thin (<5%) noise stops on high-ticket premiums
-            risk_pts = max(min_risk, round(c_ltp * pct_risk, 1))
+            from engine.detectors.index_directional_core import compute_coherent_option_risk
 
-            # Check micro-breakout condition
-            trigger_level = round(c_ltp, 1)
-            no_chase = round(trigger_level + (risk_pts * 0.35), 1)
-            sl_level = round(max(1.0, trigger_level - risk_pts), 1)
-            tgt1 = round(trigger_level + (risk_pts * 2.0), 1)
-            tgt2 = round(trigger_level + (risk_pts * 3.5), 1)
-            tgt3 = round(trigger_level + (risk_pts * 5.5), 1)
-
-            # Verify R:R
-            rr_val = round((tgt1 - trigger_level) / max(0.1, trigger_level - sl_level), 2)
-            if rr_val < 1.6:
+            _coh_risk = compute_coherent_option_risk(
+                clean_sym=clean_sym,
+                direction="BULLISH"
+                if str(getattr(c, "option_type", "")).upper() == "CE"
+                else "BEARISH",
+                spot=spot,
+                opt_ltp=c_ltp,
+                bid=_c_bid,
+                ask=_c_ask,
+                opt_delta=getattr(c, "delta", None),
+                ohlcv_1m=ohlcv_1m,
+                ohlcv_5m=ohlcv_5m,
+                vwap=vwap,
+                day_high=day_high,
+                day_low=day_low,
+                lot_sz=lot_sz,
+                opt_exchange=opt_exchange,
+                pct_risk=pct_risk,
+                min_risk=min_risk,
+                now_dt=ref_time,
+            )
+            trigger_level = _coh_risk["entry_anchor"]
+            _cal_scalp = _coh_risk["cal_scalp"]
+            if not _cal_scalp["passes_net_rr"]:
                 continue
+
+            sl_level = _cal_scalp["sl_premium"]
+            risk_pts = _cal_scalp["calc_risk"]
+            no_chase = round(trigger_level + (risk_pts * 0.35), 1)
+            tgt0_5 = _cal_scalp["t0_5_premium"]
+            tgt1 = _cal_scalp["t1_premium"]
+            tgt2 = _cal_scalp["t2_premium"]
+            tgt3 = _cal_scalp["t3_premium"]
+            rr_val = round((tgt1 - trigger_level) / max(0.1, trigger_level - sl_level), 2)
+            net_rr_str = _cal_scalp["net_rr_str"]
+
+            micro_conf = score_micro_scalp_confidence(
+                spot_aligned=(is_spot_flushing if c_opt == "PE" else is_spot_surging),
+                c_vol_oi=c_vol_oi,
+                c_pch=c_pch,
+                spread_pct=_live_spr_pct,
+                obi_val=_live_obi_val,
+                vpin_val=_ims_vpin_val,
+                vpin_regime=_ims_vpin_regime,
+                poc_mig=_ims_poc_mig,
+                constituent_aligned=bool(
+                    (_ims_lead_bear if c_opt == "PE" else _ims_lead_bull).get("aligned")
+                ),
+                two_bar_confirmed=has_two_bar_confirm,
+            )
 
             direction = "BEARISH" if c_opt == "PE" else "BULLISH"
             variant_slug = f"{c_opt.lower()}-{int(c_strk)}"
@@ -343,13 +547,34 @@ def detect_index_micro_scalp(
                 variant=variant_slug,
             )
 
-            # Calculate underlying spot structural anchor (VWAP / swing barrier)
+            # Calculate underlying spot structural anchor (VWAP / swing barrier) + LTF fractal refinement
             if c_opt == "PE":
                 # For Put option (bearish spot): Invalidation is spot reclaiming resistance or VWAP
                 spot_sl = round(max(spot * 1.0018, effective_vwap), 1)
             else:
                 # For Call option (bullish spot): Invalidation is spot dropping below support or VWAP
                 spot_sl = round(min(spot * 0.9982, effective_vwap), 1)
+
+            from engine.detectors.index_directional_core import refine_index_fractal_entry
+
+            _fractal_scalp = refine_index_fractal_entry(
+                clean_sym=clean_sym,
+                direction=direction,
+                spot=spot,
+                underlying_spot_sl=spot_sl,
+                htf_target=(
+                    day_low
+                    if (c_opt == "PE" and day_low and day_low > 0)
+                    else (day_high if (day_high and day_high > 0) else None)
+                ),
+                df_ltf=bars_df,
+                dynamic_spot_sl_floor=spot * 0.0012,
+                opt_ltp=c_ltp,
+                eff_delta=0.60,
+                logger=logger,
+            )
+            if _fractal_scalp.get("refined_spot_sl", 0.0) > 0:
+                spot_sl = _fractal_scalp["refined_spot_sl"]
 
             opt_action = "BUY PE" if c_opt == "PE" else "BUY CE"
             headline = f"⚡ {clean_sym} {int(c_strk)} {c_opt} 1m Micro Breakout"
@@ -359,7 +584,7 @@ def detect_index_micro_scalp(
                 f"T1 (+2R) ₹{tgt1:,.1f}, T2 (+3.5R) ₹{tgt2:,.1f}, Runner ₹{tgt3:,.1f}. High-Delta torque."
             )
 
-            disaster_floor = round(max(1.0, trigger_level * 0.68), 1)
+            disaster_floor = round(max(1.0, trigger_level - (1.8 * risk_pts)), 1)
             actionable_blueprint = ActionableBlueprint(
                 action=opt_action,
                 entry_range=f"₹{trigger_level:,.1f} – ₹{no_chase:,.1f}",
@@ -374,7 +599,7 @@ def detect_index_micro_scalp(
                 lot_size=lot_sz,
                 tactical_sl=f"₹{sl_level:,.1f} (1m close basis)",
                 structural_spot_sl=f"{clean_sym} ₹{spot_sl:,.1f} Spot Invalidation",
-                disaster_stop_floor=f"-32% (₹{disaster_floor:,.1f} hard exit)",
+                disaster_stop_floor=f"₹{disaster_floor:,.1f} (-1.8R hard exit)",
                 dual_invalidation={
                     "tactical_option_sl": sl_level,
                     "structural_spot_sl": spot_sl,
@@ -383,7 +608,7 @@ def detect_index_micro_scalp(
                 },
                 when_to_buy=f"Buy above ₹{trigger_level:,.1f} on 1-min candle close confirmation or limit bid on micro-pullback into ₹{trigger_level:,.1f}–₹{no_chase:,.1f}.",
                 when_to_wait=f"DO NOT CHASE above ₹{no_chase:,.1f}. If premium exceeds ₹{no_chase:,.1f}, wait for 1m pullback retest into entry zone.",
-                profit_rule=f"Institutional Blueprint: Book 50% at Target 1 (+2.0R: ₹{tgt1:,.1f}) and trail SL to Cost/Breakeven (+0.2%). Book 25% at Target 2 (+3.5R: ₹{tgt2:,.1f}). Hold 25% runner trailing on 1m 9-EMA.",
+                profit_rule=f"Institutional Blueprint: Scale 35% at +1.15R (₹{tgt0_5:,.1f}) -> compress risk; Book 50% at Target 1 (+2.0R: ₹{tgt1:,.1f}) -> Cost-BE; Book 25% at T2 (₹{tgt2:,.1f}).",
                 segment="FNO_INDEX",
                 contract=c_sym,
                 strike=c_strk,
@@ -397,7 +622,11 @@ def detect_index_micro_scalp(
                     "underlying_sl": spot_sl,
                     "structural_spot_sl": spot_sl,
                     "spot_invalidation_anchor": spot_sl,
+                    "target_0_5": tgt0_5,
                     "target_3": tgt3,
+                    "net_risk_reward": net_rr_str,
+                    "fractal_blueprint": _fractal_scalp.get("fractal_blueprint"),
+                    "fractal_limit_opt_entry": _fractal_scalp.get("limit_opt_entry"),
                 },
             )
 
@@ -422,7 +651,7 @@ def detect_index_micro_scalp(
                 stop_loss=sl_level,
                 initial_entry_premium=trigger_level,
                 initial_stop_loss=sl_level,
-                confidence=95,
+                confidence=micro_conf,
                 created_at=now_iso,
                 actionable_plan=actionable_blueprint.to_dict(),
                 metrics={
@@ -454,6 +683,16 @@ def detect_index_micro_scalp(
                     "spot_invalidation_anchor": spot_sl,
                     "lot_size": lot_sz,
                     "is_institutional_thrust": False,
+                    "vpin": _ims_vpin_val,
+                    "vpin_regime": _ims_vpin_regime,
+                    "developing_poc_migration": _ims_poc_mig,
+                    "obi_at_ignition": _live_obi_val,
+                    "live_spread_pct": _live_spr_pct,
+                    "fractal_blueprint": _fractal_scalp.get("fractal_blueprint"),
+                    "fractal_entry_type": _fractal_scalp.get("entry_type"),
+                    "has_micro_sweep": _fractal_scalp.get("has_micro_sweep"),
+                    "has_micro_choch": _fractal_scalp.get("has_micro_choch"),
+                    "fractal_limit_opt_entry": _fractal_scalp.get("limit_opt_entry"),
                 },
                 contract_symbol=c_sym,
                 strike=c_strk,
@@ -696,7 +935,16 @@ def detect_fno_micro_scalp(
                 f"T1 (+1.5R) ₹{tgt1:,.1f}, T2 (+2.8R) ₹{tgt2:,.1f}, Runner ₹{tgt3:,.1f}. High-Delta catalyst torque."
             )
 
-            disaster_floor = round(max(0.5, trigger_level * 0.68), 1)
+            disaster_floor = round(max(0.5, trigger_level - (1.8 * risk_pts)), 1)
+            try:
+                from market.instruments import get_instrument_exchange
+
+                _fno_exch = get_instrument_exchange(clean_sym)
+                fno_opt_exchange = (
+                    "BFO" if str(_fno_exch or "").upper() in ("BSE", "BFO") else "NFO"
+                )
+            except Exception:
+                fno_opt_exchange = "NFO"
             actionable_blueprint = ActionableBlueprint(
                 action=opt_action,
                 entry_range=f"₹{trigger_level:,.1f} – ₹{no_chase:,.1f}",
@@ -711,7 +959,7 @@ def detect_fno_micro_scalp(
                 lot_size=lot_sz,
                 tactical_sl=f"₹{sl_level:,.1f} (1m close basis)",
                 structural_spot_sl=f"{clean_sym} ₹{spot_sl:,.1f} Spot Invalidation",
-                disaster_stop_floor=f"-32% (₹{disaster_floor:,.1f} hard exit)",
+                disaster_stop_floor=f"₹{disaster_floor:,.1f} (-1.8R hard exit)",
                 dual_invalidation={
                     "tactical_option_sl": sl_level,
                     "structural_spot_sl": spot_sl,
@@ -720,16 +968,16 @@ def detect_fno_micro_scalp(
                 },
                 when_to_buy=f"Buy above ₹{trigger_level:,.1f} on 1-min candle close confirmation or limit bid into ₹{trigger_level:,.1f}–₹{no_chase:,.1f}.",
                 when_to_wait=f"DO NOT CHASE above ₹{no_chase:,.1f}. Wait for 1m pullback into entry zone.",
-                profit_rule=f"Institutional Scalp: Book 50% at Target 1 (+1.5R: ₹{tgt1:,.1f}) and trail SL to Cost/Breakeven (+0.2%). Book 25% at Target 2 (+2.8R: ₹{tgt2:,.1f}). Hold 25% runner on 1m 9-EMA.",
+                profit_rule=f"Institutional Scalp: Book 50% at Target 1 (+1.5R: ₹{tgt1:,.1f}) and trail SL to Cost-BE. Book 25% at Target 2 (+2.8R: ₹{tgt2:,.1f}). Hold 25% runner on 1m 9-EMA.",
             )
 
             now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
             alert = AutoAlert(
                 alert_id=alert_id,
-                alert_type="INDEX_MICRO_SCALP",
+                alert_type="FNO_STOCK_MICRO_SCALP",
                 stage="IGNITED",
                 symbol=clean_sym,
-                exchange="NFO",
+                exchange=fno_opt_exchange,
                 direction=direction,
                 derivative_type="OPTION",
                 is_live=not is_test_runner,
@@ -747,7 +995,7 @@ def detect_fno_micro_scalp(
                 created_at=now_iso,
                 actionable_plan=actionable_blueprint.to_dict(),
                 metrics={
-                    "strategy": "INDEX_MICRO_SCALP",
+                    "strategy": "FNO_STOCK_MICRO_SCALP",
                     "catalyst_type": "OPENING_MICRO_MOMENTUM",
                     "contract": c_sym,
                     "strike": c_strk,

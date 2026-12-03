@@ -40,7 +40,7 @@ def test_apex_confluence_synthesis_on_index(monkeypatch):
         target_level=190.0,
         stop_loss=130.0,
         option_type="CE",
-        contract_symbol="NIFTY26OCT25000CE",
+        contract_symbol="NIFTY26DEC25000CE",
         confidence=80,
         created_at=now_iso,
         environment="LIVE",
@@ -69,12 +69,12 @@ def test_apex_confluence_synthesis_on_index(monkeypatch):
         target_level=200.0,
         stop_loss=130.0,
         option_type="CE",
-        contract_symbol="NIFTY26OCT25000CE",
+        contract_symbol="NIFTY26DEC25000CE",
         confidence=85,
         created_at=now_iso,
         environment="LIVE",
         is_live=True,
-        metrics={"underlying": "NIFTY", "signals": ["GAMMA_OI_UNWIND"]},
+        metrics={"underlying": "NIFTY", "signals": ["GAMMA_OI_UNWIND", "SMC_VWAP_RECLAIM"]},
     )
 
     recorded2 = engine.record_alert(alert2)

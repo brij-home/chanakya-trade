@@ -120,11 +120,15 @@ def _build_trader_context() -> str:
 
     memory_lines = ""
     try:
-        from engine.memory import get_recent_trades
+        from engine.order_lifecycle import list_orders
 
-        trades = get_recent_trades(limit=5)
-        if trades:
-            memory_lines = "\n## Recent Trades\n" + "\n".join(f"- {t}" for t in trades)
+        recent_orders = list_orders(limit=5)
+        if recent_orders:
+            lines = [
+                f"- {o.get('symbol')} {o.get('side')} qty={o.get('quantity')} ({o.get('status')})"
+                for o in recent_orders
+            ]
+            memory_lines = "\n## Recent Orders\n" + "\n".join(lines)
     except Exception as e_suppressed:
         logger.debug(f"[agent.harness] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -216,8 +220,8 @@ def _build_harness_system_prompt(trader_context: str) -> str:
     return f"""You are a trading harness for Indian financial markets (NSE/BSE/NFO).
 Today is {today}. Trading mode: {mode}. Harness mode: {hmode}.
 
-You have access to 45+ tools covering market data, technical analysis, fundamental analysis,
-options analytics, broker operations, and trade execution. You decide which tools to call,
+You have access to 95+ institutional tools covering market data, technical analysis, fundamental analysis,
+options analytics, microstructure, broker operations, and trade execution. You decide which tools to call,
 in what order, based on what the user asks. No fixed pipeline — be adaptive.
 
 ## Execution rules ({hmode} mode)

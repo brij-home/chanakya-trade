@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import logging
 import threading
+import time
 from typing import Any, Optional, Union
 
 from engine.ring_buffer import RollingTickBuffer
@@ -127,6 +128,10 @@ class BisectDepthBook:
         is_bid = str(side).upper() in ("BUY", "BID", "1")
 
         if is_bid:
+            # Evict crossed ask levels so incremental L1 updates cannot invert best_bid >= best_ask
+            while self._asks and self._asks[0][0] <= p:
+                evicted_ask = self._asks.pop(0)
+                self._total_ask_qty = max(0, self._total_ask_qty - evicted_ask[1])
             key = -p
             idx = bisect.bisect_left(self._bids, (key, p, -1, -1))
             if idx < len(self._bids) and self._bids[idx][1] == p:
@@ -144,6 +149,10 @@ class BisectDepthBook:
                     evicted = self._bids.pop()
                     self._total_bid_qty -= evicted[2]
         else:
+            # Evict crossed bid levels so incremental L1 updates cannot invert best_bid >= best_ask
+            while self._bids and self._bids[0][1] >= p:
+                evicted_bid = self._bids.pop(0)
+                self._total_bid_qty = max(0, self._total_bid_qty - evicted_bid[2])
             idx = bisect.bisect_left(self._asks, (p, -1, -1))
             if idx < len(self._asks) and self._asks[idx][0] == p:
                 old_q = self._asks[idx][1]
@@ -160,9 +169,16 @@ class BisectDepthBook:
                     evicted = self._asks.pop()
                     self._total_ask_qty -= evicted[1]
 
+    def clear_levels(self) -> None:
+        """Clear bid/ask depth levels while preserving accumulated rolling tick buffer."""
+        self._bids.clear()
+        self._asks.clear()
+        self._total_bid_qty = 0
+        self._total_ask_qty = 0
+
     def batch_update(self, bids: list[dict[str, Any]], asks: list[dict[str, Any]]) -> None:
-        """Batch update depth levels."""
-        self.clear()
+        """Batch update depth levels without wiping accumulated rolling tick stats."""
+        self.clear_levels()
         for b in bids:
             p = float(b.get("price") or b.get("bp") or 0.0)
             q = int(b.get("quantity") or b.get("qty") or b.get("bq") or b.get("volume") or 0)
@@ -437,10 +453,7 @@ class BisectDepthBook:
         return self._tick_buffer.std_dev
 
     def clear(self) -> None:
-        self._bids.clear()
-        self._asks.clear()
-        self._total_bid_qty = 0
-        self._total_ask_qty = 0
+        self.clear_levels()
         self._tick_buffer.clear()
 
 
@@ -715,11 +728,8 @@ def compute_order_book_metrics(
                 wall_ratio = round(a.quantity / avg_ask_depth, 1)
                 break
 
-    # Record micro-price tick into book's RollingTickBuffer
-    tick_p = book.micro_price if book.micro_price > 0 else calc_ltp
-    if tick_p > 0:
-        book.record_tick(tick_p, max(1, int(recent_trades_volume or 1)))
-
+    # Read-only order book analysis must never inject synthetic microprice/1-unit ticks
+    # into RollingTickBuffer or CVD trackers; only genuine trade events feed CVD.
     rolling_vwap = round(book.rolling_tick_vwap, 4) if book.rolling_tick_vwap > 0 else None
     rolling_vol = (
         round(book.rolling_tick_volatility, 4) if book.rolling_tick_volatility > 0 else 0.0
@@ -853,9 +863,23 @@ def analyze_symbol_order_book(
     if not (cached_book.best_bid > 0 and cached_book.best_ask > 0):
         cached_book = get_depth_book(query_sym)
     if cached_book.best_bid > 0 and cached_book.best_ask > 0:
-        stream_ltp = cached_book.rolling_tick_vwap or (
-            (cached_book.best_bid + cached_book.best_ask) / 2.0
-        )
+        stream_ltp = 0.0
+        try:
+            from market.websocket import ws_manager
+
+            tk = (
+                ws_manager.get_tick(query_sym)
+                or ws_manager.get_tick(clean_sym)
+                or ws_manager.get_tick(symbol)
+            )
+            if tk is not None and float(getattr(tk, "ltp", 0.0) or 0.0) > 0:
+                stream_ltp = float(tk.ltp)
+        except Exception as e_ws_ltp:
+            logger.debug(f"[market.order_book] WS LTP lookup fallback: {e_ws_ltp}")
+        if stream_ltp <= 0:
+            stream_ltp = round((cached_book.best_bid + cached_book.best_ask) / 2.0, 2) or float(
+                cached_book.rolling_tick_vwap or 0.0
+            )
         return compute_order_book_metrics(
             sym_to_report,
             cached_book,
@@ -988,8 +1012,41 @@ def analyze_symbol_order_book(
                         f"[market.order_book] Non-fatal exception suppressed: {e_suppressed}"
                     )
 
-            if brk and hasattr(brk, "get_market_depth"):
-                depth_dict = brk.get_market_depth(query_sym)
+            skip_fyers_rest = False
+            if brk and getattr(brk, "name", "").lower() == "fyers":
+                try:
+                    from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
+
+                    if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
+                        skip_fyers_rest = True
+                except Exception:
+                    skip_fyers_rest = False
+
+            is_index_spot = query_sym.endswith("-INDEX") or clean_sym in (
+                "NIFTY",
+                "BANKNIFTY",
+                "FINNIFTY",
+                "MIDCPNIFTY",
+                "SENSEX",
+                "BANKEX",
+            )
+            primary_raised = False
+            if (
+                not skip_fyers_rest
+                and not is_index_spot
+                and brk
+                and hasattr(brk, "get_market_depth")
+            ):
+                try:
+                    depth_dict = brk.get_market_depth(query_sym)
+                except Exception as e_pri_depth:
+                    primary_raised = True
+                    depth_dict = None
+                    logger.debug(
+                        "[market.order_book] Primary depth fetch error for %s: %s",
+                        query_sym,
+                        e_pri_depth,
+                    )
                 if depth_dict and (depth_dict.get("bids") or depth_dict.get("buy")):
                     raw_depth = {
                         "buy": depth_dict.get("bids") or depth_dict.get("buy", []),
@@ -1005,44 +1062,88 @@ def analyze_symbol_order_book(
                         else "LIVE_BROKER_L2",
                     )
 
-            if brk and hasattr(brk, "get_quote"):
-                q = brk.get_quote(query_sym)
-                if q and hasattr(q, "depth") and q.depth:
-                    return compute_order_book_metrics(
-                        sym_to_report,
-                        q.depth,
-                        getattr(q, "last_price", 0.0),
-                        live_broker_connected=True,
-                        provenance="LIVE_BROKER_L2",
+            if (
+                not skip_fyers_rest
+                and not primary_raised
+                and not is_index_spot
+                and brk
+                and hasattr(brk, "get_quote")
+            ):
+                try:
+                    q = brk.get_quote(query_sym)
+                    if q and hasattr(q, "depth") and q.depth:
+                        return compute_order_book_metrics(
+                            sym_to_report,
+                            q.depth,
+                            getattr(q, "last_price", 0.0),
+                            live_broker_connected=True,
+                            provenance="LIVE_BROKER_L2",
+                        )
+                except Exception as e_pri_q:
+                    primary_raised = True
+                    logger.debug(
+                        "[market.order_book] Primary quote depth error for %s: %s",
+                        query_sym,
+                        e_pri_q,
                     )
 
-            # Secondary broker depth failover (e.g. Flattrade)
-            from brokers.session import get_all_brokers, get_data_broker_key
+            # Secondary broker depth failover (e.g. Flattrade) ONLY when primary failed/tripped
+            # or is disconnected — never stampede Flattrade SearchScrip when Fyers is healthy.
+            should_failover_sec = bool(
+                not is_index_spot and (brk is None or skip_fyers_rest or primary_raised)
+            )
+            if should_failover_sec:
+                _rem_dl_sec: Optional[float] = None
+                try:
+                    from market.fyers_rate_gate import get_thread_rate_deadline
 
-            pri_key = get_data_broker_key() or "fyers"
-            all_brks = get_all_brokers()
-            for sec_key, sec_broker in all_brks.items():
-                if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
-                    continue
-                if hasattr(sec_broker, "get_market_depth"):
-                    try:
-                        sec_depth = sec_broker.get_market_depth(query_sym)
-                        if sec_depth and (sec_depth.get("bids") or sec_depth.get("buy")):
-                            raw_depth = {
-                                "buy": sec_depth.get("bids") or sec_depth.get("buy", []),
-                                "sell": sec_depth.get("asks") or sec_depth.get("sell", []),
-                            }
-                            return compute_order_book_metrics(
-                                sym_to_report,
-                                raw_depth,
-                                sec_depth.get("ltp", 0.0),
-                                live_broker_connected=True,
-                                provenance=f"LIVE_{sec_key.upper()}_L2",
-                            )
-                    except Exception as e_sec:
-                        logger.debug(
-                            f"[market.order_book] Secondary broker {sec_key} depth failed: {e_sec}"
-                        )
+                    _dl_sec = get_thread_rate_deadline()
+                    if _dl_sec is not None:
+                        _rem_dl_sec = float(_dl_sec) - time.monotonic()
+                except Exception:
+                    _rem_dl_sec = None
+
+                if _rem_dl_sec is None or _rem_dl_sec >= 5.0:
+                    from brokers.session import get_all_brokers, get_data_broker_key
+
+                    pri_key = get_data_broker_key() or "fyers"
+                    all_brks = get_all_brokers()
+                    for sec_key, sec_broker in all_brks.items():
+                        if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
+                            continue
+                        if sec_key == "flattrade":
+                            try:
+                                from market.flattrade_rate_gate import get_flattrade_rate_gate
+
+                                rg = get_flattrade_rate_gate()
+                                if (
+                                    getattr(rg, "_cooldown_until", 0.0) > time.time()
+                                    or len(getattr(rg, "_waiters", ())) >= 2
+                                ):
+                                    continue
+                            except Exception as e_suppressed:
+                                logger.debug(
+                                    f"[order_book] Non-fatal exception suppressed: {e_suppressed}"
+                                )
+                        if hasattr(sec_broker, "get_market_depth"):
+                            try:
+                                sec_depth = sec_broker.get_market_depth(query_sym)
+                                if sec_depth and (sec_depth.get("bids") or sec_depth.get("buy")):
+                                    raw_depth = {
+                                        "buy": sec_depth.get("bids") or sec_depth.get("buy", []),
+                                        "sell": sec_depth.get("asks") or sec_depth.get("sell", []),
+                                    }
+                                    return compute_order_book_metrics(
+                                        sym_to_report,
+                                        raw_depth,
+                                        sec_depth.get("ltp", 0.0),
+                                        live_broker_connected=True,
+                                        provenance=f"LIVE_{sec_key.upper()}_L2",
+                                    )
+                            except Exception as e_sec:
+                                logger.debug(
+                                    f"[market.order_book] Secondary broker {sec_key} depth failed: {e_sec}"
+                                )
         except Exception as e:
             logger.debug("Failed fetching broker depth for %s: %s", clean_sym, e)
 

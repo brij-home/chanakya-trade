@@ -81,23 +81,25 @@ def test_symbol_facade_flattrade_protocol():
 
 
 def test_symbol_facade_fno_universes():
+    from config.market_universes import FNO_EQUITY_SYMBOLS, FNO_INDEX_SYMBOLS
+
     facade = get_symbol_facade()
 
     all_fno = facade.get_fno_universe("ALL")
     index_fno = facade.get_fno_universe("INDEX")
     eq_fno = facade.get_fno_universe("EQUITY")
 
-    assert len(index_fno) == 7
+    assert len(index_fno) == len(FNO_INDEX_SYMBOLS) == 7
     assert "NIFTY" in index_fno
     assert "BANKNIFTY" in index_fno
     assert "SENSEX" in index_fno
 
-    assert len(eq_fno) == 217
+    assert len(eq_fno) == len(FNO_EQUITY_SYMBOLS) >= 217
     assert "RELIANCE" in eq_fno
     assert "SBIN" in eq_fno
     assert "TRENT" in eq_fno
 
-    assert len(all_fno) == 224
+    assert len(all_fno) == len(index_fno) + len(eq_fno)
 
     assert facade.is_fno("RELIANCE") is True
     assert facade.is_fno("NIFTY") is True

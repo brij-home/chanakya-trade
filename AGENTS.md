@@ -1,4 +1,4 @@
-> **Current safety & calibration baseline (25 November 2026):** Read `docs/SAFETY_CONTRACTS.md` and `docs/FNO_DESK_ROADMAP.md` before any change. They supersede older weekday, STT, session, synthetic-data, and one-lot-floor examples. Live platform order placement requires owner-controlled `LIVE_EXECUTION_QUALIFIED=1`; do not set it until the documented account-ledger, recovery, protection and broker acceptance criteria are complete. All AI tools/providers must preserve the behavioral release tests in `tests/test_verified_market_safety.py`. Market-rule changes require a primary source and effective date; never change tests merely to preserve an obsolete assumption.
+> **Current safety & calibration baseline (25 November 2026; updated 2 December 2026):** Read `docs/SAFETY_CONTRACTS.md` and `docs/FNO_DESK_ROADMAP.md` before any change. They supersede older weekday, STT, session, synthetic-data, and one-lot-floor examples. Live platform order placement requires owner-controlled `LIVE_EXECUTION_QUALIFIED=1`; do not set it until the documented account-ledger, recovery, protection and broker acceptance criteria are complete. All AI tools/providers must preserve the behavioral release tests in `tests/test_verified_market_safety.py` and the invariant suite in `tests/test_system_invariants_guard.py`. Market-rule changes require a primary source and effective date; never change tests merely to preserve an obsolete assumption.
 
 # AGENTS.md — ChanakyaTrade Agent Guidelines
 
@@ -19,7 +19,7 @@
 
 ## 1. Project Overview & Component Map
 
-**Owner focus (updated 25 November 2026):** Prioritize NSE/BSE index options, followed by stock F&O during active derivative sessions. Read `docs/FNO_DESK_ROADMAP.md` for the target policy and implementation checkpoint. `config.discovery_policy` is the discovery-scope authority; the default is `FNO_ONLY`, with explicit `FNO_PRIORITY` and `BALANCED` legacy/research profiles. Strict scope has no test-mode bypass. Preserve lifecycle/exit monitoring for existing exposure, including out-of-scope symbols. Persisted subscriptions with unknown exposure purpose are retained and exposed diagnostically until account-bound subscription purpose/reconciliation is implemented; do not claim complete resource exclusivity or deployment from the profile name. Context cash constituents (e.g. `engine.feature_bus.compute_constituent_lead_lag`) may inform index/F&O signals strictly read-only without generating a competing cash-trading desk. Do not add providers, LLMs or subscriptions as claimed alpha without held-out evidence.
+**Owner focus (updated 2 December 2026):** Prioritize NSE/BSE index options, followed by stock F&O during active derivative sessions, using **Fyers Prime (`FYERS_PLAN=PRIME`) as primary market-data source** supplemented strictly by free authoritative exchange/regulatory feeds (`market/fno_ban.py` NSE FutEq `combineoi`, `engine/data_sync_scheduler.py` Participant OI, `market/events.py` NSE/BSE RSS filings, `engine/event_risk_shield.py`, and Flattrade standby guarded by `market/feed_watchdog.py`). Read `docs/FNO_DESK_ROADMAP.md` for the target policy and implementation checkpoint. `config.discovery_policy` is the discovery-scope authority; the default is `FNO_ONLY`, with explicit `FNO_PRIORITY` and `BALANCED` legacy/research profiles. Strict scope has no test-mode bypass. Preserve lifecycle/exit monitoring for existing exposure, including out-of-scope symbols. Persisted subscriptions with unknown exposure purpose are retained and exposed diagnostically until account-bound subscription purpose/reconciliation is implemented; do not claim complete resource exclusivity or deployment from the profile name. Context cash constituents (e.g. `engine.feature_bus.compute_constituent_lead_lag`, strictly frozen as `CAS_FROZEN` during Closing Auction windows per `market.rule_schedule`) may inform index/F&O signals read-only (`engine/fno_edge_synthesis.py`) without generating a competing cash-trading desk. Drop-in tools auto-register via `engine/skill_loader.py`, and MCP bridges expose read-only Streamable HTTP at `/api/mcp`. Do not add providers, LLMs or subscriptions as claimed alpha without held-out evidence.
 
 `ChanakyaTrade` is an institutional-grade **AI-Powered Strategic Quant Terminal & Multi-Agent Intelligence** for Indian Markets (**NSE, BSE, NFO, BFO, MCX**).
 
@@ -96,7 +96,7 @@
 14. **Niche Institutional UI Aesthetics & Density**:
    - Bloomberg / TradingView institutional density, compact padding (`p-2.5`, `gap-2`, `py-1 px-2` table cells), dark theme default with Inter font and tabular monospace numbers.
    - Curated color tokens: 🟢 Emerald (`#10B981`) profit, 🔴 Rose (`#F43F5E`) stop-loss, 🟡 Amber (`#F59E0B`) conviction, 🟣 Indigo (`#6366F1`) F&O, 🔵 Sky (`#0EA5E9`) macro.
-   - 1-Click frictionless execution: all action buttons dispatch orders or ticket drafts (`autoSubmit: true`). Zero placeholders.
+   - Frictionless ticket drafting: action buttons populate structured order ticket drafts cleanly (never auto-bypassing the server-side `PREVIEW -> preview_hash -> CONFIRMED -> SUBMITTING` state machine or `LIVE_EXECUTION_QUALIFIED=1` gate). Zero placeholders.
 15. **Holistic Architecture & Need-Basis AI Invariants**:
    - **Strict Need-Basis AI Invocation**: AI models must NEVER be invoked unconditionally on raw market ticks or unfiltered scanner loops.
    - **4-Stage Zero-Token Pre-LLM Filter**: Lockout Gate → In-Memory TTL Dedup Cache → Deterministic Quantitative Conviction Gate → Local Pool Circuit Breaker.
@@ -309,7 +309,7 @@
 
 48. **Verified Broker Data Realities, Split RateGate & Flattrade Failover Contract**:
     - **Fyers Prime Tier (`FYERS_PLAN=PRIME`)**:
-      - **Split Rate Buckets**: Enforce separate `DATA` and `TRANSACTION` (`ORDER`) token buckets in `market/fyers_rate_gate.py` (`10 req/s`, `500 req/m`, `500k req/d` each) without letting data waits block head-waiter transactions.
+      - **Split Rate Buckets & `-429` Day-Block Shield**: Enforce official `DATA` (Quotes, Depth, Chains, History, Expired F&O, Screeners [`SCREENER`], Market Status [`DATA_AUX`]: `10/s, 500/m, 500k/d` Prime guarded at `8/s, 360/m, 480k/d`; `5/s, 50/m, 5k/d` & `50 screeners/d` Standard) vs `TRANSACTION + USER INFO` (`ORDER` + `TX_AUX`: `10/s, 500/m, 500k/d` Prime; `10/s, 200/m, 100k/d` Standard) buckets in `market/fyers_rate_gate.py`. Handle Error Code `-429` / HTTP `429` with >= 62s unhinted minute-window reset cooldowns, persistent daily strike escalation (`Strike 2` sheds background data, `Strike 3` locks non-critical REST traffic until IST midnight to prevent Fyers >3/day rest-of-day account blocks), and zero double-counting.
       - **Data Socket Capacity (5,000 symbols)**: Governed strictly by `config.discovery_policy` (`FNO_ONLY` default) — allocate capacity cleanly to active exposure, F&O options/futures, and read-only index constituent context (`engine/feature_bus.py`), rather than flooding all 5,000 slots with out-of-scope cash discovery.
       - **Bulk Quotes API & Multiorder Margin**: Up to `1,000` symbols/request; `check_order_margin()` must pass `fyers_circuit_breaker` and `fyers_rate_gate` before querying `POST /api/v3/multiorder/margin`.
       - **Level-3 50-Depth TBT Socket**: Strictly **15 symbols** across 3 sockets (5/socket), **NSE CM & NFO only** (BSE `SENSEX`/`BANKEX` and MCX use standard DataSocket 5-depth/ticks; never borrow NIFTY depth or synthesize BSE TBT).
@@ -337,7 +337,23 @@
       - `BANKEX`: **30** (strictly 30, never legacy 15)
     - **Zero-Tolerance for Obsolete Citing in AI Explanations or Code**:
       - AI agents, models, and developers are strictly forbidden from citing or using legacy numbers in prose, chat explanations, test fixtures, docstrings, or mathematical examples (e.g., reciting "NIFTY 1 lot (75 qty)" or "SENSEX 10").
-      - Every calculation of contract turnover, premium risk, portfolio exposure, margin, or order size MUST strictly utilize the canonical active lot size from `STANDARD_LOT_SIZES`.
+      - Every calculation of contract turnover, premium risk, portfolio exposure, margin, or order size MUST strictly utilize the canonical active expiry-dated lot size (`get_fno_lot_size(symbol, expiry_date=...)`) from `STANDARD_LOT_SIZES` and `market.rule_schedule` session clocks.
+
+51. **No-FOMO Engineering, Pre-Edit Signature Verification, Boundary Honesty & Zero-Duplication Mandate**:
+    - **No-FOMO Guardrails (Zero Chasing, Zero Forced Trades)**:
+      - Enforce immutable `no_chase_boundary` checks bound to server-side `preview_hash` (`engine/order_lifecycle.py`); bought options MUST validate side-aware ask price against `no_chase_boundary`.
+      - Freeze cash constituent signals as `CAS_FROZEN` across Closing Auction Session windows (`is_cas_window` / `15:30–15:45 IST` per `market/rule_schedule.py`, e.g. `engine/feature_bus.py:compute_constituent_lead_lag`).
+      - Returning `NO_TRADE`, `HOLD`, `BLOCKED`, or `UNAVAILABLE` is always a valid institutional outcome — NEVER relax stop-loss geometry, `R:R >= 1:3.0`, cooldown gates, stale VIX (`>30s`), or event-shield vetoes merely to manufacture trade frequency.
+    - **Pre-Edit Signature & Schema Parity Verification**:
+      - Before calling or wrapping any internal symbol (`Quote`, `rule_schedule`, `execute_order_intent`, broker clients, OpenClaw/MCP routers), inspect its exact signature/dataclass definition in source first; never guess positional args, field names, or defaults.
+      - Update `web/openclaw.py`, FastAPI routers, and `web/mcp.py` in lockstep so every OpenClaw skill route remains 100% aligned with `app.openapi()["paths"]`.
+    - **Boundary Exception & Auth Honesty**:
+      - Never let disconnected/unauthenticated broker states (`BrokerAuthError`, `ConnectionError`, network timeouts, malformed XML/CSV feeds) escape as raw HTTP 500s or disappear inside `except Exception: pass`.
+      - Catch explicit exceptions, log structured diagnostics (`logger.warning`/`error`), and surface honest `UNAVAILABLE` or `DEGRADED` payloads with explicit provenance tags.
+    - **Zero Duplication & Single-Source Utility Imports**:
+      - Never redefine local `IST = timezone(...)`, hardcoded `Path.home() / ".trading_platform"` paths, ad-hoc symbol normalizers, or local market-close clocks. Always import `IST` from `config.constants`, paths from `config.paths`, symbols from `market.instruments.canonical_symbol`, and cutoffs from `market.rule_schedule`.
+    - **Shift-Left Regression Guards**:
+      - Pair bug fixes and invariant updates with deterministic assertions in `tests/` (`tests/test_verified_market_safety.py`, `tests/test_system_invariants_guard.py`, `tests/test_alert_identity_invariants.py`).
 
 ---
 

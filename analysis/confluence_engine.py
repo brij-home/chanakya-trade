@@ -166,30 +166,30 @@ def find_confluence_clusters(
     try:
         from analysis.volume_profile import compute_volume_profile
 
-        vp = compute_volume_profile(df, num_bins=24)
-        if vp and getattr(vp, "poc", 0.0) > 0:
-            poc_top = vp.poc + (0.15 * atr)
-            poc_bottom = vp.poc - (0.15 * atr)
+        vp_poc, vp_vah, vp_val, _ = compute_volume_profile(df, num_bins=24)
+        if vp_poc > 0:
+            poc_top = vp_poc + (0.15 * atr)
+            poc_bottom = vp_poc - (0.15 * atr)
             raw_anchors.append(
-                (poc_top, poc_bottom, "VOLUME_POC", f"Volume POC ₹{vp.poc:,.1f}", 25)
+                (poc_top, poc_bottom, "VOLUME_POC", f"Volume POC ₹{vp_poc:,.1f}", 25)
             )
-            if getattr(vp, "vah", 0.0) > 0 and not is_bullish:
+            if vp_vah > 0 and not is_bullish:
                 raw_anchors.append(
                     (
-                        vp.vah + 0.1 * atr,
-                        vp.vah - 0.1 * atr,
+                        vp_vah + 0.1 * atr,
+                        vp_vah - 0.1 * atr,
                         "VOLUME_VAH",
-                        f"Value Area High (VAH) ₹{vp.vah:,.1f}",
+                        f"Value Area High (VAH) ₹{vp_vah:,.1f}",
                         15,
                     )
                 )
-            if getattr(vp, "val", 0.0) > 0 and is_bullish:
+            if vp_val > 0 and is_bullish:
                 raw_anchors.append(
                     (
-                        vp.val + 0.1 * atr,
-                        vp.val - 0.1 * atr,
+                        vp_val + 0.1 * atr,
+                        vp_val - 0.1 * atr,
                         "VOLUME_VAL",
-                        f"Value Area Low (VAL) ₹{vp.val:,.1f}",
+                        f"Value Area Low (VAL) ₹{vp_val:,.1f}",
                         15,
                     )
                 )

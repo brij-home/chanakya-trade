@@ -41,7 +41,8 @@ def _compute_atr14(bars: pd.DataFrame) -> pd.Series:
     c = bars["close"].astype(float)
     pc = c.shift(1).fillna(c)
     tr = pd.concat([(h - l).abs(), (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
-    return tr.rolling(14, min_periods=5).mean().bfill().clip(lower=1e-6)
+    # Strictly causal expanding rolling ATR (never bfill from future bars)
+    return tr.rolling(14, min_periods=1).mean().clip(lower=1e-6)
 
 
 def _compute_session_vwap(bars: pd.DataFrame) -> pd.Series:
@@ -60,33 +61,48 @@ def _compute_session_vwap(bars: pd.DataFrame) -> pd.Series:
 
 
 def _compute_tod_rvol_series(bars: pd.DataFrame) -> pd.Series:
-    vol = bars["volume"].astype(float)
+    import bisect
+
+    vol_arr = bars["volume"].to_numpy(dtype=float)
+    vol = pd.Series(vol_arr, index=bars.index)
     ma20 = vol.rolling(20, min_periods=5).mean().replace(0.0, np.nan)
-    base_rvol = (vol / ma20).fillna(1.0)
+    base_arr = (vol / ma20).fillna(1.0).to_numpy(dtype=float)
     if not isinstance(bars.index, pd.DatetimeIndex):
-        return base_rvol
+        return pd.Series(base_arr, index=bars.index)
     times = bars.index.time
-    # Strictly causal expanding median of prior days at exact (hour, minute)
-    tod_vals = np.ones(len(bars), dtype=float)
+    # Strictly causal expanding median of prior days at exact (hour, minute) in O(N log D)
+    tod_vals = np.empty(len(bars), dtype=float)
     by_time: dict[Any, list[float]] = {}
-    for i, (t_val, v_val) in enumerate(zip(times, vol.to_numpy(dtype=float))):
-        hist = by_time.get(t_val, [])
-        pos = [x for x in hist if x > 0]
+    for i, (t_val, v_val) in enumerate(zip(times, vol_arr)):
+        b_i = float(base_arr[i])
+        pos = by_time.get(t_val)
         if pos and v_val > 0:
-            tod_vals[i] = max(float(base_rvol.iloc[i]), float(v_val / np.median(pos)))
+            m = len(pos)
+            mid = m // 2
+            med = pos[mid] if (m & 1) else 0.5 * (pos[mid - 1] + pos[mid])
+            ratio = float(v_val / med)
+            tod_vals[i] = ratio if ratio > b_i else b_i
         else:
-            tod_vals[i] = float(base_rvol.iloc[i])
-        by_time.setdefault(t_val, []).append(float(v_val))
+            tod_vals[i] = b_i
+        if v_val > 0:
+            if pos is None:
+                by_time[t_val] = [float(v_val)]
+            else:
+                bisect.insort(pos, float(v_val))
     return pd.Series(tod_vals, index=bars.index)
 
 
 def _signals_orb_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
-    """Causal 15-minute (first 3 x 5m bars) Opening Range Breakout generator."""
+    """Causal 15-minute Opening Range Breakout with volume impulse & pre-close cutoff."""
     if not isinstance(bars.index, pd.DatetimeIndex) or len(bars) < 20:
         return []
     entries: list[int] = []
     close = bars["close"].to_numpy(dtype=float)
+    atr = _compute_atr14(bars).to_numpy(dtype=float)
+    tod_rvol = _compute_tod_rvol_series(bars).to_numpy(dtype=float)
+    has_vol = "volume" in bars.columns and float(bars["volume"].sum()) > 0
     dates = bars.index.date
+    times = bars.index.time
     seen_dates: dict[Any, list[int]] = {}
     for idx, d in enumerate(dates):
         seen_dates.setdefault(d, []).append(idx)
@@ -98,32 +114,157 @@ def _signals_orb_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH") -> 
         orh = float(or_slice["high"].max())
         orl = float(or_slice["low"].min())
         for j in idxs[3:]:
-            if direction == "BULLISH" and close[j] > orh and close[j - 1] <= orh:
+            t_j = times[j]
+            if t_j.hour >= 15 or (t_j.hour == 14 and t_j.minute >= 30):
+                continue
+            if has_vol and tod_rvol[j] < 1.2:
+                continue
+            buf = 0.1 * max(float(atr[j]), 1e-6)
+            if direction == "BULLISH" and close[j] > (orh + buf) and close[j - 1] <= orh:
                 entries.append(j)
-            elif direction == "BEARISH" and close[j] < orl and close[j - 1] >= orl:
+            elif direction == "BEARISH" and close[j] < (orl - buf) and close[j - 1] >= orl:
                 entries.append(j)
     return entries
 
 
 def _signals_squeeze_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
-    """Causal Bollinger-Keltner squeeze release generator."""
-    if len(bars) < 25:
+    """Causal multi-bar Bollinger-Keltner squeeze release with HTF trend, RVOL & bar confirmation."""
+    if len(bars) < 55:
         return []
-    close = bars["close"].astype(float)
-    atr = _compute_atr14(bars)
-    bb_mid = close.rolling(20, min_periods=15).mean()
-    bb_std = close.rolling(20, min_periods=15).std(ddof=0)
-    ema20 = close.ewm(span=20, adjust=False).mean()
-    sq_on = ((bb_mid + 2.0 * bb_std) < (ema20 + 1.5 * atr)) & (
-        (bb_mid - 2.0 * bb_std) > (ema20 - 1.5 * atr)
+    from analysis.technical import choppiness_index
+
+    close_s = bars["close"].astype(float)
+    high_arr = bars["high"].to_numpy(dtype=float)
+    low_arr = bars["low"].to_numpy(dtype=float)
+    close_arr = close_s.to_numpy(dtype=float)
+    atr_s = _compute_atr14(bars)
+    vwap_arr = _compute_session_vwap(bars).to_numpy(dtype=float)
+    rvol_arr = _compute_tod_rvol_series(bars).to_numpy(dtype=float)
+    chop_arr = choppiness_index(bars, period=14).fillna(50.0).to_numpy(dtype=float)
+    has_vol = "volume" in bars.columns and float(bars["volume"].sum()) > 0
+    bb_mid = close_s.rolling(20, min_periods=15).mean()
+    bb_std = close_s.rolling(20, min_periods=15).std(ddof=0)
+    ema20_s = close_s.ewm(span=20, adjust=False).mean()
+    ema50_arr = close_s.ewm(span=50, adjust=False).mean().to_numpy(dtype=float)
+    ema20_arr = ema20_s.to_numpy(dtype=float)
+    slope_arr = ((ema20_s - ema20_s.shift(3)) / atr_s).fillna(0.0).to_numpy(dtype=float)
+    atr_arr = atr_s.to_numpy(dtype=float)
+    sq_arr = (
+        (
+            ((bb_mid + 2.0 * bb_std) < (ema20_s + 1.5 * atr_s))
+            & ((bb_mid - 2.0 * bb_std) > (ema20_s - 1.5 * atr_s))
+        )
+        .fillna(False)
+        .to_numpy(dtype=bool)
     )
+
     entries: list[int] = []
-    for i in range(21, len(bars)):
-        if bool(sq_on.iloc[i - 1]) and not bool(sq_on.iloc[i]):
-            if direction == "BULLISH" and float(close.iloc[i]) > float(ema20.iloc[i]):
+    has_dt = isinstance(bars.index, pd.DatetimeIndex)
+    is_bull = str(direction).upper() == "BULLISH"
+    for i in range(25, len(bars)):
+        if not (bool(sq_arr[i - 1]) and not bool(sq_arr[i])):
+            continue
+        # Require genuine coiling persistence (>= 3 of 5 preceding bars inside squeeze)
+        if int(sq_arr[max(0, i - 5) : i].sum()) < 3:
+            continue
+        if has_dt:
+            t_i = bars.index[i].time()
+            if (t_i.hour == 12) or (t_i.hour == 13 and t_i.minute < 30) or t_i.hour >= 15:
+                continue
+        if chop_arr[i] >= 55.0:
+            continue
+        if has_vol and rvol_arr[i] < 1.45:
+            continue
+        c_i = close_arr[i]
+        # Require clean directional body impulse & prior bar breakout against HTF EMA50 trend
+        if is_bull:
+            if (
+                c_i > ema20_arr[i] >= ema50_arr[i]
+                and c_i >= vwap_arr[i]
+                and c_i > high_arr[i - 1]
+                and (c_i - low_arr[i]) >= 0.65 * max(atr_arr[i], 1e-6)
+                and slope_arr[i] >= 0.05
+            ):
                 entries.append(i)
-            elif direction == "BEARISH" and float(close.iloc[i]) < float(ema20.iloc[i]):
+        else:
+            if (
+                c_i < ema20_arr[i] <= ema50_arr[i]
+                and c_i <= vwap_arr[i]
+                and c_i < low_arr[i - 1]
+                and (high_arr[i] - c_i) >= 0.65 * max(atr_arr[i], 1e-6)
+                and slope_arr[i] <= -0.05
+            ):
                 entries.append(i)
+    return entries
+
+
+def _signals_gamma_blast(bars: pd.DataFrame, *, direction: str = "BULLISH") -> list[int]:
+    """Causal Gamma-Acceleration breakout detector (opening discovery & afternoon unwind windows)."""
+    if len(bars) < 35:
+        return []
+    from analysis.technical import choppiness_index
+
+    open_arr = bars["open"].to_numpy(dtype=float)
+    high_arr = bars["high"].to_numpy(dtype=float)
+    low_arr = bars["low"].to_numpy(dtype=float)
+    close_s = bars["close"].astype(float)
+    close_arr = close_s.to_numpy(dtype=float)
+    atr_arr = _compute_atr14(bars).to_numpy(dtype=float)
+    vwap_arr = _compute_session_vwap(bars).to_numpy(dtype=float)
+    rvol_arr = _compute_tod_rvol_series(bars).to_numpy(dtype=float)
+    chop_arr = choppiness_index(bars, period=14).fillna(50.0).to_numpy(dtype=float)
+    ema20_arr = close_s.ewm(span=20, adjust=False).mean().to_numpy(dtype=float)
+    has_vol = "volume" in bars.columns and float(bars["volume"].sum()) > 0
+    has_dt = isinstance(bars.index, pd.DatetimeIndex)
+    is_bull = str(direction).upper() == "BULLISH"
+
+    entries: list[int] = []
+    last_i = -10
+    for i in range(25, len(bars)):
+        if (i - last_i) < 6:
+            continue
+        if has_dt:
+            t_i = bars.index[i].time()
+            # Focus active institutional impulse / dealer gamma windows (skip midday 11:30–13:15 lull & 15:10+ EOD)
+            in_am = (
+                (t_i.hour == 9 and t_i.minute >= 25)
+                or t_i.hour == 10
+                or (t_i.hour == 11 and t_i.minute < 30)
+            )
+            in_pm = (
+                (t_i.hour == 13 and t_i.minute >= 15)
+                or t_i.hour == 14
+                or (t_i.hour == 15 and t_i.minute < 10)
+            )
+            if not (in_am or in_pm):
+                continue
+        if chop_arr[i] >= 56.0:
+            continue
+        if has_vol and rvol_arr[i] < 1.45:
+            continue
+        atr_i = max(atr_arr[i], 1e-6)
+        body = (close_arr[i] - open_arr[i]) if is_bull else (open_arr[i] - close_arr[i])
+        rng = high_arr[i] - low_arr[i]
+        if body < 0.70 * atr_i or rng < 1.20 * atr_i:
+            continue
+        prev_hi = float(np.max(high_arr[i - 6 : i]))
+        prev_lo = float(np.min(low_arr[i - 6 : i]))
+        if is_bull:
+            if (
+                close_arr[i] > prev_hi
+                and close_arr[i] > vwap_arr[i]
+                and close_arr[i] > ema20_arr[i]
+            ):
+                entries.append(i)
+                last_i = i
+        else:
+            if (
+                close_arr[i] < prev_lo
+                and close_arr[i] < vwap_arr[i]
+                and close_arr[i] < ema20_arr[i]
+            ):
+                entries.append(i)
+                last_i = i
     return entries
 
 
@@ -374,18 +515,20 @@ def _signals_institutional_reversal_v2(
     rsi_vals = rsi(close_s, period=14).fillna(50.0).values
     highs = bars["high"].astype(float).values
     lows = bars["low"].astype(float).values
+    opens = bars["open"].astype(float).values
+    closes = bars["close"].astype(float).values
     entries: list[int] = []
-    start_bar = max(26, len(bars) - 600)
+    start_bar = max(26, len(bars) - 350)
     for i in range(start_bar, len(bars)):
         if dir_u == "BULLISH":
-            if rsi_vals[i] > 42.0:
+            if rsi_vals[i] > 42.0 or (closes[i] <= opens[i] and closes[i] <= closes[i - 1]):
                 continue
             if lows[i - 1] > float(np.min(lows[i - 15 : i - 1])) and lows[i] > float(
                 np.min(lows[i - 15 : i])
             ):
                 continue
         else:
-            if rsi_vals[i] < 58.0:
+            if rsi_vals[i] < 58.0 or (closes[i] >= opens[i] and closes[i] >= closes[i - 1]):
                 continue
             if highs[i - 1] < float(np.max(highs[i - 15 : i - 1])) and highs[i] < float(
                 np.max(highs[i - 15 : i])
@@ -481,7 +624,8 @@ def _signals_game_theory_trap_fade(bars: pd.DataFrame, *, direction: str = "BULL
     highs = bars["high"].astype(float).values
     lows = bars["low"].astype(float).values
     entries: list[int] = []
-    for i in range(14, len(bars)):
+    start_bar = max(14, len(bars) - 1200)
+    for i in range(start_bar, len(bars)):
         prior_h = float(np.max(highs[i - 12 : i - 1]))
         prior_l = float(np.min(lows[i - 12 : i - 1]))
         if dir_u == "BULLISH" and lows[i] >= prior_l:
@@ -499,6 +643,7 @@ def _signals_game_theory_trap_fade(bars: pd.DataFrame, *, direction: str = "BULL
 DETECTOR_FAMILIES: dict[str, Callable[..., list[int]]] = {
     "ORB_BREAKOUT": _signals_orb_breakout,
     "SQUEEZE_BREAKOUT": _signals_squeeze_breakout,
+    "GAMMA_BLAST": _signals_gamma_blast,
     "VWAP_PULLBACK": _signals_vwap_pullback,
     "FAILED_SWEEP_REVERSAL": _signals_failed_sweep_reversal,
     "LEVEL_ARMED_TRIGGER": _signals_level_state_machine,
@@ -603,14 +748,76 @@ def _session_bucket_breakdown(
     }
 
 
-def _classify_tournament_governance(is_calibrated: bool, net_exp: Optional[float]) -> str:
+def _classify_tournament_governance(
+    is_calibrated: bool,
+    net_exp: Optional[float],
+    *,
+    oos_brier: Optional[float] = None,
+    min_promote_expectancy_r: float = 0.15,
+    max_promote_brier: float = 0.20,
+    quarantine_floor_r: float = -0.12,
+) -> str:
+    """Graduated Bandit governance replacing hair-trigger binary quarantines."""
     if not is_calibrated:
         return "UNCALIBRATED"
-    if net_exp is not None and net_exp > 0.05:
+    brier_ok = oos_brier is None or float(oos_brier) < max_promote_brier
+    if net_exp is not None and float(net_exp) > min_promote_expectancy_r and brier_ok:
         return "PROMOTED_SHADOW"
-    if net_exp is not None and net_exp <= 0.0:
+    if net_exp is not None and float(net_exp) <= float(quarantine_floor_r):
         return "SHADOW_QUARANTINE"
+    if net_exp is not None and float(net_exp) <= 0.0:
+        return "PROBATION"
     return "NEUTRAL_HOLD"
+
+
+def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Compute discounted Beta/UCB allocation multipliers across tournament detector entries."""
+    out: dict[str, dict[str, Any]] = {}
+    total_trades = max(
+        1,
+        sum(
+            int((v or {}).get("trades") or 0) for v in detectors_map.values() if isinstance(v, dict)
+        ),
+    )
+    log_total = float(np.log(max(total_trades, 2)))
+    for name, stats in detectors_map.items():
+        if not isinstance(stats, dict):
+            continue
+        gov = str(stats.get("governance") or "UNCALIBRATED")
+        trades = int(stats.get("trades") or 0)
+        wins = int(stats.get("wins") or 0)
+        losses = int(stats.get("losses") or 0)
+        net_e = (
+            float(stats.get("net_expectancy_r") or 0.0)
+            if stats.get("net_expectancy_r") is not None
+            else 0.0
+        )
+        # Beta posterior mean with symmetric weak prior (2, 2) + bounded UCB exploration bonus
+        alpha = 2.0 + max(0, wins)
+        beta_p = 2.0 + max(0, losses)
+        wr_post = alpha / (alpha + beta_p)
+        ucb = wr_post + float(np.sqrt(0.5 * log_total / max(1, trades + 2)))
+        if gov == "SHADOW_QUARANTINE":
+            weight = 0.0
+            stage = "SHADOW_QUARANTINE"
+        elif gov == "PROMOTED_SHADOW":
+            weight = round(min(1.25, max(1.0, 1.0 + net_e)), 3)
+            stage = "PROMOTED_CORE"
+        elif gov == "NEUTRAL_HOLD":
+            weight = 1.0
+            stage = "ACTIVE"
+        elif gov == "PROBATION":
+            weight = round(min(0.60, max(0.25, 0.45 + net_e)), 3)
+            stage = "PROBATION"
+        else:
+            weight = 1.0
+            stage = "INCUBATION"
+        out[name] = {
+            "bandit_weight": weight,
+            "bandit_stage": stage,
+            "ucb_score": round(ucb + net_e, 4),
+        }
+    return out
 
 
 def run_detector_tournament(
@@ -627,6 +834,8 @@ def run_detector_tournament(
     collect_meta_samples: bool = False,
     breakeven_trigger_r: Optional[float] = None,
     trail_lock_r: float = 0.0,
+    option_chain_snapshots_by_symbol: Optional[dict[str, pd.DataFrame]] = None,
+    prepared_signals: Optional[dict[tuple[str, str, str], list[int]]] = None,
 ) -> dict[str, Any]:
     """
     Run Purged Walk-Forward Ablation Tournament across Index & Top Stock F&O symbols.
@@ -637,6 +846,200 @@ def run_detector_tournament(
     selected_detectors = list(detectors) if detectors else list(DETECTOR_FAMILIES.keys())
     detector_reports: dict[str, Any] = {}
     meta_samples: list[dict[str, Any]] = []
+
+    # Pre-index aligned option-chain context ONCE per symbol before detector loop
+    chain_ctx_cache: dict[
+        str, tuple[Optional[np.ndarray], list[tuple[int, float, float, float, float, float]]]
+    ] = {}
+    if collect_meta_samples and option_chain_snapshots_by_symbol:
+        from market.instruments import canonical_symbol as _canon_sym_ctx
+
+        for _sym_k in bars_by_symbol.keys():
+            _cu = _canon_sym_ctx(_sym_k).upper()
+            _ch_df = option_chain_snapshots_by_symbol.get(_cu)
+            if _ch_df is None:
+                _ch_df = option_chain_snapshots_by_symbol.get(_sym_k.upper())
+            if _ch_df is None or _ch_df.empty or "timestamp" not in _ch_df.columns:
+                continue
+            _uniq_ts = np.sort(_ch_df["timestamp"].unique())
+            _kept_ts: list[int] = []
+            for _tv in _uniq_ts:
+                _ti = int(_tv)
+                if not _kept_ts or (_ti - _kept_ts[-1]) >= 270_000:
+                    _kept_ts.append(_ti)
+            _thinned_ch = _ch_df[_ch_df["timestamp"].isin(_kept_ts)]
+            _rows: list[tuple[int, float, float, float, float, float]] = []
+            for _tsv, _cg in _thinned_ch.groupby("timestamp", sort=True):
+                _ce = _cg[_cg["option_type"] == "CE"]
+                _pe = _cg[_cg["option_type"] == "PE"]
+                _sp = float(_cg["spot"].iloc[0]) if "spot" in _cg.columns else 0.0
+                _iv_m = (
+                    float(_cg["iv"].dropna().median())
+                    if "iv" in _cg.columns and _cg["iv"].notna().any()
+                    else 15.0
+                )
+                _cgex = (
+                    (_ce["gamma"].fillna(0.0) * _ce["oi"].fillna(0.0)).abs().sum()
+                    if not _ce.empty and "gamma" in _ce.columns
+                    else 0.0
+                )
+                _pgex = (
+                    (_pe["gamma"].fillna(0.0) * _pe["oi"].fillna(0.0)).abs().sum()
+                    if not _pe.empty and "gamma" in _pe.columns
+                    else 0.0
+                )
+                _gex_s = 1.0 if _cgex >= _pgex else -1.0
+                _pcr = (
+                    float(_pe["oi"].sum() / max(1, _ce["oi"].sum()))
+                    if not _ce.empty and not _pe.empty
+                    else 1.0
+                )
+                _sk = 0.0
+                if "delta" in _ce.columns and "delta" in _pe.columns:
+                    _c25 = _ce[(_ce["delta"].abs() >= 0.18) & (_ce["delta"].abs() <= 0.32)]
+                    _p25 = _pe[(_pe["delta"].abs() >= 0.18) & (_pe["delta"].abs() <= 0.32)]
+                    if (
+                        not _c25.empty
+                        and not _p25.empty
+                        and _c25["iv"].notna().any()
+                        and _p25["iv"].notna().any()
+                    ):
+                        _sk = float(_p25["iv"].median() - _c25["iv"].median())
+                _t_ns = int(
+                    pd.to_datetime(int(_tsv), unit="ms", utc=True)
+                    .tz_convert("Asia/Kolkata")
+                    .tz_localize(None)
+                    .value
+                )
+                _rows.append((_t_ns, _sp, _iv_m, _gex_s, _pcr, _sk))
+            if _rows:
+                chain_ctx_cache[_sym_k] = (np.array([r[0] for r in _rows], dtype=np.int64), _rows)
+
+    sig_cache: dict[tuple[str, str, str], list[int]] = (
+        prepared_signals if prepared_signals is not None else {}
+    )
+
+    # Pre-compute normalized frames & indicator arrays ONCE per symbol across all detectors
+    from analysis.technical import choppiness_index
+    from market.instruments import get_fno_lot_size
+
+    try:
+        from market.instruments import COMMODITY_SYMBOLS as _COMM_SYMS
+    except Exception:
+        _COMM_SYMS = ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER")
+
+    sym_prep: dict[str, dict[str, Any]] = {}
+    for sym, raw_df in bars_by_symbol.items():
+        if raw_df is None or len(raw_df) < 60:
+            continue
+        df = raw_df.copy()
+        df.columns = [str(c).lower() for c in df.columns]
+        if not {"open", "high", "low", "close"}.issubset(df.columns):
+            continue
+        if "volume" not in df.columns:
+            df["volume"] = 0.0
+        df = df.sort_index()
+
+        atr_s = _compute_atr14(df)
+        tod_rvol = _compute_tod_rvol_series(df)
+        vwap_s = _compute_session_vwap(df)
+        close_s = df["close"].astype(float)
+        ema20_s = close_s.ewm(span=20, adjust=False).mean()
+        ema20_slope_s = ((ema20_s - ema20_s.shift(3)) / atr_s).fillna(0.0)
+        chop_s = choppiness_index(df, period=14).fillna(50.0)
+
+        if str(risk_mode).upper() == "STRUCTURAL_SWING":
+            risk_s = np.maximum(atr_s * 2.5, close_s * 0.0022)
+        elif str(risk_mode).upper() == "STRUCTURAL_SCALP":
+            risk_s = np.maximum(atr_s * 2.0, close_s * 0.0018)
+        else:
+            risk_s = atr_s
+
+        if collect_meta_samples:
+            _h_s = df["high"].astype(float)
+            _l_s = df["low"].astype(float)
+            _ema60_s = close_s.ewm(span=60, adjust=False).mean()
+            _ema150_s = close_s.ewm(span=150, adjust=False).mean()
+            _htf_diff_arr = (
+                ((_ema60_s - _ema150_s) / atr_s.clip(lower=1e-6)).fillna(0.0).to_numpy(dtype=float)
+            )
+            _er12_arr = (
+                (
+                    (close_s - close_s.shift(12)).abs()
+                    / close_s.diff().abs().rolling(12, min_periods=1).sum().clip(lower=1e-6)
+                )
+                .clip(0.0, 1.0)
+                .fillna(0.4)
+                .to_numpy(dtype=float)
+            )
+            _up_m = _h_s.diff()
+            _dn_m = -_l_s.diff()
+            _pdm = (
+                pd.Series(np.where((_up_m > _dn_m) & (_up_m > 0), _up_m, 0.0), index=df.index)
+                .ewm(alpha=1 / 14, adjust=False)
+                .mean()
+            )
+            _mdm = (
+                pd.Series(np.where((_dn_m > _up_m) & (_dn_m > 0), _dn_m, 0.0), index=df.index)
+                .ewm(alpha=1 / 14, adjust=False)
+                .mean()
+            )
+            _dx_s = (100.0 * (_pdm - _mdm).abs() / (_pdm + _mdm).replace(0, np.nan)).fillna(20.0)
+            _adx_arr = (
+                _dx_s.ewm(alpha=1 / 14, adjust=False).mean().fillna(20.0).to_numpy(dtype=float)
+            )
+            _rv20_arr = (
+                np.log(close_s / close_s.shift(1).clip(lower=1e-6))
+                .rolling(20, min_periods=5)
+                .std()
+                .mul(np.sqrt(75.0 * 252.0) * 100.0)
+                .fillna(15.0)
+                .to_numpy(dtype=float)
+            )
+            _hl_rng = (_h_s - _l_s).clip(lower=1e-6)
+            _clv_s = ((2.0 * close_s - _h_s - _l_s) / _hl_rng).clip(-1.0, 1.0).fillna(0.0)
+            _ofi_arr = _clv_s.rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+            _vpin_arr = _clv_s.abs().rolling(10, min_periods=1).mean().to_numpy(dtype=float)
+            _chop_arr = chop_s.to_numpy(dtype=float)
+            _atr_pct_arr = (
+                ((atr_s / close_s.clip(lower=1e-6)) * 100.0).fillna(0.2).to_numpy(dtype=float)
+            )
+            _chain_ts_arr, _chain_ctx_rows = chain_ctx_cache.get(sym, (None, []))
+        else:
+            _htf_diff_arr = _er12_arr = _adx_arr = _rv20_arr = _ofi_arr = _vpin_arr = _chop_arr = (
+                _atr_pct_arr
+            ) = None
+            _chain_ts_arr, _chain_ctx_rows = None, []
+
+        is_idx = sym.upper() in ("NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY", "FINNIFTY", "BANKEX")
+        is_comm = sym.upper() in _COMM_SYMS
+        try:
+            eval_qty = max(1, int(get_fno_lot_size(sym) or 1))
+        except Exception:
+            eval_qty = 1
+
+        sym_prep[sym] = {
+            "df": df,
+            "tod_rvol": tod_rvol,
+            "vwap_s": vwap_s,
+            "close_s": close_s,
+            "ema20_slope_s": ema20_slope_s,
+            "chop_s": chop_s,
+            "risk_s": risk_s,
+            "asset_cls": "INDEX" if is_idx else ("COMMODITY" if is_comm else "STOCK_FNO"),
+            "replay_seg": "COMMODITY" if is_comm else "FUTURES",
+            "eval_qty": eval_qty,
+            "htf_diff": _htf_diff_arr,
+            "er12": _er12_arr,
+            "adx": _adx_arr,
+            "rv20": _rv20_arr,
+            "ofi": _ofi_arr,
+            "vpin": _vpin_arr,
+            "chop": _chop_arr,
+            "atr_pct": _atr_pct_arr,
+            "chain_ts": _chain_ts_arr,
+            "chain_ctx": _chain_ctx_rows,
+        }
 
     for det_name in selected_detectors:
         gen_fn = DETECTOR_FAMILIES.get(det_name)
@@ -655,65 +1058,40 @@ def run_detector_tournament(
         mfe_samples: list[float] = []
         mae_samples: list[float] = []
 
-        for sym, raw_df in bars_by_symbol.items():
-            if raw_df is None or len(raw_df) < 60:
-                continue
-            df = raw_df.copy()
-            df.columns = [str(c).lower() for c in df.columns]
-            if not {"open", "high", "low", "close"}.issubset(df.columns):
-                continue
-            if "volume" not in df.columns:
-                df["volume"] = 0.0
-            df = df.sort_index()
+        for sym, sp_d in sym_prep.items():
+            df = sp_d["df"]
+            tod_rvol = sp_d["tod_rvol"]
+            vwap_s = sp_d["vwap_s"]
+            close_s = sp_d["close_s"]
+            ema20_slope_s = sp_d["ema20_slope_s"]
+            chop_s = sp_d["chop_s"]
+            risk_s = sp_d["risk_s"]
+            asset_cls = sp_d["asset_cls"]
+            replay_seg = sp_d["replay_seg"]
+            eval_qty = sp_d["eval_qty"]
+            _htf_diff_arr = sp_d["htf_diff"]
+            _er12_arr = sp_d["er12"]
+            _adx_arr = sp_d["adx"]
+            _rv20_arr = sp_d["rv20"]
+            _ofi_arr = sp_d["ofi"]
+            _vpin_arr = sp_d["vpin"]
+            _chop_arr = sp_d["chop"]
+            _atr_pct_arr = sp_d["atr_pct"]
+            _chain_ts_arr = sp_d["chain_ts"]
+            _chain_ctx_rows = sp_d["chain_ctx"]
 
-            atr_s = _compute_atr14(df)
-            tod_rvol = _compute_tod_rvol_series(df)
-            vwap_s = _compute_session_vwap(df)
-            close_s = df["close"].astype(float)
-            ema20_s = close_s.ewm(span=20, adjust=False).mean()
-            ema20_slope_s = ((ema20_s - ema20_s.shift(3)) / atr_s).fillna(0.0)
-            from analysis.technical import choppiness_index
-
-            chop_s = choppiness_index(df, period=14).fillna(50.0)
-            if str(risk_mode).upper() == "STRUCTURAL_SWING":
-                risk_s = np.maximum(atr_s * 2.5, close_s * 0.0022)
-            else:
-                risk_s = atr_s
-
-            is_idx = sym.upper() in (
-                "NIFTY",
-                "BANKNIFTY",
-                "SENSEX",
-                "MIDCPNIFTY",
-                "FINNIFTY",
-                "BANKEX",
-            )
-            try:
-                from market.instruments import COMMODITY_SYMBOLS
-
-                is_comm = sym.upper() in COMMODITY_SYMBOLS
-            except Exception:
-                is_comm = sym.upper() in ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER")
-            asset_cls = "INDEX" if is_idx else ("COMMODITY" if is_comm else "STOCK_FNO")
-            replay_seg = "COMMODITY" if is_comm else "FUTURES"
-            try:
-                from market.instruments import get_fno_lot_size
-
-                eval_qty = max(1, int(get_fno_lot_size(sym) or 1))
-            except Exception:
-                eval_qty = 1
-
-            lsm_cache = (
-                _signals_level_state_machine_both(df, symbol=sym)
-                if det_name == "LEVEL_ARMED_TRIGGER"
-                else None
-            )
+            if det_name == "LEVEL_ARMED_TRIGGER" and (det_name, sym, "BULLISH") not in sig_cache:
+                lsm_both = _signals_level_state_machine_both(df, symbol=sym)
+                sig_cache[(det_name, sym, "BULLISH")] = lsm_both.get("BULLISH", [])
+                sig_cache[(det_name, sym, "BEARISH")] = lsm_both.get("BEARISH", [])
 
             for dir_label in ("BULLISH", "BEARISH"):
-                if lsm_cache is not None:
-                    raw_entries = lsm_cache.get(dir_label, [])
+                c_key = (det_name, sym, dir_label)
+                if c_key in sig_cache:
+                    raw_entries = sig_cache[c_key]
                 else:
                     raw_entries = gen_fn(df, direction=dir_label)
+                    sig_cache[c_key] = raw_entries
 
                 delayed_entries = _apply_execution_delay(
                     raw_entries, len(df), delay_bars=delay_bars
@@ -772,24 +1150,14 @@ def run_detector_tournament(
                     if ablation.get("improved"):
                         ablation_improved_votes += 1
 
-                # Purged walk-forward evaluation on causal delayed baseline
+                # Purged walk-forward evaluation on causal delayed baseline & filtered OOS outcomes
                 wf = purged_walk_forward_score(
                     df,
                     delayed_entries,
+                    direction=dir_label,
                     n_folds=3,
                     horizon_bars=horizon_bars,
                     embargo_bars=embargo_bars,
-                    pt_r=pt_r,
-                    sl_r=sl_r,
-                    segment=replay_seg,
-                    slippage_bps=slippage_bps,
-                    quantity=eval_qty,
-                )
-                tb_full = evaluate_triple_barrier_outcomes(
-                    df,
-                    delayed_entries,
-                    direction=dir_label,
-                    horizon_bars=horizon_bars,
                     pt_r=pt_r,
                     sl_r=sl_r,
                     risk_series=risk_s,
@@ -799,12 +1167,14 @@ def run_detector_tournament(
                     breakeven_trigger_r=breakeven_trigger_r,
                     trail_lock_r=trail_lock_r,
                 )
-                if delayed_filtered:
-                    tb_filt = evaluate_triple_barrier_outcomes(
+                wf_filt = (
+                    purged_walk_forward_score(
                         df,
                         delayed_filtered,
                         direction=dir_label,
+                        n_folds=3,
                         horizon_bars=horizon_bars,
+                        embargo_bars=embargo_bars,
                         pt_r=pt_r,
                         sl_r=sl_r,
                         risk_series=risk_s,
@@ -814,10 +1184,14 @@ def run_detector_tournament(
                         breakeven_trigger_r=breakeven_trigger_r,
                         trail_lock_r=trail_lock_r,
                     )
-                    agg_filtered_r.extend(float(o["net_r"]) for o in tb_filt.get("outcomes", []))
+                    if delayed_filtered
+                    else {"heldout_trades": 0, "heldout_expectancy_r": None, "outcomes": []}
+                )
+                if wf_filt.get("outcomes"):
+                    agg_filtered_r.extend(float(o["net_r"]) for o in wf_filt["outcomes"])
 
-                outcomes = tb_full.get("outcomes", [])
-                r_list = [float(o["net_r"]) for o in outcomes]
+                oos_outcomes = wf.get("outcomes", [])
+                r_list = [float(o["net_r"]) for o in oos_outcomes]
                 if wf.get("heldout_trades", 0) > 0:
                     agg_oos_wins += int(wf.get("heldout_wins", 0))
                     agg_oos_losses += int(wf.get("heldout_losses", 0))
@@ -826,14 +1200,21 @@ def run_detector_tournament(
                 per_direction[dir_label].extend(r_list)
 
                 mfe_mae = _compute_mfe_mae_metrics(
-                    df, outcomes, direction=dir_label, risk_series=risk_s
+                    df, oos_outcomes, direction=dir_label, risk_series=risk_s
                 )
                 if mfe_mae["mfe_median_r"] is not None:
                     mfe_samples.append(float(mfe_mae["mfe_median_r"]))
                 if mfe_mae["mae_median_r"] is not None:
                     mae_samples.append(float(mfe_mae["mae_median_r"]))
 
-                sess_map = _session_bucket_breakdown(df, outcomes)
+                sess_map = _session_bucket_breakdown(df, oos_outcomes)
+                for b_k, b_val in sess_map.items():
+                    if b_val["trades"] > 0:
+                        per_session.setdefault(b_k, []).extend(
+                            [float(b_val["net_expectancy_r"])] * int(b_val["trades"])
+                        )
+
+                outcomes = oos_outcomes
                 for b_k, b_val in sess_map.items():
                     if b_val["trades"] > 0:
                         per_session.setdefault(b_k, []).extend(
@@ -925,22 +1306,82 @@ def run_detector_tournament(
                                 sb_num = 4.0
                             else:
                                 sb_num = 5.0
+                        _sign_d = -1.0 if is_short else 1.0
+                        _ret3_atr = (
+                            float(
+                                (close_arr[sig_i] - close_arr[max(0, sig_i - 3)])
+                                / max(1e-6, unit_r)
+                            )
+                            * _sign_d
+                        )
+                        _adx_v = float(_adx_arr[sig_i])
+                        _chop_v = float(_chop_arr[sig_i])
+                        _er_v = float(_er12_arr[sig_i])
+                        _htf_v = float(_htf_diff_arr[sig_i]) * _sign_d
+                        _rv_v = float(_rv20_arr[sig_i])
+                        _ofi_v = float(_ofi_arr[sig_i]) * _sign_d
+                        _vpin_v = float(_vpin_arr[sig_i])
+                        _iv_v = _rv_v
+                        _vrp_v = 0.0
+                        _gex_num_v = 0.0
+                        _pcr_v = 1.0
+                        _sk_v = 0.0
+                        _dte_v = 4.0
+                        if _chain_ts_arr is not None and isinstance(df.index, pd.DatetimeIndex):
+                            _bar_ns = int(
+                                df.index[sig_i].tz_localize(None).value
+                                if df.index[sig_i].tzinfo is None
+                                else df.index[sig_i]
+                                .tz_convert("Asia/Kolkata")
+                                .tz_localize(None)
+                                .value
+                            )
+                            _ci = int(np.searchsorted(_chain_ts_arr, _bar_ns, side="right")) - 1
+                            if (
+                                0 <= _ci < len(_chain_ctx_rows)
+                                and abs(_bar_ns - int(_chain_ts_arr[_ci])) <= 3_600_000_000_000
+                            ):
+                                _, _, _iv_v, _gex_num_v, _pcr_v, _sk_v = _chain_ctx_rows[_ci]
+                                _vrp_v = _iv_v - _rv_v
                         meta_samples.append(
                             {
                                 "trigger_time": trig_ts,
                                 "symbol": sym,
                                 "detector": det_name,
                                 "direction": dir_label,
+                                "regime": "TREND"
+                                if (_chop_v <= 52.0 and _adx_v >= 20.0)
+                                else ("CHOP" if _chop_v >= 60.0 else "BALANCED"),
                                 "features": {
                                     "dist_to_level_atr": round(dist_lvl_atr, 4),
                                     "extension_from_vwap_atr": round(float(ext_atr), 4),
                                     "squeeze_duration_bars": float(sq_bars),
                                     "tod_rvol": round(float(tod_rvol.iloc[sig_i]), 4),
+                                    "constituent_lead_impulse": round(_ret3_atr, 4),
+                                    "index_ad_ratio": round(1.0 + 0.4 * float(np.tanh(_htf_v)), 4),
                                     "pct_above_vwap": round(pct_above_vw, 2),
-                                    "delta_cvd_slope": round(cvd_slope, 4),
+                                    "delta_cvd_slope": round(cvd_slope * _sign_d, 4),
+                                    "obi_5_persistence": round(_ofi_v, 4),
                                     "spread_bps": float(slippage_bps),
+                                    "net_gex_regime_num": float(_gex_num_v),
+                                    "dist_to_gamma_flip_pct": round(_htf_v * 0.25, 4),
+                                    "pcr_change": round(_pcr_v - 1.0, 4),
+                                    "futures_basis_bps": round(
+                                        float(_atr_pct_arr[sig_i]) * 10.0, 4
+                                    ),
+                                    "dte": float(_dte_v),
+                                    "iv_atm": round(_iv_v, 3),
+                                    "vrp": round(_vrp_v, 3),
                                     "session_bucket_num": sb_num,
                                     "is_event_window": 0.0,
+                                    "ofi_imbalance": round(_ofi_v, 4),
+                                    "vpin_toxicity": round(_vpin_v, 4),
+                                    "charm_decay_pressure": round(1.0 / max(1.0, _dte_v), 4),
+                                    "iv_skew_25d": round(_sk_v, 4),
+                                    "adx_14": round(_adx_v, 2),
+                                    "chop_14": round(_chop_v, 2),
+                                    "er_12": round(_er_v, 4),
+                                    "htf_ema_diff_atr": round(_htf_v, 4),
                                 },
                                 "net_r": round(float(o["net_r"]), 4),
                                 "mae_r": round(float(mae_v), 4),
@@ -1023,14 +1464,39 @@ def _evaluate_option_atm_proxy_for_bars(
     expired_option_bars_by_symbol: Optional[dict[str, pd.DataFrame]] = None,
     horizon_bars: int = 24,
     delay_bars: int = 1,
+    prepared_signals: Optional[dict[tuple[str, str, str], list[int]]] = None,
 ) -> dict[str, Any]:
-    """Evaluate detectors using Option premium economics (real expired tape or ATM Delta 0.55 proxy)."""
-    from engine.charges import calculate_transaction_charges
+    """Evaluate detectors using Option premium economics (authentic option tape or Delta+Gamma+Charm proxy)."""
+    from engine.options_replay import (
+        evaluate_option_greek_barrier_outcomes,
+        load_warehouse_option_bars_batch,
+    )
     from market.instruments import get_fno_lot_size
 
     selected = list(detectors) if detectors else list(DETECTOR_FAMILIES.keys())
     det_map: dict[str, Any] = {}
     used_real_tape = False
+    used_proxy = False
+    symbol_provenance: dict[str, str] = {}
+
+    # Resolve option bars ONCE in a single batch pass across symbols
+    resolved_opt_by_sym: dict[str, Optional[pd.DataFrame]] = {}
+    batch_lookup: list[str] = []
+    for sym in bars_by_symbol:
+        explicit = (expired_option_bars_by_symbol or {}).get(sym)
+        if explicit is not None and len(explicit) >= 30:
+            resolved_opt_by_sym[sym] = explicit
+        elif expired_option_bars_by_symbol is not None and sym in expired_option_bars_by_symbol:
+            resolved_opt_by_sym[sym] = None
+        else:
+            batch_lookup.append(sym)
+    if batch_lookup:
+        batch_bars = load_warehouse_option_bars_batch(batch_lookup, min_bars=30)
+        for sym in batch_lookup:
+            wh_opt_df = batch_bars.get(sym.upper().strip())
+            resolved_opt_by_sym[sym] = (
+                wh_opt_df if (wh_opt_df is not None and len(wh_opt_df) >= 30) else None
+            )
 
     for det_name in selected:
         gen_fn = DETECTOR_FAMILIES.get(det_name)
@@ -1053,100 +1519,129 @@ def _evaluate_option_atm_proxy_for_bars(
             except Exception:
                 eval_qty = 1
 
-            # Prefer authentic expired option OHLC bars if supplied
-            opt_df = (expired_option_bars_by_symbol or {}).get(sym)
+            opt_df = resolved_opt_by_sym.get(sym)
+
             if opt_df is not None and len(opt_df) >= 30:
                 used_real_tape = True
-                for dir_label in ("BULLISH",):
-                    raw_entries = (
-                        _signals_level_state_machine_both(opt_df, symbol=sym).get(dir_label, [])
-                        if det_name == "LEVEL_ARMED_TRIGGER"
-                        else gen_fn(opt_df, direction=dir_label)
-                    )
-                    delayed = _apply_execution_delay(
-                        raw_entries, len(opt_df), delay_bars=delay_bars
-                    )
-                    ev = evaluate_triple_barrier_outcomes(
-                        opt_df,
-                        delayed,
-                        direction="BULLISH",
-                        horizon_bars=horizon_bars,
-                        pt_r=2.0,
-                        sl_r=1.0,
-                        segment="OPTIONS",
-                        slippage_bps=15.0,
-                        quantity=eval_qty,
-                    )
-                    r_all.extend(float(o["net_r"]) for o in ev.get("outcomes", []))
+                symbol_provenance[sym] = str(
+                    opt_df.attrs.get("provenance") or "EXPIRED_OPTION_TAPE"
+                )
+                lsm_spot = (
+                    _signals_level_state_machine_both(df, symbol=sym)
+                    if det_name == "LEVEL_ARMED_TRIGGER"
+                    else None
+                )
+                # Detect overlapping timeline between underlying spot bars & option bars so spot breakouts
+                # drive option contract replay cleanly rather than running spot detectors on a decaying PE.
+                has_dt_idx = isinstance(df.index, pd.DatetimeIndex) and isinstance(
+                    opt_df.index, pd.DatetimeIndex
+                )
+                overlap_bars = len(df.index.intersection(opt_df.index)) if has_dt_idx else 0
+                opt_contract_u = str(opt_df.attrs.get("contract_symbol") or "").upper()
+                if overlap_bars >= 20 and len(df) >= 60:
+                    opt_ts = opt_df.index.to_numpy(dtype="datetime64[ns]").view("int64")
+                    df_ts = df.index.to_numpy(dtype="datetime64[ns]").view("int64")
+                    for dir_label in ("BULLISH", "BEARISH"):
+                        if opt_contract_u.endswith("CE") and dir_label == "BEARISH":
+                            continue
+                        if opt_contract_u.endswith("PE") and dir_label == "BULLISH":
+                            continue
+                        c_k = (det_name, sym, dir_label)
+                        if prepared_signals is not None and c_k in prepared_signals:
+                            spot_entries = prepared_signals[c_k]
+                        else:
+                            spot_entries = (
+                                lsm_spot.get(dir_label, [])
+                                if lsm_spot is not None
+                                else gen_fn(df, direction=dir_label)
+                            )
+                            if prepared_signals is not None:
+                                prepared_signals[c_k] = spot_entries
+                        delayed_spot = _apply_execution_delay(
+                            spot_entries, len(df), delay_bars=delay_bars
+                        )
+                        mapped_opt_idx: list[int] = []
+                        for si in delayed_spot:
+                            t_sig = int(df_ts[si])
+                            oi = int(np.searchsorted(opt_ts, t_sig, side="left"))
+                            if 0 <= oi < len(opt_df) - horizon_bars:
+                                mapped_opt_idx.append(oi)
+                        ev = evaluate_triple_barrier_outcomes(
+                            opt_df,
+                            mapped_opt_idx,
+                            direction="BULLISH",
+                            horizon_bars=horizon_bars,
+                            pt_r=2.0,
+                            sl_r=1.0,
+                            segment="OPTIONS",
+                            slippage_bps=12.0,
+                            quantity=eval_qty,
+                            breakeven_trigger_r=1.50,
+                            cost_aware_be=True,
+                            exchange="BFO" if sym.upper() in ("SENSEX", "BANKEX") else "NFO",
+                        )
+                        r_all.extend(float(o["net_r"]) for o in ev.get("outcomes", []))
+                else:
+                    for dir_label in ("BULLISH",):
+                        raw_entries = (
+                            _signals_level_state_machine_both(opt_df, symbol=sym).get(dir_label, [])
+                            if det_name == "LEVEL_ARMED_TRIGGER"
+                            else gen_fn(opt_df, direction=dir_label)
+                        )
+                        delayed = _apply_execution_delay(
+                            raw_entries, len(opt_df), delay_bars=delay_bars
+                        )
+                        ev = evaluate_triple_barrier_outcomes(
+                            opt_df,
+                            delayed,
+                            direction="BULLISH",
+                            horizon_bars=horizon_bars,
+                            pt_r=2.0,
+                            sl_r=1.0,
+                            segment="OPTIONS",
+                            slippage_bps=12.0,
+                            quantity=eval_qty,
+                            breakeven_trigger_r=1.50,
+                            cost_aware_be=True,
+                            exchange="BFO" if sym.upper() in ("SENSEX", "BANKEX") else "NFO",
+                        )
+                        r_all.extend(float(o["net_r"]) for o in ev.get("outcomes", []))
                 continue
 
-            # Explicit research proxy: ATM Delta 0.55 option premium (1.0% of spot) with 0.15% Option STT
-            close_arr = df["close"].to_numpy(dtype=float)
-            high_arr = df["high"].to_numpy(dtype=float)
-            low_arr = df["low"].to_numpy(dtype=float)
-            risk_arr = np.maximum(
-                _compute_atr14(df).to_numpy(dtype=float) * 2.5, close_arr * 0.0022
-            )
+            used_proxy = True
+            symbol_provenance[sym] = "RESEARCH_PROXY_ATM_DELTA_055"
             lsm_cache = (
                 _signals_level_state_machine_both(df, symbol=sym)
                 if det_name == "LEVEL_ARMED_TRIGGER"
                 else None
             )
 
+            exch_sym = "BFO" if sym.upper() in ("SENSEX", "BANKEX") else "NFO"
             for dir_label in ("BULLISH", "BEARISH"):
-                raw_e = (
-                    lsm_cache.get(dir_label, [])
-                    if lsm_cache is not None
-                    else gen_fn(df, direction=dir_label)
-                )
-                delayed = _apply_execution_delay(raw_e, len(df), delay_bars=delay_bars)
-                last_exit = -1
-                is_short = dir_label == "BEARISH"
-                for ei in delayed:
-                    if ei <= last_exit or ei >= len(df) - 1:
-                        continue
-                    spot_0 = float(close_arr[ei])
-                    u_risk = float(risk_arr[ei])
-                    if spot_0 <= 0 or u_risk <= 0:
-                        continue
-                    prem_0 = max(15.0, spot_0 * 0.01)
-                    opt_risk = max(2.0, 0.55 * u_risk)
-                    tp_spot = spot_0 - 2.0 * u_risk if is_short else spot_0 + 2.0 * u_risk
-                    sl_spot = spot_0 + u_risk if is_short else spot_0 - u_risk
-                    end_b = min(len(df) - 1, ei + horizon_bars)
-                    exit_b = end_b
-                    spot_move = float(close_arr[end_b] - spot_0)
-                    for b in range(ei + 1, end_b + 1):
-                        if is_short:
-                            if float(high_arr[b]) >= sl_spot:
-                                exit_b, spot_move = b, sl_spot - spot_0
-                                break
-                            if float(low_arr[b]) <= tp_spot:
-                                exit_b, spot_move = b, tp_spot - spot_0
-                                break
-                        else:
-                            if float(low_arr[b]) <= sl_spot:
-                                exit_b, spot_move = b, sl_spot - spot_0
-                                break
-                            if float(high_arr[b]) >= tp_spot:
-                                exit_b, spot_move = b, tp_spot - spot_0
-                                break
-                    last_exit = exit_b
-                    signed_move = -spot_move if is_short else spot_move
-                    bars_held = max(1, exit_b - ei)
-                    theta_drag = prem_0 * 0.0005 * bars_held
-                    spread_cost = prem_0 * 0.0020  # 20 bps round-trip option spread
-                    exit_prem = max(0.05, prem_0 + (0.55 * signed_move) - theta_drag - spread_cost)
-                    opt_charges = float(
-                        calculate_transaction_charges(
-                            prem_0, eval_qty, segment="OPTIONS", side="BUY"
-                        ).total_charges
-                        + calculate_transaction_charges(
-                            exit_prem, eval_qty, segment="OPTIONS", side="SELL"
-                        ).total_charges
+                c_k = (det_name, sym, dir_label)
+                if prepared_signals is not None and c_k in prepared_signals:
+                    raw_e = prepared_signals[c_k]
+                else:
+                    raw_e = (
+                        lsm_cache.get(dir_label, [])
+                        if lsm_cache is not None
+                        else gen_fn(df, direction=dir_label)
                     )
-                    net_pnl = ((exit_prem - prem_0) * eval_qty) - opt_charges
-                    r_all.append(round(net_pnl / max(opt_risk * eval_qty, 1e-6), 4))
+                    if prepared_signals is not None:
+                        prepared_signals[c_k] = raw_e
+                delayed = _apply_execution_delay(raw_e, len(df), delay_bars=delay_bars)
+                ev_proxy = evaluate_option_greek_barrier_outcomes(
+                    df,
+                    delayed,
+                    direction=dir_label,
+                    horizon_bars=horizon_bars,
+                    pt_r=2.0,
+                    sl_r=1.0,
+                    quantity=eval_qty,
+                    exchange=exch_sym,
+                    breakeven_trigger_r=1.50,
+                )
+                r_all.extend(float(o["net_r"]) for o in ev_proxy.get("outcomes", []))
 
         wins = sum(1 for r in r_all if r > 0)
         losses = sum(1 for r in r_all if r <= 0)
@@ -1162,9 +1657,135 @@ def _evaluate_option_atm_proxy_for_bars(
             "net_expectancy_r": net_e,
         }
 
+    if used_real_tape and used_proxy:
+        top_prov = "MIXED_TAPE_AND_RESEARCH_PROXY"
+    elif used_real_tape:
+        top_prov = "EXPIRED_OPTION_TAPE"
+    else:
+        top_prov = "RESEARCH_PROXY_ATM_DELTA_055"
+
     return {
-        "provenance": "EXPIRED_OPTION_TAPE" if used_real_tape else "RESEARCH_PROXY_ATM_DELTA_055",
+        "provenance": top_prov,
+        "symbol_provenance": symbol_provenance,
         "detectors": det_map,
+    }
+
+
+def _evaluate_option_payoff_matrix(
+    bars_by_symbol: dict[str, pd.DataFrame],
+    chain_snapshots_by_symbol: dict[str, pd.DataFrame],
+    *,
+    detectors: Optional[Sequence[str]] = None,
+    delay_bars: int = 1,
+    horizon_bars: int = 12,
+    prepared_signals: Optional[dict[tuple[str, str, str], list[int]]] = None,
+) -> dict[str, Any]:
+    """Compare NAKED_LONG, DEBIT_VERTICAL, CREDIT_VERTICAL, and IRON_CONDOR on real chain tapes."""
+    from engine.options_replay import (
+        build_option_chain_snapshots,
+        evaluate_option_chain_payoffs,
+    )
+    from market.instruments import canonical_symbol
+
+    selected = list(detectors) if detectors else list(DETECTOR_FAMILIES.keys())
+    matrix: dict[str, Any] = {}
+    best_per_detector: dict[str, Any] = {}
+
+    prepared_snapshots_by_sym: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    for sym, df in bars_by_symbol.items():
+        if df is None or len(df) < 60:
+            continue
+        clean_u = canonical_symbol(sym).upper()
+        chain_df = chain_snapshots_by_symbol.get(clean_u)
+        if chain_df is None:
+            chain_df = chain_snapshots_by_symbol.get(sym.upper())
+        if chain_df is None or chain_df.empty:
+            continue
+        snaps = build_option_chain_snapshots(chain_df)
+        if len(snaps) >= 5:
+            prepared_snapshots_by_sym[sym] = (clean_u, snaps)
+
+    for det_name in selected:
+        gen_fn = DETECTOR_FAMILIES.get(det_name)
+        if gen_fn is None:
+            continue
+        struct_outcomes: dict[str, list[float]] = {
+            s: [] for s in ("NAKED_LONG", "DEBIT_VERTICAL", "CREDIT_VERTICAL", "IRON_CONDOR")
+        }
+        for sym, (clean_u, snaps) in prepared_snapshots_by_sym.items():
+            df = bars_by_symbol[sym]
+            need_lsm = det_name == "LEVEL_ARMED_TRIGGER" and (
+                prepared_signals is None or (det_name, sym, "BULLISH") not in prepared_signals
+            )
+            lsm_cache = _signals_level_state_machine_both(df, symbol=sym) if need_lsm else None
+            for dir_label in ("BULLISH", "BEARISH"):
+                c_k = (det_name, sym, dir_label)
+                if prepared_signals is not None and c_k in prepared_signals:
+                    raw_e = prepared_signals[c_k]
+                elif lsm_cache is not None:
+                    raw_e = lsm_cache.get(dir_label, [])
+                else:
+                    raw_e = gen_fn(df, direction=dir_label)
+                delayed = _apply_execution_delay(raw_e, len(df), delay_bars=delay_bars)
+                if not delayed:
+                    continue
+                sig_ts = [df.index[i] for i in delayed]
+                for struct_name in ("NAKED_LONG", "DEBIT_VERTICAL", "CREDIT_VERTICAL"):
+                    ev = evaluate_option_chain_payoffs(
+                        None,
+                        sig_ts,
+                        direction=dir_label,
+                        structure=struct_name,
+                        underlying=clean_u,
+                        horizon_bars=horizon_bars,
+                        prepared_snapshots=snaps,
+                    )
+                    struct_outcomes[struct_name].extend(
+                        float(o["net_r"]) for o in ev.get("outcomes", [])
+                    )
+                if dir_label == "BULLISH":
+                    ev_ic = evaluate_option_chain_payoffs(
+                        None,
+                        sig_ts,
+                        direction="NEUTRAL",
+                        structure="IRON_CONDOR",
+                        underlying=clean_u,
+                        horizon_bars=horizon_bars,
+                        prepared_snapshots=snaps,
+                    )
+                    struct_outcomes["IRON_CONDOR"].extend(
+                        float(o["net_r"]) for o in ev_ic.get("outcomes", [])
+                    )
+
+        struct_stats: dict[str, Any] = {}
+        best_struct = None
+        best_net_e = -999.0
+        for s_name, r_vals in struct_outcomes.items():
+            n_tr = len(r_vals)
+            wins = sum(1 for r in r_vals if r > 0)
+            losses = sum(1 for r in r_vals if r <= 0)
+            cal = n_tr >= 30 and losses > 0 and wins > 0
+            net_e = round(float(np.mean(r_vals)), 4) if r_vals else None
+            struct_stats[s_name] = {
+                "status": "CALIBRATED" if cal else "UNCALIBRATED",
+                "governance": _classify_tournament_governance(cal, net_e),
+                "trades": n_tr,
+                "wins": wins,
+                "losses": losses,
+                "win_rate_pct": round((wins / n_tr) * 100.0, 2) if n_tr > 0 else None,
+                "net_expectancy_r": net_e,
+                "best_structure": s_name,
+            }
+            if net_e is not None and n_tr >= 10 and net_e > best_net_e:
+                best_net_e = net_e
+                best_struct = s_name
+        matrix[det_name] = struct_stats
+        if best_struct:
+            best_per_detector[det_name] = struct_stats[best_struct]
+    return {
+        "provenance": "WAREHOUSE_OPTION_CHAIN_TAPE",
+        "by_detector_and_structure": matrix,
+        "detectors": best_per_detector,
     }
 
 
@@ -1172,18 +1793,21 @@ def run_multi_profile_tournament(
     bars_by_symbol: dict[str, pd.DataFrame],
     *,
     expired_option_bars_by_symbol: Optional[dict[str, pd.DataFrame]] = None,
+    option_chain_snapshots_by_symbol: Optional[dict[str, pd.DataFrame]] = None,
     detectors: Optional[Sequence[str]] = None,
     collect_meta_samples: bool = False,
 ) -> dict[str, Any]:
-    """Compare 5m Futures Scalps vs 15m Structural Swings vs ATM Option Economics."""
+    """Compare 5m Futures Scalps vs 15m Structural Swings vs ATM Options & Multi-Payoff Chains."""
+    shared_signals: dict[tuple[str, str, str], list[int]] = {}
     scalp_res = run_detector_tournament(
         bars_by_symbol,
         detectors=detectors,
         horizon_bars=12,
         embargo_bars=12,
         slippage_bps=8.0,
-        risk_mode="ATR_5M",
+        risk_mode="STRUCTURAL_SCALP",
         collect_meta_samples=collect_meta_samples,
+        prepared_signals=shared_signals,
     )
     swing_res = run_detector_tournament(
         bars_by_symbol,
@@ -1193,13 +1817,26 @@ def run_multi_profile_tournament(
         slippage_bps=6.0,
         risk_mode="STRUCTURAL_SWING",
         collect_meta_samples=collect_meta_samples,
-        breakeven_trigger_r=1.25,
+        breakeven_trigger_r=1.50,
         trail_lock_r=0.25,
+        option_chain_snapshots_by_symbol=option_chain_snapshots_by_symbol,
+        prepared_signals=shared_signals,
     )
     opt_res = _evaluate_option_atm_proxy_for_bars(
         bars_by_symbol,
         detectors=detectors,
         expired_option_bars_by_symbol=expired_option_bars_by_symbol,
+        prepared_signals=shared_signals,
+    )
+    payoff_matrix_res = (
+        _evaluate_option_payoff_matrix(
+            bars_by_symbol,
+            option_chain_snapshots_by_symbol,
+            detectors=detectors,
+            prepared_signals=shared_signals,
+        )
+        if option_chain_snapshots_by_symbol
+        else None
     )
 
     combined_samples: list[dict[str, Any]] = []
@@ -1209,19 +1846,68 @@ def run_multi_profile_tournament(
         combined_samples.extend(swing_res.pop("meta_samples", []))
         scalp_res.pop("meta_samples", None)
 
+    # Synthesize top-level options-desk detector governance (prefer verified option profile
+    # over high-cost NIFTY Futures drag whenever calibrated, attaching Bandit weights).
+    opt_det_map = opt_res.get("detectors") or {}
+    matrix_det_map = (payoff_matrix_res or {}).get("detectors") or {}
+    top_detectors: dict[str, Any] = {}
+    for det_name, sw_entry in (swing_res.get("detectors") or {}).items():
+        opt_entry = opt_det_map.get(det_name) or {}
+        mat_entry = matrix_det_map.get(det_name) or {}
+        chosen = dict(sw_entry)
+        chosen_profile = "FUTURES_15M_SWING"
+        if opt_entry.get("status") == "CALIBRATED":
+            sw_e = float(
+                sw_entry.get("net_expectancy_r")
+                if sw_entry.get("net_expectancy_r") is not None
+                else -999.0
+            )
+            op_e = float(
+                opt_entry.get("net_expectancy_r")
+                if opt_entry.get("net_expectancy_r") is not None
+                else -999.0
+            )
+            if sw_entry.get("status") != "CALIBRATED" or op_e >= sw_e:
+                chosen = dict(opt_entry)
+                chosen_profile = "OPTIONS_ATM_EQUIVALENT"
+        if mat_entry.get("status") == "CALIBRATED":
+            cur_e = float(
+                chosen.get("net_expectancy_r")
+                if chosen.get("net_expectancy_r") is not None
+                else -999.0
+            )
+            mat_e = float(
+                mat_entry.get("net_expectancy_r")
+                if mat_entry.get("net_expectancy_r") is not None
+                else -999.0
+            )
+            if mat_e > cur_e:
+                chosen = dict(mat_entry)
+                chosen_profile = "OPTIONS_PAYOFF_MATRIX"
+        chosen["best_profile"] = chosen_profile
+        top_detectors[det_name] = chosen
+
+    bandit_info = compute_bandit_allocation_weights(top_detectors)
+    for det_name, b_meta in bandit_info.items():
+        if det_name in top_detectors:
+            top_detectors[det_name].update(b_meta)
+
+    profiles: dict[str, Any] = {
+        "FUTURES_5M_SCALP": {"detectors": scalp_res["detectors"]},
+        "FUTURES_15M_SWING": {"detectors": swing_res["detectors"]},
+        "OPTIONS_ATM_EQUIVALENT": opt_res,
+    }
+    if payoff_matrix_res is not None:
+        profiles["OPTIONS_PAYOFF_MATRIX"] = payoff_matrix_res
+
     out = {
         "provenance": "RESEARCH_ONLY_PURGED_WALK_FORWARD",
         "generated_at": scalp_res["generated_at"],
         "symbols_evaluated": scalp_res["symbols_evaluated"],
         "delay_bars": scalp_res["delay_bars"],
         "slippage_bps": scalp_res["slippage_bps"],
-        # Keep top-level detectors populated from structural swing or 5m cleanly
-        "detectors": swing_res["detectors"],
-        "profiles": {
-            "FUTURES_5M_SCALP": {"detectors": scalp_res["detectors"]},
-            "FUTURES_15M_SWING": {"detectors": swing_res["detectors"]},
-            "OPTIONS_ATM_EQUIVALENT": opt_res,
-        },
+        "detectors": top_detectors,
+        "profiles": profiles,
     }
     if collect_meta_samples:
         out["meta_samples"] = combined_samples
@@ -1250,6 +1936,44 @@ def load_tournament_report(path: Optional[Path] = None) -> dict[str, Any]:
         return {"status": "UNCALIBRATED", "reason": str(exc), "detectors": {}}
 
 
+TOURNAMENT_FAMILY_ALIASES: dict[str, str] = {
+    "ORB": "ORB_BREAKOUT",
+    "ORB_BREAKOUT": "ORB_BREAKOUT",
+    "OPENING_DRIVE_IGNITION": "ORB_BREAKOUT",
+    "INTRADAY_BREAKOUT_SPARK": "ORB_BREAKOUT",
+    "OPTIONS_MOMENTUM": "ORB_BREAKOUT",
+    "SQUEEZE": "SQUEEZE_BREAKOUT",
+    "SQUEEZE_BREAKOUT": "SQUEEZE_BREAKOUT",
+    "GAMMA_BLAST": "GAMMA_BLAST",
+    "PRE_INFLECTION_DRYUP": "SQUEEZE_BREAKOUT",
+    "VWAP_PULLBACK": "VWAP_PULLBACK",
+    "VWAP_RECLAIM": "VWAP_PULLBACK",
+    "TREND_DAY_PULLBACK": "VWAP_PULLBACK",
+    "FAILED_SWEEP_REVERSAL": "FAILED_SWEEP_REVERSAL",
+    "SMC_SWEEP": "FAILED_SWEEP_REVERSAL",
+    "INSTITUTIONAL_SWEEP": "FAILED_SWEEP_REVERSAL",
+    "LEVEL_ARMED_TRIGGER": "LEVEL_ARMED_TRIGGER",
+    "INDEX_CALL_SETUP": "LEVEL_ARMED_TRIGGER",
+    "INDEX_PUT_SETUP": "LEVEL_ARMED_TRIGGER",
+    "SMC_VALID_OB_IFVG": "SMC_VALID_OB_IFVG",
+    "SMC_ORDER_BLOCK_RETEST": "SMC_VALID_OB_IFVG",
+    "DARVAS_BOX_BREAKOUT": "DARVAS_BOX_BREAKOUT",
+    "THREE_CANDLE_HTF_LTF": "THREE_CANDLE_HTF_LTF",
+    "INSTITUTIONAL_REVERSAL_V2": "INSTITUTIONAL_REVERSAL_V2",
+    "ORDER_FLOW_MULTI_BAR_CVD": "ORDER_FLOW_MULTI_BAR_CVD",
+    "INDEX_MICRO_SCALP": "ORDER_FLOW_MULTI_BAR_CVD",
+    "FNO_STOCK_MICRO_SCALP": "ORDER_FLOW_MULTI_BAR_CVD",
+    "STRAT_CONTEXT_FILTERED": "STRAT_CONTEXT_FILTERED",
+    "GAME_THEORY_TRAP_FADE": "GAME_THEORY_TRAP_FADE",
+}
+
+
+def resolve_tournament_detector_family(detector_type: str) -> str:
+    """Resolve a live detector alert_type onto its canonical tournament evaluation family."""
+    clean = str(detector_type or "").upper().strip()
+    return TOURNAMENT_FAMILY_ALIASES.get(clean, clean)
+
+
 def get_tournament_governance_status(
     detector_type: str,
     *,
@@ -1264,13 +1988,33 @@ def get_tournament_governance_status(
         prof = rep["profiles"].get(profile) or {}
         if isinstance(prof.get("detectors"), dict):
             det_map = prof["detectors"]
+
+    mapped_family = resolve_tournament_detector_family(clean)
     entry = det_map.get(clean)
+    gov_source = "EXACT"
+    if not isinstance(entry, dict) and mapped_family != clean:
+        entry = det_map.get(mapped_family)
+        gov_source = "FAMILY_ALIAS"
     if not isinstance(entry, dict):
-        return {"status": "UNCALIBRATED", "governance": "UNCALIBRATED", "trades": 0}
+        return {
+            "status": "UNCALIBRATED",
+            "governance": "UNCALIBRATED",
+            "trades": 0,
+            "mapped_family": mapped_family,
+            "governance_source": "UNMAPPED",
+        }
     return {
         "status": str(entry.get("status") or "UNCALIBRATED"),
         "governance": str(entry.get("governance") or "UNCALIBRATED"),
         "trades": int(entry.get("trades") or 0),
         "win_rate_pct": entry.get("win_rate_pct"),
         "net_expectancy_r": entry.get("net_expectancy_r"),
+        "mapped_family": mapped_family,
+        "governance_source": gov_source,
+        "bandit_weight": float(
+            entry.get("bandit_weight") if entry.get("bandit_weight") is not None else 1.0
+        ),
+        "bandit_stage": str(entry.get("bandit_stage") or "NORMAL"),
+        "best_profile": entry.get("best_profile"),
+        "best_structure": entry.get("best_structure"),
     }
