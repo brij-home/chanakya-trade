@@ -1,0 +1,213 @@
+"""
+market/feed_watchdog.py
+───────────────────────
+Independent Cross-Feed Outage & Reference-Price Divergence Watchdog.
+
+Implements docs/FNO_DESK_ROADMAP.md §5.3:
+  - Compares Fyers Primary quotes against an authenticated secondary broker
+    (e.g. Flattrade HOT_STANDBY) on the exact same instrument & timestamps.
+  - Preserves exact provider identities, prices, timestamps, and divergence (bps).
+  - NEVER averages incompatible sources, NEVER synthesizes missing ticks, and
+    NEVER triggers silent automatic execution failover.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime
+from typing import Any, Optional
+
+from config.constants import IST
+
+logger = logging.getLogger("market.feed_watchdog")
+
+DEFAULT_WATCHDOG_SYMBOLS: tuple[str, ...] = (
+    "NSE:NIFTY 50",
+    "NSE:NIFTY BANK",
+    "BSE:SENSEX",
+)
+DEFAULT_DIVERGENCE_BPS_THRESHOLD = 25.0
+
+
+def _extract_quote_price_and_meta(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {
+            "price": None,
+            "provenance": "UNAVAILABLE",
+            "data_state": "UNAVAILABLE",
+            "timestamp": None,
+            "age_seconds": None,
+        }
+    if isinstance(raw, dict):
+        ltp = raw.get("last_price", raw.get("ltp"))
+        data_state = str(raw.get("data_state") or "UNKNOWN")
+        prov = str(raw.get("provenance") or raw.get("source") or data_state)
+        ts = (
+            raw.get("exchange_timestamp")
+            or raw.get("received_at")
+            or raw.get("timestamp")
+            or raw.get("receipt_ts")
+        )
+        age_sec = raw.get("age_seconds")
+    else:
+        ltp = getattr(raw, "last_price", getattr(raw, "ltp", None))
+        data_state = str(getattr(raw, "data_state", "UNKNOWN"))
+        prov = str(getattr(raw, "provenance", None) or getattr(raw, "source", data_state))
+        ts = (
+            getattr(raw, "exchange_timestamp", None)
+            or getattr(raw, "received_at", None)
+            or getattr(raw, "timestamp", None)
+            or getattr(raw, "receipt_ts", None)
+        )
+        age_sec = getattr(raw, "age_seconds", None)
+    try:
+        px = float(ltp) if ltp is not None else None
+        if px is not None and px <= 0:
+            px = None
+    except (TypeError, ValueError):
+        px = None
+    try:
+        age_val = round(float(age_sec), 2) if age_sec is not None else None
+    except (TypeError, ValueError):
+        age_val = None
+    ts_str = ts.isoformat() if isinstance(ts, datetime) else (str(ts) if ts else None)
+    return {
+        "price": px,
+        "provenance": prov,
+        "data_state": data_state,
+        "timestamp": ts_str,
+        "age_seconds": age_val,
+    }
+
+
+def _fetch_broker_quotes_direct(broker: Any, instruments: list[str]) -> dict[str, Any]:
+    if broker is None or not instruments:
+        return {}
+    try:
+        if hasattr(broker, "get_quote"):
+            res = broker.get_quote(instruments)
+            return res if isinstance(res, dict) else {}
+    except Exception as exc:
+        logger.debug("[FeedWatchdog] Broker quote fetch skipped: %s", exc)
+    return {}
+
+
+def check_feed_watchdog(
+    instruments: Optional[list[str]] = None,
+    *,
+    divergence_bps_threshold: float = DEFAULT_DIVERGENCE_BPS_THRESHOLD,
+) -> dict[str, Any]:
+    """Compare primary data broker vs independent standby broker on exact instruments."""
+    from brokers.session import get_all_brokers, get_data_broker, get_data_broker_key
+
+    targets = [
+        str(s).strip() for s in (instruments or list(DEFAULT_WATCHDOG_SYMBOLS)) if str(s).strip()
+    ]
+    now_ist = datetime.now(IST)
+    t0 = time.perf_counter()
+
+    pri_key = get_data_broker_key() or "fyers"
+    try:
+        pri_broker = get_data_broker()
+    except Exception:
+        pri_broker = None
+
+    all_brokers = {}
+    try:
+        all_brokers = get_all_brokers() or {}
+    except Exception:
+        all_brokers = {}
+
+    sec_key: Optional[str] = None
+    sec_broker: Any = None
+    for k, b in all_brokers.items():
+        if k == pri_key or getattr(b, "_is_mock", False):
+            continue
+        try:
+            if hasattr(b, "is_authenticated") and b.is_authenticated():
+                sec_key = k
+                sec_broker = b
+                break
+        except Exception:
+            continue
+
+    pri_quotes = _fetch_broker_quotes_direct(pri_broker, targets)
+    sec_quotes = _fetch_broker_quotes_direct(sec_broker, targets) if sec_broker is not None else {}
+
+    comparisons: list[dict[str, Any]] = []
+    divergence_alerts = 0
+    primary_outages = 0
+    primary_ok = 0
+
+    for inst in targets:
+        p_meta = _extract_quote_price_and_meta(pri_quotes.get(inst))
+        s_meta = _extract_quote_price_and_meta(sec_quotes.get(inst))
+        p_px, p_prov, p_ts = p_meta["price"], p_meta["provenance"], p_meta["timestamp"]
+        s_px, s_prov, s_ts = s_meta["price"], s_meta["provenance"], s_meta["timestamp"]
+
+        bps_diff: Optional[float] = None
+        if p_px is not None and s_px is not None and p_px > 0:
+            bps_diff = round(abs(p_px - s_px) / p_px * 10_000.0, 2)
+
+        if p_px is not None:
+            primary_ok += 1
+
+        if p_px is None and s_px is not None:
+            sym_status = "PRIMARY_STALE_OR_OUTAGE"
+            primary_outages += 1
+        elif p_px is None and s_px is None:
+            sym_status = "BOTH_UNAVAILABLE"
+        elif s_px is None:
+            sym_status = "PRIMARY_ONLY_STANDBY_UNAVAILABLE"
+        elif bps_diff is not None and bps_diff > float(divergence_bps_threshold):
+            sym_status = "DIVERGENCE_WARNING"
+            divergence_alerts += 1
+        else:
+            sym_status = "HEALTHY"
+
+        comparisons.append(
+            {
+                "instrument": inst,
+                "status": sym_status,
+                "primary": {
+                    "provider": pri_key,
+                    "price": p_px,
+                    "provenance": p_prov,
+                    "data_state": p_meta["data_state"],
+                    "timestamp": p_ts,
+                    "age_seconds": p_meta["age_seconds"],
+                },
+                "standby": {
+                    "provider": sec_key or "NONE",
+                    "price": s_px,
+                    "provenance": s_prov if sec_key else "UNAVAILABLE",
+                    "data_state": s_meta["data_state"] if sec_key else "UNAVAILABLE",
+                    "timestamp": s_ts,
+                    "age_seconds": s_meta["age_seconds"] if sec_key else None,
+                },
+                "divergence_bps": bps_diff,
+            }
+        )
+
+    if primary_outages > 0:
+        overall_status = "PRIMARY_OUTAGE_DETECTED"
+    elif divergence_alerts > 0:
+        overall_status = "DIVERGENCE_WARNING"
+    elif primary_ok == 0:
+        overall_status = "PRIMARY_UNAVAILABLE"
+    elif sec_broker is None:
+        overall_status = "STANDBY_UNAVAILABLE"
+    else:
+        overall_status = "HEALTHY"
+
+    return {
+        "status": overall_status,
+        "as_of": now_ist.isoformat(),
+        "primary_provider": pri_key,
+        "standby_provider": sec_key,
+        "auto_execution_failover": False,
+        "divergence_bps_threshold": float(divergence_bps_threshold),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "comparisons": comparisons,
+    }

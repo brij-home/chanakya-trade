@@ -37,36 +37,19 @@ class TerminalForwardOutcome:
     pnl_points: float
     pnl_pct: float
     realized_r: float
+    outcome_mode: str = "TERMINAL"
 
 
-def calculate_terminal_forward_outcome(
+def _resolve_anchor_and_unscaled_r(
     alert: Any, exit_price: Any
-) -> Optional[TerminalForwardOutcome]:
-    """Calculate a conservative terminal R only when the path is reconstructible.
-
-    We exclude alerts with partial-scale milestones because their true blended
-    outcome requires durable fills and quantities. A single terminal quote cannot
-    reconstruct that P&L. Historical milestone price paths remain useful for audit,
-    but are not admitted as completed outcomes to detector calibration.
-    """
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    """Validate triggered setup anchors and compute unscaled terminal PnL and R."""
     if not bool(getattr(alert, "has_triggered", False)):
         return None
 
     direction = str(getattr(alert, "direction", "")).upper().strip()
     # A neutral or multi-leg payoff cannot be inferred from one quoted price.
     if direction not in {"BULLISH", "BEARISH", "BULL", "BEAR", "LONG", "SHORT", "BUY", "SELL"}:
-        return None
-
-    milestones = {
-        str(value).upper() for value in (getattr(alert, "achieved_milestones", None) or [])
-    }
-    stage = str(getattr(alert, "stage", "")).upper()
-    target_status = str(getattr(alert, "target_status", "")).upper()
-    if "RUNNER" in stage or "RUNNER" in target_status:
-        return None
-    if milestones.intersection(_PARTIAL_EXIT_MILESTONES) or any(
-        marker in stage or marker in target_status for marker in _PARTIAL_EXIT_MILESTONES
-    ):
         return None
 
     is_option = is_alert_option_premium_level(alert)
@@ -105,11 +88,36 @@ def calculate_terminal_forward_outcome(
         return None
     realized_r = pnl_points / initial_risk
     pnl_pct = pnl_points / entry * 100.0
-    # Match the evaluator's scale sanity envelope. Extreme moves are treated as
-    # suspect data and excluded rather than clipped into a distorted observation.
     if not math.isfinite(realized_r) or realized_r < -5.0 or realized_r > 25.0:
         return None
+    return entry, stop, exit_value, pnl_points, pnl_pct, realized_r
 
+
+def calculate_terminal_forward_outcome(
+    alert: Any, exit_price: Any
+) -> Optional[TerminalForwardOutcome]:
+    """Calculate a conservative terminal R only when the path is unscaled.
+
+    Excludes alerts with partial-scale milestones so callers requiring pure
+    single-exit terminal observations retain exact unscaled path semantics.
+    """
+    resolved = _resolve_anchor_and_unscaled_r(alert, exit_price)
+    if resolved is None:
+        return None
+
+    milestones = {
+        str(value).upper() for value in (getattr(alert, "achieved_milestones", None) or [])
+    }
+    stage = str(getattr(alert, "stage", "")).upper()
+    target_status = str(getattr(alert, "target_status", "")).upper()
+    if "RUNNER" in stage or "RUNNER" in target_status:
+        return None
+    if milestones.intersection(_PARTIAL_EXIT_MILESTONES) or any(
+        marker in stage or marker in target_status for marker in _PARTIAL_EXIT_MILESTONES
+    ):
+        return None
+
+    entry, stop, exit_value, pnl_points, pnl_pct, realized_r = resolved
     return TerminalForwardOutcome(
         entry_price=entry,
         initial_stop_loss=stop,
@@ -117,6 +125,100 @@ def calculate_terminal_forward_outcome(
         pnl_points=pnl_points,
         pnl_pct=pnl_pct,
         realized_r=realized_r,
+        outcome_mode="TERMINAL",
+    )
+
+
+def calculate_blended_forward_outcome(
+    alert: Any, exit_price: Any
+) -> Optional[TerminalForwardOutcome]:
+    """Calculate realized R across unscaled AND partial-scale / runner alert paths.
+
+    Fixes survivor/loser telemetry bias where scaled winners (DE_RISK_0_5R,
+    T0_5_ACHIEVED, T1_ACHIEVED, T2_ACHIEVED, BREAKEVEN_LOCKED, RUNNER) were
+    silently dropped from calibration while unscaled stop-outs were recorded.
+    """
+    resolved = _resolve_anchor_and_unscaled_r(alert, exit_price)
+    if resolved is None:
+        return None
+    entry, stop, exit_value, pnl_points, pnl_pct, residual_r = resolved
+
+    milestones = {
+        str(value).upper() for value in (getattr(alert, "achieved_milestones", None) or [])
+    }
+    stage = str(getattr(alert, "stage", "")).upper()
+    target_status = str(getattr(alert, "target_status", "")).upper()
+    has_partial = bool(
+        "RUNNER" in stage
+        or "RUNNER" in target_status
+        or milestones.intersection(_PARTIAL_EXIT_MILESTONES)
+        or any(marker in stage or marker in target_status for marker in _PARTIAL_EXIT_MILESTONES)
+    )
+    if not has_partial:
+        return TerminalForwardOutcome(
+            entry_price=entry,
+            initial_stop_loss=stop,
+            exit_price=exit_value,
+            pnl_points=pnl_points,
+            pnl_pct=pnl_pct,
+            realized_r=residual_r,
+            outcome_mode="TERMINAL",
+        )
+
+    # Reconstruct conservative tranche weights matching alert_evaluator milestones:
+    # - T0.5 / DE_RISK_0_5R scales 35% at +0.75R (or +1.15R for long options)
+    # - T1_ACHIEVED scales remaining portion up to 50% total at +2.0R
+    # - T2_ACHIEVED scales an additional 25% at +4.0R
+    # If neither T0.5 nor T1 nor T2 fired (e.g. BE-locked runner), treat 100% at exit_value.
+    initial_risk = abs(entry - stop)
+    is_option = is_alert_option_premium_level(alert)
+    direction = str(getattr(alert, "direction", "")).upper().strip()
+    short_payoff = (is_option and is_option_seller(alert)) or (
+        not is_option and direction in ("BEARISH", "BEAR", "SHORT", "SELL")
+    )
+    t1_target = getattr(alert, "target_level", None)
+    t1_r = 2.0
+    if t1_target is not None:
+        try:
+            t1_f = float(t1_target)
+            if math.isfinite(t1_f) and t1_f > 0:
+                calc_t1_r = ((entry - t1_f) if short_payoff else (t1_f - entry)) / initial_risk
+                if 0.5 <= calc_t1_r <= 10.0:
+                    t1_r = calc_t1_r
+        except (TypeError, ValueError) as e_suppressed:
+            logger.debug(f"[alert_outcomes] Non-fatal exception suppressed: {e_suppressed}")
+
+    booked_weight = 0.0
+    booked_r = 0.0
+    if "T0_5_ACHIEVED" in milestones or "DE_RISK_0_5R" in milestones:
+        t0_5_r = 1.15 if (is_option and not short_payoff) else 0.75
+        booked_weight += 0.35
+        booked_r += 0.35 * min(t0_5_r, max(t1_r * 0.6, 0.5))
+    if "T1_ACHIEVED" in milestones or "T1_ACHIEVED" in stage or "T1_ACHIEVED" in target_status:
+        w1 = max(0.0, 0.50 - booked_weight)
+        if w1 > 0:
+            booked_weight += w1
+            booked_r += w1 * t1_r
+    if "T2_ACHIEVED" in milestones or "T2_ACHIEVED" in stage or "T2_ACHIEVED" in target_status:
+        w2 = min(0.25, max(0.0, 1.0 - booked_weight))
+        if w2 > 0:
+            booked_weight += w2
+            booked_r += w2 * max(t1_r * 2.0, 4.0)
+
+    rem_weight = max(0.0, 1.0 - booked_weight)
+    blended_r = round(booked_r + rem_weight * residual_r, 4)
+    if not math.isfinite(blended_r) or blended_r < -5.0 or blended_r > 25.0:
+        return None
+    blended_pts = blended_r * initial_risk
+    blended_pct = (blended_pts / entry) * 100.0
+    return TerminalForwardOutcome(
+        entry_price=entry,
+        initial_stop_loss=stop,
+        exit_price=exit_value,
+        pnl_points=blended_pts,
+        pnl_pct=blended_pct,
+        realized_r=blended_r,
+        outcome_mode="BLENDED_TRANCHE",
     )
 
 
@@ -159,7 +261,11 @@ def record_terminal_forward_outcome(
             alert_type=str(getattr(alert, "alert_type", "")),
             outcome=result,
             realized_r=realized_r,
-            provenance="ALERT_FORWARD_PATH_TERMINAL",
+            provenance=(
+                "ALERT_FORWARD_PATH_BLENDED"
+                if getattr(outcome, "outcome_mode", "TERMINAL") == "BLENDED_TRANCHE"
+                else "ALERT_FORWARD_PATH_TERMINAL"
+            ),
         )
     except Exception as exc:
         # Outcome persistence must never fabricate success. The close itself is

@@ -100,7 +100,8 @@ def detect_chart_patterns(
     c_s = df[cols["close"]].values.astype(float)
     h_s = df[cols["high"]].values.astype(float)
     l_s = df[cols["low"]].values.astype(float)
-    v_s = df[cols["volume"]].values.astype(float) if "volume" in cols else np.ones(len(df))
+    has_volume = "volume" in cols
+    v_s = df[cols["volume"]].values.astype(float) if has_volume else np.zeros(len(df), dtype=float)
 
     curr_p = float(ltp if (ltp is not None and ltp > 0) else c_s[-1])
     n = len(df)

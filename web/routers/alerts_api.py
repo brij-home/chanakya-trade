@@ -108,7 +108,12 @@ async def cleanup_auto_alerts(payload: Optional[dict] = None):
     """Cleanup archived alerts older than max_age_days (default 3 days)."""
     from engine.auto_alert_engine import auto_alert_engine
 
-    days = payload.get("max_age_days", 3) if payload else 3
+    try:
+        days = int(payload.get("max_age_days", 3)) if payload else 3
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="max_age_days must be an integer")
+    if days < 0 or days > 3650:
+        raise HTTPException(status_code=400, detail="max_age_days must be between 0 and 3650")
     purged = await asyncio.to_thread(auto_alert_engine.cleanup_archived_records, max_age_days=days)
     surviving = await asyncio.to_thread(auto_alert_engine.get_alerts, limit=500)
     return {
@@ -175,37 +180,13 @@ async def rescrutinize_auto_alert(payload: dict):
         raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found")
 
     scrutiny = await asyncio.to_thread(alert_scrutiny_auditor.scrutinize_alert, target, timeout=3.5)
-    if not isinstance(target.metrics, dict):
-        target.metrics = {}
-    target.metrics["scrutiny"] = scrutiny.to_dict()
 
-    # Preserve detector circuit-breaker probation penalty during on-demand rescrutiny
-    eff_score = float(scrutiny.score)
-    try:
-        from engine.detector_circuit_breaker import detector_circuit_breaker
-
-        _, cb_mult, _ = detector_circuit_breaker.evaluate_alert_allowed(
-            getattr(target, "alert_type", "")
-        )
-        eff_score = eff_score * float(cb_mult)
-    except Exception as e_cb:
-        logger.debug(f"[web.routers.alerts_api] Probation check skipped on rescrutinize: {e_cb}")
-
-    if getattr(scrutiny, "status", "") == "REJECTED":
-        target.confidence = int(round(min(float(target.confidence), eff_score)))
-    else:
-        target.confidence = int(
-            round(
-                min(
-                    max(float(target.confidence), float(scrutiny.score)),
-                    eff_score
-                    if eff_score < float(scrutiny.score)
-                    else max(float(target.confidence), eff_score),
-                )
-            )
-        )
-    await asyncio.to_thread(auto_alert_engine._save)
-    return {"status": "ok", "data": target.to_dict(), "scrutiny": scrutiny.to_dict()}
+    saved_dict = await asyncio.to_thread(
+        auto_alert_engine.apply_manual_rescrutiny, alert_id, scrutiny
+    )
+    if saved_dict is None:
+        raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found")
+    return {"status": "ok", "data": saved_dict, "scrutiny": scrutiny.to_dict()}
 
 
 @router.post("/api/alerts/auto/scan-multibaggers")
@@ -458,26 +439,13 @@ async def send_alert_to_telegram(payload: dict):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Telegram send failed: {e}")
 
-    # Mark alert as dispatched to Telegram and record audit trail
+    # Mark alert as dispatched to Telegram and record audit trail under engine lock
     try:
-        target.telegram_dispatched = True
-        target.telegram_suppression_reason = None
-        if not isinstance(getattr(target, "dispatched_channels", None), list):
-            target.dispatched_channels = []
-        if "telegram" not in target.dispatched_channels:
-            target.dispatched_channels.append("telegram")
-        if hasattr(target, "record_audit"):
-            target.record_audit(
-                "TELEGRAM_SENT",
-                f"Manually dispatched to Telegram channel via UI (confidence: {target.confidence}%)",
-                actor="MANUAL_UI",
-                details={
-                    "confidence": target.confidence,
-                    "stage": target.stage,
-                    "chat_id": chat_id or "DEFAULT_CHAT",
-                },
-            )
-        await asyncio.to_thread(auto_alert_engine._save)
+        await asyncio.to_thread(
+            auto_alert_engine.record_manual_telegram_dispatch,
+            alert_id,
+            chat_id=chat_id,
+        )
     except Exception as e_audit:
         logger.debug(f"[API] Failed to record manual Telegram dispatch state: {e_audit}")
 
@@ -493,7 +461,6 @@ async def send_alert_to_telegram(payload: dict):
 
 
 @router.post("/api/alerts/scan/swing")
-@router.get("/api/alerts/scan/swing")
 async def scan_swing_trades(
     universe: str = "nifty_total_market",
     min_score: int = 60,
@@ -644,18 +611,39 @@ async def get_circuit_breakers_status():
 @router.post("/api/alerts/auto/circuit-breakers/reset")
 async def reset_circuit_breakers(payload: Optional[dict] = None):
     """
-    Manually clear circuit breaker degradation for a specific alert type or all detectors.
-    Restores detectors to NORMAL state and enables generation.
+    Requalify a degraded detector into audited PROBATION while preserving full outcome history.
     """
     from engine.detector_circuit_breaker import detector_circuit_breaker
 
     atype = (payload or {}).get("alert_type")
+    reviewer = str((payload or {}).get("reviewer") or "operator")
+    reason = str((payload or {}).get("reason") or "Audited API requalification")
     if atype:
-        await asyncio.to_thread(detector_circuit_breaker.reset_detector, atype)
-        msg = f"Detector circuit breaker reset for '{atype}'"
+        await asyncio.to_thread(
+            detector_circuit_breaker.requalify_detector,
+            atype,
+            reviewer=reviewer,
+            reason=reason,
+        )
+        msg = f"Detector '{atype}' entered audited PROBATION epoch (history preserved)"
     else:
-        await asyncio.to_thread(detector_circuit_breaker.reset_all)
-        msg = "All detector circuit breakers reset to NORMAL"
+        await asyncio.to_thread(
+            detector_circuit_breaker.requalify_all,
+            reviewer=reviewer,
+            reason=reason,
+        )
+        msg = "All detectors entered audited PROBATION epoch (history preserved)"
+
+    try:
+        from engine.security_audit import record_audit_event
+
+        record_audit_event(
+            event_type="DETECTOR_CIRCUIT_RESET",
+            actor=reviewer,
+            details={"alert_type": atype or "ALL", "reason": reason},
+        )
+    except Exception as e_aud:
+        logger.debug(f"[web.routers.alerts_api] Audit record skipped on reset: {e_aud}")
 
     metrics = await asyncio.to_thread(detector_circuit_breaker.get_all_metrics)
     return {

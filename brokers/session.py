@@ -215,12 +215,25 @@ def _ensure_session_watchdog() -> None:
                 while True:
                     time.sleep(45.0)
                     try:
-                        needs_recover = not _brokers or any(
-                            not b.is_authenticated() for b in _brokers.values() if b
+                        from brokers.flattrade import TOKEN_FILE as _FT_FLAT
+
+                        ft_configured = bool(
+                            os.path.exists(_FT_FLAT)
+                            or os.environ.get("FLATTRADE_USER_ID")
+                            or os.environ.get("FLATTRADE_API_KEY")
+                        )
+                        ft_missing_or_expired = ft_configured and (
+                            "flattrade" not in _brokers
+                            or not _brokers["flattrade"].is_authenticated()
+                        )
+                        needs_recover = (
+                            not _brokers
+                            or ft_missing_or_expired
+                            or any(not b.is_authenticated() for b in _brokers.values() if b)
                         )
                         if needs_recover:
                             logger.info(
-                                "[SessionWatchdog] Unauthenticated or disconnected broker detected. Auto-recovering..."
+                                "[SessionWatchdog] Unauthenticated or missing standby broker detected. Auto-recovering..."
                             )
                             _try_auto_restore_sessions()
                     except Exception as e_wd:
@@ -1338,17 +1351,52 @@ def _start_websocket(broker: BrokerAPI) -> None:
             return
 
         if broker_name == "fyers" or broker_cls_name == "FyersAPI":
+            from market.fyers_sdk_hardening import install_fyers_sdk_hardening
             from market.websocket import ws_manager
             from market.fyers_order_stream import fyers_order_stream
             from market.fyers_tbt_manager import fyers_tbt_manager
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter, should_run_fyers_order_socket
             from market.ws_subscription_manager import get_ws_subscription_manager
 
+            install_fyers_sdk_hardening()
             # Access Fyers internal token and app_id
             token = getattr(broker, "_access_token", "")
             app_id = getattr(broker, "_app_id", "")
             if token and app_id:
+                import socket
+                import sys
+
+                _skip_dup_tbt = False
+                if (
+                    "uvicorn" not in sys.modules
+                    and "web.api" not in sys.modules
+                    and not os.getenv("PYTEST_CURRENT_TEST")
+                    and os.getenv("FORCE_STANDALONE_TBT") != "1"
+                ):
+                    try:
+                        with socket.create_connection(("127.0.0.1", 8765), timeout=0.05):
+                            _skip_dup_tbt = True
+                    except OSError:
+                        _skip_dup_tbt = False
+                if _skip_dup_tbt:
+                    logger.info(
+                        "[Session] Active backend on port 8765 owns Fyers WS/TBT sockets — skipping duplicate standalone socket start"
+                    )
+                    return
+
                 ws_manager.start(access_token=token, app_id=app_id)
-                fyers_order_stream.start(access_token=token, app_id=app_id)
+                if should_run_fyers_order_socket():
+                    if get_fyers_ws_arbiter().acquire_slot("ORDER"):
+                        fyers_order_stream.start(access_token=token, app_id=app_id)
+                else:
+                    if getattr(fyers_order_stream, "is_connected", False) or getattr(
+                        fyers_order_stream, "_running", False
+                    ):
+                        fyers_order_stream.stop()
+                    get_fyers_ws_arbiter().release_slot("ORDER")
+                    logger.info(
+                        "[Session] Fyers OrderSocket paused (DATA_ONLY / non-qualified mode) — saving 1/5 WS slot"
+                    )
                 fyers_tbt_manager.start(access_token=token, app_id=app_id)
                 get_ws_subscription_manager().seed_active_derivatives(ws_client=ws_manager)
             return

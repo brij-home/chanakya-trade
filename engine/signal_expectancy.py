@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional
 logger = logging.getLogger("engine.signal_expectancy")
 
 from config.paths import app_data_path
-from engine.alert_outcomes import calculate_terminal_forward_outcome
+from engine.alert_outcomes import calculate_blended_forward_outcome
 from engine.charges import SegmentType, calculate_net_expectancy
 from engine.position_sizer import get_lot_size
 
@@ -278,7 +278,12 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
     gross_win = sum(w for w in wins)
     gross_loss = abs(sum(l for l in losses))
     time_stops = sum(1 for r in rows if r["stage"] == "TIME_STOP_EXIT")
+    early_stops = sum(
+        1 for r in rows if r["net_r"] <= -0.8 and r["stage"] in ("STOPPED_OUT", "INVALIDATED")
+    )
     cal_n = sum(1 for r in rows if r["is_calibratable"])
+    mfe_vals = [float(r["mfe_r"]) for r in rows if r.get("mfe_r") is not None]
+    mae_vals = [float(r["mae_r"]) for r in rows if r.get("mae_r") is not None]
 
     return {
         "sample_count": n,
@@ -291,10 +296,13 @@ def _summarize_bucket(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "total_net_r": round(sum(r["net_r"] for r in rows), 2),
         "avg_win_r": round(sum(wins) / len(wins), 2) if wins else 0.0,
         "avg_loss_r": round(abs(sum(losses) / len(losses)), 2) if losses else 0.0,
+        "avg_mfe_r": round(sum(mfe_vals) / len(mfe_vals), 2) if mfe_vals else None,
+        "avg_mae_r": round(sum(mae_vals) / len(mae_vals), 2) if mae_vals else None,
         "profit_factor": round(gross_win / gross_loss, 2)
         if gross_loss > 0
         else (99.9 if gross_win > 0 else 0.0),
         "time_stop_rate_pct": round((time_stops / n) * 100.0, 1),
+        "early_stopout_rate_pct": round((early_stops / n) * 100.0, 1),
     }
 
 
@@ -330,7 +338,7 @@ def compute_signal_expectancy_report(
 
         adapter = _DictAlertAdapter(d)
         exit_p = resolve_exit_price_from_alert(d)
-        term = calculate_terminal_forward_outcome(adapter, exit_p) if exit_p else None
+        term = calculate_blended_forward_outcome(adapter, exit_p) if exit_p else None
 
         gross_r: Optional[float] = None
         cost_r = 0.0
@@ -371,11 +379,34 @@ def compute_signal_expectancy_report(
         metrics = d.get("metrics") or {}
         if not isinstance(metrics, dict):
             metrics = {}
+        plan_d = d.get("actionable_plan") or {}
+        if not isinstance(plan_d, dict):
+            plan_d = {}
+        entry_mode = (
+            str(d.get("entry_type") or plan_d.get("entry_type") or "UNKNOWN").upper().strip()
+        )
+        mfe_raw = metrics.get("mfe_r") if metrics.get("mfe_r") is not None else d.get("mfe_r")
+        mae_raw = metrics.get("mae_r") if metrics.get("mae_r") is not None else d.get("mae_r")
+        mfe_val = None
+        mae_val = None
+        try:
+            if mfe_raw is not None and math.isfinite(float(mfe_raw)):
+                mfe_val = round(float(mfe_raw), 3)
+        except (TypeError, ValueError):
+            mfe_val = None
+        try:
+            if mae_raw is not None and math.isfinite(float(mae_raw)):
+                mae_val = round(float(mae_raw), 3)
+        except (TypeError, ValueError):
+            mae_val = None
         segment = str(d.get("segment") or "UNKNOWN").upper().strip()
+        sym_clean = str(d.get("symbol") or "UNKNOWN").split(":")[-1].upper().strip()
         evaluated.append(
             {
                 "alert_id": d.get("alert_id"),
+                "symbol": sym_clean,
                 "alert_type": str(d.get("alert_type") or "UNKNOWN").upper().strip(),
+                "entry_type": entry_mode,
                 "segment": segment,
                 "stage": stage,
                 "session_bucket": _resolve_session_bucket(d.get("created_at"), segment),
@@ -384,6 +415,8 @@ def compute_signal_expectancy_report(
                 "gross_r": round(gross_r, 4),
                 "cost_r": round(cost_r, 4),
                 "net_r": round(gross_r - cost_r, 4),
+                "mfe_r": mfe_val,
+                "mae_r": mae_val,
                 "is_calibratable": is_calibratable,
             }
         )
@@ -406,8 +439,36 @@ def compute_signal_expectancy_report(
         "min_actionable_samples": MIN_ACTIONABLE_SAMPLES,
         "overall": _summarize_bucket(evaluated),
         "by_detector": _group_by("alert_type"),
+        "by_entry_type": _group_by("entry_type"),
+        "by_symbol": _group_by("symbol"),
         "by_segment": _group_by("segment"),
         "by_session_bucket": _group_by("session_bucket"),
         "by_rvol_bucket": _group_by("rvol_bucket"),
         "by_confluence_bucket": _group_by("confluence_bucket"),
+    }
+
+
+def compute_entry_precision_scorecard(
+    alerts: Optional[Iterable[dict[str, Any]]] = None,
+    *,
+    include_test: bool = False,
+) -> dict[str, Any]:
+    """Compare LIMIT_ON_PULLBACK vs immediate breakout performance across FNO_INDEX setups."""
+    rep = compute_signal_expectancy_report(alerts=alerts, include_test=include_test)
+    by_entry = rep.get("by_entry_type") or {}
+    index_syms = ("NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY")
+    by_index = {
+        sym: (rep.get("by_symbol") or {}).get(sym)
+        for sym in index_syms
+        if sym in (rep.get("by_symbol") or {})
+    }
+    return {
+        "evaluated_trades": rep.get("evaluated_trades", 0),
+        "min_actionable_samples": MIN_ACTIONABLE_SAMPLES,
+        "qualification": (rep.get("overall") or {}).get("qualification", "INSUFFICIENT_SAMPLE"),
+        "pullback_limit": by_entry.get("LIMIT_ON_PULLBACK"),
+        "momentum_breakout": by_entry.get("MOMENTUM_BREAKOUT"),
+        "momentum_stop_limit": by_entry.get("MOMENTUM_STOP_LIMIT"),
+        "by_entry_type": by_entry,
+        "by_index": by_index,
     }

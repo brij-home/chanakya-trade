@@ -182,6 +182,18 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
         else:
             energy_bias = "NEUTRAL"
 
+        from config.constants import IST_ZONE as _IST_EIA
+        from datetime import datetime as _dt_eia, time as _time_eia
+
+        _eia_dt = _dt_eia.now(_IST_EIA)
+        _is_eia_window = _eia_dt.weekday() in (2, 3) and _time_eia(
+            19, 55
+        ) <= _eia_dt.time() <= _time_eia(20, 15)
+        eia_status = (
+            "EIA_RELEASE_BLACKOUT"
+            if _is_eia_window
+            else ("UNAVAILABLE" if macro_status == "UNAVAILABLE" else "NOMINAL")
+        )
         snap = CommodityMacroSnapshot(
             bullion=BullionTransmission(
                 dxy_ltp=dxy_p,
@@ -201,7 +213,7 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
                 wti_change_pct=wti_chg,
                 brent_wti_spread=brent_wti_spread,
                 energy_bias=energy_bias,
-                eia_inventory_status="CLEAR",
+                eia_inventory_status=eia_status,
                 notes=e_notes,
             ),
             doctor_copper_gold_ratio=copper_gold_ratio,

@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from 'react'
-import { useChatStore, getBaseUrl } from '../../store/chatStore'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { useAPI } from '../../hooks/useAPI'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
+import AdaptiveEdgeStrip from './quantRadar/AdaptiveEdgeStrip'
 
 const WATCHED_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'SENSEX', 'MIDCPNIFTY', 'RELIANCE', 'HDFCBANK', 'TCS']
 
@@ -29,11 +30,12 @@ function StatusChip({ label, tone = 'muted' }) {
   )
 }
 
-export default function QuantRadarPanel() {
-  const port = useChatStore((s) => s.port)
+export default function QuantRadarPanel({ onOpenLiveRadar = null }) {
+  const { get, ready } = useAPI()
   const [selectedSymbol, setSelectedSymbol] = useState('NIFTY')
   const [stageFilter, setStageFilter] = useState('ALL')
   const [loading, setLoading] = useState(false)
+  const [fetchWarning, setFetchWarning] = useState(null)
   const [readiness, setReadiness] = useState(null)
   const [radar, setRadar] = useState(null)
   const [tournament, setTournament] = useState(null)
@@ -41,53 +43,83 @@ export default function QuantRadarPanel() {
   const [ivSurface, setIvSurface] = useState(null)
   const [casRegime, setCasRegime] = useState(null)
   const [postmortem, setPostmortem] = useState(null)
+  const [shadowAblation, setShadowAblation] = useState(null)
+  const [regimeData, setRegimeData] = useState(null)
+  const abortRef = useRef(null)
+  const reqIdRef = useRef(0)
 
   const fetchAll = useCallback(async () => {
-    if (!port) return
+    if (!ready) return
+    if (abortRef.current) {
+      try {
+        abortRef.current.abort()
+      } catch (_) {}
+    }
+    const controller = new AbortController()
+    abortRef.current = controller
+    const myReqId = ++reqIdRef.current
+
     setLoading(true)
-    const base = getBaseUrl(port)
     const stageQs = stageFilter !== 'ALL' ? `?stage=${encodeURIComponent(stageFilter)}` : ''
+    const endpoints = [
+      { key: 'readiness', path: '/skills/quant/readiness', setter: setReadiness, timeoutMs: 12000 },
+      { key: 'armed-radar', path: `/skills/quant/armed-radar${stageQs}`, setter: setRadar, timeoutMs: 8000 },
+      { key: 'tournament', path: '/skills/quant/tournament', setter: setTournament, timeoutMs: 8000 },
+      { key: 'meta-labeler', path: '/skills/quant/meta-labeler', setter: setMetaLabeler, timeoutMs: 8000 },
+      {
+        key: 'iv-surface',
+        path: `/skills/quant/iv-surface/${encodeURIComponent(selectedSymbol)}`,
+        setter: setIvSurface,
+        timeoutMs: 8000,
+      },
+      {
+        key: 'cas-regime',
+        path: `/skills/quant/cas-regime/${encodeURIComponent(selectedSymbol)}`,
+        setter: setCasRegime,
+        timeoutMs: 8000,
+      },
+      { key: 'postmortem', path: '/skills/quant/eod-5w-postmortem', setter: setPostmortem, timeoutMs: 12000 },
+      { key: 'shadow-ablation', path: '/skills/quant/shadow-ablation', setter: setShadowAblation, timeoutMs: 8000 },
+      { key: 'market-regime', path: '/api/market/regime', setter: setRegimeData, timeoutMs: 6000 },
+    ]
+
+    const failures = []
     try {
-      const results = await Promise.allSettled([
-        fetch(`${base}/skills/quant/readiness`, { signal: AbortSignal.timeout(5000) }),
-        fetch(`${base}/skills/quant/armed-radar${stageQs}`, { signal: AbortSignal.timeout(5000) }),
-        fetch(`${base}/skills/quant/tournament`, { signal: AbortSignal.timeout(5000) }),
-        fetch(`${base}/skills/quant/meta-labeler`, { signal: AbortSignal.timeout(5000) }),
-        fetch(`${base}/skills/quant/iv-surface/${encodeURIComponent(selectedSymbol)}`, {
-          signal: AbortSignal.timeout(5000),
-        }),
-        fetch(`${base}/skills/quant/cas-regime/${encodeURIComponent(selectedSymbol)}`, {
-          signal: AbortSignal.timeout(5000),
-        }),
-        fetch(`${base}/skills/quant/eod-5w-postmortem`, { signal: AbortSignal.timeout(5000) }),
-      ])
-      const setters = [
-        setReadiness,
-        setRadar,
-        setTournament,
-        setMetaLabeler,
-        setIvSurface,
-        setCasRegime,
-        setPostmortem,
-      ]
-      await Promise.all(
-        results.map(async (res, idx) => {
-          if (res.status === 'fulfilled' && res.value.ok) {
-            const payload = await res.value.json()
-            setters[idx](unwrapData(payload))
+      await Promise.allSettled(
+        endpoints.map(async ({ key, path, setter, timeoutMs }) => {
+          try {
+            const payload = await get(path, { signal: controller.signal, timeoutMs })
+            if (reqIdRef.current === myReqId && payload !== undefined) {
+              setter(unwrapData(payload))
+            }
+          } catch (err) {
+            if (reqIdRef.current === myReqId && err?.name !== 'AbortError') {
+              failures.push(`${key}: ${err?.message || 'failed'}`)
+            }
           }
         })
       )
-    } catch (_) {
-      // Fail closed silently; card states stay null/UNAVAILABLE
+      if (reqIdRef.current === myReqId) {
+        setFetchWarning(failures.length > 0 ? failures.slice(0, 2).join(' · ') : null)
+      }
     } finally {
-      setLoading(false)
+      if (reqIdRef.current === myReqId) {
+        setLoading(false)
+      }
     }
-  }, [port, selectedSymbol, stageFilter])
+  }, [ready, get, selectedSymbol, stageFilter])
 
   useEffect(() => {
     fetchAll()
-    return createVisibilityInterval(fetchAll, 8000)
+    const stopPoll = createVisibilityInterval(fetchAll, 8000)
+    return () => {
+      stopPoll()
+      if (abortRef.current) {
+        try {
+          abortRef.current.abort()
+        } catch (_) {}
+      }
+    }
   }, [fetchAll])
 
   const execSafety = readiness?.execution_safety || {}
@@ -98,6 +130,10 @@ export default function QuantRadarPanel() {
   const radarItems = Array.isArray(radar?.items) ? radar.items : []
   const profiles = tournament?.profiles || calResearch?.tournament_profiles || {}
   const metaModel = metaLabeler?.model || null
+  const banditAllocMap = tournament?.bandit_allocations || calResearch?.bandit_allocations || {}
+  const metaFamily = metaLabeler?.model_family || metaModel?.model_family || calResearch?.meta_model_family || 'l2_logistic'
+  const linBaselineBrier = metaLabeler?.linear_baseline_oos_brier ?? metaModel?.linear_baseline_oos_brier ?? calResearch?.meta_model_linear_baseline_brier
+  const conformalQ = metaLabeler?.conformal_q_global ?? metaModel?.conformal_q_global ?? calResearch?.meta_model_conformal_q_global
 
   return (
     <div className="space-y-3 max-w-6xl mx-auto p-1">
@@ -141,13 +177,44 @@ export default function QuantRadarPanel() {
           >
             {loading ? 'Refreshing...' : 'Refresh'}
           </button>
+          {onOpenLiveRadar && (
+            <button
+              type="button"
+              onClick={onOpenLiveRadar}
+              className="px-2.5 py-1 rounded text-xs font-mono font-bold border border-sapphire/40 bg-sapphire/15 hover:bg-sapphire/25 text-sapphire cursor-pointer"
+            >
+              🌊 Live Radar ↗
+            </button>
+          )}
         </div>
       </div>
+
+      {fetchWarning && (
+        <div
+          role="status"
+          className="px-3 py-1.5 rounded-lg border border-gold/40 bg-gold/10 text-[11px] font-mono text-gold flex items-center justify-between gap-2"
+        >
+          <span>Partial telemetry degradation: {fetchWarning}</span>
+          <button
+            type="button"
+            onClick={() => setFetchWarning(null)}
+            className="text-muted hover:text-text cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Top KPI Strip */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
         <div className="p-2.5 rounded-lg border border-border bg-panel space-y-1">
-          <div className="text-[10px] font-mono uppercase text-muted">Meta-Labeler (P(Net Win))</div>
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10px] font-mono uppercase text-muted">Meta-Labeler</span>
+            <StatusChip
+              label={metaFamily === 'gbdt_isotonic_conformal' ? 'GBDT+CONFORMAL' : 'L2_LOGISTIC'}
+              tone={metaFamily === 'gbdt_isotonic_conformal' ? 'indigo' : 'muted'}
+            />
+          </div>
           <div className="flex items-center justify-between">
             <span className="text-sm font-mono font-bold tabular-nums text-text">
               {metaModel?.sample_count ?? calResearch?.meta_model_samples ?? 0} OOS
@@ -159,6 +226,8 @@ export default function QuantRadarPanel() {
           </div>
           <div className="text-[11px] font-mono text-muted tabular-nums">
             Brier: {metaModel?.oos_brier_score ?? calResearch?.meta_model_oos_brier ?? 'UNAVAILABLE'}
+            {linBaselineBrier != null ? ` (Lin ${linBaselineBrier})` : ''}
+            {conformalQ != null ? ` | q±${Number(conformalQ).toFixed(2)}` : ''}
           </div>
         </div>
 
@@ -210,6 +279,14 @@ export default function QuantRadarPanel() {
           </div>
         </div>
       </div>
+
+      {/* Causal Regime Posteriors, Chain Matrix Depth & Shadow Ablation */}
+      <AdaptiveEdgeStrip
+        regimeData={regimeData}
+        tournament={tournament}
+        shadowAblation={shadowAblation}
+        calResearch={calResearch}
+      />
 
       {/* Causal Armed Radar */}
       <div className="p-3 rounded-xl border border-border bg-panel space-y-2">
@@ -312,24 +389,38 @@ export default function QuantRadarPanel() {
                   <th className="py-1 px-2">Trades</th>
                   <th className="py-1 px-2">Win %</th>
                   <th className="py-1 px-2">Net Exp (R)</th>
+                  <th className="py-1 px-2">Bandit</th>
                   <th className="py-1 px-2">Governance</th>
                 </tr>
               </thead>
               <tbody>
-                {(Object.keys(profiles).length > 0
-                  ? Object.entries(profiles).flatMap(([profName, pBody]) =>
-                      Object.entries(pBody?.detectors || {}).map(([det, dInfo]) => ({
-                        key: `${profName} · ${det}`,
-                        ...dInfo,
-                      }))
-                    )
-                  : Object.entries(tournament?.detectors || {}).map(([det, dInfo]) => ({
-                      key: det,
+                {(() => {
+                  const profileRows = Object.entries(profiles).flatMap(([profName, pBody]) =>
+                    Object.entries(pBody?.detectors || {}).map(([det, dInfo]) => ({
+                      key: `${profName} · ${det}`,
+                      detName: det,
                       ...dInfo,
                     }))
-                ).map((row) => (
+                  )
+                  return profileRows.length > 0
+                    ? profileRows
+                    : Object.entries(tournament?.detectors || {}).map(([det, dInfo]) => ({
+                        key: det,
+                        detName: det,
+                        ...dInfo,
+                      }))
+                })().map((row) => {
+                  const bInfo = banditAllocMap[row.detName] || {}
+                  const bWeight = row.bandit_weight ?? bInfo.bandit_weight
+                  const bStage = row.bandit_stage ?? bInfo.bandit_stage
+                  return (
                   <tr key={row.key} className="border-b border-border/40">
-                    <td className="py-1 px-2 text-text">{row.key}</td>
+                    <td className="py-1 px-2 text-text">
+                      <div>{row.key}</div>
+                      {row.best_profile && (
+                        <div className="text-[10px] text-muted">{row.best_profile}{row.best_structure ? ` · ${row.best_structure}` : ''}</div>
+                      )}
+                    </td>
                     <td className="py-1 px-2">{row.trades ?? 0}</td>
                     <td className="py-1 px-2">{row.win_rate_pct ?? 'N/A'}%</td>
                     <td
@@ -343,14 +434,27 @@ export default function QuantRadarPanel() {
                     >
                       {row.net_expectancy_r ?? 'N/A'}R
                     </td>
+                    <td className="py-1 px-2 text-muted">
+                      {bWeight != null ? `${Number(bWeight).toFixed(2)}x` : 'N/A'}
+                      {bStage ? ` (${bStage})` : ''}
+                    </td>
                     <td className="py-1 px-2">
                       <StatusChip
                         label={row.governance || row.status || 'UNCALIBRATED'}
-                        tone={row.governance === 'PROMOTED_SHADOW' ? 'profit' : 'gold'}
+                        tone={
+                          row.governance === 'PROMOTED_SHADOW'
+                            ? 'profit'
+                            : row.governance === 'NEUTRAL_HOLD'
+                              ? 'sky'
+                              : row.governance === 'SHADOW_QUARANTINE'
+                                ? 'loss'
+                                : 'gold'
+                        }
                       />
                     </td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
           </div>

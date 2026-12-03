@@ -206,7 +206,7 @@ def detect_darvas_box(
                 clv = (c - l) / bar_rng
                 avg_v = float(np.mean(vols[max(0, i - 20) : i])) if i > 0 else 0.0
                 v_ratio = float(vols[i] / avg_v) if avg_v > 0 else 0.0
-                vol_ok = v_ratio >= 1.35 if avg_v > 0 else True
+                vol_ok = avg_v > 0 and v_ratio >= 1.35
                 if clv >= 0.55 and vol_ok:
                     state = "BOX_BREAKOUT_ACCEPTED"
                 else:
@@ -292,7 +292,7 @@ def detect_darvas_box(
                 close_near_low = (h - c) / bar_rng
                 avg_v = float(np.mean(vols[max(0, i - 20) : i])) if i > 0 else 0.0
                 v_ratio = float(vols[i] / avg_v) if avg_v > 0 else 0.0
-                vol_ok = v_ratio >= 1.35 if avg_v > 0 else True
+                vol_ok = avg_v > 0 and v_ratio >= 1.35
                 if close_near_low >= 0.55 and vol_ok:
                     state = "BOX_BREAKDOWN_ACCEPTED"
                 else:

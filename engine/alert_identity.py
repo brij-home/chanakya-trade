@@ -181,3 +181,31 @@ def semantic_cluster_key(
 
     d_str = (session_date or datetime.now(IST).date()).strftime("%Y%m%d")
     return f"cluster:{clean_sym}:{dir_bucket}:{h_bucket}:z{zone}:{d_str}"
+
+
+_INDEX_MACRO_BASKET = frozenset(
+    {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
+)
+
+
+def macro_impulse_cluster_key(
+    symbol: str,
+    *,
+    direction: str = "BULLISH",
+    ref_dt: Optional[datetime] = None,
+    window_sec: int = 120,
+) -> Optional[str]:
+    """Coalesce correlated index option signals (NIFTY/BANKNIFTY/SENSEX) firing on the same macro impulse."""
+    clean_sym = canonical_alert_symbol(symbol).upper()
+    if clean_sym not in _INDEX_MACRO_BASKET:
+        return None
+    dir_up = (direction or "BULLISH").upper()
+    dir_bucket = (
+        "BULL"
+        if dir_up in ("BULLISH", "BUY", "LONG")
+        else ("BEAR" if dir_up in ("BEARISH", "SELL", "SHORT") else "NEUT")
+    )
+    dt_ist = (ref_dt or datetime.now(IST)).astimezone(IST)
+    bucket_len = max(30, int(window_sec or 120))
+    epoch_bucket = int(dt_ist.timestamp()) // bucket_len
+    return f"macro-idx:{dir_bucket}:b{epoch_bucket}:{dt_ist.strftime('%Y%m%d')}"

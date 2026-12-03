@@ -58,8 +58,37 @@ _REV_PRODUCT_MAP = {v: k for k, v in _PRODUCT_MAP.items()}
 _ORDER_TYPE_MAP = {"MARKET": "MKT", "LIMIT": "LMT", "SL": "SL-LMT", "SL-M": "SL-MKT"}
 _IST = ZoneInfo("Asia/Kolkata")
 _FLATTRADE_RESOLVED_CACHE: dict[str, dict[str, str]] = {}
+_FLATTRADE_FUT_TSYM_CACHE: dict[tuple[str, str, str], tuple[str, float]] = {}
 _CACHE_LOCK = threading.Lock()
+_FUT_TSYM_TTL_SEC = 3600.0
 _GLOBAL_FT_AUTH_LOCK = threading.Lock()
+
+
+def _compute_flattrade_ws_backoff(
+    prev_backoff: float,
+    opened_at: float,
+    now_ts: float,
+    gateway_err: bool,
+    market_open: Optional[bool] = None,
+) -> float:
+    """Compute next WS reconnect wait (s): only reset to 3s after healthy open >=5s."""
+    if opened_at > 0.0 and (now_ts - opened_at) >= 5.0 and not gateway_err:
+        return 3.0
+    if market_open is None:
+        try:
+            from market.calendar import is_market_open
+
+            market_open = bool(is_market_open("NSE") or is_market_open("MCX"))
+        except Exception as exc:
+            logger.debug("[Flattrade] Market hours check fallback in WS backoff: %s", exc)
+            market_open = True
+    base = max(float(prev_backoff), 3.0)
+    if gateway_err or not market_open:
+        floor = 15.0 if gateway_err else 30.0
+        return min(max(base * 2.0, floor), 300.0)
+    return min(base * 1.5, 60.0)
+
+
 _GLOBAL_FT_AUTH_BACKOFF_UNTIL: float = 0.0
 _GLOBAL_FT_AUTH_LAST_ERROR: str = ""
 _GLOBAL_FT_AUTH_LAST_WARN_TS: float = 0.0
@@ -1121,24 +1150,34 @@ class FlattradeAPI(BrokerAPI):
         exch = "MCX" if is_commodity else ("CDS" if is_currency else ("BFO" if is_bse else "NFO"))
         prefix = f"{exch}:" if is_commodity or is_currency else ("BSE:" if is_bse else "NSE:")
 
-        # 1. Resolve front future to anchor Option Chain query in Noren
+        # 1. Resolve front future to anchor Option Chain query in Noren (cached 3600s per session)
         import re
 
         fut_tsym = clean_sym
-        try:
-            search_res = self._post("SearchScrip", {"exch": exch, "stext": clean_sym})
-            vals = search_res.get("values", [])
-            pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(\d{{2}})?F$")
-            matching_futures = [v for v in vals if pat.match(v.get("tsym", ""))]
-            if matching_futures:
-                fut_tsym = matching_futures[0].get("tsym")
-            else:
-                fut_vals = [v for v in vals if str(v.get("tsym", "")).endswith("F")]
-                fut_tsym = fut_vals[0].get("tsym") if fut_vals else clean_sym
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
+        cache_k = (exch, clean_sym, _today_ist())
+        now_mono = time.monotonic()
+        with _CACHE_LOCK:
+            cached_fut = _FLATTRADE_FUT_TSYM_CACHE.get(cache_k)
+        if cached_fut and (now_mono - cached_fut[1]) < _FUT_TSYM_TTL_SEC:
+            fut_tsym = cached_fut[0]
+        else:
+            try:
+                search_res = self._post("SearchScrip", {"exch": exch, "stext": clean_sym})
+                vals = search_res.get("values", [])
+                pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(\d{{2}})?F$")
+                matching_futures = [v for v in vals if pat.match(v.get("tsym", ""))]
+                if matching_futures:
+                    fut_tsym = matching_futures[0].get("tsym")
+                else:
+                    fut_vals = [v for v in vals if str(v.get("tsym", "")).endswith("F")]
+                    fut_tsym = fut_vals[0].get("tsym") if fut_vals else clean_sym
+                if fut_tsym and fut_tsym != clean_sym:
+                    with _CACHE_LOCK:
+                        _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
+            except Exception as e_suppressed:
+                logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
 
-        # 2. Get spot price to establish center strike (Noren requires valid positive strprc)
+        # 2. Get spot price: check in-RAM WebSocket cache BEFORE issuing REST GetQuotes
         spot_price = 0.0
         quote_candidates = [f"{prefix}{clean_sym}"]
         if is_currency or is_commodity:
@@ -1156,15 +1195,28 @@ class FlattradeAPI(BrokerAPI):
                 if fut_tsym and fut_tsym != clean_sym:
                     quote_candidates.append(f"NFO:{fut_tsym}")
 
-        for q_sym in dict.fromkeys(quote_candidates):
-            try:
-                spot_q = self.get_quote([q_sym])
-                q_obj = spot_q.get(q_sym) if spot_q else None
-                if q_obj and getattr(q_obj, "last_price", 0.0) > 0:
-                    spot_price = float(q_obj.last_price)
+        unique_spot_syms = list(dict.fromkeys(quote_candidates))
+        try:
+            from market.websocket import ws_manager
+
+            for q_sym in unique_spot_syms:
+                tick = ws_manager.get_tick(q_sym)
+                if tick and float(tick.get("ltp") or 0.0) > 0:
+                    spot_price = float(tick["ltp"])
                     break
-            except Exception as e_spot:
-                log.debug(f"[Flattrade] Spot quote lookup failed for {q_sym}: {e_spot}")
+        except Exception as e_ws_spot:
+            log.debug(f"[Flattrade] WS spot cache lookup skipped for {clean_sym}: {e_ws_spot}")
+
+        if spot_price <= 0:
+            for q_sym in unique_spot_syms:
+                try:
+                    spot_q = self.get_quote([q_sym])
+                    q_obj = spot_q.get(q_sym) if spot_q else None
+                    if q_obj and getattr(q_obj, "last_price", 0.0) > 0:
+                        spot_price = float(q_obj.last_price)
+                        break
+                except Exception as e_spot:
+                    log.debug(f"[Flattrade] Spot quote lookup failed for {q_sym}: {e_spot}")
 
         if spot_price <= 0:
             try:
@@ -1210,7 +1262,8 @@ class FlattradeAPI(BrokerAPI):
             and not (_num(r.get("lp")) > 0 and _int(r.get("oi")) > 0)
         ]
         quote_candidates.sort(key=lambda r: abs(_num(r.get("strprc")) - atm_strike))
-        tokens_to_fetch = [r.get("token") for r in quote_candidates[:40] if r.get("token")]
+        # Cap at 16 ATM strikes (8 CE + 8 PE) with <=2 workers to prevent Noren 10 req/s queue starvation
+        tokens_to_fetch = [r.get("token") for r in quote_candidates[:16] if r.get("token")]
         strike_quotes: dict[str, dict[str, Any]] = {}
         if tokens_to_fetch:
             from concurrent.futures import ThreadPoolExecutor
@@ -1223,7 +1276,7 @@ class FlattradeAPI(BrokerAPI):
                     log.debug(f"[Flattrade] Option strike quote skipped for token {tk}: {exc}")
                     return tk, {}
 
-            workers = min(4, len(tokens_to_fetch))
+            workers = min(2, len(tokens_to_fetch))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 for tk, q_data in executor.map(_fetch_quote, tokens_to_fetch):
                     strike_quotes[tk] = q_data
@@ -1424,9 +1477,25 @@ class FlattradeAPI(BrokerAPI):
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.flattrade] WebSocket message error: {e_suppressed}")
 
+        ws_attempt_state: dict[str, Any] = {"opened_at": 0.0, "gateway_err": False}
+
         def _on_error(ws, error):
             err_str = str(error)
-            if "1000" in err_str or "normally" in err_str.lower():
+            err_lower = err_str.lower()
+            if any(
+                sig in err_lower
+                for sig in (
+                    "502",
+                    "521",
+                    "503",
+                    "bad gateway",
+                    "cloudflare",
+                    "timed out",
+                    "refused",
+                )
+            ):
+                ws_attempt_state["gateway_err"] = True
+            if "1000" in err_str or "normally" in err_lower:
                 log.info(f"[Flattrade] WebSocket notice: {error}")
             else:
                 log.warning(f"[Flattrade] WebSocket notice: {error}")
@@ -1461,6 +1530,8 @@ class FlattradeAPI(BrokerAPI):
                     break
 
         def _on_open(ws):
+            ws_attempt_state["opened_at"] = time.monotonic()
+            ws_attempt_state["gateway_err"] = False
             auth_msg = {
                 "t": "a",
                 "uid": self.user_id,
@@ -1505,7 +1576,8 @@ class FlattradeAPI(BrokerAPI):
                     backoff = min(backoff * 1.5, 30.0)
                     if not self.is_authenticated():
                         continue
-                backoff = 3.0
+                ws_attempt_state["opened_at"] = 0.0
+                ws_attempt_state["gateway_err"] = False
                 try:
                     self._ws = websocket.WebSocketApp(
                         self.ws_url,
@@ -1520,9 +1592,15 @@ class FlattradeAPI(BrokerAPI):
                 finally:
                     _stop_heartbeat()
                 if not self._ws_stop.is_set():
+                    backoff = _compute_flattrade_ws_backoff(
+                        backoff,
+                        ws_attempt_state["opened_at"],
+                        time.monotonic(),
+                        bool(ws_attempt_state["gateway_err"]),
+                    )
+                    log.debug(f"[Flattrade] WebSocket reconnect backoff waiting {backoff:.1f}s")
                     if self._ws_stop.wait(timeout=backoff):
                         break
-                    backoff = min(backoff * 1.5, 30.0)
 
         self._ws_stop.clear()
         self._ws_thread = threading.Thread(target=_run, daemon=True)

@@ -109,9 +109,31 @@ def calibrate_alert_confidence(
     )
     trig_entry = float(_alert_field(alert, "trigger_level", 0.0) or 0.0)
     t1 = float(_alert_field(alert, "target_level", 0.0) or 0.0)
-    lot_sz = max(1, int(_alert_field(alert, "lot_size", 1) or 1))
     is_opt = bool(_alert_field(alert, "option_type", None) in ("CE", "PE"))
     exch_u = str(_alert_field(alert, "exchange", "NSE") or "NSE").upper()
+
+    lot_sz = max(1, int(_alert_field(alert, "lot_size", 1) or 1))
+    if is_opt and lot_sz <= 1:
+        act_plan = _alert_field(alert, "actionable_plan", None)
+        if isinstance(act_plan, dict) and act_plan.get("lot_size"):
+            try:
+                lot_sz = max(1, int(act_plan["lot_size"]))
+            except (TypeError, ValueError):
+                lot_sz = 1
+        if lot_sz <= 1 and metrics.get("lot_size"):
+            try:
+                lot_sz = max(1, int(metrics["lot_size"]))
+            except (TypeError, ValueError):
+                lot_sz = 1
+        if lot_sz <= 1:
+            sym_c = str(_alert_field(alert, "symbol", "") or "")
+            if sym_c:
+                try:
+                    from market.instruments import get_fno_lot_size
+
+                    lot_sz = max(1, int(get_fno_lot_size(sym_c) or 1))
+                except Exception as e_lot:
+                    logger.debug(f"[ConfidenceCalibrator] Lot lookup skipped for {sym_c}: {e_lot}")
 
     # For fast option breakouts where live premium accelerated close to or past initial T1,
     # measure setup friction against planned setup target distance (trigger -> T1) so winners
@@ -139,10 +161,10 @@ def calibrate_alert_confidence(
                 )
             )
             buy_c = calculate_transaction_charges(
-                entry, lot_sz, segment=seg, side="BUY", trade_date=ref_d
+                entry, lot_sz, segment=seg, side="BUY", trade_date=ref_d, exchange=exch_u
             )
             sell_c = calculate_transaction_charges(
-                t1, lot_sz, segment=seg, side="SELL", trade_date=ref_d
+                t1, lot_sz, segment=seg, side="SELL", trade_date=ref_d, exchange=exch_u
             )
             stat_per_unit = float(buy_c.total_charges + sell_c.total_charges) / lot_sz
             bas_pct = float(

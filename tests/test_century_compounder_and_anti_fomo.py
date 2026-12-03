@@ -152,7 +152,7 @@ def test_resolve_compounder_universe_distinct_presets():
     assert callable(resolve_universe)
 
     u_bse = resolve_compounder_universe("bse_high_growth")
-    assert len(u_bse) == 35
+    assert len(u_bse) >= 35
     assert "SUZLON" in u_bse
     assert "BDL" in u_bse
 

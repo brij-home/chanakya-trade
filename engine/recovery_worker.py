@@ -59,12 +59,6 @@ def run_recovery_cycle() -> dict[str, Any]:
       - ledger_status in ('PENDING_FACTS', 'INGESTION_FAILED')
     """
     _init_orders_db()
-    from brokers.session import get_execution_broker, get_execution_broker_key
-
-    broker = get_execution_broker()
-    provider = get_execution_broker_key() or (
-        broker.__class__.__name__.lower() if broker else "UNKNOWN"
-    )
 
     with _get_orders_db() as conn:
         conn.row_factory = sqlite3.Row
@@ -76,14 +70,36 @@ def run_recovery_cycle() -> dict[str, Any]:
             """
         ).fetchall()
 
+    reconciled_spreads = []
+    try:
+        from engine.order_lifecycle import reconcile_spread_orders
+
+        reconciled_spreads = reconcile_spread_orders()
+    except Exception as exc_sp_rec:
+        logger.debug("[RecoveryWorker] Spread reconciliation skipped: %s", exc_sp_rec)
+
     if not stuck_orders:
         return {
             "status": "CLEAN",
             "stuck_count": 0,
             "recovered_count": 0,
+            "reconciled_spreads": len(reconciled_spreads),
             "active_freeze_count": 0,
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    from brokers.session import get_execution_broker, get_execution_broker_key
+
+    broker = None
+    provider = "UNKNOWN"
+    try:
+        broker = get_execution_broker()
+        provider = get_execution_broker_key() or (
+            broker.__class__.__name__.lower() if broker else "UNKNOWN"
+        )
+    except Exception as exc_brk:
+        logger.debug("[RecoveryWorker] Execution broker lookup skipped: %s", exc_brk)
+        broker = None
 
     if broker is None or not hasattr(broker, "get_orders"):
         logger.warning(
@@ -94,6 +110,7 @@ def run_recovery_cycle() -> dict[str, Any]:
             "status": "BROKER_UNAVAILABLE",
             "stuck_count": len(stuck_orders),
             "recovered_count": 0,
+            "reconciled_spreads": len(reconciled_spreads),
             "active_freeze_count": sum(1 for o in stuck_orders if o["status"] == "UNKNOWN_FREEZE"),
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -107,6 +124,7 @@ def run_recovery_cycle() -> dict[str, Any]:
             "error": str(exc),
             "stuck_count": len(stuck_orders),
             "recovered_count": 0,
+            "reconciled_spreads": len(reconciled_spreads),
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -267,10 +285,18 @@ def run_recovery_cycle() -> dict[str, Any]:
                 _reconcile_parent_order_in_conn(conn, pid, now_iso)
             conn.commit()
 
+    try:
+        from engine.order_lifecycle import reconcile_spread_orders
+
+        reconciled_spreads = reconcile_spread_orders()
+    except Exception as exc_sp_rec2:
+        logger.debug("[RecoveryWorker] Post-order spread reconciliation skipped: %s", exc_sp_rec2)
+
     return {
         "status": "OK",
         "stuck_count": len(stuck_orders),
         "recovered_count": recovered,
+        "reconciled_spreads": len(reconciled_spreads),
         "active_freeze_count": sum(1 for o in stuck_orders if o["status"] == "UNKNOWN_FREEZE")
         - recovered,
         "checked_at": now_iso,

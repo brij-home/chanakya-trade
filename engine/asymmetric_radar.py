@@ -28,6 +28,7 @@ The 4 High-Asymmetry Opportunistic Engines:
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
@@ -2153,7 +2154,10 @@ class AsymmetricOpportunityRadar:
         closes = df["close"].values if "close" in df.columns else df["Close"].values
         highs = df["high"].values if "high" in df.columns else df["High"].values
         lows = df["low"].values if "low" in df.columns else df["Low"].values
-        volumes = df["volume"].values if "volume" in df.columns else np.ones(len(df))
+        vol_col = (
+            "volume" if "volume" in df.columns else ("Volume" if "Volume" in df.columns else None)
+        )
+        volumes = df[vol_col].values if vol_col else None
 
         atr = _compute_atr(df, ltp, period=14)
 
@@ -2227,15 +2231,21 @@ class AsymmetricOpportunityRadar:
             return None
 
         # ── Pillar 3: Order Book Imbalance & Volume Thrust (0 - 25 pts) ──
-        vol_sma20 = (
-            float(np.mean(volumes[-min(20, len(volumes)) : -1]))
-            if len(volumes) > 1
-            else max(1.0, volumes[-1])
-        )
-        curr_v = float(volumes[-1])
-        rvol = curr_v / max(1.0, vol_sma20) if vol_sma20 > 0 else 1.0
+        if volumes is not None and len(volumes) > 0:
+            vol_sma20 = (
+                float(np.mean(volumes[-min(20, len(volumes)) : -1]))
+                if len(volumes) > 1
+                else float(volumes[-1])
+            )
+            curr_v = float(volumes[-1])
+            rvol: Optional[float] = (curr_v / vol_sma20) if vol_sma20 > 0 else None
+        else:
+            rvol = None
 
-        if rvol >= 2.0:
+        if rvol is None:
+            rvol_score = 0
+            vol_label = "Volume Unavailable"
+        elif rvol >= 2.0:
             rvol_score = 15
             vol_label = f"Explosive RVOL ({rvol:.1f}x >= 2.0x)"
         elif rvol >= 1.5:
@@ -2424,7 +2434,8 @@ class AsymmetricOpportunityRadar:
                 "structure_score": struct_score,
                 "thrust_score": thrust_score,
                 "sector_score": sec_score,
-                "rvol": round(rvol, 2),
+                "rvol": round(rvol, 2) if rvol is not None else None,
+                "volume_status": "AVAILABLE" if rvol is not None else "UNAVAILABLE",
                 "is_ttm_squeeze": is_ttm_squeeze,
                 "atr_14": atr,
                 "rr_ratio": rr_ratio,
@@ -2482,6 +2493,26 @@ class AsymmetricOpportunityRadar:
 
         if universe is None:
             universe = get_scan_universe(segment=segment)
+            if (
+                segment != "INDEX"
+                and len(universe) > 50
+                and "PYTEST_CURRENT_TEST" not in os.environ
+            ):
+                try:
+                    from market.fyers_screener_funnel import (
+                        get_fyers_focus_targets,
+                        merge_screener_priority,
+                    )
+
+                    coils = get_fyers_focus_targets(
+                        "coiling_near_pivot", top_n=25, candidate_pool=universe
+                    )
+                    reordered = merge_screener_priority(
+                        universe, top_screener_n=35, bucket="intraday_movers"
+                    )
+                    universe = list(dict.fromkeys(coils + reordered))[:65]
+                except Exception as e_scr_as:
+                    logger.debug(f"[AsymmetricRadar] Screener pre-narrow skipped: {e_scr_as}")
         else:
             universe = list(universe)
         if not universe:
@@ -2643,7 +2674,6 @@ class AsymmetricOpportunityRadar:
             return sym_opps
 
         import concurrent.futures
-        import os
 
         max_workers = min(16, max(6, (os.cpu_count() or 4) * 2), len(universe) or 1)
         executor = concurrent.futures.ThreadPoolExecutor(

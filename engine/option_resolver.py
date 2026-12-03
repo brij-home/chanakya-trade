@@ -196,6 +196,7 @@ def resolve_option_contract(
     require_listed_contract: bool = False,
     horizon: Optional[str] = None,
     dte_days: Optional[int] = None,
+    ref_time: Optional[datetime] = None,
 ) -> Optional[ResolvedOptionPlan]:
     """
     Resolves real option contract and premium levels for an index or F&O stock.
@@ -318,29 +319,52 @@ def resolve_option_contract(
         strategy_type = "NAKED_DIRECTIONAL"
         exec_mandate = "STANDARD"
 
-    # ── 0DTE Afternoon Theta Protection Gate ─────────────────────
-    # On weekly index expiry days past 13:00 IST, OTM options suffer rapid theta collapse.
-    # Force ITM (Delta >= 0.60) or Vertical Defined-Risk Spreads to protect capital.
-    try:
-        from datetime import time as dtime_type
-        from config.constants import IST_ZONE as IST_Z
-        from engine.alert_expiry import is_expiry_day
+    # Compute effective reference IST datetime for explicit 0DTE evaluation once chain/expiry loads
+    from datetime import time as dtime_type
+    from config.constants import IST_ZONE as IST_Z
 
-        now_ist = datetime.now(IST_Z)
-        if is_idx and is_expiry_day(clean_sym, ref_date=now_ist.date()):
-            if now_ist.time() >= dtime_type(13, 0):
-                if tier_upper == "HIGH_GAMMA_ASYMMETRY":
-                    tier_upper = "DEEP_ITM"
-                    logger.info(
-                        f"[OptionResolver] 0DTE Afternoon Theta Gate on {clean_sym}: "
-                        "Upgraded strike selection to DEEP_ITM (Delta >= 0.60) to eliminate OTM decay trap."
-                    )
-                if not prefer_spread and now_ist.time() >= dtime_type(14, 0):
-                    vix_regime = "ELEVATED_VOL_SPREAD"
-                    strategy_type = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
-                    exec_mandate = "HEDGED_SPREAD_MANDATORY"
-    except Exception as e_0dte:
-        logger.debug(f"[OptionResolver] 0DTE gate non-fatal check: {e_0dte}")
+    ref_ist = (
+        ref_time.astimezone(IST_Z)
+        if ref_time is not None and getattr(ref_time, "tzinfo", None) is not None
+        else (ref_time.replace(tzinfo=IST_Z) if ref_time is not None else datetime.now(IST_Z))
+    )
+
+    def _apply_explicit_0dte_gate(cand_contracts: list[Any]) -> None:
+        nonlocal tier_upper, vix_regime, strategy_type, exec_mandate
+        if not is_idx:
+            return
+        is_explicit_0dte = dte_days == 0
+        if not is_explicit_0dte and (dte_days is None) and cand_contracts:
+            today_ref = ref_ist.date()
+            for item in cand_contracts:
+                exp_raw = str(getattr(item, "expiry", "") or "").strip()
+                if not exp_raw:
+                    continue
+                for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%b-%y", "%Y%m%d"):
+                    try:
+                        exp_d = datetime.strptime(exp_raw[:10], fmt).date()
+                        if exp_d == today_ref:
+                            is_explicit_0dte = True
+                            break
+                    except ValueError:
+                        continue
+                if is_explicit_0dte:
+                    break
+        if is_explicit_0dte and ref_ist.time() >= dtime_type(13, 0):
+            if tier_upper == "HIGH_GAMMA_ASYMMETRY":
+                tier_upper = "DEEP_ITM"
+                logger.info(
+                    f"[OptionResolver] 0DTE Afternoon Theta Gate on {clean_sym}: "
+                    "Upgraded strike selection to DEEP_ITM (Delta >= 0.60) to eliminate OTM decay trap."
+                )
+            if not prefer_spread and ref_ist.time() >= dtime_type(14, 0):
+                vix_regime = "ELEVATED_VOL_SPREAD"
+                strategy_type = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
+                exec_mandate = "HEDGED_SPREAD_MANDATORY"
+
+    # Explicit dte_days==0 applies immediately; chain-derived expiry waits for Step 2 chain resolution
+    if dte_days == 0:
+        _apply_explicit_0dte_gate([])
 
     # Step 2: Query Live Options Chain
     chosen_contract = None
@@ -403,26 +427,45 @@ def resolve_option_contract(
             if hasattr(raw_chain, "contracts")
             else (raw_chain if isinstance(raw_chain, list) else [])
         )
+        if contracts and dte_days is None:
+            _apply_explicit_0dte_gate(contracts)
         if contracts:
-            max_strike_dist_pct = 0.025 if is_idx else max(0.045, (step * 3.5) / max(1.0, spot))
+            # Align intraday index strike boundary with alert_scrutiny Gate 6 (1.2% distance cap),
+            # falling back to 2.5% only if zero liquid contracts exist inside 1.2%.
+            tight_dist_pct = (
+                0.012
+                if (is_idx and h_spec.is_intraday)
+                else (0.025 if is_idx else max(0.045, (step * 3.5) / max(1.0, spot)))
+            )
+            fallback_dist_pct = 0.025 if is_idx else max(0.045, (step * 3.5) / max(1.0, spot))
             matching = [
                 c
                 for c in contracts
                 if getattr(c, "option_type", "").upper() == opt_type
                 and _contract_ltp(c) >= (1.0 if is_idx else 0.50)
                 and (abs(float(getattr(c, "strike", 0.0)) - spot) / max(1.0, spot))
-                <= max_strike_dist_pct
+                <= tight_dist_pct
             ]
-            # Liquidity & Bid-Ask Spread Guard:
-            # If live top-of-book bid/ask are present, enforce spread <= 3.5% (index) or <= 6.0% (stock)
+            if not matching and tight_dist_pct < fallback_dist_pct:
+                matching = [
+                    c
+                    for c in contracts
+                    if getattr(c, "option_type", "").upper() == opt_type
+                    and _contract_ltp(c) >= (1.0 if is_idx else 0.50)
+                    and (abs(float(getattr(c, "strike", 0.0)) - spot) / max(1.0, spot))
+                    <= fallback_dist_pct
+                ]
+            # Unified Liquidity & Bid-Ask Spread Guard (aligned with scrutiny Gates 6b/26):
+            # Enforce spread = (ask - bid) / mid <= 2.5% (index) or <= 4.5% (stock).
             liquid_matching = []
-            max_spr_matching = 0.035 if is_idx else 0.06
+            max_spr_matching = 0.025 if is_idx else 0.045
             for c in matching:
                 b = float(getattr(c, "bid", 0.0) or 0.0)
                 a = float(getattr(c, "ask", 0.0) or 0.0)
                 lp = _contract_ltp(c)
                 if b > 0 and a > 0 and lp > 0:
-                    spr = (a - b) / lp
+                    mid_p = (a + b) / 2.0
+                    spr = (a - b) / mid_p if mid_p > 0 else (a - b) / lp
                     if spr <= max_spr_matching:
                         liquid_matching.append(c)
                 else:
@@ -454,6 +497,35 @@ def resolve_option_contract(
                     logger.debug(f"[option_resolver] Swing DTE filter skipped: {exc_dte_flt}")
 
             if matching:
+                # Zero-DTE afternoon shield (13:00–15:45 IST on contracts expiring today):
+                # upgrade OTM HIGH_GAMMA_ASYMMETRY requests to DEEP_ITM (Delta >= 0.60)
+                # to eliminate terminal theta collapse.
+                if is_idx and tier_upper == "HIGH_GAMMA_ASYMMETRY":
+                    try:
+                        from datetime import time as _dtime_tier
+                        from config.constants import IST_ZONE as _IST_TIER
+                        from engine.alert_expiry import is_expiry_day
+
+                        now_tier_dt = datetime.now(_IST_TIER)
+                        now_tier_t = now_tier_dt.time()
+                        today_iso = now_tier_dt.strftime("%Y-%m-%d")
+                        chain_exps = {
+                            str(getattr(c, "expiry", "") or "")[:10]
+                            for c in matching
+                            if getattr(c, "expiry", None)
+                        }
+                        expiring_today = (not chain_exps) or (today_iso in chain_exps)
+                        if (
+                            expiring_today
+                            and is_expiry_day(clean_sym)
+                            and _dtime_tier(13, 0) <= now_tier_t <= _dtime_tier(15, 45)
+                        ):
+                            tier_upper = "DEEP_ITM"
+                    except Exception as _exc_0dte_tier:
+                        logger.debug(
+                            f"[option_resolver] 0DTE DEEP_ITM upgrade skipped: {_exc_0dte_tier}"
+                        )
+
                 # Pre-extract or compute deltas for near-the-money candidate contracts
                 for c in matching:
                     extract_contract_delta(c, spot, opt_type, getattr(c, "expiry", None))
@@ -809,9 +881,32 @@ def resolve_option_contract(
             if tier_upper == "HIGH_GAMMA_ASYMMETRY"
             else (0.65 if tier_upper == "DEEP_ITM" else 0.50)
         )
+    # Incorporate GEX / OI Wall headroom awareness for Index chains
+    if is_idx and contracts and underlying_sl and underlying_sl > 0:
+        try:
+            from market.options import compute_chain_gex
+
+            gex_res = compute_chain_gex(contracts, spot=spot)
+            if isinstance(gex_res, dict) and gex_res.get("status") != "UNAVAILABLE":
+                opp_wall = gex_res.get("call_wall") if is_bull else gex_res.get("put_wall")
+                if opp_wall and float(opp_wall) > 0:
+                    room_to_wall = (float(opp_wall) - spot) if is_bull else (spot - float(opp_wall))
+                    spot_risk_ref = abs(spot - underlying_sl)
+                    if 0 < room_to_wall < (spot_risk_ref * 1.15):
+                        is_elevated_vix = True
+                        strategy_type = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
+                        exec_mandate = "HEDGED_SPREAD_MANDATORY"
+                        exec_notes = f"{exec_notes} | OI/GEX Wall @ ₹{float(opp_wall):,.0f} caps headroom — hedged spread mandated."
+        except Exception as e_gex:
+            logger.debug(f"[option_resolver] GEX wall headroom check skipped: {e_gex}")
+
     if underlying_sl and underlying_sl > 0:
         spot_risk = abs(spot - underlying_sl)
-        estimated_prem_risk = spot_risk * delta_est
+        # Include 0.5x live bid-ask spread cushion so spread fluctuations don't instant-stop tight SLs
+        live_b = float(getattr(chosen_contract, "bid", 0.0) or 0.0) if chosen_contract else 0.0
+        live_a = float(getattr(chosen_contract, "ask", 0.0) or 0.0) if chosen_contract else 0.0
+        spread_pad = 0.5 * max(0.0, live_a - live_b) if (live_b > 0 and live_a > live_b) else 0.0
+        estimated_prem_risk = spot_risk * delta_est + spread_pad
         if 0 < estimated_prem_risk < opt_ltp:
             opt_sl = round(max(disciplined_sl_floor, opt_ltp - estimated_prem_risk), 2)
 

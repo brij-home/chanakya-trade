@@ -730,6 +730,41 @@ def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
     except Exception:
         sector_snaps = {}
 
+    # Pre-fetch sector proxy daily histories concurrently to eliminate serial 14x I/O latency
+    from concurrent.futures import ThreadPoolExecutor as _RRGPool
+
+    proxy_closes_map: dict[str, list[float]] = {}
+    if len(bm_closes) >= 15:
+        unique_proxies = sorted({SECTOR_PROXY_STOCKS.get(sec, "INFY") for sec in NSE_SECTORS})
+
+        def _fetch_proxy_closes(p_sym: str) -> tuple[str, list[float]]:
+            try:
+                from market.history import get_ohlcv
+
+                p_df = get_ohlcv(p_sym, interval="day", days=60)
+                if p_df is not None and not p_df.empty and len(p_df) >= 15:
+                    return p_sym, p_df["close"].tolist()
+            except Exception as e_suppressed:
+                logger.debug(
+                    f"[analysis.sector_rotation] Non-fatal proxy history error for {p_sym}: {e_suppressed}"
+                )
+            return p_sym, []
+
+        pool = _RRGPool(max_workers=6)
+        try:
+            futs = [pool.submit(_fetch_proxy_closes, p) for p in unique_proxies]
+            for fut in futs:
+                try:
+                    p_sym, closes = fut.result(timeout=6.0)
+                    if closes:
+                        proxy_closes_map[p_sym] = closes
+                except Exception as e_suppressed:
+                    logger.debug(
+                        f"[sector_rotation] Non-fatal exception suppressed: {e_suppressed}"
+                    )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
     for sector_name, symbol in NSE_SECTORS.items():
         snap = (
             sector_snaps.get(sector_name)
@@ -746,33 +781,19 @@ def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
         rs_momentum = 100.0
         trail: list[dict[str, float]] = []
 
-        if len(bm_closes) >= 15:
-            try:
-                from market.history import get_ohlcv
+        p_closes = proxy_closes_map.get(proxy_sym, [])
+        if len(bm_closes) >= 15 and len(p_closes) >= 15:
+            trail_offsets = [22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0]
+            for offset in trail_offsets:
+                if offset < len(p_closes) and offset < len(bm_closes):
+                    idx = len(p_closes) - offset
+                    b_idx = len(bm_closes) - offset
+                    r_pt, m_pt = compute_rrg_point_at(p_closes[:idx], bm_closes[:b_idx], period=14)
+                    trail.append({"rs_ratio": r_pt, "rs_momentum": m_pt})
 
-                proxy_df = get_ohlcv(proxy_sym, interval="day", days=60)
-                if not proxy_df.empty and len(proxy_df) >= 15:
-                    p_closes = proxy_df["close"].tolist()
-                    # Compute 12-point bi-weekly RRG trail for full rotation cycle detection:
-                    # t-22, t-20, t-18, t-16, t-14, t-12, t-10, t-8, t-6, t-4, t-2, t
-                    # This provides ~6 months of rotation context vs 2 weeks with 4-point trail
-                    trail_offsets = [22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0]
-                    for offset in trail_offsets:
-                        if offset < len(p_closes) and offset < len(bm_closes):
-                            idx = len(p_closes) - offset
-                            b_idx = len(bm_closes) - offset
-                            r_pt, m_pt = compute_rrg_point_at(
-                                p_closes[:idx], bm_closes[:b_idx], period=14
-                            )
-                            trail.append({"rs_ratio": r_pt, "rs_momentum": m_pt})
-
-                    if trail:
-                        rs_ratio = trail[-1]["rs_ratio"]
-                        rs_momentum = trail[-1]["rs_momentum"]
-            except Exception as e_suppressed:
-                logger.debug(
-                    f"[analysis.sector_rotation] Non-fatal exception suppressed: {e_suppressed}"
-                )
+            if trail:
+                rs_ratio = trail[-1]["rs_ratio"]
+                rs_momentum = trail[-1]["rs_momentum"]
 
         if not trail:
             # An RRG requires the benchmark and sector history. A 1-day move

@@ -305,6 +305,7 @@ def is_alert_option_premium_level(alert: Any) -> bool:
         "INDEX_CALL_SETUP",
         "INDEX_PUT_SETUP",
         "INDEX_MICRO_SCALP",
+        "FNO_STOCK_MICRO_SCALP",
     ):
         return True
     if atype == "GAMMA_BLAST" and (_g("option_type", None) or " CE" in sym_u or " PE" in sym_u):
@@ -436,6 +437,7 @@ def is_alert_option_premium_level(alert: Any) -> bool:
                 "INDEX_CALL_SETUP",
                 "INDEX_PUT_SETUP",
                 "INDEX_MICRO_SCALP",
+                "FNO_STOCK_MICRO_SCALP",
                 "GAMMA_BLAST",
             ):
                 return False
@@ -601,6 +603,34 @@ def is_expiry_day(symbol: str, ref_date: Optional[Any] = None) -> bool:
     return False
 
 
+def is_date_in_e4_physical_expiry_window(exp_d: date, now_d: date, exchange: str = "NSE") -> bool:
+    """Return True when ``now_d`` lies in the conservative union of:
+    (a) the calendar week containing ``exp_d`` (from Monday), and
+    (b) the 4th preceding eligible exchange trading session (E-4) through ``exp_d``.
+    """
+    if now_d > exp_d or exp_d < date(2000, 1, 1):
+        return False
+    week_monday = exp_d - timedelta(days=exp_d.weekday())
+    e4_start = exp_d
+    try:
+        from market.calendar import is_trading_day
+
+        trading_back = 0
+        probe = exp_d
+        for _ in range(21):
+            probe = probe - timedelta(days=1)
+            if is_trading_day(probe, exchange=exchange):
+                trading_back += 1
+                e4_start = probe
+                if trading_back >= 4:
+                    break
+    except Exception as exc_cal:
+        logger.debug(f"[engine.alert_expiry] E-4 trading-day lookup fallback: {exc_cal}")
+        e4_start = exp_d - timedelta(days=4)
+    start_d = min(week_monday, e4_start, exp_d - timedelta(days=4))
+    return start_d <= now_d <= exp_d
+
+
 def is_monthly_physical_expiry_week(
     expiry_str: Optional[Any] = None,
     symbol: Optional[str] = None,
@@ -608,39 +638,23 @@ def is_monthly_physical_expiry_week(
     available_expiries: Optional[list[str]] = None,
 ) -> bool:
     """
-    Returns True if a single-stock derivative is within four calendar days of
-    its listed/effective-dated monthly expiry. Stock derivatives are physically
-    settled; use actual listed expiries when available.
-
-    - Indices (NIFTY, BANKNIFTY, etc.) are cash settled by SEBI and are strictly exempt.
-    - Single-stock options & futures:
-      - If expiry_str is provided: returns True if DTE <= 4 to that expiry.
-      - If available_expiries is provided: finds nearest expiry >= today; returns True if DTE <= 4.
-      - If symbol is provided: checks available expiries from broker; returns True if DTE <= 4.
-      - Calendar fallback: uses the effective-dated NFO monthly schedule and holiday adjustment.
+    Returns True if a single-stock derivative lies inside its E-4 physical-settlement
+    expiry window (union of expiry calendar week and 4 preceding eligible trading sessions).
     """
     clean_sym = canonical_symbol(symbol)
-    is_idx = clean_sym in (
-        "NIFTY",
-        "BANKNIFTY",
-        "FINNIFTY",
-        "MIDCPNIFTY",
-        "SENSEX",
-        "BANKEX",
-    )
-    if is_idx:
+    from market.instruments import INDEX_SYMBOLS
+
+    if clean_sym in INDEX_SYMBOLS:
         return False
 
     now_d = (ref_dt or datetime.now(IST)).date()
+    exch = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
 
     if expiry_str:
         exp_d = _parse_expiry_date(expiry_str)
         if not exp_d:
             return False
-        dte = (exp_d - now_d).days
-        if dte < 0:
-            return False
-        return dte <= 4
+        return is_date_in_e4_physical_expiry_window(exp_d, now_d, exchange=exch)
 
     # 1. Calendar settlement status: check if now_d is within monthly physical settlement window
     is_settle, dte_settle = check_monthly_physical_settlement_status(
@@ -661,8 +675,7 @@ def is_monthly_physical_expiry_week(
         if month_avail:
             for p in month_avail:
                 if p >= now_d:
-                    dte = (p - now_d).days
-                    return 0 <= dte <= 4
+                    return is_date_in_e4_physical_expiry_window(p, now_d, exchange=exch)
             return False
 
     # 3. Check dynamic expiries for single-stock derivatives if available
@@ -683,8 +696,7 @@ def is_monthly_physical_expiry_week(
                 if month_exps:
                     for p in month_exps:
                         if p >= now_d:
-                            dte = (p - now_d).days
-                            return 0 <= dte <= 4
+                            return is_date_in_e4_physical_expiry_window(p, now_d, exchange=exch)
                     return False
         except Exception as e_suppressed:
             logger.debug(f"[engine.alert_expiry] Non-fatal exception suppressed: {e_suppressed}")
@@ -693,9 +705,8 @@ def is_monthly_physical_expiry_week(
     this_month_expiry = get_monthly_contract_expiry(now_d.year, now_d.month)
     if now_d > this_month_expiry:
         next_expiry = get_next_monthly_expiry_date(ref_dt)
-        return 0 <= (next_expiry - now_d).days <= 4
-    dte = (this_month_expiry - now_d).days
-    return 0 <= dte <= 4
+        return is_date_in_e4_physical_expiry_window(next_expiry, now_d, exchange=exch)
+    return is_date_in_e4_physical_expiry_window(this_month_expiry, now_d, exchange=exch)
 
 
 def check_monthly_physical_settlement_status(
@@ -704,18 +715,21 @@ def check_monthly_physical_settlement_status(
 ) -> tuple[bool, int]:
     """
     Convenience helper returning (is_settlement_week, dte_days) based on the
-    canonical effective-dated NFO monthly expiry calendar.
+    canonical effective-dated NFO monthly expiry calendar and E-4 trading window.
     """
     now_d = (ref_dt or datetime.now(IST)).date()
     clean_sym = canonical_symbol(symbol)
-    if clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+    from market.instruments import INDEX_SYMBOLS
+
+    if clean_sym in INDEX_SYMBOLS:
         return (False, 999)
 
     expiry = get_monthly_contract_expiry(now_d.year, now_d.month)
     if now_d > expiry:
         expiry = get_next_monthly_expiry_date(ref_dt)
     dte = (expiry - now_d).days
-    return (0 <= dte <= 4, dte)
+    exch = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
+    return (is_date_in_e4_physical_expiry_window(expiry, now_d, exchange=exch), dte)
 
 
 def get_last_thursday_of_month(year: int, month: int) -> "date":

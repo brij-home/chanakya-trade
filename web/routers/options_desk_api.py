@@ -41,19 +41,107 @@ class BlastTelegramRequest(BaseModel):
 @router.post("/telegram_blast")
 async def skill_telegram_blast(req: BlastTelegramRequest):
     """
-    Push an institutional, actionable Blast Alert notification to Telegram.
-    Includes Entry Zone, Stop Loss, Target 1, Target 2, R:R, and Trader Playbook.
+    Record an institutional Gamma Blast setup through the single-authority AutoAlertEngine
+    SSOT pipeline (no direct shadow push bypass) and return audit dispatch status.
     """
     try:
-        from bot.telegram_bot import send_blast_push
+        from engine.alert_identity import canonical_alert_symbol, generate_alert_id
+        from engine.alert_model import AutoAlert
+        from engine.alert_view_model import resolve_canonical_fno_lot_and_step
+        from engine.auto_alert_engine import auto_alert_engine
 
-        ok = send_blast_push(req.blast_data, req.underlying or "NIFTY", req.spot or 0.0)
-        if ok:
-            return _ok({"status": "sent", "contract": req.blast_data.get("contract")})
+        bd = req.blast_data or {}
+        clean_sym = canonical_alert_symbol(req.underlying or bd.get("underlying") or "NIFTY")
+        contract_sym = str(bd.get("contract") or bd.get("contract_symbol") or "").strip()
+        opt_type = str(
+            bd.get("option_type") or ("PE" if "PE" in contract_sym.upper() else "CE")
+        ).upper()
+
+        def _f(v: Any, d: float = 0.0) -> float:
+            try:
+                return float(v) if v is not None else d
+            except (TypeError, ValueError):
+                return d
+
+        prem = _f(
+            bd.get("premium") or bd.get("ltp") or bd.get("entry") or bd.get("recommended_entry")
+        )
+        sl = _f(bd.get("stop_loss") or bd.get("sl"), round(prem * 0.82, 2) if prem > 0 else 0.0)
+        risk = max(prem - sl, 1.0) if prem > sl else max(prem * 0.18, 1.0)
+        t1 = _f(
+            bd.get("target_1") or bd.get("target"), round(prem + risk * 2.0, 2) if prem > 0 else 0.0
+        )
+        t2 = _f(bd.get("target_2"), round(prem + risk * 3.5, 2) if prem > 0 else 0.0)
+        spot_val = _f(req.spot or bd.get("spot"), 0.0)
+        strike_val = _f(bd.get("strike"), 0.0) or None
+        exch = "BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO"
+        lot_sz, _ = resolve_canonical_fno_lot_and_step(clean_sym, spot=spot_val)
+        direction = str(
+            bd.get("direction") or ("BEARISH" if opt_type == "PE" else "BULLISH")
+        ).upper()
+        variant = (contract_sym or opt_type).lower().replace(" ", "-")[:24]
+        aid = generate_alert_id(symbol=clean_sym, alert_type="GAMMA_BLAST", variant=variant)
+
+        action_str = f"BUY {opt_type}" if opt_type in ("CE", "PE") else "BUY"
+        actionable_plan = {
+            "action": action_str,
+            "contract": contract_sym or clean_sym,
+            "option_type": opt_type,
+            "strike": strike_val,
+            "recommended_entry": f"₹{prem:.2f}",
+            "entry_range": f"₹{prem:.2f}",
+            "stop_loss": f"₹{sl:.2f}",
+            "invalidation_stop": sl,
+            "target": f"₹{t1:.2f}",
+            "target_1": f"₹{t1:.2f}",
+            "target_2": f"₹{t2:.2f}",
+            "lot_size": lot_sz or 1,
+            "segment": "FNO",
+            "option_plan": {
+                "entry_premium": prem,
+                "sl_premium": sl,
+                "t1_premium": t1,
+                "t2_premium": t2,
+                "spot": spot_val,
+            },
+        }
+        conf_val = int(max(50, min(95, _f(bd.get("score") or bd.get("confidence"), 85.0))))
+        alert = AutoAlert(
+            alert_id=aid,
+            alert_type="GAMMA_BLAST",
+            stage="IGNITED",
+            symbol=clean_sym,
+            exchange=exch,
+            direction=direction,
+            headline=str(bd.get("headline") or f"{contract_sym or clean_sym} Gamma Blast Setup"),
+            summary=str(bd.get("summary") or "Institutional Gamma Blast signal via options desk."),
+            ltp=prem,
+            trigger_level=prem,
+            target_level=t1,
+            stop_loss=sl,
+            strike=strike_val,
+            option_type=opt_type,
+            contract_symbol=contract_sym or None,
+            underlying_spot=spot_val or None,
+            option_premium=prem or None,
+            lot_size=lot_sz,
+            segment="FNO",
+            confidence=conf_val,
+            metrics={
+                "source": "skills_telegram_blast",
+                "vol_oi_ratio": bd.get("vol_oi_ratio"),
+                "imbalance_ratio": bd.get("imbalance_ratio"),
+                "spot": spot_val,
+            },
+            actionable_plan=actionable_plan,
+        )
+        ok = await asyncio.to_thread(auto_alert_engine.record_alert, alert)
         return _ok(
             {
-                "status": "failed",
-                "reason": "Telegram bot token or chat ID not configured, or message delivery failed",
+                "delivery_status": "sent" if ok else "suppressed",
+                "recorded": bool(ok),
+                "alert_id": aid,
+                "contract": bd.get("contract"),
             }
         )
     except Exception as e:
@@ -71,6 +159,17 @@ def _fetch_options_and_spot(clean_sym: str, norm_inst: str, req_exp: Optional[st
     from market.quotes import get_quote
 
     if clean_sym in ("BTC", "ETH", "SOL"):
+        from config.discovery_policy import get_discovery_policy
+
+        policy = get_discovery_policy()
+        if not policy.allows("CRYPTO"):
+            return (
+                None,
+                [],
+                0.0,
+                [],
+                {"status": "BLOCKED_BY_FOCUS_POLICY", "profile": policy.profile},
+            )
         try:
             from market.crypto_options import get_crypto_options_snapshot
 
@@ -638,7 +737,7 @@ async def skill_gex_snapshot(
                     "calls_oi_num": ce_oi,
                     "calls_oi_chg": f"{'+' if (ce and ce.oi_change >= 0) else ''}{round((ce.oi_change if ce else 0) / 1000, 1)}k",
                     "calls_gex": f"{'+' if call_gex >= 0 else ''}{round(call_gex, 1)}Cr",
-                    "calls_iv": f"{round((ce.iv if ce and ce.iv else 15.0), 1)}%",
+                    "calls_iv": f"{round(ce.iv, 1)}%" if (ce and ce.iv) else None,
                     "calls_ltp": round(ce_lp, 2)
                     if ce_lp
                     else (round(ce_bid, 2) if ce_bid else 0.0),
@@ -673,7 +772,7 @@ async def skill_gex_snapshot(
                     "puts_blast_metric": f"{pe_meta['vol_oi_ratio']:.1f}x Vol/OI"
                     if pe_meta
                     else "",
-                    "puts_iv": f"{round((pe.iv if pe and pe.iv else 15.0), 1)}%",
+                    "puts_iv": f"{round(pe.iv, 1)}%" if (pe and pe.iv) else None,
                     "puts_gex": f"{round(put_gex, 1)}Cr",
                     "puts_oi_chg": f"{'+' if (pe and pe.oi_change >= 0) else ''}{round((pe.oi_change if pe else 0) / 1000, 1)}k",
                     "puts_oi": f"{round(pe_oi / 100000, 2)}L"
@@ -713,29 +812,51 @@ async def skill_gex_snapshot(
             pain_by_strike[test_k] = tot_loss
         max_pain = min(pain_by_strike, key=pain_by_strike.get) if pain_by_strike else atm_strike
 
-        unit_delta = 0.42
-        pos_delta = round(unit_delta * lot_sz, 2)
+        atm_ce = (strike_map.get(atm_strike) or {}).get("CE")
+        atm_delta_raw = getattr(atm_ce, "delta", None) if atm_ce else None
+        atm_gamma_raw = getattr(atm_ce, "gamma", None) if atm_ce else None
+        unit_delta = round(float(atm_delta_raw), 4) if atm_delta_raw is not None else 0.5
+        net_gamma_val = round(float(atm_gamma_raw), 6) if atm_gamma_raw is not None else None
+        delta_provenance = "HYPOTHETICAL_1LOT_ATM_BENCHMARK"
+        try:
+            from engine.portfolio import get_position_greeks
+
+            pg = get_position_greeks()
+            by_u = getattr(pg, "by_underlying", None) or {}
+            if clean_sym in by_u and isinstance(by_u[clean_sym], dict):
+                unit_delta = float(by_u[clean_sym].get("net_delta", unit_delta))
+                net_gamma_val = by_u[clean_sym].get("net_gamma", net_gamma_val)
+                delta_provenance = "LIVE_PORTFOLIO_GREEKS"
+        except Exception as e_suppressed:
+            logger.debug(f"[options_desk_api] Non-fatal exception suppressed: {e_suppressed}")
+
+        pos_delta = (
+            round(unit_delta * lot_sz, 2)
+            if delta_provenance != "LIVE_PORTFOLIO_GREEKS"
+            else round(unit_delta, 2)
+        )
         pts_1pct = round(spot * 0.01, 1)
         cash_sens = round(pos_delta * pts_1pct)
         margin_est = round(spot * lot_sz * 0.11)
 
         delta_hedge = {
+            "provenance": delta_provenance,
             "spot": round(spot, 2),
             "net_delta": unit_delta,
             "net_delta_qty": pos_delta,
-            "net_gamma": 0.18,
+            "net_gamma": net_gamma_val,
             "lot_size": lot_sz,
             "hedge_lots": 1,
             "hedge_action": "SELL",
             "hedge_instrument": f"{clean_sym} FUT",
             "actionable_state": "HEDGE REQUIRED: NEUTRAL",
-            "recommendation": f"SELL 1 Lot ({lot_sz} Qty) {clean_sym} FUT at Rs. {round(spot - 2.50, 2):,}",
-            "rebalance_trigger": f"When Spot drifts > Â±0.75% (Â±{round(spot * 0.0075)} pts) or Net Delta > Â±0.15",
+            "recommendation": f"SELL 1 Lot ({lot_sz} Qty) {clean_sym} FUT at Rs. {round(spot, 2):,}",
+            "rebalance_trigger": f"When Spot drifts > +/-0.75% (+/-{round(spot * 0.0075)} pts) or Net Delta > +/-0.15",
             "cash_sensitivity": cash_sens,
             "margin_estimate": margin_est,
-            "why": f"Portfolio directional exposure (+{pos_delta} shares). A 1% drop in {clean_sym} (~Rs. {pts_1pct} pts) generates ~Rs. {abs(cash_sens):,} delta loss before volatility benefits.",
-            "when": f"Execute rebalance when {clean_sym} breaks support (Rs. {round(spot - 50)}) or during the 03:15 PM IST window.",
-            "how": f"Place LIMIT SELL order for 1 Lot ({lot_sz} Qty) of {clean_sym} Futures at Rs. {round(spot - 2.50, 2):,} (Margin: Rs. {margin_est:,}).",
+            "why": f"Portfolio/benchmark directional exposure (+{pos_delta} qty). A 1% drop in {clean_sym} (~Rs. {pts_1pct} pts) impacts ~Rs. {abs(cash_sens):,}.",
+            "when": f"Rebalance when {clean_sym} breaks structure or during active momentum shifts.",
+            "how": f"Place LIMIT SELL order for 1 Lot ({lot_sz} Qty) of {clean_sym} Futures near Rs. {round(spot, 2):,} (Est. Margin: Rs. {margin_est:,}).",
         }
 
         conviction_data = None
@@ -886,47 +1007,66 @@ class ConvictionScoreRequest(BaseModel):
 
 @router.get("/conviction_score")
 @router.post("/conviction_score")
-async def skill_conviction_score(req: Optional[ConvictionScoreRequest] = None):
+async def skill_conviction_score(
+    req: Optional[ConvictionScoreRequest] = None,
+    underlying: Optional[str] = None,
+    spot: Optional[float] = None,
+    pcr: Optional[float] = None,
+    gex_posture: Optional[str] = None,
+    vix: Optional[float] = None,
+    blast_score: Optional[float] = None,
+    vol_oi_ratio: Optional[float] = None,
+    imbalance_ratio: Optional[float] = None,
+    iv_skew: Optional[float] = None,
+    max_pain: Optional[float] = None,
+    data_state: Optional[str] = None,
+):
     """
     Compute the 12-Factor Orthogonal High-Conviction Trade Signal Score (0–100).
     """
     try:
         from engine.conviction_score import get_conviction_score
 
-        underlying = req.underlying if req else "NIFTY"
-        spot = req.spot if req else 0.0
-        pcr = req.pcr if req else None
-        gex_posture = req.gex_posture if req else None
-        vix = req.vix if req else None
-        blast_score = req.blast_score if req else None
-        vol_oi_ratio = req.vol_oi_ratio if req else None
-        imbalance_ratio = req.imbalance_ratio if req else None
-        iv_skew = req.iv_skew if req else None
-        max_pain = req.max_pain if req else None
-        data_state = req.data_state if req else None
+        eff_underlying = underlying or (req.underlying if req else "NIFTY")
+        eff_spot = float(spot) if spot is not None else float(req.spot if req else 0.0)
+        eff_pcr = pcr if pcr is not None else (req.pcr if req else None)
+        eff_gex = gex_posture or (req.gex_posture if req else None)
+        eff_vix = vix if vix is not None else (req.vix if req else None)
+        eff_blast = blast_score if blast_score is not None else (req.blast_score if req else None)
+        eff_vor = vol_oi_ratio if vol_oi_ratio is not None else (req.vol_oi_ratio if req else None)
+        eff_imb = (
+            imbalance_ratio
+            if imbalance_ratio is not None
+            else (req.imbalance_ratio if req else None)
+        )
+        eff_skew = iv_skew if iv_skew is not None else (req.iv_skew if req else None)
+        eff_mp = max_pain if max_pain is not None else (req.max_pain if req else None)
+        eff_ds = data_state or (req.data_state if req else None)
 
-        if spot <= 0.0:
+        if eff_spot <= 0.0:
             try:
-                from market.quotes import get_live_quote
+                from market.quotes import get_ltp
 
-                q = get_live_quote(underlying)
-                if q and getattr(q, "ltp", None) and q.ltp > 0:
-                    spot = float(q.ltp)
+                exch = "BSE" if str(eff_underlying).upper() in ("SENSEX", "BANKEX") else "NSE"
+                ltp_val = await asyncio.to_thread(get_ltp, eff_underlying, exchange=exch)
+                if ltp_val and float(ltp_val) > 0:
+                    eff_spot = float(ltp_val)
             except Exception as e_suppressed:
                 logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 
-        conviction = get_conviction_score(
-            underlying=underlying,
-            spot=spot,
-            pcr=pcr,
-            gex_posture=gex_posture,
-            vix=vix,
-            blast_score=blast_score,
-            vol_oi_ratio=vol_oi_ratio,
-            imbalance_ratio=imbalance_ratio,
-            iv_skew=iv_skew,
-            max_pain=max_pain,
-            data_state=data_state,
+        conviction = await asyncio.to_thread(
+            get_conviction_score,
+            underlying=eff_underlying,
+            spot=eff_spot,
+            pcr=eff_pcr,
+            gex_posture=eff_gex,
+            vix=eff_vix,
+            blast_score=eff_blast,
+            vol_oi_ratio=eff_vor,
+            imbalance_ratio=eff_imb,
+            iv_skew=eff_skew,
+            max_pain=eff_mp,
+            data_state=eff_ds,
         )
         return _ok(conviction.as_dict())
     except Exception as e:
@@ -943,25 +1083,37 @@ class TradePlanRequest(BaseModel):
 
 @router.get("/trade_plan")
 @router.post("/trade_plan")
-async def skill_trade_plan(req: Optional[TradePlanRequest] = None):
+async def skill_trade_plan(
+    req: Optional[TradePlanRequest] = None,
+    symbol: Optional[str] = None,
+    direction: Optional[str] = None,
+    spot: Optional[float] = None,
+    timeframe: Optional[str] = None,
+    has_active_blast: Optional[bool] = None,
+):
     """
     Institutional Data-Driven Trade Plan Engine.
     """
     try:
         from engine.trade_plan import calculate_trade_plan
 
-        symbol = req.symbol if req else "NIFTY"
-        direction = req.direction if req else "BUY"
-        spot = req.spot if req else 0.0
-        timeframe = req.timeframe if req else "INTRADAY"
-        has_active_blast = req.has_active_blast if req else False
+        eff_symbol = symbol or (req.symbol if req else "NIFTY")
+        eff_direction = direction or (req.direction if req else "BUY")
+        eff_spot = float(spot) if spot is not None else float(req.spot if req else 0.0)
+        eff_tf = timeframe or (req.timeframe if req else "INTRADAY")
+        eff_blast = (
+            bool(has_active_blast)
+            if has_active_blast is not None
+            else (req.has_active_blast if req else False)
+        )
 
-        plan = calculate_trade_plan(
-            symbol=symbol,
-            direction=direction,
-            spot=spot,
-            timeframe=timeframe,
-            has_active_blast=has_active_blast,
+        plan = await asyncio.to_thread(
+            calculate_trade_plan,
+            symbol=eff_symbol,
+            direction=eff_direction,
+            spot=eff_spot,
+            timeframe=eff_tf,
+            has_active_blast=eff_blast,
         )
         return _ok(plan.as_dict())
     except Exception as e:

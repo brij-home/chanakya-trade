@@ -181,6 +181,7 @@ def test_execute_order_intent_open_with_fills_ingests_immediately(tmp_path, monk
 
     from engine.order_lifecycle import execute_order_intent
 
+    monkeypatch.setenv("BROKER_ACCOUNT_ID", account_id)
     order = preview_order_intent(
         symbol="TCS",
         side="BUY",
@@ -189,14 +190,6 @@ def test_execute_order_intent_open_with_fills_ingests_immediately(tmp_path, monk
         idempotency_key="IDEMP-LIVE-OPEN-PARTIAL",
     )
     confirm_order_intent(order.order_id, preview_hash=order.preview_hash)
-
-    # Set account_id on order ledger row
-    with _get_orders_db() as conn:
-        conn.execute(
-            "UPDATE orders_ledger SET account_id = ? WHERE order_id = ?",
-            (account_id, order.order_id),
-        )
-        conn.commit()
 
     exec_order = execute_order_intent(order.order_id)
     assert exec_order.status == "OPEN"

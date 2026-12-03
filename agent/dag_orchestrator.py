@@ -248,19 +248,30 @@ def run_dag(
     completed: dict[str, AnalystReport] = {}
 
     def _run_analyst(node: DAGNode) -> AnalystReport:
-        """Instantiate and run an analyst. Catches all exceptions."""
-        # Build a minimal stub registry (analysts that need real tools will fail
-        # gracefully with their own error handling, per existing behavior)
+        """Instantiate and run an analyst with the populated tool registry and prior reports."""
         try:
-            from agent.tools import ToolRegistry
+            from agent.tools import build_registry
 
-            registry = ToolRegistry()
+            registry = build_registry()
         except Exception:
-            registry = MagicRegistry()
+            try:
+                from agent.tools import ToolRegistry
+
+                registry = ToolRegistry()
+            except Exception:
+                registry = MagicRegistry()
+
+        deps_reports = [completed[d] for d in node.depends_on if d in completed]
+        node.prior_reports = deps_reports
 
         try:
             analyst_instance = node.analyst_class(registry)
-            return analyst_instance.analyze(symbol, exchange)
+            if deps_reports and hasattr(analyst_instance, "set_prior_reports"):
+                analyst_instance.set_prior_reports(deps_reports)
+            try:
+                return analyst_instance.analyze(symbol, exchange, prior_reports=deps_reports)
+            except TypeError:
+                return analyst_instance.analyze(symbol, exchange)
         except Exception as exc:
             cls_name = getattr(node.analyst_class, "name", node.name)
             return AnalystReport(
@@ -311,7 +322,12 @@ def run_dag(
             completed[node.name] = report
 
     reports = [completed[n.name] for n in nodes]
-    scorecard = compute_scorecard(reports)
+    node_weights: dict[str, float] = {}
+    for n in nodes:
+        r_obj = completed.get(n.name)
+        r_key = getattr(r_obj, "analyst", None) or getattr(n.analyst_class, "name", None) or n.name
+        node_weights[r_key] = float(getattr(n, "weight", 1.0) or 1.0)
+    scorecard = compute_scorecard(reports, weights_override=node_weights)
     total_time_ms = (time.time() - start_time) * 1000.0
 
     return DAGResult(

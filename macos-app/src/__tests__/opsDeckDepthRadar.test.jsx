@@ -1,10 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
-import OpsDeckView from '../renderer/src/components/Views/OpsDeckView'
+import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
+import LiveRadarView from '../renderer/src/components/Views/LiveRadarView'
+import { useChatStore } from '../renderer/src/store/chatStore'
+import { deriveSentinelIntel } from '../renderer/src/utils/sentinelIntel'
 
 const mockRadarData = {
   status: 'ok',
   segment: 'ALL',
+  discovery_profile: 'FNO_ONLY',
+  fno_only: true,
   count: 3,
   data: [
     {
@@ -120,17 +124,76 @@ const mockRadarData = {
   ],
 }
 
-describe('OpsDeckView — Universe Depth Radar Master-Detail Integration', () => {
+const mockFocusData = {
+  status: 'ok',
+  data: {
+    provenance: 'LIVE_FYERS_SCREENER_V3',
+    as_of: '2026-12-02 14:15:00 IST',
+    discovery_profile: 'FNO_ONLY',
+    bullish_count: 14,
+    bearish_count: 11,
+    active_fno_count: 218,
+    total_candidates: 2,
+    near_expiries: { fw002: '29 Dec 26' },
+    buckets: {
+      intraday_movers: ['SWIGGY', 'PAYTM'],
+      derivatives_oi_leaders: ['SWIGGY'],
+      coiling_near_pivot: ['PAYTM'],
+      options_hot_contracts: ['NSE:NIFTY26DEC24500CE'],
+    },
+    top_candidates: [
+      {
+        symbol: 'SWIGGY',
+        asset_class: 'FNO_STOCK',
+        direction: 'BULLISH',
+        score: 28.4,
+        ltp: 452.5,
+        vwap: 446.0,
+        day_chg_pct: 7.75,
+        chg_5m_pct: 1.4,
+        chg_15m_pct: 2.1,
+        vol_chg_pct: 185.0,
+        turnover_cr: 1261.6,
+        fut_oi_bias: 'LONG_BUILDUP',
+        fut_oi_chg_pct: 12.5,
+        opt_flow_bias: 'CALL_SHORT_COV',
+        matched_screens: ['TOP_GAINER', 'SPURT_5M', 'FUT_LONG_OI'],
+      },
+      {
+        symbol: 'PAYTM',
+        asset_class: 'FNO_STOCK',
+        direction: 'BEARISH',
+        score: 21.1,
+        ltp: 810.0,
+        vwap: 825.0,
+        day_chg_pct: -4.6,
+        chg_5m_pct: -0.9,
+        chg_15m_pct: -1.5,
+        vol_chg_pct: 120.0,
+        turnover_cr: 940.0,
+        fut_oi_bias: 'SHORT_BUILDUP',
+        fut_oi_chg_pct: 9.2,
+        opt_flow_bias: 'PUT_SHORT_COV',
+        opt_flow_detail: 'PAYTM26DEC800PE · OI -18.5% · LTP +42.0%',
+        fut_opt_divergence: '',
+        matched_screens: ['TOP_LOSER', 'MOST_ACTIVE'],
+      },
+    ],
+  },
+}
+
+describe('LiveRadarView — Screener v3, L2 Depth Radar & Honest Regime Integration', () => {
   beforeEach(() => {
+    useChatStore.setState({ port: 8765, sidecarError: null, activeView: 'live_radar' })
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((url) => {
         const urlStr = String(url)
+        if (urlStr.includes('/api/fyers/screeners/focus')) {
+          return Promise.resolve({ ok: true, json: async () => mockFocusData })
+        }
         if (urlStr.includes('/api/market/depth-radar')) {
-          return Promise.resolve({
-            ok: true,
-            json: async () => mockRadarData,
-          })
+          return Promise.resolve({ ok: true, json: async () => mockRadarData })
         }
         if (urlStr.includes('/api/market/order-book/')) {
           return Promise.resolve({
@@ -149,18 +212,74 @@ describe('OpsDeckView — Universe Depth Radar Master-Detail Integration', () =>
             }),
           })
         }
+        if (urlStr.includes('/api/market/dynamics')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              status: 'DEGRADED',
+              current_phase: 'MORNING_INSTITUTIONAL_EXPANSION',
+              volatility_regime: 'UNKNOWN',
+              india_vix: null,
+              schedule: {
+                squareoff_cutoff: '15:15 IST',
+                derivative_close: '15:40 IST',
+                cash_close: '15:30 IST',
+              },
+              sample_index_calibration: {
+                symbol: 'NIFTY',
+                mandate: 'POUNCE_MOMENTUM',
+                preferred_vehicle: 'NAKED_OPTION_BUY',
+                is_breakout_allowed: true,
+              },
+            }),
+          })
+        }
+        if (urlStr.includes('/api/mode')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ mode: 'PAPER', discovery_policy: { profile: 'FNO_ONLY', fno_only: true } }),
+          })
+        }
+        if (urlStr.includes('/skills/quant/armed-radar')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ status: 'ok', data: { items: [] } }),
+          })
+        }
+        if (urlStr.includes('/api/market/event-shield')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              status: 'ok',
+              fno_ban_overview: {
+                provenance: 'NSE_OFFICIAL',
+                banned_symbols: ['APLAPOLLO'],
+                mwpl_limits_count: 218,
+              },
+              participant_oi: {
+                status: 'AVAILABLE',
+                market_bias: 'BULLISH',
+                fii_index_long_ratio: 0.42,
+              },
+            }),
+          })
+        }
+        if (urlStr.includes('/api/market/feed-watchdog')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              status: 'STANDBY_UNAVAILABLE',
+              primary_provider: 'fyers',
+              standby_provider: null,
+            }),
+          })
+        }
         return Promise.resolve({
           ok: true,
           json: async () => ({
-            timestamp: new Date().toISOString(),
-            status: 'HEALTHY',
-            incidents: [],
-            circuit_breaker: { state: 'CLOSED' },
-            rate_gate: { status: 'HEALTHY' },
-            ws_capacity: { total_subscribed: 120 },
-            tbt: { active_total: 10, slots: [] },
-            host_vitals: { memory: {}, storage: {} },
-            telemetry: {},
+            active_total: 10,
+            slots: [],
+            schedule: { cash_close: '15:30 IST', derivative_close: '15:40 IST' },
           }),
         })
       })
@@ -168,128 +287,213 @@ describe('OpsDeckView — Universe Depth Radar Master-Detail Integration', () =>
   })
 
   afterEach(() => {
+    cleanup()
     vi.restoreAllMocks()
   })
 
-  it('renders Universe Depth Radar tab and displays sortable L2 metrics', async () => {
+  it('renders full-page Screener v3 Explorer with buckets, filters, sorting, and actions', async () => {
     const handleOpenOrder = vi.fn()
-    render(<OpsDeckView onOpenOrderTicket={handleOpenOrder} />)
+    render(<LiveRadarView onOpenOrderTicket={handleOpenOrder} />)
 
-    // Find and click the Universe Depth Radar tab
-    const radarTab = screen.getByTestId('tab-depth-radar')
-    expect(radarTab).toBeInTheDocument()
-    fireEvent.click(radarTab)
-
-    // Verify radar header
     await waitFor(() => {
-      expect(screen.getByText(/Institutional L2 Market Depth Radar/i)).toBeInTheDocument()
+      expect(screen.getByText('SWIGGY')).toBeInTheDocument()
+      expect(screen.getByText('PAYTM')).toBeInTheDocument()
     })
 
-    // Verify rows rendered
-    expect(screen.getByText('RELIANCE')).toBeInTheDocument()
-    expect(screen.getByText('INFY')).toBeInTheDocument()
+    // Human-readable OI bias badges & metadata instead of cryptic codes
+    expect(screen.getByText('Long Buildup')).toBeInTheDocument()
+    expect(screen.getByText('Short Buildup')).toBeInTheDocument()
+    expect(screen.getByText('Call Short Cov')).toHaveAttribute('title', expect.stringMatching(/BULLISH/i))
+    expect(screen.getByText('Put Short Cov')).toHaveAttribute('title', expect.stringMatching(/BEARISH/i))
+
+    // Hovering option flow badge opens instant popover with strike OI/LTP detail
+    const putCovBadge = screen.getByText('Put Short Cov')
+    fireEvent.mouseEnter(putCovBadge)
+    expect(screen.getByRole('tooltip')).toHaveTextContent('PAYTM26DEC800PE · OI -18.5% · LTP +42.0%')
+    fireEvent.mouseLeave(putCovBadge)
+    expect(screen.getByText(/29 Dec 26/i)).toBeInTheDocument()
+    expect(screen.getByText(/VIX: UNAVAILABLE/i)).toBeInTheDocument()
+
+    // Filter by Bearish
+    fireEvent.click(screen.getByRole('button', { name: /Bearish/i }))
+    expect(screen.getByText('PAYTM')).toBeInTheDocument()
+    expect(screen.queryByText('SWIGGY')).not.toBeInTheDocument()
+
+    // Reset back to All Bias and stage order
+    fireEvent.click(screen.getByRole('button', { name: /All Bias/i }))
+    const orderBtns = screen.getAllByRole('button', { name: /^Order$/i })
+    fireEvent.click(orderBtns[0])
+    expect(handleOpenOrder).toHaveBeenCalledWith(
+      expect.objectContaining({ symbol: 'SWIGGY', side: 'BUY' })
+    )
+  })
+
+  it('renders L2 Depth & DOM tab and displays sortable L2 metrics', async () => {
+    const handleOpenOrder = vi.fn()
+    render(<LiveRadarView onOpenOrderTicket={handleOpenOrder} />)
+
+    fireEvent.click(screen.getByTestId('live-tab-depth'))
+
+    await waitFor(() => {
+      expect(screen.getByText(/Institutional L2 Market Depth Radar/i)).toBeInTheDocument()
+      expect(screen.getByText('RELIANCE')).toBeInTheDocument()
+      expect(screen.getByText('INFY')).toBeInTheDocument()
+    })
+
     expect(screen.getByText('+61%')).toBeInTheDocument()
     expect(screen.getByText('-52%')).toBeInTheDocument()
 
-    // Verify search filtering
     const searchInput = screen.getByPlaceholderText(/Search symbol/i)
     fireEvent.change(searchInput, { target: { value: 'INFY' } })
-
     expect(screen.getByText('INFY')).toBeInTheDocument()
     expect(screen.queryByText('RELIANCE')).not.toBeInTheDocument()
 
-    // Clear search
     fireEvent.change(searchInput, { target: { value: '' } })
-    expect(screen.getByText('RELIANCE')).toBeInTheDocument()
-
-    // Click Stage order on RELIANCE
-    const stageButtons = screen.getAllByRole('button', { name: /^stage$/i })
-    expect(stageButtons.length).toBeGreaterThan(0)
+    const stageButtons = screen.getAllByRole('button', { name: /^Stage$/i })
     fireEvent.click(stageButtons[0])
-
-    expect(handleOpenOrder).toHaveBeenCalledWith(
-      expect.objectContaining({
-        symbol: expect.any(String),
-      })
-    )
+    expect(handleOpenOrder).toHaveBeenCalledWith(expect.objectContaining({ symbol: expect.any(String) }))
   })
 
   it('toggles Active Inspector dock and expands table to full-width when collapsed', async () => {
     localStorage.clear()
-    const handleOpenOrder = vi.fn()
-    render(<OpsDeckView onOpenOrderTicket={handleOpenOrder} />)
+    render(<LiveRadarView onOpenOrderTicket={vi.fn()} />)
 
-    // Switch to Universe Depth Radar tab
-    fireEvent.click(screen.getByTestId('tab-depth-radar'))
-
+    fireEvent.click(screen.getByTestId('live-tab-depth'))
     await waitFor(() => {
       expect(screen.getByText(/Institutional L2 Market Depth Radar/i)).toBeInTheDocument()
     })
 
-    // By default, Active Inspector is collapsed to maximize tabular viewing space
     expect(screen.queryByText('ACTIVE INSPECTOR')).not.toBeInTheDocument()
     expect(screen.getByText(/Inspector: Hidden/i)).toBeInTheDocument()
 
-    // Clicking DOM → button opens the Active Inspector
-    const domBtn = screen.getByTestId('inspect-dom-RELIANCE')
-    expect(domBtn).toBeInTheDocument()
-    fireEvent.click(domBtn)
-
-    // Now Active Inspector is visible
+    fireEvent.click(screen.getByTestId('inspect-dom-RELIANCE'))
     expect(screen.getByText('ACTIVE INSPECTOR')).toBeInTheDocument()
     expect(screen.getByText(/Inspector: Docked/i)).toBeInTheDocument()
     await act(async () => {
       await Promise.resolve()
     })
 
-    // Clicking close (✕) button collapses the inspector back
-    const closeBtn = screen.getByTestId('close-radar-inspector')
-    expect(closeBtn).toBeInTheDocument()
-    fireEvent.click(closeBtn)
-
+    fireEvent.click(screen.getByTestId('close-radar-inspector'))
     expect(screen.queryByText('ACTIVE INSPECTOR')).not.toBeInTheDocument()
-    expect(screen.getByText(/Inspector: Hidden/i)).toBeInTheDocument()
 
-    // Clicking toolbar toggle button re-opens the inspector
-    const toggleBtn = screen.getByTestId('toggle-radar-inspector')
-    fireEvent.click(toggleBtn)
-
+    fireEvent.click(screen.getByTestId('toggle-radar-inspector'))
     expect(screen.getByText('ACTIVE INSPECTOR')).toBeInTheDocument()
-    expect(screen.getByText(/Inspector: Docked/i)).toBeInTheDocument()
     await act(async () => {
       await Promise.resolve()
     })
   })
 
-  it('isolates Sentinel hover card to column with screen-adaptive solid opaque portal', async () => {
-    render(<OpsDeckView />)
+  it('isolates Sentinel hover card to column with solid opaque portal', async () => {
+    render(<LiveRadarView />)
 
-    // Switch to Universe Depth Radar tab
-    fireEvent.click(screen.getByTestId('tab-depth-radar'))
-
+    fireEvent.click(screen.getByTestId('live-tab-depth'))
     await waitFor(() => {
       expect(screen.getByText(/Institutional L2 Market Depth Radar/i)).toBeInTheDocument()
+      expect(document.querySelectorAll('td.group\\/sentinel').length).toBeGreaterThan(0)
     })
 
-    // Find Sentinel cell
     const sentinelCells = document.querySelectorAll('td.group\\/sentinel')
-    expect(sentinelCells.length).toBeGreaterThan(0)
-
-    // Initially portal card is not rendered
     expect(screen.queryByTestId('sentinel-portal-card')).not.toBeInTheDocument()
 
-    // Hover over the first Sentinel column cell
     fireEvent.mouseEnter(sentinelCells[0])
-
-    // Verify portal card appears with 100% solid opaque styling and fixed positioning
     const portalCard = screen.getByTestId('sentinel-portal-card')
     expect(portalCard).toBeInTheDocument()
     expect(portalCard.style.position).toBe('fixed')
     expect(portalCard.style.backgroundColor).toBe('rgb(13, 21, 39)')
     expect(screen.getByText(/Trading Decision Blueprint:/i)).toBeInTheDocument()
 
-    // Mouse leave unmounts the portal card
     fireEvent.mouseLeave(sentinelCells[0])
     expect(screen.queryByTestId('sentinel-portal-card')).not.toBeInTheDocument()
+  })
+
+  it('renders Regime & Armed Radar tab with honest UNAVAILABLE VIX when null', async () => {
+    render(<LiveRadarView />)
+
+    fireEvent.click(screen.getByTestId('live-tab-regime'))
+    await waitFor(() => {
+      expect(screen.getByText(/Intraday Market Dynamics Governor/i)).toBeInTheDocument()
+      expect(screen.getAllByText('UNAVAILABLE').length).toBeGreaterThan(0)
+      expect(screen.queryByText('14.00')).not.toBeInTheDocument()
+      expect(screen.getByText(/NSE Official Exchange Shield/i)).toBeInTheDocument()
+      expect(screen.getByText(/APLAPOLLO/i)).toBeInTheDocument()
+      expect(screen.getByText(/Cross-Feed Watchdog/i)).toBeInTheDocument()
+      expect(screen.getByText(/STANDBY_UNAVAILABLE/i)).toBeInTheDocument()
+    })
+  })
+
+  it('distinguishes PENDING_TBT / WS_L1 and DATA_SOCKET_5L slots honestly without fake L3 labels', async () => {
+    const pendingIntel = deriveSentinelIntel({
+      symbol: 'NSE:BIOCON26DECFUT',
+      depth_source: 'WS_L1',
+      is_stale: true,
+      last_packet_age_seconds: null,
+      obi_50: 0,
+    })
+    expect(pendingIntel.bias).toBe('PENDING')
+    expect(pendingIntel.badge).toContain('AWAITING L3 TBT')
+
+    const proxyIntel = deriveSentinelIntel({
+      symbol: 'NSE:MCX26DECFUT',
+      depth_source: 'DATA_SOCKET_5L',
+      is_stale: false,
+      last_packet_age_seconds: 6.0,
+      obi_50: -0.37,
+    })
+    expect(proxyIntel.bias).toBe('L2_PROXY')
+    expect(proxyIntel.badge).toContain('L2 5-DEPTH PROXY')
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url) => {
+        const urlStr = String(url)
+        if (urlStr.includes('/api/fyers/tbt-status')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              status: 'ok',
+              data: {
+                active_total: 2,
+                schedule: { cash_close: '15:30 IST', derivative_close: '15:45 IST' },
+                slots: [
+                  {
+                    slot_number: 1,
+                    symbol: 'NSE:BIOCON26DECFUT',
+                    role: 'DYNAMIC_SCOUT',
+                    duration_seconds: 10,
+                    last_packet_age_seconds: null,
+                    is_stale: true,
+                    depth_source: 'WS_L1',
+                    ltp: 388.8,
+                    obi_50: 0.0,
+                  },
+                  {
+                    slot_number: 2,
+                    symbol: 'NSE:MCX26DECFUT',
+                    role: 'DYNAMIC_SCOUT',
+                    duration_seconds: 10,
+                    last_packet_age_seconds: 6.0,
+                    is_stale: false,
+                    depth_source: 'DATA_SOCKET_5L',
+                    ltp: 4082.0,
+                    obi_50: -0.37,
+                  },
+                ],
+              },
+            }),
+          })
+        }
+        return Promise.resolve({ ok: true, json: async () => mockFocusData })
+      })
+    )
+
+    render(<LiveRadarView />)
+    fireEvent.click(screen.getByTestId('live-tab-tbt'))
+    await waitFor(() => {
+      expect(screen.getByText('NSE:BIOCON26DECFUT')).toBeInTheDocument()
+      expect(screen.getByText('Awaiting')).toBeInTheDocument()
+      expect(screen.getByText('5L · 6s')).toBeInTheDocument()
+      expect(screen.getByText('5L: -0.37')).toBeInTheDocument()
+      expect(screen.queryByText(/BALANCED AUCTION/i)).not.toBeInTheDocument()
+    })
   })
 })

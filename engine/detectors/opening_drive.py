@@ -139,6 +139,7 @@ def detect_opening_drive(
     od_chop = None
     od_slope_atr = 0.0
     od_norm_roc = 0.0
+    od_move_3b_atr = 0.0
     if df_5m is not None and len(df_5m) >= 15:
         try:
             from engine.feature_bus import compute_shared_features
@@ -150,6 +151,7 @@ def detect_opening_drive(
                 od_chop = od_feats.get("chop_14")
                 od_slope_atr = float(od_feats.get("ema20_slope_atr") or 0.0)
                 od_norm_roc = float(od_feats.get("normalized_roc") or 0.0)
+                od_move_3b_atr = float(od_feats.get("move_3b_signed_atr") or 0.0)
         except Exception as e_fb_od:
             logger.debug(f"[OpeningDrive] FeatureBus check skipped for {clean_sym}: {e_fb_od}")
 
@@ -261,6 +263,17 @@ def detect_opening_drive(
         return None
     if is_bear_drive and ltp > bar_open:
         return None
+
+    # Opening Climax Exhaustion Guard (symmetric Bull & Bear):
+    # Disallow chasing equities already extended >= 5.0% vs previous close in Bar 0/Bar 1.
+    if not is_index and prev_close and prev_close > 0:
+        ext_from_prev_pct = abs(ltp - prev_close) / prev_close * 100.0
+        if ext_from_prev_pct >= 5.0:
+            logger.info(
+                f"[OpeningDrive] Suppressed opening climax exhaustion on {clean_sym}: "
+                f"move from prev_close is {ext_from_prev_pct:.2f}% (>= 5.0%)."
+            )
+            return None
     if has_od_fb:
         if is_bull_drive and od_slope_atr <= -0.18 and od_norm_roc <= -0.90:
             logger.info(
@@ -564,19 +577,25 @@ def detect_opening_drive(
             from analysis.anchored_vwap import detect_intraday_anchors
 
             avwap_pack = detect_intraday_anchors(df_5m, ltp)
-            if avwap_pack:
-                avwap_confluence = avwap_pack.confluence
+            if isinstance(avwap_pack, dict):
+                avwap_bias = avwap_pack.get("bias")
+                dist_sess = float(avwap_pack.get("dist_session_pct") or 0.0)
+                avwap_confluence = (
+                    "BULLISH_ABOVE_BOTH"
+                    if avwap_bias == "BULLISH"
+                    else ("BEARISH_BELOW_BOTH" if avwap_bias == "BEARISH" else avwap_bias)
+                )
                 if is_bull_drive:
-                    if avwap_pack.dist_to_session_open_vwap_pct >= -0.05:
+                    if dist_sess >= -0.05:
                         confidence_score = min(98, confidence_score + 2)
                         has_flow = True
-                    elif avwap_pack.dist_to_session_open_vwap_pct < -0.20:
+                    elif dist_sess < -0.20:
                         confidence_score -= 8
                 elif is_bear_drive:
-                    if avwap_pack.dist_to_session_open_vwap_pct <= 0.05:
+                    if dist_sess <= 0.05:
                         confidence_score = min(98, confidence_score + 2)
                         has_flow = True
-                    elif avwap_pack.dist_to_session_open_vwap_pct > 0.20:
+                    elif dist_sess > 0.20:
                         confidence_score -= 8
         except Exception as e_avwap:
             logger.debug(f"[OpeningDrive] AVWAP calculation non-fatal: {e_avwap}")
@@ -656,6 +675,22 @@ def detect_opening_drive(
     resolved_exp = resolved_opt.expiry if has_opt else None
     opt_no_chase = round(opt_ltp * 1.04, 2) if has_opt else None
 
+    opt_delta_abs = abs(float(getattr(resolved_opt, "delta", 0.5) or 0.5)) if has_opt else 0.0
+    spot_sl_risk_on_opt = abs(ltp - sl_price) * opt_delta_abs if has_opt else 0.0
+    is_wide_spot_risk = bool(
+        has_opt and opt_ltp and opt_ltp > 0 and spot_sl_risk_on_opt > (opt_ltp * 0.28)
+    )
+    is_spread_mandated = bool(
+        has_opt
+        and (resolved_opt.execution_style_mandate == "HEDGED_SPREAD_MANDATORY" or is_wide_spot_risk)
+    )
+    resolved_mandate = (
+        "HEDGED_SPREAD_MANDATORY"
+        if is_spread_mandated
+        else (resolved_opt.execution_style_mandate if has_opt else "STANDARD")
+    )
+    resolved_preferred_vehicle = "SPREAD_ONLY" if is_spread_mandated else "NAKED_OPTION"
+
     resolved_no_chase = round(opt_no_chase if has_opt else no_chase_lvl, 2)
     action_str = f"BUY {opt_type}" if has_opt else ("BUY" if is_bull_drive else "SELL_SHORT")
     rec_entry = f"₹{opt_ltp:,.2f}" if has_opt else f"₹{ltp:,.1f}"
@@ -667,6 +702,7 @@ def detect_opening_drive(
         "contract": opt_contract_sym if has_opt else clean_sym,
         "instrument": opt_contract_sym if has_opt else clean_sym,
         "instrument_type": "OPTION" if has_opt else "EQUITY",
+        "preferred_vehicle": resolved_preferred_vehicle,
         "recommended_entry": rec_entry,
         "stop_loss": rec_sl,
         "target": rec_t1,
@@ -694,9 +730,7 @@ def detect_opening_drive(
         "disaster_stop_floor": f"₹{round(opt_ltp * 0.68, 2):,.2f}" if has_opt else None,
         "underlying_target": f"₹{t1_price:,.1f}",
         "underlying_target_3": f"₹{t3_price:,.1f}",
-        "execution_style_mandate": (
-            resolved_opt.execution_style_mandate if has_opt else "STANDARD"
-        ),
+        "execution_style_mandate": resolved_mandate,
         "opening_drive_bar": {
             "open": bar_open,
             "high": bar_high,
@@ -806,6 +840,7 @@ def detect_opening_drive(
         "feature_bus": dict(od_feats) if has_od_fb else {},
     }
 
+    pullback_res = None
     try:
         from engine.pullback_level_resolver import resolve_pullback_entry
 
@@ -818,6 +853,7 @@ def detect_opening_drive(
             day_low=bar_low,
             atr_5m=atr_5m,
             prefer_options=should_prefer_opt,
+            df_5m=df_5m,
         )
         if pullback_res:
             act_plan["limit_entry_zone"] = (
@@ -837,9 +873,94 @@ def detect_opening_drive(
         metrics_dict["strategy_type"] = resolved_opt.strategy_type
         metrics_dict["vix_regime"] = resolved_opt.vix_regime
         metrics_dict["india_vix"] = resolved_opt.vix_value
-        metrics_dict["execution_style_mandate"] = resolved_opt.execution_style_mandate
+        metrics_dict["execution_style_mandate"] = resolved_mandate
+        metrics_dict["preferred_vehicle"] = resolved_preferred_vehicle
         if resolved_opt.spread_details:
             metrics_dict["hedged_spread"] = resolved_opt.spread_details
+
+    alert_stage = "IGNITED"
+    alert_trigger = opt_ltp if has_opt else ltp
+    alert_target_1 = opt_t1 if has_opt else t1_price
+    alert_sl = opt_sl if has_opt else sl_price
+
+    if pullback_res is not None:
+        drive_ext_from_open = (ltp - bar_open) if is_bull_drive else (bar_open - ltp)
+        pb_gap = (
+            (ltp - pullback_res.entry_zone_max)
+            if is_bull_drive
+            else (pullback_res.entry_zone_min - ltp)
+        )
+        fb_extended = bool(
+            has_od_fb
+            and (
+                (is_bull_drive and od_move_3b_atr >= 2.2)
+                or (is_bear_drive and od_move_3b_atr <= -2.2)
+            )
+            and pb_gap > 0.0
+        )
+        # Only trust atr_5m as a baseline when multi-bar history is present;
+        # a single 1-bar climax DataFrame has atr_5m == bar range itself.
+        effective_atr = atr_5m if (df_5m is not None and len(df_5m) >= 5) else 0.0
+        min_pb_gap = max(
+            (effective_atr * 1.1) if effective_atr > 0 else 0.0,
+            ltp * (0.0015 if is_index else 0.0035),
+        )
+        min_open_ext = max(
+            (effective_atr * 1.5) if effective_atr > 0 else 0.0,
+            ltp * (0.0045 if is_index else 0.0075),
+        )
+        spot_extended = bool(pb_gap >= min_pb_gap and drive_ext_from_open >= min_open_ext)
+
+        if fb_extended or spot_extended:
+            alert_stage = "PRIMED"
+            metrics_dict["pullback_staged"] = True
+            metrics_dict["extension_atr_3b"] = round(od_move_3b_atr, 2)
+            metrics_dict["extension_pb_gap_pts"] = round(pb_gap, 2)
+            ext_reason = (
+                f"Over-extended opening move ({drive_ext_from_open:,.1f} pts from open, "
+                f"{pb_gap:,.1f} pts past pullback zone ₹{pullback_res.entry_zone_min:,.1f}-₹{pullback_res.entry_zone_max:,.1f}): "
+                f"staged as PRIMED limit pullback."
+            )
+            act_plan["overextended_wait_reason"] = ext_reason
+            headline = f"[PRIMED WAIT-PULLBACK] {headline}"
+            summary = f"{ext_reason} {summary}"
+            if has_opt and opt_ltp and opt_sl:
+                pb_opt_trigger = round(
+                    min(
+                        opt_ltp * 0.94,
+                        max(opt_ltp * 0.80, opt_ltp - opt_delta_abs * pb_gap * 0.75),
+                    ),
+                    2,
+                )
+                pb_opt_sl = round(min(opt_sl, pb_opt_trigger * 0.82), 2)
+                alert_trigger = pb_opt_trigger
+                alert_sl = pb_opt_sl
+                act_plan["recommended_entry"] = f"₹{pb_opt_trigger:,.2f}"
+                act_plan["stop_loss"] = f"₹{pb_opt_sl:,.1f}"
+                act_plan["tactical_sl"] = f"₹{pb_opt_sl:,.1f}"
+                act_plan["option_plan"]["limit_entry_premium"] = pb_opt_trigger
+                act_plan["option_plan"]["entry_premium"] = pb_opt_trigger
+                act_plan["option_plan"]["sl_premium"] = pb_opt_sl
+                act_plan["when_to_buy"] = (
+                    f"Do NOT chase {opt_contract_sym} at CMP ₹{opt_ltp:,.2f}. Wait for pullback to limit ₹{pb_opt_trigger:,.2f} "
+                    f"(spot zone ₹{pullback_res.entry_zone_min:,.1f}-₹{pullback_res.entry_zone_max:,.1f})."
+                )
+            else:
+                pb_spot_trigger = round(pullback_res.entry_zone_mid, 2)
+                pb_spot_sl = round(pullback_res.stop_loss, 2)
+                alert_trigger = pb_spot_trigger
+                alert_sl = pb_spot_sl
+                alert_target_1 = round(pullback_res.target_1, 2)
+                act_plan["recommended_entry"] = f"₹{pb_spot_trigger:,.1f}"
+                act_plan["stop_loss"] = f"₹{pb_spot_sl:,.1f}"
+                act_plan["spot_invalidation_anchor"] = f"₹{pb_spot_sl:,.1f}"
+                act_plan["underlying_sl"] = f"₹{pb_spot_sl:,.1f}"
+                metrics_dict["spot_invalidation_anchor"] = pb_spot_sl
+                metrics_dict["underlying_sl"] = pb_spot_sl
+                act_plan["when_to_buy"] = (
+                    f"Do NOT chase spot CMP ₹{ltp:,.1f}. Wait for pullback into ₹{pullback_res.entry_zone_min:,.1f}-₹{pullback_res.entry_zone_max:,.1f} "
+                    f"(trigger ₹{pb_spot_trigger:,.1f})."
+                )
 
     if gap_type:
         metrics_dict["gap_type"] = gap_type
@@ -856,7 +977,7 @@ def detect_opening_drive(
             clean_sym, "OPENING_DRIVE_IGNITION", variant=f"{direction.lower()[:4]}"
         ),
         alert_type="OPENING_DRIVE_IGNITION",
-        stage="IGNITED",
+        stage=alert_stage,
         symbol=clean_sym,
         exchange="BFO"
         if clean_sym in ("SENSEX", "BANKEX")
@@ -865,9 +986,9 @@ def detect_opening_drive(
         headline=headline,
         summary=summary,
         ltp=opt_ltp if has_opt else ltp,
-        trigger_level=opt_ltp if has_opt else ltp,
-        target_level=opt_t1 if has_opt else t1_price,
-        stop_loss=opt_sl if has_opt else sl_price,
+        trigger_level=alert_trigger,
+        target_level=alert_target_1,
+        stop_loss=alert_sl,
         no_chase_boundary=opt_no_chase if has_opt else resolved_no_chase,
         spot_no_chase_boundary=resolved_no_chase if has_opt else None,
         strike=opt_strike if has_opt else None,
@@ -880,7 +1001,7 @@ def detect_opening_drive(
         lot_size=lot_sz,
         segment=alert_seg,
         confidence=confidence_score,
-        preferred_vehicle="NAKED_OPTION",
+        preferred_vehicle=resolved_preferred_vehicle,
         created_at=now_iso,
         is_live=True,
         environment="LIVE",

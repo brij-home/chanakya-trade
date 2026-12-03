@@ -250,11 +250,11 @@ class ProviderFreshnessRecord:
         if age is None or age <= STALE_THRESHOLD_SECONDS:
             return False
 
-        # If age > STALE_THRESHOLD_SECONDS, verify market hours and active primary role
+        # If age > STALE_THRESHOLD_SECONDS, verify market hours across Indian segments and active primary role
         try:
             from market.calendar import is_market_open
 
-            if not is_market_open("NSE"):
+            if not (is_market_open("NSE") or is_market_open("BSE") or is_market_open("MCX")):
                 return False
         except Exception as e_suppressed:
             logger.debug(f"[engine.observability] Non-fatal exception suppressed: {e_suppressed}")
@@ -575,7 +575,7 @@ class ObservabilityRegistry:
     def get_readiness(self) -> dict[str, Any]:
         """
         Readiness probe: is the service ready to serve traffic?
-        Checks for critical dependency availability.
+        Checks provider health, Fyers circuit breaker/rate gate, and emergency lockouts.
         """
         try:
             with self._lock:
@@ -584,13 +584,57 @@ class ObservabilityRegistry:
             unhealthy_providers = [
                 p for p, h in provider_health.items() if h.get("health") == "UNHEALTHY"
             ]
+            degraded_providers = [
+                p for p, h in provider_health.items() if h.get("health") == "DEGRADED"
+            ]
 
-            ready = len(unhealthy_providers) == 0
+            open_breakers: list[str] = []
+            try:
+                from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+
+                cb_diag = get_fyers_circuit_breaker().get_diagnostics() or {}
+                if cb_diag.get("is_tripped"):
+                    open_breakers = list(cb_diag.get("open_planes") or ["FYERS"])
+            except Exception as e_suppressed:
+                logger.debug(f"[observability] Non-fatal exception suppressed: {e_suppressed}")
+
+            rate_exhausted = False
+            try:
+                from market.fyers_rate_gate import get_fyers_rate_gate
+
+                rg_stat = get_fyers_rate_gate().get_status() or {}
+                rate_exhausted = bool(rg_stat.get("daily_quota_exhausted"))
+            except Exception as e_suppressed:
+                logger.debug(f"[observability] Non-fatal exception suppressed: {e_suppressed}")
+
+            emergency_lockout = False
+            try:
+                from engine.order_lifecycle import is_emergency_lockout_active
+
+                locked_res = is_emergency_lockout_active()
+                emergency_lockout = bool(
+                    locked_res[0] if isinstance(locked_res, tuple) else locked_res
+                )
+            except Exception as e_suppressed:
+                logger.debug(f"[observability] Non-fatal exception suppressed: {e_suppressed}")
+
+            ready = (
+                len(unhealthy_providers) == 0
+                and len(open_breakers) == 0
+                and not rate_exhausted
+                and not emergency_lockout
+            )
             return {
                 "status": "ready" if ready else "not_ready",
                 "checks": {
-                    "provider_health": "pass" if ready else "degraded",
+                    "provider_health": "pass"
+                    if (not unhealthy_providers and not degraded_providers)
+                    else ("degraded" if not unhealthy_providers else "unhealthy"),
                     "unhealthy_providers": unhealthy_providers,
+                    "degraded_providers": degraded_providers,
+                    "open_circuit_breakers": open_breakers,
+                    "rate_quota_exhausted": rate_exhausted,
+                    "emergency_lockout": emergency_lockout,
                 },
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }

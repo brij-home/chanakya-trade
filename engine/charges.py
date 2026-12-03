@@ -18,18 +18,23 @@ Statutory Rates (Effective 2024–2026 Finance Act / SEBI schedules; Apr 1, 2026
       • Equity Intraday : 0.025% on Sell turnover
       • Futures         : 0.05% on Sell turnover (0.02% prior to 2026-04-01)
       • Options         : 0.15% on Sell premium turnover & exercise intrinsic (0.1%/0.125% prior to 2026-04-01)
-  - Exchange Turnover Charges:
-      • NSE Cash        : 0.00297% (₹297 / crore)
-      • NSE Futures     : 0.00173% (₹173 / crore)
-      • NSE Options     : 0.03503% (on premium turnover)
-  - GST: 18% on (Brokerage + Exchange Turnover Charges)
+  - Exchange Turnover Charges (True-to-Label):
+      • NSE Cash        : 0.00297% (₹297 / crore) + NSE IPFT ₹10 / crore (0.0001%)
+      • NSE Futures     : 0.00173% (₹173 / crore) + NSE IPFT ₹10 / crore (0.0001%)
+      • NSE Options     : 0.03503% (on premium)   + NSE IPFT ₹50 / crore (0.0005%)
+      • BSE Cash        : 0.00375% (₹375 / crore)
+      • BSE Options     : 0.0325%  (on premium; no NSE IPFT)
+      • BSE Futures     : 0.0000%  (SENSEX / BANKEX / Equity Futures)
+  - GST: 18% on (Brokerage + Exchange Turnover Charges + SEBI Turnover Fee + NSE IPFT)
   - SEBI Turnover Fee : ₹10 / crore (0.0001%) on turnover
   - Stamp Duty (Buy side only):
       • Equity Delivery : 0.015% (₹1,500 / crore)
       • Equity Intraday : 0.003% (₹300 / crore)
       • Futures         : 0.002% (₹200 / crore)
       • Options         : 0.003% (₹300 / crore on premium)
-  - Brokerage: Default discount model (₹20 flat or 0.03%, ₹0 for delivery).
+  - Brokerage:
+      • Options         : Flat per executed order (FYERS Standard ₹20, FYERS Prime ₹15, Flattrade ₹0)
+      • Equity Intraday & Futures: min(0.03%, flat cap) or ₹0 for equity delivery / zero-brokerage plan.
 """
 
 from __future__ import annotations
@@ -57,15 +62,21 @@ class TransactionCostBreakdown:
     sebi_charges: Decimal
     total_charges: Decimal
     effective_pct: Decimal  # total charges as % of turnover
+    ipft_charges: Decimal = Decimal("0.00")
+    exchange: str = "NSE"
+    broker_plan: str = "STANDARD"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "segment": self.segment,
             "side": self.side,
+            "exchange": self.exchange,
+            "broker_plan": self.broker_plan,
             "notional_turnover": float(self.notional_turnover),
             "brokerage": float(self.brokerage),
             "stt": float(self.stt),
             "exchange_charges": float(self.exchange_charges),
+            "ipft_charges": float(self.ipft_charges),
             "gst": float(self.gst),
             "stamp_duty": float(self.stamp_duty),
             "sebi_charges": float(self.sebi_charges),
@@ -79,16 +90,41 @@ def _round_currency(val: Decimal | float) -> Decimal:
     return Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _resolve_flat_fee(
+    broker: str | None,
+    broker_plan: str | None,
+    broker_flat_fee: float | None,
+) -> tuple[Decimal, str]:
+    """Resolve flat per-order brokerage cap and normalized tariff label."""
+    b_u = (broker or "").upper().strip()
+    p_u = (broker_plan or "").upper().strip()
+    if b_u == "FLATTRADE":
+        return Decimal("0.00"), "FLATTRADE_ZERO"
+    if p_u == "PRIME":
+        fee = Decimal("15.00") if broker_flat_fee is None else Decimal(str(broker_flat_fee))
+        return fee, "PRIME"
+    if p_u == "STANDARD":
+        fee = Decimal("20.00") if broker_flat_fee is None else Decimal(str(broker_flat_fee))
+        return fee, "STANDARD"
+    if p_u:
+        raise ValueError(f"Unknown broker_plan {broker_plan!r}")
+    fee = Decimal("20.00") if broker_flat_fee is None else Decimal(str(broker_flat_fee))
+    return fee, ("ZERO_BROKERAGE" if fee == Decimal("0") else "STANDARD")
+
+
 def calculate_transaction_charges(
     price: float | Decimal,
     quantity: int,
     segment: SegmentType = "EQUITY_DELIVERY",
     side: OrderSide = "BUY",
-    brokerage_rate: float | None = None,  # None = use standard discount defaults
-    broker_flat_fee: float = 20.0,
+    brokerage_rate: float | None = None,  # None = use segment/broker tariff schedule
+    broker_flat_fee: float | None = None,
     trade_date=None,
     option_exercised: bool = False,
     intrinsic_value: float | None = None,
+    exchange: str = "NSE",
+    broker: str | None = None,
+    broker_plan: str | None = None,
 ) -> TransactionCostBreakdown:
     """
     Calculate full statutory Indian transaction costs for an order leg.
@@ -99,18 +135,34 @@ def calculate_transaction_charges(
         segment: EQUITY_DELIVERY, EQUITY_INTRADAY, FUTURES, or OPTIONS.
         side: BUY or SELL.
         brokerage_rate: Custom brokerage % (if variable).
-        broker_flat_fee: Flat max brokerage fee (default ₹20).
-
-    Returns:
-        TransactionCostBreakdown dataclass with all individual line items.
+        broker_flat_fee: Explicit flat brokerage fee override (defaults by broker_plan: ₹20 Standard / ₹15 Prime / ₹0 Flattrade).
+        exchange: NSE / NFO / BSE / BFO / MCX / CDS.
+        broker: Optional broker key (e.g. 'fyers', 'flattrade').
+        broker_plan: Optional account tariff ('STANDARD', 'PRIME').
     """
     from datetime import date, datetime
     from config.constants import IST
 
-    as_of = trade_date or datetime.now(IST).date()
-    if not isinstance(as_of, date) or isinstance(as_of, datetime):
-        raise ValueError("trade_date must be a calendar date")
+    if trade_date is None:
+        as_of = datetime.now(IST).date()
+    elif isinstance(trade_date, str):
+        raw_d = trade_date.strip()
+        if len(raw_d) != 10:
+            raise ValueError(f"Malformed trade_date {trade_date!r}; expected YYYY-MM-DD")
+        as_of = date.fromisoformat(raw_d)
+    elif isinstance(trade_date, date) and not isinstance(trade_date, datetime):
+        as_of = trade_date
+    else:
+        raise ValueError("trade_date must be a calendar date or YYYY-MM-DD string")
+
     revised = as_of >= date(2026, 4, 1)
+    exch_u = (exchange or "NSE").upper().strip()
+    if exch_u in ("NFO", "NSE_FO"):
+        exch_u = "NSE"
+    elif exch_u in ("BFO", "BSE_FO"):
+        exch_u = "BSE"
+
+    flat_fee_dec, resolved_plan = _resolve_flat_fee(broker, broker_plan, broker_flat_fee)
     p = Decimal(str(price))
     q = Decimal(str(abs(quantity)))
     turnover = p * q
@@ -128,19 +180,28 @@ def calculate_transaction_charges(
             sebi_charges=Decimal("0.00"),
             total_charges=Decimal("0.00"),
             effective_pct=Decimal("0.00"),
+            ipft_charges=Decimal("0.00"),
+            exchange=exch_u,
+            broker_plan=resolved_plan,
         )
 
     # 1. Brokerage calculation
     if segment == "EQUITY_DELIVERY":
-        # Zero brokerage for delivery or max ₹20 depending on broker plan
+        # Zero brokerage for delivery or explicit rate capped by flat fee
         if brokerage_rate is not None:
-            brokerage = min(turnover * Decimal(str(brokerage_rate)), Decimal(str(broker_flat_fee)))
+            brokerage = min(turnover * Decimal(str(brokerage_rate)), flat_fee_dec)
         else:
             brokerage = Decimal("0.00")
+    elif segment in ("OPTIONS", "OPT"):
+        # Options: Flat per executed order (FYERS Standard ₹20 / Prime ₹15 / Flattrade ₹0)
+        if brokerage_rate is not None:
+            brokerage = min(turnover * Decimal(str(brokerage_rate)), flat_fee_dec)
+        else:
+            brokerage = flat_fee_dec
     else:
-        # Intraday & F&O: 0.03% or flat ₹20 whichever is lower
+        # Intraday & Futures: 0.03% or flat cap whichever is lower
         rate = Decimal("0.0003") if brokerage_rate is None else Decimal(str(brokerage_rate))
-        brokerage = min(turnover * rate, Decimal(str(broker_flat_fee)))
+        brokerage = min(turnover * rate, flat_fee_dec)
 
     # 2. Securities Transaction Tax (STT / CTT)
     stt = Decimal("0.00")
@@ -152,7 +213,7 @@ def calculate_transaction_charges(
         if side == "SELL":
             stt = turnover * Decimal("0.00025")
     elif segment in ("FUTURES", "FUT"):
-        # 0.02% on Sell only
+        # 0.05% on Sell from 2026-04-01 (0.02% prior)
         if side == "SELL":
             stt = turnover * (Decimal("0.0005") if revised else Decimal("0.0002"))
     elif segment in ("OPTIONS", "OPT"):
@@ -174,13 +235,26 @@ def calculate_transaction_charges(
         # No STT on Currency Futures
         stt = Decimal("0.00")
 
-    # 3. Exchange Turnover Charges (NSE, MCX, CDS rates)
-    if segment in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "EQUITY"):
+    # 3. Exchange Turnover Charges & NSE IPFT (True-to-label NSE vs BSE rates)
+    ipft_charges = Decimal("0.00")
+    if exch_u == "BSE":
+        if segment in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "EQUITY"):
+            exchange_charges = turnover * Decimal("0.0000375")  # 0.00375%
+        elif segment in ("FUTURES", "FUT"):
+            exchange_charges = Decimal("0.00")
+        elif segment in ("OPTIONS", "OPT"):
+            exchange_charges = turnover * Decimal("0.000325")  # 0.0325% on premium
+        else:
+            exchange_charges = turnover * Decimal("0.0000375")
+    elif segment in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "EQUITY"):
         exchange_charges = turnover * Decimal("0.0000297")  # 0.00297%
+        ipft_charges = turnover * Decimal("0.000001")  # ₹10 / crore
     elif segment in ("FUTURES", "FUT"):
         exchange_charges = turnover * Decimal("0.0000173")  # 0.00173%
+        ipft_charges = turnover * Decimal("0.000001")  # ₹10 / crore
     elif segment in ("OPTIONS", "OPT"):
         exchange_charges = turnover * Decimal("0.0003503")  # 0.03503% on premium
+        ipft_charges = turnover * Decimal("0.000005")  # ₹50 / crore on premium
     elif segment == "COMMODITY":
         exchange_charges = turnover * Decimal("0.000021")  # MCX ~0.0021%
     elif segment == "CURRENCY":
@@ -188,10 +262,13 @@ def calculate_transaction_charges(
     else:
         exchange_charges = turnover * Decimal("0.0000297")
 
-    # 4. GST (18% on Brokerage + Exchange Charges)
-    gst = (brokerage + exchange_charges) * Decimal("0.18")
+    # 4. SEBI Turnover Charges (₹10 / crore = 0.0001%)
+    sebi_charges = turnover * Decimal("0.000001")
 
-    # 5. Stamp Duty (Buy side only)
+    # 5. GST (18% on Brokerage + Exchange Charges + SEBI Turnover Fee + NSE IPFT)
+    gst = (brokerage + exchange_charges + sebi_charges + ipft_charges) * Decimal("0.18")
+
+    # 6. Stamp Duty (Buy side only)
     stamp_duty = Decimal("0.00")
     if side == "BUY":
         if segment == "EQUITY_DELIVERY":
@@ -209,18 +286,24 @@ def calculate_transaction_charges(
         else:
             stamp_duty = turnover * Decimal("0.00003")
 
-    # 6. SEBI Turnover Charges (₹10 / crore = 0.0001%)
-    sebi_charges = turnover * Decimal("0.000001")
-
     # Quantize line items to ₹0.01
     b_rounded = _round_currency(brokerage)
     stt_rounded = _round_currency(stt)
     ex_rounded = _round_currency(exchange_charges)
+    ipft_rounded = _round_currency(ipft_charges)
     gst_rounded = _round_currency(gst)
     sd_rounded = _round_currency(stamp_duty)
     sebi_rounded = _round_currency(sebi_charges)
 
-    total = b_rounded + stt_rounded + ex_rounded + gst_rounded + sd_rounded + sebi_rounded
+    total = (
+        b_rounded
+        + stt_rounded
+        + ex_rounded
+        + ipft_rounded
+        + gst_rounded
+        + sd_rounded
+        + sebi_rounded
+    )
     effective_pct = (
         _round_currency((total / turnover) * Decimal("100"))
         if turnover > Decimal("0")
@@ -239,6 +322,9 @@ def calculate_transaction_charges(
         sebi_charges=sebi_rounded,
         total_charges=_round_currency(total),
         effective_pct=effective_pct,
+        ipft_charges=ipft_rounded,
+        exchange=exch_u,
+        broker_plan=resolved_plan,
     )
 
 
@@ -249,7 +335,10 @@ def calculate_roundtrip_charges(
     segment: SegmentType = "OPTIONS",
     entry_side: OrderSide = "BUY",
     trade_date=None,
-    broker_flat_fee: float = 20.0,
+    broker_flat_fee: float | None = None,
+    exchange: str = "NSE",
+    broker: str | None = None,
+    broker_plan: str | None = None,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """
     Calculate the total roundtrip transaction costs (entry leg + exit leg).
@@ -265,6 +354,9 @@ def calculate_roundtrip_charges(
         side=entry_side,
         trade_date=trade_date,
         broker_flat_fee=broker_flat_fee,
+        exchange=exchange,
+        broker=broker,
+        broker_plan=broker_plan,
     )
     exit_breakdown = calculate_transaction_charges(
         price=exit_price,
@@ -273,6 +365,9 @@ def calculate_roundtrip_charges(
         side=exit_side,
         trade_date=trade_date,
         broker_flat_fee=broker_flat_fee,
+        exchange=exchange,
+        broker=broker,
+        broker_plan=broker_plan,
     )
     total_cost = entry_breakdown.total_charges + exit_breakdown.total_charges
     return entry_breakdown.total_charges, exit_breakdown.total_charges, total_cost

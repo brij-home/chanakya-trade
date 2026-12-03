@@ -764,15 +764,29 @@ class SmartFunnel:
             return bundles
         try:
             from brokers.session import get_data_broker
+            from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
             from market.fyers_tbt_manager import fyers_tbt_manager
 
             brk = get_data_broker()
+            scr_snap = get_fyers_screener_focus_snapshot(include_eod=False)
         except Exception:
             brk = None
+            scr_snap = None
             fyers_tbt_manager = None  # type: ignore[assignment]
 
         for rep in candidates:
             bundle: dict[str, Any] = {}
+            if scr_snap is not None and rep.symbol.upper() in scr_snap.candidates:
+                cand_scr = scr_snap.candidates[rep.symbol.upper()]
+                bundle["screener_v3"] = {
+                    "score": cand_scr.score,
+                    "direction": cand_scr.direction,
+                    "matched_screens": list(cand_scr.matched_screens),
+                    "fut_oi_bias": cand_scr.fut_oi_bias,
+                    "fut_oi_chg_pct": cand_scr.fut_oi_chg_pct,
+                    "chg_5m_pct": cand_scr.chg_5m_pct,
+                    "turnover_cr": cand_scr.turnover_cr,
+                }
             try:
                 if brk and hasattr(brk, "get_futures_chain"):
                     fc = brk.get_futures_chain(rep.symbol)
@@ -1010,7 +1024,26 @@ class SmartFunnel:
                     elapsed_sec=0.0,
                 )
 
-            if clean_str in WATCHLIST_PRESETS:
+            if clean_str in ("fno_focus", "smart_fno_leaders", "screener_focus", "screener"):
+                try:
+                    from market.fyers_screener_funnel import get_fyers_focus_targets
+
+                    focus_syms = list(
+                        dict.fromkeys(
+                            get_fyers_focus_targets("intraday_movers", top_n=25)
+                            + get_fyers_focus_targets("derivatives_oi_leaders", top_n=10)
+                        )
+                    )[:30]
+                    if focus_syms:
+                        from_preset = True
+                        sym_list = focus_syms
+                    else:
+                        clean_str = "fno_universe"
+                except Exception:
+                    clean_str = "fno_universe"
+            if clean_str in ("fno_focus", "smart_fno_leaders", "screener_focus", "screener"):
+                pass
+            elif clean_str in WATCHLIST_PRESETS:
                 from_preset = True
                 sym_list = list(WATCHLIST_PRESETS[clean_str])
             elif clean_str in ("nifty", "nifty_50", "nifty50"):
@@ -1121,7 +1154,21 @@ class SmartFunnel:
                         verbose=False,
                         risk_debate=False,
                     )
-                    synthesis_text = analyzer.analyze(sym, exchange, skip_debate=True)
+                    bundle_ctx = None
+                    try:
+                        bundle_ctx = next(
+                            (
+                                r.metrics.get("prime_context")
+                                for r in target_candidates
+                                if r.symbol == sym and isinstance(getattr(r, "metrics", None), dict)
+                            ),
+                            None,
+                        )
+                    except Exception:
+                        bundle_ctx = None
+                    synthesis_text = analyzer.analyze(
+                        sym, exchange, skip_debate=True, prime_context=bundle_ctx
+                    )
                     return self._parse_synthesis_output(sym, synthesis_text)
                 except Exception as e:
                     if self.verbose:

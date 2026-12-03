@@ -365,13 +365,35 @@ def detect_gamma_blast(
             max_pe_oi_chg = int(getattr(p_obj, "oi_change", 0) or 0)
 
     # ── Analyze CALL Gamma Blast (Bullish Upside Explosion) ───
-    # Prioritize liquid ATM / Near-ATM strikes: Sort by distance to spot, then by turnover volume
-    ce_contracts.sort(
-        key=lambda c_cand: (
-            abs(float(getattr(c_cand, "strike", 0.0) or 0.0) - spot),
-            -int(getattr(c_cand, "volume", 0) or 0),
+    # Prioritize liquid weekly [0.50, 0.65] Delta / tight-spread strikes for indices
+    if is_index:
+        from engine.detectors.index_directional_core import score_index_option_contract_quality
+        from market.fyers_screener_funnel import get_cached_screener_symbol_context
+
+        _gb_hot_ce = {
+            str(h or "").upper().split(":")[-1]
+            for h in (get_cached_screener_symbol_context(clean_sym).get("hot_contracts") or [])
+        }
+        ce_contracts.sort(
+            key=lambda c_cand: (
+                score_index_option_contract_quality(
+                    c_cand, spot=spot, clean_sym=clean_sym, now_dt=now_dt
+                )
+                + (
+                    10.0
+                    if str(getattr(c_cand, "symbol", "") or "").upper().split(":")[-1] in _gb_hot_ce
+                    else 0.0
+                )
+            ),
+            reverse=True,
         )
-    )
+    else:
+        ce_contracts.sort(
+            key=lambda c_cand: (
+                abs(float(getattr(c_cand, "strike", 0.0) or 0.0) - spot),
+                -int(getattr(c_cand, "volume", 0) or 0),
+            )
+        )
     for c in ce_contracts:
         strike = getattr(c, "strike", 0.0)
         strike_diff_pct = ((strike - spot) / spot) * 100.0
@@ -885,12 +907,31 @@ def detect_gamma_blast(
                 tp_dict = None
                 opt_plan = None
                 mkt_status = {"status": "SESSION_CLOSED", "label": "🌙 SESSION CLOSED"}
-                target_premium = round(opt_ltp * 1.25, 1)
-                t2_premium = round(opt_ltp * 1.45, 1)
-                t3_premium = round(opt_ltp * 1.75, 1)
-                sl_premium = round(max(0.05, opt_ltp * 0.72), 1)
-                rr_str = "1:1.7"
-                t1_pct_str = "+25%"
+                from engine.detectors.index_option_common import (
+                    calibrate_index_option_risk_and_targets,
+                )
+
+                _gb_cal_ce = calibrate_index_option_risk_and_targets(
+                    clean_sym=underlying,
+                    opt_ltp=opt_ltp,
+                    sl_premium=round(max(0.05, opt_ltp * 0.85), 1),
+                    t0_5_premium=round(opt_ltp * 1.18, 1),
+                    t1_premium=round(opt_ltp * 1.32, 1),
+                    t2_premium=round(opt_ltp * 1.55, 1),
+                    t3_premium=round(opt_ltp * 1.85, 1),
+                    opt_delta=0.50,
+                    vix_val=None,
+                    atr_5m=0.0,
+                    lot_sz=lot_sz,
+                    exchange=opt_exchange,
+                )
+                sl_premium = _gb_cal_ce["sl_premium"]
+                target_premium = _gb_cal_ce["t1_premium"]
+                t2_premium = _gb_cal_ce["t2_premium"]
+                t3_premium = _gb_cal_ce["t3_premium"]
+                rr_str = _gb_cal_ce["rr_str"]
+                _pct_t1 = round(((target_premium - opt_ltp) / max(0.1, opt_ltp)) * 100)
+                t1_pct_str = f"+{_pct_t1}%"
                 confidence = (
                     confidence if ("confidence" in locals() and confidence is not None) else 70
                 )
@@ -997,6 +1038,67 @@ def detect_gamma_blast(
                 if tp and getattr(tp, "invalidation_stop", None)
                 else round(spot - dyn_spot_risk, 1)
             )
+            from engine.detectors.index_directional_core import (
+                build_delta_translated_spot_trigger,
+                refine_index_fractal_entry,
+            )
+
+            _gb_ce_delta = abs(float(getattr(c, "delta", 0.0) or 0.50)) or 0.50
+            _gb_ce_gamma = float(getattr(c, "gamma", 0.0) or 0.0)
+            _gb_ce_ask = float(getattr(c, "best_ask", 0.0) or getattr(c, "ask", 0.0) or 0.0)
+            _fractal_gb_ce = refine_index_fractal_entry(
+                clean_sym=clean_sym,
+                direction="BULLISH",
+                spot=spot,
+                underlying_spot_sl=structural_spot_sl_ce,
+                htf_target=day_high if (day_high and day_high > spot) else prev_day_high,
+                dynamic_spot_sl_floor=dyn_spot_risk * 0.75,
+                opt_ltp=opt_ltp,
+                eff_delta=_gb_ce_delta,
+                opt_gamma=_gb_ce_gamma,
+                logger=logger,
+            )
+            if _fractal_gb_ce.get("refined_spot_sl", 0.0) > 0:
+                structural_spot_sl_ce = _fractal_gb_ce["refined_spot_sl"]
+            eff_entry_type_gb_ce = "MOMENTUM_BREAKOUT"
+            eff_ttl_gb_ce = 0
+            eff_trigger_gb_ce = (
+                round(_gb_ce_ask, 1)
+                if (_gb_ce_ask > 0 and opt_ltp > 0 and _gb_ce_ask <= opt_ltp * 1.03)
+                else (opt_ltp if (opt_ltp and opt_ltp > 0) else strike)
+            )
+            if (
+                is_index
+                and stage == "IGNITED"
+                and _fractal_gb_ce.get("pullback_recommended")
+                and float(_fractal_gb_ce.get("extension_atr") or 0.0) > 0.65
+                and float(_fractal_gb_ce.get("limit_opt_entry") or 0.0)
+                > (float(sl_premium or 0.0) + max(3.0, (opt_ltp or 0.0) * 0.05))
+            ):
+                _pb_gb_ce = round(float(_fractal_gb_ce["limit_opt_entry"]), 1)
+                _pb_risk_gb_ce = max(3.0, round(_pb_gb_ce - float(sl_premium or 0.0), 1))
+                target_premium = round(_pb_gb_ce + (_pb_risk_gb_ce * 2.0), 1)
+                t2_premium = round(_pb_gb_ce + (_pb_risk_gb_ce * 3.5), 1)
+                t3_premium = round(_pb_gb_ce + (_pb_risk_gb_ce * 5.5), 1)
+                stage = "PRIMED"
+                eff_entry_type_gb_ce = "LIMIT_ON_PULLBACK"
+                eff_trigger_gb_ce = _pb_gb_ce
+                eff_ttl_gb_ce = 900
+                net_rr_ce = f"1:{round(max(0.1, (target_premium - _pb_gb_ce) - friction_pts_ce) / max(0.1, _pb_risk_gb_ce + friction_pts_ce), 2)}"
+                max_loss_ce_inr = round(_pb_risk_gb_ce * lot_sz, 0)
+            elif is_index and stage == "EARLY_WARNING" and opt_ltp and opt_ltp > 0:
+                _pivot_gb_ce = float(day_high or effective_vwap or 0.0)
+                _trig_gb_ce, _, _ = build_delta_translated_spot_trigger(
+                    spot=spot,
+                    spot_pivot=_pivot_gb_ce,
+                    direction="BULLISH",
+                    opt_ltp=opt_ltp,
+                    ask=_gb_ce_ask,
+                    eff_delta=_gb_ce_delta,
+                    opt_gamma=_gb_ce_gamma,
+                )
+                if _trig_gb_ce > 0:
+                    eff_trigger_gb_ce = _trig_gb_ce
             opt_risk_ce = (
                 abs(float(opt_ltp) - float(sl_premium)) if (opt_ltp and sl_premium) else 0.0
             )
@@ -1021,7 +1123,9 @@ def detect_gamma_blast(
                     headline=headline,
                     summary=f"{summary} | OTE Entry: {entry_range_ce} | No Chase > ₹{no_chase_ce}{high_vix_tag}",
                     ltp=opt_ltp or spot,
-                    trigger_level=opt_ltp if (opt_ltp and opt_ltp > 0) else strike,
+                    trigger_level=eff_trigger_gb_ce,
+                    entry_type=eff_entry_type_gb_ce,
+                    ttl_seconds=eff_ttl_gb_ce,
                     target_level=target_premium,
                     stop_loss=sl_premium,
                     tactical_sl=sl_premium,
@@ -1074,6 +1178,10 @@ def detect_gamma_blast(
                         "runner_ltp": runner_strike_info["ltp"] if runner_strike_info else None,
                         "runner_strike_info": runner_strike_info,
                         "pdl_sweep": _pdl_sweep_active,
+                        "fractal_blueprint": _fractal_gb_ce.get("fractal_blueprint"),
+                        "fractal_entry_type": _fractal_gb_ce.get("entry_type"),
+                        "has_micro_sweep": _fractal_gb_ce.get("has_micro_sweep"),
+                        "has_micro_choch": _fractal_gb_ce.get("has_micro_choch"),
                         "day_low": day_low,
                         "day_high": day_high,
                         "prev_day_low": prev_day_low,
@@ -1209,13 +1317,35 @@ def detect_gamma_blast(
             )
 
     # ── Analyze PUT Gamma Blast (Bearish Downside Panic) ───────
-    # Prioritize liquid ATM / Near-ATM strikes: Sort by distance to spot, then by turnover volume
-    pe_contracts.sort(
-        key=lambda c_cand: (
-            abs(float(getattr(c_cand, "strike", 0.0) or 0.0) - spot),
-            -int(getattr(c_cand, "volume", 0) or 0),
+    # Prioritize liquid weekly [0.50, 0.65] Delta / tight-spread strikes for indices
+    if is_index:
+        from engine.detectors.index_directional_core import score_index_option_contract_quality
+        from market.fyers_screener_funnel import get_cached_screener_symbol_context
+
+        _gb_hot_pe = {
+            str(h or "").upper().split(":")[-1]
+            for h in (get_cached_screener_symbol_context(clean_sym).get("hot_contracts") or [])
+        }
+        pe_contracts.sort(
+            key=lambda c_cand: (
+                score_index_option_contract_quality(
+                    c_cand, spot=spot, clean_sym=clean_sym, now_dt=now_dt
+                )
+                + (
+                    10.0
+                    if str(getattr(c_cand, "symbol", "") or "").upper().split(":")[-1] in _gb_hot_pe
+                    else 0.0
+                )
+            ),
+            reverse=True,
         )
-    )
+    else:
+        pe_contracts.sort(
+            key=lambda c_cand: (
+                abs(float(getattr(c_cand, "strike", 0.0) or 0.0) - spot),
+                -int(getattr(c_cand, "volume", 0) or 0),
+            )
+        )
     for c in pe_contracts:
         strike = getattr(c, "strike", 0.0)
         strike_diff_pct = ((strike - spot) / spot) * 100.0
@@ -1733,12 +1863,31 @@ def detect_gamma_blast(
                 tp_dict = None
                 opt_plan = None
                 mkt_status = {"status": "SESSION_CLOSED", "label": "🌙 SESSION CLOSED"}
-                target_premium = round(opt_ltp * 1.25, 1)
-                t2_premium = round(opt_ltp * 1.45, 1)
-                t3_premium = round(opt_ltp * 1.75, 1)
-                sl_premium = round(max(0.05, opt_ltp * 0.72), 1)
-                rr_str = "1:1.7"
-                t1_pct_str = "+25%"
+                from engine.detectors.index_option_common import (
+                    calibrate_index_option_risk_and_targets,
+                )
+
+                _gb_cal_ce = calibrate_index_option_risk_and_targets(
+                    clean_sym=underlying,
+                    opt_ltp=opt_ltp,
+                    sl_premium=round(max(0.05, opt_ltp * 0.85), 1),
+                    t0_5_premium=round(opt_ltp * 1.18, 1),
+                    t1_premium=round(opt_ltp * 1.32, 1),
+                    t2_premium=round(opt_ltp * 1.55, 1),
+                    t3_premium=round(opt_ltp * 1.85, 1),
+                    opt_delta=0.50,
+                    vix_val=None,
+                    atr_5m=0.0,
+                    lot_sz=lot_sz,
+                    exchange=opt_exchange,
+                )
+                sl_premium = _gb_cal_ce["sl_premium"]
+                target_premium = _gb_cal_ce["t1_premium"]
+                t2_premium = _gb_cal_ce["t2_premium"]
+                t3_premium = _gb_cal_ce["t3_premium"]
+                rr_str = _gb_cal_ce["rr_str"]
+                _pct_t1 = round(((target_premium - opt_ltp) / max(0.1, opt_ltp)) * 100)
+                t1_pct_str = f"+{_pct_t1}%"
                 confidence = (
                     confidence if ("confidence" in locals() and confidence is not None) else 70
                 )
@@ -1847,6 +1996,67 @@ def detect_gamma_blast(
                 if tp and getattr(tp, "invalidation_stop", None)
                 else round(spot + dyn_spot_risk, 1)
             )
+            from engine.detectors.index_directional_core import (
+                build_delta_translated_spot_trigger,
+                refine_index_fractal_entry,
+            )
+
+            _gb_pe_delta = abs(float(getattr(c, "delta", 0.0) or 0.50)) or 0.50
+            _gb_pe_gamma = float(getattr(c, "gamma", 0.0) or 0.0)
+            _gb_pe_ask = float(getattr(c, "best_ask", 0.0) or getattr(c, "ask", 0.0) or 0.0)
+            _fractal_gb_pe = refine_index_fractal_entry(
+                clean_sym=clean_sym,
+                direction="BEARISH",
+                spot=spot,
+                underlying_spot_sl=structural_spot_sl_pe,
+                htf_target=day_low if (day_low and day_low < spot) else prev_day_low,
+                dynamic_spot_sl_floor=dyn_spot_risk * 0.75,
+                opt_ltp=opt_ltp,
+                eff_delta=_gb_pe_delta,
+                opt_gamma=_gb_pe_gamma,
+                logger=logger,
+            )
+            if _fractal_gb_pe.get("refined_spot_sl", 0.0) > 0:
+                structural_spot_sl_pe = _fractal_gb_pe["refined_spot_sl"]
+            eff_entry_type_gb_pe = "MOMENTUM_BREAKDOWN"
+            eff_ttl_gb_pe = 0
+            eff_trigger_gb_pe = (
+                round(_gb_pe_ask, 1)
+                if (_gb_pe_ask > 0 and opt_ltp > 0 and _gb_pe_ask <= opt_ltp * 1.03)
+                else (opt_ltp if (opt_ltp and opt_ltp > 0) else strike)
+            )
+            if (
+                is_index
+                and stage == "IGNITED"
+                and _fractal_gb_pe.get("pullback_recommended")
+                and float(_fractal_gb_pe.get("extension_atr") or 0.0) > 0.65
+                and float(_fractal_gb_pe.get("limit_opt_entry") or 0.0)
+                > (float(sl_premium or 0.0) + max(3.0, (opt_ltp or 0.0) * 0.05))
+            ):
+                _pb_gb_pe = round(float(_fractal_gb_pe["limit_opt_entry"]), 1)
+                _pb_risk_gb_pe = max(3.0, round(_pb_gb_pe - float(sl_premium or 0.0), 1))
+                target_premium = round(_pb_gb_pe + (_pb_risk_gb_pe * 2.0), 1)
+                t2_premium = round(_pb_gb_pe + (_pb_risk_gb_pe * 3.5), 1)
+                t3_premium = round(_pb_gb_pe + (_pb_risk_gb_pe * 5.5), 1)
+                stage = "PRIMED"
+                eff_entry_type_gb_pe = "LIMIT_ON_PULLBACK"
+                eff_trigger_gb_pe = _pb_gb_pe
+                eff_ttl_gb_pe = 900
+                net_rr_pe = f"1:{round(max(0.1, (target_premium - _pb_gb_pe) - friction_pts_pe) / max(0.1, _pb_risk_gb_pe + friction_pts_pe), 2)}"
+                max_loss_pe_inr = round(_pb_risk_gb_pe * lot_sz, 0)
+            elif is_index and stage == "EARLY_WARNING" and opt_ltp and opt_ltp > 0:
+                _pivot_gb_pe = float(day_low or effective_vwap or 0.0)
+                _trig_gb_pe, _, _ = build_delta_translated_spot_trigger(
+                    spot=spot,
+                    spot_pivot=_pivot_gb_pe,
+                    direction="BEARISH",
+                    opt_ltp=opt_ltp,
+                    ask=_gb_pe_ask,
+                    eff_delta=_gb_pe_delta,
+                    opt_gamma=_gb_pe_gamma,
+                )
+                if _trig_gb_pe > 0:
+                    eff_trigger_gb_pe = _trig_gb_pe
             opt_risk_pe = (
                 abs(float(opt_ltp) - float(sl_premium)) if (opt_ltp and sl_premium) else 0.0
             )
@@ -1871,7 +2081,9 @@ def detect_gamma_blast(
                     headline=headline,
                     summary=f"{summary} | OTE Entry: {entry_range_pe} | No Chase > ₹{no_chase_pe}{high_vix_tag}",
                     ltp=opt_ltp or spot,
-                    trigger_level=opt_ltp if (opt_ltp and opt_ltp > 0) else strike,
+                    trigger_level=eff_trigger_gb_pe,
+                    entry_type=eff_entry_type_gb_pe,
+                    ttl_seconds=eff_ttl_gb_pe,
                     target_level=target_premium,
                     stop_loss=sl_premium,
                     tactical_sl=sl_premium,
@@ -1925,6 +2137,10 @@ def detect_gamma_blast(
                         "runner_strike_info": runner_strike_info,
                         "pdh_sweep": _pdh_sweep_active,
                         "pdl_sweep": _pdl_sweep_active,
+                        "fractal_blueprint": _fractal_gb_pe.get("fractal_blueprint"),
+                        "fractal_entry_type": _fractal_gb_pe.get("entry_type"),
+                        "has_micro_sweep": _fractal_gb_pe.get("has_micro_sweep"),
+                        "has_micro_choch": _fractal_gb_pe.get("has_micro_choch"),
                         "day_high": day_high,
                         "day_low": day_low,
                         "prev_day_low": prev_day_low,

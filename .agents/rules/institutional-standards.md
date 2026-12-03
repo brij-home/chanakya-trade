@@ -7,7 +7,7 @@
 ## 1. Zero AI Hallucinations & Deterministic Grounding
 - **Grounded Facts Only**: Every signal, conviction score, price level, target, and recommendation MUST be derived from real-time broker feeds, historical OHLCV data, or verified quantitative models (SMC, Minervini, VPA, Beneish, Altman, RRG).
 - **Zero Fabrications**: Never fabricate or guess order IDs, fill prices, P&L amounts, execution confirmations, or forensic results.
-- **Deterministic Quant Fallbacks**: All LLM interactions must be defensive with 18s timeouts. If an LLM is throttled or fails, the system MUST seamlessly fall back to pure quantitative analysis (VIX + FII/DII + Minervini + SMC). Never output raw error messages, blank cards, or hallucinated numbers.
+- **Deterministic Quant Fallbacks (Fail-Closed on Missing Feeds)**: All LLM interactions must be defensive with 18s timeouts. If an LLM is throttled or fails, fall back strictly to pure quantitative analysis (`Minervini + SMC + FII/DII`) only while underlying live feeds are verified; if live India VIX (`<=30s LIVE`) or spot/chain feeds are absent or stale, fail closed with explicit `UNAVAILABLE` / `DEGRADED` status — NEVER substitute synthetic defaults (`13.5`, `14.5`, `price * 1.15`) or fabricated numbers.
 - **Honest Feed State**: If market data is unreachable or disconnected, explicitly return `UNAVAILABLE` or `DEGRADED`. Never invent synthetic dummy prices to conceal disconnected infrastructure.
 
 ---
@@ -63,7 +63,7 @@
 - **Rich Micro-Interactions**:
   - Smooth transitions (`transition: transform 0.15s ease, opacity 0.2s`).
   - Glassmorphism overlays (`backdrop-filter: blur(12px); background: rgba(0,0,0,0.45)`).
-  - 1-Click frictionless execution: all action buttons must immediately dispatch orders or ticket drafts (`autoSubmit: true`), never leaving the user stranded.
+  - Frictionless Ticket Drafting (Fail-Closed Execution Boundary): action buttons pre-fill structured order ticket drafts (`OrderDraft`) cleanly, never leaving the user stranded — while NEVER bypassing the server-side `PREVIEW -> preview_hash -> CONFIRMED -> SUBMITTING` state machine (`engine/order_lifecycle.py`) or live `ALLOW_LIVE_TRADING=1` + `LIVE_EXECUTION_QUALIFIED=1` qualification gates (see `docs/SAFETY_CONTRACTS.md`).
 - **Zero Placeholders**: Never render broken, blank, or generic toy mockups. Every card, table, and modal must be production-grade.
 
 ---
@@ -151,7 +151,20 @@
 
 ## 16. Temporal Anchoring & Knowledge Currency Standard
 
-- **Explicit Temporal Anchoring**: All analytical reasoning, quant strategy evaluations, macro commentaries, and backtest evaluations MUST be explicitly anchored to the current calendar date (`datetime.now(IST)` / current session, e.g. `2026-11-25`).
+- **Explicit Temporal Anchoring**: All analytical reasoning, quant strategy evaluations, macro commentaries, and backtest evaluations MUST be explicitly anchored to the current calendar date (`datetime.now(IST)` / current session, e.g. `2026-12-02`, noting Dec 7, 2026 CAS 2.0 rollout).
 - **Zero Stale Regulatory / Structural Assumptions**: Never rely on stale pre-trained LLM memory for Indian market regulatory parameters (e.g. lot sizes, Dec 7 CAS & derivative close split, Sensex Jan 25, 2027 `20→25` lot transition, Apr 2026 STT rates, FutEq MWPL). Always resolve them from `market.rule_schedule`, `market.instruments`, `market.symbol_master`, `engine.charges`, or verify via live web search (`search_web`).
 - **Data Provenance Currency**: All market quotes, fundamentals, and forensic scores must carry verifiable timestamped provenance (`REAL/LIVE`, `OFF-MARKET/EOD as of YYYY-MM-DD`). If data is older than the staleness threshold, mark it explicitly as `DEGRADED` rather than presenting stale numbers as current.
+
+## 17. No-FOMO, Pre-Edit Signature & Boundary Honesty Invariants
+
+- **Strict No-FOMO Execution & Signal Discipline**:
+  - Reject chasing extended breakouts (`no_chase_boundary` bound immutably to `preview_hash`, side-aware ask validation on bought options) and enforce `CAS_FROZEN` constituent freezing across the Closing Auction Window (`15:30–15:45 IST` per `market.rule_schedule`).
+  - `NO_TRADE`, `HOLD`, `BLOCKED`, and `UNAVAILABLE` are authoritative risk-preserving outputs. Never widen stops, suppress `event_risk_shield` vetoes, or hallucinate IV Rank / RVOL / VIX merely to force an entry.
+- **Pre-Edit Signature & Lockstep Schema Verification**:
+  - Always inspect target function, dataclass, and Pydantic model signatures before writing callers, tests, or wrappers (`Quote`, `rule_schedule`, `execute_order_intent`, broker clients).
+  - Keep OpenClaw manifests (`web/openclaw.py`), FastAPI endpoints, and MCP definitions (`web/mcp.py`) in 100% schema and route parity.
+- **Boundary Exception Honesty (Zero Silent `pass`, Zero Unhandled 500s)**:
+  - External I/O, broker auth (`BrokerAuthError`), RSS/CSV feeds, and parser boundaries MUST catch explicit exceptions, log structured warnings, and degrade cleanly to `UNAVAILABLE` or `DEGRADED` payloads with provenance metadata — never `except Exception: pass`.
+- **Single-Definition Utility Hygiene**:
+  - Never create duplicate local `IST` timezones, `.trading_platform` `Path.home()` builders, regex symbol strippers, or static session clocks; import strictly from `config.constants`, `config.paths`, `market.instruments.canonical_symbol`, and `market.rule_schedule`.
 

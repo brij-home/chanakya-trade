@@ -74,8 +74,8 @@ def test_pretrade_records_structured_exception_telemetry():
     before = get_pretrade_exception_telemetry().get("fno_ban_period", 0)
     with patch("market.fno_ban.evaluate_mwpl_risk_tier", side_effect=RuntimeError("mwpl down")):
         res = _gate_fno_ban_period("SAIL", "OPT", side="BUY")
-    assert res.passed is True
-    assert "mwpl down" in (res.details or {}).get("degraded_warning", "")
+    assert res.passed is False
+    assert "mwpl down" in (res.details or {}).get("degraded_error", "")
     after = get_pretrade_exception_telemetry().get("fno_ban_period", 0)
     assert after == before + 1
 

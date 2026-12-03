@@ -48,6 +48,24 @@ _FUNDS_CACHE_LOCK = threading.Lock()
 _FUNDS_CACHE_TTL = 5.0  # 5-second TTL window
 
 
+def _resolve_broker_account_id(broker: Any) -> Optional[str]:
+    """Resolve authenticated account/client identifier from broker adapter or profile."""
+    if broker is None:
+        return None
+    acc = (
+        getattr(broker, "account_id", None)
+        or getattr(broker, "client_id", None)
+        or getattr(broker, "user_id", None)
+    )
+    if not acc and hasattr(broker, "get_profile"):
+        try:
+            prof = broker.get_profile()
+            acc = getattr(prof, "client_id", None) or getattr(prof, "account_id", None)
+        except Exception:
+            acc = None
+    return str(acc).strip() if acc else None
+
+
 def get_cached_broker_funds(broker: Any, max_age: float = 5.0) -> Any:
     """
     Sub-millisecond in-memory cache for broker available funds.
@@ -176,6 +194,9 @@ class OrderIntent:
     parent_order_id: Optional[str] = None
     slice_index: Optional[int] = None
     total_slices: Optional[int] = None
+    episode_id: Optional[str] = None
+    decision_version: int = 1
+    rejection_code: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -256,12 +277,62 @@ def _init_orders_db():
             conn.execute(
                 "ALTER TABLE orders_ledger ADD COLUMN protected_quantity INTEGER NOT NULL DEFAULT 0"
             )
+        if "episode_id" not in existing_cols:
+            conn.execute("ALTER TABLE orders_ledger ADD COLUMN episode_id TEXT")
+        if "decision_version" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE orders_ledger ADD COLUMN decision_version INTEGER NOT NULL DEFAULT 1"
+            )
+        if "rejection_code" not in existing_cols:
+            conn.execute("ALTER TABLE orders_ledger ADD COLUMN rejection_code TEXT")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS account_risk_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                reserved_quantity INTEGER NOT NULL,
+                reserved_cash REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                episode_id TEXT,
+                order_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_risk_res_acc_sym ON account_risk_reservations(account_id, symbol, status)"
+        )
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idemp ON orders_ledger(idempotency_key)"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders_ledger(status)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_orders_parent ON orders_ledger(parent_order_id)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS multi_leg_spreads (
+                spread_id TEXT PRIMARY KEY,
+                strategy_name TEXT NOT NULL,
+                underlying TEXT NOT NULL,
+                product TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                account_id TEXT,
+                status TEXT NOT NULL,
+                net_fill_price REAL NOT NULL DEFAULT 0.0,
+                unwind_performed INTEGER NOT NULL DEFAULT 0,
+                legs_json TEXT NOT NULL,
+                rejection_reason TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_spreads_status ON multi_leg_spreads(status, updated_at)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_orders_account_status ON orders_ledger(account_id, status)"
@@ -459,6 +530,45 @@ def _validate_preview_inputs(
         raise ValueError(f"Unsupported product: {product!r}")
 
 
+def _compute_order_preview_hash(
+    *,
+    exchange: str,
+    symbol: str,
+    segment: str,
+    side: str,
+    quantity: int,
+    price: float,
+    order_type: str,
+    product: str,
+    mode: str,
+    account_id: str,
+    trigger_price: Optional[float] = None,
+    stop_loss: Optional[float] = None,
+    target: Optional[float] = None,
+    no_chase_boundary: Optional[float] = None,
+    episode_id: Optional[str] = None,
+    decision_version: int = 1,
+    auto_gtt_oco: bool = True,
+) -> str:
+    """Single canonical preview-hash builder shared across preview and execution."""
+    canonical_str = (
+        f"{exchange}:{symbol.upper()}:{segment}:{side}:"
+        f"{quantity}:{float(price):.4f}:{order_type}:{product}:{mode}:{account_id}"
+        + (f":trig_{float(trigger_price):.4f}" if trigger_price is not None else "")
+        + (f":sl_{float(stop_loss):.4f}" if stop_loss is not None else "")
+        + (f":tgt_{float(target):.4f}" if target is not None else "")
+        + (
+            f":nc_{float(no_chase_boundary):.4f}"
+            if no_chase_boundary is not None and float(no_chase_boundary) > 0
+            else ""
+        )
+        + (f":ep_{episode_id}" if episode_id else "")
+        + (f":dv_{int(decision_version)}" if episode_id or int(decision_version or 1) != 1 else "")
+        + f":gtt_{int(bool(auto_gtt_oco))}"
+    )
+    return hashlib.sha256(canonical_str.encode()).hexdigest()
+
+
 def _intent_from_ledger_row(row: sqlite3.Row | dict[str, Any], expected_hash: str) -> OrderIntent:
     """Return a typed intent while refusing legacy or mismatched idempotency records."""
     d = dict(row)
@@ -499,7 +609,223 @@ def _intent_from_ledger_row(row: sqlite3.Row | dict[str, Any], expected_hash: st
         parent_order_id=d.get("parent_order_id"),
         slice_index=d.get("slice_index"),
         total_slices=d.get("total_slices"),
+        episode_id=d.get("episode_id"),
+        decision_version=int(d.get("decision_version") or 1),
+        rejection_code=d.get("rejection_code"),
     )
+
+
+def get_account_commitment_summary(
+    account_id: str,
+    symbol: str,
+    *,
+    lot_size: int = 1,
+) -> dict[str, Any]:
+    """Summarize reconciled position H and unresolved/reserved order exposure P for an account+symbol.
+
+    Uses serialized SQLite state (`execution_fills` + `orders_ledger` + `account_risk_reservations`).
+    Returns explicit counts (`H_units`, `P_buy_units`, `P_sell_units`, `H_lots`, `P_buy_lots`, `P_sell_lots`,
+    `unknown_freeze_orders`, `status`) so concurrent/cross-plan sizing never double-commits capacity or oversells exits.
+    """
+    _init_orders_db()
+    clean_acc = str(account_id or "").strip()
+    clean_sym = str(symbol or "").upper().strip()
+    eff_lot = max(1, int(lot_size or 1))
+
+    with _get_orders_db() as conn:
+        fill_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(CASE WHEN UPPER(side)='BUY' THEN quantity ELSE -quantity END), 0)
+            FROM execution_fills
+            WHERE account_id = ? AND UPPER(symbol) = ?
+            """,
+            (clean_acc, clean_sym),
+        ).fetchone()
+        h_units = int(fill_row[0] or 0) if fill_row else 0
+
+        ord_rows = conn.execute(
+            """
+            SELECT order_id, side, quantity, COALESCE(filled_quantity, 0) AS filled_qty, status
+            FROM orders_ledger
+            WHERE account_id = ? AND UPPER(symbol) = ?
+              AND status IN ('CONFIRMED', 'SUBMITTING', 'OPEN', 'PARTIALLY_FILLED', 'UNKNOWN_FREEZE')
+            """,
+            (clean_acc, clean_sym),
+        ).fetchall()
+
+        res_rows = conn.execute(
+            """
+            SELECT reservation_id, side, reserved_quantity, reserved_cash, order_id
+            FROM account_risk_reservations
+            WHERE account_id = ? AND UPPER(symbol) = ? AND status = 'ACTIVE'
+            """,
+            (clean_acc, clean_sym),
+        ).fetchall()
+
+    p_buy_units = 0
+    p_sell_units = 0
+    unknown_freeze_count = 0
+    tracked_order_ids = set()
+    for row in ord_rows:
+        tracked_order_ids.add(str(row[0]))
+        side_u = str(row[1] or "").upper()
+        rem = max(0, int(row[2] or 0) - int(row[3] or 0))
+        if str(row[4] or "") == "UNKNOWN_FREEZE":
+            unknown_freeze_count += 1
+            rem = max(rem, int(row[2] or 0))
+        if side_u == "BUY":
+            p_buy_units += rem
+        elif side_u == "SELL":
+            p_sell_units += rem
+
+    reserved_cash_total = 0.0
+    for rrow in res_rows:
+        reserved_cash_total += float(rrow[3] or 0.0)
+        if rrow[4] and str(rrow[4]) in tracked_order_ids:
+            continue  # Already counted via active orders_ledger row
+        side_u = str(rrow[1] or "").upper()
+        r_qty = max(0, int(rrow[2] or 0))
+        if side_u == "BUY":
+            p_buy_units += r_qty
+        elif side_u == "SELL":
+            p_sell_units += r_qty
+
+    return {
+        "account_id": clean_acc,
+        "symbol": clean_sym,
+        "status": "RECONCILIATION_REQUIRED" if unknown_freeze_count > 0 else "AVAILABLE",
+        "H_units": h_units,
+        "P_buy_units": p_buy_units,
+        "P_sell_units": p_sell_units,
+        "H_lots": abs(h_units) // eff_lot,
+        "P_buy_lots": math.ceil(p_buy_units / eff_lot) if p_buy_units > 0 else 0,
+        "P_sell_lots": math.ceil(p_sell_units / eff_lot) if p_sell_units > 0 else 0,
+        "reserved_cash": round(reserved_cash_total, 2),
+        "unknown_freeze_orders": unknown_freeze_count,
+    }
+
+
+def reserve_account_risk_allocation(
+    *,
+    account_id: str,
+    symbol: str,
+    side: str,
+    quantity: int,
+    reserved_cash: float = 0.0,
+    lot_size: int = 1,
+    physical_expiry_cap_lots: Optional[int] = None,
+    episode_id: Optional[str] = None,
+    order_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Atomically reserve entry or exit capacity in SQLite under BEGIN IMMEDIATE lock."""
+    _init_orders_db()
+    clean_acc = str(account_id or "").strip()
+    clean_sym = str(symbol or "").upper().strip()
+    side_u = str(side or "").upper().strip()
+    qty_i = int(quantity or 0)
+    eff_lot = max(1, int(lot_size or 1))
+    if not clean_acc or not clean_sym or qty_i <= 0 or side_u not in ("BUY", "SELL"):
+        raise ValueError("Invalid reservation parameters")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    res_id = f"RES-{uuid.uuid4().hex[:16]}"
+    with _get_orders_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        fill_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(CASE WHEN UPPER(side)='BUY' THEN quantity ELSE -quantity END), 0)
+            FROM execution_fills
+            WHERE account_id = ? AND UPPER(symbol) = ?
+            """,
+            (clean_acc, clean_sym),
+        ).fetchone()
+        h_units = int(fill_row[0] or 0) if fill_row else 0
+
+        ord_rows = conn.execute(
+            """
+            SELECT order_id, side, quantity, COALESCE(filled_quantity, 0), status
+            FROM orders_ledger
+            WHERE account_id = ? AND UPPER(symbol) = ?
+              AND status IN ('CONFIRMED', 'SUBMITTING', 'OPEN', 'PARTIALLY_FILLED', 'UNKNOWN_FREEZE')
+            """,
+            (clean_acc, clean_sym),
+        ).fetchall()
+        res_rows = conn.execute(
+            """
+            SELECT side, reserved_quantity, order_id
+            FROM account_risk_reservations
+            WHERE account_id = ? AND UPPER(symbol) = ? AND status = 'ACTIVE'
+            """,
+            (clean_acc, clean_sym),
+        ).fetchall()
+
+        p_buy = 0
+        p_sell = 0
+        tracked = set()
+        has_freeze = False
+        for row in ord_rows:
+            tracked.add(str(row[0]))
+            if str(row[4] or "") == "UNKNOWN_FREEZE":
+                has_freeze = True
+            rem = max(0, int(row[2] or 0) - int(row[3] or 0))
+            if str(row[4] or "") == "UNKNOWN_FREEZE":
+                rem = max(rem, int(row[2] or 0))
+            if str(row[1] or "").upper() == "BUY":
+                p_buy += rem
+            elif str(row[1] or "").upper() == "SELL":
+                p_sell += rem
+        for rrow in res_rows:
+            if rrow[2] and str(rrow[2]) in tracked:
+                continue
+            if str(rrow[0] or "").upper() == "BUY":
+                p_buy += max(0, int(rrow[1] or 0))
+            elif str(rrow[0] or "").upper() == "SELL":
+                p_sell += max(0, int(rrow[1] or 0))
+
+        if has_freeze:
+            conn.rollback()
+            raise PermissionError(
+                f"Account {clean_acc} has active UNKNOWN_FREEZE exposure on {clean_sym}; new reservation blocked."
+            )
+
+        if physical_expiry_cap_lots is not None:
+            cand_lots = math.ceil(qty_i / eff_lot)
+            h_lots = abs(h_units) // eff_lot
+            p_entry = p_buy if side_u == "BUY" else p_sell
+            p_lots = math.ceil(p_entry / eff_lot) if p_entry > 0 else 0
+            if (h_lots + p_lots + cand_lots) > int(physical_expiry_cap_lots):
+                conn.rollback()
+                raise ValueError(
+                    f"Physical expiry cap exceeded for {clean_sym}: H={h_lots} + P={p_lots} + cand={cand_lots} > cap={physical_expiry_cap_lots}"
+                )
+
+        conn.execute(
+            """
+            INSERT INTO account_risk_reservations (
+                reservation_id, account_id, symbol, side, reserved_quantity, reserved_cash,
+                status, episode_id, order_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
+            """,
+            (
+                res_id,
+                clean_acc,
+                clean_sym,
+                side_u,
+                qty_i,
+                float(reserved_cash or 0.0),
+                episode_id,
+                order_id,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.commit()
+    return {
+        "reservation_id": res_id,
+        "account_id": clean_acc,
+        "symbol": clean_sym,
+        "quantity": qty_i,
+    }
 
 
 def preview_order_intent(
@@ -520,6 +846,9 @@ def preview_order_intent(
     auto_gtt_oco: bool = True,
     allow_override: bool = False,
     double_confirmed: bool = False,
+    episode_id: Optional[str] = None,
+    decision_version: int = 1,
+    account_id: Optional[str] = None,
 ) -> OrderIntent:
     """
     Generate an order preview with statutory Indian charges, concurrency-safe idempotency check,
@@ -611,29 +940,52 @@ def preview_order_intent(
     # For non-live orders without client key, generate random UUID to allow distinct intentional orders
     idemp = idempotency_key or f"IDEMP-{uuid.uuid4().hex}"
 
-    # Canonical request string that cryptographically binds ALL structural parameters, active mode, and protections (EXEC-17)
-    canonical_str = (
-        f"{resolved_exchange}:{symbol.upper()}:{resolved_segment}:{side}:"
-        f"{quantity}:{price:.4f}:{order_type}:{product}:{mode_name}"
-        + (f":trig_{trigger_price:.4f}" if trigger_price is not None else "")
-        + (f":sl_{stop_loss:.4f}" if stop_loss is not None else "")
-        + (f":tgt_{target:.4f}" if target is not None else "")
-        + (f":gtt_{int(bool(auto_gtt_oco))}")
+    _resolved_acc = account_id or (
+        "SIMULATED_PAPER_ACCOUNT"
+        if is_paper
+        else (os.environ.get("BROKER_ACCOUNT_ID") or "LIVE_ACCOUNT")
     )
-    computed_preview_hash = hashlib.sha256(canonical_str.encode()).hexdigest()
+
+    # Canonical request string that cryptographically binds ALL structural parameters, active mode,
+    # signal episode boundaries, account, and protections (EXEC-17)
+    computed_preview_hash = _compute_order_preview_hash(
+        exchange=resolved_exchange,
+        symbol=symbol.upper(),
+        segment=resolved_segment,
+        side=side,
+        quantity=quantity,
+        price=price,
+        order_type=order_type,
+        product=product,
+        mode=mode_name,
+        account_id=_resolved_acc,
+        trigger_price=trigger_price,
+        stop_loss=stop_loss,
+        target=target,
+        no_chase_boundary=no_chase_boundary,
+        episode_id=episode_id,
+        decision_version=decision_version,
+        auto_gtt_oco=auto_gtt_oco,
+    )
 
     from brokers.session import get_execution_broker_key
 
     exec_key = get_execution_broker_key() or "fyers"
     is_zero_brokerage = exec_key.lower() == "flattrade"
+    active_plan = (
+        os.environ.get("FYERS_PLAN", "STANDARD").upper() if exec_key.lower() == "fyers" else None
+    )
 
     charges = calculate_transaction_charges(
         price=price,
         quantity=quantity,
         segment=resolved_segment,  # type: ignore
         side=side,  # type: ignore
-        broker_flat_fee=0.0 if is_zero_brokerage else 20.0,
+        broker_flat_fee=0.0 if is_zero_brokerage else None,
         brokerage_rate=0.0 if is_zero_brokerage else None,
+        exchange=resolved_exchange,
+        broker=exec_key,
+        broker_plan=active_plan,
     )
     charges_dict = charges.to_dict()
     charges_dict["execution_broker"] = exec_key
@@ -642,6 +994,8 @@ def preview_order_intent(
         charges_dict["brokerage_savings"] = 20.0
     if trigger_price is not None:
         charges_dict["trigger_price"] = float(trigger_price)
+    if no_chase_boundary is not None and no_chase_boundary > 0:
+        charges_dict["no_chase_boundary"] = float(no_chase_boundary)
 
     try:
         from market.order_book import get_depth_book
@@ -752,6 +1106,8 @@ def preview_order_intent(
         stop_loss=stop_loss,
         target=target,
         auto_gtt_oco=auto_gtt_oco,
+        episode_id=episode_id,
+        decision_version=int(decision_version or 1),
     )
 
     # Concurrency-safe atomic insert: INSERT ... ON CONFLICT(idempotency_key) DO NOTHING
@@ -764,8 +1120,8 @@ def preview_order_intent(
                 order_id, idempotency_key, symbol, exchange, segment, side, quantity, price,
                 order_type, product, status, mode, broker_order_id, charges_json,
                 rejection_reason, preview_hash, stop_loss, target, auto_gtt_oco, gtt_order_id,
-                created_at, updated_at, account_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, account_id, episode_id, decision_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(idempotency_key) DO NOTHING
             """,
             (
@@ -791,9 +1147,9 @@ def preview_order_intent(
                 intent.gtt_order_id,
                 now_iso,
                 now_iso,
-                "SIMULATED_PAPER_ACCOUNT"
-                if is_paper
-                else (os.environ.get("BROKER_ACCOUNT_ID") or "LIVE_ACCOUNT"),
+                _resolved_acc,
+                episode_id,
+                int(decision_version or 1),
             ),
         )
         conn.commit()
@@ -1334,15 +1690,31 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
     sl_val = d.get("stop_loss")
     tgt_val = d.get("target")
     gtt_val = d.get("auto_gtt_oco")
-    canonical_str = (
-        f"{d.get('exchange', 'NSE')}:{d['symbol'].upper()}:{d.get('segment', 'EQUITY_INTRADAY')}:{d['side']}:"
-        f"{d['quantity']}:{float(d['price']):.4f}:{d['order_type']}:{d['product']}:{d['mode']}"
-        + (f":trig_{float(trig_val):.4f}" if trig_val is not None else "")
-        + (f":sl_{float(sl_val):.4f}" if sl_val is not None else "")
-        + (f":tgt_{float(tgt_val):.4f}" if tgt_val is not None else "")
-        + (f":gtt_{int(bool(gtt_val))}")
+    nc_val = charges_d.get("no_chase_boundary")
+    row_acc = d.get("account_id") or (
+        "SIMULATED_PAPER_ACCOUNT"
+        if d.get("mode") != "EXECUTE"
+        else (os.environ.get("BROKER_ACCOUNT_ID") or "LIVE_ACCOUNT")
     )
-    expected_hash = hashlib.sha256(canonical_str.encode()).hexdigest()
+    expected_hash = _compute_order_preview_hash(
+        exchange=d.get("exchange", "NSE"),
+        symbol=d["symbol"],
+        segment=d.get("segment", "EQUITY_INTRADAY"),
+        side=d["side"],
+        quantity=int(d["quantity"]),
+        price=float(d["price"]),
+        order_type=d["order_type"],
+        product=d["product"],
+        mode=d["mode"],
+        account_id=str(row_acc),
+        trigger_price=float(trig_val) if trig_val is not None else None,
+        stop_loss=float(sl_val) if sl_val is not None else None,
+        target=float(tgt_val) if tgt_val is not None else None,
+        no_chase_boundary=float(nc_val) if nc_val is not None else None,
+        episode_id=d.get("episode_id"),
+        decision_version=int(d.get("decision_version") or 1),
+        auto_gtt_oco=bool(gtt_val),
+    )
     if d.get("preview_hash") and d["preview_hash"] != expected_hash:
         raise ValueError(
             f"Order {order_id} preview hash verification failed (intent parameters were tampered with or corrupted)."
@@ -1358,9 +1730,35 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
     # Check the live qualification gate before claiming SUBMITTING. A blocked
     # deployment must leave the user-confirmed order recoverable as CONFIRMED.
     if mode_info.is_execute:
+        from config.constants import IST_ZONE
+        from brokers.session import get_execution_broker_key
         from engine.modes import assert_live_execution_allowed
+        from market.deployment_qualification import (
+            get_broker_venue_qualification_matrix,
+            is_broker_route_qualified,
+        )
 
         assert_live_execution_allowed()
+
+        # Check effective-dated broker/venue/order-type qualification before SUBMITTING.
+        broker_key = str(get_execution_broker_key() or "").strip().upper()
+        matrix = get_broker_venue_qualification_matrix(as_of=datetime.now(IST_ZONE).date())
+        if broker_key in (matrix.get("brokers") or {}):
+            is_gtt_route = bool(d.get("stop_loss") and bool(d.get("auto_gtt_oco", 1)))
+            qual_res = is_broker_route_qualified(
+                broker=broker_key,
+                exchange=canonical_exchange,
+                segment=canonical_segment,
+                order_type=str(d.get("order_type") or "LIMIT"),
+                is_gtt=is_gtt_route,
+                as_of=datetime.now(IST_ZONE).date(),
+            )
+            if not qual_res.get("qualified", False):
+                raise PermissionError(
+                    f"Broker/venue route blocked ({qual_res.get('reason')}): "
+                    f"{broker_key} {canonical_exchange}:{canonical_segment} {d.get('order_type')}. "
+                    "The order remains CONFIRMED and was not sent to the broker."
+                )
 
         # Freeze-limit tranche submits require durable parent/child order IDs,
         # per-child fill reconciliation, and crash-safe partial-fill recovery.
@@ -1710,6 +2108,13 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                     quantity=qty,
                     segment=resolved_seg,  # type: ignore
                     side=d["side"],  # type: ignore
+                    exchange=d.get("exchange", "NSE"),
+                    broker=d.get("broker"),
+                    broker_plan=(
+                        os.environ.get("FYERS_PLAN", "STANDARD").upper()
+                        if str(d.get("broker") or "").lower() == "fyers"
+                        else None
+                    ),
                 )
                 chg = float(chg_res.total_charges)
                 paper_account = d.get("account_id") or "SIMULATED_PAPER_ACCOUNT"
@@ -1886,6 +2291,35 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                 )
                 _daily_pnl = None
 
+            _held_qty: int | None = None
+            _open_positions: list[dict[str, Any]] | None = None
+            try:
+                if hasattr(_ctx_broker, "get_positions"):
+                    raw_pos = _ctx_broker.get_positions() or []
+                    _open_positions = []
+                    _sym_clean = str(d["symbol"] or "").upper().split(":", 1)[-1]
+                    for p_item in raw_pos:
+                        if isinstance(p_item, dict):
+                            p_sym = str(p_item.get("symbol") or "").upper().split(":", 1)[-1]
+                            p_qty = int(p_item.get("quantity") or p_item.get("netQty") or 0)
+                            _open_positions.append(p_item)
+                        else:
+                            p_sym = (
+                                str(getattr(p_item, "symbol", "") or "").upper().split(":", 1)[-1]
+                            )
+                            p_qty = int(getattr(p_item, "quantity", 0) or 0)
+                            _open_positions.append({"symbol": p_sym, "quantity": p_qty})
+                        if p_sym == _sym_clean:
+                            _held_qty = (_held_qty or 0) + p_qty
+                    if _held_qty is None:
+                        _held_qty = 0
+            except Exception as exc_pos:
+                logger.warning(
+                    f"[order_lifecycle] Broker positions context unavailable for {_account}: {exc_pos}"
+                )
+                _held_qty = None
+                _open_positions = None
+
         except Exception as _ctx_exc:
             # Order remains CONFIRMED (no broker call occurred, not UNKNOWN_FREEZE)
             logger.warning(
@@ -1907,6 +2341,23 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
             if isinstance(_raw_vwap, (int, float)) and _raw_vwap > 0:
                 _depth_sweep_vwap = float(_raw_vwap)
 
+        _pending_exit_qty = 0
+        try:
+            comm_sum = get_account_commitment_summary(
+                _account or "", d["symbol"], lot_size=execution_lot
+            )
+            if str(d.get("side") or "").upper() == "SELL":
+                _pending_exit_qty = int(comm_sum.get("P_sell_units") or 0)
+            elif str(d.get("side") or "").upper() == "BUY":
+                _pending_exit_qty = int(comm_sum.get("P_buy_units") or 0)
+            # Subtract this order's own pending residual so it doesn't count against itself
+            self_rem = max(0, int(d.get("quantity") or 0) - int(d.get("filled_quantity") or 0))
+            _pending_exit_qty = max(0, _pending_exit_qty - self_rem)
+        except Exception as _e_res:
+            logger.debug(
+                f"[order_lifecycle] Pending exit residual lookup note for {order_id}: {_e_res}"
+            )
+
         pretrade = validate_pretrade(
             symbol=d["symbol"],
             side=d["side"],
@@ -1914,6 +2365,7 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
             order_type=d["order_type"],
             price=d["price"] if d["price"] else None,
             segment=_live_segment,
+            exchange=canonical_exchange,
             account=_account,
             broker=get_execution_broker_key(),
             lot_size=execution_lot,
@@ -1925,21 +2377,55 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
             portfolio_value=_portfolio_val,
             daily_pnl=_daily_pnl,
             trigger_price=d["price"] if d.get("order_type") == "MARKET" else None,
+            held_quantity=_held_qty,
+            open_positions=_open_positions,
             no_chase_boundary=_no_chase,
             depth_sweep_vwap=_depth_sweep_vwap,
             require_context=True,
             correlation_id=pretrade_correlation_id,
+            pending_exit_quantity=_pending_exit_qty,
         )
         if not pretrade.is_eligible:
             reasons = "; ".join(pretrade.blocking_reasons)
             d["status"] = "REJECTED"
+            d["rejection_code"] = "LOCAL_PRETRADE_REJECTED"
             d["rejection_reason"] = f"Pre-trade validation blocked: {reasons}"
             with _get_orders_db() as conn:
                 conn.execute(
-                    "UPDATE orders_ledger SET status = ?, rejection_reason = ?, updated_at = ? WHERE order_id = ? AND status = 'CONFIRMED'",
-                    (d["status"], d["rejection_reason"], now_iso, order_id),
+                    "UPDATE orders_ledger SET status = ?, rejection_reason = ?, rejection_code = ?, updated_at = ? WHERE order_id = ? AND status = 'CONFIRMED'",
+                    (
+                        d["status"],
+                        d["rejection_reason"],
+                        "LOCAL_PRETRADE_REJECTED",
+                        now_iso,
+                        order_id,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                    (now_iso, order_id),
                 )
                 conn.commit()
+            _record_order_event(
+                order_id,
+                "LOCAL_PRETRADE_REJECTED",
+                correlation_id=pretrade_correlation_id,
+                broker_name=get_execution_broker_key(),
+                payload={
+                    "rejection_code": "LOCAL_PRETRADE_REJECTED",
+                    "reasons": pretrade.blocking_reasons,
+                },
+            )
+            record_audit_event(
+                event_type="ORDER_LOCAL_PRETRADE_REJECTED",
+                mode=mode_info.mode.name,
+                details={
+                    "order_id": order_id,
+                    "correlation_id": pretrade_correlation_id,
+                    "rejection_code": "LOCAL_PRETRADE_REJECTED",
+                    "reasons": pretrade.blocking_reasons,
+                },
+            )
             raise ValueError(f"Pre-trade validation blocked: {reasons}")
 
         from engine.recovery_worker import has_active_unknown_freeze
@@ -2579,6 +3065,7 @@ def modify_order_intent(
     Modifies an active in-flight or resting order intent and synchronizes with broker.
     Enforces mode boundaries (SIMULATE/PAPER vs EXECUTE/LIVE) and fail-closed safety semantics.
     """
+    _init_orders_db()
     now_iso = datetime.now(timezone.utc).isoformat()
     with _get_orders_db() as conn:
         conn.row_factory = sqlite3.Row
@@ -2609,6 +3096,11 @@ def modify_order_intent(
         raise ValueError(f"Order modification violates risk limits: {rle}") from rle
 
     mode_str = d.get("mode", "SIMULATE")
+    active_mode = get_trading_mode().mode.name
+    if mode_str != active_mode:
+        raise PermissionError(
+            f"Cross-mode order modification prohibited (order mode={mode_str}, active={active_mode})."
+        )
     correlation_id = new_correlation_id("order_modify")
 
     # In SIMULATE / PAPER mode
@@ -2676,6 +3168,7 @@ def modify_order_intent(
     # In EXECUTE / LIVE mode
     elif mode_str == "EXECUTE":
         from engine.modes import assert_live_execution_allowed
+        from engine.pretrade import validate_pretrade
 
         assert_live_execution_allowed()
 
@@ -2689,6 +3182,32 @@ def modify_order_intent(
         if live_broker is None:
             raise RuntimeError(
                 "No authenticated broker session available for live order modification."
+            )
+        active_account_id = _resolve_broker_account_id(live_broker)
+        order_account_id = d.get("account_id")
+        if (
+            active_account_id
+            and order_account_id
+            and str(order_account_id).strip() != str(active_account_id).strip()
+        ):
+            raise PermissionError(
+                f"Account mismatch on live order modification ({order_account_id} != {active_account_id})."
+            )
+
+        mod_side = d.get("side", "BUY")
+        pre_res = validate_pretrade(
+            symbol=d["symbol"],
+            side=mod_side,
+            quantity=mod_q,
+            price=mod_px,
+            order_type=d.get("order_type", "LIMIT"),
+            product=d.get("product", "MIS"),
+            mode="EXECUTE",
+            exchange=d.get("exchange"),
+        )
+        if hasattr(pre_res, "passed") and not pre_res.passed:
+            raise ValueError(
+                f"Live modification blocked by pre-trade risk check: {getattr(pre_res, 'reasons', pre_res)}"
             )
 
         execution_provider = get_execution_broker_key() or live_broker.__class__.__name__.lower()
@@ -3286,6 +3805,13 @@ def ingest_broker_executions(
                 quantity=f_qty,
                 segment=resolved_seg,  # type: ignore
                 side=d["side"],  # type: ignore
+                exchange=d.get("exchange", "NSE"),
+                broker=provider,
+                broker_plan=(
+                    os.environ.get("FYERS_PLAN", "STANDARD").upper()
+                    if str(provider or "").lower() == "fyers"
+                    else None
+                ),
             )
             total_chg = float(chg_breakdown.total_charges)
 
@@ -3566,8 +4092,8 @@ _FYERS_STREAM_BIND_LOCK = threading.Lock()
 _FYERS_STREAM_BOUND = False
 
 
-def apply_fyers_stream_order_update(message: Any) -> dict[str, Any]:
-    """Reconcile an incoming Fyers OrderSocket OnOrders payload against orders_ledger."""
+def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
+    """Core ledger reconciliation for an incoming Fyers OrderSocket OnOrders payload."""
     if not isinstance(message, dict):
         return {"updated": False, "reason": "INVALID_PAYLOAD"}
     payload = message.get("orders") if isinstance(message.get("orders"), dict) else message
@@ -3644,6 +4170,11 @@ def apply_fyers_stream_order_update(message: Any) -> dict[str, Any]:
             )
             if row["parent_order_id"]:
                 _reconcile_parent_order_in_conn(conn, str(row["parent_order_id"]), now_iso)
+            if mapped_status in ("FILLED", "FILLED_PAPER", "REJECTED", "CANCELLED", "EXPIRED"):
+                conn.execute(
+                    "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                    (now_iso, str(row["order_id"])),
+                )
             conn.commit()
             audit_order_id = str(row["order_id"])
             audit_broker_id = broker_order_id or row["broker_order_id"]
@@ -3682,6 +4213,76 @@ def apply_fyers_stream_order_update(message: Any) -> dict[str, Any]:
     }
 
 
+_EARLY_TRADES_LOCK = threading.Lock()
+_EARLY_FYERS_TRADES: dict[str, list[dict[str, Any]]] = {}
+_MAX_EARLY_TRADE_ORDERS = 200
+
+
+def _normalize_fyers_tag(tag: Any) -> str:
+    return "".join(ch for ch in str(tag or "").upper() if ch.isalnum())[:16]
+
+
+def _buffer_early_fyers_trade(broker_order_id: str, payload: dict[str, Any]) -> None:
+    if not broker_order_id:
+        return
+    with _EARLY_TRADES_LOCK:
+        if (
+            broker_order_id not in _EARLY_FYERS_TRADES
+            and len(_EARLY_FYERS_TRADES) >= _MAX_EARLY_TRADE_ORDERS
+        ):
+            oldest_key = next(iter(_EARLY_FYERS_TRADES))
+            _EARLY_FYERS_TRADES.pop(oldest_key, None)
+        bucket = _EARLY_FYERS_TRADES.setdefault(broker_order_id, [])
+        if len(bucket) < 10:
+            bucket.append(dict(payload))
+
+
+def _replay_early_fyers_trades(broker_order_id: str) -> list[dict[str, Any]]:
+    if not broker_order_id:
+        return []
+    with _EARLY_TRADES_LOCK:
+        pending = _EARLY_FYERS_TRADES.pop(str(broker_order_id).strip(), [])
+    replayed: list[dict[str, Any]] = []
+    for p in pending:
+        try:
+            replayed.append(apply_fyers_stream_trade_fill({"trades": p}))
+        except Exception as exc:
+            logger.debug(
+                "[order_lifecycle] Early fill replay skipped for %s: %s", broker_order_id, exc
+            )
+    return replayed
+
+
+def apply_fyers_stream_order_update(message: Any) -> dict[str, Any]:
+    """Handle Fyers OnOrders stream push with normalized orderTag fallback & early OnTrades replay."""
+    res = _apply_fyers_stream_order_update_core(message)
+    if (
+        not res.get("updated")
+        and res.get("reason") in ("ORDER_NOT_IN_LEDGER", "ORDER_NOT_FOUND")
+        and isinstance(message, dict)
+    ):
+        payload = message.get("orders") if isinstance(message.get("orders"), dict) else message
+        raw_tag = str(payload.get("orderTag") or "").strip()
+        norm_tag = _normalize_fyers_tag(raw_tag)
+        if norm_tag:
+            _init_orders_db()
+            with _get_orders_db() as conn:
+                conn.row_factory = sqlite3.Row
+                candidates = conn.execute(
+                    "SELECT order_id FROM orders_ledger WHERE broker_order_id IS NULL AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE', 'OPEN', 'PARTIALLY_FILLED')"
+                ).fetchall()
+                for c in candidates:
+                    if _normalize_fyers_tag(c["order_id"]) == norm_tag:
+                        patched_payload = dict(payload)
+                        patched_payload["orderTag"] = str(c["order_id"])
+                        res = _apply_fyers_stream_order_update_core({"orders": patched_payload})
+                        break
+    broker_oid = str(res.get("broker_order_id") or "").strip()
+    if res.get("updated") and broker_oid:
+        _replay_early_fyers_trades(broker_oid)
+    return res
+
+
 def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
     """Ingest an incoming Fyers OrderSocket OnTrades fill into execution_fills idempotently."""
     if not isinstance(message, dict):
@@ -3701,8 +4302,39 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
             "SELECT * FROM orders_ledger WHERE broker_order_id = ? LIMIT 1",
             (broker_order_id,),
         ).fetchone()
+        if row is None:
+            raw_tag = str(payload.get("orderTag") or "").strip()
+            norm_tag = _normalize_fyers_tag(raw_tag)
+            if norm_tag:
+                pending_rows = conn.execute(
+                    "SELECT * FROM orders_ledger WHERE broker_order_id IS NULL AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE')"
+                ).fetchall()
+                for cand in pending_rows:
+                    if (
+                        str(cand["order_id"]) == raw_tag
+                        or _normalize_fyers_tag(cand["order_id"]) == norm_tag
+                    ):
+                        cand_acct = str(cand["account_id"] or "").strip()
+                        msg_acct = str(payload.get("clientId") or payload.get("fyId") or "").strip()
+                        if cand_acct and msg_acct and cand_acct != msg_acct:
+                            return {"recorded": False, "reason": "ACCOUNT_MISMATCH"}
+                        conn.execute(
+                            "UPDATE orders_ledger SET broker_order_id = ?, updated_at = ? WHERE order_id = ?",
+                            (
+                                broker_order_id,
+                                datetime.now(timezone.utc).isoformat(),
+                                cand["order_id"],
+                            ),
+                        )
+                        conn.commit()
+                        row = conn.execute(
+                            "SELECT * FROM orders_ledger WHERE order_id = ? LIMIT 1",
+                            (cand["order_id"],),
+                        ).fetchone()
+                        break
     if row is None:
-        return {"recorded": False, "reason": "ORDER_NOT_IN_LEDGER"}
+        _buffer_early_fyers_trade(broker_order_id, payload)
+        return {"recorded": False, "buffered": True, "reason": "ORDER_NOT_IN_LEDGER"}
 
     account_id = str(
         row["account_id"] or payload.get("clientId") or payload.get("fyId") or ""
@@ -3823,6 +4455,11 @@ def reconcile_fill_driven_protection(order_id: str) -> dict[str, Any]:
             )
             if row["parent_order_id"]:
                 _reconcile_parent_order_in_conn(conn, str(row["parent_order_id"]), now_iso)
+            if next_status in ("FILLED", "FILLED_PAPER", "REJECTED", "CANCELLED", "EXPIRED"):
+                conn.execute(
+                    "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                    (now_iso, order_id),
+                )
             conn.commit()
             return {
                 "status": "SKIPPED",
@@ -3904,6 +4541,11 @@ def reconcile_fill_driven_protection(order_id: str) -> dict[str, Any]:
         )
         if row["parent_order_id"]:
             _reconcile_parent_order_in_conn(conn, str(row["parent_order_id"]), now_iso)
+        if next_status in ("FILLED", "FILLED_PAPER", "REJECTED", "CANCELLED"):
+            conn.execute(
+                "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                (now_iso, order_id),
+            )
         conn.commit()
 
     _record_order_event(
@@ -3984,13 +4626,38 @@ def sync_execution_orders() -> dict[str, Any]:
     by_id = {
         str(order.order_id): order for order in broker_orders if getattr(order, "order_id", None)
     }
+    by_tag: dict[str, Any] = {}
+    for order in broker_orders:
+        raw_t = str(getattr(order, "tag", "") or "").strip()
+        if raw_t and getattr(order, "order_id", None):
+            by_tag[raw_t] = order
+            norm_t = _normalize_fyers_tag(raw_t)
+            if norm_t and norm_t not in by_tag:
+                by_tag[norm_t] = order
     changed = 0
     unknown_broker_orders = 0
     status_map = _BROKER_ORDER_STATUS_MAP
     events_to_record: list[tuple[str, str, int]] = []
     now_sync_iso = datetime.now(timezone.utc).isoformat()
+    replayed_broker_ids: list[str] = []
     with _get_orders_db() as conn:
         conn.row_factory = sqlite3.Row
+        # Reconcile pending tag-matched SUBMITTING / UNKNOWN_FREEZE rows lacking broker_order_id first
+        pending_tag_rows = conn.execute(
+            "SELECT * FROM orders_ledger WHERE broker_order_id IS NULL AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE')"
+        ).fetchall()
+        for p_row in pending_tag_rows:
+            p_oid = str(p_row["order_id"])
+            matched_tag_order = by_tag.get(p_oid) or by_tag.get(_normalize_fyers_tag(p_oid))
+            if not matched_tag_order or not getattr(matched_tag_order, "order_id", None):
+                continue
+            b_oid_matched = str(matched_tag_order.order_id)
+            conn.execute(
+                "UPDATE orders_ledger SET broker_order_id = ?, updated_at = ? WHERE order_id = ?",
+                (b_oid_matched, now_sync_iso, p_oid),
+            )
+            replayed_broker_ids.append(b_oid_matched)
+
         known_rows = conn.execute(
             "SELECT * FROM orders_ledger WHERE broker_order_id IS NOT NULL"
         ).fetchall()
@@ -4080,6 +4747,8 @@ def sync_execution_orders() -> dict[str, Any]:
             ),
             payload={"status": new_status, "filled_quantity": filled_quantity},
         )
+    for b_oid in replayed_broker_ids:
+        _replay_early_fyers_trades(b_oid)
     return {
         "provider": provider,
         "broker_orders_seen": len(by_id),
@@ -4102,6 +4771,14 @@ def execute_wing_lock_hedge(
     Free-Roll Spread by shorting the OTM wing candidate, locking guaranteed profit
     while retaining zero downside risk.
     """
+    mode_info = get_trading_mode()
+    if mode_info.is_observe:
+        raise PermissionError("Wing Lock execution is unavailable in OBSERVE mode.")
+    if mode_info.is_execute:
+        raise PermissionError(
+            "One-click Wing Lock execution is disabled in LIVE/EXECUTE mode until explicit preview_hash confirmation & child-order tracking are wired."
+        )
+
     from engine.auto_alert_engine import get_auto_alert_engine
     from engine.security_audit import record_audit_event
 
@@ -4154,7 +4831,7 @@ def execute_wing_lock_hedge(
     px = round(float(cand_px), 2)
     order_type = str(hedge_ticket.get("order_type", "LIMIT") if hedge_ticket else "LIMIT")
 
-    # Step 1: Preview Order Intent
+    # Step 1: Preview Order Intent (SIMULATE / PAPER only; OBSERVE & EXECUTE guarded above)
     preview = preview_order_intent(
         symbol=sym,
         side=side,  # type: ignore
@@ -4442,3 +5119,287 @@ def emergency_flatten_all_positions(
         "lockout_until": lockout_until,
         "message": msg,
     }
+
+
+def create_spread_order_record(
+    spread_id: str,
+    strategy_name: str,
+    underlying: str,
+    product: str,
+    legs_snapshot: list[dict[str, Any]],
+    *,
+    mode: Optional[str] = None,
+    account_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Durably persist a multi-leg spread parent envelope before dispatching child legs."""
+    _init_orders_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    eff_mode = mode or get_trading_mode().mode.name
+    eff_account = account_id or (
+        "SIMULATED_PAPER_ACCOUNT" if eff_mode in ("OBSERVE", "SIMULATE") else None
+    )
+    payload_json = json.dumps(legs_snapshot or [])
+    with _get_orders_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO multi_leg_spreads (
+                spread_id, strategy_name, underlying, product, mode, account_id,
+                status, net_fill_price, unwind_performed, legs_json, rejection_reason,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0.0, 0, ?, NULL, ?, ?)
+            ON CONFLICT(spread_id) DO UPDATE SET updated_at = excluded.updated_at
+            """,
+            (
+                spread_id,
+                strategy_name,
+                underlying,
+                product,
+                eff_mode,
+                eff_account,
+                payload_json,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.commit()
+    return {
+        "spread_id": spread_id,
+        "strategy_name": strategy_name,
+        "underlying": underlying,
+        "product": product,
+        "mode": eff_mode,
+        "account_id": eff_account,
+        "status": "PENDING",
+        "legs": legs_snapshot or [],
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+
+
+def link_child_order_to_spread(
+    order_id: str,
+    spread_id: str,
+    leg_index: int,
+    total_legs: int,
+) -> bool:
+    """Attach a persisted child order intent in orders_ledger to its parent spread_id."""
+    if not order_id or not spread_id:
+        return False
+    _init_orders_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_orders_db() as conn:
+        cur = conn.execute(
+            """
+            UPDATE orders_ledger
+            SET parent_order_id = ?, slice_index = ?, total_slices = ?, updated_at = ?
+            WHERE order_id = ?
+            """,
+            (spread_id, int(leg_index) + 1, int(total_legs), now_iso, order_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def update_spread_order_status(
+    spread_id: str,
+    status: str,
+    *,
+    net_fill_price: Optional[float] = None,
+    unwind_performed: Optional[bool] = None,
+    legs_snapshot: Optional[list[dict[str, Any]]] = None,
+    rejection_reason: Optional[str] = None,
+) -> None:
+    """Update persisted multi-leg spread status and optional leg snapshot transactionally."""
+    _init_orders_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_orders_db() as conn:
+        conn.execute(
+            """
+            UPDATE multi_leg_spreads
+            SET status = ?,
+                net_fill_price = COALESCE(?, net_fill_price),
+                unwind_performed = COALESCE(?, unwind_performed),
+                legs_json = COALESCE(?, legs_json),
+                rejection_reason = COALESCE(?, rejection_reason),
+                updated_at = ?
+            WHERE spread_id = ?
+            """,
+            (
+                status,
+                float(net_fill_price) if net_fill_price is not None else None,
+                (1 if unwind_performed else 0) if unwind_performed is not None else None,
+                json.dumps(legs_snapshot) if legs_snapshot is not None else None,
+                rejection_reason,
+                now_iso,
+                spread_id,
+            ),
+        )
+        conn.commit()
+
+
+def _hydrate_spread_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        legs = json.loads(d.get("legs_json") or "[]")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        legs = []
+    children = get_child_orders(str(d["spread_id"]))
+    return {
+        "spread_id": d["spread_id"],
+        "strategy_name": d["strategy_name"],
+        "underlying": d["underlying"],
+        "product": d["product"],
+        "mode": d["mode"],
+        "account_id": d.get("account_id"),
+        "status": d["status"],
+        "net_fill_price": round(float(d.get("net_fill_price") or 0.0), 2),
+        "unwind_performed": bool(d.get("unwind_performed", 0)),
+        "rejection_reason": d.get("rejection_reason") or "",
+        "legs": legs,
+        "child_orders": [c.to_dict() for c in children],
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+
+
+def get_spread_order(spread_id: str) -> Optional[dict[str, Any]]:
+    """Retrieve a single multi-leg spread execution envelope with hydrated child intents."""
+    _init_orders_db()
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM multi_leg_spreads WHERE spread_id = ? LIMIT 1",
+            (spread_id,),
+        ).fetchone()
+    return _hydrate_spread_row(row) if row else None
+
+
+def get_spread_orders(limit: int = 50) -> list[dict[str, Any]]:
+    """List recent multi-leg spread execution envelopes with hydrated child intents."""
+    _init_orders_db()
+    lim = max(1, min(200, int(limit)))
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM multi_leg_spreads ORDER BY updated_at DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
+    return [_hydrate_spread_row(r) for r in rows]
+
+
+def reconcile_spread_orders() -> list[dict[str, Any]]:
+    """Reconcile non-terminal multi-leg spreads from durable child leg rows after crash or recovery."""
+    _init_orders_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    reconciled: list[dict[str, Any]] = []
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        pending_spreads = conn.execute(
+            """
+            SELECT * FROM multi_leg_spreads
+            WHERE status IN ('PENDING', 'SUBMITTING_HEDGES', 'SUBMITTING_SHORTS', 'UNKNOWN_FREEZE', 'PARTIALLY_FILLED')
+            """
+        ).fetchall()
+
+        for sp in pending_spreads:
+            spread_id = str(sp["spread_id"])
+            try:
+                planned_legs = json.loads(sp["legs_json"] or "[]")
+            except (json.JSONDecodeError, TypeError, ValueError):
+                planned_legs = []
+            planned_count = len(planned_legs)
+
+            children = conn.execute(
+                "SELECT * FROM orders_ledger WHERE parent_order_id = ? ORDER BY slice_index ASC",
+                (spread_id,),
+            ).fetchall()
+            if not children:
+                continue
+
+            primary_children = [
+                c
+                for c in children
+                if planned_count == 0 or int(c["slice_index"] or 0) <= planned_count
+            ]
+            unwind_children = [
+                c
+                for c in children
+                if planned_count > 0 and int(c["slice_index"] or 0) > planned_count
+            ]
+            statuses = [str(c["status"]) for c in children]
+            prim_statuses = [str(c["status"]) for c in primary_children]
+
+            net_val = 0.0
+            for c in primary_children:
+                f_qty = int(c["filled_quantity"] or 0)
+                if f_qty <= 0 and str(c["status"]) in ("FILLED", "FILLED_PAPER"):
+                    f_qty = int(c["quantity"] or 0)
+                px = float(c["average_fill_price"] or c["price"] or 0.0)
+                sign = 1.0 if str(c["side"]).upper() == "BUY" else -1.0
+                net_val += sign * px * f_qty
+
+            new_status = str(sp["status"])
+            unwind_flag = int(sp["unwind_performed"] or 0)
+            rej_msg = sp["rejection_reason"]
+
+            if any(s in ("SUBMITTING", "UNKNOWN_FREEZE") for s in statuses):
+                new_status = "UNKNOWN_FREEZE"
+            elif (
+                (planned_count == 0 or len(primary_children) >= planned_count)
+                and primary_children
+                and all(s in ("FILLED", "FILLED_PAPER") for s in prim_statuses)
+            ):
+                new_status = "FILLED"
+            elif any(
+                s in ("FILLED", "FILLED_PAPER") for s in [str(c["status"]) for c in unwind_children]
+            ) and any(s in ("REJECTED", "CANCELLED") for s in prim_statuses):
+                new_status = "LEGGING_FAILED_UNWOUND"
+                unwind_flag = 1
+                rej_msg = rej_msg or "Reconciled after partial leg rejection and hedge unwind."
+            elif any(
+                str(c["side"]).upper() == "BUY" and str(c["status"]) in ("FILLED", "FILLED_PAPER")
+                for c in primary_children
+            ) and (
+                len(primary_children) < planned_count
+                or any(s in ("REJECTED", "CANCELLED") for s in prim_statuses)
+            ):
+                new_status = "PARTIALLY_FILLED"
+                rej_msg = (
+                    rej_msg
+                    or "Incomplete multi-leg fill detected after restart recovery; inspect hedge exposure."
+                )
+            elif prim_statuses and all(s in ("REJECTED", "CANCELLED") for s in prim_statuses):
+                new_status = "REJECTED"
+
+            if new_status != str(sp["status"]) or round(net_val, 2) != round(
+                float(sp["net_fill_price"] or 0.0), 2
+            ):
+                conn.execute(
+                    """
+                    UPDATE multi_leg_spreads
+                    SET status = ?, net_fill_price = ?, unwind_performed = ?, rejection_reason = ?, updated_at = ?
+                    WHERE spread_id = ?
+                    """,
+                    (new_status, round(net_val, 2), unwind_flag, rej_msg, now_iso, spread_id),
+                )
+                record_audit_event(
+                    event_type="SPREAD_RECONCILED",
+                    mode=str(sp["mode"]),
+                    actor="RECOVERY_WORKER",
+                    details={
+                        "spread_id": spread_id,
+                        "previous_status": sp["status"],
+                        "reconciled_status": new_status,
+                        "net_fill_price": round(net_val, 2),
+                    },
+                )
+                reconciled.append(
+                    {
+                        "spread_id": spread_id,
+                        "previous_status": sp["status"],
+                        "reconciled_status": new_status,
+                        "net_fill_price": round(net_val, 2),
+                    }
+                )
+        conn.commit()
+    return reconciled

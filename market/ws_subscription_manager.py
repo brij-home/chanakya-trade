@@ -101,6 +101,10 @@ CORE_BASE_SYMBOLS: list[str] = [
 # Dynamically populate liquid taxonomy equities, official F&O universe, and benchmarks
 try:
     from config.market_universes import FNO_EQUITY_SYMBOLS, FNO_INDEX_SYMBOLS
+    from config.discovery_policy import (
+        allows_context_symbol as _allows_ctx,
+        get_discovery_policy as _get_dp,
+    )
     from analysis.universe import SECTOR_TAXONOMY
     from market.instruments import resolve_corporate_alias
     from market.symbol_master import resolve_fyers_equity_symbol
@@ -108,38 +112,48 @@ try:
     import json
     from pathlib import Path
 
+    _init_policy = _get_dp()
+
     # 1. Authoritative F&O Single-Stock Equities & Benchmarks
     for _s in sorted(FNO_EQUITY_SYMBOLS):
         _clean = resolve_corporate_alias(_s)
         _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
         if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
-            CORE_BASE_SYMBOLS.append(_eq_sym)
+            if not _init_policy.fno_only or _allows_ctx(_eq_sym):
+                CORE_BASE_SYMBOLS.append(_eq_sym)
 
     for _idx in sorted(FNO_INDEX_SYMBOLS):
         _mapped = INDEX_INSTRUMENTS.get(_idx)
         if _mapped and _mapped not in CORE_BASE_SYMBOLS:
-            CORE_BASE_SYMBOLS.append(_mapped)
+            if not _init_policy.fno_only or _allows_ctx(_mapped):
+                CORE_BASE_SYMBOLS.append(_mapped)
 
-    # 2. Sectoral Taxonomies
-    for _sec_info in SECTOR_TAXONOMY.values():
-        for _s in _sec_info.get("symbols", []):
-            _clean = resolve_corporate_alias(_s)
-            _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
-            if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
-                CORE_BASE_SYMBOLS.append(_eq_sym)
-
-    # Pre-seed top institutional benchmarks from nifty_total_market.json (up to 750)
-    _tot_path = Path("data/universes/nifty_total_market.json")
-    if _tot_path.exists():
-        with open(_tot_path, "r", encoding="utf-8") as _f_tot:
-            _tot_data = json.load(_f_tot)
-        for _item in _tot_data:
-            _raw_sym = _item.get("symbol", "").strip().upper()
-            if _raw_sym:
-                _clean = resolve_corporate_alias(_raw_sym)
+    # 2. Sectoral Taxonomies & Broad Index (seeded only in BALANCED full-market mode;
+    # FNO_PRIORITY and FNO_ONLY keep CORE_BASE_SYMBOLS focused on F&O/Indices and admit cash symbols dynamically on demand)
+    if _init_policy.profile == "BALANCED":
+        for _sec_info in SECTOR_TAXONOMY.values():
+            for _s in _sec_info.get("symbols", []):
+                _clean = resolve_corporate_alias(_s)
                 _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
                 if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
                     CORE_BASE_SYMBOLS.append(_eq_sym)
+
+        _tot_path = Path("data/universes/nifty_total_market.json")
+        if _tot_path.exists():
+            with open(_tot_path, "r", encoding="utf-8") as _f_tot:
+                _tot_data = json.load(_f_tot)
+            for _item in _tot_data:
+                _raw_sym = _item.get("symbol", "").strip().upper()
+                if _raw_sym:
+                    _clean = resolve_corporate_alias(_raw_sym)
+                    _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
+                    if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
+                        CORE_BASE_SYMBOLS.append(_eq_sym)
+
+    if _init_policy.fno_only:
+        _filtered_core = [s for s in CORE_BASE_SYMBOLS if _allows_ctx(s)]
+        if len(_filtered_core) >= 40:
+            CORE_BASE_SYMBOLS[:] = _filtered_core
 except Exception as e:
     logger.warning(f"Could not load universe into CORE_BASE_SYMBOLS: {e}")
 
@@ -257,7 +271,7 @@ def is_valid_ws_symbol(symbol: str) -> bool:
 
 
 def get_active_index_options_grid(
-    num_strikes_per_side: int = 8, ref_time: Optional[datetime] = None
+    num_strikes_per_side: int = 5, ref_time: Optional[datetime] = None
 ) -> list[str]:
     """Return actual listed CE/PE pairs around fresh prices, including active expiries."""
     from config.constants import IST
@@ -306,16 +320,59 @@ def get_active_stock_options_grid(
         from market.universe_depth_radar import LIQUID_FNO_LEADERS, TOP_FNO_STOCKS
 
         plan = os.environ.get("FYERS_PLAN", "PRIME").upper()
-        limit = 60 if plan == "PRIME" else 25
-        target_stocks = TOP_FNO_STOCKS[:limit] if TOP_FNO_STOCKS else LIQUID_FNO_LEADERS[:limit]
+        try:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            gate_diag = get_fyers_rate_gate().get_diagnostics()
+            plan = str(gate_diag.get("plan") or plan).upper()
+            if int(gate_diag.get("daily_429_strikes_data", 0) or 0) >= 2 or bool(
+                gate_diag.get("minute_shield_active", False)
+            ):
+                return []
+        except Exception as exc_rg:
+            logger.debug(f"[WsSubManager] RateGate plan lookup skipped: {exc_rg}")
+
+        if stocks is None and plan == "STANDARD":
+            return []
+
+        limit = 30 if plan == "PRIME" else 15
+        screener_seeds: list[str] = []
+        try:
+            from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
+
+            snap = get_fyers_screener_focus_snapshot(include_eod=False)
+            if snap.provenance != "UNAVAILABLE":
+                screener_seeds = list(
+                    dict.fromkeys(
+                        (snap.options_hot_underlyings or [])[:12]
+                        + (snap.derivatives_oi_leaders or [])[:10]
+                        + (snap.liquid_leaders or [])[:12]
+                    )
+                )
+        except Exception as exc_opt_scr:
+            logger.debug(f"[WsSubManager] Screener option-grid seeds skipped: {exc_opt_scr}")
+
+        merged = list(
+            dict.fromkeys(
+                screener_seeds
+                + LIQUID_FNO_LEADERS[:10]
+                + (TOP_FNO_STOCKS if not screener_seeds else [])
+            )
+        )
+        target_stocks = merged[:limit]
     else:
         target_stocks = stocks
 
     if not target_stocks:
         return []
 
+    from market.indices import INDEX_INSTRUMENTS
+
     # Batch quote resolution for all target stocks in 1 single call to avoid sequential latency
-    instruments = [f"NSE:{s}-EQ" for s in target_stocks]
+    instruments = []
+    for s in target_stocks:
+        clean_s = str(s).upper().replace("NSE:", "").replace("-EQ", "").strip()
+        instruments.append(INDEX_INSTRUMENTS.get(clean_s, f"NSE:{clean_s}-EQ"))
     try:
         quotes_map = get_quote(instruments, ws_only=True)
     except Exception as exc:
@@ -325,7 +382,7 @@ def get_active_stock_options_grid(
     grid: list[str] = []
     for underlying in target_stocks:
         clean = underlying.upper().replace("NSE:", "").replace("-EQ", "").strip()
-        instrument = f"NSE:{clean}-EQ"
+        instrument = INDEX_INSTRUMENTS.get(clean, f"NSE:{clean}-EQ")
         quote = quotes_map.get(instrument) or quotes_map.get(clean)
         spot = fresh_underlying_price(quote, as_of=now, max_age_seconds=300.0) if quote else None
 
@@ -426,8 +483,21 @@ class WsSubscriptionManager:
     Manages WebSocket subscriptions with persistent state and LRU eviction.
     """
 
-    def __init__(self, max_subscriptions: int = MAX_WS_SUBSCRIPTIONS) -> None:
-        self._max_subscriptions = max_subscriptions
+    @staticmethod
+    def _resolve_plan_ws_cap() -> int:
+        try:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            raw = int(getattr(get_fyers_rate_gate(), "data_socket_symbols", 5000) or 5000)
+            return (raw - 1) if raw > 100 else max(1, raw)
+        except Exception:
+            return MAX_WS_SUBSCRIPTIONS
+
+    def __init__(self, max_subscriptions: Optional[int] = None) -> None:
+        self._explicit_max_subscriptions = max_subscriptions is not None
+        self._max_subscriptions = (
+            int(max_subscriptions) if max_subscriptions is not None else self._resolve_plan_ws_cap()
+        )
         self._lock = threading.RLock()
         self._core_symbols: set[str] = {s for s in CORE_BASE_SYMBOLS if allows_context_symbol(s)}
         # Dynamic subscriptions tracked in OrderedDict for LRU eviction: symbol -> timestamp
@@ -436,15 +506,36 @@ class WsSubscriptionManager:
         self._purposes: dict[str, str] = {}
         self._load_from_disk()
 
+    def recalibrate_capacity(self, max_subscriptions: Optional[int] = None) -> int:
+        """Update live subscription cap cleanly when switching FYERS PRIME <-> STANDARD."""
+        with self._lock:
+            if max_subscriptions is not None:
+                self._explicit_max_subscriptions = True
+                self._max_subscriptions = max(1, int(max_subscriptions))
+            elif not self._explicit_max_subscriptions:
+                self._max_subscriptions = self._resolve_plan_ws_cap()
+            return self._max_subscriptions
+
     def seed_active_derivatives(self, ws_client: Optional[Any] = None) -> list[str]:
         """
         Pre-seed active Index Options grid (NIFTY, BANKNIFTY, FINNIFTY, SENSEX),
         top Liquid Stock Options grid, and MCX Commodities into the persistent WebSocket subscription registry.
         Leverages Fyers Prime 5,000 capacity to ensure 100% in-memory quote hits.
         """
-        options_grid = get_active_index_options_grid()
+        plan = os.environ.get("FYERS_PLAN", "PRIME").upper()
+        try:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            plan = str((get_fyers_rate_gate().get_diagnostics() or {}).get("plan") or plan).upper()
+        except Exception as exc_rg:
+            logger.debug("[WsSubManager] RateGate plan check skipped: %s", exc_rg)
+        idx_strikes_side = 8 if (plan == "PRIME" and self._max_subscriptions >= 3000) else 5
+        stock_strikes_side = 3 if (plan == "PRIME" and self._max_subscriptions >= 3000) else 2
+        options_grid = get_active_index_options_grid(num_strikes_per_side=idx_strikes_side)
         stock_options_grid = (
-            get_active_stock_options_grid() if get_discovery_policy().allows("FNO_STOCK") else []
+            get_active_stock_options_grid(num_strikes_per_side=stock_strikes_side)
+            if get_discovery_policy().allows("FNO_STOCK")
+            else []
         )
         commodity_grid = (
             get_active_commodity_grid() if get_discovery_policy().allows("COMMODITY") else []
@@ -481,6 +572,15 @@ class WsSubscriptionManager:
     def _load_from_disk(self) -> None:
         """Load persisted subscriptions from previous run and auto-cleanse expired contracts."""
         path = _get_cache_path()
+        now_wall = time.time()
+        for stale_tmp in path.parent.glob("ws_active_subscriptions_*.tmp"):
+            try:
+                if (now_wall - stale_tmp.stat().st_mtime) > 120.0:
+                    stale_tmp.unlink(missing_ok=True)
+            except OSError as exc_tmp:
+                logger.debug(
+                    f"[WsSubManager] Stale tmp cleanup skipped for {stale_tmp.name}: {exc_tmp}"
+                )
         if not path.exists():
             return
         try:
@@ -504,9 +604,22 @@ class WsSubscriptionManager:
                             sanitized_needed = True
                             continue
                         self._purposes[p_clean] = p_tag.upper().strip()
+                in_test = bool(
+                    os.environ.get("PYTEST_CURRENT_TEST")
+                    or os.environ.get("CHANAKYA_TESTING") == "1"
+                )
                 for raw_sym in loaded_dynamic:
                     sym = _to_ws_symbol(raw_sym)
                     if not sym or not is_valid_ws_symbol(sym) or is_contract_expired(sym):
+                        sanitized_needed = True
+                        continue
+                    is_exp_tagged = self._purposes.get(str(sym or "").upper().strip()) == "EXPOSURE"
+                    if (
+                        not in_test
+                        and not is_exp_tagged
+                        and not str(sym).endswith(("CE", "PE", "FUT"))
+                        and not allows_context_symbol(sym)
+                    ):
                         sanitized_needed = True
                         continue
                     if sym != raw_sym:
@@ -514,22 +627,47 @@ class WsSubscriptionManager:
                     if sym not in self._core_symbols:
                         self._dynamic_symbols[sym] = now
 
-                # Also cleanse expired from loaded core (preserve CORE_BASE_SYMBOLS)
+                # Cleanse expired & legacy non-core cash bloat from loaded core (retain active CORE_BASE_SYMBOLS,
+                # derivatives, or explicitly tagged EXPOSURE items)
                 for raw_sym in loaded_core:
                     sym = _to_ws_symbol(raw_sym)
                     if sym != raw_sym:
                         sanitized_needed = True
                     if sym not in CORE_BASE_SYMBOLS:
-                        if not sym or is_contract_expired(sym) or not is_valid_ws_symbol(sym):
+                        is_exp_tagged = (
+                            self._purposes.get(str(sym or "").upper().strip()) == "EXPOSURE"
+                        )
+                        is_deriv = str(sym or "").endswith(("CE", "PE", "FUT"))
+                        if (
+                            not sym
+                            or is_contract_expired(sym)
+                            or not is_valid_ws_symbol(sym)
+                            or (not is_exp_tagged and not is_deriv)
+                        ):
                             sanitized_needed = True
                             self._core_symbols.discard(raw_sym)
+                            self._core_symbols.discard(sym)
                         else:
                             self._core_symbols.add(sym)
                     else:
                         self._core_symbols.add(sym)
 
+                # Prune orphan purpose tags no longer present in core/dynamic
+                active_upper = {s.upper().strip() for s in self._core_symbols} | {
+                    s.upper().strip() for s in self._dynamic_symbols
+                }
+                for p_sym in list(self._purposes.keys()):
+                    if p_sym not in active_upper and self._purposes.get(p_sym) != "EXPOSURE":
+                        del self._purposes[p_sym]
+                        sanitized_needed = True
+
             if sanitized_needed:
                 self._save_to_disk()
+            if (
+                not os.environ.get("PYTEST_CURRENT_TEST")
+                and os.environ.get("CHANAKYA_TESTING") != "1"
+            ):
+                self.cleanse_closed_session_derivatives()
             logger.info(
                 f"[WsSubManager] Restored {len(self._dynamic_symbols)} dynamic and {len(self._core_symbols)} core subscriptions from disk (sanitized={sanitized_needed})"
             )
@@ -656,10 +794,12 @@ class WsSubscriptionManager:
             client = ws_client
             if client is None:
                 try:
-                    from market.websocket import ws_manager
+                    import sys
 
-                    if ws_manager.connected:
-                        client = ws_manager
+                    ws_mod = sys.modules.get("market.websocket")
+                    ws_mgr_obj = getattr(ws_mod, "ws_manager", None) if ws_mod is not None else None
+                    if ws_mgr_obj is not None and getattr(ws_mgr_obj, "connected", False):
+                        client = ws_mgr_obj
                 except Exception as e_ws_lookup:
                     logger.debug(f"[WsSubManager] ws_manager lookup error: {e_ws_lookup}")
                     client = None
@@ -674,9 +814,12 @@ class WsSubscriptionManager:
 
             # Purge from live tick cache in RAM
             try:
-                from market.websocket import ws_manager
+                import sys
 
-                ws_manager.purge_symbols(purged)
+                ws_mod = sys.modules.get("market.websocket")
+                ws_mgr_obj = getattr(ws_mod, "ws_manager", None) if ws_mod is not None else None
+                if ws_mgr_obj is not None:
+                    ws_mgr_obj.purge_symbols(purged)
             except Exception as e_purge:
                 logger.debug(f"[WsSubManager] Tick cache purge error: {e_purge}")
 
@@ -905,6 +1048,7 @@ class WsSubscriptionManager:
                     "UNKNOWN_LEGACY",
                     "FNO_STOCK",
                     "CONTEXT_CASH",
+                    "COMMODITY",
                 ):
                     continue
                 elif su.endswith("-INDEX"):
@@ -972,6 +1116,162 @@ class WsSubscriptionManager:
             "discovery_profile": profile,
             "by_purpose": by_purpose,
             "retained_out_of_scope_symbols": retained_out_of_scope,
+        }
+
+    def _collect_active_exposure_symbols(
+        self,
+        *,
+        allow_local_only: bool = False,
+    ) -> tuple[list[str], Optional[str]]:
+        """Collect WS-formatted symbols with active positions or active alerts.
+
+        Returns `(symbols, failure_reason)`. In EXECUTE mode, an unreachable
+        execution broker fails closed (`failure_reason != None`) unless
+        `allow_local_only=True`.
+        """
+        from market.websocket import _to_ws_symbol
+
+        exposure_syms: set[str] = set()
+        mode = os.environ.get("TRADING_MODE", "PAPER").upper().strip()
+
+        def _add_symbol(raw_sym: Any) -> None:
+            if not raw_sym:
+                return
+            s_up = str(raw_sym).upper().strip()
+            exposure_syms.add(s_up)
+            ws_sym = _to_ws_symbol(s_up)
+            if ws_sym:
+                exposure_syms.add(ws_sym.upper().strip())
+
+        try:
+            from brokers.session import get_execution_broker
+
+            exec_broker = get_execution_broker()
+            if exec_broker is not None:
+                for pos in exec_broker.get_positions() or []:
+                    if getattr(pos, "quantity", 0) != 0:
+                        _add_symbol(getattr(pos, "symbol", None))
+        except Exception as exc:
+            if mode == "EXECUTE" and not allow_local_only:
+                return sorted(exposure_syms), f"BROKER_UNAVAILABLE: {exc}"
+            logger.debug(f"[WsSubManager] Execution broker position check skipped: {exc}")
+
+        try:
+            from engine.paper import PaperBroker
+
+            for pos in PaperBroker().get_positions() or []:
+                if getattr(pos, "quantity", 0) != 0:
+                    _add_symbol(getattr(pos, "symbol", None))
+        except Exception as exc:
+            logger.debug(f"[WsSubManager] Paper position check skipped: {exc}")
+
+        try:
+            from engine.auto_alert_engine import get_auto_alert_engine
+
+            for alert in get_auto_alert_engine().get_alerts(limit=500, view_mode="ACTIVE") or []:
+                if getattr(alert, "is_archived", False) or getattr(alert, "is_invalidated", False):
+                    continue
+                _add_symbol(getattr(alert, "contract_symbol", None))
+                _add_symbol(getattr(alert, "symbol", None))
+        except Exception as exc:
+            logger.debug(f"[WsSubManager] Active alert exposure check skipped: {exc}")
+
+        return sorted(exposure_syms), None
+
+    def reconcile_and_prune_out_of_scope(
+        self,
+        active_exposure_symbols: Optional[list[str]] = None,
+        *,
+        ws_client: Optional[Any] = None,
+        allow_local_only: bool = False,
+    ) -> dict[str, Any]:
+        """Reconcile subscription purposes against real exposures and prune unexposed legacy items.
+
+        Preserves any symbol holding an open position or active alert (marking it EXPOSURE)
+        and retains context-allowed F&O/index/constituent symbols. In EXECUTE mode without
+        explicit `active_exposure_symbols`, fails closed if the execution broker cannot be queried.
+        """
+        if active_exposure_symbols is not None:
+            resolved_exposures = [str(s).upper().strip() for s in active_exposure_symbols if s]
+        else:
+            resolved_exposures, failure = self._collect_active_exposure_symbols(
+                allow_local_only=allow_local_only,
+            )
+            if failure:
+                diag = self.get_diagnostics()
+                return {
+                    "status": "SKIPPED_BROKER_UNAVAILABLE",
+                    "reason": failure,
+                    "pruned_count": 0,
+                    "pruned_symbols": [],
+                    "exposure_count": len(resolved_exposures),
+                    "remaining_out_of_scope_count": len(
+                        diag.get("retained_out_of_scope_symbols", [])
+                    ),
+                }
+
+        self.reconcile_subscription_purposes(active_exposure_symbols=resolved_exposures)
+        profile = get_discovery_policy().profile
+        if profile != "FNO_ONLY":
+            diag = self.get_diagnostics()
+            return {
+                "status": "SKIPPED_NON_STRICT_PROFILE",
+                "discovery_profile": profile,
+                "pruned_count": 0,
+                "pruned_symbols": [],
+                "exposure_count": len(resolved_exposures),
+                "remaining_out_of_scope_count": len(diag.get("retained_out_of_scope_symbols", [])),
+            }
+
+        exposure_set = set(resolved_exposures)
+        pruned: list[str] = []
+        with self._lock:
+            all_syms = sorted(self._core_symbols | set(self._dynamic_symbols.keys()))
+            for sym in all_syms:
+                su = sym.upper().strip()
+                if su in exposure_set or self._purposes.get(su) == "EXPOSURE":
+                    self._purposes[su] = "EXPOSURE"
+                    continue
+                if not allows_context_symbol(sym):
+                    pruned.append(sym)
+                    self._core_symbols.discard(sym)
+                    self._dynamic_symbols.pop(sym, None)
+                    self._purposes.pop(su, None)
+
+        if pruned:
+            self._save_to_disk()
+            target_client = ws_client
+            if target_client is None:
+                try:
+                    from market.websocket import ws_manager as _global_ws
+
+                    target_client = _global_ws
+                except Exception:
+                    target_client = None
+            if target_client is not None:
+                try:
+                    if hasattr(target_client, "unsubscribe"):
+                        target_client.unsubscribe(pruned)
+                    if hasattr(target_client, "purge_symbols"):
+                        target_client.purge_symbols(pruned)
+                except Exception as exc:
+                    logger.warning(
+                        f"[WsSubManager] Error unsubscribing pruned legacy symbols: {exc}"
+                    )
+            logger.info(
+                f"[WsSubManager] Reconciled exposures ({len(exposure_set)}) and pruned "
+                f"{len(pruned)} unexposed out-of-scope legacy subscriptions."
+            )
+
+        diag = self.get_diagnostics()
+        return {
+            "status": "RECONCILED",
+            "discovery_profile": profile,
+            "pruned_count": len(pruned),
+            "pruned_symbols": pruned,
+            "exposure_count": len(exposure_set),
+            "total_subscribed": diag.get("total_subscribed", 0),
+            "remaining_out_of_scope_count": len(diag.get("retained_out_of_scope_symbols", [])),
         }
 
 

@@ -70,20 +70,55 @@ class QuoteDispatcher:
     """
     Serialized, priority-aware quote dispatcher.
     Eliminates parallel thread bursts against Fyers quotes API.
-    Supports up to 300 symbols/request batching for Fyers Prime (50 for Standard),
-    dynamically packed by character budget to guarantee immunity from HTTP 414.
+    Dynamically packs up to 1,000 symbols/request when POST quotes_v2 is active
+    (falling back to <=300 GET URL-safe chunks when needed) to minimize REST calls.
     """
 
-    def __init__(self, chunk_size: Optional[int] = None, *, use_v2: bool = False) -> None:
+    def __init__(self, chunk_size: Optional[int] = None, *, use_v2: Optional[bool] = None) -> None:
         self._rate_gate = get_fyers_rate_gate()
-        self._use_v2 = use_v2
-        max_chunk = getattr(self._rate_gate, "quotes_chunk_size", FYERS_MAX_CHUNK_SIZE)
-        if use_v2:
-            self._chunk_size = min(chunk_size or max_chunk, max_chunk)
+        self._explicit_chunk_size = chunk_size
+        self._use_v2_override = use_v2
+        self._use_v2 = bool(use_v2) if use_v2 is not None else False
+        max_chunk = int(
+            getattr(self._rate_gate, "quotes_chunk_size", FYERS_MAX_CHUNK_SIZE)
+            or FYERS_MAX_CHUNK_SIZE
+        )
+        if chunk_size is not None:
+            self._chunk_size = min(chunk_size, max_chunk)
+        elif self._use_v2:
+            self._chunk_size = max_chunk
         else:
             safe_max = min(max_chunk, SAFE_HTTP_MAX_CHUNK_SIZE)
-            self._chunk_size = min(chunk_size or safe_max, safe_max)
+            self._chunk_size = safe_max
         self._dispatch_lock = threading.Lock()
+
+    def _resolve_active_batch_limits(self) -> tuple[int, int]:
+        """Resolve runtime (max_symbols_per_req, max_chars_per_req) honoring explicit overrides or POST quotes_v2."""
+        max_chunk = int(
+            getattr(self._rate_gate, "quotes_chunk_size", FYERS_MAX_CHUNK_SIZE)
+            or FYERS_MAX_CHUNK_SIZE
+        )
+        if self._explicit_chunk_size is not None:
+            eff_chunk = min(self._explicit_chunk_size, max_chunk)
+            eff_chars = 1_000_000 if self._use_v2 else SAFE_URL_MAX_CHARS
+            return eff_chunk, eff_chars
+
+        v2_ready = False
+        if self._use_v2_override is True:
+            v2_ready = True
+        elif self._use_v2_override is None:
+            try:
+                from brokers.session import get_data_broker
+
+                brk = get_data_broker()
+                if brk and hasattr(brk, "is_quotes_v2_active"):
+                    v2_ready = bool(brk.is_quotes_v2_active())
+            except Exception:
+                v2_ready = False
+
+        if v2_ready and max_chunk > SAFE_HTTP_MAX_CHUNK_SIZE:
+            return min(max_chunk, FYERS_MAX_CHUNK_SIZE), 1_000_000
+        return min(max_chunk, SAFE_HTTP_MAX_CHUNK_SIZE), SAFE_URL_MAX_CHARS
 
     def fetch_quotes_bulk_v2(
         self,
@@ -150,9 +185,9 @@ class QuoteDispatcher:
         ]
 
         if unresolved:
-            # Dynamically chunk unresolved symbols by symbol count AND URL byte budget (unless POST v2)
-            eff_chunk = chunk_override or self._chunk_size
-            eff_chars = max_chars_override or (1_000_000 if self._use_v2 else SAFE_URL_MAX_CHARS)
+            dyn_chunk, dyn_chars = self._resolve_active_batch_limits()
+            eff_chunk = chunk_override or dyn_chunk
+            eff_chars = max_chars_override or dyn_chars
             chunks = chunk_symbols_for_quotes(
                 unresolved, max_symbols=eff_chunk, max_chars=eff_chars
             )

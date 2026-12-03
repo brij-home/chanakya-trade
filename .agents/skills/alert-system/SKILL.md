@@ -126,8 +126,8 @@ if rr_ratio < 2.0:
 
 ### Stage 4: LLM Pool Availability Circuit Breaker
 ```python
-from agent.core import get_fast_llm_provider
-provider = get_fast_llm_provider()
+from agent.core import get_fast_provider
+provider = get_fast_provider()
 if hasattr(provider, "is_pool_available") and not provider.is_pool_available():
     # Fast-fail locally in ~0ms — no network request made
     return _quant_fallback_scrutiny(alert)

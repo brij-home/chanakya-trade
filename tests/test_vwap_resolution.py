@@ -87,11 +87,20 @@ def test_index_call_setup_dynamic_momentum_vwap_escape():
         index=dates,
     )
 
+    class MockExplosiveCallShort:
+        option_type = "CE"
+        strike = 22900.0
+        last_price = 45.0
+        volume = 12000
+        oi = 8000
+        pchange = 12.0
+        oi_change = 200
+
     with patch("market.sentiment.get_market_breadth", return_value=None):
         alerts_explosive = detect_index_call_setup(
             underlying="NIFTY",
             spot=spot,
-            chain=[MockExplosiveCall()],
+            chain=[MockExplosiveCall(), MockExplosiveCallShort()],
             vwap=vwap,
             ohlcv_5m=df_5m,
             prev_day_low=22645.0,  # triggers PDL demand rejection

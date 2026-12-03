@@ -1268,6 +1268,25 @@ def strip_provenance_and_icons(text: str) -> str:
     return s.strip()
 
 
+def wrap_expandable_blockquote(
+    parts: list[str] | str,
+    *,
+    sep: str = "\n",
+    leading_newline: bool = False,
+) -> str:
+    """Wrap non-empty secondary detail lines/blocks inside a native Telegram `<blockquote expandable>`."""
+    if isinstance(parts, str):
+        body = parts.strip()
+    else:
+        cleaned = [str(p).strip() for p in parts if p and str(p).strip()]
+        body = sep.join(cleaned)
+    if not body:
+        return ""
+    if leading_newline:
+        return f"<blockquote expandable>\n{body}\n</blockquote>"
+    return f"<blockquote expandable>{body}</blockquote>"
+
+
 def _resolve_monotonic_display_targets(
     actionable_plan: dict[str, Any],
     alert: Any = None,
@@ -1469,7 +1488,9 @@ class FNOAlertData:
             if strike:
                 contract = f"{und} {format_strike(strike)} {opt_type}"
             elif spot and spot > 0:
-                step = 100 if "BANK" in und.upper() else (50 if "NIFTY" in und.upper() else 10)
+                from engine.alert_view_model import resolve_canonical_fno_lot_and_step
+
+                _, step = resolve_canonical_fno_lot_and_step(und, spot=spot)
                 atm_strike = round(spot / step) * step
                 contract = f"{und} {format_strike(atm_strike)} {opt_type}"
             else:
@@ -1579,7 +1600,11 @@ class FNOAlertData:
             except Exception:
                 spot_anchor_val = None
 
-        disaster_floor = d.get("disaster_stop_floor")
+        disaster_floor = d.get("disaster_stop_floor") or (
+            d.get("metrics", {}).get("disaster_stop_floor")
+            if isinstance(d.get("metrics"), dict)
+            else None
+        )
         if not disaster_floor and prem > 0:
             disaster_floor = round(prem * 0.68, 2)
         elif disaster_floor:
@@ -2460,13 +2485,29 @@ class MilestoneAlertData:
         if milestone_type == "TARGET_0_5":
             default_action = "SCALE 35% PARTIAL PROFIT NOW & HOLD RUNNER"
             ts_val = trailing_stop or getattr(alert, "stop_loss", None)
-            if entry_price and is_payoff_bullish:
-                be_clamp = round(entry_price * 1.002, 2)
-                if not ts_val or ts_val < be_clamp:
+            _skip_opt_early_be = (
+                is_opt_contract
+                and is_payoff_bullish
+                and r_multiple is not None
+                and float(r_multiple) < 1.15
+            )
+            if entry_price and is_payoff_bullish and not _skip_opt_early_be:
+                from engine.alert_view_model import compute_display_cost_be
+
+                be_clamp = compute_display_cost_be(
+                    entry_price,
+                    lot_size=int(getattr(alert, "lot_size", 0) or 0),
+                    exchange=str(getattr(alert, "exchange", "NFO") or "NFO"),
+                    is_option=is_opt_contract,
+                    is_bullish=True,
+                    alert=alert,
+                )
+                # Preserve an explicit positive trailing_stop already locked above entry; rescue unset/sub-entry SL
+                if not ts_val or ts_val <= entry_price:
                     ts_val = be_clamp
             elif entry_price and not is_payoff_bullish:
                 be_clamp = round(entry_price * 0.998, 2)
-                if not ts_val or ts_val > be_clamp:
+                if not ts_val or ts_val >= entry_price:
                     ts_val = be_clamp
             if not ts_val:
                 ts_val = ltp * 0.998 if is_payoff_bullish else ltp * 1.002
@@ -2474,10 +2515,19 @@ class MilestoneAlertData:
         elif milestone_type == "TARGET_1":
             default_action = "BOOK 50% PROFIT NOW & HOLD RUNNER"
             ts_val = trailing_stop or getattr(alert, "stop_loss", None)
-            # Breakeven stop for long buyers must be at least entry (+0.2% buffer), never below entry!
+            # Breakeven stop for long buyers uses cost-aware tick BE (covers Apr-2026 STT + fees)
             if entry_price and is_payoff_bullish:
-                be_clamp = round(entry_price * 1.002, 2)
-                if not ts_val or ts_val < be_clamp:
+                from engine.alert_view_model import compute_display_cost_be
+
+                be_clamp = compute_display_cost_be(
+                    entry_price,
+                    lot_size=int(getattr(alert, "lot_size", 0) or 0),
+                    exchange=str(getattr(alert, "exchange", "NFO") or "NFO"),
+                    is_option=is_opt_contract,
+                    is_bullish=True,
+                    alert=alert,
+                )
+                if not ts_val or ts_val <= entry_price:
                     ts_val = be_clamp
             elif entry_price and not is_payoff_bullish:
                 be_clamp = round(entry_price * 0.998, 2)
@@ -2889,6 +2939,11 @@ class MilestoneAlertData:
             or act_plan.get("spot_invalidation_anchor")
             or act_plan.get("underlying_sl"),
             disaster_stop_floor=getattr(alert, "disaster_stop_floor", None)
+            or (
+                (getattr(alert, "metrics", {}) or {}).get("disaster_stop_floor")
+                if isinstance(getattr(alert, "metrics", None), dict)
+                else None
+            )
             or (round(entry_price * 0.68, 2) if (entry_price and is_opt_contract) else None),
             is_payoff_bullish=is_payoff_bullish,
         )
@@ -2939,7 +2994,19 @@ def render_fno_alert(
                 action_label = re.sub(
                     rf"\bBUY[_\s]+{tok}\b", "BUY", action_label, flags=re.IGNORECASE
                 ).strip()
-    be_price = d.premium * 1.002 if d.premium else 0.0
+    from engine.alert_view_model import compute_display_cost_be
+
+    be_price = (
+        compute_display_cost_be(
+            d.premium,
+            lot_size=int(d.lot_size or 0),
+            exchange="BFO" if "SENSEX" in str(d.underlying or "").upper() else "NFO",
+            is_option=True,
+            is_bullish=bool(getattr(d, "is_payoff_bullish", True)),
+        )
+        if d.premium
+        else 0.0
+    )
     be_str = f" (Cost: ₹{be_price:,.2f})" if be_price else ""
 
     # Expiry contract & cycle resolution
@@ -3066,10 +3133,13 @@ def render_fno_alert(
     flow_line = f"• 📊 <b>Flow:</b> {' · '.join(flow_badges)}\n" if flow_badges else ""
 
     if d.spot_invalidation_anchor:
-        disaster_str = (
-            f" [Disaster Floor: -32% @ ₹{d.disaster_stop_floor:,.2f}]"
-            if d.disaster_stop_floor
-            else ""
+        from bot.cards.option_setup import format_disaster_floor_tag
+
+        disaster_str = format_disaster_floor_tag(
+            d.premium,
+            d.disaster_stop_floor,
+            fallback_pct=-32,
+            decimals=2,
         )
         sl_line = (
             f"• <b>🛑 Safe SL (Tactical):</b> <code>₹{d.stop_loss:,.2f}</code> <i>(1m close — filters freak wicks)</i>\n"
@@ -3324,6 +3394,7 @@ def render_primed_strike_clock_alert(data: dict[str, Any] | Any, in_market: bool
         lines.append(f"  • <b>Target 2:</b> <code>₹{t2:,.2f}</code> (+4R Runner)")
     lines.append(f"  • <b>R:R:</b> <b>{rr}</b>")
 
+    vehicle_lines: list[str] = []
     spread = plan.get("hedged_spread") or plan.get("hedge_plan")
     if spread and isinstance(spread, dict):
         sp_strat = spread.get("strategy", "DEFINED-RISK SPREAD")
@@ -3331,9 +3402,9 @@ def render_primed_strike_clock_alert(data: dict[str, Any] | Any, in_market: bool
         sell_l = spread.get("sell_leg", {})
         debit = spread.get("net_debit_per_share") or spread.get("net_debit")
         max_p = spread.get("max_profit_per_share") or spread.get("max_profit")
-        lines.append(f"🛡️ <b>Spread Vehicle:</b> <code>{sp_strat}</code>")
+        vehicle_lines.append(f"🛡️ <b>Spread Vehicle:</b> <code>{sp_strat}</code>")
         if buy_l and sell_l:
-            lines.append(f"   Buy: {buy_l.get('symbol')} | Sell: {sell_l.get('symbol')}")
+            vehicle_lines.append(f"   Buy: {buy_l.get('symbol')} | Sell: {sell_l.get('symbol')}")
         if debit:
             debit_txt = f"₹{float(debit):,.1f}" if isinstance(debit, (int, float)) else str(debit)
             max_p_txt = (
@@ -3344,21 +3415,24 @@ def render_primed_strike_clock_alert(data: dict[str, Any] | Any, in_market: bool
                 else ""
             )
             p_str = f" | Max Profit: {max_p_txt}" if max_p_txt else ""
-            lines.append(f"   Net Debit: {debit_txt}{p_str}")
+            vehicle_lines.append(f"   Net Debit: {debit_txt}{p_str}")
     elif opt_plan:
         cs = opt_plan.get("contract_symbol")
         ep = opt_plan.get("entry_premium")
         sp = opt_plan.get("sl_premium")
         lot = opt_plan.get("lot_size")
         lot_txt = f" (Lot: {lot})" if lot else ""
-        lines.append(f"🎫 <b>Option Vehicle{lot_txt}:</b> <code>{cs}</code>")
+        vehicle_lines.append(f"🎫 <b>Option Vehicle{lot_txt}:</b> <code>{cs}</code>")
         if ep and sp:
-            lines.append(f"   Est. Prem: ₹{ep:,.1f} | SL Prem: ₹{sp:,.1f}")
+            vehicle_lines.append(f"   Est. Prem: ₹{ep:,.1f} | SL Prem: ₹{sp:,.1f}")
 
     no_chase = d.get("no_chase_boundary") or plan.get("no_chase_boundary")
     if no_chase:
         nc_val = f"₹{float(no_chase):,.2f}" if isinstance(no_chase, (int, float)) else str(no_chase)
         lines.append(f"🚫 <b>No-Chase Boundary:</b> <code>{nc_val}</code>")
+
+    if vehicle_lines:
+        lines.append(wrap_expandable_blockquote(vehicle_lines))
 
     lines.append(
         "🎯 <b>PREDATOR ACTION:</b> Ticket pre-drafted. Stand by to fire upon trigger breach!"
@@ -4137,7 +4211,10 @@ def format_runway_progress_bar(
 
 
 def render_milestone_alert(
-    data: MilestoneAlertData | dict[str, Any], in_market: bool = True
+    data: MilestoneAlertData | dict[str, Any],
+    in_market: bool = True,
+    *,
+    compact_reply: bool = False,
 ) -> str:
     """
     Renders a crisp lifecycle milestone alert: Target 1 Hit, Final Target, Trailing Ratchet, Invalidation.
@@ -4245,6 +4322,44 @@ def render_milestone_alert(
         }
         up_num = type_order_map.get(str(d.milestone_type).upper(), 1)
     update_prefix = f"UPDATE #{up_num} · " if up_num else "UPDATE · "
+
+    if compact_reply and str(d.milestone_type).upper() in (
+        "TARGET_0_5",
+        "TARGET_1",
+        "TARGET_2",
+        "TRAIL_RATCHET",
+        "FINAL_TARGET",
+    ):
+        from bot.cards.milestone_reply import format_compact_milestone_reply
+        from engine.alert_view_model import compute_display_cost_be
+
+        _, elapsed_fmt = _format_call_time_and_elapsed(d.call_time, d.timestamp)
+        is_opt_c = bool(
+            getattr(d, "option_type", None)
+            or "CE" in str(d.contract or "").upper()
+            or "PE" in str(d.contract or "").upper()
+        )
+        cbe = (
+            compute_display_cost_be(
+                d.entry_price,
+                lot_size=int(getattr(d, "lot_size", 0) or 0),
+                exchange=str(getattr(d, "exchange", "NFO") or "NFO"),
+                is_option=is_opt_c,
+                is_bullish=bool(getattr(d, "is_payoff_bullish", True)),
+            )
+            if d.entry_price
+            else None
+        )
+        return format_compact_milestone_reply(
+            milestone_label=str(d.milestone_type).replace("_", " "),
+            contract_title=format_contract_display(d.contract or d.symbol),
+            ltp=float(d.ltp or 0.0),
+            r_multiple=d.r_multiple,
+            pnl_pts=d.pnl_pts,
+            cost_be=cbe if str(d.milestone_type).upper() in ("TARGET_1", "TRAIL_RATCHET") else None,
+            action_text=str(d.decisive_action or ""),
+            elapsed_txt=elapsed_fmt.strip(" ()"),
+        )
 
     env_tag = normalize_env_tag(d.environment, d.in_market)
     contract_title = format_contract_display(d.contract or d.symbol)
@@ -4438,6 +4553,11 @@ def render_milestone_alert(
             return f"\n🔄 <b>SHORT STRIKE CEILING ROLL ADVISORY:</b>\n   ↳ <i>{rec_text}</i>"
         return ""
 
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
+
     if d.milestone_type in (
         "TIME_STOP_EXIT",
         "TIME_STOP_SCRATCH",
@@ -4497,17 +4617,22 @@ def render_milestone_alert(
                 or "Trade stagnant for >=20m without momentum expansion"
             )
 
+        details_block = _ms_details(f"⏳ <b>Reason:</b> {reason_text}", orig_plan_line)
         return (
             f"{header_title}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{sub_title}\n"
             f"{opt_spec_line}"
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{action_desc}</code>\n"
-            f"⏳ <b>Reason:</b> {reason_text}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{action_desc}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
+
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
 
     if d.milestone_type in ("SETUP_DISQUALIFIED", "DISQUALIFIED"):
         orig_plan_line = _build_orig_plan(
@@ -4517,14 +4642,17 @@ def render_milestone_alert(
             lot=d.lot_size,
         )
 
+        details_block = _ms_details(
+            f"🛑 <b>Reason:</b> {d.invalidation_reason or d.rationale or 'Setup anchor breached prior to trigger. Trade was never entered.'}",
+            orig_plan_line,
+        )
         return (
             f"🛑 <b>{env_tag} {update_prefix}SETUP DISQUALIFIED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"⚠️ <b>{color_icon} {contract_title} ({d.alert_type})</b> — <b>Trigger Cancelled</b>\n"
             f"{opt_spec_line}"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>CANCEL PENDING TRIGGER · REMOVE FROM RADAR (NO FILL / ZERO RISK)</code>\n"
-            f"🛑 <b>Reason:</b> {d.invalidation_reason or d.rationale or 'Setup anchor breached prior to trigger. Trade was never entered.'}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>CANCEL PENDING TRIGGER · REMOVE FROM RADAR (NO FILL / ZERO RISK)</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -4547,17 +4675,25 @@ def render_milestone_alert(
             else ""
         )
 
+        details_block = _ms_details(
+            f"🛑 <b>Reason:</b> {d.invalidation_reason or d.rationale or 'Stop-loss or invalidation floor breached'}",
+            orig_plan_line,
+        )
         return (
             f"⚠️ <b>{env_tag} {update_prefix}VIEW INVALIDATED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🚨 <b>{color_icon} {contract_title} ({d.alert_type})</b> is <b>NO LONGER VALID</b>!\n"
             f"{opt_spec_line}"
             f"{cmp_line}"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>CANCEL PENDING ORDERS & CLOSE POSITIONS</code>\n"
-            f"🛑 <b>Reason:</b> {d.invalidation_reason or d.rationale or 'Stop-loss or invalidation floor breached'}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>CANCEL PENDING ORDERS & CLOSE POSITIONS</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
+
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
 
     if d.milestone_type in ("SESSION_CLOSE_EXIT", "SESSION_EXPIRED", "SESSION_CLOSE"):
         orig_plan_line = _build_orig_plan(
@@ -4586,17 +4722,25 @@ def render_milestone_alert(
         _default_eod_reason = (
             f"Intraday session expired ({_eod_sq_t.strftime('%H:%M')} IST cutoff reached)"
         )
+        details_block = _ms_details(
+            f"⏳ <b>Reason:</b> {d.invalidation_reason or d.rationale or _default_eod_reason}",
+            orig_plan_line,
+        )
         return (
             f"🌙 <b>{env_tag} {update_prefix}INTRADAY SESSION CLOSE EXIT</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🏁 <b>{color_icon} {contract_title} ({d.alert_type}) — EOD SQUARE-OFF</b>\n"
             f"{opt_spec_line}"
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>INTRADAY SESSION CLOSED · SQUARE OFF ALL OPEN RUNNERS</code>\n"
-            f"⏳ <b>Reason:</b> {d.invalidation_reason or d.rationale or _default_eod_reason}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>INTRADAY SESSION CLOSED · SQUARE OFF ALL OPEN RUNNERS</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
+
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
 
     if d.milestone_type in (
         "RUNNER_EXIT",
@@ -4680,18 +4824,26 @@ def render_milestone_alert(
                 else "Trailing stop breached; capital protected. " + pnl_note
             )
         )
+        details_block = _ms_details(
+            f"🛡️ <b>Exit Reason:</b> {d.invalidation_reason or d.rationale or default_exit_reason}",
+            f"🔒 <b>Milestone History:</b> {ms_history}",
+            orig_plan_line,
+        )
         return (
             f"🏁 <b>{env_tag} {update_prefix}{title_badge}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🏆 <b>{sub_title}</b>\n"
             f"{opt_spec_line}"
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"🛡️ <b>Exit Reason:</b> {d.invalidation_reason or d.rationale or default_exit_reason}\n"
-            f"🔒 <b>Milestone History:</b> {ms_history}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
+
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
 
     if d.milestone_type in (
         "IN_FLIGHT_WARNING",
@@ -4791,16 +4943,19 @@ def render_milestone_alert(
                     f"• <b>Guidance:</b> {guidance}"
                 )
 
+        details_block = _ms_details(
+            f"⚠️ <b>Diagnosis:</b> {diag}",
+            hedge_sec,
+            orig_plan_line,
+        )
         return (
             f"{header_icon} <b>{env_tag} {update_prefix}{title_tag}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🚨 <b>{color_icon} {contract_title} ({d.alert_type}) — ACTION REQUIRED</b>\n"
             f"{opt_spec_line}"
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"⚠️ <b>Diagnosis:</b> {diag}"
-            f"{hedge_sec}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -4853,8 +5008,18 @@ def render_milestone_alert(
                 (d.alert_type and "WRITE" in d.alert_type.upper())
                 or (str(d.direction).upper() in ("SHORT", "SELL", "BEARISH") and not is_fno)
             )
+            from engine.alert_view_model import compute_display_cost_be
+
             ts_val = (
-                round(d.entry_price * 1.002, 2) if is_buyer else round(d.entry_price * 0.998, 2)
+                compute_display_cost_be(
+                    d.entry_price,
+                    lot_size=int(getattr(d, "lot_size", 0) or 0),
+                    exchange="BFO" if "SENSEX" in str(d.symbol or "").upper() else "NFO",
+                    is_option=bool(is_fno),
+                    is_bullish=True,
+                )
+                if is_buyer
+                else round(d.entry_price * 0.998, 2)
             )
         else:
             ts_val = d.ltp * 0.998
@@ -4888,6 +5053,7 @@ def render_milestone_alert(
             cs=cs,
         )
 
+        details_block = _ms_details(orig_plan_line)
         return (
             f"🎯 <b>{env_tag} {update_prefix}TARGET 0.5 HIT (SCALE 1)</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -4896,8 +5062,8 @@ def render_milestone_alert(
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f} | <b>Scale 1:</b> {cs}{t0_5_disp:,.2f}{move_str}\n"
             f"{runway_str}"
             f"🛡️ <b>Trail Stop:</b> <code>{cs}{ts_val:,.2f}</code> (Breakeven Cost Locked — 100% Risk-Free)\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>SCALE 35% PARTIAL PROFIT NOW & HOLD RUNNER{t1_runner_note}</code> <i>(If 1 lot: Breakeven Locked)</i>\n"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>SCALE 35% PARTIAL PROFIT NOW & HOLD RUNNER{t1_runner_note}</code> <i>(If 1 lot: Breakeven Locked)</i>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -4909,8 +5075,18 @@ def render_milestone_alert(
                 (d.alert_type and "WRITE" in d.alert_type.upper())
                 or (str(d.direction).upper() in ("SHORT", "SELL", "BEARISH") and not is_fno)
             )
+            from engine.alert_view_model import compute_display_cost_be
+
             ts_val = (
-                round(d.entry_price * 1.002, 2) if is_buyer else round(d.entry_price * 0.998, 2)
+                compute_display_cost_be(
+                    d.entry_price,
+                    lot_size=int(getattr(d, "lot_size", 0) or 0),
+                    exchange="BFO" if "SENSEX" in str(d.symbol or "").upper() else "NFO",
+                    is_option=bool(is_fno),
+                    is_bullish=True,
+                )
+                if is_buyer
+                else round(d.entry_price * 0.998, 2)
             )
         else:
             ts_val = d.ltp * 0.998
@@ -4966,6 +5142,7 @@ def render_milestone_alert(
             else f"🐆 <b>CHEETAH EXECUTION:</b> <code>FREE-ROLL ACTIVE · STOP RATCHETED TO {cs}{ts_val:,.2f} · ZERO DOWNSIDE RISK</code>\n"
         )
 
+        details_block = _ms_details(roll_line, free_roll_line, spread_roll_line, orig_plan_line)
         return (
             f"🎯 <b>{env_tag} {update_prefix}TARGET 1 HIT</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -4975,9 +5152,8 @@ def render_milestone_alert(
             f"{runway_str}"
             f"🛡️ <b>Trail Stop:</b> <code>{cs}{ts_val:,.2f}</code>{lock_pct} (100% risk-free){spot_trail_note}\n"
             f"{cheetah_line}"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>BOOK 50% PROFIT NOW & HOLD RUNNER{t2_runner_note}</code> <i>(If 1 lot: Trail SL to Cost)</i>\n"
-            f"{roll_line}{free_roll_line}{spread_roll_line}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>BOOK 50% PROFIT NOW & HOLD RUNNER{t2_runner_note}</code> <i>(If 1 lot: Trail SL to Cost)</i>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5018,6 +5194,7 @@ def render_milestone_alert(
             cs=cs,
         )
 
+        details_block = _ms_details(roll_line, orig_plan_line)
         return (
             f"🎯 <b>{env_tag} {update_prefix}TARGET 2 HIT</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -5027,8 +5204,7 @@ def render_milestone_alert(
             f"{runway_str}"
             f"🛡️ <b>Trail Stop:</b> <code>{cs}{ts_val:,.2f}</code>{lock_pct} (T1 Locked)\n"
             f"⚡ <b>DECISIVE ACTION:</b> <code>TRAIL STOP-LOSS TO T1 ({cs}{ts_val:,.2f}) & HOLD RUNNER{t3_runner_note}</code>"
-            f"{roll_line}"
-            f"{orig_plan_line}"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5069,6 +5245,7 @@ def render_milestone_alert(
             cs=cs,
         )
 
+        details_block = _ms_details(roll_line, orig_plan_line)
         if d.should_trail:
             ts_val = d.trailing_stop or d.ltp
             lock_str = (
@@ -5094,8 +5271,7 @@ def render_milestone_alert(
                 f"{runway_str}"
                 f"🛡️ <b>Chandelier Trail SL:</b> <code>{cs}{ts_val:,.2f}</code>{lock_str}\n"
                 f"⚡ <b>DECISIVE ACTION:</b> <code>LET RUNNER RIDE (TRAIL SL)</code>"
-                f"{roll_line}"
-                f"{orig_plan_line}"
+                f"{details_block}"
                 f"{footer_line}"
             )
         return (
@@ -5106,8 +5282,7 @@ def render_milestone_alert(
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f} | <b>Final Target:</b> {cs}{tgt_val:,.2f}{move_str}\n"
             f"{runway_str}"
             f"⚡ <b>DECISIVE ACTION:</b> <code>CLOSE ALL POSITIONS (BOOK FULL PROFIT)</code>"
-            f"{roll_line}"
-            f"{orig_plan_line}"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5207,6 +5382,7 @@ def render_milestone_alert(
             else ""
         )
 
+        details_block = _ms_details(diag_line, roll_line, orig_plan_line)
         return (
             f"📈 <b>{env_tag} {update_prefix}{title_badge}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -5215,12 +5391,15 @@ def render_milestone_alert(
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f} · <b>New SL:</b> <code>{cs}{d.trailing_stop or 0:,.2f}</code>{spot_tr_note}{move_str}\n"
             f"{runway_str}"
             f"{lock_str}"
-            f"{diag_line}"
             f"⚡ <b>DECISIVE ACTION:</b> <code>UPDATE SL ORDER TO {cs}{d.trailing_stop or 0:,.2f}</code>"
-            f"{roll_line}"
-            f"{orig_plan_line}"
+            f"{details_block}"
             f"{footer_line}"
         )
+
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
 
     if d.milestone_type in ("SPREAD_FREE_ROLL", "FREE_ROLL_UNLOCKED"):
         spread_debit = getattr(d, "spread_entry_debit", None)
@@ -5256,17 +5435,22 @@ def render_milestone_alert(
         )
 
         spread_val = getattr(d, "spread_net_value", None) or d.ltp
+        details_block = _ms_details(f"💡 <b>Milestone:</b> {diag}", orig_plan_line)
         return (
             f"🛡️ <b>{env_tag} {update_prefix}SPREAD FREE-ROLL UNLOCKED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🏆 <b>{color_icon} {contract_title} — 100% RISK-FREE SPREAD</b>\n"
             f"{opt_spec_line}"
             f"💰 <b>Spread Net Value:</b> {cs}{spread_val:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"💡 <b>Milestone:</b> {diag}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
+
+    def _ms_details(*parts: str) -> str:
+        """Collapse secondary milestone context (rationale, roll advisories, original plan)."""
+        wrapped = wrap_expandable_blockquote(list(parts))
+        return f"\n{wrapped}" if wrapped else ""
 
     if d.milestone_type in ("SPREAD_PROFIT_70", "SPREAD_PROFIT_TARGET"):
         spread_debit = getattr(d, "spread_entry_debit", None)
@@ -5302,15 +5486,15 @@ def render_milestone_alert(
         )
 
         spread_val = getattr(d, "spread_net_value", None) or d.ltp
+        details_block = _ms_details(f"💡 <b>Diagnosis:</b> {diag}", orig_plan_line)
         return (
             f"🎯 <b>{env_tag} {update_prefix}SPREAD 70% PROFIT TARGET CAPTURED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🏆 <b>{color_icon} {contract_title} — DEFINED-RISK SPREAD TARGET</b>\n"
             f"{opt_spec_line}"
             f"💰 <b>Spread Net Value:</b> {cs}{spread_val:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"💡 <b>Diagnosis:</b> {diag}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5358,15 +5542,15 @@ def render_milestone_alert(
             spread_val_final = spread_val if spread_val is not None else d.ltp
             val_info = f"💰 <b>Spread Net Value:</b> {cs}{spread_val_final:,.2f}{move_str}\n"
 
+        details_block = _ms_details(f"💡 <b>Diagnosis:</b> {diag}", orig_plan_line)
         return (
             f"⚠️ <b>{env_tag} {update_prefix}SPREAD SHORT STRIKE PIN WALL</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🚨 <b>{color_icon} {contract_title} — PIN WALL REACHED</b>\n"
             f"{opt_spec_line}"
             f"{val_info}"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"💡 <b>Diagnosis:</b> {diag}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5401,15 +5585,15 @@ def render_milestone_alert(
         diag = d.rationale or "50% net debit capital eroded; underlying thesis invalidated."
 
         spread_val = getattr(d, "spread_net_value", None) or d.ltp
+        details_block = _ms_details(f"🛑 <b>Diagnosis:</b> {diag}", orig_plan_line)
         return (
             f"🛑 <b>{env_tag} {update_prefix}SPREAD RISK MITIGATION EXIT</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🚨 <b>{color_icon} {contract_title} — 50% DEBIT EROSION</b>\n"
             f"{opt_spec_line}"
             f"💰 <b>Spread Net Value:</b> {cs}{spread_val:,.2f}{move_str}\n"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"🛑 <b>Diagnosis:</b> {diag}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5468,6 +5652,7 @@ def render_milestone_alert(
                 else ""
             )
             move_str = f" · 📈 <b>P&L:</b> <b>{sign}{cs}{d.pnl_pts:,.2f} ({sign}{d.pnl_pct:.1f}%{r_str})</b>"
+        details_block = _ms_details(diag_line, orig_plan_line)
         return (
             f"🛡️ <b>{env_tag} {update_prefix}{title_badge}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -5475,9 +5660,8 @@ def render_milestone_alert(
             f"{opt_spec_line}"
             f"💰 <b>{cmp_label}:</b> {cs}{d.ltp:,.2f}{move_str}\n"
             f"{payoff_line}"
-            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>\n"
-            f"{diag_line}"
-            f"{orig_plan_line}"
+            f"⚡ <b>DECISIVE ACTION:</b> <code>{decisive_act}</code>"
+            f"{details_block}"
             f"{footer_line}"
         )
 
@@ -5919,22 +6103,15 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                     "SELL",
                 )
 
-        has_hit_t1 = (
-            t1_num is not None
-            and t1_num > 0
-            and cur_p > 0
-            and (
-                (not is_downward and cur_p >= t1_num * 0.998)
-                or (is_downward and cur_p <= t1_num * 1.002)
-            )
-        )
+        from engine.alert_view_model import verify_milestone_physical_reach
 
-        if not has_hit_t1:
+        resolved_t1, reach_info = verify_milestone_physical_reach(alert, "TARGET_1")
+        if resolved_t1 != "TARGET_1":
             logger.warning(
                 f"[AlertTemplates] Vetoed false TARGET_1 render for {getattr(alert, 'symbol', '')}: "
-                f"LTP={cur_p} has not reached Target 1={t1_num} (downward={is_downward})."
+                f"LTP={reach_info['ltp']} has not reached Target 1={reach_info['t1']} "
+                f"(downward={reach_info['is_downward']})."
             )
-            # Check if Target 0.5 was physically reached before falling back to TARGET_0_5
             t0_5_raw = getattr(alert, "target_0_5", None) or (
                 getattr(alert, "actionable_plan", {}) or {}
             ).get("target_0_5")
@@ -5948,13 +6125,14 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                         logger.debug(
                             f"[bot.alert_templates] Non-fatal exception suppressed: {e_suppressed}"
                         )
+            _cur = reach_info["ltp"]
+            _down = reach_info["is_downward"]
             has_hit_t0_5 = (
                 t0_5_num is not None
                 and t0_5_num > 0
-                and cur_p > 0
+                and _cur > 0
                 and (
-                    (not is_downward and cur_p >= t0_5_num * 0.998)
-                    or (is_downward and cur_p <= t0_5_num * 1.002)
+                    (not _down and _cur >= t0_5_num * 0.998) or (_down and _cur <= t0_5_num * 1.002)
                 )
             )
             if has_hit_t0_5:
@@ -5976,106 +6154,21 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
         alert, "stage", ""
     ) in ("T2_ACHIEVED", "TARGET_2", "TARGET_2_HIT", "TARGET_2_ACHIEVED")
     if is_t2:
-        t2_raw = getattr(alert, "target_2", None) or (
-            getattr(alert, "actionable_plan", {}) or {}
-        ).get("target_2")
-        cur_p = getattr(alert, "ltp", 0.0) or getattr(alert, "current_ltp", 0.0)
-        entry_p = getattr(alert, "entry_price", None) or getattr(
-            alert, "initial_entry_premium", None
-        )
-        act_p = getattr(alert, "actionable_plan", {}) or {}
-        if not entry_p and isinstance(act_p, dict):
-            rec_e = act_p.get("recommended_entry")
-            if rec_e:
-                m_e = re.search(r"[\d,]+(?:\.\d+)?", str(rec_e))
-                if m_e:
-                    entry_p = float(m_e.group(0).replace(",", ""))
-        if entry_p:
-            try:
-                entry_p = float(entry_p)
-            except (ValueError, TypeError):
-                entry_p = None
+        from engine.alert_view_model import verify_milestone_physical_reach
 
-        t2_num = None
-        if t2_raw:
-            m_t2 = re.search(r"[\d,]+(?:\.\d+)?", str(t2_raw))
-            if m_t2:
-                try:
-                    t2_num = float(m_t2.group(0).replace(",", ""))
-                except ValueError as e_suppressed:
-                    logger.debug(
-                        f"[bot.alert_templates] Non-fatal exception suppressed: {e_suppressed}"
-                    )
-
-        alert_type_raw = str(getattr(alert, "alert_type", "") or "").upper()
-        act_str = str((getattr(alert, "actionable_plan", {}) or {}).get("action", "")).upper()
-        is_opt = bool(
-            getattr(alert, "option_type", None)
-            or getattr(alert, "strike", None)
-            or "PE" in str(getattr(alert, "contract_symbol", "") or "")
-            or "CE" in str(getattr(alert, "contract_symbol", "") or "")
-            or alert_type_raw
-            in ("OPTIONS_MOMENTUM", "GAMMA_BLAST", "INDEX_CALL_SETUP", "INDEX_PUT_SETUP")
-        )
-        if is_opt:
-            from engine.alert_expiry import is_option_seller
-
-            is_option_seller = is_option_seller(alert)
-            is_t2_downward = is_option_seller
-        else:
-            if t2_num and entry_p and entry_p > 0:
-                is_t2_downward = t2_num < entry_p
-            else:
-                is_t2_downward = str(getattr(alert, "direction", "BULLISH")).upper() in (
-                    "BEARISH",
-                    "SHORT",
-                    "SELL",
-                )
-
-        has_hit_t2 = (
-            t2_num is not None
-            and t2_num > 0
-            and cur_p > 0
-            and (
-                (not is_t2_downward and cur_p >= t2_num * 0.998)
-                or (is_t2_downward and cur_p <= t2_num * 1.002)
-            )
-        )
-
-        if not has_hit_t2:
+        resolved_t2, reach_t2_info = verify_milestone_physical_reach(alert, "TARGET_2")
+        if resolved_t2 != "TARGET_2":
             logger.warning(
                 f"[AlertTemplates] Vetoed false TARGET_2 render for {getattr(alert, 'symbol', '')}: "
-                f"LTP={cur_p} has not reached Target 2={t2_num} (downward={is_t2_downward})."
+                f"LTP={reach_t2_info['ltp']} has not reached Target 2={reach_t2_info['t2']} "
+                f"(downward={reach_t2_info['is_downward']})."
             )
-            t1_raw = getattr(alert, "target_1", None) or (
-                act_p.get("target_1") if isinstance(act_p, dict) else None
-            )
-            t1_num = None
-            if t1_raw:
-                m_t1 = re.search(r"[\d,]+(?:\.\d+)?", str(t1_raw))
-                if m_t1:
-                    try:
-                        t1_num = float(m_t1.group(0).replace(",", ""))
-                    except ValueError as e_suppressed:
-                        logger.debug(
-                            f"[bot.alert_templates] Non-fatal exception suppressed: {e_suppressed}"
-                        )
-            has_hit_t1 = (
-                t1_num is not None
-                and t1_num > 0
-                and cur_p > 0
-                and (
-                    (not is_t2_downward and cur_p >= t1_num * 0.998)
-                    or (is_t2_downward and cur_p <= t1_num * 1.002)
-                )
-            )
-            if has_hit_t1:
-                return render_milestone_alert(
-                    MilestoneAlertData.from_alert(alert, "TARGET_1", in_market=in_market),
-                    in_market=in_market,
-                )
             return render_milestone_alert(
-                MilestoneAlertData.from_alert(alert, "TRAIL_RATCHET", in_market=in_market),
+                MilestoneAlertData.from_alert(
+                    alert,
+                    "TARGET_1" if resolved_t2 == "TARGET_1" else "TRAIL_RATCHET",
+                    in_market=in_market,
+                ),
                 in_market=in_market,
             )
         return render_milestone_alert(
@@ -6270,7 +6363,11 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
             # Prevents OPENING_DRIVE_IGNITION CE from being labelled "OPTIONS PUT SURGE".
             alert_type_val = getattr(alert, "alert_type", "")
             th_val = (getattr(alert, "time_horizon", "") or "").upper()
-            if alert_type_val in ("INDEX_MICRO_SCALP", "MICRO_SCALP") or th_val in (
+            if alert_type_val in (
+                "INDEX_MICRO_SCALP",
+                "FNO_STOCK_MICRO_SCALP",
+                "MICRO_SCALP",
+            ) or th_val in (
                 "SCALP",
                 "INTRADAY_SCALP_ONLY",
             ):
@@ -6301,11 +6398,24 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
             )
             is_early_w = getattr(alert, "stage", "") == "EARLY_WARNING"
             if is_primed:
+                from bot.cards.watch_primed import format_watch_only_banner
+
                 icon = "⚡"
-                tg_header = f"{icon} <b>{env_tag} ADVANCE CALL · {opt_tag} [STAGE PRIMED]</b>"
+                watch_line = format_watch_only_banner(
+                    spot_trigger=getattr(alert, "trigger_spot", None)
+                    or ((getattr(alert, "metrics", {}) or {}).get("spot_trigger")),
+                )
+                tg_header = (
+                    f"{icon} <b>{env_tag} ADVANCE CALL · {opt_tag} [STAGE PRIMED]</b>\n{watch_line}"
+                )
             elif is_early_w:
+                from bot.cards.watch_primed import format_watch_only_banner
+
                 icon = "⚡"
-                tg_header = f"{icon} <b>{env_tag} RADAR · {opt_tag} (COILING)</b>"
+                tg_header = (
+                    f"{icon} <b>{env_tag} RADAR · {opt_tag} (COILING)</b>\n"
+                    f"{format_watch_only_banner()}"
+                )
             else:
                 icon = "🔴" if is_put else "🟢"
                 tg_header = f"{icon} <b>{env_tag} NEW CALL · {opt_tag}</b>"
@@ -6676,11 +6786,11 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
             ev_val = actionable_plan.get("expected_value_r")
         ev_str = ""
         if ev_val is not None:
-            try:
-                ev_num = float(ev_val)
-                ev_str = f" | 🧠 <b>EV:</b> <b>+{ev_num:.2f}R</b>"
-            except (ValueError, TypeError):
-                ev_str = ""
+            from engine.alert_view_model import format_signed_ev_r
+
+            ev_fmt = format_signed_ev_r(ev_val)
+            if ev_fmt:
+                ev_str = f" | 🧠 <b>EV:</b> <b>{ev_fmt}</b>"
 
         opt_cmp = getattr(alert, "option_premium", None)
         if opt_cmp is None and isinstance(opt_p, dict):
@@ -6890,8 +7000,13 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                 spot_anchor_fmt = str(spot_anchor)
                 if not spot_anchor_fmt.startswith("₹") and not spot_anchor_fmt.startswith("$"):
                     spot_anchor_fmt = f"₹{spot_anchor_fmt}"
-            disaster_str = (
-                f" [Disaster Floor: -32% @ ₹{disaster_stop:,.1f}]" if disaster_stop else ""
+            from bot.cards.option_setup import format_disaster_floor_tag
+
+            disaster_str = format_disaster_floor_tag(
+                entry_val,
+                disaster_stop,
+                fallback_pct=-32,
+                decimals=1,
             )
             sl_line = (
                 f"• <b>🛑 Safe SL (Tactical):</b> <code>{sl}</code> <i>(1m close — filters freak wicks)</i>\n"
@@ -9294,20 +9409,15 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
         or ("mandate_box" in locals() and mandate_box)
         or ("fr_str" in locals() and fr_str)
     )
-    if has_heavy_payload and secondary_parts:
-        sec_content = "\n\n".join(b for b in secondary_parts if b)
-        lines.append(f"<blockquote expandable>\n{sec_content}\n</blockquote>")
-    else:
-        if sector_line_str:
-            lines.append(sector_line_str)
-        if cpr_line_str:
-            lines.append(cpr_line_str)
-        if gex_line_str:
-            lines.append(gex_line_str)
-        if signals_line_str:
-            lines.append(signals_line_str)
-        if reason_line:
-            lines.append(reason_line.strip())
+    if secondary_parts:
+        sep = "\n\n" if has_heavy_payload else "\n"
+        lines.append(
+            wrap_expandable_blockquote(
+                secondary_parts,
+                sep=sep,
+                leading_newline=has_heavy_payload,
+            )
+        )
 
     # horizon / style / conf always at bottom
     lines.append(horizon_line)

@@ -511,6 +511,27 @@ class HistoricalWarehouse:
 
         return df.copy()
 
+    def count_bars(self, symbol: str, interval: str = "day") -> int:
+        """Return total stored bar count quickly using parquet metadata when available."""
+        dataset_dir = self._dataset_dir(symbol, interval)
+        merged_gen, merged_path = self._latest_merged(dataset_dir)
+        files: list[Path] = []
+        leg = self._legacy_path(symbol, interval)
+        if leg.exists():
+            files.append(leg)
+        if merged_path is not None and merged_path.exists():
+            files.append(merged_path)
+        files.extend(p for p in self._visible_segments(dataset_dir, merged_gen) if p.exists())
+        if not files:
+            return 0
+        try:
+            import pyarrow.parquet as pq
+
+            return int(sum(pq.read_metadata(f).num_rows for f in files))
+        except Exception:
+            df = self.load_bars(symbol, interval=interval)
+            return int(len(df)) if df is not None else 0
+
     def has_bars(self, symbol: str, interval: str = "day", min_bars: int = 10) -> bool:
         """Checks if a valid dataset exists locally for the given symbol and interval."""
         try:
@@ -569,19 +590,26 @@ class HistoricalWarehouse:
     def sync_universe(
         self,
         symbols: list[str],
-        exchange: str = "NSE",
+        exchange: Optional[str] = None,
         interval: str = "5minute",
         days: int = 10,
         max_workers: int = 4,
     ) -> dict[str, int]:
         """Concurrently syncs a list of symbols into the local warehouse."""
         results: dict[str, int] = {}
+
+        def _sym_exchange(raw_sym: str) -> str:
+            if exchange:
+                return exchange
+            clean_u = str(raw_sym or "").upper().split(":")[-1].strip()
+            return "BSE" if clean_u in ("SENSEX", "BANKEX") else "NSE"
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_sym = {
                 executor.submit(
                     self.sync_symbol_from_broker,
                     sym,
-                    exchange=exchange,
+                    exchange=_sym_exchange(sym),
                     interval=interval,
                     days=days,
                 ): sym
@@ -595,6 +623,152 @@ class HistoricalWarehouse:
                     logger.debug(f"[HistoricalWarehouse] Error in sync task for {sym}: {e}")
                     results[sym] = 0
         return results
+
+    def capture_offpeak_seconds_and_expired(
+        self,
+        symbols: Optional[list[str]] = None,
+        *,
+        seconds_interval: str = "30S",
+        expired_underlyings: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Off-peak Fyers Prime archive capture: seconds (`5S`-`30S`) + expired F&O history."""
+        summary: dict[str, Any] = {
+            "status": "SKIPPED",
+            "seconds_saved": {},
+            "expired_contracts_checked": 0,
+            "expired_bars_saved": 0,
+        }
+        try:
+            from brokers.session import get_data_broker, get_data_broker_key
+            from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
+
+            bkey = (get_data_broker_key() or "").lower()
+            broker = get_data_broker()
+            if (
+                broker is None
+                or getattr(broker, "_is_mock", False)
+                or bkey != "fyers"
+                or get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL)
+            ):
+                return summary
+        except Exception:
+            return summary
+
+        targets = list(symbols or ["NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"])
+        seconds_saved: dict[str, int] = {}
+        to_dt = datetime.now()
+        from_dt = to_dt - timedelta(days=5)
+        for sym in targets:
+            try:
+                clean_s = str(sym or "").upper().split(":")[-1].strip()
+                sym_exch = "BSE" if clean_s in ("SENSEX", "BANKEX") else "NSE"
+                sec_bars = self.sync_symbol_from_broker(
+                    sym,
+                    exchange=sym_exch,
+                    interval=seconds_interval,
+                    from_date=from_dt,
+                    to_date=to_dt,
+                )
+                seconds_saved[sym] = int(sec_bars)
+            except Exception as exc:
+                logger.debug(
+                    "[HistoricalWarehouse] Off-peak seconds sync skipped (%s): %s", sym, exc
+                )
+                seconds_saved[sym] = 0
+
+        exp_checked = 0
+        exp_bars = 0
+        exp_roots = list(expired_underlyings or ["NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"])
+        if callable(getattr(broker, "get_expired_expiries", None)) and callable(
+            getattr(broker, "get_expired_fno_history", None)
+        ):
+            for und in exp_roots:
+                try:
+                    exps = broker.get_expired_expiries(und)
+                    exp_list = (
+                        exps
+                        if isinstance(exps, list)
+                        else (exps.get("data", []) if isinstance(exps, dict) else [])
+                    )
+                    for exp_item in exp_list[:2]:
+                        exp_str = str(
+                            exp_item.get("date") or exp_item.get("expiry") or exp_item
+                            if isinstance(exp_item, dict)
+                            else exp_item
+                        )
+                        if not exp_str:
+                            continue
+                        exp_checked += 1
+                        if callable(getattr(broker, "get_expired_fno_contracts", None)):
+                            contracts_res = broker.get_expired_fno_contracts(und, exp_str)
+                            if isinstance(contracts_res, list):
+                                contracts = contracts_res
+                            elif isinstance(contracts_res, dict):
+                                raw_c = contracts_res.get("contracts")
+                                if raw_c is None and isinstance(contracts_res.get("data"), dict):
+                                    raw_c = contracts_res["data"].get("contracts")
+                                if isinstance(raw_c, dict):
+                                    contracts = list(raw_c.get("options") or []) + list(
+                                        raw_c.get("futures") or []
+                                    )
+                                elif isinstance(raw_c, list):
+                                    contracts = raw_c
+                                else:
+                                    contracts = (
+                                        contracts_res.get("data")
+                                        if isinstance(contracts_res.get("data"), list)
+                                        else []
+                                    )
+                            else:
+                                contracts = []
+                            try:
+                                _exp_dt = datetime.strptime(exp_str[:10], "%Y-%m-%d")
+                                _exp_to = min(datetime.now(), _exp_dt + timedelta(hours=16))
+                                _exp_from = _exp_dt - timedelta(days=14)
+                            except ValueError:
+                                _exp_from, _exp_to = None, None
+                            for c in contracts[:2]:
+                                c_sym = str(
+                                    c.get("symbol") or c.get("fySymbol") or c
+                                    if isinstance(c, dict)
+                                    else c
+                                )
+                                if not c_sym:
+                                    continue
+                                h_res = broker.get_expired_fno_history(
+                                    c_sym,
+                                    exchange="BFO"
+                                    if und.upper() in ("SENSEX", "BANKEX")
+                                    else "NFO",
+                                    interval="1minute",
+                                    from_date=_exp_from,
+                                    to_date=_exp_to,
+                                )
+                                h_rows = (
+                                    h_res
+                                    if isinstance(h_res, list)
+                                    else (
+                                        h_res.get("candles", []) if isinstance(h_res, dict) else []
+                                    )
+                                )
+                                if h_rows:
+                                    df_exp = pd.DataFrame(h_rows)
+                                    exp_bars += self.save_bars(
+                                        c_sym,
+                                        interval="1minute",
+                                        df=df_exp,
+                                        provider="fyers_expired",
+                                    )
+                except Exception as exc:
+                    logger.debug(
+                        "[HistoricalWarehouse] Expired F&O capture skipped (%s): %s", und, exc
+                    )
+
+        summary["status"] = "OK"
+        summary["seconds_saved"] = seconds_saved
+        summary["expired_contracts_checked"] = exp_checked
+        summary["expired_bars_saved"] = exp_bars
+        return summary
 
     def get_warehouse_stats(self) -> dict[str, Any]:
         """Returns storage metrics and inventory of the local warehouse."""

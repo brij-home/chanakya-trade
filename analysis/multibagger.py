@@ -343,20 +343,29 @@ def evaluate_short_term_horizon(
         return score, "⚪ DEVELOPING", {"status": "insufficient_data"}
 
     closes = df["close"].values
-    volumes = df["volume"].values if "volume" in df.columns else np.ones(len(df))
+    vol_col = "volume" if "volume" in df.columns else ("Volume" if "Volume" in df.columns else None)
+    volumes = df[vol_col].values if vol_col else None
 
-    # 1. RVOL 20D
-    vol_20 = np.mean(volumes[-20:]) if len(volumes) >= 20 else np.mean(volumes)
-    curr_vol = volumes[-1] if len(volumes) > 0 else 1.0
-    rvol = float(curr_vol / vol_20) if vol_20 > 0 else 1.0
-    details["rvol_20d"] = round(rvol, 2)
+    # 1. RVOL 20D (do not fabricate 1.0x when volume is absent/zero)
+    if volumes is not None and len(volumes) > 0:
+        vol_20 = float(np.mean(volumes[-20:])) if len(volumes) >= 20 else float(np.mean(volumes))
+        curr_vol = float(volumes[-1])
+        rvol: Optional[float] = float(curr_vol / vol_20) if vol_20 > 0 else None
+    else:
+        rvol = None
 
-    if rvol >= 2.0:
-        score += 15
-    elif rvol >= 1.3:
-        score += 8
-    elif rvol < 0.8:
-        score -= 5
+    if rvol is not None:
+        details["rvol_20d"] = round(rvol, 2)
+        details["volume_status"] = "AVAILABLE"
+        if rvol >= 2.0:
+            score += 15
+        elif rvol >= 1.3:
+            score += 8
+        elif rvol < 0.8:
+            score -= 5
+    else:
+        details["rvol_20d"] = None
+        details["volume_status"] = "UNAVAILABLE"
 
     # 2. VCP Pivot Proximity
     if vcp_detected and vcp_pivot_price > 0:

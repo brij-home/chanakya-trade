@@ -89,18 +89,58 @@ def evaluate_cas_derivative_dispersion(
     fut_ltp: Optional[float],
     spot_ltp: Optional[float],
     ref_dt: Optional[datetime] = None,
+    quote: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Measure futures vs cash basis during post-Dec 7, 2026 CAS dispersion window (15:25-15:45 IST)."""
+    """Measure futures vs cash basis and CAS order imbalance during post-Dec 7, 2026 CAS window (15:25-15:45 IST)."""
     now_dt = (ref_dt or datetime.now(IST)).astimezone(IST)
+    cas_open = is_cas_window(now_dt)
     if not is_cas_derivative_dispersion_window(now_dt):
         return {
             "status": "INACTIVE",
             "symbol": symbol,
-            "cas_active": is_cas_window(now_dt),
+            "cas_active": cas_open,
         }
 
+    q_obj = quote
+    if q_obj is None and cas_open:
+        try:
+            from market.quotes import get_quote
+
+            q_map = get_quote(symbol, ws_only=True)
+            q_obj = q_map.get(symbol) or (next(iter(q_map.values())) if q_map else None)
+        except Exception:
+            q_obj = None
+
+    cas_imbalance = getattr(q_obj, "imbalance", None) if q_obj is not None else None
+    cas_mkt_imbalance = getattr(q_obj, "mkt_imbalance", None) if q_obj is not None else None
+    cas_ref_price = getattr(q_obj, "reference_price", None) if q_obj is not None else None
+    cas_ind_price = getattr(q_obj, "indicative_price", None) if q_obj is not None else None
+    cas_pressure = "UNAVAILABLE"
+    imb_val = cas_imbalance if cas_imbalance is not None else cas_mkt_imbalance
+    if imb_val is not None:
+        try:
+            f_imb = float(imb_val)
+            if f_imb > 0:
+                cas_pressure = "BUY_IMBALANCE"
+            elif f_imb < 0:
+                cas_pressure = "SELL_IMBALANCE"
+            else:
+                cas_pressure = "BALANCED"
+        except (TypeError, ValueError):
+            cas_pressure = "UNAVAILABLE"
+
     if not fut_ltp or not spot_ltp or fut_ltp <= 0 or spot_ltp <= 0:
-        return {"status": "UNAVAILABLE", "symbol": symbol, "reason": "MISSING_FUT_OR_SPOT"}
+        return {
+            "status": "UNAVAILABLE",
+            "symbol": symbol,
+            "reason": "MISSING_FUT_OR_SPOT",
+            "cas_active": cas_open,
+            "cas_imbalance": cas_imbalance,
+            "cas_mkt_imbalance": cas_mkt_imbalance,
+            "cas_reference_price": cas_ref_price,
+            "cas_indicative_price": cas_ind_price,
+            "cas_pressure": cas_pressure,
+        }
 
     basis_pts = float(fut_ltp) - float(spot_ltp)
     basis_bps = (basis_pts / float(spot_ltp)) * 10000.0
@@ -115,8 +155,13 @@ def evaluate_cas_derivative_dispersion(
         "status": "AVAILABLE",
         "research_only": True,
         "symbol": symbol,
-        "cas_active": is_cas_window(now_dt),
+        "cas_active": cas_open,
         "basis_pts": round(basis_pts, 2),
         "basis_bps": round(basis_bps, 2),
         "dispersion_regime": regime,
+        "cas_imbalance": cas_imbalance,
+        "cas_mkt_imbalance": cas_mkt_imbalance,
+        "cas_reference_price": cas_ref_price,
+        "cas_indicative_price": cas_ind_price,
+        "cas_pressure": cas_pressure,
     }

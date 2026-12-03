@@ -57,6 +57,48 @@ RESOURCES_REGISTRY: list[dict[str, Any]] = [
         "mimeType": "application/json",
     },
     {
+        "uri": "chanakya://fyers/focus",
+        "name": "Fyers Screener v3 Focus Shortlist",
+        "description": "Live mission-partitioned F&O/MCX Focus Shortlist (movers, derivatives OI leaders, coils, options flow).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://fyers/edge-brief",
+        "name": "Causal Multi-Layer F&O Edge Brief",
+        "description": "Unified F&O confluence brief combining Screener v3, NFO TBT / BFO L2 capability, as-of IV/VRP, session/VIX regime, and active alerts.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://fyers/smart-orders",
+        "name": "Fyers Smart Orderbook (Read-Only)",
+        "description": "Read-only audit of active Fyers Smart Orders (Step, Limit, Peg, Trail, SIP).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://system/qualification",
+        "name": "Runtime Revision & Venue Qualification Matrix",
+        "description": "P4 control-plane snapshot: loaded git revision, safety blocks, and effective-dated broker/venue/order-type qualification.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://options/iv-surface/NIFTY",
+        "name": "NIFTY As-Of IV Surface & VRP Envelope",
+        "description": "As-of NIFTY option IV surface & VRP guidance from TickWarehouse snapshots (UNAVAILABLE when absent).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://market/event-shield",
+        "name": "Official Exchange Event & Regulatory Risk Shield",
+        "description": "NSE F&O Ban/MWPL tier, physical-delivery quarantine, Participant OI, and official exchange/RBI events.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://market/feed-watchdog",
+        "name": "Primary vs Standby Cross-Feed Watchdog",
+        "description": "Read-only reference-price divergence & outage probe comparing Fyers Primary against authenticated standby.",
+        "mimeType": "application/json",
+    },
+    {
         "uri": "chanakya://alerts/auto",
         "name": "Active Auto-Alerts",
         "description": "Current STALK/PRIMED/IGNITED F&O alerts from AutoAlertEngine.",
@@ -187,6 +229,60 @@ PROMPTS_REGISTRY = {
             }
         ],
     },
+    "fno_edge_confluence_brief": {
+        "name": "fno_edge_confluence_brief",
+        "description": (
+            "Synthesize an institutional NSE/BSE F&O desk confluence brief combining Screener v3, "
+            "50-depth TBT / BFO L2 capability, as-of IV/VRP envelope, live VIX regime, and active alerts."
+        ),
+        "arguments": [
+            {
+                "name": "symbol",
+                "description": "Optional F&O root symbol, e.g. NIFTY, BANKNIFTY, SENSEX, RELIANCE",
+                "required": False,
+            }
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Run `get_fno_desk_edge_brief` (and `get_fyers_telemetry` / `get_deployment_qualification` "
+                        "if needed) for {symbol}. Report exact provenance per layer (LIVE vs UNAVAILABLE), "
+                        "never invent VIX or IV rank, and prioritize NSE/BSE index options first."
+                    ),
+                },
+            }
+        ],
+    },
+    "index_options_regime_audit": {
+        "name": "index_options_regime_audit",
+        "description": (
+            "Audit index-options regime, live VIX availability, as-of IV surface / VRP bias, "
+            "and SPAN margin for a proposed defined-risk option spread."
+        ),
+        "arguments": [
+            {
+                "name": "symbol",
+                "description": "Index symbol, e.g. NIFTY, BANKNIFTY, SENSEX",
+                "required": True,
+            }
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Inspect `get_iv_surface_snapshot`, `get_options_chain`, `get_fyers_depth_50` "
+                        "(for NSE/NFO only), and `get_deployment_qualification` for {symbol}. "
+                        "Summarize whether evidence supports directional or spread structures."
+                    ),
+                },
+            }
+        ],
+    },
 }
 
 
@@ -201,6 +297,7 @@ class MCPServer:
         self.protocol_version = MCP_PROTOCOL_VERSION
         self.server_info = MCP_SERVER_INFO
         self.sse_sessions: dict[str, asyncio.Queue] = {}
+        self.streamable_sessions: dict[str, dict[str, Any]] = {}
 
     def get_tools_list(self) -> list[dict[str, Any]]:
         """Return tools formatted to MCP specification with safety annotations."""
@@ -241,6 +338,21 @@ class MCPServer:
             }
         if uri == "chanakya://fyers/telemetry":
             return self.registry.execute("get_fyers_telemetry", {})
+        if uri == "chanakya://fyers/focus":
+            return self.registry.execute("get_fyers_focus_shortlist", {})
+        if uri == "chanakya://fyers/edge-brief":
+            return self.registry.execute("get_fno_desk_edge_brief", {})
+        if uri == "chanakya://fyers/smart-orders":
+            return self.registry.execute("get_fyers_smart_orders", {})
+        if uri == "chanakya://system/qualification":
+            return self.registry.execute("get_deployment_qualification", {})
+        if uri.startswith("chanakya://options/iv-surface/"):
+            sym = uri.rsplit("/", 1)[-1].strip().upper() or "NIFTY"
+            return self.registry.execute("get_iv_surface_snapshot", {"symbol": sym})
+        if uri == "chanakya://market/event-shield":
+            return self.registry.execute("get_event_risk_shield", {})
+        if uri == "chanakya://market/feed-watchdog":
+            return self.registry.execute("check_feed_watchdog", {})
         if uri == "chanakya://alerts/auto":
             from engine.auto_alert_engine import get_auto_alert_engine
 
@@ -248,14 +360,58 @@ class MCPServer:
             alerts = [a.to_dict() if hasattr(a, "to_dict") else a for a in eng.get_alerts(limit=50)]
             return {"count": len(alerts), "alerts": alerts}
         if uri == "chanakya://portfolio/reconciliation":
-            from engine.reconciliation import compute_reconciliation_report
             from brokers.session import get_execution_broker
+            from engine.order_lifecycle import get_internal_ledger_snapshot
+            from engine.reconciliation import reconcile_ledger
 
             brk = get_execution_broker()
             if not brk or getattr(brk, "_is_mock", False):
                 return {"status": "UNAVAILABLE", "reason": "Live execution broker not connected"}
             try:
-                return compute_reconciliation_report()
+                pos_raw = brk.get_positions() or []
+                funds_raw = brk.get_funds()
+                prof = brk.get_profile() if hasattr(brk, "get_profile") else None
+                account_id = (
+                    str(
+                        (prof.get("client_id") or prof.get("fy_id") or prof.get("account_id"))
+                        if isinstance(prof, dict)
+                        else getattr(prof, "client_id", None) or "UNKNOWN"
+                    ).strip()
+                    or "UNKNOWN"
+                )
+                internal = get_internal_ledger_snapshot(account_id)
+                if internal is None:
+                    return {
+                        "status": "UNAVAILABLE",
+                        "reason": f"No local opening-cash baseline or ledger for account {account_id}.",
+                        "broker_account_id": account_id,
+                    }
+                broker_pos = [
+                    {
+                        "symbol": p.get("symbol") or p.get("tradingsymbol", "")
+                        if isinstance(p, dict)
+                        else getattr(p, "symbol", ""),
+                        "qty": int(p.get("quantity", p.get("qty", 0)))
+                        if isinstance(p, dict)
+                        else int(getattr(p, "quantity", 0)),
+                        "avg_price": float(p.get("average_price", p.get("avg_price", 0.0)))
+                        if isinstance(p, dict)
+                        else float(getattr(p, "avg_price", 0.0)),
+                    }
+                    for p in pos_raw
+                ]
+                broker_cash = (
+                    float(funds_raw.get("available_cash", funds_raw.get("net", 0.0)))
+                    if isinstance(funds_raw, dict)
+                    else float(getattr(funds_raw, "available_cash", 0.0))
+                )
+                return reconcile_ledger(
+                    internal_positions=internal["positions"],
+                    broker_positions=broker_pos,
+                    internal_cash=float(internal["cash"]),
+                    broker_cash=broker_cash,
+                    broker_name=account_id,
+                ).to_dict()
             except Exception as exc:
                 return {"status": "UNAVAILABLE", "reason": str(exc)}
         raise KeyError(f"Unknown resource URI: {uri}")
@@ -564,28 +720,61 @@ mcp_server = MCPServer()
 mcp_router = APIRouter(prefix="/api/mcp", tags=["Model Context Protocol (MCP)"])
 
 
-@mcp_router.get("", summary="MCP Server Capabilities & Metadata")
+@mcp_router.get("", summary="MCP Server Capabilities & Streamable HTTP SSE")
 async def get_mcp_metadata(request: Request):
-    """Inspect MCP protocol capabilities and tool counts."""
+    """Inspect MCP protocol capabilities or open Streamable HTTP SSE stream."""
     require_localhost(request)
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept:
+        session_id = request.headers.get("mcp-session-id") or str(uuid.uuid4())
+        queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        mcp_server.sse_sessions[session_id] = queue
+        mcp_server.streamable_sessions.setdefault(
+            session_id, {"created_at": asyncio.get_event_loop().time()}
+        )
+
+        async def streamable_events():
+            try:
+                while True:
+                    try:
+                        data = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield f"event: message\ndata: {json.dumps(data)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+            finally:
+                mcp_server.sse_sessions.pop(session_id, None)
+
+        return StreamingResponse(
+            streamable_events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "Mcp-Session-Id": session_id,
+            },
+        )
+
     return {
         "status": "online",
         "protocolVersion": mcp_server.protocol_version,
+        "supportedProtocolVersions": list(SUPPORTED_MCP_VERSIONS),
         "serverInfo": mcp_server.server_info,
         "toolCount": len(mcp_server.get_tools_list()),
         "promptCount": len(mcp_server.get_prompts_list()),
         "resourceCount": len(mcp_server.get_resources_list()),
         "endpoints": {
             "jsonrpc_http": "/api/mcp",
+            "streamable_http": "/api/mcp",
             "sse_stream": "/api/mcp/sse",
             "messages": "/api/mcp/messages",
         },
     }
 
 
-@mcp_router.post("", summary="MCP JSON-RPC HTTP Endpoint")
+@mcp_router.post("", summary="MCP JSON-RPC & Streamable HTTP Endpoint")
 async def post_mcp_jsonrpc(request: Request):
-    """Direct HTTP JSON-RPC 2.0 processor for single or batch requests."""
+    """Direct HTTP JSON-RPC 2.0 & MCP Streamable HTTP processor for single or batch requests."""
     require_localhost(request)
     try:
         body = await request.json()
@@ -599,18 +788,54 @@ async def post_mcp_jsonrpc(request: Request):
             },
         )
 
+    req_session_id = (request.headers.get("mcp-session-id") or "").strip()
+    is_initialize = isinstance(body, dict) and body.get("method") == "initialize"
+    if (
+        req_session_id
+        and not is_initialize
+        and req_session_id not in mcp_server.streamable_sessions
+    ):
+        return JSONResponse(
+            status_code=404,
+            content={
+                "jsonrpc": "2.0",
+                "id": body.get("id") if isinstance(body, dict) else None,
+                "error": {"code": -32001, "message": "Invalid or expired Mcp-Session-Id"},
+            },
+        )
+
+    resp_headers: dict[str, str] = {}
+    if is_initialize:
+        new_sid = req_session_id or str(uuid.uuid4())
+        mcp_server.streamable_sessions[new_sid] = {"protocolVersion": mcp_server.protocol_version}
+        resp_headers["Mcp-Session-Id"] = new_sid
+    elif req_session_id:
+        resp_headers["Mcp-Session-Id"] = req_session_id
+
     if isinstance(body, list):
         # Process batch concurrently / offloaded
         results = await asyncio.gather(
             *[asyncio.to_thread(mcp_server.handle_jsonrpc, req) for req in body]
         )
         responses = [r for r in results if r is not None]
-        return JSONResponse(content=responses if responses else {})
+        return JSONResponse(content=responses if responses else {}, headers=resp_headers)
 
     resp = await asyncio.to_thread(mcp_server.handle_jsonrpc, body)
     if resp is None:
-        return JSONResponse(status_code=204, content=None)
-    return JSONResponse(content=resp)
+        return JSONResponse(status_code=204, content=None, headers=resp_headers)
+    return JSONResponse(content=resp, headers=resp_headers)
+
+
+@mcp_router.delete("", summary="Close MCP Streamable HTTP Session")
+async def delete_mcp_session(request: Request):
+    """Terminate an active MCP Streamable HTTP session."""
+    require_localhost(request)
+    session_id = (request.headers.get("mcp-session-id") or "").strip()
+    if not session_id or session_id not in mcp_server.streamable_sessions:
+        raise HTTPException(status_code=404, detail="Invalid or expired Mcp-Session-Id")
+    mcp_server.streamable_sessions.pop(session_id, None)
+    mcp_server.sse_sessions.pop(session_id, None)
+    return JSONResponse(status_code=200, content={"status": "closed", "session_id": session_id})
 
 
 @mcp_router.get("/sse", summary="MCP Server-Sent Events Stream")

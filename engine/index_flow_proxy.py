@@ -35,7 +35,7 @@ logger = logging.getLogger("engine.index_flow_proxy")
 def resolve_front_month_index_future(symbol: str) -> str:
     """Resolve spot index symbol (NSE or BSE) to active near-month Index Future without failing closed incorrectly."""
     clean = canonical_alert_symbol(symbol).upper()
-    if not is_index_symbol(clean):
+    if not (is_index_symbol(clean) or clean == "NIFTYNXT50"):
         return ""
     try:
         from market.fyers_tbt_manager import _resolve_index_future
@@ -135,10 +135,15 @@ def resolve_index_flow_dataframe(
                 ram_fut = mm.get_candles_cvd_df(short_fut, timeframe=timeframe, limit=120)
             if ram_fut is not None and not ram_fut.empty and float(ram_fut["volume"].sum()) > 0:
                 fut_df = ram_fut
+                prov_vals = (
+                    [str(x) for x in ram_fut["delta_provenance"].tolist()]
+                    if "delta_provenance" in ram_fut.columns
+                    else []
+                )
                 has_tick_cvd = (
                     "delta" in ram_fut.columns
-                    and "delta_provenance" in ram_fut.columns
-                    and any(str(x) == "REAL_TICK_CVD" for x in ram_fut["delta_provenance"])
+                    and bool(prov_vals)
+                    and all(x == "REAL_TICK_CVD" for x in prov_vals)
                 )
                 fut_source = "FUTURES_REAL_TICK_CVD" if has_tick_cvd else "FUTURES_OHLCV_PROXY"
         except Exception as e_mm:
@@ -177,38 +182,109 @@ def resolve_index_flow_dataframe(
             logger.debug(f"[IndexFlowProxy] Futures OHLCV fetch skipped for {fut_sym}: {e_hist}")
 
     if fut_df is not None and not fut_df.empty:
-        # Align futures volume / delta onto spot bars if spot_bars given, else use futures directly
+        # Align futures volume / delta onto spot bars strictly backward (as-of, no look-ahead)
         if spot_bars is None or spot_bars.empty:
             return fut_df, fut_source, meta
 
         merged = spot_bars.copy()
         f_cols = {str(c).lower(): c for c in fut_df.columns}
         v_col_f = f_cols.get("volume", "volume")
-        merged_v = fut_df[v_col_f].reindex(
-            merged.index, method="nearest", tolerance=pd.Timedelta(minutes=5)
-        )
-        if merged_v.isna().all() and len(fut_df) == len(merged):
-            merged["volume"] = fut_df[v_col_f].to_numpy(dtype=float)
-            for extra_c in ("delta", "buy_volume", "sell_volume", "cvd"):
-                if extra_c in f_cols:
-                    merged[extra_c] = fut_df[f_cols[extra_c]].to_numpy(dtype=float)
-        else:
-            merged["volume"] = merged_v.fillna(0.0).to_numpy(dtype=float)
-            for extra_c in ("delta", "buy_volume", "sell_volume", "cvd"):
-                if extra_c in f_cols:
-                    aligned = fut_df[f_cols[extra_c]].reindex(
-                        merged.index, method="nearest", tolerance=pd.Timedelta(minutes=5)
-                    )
-                    merged[extra_c] = aligned.fillna(0.0).to_numpy(dtype=float)
-        if float(merged["volume"].sum()) > 0:
-            prov = (
-                "FUTURES_REAL_TICK_CVD"
-                if fut_source == "FUTURES_REAL_TICK_CVD"
-                else "FUTURES_AND_CONSTITUENT_PROXY"
-            )
+        fut_sorted = fut_df.sort_index()
+        if getattr(fut_sorted.index, "tz", None) is not None:
+            fut_sorted = fut_sorted.copy()
+            fut_sorted.index = fut_sorted.index.tz_localize(None)
+        if getattr(merged.index, "tz", None) is not None:
+            merged.index = merged.index.tz_localize(None)
+
+        # Strictly backward as-of alignment (never method="nearest" or positional fallback)
+        tol = pd.Timedelta(minutes=5)
+        aligned_vol = fut_sorted[v_col_f].reindex(merged.index, method="ffill", tolerance=tol)
+        valid_bars = int(aligned_vol.notna().sum())
+        total_bars = len(merged)
+        cov_ratio = round(valid_bars / total_bars, 4) if total_bars > 0 else 0.0
+        meta["futures_coverage_ratio"] = cov_ratio
+        meta["futures_missing_bars"] = max(0, total_bars - valid_bars)
+
+        if valid_bars == 0 or cov_ratio < 0.70:
+            meta["futures_alignment_status"] = "UNAVAILABLE_INSUFFICIENT_ASOF_COVERAGE"
+            if meta.get("constituent_imbalance_score") is not None:
+                return spot_bars, "CONSTITUENT_BASKET_ONLY_NO_BAR_VOLUME", meta
+            return spot_bars, "UNAVAILABLE", meta
+
+        # Preserve NaN for missing bars (do not coerce absent volume/delta to 0.0)
+        merged["volume"] = aligned_vol.to_numpy(dtype=float)
+        merged["flow_asof_available"] = aligned_vol.notna().to_numpy(dtype=bool)
+        for extra_c in ("delta", "buy_volume", "sell_volume", "cvd"):
+            if extra_c in f_cols:
+                aligned = fut_sorted[f_cols[extra_c]].reindex(
+                    merged.index, method="ffill", tolerance=tol
+                )
+                merged[extra_c] = aligned.to_numpy(dtype=float)
+        if float(aligned_vol.dropna().sum()) > 0:
+            if fut_source == "FUTURES_REAL_TICK_CVD" and cov_ratio == 1.0:
+                prov = "FUTURES_REAL_TICK_CVD"
+            elif fut_source == "FUTURES_REAL_TICK_CVD":
+                prov = "FUTURES_PARTIAL_TICK_CVD_PROXY"
+            else:
+                prov = "FUTURES_AND_CONSTITUENT_PROXY"
             return merged, prov, meta
 
     if meta.get("constituent_imbalance_score") is not None:
         return spot_bars, "CONSTITUENT_BASKET_ONLY_NO_BAR_VOLUME", meta
 
     return spot_bars, "UNAVAILABLE", meta
+
+
+def get_index_flow_proxy(
+    symbol: str,
+    *,
+    timeframe: str = "5m",
+    spot_bars: Optional[pd.DataFrame] = None,
+    quotes_map: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Read-only structured summary adapter for AI tools and diagnostics."""
+    clean = canonical_alert_symbol(symbol).upper()
+    df_out, prov, meta = resolve_index_flow_dataframe(
+        clean,
+        spot_bars,
+        timeframe=timeframe,
+        quotes_map=quotes_map,
+        allow_rest_futures=False,
+    )
+    if df_out is None or df_out.empty or prov == "UNAVAILABLE":
+        return {
+            "status": "UNAVAILABLE",
+            "symbol": clean,
+            "timeframe": timeframe,
+            "provenance": prov,
+            **meta,
+        }
+    cols = {str(c).lower(): c for c in df_out.columns}
+    delta_col = cols.get("delta")
+    cvd_col = cols.get("cvd")
+    vol_col = cols.get("volume")
+    latest_delta = (
+        round(float(df_out[delta_col].dropna().iloc[-1]), 2)
+        if delta_col and not df_out[delta_col].dropna().empty
+        else None
+    )
+    latest_cvd = (
+        round(float(df_out[cvd_col].dropna().iloc[-1]), 2)
+        if cvd_col and not df_out[cvd_col].dropna().empty
+        else None
+    )
+    latest_vol = (
+        round(float(df_out[vol_col].dropna().iloc[-1]), 2)
+        if vol_col and not df_out[vol_col].dropna().empty
+        else None
+    )
+    return {
+        "status": "AVAILABLE",
+        "symbol": clean,
+        "timeframe": timeframe,
+        "provenance": prov,
+        "latest_delta": latest_delta,
+        "cvd": latest_cvd,
+        "latest_volume": latest_vol,
+        **meta,
+    }

@@ -86,23 +86,51 @@ def _archive_live_chain_snapshot(
             try:
                 from market.quotes import get_quote
 
-                q = get_quote(clean_sym)
-                lp = float(
-                    getattr(q, "ltp", 0.0)
-                    or (q.get("ltp", 0.0) if isinstance(q, dict) else 0.0)
-                    or 0.0
-                )
-                if lp > 0:
-                    spot_val = lp
+                _spot_aliases = {
+                    "NIFTY": ["NSE:NIFTY50-INDEX", "NSE:NIFTY 50", "NIFTY 50", "NIFTY"],
+                    "BANKNIFTY": [
+                        "NSE:NIFTYBANK-INDEX",
+                        "NSE:NIFTY BANK",
+                        "NIFTY BANK",
+                        "BANKNIFTY",
+                    ],
+                    "FINNIFTY": ["NSE:FINNIFTY-INDEX", "NSE:NIFTY FIN SERVICE", "FINNIFTY"],
+                    "MIDCPNIFTY": ["NSE:MIDCPNIFTY-INDEX", "MIDCPNIFTY"],
+                    "SENSEX": ["BSE:SENSEX-INDEX", "BSE:SENSEX", "SENSEX"],
+                    "BANKEX": ["BSE:BANKEX-INDEX", "BSE:BANKEX", "BANKEX"],
+                }
+                cands = _spot_aliases.get(clean_sym, [f"NSE:{clean_sym}-EQ", clean_sym])
+                for cand_sym in cands:
+                    q = get_quote(cand_sym)
+                    lp = float(
+                        getattr(q, "ltp", 0.0)
+                        or getattr(q, "last_price", 0.0)
+                        or (q.get("ltp", 0.0) if isinstance(q, dict) else 0.0)
+                        or 0.0
+                    )
+                    if lp > 0:
+                        spot_val = lp
+                        break
             except Exception as e_spot_fb:
                 logger.debug(
                     f"[market.options] Chain spot fallback quote skipped for {clean_sym}: {e_spot_fb}"
                 )
 
+        vix_val: Optional[float] = None
+        try:
+            from analysis.regime_governor import _fresh_live_vix
+
+            _live_vix = _fresh_live_vix(max_age_seconds=60.0)
+            if _live_vix is not None and float(_live_vix) > 0:
+                vix_val = float(_live_vix)
+        except Exception as e_vix_fb:
+            logger.debug(f"[market.options] Live VIX archival lookup skipped: {e_vix_fb}")
+
         get_tick_warehouse().record_option_chain_snapshot(
             underlying=clean_sym,
             contracts=chain,
             spot=spot_val,
+            vix=vix_val,
             provider=provider,
             timestamp_ms=int(now_ts * 1000),
         )
@@ -208,9 +236,9 @@ def get_chain_cache_ttl(is_broker: bool = True, is_empty: bool = False, symbol: 
     """Returns dynamic cache TTL: 60s live index, 120s stock options, 60s negative cache, 180s when closed."""
     if is_empty:
         try:
-            from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+            from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
 
-            if get_fyers_circuit_breaker().is_tripped():
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
                 return _CHAIN_CACHE_TTL_EMPTY
         except Exception as e_suppressed:
             logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -405,7 +433,7 @@ def enrich_options_chain_deltas(
 
 
 def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str) -> None:
-    """Map secondary-broker contract symbols (e.g. Flattrade Noren tsym) to canonical exchange-master tickers."""
+    """Map secondary/scraper contract symbols (e.g. Flattrade Noren or NSE scraper) to canonical exchange-master tickers."""
     if not chain:
         return
     try:
@@ -415,33 +443,68 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
         listed = get_listed_contracts(underlying)
         if not listed:
             return
-        lookup = {
-            (lc.expiry, round(float(lc.strike), 4), str(lc.option_type).upper()): lc
-            for lc in listed
-            if lc.strike is not None and lc.option_type in ("CE", "PE")
-        }
+        lookup: dict[tuple[Any, float, str], Any] = {}
+        by_strike_type: dict[tuple[float, str], list[Any]] = {}
+        for lc in listed:
+            if lc.strike is None or lc.option_type not in ("CE", "PE"):
+                continue
+            stk_k = round(float(lc.strike), 4)
+            opt_k = str(lc.option_type).upper()
+            lookup[(lc.expiry, stk_k, opt_k)] = lc
+            by_strike_type.setdefault((stk_k, opt_k), []).append(lc)
         if not lookup:
             return
+        for bucket in by_strike_type.values():
+            bucket.sort(key=lambda item: item.expiry)
+        today_d = _dt.now().date()
 
         for c in chain:
             raw_exp = str(getattr(c, "expiry", "") or "").strip()
+            exp_candidates = [raw_exp]
+            if len(raw_exp) >= 10 and (raw_exp[4] == "-" or raw_exp[2] in "-/"):
+                exp_candidates.append(raw_exp[:10])
             exp_d = None
-            for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%Y%m%d"):
-                try:
-                    exp_d = _dt.strptime(raw_exp, fmt).date()
-                    break
-                except ValueError:
+            for cand in exp_candidates:
+                if not cand:
                     continue
-            if exp_d is None:
-                continue
+                for fmt in (
+                    "%Y-%m-%d",
+                    "%d-%b-%Y",
+                    "%d-%b-%y",
+                    "%d-%m-%Y",
+                    "%d/%m/%Y",
+                    "%Y/%m/%d",
+                    "%Y%m%d",
+                    "%d%b%Y",
+                    "%d%b%y",
+                ):
+                    try:
+                        exp_d = _dt.strptime(cand, fmt).date()
+                        break
+                    except ValueError:
+                        continue
+                if exp_d is not None:
+                    break
             stk = round(float(getattr(c, "strike", 0.0) or 0.0), 4)
             opt_t = str(getattr(c, "option_type", "") or "").upper()
-            lc = lookup.get((exp_d, stk, opt_t))
+            lc = lookup.get((exp_d, stk, opt_t)) if exp_d is not None else None
+            if lc is None:
+                cands = by_strike_type.get((stk, opt_t))
+                if cands:
+                    if exp_d is not None:
+                        near = [item for item in cands if abs((item.expiry - exp_d).days) <= 7]
+                        if near:
+                            lc = min(near, key=lambda item: abs((item.expiry - exp_d).days))
+                    else:
+                        active = [item for item in cands if item.expiry >= today_d]
+                        lc = active[0] if active else cands[-1]
             if lc:
                 c.symbol = lc.symbol
                 c.expiry = lc.expiry.isoformat()
                 if lc.lot_size > 0:
                     c.lot_size = lc.lot_size
+                if getattr(lc, "exchange", ""):
+                    c.exchange = lc.exchange
     except Exception as e_canon:
         logger.debug(
             f"[market.options] Secondary chain canonicalization skipped for {underlying}: {e_canon}"
@@ -570,17 +633,18 @@ def get_options_chain(
 
     chain_result: list[OptionsContract] = []
     try:
-        # If broker circuit breaker is currently OPEN, skip Tier 1 broker attempt
+        # If DATA_CHAIN circuit breaker is currently OPEN, skip Tier 1 broker attempt
         broker_available = True
         try:
-            from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+            from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
 
-            if get_fyers_circuit_breaker().is_tripped():
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
                 broker_available = False
         except Exception as e_suppressed:
             logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 
         # Tier 1: primary data broker (live broker feed)
+        primary_chain_failed = not broker_available
         if broker_available:
             try:
                 chain = get_data_broker().get_options_chain(underlying, expiry)
@@ -594,13 +658,23 @@ def get_options_chain(
                     chain_result = chain
                     return chain
             except Exception as e:
+                primary_chain_failed = True
                 warn_fallback(
                     "options", str(e), "commodity_black76" if is_commodity else "secondary_broker"
                 )
 
-        # Tier 1b: Automatic Secondary Broker Failover (e.g. Flattrade) whenever primary is
-        # tripped, raised, or returned an empty/zero-LTP chain.
-        if not is_commodity:
+        # Tier 1b: Automatic Secondary Broker Failover (e.g. Flattrade) ONLY when primary
+        # failed, tripped, or is disconnected — never stampede Flattrade on healthy Fyers misses.
+        allow_secondary_chain = primary_chain_failed
+        if not allow_secondary_chain:
+            try:
+                from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
+
+                if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
+                    allow_secondary_chain = True
+            except Exception as e_suppressed:
+                logger.debug(f"[options] Non-fatal exception suppressed: {e_suppressed}")
+        if not is_commodity and allow_secondary_chain:
             try:
                 from brokers.session import get_all_brokers, get_data_broker_key
 
@@ -609,6 +683,21 @@ def get_options_chain(
                 for sec_key, sec_broker in all_connected.items():
                     if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
                         continue
+                    if sec_key == "flattrade":
+                        try:
+                            from contextlib import nullcontext
+                            from market.flattrade_rate_gate import get_flattrade_rate_gate
+
+                            rg = get_flattrade_rate_gate()
+                            if getattr(rg, "_cooldown_until", 0.0) > time.time():
+                                continue
+                            with getattr(rg, "_lock", None) or nullcontext():
+                                if len(getattr(rg, "_waiters", ())) >= 3:
+                                    continue
+                        except Exception as e_suppressed:
+                            logger.debug(
+                                f"[options] Non-fatal exception suppressed: {e_suppressed}"
+                            )
                     if hasattr(sec_broker, "get_options_chain"):
                         try:
                             sec_chain = sec_broker.get_options_chain(underlying, expiry)
@@ -635,8 +724,19 @@ def get_options_chain(
             except Exception as e_sec_find:
                 logger.debug(f"[market.options] Secondary broker search error: {e_sec_find}")
 
-        # Tier 2: For MCX commodities, build Black-76 theoretical option chain from live futures quote
-        if is_commodity:
+        # Tier 2: For MCX commodities, only allow Black-76 synthetic chains in explicit mock DEMO/OBSERVE mode;
+        # live trading/simulation modes must never fabricate synthetic MCX option chains when broker fails.
+        _mcx_trading_mode = os.environ.get("TRADING_MODE", "").upper()
+        _mcx_broker_key = ""
+        try:
+            _mcx_broker_key = get_data_broker_key()
+        except Exception:
+            _mcx_broker_key = ""
+        _mcx_allow_synthetic = _mcx_broker_key == "mock" and _mcx_trading_mode in (
+            "DEMO",
+            "OBSERVE",
+        )
+        if is_commodity and _mcx_allow_synthetic:
             try:
                 from market.quotes import get_ltp
                 from engine.greeks_manager import build_commodity_option_chain_synthetic
@@ -657,6 +757,10 @@ def get_options_chain(
             _store_in_chain_cache(cache_key, [])
             chain_result = []
             return []
+        elif is_commodity:
+            _store_in_chain_cache(cache_key, [])
+            chain_result = []
+            return []
 
         # Tier 3: NSE public scraper for equities and indices (skip in test envs unless explicitly mocked)
         is_test_env = (
@@ -672,6 +776,7 @@ def get_options_chain(
         if not (is_test_env and not is_mocked):
             chain = nse_get_options_chain(underlying, expiry)
             if chain:
+                _canonicalize_secondary_chain(chain, clean_sym)
                 chain = enrich_options_chain_deltas(chain, underlying, expiry)
                 record_source("options", "nse_scraper")
                 _store_in_chain_cache(cache_key, chain)

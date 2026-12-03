@@ -194,7 +194,33 @@ class CalibrationRunner:
             if not bars_by_sym:
                 return {"status": "UNCALIBRATED", "reason": "INSUFFICIENT_WAREHOUSE_BARS"}
 
-            report = run_multi_profile_tournament(bars_by_sym, collect_meta_samples=True)
+            expired_opt_bars: dict[str, Any] = {}
+            chain_snaps_by_sym: dict[str, Any] = {}
+            try:
+                from engine.options_replay import (
+                    load_warehouse_option_bars_batch,
+                    load_warehouse_option_chain_snapshots_batch,
+                )
+
+                batch_opts = load_warehouse_option_bars_batch(list(bars_by_sym.keys()), min_bars=30)
+                for sym in bars_by_sym:
+                    opt_df = batch_opts.get(sym.upper().strip())
+                    if opt_df is not None and len(opt_df) >= 30:
+                        expired_opt_bars[sym] = opt_df
+                chain_snaps_by_sym = load_warehouse_option_chain_snapshots_batch(
+                    ["NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"]
+                )
+            except Exception as exc_opt_load:
+                logger.debug(
+                    f"[CalibrationRunner] Authentic option tape check skipped: {exc_opt_load}"
+                )
+
+            report = run_multi_profile_tournament(
+                bars_by_sym,
+                expired_option_bars_by_symbol=expired_opt_bars or None,
+                option_chain_snapshots_by_symbol=chain_snaps_by_sym or None,
+                collect_meta_samples=True,
+            )
             meta_samples = report.pop("meta_samples", [])
             save_tournament_report(report)
 

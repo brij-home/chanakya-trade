@@ -146,27 +146,17 @@ def should_use_fast_path(scorecard: Any) -> bool:
 
 def run_analysis_pipeline(
     symbol: str,
-    exchange: str,
-    registry: Any,
+    exchange: str = "NSE",
+    registry: Any = None,
     parallel: bool = True,
     progress_callback: Any = None,
+    fast_llm_provider: Any = None,
 ) -> AnalysisContext:
     """
     Run the full 7-analyst team deterministically and return an AnalysisContext.
 
     Stage 1 of the two-stage analysis pipeline (#176). Pure Python — passes
     to MultiAgentAnalyzer for Stage 2 synthesis.
-
-    Args:
-        symbol:   Stock ticker (e.g. "RELIANCE")
-        exchange: Exchange code (e.g. "NSE")
-        registry: ToolRegistry instance with market data tools
-        parallel: Run analysts in parallel threads (default True)
-        progress_callback: Optional callback for streaming analyst updates
-
-    Returns:
-        AnalysisContext with pre-computed scores, compact_signals, and
-        should_skip_debate flag.
     """
     from agent.multi_agent import (
         TechnicalAnalyst,
@@ -179,11 +169,15 @@ def run_analysis_pipeline(
         compute_scorecard,
     )
 
+    news_analyst = NewsMacroAnalyst(registry)
+    if fast_llm_provider is not None:
+        news_analyst.set_llm(fast_llm_provider)
+
     analysts = [
         TechnicalAnalyst(registry),
         FundamentalAnalyst(registry),
         OptionsAnalyst(registry),
-        NewsMacroAnalyst(registry),  # keyword-mode, no LLM
+        news_analyst,
         SentimentAnalyst(registry),
         SectorRotationAnalyst(registry),
         RiskAnalyst(registry),

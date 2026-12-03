@@ -42,6 +42,7 @@ from engine.detectors.index_directional_core import (
     check_tbt_obi_directional_gate,
     isolate_and_validate_today_5m_ohlcv,
     prepare_directional_index_chain,
+    refine_index_fractal_entry,
     resolve_contract_greeks_and_dte,
 )
 
@@ -518,6 +519,13 @@ def detect_index_call_setup(
             if curr_time >= dtime(13, 0):
                 penny_trap_penalty += 300.0
 
+        from engine.detectors.index_directional_core import (
+            compute_index_contract_precision_adjustment,
+        )
+
+        precision_adj = compute_index_contract_precision_adjustment(
+            c, spot=spot, clean_sym=clean_sym, now_dt=now_dt
+        )
         return (
             moneyness_bonus
             + (vol_oi * 10.0)
@@ -525,6 +533,7 @@ def detect_index_call_setup(
             - (dist_pct * 600.0)
             - (prem_dist * 5.0)
             - penny_trap_penalty
+            + precision_adj
         )
 
     ce_contracts.sort(key=_contract_score, reverse=True)
@@ -605,8 +614,20 @@ def detect_index_call_setup(
 
     # Veto when: PCR < 0.65 AND writers are NOT unwinding (call ceiling building/holding)
     # NOT when writers are unwinding (short squeeze = CE rally signal)
+    # Symmetric Call-Writer Flow Ceiling veto (counterpart to Put-Writer Flow Floor veto in index_put_setup)
     _pcr_writers_unwinding = ce_oi_change_sum < 0
     _ce_basket_override = bool(_ce_lead.get("strongly_aligned"))
+    if (
+        ce_oi_change_sum >= 100_000
+        and ce_oi_change_sum >= max(1, pe_oi_change_sum) * 1.25
+        and not _ce_basket_override
+        and roc_metric.roc_1 < 0.0
+    ):
+        logger.info(
+            f"[IndexCallSetup] Suppressed CE setup on {clean_sym}: Intraday Call-Writer Flow Ceiling "
+            f"(CE OI chg {ce_oi_change_sum:+,} vs PE OI chg {pe_oi_change_sum:+,}) while 5m bar fading ({roc_metric.roc_1:+.2f}%)."
+        )
+        return []
     if (
         chain_pcr is not None
         and chain_pcr < 0.65
@@ -657,42 +678,35 @@ def detect_index_call_setup(
     is_short_squeeze_unwind = False
     call_wall_dist_pct = None
 
-    if max_call_oi_strike and max_call_oi_strike > 0 and spot > 0:
-        call_wall_dist_pct = round(((max_call_oi_strike - spot) / spot) * 100.0, 3)
-        # Collision: Spot is within 0.35% beneath the Max Call OI strike and writers are actively adding
-        if 0.0 < call_wall_dist_pct <= 0.35 and max_ce_oi_change > 0:
-            is_call_wall_collision = True
+    from engine.detectors.index_option_common import detect_wall_collision_and_squeeze
+
+    _wall_res_ce = detect_wall_collision_and_squeeze(
+        direction="BULLISH",
+        spot=spot,
+        max_call_oi_strike=max_call_oi_strike,
+        max_put_oi_strike=max_put_oi_strike,
+        max_ce_oi_change=max_ce_oi_change,
+        gex_regime="NEUTRAL",
+        curr_time=curr_time,
+    )
+    call_wall_dist_pct = _wall_res_ce["wall_dist_pct"]
+    is_call_wall_collision = bool(_wall_res_ce["is_wall_collision"])
+    is_short_squeeze_unwind = bool(_wall_res_ce["is_squeeze_unwind"])
+    if is_call_wall_collision:
+        logger.info(
+            f"[IndexCallSetup] Max Call OI Wall Collision: Spot ₹{spot:,.1f} is {call_wall_dist_pct:.2f}% "
+            f"below Call Wall ₹{max_call_oi_strike:,.0f} with writers adding ({max_ce_oi_change:+,}). Mandating Bull Call Spread."
+        )
+        if _wall_res_ce["should_veto"] and not is_test_runner:
             logger.info(
-                f"[IndexCallSetup] Max Call OI Wall Collision: Spot ₹{spot:,.1f} is {call_wall_dist_pct:.2f}% "
-                f"below Call Wall ₹{max_call_oi_strike:,.0f} with writers adding ({max_ce_oi_change:+,}). Mandating Bull Call Spread."
+                f"[IndexCallSetup] Call Wall Trap Veto: {_wall_res_ce['veto_reason']} Suppressing CE."
             )
-            # Severe Call Wall Trap Guard: In any session, if spot is within <= 0.15% of Call Wall with active writers adding,
-            # immediate upside is choked. Suppress naked long call setups fail-closed.
-            if call_wall_dist_pct <= 0.15 and not is_test_runner:
-                logger.info(
-                    f"[IndexCallSetup] Severe Call Wall Trap: Spot ₹{spot:,.1f} is within {call_wall_dist_pct:.2f}% "
-                    f"of Call Wall ₹{max_call_oi_strike:,.0f} with active writing ({max_ce_oi_change:+,}). Suppressing naked CE."
-                )
-                return []
-            # Afternoon Call Wall Trap Guard: In afternoon sessions (>= 13:30 IST) with <= 0.25% runway into heavy call writing,
-            # upside is statistically choked and downside risk dominates. Suppress long call setups fail-closed.
-            if (
-                (ref_time is not None or not is_test_runner)
-                and curr_time >= dtime(13, 30)
-                and call_wall_dist_pct <= 0.25
-            ):
-                logger.info(
-                    f"[IndexCallSetup] Afternoon Call Wall Trap: Spot ₹{spot:,.1f} is only {call_wall_dist_pct:.2f}% "
-                    f"below Call Wall ₹{max_call_oi_strike:,.0f} with writers adding after 13:30 IST. Suppressing long calls."
-                )
-                return []
-        # Short Squeeze: Spot has reclaimed at or above the Max Call OI strike AND writers are unwinding
-        elif spot >= max_call_oi_strike and max_ce_oi_change < 0:
-            is_short_squeeze_unwind = True
-            logger.info(
-                f"[IndexCallSetup] SHORT SQUEEZE UNWIND: Spot ₹{spot:,.1f} broke above Max Call Wall ₹{max_call_oi_strike:,.0f} "
-                f"with call writers unwinding ({max_ce_oi_change:+,})."
-            )
+            return []
+    elif is_short_squeeze_unwind:
+        logger.info(
+            f"[IndexCallSetup] SHORT SQUEEZE UNWIND: Spot ₹{spot:,.1f} broke above Max Call Wall ₹{max_call_oi_strike:,.0f} "
+            f"with call writers unwinding ({max_ce_oi_change:+,})."
+        )
 
     # ── Camarilla H5 & Terminal ADR Intraday Exhaustion Guard ──
     h4 = None
@@ -985,8 +999,36 @@ def detect_index_call_setup(
             )
 
             if not hbcm_res.confluence_pass:
-                # Institutional Grounding Invariant: Never bypass HBCM if 3 or more heavyweights are bearish!
-                if hbcm_res.bearish_count >= 3:
+                _is_verified_5m_bottom_reversal = False
+                if (
+                    active_ohlcv is not None
+                    and hasattr(active_ohlcv, "iloc")
+                    and len(active_ohlcv) >= 2
+                ):
+                    try:
+                        _col_c = "close" if "close" in active_ohlcv.columns else "Close"
+                        _col_o = "open" if "open" in active_ohlcv.columns else "Open"
+                        _c_last = float(active_ohlcv[_col_c].iloc[-1])
+                        _o_last = float(active_ohlcv[_col_o].iloc[-1])
+                        _c_prev = float(active_ohlcv[_col_c].iloc[-2])
+                        _is_verified_5m_bottom_reversal = bool(
+                            (_c_last > _o_last or has_absorption_hammer)
+                            and (
+                                (roc_metric.is_accelerating_up and roc_metric.is_meaningful_up)
+                                or (_is_v_reversal_escape and _c_last > _c_prev)
+                            )
+                        )
+                    except Exception as _e_rev:
+                        logger.debug(
+                            "[IndexCallSetup] 5m bottom reversal check skipped: %s", _e_rev
+                        )
+
+                # Institutional Grounding Invariant: Block if >=4 heavyweights are bearish,
+                # or if 3 heavyweights are bearish without a verified live 5m V-bottom reversal.
+                if hbcm_res.bearish_count >= 4 or (
+                    hbcm_res.bearish_count >= 3
+                    and not (_is_v_reversal_escape and _is_verified_5m_bottom_reversal)
+                ):
                     logger.info(
                         f"[IndexCallSetup] Suppressed CE setup on {clean_sym}: Majority of heavyweights are bearish "
                         f"({hbcm_res.bearish_count}/5 bears). HBCM bypass strictly forbidden."
@@ -994,7 +1036,12 @@ def detect_index_call_setup(
                     return []
 
                 # Weight Dominance Invariant: If bearish constituents outweigh bullish ones, suppress breakout calls
-                if bear_wt > bull_wt and hbcm_res.bearish_count > hbcm_res.bullish_count:
+                # unless a verified live 5m V-bottom reversal is actively thrusting off session lows.
+                if (
+                    bear_wt > bull_wt
+                    and hbcm_res.bearish_count > hbcm_res.bullish_count
+                    and not (_is_v_reversal_escape and _is_verified_5m_bottom_reversal)
+                ):
                     logger.info(
                         f"[IndexCallSetup] Suppressed CE setup on {clean_sym}: Heavyweight weight is net bearish "
                         f"(Bear wt {bear_wt:.1f}% vs Bull wt {bull_wt:.1f}%). HBCM bypass strictly forbidden."
@@ -1002,12 +1049,18 @@ def detect_index_call_setup(
                     return []
 
                 # If market breadth bypassed via strong V-bottom bounce (price action voted)
-                # and at least 2 heavyweights are already bullish or net heavyweights bullish by weight:
+                # and either >=2 heavyweights align or verified live 5m V-reversal is active with <=3 bears:
                 _v_bottom_hbcm_pass = _breadth_bypassed and (
                     hbcm_res.bullish_count >= 3
                     or (
                         hbcm_res.bullish_count >= 2
                         and (bull_wt >= bear_wt or hbcm_res.bullish_count > hbcm_res.bearish_count)
+                    )
+                    or (
+                        _is_v_reversal_escape
+                        and _is_verified_5m_bottom_reversal
+                        and hbcm_res.bearish_count <= 3
+                        and hbcm_res.bullish_count >= 1
                     )
                 )
                 # Explosive Momentum & ROC acceleration bypass requires at least 2 aligned locomotives
@@ -1020,13 +1073,31 @@ def detect_index_call_setup(
                     and bull_wt >= bear_wt
                     and not getattr(hbcm_res, "all_bearish", False)
                 )
-                _min_locomotives = 1 if is_test_runner else 2
+                _min_locomotives = (
+                    1
+                    if (
+                        is_test_runner
+                        or (_is_v_reversal_escape and _is_verified_5m_bottom_reversal)
+                    )
+                    else 2
+                )
                 _roc_hbcm_pass = (
                     roc_metric.is_accelerating_up
                     and roc_metric.is_meaningful_up
                     and hbcm_res.bullish_count >= _min_locomotives
-                    and hbcm_res.bearish_count < 3
-                    and (bull_wt >= bear_wt or is_test_runner)
+                    and (
+                        hbcm_res.bearish_count < 3
+                        or (
+                            _is_v_reversal_escape
+                            and _is_verified_5m_bottom_reversal
+                            and hbcm_res.bearish_count <= 3
+                        )
+                    )
+                    and (
+                        bull_wt >= bear_wt
+                        or is_test_runner
+                        or (_is_v_reversal_escape and _is_verified_5m_bottom_reversal)
+                    )
                     and not getattr(hbcm_res, "all_bearish", False)
                 )
                 if not (_v_bottom_hbcm_pass or _explosive_momentum_hbcm_pass or _roc_hbcm_pass):
@@ -1837,8 +1908,15 @@ def detect_index_call_setup(
             cand_ce_vol_oi >= 1.1 or cand_ce_pchange >= 8.0 or is_breakout_momentum
         )
 
+        _vwap_bo_cap = (
+            0.75
+            if clean_sym in ("SENSEX", "BANKEX")
+            else 0.60
+            if clean_sym in ("BANKNIFTY",)
+            else 0.45
+        )
         if (
-            0.04 <= vwap_bo_pct <= 0.45
+            0.04 <= vwap_bo_pct <= _vwap_bo_cap
             and was_below_vwap
             and has_bar_breakout
             and ce_momentum_receptive
@@ -1990,11 +2068,7 @@ def detect_index_call_setup(
                             if clean_sym in ("BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX")
                             else 0.20
                         )
-                        max_bounce = (
-                            0.55
-                            if clean_sym in ("BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX")
-                            else 0.40
-                        )
+                        max_bounce = 0.35
                         day_low_ext = (
                             ((effective_vwap - (day_low or spot)) / effective_vwap * 100.0)
                             if effective_vwap > 0
@@ -2002,8 +2076,11 @@ def detect_index_call_setup(
                         )
                         spot_bounce = (
                             ((spot - (day_low or spot)) / max(1.0, spot) * 100.0)
-                            if day_low
+                            if day_low and day_low > 0
                             else 0.0
+                        )
+                        spot_bounce_from_low = (
+                            ((spot - day_low) / day_low * 100.0) if day_low and day_low > 0 else 0.0
                         )
 
                         # Freshness: Day low must have occurred within the last 8 bars (~40 minutes)
@@ -2015,16 +2092,15 @@ def detect_index_call_setup(
                             except Exception:
                                 bars_since_low = 0
 
-                        # Location: Spot must be strictly below VWAP for a bottom reversal mean-reversion bounce towards VWAP.
-                        # If spot has already reached or broken above VWAP, the mean-reversion bounce to VWAP is complete;
-                        # entering a call above VWAP is chasing the top and mathematically invalid.
-                        is_strictly_below_vwap = (effective_vwap <= 0) or (
+                        # Location: Spot must have verified positive VWAP and be strictly below VWAP.
+                        is_strictly_below_vwap = (effective_vwap > 0) and (
                             spot <= effective_vwap * 0.9998
                         )
 
                         if (
                             day_low_ext >= min_oversold
-                            and 0.10 <= spot_bounce <= max_bounce
+                            and 0.08 <= spot_bounce <= max_bounce
+                            and 0.08 <= spot_bounce_from_low <= max_bounce
                             and is_strictly_below_vwap
                             and (bars_since_low <= 8 or is_test_runner)
                         ):
@@ -2949,11 +3025,23 @@ def detect_index_call_setup(
             )
         )
     )
+    from engine.detectors.index_option_common import (
+        apply_0dte_opening_whipsaw_guard,
+        calibrate_index_option_risk_and_targets,
+        normalize_primed_stage_and_confidence,
+    )
+
     if active_reversal_or_breakout:
         stage = "IGNITED"
     elif has_prox_cue:
         stage = "PRIMED"
-        confidence = max(85, confidence)
+        confidence = normalize_primed_stage_and_confidence(
+            stage=stage,
+            confidence=confidence,
+            direction="BULLISH",
+            dmi_model_val=dmi_model_val,
+            obv_div_val=obv_div_val,
+        )
     elif signals == ["VCP_COILING"]:
         stage = "EARLY_WARNING"
     elif is_institutional_thrust:
@@ -2961,29 +3049,18 @@ def detect_index_call_setup(
     else:
         stage = "IGNITED" if (pchange >= 8.0 or vol_oi_ratio >= 1.5) else "EARLY_WARNING"
 
-    # 0-DTE Opening-Hour Whipsaw Guard (09:25 - 10:15 IST):
-    # Prevent premature IGNITED CE chases on single unconfirmed 0DTE opening wicks
-    # lacking order-book demand (OBI50 >= 0.12), institutional thrust, or 2-bar confirmation.
-    if (
-        is_0dte_today
-        and not is_test_runner
-        and stage == "IGNITED"
-        and dtime(9, 25) <= curr_time < dtime(10, 15)
-    ):
-        has_two_bull_5m = False
-        if active_ohlcv is not None and len(active_ohlcv) >= 2:
-            try:
-                col_o5 = "open" if "open" in active_ohlcv.columns else "Open"
-                col_c5 = "close" if "close" in active_ohlcv.columns else "Close"
-                o2 = [float(x) for x in active_ohlcv[col_o5].iloc[-2:]]
-                c2 = [float(x) for x in active_ohlcv[col_c5].iloc[-2:]]
-                has_two_bull_5m = (c2[0] > o2[0]) and (c2[1] > o2[1])
-            except Exception:
-                has_two_bull_5m = False
-        has_obi_confirm = obi_50_val is not None and obi_50_val >= 0.12
-        if not (is_institutional_thrust or has_obi_confirm or has_two_bull_5m or len(signals) >= 2):
-            stage = "EARLY_WARNING"
-            confidence = min(confidence, 78)
+    stage, confidence = apply_0dte_opening_whipsaw_guard(
+        direction="BULLISH",
+        stage=stage,
+        confidence=confidence,
+        is_0dte_today=is_0dte_today,
+        curr_time=curr_time,
+        active_ohlcv=active_ohlcv,
+        obi_50_val=obi_50_val,
+        is_institutional_thrust=is_institutional_thrust,
+        signals_count=len(signals),
+        is_test_runner=is_test_runner,
+    )
 
     # ── Trade Plan ───────────────────────────────────────────────
     try:
@@ -3022,58 +3099,42 @@ def detect_index_call_setup(
     rr_str = opt_plan.get("option_rr", "1:2.0") if opt_plan else "1:2.0"
     net_rr_str = opt_plan.get("net_option_rr", rr_str) if opt_plan else rr_str
 
-    # ── Intraday Feasibility & Greeks-Aligned Scalp Risk Engine ──
-    # For expensive index options (e.g. BankNifty/FinNifty monthly contracts trading at ₹400–₹1,000+),
-    # a flat 20-25% SL requires risking 100–250 option points, which is absurd and completely unfeasible
-    # for intraday trading. Intraday index stops must be strictly bounded by realistic market mechanics.
-    max_intraday_opt_risk = {
-        "NIFTY": 28.0,
-        "BANKNIFTY": 65.0,
-        "FINNIFTY": 30.0,
-        "MIDCPNIFTY": 18.0,
-        "SENSEX": 95.0,
-        "BANKEX": 95.0,
-    }.get(clean_sym, 35.0)
+    # ── Adaptive VIX × |Delta| × 5m-ATR Risk & Honest Net-After-Cost R:R ──
+    eff_atr_5m_ce = atr_14 if ("atr_14" in locals() and atr_14 and atr_14 > 0) else 0.0
+    if eff_atr_5m_ce <= 0 and "dl" in locals() and dl and getattr(dl, "atr_14", None):
+        eff_atr_5m_ce = float(dl.atr_14) * 0.12
 
-    min_intraday_opt_risk = {
-        "NIFTY": 15.0,
-        "BANKNIFTY": 35.0,
-        "FINNIFTY": 20.0,
-        "MIDCPNIFTY": 12.0,
-        "SENSEX": 45.0,
-        "BANKEX": 45.0,
-    }.get(clean_sym, 15.0)
-
+    calc_risk = max(1.0, opt_ltp - sl_premium) if opt_ltp > 0 else 10.0
     if opt_ltp > 0:
-        calc_risk = max(1.0, opt_ltp - sl_premium)
-        if calc_risk > max_intraday_opt_risk:
-            calc_risk = max_intraday_opt_risk
-            sl_premium = round(max(0.5, opt_ltp - calc_risk), 1)
-            t0_5_premium = round(opt_ltp + (calc_risk * 1.0), 1)
-            t1_premium = round(opt_ltp + (calc_risk * 2.0), 1)
-            t2_premium = round(opt_ltp + (calc_risk * 3.5), 1)
-            t3_premium = round(opt_ltp + (calc_risk * 5.5), 1)
-            rr_str = "1:2.0"
-            net_rr_str = "1:2.0"
-        else:
-            # Enforce minimum stop-loss distance floor (15 pts Nifty, 35 pts BankNifty, 45 pts Sensex)
-            # Bounded by 35% of premium to avoid over-risking on cheap OTM contracts (< 80)
-            effective_min_risk = (
-                min(opt_ltp * 0.35, min_intraday_opt_risk)
-                if opt_ltp < 80.0
-                else min(
-                    max_intraday_opt_risk, max(min_intraday_opt_risk, round(opt_ltp * 0.10, 1))
-                )
+        _cal_ce = calibrate_index_option_risk_and_targets(
+            clean_sym=clean_sym,
+            opt_ltp=opt_ltp,
+            sl_premium=sl_premium,
+            t0_5_premium=t0_5_premium,
+            t1_premium=t1_premium,
+            t2_premium=t2_premium,
+            t3_premium=t3_premium,
+            opt_delta=opt_delta,
+            vix_val=vix_val,
+            atr_5m=eff_atr_5m_ce,
+            lot_sz=lot_sz,
+            exchange=opt_exchange,
+            bid=getattr(best_ce, "bid", None),
+            ask=getattr(best_ce, "ask", None),
+        )
+        calc_risk = _cal_ce["calc_risk"]
+        sl_premium = _cal_ce["sl_premium"]
+        t0_5_premium = _cal_ce["t0_5_premium"]
+        t1_premium = _cal_ce["t1_premium"]
+        t2_premium = _cal_ce["t2_premium"]
+        t3_premium = _cal_ce["t3_premium"]
+        rr_str = _cal_ce["rr_str"]
+        net_rr_str = _cal_ce["net_rr_str"]
+        if not _cal_ce["passes_net_rr"]:
+            logger.info(
+                f"[IndexCallSetup] Rejected {contract_sym}: net executable R:R {net_rr_str} < 1:1.50 after Apr-2026 charges."
             )
-            if calc_risk < effective_min_risk:
-                calc_risk = effective_min_risk
-                sl_premium = round(max(0.5, opt_ltp - calc_risk), 1)
-                t0_5_premium = round(opt_ltp + (calc_risk * 1.0), 1)
-                t1_premium = round(opt_ltp + (calc_risk * 2.0), 1)
-                t2_premium = round(opt_ltp + (calc_risk * 3.5), 1)
-                t3_premium = round(opt_ltp + (calc_risk * 5.5), 1)
-                rr_str = "1:2.0"
-                net_rr_str = "1:2.0"
+            return []
 
     friction_pts = (
         opt_plan.get("friction_pts", round(opt_ltp * 0.012 + 0.35, 2))
@@ -3084,7 +3145,8 @@ def detect_index_call_setup(
     t1_pct = round(((t1_premium - opt_ltp) / max(0.1, opt_ltp)) * 100, 1) if opt_ltp > 0 else 30.0
 
     # ── Synthetic Spot-Anchored Stop Loss Engine ─────────────────
-    eff_delta = abs(float(opt_delta)) if (opt_delta and float(opt_delta) > 0) else 0.50
+    has_qualified_delta = bool(opt_delta and float(opt_delta) > 0)
+    eff_delta = abs(float(opt_delta)) if has_qualified_delta else 0.50
     spot_risk_pts = round(calc_risk / max(0.20, eff_delta), 1)
 
     # --- Dynamic Volatility-Floor Stop Loss Engine (Zero Hardcoded Anchors) ---
@@ -3158,7 +3220,24 @@ def detect_index_call_setup(
         vwap_sl_floor = round(min(spot - dynamic_spot_sl_floor, effective_vwap - dynamic_buffer), 1)
         underlying_spot_sl = max(underlying_spot_sl, vwap_sl_floor)
 
-    # Harmonize Option Stop Loss directly to Spot Stop Loss via Delta:
+    _fractal_ce = refine_index_fractal_entry(
+        clean_sym=clean_sym,
+        direction="BULLISH",
+        spot=spot,
+        underlying_spot_sl=underlying_spot_sl,
+        htf_target=day_high if (day_high and day_high > spot) else prev_day_high,
+        df_ltf=active_ohlcv,
+        atr_5m=effective_atr_5m,
+        dynamic_spot_sl_floor=dynamic_spot_sl_floor,
+        opt_ltp=opt_ltp,
+        eff_delta=eff_delta,
+        opt_gamma=opt_gamma or 0.0,
+        logger=logger,
+    )
+    if _fractal_ce.get("refined_spot_sl", 0.0) > 0:
+        underlying_spot_sl = _fractal_ce["refined_spot_sl"]
+
+    # Harmonize Option Stop Loss directly to Spot Stop Loss via Delta without shrinking structural risk:
     actual_spot_risk = max(1.0, spot - underlying_spot_sl)
     delta_derived_opt_risk = round(actual_spot_risk * eff_delta, 1)
 
@@ -3167,27 +3246,71 @@ def detect_index_call_setup(
         actual_spot_risk > max_naked_spot_distance or delta_derived_opt_risk > (opt_ltp * 0.28)
     )
 
-    # Bound option risk by intraday point cap (respecting monthly DTE & afternoon time decay)
-    # so ₹350+ monthly contracts never get swing-sized -60 to -250 pt SLs or +115 to +490 pt T1s.
     afternoon_scale = 0.75 if curr_time >= dtime(14, 0) else 1.0
-    intraday_cap = round(max(8.0, max_intraday_opt_risk * afternoon_scale), 1)
-    idx_min_floor = round(max(6.0, min_intraday_opt_risk * afternoon_scale), 1)
-    max_opt_risk = min(max(2.0, round(opt_ltp * 0.25, 1)), intraday_cap)
-    min_opt_risk = min(max_opt_risk, max(1.0, round(opt_ltp * 0.08, 1)))
-    if opt_ltp >= 80.0:
-        min_opt_risk = max(min_opt_risk, min(idx_min_floor, max_opt_risk))
-    eff_opt_risk = max(min_opt_risk, min(delta_derived_opt_risk, max_opt_risk))
-    sl_premium = round(max(0.5, opt_ltp - eff_opt_risk), 1)
-    calc_risk = max(1.0, opt_ltp - sl_premium)
-    t1_premium = round(opt_ltp + (calc_risk * 2.0), 1)
-    t2_premium = round(opt_ltp + (calc_risk * 3.2), 1)
-    t3_premium = round(opt_ltp + (calc_risk * 5.0), 1)
-    t0_5_premium = round(opt_ltp + (calc_risk * 1.0), 1)
-    rr_str = "1:2.0"
-    net_rr_str = "1:2.0"
+    max_opt_risk = min(
+        max(2.0, round(opt_ltp * 0.25, 1)),
+        round(max(calc_risk, delta_derived_opt_risk) * afternoon_scale, 1),
+    )
+    min_opt_risk = min(max_opt_risk, max(3.0, round(opt_ltp * 0.08, 1)))
+    eff_opt_risk = (
+        max(min_opt_risk, delta_derived_opt_risk)
+        if is_wide_spot_risk
+        else max(min_opt_risk, min(delta_derived_opt_risk, max_opt_risk))
+    )
+    _cal_ce_final = calibrate_index_option_risk_and_targets(
+        clean_sym=clean_sym,
+        opt_ltp=opt_ltp,
+        sl_premium=round(max(0.5, opt_ltp - eff_opt_risk), 1),
+        t0_5_premium=round(opt_ltp + (eff_opt_risk * 1.15), 1),
+        t1_premium=round(opt_ltp + (eff_opt_risk * 2.0), 1),
+        t2_premium=round(opt_ltp + (eff_opt_risk * 3.5), 1),
+        t3_premium=round(opt_ltp + (eff_opt_risk * 5.5), 1),
+        opt_delta=eff_delta,
+        vix_val=vix_val,
+        atr_5m=effective_atr_5m,
+        lot_sz=lot_sz,
+        exchange=opt_exchange,
+        bid=getattr(best_ce, "bid", None),
+        ask=getattr(best_ce, "ask", None),
+        preserve_raw_risk=True,
+    )
+    sl_premium = _cal_ce_final["sl_premium"]
+    calc_risk = _cal_ce_final["calc_risk"]
+    t0_5_premium = _cal_ce_final["t0_5_premium"]
+    t1_premium = _cal_ce_final["t1_premium"]
+    t2_premium = _cal_ce_final["t2_premium"]
+    t3_premium = _cal_ce_final["t3_premium"]
+    rr_str = _cal_ce_final["rr_str"]
+    net_rr_str = _cal_ce_final["net_rr_str"]
     max_loss_rupees = round(max(0.1, opt_ltp - sl_premium) * lot_sz, 0)
     t1_pct = round(((t1_premium - opt_ltp) / max(0.1, opt_ltp)) * 100, 1) if opt_ltp > 0 else 20.0
     sl_pct = round(((sl_premium - opt_ltp) / max(0.1, opt_ltp)) * 100, 1) if opt_ltp > 0 else -12.0
+
+    _ext_atr_ce = float(_fractal_ce.get("extension_atr") or 0.0)
+    is_limit_pullback_ce = bool(
+        stage == "IGNITED"
+        and not has_prox_cue
+        and _fractal_ce.get("pullback_recommended")
+        and (not is_institutional_thrust or _ext_atr_ce > 0.65)
+        and float(_fractal_ce.get("limit_opt_entry") or 0.0)
+        > (sl_premium + max(3.0, opt_ltp * 0.05))
+    )
+    effective_entry_type_ce = "MOMENTUM_BREAKOUT"
+    effective_trigger_opt_ce = opt_ltp if (opt_ltp and opt_ltp > 0) else strike
+    if is_limit_pullback_ce:
+        _pb_entry_ce = round(float(_fractal_ce["limit_opt_entry"]), 1)
+        _pb_risk_ce = max(3.0, round(_pb_entry_ce - sl_premium, 1))
+        t0_5_premium = round(_pb_entry_ce + (_pb_risk_ce * 1.15), 1)
+        t1_premium = round(_pb_entry_ce + (_pb_risk_ce * 2.0), 1)
+        t2_premium = round(_pb_entry_ce + (_pb_risk_ce * 3.5), 1)
+        t3_premium = round(_pb_entry_ce + (_pb_risk_ce * 5.5), 1)
+        calc_risk = _pb_risk_ce
+        stage = "PRIMED"
+        effective_entry_type_ce = "LIMIT_ON_PULLBACK"
+        effective_trigger_opt_ce = _pb_entry_ce
+        max_loss_rupees = round(max(0.1, _pb_entry_ce - sl_premium) * lot_sz, 0)
+        t1_pct = round(((t1_premium - _pb_entry_ce) / max(0.1, _pb_entry_ce)) * 100, 1)
+        sl_pct = round(((sl_premium - _pb_entry_ce) / max(0.1, _pb_entry_ce)) * 100, 1)
 
     # ── Velocity Regime Check ────────────────────────────────────
     vel_regime = "NORMAL_TREND"
@@ -3210,6 +3333,20 @@ def detect_index_call_setup(
         vel_badge = "🚀 LEADER "
     elif vel_regime == "CHOP_PINNED":
         vel_badge = "⚠️ LOW VELOCITY "
+
+    from engine.detectors.index_directional_core import (
+        check_cross_index_divergence_guard,
+        get_cached_screener_alignment,
+    )
+
+    _cross_idx_ce = check_cross_index_divergence_guard(clean_sym=clean_sym, direction="BULLISH")
+    if _cross_idx_ce.get("divergent"):
+        confidence = max(62, confidence + int(_cross_idx_ce.get("conf_delta", -6) or -6))
+    _scr_align_ce = get_cached_screener_alignment(
+        clean_sym=clean_sym, direction="BULLISH", contract_sym=contract_sym
+    )
+    if _scr_align_ce.get("conf_delta"):
+        confidence = min(96, max(62, confidence + int(_scr_align_ce["conf_delta"])))
 
     # ── Build Headline & Summary ─────────────────────────────────
     primary_signal = signals[0]
@@ -3498,7 +3635,7 @@ def detect_index_call_setup(
     # ── Defined-Risk Hedged Spread Construction (Bull Call Spread) ─
     hedge_plan = None
     now_time = now_dt.time()
-    is_low_vix_range = bool(vix_val is not None and vix_val < 13.0)
+    is_low_vix_range = bool(vix_val is not None and float(vix_val) > 0.0 and float(vix_val) < 13.0)
     is_midday_chop_window = bool(dtime(11, 30) <= now_time <= dtime(14, 0)) and (vel_score < 65)
     # Coiling Escape Hatch: VCP, double-bottom, VWAP reclaim, and capitulation reversal signals
     # ARE the pre-expansion coiling patterns — they should fire DURING the midday lull, not be
@@ -3673,230 +3810,269 @@ def detect_index_call_setup(
                 )
                 otm_cand = fallback_candidates[0]
 
+    sell_strike = otm_target_strike
+    sell_prem = 0.0
+    short_leg_quoted = False
     if otm_cand:
-        sell_strike = float(getattr(otm_cand, "strike", otm_target_strike))
-        sell_prem = float(getattr(otm_cand, "last_price", 0.0) or 0.0)
-    else:
-        sell_strike = otm_target_strike
-        try:
-            from engine.options_backtest import bs_premium
+        cand_strike = float(getattr(otm_cand, "strike", 0.0) or 0.0)
+        cand_bid = float(getattr(otm_cand, "bid", 0.0) or 0.0)
+        cand_ltp = float(getattr(otm_cand, "last_price", 0.0) or 0.0)
+        cand_prem = cand_bid if cand_bid > 0 else cand_ltp
+        if cand_strike > strike and cand_prem > 0.0:
+            sell_strike = cand_strike
+            sell_prem = cand_prem
+            short_leg_quoted = True
 
-            sell_prem = round(bs_premium(spot, sell_strike, max(1, dte), iv_val, "CE"), 2)
-        except Exception:
-            sell_prem = 0.0
-
-    if sell_strike <= strike or sell_strike <= spot:
-        atm_strike = round(spot / step) * step
-        sell_strike = max(strike + min_spread_width, atm_strike + step)
-
-    actual_width = sell_strike - strike
-    if sell_prem <= 0.0 or sell_prem >= opt_ltp or (opt_ltp - sell_prem) >= actual_width:
-        sell_prem = max(
-            1.0, round(min(opt_ltp * 0.55, max(1.0, opt_ltp - (actual_width * 0.35))), 2)
-        )
-
+    actual_width = max(0.0, sell_strike - strike)
     short_delta = bs_delta(spot, sell_strike, dte, iv_val, "CE")
     net_spread_delta = round(long_delta - short_delta, 2)
 
-    is_spread_mandated = False
-    is_0dte_midday_trap = False
-    is_midday_chop_window = False
+    now_time = now_dt.time()
+    is_midday_chop_window = (dtime(11, 15) <= now_time <= dtime(13, 15)) or (
+        (dtime(11, 30) <= now_time <= dtime(14, 0)) and (vel_score < 70)
+    )
+    is_terminal_mis_closeout = (
+        (now_time >= dtime(14, 45)) and not ignore_time_gate and not is_test_runner
+    )
+    net_gex = gex_data.get("net_gex", 0.0) if gex_data else 0.0
+    gex_regime = gex_data.get("gamma_regime", "NEUTRAL") if gex_data else "NEUTRAL"
+    gex_flip = gex_data.get("gex_flip_strike", 0.0) if gex_data else 0.0
+    _gex_call = float(gex_data.get("call_gex", 0.0) or 0.0) if gex_data else 0.0
+    _gex_put = float(gex_data.get("put_gex", 0.0) or 0.0) if gex_data else 0.0
+    _gex_n = int(gex_data.get("contracts_analyzed", 0) or 0) if gex_data else 0
+    is_dealer_long_gamma_pin = (
+        (gex_regime == "POSITIVE_GAMMA_PIN")
+        and (net_gex > 0)
+        and (_gex_call > 0.0)
+        and (_gex_put > 0.0)
+        and (_gex_n >= 2)
+    )
+    is_dealer_short_gamma_accel = gex_regime == "NEGATIVE_GAMMA_ACCELERATION"
 
-    if opt_ltp > 0 and sell_prem > 0 and sell_strike > strike:
-        net_debit = round(max(1.0, min(actual_width * 0.75, opt_ltp - sell_prem)), 2)
+    is_0dte = False
+    try:
+        from engine.alert_expiry import get_expiry_metadata
+
+        exp_meta = get_expiry_metadata(exp_date, exp_type, clean_sym, contract_sym)
+        if exp_meta and exp_meta.get("dte") == 0:
+            is_0dte = True
+        elif exp_date and exp_date == now_dt.strftime("%Y-%m-%d"):
+            is_0dte = True
+    except Exception as e_suppressed:
+        logger.debug(
+            f"[engine.detectors.index_call_setup] Non-fatal exception suppressed: {e_suppressed}"
+        )
+
+    is_0dte_midday_trap = is_0dte and (dtime(11, 30) <= now_time < dtime(13, 30))
+    is_0dte_late_session = is_0dte and (now_time >= dtime(13, 30))
+    is_long_dated_monthly = dte_days >= 8
+    is_gex_pin_active = is_dealer_long_gamma_pin and (
+        abs(spot - gex_flip) / max(1.0, spot) < 0.0075
+        or abs(spot - strike) / max(1.0, spot) < 0.0075
+    )
+
+    if mandate_spread_afternoon:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            f"🚀 AFTERNOON TREND EXPANSION (+{spot - day_low:.1f} pts >= 1.25x daily range): "
+            "Execute defined-risk Bull Call Spread only to capture continuation while eliminating late-day gamma/theta decay."
+        )
+    elif vix_regime_info.mandate_spread or is_low_vix_range:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            f"⚠️ LOW-VIX REGIME (India VIX {vix_val:.1f} < 13.0): Option buying has negative edge; "
+            "execute defined-risk Bull Call Spread only."
+            if is_low_vix_range
+            else f"⚠️ {vix_regime_info.description}"
+        )
+    elif is_high_iv_risk:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            f"⚠️ HIGH-VIX REGIME (India VIX {vix_val:.1f} >= 17.5): High IV crush risk on naked options; "
+            "execute defined-risk Bull Call Spread or Deep ITM only."
+        )
+    elif is_0dte_late_session:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            "⚠️ 0DTE LATE SESSION THETA COLLAPSE (post 14:30 IST): Naked option buying strictly prohibited on expiry day; "
+            "execute defined-risk Bull Call Spread only to eliminate terminal theta bleed."
+        )
+    elif is_0dte_midday_trap:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            "⚠️ 0DTE MIDDAY THETA TRAP (11:30–14:00 IST): Naked option buying strictly prohibited on expiry day; "
+            "execute defined-risk Bull Call Spread only to eliminate theta bleed."
+        )
+    elif is_gex_pin_active:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            f"⚠️ POSITIVE DEALER GAMMA PIN (Net GEX +₹{net_gex / 1e7:,.1f} Cr): Dealers hedging counter-trend; index pinned near {gex_flip:,.0f}. "
+            "Naked calls suffer heavy theta decay; Bull Call Spread required."
+        )
+    elif is_wide_spot_risk:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            f"🛡️ WIDE STRUCTURAL SPOT RISK ({actual_spot_risk:.1f} pts): Naked option stop loss would trigger prematurely on minor noise. "
+            "Execute defined-risk Bull Call Spread (hedged short leg absorbs noise and eliminates theta bleed)."
+        )
+    elif bid_ask_spread_pct > 2.5:
+        pref_veh = "SPREAD_ONLY"
+        spread_guidance = (
+            f"⚠️ WIDE BID-ASK SPREAD ({bid_ask_spread_pct:.1f}%): Naked option entry faces severe friction and slippage. "
+            "Execute defined-risk Bull Call Spread only using strict limit orders."
+        )
+    elif is_midday_chop_window:
+        pref_veh = "HEDGED_SPREAD"
+        spread_guidance = (
+            "⚠️ MIDDAY CHOP WINDOW (11:15–13:15 IST): Execute Bull Call Spread to avoid theta decay."
+        )
+    elif is_dealer_short_gamma_accel and spot >= gex_flip:
+        pref_veh = "NAKED_OPTION_OR_SPREAD"
+        spread_guidance = (
+            f"🚀 NEGATIVE DEALER GAMMA ACCELERATION (Net GEX -₹{abs(net_gex) / 1e7:,.1f} Cr): Dealers short gamma above {gex_flip:,.0f}; "
+            "pro-trend dealer hedging fuels explosive upside convexity."
+        )
+    else:
+        pref_veh = "NAKED_OPTION_OR_SPREAD"
+        spread_guidance = "High Momentum: Fast scalpers can trade Naked CE; for defined risk, trade Bull Call Spread."
+
+    # Retain EVERY mandatory SPREAD_ONLY reason unconditionally (never dropped by hedge outcome);
+    # keep advisory midday chop / long-dated preferences from suppressing single-leg setups if unquoted.
+    is_spread_mandated = bool(
+        mandate_spread_afternoon
+        or vix_regime_info.mandate_spread
+        or is_low_vix_range
+        or is_high_iv_risk
+        or is_0dte_midday_trap
+        or is_0dte_late_session
+        or is_call_wall_collision
+        or is_gex_pin_active
+        or is_wide_spot_risk
+        or (bid_ask_spread_pct > 2.5)
+    )
+
+    if short_leg_quoted and opt_ltp > 0 and sell_prem > 0 and sell_strike > strike:
+        net_debit = round(opt_ltp - sell_prem, 2)
         strike_width = round(sell_strike - strike, 2)
-        max_loss = round(net_debit * lot_sz, 2)
-        max_profit = round(max(1.0, (strike_width - net_debit) * lot_sz), 2)
-        be_spot = round(spot + net_debit, 1)
-        rr_spread = round(max_profit / max(1.0, max_loss), 2)
-
-        now_time = now_dt.time()
-        is_midday_chop_window = (dtime(11, 15) <= now_time <= dtime(13, 15)) or (
-            (dtime(11, 30) <= now_time <= dtime(14, 0)) and (vel_score < 70)
-        )
-        is_terminal_mis_closeout = (
-            (now_time >= dtime(14, 45)) and not ignore_time_gate and not is_test_runner
-        )
-
-        net_gex = gex_data.get("net_gex", 0.0) if gex_data else 0.0
-        gex_regime = gex_data.get("gamma_regime", "NEUTRAL") if gex_data else "NEUTRAL"
-        gex_flip = gex_data.get("gex_flip_strike", 0.0) if gex_data else 0.0
-        is_dealer_long_gamma_pin = (gex_regime == "POSITIVE_GAMMA_PIN") and (net_gex > 0)
-        is_dealer_short_gamma_accel = gex_regime == "NEGATIVE_GAMMA_ACCELERATION"
-
-        # 0DTE Expiry Check:
-        is_0dte = False
-        try:
-            from engine.alert_expiry import get_expiry_metadata
-
-            exp_meta = get_expiry_metadata(exp_date, exp_type, clean_sym, contract_sym)
-            if exp_meta and exp_meta.get("dte") == 0:
-                is_0dte = True
-            elif exp_date and exp_date == now_dt.strftime("%Y-%m-%d"):
-                is_0dte = True
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[engine.detectors.index_call_setup] Non-fatal exception suppressed: {e_suppressed}"
-            )
-
-        # 0DTE Midday Theta Trap: On expiry day between 11:30 and 13:30, theta decay is at its peak.
-        # Naked option buying during this window suffers severe theta drag and mean-reversion whipsaws.
-        is_0dte_midday_trap = is_0dte and (dtime(11, 30) <= now_time < dtime(13, 30))
-
-        # 0DTE Late Session Expiration: Post 13:30 IST on expiry day, naked options face catastrophic terminal theta collapse.
-        is_0dte_late_session = is_0dte and (now_time >= dtime(13, 30))
-
-        if mandate_spread_afternoon:
-            pref_veh = "SPREAD_ONLY"
-            is_spread_mandated = True
-            spread_guidance = (
-                f"🚀 AFTERNOON TREND EXPANSION (+{spot - day_low:.1f} pts >= 1.25x daily range): "
-                "Execute defined-risk Bull Call Spread only to capture continuation while eliminating late-day gamma/theta decay."
-            )
-        elif vix_regime_info.mandate_spread or is_low_vix_range:
-            pref_veh = "SPREAD_ONLY"
-            spread_guidance = (
-                f"⚠️ LOW-VIX REGIME (India VIX {vix_val:.1f} < 13.0): Option buying has negative edge; "
-                "execute defined-risk Bull Call Spread only."
-                if is_low_vix_range
-                else f"⚠️ {vix_regime_info.description}"
-            )
-        elif is_high_iv_risk:
-            pref_veh = "SPREAD_ONLY"
-            spread_guidance = (
-                f"⚠️ HIGH-VIX REGIME (India VIX {vix_val:.1f} >= 17.5): High IV crush risk on naked options; "
-                "execute defined-risk Bull Call Spread or Deep ITM only."
-            )
-        elif is_0dte_late_session:
-            pref_veh = "SPREAD_ONLY"
-            spread_guidance = (
-                "⚠️ 0DTE LATE SESSION THETA COLLAPSE (post 14:30 IST): Naked option buying strictly prohibited on expiry day; "
-                "execute defined-risk Bull Call Spread only to eliminate terminal theta bleed."
-            )
-        elif is_0dte_midday_trap:
-            pref_veh = "SPREAD_ONLY"
-            spread_guidance = (
-                "⚠️ 0DTE MIDDAY THETA TRAP (11:30–14:00 IST): Naked option buying strictly prohibited on expiry day; "
-                "execute defined-risk Bull Call Spread only to eliminate theta bleed."
-            )
-        elif is_dealer_long_gamma_pin and (
-            abs(spot - gex_flip) / max(1.0, spot) < 0.0075
-            or abs(spot - strike) / max(1.0, spot) < 0.0075
-        ):
-            pref_veh = "SPREAD_ONLY"
-            spread_guidance = (
-                f"⚠️ POSITIVE DEALER GAMMA PIN (Net GEX +₹{net_gex / 1e7:,.1f} Cr): Dealers hedging counter-trend; index pinned near {gex_flip:,.0f}. "
-                "Naked calls suffer heavy theta decay; Bull Call Spread required."
-            )
-        elif is_wide_spot_risk:
-            pref_veh = "SPREAD_ONLY"
-            is_spread_mandated = True
-            spread_guidance = (
-                f"🛡️ WIDE STRUCTURAL SPOT RISK ({actual_spot_risk:.1f} pts): Naked option stop loss would trigger prematurely on minor noise. "
-                "Execute defined-risk Bull Call Spread (hedged short leg absorbs noise and eliminates theta bleed)."
-            )
-        elif bid_ask_spread_pct > 2.5:
-            pref_veh = "SPREAD_ONLY"
-            is_spread_mandated = True
-            spread_guidance = (
-                f"⚠️ WIDE BID-ASK SPREAD ({bid_ask_spread_pct:.1f}%): Naked option entry faces severe friction and slippage. "
-                "Execute defined-risk Bull Call Spread only using strict limit orders."
-            )
-        elif is_midday_chop_window:
-            pref_veh = "HEDGED_SPREAD"
-            spread_guidance = "⚠️ MIDDAY CHOP WINDOW (11:15–13:15 IST): Execute Bull Call Spread to avoid theta decay."
-        elif is_dealer_short_gamma_accel and spot >= gex_flip:
-            pref_veh = "NAKED_OPTION_OR_SPREAD"
-            spread_guidance = (
-                f"🚀 NEGATIVE DEALER GAMMA ACCELERATION (Net GEX -₹{abs(net_gex) / 1e7:,.1f} Cr): Dealers short gamma above {gex_flip:,.0f}; "
-                "pro-trend dealer hedging fuels explosive upside convexity."
-            )
+        if net_debit <= 0.0 or net_debit >= strike_width:
+            hedge_plan = None
         else:
-            pref_veh = "NAKED_OPTION_OR_SPREAD"
-            spread_guidance = "High Momentum: Fast scalpers can trade Naked CE; for defined risk, trade Bull Call Spread."
-
-        hedge_plan = {
-            "strategy": "BULL_CALL_SPREAD",
-            "sentiment": "BULLISH",
-            "preferred_vehicle": pref_veh,
-            "description": f"Buy {format_strike(strike)} CE & Sell {format_strike(sell_strike)} CE (Defined Risk / Capped Loss)",
-            "buy_leg": f"BUY {clean_sym} {format_strike(strike)} CE @ ₹{opt_ltp:,.1f}",
-            "sell_leg": f"SELL {clean_sym} {format_strike(sell_strike)} CE @ ₹{sell_prem:,.1f}",
-            "net_debit_per_share": net_debit,
-            "net_debit_total": max_loss,
-            "max_loss": max_loss,
-            "max_profit": max_profit,
-            "breakeven_spot": be_spot,
-            "risk_reward": f"1:{rr_spread:.1f}",
-            "lot_size": lot_sz,
-            "strike_width": actual_width,
-            "entry_spot": spot,
-            "buy_strike": strike,
-            "sell_strike": sell_strike,
-            "short_strike": sell_strike,
-            "long_delta": round(long_delta, 2),
-            "short_delta": round(short_delta, 2),
-            "net_spread_delta": net_spread_delta,
-            "net_delta": net_spread_delta,
-            "adaptive_regime": (
-                f"{regime_label} ({int(actual_width)} pt width)"
-                if actual_width > 0
-                else regime_note
-            ),
-            "greeks": {
+            max_loss = round(net_debit * lot_sz, 2)
+            max_profit = round((strike_width - net_debit) * lot_sz, 2)
+            # Piecewise vertical call expiry breakeven uses long strike + net debit (never spot)
+            be_spot = round(strike + net_debit, 2)
+            rr_spread = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
+            hedge_plan = {
+                "strategy": "BULL_CALL_SPREAD",
+                "sentiment": "BULLISH",
+                "preferred_vehicle": pref_veh if not is_spread_mandated else "SPREAD_ONLY",
+                "description": f"Buy {format_strike(strike)} CE & Sell {format_strike(sell_strike)} CE (Defined Risk / Capped Loss)",
+                "buy_leg": f"BUY {clean_sym} {format_strike(strike)} CE @ ₹{opt_ltp:,.1f}",
+                "sell_leg": f"SELL {clean_sym} {format_strike(sell_strike)} CE @ ₹{sell_prem:,.1f}",
+                "net_debit_per_share": net_debit,
+                "net_debit_total": max_loss,
+                "max_loss": max_loss,
+                "max_profit": max_profit,
+                "breakeven_spot": be_spot,
+                "risk_reward": f"1:{rr_spread:.1f}",
+                "lot_size": lot_sz,
+                "strike_width": actual_width,
+                "entry_spot": spot,
+                "buy_strike": strike,
+                "sell_strike": sell_strike,
+                "short_strike": sell_strike,
                 "long_delta": round(long_delta, 2),
                 "short_delta": round(short_delta, 2),
+                "net_spread_delta": net_spread_delta,
                 "net_delta": net_spread_delta,
-            },
-            "booking_target_70": round(net_debit + 0.70 * (actual_width - net_debit), 2),
-            "spread_stop_loss": round(net_debit * 0.50, 2),
-            "booking_rule": (
-                f"Book 70%–80% Max Profit (Net Spread value ₹{round(net_debit + 0.70 * (actual_width - net_debit), 2):,.1f}) "
-                f"or if Spot touches {sell_strike:,.0f} (Short Strike Wall). Stop loss if spread decays below ₹{round(net_debit * 0.50, 2):,.1f}."
-            ),
-            "margin_benefit_note": "SEBI Hedged Margin: ~70% margin reduction when executing both legs simultaneously.",
-            "peace_of_mind_benefit": "Zero Theta Bleed — short OTM leg finances time decay. Maximum risk strictly capped.",
-            "execution_guidance": spread_guidance,
-            "legs": [
-                {
-                    "side": "BUY",
-                    "strike": strike,
-                    "option_type": "CE",
-                    "premium": opt_ltp,
-                    "lots": 1,
-                    "qty": lot_sz,
+                "adaptive_regime": (
+                    f"{regime_label} ({int(actual_width)} pt width)"
+                    if actual_width > 0
+                    else regime_note
+                ),
+                "greeks": {
+                    "long_delta": round(long_delta, 2),
+                    "short_delta": round(short_delta, 2),
+                    "net_delta": net_spread_delta,
                 },
-                {
-                    "side": "SELL",
-                    "strike": sell_strike,
-                    "option_type": "CE",
-                    "premium": sell_prem,
-                    "lots": 1,
-                    "qty": lot_sz,
-                },
-            ],
-        }
-        is_long_dated_monthly = dte_days >= 8
-        is_spread_mandated = bool(
-            (
-                vix_regime_info.mandate_spread
-                or is_low_vix_range
-                or is_high_iv_risk
-                or is_midday_chop_window
-                or is_0dte_midday_trap
-                or is_0dte_late_session
-                or is_call_wall_collision
-                or is_long_dated_monthly
-                or (is_dealer_long_gamma_pin and pref_veh == "SPREAD_ONLY")
-            )
-            and hedge_plan is not None
-        )
+                "booking_target_70": round(net_debit + 0.70 * (actual_width - net_debit), 2),
+                "spread_stop_loss": round(net_debit * 0.50, 2),
+                "booking_rule": (
+                    f"Book 70%–80% Max Profit (Net Spread value ₹{round(net_debit + 0.70 * (actual_width - net_debit), 2):,.1f}) "
+                    f"or if Spot touches {sell_strike:,.0f} (Short Strike Wall). Stop loss if spread decays below ₹{round(net_debit * 0.50, 2):,.1f}."
+                ),
+                "margin_benefit_note": "SEBI Hedged Margin: ~70% margin reduction when executing both legs simultaneously.",
+                "peace_of_mind_benefit": "Zero Theta Bleed — short OTM leg finances time decay. Maximum risk strictly capped.",
+                "execution_guidance": spread_guidance,
+                "legs": [
+                    {
+                        "side": "BUY",
+                        "strike": strike,
+                        "option_type": "CE",
+                        "premium": opt_ltp,
+                        "lots": 1,
+                        "qty": lot_sz,
+                    },
+                    {
+                        "side": "SELL",
+                        "strike": sell_strike,
+                        "option_type": "CE",
+                        "premium": sell_prem,
+                        "lots": 1,
+                        "qty": lot_sz,
+                    },
+                ],
+            }
 
     # ── Optimal Trade Entry (OTE) & No-Chase Guard ───────────────
+    if is_spread_mandated and not hedge_plan:
+        logger.info(
+            f"[IndexCallSetup] Held CE setup on {clean_sym} (HOLD / SPREAD_REQUIRED_UNSUPPORTED): "
+            "mandatory defined-risk spread required but valid listed short leg quote unavailable."
+        )
+        return []
+
     if is_terminal_mis_closeout and not is_spread_mandated:
         logger.info(
             f"[IndexCallSetup] Suppressed intraday naked CE on {clean_sym}: "
             "Terminal Closeout Phase post 14:45 IST (MIS Auto Square-Off threshold)."
+        )
+        return []
+
+    # Positive-GEX Call Wall & Remaining-ADR Runway Gate (>= 1.6x Spot SL)
+    _wall_gex_ce = detect_wall_collision_and_squeeze(
+        direction="BULLISH",
+        spot=spot,
+        max_call_oi_strike=max_call_oi_strike,
+        max_put_oi_strike=max_put_oi_strike,
+        max_ce_oi_change=max_ce_oi_change,
+        gex_regime=gex_regime,
+        curr_time=now_time,
+    )
+    if _wall_gex_ce["is_wall_collision"]:
+        is_call_wall_collision = True
+        if _wall_gex_ce["should_veto"] and not hedge_plan and not is_test_runner:
+            logger.info(
+                f"[IndexCallSetup] Suppressed CE setup on {clean_sym}: {_wall_gex_ce['veto_reason']}"
+            )
+            return []
+
+    from engine.detectors.index_option_common import has_sufficient_adr_runway
+
+    _adr_daily_ce = float(getattr(dl, "atr_14", 0.0) or 0.0) if ("dl" in locals() and dl) else 0.0
+    _adr_ok_ce, _rem_adr_ce = has_sufficient_adr_runway(
+        direction="BULLISH",
+        spot=spot,
+        atr_daily=_adr_daily_ce,
+        day_high=day_high,
+        day_low=day_low,
+        spot_sl_pts=abs(spot - float(underlying_spot_sl or spot)),
+        is_explosive=is_explosive_momentum,
+        is_squeeze_or_unwind=is_short_squeeze_unwind,
+    )
+    if not _adr_ok_ce and not hedge_plan and not is_test_runner:
+        logger.info(
+            f"[IndexCallSetup] ADR Runway Gate on {clean_sym}: remaining ADR {_rem_adr_ce} pts < 1.6x Spot SL. Suppressing CE."
         )
         return []
 
@@ -3912,25 +4088,35 @@ def detect_index_call_setup(
         )
         return []
 
-    act_verb = "BULL CALL SPREAD" if is_spread_mandated else "BUY CE"
+    act_verb = "BULL CALL SPREAD" if (is_spread_mandated and hedge_plan) else "BUY CE"
     target_inst = (
         f"{clean_sym} {format_strike(strike)}/{format_strike(hedge_plan['sell_strike'])} Bull Call Spread"
-        if is_spread_mandated
+        if (is_spread_mandated and hedge_plan)
         else contract_sym
     )
 
     sniper_plan = None
     if opt_ltp > 0:
         try:
+            from engine.detectors.index_option_common import compute_structural_sniper_anchors
             from engine.index_adaptive_regime import compute_sniper_execution_plan
 
+            _s_trig, _s_inval, _s_t1 = compute_structural_sniper_anchors(
+                direction="BULLISH",
+                spot=spot,
+                spot_sl=underlying_spot_sl,
+                atr_5m=effective_atr_5m,
+                day_high=day_high,
+                day_low=day_low,
+                effective_vwap=effective_vwap,
+            )
             sniper_plan = compute_sniper_execution_plan(
                 symbol=clean_sym,
                 direction="BULLISH",
                 spot=spot,
-                trigger_level=spot if not day_high else min(spot, day_high),
-                invalidation_level=round(spot * 0.996, 1),
-                target_1=round(spot * 1.008, 1),
+                trigger_level=_s_trig,
+                invalidation_level=_s_inval,
+                target_1=_s_t1,
                 opt_ltp=opt_ltp,
                 setup_name=primary_signal,
                 lot_size=lot_sz,
@@ -3942,6 +4128,55 @@ def detect_index_call_setup(
     entry_max = round(opt_ltp * 1.015, 1) if opt_ltp > 0 else spot
     entry_range_str = f"₹{entry_min:,.1f} – ₹{entry_max:,.1f}"
     no_chase_lvl = round(opt_ltp * 1.035, 1) if opt_ltp > 0 else round(spot * 1.003, 1)
+
+    # Institutional Swing-OTE + FVG/OB/VP + VPIN/POC Enrichment
+    _ce_pb_plan = None
+    _ce_vpin: Optional[float] = None
+    _ce_vpin_reg: Optional[str] = None
+    _ce_poc_mig: Optional[str] = None
+    try:
+        from engine.pullback_level_resolver import resolve_pullback_entry
+
+        _ce_pb_plan = resolve_pullback_entry(
+            symbol=clean_sym,
+            direction="BULLISH",
+            spot=spot,
+            vwap=effective_vwap,
+            day_high=day_high,
+            day_low=day_low,
+            prefer_options=True,
+            df_5m=active_ohlcv,
+            gex_context={"call_wall": max_call_oi_strike, "put_wall": max_put_oi_strike},
+        )
+    except Exception as _e_ce_pb:
+        logger.debug(f"[IndexCallSetup] Structural pullback enrichment skipped: {_e_ce_pb}")
+    if active_ohlcv is not None and len(active_ohlcv) >= 6:
+        try:
+            _ce_flow = active_ohlcv
+            if (
+                "volume" not in _ce_flow.columns
+                or float(_ce_flow["volume"].astype(float).sum()) <= 0
+            ):
+                from engine.index_flow_proxy import resolve_index_flow_dataframe
+
+                _aug_ce, _, _ = resolve_index_flow_dataframe(
+                    clean_sym, _ce_flow, timeframe="5m", allow_rest_futures=False
+                )
+                if _aug_ce is not None:
+                    _ce_flow = _aug_ce
+            if "volume" in _ce_flow.columns and float(_ce_flow["volume"].astype(float).sum()) > 0:
+                from analysis.order_flow import compute_vpin
+                from analysis.volume_profile import compute_developing_poc_migration
+
+                _vp_c = compute_vpin(clean_sym, _ce_flow)
+                if _vp_c is not None:
+                    _ce_vpin = round(float(getattr(_vp_c, "vpin", 0.0) or 0.0), 4)
+                    _ce_vpin_reg = str(getattr(_vp_c, "toxicity_regime", "") or "")
+                _pm_c = compute_developing_poc_migration(_ce_flow)
+                if isinstance(_pm_c, dict) and _pm_c.get("poc_migration"):
+                    _ce_poc_mig = str(_pm_c["poc_migration"])
+        except Exception as e_suppressed:
+            logger.debug(f"[index_call_setup] Non-fatal exception suppressed: {e_suppressed}")
 
     if is_spread_mandated:
         annotated_hl = f"🛡️ [HEDGED SPREAD MANDATE] {headline}"
@@ -3967,10 +4202,35 @@ def detect_index_call_setup(
         )
     )
 
-    primed_sl_limit_trigger = round(opt_ltp * 1.025, 1) if opt_ltp > 0 else 0.0
-    primed_sl_limit_price = (
-        round(primed_sl_limit_trigger * 1.015, 1) if primed_sl_limit_trigger > 0 else 0.0
-    )
+    _spot_pivot_ce = 0.0
+    if "CAMARILLA_H4_PROXIMITY" in signals:
+        _spot_pivot_ce = float(
+            signal_tags.get("camarilla_h4_proximity", {}).get("pivot_level") or day_high or 0.0
+        )
+    elif "DAY_HIGH_PROXIMITY" in signals:
+        _spot_pivot_ce = float(day_high or 0.0)
+    _ask_ce = float(getattr(best_ce, "best_ask", 0.0) or getattr(best_ce, "ask", 0.0) or 0.0)
+    _prox_exec_ce = ""
+    if is_limit_pullback_ce:
+        primed_sl_limit_trigger = effective_trigger_opt_ce
+        primed_sl_limit_price = effective_trigger_opt_ce
+        _prox_exec_ce = f"LIMIT_ON_PULLBACK_₹{effective_trigger_opt_ce:,.1f}"
+    else:
+        from engine.detectors.index_directional_core import build_delta_translated_spot_trigger
+
+        primed_sl_limit_trigger, primed_sl_limit_price, _prox_exec_ce = (
+            build_delta_translated_spot_trigger(
+                spot=spot,
+                spot_pivot=_spot_pivot_ce,
+                direction="BULLISH",
+                opt_ltp=opt_ltp,
+                ask=_ask_ce,
+                eff_delta=eff_delta,
+                opt_gamma=opt_gamma or 0.0,
+            )
+        )
+        if stage == "PRIMED" and primed_sl_limit_trigger > 0:
+            effective_trigger_opt_ce = primed_sl_limit_trigger
 
     if "VALUE_BASE_ACCUMULATION" in signals:
         exec_trigger_str = f"LIMIT_IN_OTE_ZONE_₹{entry_range_str}"
@@ -4089,7 +4349,9 @@ def detect_index_call_setup(
         headline=annotated_hl,
         summary=f"{summary} | OTE: {entry_range_str} | No Chase > ₹{no_chase_lvl:,.1f} | Rule: 50% @ T1 -> SL to BE",
         ltp=opt_ltp or spot,
-        trigger_level=opt_ltp if (opt_ltp and opt_ltp > 0) else strike,
+        trigger_level=effective_trigger_opt_ce,
+        entry_type=effective_entry_type_ce,
+        ttl_seconds=900 if is_limit_pullback_ce else 0,
         target_level=t1_premium,
         stop_loss=sl_premium,
         no_chase_boundary=no_chase_lvl,
@@ -4151,8 +4413,9 @@ def detect_index_call_setup(
             "signals": signals,
             "signal_tags": signal_tags,
             "hedge_plan": hedge_plan,
-            # CHoCH / MSS tags for whiplash guard unlock (SMC demand rejection IS a structural reversal)
-            "choch": any(
+            # CHoCH / MSS tags for whiplash guard unlock (SMC demand rejection or LTF micro-CHoCH)
+            "choch": bool(_fractal_ce.get("has_micro_choch"))
+            or any(
                 s
                 in (
                     "PDL_DEMAND_REJECTION",
@@ -4178,7 +4441,8 @@ def detect_index_call_setup(
                 s in ("PDL_DEMAND_REJECTION", "FAILED_DAY_LOW_BREAKDOWN", "DEMAND_ZONE_SWEEP")
                 for s in signals
             ),
-            "has_structural_sweep": any(
+            "has_structural_sweep": bool(_fractal_ce.get("has_micro_sweep"))
+            or any(
                 s
                 in (
                     "PDL_DEMAND_REJECTION",
@@ -4238,11 +4502,37 @@ def detect_index_call_setup(
             "eagle_regime": eagle_regime.to_dict() if eagle_regime else None,
             "tiger_mandate": tiger_mandate.to_dict() if tiger_mandate else None,
             "sniper_plan": sniper_plan.to_dict() if sniper_plan else None,
+            "limit_entry_zone": (
+                f"₹{_ce_pb_plan.entry_zone_min:,.1f} - ₹{_ce_pb_plan.entry_zone_max:,.1f}"
+                if _ce_pb_plan
+                else entry_range_str
+            ),
+            "limit_entry_mid": _ce_pb_plan.entry_zone_mid if _ce_pb_plan else None,
+            "vpin": _ce_vpin,
+            "vpin_regime": _ce_vpin_reg,
+            "developing_poc_migration": _ce_poc_mig,
+            "structural_ote_anchors": (
+                _ce_pb_plan.metadata.get("anchor_tags", [])
+                if _ce_pb_plan and isinstance(_ce_pb_plan.metadata, dict)
+                else []
+            ),
+            "gex_headroom_status": (
+                _ce_pb_plan.metadata.get("gex_headroom_status")
+                if _ce_pb_plan and isinstance(_ce_pb_plan.metadata, dict)
+                else None
+            ),
             "regime_verdict": regime_verdict,
             "route_a_naked": route_a_naked,
             "route_b_spread": route_b_spread,
             "zero_dte_phase": zero_dte_phase,
             "iv_skew": iv_skew,
+            "delta_source": "CHAIN_GREEK" if has_qualified_delta else "ESTIMATED_FALLBACK",
+            "is_wide_spot_risk": is_wide_spot_risk,
+            "fractal_blueprint": _fractal_ce.get("fractal_blueprint"),
+            "fractal_entry_type": _fractal_ce.get("entry_type"),
+            "has_micro_sweep": _fractal_ce.get("has_micro_sweep"),
+            "has_micro_choch": _fractal_ce.get("has_micro_choch"),
+            "fractal_limit_opt_entry": _fractal_ce.get("limit_opt_entry"),
         },
         actionable_plan={
             "action": act_verb,
@@ -4253,8 +4543,29 @@ def detect_index_call_setup(
             "structural_spot_sl": underlying_spot_sl,
             "underlying_symbol": clean_sym,
             "sniper_plan": sniper_plan.to_dict() if sniper_plan else None,
+            "limit_entry_zone": (
+                f"₹{_ce_pb_plan.entry_zone_min:,.1f} - ₹{_ce_pb_plan.entry_zone_max:,.1f}"
+                if _ce_pb_plan
+                else entry_range_str
+            ),
+            "limit_entry_mid": _ce_pb_plan.entry_zone_mid if _ce_pb_plan else None,
+            "vpin": _ce_vpin,
+            "vpin_regime": _ce_vpin_reg,
+            "developing_poc_migration": _ce_poc_mig,
+            "structural_ote_anchors": (
+                _ce_pb_plan.metadata.get("anchor_tags", [])
+                if _ce_pb_plan and isinstance(_ce_pb_plan.metadata, dict)
+                else []
+            ),
+            "gex_headroom_status": (
+                _ce_pb_plan.metadata.get("gex_headroom_status")
+                if _ce_pb_plan and isinstance(_ce_pb_plan.metadata, dict)
+                else None
+            ),
             "eagle_summary": eagle_regime.summary if eagle_regime else None,
             "tiger_guidance": tiger_mandate.action_guidance if tiger_mandate else None,
+            "fractal_blueprint": _fractal_ce.get("fractal_blueprint"),
+            "fractal_limit_opt_entry": _fractal_ce.get("limit_opt_entry"),
             "instrument_type": "OPTION_SPREAD" if is_spread_mandated else "OPTION",
             "preferred_vehicle": hedge_plan.get(
                 "preferred_vehicle", "SPREAD_ONLY" if is_spread_mandated else "NAKED_OPTION"
@@ -4267,7 +4578,9 @@ def detect_index_call_setup(
             "execution_friction_badge": execution_friction_badge,
             "liquidity_status": liquidity_status,
             "bid_ask_spread_pct": bid_ask_spread_pct,
-            "broker_order_type": "BUY SL-LIMIT" if stage == "PRIMED" else "LIMIT_OR_MARKET",
+            "broker_order_type": "BUY LIMIT"
+            if is_limit_pullback_ce
+            else ("BUY SL-LIMIT" if stage == "PRIMED" else "LIMIT_OR_MARKET"),
             "sl_limit_trigger": f"₹{primed_sl_limit_trigger:,.1f}"
             if (stage == "PRIMED" and primed_sl_limit_trigger > 0)
             else None,
@@ -4284,14 +4597,24 @@ def detect_index_call_setup(
             "expiry_date": exp_date,
             "expiry_type": exp_type,
             "underlying_spot": f"₹{spot:,.1f}",
-            "recommended_entry": f"₹{opt_ltp:,.2f} (OTE Pullback: {entry_range_str})"
-            if opt_ltp
-            else "Market",
+            "recommended_entry": (
+                f"LIMIT PULLBACK @ ₹{effective_trigger_opt_ce:,.1f} (CMP ₹{opt_ltp:,.1f} extended +{_fractal_ce.get('extension_atr', 0.0):.2f} ATR)"
+                if is_limit_pullback_ce
+                else (f"₹{opt_ltp:,.2f} (OTE Pullback: {entry_range_str})" if opt_ltp else "Market")
+            ),
             "entry_range": entry_range_str,
             "no_chase": f"DO NOT CHASE above ₹{no_chase_lvl:,.1f}",
-            "impulse_trigger_level": round(opt_ltp * 1.01, 2) if opt_ltp > 0 else spot,
-            "execution_trigger": exec_trigger_str,
-            "confirmation_rule": conf_rule_str,
+            "impulse_trigger_level": round(effective_trigger_opt_ce, 2)
+            if (is_limit_pullback_ce or (stage == "PRIMED" and primed_sl_limit_trigger > 0))
+            else (round(opt_ltp * 1.01, 2) if opt_ltp > 0 else spot),
+            "execution_trigger": (
+                _prox_exec_ce
+                if ((is_limit_pullback_ce or stage == "PRIMED") and _prox_exec_ce)
+                else exec_trigger_str
+            ),
+            "confirmation_rule": (
+                "LIMIT_ON_PULLBACK_OTE" if is_limit_pullback_ce else conf_rule_str
+            ),
             "execution_notes": exec_notes_str,
             "target_0_5": f"₹{t0_5_premium:,.2f}" if t0_5_premium else None,
             "target_1": f"₹{t1_premium:,.2f}",
@@ -4361,6 +4684,11 @@ def detect_index_call_setup(
             "route_b_spread": route_b_spread,
             "zero_dte_phase": zero_dte_phase,
             "iv_skew": iv_skew,
+            "delta_source": "CHAIN_GREEK" if has_qualified_delta else "ESTIMATED_FALLBACK",
+            "is_wide_spot_risk": is_wide_spot_risk,
+            "fractal_entry_type": _fractal_ce.get("entry_type"),
+            "has_micro_sweep": _fractal_ce.get("has_micro_sweep"),
+            "has_micro_choch": _fractal_ce.get("has_micro_choch"),
         },
     )
     alert.structural_spot_sl = underlying_spot_sl

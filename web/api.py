@@ -151,10 +151,27 @@ async def _background_cache_warmer():
                     get_quote(warm_syms)
             except Exception as e_suppressed:
                 logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-            # 2. Warm OHLCV for benchmark indices (2-year lookback)
+            # 2. Warm OHLCV for benchmark indices & front-month Index Futures 5m bars in MarketMatrix
             try:
                 get_ohlcv("NIFTY", days=500)
                 get_ohlcv("BANKNIFTY", days=500)
+                from engine.index_flow_proxy import resolve_front_month_index_future
+                from engine.market_matrix import get_market_matrix
+
+                _mm_warm = get_market_matrix()
+                for _idx in (
+                    "NIFTY",
+                    "BANKNIFTY",
+                    "SENSEX",
+                    "MIDCPNIFTY",
+                    "FINNIFTY",
+                    "NIFTYNXT50",
+                ):
+                    _fut = resolve_front_month_index_future(_idx)
+                    if _fut and len(_mm_warm.get_candles_df(_fut, timeframe="5m", limit=10)) < 5:
+                        _fut_5m = get_ohlcv(_fut, interval="5m", days=2, include_live_candle=True)
+                        if _fut_5m is not None and len(_fut_5m) >= 2:
+                            _mm_warm.seed_candles(_fut, "5m", _fut_5m)
             except Exception as e_suppressed:
                 logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
             # 3. Warm sector rotation matrix & directional constituents
@@ -430,6 +447,19 @@ async def lifespan(app: FastAPI):
     except Exception as e_suppressed:
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
+    # Synchronize Windows Modern Standby sleep guard & priority with active market hours
+    if (
+        os.environ.get("CHANAKYA_TESTING") != "1"
+        and os.environ.get("DEPLOY_MODE", "") != "test"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        try:
+            from engine.host_sentinel import host_sentinel
+
+            host_sentinel.sync_market_hours_sleep_guard()
+        except Exception as e_sentinel:
+            logger.debug(f"[web.api] Host sentinel startup sync note: {e_sentinel}")
+
     # Start the centralized Options Chain Manager (single authority background refresher)
     try:
         from market.oc_manager import get_oc_manager
@@ -508,6 +538,12 @@ async def lifespan(app: FastAPI):
         auto_alert_engine.stop_polling()
     except Exception as e_suppressed:
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+    try:
+        from engine.host_sentinel import host_sentinel
+
+        host_sentinel.allow_sleep()
+    except Exception as e_sentinel:
+        logger.debug(f"[web.api] Host sentinel shutdown note: {e_sentinel}")
     try:
         ticker_stream.stop(timeout=1.5)
     except Exception as e_suppressed:
@@ -1339,6 +1375,12 @@ async def api_fyers_recalibrate(plan: str = "PRIME", reset_exhaustion: bool = Tr
         if reset_exhaustion:
             gate.reset_daily_quota(requests=0)
             get_fyers_circuit_breaker().reset()
+        try:
+            from market.ws_subscription_manager import get_ws_subscription_manager
+
+            get_ws_subscription_manager().recalibrate_capacity()
+        except Exception as exc_wsm:
+            logger.debug(f"[FyersRecalibrate] WS capacity sync skipped: {exc_wsm}")
 
         return {
             "status": "SUCCESS",
@@ -1799,16 +1841,30 @@ async def get_system_health_hub(
     flat_subs = list(getattr(flat_brk, "_subscriptions", set())) if flat_brk else []
     flat_rg_diag = get_flattrade_rate_gate().get_diagnostics()
 
+    flat_ws_state = flat_stream.state
+    if flat_ws_conn and flat_ws_state == "DEGRADED":
+        try:
+            from market.calendar import is_market_open as _is_mkt_open
+
+            if not _is_mkt_open("NSE") and not _is_mkt_open("BSE"):
+                flat_ws_state = "STANDBY_EOD"
+        except Exception as _flt_state_err:
+            logger.debug(f"[HealthHub] Flattrade market-open state check skipped: {_flt_state_err}")
+
     flattrade_diag = {
         "configured": _has_flattrade(),
         "authenticated": bool((broker_statuses.get("flattrade") or {}).get("authenticated", False)),
         "role": get_broker_role("flattrade"),
         "user_id": getattr(flat_brk, "user_id", "") if flat_brk else "",
         "account_id": getattr(flat_brk, "account_id", "") if flat_brk else "",
+        "token_date": getattr(flat_brk, "_token_date", "") if flat_brk else "",
+        "auto_refresh_configured": bool(
+            os.environ.get("FLATTRADE_USER_ID") and os.environ.get("FLATTRADE_TOTP_SECRET")
+        ),
         "rate_gate": flat_rg_diag,
         "websocket": {
             "connected": flat_ws_conn,
-            "state": flat_stream.state,
+            "state": flat_ws_state,
             "subscriptions_count": len(flat_subs),
             "subscriptions": flat_subs[:60],
             "last_event_at": flat_stream.last_event_at,
@@ -1845,19 +1901,156 @@ async def get_system_health_hub(
         incident_counts["P3"] = incident_counts.get("P3", 0) + 1
 
     # Compute single truth overall health status based on active state and recent 15m window
+    status_diagnostics: list[dict[str, Any]] = []
+    latest_p0 = next((i for i in incidents if i.get("priority") == "P0"), None)
+    latest_p1 = next((i for i in incidents if i.get("priority") == "P1"), None)
+
+    if active_counts.get("P0", 0) > 0:
+        sample_p0 = (
+            f"{latest_p0.get('component', 'SYSTEM')}: {str(latest_p0.get('reason', ''))[:100]}"
+            if latest_p0
+            else "Inspect Incidents Matrix"
+        )
+        status_diagnostics.append(
+            {
+                "code": "P0_ACTIVE",
+                "severity": "CRITICAL",
+                "title": f"Active P0 incidents ({active_counts['P0']}) in last 15m",
+                "detail": sample_p0,
+                "target_tab": "incidents",
+                "action": "view_incidents",
+            }
+        )
+
+    if cb_diag.get("state") == "OPEN":
+        status_diagnostics.append(
+            {
+                "code": "BREAKER_OPEN",
+                "severity": "CRITICAL",
+                "title": f"Fyers circuit breaker OPEN ({cb_diag.get('last_trip_reason') or 'cooldown active'})",
+                "detail": (
+                    f"Cooldown {round(cb_diag.get('remaining_cooldown_seconds') or 0)}s remaining"
+                    + (
+                        f" • open planes: {', '.join(cb_diag.get('open_planes') or [])}"
+                        if cb_diag.get("open_planes")
+                        else ""
+                    )
+                ),
+                "target_tab": "feeds",
+                "action": "check_breaker",
+            }
+        )
+    elif cb_diag.get("state") == "HALF_OPEN":
+        status_diagnostics.append(
+            {
+                "code": "BREAKER_HALF_OPEN",
+                "severity": "DEGRADED",
+                "title": "Fyers circuit breaker in HALF_OPEN probe",
+                "detail": cb_diag.get("last_trip_reason")
+                or "Awaiting successful probe request to return CLOSED",
+                "target_tab": "feeds",
+                "action": "check_breaker",
+            }
+        )
+
+    prov_overall = provider_health.get("overall_health")
+    if prov_overall in ("DEGRADED", "UNHEALTHY"):
+        bad_provs = []
+        for p, info in (provider_health.get("providers") or {}).items():
+            if info.get("health") in ("DEGRADED", "UNHEALTHY"):
+                age_s = round(info.get("age_seconds") or 0)
+                errs = info.get("consecutive_errors") or 0
+                why = (
+                    f"{errs} consecutive errors"
+                    if errs > 0
+                    else f"stale ({age_s}s since last update)"
+                )
+                bad_provs.append(f"{p}: {why}")
+        status_diagnostics.append(
+            {
+                "code": "PROVIDER_UNHEALTHY"
+                if prov_overall == "UNHEALTHY"
+                else "PROVIDER_DEGRADED",
+                "severity": "CRITICAL" if prov_overall == "UNHEALTHY" else "DEGRADED",
+                "title": f"Provider health {prov_overall}"
+                + (f" [{', '.join(bad_provs)}]" if bad_provs else ""),
+                "detail": ", ".join(bad_provs)
+                if bad_provs
+                else "Primary data provider reported degraded freshness",
+                "target_tab": "feeds",
+                "action": "check_gateway",
+            }
+        )
+
+    rg_status = rate_gate_diag.get("status")
+    if rg_status in ("EXHAUSTED", "SATURATED"):
+        status_diagnostics.append(
+            {
+                "code": "RATE_GATE_EXHAUSTED"
+                if rg_status == "EXHAUSTED"
+                else "RATE_GATE_SATURATED",
+                "severity": "CRITICAL" if rg_status == "EXHAUSTED" else "DEGRADED",
+                "title": f"Rate gate {rg_status}",
+                "detail": f"{rate_gate_diag.get('requests_last_min', 0)}/{round(rate_gate_diag.get('max_per_min') or 500)} rpm",
+                "target_tab": "capacity",
+                "action": "check_capacity",
+            }
+        )
+
+    if active_counts.get("P1", 0) > 0:
+        sample_p1 = (
+            f"{latest_p1.get('component', 'SYSTEM')}: {str(latest_p1.get('reason', ''))[:100]}"
+            if latest_p1
+            else "Inspect P1 incidents"
+        )
+        status_diagnostics.append(
+            {
+                "code": "P1_ACTIVE",
+                "severity": "DEGRADED",
+                "title": f"Active P1 incidents ({active_counts['P1']}) in last 15m",
+                "detail": sample_p1,
+                "target_tab": "incidents",
+                "action": "view_incidents",
+            }
+        )
+
+    if slo_report.get("overall_status") == "BREACHED":
+        breached_details = []
+        breached = []
+        for jid, jinfo in (slo_report.get("journeys") or {}).items():
+            if jinfo.get("slo_breach"):
+                breached.append(jid)
+                breached_details.append(
+                    f"{jid} (avail={jinfo.get('availability_pct')}%, p95={jinfo.get('p95_latency_ms')}ms)"
+                )
+        status_diagnostics.append(
+            {
+                "code": "SLO_BREACHED",
+                "severity": "DEGRADED",
+                "title": "SLO breached" + (f" ({', '.join(breached)})" if breached else ""),
+                "detail": ", ".join(breached_details)
+                if breached_details
+                else "Rolling 15m availability/latency target breached",
+                "target_tab": "feeds",
+                "action": "check_slo",
+            }
+        )
+
+    status_reasons = [d["title"] for d in status_diagnostics]
+
     if (
         active_counts.get("P0", 0) > 0
         or cb_diag.get("state") == "OPEN"
-        or provider_health.get("overall_health") == "UNHEALTHY"
-        or rate_gate_diag.get("status") == "EXHAUSTED"
+        or prov_overall == "UNHEALTHY"
+        or rg_status == "EXHAUSTED"
     ):
         overall_status = "CRITICAL"
     elif (
         active_counts.get("P1", 0) > 0
         or cb_diag.get("state") == "HALF_OPEN"
-        or provider_health.get("overall_health") == "DEGRADED"
+        or prov_overall == "DEGRADED"
         or slo_report.get("overall_status") == "BREACHED"
-        or rate_gate_diag.get("status") == "SATURATED"
+        or rg_status == "SATURATED"
     ):
         overall_status = "DEGRADED"
     else:
@@ -1872,6 +2065,9 @@ async def get_system_health_hub(
     _tbt_active_total = (
         int(tbt_diag.get("active_total", 0) or 0) if isinstance(tbt_diag, dict) else 0
     )
+    _tbt_workers_active = (
+        int(tbt_diag.get("workers_active", 0) or 0) if isinstance(tbt_diag, dict) else 0
+    )
     broker_failover = {
         "primary_data_broker": _primary_data_key,
         "execution_broker": _exec_brk_key,
@@ -1881,7 +2077,9 @@ async def get_system_health_hub(
             (_fyers_cb_state == "OPEN" and _ft_ready) or _primary_data_key == "flattrade"
         ),
         "active_depth_tier": (
-            "50-DEPTH" if (_tbt_active_total > 0 and _fyers_cb_state != "OPEN") else "5-DEPTH"
+            "50-DEPTH"
+            if (_tbt_workers_active > 0 and _tbt_active_total > 0 and _fyers_cb_state != "OPEN")
+            else "5-DEPTH"
         ),
     }
 
@@ -1895,6 +2093,8 @@ async def get_system_health_hub(
 
     payload = {
         "overall_status": overall_status,
+        "overall_status_reasons": status_reasons,
+        "status_diagnostics": status_diagnostics,
         "incident_counts": incident_counts,
         "active_incident_counts": active_counts,
         "circuit_breaker": cb_diag,
@@ -1938,6 +2138,15 @@ async def get_system_code_provenance(force_refresh: bool = False):
 
     prov = await asyncio.to_thread(get_code_provenance, force_refresh=force_refresh)
     return JSONResponse(prov.to_dict())
+
+
+@app.get("/api/system/deployment-qualification", tags=["Observability", "Operations"])
+async def get_system_deployment_qualification():
+    """Return loaded revision, policy version, and effective-dated broker/venue qualification matrix."""
+    from market.deployment_qualification import get_deployment_qualification_snapshot
+
+    snap = await asyncio.to_thread(get_deployment_qualification_snapshot)
+    return JSONResponse(snap)
 
 
 @app.post("/api/system/reload", tags=["Observability", "Operations"])
@@ -2157,6 +2366,26 @@ async def get_storage_allocation():
     from engine.maintenance import get_storage_breakdown
 
     return JSONResponse(get_storage_breakdown().to_dict())
+
+
+@app.post("/api/maintenance/reconcile-subscriptions", tags=["Maintenance"])
+async def reconcile_ws_subscriptions(request: _Request):
+    """Reconcile WS subscription purposes against active exposures and prune unexposed out-of-scope legacy items."""
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    allow_local_only = (
+        bool(body.get("allow_local_only", False)) if isinstance(body, dict) else False
+    )
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    result = get_ws_subscription_manager().reconcile_and_prune_out_of_scope(
+        allow_local_only=allow_local_only,
+    )
+    return JSONResponse(result)
 
 
 @app.post("/api/maintenance/purge-poisoned-compounders", tags=["Maintenance"])
@@ -5280,17 +5509,26 @@ async def get_calibration_status():
 @app.post("/api/v1/tools/position-size", tags=["Tools"])
 async def post_position_sizing(req: _Request):
     """
-    Calculate volatility risk-parity, half-kelly, or fixed fractional position sizing.
+    Calculate volatility risk-parity, half-kelly, or fixed fractional position sizing
+    using explicit caller inputs (never manufacturing synthetic symbol/price/capital defaults).
     """
     try:
         body = await req.json()
-        symbol = body.get("symbol", "NIFTY")
-        entry_price = float(body.get("entry_price", 100.0))
-        stop_loss = float(body.get("stop_loss", entry_price * 0.98))
-        capital = float(body.get("capital", 100000.0))
-        target_price = float(body["target_price"]) if body.get("target_price") else None
-        max_risk_pct = float(body.get("max_risk_pct", 1.5))
-        sizing_model = body.get("sizing_model", "atr_volatility")
+        symbol = str(body.get("symbol") or "").strip()
+        if not symbol:
+            raise ValueError("symbol is required")
+        if (
+            body.get("entry_price") is None
+            or body.get("stop_loss") is None
+            or body.get("capital") is None
+        ):
+            raise ValueError("entry_price, stop_loss, and capital are required")
+        entry_price = float(body["entry_price"])
+        stop_loss = float(body["stop_loss"])
+        capital = float(body["capital"])
+        target_price = float(body["target_price"]) if body.get("target_price") is not None else None
+        max_risk_pct = float(body["max_risk_pct"]) if body.get("max_risk_pct") is not None else 1.5
+        sizing_model = str(body.get("sizing_model") or "atr_volatility")
 
         from engine.position_sizer import calculate_position_size
 

@@ -355,9 +355,11 @@ def test_free_index_router_stages_and_acknowledges_free_telegram_outbox(monkeypa
     with patch("engine.alerts._telegram_notify", return_value=True):
         ok = router.dispatch(alert, in_market=True, is_milestone=False, repository=repo)
     assert ok is True
-    repo.save_alert_with_outbox.assert_called_once()
-    staged_entries = repo.save_alert_with_outbox.call_args[0][1]
-    assert staged_entries[0]["channel"] == "FREE_TELEGRAM"
+    repo.save_alert_with_outbox.assert_not_called()
+    repo.stage_outbox_entry.assert_called_once()
+    call_kw = repo.stage_outbox_entry.call_args.kwargs
+    assert call_kw["channel"] == "FREE_TELEGRAM"
+    assert call_kw["alert_id"] == alert.alert_id
     repo.acknowledge_outbox_by_alert_channel.assert_called_once_with(
         alert.alert_id, "FREE_TELEGRAM"
     )

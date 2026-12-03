@@ -52,6 +52,74 @@ export function resolveSidecarBaseUrl(port = null) {
   return 'http://127.0.0.1:8765'
 }
 
+/**
+ * Create a combined AbortSignal enforcing `timeoutMs` even when an external
+ * `options.signal` is passed (previously bypassed by `if (!localSignal)`).
+ */
+function createBoundedSignal(externalSignal, timeoutMs = 15000) {
+  const controller = new AbortController()
+  const ms = Math.max(100, Number(timeoutMs) || 15000)
+  let timedOut = false
+
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new Error(`Request timeout after ${ms}ms`))
+  }, ms)
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason || new Error('Aborted'))
+  }
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer)
+      controller.abort(externalSignal.reason || new Error('Aborted'))
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (externalSignal) {
+        try {
+          externalSignal.removeEventListener('abort', onExternalAbort)
+        } catch {}
+      }
+    },
+  }
+}
+
+function raceIpcWithSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    const err = new Error(signal.reason?.message || 'Aborted')
+    err.name = signal.reason?.name || 'AbortError'
+    return Promise.reject(err)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error(signal.reason?.message || 'Aborted')
+      err.name = signal.reason?.name || 'AbortError'
+      reject(err)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
 export function useAPI() {
   const port = useChatStore((s) => s.port)
 
@@ -79,40 +147,47 @@ export function useAPI() {
       ...(options.headers || {}),
     }
 
+    const timeoutMs = options.timeoutMs || 15000
+    const bounded = createBoundedSignal(options.signal, timeoutMs)
+
     if (useSidecarIpc) {
       try {
-        const response = await window.electronAPI.sidecarRequest({
-          endpoint,
-          method,
-          headers,
-          body: options.body !== undefined ? options.body : body,
-          timeoutMs: options.timeoutMs,
-        })
+        const response = await raceIpcWithSignal(
+          window.electronAPI.sidecarRequest({
+            endpoint,
+            method,
+            headers,
+            body: options.body !== undefined ? options.body : body,
+            timeoutMs,
+          }),
+          bounded.signal
+        )
+        bounded.cleanup()
         if (!response.ok) throw new Error(`API ${response.status}: ${JSON.stringify(response.data)}`)
         return response.data
       } catch (ipcErr) {
-        if (!ipcErr.message?.includes('API is not ready')) throw ipcErr
+        if (!ipcErr.message?.includes('API is not ready')) {
+          bounded.cleanup()
+          if (bounded.didTimeout()) {
+            const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
+            timeoutErr.name = 'TimeoutError'
+            throw timeoutErr
+          }
+          throw ipcErr
+        }
       }
-    }
-
-    let timeoutId = null
-    let localSignal = options.signal
-    if (!localSignal) {
-      const controller = new AbortController()
-      localSignal = controller.signal
-      const timeoutMs = options.timeoutMs || 15000
-      timeoutId = setTimeout(() => controller.abort(new Error(`Request timeout after ${timeoutMs}ms`)), timeoutMs)
     }
 
     let res
     try {
       const hasBody = !['GET', 'HEAD'].includes(method)
+      const { timeoutMs: _ignoredTimeout, signal: _ignoredSignal, ...restOptions } = options
       const fetchPayload = {
         method,
         headers,
-        signal: localSignal,
         ...fetchOpts,
-        ...options,
+        ...restOptions,
+        signal: bounded.signal,
       }
       if (hasBody) {
         fetchPayload.body = options.body !== undefined ? options.body : JSON.stringify(body)
@@ -136,8 +211,15 @@ export function useAPI() {
           res = await fetch(`${base}${endpoint}`, retryPayload)
         }
       }
+    } catch (fetchErr) {
+      if (bounded.didTimeout()) {
+        const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
+        timeoutErr.name = 'TimeoutError'
+        throw timeoutErr
+      }
+      throw fetchErr
     } finally {
-      if (timeoutId) clearTimeout(timeoutId)
+      bounded.cleanup()
     }
 
     if (!res.ok) {
@@ -153,37 +235,53 @@ export function useAPI() {
 
   const get = useCallback(async (endpoint, options = {}) => {
     if (!base) throw new Error('API not ready')
+    const timeoutMs = options.timeoutMs || 15000
+    const bounded = createBoundedSignal(options.signal, timeoutMs)
+
     if (useSidecarIpc) {
       try {
-        const response = await window.electronAPI.sidecarRequest({
-          endpoint,
-          method: 'GET',
-          headers: options.headers,
-          timeoutMs: options.timeoutMs,
-        })
+        const response = await raceIpcWithSignal(
+          window.electronAPI.sidecarRequest({
+            endpoint,
+            method: 'GET',
+            headers: options.headers,
+            timeoutMs,
+          }),
+          bounded.signal
+        )
+        bounded.cleanup()
         if (!response.ok) throw new Error(`API ${response.status}: ${JSON.stringify(response.data)}`)
         return response.data
       } catch (ipcErr) {
-        if (!ipcErr.message?.includes('API is not ready')) throw ipcErr
+        if (!ipcErr.message?.includes('API is not ready')) {
+          bounded.cleanup()
+          if (bounded.didTimeout()) {
+            const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
+            timeoutErr.name = 'TimeoutError'
+            throw timeoutErr
+          }
+          throw ipcErr
+        }
       }
     }
-    let timeoutId = null
-    let localSignal = options.signal
-    if (!localSignal) {
-      const controller = new AbortController()
-      localSignal = controller.signal
-      const timeoutMs = options.timeoutMs || 15000
-      timeoutId = setTimeout(() => controller.abort(new Error(`Request timeout after ${timeoutMs}ms`)), timeoutMs)
-    }
+
     let res
     try {
+      const { timeoutMs: _ignoredTimeout, signal: _ignoredSignal, ...restOptions } = options
       res = await fetch(`${base}${endpoint}`, {
-        signal: localSignal,
         ...fetchOpts,
-        ...options,
+        ...restOptions,
+        signal: bounded.signal,
       })
+    } catch (fetchErr) {
+      if (bounded.didTimeout()) {
+        const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
+        timeoutErr.name = 'TimeoutError'
+        throw timeoutErr
+      }
+      throw fetchErr
     } finally {
-      if (timeoutId) clearTimeout(timeoutId)
+      bounded.cleanup()
     }
     if (!res.ok) {
       if (res.status === 401 && window.__CHANAKYA_TRADE_WEB__) {

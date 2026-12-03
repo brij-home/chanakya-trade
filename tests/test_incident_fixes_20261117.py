@@ -400,6 +400,7 @@ def test_speculative_pre_scrutiny_family_cache_hit():
         stage="TRIGGERED",
         environment="LIVE",
         is_live=True,
+        metrics={"rvol": 1.8},
     )
 
     # Scrutiny on breakout setup must hit the speculative family cache instantaneously (<5ms)

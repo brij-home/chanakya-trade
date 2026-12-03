@@ -51,6 +51,24 @@ def enrich_alert_with_feature_bus(
         metrics = {}
         alert.metrics = metrics
 
+    from engine.alert_identity import canonical_alert_symbol
+
+    clean_fb_sym = canonical_alert_symbol(sym).upper()
+    resolved_live_source = False
+
+    if df_5m is None and clean_fb_sym:
+        try:
+            from engine.market_matrix import get_market_matrix
+
+            ram_5m = get_market_matrix().get_candles_df(
+                clean_fb_sym, timeframe="5m", limit=80, fallback_to_warehouse=False
+            )
+            if ram_5m is not None and len(ram_5m) >= 3:
+                df_5m = ram_5m
+                resolved_live_source = True
+        except Exception:
+            df_5m = None
+
     if df_5m is not None:
         try:
             from engine.feature_bus import compute_shared_features
@@ -69,13 +87,136 @@ def enrich_alert_with_feature_bus(
                     "bb_width_slope_pct",
                     "roc_3bar",
                     "session_bar_count",
+                    "tod_rvol",
+                    "amt_poc_migration",
+                    "atr_14",
                 ):
-                    if m_key in feats:
+                    if m_key in feats and feats[m_key] is not None:
                         metrics.setdefault(m_key, feats[m_key])
-                if float(feats.get("vwap") or 0.0) > 0:
-                    metrics.setdefault("vwap", feats["vwap"])
+                vw_val = float(feats.get("vwap") or 0.0)
+                if vw_val > 0:
+                    if float(metrics.get("vwap") or 0.0) <= 0:
+                        metrics["vwap"] = round(vw_val, 2)
+                    if float(getattr(alert, "vwap", 0.0) or 0.0) <= 0 and hasattr(alert, "vwap"):
+                        try:
+                            alert.vwap = round(vw_val, 2)
+                        except (AttributeError, TypeError) as exc_vw:
+                            logger.debug("[SignalEnrichment] vwap assignment skipped: %s", exc_vw)
+                rvol_fb = feats.get("tod_rvol") or feats.get("vol_ratio")
+                if rvol_fb is not None and float(rvol_fb) > 0:
+                    rvol_rounded = round(float(rvol_fb), 2)
+                    if metrics.get("rvol") is None or float(metrics.get("rvol") or 0.0) <= 0:
+                        metrics["rvol"] = rvol_rounded
+                    if getattr(alert, "effective_rvol", None) is None and hasattr(
+                        alert, "effective_rvol"
+                    ):
+                        try:
+                            alert.effective_rvol = rvol_rounded
+                        except (AttributeError, TypeError) as exc_rv:
+                            logger.debug(
+                                "[SignalEnrichment] effective_rvol assignment skipped: %s", exc_rv
+                            )
+                poc_mig_fb = feats.get("amt_poc_migration")
+                if poc_mig_fb and str(poc_mig_fb).upper() != "NONE":
+                    if (
+                        not metrics.get("poc_migration")
+                        or str(metrics.get("poc_migration")).upper() == "NONE"
+                    ):
+                        metrics["poc_migration"] = str(poc_mig_fb).upper()
         except Exception as exc_fb:
             logger.debug("[SignalEnrichment] SharedFeatureBus enrichment skipped: %s", exc_fb)
+
+    # Zero-REST in-RAM TBT / L2 Order Book Imbalance & Spread backfill
+    try:
+        obi_cur = (
+            metrics.get("obi") if metrics.get("obi") is not None else metrics.get("obi_at_ignition")
+        )
+        if (
+            obi_cur is None
+            or metrics.get("tbt_verified") is None
+            or metrics.get("spread_pct") is None
+        ):
+            from market.order_book import get_depth_book
+
+            book_cand = None
+            tbt_hit = False
+            for cand_s in (
+                getattr(alert, "contract_symbol", None),
+                sym,
+                clean_fb_sym,
+            ):
+                if not cand_s:
+                    continue
+                b_obj = get_depth_book(str(cand_s))
+                if (
+                    b_obj
+                    and (getattr(b_obj, "total_bid_qty", 0) + getattr(b_obj, "total_ask_qty", 0))
+                    > 0
+                ):
+                    book_cand = b_obj
+                    prov_b = str(getattr(b_obj, "provenance", "") or "").upper()
+                    if "TBT" in prov_b or "50" in prov_b:
+                        tbt_hit = True
+                    break
+            if book_cand is None and clean_fb_sym:
+                try:
+                    from engine.index_flow_proxy import resolve_front_month_index_future
+
+                    fut_s = resolve_front_month_index_future(clean_fb_sym)
+                    if fut_s:
+                        b_fut = get_depth_book(fut_s)
+                        if (
+                            b_fut
+                            and (
+                                getattr(b_fut, "total_bid_qty", 0)
+                                + getattr(b_fut, "total_ask_qty", 0)
+                            )
+                            > 0
+                        ):
+                            book_cand = b_fut
+                            prov_bf = str(getattr(b_fut, "provenance", "") or "").upper()
+                            if "TBT" in prov_bf or "50" in prov_bf:
+                                tbt_hit = True
+                except Exception as exc_fut:
+                    logger.debug("[SignalEnrichment] Fut depth fallback skipped: %s", exc_fut)
+            if book_cand is not None:
+                resolved_live_source = True
+                obi_val = round(float(book_cand.obi(n=5)), 4)
+                metrics.setdefault("obi_at_ignition", obi_val)
+                metrics.setdefault("ofi_imbalance", obi_val)
+                metrics.setdefault("obi_5", obi_val)
+                if metrics.get("obi") is None:
+                    metrics["obi"] = obi_val
+                if getattr(book_cand, "best_bid", 0.0) > 0 and getattr(
+                    book_cand, "best_ask", 0.0
+                ) >= getattr(book_cand, "best_bid", 0.0):
+                    mid_b = (float(book_cand.best_bid) + float(book_cand.best_ask)) / 2.0
+                    if mid_b > 0:
+                        sp_pct = round(
+                            ((float(book_cand.best_ask) - float(book_cand.best_bid)) / mid_b)
+                            * 100.0,
+                            3,
+                        )
+                        metrics.setdefault("live_spread_pct", sp_pct)
+                        if metrics.get("spread_pct") is None:
+                            metrics["spread_pct"] = sp_pct
+                if metrics.get("tbt_verified") is None:
+                    metrics["tbt_verified"] = bool(tbt_hit)
+        if metrics.get("obi") is not None:
+            obi_rounded = round(float(metrics["obi"]), 4)
+            if metrics.get("ofi_imbalance") is None:
+                metrics["ofi_imbalance"] = obi_rounded
+            if metrics.get("obi_5") is None:
+                metrics["obi_5"] = obi_rounded
+    except Exception as exc_obi:
+        logger.debug("[SignalEnrichment] In-RAM OBI/TBT enrichment skipped: %s", exc_obi)
+
+    cur_prov = str(metrics.get("data_provenance") or "").upper().strip()
+    if not cur_prov or cur_prov == "UNKNOWN_PROVENANCE":
+        if metrics.get("tbt_verified"):
+            metrics["data_provenance"] = "REAL_LIVE_TBT"
+        elif resolved_live_source or isinstance(quotes_map, dict) and quotes_map:
+            metrics["data_provenance"] = "REAL_LIVE_WS"
 
     try:
         from engine.alert_identity import canonical_alert_symbol
@@ -242,6 +383,7 @@ def enrich_alert_with_feature_bus(
                         "STRAT_2_1_2_BULLISH": "BOS",
                         "STRAT_2_1_2_BEARISH": "BOS",
                         "INDEX_MICRO_SCALP": "BOS",
+                        "FNO_STOCK_MICRO_SCALP": "BOS",
                     }
                     ms_sig = _archetype_ms.get(_atype_u)
 
@@ -288,6 +430,72 @@ def enrich_alert_with_feature_bus(
                 enriched["confluence_score"] = round(c_rep.total_score, 1)
     except Exception as exc_conf:
         logger.debug("[SignalEnrichment] Confluence enrichment skipped: %s", exc_conf)
+
+    # Hydrate causal OHLCV regime/structure + IV-surface features for MetaLabeler & DecisionSnapshot
+    try:
+        if df_5m is not None and len(df_5m) >= 20:
+            _cols_l = {str(col).lower(): col for col in df_5m.columns}
+            if {"high", "low", "close"}.issubset(_cols_l.keys()):
+                import numpy as np
+                import pandas as pd
+                from analysis.technical import choppiness_index
+
+                _c = df_5m[_cols_l["close"]].astype(float)
+                _h = df_5m[_cols_l["high"]].astype(float)
+                _l = df_5m[_cols_l["low"]].astype(float)
+                _tr = np.maximum(
+                    _h - _l, np.maximum((_h - _c.shift(1)).abs(), (_l - _c.shift(1)).abs())
+                )
+                _atr = _tr.rolling(14, min_periods=5).mean().replace(0, np.nan)
+                _chop = choppiness_index(
+                    df_5m.rename(columns={v: k for k, v in _cols_l.items()}), period=14
+                )
+                if not _chop.empty and pd.notna(_chop.iloc[-1]):
+                    metrics.setdefault("chop_14", round(float(_chop.iloc[-1]), 2))
+                if len(_c) >= 13:
+                    _net_mv = abs(float(_c.iloc[-1] - _c.iloc[-13]))
+                    _path_mv = float(_c.diff().abs().iloc[-12:].sum())
+                    metrics.setdefault("er_12", round(min(1.0, _net_mv / max(_path_mv, 1e-6)), 4))
+                if len(_c) >= 15 and _atr.iloc[-1] and float(_atr.iloc[-1]) > 0:
+                    _up = _h.diff()
+                    _dn = -_l.diff()
+                    _pdm = (
+                        pd.Series(np.where((_up > _dn) & (_up > 0), _up, 0.0), index=_c.index)
+                        .ewm(alpha=1 / 14, adjust=False)
+                        .mean()
+                    )
+                    _mdm = (
+                        pd.Series(np.where((_dn > _up) & (_dn > 0), _dn, 0.0), index=_c.index)
+                        .ewm(alpha=1 / 14, adjust=False)
+                        .mean()
+                    )
+                    _dx = (100.0 * (_pdm - _mdm).abs() / (_pdm + _mdm).replace(0, np.nan)).fillna(
+                        0.0
+                    )
+                    _adx = _dx.ewm(alpha=1 / 14, adjust=False).mean()
+                    if pd.notna(_adx.iloc[-1]):
+                        metrics.setdefault("adx_14", round(float(_adx.iloc[-1]), 2))
+                _ema20 = _c.ewm(span=20, adjust=False).mean()
+                _ema50 = _c.ewm(span=50, adjust=False).mean()
+                if pd.notna(_atr.iloc[-1]) and float(_atr.iloc[-1]) > 0:
+                    metrics.setdefault(
+                        "htf_ema_diff_atr",
+                        round(float((_ema20.iloc[-1] - _ema50.iloc[-1]) / float(_atr.iloc[-1])), 4),
+                    )
+
+        if metrics.get("vrp") is None or metrics.get("iv_atm") is None:
+            from engine.iv_surface import build_iv_surface_from_warehouse
+
+            _surf = build_iv_surface_from_warehouse(sym, persist=False)
+            if _surf is not None and getattr(_surf, "status", "") == "AVAILABLE":
+                if getattr(_surf, "atm_iv_30d", None) is not None:
+                    metrics.setdefault("iv_atm", float(_surf.atm_iv_30d))
+                if getattr(_surf, "vrp", None) is not None:
+                    metrics.setdefault("vrp", float(_surf.vrp))
+                if getattr(_surf, "skew_25d", None) is not None:
+                    metrics.setdefault("iv_skew_25d", float(_surf.skew_25d))
+    except Exception as exc_hyd:
+        logger.debug("[SignalEnrichment] Causal microstructure/IV hydration skipped: %s", exc_hyd)
 
     # Standardize typed 4-pillar, horizon, and effective-dated CAS metadata
     try:
@@ -352,7 +560,7 @@ def normalize_alert_metrics_schema(
             hier = evaluate_mtf_hierarchy(
                 htf_df=eod_df,
                 mtf_df=df_5m,
-                ltf_df=df_5m,
+                ltf_df=None,
                 symbol=sym,
                 direction=str(getattr(alert, "direction", "AUTO") or "AUTO"),
                 ltp=float(
@@ -365,6 +573,9 @@ def normalize_alert_metrics_schema(
             if hier.mtf_location_tags and not metrics.get("structural_location"):
                 metrics["structural_location"] = list(hier.mtf_location_tags)
             metrics.setdefault("follow_through_verified", hier.follow_through_verified)
+            metrics.setdefault(
+                "same_frame_mtf_fallback", bool(getattr(hier, "same_frame_fallback", False))
+            )
             if hier.pillars and not metrics.get("confluence_pillars"):
                 metrics["confluence_pillars"] = list(hier.pillars)
         except (ImportError, ValueError, TypeError, AttributeError) as exc_hier:
@@ -396,7 +607,94 @@ def normalize_alert_metrics_schema(
     except (ImportError, ValueError, TypeError, AttributeError) as exc_cas:
         logger.debug(f"[signal_enrichment] CAS expiry VWAP attachment skipped: {exc_cas}")
 
-    metrics.setdefault("data_provenance", str(metrics.get("provenance") or "REAL_OHLCV"))
+    # Orthogonal Alpha Producers (causal, zero-REST, null-honest when unavailable):
+    # vpin_toxicity, charm_decay_pressure, and iv_skew_25d for PurgedMetaModel v2
+    if df_5m is not None and len(df_5m) >= 20 and metrics.get("vpin_toxicity") is None:
+        try:
+            vol_col = (
+                "Volume"
+                if "Volume" in df_5m.columns
+                else ("volume" if "volume" in df_5m.columns else None)
+            )
+            if vol_col and float(df_5m[vol_col].sum()) > 0:
+                from analysis.order_flow import compute_vpin
+
+                vpin_res = compute_vpin(sym, df_5m)
+                if vpin_res and vpin_res.vpin is not None:
+                    metrics.setdefault("vpin_toxicity", round(float(vpin_res.vpin), 4))
+                    metrics.setdefault("vpin", round(float(vpin_res.vpin), 4))
+        except Exception as exc_vpin:
+            logger.debug("[SignalEnrichment] VPIN extraction skipped: %s", exc_vpin)
+
+    if metrics.get("charm_decay_pressure") is None and bool(
+        getattr(alert, "contract_symbol", None)
+        or getattr(alert, "strike", None)
+        or getattr(alert, "option_type", None)
+    ):
+        try:
+            exp_d = _extract_expiry_date(alert)
+            dte_val = metrics.get("dte")
+            if dte_val is None and exp_d is not None:
+                dte_val = max(0, (exp_d - datetime.now(IST).date()).days)
+            theta_v = abs(float(metrics.get("theta") or 0.0))
+            delta_v = abs(float(metrics.get("delta") or metrics.get("opt_delta") or 0.0))
+            prem_v = float(
+                getattr(alert, "option_premium", None)
+                or getattr(alert, "trigger_level", None)
+                or getattr(alert, "ltp", 0.0)
+                or 0.0
+            )
+            if theta_v > 0 and prem_v > 0:
+                d_eff = max(0.25, float(dte_val if dte_val is not None else 1.0))
+                metrics["charm_decay_pressure"] = round(min(1.0, (theta_v / prem_v) / d_eff), 4)
+            elif delta_v > 0 and dte_val is not None:
+                d_eff = max(0.25, float(dte_val) * 4.0)
+                metrics["charm_decay_pressure"] = round(
+                    min(1.0, (delta_v * max(0.1, 1.0 - delta_v)) / d_eff), 4
+                )
+        except Exception as exc_chm:
+            logger.debug("[SignalEnrichment] Charm decay pressure skipped: %s", exc_chm)
+
+    if metrics.get("iv_skew_25d") is None:
+        try:
+            det_d = getattr(alert, "details", {}) or {}
+            cand_skew = (
+                metrics.get("skew_25d")
+                or metrics.get("iv_skew")
+                or (det_d.get("skew_25d") if isinstance(det_d, dict) else None)
+            )
+            if cand_skew is None:
+                p25 = metrics.get("iv_25d_put") or metrics.get("put_iv_25d")
+                c25 = metrics.get("iv_25d_call") or metrics.get("call_iv_25d")
+                atm_iv = metrics.get("atm_iv") or metrics.get("iv")
+                if not atm_iv and metrics.get("atm_call_iv") and metrics.get("atm_put_iv"):
+                    atm_iv = (float(metrics["atm_call_iv"]) + float(metrics["atm_put_iv"])) / 2.0
+                if p25 and c25 and atm_iv and float(atm_iv) > 0:
+                    from engine.iv_surface import calculate_25delta_skew
+
+                    cand_skew = calculate_25delta_skew(float(p25), float(c25), float(atm_iv))
+            if cand_skew is None:
+                spot_sk = float(
+                    getattr(alert, "underlying_spot", 0.0)
+                    or metrics.get("underlying_spot")
+                    or metrics.get("spot")
+                    or 0.0
+                )
+                if spot_sk > 0:
+                    from market.oc_manager import get_oc_manager
+                    from market.options import compute_options_iv_skew
+
+                    cached_chain = get_oc_manager().get_cached_chain(sym)
+                    if cached_chain:
+                        sk_info = compute_options_iv_skew(cached_chain, spot_sk, underlying=sym)
+                        if isinstance(sk_info, dict) and sk_info.get("skew_25d") is not None:
+                            cand_skew = sk_info.get("skew_25d")
+            if cand_skew is not None:
+                metrics["iv_skew_25d"] = round(float(cand_skew), 4)
+        except Exception as exc_skw:
+            logger.debug("[SignalEnrichment] IV skew extraction skipped: %s", exc_skw)
+
+    metrics.setdefault("data_provenance", str(metrics.get("provenance") or "UNKNOWN_PROVENANCE"))
     return {
         "horizon": metrics.get("horizon"),
         "is_intraday": metrics.get("is_intraday"),

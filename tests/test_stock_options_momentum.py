@@ -64,7 +64,7 @@ class DummyQuote:
 
 def test_sector_support_gate_aligned_stock():
     """Stock with aligned sector support (LEADING/IMPROVING) passes the sector gate."""
-    now_dt = datetime(2026, 9, 23, 10, 30, tzinfo=IST)
+    now_dt = datetime(2026, 9, 15, 10, 30, tzinfo=IST)
     quote = DummyQuote(ltp=1500.0, open_p=1480.0, vwap=1490.0, chg=1.35)
     contracts = [
         DummyOptionContract("INFY1520CE", 1520.0, "CE", 32.0, volume=3500, oi=2500, pchange=18.0)
@@ -167,7 +167,7 @@ def test_sector_support_gate_unaligned_rejected():
 
 def test_sector_support_extreme_decoupler_escape_hatch():
     """Stock in conflicting sector with extreme catalyst (RVOL/Turnover surge) passes with DECOUPLER badge."""
-    now_dt = datetime(2026, 9, 23, 10, 30, tzinfo=IST)
+    now_dt = datetime(2026, 9, 15, 10, 30, tzinfo=IST)
     quote = DummyQuote(ltp=1550.0, open_p=1495.0, vwap=1520.0, chg=3.2)
     contracts = [
         DummyOptionContract("INFY1540CE", 1540.0, "CE", 42.0, volume=9500, oi=3400, pchange=65.0)
@@ -405,7 +405,7 @@ def test_one_signal_per_sector_daily_throttle():
 
 def test_extended_option_pullback_limit_entry():
     """Option with premium surge >= 20% mandates a pullback limit order instead of market chase."""
-    now_dt = datetime(2026, 9, 23, 10, 30, tzinfo=IST)
+    now_dt = datetime(2026, 9, 15, 10, 30, tzinfo=IST)
     quote = DummyQuote(ltp=1500.0, open_p=1480.0, vwap=1490.0, chg=1.35)
     # 28% surge on option premium:
     contracts = [
@@ -460,7 +460,7 @@ def test_extended_option_pullback_limit_entry():
 
 def test_midday_spread_mandate():
     """Stock options during midday lull (11:15-13:15) mandate defined-risk spread to neutralize theta decay."""
-    now_dt = datetime(2026, 9, 23, 12, 0, tzinfo=IST)
+    now_dt = datetime(2026, 9, 15, 12, 0, tzinfo=IST)
     quote = DummyQuote(ltp=1500.0, open_p=1480.0, vwap=1490.0, chg=1.35)
     # Strong volume to clear midday thrust gate
     contracts = [

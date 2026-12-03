@@ -49,23 +49,32 @@ class FyersOrderStreamManager:
         target_token = (
             f"{app_id}:{access_token}" if app_id and ":" not in access_token else access_token
         )
-        if self._connected and self._access_token == target_token:
-            return
+        with self._lock:
+            if self._connected and self._access_token == target_token:
+                return
+
+            if self._connected and self._access_token != target_token:
+                logger.info("[OrderStream] Restarting order socket with renewed access token")
 
         if self._connected and self._access_token != target_token:
-            logger.info("[OrderStream] Restarting order socket with renewed access token")
             self.stop()
 
-        self._running = True
-        self._access_token = target_token
-        try:
-            from engine.order_lifecycle import bind_fyers_order_stream
+        with self._lock:
+            if self._running and self._connected and self._access_token == target_token:
+                return
+            self._running = True
+            self._access_token = target_token
+            try:
+                from engine.order_lifecycle import bind_fyers_order_stream
 
-            bind_fyers_order_stream()
-        except Exception as e_bind:
-            logger.debug(f"[OrderStream] order_lifecycle stream bind note: {e_bind}")
-        self._thread = threading.Thread(target=self._connect, daemon=True)
-        self._thread.start()
+                bind_fyers_order_stream()
+            except Exception as e_bind:
+                logger.debug(f"[OrderStream] order_lifecycle stream bind note: {e_bind}")
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._connect, daemon=True, name="FyersOrderConnect"
+                )
+                self._thread.start()
 
     def update_token(self, access_token: str, app_id: str = "") -> None:
         """Update access token and reconnect if changed."""
@@ -73,10 +82,11 @@ class FyersOrderStreamManager:
 
     def stop(self, timeout: float = 1.0) -> None:
         """Gracefully disconnect the Order WebSocket without blocking."""
-        self._running = False
-        ws_to_close = self._ws
-        self._connected = False
-        self._ws = None
+        with self._lock:
+            self._running = False
+            ws_to_close = self._ws
+            self._connected = False
+            self._ws = None
 
         if ws_to_close:
 
@@ -103,6 +113,15 @@ class FyersOrderStreamManager:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self._thread = None
+        if self._reconnect_thread and self._reconnect_thread.is_alive():
+            self._reconnect_thread.join(timeout=timeout)
+        self._reconnect_thread = None
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            get_fyers_ws_arbiter().release_slot("ORDER")
+        except Exception as exc_rel:
+            logger.debug(f"[OrderStream] Arbiter release skipped on stop: {exc_rel}")
 
     def on_order(self, callback: Callable) -> None:
         """Register a callback for order updates."""
@@ -194,8 +213,18 @@ class FyersOrderStreamManager:
         return True
 
     def _connect(self) -> None:
+        acquired_slot = False
         try:
             from fyers_apiv3.FyersWebsocket import order_ws
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            arbiter = get_fyers_ws_arbiter()
+            if not arbiter.acquire_slot("ORDER"):
+                logger.warning(
+                    "[OrderStream] Aborting connect: 5-WS arbiter slot 'ORDER' unavailable"
+                )
+                return
+            acquired_slot = True
 
             self._ws = order_ws.FyersOrderSocket(
                 access_token=self._access_token,
@@ -220,8 +249,26 @@ class FyersOrderStreamManager:
             setattr(self._ws, "background_flag", True)
             self._ws.connect()
         except ImportError:
+            if acquired_slot:
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    get_fyers_ws_arbiter().release_slot("ORDER")
+                except Exception as e_suppressed:
+                    logger.debug(
+                        f"[fyers_order_stream] Non-fatal exception suppressed: {e_suppressed}"
+                    )
             logger.warning("fyers-apiv3 order_ws unavailable")
         except Exception as e:
+            if acquired_slot:
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    get_fyers_ws_arbiter().release_slot("ORDER")
+                except Exception as e_suppressed:
+                    logger.debug(
+                        f"[fyers_order_stream] Non-fatal exception suppressed: {e_suppressed}"
+                    )
             logger.debug(f"Fyers order websocket connection failed: {e}")
             if self._running:
                 self._schedule_proactive_reconnect(delay_sec=5.0)
@@ -231,18 +278,18 @@ class FyersOrderStreamManager:
 
         def _sync_worker() -> None:
             try:
-                if is_reconnect:
-                    from engine.order_lifecycle import recover_stale_inflight_orders
+                from engine.order_lifecycle import recover_stale_inflight_orders
 
-                    report = recover_stale_inflight_orders()
-                    logger.info(
-                        "[OrderStream] Reconnect REST resync complete (resolved=%s, submitting=%s, frozen=%s)",
-                        report.get("resolved_via_sync", 0),
-                        len(report.get("remaining_submitting", [])),
-                        len(report.get("remaining_unknown_freeze", [])),
-                    )
+                report = recover_stale_inflight_orders()
+                logger.info(
+                    "[OrderStream] %s REST resync complete (resolved=%s, submitting=%s, frozen=%s)",
+                    "Reconnect" if is_reconnect else "Startup",
+                    report.get("resolved_via_sync", 0),
+                    len(report.get("remaining_submitting", [])),
+                    len(report.get("remaining_unknown_freeze", [])),
+                )
             except Exception as exc:
-                logger.debug(f"[OrderStream] Reconnect REST resync skipped: {exc}")
+                logger.debug(f"[OrderStream] Connect REST resync skipped: {exc}")
 
             for cb in list(self._callbacks_reconnect_sync):
                 try:
@@ -272,6 +319,12 @@ class FyersOrderStreamManager:
 
     def _handle_close(self, *args, **kwargs) -> None:
         self._connected = False
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            get_fyers_ws_arbiter().release_slot("ORDER")
+        except Exception as e_suppressed:
+            logger.debug(f"[fyers_order_stream] Non-fatal exception suppressed: {e_suppressed}")
         logger.info("Fyers Order WebSocket: disconnected")
         if getattr(self, "_running", False) and getattr(self, "_access_token", ""):
             self._schedule_proactive_reconnect(delay_sec=2.0)
@@ -298,6 +351,9 @@ class FyersOrderStreamManager:
     def _handle_orders(self, message) -> None:
         """Process incoming order lifecycle events."""
         try:
+            import time
+
+            self._last_packet_at = time.time()
             logger.info("Fyers Order Update: %s", message)
             # Broadcast to SSE event bus
             try:
@@ -329,6 +385,9 @@ class FyersOrderStreamManager:
     def _handle_trades(self, message) -> None:
         """Process incoming trade fill executions."""
         try:
+            import time
+
+            self._last_packet_at = time.time()
             logger.info("Fyers Trade Fill: %s", message)
             try:
                 from web.sse import event_bus
@@ -370,6 +429,9 @@ class FyersOrderStreamManager:
     def _handle_positions(self, message) -> None:
         """Process incoming position adjustments."""
         try:
+            import time
+
+            self._last_packet_at = time.time()
             try:
                 from brokers.session import get_execution_broker
 
@@ -408,6 +470,9 @@ class FyersOrderStreamManager:
             logger.debug(f"Position event parse error: {e}")
 
     def _handle_general(self, message) -> None:
+        import time
+
+        self._last_packet_at = time.time()
         logger.debug(f"Fyers General Event: {message}")
 
 

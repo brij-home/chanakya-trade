@@ -347,8 +347,8 @@ def _gate_cas_window_transition(
         logger.warning(f"[pretrade] CAS transition check degraded for {symbol}: {exc}")
         return GateResult(
             gate="cas_transition",
-            passed=True,
-            details={"warning": f"CAS check skipped: {exc}"},
+            passed=False,
+            reason=f"CAS transition check unavailable (fail-closed): {exc}",
         )
 
 
@@ -382,24 +382,109 @@ def _gate_fno_ban_period(
     segment: str,
     side: str = "BUY",
     held_quantity: Optional[int] = None,
+    quantity: int = 0,
+    require_context: bool = False,
+    pending_exit_quantity: int = 0,
+    futeq_net_cr: Optional[float] = None,
+    futeq_gross_cr: Optional[float] = None,
 ) -> GateResult:
     """
-    Gate 2b: Verify security is not in the F&O Ban Period for fresh position initiation.
+    Gate 2b: Verify security is not in the F&O Ban Period or NSE/BSE exclusion for fresh position initiation.
 
     SEBI/NCL Mandate:
       - Securities exceeding 95% MWPL enter the F&O Ban Period.
-      - Fresh positions (opening trades) are strictly prohibited and rejected by exchange RMS.
-      - Position reduction / unwinding (held_quantity > 0 and selling long, or held_quantity < 0 and buying short) is permitted.
+      - Excluded securities (e.g. IEX/IREDA eff. 2026-11-25) prohibit fresh derivative entries.
+      - NSE/SURV/77682 index FutEq position limits prohibit breaching new index risk.
+      - Position reduction / unwinding (held_quantity > 0 and selling <= held_quantity - pending_exits,
+        or held_quantity < 0 and buying <= abs(held_quantity) - pending_exits) is permitted.
+      - An unverified/stale ban snapshot (EMPTY_DEFAULT) fails closed when require_context=True.
     """
     seg = segment.upper()
     if seg not in ("OPT", "FUT", "FNO", "OPTIONS", "FUTURES"):
         return GateResult(gate="fno_ban_period", passed=True)
 
     try:
-        from market.fno_ban import evaluate_mwpl_risk_tier, is_in_fno_ban
+        from market.fno_ban import (
+            evaluate_index_position_limit_status,
+            evaluate_mwpl_risk_tier,
+            get_fno_ban_status,
+            is_in_fno_ban,
+        )
+        from market.instruments import is_derivative_eligible
+        from config.constants import IST_ZONE
+
+        session_dt = datetime.now(IST_ZONE).date()
+        is_excluded = not is_derivative_eligible(symbol, as_of=session_dt)
+
+        def _strict_reducing() -> bool:
+            if held_quantity is None or held_quantity == 0:
+                return False
+            order_qty = abs(int(quantity or 0))
+            reserved_exit = max(0, abs(int(pending_exit_quantity or 0)))
+            if order_qty <= 0 or (order_qty + reserved_exit) > abs(int(held_quantity)):
+                return False
+            if held_quantity > 0 and side.upper() == "SELL":
+                return True
+            if held_quantity < 0 and side.upper() == "BUY":
+                return True
+            return False
+
+        if is_excluded:
+            if _strict_reducing():
+                return GateResult(
+                    gate="fno_ban_period",
+                    passed=True,
+                    reason=f"Closing/unwinding permitted for F&O-excluded symbol {symbol}",
+                )
+            return GateResult(
+                gate="fno_ban_period",
+                passed=False,
+                reason=f"Derivative Exclusion Veto: {symbol} is excluded from active F&O contracts as of {session_dt.isoformat()}.",
+                details={"symbol": symbol, "segment": seg, "excluded": True},
+            )
+
+        idx_limit = evaluate_index_position_limit_status(
+            symbol,
+            futeq_net_cr=futeq_net_cr,
+            futeq_gross_cr=futeq_gross_cr,
+            session_date=session_dt.isoformat(),
+        )
+        if idx_limit.get("status") == "BREACH":
+            if _strict_reducing():
+                return GateResult(
+                    gate="fno_ban_period",
+                    passed=True,
+                    reason=f"Closing/unwinding permitted despite NSE/SURV/77682 index limit breach for {symbol}",
+                    details=idx_limit,
+                )
+            return GateResult(
+                gate="fno_ban_period",
+                passed=False,
+                reason=(
+                    f"NSE/SURV/77682 Index Position Limit Breach for {symbol}: "
+                    f"net={idx_limit.get('futeq_net_cr')}Cr/{idx_limit.get('intraday_net_cap_cr')}Cr, "
+                    f"gross={idx_limit.get('futeq_gross_cr')}Cr/{idx_limit.get('gross_cap_cr')}Cr."
+                ),
+                details=idx_limit,
+            )
+
+        ban_status = get_fno_ban_status(symbol)
+        if ban_status == "UNKNOWN" and require_context:
+            if _strict_reducing():
+                return GateResult(
+                    gate="fno_ban_period",
+                    passed=True,
+                    reason=f"Closing/unwinding permitted for {symbol}",
+                )
+            return GateResult(
+                gate="fno_ban_period",
+                passed=False,
+                reason=f"F&O Ban status for {symbol} is UNKNOWN (no verified session snapshot).",
+                details={"symbol": symbol, "segment": seg, "ban_status": ban_status},
+            )
 
         mwpl_tier = evaluate_mwpl_risk_tier(symbol)
-        if not is_in_fno_ban(symbol):
+        if not is_in_fno_ban(symbol) and ban_status != "BANNED":
             if mwpl_tier.get("tier") in ("IMMINENT_BAN_RISK", "ELEVATED_MWPL_WATCH"):
                 return GateResult(
                     gate="fno_ban_period",
@@ -412,35 +497,36 @@ def _gate_fno_ban_period(
                 )
             return GateResult(gate="fno_ban_period", passed=True)
 
-        # Check if this order is purely reducing an existing position
-        is_closing = False
-        if held_quantity is not None:
-            if held_quantity > 0 and side.upper() == "SELL":
-                is_closing = True
-            elif held_quantity < 0 and side.upper() == "BUY":
-                is_closing = True
+        # Check if this order strictly reduces an existing same-contract position without flipping sign
+        is_closing = _strict_reducing()
 
         if is_closing:
             return GateResult(
                 gate="fno_ban_period",
                 passed=True,
                 reason=f"Position unwinding permitted in ban period for {symbol}",
-                details={"held_quantity": held_quantity, "side": side},
+                details={"held_quantity": held_quantity, "quantity": quantity, "side": side},
             )
 
         return GateResult(
             gate="fno_ban_period",
             passed=False,
-            reason=f"F&O Ban Veto: Security {symbol} is in NSE Ban Period (MWPL > 95%). Fresh positions prohibited by exchange rules.",
-            details={"symbol": symbol, "segment": seg},
+            reason=f"F&O Ban Veto: Security {symbol} is in NSE Ban Period (MWPL > 95%). Fresh or reversing positions prohibited by exchange rules.",
+            details={
+                "symbol": symbol,
+                "segment": seg,
+                "held_quantity": held_quantity,
+                "quantity": quantity,
+            },
         )
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         _record_pretrade_exception("fno_ban_period")
-        logger.warning(f"[pretrade] Ban/MWPL check degraded for {symbol}: {exc}")
+        logger.warning(f"[pretrade] Ban/MWPL check failed closed for {symbol}: {exc}")
         return GateResult(
             gate="fno_ban_period",
-            passed=True,
-            details={"degraded_warning": str(exc)},
+            passed=False,
+            reason=f"F&O Ban verification failed closed: {exc}",
+            details={"degraded_error": str(exc)},
         )
 
 
@@ -1212,40 +1298,66 @@ def _gate_sebi_physical_settlement(
     ltp: Optional[float] = None,
     available_cash: Optional[float] = None,
     dte: Optional[int] = None,
+    underlying_spot: Optional[float] = None,
+    exchange: str = "NSE",
 ) -> tuple[GateResult, list[str]]:
     """
     Gate 12: SEBI Compulsory Physical Settlement Risk Sentinel.
 
     Evaluates whether single-stock derivative contracts are entering their
-    mandatory physical delivery expiry window (DTE <= 4 days to monthly expiry).
+    mandatory physical delivery expiry window (DTE <= 4 or E-4 trading-session window).
     Enforces SEBI margin escalation and flags physical settlement delivery exposure.
     """
     warnings: list[str] = []
     clean = symbol.split(":")[-1].upper() if ":" in symbol else symbol.upper()
 
     try:
+        from engine.alert_expiry import is_date_in_e4_physical_expiry_window
         from engine.position_sizer import (
-            is_physical_delivery_fno,
             check_sebi_physical_settlement_risk,
+            extract_underlying_symbol,
+            is_physical_delivery_fno,
         )
         from market.options import parse_option_symbol
 
         if not is_physical_delivery_fno(clean):
             return GateResult(gate="sebi_physical_settlement", passed=True), warnings
 
-        # Auto-resolve DTE if not provided
+        # Auto-resolve DTE & E-4 trading-session window from contract expiry
         resolved_dte = dte
-        if resolved_dte is None:
-            parsed = parse_option_symbol(clean)
-            if parsed and parsed.get("expiry"):
-                exp_dt = datetime.strptime(parsed["expiry"], "%Y-%m-%d").date()
-                cur_dt = datetime.now(IST).date()
+        in_e4_window = False
+        cur_dt = datetime.now(IST).date()
+        parsed = parse_option_symbol(clean)
+        if parsed and parsed.get("expiry"):
+            exp_dt = datetime.strptime(parsed["expiry"], "%Y-%m-%d").date()
+            in_e4_window = is_date_in_e4_physical_expiry_window(exp_dt, cur_dt, exchange=exchange)
+            if resolved_dte is None:
                 resolved_dte = (exp_dt - cur_dt).days
 
-        if resolved_dte is not None and 0 <= resolved_dte <= 4:
-            ref_px = price if (price and price > 0) else (ltp or 0.0)
+        if (resolved_dte is not None and 0 <= resolved_dte <= 4) or in_e4_window:
+            effective_dte = resolved_dte if (resolved_dte is not None and resolved_dte >= 0) else 0
+            is_opt_contract = clean.endswith(("CE", "PE")) or segment.upper() in ("OPT", "OPTIONS")
+            ref_px = underlying_spot if (underlying_spot and underlying_spot > 0) else None
+            if ref_px is None and is_opt_contract:
+                try:
+                    from market.quotes import get_ltp
+
+                    und_sym = extract_underlying_symbol(clean)
+                    if und_sym:
+                        ref_px = (
+                            float(get_ltp(f"NSE:{und_sym}-EQ") or get_ltp(und_sym) or 0.0) or None
+                        )
+                except Exception:
+                    ref_px = None
+            if ref_px is None and not is_opt_contract:
+                ref_px = price if (price and price > 0) else (ltp or 0.0)
             risk_check = check_sebi_physical_settlement_risk(
-                symbol=clean, dte=resolved_dte, capital=available_cash, price=ref_px
+                symbol=clean,
+                dte=effective_dte,
+                capital=available_cash,
+                price=ref_px,
+                quantity=quantity,
+                in_e4_window=in_e4_window,
             )
             if risk_check.get("blocked"):
                 return (
@@ -1263,8 +1375,16 @@ def _gate_sebi_physical_settlement(
 
     except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as _e_phys:
         _record_pretrade_exception("sebi_physical_settlement")
-        logger.warning(f"[pretrade] Physical settlement check degraded: {_e_phys}")
-        warnings.append(f"Physical settlement check degraded: {_e_phys}")
+        logger.warning(f"[pretrade] Physical settlement check failed closed: {_e_phys}")
+        return (
+            GateResult(
+                gate="sebi_physical_settlement",
+                passed=False,
+                reason=f"Physical settlement check failed closed: {_e_phys}",
+                details={"error": str(_e_phys)},
+            ),
+            warnings,
+        )
 
     return GateResult(gate="sebi_physical_settlement", passed=True), warnings
 
@@ -1317,6 +1437,10 @@ def validate_pretrade(
     max_net_delta_nifty_eq: Optional[float] = None,
     max_abs_vega_inr: Optional[float] = None,
     max_correlated_cluster: int = 4,
+    pending_exit_quantity: int = 0,
+    exchange: str = "NSE",
+    futeq_net_cr: Optional[float] = None,
+    futeq_gross_cr: Optional[float] = None,
 ) -> PreTradeValidationResult:
     """
     Run all pre-trade validation gates and return a structured result.
@@ -1432,9 +1556,17 @@ def validate_pretrade(
             gate="market_session", passed=True, reason="Session check skipped"
         )
 
-    # Gate 2b: F&O Ban Period Gate
+    # Gate 2b: F&O Ban Period & Index Limit Gate
     fno_ban_gate = _gate_fno_ban_period(
-        symbol=symbol, segment=segment, side=side, held_quantity=held_quantity
+        symbol=symbol,
+        segment=segment,
+        side=side,
+        held_quantity=held_quantity,
+        quantity=quantity,
+        require_context=require_context,
+        pending_exit_quantity=pending_exit_quantity,
+        futeq_net_cr=futeq_net_cr,
+        futeq_gross_cr=futeq_gross_cr,
     )
     gate_results["fno_ban_period"] = fno_ban_gate
     if fno_ban_gate.blocked:
@@ -1476,6 +1608,10 @@ def validate_pretrade(
         require_context=require_context,
     )
     gate_results["buying_power"] = bp_gate
+    if (bp_gate.details or {}).get("is_short_option") and is_expiry_day:
+        all_warnings.append(
+            "SEBI Expiry Day +2.0% Extreme Loss Margin (ELM) active on short option with zero calendar spread offset."
+        )
     if bp_gate.blocked:
         blocking.append(bp_gate.reason or "Insufficient buying power")
 
@@ -1549,6 +1685,8 @@ def validate_pretrade(
         ltp=ltp,
         available_cash=available_cash,
         dte=dte,
+        underlying_spot=underlying_spot,
+        exchange=exchange,
     )
     gate_results["sebi_physical_settlement"] = phys_gate
     all_warnings.extend(phys_warnings)

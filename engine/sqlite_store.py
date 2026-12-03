@@ -130,8 +130,12 @@ class SQLiteAlertStore:
                     outbox_id TEXT PRIMARY KEY,
                     alert_id TEXT NOT NULL,
                     event_version INTEGER NOT NULL DEFAULT 1,
+                    episode_id TEXT NOT NULL DEFAULT '',
+                    decision_version INTEGER NOT NULL DEFAULT 1,
+                    destination TEXT NOT NULL DEFAULT '',
                     channel TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    delivery_state TEXT NOT NULL DEFAULT 'PENDING',
                     payload_json TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     max_attempts INTEGER NOT NULL DEFAULT 3,
@@ -145,9 +149,44 @@ class SQLiteAlertStore:
                     updated_at TEXT NOT NULL,
                     archived INTEGER NOT NULL DEFAULT 0,
                     archived_at TEXT,
-                    UNIQUE(alert_id, event_version, channel)
+                    UNIQUE(alert_id, event_version, channel, destination)
                 );
                 """
+            )
+            existing_ob_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(alert_outbox)").fetchall()
+            }
+            if "episode_id" not in existing_ob_cols:
+                conn.execute(
+                    "ALTER TABLE alert_outbox ADD COLUMN episode_id TEXT NOT NULL DEFAULT '';"
+                )
+            if "decision_version" not in existing_ob_cols:
+                conn.execute(
+                    "ALTER TABLE alert_outbox ADD COLUMN decision_version INTEGER NOT NULL DEFAULT 1;"
+                )
+            if "destination" not in existing_ob_cols:
+                conn.execute(
+                    "ALTER TABLE alert_outbox ADD COLUMN destination TEXT NOT NULL DEFAULT '';"
+                )
+            if "delivery_state" not in existing_ob_cols:
+                conn.execute(
+                    "ALTER TABLE alert_outbox ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'PENDING';"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alert_events (
+                    event_id TEXT PRIMARY KEY,
+                    alert_id TEXT NOT NULL,
+                    episode_id TEXT NOT NULL DEFAULT '',
+                    decision_version INTEGER NOT NULL DEFAULT 1,
+                    event_type TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alert_events_alert ON alert_events(alert_id, episode_id, decision_version);"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON alert_outbox(status, lease_expires_at);"
@@ -472,6 +511,9 @@ class SQLiteAlertStore:
                 if not channel:
                     raise ValueError(f"Outbox entry for alert {alert_id} missing channel")
                 entry_version = int(item.get("event_version") or alert_version)
+                item_episode = str(item.get("episode_id") or d.get("episode_id") or "")
+                item_dec_ver = int(item.get("decision_version") or d.get("decision_version") or 1)
+                item_dest = str(item.get("destination") or "")
                 item_payload = item.get("payload") if item.get("payload") is not None else d
                 entry_payload_json = json.dumps(item_payload)
                 max_attempts = int(item.get("max_attempts") or 3)
@@ -499,14 +541,18 @@ class SQLiteAlertStore:
                 conn.execute(
                     """
                     INSERT INTO alert_outbox (
-                        outbox_id, alert_id, event_version, channel, status, payload_json,
+                        outbox_id, alert_id, event_version, episode_id, decision_version,
+                        destination, channel, status, delivery_state, payload_json,
                         attempts, max_attempts, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'PENDING', ?, 0, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, 0, ?, ?, ?);
                     """,
                     (
                         outbox_id,
                         alert_id,
                         entry_version,
+                        item_episode,
+                        item_dec_ver,
+                        item_dest,
                         channel,
                         entry_payload_json,
                         max_attempts,
@@ -538,17 +584,26 @@ class SQLiteAlertStore:
         payload: dict[str, Any],
         max_attempts: int = 3,
         event_version: int = 1,
+        *,
+        episode_id: str = "",
+        decision_version: int = 1,
+        destination: str = "",
     ) -> str:
         """Stages single outbox entry with idempotency check."""
         channel_upper = channel.upper().strip()
-        outbox_id = f"outbox-{alert_id}-v{event_version}-{channel_upper.lower()}"
+        dest_clean = str(destination or "").strip()
+        outbox_id = (
+            f"outbox-{alert_id}-v{event_version}-{channel_upper.lower()}-{dest_clean}"
+            if dest_clean
+            else f"outbox-{alert_id}-v{event_version}-{channel_upper.lower()}"
+        )
         now_iso = datetime.now(timezone.utc).isoformat()
         payload_json = json.dumps(payload)
 
         with self._lock, self._get_connection() as conn:
             existing = conn.execute(
-                "SELECT outbox_id, payload_json, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ?;",
-                (alert_id, event_version, channel_upper),
+                "SELECT outbox_id, payload_json, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ? AND destination = ?;",
+                (alert_id, event_version, channel_upper, dest_clean),
             ).fetchone()
             if existing:
                 existing_payload = json.loads(existing["payload_json"])
@@ -561,14 +616,18 @@ class SQLiteAlertStore:
             conn.execute(
                 """
                 INSERT INTO alert_outbox (
-                    outbox_id, alert_id, event_version, channel, status, payload_json,
+                    outbox_id, alert_id, event_version, episode_id, decision_version,
+                    destination, channel, status, delivery_state, payload_json,
                     attempts, max_attempts, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'PENDING', ?, 0, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, 0, ?, ?, ?);
                 """,
                 (
                     outbox_id,
                     alert_id,
                     event_version,
+                    str(episode_id or ""),
+                    int(decision_version or 1),
+                    str(destination or ""),
                     channel_upper,
                     payload_json,
                     max_attempts,
@@ -630,6 +689,7 @@ class SQLiteAlertStore:
                 f"""
                 UPDATE alert_outbox
                 SET status = 'CLAIMED',
+                    delivery_state = 'IN_FLIGHT',
                     claimed_by = ?,
                     claimed_at = ?,
                     lease_expires_at = ?,
@@ -645,6 +705,7 @@ class SQLiteAlertStore:
             for r in rows:
                 d = dict(r)
                 d["status"] = "CLAIMED"
+                d["delivery_state"] = "IN_FLIGHT"
                 d["claimed_by"] = worker_id
                 d["claimed_at"] = now_iso
                 d["lease_expires_at"] = lease_expiry_iso
@@ -688,6 +749,7 @@ class SQLiteAlertStore:
                 """
                 UPDATE alert_outbox
                 SET status = 'DISPATCHED',
+                    delivery_state = 'IN_FLIGHT',
                     dispatched_at = ?,
                     lease_expires_at = ?,
                     attempts = attempts + ?,
@@ -730,6 +792,7 @@ class SQLiteAlertStore:
                 """
                 UPDATE alert_outbox
                 SET status = 'ACKNOWLEDGED',
+                    delivery_state = 'ACKNOWLEDGED',
                     acknowledged_at = ?,
                     lease_expires_at = NULL,
                     updated_at = ?
@@ -758,6 +821,7 @@ class SQLiteAlertStore:
                 """
                 UPDATE alert_outbox
                 SET status = 'ACKNOWLEDGED',
+                    delivery_state = 'ACKNOWLEDGED',
                     acknowledged_at = ?,
                     lease_expires_at = NULL,
                     updated_at = ?
@@ -805,16 +869,89 @@ class SQLiteAlertStore:
                 """
                 UPDATE alert_outbox
                 SET status = ?,
+                    delivery_state = ?,
                     attempts = ?,
                     last_error = ?,
                     lease_expires_at = NULL,
                     updated_at = ?
                 WHERE outbox_id = ?;
                 """,
-                (new_status, current_attempts, str(error), now_iso, outbox_id),
+                (new_status, new_status, current_attempts, str(error), now_iso, outbox_id),
             )
             conn.commit()
             return True
+
+    def mark_outbox_unknown(self, outbox_id: str, reason: str) -> bool:
+        """Marks an ambiguous/unverified outbox entry explicitly UNKNOWN without blind ack."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE alert_outbox
+                SET status = 'UNKNOWN',
+                    delivery_state = 'UNKNOWN',
+                    last_error = ?,
+                    lease_expires_at = NULL,
+                    updated_at = ?
+                WHERE outbox_id = ?;
+                """,
+                (str(reason), now_iso, outbox_id),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0) > 0
+
+    def record_alert_event(
+        self,
+        *,
+        alert_id: str,
+        event_type: str,
+        episode_id: str = "",
+        decision_version: int = 1,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> str:
+        """Append immutable alert lifecycle event keyed by alert_id, episode_id and decision_version."""
+        import uuid
+
+        event_id = f"aev-{uuid.uuid4().hex[:16]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO alert_events (
+                    event_id, alert_id, episode_id, decision_version, event_type, occurred_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    event_id,
+                    str(alert_id),
+                    str(episode_id or ""),
+                    int(decision_version or 1),
+                    str(event_type),
+                    now_iso,
+                    json.dumps(payload or {}, default=str),
+                ),
+            )
+            conn.commit()
+        return event_id
+
+    def get_alert_events(
+        self, alert_id: str, episode_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """Read chronological append-only lifecycle events for an alert or specific episode."""
+        query = "SELECT * FROM alert_events WHERE alert_id = ?"
+        params: list[Any] = [alert_id]
+        if episode_id is not None:
+            query += " AND episode_id = ?"
+            params.append(episode_id)
+        query += " ORDER BY rowid ASC;"
+        with self._lock, self._get_connection() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = json.loads(d["payload_json"])
+                out.append(d)
+            return out
 
     def get_outbox_entry(self, outbox_id: str) -> Optional[dict[str, Any]]:
         with self._lock, self._get_connection() as conn:

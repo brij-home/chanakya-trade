@@ -62,7 +62,24 @@ def get_cached_avg_volume_20(symbol: str) -> float:
     except Exception as e_dl:
         logger.debug("[IntradaySpark] get_daily_levels failed for %s: %s", clean_sym, e_dl)
 
-    # 1.5 Try local SQLite EOD store before calling network (in non-test environments so unit test mocks work)
+    # 1.5 Resolve front-month Index Future for zero-volume Spot Indices
+    fetch_sym = clean_sym
+    fetch_exch = "NSE"
+    try:
+        from engine.index_flow_proxy import resolve_front_month_index_future
+        from engine.option_resolver import is_index_symbol
+
+        if is_index_symbol(clean_sym):
+            fut_sym = resolve_front_month_index_future(clean_sym)
+            if fut_sym:
+                fetch_sym = fut_sym
+                fetch_exch = "BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO"
+    except Exception as e_idx_fut:
+        logger.debug(
+            "[IntradaySpark] Index future volume lookup skipped for %s: %s", clean_sym, e_idx_fut
+        )
+
+    # 1.6 Try local SQLite EOD store before calling network (in non-test environments so unit test mocks work)
     is_test_env = (
         (os.environ.get("CHANAKYA_TESTING") == "1")
         or (os.environ.get("DEPLOY_MODE") == "test")
@@ -72,20 +89,20 @@ def get_cached_avg_volume_20(symbol: str) -> float:
         try:
             from engine.eod_store import get_eod_df
 
-            df_eod = get_eod_df(clean_sym, days=30)
+            df_eod = get_eod_df(fetch_sym, days=30)
             if df_eod is not None and len(df_eod) >= 15 and "volume" in df_eod.columns:
                 avg_v = float(df_eod["volume"].iloc[-20:].mean())
                 if avg_v > 0:
                     _set_cached_avg_vol(clean_sym, today_str, avg_v)
                     return avg_v
         except Exception as e_eod:
-            logger.debug("[IntradaySpark] get_eod_df failed for %s: %s", clean_sym, e_eod)
+            logger.debug("[IntradaySpark] get_eod_df failed for %s: %s", fetch_sym, e_eod)
 
     # 2. Fetch from history once per session and cache
     try:
         from market.history import get_ohlcv
 
-        df = get_ohlcv(clean_sym, exchange="NSE", interval="day", days=30)
+        df = get_ohlcv(fetch_sym, exchange=fetch_exch, interval="day", days=30)
         if df is not None and len(df) >= 15:
             col_v = (
                 "volume"
@@ -101,57 +118,39 @@ def get_cached_avg_volume_20(symbol: str) -> float:
                     _set_cached_avg_vol(clean_sym, today_str, avg_v)
                     return avg_v
     except Exception as e_hist:
-        logger.debug("[IntradaySpark] get_ohlcv failed for %s: %s", clean_sym, e_hist)
+        logger.debug("[IntradaySpark] get_ohlcv failed for %s: %s", fetch_sym, e_hist)
 
-    # Cache default fallback to prevent hammering the network on every 45s scan cycle
-    _set_cached_avg_vol(clean_sym, today_str, 500000.0)
-    return 500000.0
+    # Honest unavailable signal: never fabricate 500,000 average volume
+    return 0.0
 
 
-def expected_volume_fraction(minutes_from_open: float) -> float:
-    """Returns expected cumulative volume fraction (0.03 to 1.0) for 09:15-15:30 IST."""
-    if minutes_from_open <= 0:
-        return 0.03
-    if minutes_from_open >= 375.0:
-        return 1.0
+def expected_volume_fraction(
+    minutes_from_open: float, total_session_minutes: float = 375.0
+) -> float:
+    """Delegates to unified schedule-aware TOD-RVOL helper in engine.auto_alert_engine."""
+    from engine.auto_alert_engine import expected_volume_fraction as _shared_evf
 
-    t = minutes_from_open
-    if t <= 15.0:
-        return 0.03 + (t / 15.0) * 0.09
-    elif t <= 45.0:
-        return 0.12 + ((t - 15.0) / 30.0) * 0.13
-    elif t <= 135.0:
-        return 0.25 + ((t - 45.0) / 90.0) * 0.20
-    elif t <= 255.0:
-        return 0.45 + ((t - 135.0) / 120.0) * 0.18
-    elif t <= 345.0:
-        return 0.63 + ((t - 255.0) / 90.0) * 0.22
-    else:
-        return 0.85 + ((t - 345.0) / 30.0) * 0.15
+    return _shared_evf(minutes_from_open, total_session_minutes=total_session_minutes)
 
 
 def compute_time_of_day_rvol(
     current_vol: float,
     avg_daily_vol: float,
     ref_dt: Optional[datetime] = None,
+    *,
+    is_derivative: bool = True,
+    exchange: str = "NFO",
 ) -> float:
-    """Computes Time-of-Day Relative Volume (TOD-RVOL)."""
-    if avg_daily_vol <= 0 or current_vol < 0:
-        return 0.0
-    now_ist = ref_dt or datetime.now(IST)
-    if now_ist.tzinfo is None:
-        now_ist = now_ist.replace(tzinfo=IST)
-    else:
-        now_ist = now_ist.astimezone(IST)
+    """Delegates to unified schedule-aware TOD-RVOL calculation in engine.auto_alert_engine."""
+    from engine.auto_alert_engine import compute_time_of_day_rvol as _shared_tod_rvol
 
-    mins_from_open = (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)
-    # Outside active market session, compare full day volume (fraction = 1.0)
-    if mins_from_open < 0 or mins_from_open >= 375:
-        fraction = 1.0
-    else:
-        fraction = expected_volume_fraction(float(mins_from_open))
-    expected_vol = max(1.0, avg_daily_vol * fraction)
-    return round(float(current_vol) / expected_vol, 2)
+    return _shared_tod_rvol(
+        current_vol,
+        avg_daily_vol,
+        ref_dt=ref_dt,
+        is_derivative=is_derivative,
+        exchange=exchange,
+    )
 
 
 def detect_intraday_mover_sparks(
@@ -194,7 +193,7 @@ def detect_intraday_mover_sparks(
             logger.debug(f"[IntradaySpark] Quotes fetch error in spark scan: {e}")
             return found
 
-    now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
     # Resolve benchmark NIFTY status once for the whole scan batch
     nifty_q = (
@@ -268,7 +267,7 @@ def detect_intraday_mover_sparks(
             except Exception:
                 df = None
         avg_vol = get_cached_avg_volume_20(clean_sym)
-        rvol = compute_time_of_day_rvol(vol, avg_vol, ref_dt=datetime.now(IST))
+        rvol = compute_time_of_day_rvol(vol, avg_vol, ref_dt=now_dt)
 
         min_pos_chg = 0.22 if seg == "INDEX" else 0.85
         min_neg_chg = -0.22 if seg == "INDEX" else -0.80
@@ -290,12 +289,7 @@ def detect_intraday_mover_sparks(
             (os.environ.get("CHANAKYA_TESTING") == "1") or ("PYTEST_CURRENT_TEST" in os.environ)
         ) and (os.environ.get("ENFORCE_SESSION_TIME_GATES") != "1")
         if not is_test_env:
-            try:
-                import engine.auto_alert_engine as aae
-
-                current_dt = aae.datetime.now(IST)
-            except Exception:
-                current_dt = datetime.now(IST)
+            current_dt = now_dt
             time_hm = current_dt.hour * 60 + current_dt.minute
             if 555 <= time_hm < 570 and seg != "INDEX":
                 # In opening 15m (09:15-09:30), allow verified explosive runners (|chg| >= 2.0% and rvol >= 2.0x)
@@ -305,6 +299,39 @@ def detect_intraday_mover_sparks(
                 min_rvol = max(min_rvol, 2.0)
                 if seg != "INDEX" and abs(chg) < 1.20:
                     continue
+                # Quiet-open coils breaking out at 09:30-09:44 have low cumulative TOD-RVOL
+                # even when the breakout 5m candle surges >= 2.0x vs prior bars today.
+                if seg != "INDEX" and 0.65 <= rvol < min_rvol:
+                    try:
+                        df_5m_cur = get_ohlcv(clean_sym, period="2d", interval="5m")
+                        if df_5m_cur is not None and not df_5m_cur.empty:
+                            idx_dt = df_5m_cur.index
+                            if hasattr(idx_dt, "tz") and hasattr(idx_dt, "date"):
+                                idx_ist = (
+                                    idx_dt.tz_localize(IST)
+                                    if idx_dt.tz is None
+                                    else idx_dt.tz_convert(IST)
+                                )
+                                df_today = df_5m_cur.loc[idx_ist.date == current_dt.date()]
+                            else:
+                                df_today = df_5m_cur
+                            v_col = (
+                                "volume"
+                                if "volume" in df_today.columns
+                                else ("Volume" if "Volume" in df_today.columns else None)
+                            )
+                            if v_col and len(df_today) >= 3:
+                                v_arr = df_today[v_col].astype(float).values
+                                prior_v = v_arr[-6:-1] if len(v_arr) >= 6 else v_arr[:-1]
+                                prior_mean = float(np.mean(prior_v)) if len(prior_v) > 0 else 0.0
+                                if prior_mean > 0:
+                                    rolling_5bar_rvol = round(float(v_arr[-1]) / prior_mean, 2)
+                                    if rolling_5bar_rvol >= 2.0:
+                                        rvol = max(rvol, rolling_5bar_rvol)
+                    except Exception as e_roll:
+                        logger.debug(
+                            f"[IntradaySpark] Rolling 5m RVOL check skipped for {clean_sym}: {e_roll}"
+                        )
             if 690 <= time_hm < 795 and seg != "INDEX":
                 # Midday lull (11:30-13:15): filter routine drift, allow institutional breakouts
                 # (|chg| >= 1.2% with >= 1.25x RVOL, or explosive >= 2.2x RVOL at >= 0.85% continuation)
@@ -471,6 +498,17 @@ def detect_intraday_mover_sparks(
         )
         is_authentic_spark = not (is_mock_spark or is_test_env)
 
+        # Use RAM intraday 5m bars for INTRADAY trade plan & ATR (never 30-day daily EOD df)
+        df_plan = df
+        try:
+            from engine.market_matrix import get_market_matrix
+
+            mm_5m = get_market_matrix().get_candles_df(clean_sym, timeframe="5m", limit=80)
+            if mm_5m is not None and len(mm_5m) >= 5:
+                df_plan = mm_5m
+        except Exception as e_mm_tp:
+            logger.debug(f"[IntradaySpark] RAM 5m lookup skipped for {clean_sym}: {e_mm_tp}")
+
         if is_bullish:
             direction = "BULLISH"
             alert_type = "INTRADAY_BREAKOUT_SPARK"
@@ -494,7 +532,7 @@ def detect_intraday_mover_sparks(
                     timeframe="INTRADAY",
                     exchange="NSE",
                     has_active_blast=True,
-                    df=df,
+                    df=df_plan,
                 )
             except Exception as e_tp:
                 logger.debug(
@@ -503,13 +541,18 @@ def detect_intraday_mover_sparks(
 
             price_tier = resolve_price_tier(ltp)
             atr_val = max(price_tier.abs_min_risk_pts * 0.5, ltp * 0.015)
-            if df is not None and len(df) >= 5 and "high" in df.columns and "low" in df.columns:
+            if (
+                df_plan is not None
+                and len(df_plan) >= 5
+                and "high" in df_plan.columns
+                and "low" in df_plan.columns
+            ):
                 try:
                     tr = np.maximum(
-                        df["high"] - df["low"],
+                        df_plan["high"] - df_plan["low"],
                         np.maximum(
-                            abs(df["high"] - df["close"].shift(1)),
-                            abs(df["low"] - df["close"].shift(1)),
+                            abs(df_plan["high"] - df_plan["close"].shift(1)),
+                            abs(df_plan["low"] - df_plan["close"].shift(1)),
                         ),
                     )
                     atr_calc = float(tr.tail(14).mean())
@@ -668,7 +711,7 @@ def detect_intraday_mover_sparks(
                     timeframe="INTRADAY",
                     exchange="NSE",
                     has_active_blast=True,
-                    df=df,
+                    df=df_plan,
                 )
             except Exception as e_tp:
                 logger.debug(
@@ -677,13 +720,18 @@ def detect_intraday_mover_sparks(
 
             price_tier = resolve_price_tier(ltp)
             atr_val = max(price_tier.abs_min_risk_pts * 0.5, ltp * 0.015)
-            if df is not None and len(df) >= 5 and "high" in df.columns and "low" in df.columns:
+            if (
+                df_plan is not None
+                and len(df_plan) >= 5
+                and "high" in df_plan.columns
+                and "low" in df_plan.columns
+            ):
                 try:
                     tr = np.maximum(
-                        df["high"] - df["low"],
+                        df_plan["high"] - df_plan["low"],
                         np.maximum(
-                            abs(df["high"] - df["close"].shift(1)),
-                            abs(df["low"] - df["close"].shift(1)),
+                            abs(df_plan["high"] - df_plan["close"].shift(1)),
+                            abs(df_plan["low"] - df_plan["close"].shift(1)),
                         ),
                     )
                     atr_calc = float(tr.tail(14).mean())

@@ -244,7 +244,19 @@ class SymbolMasterFacade:
 
         if flattrade_broker and hasattr(flattrade_broker, "_resolve_instrument"):
             try:
-                resolved = flattrade_broker._resolve_instrument(f"{exch}:{canonical}")
+                skip_ft = False
+                try:
+                    import time as _t_sf
+                    from market.flattrade_rate_gate import get_flattrade_rate_gate
+
+                    _rg_sf = get_flattrade_rate_gate()
+                    if getattr(_rg_sf, "_cooldown_until", 0.0) > _t_sf.time():
+                        skip_ft = True
+                except Exception:
+                    skip_ft = False
+                resolved = (
+                    None if skip_ft else flattrade_broker._resolve_instrument(f"{exch}:{canonical}")
+                )
                 if resolved and resolved.get("token"):
                     with self._lock:
                         self._flattrade_cache[raw_upper] = resolved

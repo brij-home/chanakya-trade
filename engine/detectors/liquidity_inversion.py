@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, time as dtime
 from typing import Optional
 
 import pandas as pd
@@ -97,6 +97,24 @@ def detect_liquidity_inversion(
                 rvol_val = round(_cur_v / _avg_v, 2)
     if rvol_val is None or rvol_val < 0.85:
         return None
+
+    # Early-session vertical blowoff & VWAP over-extension guard (symmetric Bull & Bear).
+    # Prevents chasing post-gap climax tops/bottoms (e.g. +5%+ moves in the opening 30m).
+    if curr_t < dtime(9, 45) and abs(eff_chg) >= 4.75:
+        logger.info(
+            f"[LiquidityInversion] Suppressed early blowoff on {clean_sym}: "
+            f"move {eff_chg:+.2f}% already extended before 09:45 IST."
+        )
+        return None
+    if effective_vwap and effective_vwap > 0:
+        vwap_ext_pct = abs(ltp - effective_vwap) / effective_vwap * 100.0
+        max_vwap_ext = 2.25 if curr_t < dtime(10, 0) else 3.25
+        if vwap_ext_pct > max_vwap_ext:
+            logger.info(
+                f"[LiquidityInversion] Suppressed stretched entry on {clean_sym}: "
+                f"spot ₹{ltp:,.1f} is {vwap_ext_pct:.2f}% from VWAP ₹{effective_vwap:,.1f} (> {max_vwap_ext:.2f}%)."
+            )
+            return None
 
     is_bull_trap_short_squeeze = False
     is_bear_trap_long_liquidation = False

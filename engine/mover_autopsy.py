@@ -258,11 +258,50 @@ class MoverAutopsyEngine:
         top_n: int = 10,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """
-        Fetches quotes across universe, partitions into top gainers, top losers,
-        and a control cohort of non-moving stocks (|change| < 0.8%).
-        Can be segmented by 'INDEX', 'FNO', 'NON_FNO', or 'ALL'.
+        Fetches quotes across Screener-prioritized universe (or caller-specified universe),
+        partitioning into top gainers, top losers, and a flat control cohort (|change| <= 0.8%).
         """
         from market.quotes import get_quote
+
+        if universe is None and segment in (None, "ALL", "FNO"):
+            try:
+                from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
+
+                snap = get_fyers_screener_focus_snapshot(include_eod=False)
+                if snap.provenance == "LIVE_FYERS_SCREENER_V3" and snap.candidates:
+                    gainers: list[dict[str, Any]] = []
+                    losers: list[dict[str, Any]] = []
+                    controls: list[dict[str, Any]] = []
+                    for c in snap.candidates.values():
+                        if c.asset_class != "FNO_STOCK" or c.ltp <= 0:
+                            continue
+                        row = {
+                            "symbol": c.symbol,
+                            "ltp": c.ltp,
+                            "change_pct": round(c.day_chg_pct, 2),
+                            "volume": int((c.turnover_cr * 1e7) / max(1.0, c.ltp))
+                            if c.turnover_cr > 0
+                            else 0,
+                            "turnover_cr": c.turnover_cr,
+                            "vwap": c.vwap or c.ltp,
+                            "raw_quote": None,
+                            "fut_oi_bias": c.fut_oi_bias,
+                            "fut_oi_chg_pct": c.fut_oi_chg_pct,
+                            "matched_screens": list(c.matched_screens),
+                        }
+                        if c.day_chg_pct > 0:
+                            gainers.append(row)
+                        elif c.day_chg_pct < 0:
+                            losers.append(row)
+                        if abs(c.day_chg_pct) <= 0.8 and c.turnover_cr >= 10.0:
+                            controls.append(row)
+                    gainers.sort(key=lambda x: x["change_pct"], reverse=True)
+                    losers.sort(key=lambda x: x["change_pct"])
+                    controls.sort(key=lambda x: x["turnover_cr"], reverse=True)
+                    if gainers and losers and controls:
+                        return gainers[:top_n], losers[:top_n], controls[:15]
+            except Exception as e_scr_ma:
+                logger.debug(f"[MoverAutopsyEngine] Screener fast-path skipped: {e_scr_ma}")
 
         symbols = universe or self.get_candidate_universe(segment=segment)
         quotes_data: list[dict[str, Any]] = []

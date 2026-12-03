@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import threading
 import time
 from typing import Any, Optional
@@ -117,13 +116,6 @@ class FreeIndexRouter:
             if not is_fno_index_channel_allowed(symbol):
                 return False
 
-            # Explicit check to block FINNIFTY, BANKEX, etc.
-            clean_sym = re.sub(r"[^A-Za-z0-9]", "", symbol).upper()
-            if any(
-                b in clean_sym for b in ("FINNIFTY", "BANKEX", "NIFTYNXT50", "CNXIT", "NIFTYIT")
-            ):
-                return False
-
             # Confidence threshold check
             conf = getattr(alert, "confidence", 0) or 0
             if conf and conf < 75:
@@ -204,15 +196,13 @@ class FreeIndexRouter:
                         p_e = float(str(prem_e).replace("₹", "").replace(",", "").strip())
                         p_sl = float(str(prem_sl).replace("₹", "").replace(",", "").strip())
                         if p_e > 0 and p_sl > 0:
-                            is_major_idx = symbol in ("BANKNIFTY", "SENSEX", "BANKEX")
-                            if is_major_idx:
-                                max_opt_sl_pts = (
-                                    min(260.0, max(85.0, round(p_e * 0.22, 1)))
-                                    if p_e > 400.0
-                                    else min(85.0, max(35.0, round(p_e * 0.30, 1)))
-                                )
+                            # Proportional intraday SL cap: major high-nominal indices (BANKNIFTY, SENSEX, BANKEX)
+                            # scale at max(35, 30% of premium); NIFTY/FINNIFTY/MIDCPNIFTY stay capped tightly (<=35 pts).
+                            _is_major_high_prem = symbol in ("BANKNIFTY", "SENSEX", "BANKEX")
+                            if _is_major_high_prem:
+                                max_opt_sl_pts = max(35.0, round(p_e * 0.30, 1))
                             else:
-                                max_opt_sl_pts = min(35.0, max(20.0, round(p_e * 0.28, 1)))
+                                max_opt_sl_pts = max(18.0, min(round(p_e * 0.28, 1), 35.0))
                             opt_risk = abs(p_e - p_sl)
                             if opt_risk > max_opt_sl_pts:
                                 logger.warning(
@@ -350,16 +340,14 @@ class FreeIndexRouter:
                     "signal_id": str(sig_id or ""),
                     "is_milestone": bool(is_milestone),
                 }
-                if repo is not None and hasattr(repo, "save_alert_with_outbox"):
-                    repo.save_alert_with_outbox(
-                        alert,
-                        [
-                            {
-                                "channel": "FREE_TELEGRAM",
-                                "event_version": ev_ver,
-                                "payload": outbox_payload,
-                            }
-                        ],
+                # Free-channel dispatch is read-only projection: stage outbox entry ONLY without
+                # overwriting the canonical alert row.
+                if repo is not None and hasattr(repo, "stage_outbox_entry"):
+                    repo.stage_outbox_entry(
+                        alert_id=aid,
+                        channel="FREE_TELEGRAM",
+                        payload=outbox_payload,
+                        event_version=ev_ver,
                     )
                 else:
                     alert_sqlite_store.stage_outbox_entry(
@@ -433,6 +421,24 @@ class FreeIndexRouter:
                 alert_id=aid,
                 is_update=is_milestone,
             )
+            is_unmocked_test_suppression = bool(
+                notify_res is None
+                and os.environ.get("CHANAKYA_TESTING") == "1"
+                and getattr(_telegram_notify, "__module__", "") == "engine.alerts"
+            )
+            if notify_res is False or is_unmocked_test_suppression:
+                if hasattr(alert, "record_audit"):
+                    alert.record_audit(
+                        "FREE_INDEX_TELEGRAM_FAILED",
+                        f"Free Index delivery aborted/unconfirmed for {chat_id} (result={notify_res!r})",
+                        actor="FREE_INDEX_ROUTER",
+                        details={"chat_id": chat_id, "stage": stage},
+                    )
+                logger.warning(
+                    f"[FreeIndexRouter] Free Channel dispatch not delivered for {symbol} ({aid}): result={notify_res!r}"
+                )
+                return False
+
             if notify_res is True:
                 _ack_free_outbox()
 

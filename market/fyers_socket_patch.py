@@ -406,18 +406,23 @@ def patch_fyers_websocket_daemon_threads() -> None:
 
             tbt_ws.FyersTbtSocket.On_error = _patched_tbt_error
 
-        # 7. Patch websocket.WebSocketApp.run_forever to enforce RFC 6455 Ping/Pong Heartbeats (20s)
-        # Prevents Fyers server from terminating idle/heartbeatless connections after 120s.
+        # 7. Patch websocket.WebSocketApp.run_forever to enforce RFC 6455 Ping/Pong Heartbeats
+        # Skip Flattrade Noren WS URLs (which use JSON heartbeats and reject/timeout RFC-6455 control pings)
+        # and align ping_interval (45s) / ping_timeout (20s) cleanly below the 60s TBT watchdog.
         try:
             import websocket
 
             _orig_run_forever = websocket.WebSocketApp.run_forever
 
             def _patched_run_forever(self, *args, **kwargs):
-                if kwargs.get("ping_interval", 0) == 0:
-                    kwargs["ping_interval"] = 30
-                if kwargs.get("ping_timeout") is None:
-                    kwargs["ping_timeout"] = 25
+                ws_url = str(getattr(self, "url", "") or "").lower()
+                is_noren_ws = "flattrade" in ws_url or "noren" in ws_url or "shoonya" in ws_url
+                is_tbt_ws = "tbt" in ws_url or "versova" in ws_url or "rtsocket" in ws_url
+                if not is_noren_ws and not is_tbt_ws:
+                    if kwargs.get("ping_interval", 0) == 0:
+                        kwargs["ping_interval"] = 45
+                    if kwargs.get("ping_timeout") is None:
+                        kwargs["ping_timeout"] = 20
                 return _orig_run_forever(self, *args, **kwargs)
 
             websocket.WebSocketApp.run_forever = _patched_run_forever

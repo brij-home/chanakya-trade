@@ -63,6 +63,8 @@ _INTRADAY_TTL_SECONDS = 300.0  # 5 minutes in-memory cache for intraday (5m, 15m
 
 _IN_FLIGHT_HISTORY_LOCK = threading.Lock()
 _IN_FLIGHT_HISTORY_EVENTS: dict[str, tuple[threading.Event, list[Any]]] = {}
+_RECENT_FLIGHT_RAW: OrderedDict[str, tuple[float, Any, str]] = OrderedDict()
+_RECENT_FLIGHT_TTL_SEC = 3.0
 
 
 def clear_df_memory_cache() -> int:
@@ -625,7 +627,7 @@ def get_ohlcv(
                     if o > 0 and c > 0:
                         h = float(getattr(q, "high", max(o, c)) or max(o, c))
                         l = float(getattr(q, "low", min(o, c)) or min(o, c))
-                        v = float(getattr(q, "volume", 0) or 1000)
+                        v = float(getattr(q, "volume", 0) or 0.0)
                         now_bar_dt = now_ist_synth.replace(second=0, microsecond=0)
                         synth_df = pd.DataFrame(
                             [
@@ -659,6 +661,7 @@ def get_ohlcv(
     if not raw and not is_crypto:
         flight_key = f"{_brk_key}:{clean_sym}:{exchange}:{kite_interval}:{orig_from_date}:{effective_to}:{days}:{as_of}"
         is_leader = False
+        reused_recent = False
         evt: Optional[threading.Event] = None
         box: Optional[list[Any]] = None
 
@@ -666,12 +669,21 @@ def get_ohlcv(
             if flight_key in _IN_FLIGHT_HISTORY_EVENTS:
                 evt, box = _IN_FLIGHT_HISTORY_EVENTS[flight_key]
             else:
-                is_leader = True
-                evt = threading.Event()
-                box = [None, None]  # [raw, provider_name]
-                _IN_FLIGHT_HISTORY_EVENTS[flight_key] = (evt, box)
+                recent = _RECENT_FLIGHT_RAW.get(flight_key)
+                if recent is not None and (time.monotonic() - recent[0]) < _RECENT_FLIGHT_TTL_SEC:
+                    raw = recent[1]
+                    provider_name = recent[2] or "broker_coalesced"
+                    reused_recent = True
+                else:
+                    _RECENT_FLIGHT_RAW.pop(flight_key, None)
+                    is_leader = True
+                    evt = threading.Event()
+                    box = [None, None]  # [raw, provider_name]
+                    _IN_FLIGHT_HISTORY_EVENTS[flight_key] = (evt, box)
 
-        if not is_leader and evt is not None and box is not None:
+        if reused_recent:
+            pass
+        elif not is_leader and evt is not None and box is not None:
             # Follower thread: wait for leader to complete fetch without issuing duplicate broker calls
             if evt.wait(timeout=15.0):
                 if box[0] is not None:
@@ -705,10 +717,38 @@ def get_ohlcv(
 
                 # Secondary broker failover (e.g. Flattrade) before falling back to yfinance
                 if not raw and not getattr(broker, "_is_mock", False):
-                    all_connected = get_all_brokers()
+                    _skip_sec_hist = False
+                    try:
+                        from market.fyers_rate_gate import get_thread_rate_deadline
+
+                        _dl = get_thread_rate_deadline()
+                        if _dl is not None and (float(_dl) - time.monotonic()) < 6.0:
+                            _skip_sec_hist = True
+                    except Exception as e_suppressed:
+                        logger.debug(f"[history] Non-fatal exception suppressed: {e_suppressed}")
+
+                    all_connected = {} if _skip_sec_hist else get_all_brokers()
                     for sec_key, sec_broker in all_connected.items():
                         if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
                             continue
+                        if sec_key == "flattrade":
+                            try:
+                                from market.flattrade_rate_gate import get_flattrade_rate_gate
+
+                                rg = get_flattrade_rate_gate()
+                                if (
+                                    getattr(rg, "_cooldown_until", 0.0) > time.time()
+                                    or len(getattr(rg, "_waiters", ())) >= 2
+                                ):
+                                    logger.debug(
+                                        "[market.history] Skipping saturated Flattrade TPSeries failover for %s",
+                                        symbol,
+                                    )
+                                    continue
+                            except Exception as e_suppressed:
+                                logger.debug(
+                                    f"[history] Non-fatal exception suppressed: {e_suppressed}"
+                                )
                         if hasattr(sec_broker, "get_historical_data"):
                             try:
                                 sec_raw = sec_broker.get_historical_data(
@@ -742,9 +782,13 @@ def get_ohlcv(
                 if box is not None and evt is not None:
                     box[0] = raw
                     box[1] = provider_name
-                    evt.set()
                     with _IN_FLIGHT_HISTORY_LOCK:
+                        if raw:
+                            while len(_RECENT_FLIGHT_RAW) >= 64:
+                                _RECENT_FLIGHT_RAW.popitem(last=False)
+                            _RECENT_FLIGHT_RAW[flight_key] = (time.monotonic(), raw, provider_name)
                         _IN_FLIGHT_HISTORY_EVENTS.pop(flight_key, None)
+                    evt.set()
 
     if (
         raw
@@ -1059,11 +1103,21 @@ def inject_live_tick(
             mins_elapsed = (now - last_idx).total_seconds() / 60.0
 
             if mins_elapsed < interval_mins and last_date == now.date():
-                # Still within the active candle: update high, low, close with physical envelope
+                # Still within the active candle: update high, low, close and accumulate delta volume
                 cur_close = float(q.last_price)
                 df.loc[last_idx, "close"] = cur_close
                 df.loc[last_idx, "high"] = max(float(df.loc[last_idx, "high"]), cur_close)
                 df.loc[last_idx, "low"] = min(float(df.loc[last_idx, "low"]), cur_close)
+                if "volume" in df.columns and getattr(q, "volume", None) and float(q.volume) > 0:
+                    today_mask = df.index.date == last_date
+                    prior_today_vol = (
+                        float(df.loc[today_mask, "volume"].iloc[:-1].sum())
+                        if int(today_mask.sum()) > 1
+                        else 0.0
+                    )
+                    bar_vol_est = max(0.0, float(q.volume) - prior_today_vol)
+                    if bar_vol_est > float(df.loc[last_idx, "volume"] or 0.0):
+                        df.loc[last_idx, "volume"] = bar_vol_est
             else:
                 # Interval elapsed: start new bucketed bar
                 bucket_min = (now.minute // interval_mins) * interval_mins

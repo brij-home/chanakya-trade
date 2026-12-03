@@ -37,7 +37,9 @@ StrategyName = Literal[
     "BULL_PUT_SPREAD",
     "BEAR_CALL_SPREAD",
     "IRON_CONDOR",
+    "IRON_FLY",
     "CALENDAR_SPREAD",
+    "RATIO_BACKSPREAD",
 ]
 
 
@@ -51,6 +53,7 @@ class SpreadLeg:
     lot_size: int
     quantity: int  # contracts * lot_size
     dte: int = 7
+    expiry: Optional[str] = None
 
 
 @dataclass
@@ -68,6 +71,8 @@ class DefinedRiskSpread:
     capital_required: float
     sentiment: Literal["BULLISH", "BEARISH", "NEUTRAL", "RANGE_BOUND"]
     thesis: str
+    pricing_provenance: str = "BS_SYNTHETIC_ESTIMATE"
+    quoted_legs_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,13 +96,18 @@ class DefinedRiskSpread:
             "capital_required": round(self.capital_required, 2),
             "sentiment": self.sentiment,
             "thesis": self.thesis,
+            "pricing_provenance": self.pricing_provenance,
+            "quoted_legs_count": self.quoted_legs_count,
             "legs": [
                 {
+                    "symbol": leg.symbol,
                     "option_type": leg.option_type,
                     "strike": leg.strike,
                     "side": leg.side,
                     "premium": round(leg.premium, 2),
                     "quantity": leg.quantity,
+                    "dte": leg.dte,
+                    "expiry": leg.expiry,
                 }
                 for leg in self.legs
             ],
@@ -140,6 +150,64 @@ def _infer_implied_iv(
     return round(0.5 * (lo + hi), 4)
 
 
+def _fetch_chain_safe(symbol: str) -> list[Any]:
+    try:
+        from market.options import get_options_chain
+
+        return list(get_options_chain(symbol) or [])
+    except Exception:
+        return []
+
+
+def _extract_contract_price(contract: Any, side: Optional[str] = None) -> float:
+    ltp = float(getattr(contract, "last_price", 0.0) or 0.0)
+    bid = float(getattr(contract, "best_bid", 0.0) or getattr(contract, "bid", 0.0) or 0.0)
+    ask = float(getattr(contract, "best_ask", 0.0) or getattr(contract, "ask", 0.0) or 0.0)
+    if bid > 0 and ask > bid and ((ask - bid) / max(0.05, ltp or bid)) <= 0.12:
+        if str(side or "").upper() == "BUY":
+            return ask
+        if str(side or "").upper() == "SELL":
+            return bid
+    return ltp
+
+
+def _match_chain_contract(
+    chain: list[Any],
+    strike: float,
+    option_type: str,
+    *,
+    expiry_date: Optional[str] = None,
+    prefer_farther_expiry: bool = False,
+) -> Optional[Any]:
+    opt_u = option_type.upper()
+    matches = [
+        c
+        for c in chain
+        if getattr(c, "option_type", "").upper() == opt_u
+        and abs(float(getattr(c, "strike", 0.0) or 0.0) - float(strike)) < 0.01
+        and float(getattr(c, "last_price", 0.0) or 0.0) > 0
+    ]
+    if not matches:
+        return None
+    if expiry_date:
+        exp_prefix = str(expiry_date)[:10]
+        exact_exp = [c for c in matches if str(getattr(c, "expiry", "") or "")[:10] == exp_prefix]
+        if exact_exp:
+            return exact_exp[0]
+    if prefer_farther_expiry:
+        matches_sorted = sorted(
+            matches,
+            key=lambda c: str(getattr(c, "expiry", "") or "9999-12-31")[:10],
+            reverse=True,
+        )
+        return matches_sorted[0]
+    matches_sorted = sorted(
+        matches,
+        key=lambda c: str(getattr(c, "expiry", "") or "9999-12-31")[:10],
+    )
+    return matches_sorted[0]
+
+
 def _lookup_chain_premium(
     symbol: str,
     strike: float,
@@ -147,30 +215,12 @@ def _lookup_chain_premium(
     expiry_date: Optional[str] = None,
 ) -> Optional[float]:
     """Fetch matching option contract LTP from live broker chain if connected."""
-    try:
-        from market.options import get_options_chain
-
-        chain = get_options_chain(symbol) or []
-        opt_u = option_type.upper()
-        matches = [
-            c
-            for c in chain
-            if getattr(c, "option_type", "").upper() == opt_u
-            and abs(float(getattr(c, "strike", 0.0) or 0.0) - float(strike)) < 0.01
-            and float(getattr(c, "last_price", 0.0) or 0.0) > 0
-        ]
-        if not matches:
-            return None
-        if expiry_date:
-            exp_prefix = str(expiry_date)[:10]
-            exact_exp = [
-                c for c in matches if str(getattr(c, "expiry", "") or "")[:10] == exp_prefix
-            ]
-            if exact_exp:
-                return float(getattr(exact_exp[0], "last_price", 0.0))
-        return float(getattr(matches[0], "last_price", 0.0))
-    except Exception:
+    chain = _fetch_chain_safe(symbol)
+    match = _match_chain_contract(chain, strike, option_type, expiry_date=expiry_date)
+    if match is None:
         return None
+    px = float(getattr(match, "last_price", 0.0) or 0.0)
+    return px if px > 0 else None
 
 
 def _select_debit_spread_short_wing(
@@ -250,6 +300,7 @@ def build_defined_risk_spread(
     expiry_date: Optional[str] = None,
     short_strike: Optional[float] = None,
     short_premium: Optional[float] = None,
+    direction: Optional[str] = None,
 ) -> DefinedRiskSpread:
     """
     Construct a defined-risk hedged options spread with mathematical payout constraints.
@@ -289,19 +340,66 @@ def build_defined_risk_spread(
 
     atm_strike = round(spot / step) * step
 
-    legs = []
-    breakevens = []
+    chain_cache = _fetch_chain_safe(sym)
+
+    def _resolve_leg_quote(
+        strike_val: float,
+        opt_type: Literal["CE", "PE"],
+        side: Literal["BUY", "SELL"],
+        leg_dte: int,
+        *,
+        explicit_prem: Optional[float] = None,
+        leg_expiry: Optional[str] = expiry_date,
+        prefer_farther_expiry: bool = False,
+        fallback_iv: float = iv,
+    ) -> tuple[float, bool, str, Optional[str]]:
+        if explicit_prem is not None and float(explicit_prem) > 0:
+            match = _match_chain_contract(
+                chain_cache,
+                strike_val,
+                opt_type,
+                expiry_date=leg_expiry,
+                prefer_farther_expiry=prefer_farther_expiry,
+            )
+            leg_sym = str(getattr(match, "symbol", "") or sym)
+            resolved_exp = str(getattr(match, "expiry", "") or "")[:10] or (
+                str(leg_expiry)[:10] if leg_expiry else None
+            )
+            return float(explicit_prem), True, leg_sym, resolved_exp
+
+        match = _match_chain_contract(
+            chain_cache,
+            strike_val,
+            opt_type,
+            expiry_date=leg_expiry,
+            prefer_farther_expiry=prefer_farther_expiry,
+        )
+        if match is not None:
+            px = _extract_contract_price(match, side=side)
+            if px > 0:
+                leg_sym = str(getattr(match, "symbol", "") or sym)
+                resolved_exp = str(getattr(match, "expiry", "") or "")[:10] or (
+                    str(leg_expiry)[:10] if leg_expiry else None
+                )
+                return float(px), True, leg_sym, resolved_exp
+
+        bs_val = float(bs_premium(spot, strike_val, max(1, leg_dte), fallback_iv, opt_type))
+        return bs_val, False, sym, (str(leg_expiry)[:10] if leg_expiry else None)
+
+    legs: list[SpreadLeg] = []
+    breakevens: list[float] = []
     sentiment: Literal["BULLISH", "BEARISH", "NEUTRAL", "RANGE_BOUND"] = "NEUTRAL"
     thesis = ""
+    quoted_legs = 0
 
     if strategy == "BULL_CALL_SPREAD":
         sentiment = "BULLISH"
         buy_strike = primary_strike if primary_strike and primary_strike > 0 else atm_strike
-        buy_prem = (
-            float(primary_premium)
-            if primary_premium and primary_premium > 0
-            else bs_premium(spot, buy_strike, dte, iv, "CE")
+        buy_prem, buy_quoted, buy_sym, buy_exp = _resolve_leg_quote(
+            buy_strike, "CE", "BUY", dte, explicit_prem=primary_premium
         )
+        if buy_quoted:
+            quoted_legs += 1
         eff_iv = (
             _infer_implied_iv(spot, buy_strike, dte, buy_prem, "CE", default_iv=iv)
             if primary_premium and primary_premium > 0
@@ -321,9 +419,22 @@ def build_defined_risk_spread(
             short_premium=short_premium,
             expiry_date=expiry_date,
         )
+        sell_match = _match_chain_contract(chain_cache, sell_strike, "CE", expiry_date=expiry_date)
+        sell_sym = str(getattr(sell_match, "symbol", "") or sym)
+        sell_exp = str(getattr(sell_match, "expiry", "") or "")[:10] or (
+            str(expiry_date)[:10] if expiry_date else None
+        )
+        if (short_premium and short_premium > 0) or sell_match is not None:
+            quoted_legs += 1
 
-        legs.append(SpreadLeg(sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte))
+        legs.append(
+            SpreadLeg(buy_sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+        )
+        legs.append(
+            SpreadLeg(
+                sell_sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+            )
+        )
 
         net_debit_per_unit = buy_prem - sell_prem
         net_flow = net_debit_per_unit * total_qty
@@ -334,19 +445,16 @@ def build_defined_risk_spread(
         rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
         breakevens = [buy_strike + net_debit_per_unit]
         capital = max_loss
-        thesis = f"Moderately Bullish: Buy ATM {buy_strike:.0f} CE & Sell OTM {sell_strike:.0f} CE. Caps upside to hedge Theta bleed."
+        thesis = f"Moderately Bullish: Buy {buy_strike:.0f} CE & Sell OTM {sell_strike:.0f} CE. Caps upside to hedge Theta bleed."
 
     elif strategy == "BEAR_PUT_SPREAD":
         sentiment = "BEARISH"
-        # Anchor long leg to alert's actual strike when available (prevents phantom ATM from spot)
         buy_strike = primary_strike if primary_strike and primary_strike > 0 else atm_strike
-
-        # Use real market premium for long leg when provided; chain quote or implied-IV BS estimate for hedge leg
-        buy_prem = (
-            float(primary_premium)
-            if primary_premium and primary_premium > 0
-            else bs_premium(spot, buy_strike, dte, iv, "PE")
+        buy_prem, buy_quoted, buy_sym, buy_exp = _resolve_leg_quote(
+            buy_strike, "PE", "BUY", dte, explicit_prem=primary_premium
         )
+        if buy_quoted:
+            quoted_legs += 1
         eff_iv = (
             _infer_implied_iv(spot, buy_strike, dte, buy_prem, "PE", default_iv=iv)
             if primary_premium and primary_premium > 0
@@ -365,9 +473,22 @@ def build_defined_risk_spread(
             short_premium=short_premium,
             expiry_date=expiry_date,
         )
+        sell_match = _match_chain_contract(chain_cache, sell_strike, "PE", expiry_date=expiry_date)
+        sell_sym = str(getattr(sell_match, "symbol", "") or sym)
+        sell_exp = str(getattr(sell_match, "expiry", "") or "")[:10] or (
+            str(expiry_date)[:10] if expiry_date else None
+        )
+        if (short_premium and short_premium > 0) or sell_match is not None:
+            quoted_legs += 1
 
-        legs.append(SpreadLeg(sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte))
+        legs.append(
+            SpreadLeg(buy_sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+        )
+        legs.append(
+            SpreadLeg(
+                sell_sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+            )
+        )
 
         net_debit_per_unit = buy_prem - sell_prem
         net_flow = net_debit_per_unit * total_qty
@@ -386,25 +507,40 @@ def build_defined_risk_spread(
 
     elif strategy == "BULL_PUT_SPREAD":
         sentiment = "BULLISH"
-        sell_strike = atm_strike - step
-        buy_strike = atm_strike - (3 * step)
+        sell_strike = short_strike if short_strike and short_strike > 0 else atm_strike - step
+        buy_strike = (
+            primary_strike
+            if primary_strike and 0 < primary_strike < sell_strike
+            else sell_strike - (2 * step)
+        )
 
-        sell_prem = bs_premium(spot, sell_strike, dte, iv, "PE")
-        buy_prem = bs_premium(spot, buy_strike, dte, iv, "PE")
+        sell_prem, sell_q, sell_sym, sell_exp = _resolve_leg_quote(
+            sell_strike, "PE", "SELL", dte, explicit_prem=short_premium
+        )
+        buy_prem, buy_q, buy_sym, buy_exp = _resolve_leg_quote(
+            buy_strike, "PE", "BUY", dte, explicit_prem=primary_premium
+        )
+        quoted_legs = int(sell_q) + int(buy_q)
 
-        legs.append(SpreadLeg(sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte))
+        legs.append(
+            SpreadLeg(
+                sell_sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+            )
+        )
+        legs.append(
+            SpreadLeg(buy_sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+        )
 
         net_credit_per_unit = sell_prem - buy_prem
-        net_flow = -(net_credit_per_unit * total_qty)  # negative indicates credit received
+        net_flow = -(net_credit_per_unit * total_qty)
         strike_width = sell_strike - buy_strike
 
         max_profit = max(0.0, net_credit_per_unit * total_qty)
-        max_loss = max(0.0, (strike_width - net_credit_per_unit) * total_qty)
+        max_loss = max(0.0, (strike_width - max(0.0, net_credit_per_unit)) * total_qty)
         rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
         breakevens = [sell_strike - net_credit_per_unit]
         capital = max_loss
-        thesis = f"Mildly Bullish Credit Spread: Sell OTM {sell_strike:.0f} PE & Buy hedge {buy_strike:.0f} PE to harvest Theta decay."
+        thesis = f"Bullish Credit Spread: Sell {sell_strike:.0f} PE & Buy hedge {buy_strike:.0f} PE to harvest Theta/VRP."
 
     elif strategy == "IRON_CONDOR":
         sentiment = "RANGE_BOUND"
@@ -413,48 +549,235 @@ def build_defined_risk_spread(
         call_sell = atm_strike + (2 * step)
         call_buy = atm_strike + (4 * step)
 
-        p_sell_prem = bs_premium(spot, put_sell, dte, iv, "PE")
-        p_buy_prem = bs_premium(spot, put_buy, dte, iv, "PE")
-        c_sell_prem = bs_premium(spot, call_sell, dte, iv, "CE")
-        c_buy_prem = bs_premium(spot, call_buy, dte, iv, "CE")
+        p_sell_prem, ps_q, ps_sym, ps_exp = _resolve_leg_quote(put_sell, "PE", "SELL", dte)
+        p_buy_prem, pb_q, pb_sym, pb_exp = _resolve_leg_quote(put_buy, "PE", "BUY", dte)
+        c_sell_prem, cs_q, cs_sym, cs_exp = _resolve_leg_quote(call_sell, "CE", "SELL", dte)
+        c_buy_prem, cb_q, cb_sym, cb_exp = _resolve_leg_quote(call_buy, "CE", "BUY", dte)
+        quoted_legs = int(ps_q) + int(pb_q) + int(cs_q) + int(cb_q)
 
-        legs.append(SpreadLeg(sym, "PE", put_sell, "SELL", p_sell_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "PE", put_buy, "BUY", p_buy_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "CE", call_sell, "SELL", c_sell_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "CE", call_buy, "BUY", c_buy_prem, lots, total_qty, dte))
+        legs.append(
+            SpreadLeg(ps_sym, "PE", put_sell, "SELL", p_sell_prem, lots, total_qty, dte, ps_exp)
+        )
+        legs.append(
+            SpreadLeg(pb_sym, "PE", put_buy, "BUY", p_buy_prem, lots, total_qty, dte, pb_exp)
+        )
+        legs.append(
+            SpreadLeg(cs_sym, "CE", call_sell, "SELL", c_sell_prem, lots, total_qty, dte, cs_exp)
+        )
+        legs.append(
+            SpreadLeg(cb_sym, "CE", call_buy, "BUY", c_buy_prem, lots, total_qty, dte, cb_exp)
+        )
 
         net_credit_per_unit = (p_sell_prem - p_buy_prem) + (c_sell_prem - c_buy_prem)
         net_flow = -(net_credit_per_unit * total_qty)
         wing_width = 2 * step
 
         max_profit = max(0.0, net_credit_per_unit * total_qty)
-        max_loss = max(0.0, (wing_width - net_credit_per_unit) * total_qty)
+        max_loss = max(0.0, (wing_width - max(0.0, net_credit_per_unit)) * total_qty)
         rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
         breakevens = [put_sell - net_credit_per_unit, call_sell + net_credit_per_unit]
         capital = max_loss
-        thesis = f"Range-Bound Non-Directional: Neutral income between {put_sell:.0f} and {call_sell:.0f} with defined safety wings."
+        thesis = f"Range-Bound Non-Directional: Iron Condor {put_buy:.0f}/{put_sell:.0f}P - {call_sell:.0f}/{call_buy:.0f}C with defined safety wings."
 
-    else:  # BEAR_CALL_SPREAD or fallback
+    elif strategy == "IRON_FLY":
+        sentiment = "RANGE_BOUND"
+        put_buy = atm_strike - (2 * step)
+        call_buy = atm_strike + (2 * step)
+
+        p_sell_prem, ps_q, ps_sym, ps_exp = _resolve_leg_quote(atm_strike, "PE", "SELL", dte)
+        c_sell_prem, cs_q, cs_sym, cs_exp = _resolve_leg_quote(atm_strike, "CE", "SELL", dte)
+        p_buy_prem, pb_q, pb_sym, pb_exp = _resolve_leg_quote(put_buy, "PE", "BUY", dte)
+        c_buy_prem, cb_q, cb_sym, cb_exp = _resolve_leg_quote(call_buy, "CE", "BUY", dte)
+        quoted_legs = int(ps_q) + int(cs_q) + int(pb_q) + int(cb_q)
+
+        legs.append(
+            SpreadLeg(ps_sym, "PE", atm_strike, "SELL", p_sell_prem, lots, total_qty, dte, ps_exp)
+        )
+        legs.append(
+            SpreadLeg(cs_sym, "CE", atm_strike, "SELL", c_sell_prem, lots, total_qty, dte, cs_exp)
+        )
+        legs.append(
+            SpreadLeg(pb_sym, "PE", put_buy, "BUY", p_buy_prem, lots, total_qty, dte, pb_exp)
+        )
+        legs.append(
+            SpreadLeg(cb_sym, "CE", call_buy, "BUY", c_buy_prem, lots, total_qty, dte, cb_exp)
+        )
+
+        net_credit_per_unit = (p_sell_prem + c_sell_prem) - (p_buy_prem + c_buy_prem)
+        net_flow = -(net_credit_per_unit * total_qty)
+        wing_width = 2 * step
+
+        max_profit = max(0.0, net_credit_per_unit * total_qty)
+        max_loss = max(0.0, (wing_width - max(0.0, net_credit_per_unit)) * total_qty)
+        rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
+        breakevens = [atm_strike - net_credit_per_unit, atm_strike + net_credit_per_unit]
+        capital = max_loss
+        thesis = f"Pinned GEX / High-VRP Iron Fly: Short {atm_strike:.0f} Straddle hedged at {put_buy:.0f}P / {call_buy:.0f}C."
+
+    elif strategy == "CALENDAR_SPREAD":
+        dir_hint = str(direction or "").upper().strip()
+        is_bear_hint = dir_hint in ("BEARISH", "SHORT", "SELL", "PE", "PUT")
+        sentiment = "NEUTRAL"
+        anchor_strike = primary_strike if primary_strike and primary_strike > 0 else atm_strike
+        opt_t: Literal["CE", "PE"] = (
+            "PE" if (is_bear_hint or (primary_strike and primary_strike < spot)) else "CE"
+        )
+        far_dte = max(dte + 7, 14)
+
+        near_prem, near_q, near_sym, near_exp = _resolve_leg_quote(
+            anchor_strike,
+            opt_t,
+            "SELL",
+            max(1, dte),
+            explicit_prem=short_premium,
+            prefer_farther_expiry=False,
+        )
+        far_prem, far_q, far_sym, far_exp = _resolve_leg_quote(
+            anchor_strike,
+            opt_t,
+            "BUY",
+            far_dte,
+            explicit_prem=primary_premium,
+            leg_expiry=None,
+            prefer_farther_expiry=True,
+        )
+        if far_prem <= near_prem:
+            far_prem = float(bs_premium(spot, anchor_strike, far_dte, max(iv, 0.14), opt_t))
+            far_q = False
+        quoted_legs = int(near_q) + int(far_q)
+
+        legs.append(
+            SpreadLeg(
+                far_sym, opt_t, anchor_strike, "BUY", far_prem, lots, total_qty, far_dte, far_exp
+            )
+        )
+        legs.append(
+            SpreadLeg(
+                near_sym,
+                opt_t,
+                anchor_strike,
+                "SELL",
+                near_prem,
+                lots,
+                total_qty,
+                max(1, dte),
+                near_exp,
+            )
+        )
+
+        net_debit_per_unit = max(0.05, far_prem - near_prem)
+        net_flow = net_debit_per_unit * total_qty
+        max_loss = net_flow
+        # Conservative calendar payoff target around pinned near-expiry (~0.9x net debit)
+        max_profit = round(max_loss * 0.90, 2)
+        rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
+        breakevens = [anchor_strike - step, anchor_strike + step]
+        capital = max_loss
+        thesis = (
+            f"Term-Structure Calendar ({opt_t}): Sell near-expiry {anchor_strike:.0f} & Buy {far_dte}DTE {anchor_strike:.0f}; "
+            "exit/roll before 0DTE per SEBI calendar margin rules."
+        )
+
+    elif strategy == "RATIO_BACKSPREAD":
+        dir_hint = str(direction or "").upper().strip()
+        is_put_back = dir_hint in ("BEARISH", "SHORT", "SELL", "PE", "PUT") or bool(
+            primary_strike and primary_strike < spot
+        )
+        opt_t_rb: Literal["CE", "PE"] = "PE" if is_put_back else "CE"
+        sentiment = "BEARISH" if is_put_back else "BULLISH"
+        short_s = short_strike if short_strike and short_strike > 0 else atm_strike
+        long_s = (
+            primary_strike
+            if primary_strike
+            and (
+                (not is_put_back and primary_strike > short_s)
+                or (is_put_back and 0 < primary_strike < short_s)
+            )
+            else (short_s - (2 * step) if is_put_back else short_s + (2 * step))
+        )
+        s_prem, s_q, s_sym, s_exp = _resolve_leg_quote(
+            short_s, opt_t_rb, "SELL", dte, explicit_prem=short_premium
+        )
+        l_prem, l_q, l_sym, l_exp = _resolve_leg_quote(
+            long_s, opt_t_rb, "BUY", dte, explicit_prem=primary_premium
+        )
+        quoted_legs = int(s_q) + int(l_q)
+
+        legs.append(
+            SpreadLeg(l_sym, opt_t_rb, long_s, "BUY", l_prem, lots, total_qty * 2, dte, l_exp)
+        )
+        legs.append(
+            SpreadLeg(s_sym, opt_t_rb, short_s, "SELL", s_prem, lots, total_qty, dte, s_exp)
+        )
+
+        # 2 longs minus 1 short per unit lot
+        net_debit_per_unit = (2.0 * l_prem) - s_prem
+        net_flow = net_debit_per_unit * total_qty
+        width = abs(long_s - short_s)
+        max_loss = max(0.0, (width + max(0.0, net_debit_per_unit)) * total_qty)
+        if net_debit_per_unit < 0:
+            max_loss = max(0.0, (width - abs(net_debit_per_unit)) * total_qty)
+        # Convex tail payoff on 2.5x expansion beyond long strike
+        projected_tail = (1.5 * width - max(0.0, net_debit_per_unit)) * total_qty
+        max_profit = max(0.0, projected_tail)
+        rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
+        if is_put_back:
+            breakevens = [round(long_s - max(0.0, width + net_debit_per_unit), 2)]
+        else:
+            breakevens = [round(long_s + max(0.0, width + net_debit_per_unit), 2)]
+        capital = max(max_loss, step * total_qty)
+        thesis = (
+            f"1x2 {opt_t_rb} Ratio Backspread: Sell 1x {short_s:.0f} {opt_t_rb}, Buy 2x {long_s:.0f} {opt_t_rb} "
+            "for low-IV/event convex breakout acceleration."
+        )
+
+    else:  # BEAR_CALL_SPREAD
         sentiment = "BEARISH"
-        sell_strike = atm_strike + step
-        buy_strike = atm_strike + (3 * step)
+        sell_strike = short_strike if short_strike and short_strike > 0 else atm_strike + step
+        buy_strike = (
+            primary_strike
+            if primary_strike and primary_strike > sell_strike
+            else sell_strike + (2 * step)
+        )
 
-        sell_prem = bs_premium(spot, sell_strike, dte, iv, "CE")
-        buy_prem = bs_premium(spot, buy_strike, dte, iv, "CE")
+        sell_prem, sell_q, sell_sym, sell_exp = _resolve_leg_quote(
+            sell_strike, "CE", "SELL", dte, explicit_prem=short_premium
+        )
+        buy_prem, buy_q, buy_sym, buy_exp = _resolve_leg_quote(
+            buy_strike, "CE", "BUY", dte, explicit_prem=primary_premium
+        )
+        quoted_legs = int(sell_q) + int(buy_q)
 
-        legs.append(SpreadLeg(sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte))
-        legs.append(SpreadLeg(sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte))
+        legs.append(
+            SpreadLeg(
+                sell_sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+            )
+        )
+        legs.append(
+            SpreadLeg(buy_sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+        )
 
         net_credit_per_unit = sell_prem - buy_prem
         net_flow = -(net_credit_per_unit * total_qty)
         strike_width = buy_strike - sell_strike
 
         max_profit = max(0.0, net_credit_per_unit * total_qty)
-        max_loss = max(0.0, (strike_width - net_credit_per_unit) * total_qty)
+        max_loss = max(0.0, (strike_width - max(0.0, net_credit_per_unit)) * total_qty)
         rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
         breakevens = [sell_strike + net_credit_per_unit]
         capital = max_loss
-        thesis = f"Mildly Bearish Credit Spread: Sell OTM {sell_strike:.0f} CE & Buy hedge {buy_strike:.0f} CE."
+        thesis = f"Bearish Credit Spread: Sell {sell_strike:.0f} CE & Buy hedge {buy_strike:.0f} CE to harvest Theta/VRP."
+
+    if legs:
+        if quoted_legs >= len(legs):
+            prov_label = "LIVE_CHAIN"
+        elif quoted_legs > 0:
+            prov_label = "MIXED_CHAIN_AND_BS"
+        else:
+            prov_label = "BS_SYNTHETIC_ESTIMATE"
+    else:
+        quoted_legs = 0
+        prov_label = "BS_SYNTHETIC_ESTIMATE"
 
     return DefinedRiskSpread(
         strategy_name=strategy,
@@ -470,6 +793,8 @@ def build_defined_risk_spread(
         capital_required=capital,
         sentiment=sentiment,
         thesis=thesis,
+        pricing_provenance=prov_label,
+        quoted_legs_count=quoted_legs,
     )
 
 
@@ -477,6 +802,7 @@ def recommend_defined_risk_spreads(
     underlying: str,
     spot_price: Optional[float] = None,
     sentiment_hint: Optional[str] = None,
+    include_advanced: bool = False,
 ) -> list[DefinedRiskSpread]:
     """
     Generate all viable defined-risk options spreads for an underlying and rank them.
@@ -487,7 +813,8 @@ def recommend_defined_risk_spreads(
         try:
             from market.quotes import get_quote
 
-            inst = f"NSE:{sym}" if ":" not in sym else sym
+            exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
+            inst = f"{exch}:{sym}" if ":" not in sym else sym
             q = get_quote([inst])
             if q and inst in q:
                 spot = q[inst].last_price
@@ -496,7 +823,7 @@ def recommend_defined_risk_spreads(
                 f"[engine.defined_risk_spreads] Non-fatal exception suppressed: {e_suppressed}"
             )
     if not spot or spot <= 0:
-        spot = 24500.0 if "NIFTY" in sym else 1500.0
+        return []
 
     strategies: list[StrategyName] = [
         "BULL_CALL_SPREAD",
@@ -505,6 +832,8 @@ def recommend_defined_risk_spreads(
         "BEAR_CALL_SPREAD",
         "IRON_CONDOR",
     ]
+    if include_advanced:
+        strategies.extend(["IRON_FLY", "CALENDAR_SPREAD", "RATIO_BACKSPREAD"])
 
     spreads = [build_defined_risk_spread(sym, spot, strat) for strat in strategies]
 

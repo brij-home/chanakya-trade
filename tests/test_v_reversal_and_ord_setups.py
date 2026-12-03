@@ -141,10 +141,10 @@ def test_v_reversal_breadth_escape_allows_call_setup():
 
 def test_intraday_capitulation_reversal_detection():
     """Verify that an oversold dip below VWAP with 5m CHoCH structure detects INTRADAY_CAPITULATION_REVERSAL."""
-    spot = 53980.0
+    spot = 53955.0
     day_low = 53780.0  # -0.7% below VWAP
     day_high = 54400.0
-    vwap = 54180.0  # Spot is still below VWAP, but has bounced +0.37% from low
+    vwap = 54180.0  # Spot is still below VWAP, and bounce +0.325% stays within uniform 0.35% cap
 
     # Build 5m bars where last bar prints CHoCH higher close
     timestamps = pd.date_range("2026-09-29 09:15:00", periods=10, freq="5min")
@@ -170,9 +170,9 @@ def test_intraday_capitulation_reversal_detection():
         {"open": 53880.0, "high": 53940.0, "low": 53860.0, "close": 53930.0, "volume": 20000},
         {
             "open": 53930.0,
-            "high": 53990.0,
+            "high": 53965.0,
             "low": 53910.0,
-            "close": 53980.0,
+            "close": 53955.0,
             "volume": 24000,
         },  # CHoCH bar
     ]
@@ -181,6 +181,9 @@ def test_intraday_capitulation_reversal_detection():
     chain = [
         MockOptionContract(
             "BANKNIFTY26OCT54000CE", 54000.0, "CE", 130.0, volume=35000, oi=18000, pchange=15.0
+        ),
+        MockOptionContract(
+            "BANKNIFTY26OCT54400CE", 54400.0, "CE", 45.0, volume=18000, oi=22000, pchange=8.0
         ),
         MockOptionContract(
             "BANKNIFTY26OCT54000PE", 54000.0, "PE", 140.0, volume=28000, oi=20000, oi_change=-1500
@@ -521,6 +524,9 @@ def test_intraday_capitulation_top_pe_setup():
         MockOptionContract(
             "NIFTY26OCT22700PE", 22700.0, "PE", 60.0, volume=35000, oi=20000, pchange=15.0
         ),
+        MockOptionContract(
+            "NIFTY26OCT22550PE", 22550.0, "PE", 20.0, volume=18000, oi=25000, pchange=8.0
+        ),
     ]
 
     alerts = detect_index_put_setup(
@@ -551,6 +557,9 @@ def test_day_low_demand_bounce_ce_setup():
     chain = [
         MockOptionContract(
             "NIFTY26OCT22600CE", 22600.0, "CE", 75.0, volume=35000, oi=20000, pchange=12.0
+        ),
+        MockOptionContract(
+            "NIFTY26OCT22750CE", 22750.0, "CE", 25.0, volume=18000, oi=25000, pchange=6.0
         ),
     ]
 
@@ -669,6 +678,9 @@ def test_failed_day_high_breakout_bull_trap_pe_setup():
         MockOptionContract(
             "NIFTY26OCT22700PE", 22700.0, "PE", 58.0, volume=35000, oi=18000, pchange=18.0
         ),
+        MockOptionContract(
+            "NIFTY26OCT22550PE", 22550.0, "PE", 20.0, volume=18000, oi=24000, pchange=8.0
+        ),
     ]
 
     alerts = detect_index_put_setup(
@@ -722,7 +734,7 @@ def test_distribution_top_at_session_high_fires():
             "SENSEX30SEP73200PE", 73200.0, "PE", 1380.0, volume=15000, oi=45000, pchange=22.0
         ),
         MockOptionContract(
-            "SENSEX30SEP73100PE", 73100.0, "PE", 1260.0, volume=9000, oi=30000, pchange=15.0
+            "SENSEX30SEP72700PE", 72700.0, "PE", 1050.0, volume=12000, oi=38000, pchange=12.0
         ),
     ]
 
@@ -1018,6 +1030,9 @@ def test_distribution_top_enhanced_by_roc_deceleration():
     chain = [
         MockOptionContract(
             "SENSEX30SEP73200PE", 73200.0, "PE", 1380.0, volume=15000, oi=45000, pchange=22.0
+        ),
+        MockOptionContract(
+            "SENSEX30SEP72700PE", 72700.0, "PE", 1050.0, volume=12000, oi=38000, pchange=12.0
         ),
     ]
 

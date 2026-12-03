@@ -128,21 +128,29 @@ _ACTIVE_FNO_SYMBOLS_LOCK = threading.Lock()
 
 
 def _get_active_fno_stock_symbols() -> list[str]:
-    """Retrieve active near-month contracts for core F&O stocks with real derivative depth."""
+    """Retrieve active near-month contracts prioritizing live Fyers Screener v3 F&O leaders."""
     global _ACTIVE_FNO_SYMBOLS_CACHE
     now = time.time()
     with _ACTIVE_FNO_SYMBOLS_LOCK:
         ts, cached = _ACTIVE_FNO_SYMBOLS_CACHE
-        if cached and (now - ts) < 3600.0:
+        if cached and (now - ts) < 180.0:
             return list(cached)
+
+    ordered_equities = list(TOP_FNO_STOCKS)
+    try:
+        from market.fyers_screener_funnel import merge_screener_priority
+
+        ordered_equities = merge_screener_priority(ordered_equities, top_screener_n=35)
+    except Exception as e_scr:
+        logger.debug(f"[universe_depth_radar] Screener priority skipped: {e_scr}")
 
     try:
         from market.fyers_tbt_manager import resolve_stock_future
 
-        res = [resolve_stock_future(s) or f"NSE:{s}-EQ" for s in TOP_FNO_STOCKS]
+        res = [resolve_stock_future(s) or f"NSE:{s}-EQ" for s in ordered_equities]
     except Exception as e:
         logger.debug(f"[universe_depth_radar] Stock future resolution error: {e}")
-        res = [f"NSE:{s}-EQ" for s in TOP_FNO_STOCKS]
+        res = [f"NSE:{s}-EQ" for s in ordered_equities]
 
     with _ACTIVE_FNO_SYMBOLS_LOCK:
         _ACTIVE_FNO_SYMBOLS_CACHE = (now, res)
@@ -220,8 +228,8 @@ def _build_l2_decision_intel(
             }
 
         # L3 Ask Spoof / Bear Trap Override:
-        # A resting sell wall fled as price approached. The L2 "Sell Wall" is an illusion.
-        if fleeing_ask:
+        # Only honor when NOT contradicted by negative L2 AND L3 depth
+        if fleeing_ask and not (obi <= -0.25 and obi_50 <= -0.25):
             f_p = wall_price or (tbt_depth.get("recent_fleeing_event") or {}).get("price")
             p_txt = f" near ₹{float(f_p):,.2f}" if f_p else ""
             return {
@@ -257,6 +265,24 @@ def _build_l2_decision_intel(
                 ),
             }
 
+        # L3 Net Accumulation Override:
+        # Symmetric check: if L3 50-depth OBI is heavily positive (>= +0.30), a local 5-depth ask wall is squeeze fuel.
+        if has_resting_wall and wall_side == "ASK" and obi_50 >= 0.30:
+            return {
+                "bias": "BULLISH",
+                "badge": "⚠️ FRAGILE ASK WALL / SQUEEZE",
+                "tag": f"WALL ASK ({wall_ratio}x) + L3 NET BUY",
+                "headline": f"Overhead Sell Wall @ ₹{wall_price:,.2f} under Heavy Demand (OBI-50: {obi_50:+.2f})",
+                "meaning": (
+                    f"Substantial offers clustered at ₹{wall_price:,.2f}, BUT broad 50-level book is overwhelmingly "
+                    f"dominated by buyers (OBI-50: {obi_50:+.2f}). High probability of wall sweep / short squeeze."
+                ),
+                "decision": (
+                    "DO NOT SHORT: Overhead supply is likely passive absorption fuel against strong buyer flow. "
+                    "Watch for breakout above this level."
+                ),
+            }
+
     # 1. Wall presence with OBI Consistency Check
     if has_resting_wall and wall_price:
         if wall_side == "BID":
@@ -276,6 +302,9 @@ def _build_l2_decision_intel(
                         "If price breaches this floor, expect rapid downward cascade."
                     ),
                 }
+            _obi_dir_lbl = (
+                "positive" if obi > 0.01 else ("slightly negative" if obi < -0.01 else "balanced")
+            )
             return {
                 "bias": "BULLISH",
                 "badge": "🛡️ BULLISH DEMAND FLOOR",
@@ -283,7 +312,7 @@ def _build_l2_decision_intel(
                 "headline": f"Resting Buy Floor @ ₹{wall_price:,.2f} ({wall_ratio}x depth)",
                 "meaning": (
                     f"Substantial institutional limit bids clustered at ₹{wall_price:,.2f} absorbing sell volume. "
-                    f"OBI is positive at {obi * 100:+.1f}%."
+                    f"OBI is {_obi_dir_lbl} at {obi * 100:+.1f}%."
                 ),
                 "decision": (
                     f"FAVOR CALLS / LONGS: Dips toward ₹{wall_price:,.2f} are high-probability bounce zones. "
@@ -307,6 +336,9 @@ def _build_l2_decision_intel(
                         "Wait for genuine ceiling or trade the breakout."
                     ),
                 }
+            _ask_obi_lbl = (
+                "negative" if obi < -0.01 else ("slightly positive" if obi > 0.01 else "balanced")
+            )
             return {
                 "bias": "BEARISH",
                 "badge": "🏰 BEARISH SUPPLY CEILING",
@@ -314,7 +346,7 @@ def _build_l2_decision_intel(
                 "headline": f"Resting Sell Wall @ ₹{wall_price:,.2f} ({wall_ratio}x depth)",
                 "meaning": (
                     f"Heavy institutional limit sell orders clustered at ₹{wall_price:,.2f} capping upside. "
-                    f"OBI skew is negative at {obi * 100:+.1f}%."
+                    f"OBI skew is {_ask_obi_lbl} at {obi * 100:+.1f}%."
                 ),
                 "decision": (
                     f"FAVOR PUTS / SHORTS: Take profit on longs. Do not chase breakouts directly into ₹{wall_price:,.2f} "
@@ -611,11 +643,23 @@ def get_universe_depth_radar(
                             f"[universe_depth_radar] REST depth warming notice for {sym}: {e_warm}"
                         )
 
-            ltp = float(snap.ltp or 0.0)
+            bids = snap.bids or []
+            asks = snap.asks or []
+            ltp = round(float(snap.ltp or 0.0), 2)
             spread = float(snap.spread or 0.0)
-            spread_bps = round((spread / ltp * 10000), 1) if ltp > 0 else 0.0
+            has_two_sided_book = bool(
+                bids
+                and asks
+                and float(bids[0].get("price", 0.0)) > 0
+                and float(asks[0].get("price", 0.0)) > 0
+            )
+            spread_bps = (
+                round((spread / ltp * 10000), 1) if (ltp > 0 and has_two_sided_book) else None
+            )
             spread_status = (
-                "TIGHT" if spread_bps <= 2.0 else "MODERATE" if spread_bps <= 5.0 else "WIDE"
+                "UNAVAILABLE"
+                if spread_bps is None
+                else ("TIGHT" if spread_bps <= 2.0 else "MODERATE" if spread_bps <= 5.0 else "WIDE")
             )
 
             tot_bid_qty = int(snap.total_bid_qty or 0)
@@ -628,8 +672,6 @@ def get_universe_depth_radar(
             obi_pct = round(obi * 100.0, 1)
 
             # Micro price skew
-            bids = snap.bids or []
-            asks = snap.asks or []
             best_bid_p = (
                 float(bids[0].get("price", 0.0))
                 if bids
@@ -665,13 +707,15 @@ def get_universe_depth_radar(
             iceberg_side = getattr(snap, "iceberg_side", None)
             iceberg_price = getattr(snap, "iceberg_price", None)
 
-            # Query Level-3 TBT order flow status to eliminate wall contradictions
+            # Query Level-3 TBT order flow status only if fresh (ignore stale 120s+ TBT cache)
             tbt_depth = None
             try:
-                from market.fyers_tbt_manager import FyersTbtManager
+                from market.fyers_tbt_manager import FyersTbtManager, is_fresh_tbt_depth
 
                 tbt_mgr = FyersTbtManager()
-                tbt_depth = tbt_mgr.get_50_depth(sym)
+                cand_tbt = tbt_mgr.get_50_depth(sym)
+                if cand_tbt and is_fresh_tbt_depth(cand_tbt):
+                    tbt_depth = cand_tbt
             except Exception as e_tbt_lookup:
                 logger.debug(f"[universe_depth_radar] TBT lookup notice for {sym}: {e_tbt_lookup}")
 
@@ -680,7 +724,7 @@ def get_universe_depth_radar(
                 symbol=sym,
                 ltp=ltp,
                 obi=obi,
-                spread_bps=spread_bps,
+                spread_bps=float(spread_bps or 0.0),
                 micro_skew_bps=micro_skew_bps,
                 has_resting_wall=has_wall,
                 wall_side=wall_side,

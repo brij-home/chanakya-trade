@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from engine.observability import get_registry
-from market.data_events import MarketDataEvent
+from market.data_events import MarketDataEvent, parse_timestamp
 
 
 def _timestamp_from_epoch(value: Any) -> Optional[str]:
@@ -217,7 +217,12 @@ class MarketDataStreamRegistry:
     def status(self, provider: str) -> StreamStatus:
         with self._lock:
             matching = [event for event in self._latest.values() if event.provider == provider]
-            last_event = max(matching, key=lambda event: event.received_at, default=None)
+            epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+            last_event = max(
+                matching,
+                key=lambda event: parse_timestamp(event.received_at) or epoch_min,
+                default=None,
+            )
             dropped = self._dropped_events
         return StreamStatus(
             provider=provider,

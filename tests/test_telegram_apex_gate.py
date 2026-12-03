@@ -249,6 +249,8 @@ def test_midcpnifty_0dte_dynamic_floor():
         confidence=92,
         is_thrust=True,
     )
+    # Viable >2R option target under post-Nov-2026 statutory charges so ₹2.50 0DTE floor is tested
+    alert.target_level = round(alert.ltp * 2.2, 1)
     passed, reason = engine._eval_telegram_apex_gate(alert, in_market=True)
     assert passed, f"Expected MIDCPNIFTY 0DTE setup to pass, but got: {reason}"
 

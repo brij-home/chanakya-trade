@@ -159,11 +159,14 @@ class AlertScrutinyAuditor:
         is_test_runner = (
             os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
         )
-        if not is_test_runner and (
-            getattr(alert, "environment", "") in ("TEST", "SIMULATION")
-            or not getattr(alert, "is_live", True)
-            or getattr(alert, "alert_id", "").startswith("sim-")
-        ):
+        env_u = str(getattr(alert, "environment", "") or "").upper()
+        aid_s = str(getattr(alert, "alert_id", "") or "")
+        is_explicit_mock = (
+            env_u in ("TEST", "SIMULATION")
+            or aid_s.startswith(("test-", "sim-"))
+            or (env_u != "PAPER" and not getattr(alert, "is_live", True))
+        )
+        if not is_test_runner and is_explicit_mock:
             flags["level_coherence"] = True
             flags["rr_valid"] = True
             flags["risk_within_bounds"] = True
@@ -209,8 +212,9 @@ class AlertScrutinyAuditor:
                 if cb_mult < 1.0:
                     flags["circuit_breaker_probation"] = True
             except Exception as e_cb:
-                logger.debug(f"[AlertScrutiny] Detector circuit breaker check bypassed: {e_cb}")
-                flags["circuit_breaker_valid"] = True
+                logger.warning(f"[AlertScrutiny] Detector circuit breaker failed closed: {e_cb}")
+                flags["circuit_breaker_valid"] = False
+                return False, f"Detector Circuit Breaker unavailable: {e_cb}", flags
 
         # 1. Non-zero price check
         if ltp <= 0 or sl <= 0 or t1 <= 0:
@@ -561,8 +565,22 @@ class AlertScrutinyAuditor:
                         f"Sub-Noise Spot Trap: {target_sym} structural spot SL distance ({spot_risk:.1f} pts) < minimum dynamic volatility floor ({dynamic_spot_floor:.1f} pts). Stop is inside candle noise.",
                         flags,
                     )
+        _is_neutral_spread = bool(
+            direction in ("NEUTRAL", "IRON_CONDOR")
+            or getattr(alert, "derivative_type", "") == "SPREAD"
+            or atype
+            in (
+                "DEFINED_RISK_NEUTRAL",
+                "IRON_CONDOR",
+                "CREDIT_SPREAD",
+                "CREDIT_VERTICAL_SPREAD",
+            )
+            or "IRON_CONDOR"
+            in str((metrics or {}).get("strategy", "") if isinstance(metrics, dict) else "").upper()
+        )
         if (
             not is_option_premium_levels
+            and not _is_neutral_spread
             and clean_sym not in COMMODITY_MIN_SL_FLOORS
             and clean_sym not in INDEX_MIN_SL_FLOORS
         ):
@@ -636,12 +654,16 @@ class AlertScrutinyAuditor:
             elif is_index_sym:
                 idx_name = underlying_idx or clean_sym
                 min_idx_opt_floor = (
-                    45.0 if "SENSEX" in idx_name else (35.0 if "BANKNIFTY" in idx_name else 15.0)
+                    35.0 if "SENSEX" in idx_name else (25.0 if "BANKNIFTY" in idx_name else 12.0)
                 )
                 if entry_anchor >= 80.0:
                     opt_min_floor = max(opt_min_floor, min_idx_opt_floor)
 
-            is_scalp = atype == "INDEX_MICRO_SCALP" or getattr(alert, "time_horizon", "") == "SCALP"
+            is_scalp = (
+                atype in ("INDEX_MICRO_SCALP", "FNO_STOCK_MICRO_SCALP")
+                or getattr(alert, "time_horizon", "") == "SCALP"
+                or bool((metrics or {}).get("pullback_staged"))
+            )
             if is_scalp:
                 idx_name = underlying_idx or clean_sym
                 scalp_floor = (
@@ -1091,8 +1113,22 @@ class AlertScrutinyAuditor:
         target_eval_sym = None
         target_eval_spot = ltp
 
+        _is_neutral_spread = bool(
+            direction in ("NEUTRAL", "IRON_CONDOR")
+            or getattr(alert, "derivative_type", "") == "SPREAD"
+            or atype
+            in (
+                "DEFINED_RISK_NEUTRAL",
+                "IRON_CONDOR",
+                "CREDIT_SPREAD",
+                "CREDIT_VERTICAL_SPREAD",
+            )
+            or "IRON_CONDOR"
+            in str((metrics or {}).get("strategy", "") if isinstance(metrics, dict) else "").upper()
+        )
         if (
             not is_option_premium_levels
+            and not _is_neutral_spread
             and clean_sym not in COMMODITY_MIN_SL_FLOORS
             and clean_sym not in INDEX_MIN_SL_FLOORS
         ):
@@ -1334,10 +1370,32 @@ class AlertScrutinyAuditor:
                 req_rr = min(active_min_rr, 1.3)
         if (
             getattr(alert, "derivative_type", "") == "SPREAD"
-            or atype == "DEFINED_RISK_NEUTRAL"
+            or atype
+            in ("DEFINED_RISK_NEUTRAL", "IRON_CONDOR", "CREDIT_SPREAD", "CREDIT_VERTICAL_SPREAD")
             or "SPREAD" in str(getattr(alert, "alert_type", ""))
+            or direction in ("NEUTRAL", "IRON_CONDOR")
         ):
-            req_rr = min(req_rr, 1.3)
+            _strat_u = str((metrics_d or {}).get("strategy") or "").upper()
+            _spread_nc = float(
+                (metrics_d or {}).get("net_cashflow_rupees")
+                or ((metrics_d or {}).get("hedged_spread") or {}).get("net_cashflow")
+                or 0.0
+            )
+            is_credit_like = bool(
+                direction in ("NEUTRAL", "IRON_CONDOR")
+                or atype
+                in (
+                    "DEFINED_RISK_NEUTRAL",
+                    "IRON_CONDOR",
+                    "IRON_FLY",
+                    "CREDIT_SPREAD",
+                    "CREDIT_VERTICAL_SPREAD",
+                )
+                or _strat_u in ("BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CONDOR", "IRON_FLY")
+                or float((metrics_d or {}).get("net_credit", 0.0) or 0.0) > 0.0
+                or _spread_nc < 0.0
+            )
+            req_rr = 0.25 if is_credit_like else min(req_rr, 1.3)
 
         # Extreme Tail Risk Gate: If VIX > 25.0, naked option buying carries extreme IV crush hazard
         if vix_val and vix_val > 25.0 and is_option_premium_levels:
@@ -1946,7 +2004,8 @@ class AlertScrutinyAuditor:
                 try:
                     b_f, a_f = float(bid_val), float(ask_val)
                     if a_f > 0 and b_f >= 0:
-                        spread_pct = round(((a_f - b_f) / a_f) * 100.0, 2)
+                        mid_f = (a_f + b_f) / 2.0
+                        spread_pct = round(((a_f - b_f) / mid_f) * 100.0, 2) if mid_f > 0 else 0.0
                         if b_f == 0:
                             return (
                                 False,
@@ -2385,12 +2444,14 @@ class AlertScrutinyAuditor:
                 alert, "option_symbol", None
             )
 
+            depth_sym_used = None
             if tbt_mgr and getattr(tbt_mgr, "is_connected", False):
                 for sym_cand in (tradable_sym, contract_sym, alert.symbol, clean_sym):
                     if sym_cand and not depth:
                         d = tbt_mgr.get_50_depth(sym_cand)
                         if d and d.get("status") not in ("UNAVAILABLE", None):
                             depth = d
+                            depth_sym_used = str(sym_cand).upper()
                             break
 
                 # If candidate is not yet streaming in 15 TBT slots, promote JIT so depth streams immediately
@@ -2411,6 +2472,15 @@ class AlertScrutinyAuditor:
             if depth and depth.get("status") != "UNAVAILABLE":
                 obi_50 = float(depth.get("obi_50", 0.0) or 0.0)
                 ltp_d = float(depth.get("ltp", 0.0) or 0.0)
+                is_opt_contract_book = bool(
+                    depth_sym_used
+                    and (
+                        depth_sym_used.endswith(("CE", "PE"))
+                        or (contract_sym and depth_sym_used == str(contract_sym).upper())
+                    )
+                )
+                eff_bull_depth = (is_bull_setup and not is_bear_setup) or is_opt_contract_book
+                eff_bear_depth = (is_bear_setup and not is_bull_setup) and not is_opt_contract_book
                 if hasattr(alert, "metrics") and isinstance(alert.metrics, dict):
                     alert.metrics["tbt_depth_audit"] = {
                         "obi_50": obi_50,
@@ -2420,7 +2490,7 @@ class AlertScrutinyAuditor:
                         "spoof_warning": depth.get("spoof_trap_warning"),
                         "tbt_status": depth.get("status", "ACTIVE"),
                     }
-                if is_bull_setup and not is_bear_setup:
+                if eff_bull_depth:
                     # Spoof / Rugpull Warning Veto
                     spoof_msg = depth.get("spoof_trap_warning")
                     if spoof_msg or depth.get("fleeing_bid_wall_detected"):
@@ -2459,7 +2529,7 @@ class AlertScrutinyAuditor:
                                 f"TBT Iceberg Wall Veto: Massive resting ask wall ({wall_qty:,} contracts at ₹{closest_wall:,.1f}, only {wall_headroom_pct:.2f}% headroom). High rejection risk.",
                                 flags,
                             )
-                elif is_bear_setup and not is_bull_setup:
+                elif eff_bear_depth:
                     # Spoof / Rugpull Warning Veto
                     spoof_msg = depth.get("spoof_trap_warning")
                     if spoof_msg or depth.get("fleeing_ask_wall_detected"):
@@ -2503,19 +2573,23 @@ class AlertScrutinyAuditor:
                 try:
                     from market.order_book import get_depth_book
 
-                    book = get_depth_book(tradable_sym or clean_sym)
+                    book_sym = tradable_sym or clean_sym
+                    book = get_depth_book(book_sym)
                     if book and book.total_bid_qty > 0 and book.total_ask_qty > 0:
                         obi_5 = book.obi(5)
                         l2_limit_buy = -0.22 if is_index_sym else -0.35
                         l2_limit_sell = 0.22 if is_index_sym else 0.35
-                        if is_bull_setup and not is_bear_setup and obi_5 <= l2_limit_buy:
+                        _is_opt_l2 = str(book_sym or "").upper().endswith(("CE", "PE"))
+                        _l2_bull = (is_bull_setup and not is_bear_setup) or _is_opt_l2
+                        _l2_bear = (is_bear_setup and not is_bull_setup) and not _is_opt_l2
+                        if _l2_bull and obi_5 <= l2_limit_buy:
                             flags["adverse_l2_imbalance"] = True
                             return (
                                 False,
                                 f"L2 Order Book Imbalance Veto: Heavy ask dominance on 5-depth book (OBI-5: {obi_5:+.2f} <= {l2_limit_buy:+.2f}).",
                                 flags,
                             )
-                        elif is_bear_setup and not is_bull_setup and obi_5 >= l2_limit_sell:
+                        elif _l2_bear and obi_5 >= l2_limit_sell:
                             flags["adverse_l2_imbalance"] = True
                             return (
                                 False,
@@ -2762,7 +2836,8 @@ class AlertScrutinyAuditor:
                         flags,
                     )
                 if a > b > 0 and ltp > 0:
-                    spread_pct = (a - b) / ltp
+                    mid_p = (a + b) / 2.0
+                    spread_pct = (a - b) / mid_p if mid_p > 0 else (a - b) / ltp
                     is_idx_opt = clean_sym in (
                         "NIFTY",
                         "BANKNIFTY",
@@ -2772,18 +2847,8 @@ class AlertScrutinyAuditor:
                         "BANKEX",
                     )
                     if is_option_premium_levels or atype in ("OPTIONS_MOMENTUM", "GAMMA_BLAST"):
-                        if is_idx_opt:
-                            max_spread = 0.06
-                        else:
-                            # Priority 3: Stock Option spread threshold 2.0% (2.5% if Apex)
-                            is_apex = bool(
-                                flags.get("is_apex")
-                                or getattr(alert, "confidence", 0) >= 90
-                                or (
-                                    (metrics_dict or {}).get("conviction_tier") == "APEX_CONFLUENCE"
-                                )
-                            )
-                            max_spread = 0.025 if is_apex else 0.020
+                        # Unified Bid-Ask spread limits aligned across Resolver & Gates 6b/11/26
+                        max_spread = 0.025 if is_idx_opt else 0.045
                     else:
                         max_spread = 0.015
                     if spread_pct > max_spread:
@@ -4219,6 +4284,12 @@ class AlertScrutinyAuditor:
                 )
 
         # Auction Market Theory: Developing POC Directional Migration Check
+        # Spot indices lack genuine exchange cash volume (volume=0); do not hard-veto
+        # index option entries purely from zero-volume spot proxy POC stagnation.
+        _poc_has_real_vol = bool(
+            not (clean_sym in INDEX_MIN_SL_FLOORS or underlying_idx)
+            or (isinstance(metrics_dict, dict) and metrics_dict.get("has_real_volume"))
+        )
         poc_mig = None
         if isinstance(metrics_dict, dict):
             poc_mig = (
@@ -4226,7 +4297,7 @@ class AlertScrutinyAuditor:
                 or metrics_dict.get("developing_poc_migration")
                 or (metrics_dict.get("volume_profile") or {}).get("poc_migration")
             )
-        if poc_mig and isinstance(poc_mig, str):
+        if _poc_has_real_vol and poc_mig and isinstance(poc_mig, str):
             poc_mig_upper = poc_mig.upper()
             flags["poc_migration"] = poc_mig_upper
             is_call_opt = atype == "OPTIONS_MOMENTUM" and getattr(alert, "option_type", "") == "CE"
@@ -4307,7 +4378,7 @@ class AlertScrutinyAuditor:
         if cvd_div and isinstance(cvd_div, str):
             cvd_upper = cvd_div.upper()
             is_call_opt = (
-                atype in ("OPTIONS_MOMENTUM", "INDEX_CALL_SETUP", "INDEX_MICRO_SCALP")
+                atype in ("OPTIONS_MOMENTUM", "INDEX_CALL_SETUP")
                 or getattr(alert, "option_type", "") == "CE"
             )
             is_put_opt = (
@@ -4349,7 +4420,7 @@ class AlertScrutinyAuditor:
                 c_ratio = float(cvd_ratio_val)
                 flags["cvd_ratio"] = c_ratio
                 is_call_opt = (
-                    atype in ("OPTIONS_MOMENTUM", "INDEX_CALL_SETUP", "INDEX_MICRO_SCALP")
+                    atype in ("OPTIONS_MOMENTUM", "INDEX_CALL_SETUP")
                     or getattr(alert, "option_type", "") == "CE"
                 )
                 is_put_opt = (
@@ -4500,22 +4571,21 @@ class AlertScrutinyAuditor:
         # 22. Market Breadth & Macro Tide Alignment Gate (Advance / Decline Ratio):
         # Disallow buying calls or entering bullish index setups into broad market liquidation (BROAD_DECLINE or A/D < 0.60).
         # Disallow buying puts or entering bearish index setups into broad market rally (BROAD_RALLY or A/D > 1.80).
-        # Note: Non-equity desks (Crypto, Commodities, Currency) operate in decoupled global 24x7/macro regimes and are exempt from Dalal Street breadth veto.
-        if is_non_equity_desk:
-            flags["market_breadth_valid"] = True
-            return True, "", flags
-
         is_test_runner = (
             ("PYTEST_CURRENT_TEST" in os.environ)
             or (os.environ.get("CHANAKYA_TESTING") == "1")
             or (os.environ.get("DEPLOY_MODE") == "test")
         )
-        enforce_breadth = (
+        # Note: Non-equity desks (Crypto, Commodities, Currency) skip Dalal Street A/D breadth
+        # while still flowing through downstream velocity, trap, exhaustion, and friction gates.
+        enforce_breadth = (not is_non_equity_desk) and (
             not is_test_runner
             or (os.environ.get("ENFORCE_TEST_BREADTH") == "1")
             or ("market_breadth" in metrics_dict)
             or ("enforce_breadth" in metrics_dict)
         )
+        if is_non_equity_desk:
+            flags["market_breadth_valid"] = True
         if enforce_breadth:
             try:
                 from market.sentiment import get_market_breadth
@@ -5149,9 +5219,9 @@ class AlertScrutinyAuditor:
 
                 is_index_opt = any(
                     idx in str(opt_sym).upper()
-                    for idx in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
+                    for idx in ("NIFTY", "BANKNIFTY", "SENSEX", "BANKEX", "FINNIFTY", "MIDCPNIFTY")
                 )
-                max_allowed_spread = 2.5 if is_index_opt else 5.0
+                max_allowed_spread = 2.5 if is_index_opt else 4.5
 
                 chk_spread = flags.get("option_spread_pct")
                 if chk_spread is not None and chk_spread > max_allowed_spread:
@@ -5314,88 +5384,169 @@ class AlertScrutinyAuditor:
         trap_chain = metrics.get("option_chain") if isinstance(metrics, dict) else None
 
         # ── 15. Institutional Adversarial Trap Invalidator Gate ─────────
-        try:
-            from engine.trap_invalidator import audit_trade_for_traps
-            from engine.daily_levels import daily_levels_store
+        _skip_dir_trap = bool(
+            direction in ("NEUTRAL", "IRON_CONDOR")
+            or getattr(alert, "derivative_type", "") == "SPREAD"
+            or atype
+            in ("DEFINED_RISK_NEUTRAL", "IRON_CONDOR", "CREDIT_SPREAD", "CREDIT_VERTICAL_SPREAD")
+        )
+        if _skip_dir_trap:
+            flags["trap_invalidation_clean"] = True
+        else:
+            try:
+                from engine.trap_invalidator import audit_trade_for_traps
+                from engine.daily_levels import daily_levels_store
 
-            # Resolve session date if explicit on alert, otherwise None (defaults to today's date)
-            alert_s_date = None
-            if hasattr(alert, "created_at") and alert.created_at:
-                try:
-                    alert_s_date = str(alert.created_at)[:10]
-                except Exception as e_d1:
-                    logger.debug(f"[AlertScrutiny] created_at session parse error: {e_d1}")
-            elif hasattr(alert, "expiry_date") and alert.expiry_date:
-                try:
-                    alert_s_date = str(alert.expiry_date)[:10]
-                except Exception as e_d2:
-                    logger.debug(f"[AlertScrutiny] expiry_date session parse error: {e_d2}")
-            dl = daily_levels_store.get_levels(
-                clean_sym, session_date=alert_s_date, compute_if_missing=False
-            )
-            trap_audit = audit_trade_for_traps(
-                symbol=clean_sym,
-                direction=direction,
-                entry_price=eval_entry,
-                stop_loss=eval_sl,
-                target_1=eval_t1,
-                df_bars=trap_df_bars,
-                daily_levels=dl,
-                chain=trap_chain,
-                is_0dte=bool(metrics.get("is_0dte", False)),
-            )
-            if trap_audit.is_trap and trap_audit.severity == "CRITICAL_INVALIDATION":
-                # If collision is structural but setup is an explosive momentum/squeeze breakout
-                # (RVOL >= 1.8x or active OI unwind punch-through right at the barrier),
-                # institutional flow punches through the barrier rather than bouncing off it.
-                rvol_val = (
-                    float(metrics.get("rvol", 0.0) or 0.0) if isinstance(metrics, dict) else 0.0
+                # Resolve session date if explicit on alert, otherwise None (defaults to today's date)
+                alert_s_date = None
+                if hasattr(alert, "created_at") and alert.created_at:
+                    try:
+                        alert_s_date = str(alert.created_at)[:10]
+                    except Exception as e_d1:
+                        logger.debug(f"[AlertScrutiny] created_at session parse error: {e_d1}")
+                elif hasattr(alert, "expiry_date") and alert.expiry_date:
+                    try:
+                        alert_s_date = str(alert.expiry_date)[:10]
+                    except Exception as e_d2:
+                        logger.debug(f"[AlertScrutiny] expiry_date session parse error: {e_d2}")
+                dl = daily_levels_store.get_levels(
+                    clean_sym, session_date=alert_s_date, compute_if_missing=False
                 )
-                sig_tags = (
-                    set(metrics.get("signals", []) or []) if isinstance(metrics, dict) else set()
+                trap_audit = audit_trade_for_traps(
+                    symbol=clean_sym,
+                    direction=direction,
+                    entry_price=eval_entry,
+                    stop_loss=eval_sl,
+                    target_1=eval_t1,
+                    df_bars=trap_df_bars,
+                    daily_levels=dl,
+                    chain=trap_chain,
+                    is_0dte=bool(metrics.get("is_0dte", False)),
                 )
-                has_squeeze_or_thrust = bool(
-                    (isinstance(metrics, dict) and metrics.get("is_institutional_thrust"))
-                    or (
-                        sig_tags
-                        & {
-                            "SHORT_SQUEEZE_UNWIND",
-                            "LONG_UNWINDING_FLUSH",
-                            "DAY_HIGH_BREAKOUT",
-                            "DAY_LOW_BREAKDOWN",
-                            "CAMARILLA_H4_BREAKOUT",
-                            "CAMARILLA_L4_BREAKDOWN",
-                            "INSTITUTIONAL_EXPANSION_THRUST",
-                            "INSTITUTIONAL_EXPANSION_BREAKDOWN",
-                        }
+                if trap_audit.is_trap and trap_audit.severity == "CRITICAL_INVALIDATION":
+                    # If collision is structural but setup is an explosive momentum/squeeze breakout
+                    # (RVOL >= 1.8x or active OI unwind punch-through right at the barrier),
+                    # institutional flow punches through the barrier rather than bouncing off it.
+                    rvol_val = (
+                        float(metrics.get("rvol", 0.0) or 0.0) if isinstance(metrics, dict) else 0.0
                     )
-                )
-                is_spark_or_breakout = (
-                    "SPARK" in atype
-                    or "BREAKOUT" in atype
-                    or "BREAKDOWN" in atype
-                    or "ORB" in atype
-                    or has_squeeze_or_thrust
-                )
-                if trap_audit.trap_type == "RESISTANCE_COLLISION" and (
-                    (is_spark_or_breakout and rvol_val >= 1.8) or has_squeeze_or_thrust
-                ):
+                    sig_tags = (
+                        set(metrics.get("signals", []) or [])
+                        if isinstance(metrics, dict)
+                        else set()
+                    )
+                    has_squeeze_or_thrust = bool(
+                        (isinstance(metrics, dict) and metrics.get("is_institutional_thrust"))
+                        or (
+                            sig_tags
+                            & {
+                                "SHORT_SQUEEZE_UNWIND",
+                                "LONG_UNWINDING_FLUSH",
+                                "DAY_HIGH_BREAKOUT",
+                                "DAY_LOW_BREAKDOWN",
+                                "CAMARILLA_H4_BREAKOUT",
+                                "CAMARILLA_L4_BREAKDOWN",
+                                "INSTITUTIONAL_EXPANSION_THRUST",
+                                "INSTITUTIONAL_EXPANSION_BREAKDOWN",
+                            }
+                        )
+                    )
+                    is_spark_or_breakout = (
+                        "SPARK" in atype
+                        or "BREAKOUT" in atype
+                        or "BREAKDOWN" in atype
+                        or "ORB" in atype
+                        or has_squeeze_or_thrust
+                    )
+                    has_wick_veto = bool(
+                        set(getattr(trap_audit, "flags", []) or [])
+                        & {"LONG_EXHAUSTION_REJECTION_WICK", "SHORT_EXHAUSTION_REJECTION_WICK"}
+                    )
+                    if (
+                        trap_audit.trap_type == "RESISTANCE_COLLISION"
+                        and not has_wick_veto
+                        and ((is_spark_or_breakout and rvol_val >= 1.8) or has_squeeze_or_thrust)
+                    ):
+                        flags["adversarial_trap_warning"] = True
+                        if isinstance(metrics, dict):
+                            metrics["trap_audit"] = trap_audit.to_dict()
+                    else:
+                        flags["trap_invalidation_clean"] = False
+                        return (
+                            False,
+                            f"Adversarial Trap Invalidator Veto: {trap_audit.falsification_evidence}",
+                            flags,
+                        )
+                elif trap_audit.is_trap:
                     flags["adversarial_trap_warning"] = True
                     if isinstance(metrics, dict):
                         metrics["trap_audit"] = trap_audit.to_dict()
-                else:
-                    flags["trap_invalidation_clean"] = False
-                    return (
-                        False,
-                        f"Adversarial Trap Invalidator Veto: {trap_audit.falsification_evidence}",
-                        flags,
-                    )
-            elif trap_audit.is_trap:
-                flags["adversarial_trap_warning"] = True
-                if isinstance(metrics, dict):
-                    metrics["trap_audit"] = trap_audit.to_dict()
-        except Exception as e_trap:
-            logger.debug(f"[AlertScrutiny] Adversarial trap audit bypassed: {e_trap}")
+                    if (
+                        trap_audit.recommended_action == "DEMOTE_TO_LIMIT_RETEST"
+                        and not isinstance(alert, dict)
+                        and str(getattr(alert, "stage", "") or "").upper() == "IGNITED"
+                        and str(getattr(alert, "entry_type", "") or "").upper()
+                        != "LIMIT_ON_PULLBACK"
+                        and "SPREAD" not in str(getattr(alert, "instrument_type", "") or "").upper()
+                        and direction in ("BULLISH", "BEARISH")
+                        and eval_entry > 0
+                        and eval_sl > 0
+                    ):
+                        _plan_obj = getattr(alert, "actionable_plan", None)
+                        _is_opt = bool(getattr(alert, "option_type", None) in ("CE", "PE"))
+                        _payoff_up = _is_opt or direction == "BULLISH"
+                        _cand_pb = 0.0
+                        if isinstance(_plan_obj, dict) and _plan_obj.get("fractal_limit_opt_entry"):
+                            try:
+                                _cand_pb = float(_plan_obj["fractal_limit_opt_entry"])
+                            except (TypeError, ValueError):
+                                _cand_pb = 0.0
+                        if _cand_pb <= 0:
+                            _cand_pb = round(
+                                (eval_entry * (0.94 if _is_opt else 0.996))
+                                if _payoff_up
+                                else (eval_entry * 1.004),
+                                2 if not _is_opt else 1,
+                            )
+                        _safe_room = (
+                            (_cand_pb > eval_sl * 1.03 and (eval_t1 <= 0 or eval_t1 > _cand_pb))
+                            if _payoff_up
+                            else (
+                                _cand_pb < eval_sl * 0.97 and (eval_t1 <= 0 or eval_t1 < _cand_pb)
+                            )
+                        )
+                        if _cand_pb > 0 and _safe_room:
+                            alert.stage = "PRIMED"
+                            alert.entry_type = "LIMIT_ON_PULLBACK"
+                            alert.trigger_level = _cand_pb
+                            if int(getattr(alert, "ttl_seconds", 0) or 0) <= 0:
+                                alert.ttl_seconds = 900
+                            flags["trap_demoted_to_limit_retest"] = True
+                            if isinstance(metrics, dict):
+                                metrics["trap_demoted_to_limit_retest"] = True
+                            if isinstance(_plan_obj, dict):
+                                _plan_obj["confirmation_rule"] = "LIMIT_ON_PULLBACK_OTE"
+                                if _is_opt:
+                                    _plan_obj["broker_order_type"] = "BUY LIMIT"
+                                _plan_obj["execution_trigger"] = (
+                                    f"LIMIT_ON_PULLBACK_₹{_cand_pb:,.1f}"
+                                )
+                            _trail = getattr(alert, "audit_trail", None)
+                            if isinstance(_trail, list):
+                                _trail.append(
+                                    {
+                                        "event_type": "TRAP_DEMOTE_LIMIT_RETEST",
+                                        "message": f"Auto-demoted to PRIMED LIMIT_ON_PULLBACK @ ₹{_cand_pb:,.1f} ({trap_audit.trap_type})",
+                                    }
+                                )
+            except Exception as e_trap:
+                logger.warning(f"[AlertScrutiny] Adversarial trap audit failed closed: {e_trap}")
+                flags["trap_invalidation_clean"] = False
+                return (
+                    False,
+                    f"Adversarial Trap Invalidator unavailable: {e_trap}",
+                    flags,
+                )
 
         # ── 15b. Institutional Exhaustion & Anti-Chase Radar Gate ─────────
         try:
@@ -5606,14 +5757,28 @@ class AlertScrutinyAuditor:
                     )
                 flags["friction_valid"] = True
             else:
-                # Determine segment and quantity
+                # Determine segment and quantity (resolve underlying/contract lot size cleanly)
                 eval_qty = 1
-                if is_option_premium_levels:
-                    eval_seg = "OPTIONS"
-                    eval_qty = get_fno_lot_size(clean_sym) or 1
-                elif is_futures:
-                    eval_seg = "FUTURES"
-                    eval_qty = get_fno_lot_size(clean_sym) or 1
+                _lot_candidates = [
+                    getattr(alert, "contract_symbol", None),
+                    getattr(alert, "underlying", None),
+                    clean_sym,
+                ]
+                _explicit_lot = int(getattr(alert, "lot_size", 0) or 0) or int(
+                    (metrics_d or {}).get("lot_size") or 0
+                )
+                if is_option_premium_levels or is_futures:
+                    eval_seg = "OPTIONS" if is_option_premium_levels else "FUTURES"
+                    resolved_lot = _explicit_lot if _explicit_lot > 1 else 0
+                    if resolved_lot <= 1:
+                        for _cand in _lot_candidates:
+                            if not _cand:
+                                continue
+                            _l = get_fno_lot_size(str(_cand))
+                            if _l and _l > 1:
+                                resolved_lot = _l
+                                break
+                    eval_qty = max(1, int(resolved_lot or 1))
                 else:
                     eval_seg = (
                         "EQUITY_INTRADAY"
@@ -6138,27 +6303,17 @@ class AlertScrutinyAuditor:
         ).strip()
         alert_id_key = f"ALERT_ID:{alert_id_val}" if alert_id_val else ""
         now = time.time()
-        with self._cache_lock:
-            # 1. Exact cache match
-            if cache_key in self._cache:
-                ts, cached_res = self._cache[cache_key]
-                if (now - ts) < self._cache_ttl:
-                    return cached_res
-            # 2. Speculative pre-scrutiny family cache match (for PRIMED -> BREAKOUT transition)
-            if family_key in self._cache:
-                ts, cached_res = self._cache[family_key]
-                if (now - ts) < self._cache_ttl:
-                    logger.info(
-                        f"[AlertScrutiny] Instant speculative pre-scrutiny cache hit for {canonical_sym} {atype} ({cached_res.status})"
-                    )
-                    return cached_res
-            # 3. Direct alert_id cache match
-            if alert_id_key and alert_id_key in self._cache:
-                ts, cached_res = self._cache[alert_id_key]
-                if (now - ts) < self._cache_ttl:
-                    return cached_res
 
         def _commit_cache(res: ScrutinyResult) -> ScrutinyResult:
+            try:
+                _trig_s = float(
+                    getattr(alert, "trigger_level", None) or getattr(alert, "ltp", 0.0) or 0.0
+                )
+                _sl_s = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+                _t1_s = float(getattr(alert, "target_level", 0.0) or 0.0)
+                setattr(res, "_spec_anchor", (_trig_s, _sl_s, _t1_s))
+            except Exception as e_suppressed:
+                logger.debug(f"[alert_scrutiny] Non-fatal exception suppressed: {e_suppressed}")
             with self._cache_lock:
                 if len(self._cache) > 500:
                     cutoff = now - self._cache_ttl
@@ -6184,21 +6339,59 @@ class AlertScrutinyAuditor:
                     self._cache[alert_id_key] = (now, res)
             return res
 
-        # Step 1: Tier 1 Sanity Gate
-        passed, failure_reason, flags = self.verify_tier1_sanity(alert)
-        if not passed:
+        # Step 0b: Always verify Tier-1 deterministic sanity BEFORE returning any cached approval
+        # so PRIMED -> IGNITED transitions with stale/broken levels or tripped circuit breakers never bypass Tier-1.
+        passed_t1, failure_reason_t1, flags = self.verify_tier1_sanity(alert)
+        if not passed_t1:
             return _commit_cache(
                 ScrutinyResult(
                     status="REJECTED",
                     score=25,
                     logic_confirmation="Mathematical sanity gate failed.",
-                    trap_risk_warning=f"Sanity Veto: {failure_reason}",
+                    trap_risk_warning=f"Sanity Veto: {failure_reason_t1}",
                     actionable_guidance="Do not execute. Discarded due to structural invalidity.",
                     sanctity_matrix=flags,
-                    rejection_reason=failure_reason,
+                    rejection_reason=failure_reason_t1,
                     auditor_model="TIER1_GATE",
                 )
             )
+
+        with self._cache_lock:
+            # 1. Exact cache match
+            if cache_key in self._cache:
+                ts, cached_res = self._cache[cache_key]
+                if (now - ts) < self._cache_ttl:
+                    return cached_res
+            # 2. Speculative pre-scrutiny family cache match (for PRIMED -> BREAKOUT transition)
+            if family_key in self._cache:
+                ts, cached_res = self._cache[family_key]
+                if (now - ts) < self._cache_ttl:
+                    # Only reuse PRIMED Tier-2 verdict when price levels haven't drifted dramatically (>10%)
+                    _trig_cur = float(
+                        getattr(alert, "trigger_level", None) or getattr(alert, "ltp", 0.0) or 0.0
+                    )
+                    _sl_cur = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+                    _t1_cur = float(getattr(alert, "target_level", 0.0) or 0.0)
+                    _cached_sig = getattr(cached_res, "_spec_anchor", None)
+                    _drift_ok = True
+                    if isinstance(_cached_sig, tuple) and len(_cached_sig) == 3:
+                        _c_trig, _c_sl, _c_t1 = _cached_sig
+                        if _c_trig > 0 and abs(_trig_cur - _c_trig) / _c_trig > 0.10:
+                            _drift_ok = False
+                        elif _c_sl > 0 and abs(_sl_cur - _c_sl) / _c_sl > 0.10:
+                            _drift_ok = False
+                        elif _c_t1 > 0 and abs(_t1_cur - _c_t1) / _c_t1 > 0.10:
+                            _drift_ok = False
+                    if _drift_ok:
+                        logger.info(
+                            f"[AlertScrutiny] Instant speculative pre-scrutiny cache hit for {canonical_sym} {atype} ({cached_res.status})"
+                        )
+                        return cached_res
+            # 3. Direct alert_id cache match
+            if alert_id_key and alert_id_key in self._cache:
+                ts, cached_res = self._cache[alert_id_key]
+                if (now - ts) < self._cache_ttl:
+                    return cached_res
 
         # Step 1.2: Compile 6-Seat Predatory Execution Pipeline Dossier
         pred_dossier = self.compile_predatory_pipeline_dossier(alert, flags)
@@ -6244,7 +6437,7 @@ class AlertScrutinyAuditor:
 
         # Step 1.3: Detector Degradation Circuit Breaker Veto (Rolling Kelly Governor)
         cb_info = pred_dossier.get("circuit_breaker") or {}
-        if cb_info.get("status") == "HALTED":
+        if cb_info.get("status") == "HALTED" or cb_info.get("detector_risk_state") == "HALTED":
             veto_msg = f"Detector Circuit Breaker HALTED for '{atype}': {cb_info.get('consecutive_losses', 0)} consecutive losses."
             logger.warning(f"[AlertScrutiny] 🛑 Circuit Breaker VETO on {atype}: {veto_msg}")
             return _commit_cache(
@@ -7158,7 +7351,20 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
             elif is_breakout and reg_dict.get("regime") == "TREND_EXPANSION":
                 score += 5
 
-        score = min(96, max(75, score))
+        score = min(96, max(0, score))
+
+        # Never rubber-stamp weak setups (< 70) up to 75 on LLM fallback
+        if score < 70:
+            return ScrutinyResult(
+                status="REJECTED",
+                score=score,
+                logic_confirmation="Quantitative fallback score below minimum institutional conviction.",
+                trap_risk_warning="Insufficient R:R / RVOL / regime edge without LLM override.",
+                actionable_guidance="Skip execution. Wait for stronger quantitative alignment.",
+                sanctity_matrix=flags,
+                rejection_reason=f"Quantitative fallback score {score} < 70 minimum threshold.",
+                auditor_model="QUANT_FALLBACK",
+            )
 
         # Respect mathematical sanity flag vetoes in quant fallback
         if not flags.get("rr_valid", True):

@@ -141,14 +141,15 @@ def test_t0_5_milestone_triggers_scale_35_and_breakeven_stop():
         environment="LIVE",
     )
 
-    # 1. Price at 162.00 (+17.2% gain, +0.69R) -> hits T0.5 milestone
+    # 1. Price at 162.00 (+17.2% gain, +0.69R) -> hits explicit T0.5 milestone with cushioned -0.25R SL
     res = evaluate_alert_targets_and_trailing(alert, current_ltp=162.00)
     assert res is not None
     assert res.new_milestone == "T0_5_ACHIEVED"
     assert res.target_status == "T0_5_ACHIEVED"
     assert res.should_trail is True
     assert res.trailing_decision == "SCALE_35_TRAIL_BREAKEVEN"
-    assert res.recommended_stop == round(138.25 * 1.002, 2)  # 138.53 (Breakeven + 0.2%)
+    assert res.recommended_stop == round(138.25 - (34.55 * 0.25), 2)
+    assert res.recommended_stop > 103.70
 
 
 def test_early_warning_ignition_on_trigger_level_crossing(monkeypatch):

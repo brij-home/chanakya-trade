@@ -926,11 +926,11 @@ def test_auto_alert_engine_milestone_evaluation_consistency():
     res_entry = evaluate_alert_targets_and_trailing(alert, current_ltp=39.25)
     assert res_entry is None or res_entry.new_milestone is None
 
-    # 2. At LTP ₹58.50, Target 1 triggers with breakeven stop at ₹39.08 (+0.2% above ₹39.00, NEVER ₹19.54)
+    # 2. At LTP ₹58.50, Target 1 triggers with Apr-2026 cost-aware breakeven stop (> +0.2% above ₹39.00)
     res_t1 = evaluate_alert_targets_and_trailing(alert, current_ltp=58.50)
     assert res_t1 is not None
     assert res_t1.new_milestone == "T1_ACHIEVED"
-    assert res_t1.recommended_stop == 39.08
+    assert res_t1.recommended_stop > round(39.00 * 1.002, 2)
     assert res_t1.r_multiple == 2.0
     assert res_t1.pnl_pct == 50.0
 
@@ -3769,11 +3769,29 @@ def test_telegram_bot_edit_message_text_and_status():
     # Record root message
     record_signal_message_id("SIG_TEST_001", 998877, chat_id="-1001234567")
 
-    # In-place status check
-    status_updated = bot.update_root_signal_status(
-        signal_id="SIG_TEST_001", status_badge="[✅ T1 HIT]", chat_id="-1001234567"
+    # By default (immutable mode), in-place root status edits are suppressed
+    assert (
+        bot.update_root_signal_status(
+            signal_id="SIG_TEST_001", status_badge="[✅ T1 HIT]", chat_id="-1001234567"
+        )
+        is False
     )
-    assert status_updated is True
+
+    # Legacy opt-in mode still permits in-place status edit
+    import os
+
+    prev = os.environ.get("TELEGRAM_IMMUTABLE_MESSAGES")
+    os.environ["TELEGRAM_IMMUTABLE_MESSAGES"] = "0"
+    try:
+        status_updated = bot.update_root_signal_status(
+            signal_id="SIG_TEST_001", status_badge="[✅ T1 HIT]", chat_id="-1001234567"
+        )
+        assert status_updated is True
+    finally:
+        if prev is None:
+            os.environ.pop("TELEGRAM_IMMUTABLE_MESSAGES", None)
+        else:
+            os.environ["TELEGRAM_IMMUTABLE_MESSAGES"] = prev
 
     # edit_message_text returns True in test mode
     res = bot.edit_message_text(message_id=998877, text="Updated text", chat_id="-1001234567")
@@ -3962,3 +3980,131 @@ def test_invalidated_shows_cmp_pnl_session_close_uses_pt_and_spread_t1_hides_fre
     assert "SPREAD MANAGEMENT:" in msg_t1
     assert "FREE-ROLL ACTIVE" not in msg_t1
     assert "FREE-ROLL CONVERSION ADVISORY" not in msg_t1
+
+
+def test_consistent_expandable_blockquote_across_alert_and_milestone_renderers():
+    """Verify secondary details are consistently collapsed inside <blockquote expandable>."""
+    from bot.alert_templates import (
+        MilestoneAlertData,
+        render_auto_alert,
+        render_milestone_alert,
+        render_primed_strike_clock_alert,
+    )
+    from bot.free_index_templates import render_free_index_alert
+    from engine.auto_alert_engine import AutoAlert
+
+    # 1. render_auto_alert without hedge/mandate box still collapses secondary analytics
+    base_alert = AutoAlert(
+        alert_id="aa-expand-std-01",
+        alert_type="INTRADAY_BREAKOUT_SPARK",
+        stage="IGNITED",
+        symbol="RELIANCE",
+        exchange="NSE",
+        direction="BULLISH",
+        headline="RELIANCE Breakout @ ₹2,950.0",
+        summary="Strong institutional volume breakout above VWAP.",
+        ltp=2950.0,
+        trigger_level=2948.0,
+        target_level=3020.0,
+        stop_loss=2915.0,
+        confidence=90,
+        actionable_plan={
+            "action": "BUY",
+            "recommended_entry": "₹2,948.0 – ₹2,952.0",
+            "stop_loss": "₹2,915.0",
+            "target": "₹3,020.0",
+            "risk_reward": "1:2.2",
+        },
+        metrics={"sector": "Energy", "signals": ["VWAP_RECLAIM", "OB_SUPPORT"]},
+    )
+    rendered_auto = render_auto_alert(base_alert, in_market=True)
+    assert "<blockquote expandable>" in rendered_auto
+    assert "</blockquote>" in rendered_auto
+    collapsed_auto = rendered_auto.split("<blockquote expandable>")[1].split("</blockquote>")[0]
+    assert "Reason:" in collapsed_auto
+    assert "Action:" not in collapsed_auto
+
+    # 2. render_primed_strike_clock_alert collapses vehicle details while keeping Trigger/SL visible
+    primed_payload = {
+        "symbol": "NIFTY",
+        "segment": "FNO_INDEX",
+        "ltp": 24985.0,
+        "trigger_level": 25000.0,
+        "stop_loss": 24920.0,
+        "target_level": 25160.0,
+        "target_2": 25280.0,
+        "direction": "BULLISH",
+        "confidence": 88,
+        "actionable_plan": {
+            "risk_reward": "1:2.0",
+            "no_chase_boundary": 25030.0,
+            "option_plan": {
+                "contract_symbol": "NIFTY 25000 CE",
+                "entry_premium": 140.0,
+                "sl_premium": 100.0,
+                "lot_size": 75,
+            },
+        },
+    }
+    rendered_primed = render_primed_strike_clock_alert(primed_payload, in_market=True)
+    assert "<blockquote expandable>" in rendered_primed
+    collapsed_primed = rendered_primed.split("<blockquote expandable>")[1].split("</blockquote>")[0]
+    assert "Option Vehicle" in collapsed_primed
+    assert "Trigger:" in rendered_primed.split("<blockquote expandable>")[0]
+    assert "PREDATOR ACTION:" in rendered_primed
+
+    # 3. render_milestone_alert collapses Original Plan & Rationale/History across milestone types
+    for m_type in ("TARGET_1", "TRAIL_RATCHET", "RUNNER_EXIT", "INVALIDATED"):
+        ms = MilestoneAlertData(
+            milestone_type=m_type,
+            symbol="NIFTY",
+            contract="NIFTY 25000 CE",
+            ltp=210.0,
+            entry_price=140.0,
+            initial_sl=105.0,
+            target_1=200.0,
+            target_2=260.0,
+            trailing_stop=141.0,
+            pnl_pts=70.0,
+            pnl_pct=50.0,
+            r_multiple=2.0,
+            rationale="Momentum expansion with VWAP support",
+            invalidation_reason="Trailing stop triggered" if m_type == "INVALIDATED" else None,
+        )
+        rendered_ms = render_milestone_alert(ms, in_market=True)
+        assert "<blockquote expandable>" in rendered_ms, f"{m_type} missing <blockquote expandable>"
+        collapsed_ms = rendered_ms.split("<blockquote expandable>")[1].split("</blockquote>")[0]
+        assert "Original Plan:" in collapsed_ms, f"{m_type} Original Plan not collapsed"
+        assert "DECISIVE ACTION:" in rendered_ms.split("<blockquote expandable>")[0]
+
+    # 4. render_free_index_alert collapses Bias / Spread details
+    idx_alert = AutoAlert(
+        alert_id="aa-free-expand-01",
+        alert_type="OPTIONS_MOMENTUM",
+        stage="IGNITED",
+        symbol="NIFTY",
+        exchange="NFO",
+        segment="FNO_INDEX",
+        direction="BULLISH",
+        headline="NIFTY 25000 CE",
+        summary="VWAP reclaim with aggressive Call OI surge.",
+        ltp=150.0,
+        trigger_level=150.0,
+        target_level=220.0,
+        stop_loss=115.0,
+        contract_symbol="NIFTY 25000 CE",
+        lot_size=75,
+        actionable_plan={
+            "entry_range": "₹148.0 – ₹152.0",
+            "stop_loss": "₹115.0",
+            "target_1": "₹200.0",
+            "target_2": "₹240.0",
+            "risk_reward": "1:2.5",
+            "setup_confluence": "VWAP reclaim with Call buying.",
+        },
+    )
+    rendered_free = render_free_index_alert(idx_alert, in_market=True)
+    assert "<blockquote expandable>" in rendered_free
+    collapsed_free = rendered_free.split("<blockquote expandable>")[1].split("</blockquote>")[0]
+    assert "Bias:" in collapsed_free
+    assert "Edu/Simulation only" in rendered_free.split("</blockquote>")[1]

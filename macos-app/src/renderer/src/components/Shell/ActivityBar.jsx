@@ -24,6 +24,14 @@ const WORKSPACE_ITEMS = [
     accentBg: 'rgba(56, 189, 248, 0.15)',
   },
   {
+    id: 'live_radar',
+    icon: '🌊',
+    label: 'Live F&O Screener & Radar',
+    shortcut: '^⇧L',
+    accentColor: 'var(--color-cyan)',
+    accentBg: 'rgba(0, 223, 224, 0.15)',
+  },
+  {
     id: 'scanner',
     icon: '🎯',
     label: 'Inflection & Multibagger Radar',

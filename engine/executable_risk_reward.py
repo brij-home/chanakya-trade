@@ -44,6 +44,7 @@ class MultiHorizonRRMetrics:
     option_premium_scenario_rr: Optional[float] = None
     spread_expiry_payoff_rr: Optional[float] = None
     executable_indicative_rr: Optional[float] = None
+    executable_indicative_rr_raw: Optional[float] = None
     observed_outcome_rr: Optional[float] = None
 
     # Granular Friction & Stress Accounting
@@ -83,7 +84,10 @@ def calculate_net_executable_rr(
     bid: Optional[float] = None,
     ask: Optional[float] = None,
     slippage_bps: float = 25.0,
-    trade_date: Optional[str] = None,
+    trade_date: Optional[str | date] = None,
+    exchange: Optional[str] = None,
+    broker: Optional[str] = None,
+    broker_plan: Optional[str] = None,
     underlying_entry: Optional[float] = None,
     underlying_sl: Optional[float] = None,
     underlying_target: Optional[float] = None,
@@ -299,35 +303,73 @@ def calculate_net_executable_rr(
     spread_fric = abs(eff_entry - p_entry)
 
     # Calculate statutory charges for entry, target-exit, and stop-exit separately
-    charge_seg: SegmentType = (
-        "OPTIONS" if segment in ("OPTIONS", "NFO", "BFO") else "EQUITY_INTRADAY"
-    )
+    seg_u = str(segment or "").upper().strip()
+    sym_u = symbol.upper().strip()
+    resolved_exch = (exchange or "").upper().strip()
+    if not resolved_exch:
+        if (
+            sym_u.startswith(("BSE:", "BFO:"))
+            or seg_u == "BFO"
+            or any(k in sym_u for k in ("SENSEX", "BANKEX"))
+        ):
+            resolved_exch = "BSE"
+        else:
+            resolved_exch = "NSE"
+
+    if seg_u in ("FUTURES", "FUT"):
+        charge_seg: SegmentType = "FUTURES"
+    elif seg_u in ("OPTIONS", "OPT", "NFO", "BFO", "FNO", "FNO_INDEX", "FNO_STOCK") or any(
+        sym_u.endswith(s) for s in ("CE", "PE")
+    ):
+        charge_seg = "OPTIONS"
+    elif seg_u == "EQUITY_DELIVERY":
+        charge_seg = "EQUITY_DELIVERY"
+    else:
+        charge_seg = "EQUITY_INTRADAY"
+
     tot_charges = None
     exec_rr = None
+    exec_rr_raw = None
 
-    t_date = None
-    if trade_date:
+    t_date: Optional[date] = None
+    invalid_trade_date = False
+    if trade_date is not None and trade_date != "":
         if isinstance(trade_date, str):
-            try:
-                t_date = date.fromisoformat(trade_date[:10])
-            except Exception:
-                t_date = None
+            raw_td = trade_date.strip()
+            if len(raw_td) != 10:
+                invalid_trade_date = True
+            else:
+                try:
+                    t_date = date.fromisoformat(raw_td)
+                except ValueError:
+                    invalid_trade_date = True
         elif isinstance(trade_date, date):
             t_date = trade_date
+        else:
+            invalid_trade_date = True
 
     try:
+        if invalid_trade_date:
+            raise ValueError(f"Malformed trade_date {trade_date!r}; refusing default fallback")
+        charge_kwargs: dict[str, Any] = {
+            "segment": charge_seg,
+            "trade_date": t_date,
+        }
+        if resolved_exch != "NSE":
+            charge_kwargs["exchange"] = resolved_exch
+        if broker is not None:
+            charge_kwargs["broker"] = broker
+        if broker_plan is not None:
+            charge_kwargs["broker_plan"] = broker_plan
+
         c_entry = calculate_transaction_charges(
-            price=eff_entry, quantity=qty, segment=charge_seg, side=side_entry, trade_date=t_date
+            price=eff_entry, quantity=qty, side=side_entry, **charge_kwargs
         )
         c_target_exit = calculate_transaction_charges(
-            price=eff_target_exit,
-            quantity=qty,
-            segment=charge_seg,
-            side=side_exit,
-            trade_date=t_date,
+            price=eff_target_exit, quantity=qty, side=side_exit, **charge_kwargs
         )
         c_stop_exit = calculate_transaction_charges(
-            price=eff_stop_exit, quantity=qty, segment=charge_seg, side=side_exit, trade_date=t_date
+            price=eff_stop_exit, quantity=qty, side=side_exit, **charge_kwargs
         )
         target_charges = float(c_entry.total_charges + c_target_exit.total_charges)
         stop_charges = float(c_entry.total_charges + c_stop_exit.total_charges)
@@ -342,13 +384,16 @@ def calculate_net_executable_rr(
             net_stop_loss = (eff_stop_exit - eff_entry) * qty + stop_charges
 
         if net_stop_loss > 0:
-            exec_rr = round(max(0.0, net_target_gain) / net_stop_loss, 2)
+            exec_rr_raw = max(0.0, net_target_gain) / net_stop_loss
+            exec_rr = round(exec_rr_raw, 2)
         else:
+            exec_rr_raw = 0.0
             exec_rr = 0.0
     except Exception as e_charge:
         logger.warning(f"[executable_rr] Charges calculation unavailable: {e_charge}")
         tot_charges = None
         exec_rr = None
+        exec_rr_raw = None
 
     # Gap Stress Scenario: 1.5x stop loss distance under market shock
     gap_stress_risk = round(gross_risk * 1.5, 2)
@@ -372,6 +417,7 @@ def calculate_net_executable_rr(
         option_premium_scenario_rr=opt_scenario_rr,
         spread_expiry_payoff_rr=spread_payoff_rr,
         executable_indicative_rr=exec_rr,
+        executable_indicative_rr_raw=exec_rr_raw,
         observed_outcome_rr=None,
         entry_ask=eff_entry,
         exit_bid=eff_target_exit,
@@ -417,3 +463,210 @@ def rank_desk_opportunities(
         return (is_idx, has_exp, tier_score, net_rr)
 
     return sorted(candidates, key=sort_key, reverse=True)
+
+
+def allocate_whole_lot_tranches(lots: int, *, extended_target: bool = False) -> dict[str, int]:
+    """Allocate N whole exchange contract lots cleanly across T1 (+2R), T2 (+4R), and Runner.
+
+    Matches Section 7.3 discrete lot rules without ever pretending 1 lot can be half-sold:
+      - 0 lots -> {0, 0, 0}
+      - 1 lot  -> {T1: 0, T2: 1, Runner: 0}
+      - 2 lots -> {T1: 1, T2: 1, Runner: 0} (or {1, 0, 1} if extended_target)
+      - 3 lots -> {T1: 2, T2: 1, Runner: 0} (or {2, 0, 1} if extended_target)
+      - N >= 4 -> T1 = ceil(N / 2), Runner = floor((N - T1) / 2), T2 = N - T1 - Runner.
+    """
+    n = max(0, int(lots or 0))
+    if n == 0:
+        return {"t1_lots": 0, "t2_lots": 0, "runner_lots": 0}
+    if n == 1:
+        return {"t1_lots": 0, "t2_lots": 1, "runner_lots": 0}
+    if n == 2:
+        return {
+            "t1_lots": 1,
+            "t2_lots": 0 if extended_target else 1,
+            "runner_lots": 1 if extended_target else 0,
+        }
+    if n == 3:
+        return {
+            "t1_lots": 2,
+            "t2_lots": 0 if extended_target else 1,
+            "runner_lots": 1 if extended_target else 0,
+        }
+    t1 = math.ceil(n / 2)
+    rem = n - t1
+    runner = rem // 2
+    t2 = rem - runner
+    return {"t1_lots": t1, "t2_lots": t2, "runner_lots": runner}
+
+
+def calculate_staged_net_rr(
+    *,
+    lots: int,
+    lot_size: int,
+    entry_price: float,
+    stop_price: float,
+    t1_price: Optional[float],
+    t2_price: float,
+    runner_price: Optional[float] = None,
+    segment: SegmentType = "OPTIONS",
+    exchange: str = "NSE",
+    broker: Optional[str] = None,
+    broker_plan: Optional[str] = None,
+    trade_date: Optional[date] = None,
+    extended_target: bool = False,
+) -> dict[str, Any]:
+    """Compute full-position D_stop, staged favorable net R:R, and mandatory T2 counterfactual R:R."""
+    n_lots = max(0, int(lots or 0))
+    q_lot = max(0, int(lot_size or 0))
+    if (
+        n_lots <= 0
+        or q_lot <= 0
+        or entry_price <= 0
+        or stop_price <= 0
+        or stop_price >= entry_price
+        or t2_price <= entry_price
+    ):
+        return {
+            "status": "UNAVAILABLE",
+            "passes_policy": False,
+            "staged_net_rr_raw": None,
+            "t2_counterfactual_rr_raw": None,
+            "tranches": allocate_whole_lot_tranches(n_lots, extended_target=extended_target),
+        }
+
+    tranches = allocate_whole_lot_tranches(n_lots, extended_target=extended_target)
+    total_qty = n_lots * q_lot
+    charge_kw: dict[str, Any] = {"segment": segment, "exchange": exchange, "trade_date": trade_date}
+    if broker is not None:
+        charge_kw["broker"] = broker
+    if broker_plan is not None:
+        charge_kw["broker_plan"] = broker_plan
+
+    try:
+        f_in = float(
+            calculate_transaction_charges(
+                price=entry_price, quantity=total_qty, side="BUY", **charge_kw
+            ).total_charges
+        )
+        f_stop = float(
+            calculate_transaction_charges(
+                price=stop_price, quantity=total_qty, side="SELL", **charge_kw
+            ).total_charges
+        )
+        d_stop = total_qty * (entry_price - stop_price) + f_in + f_stop
+        if d_stop <= 0:
+            raise ValueError("Non-positive net stop-loss denominator")
+
+        # Staged exits across allocated integer tranches
+        gross_proceeds = 0.0
+        exit_fees = 0.0
+        g1_rupees = 0.0
+        exit_legs = [
+            (tranches["t1_lots"], t1_price, "t1"),
+            (tranches["t2_lots"], t2_price, "t2"),
+            (
+                tranches["runner_lots"],
+                runner_price if runner_price and runner_price > entry_price else t2_price,
+                "runner",
+            ),
+        ]
+        for tranche_lots, px, leg_name in exit_legs:
+            if tranche_lots <= 0:
+                continue
+            if px is None or px <= entry_price:
+                return {"status": "UNAVAILABLE", "passes_policy": False, "tranches": tranches}
+            leg_qty = tranche_lots * q_lot
+            leg_gross = leg_qty * (float(px) - entry_price)
+            gross_proceeds += leg_gross
+            if leg_name == "t1":
+                g1_rupees += leg_gross
+            exit_fees += float(
+                calculate_transaction_charges(
+                    price=float(px), quantity=leg_qty, side="SELL", **charge_kw
+                ).total_charges
+            )
+
+        c_win = f_in + exit_fees
+        w_staged = gross_proceeds - c_win
+        staged_raw = w_staged / d_stop
+
+        # Mandatory T2 counterfactual: full initial position exited at T2 after single exit charge
+        f_t2_full = float(
+            calculate_transaction_charges(
+                price=t2_price, quantity=total_qty, side="SELL", **charge_kw
+            ).total_charges
+        )
+        w_t2_cf = total_qty * (t2_price - entry_price) - (f_in + f_t2_full)
+        t2_cf_raw = w_t2_cf / d_stop
+
+        g2_min_rupees = max(0.0, 3.0 * d_stop + c_win - g1_rupees)
+        passes_policy = bool(staged_raw >= 3.0 and t2_cf_raw >= 3.0)
+        return {
+            "status": "AVAILABLE",
+            "passes_policy": passes_policy,
+            "tranches": tranches,
+            "d_stop_rupees": round(d_stop, 4),
+            "staged_net_reward_rupees": round(w_staged, 4),
+            "staged_net_rr_raw": staged_raw,
+            "staged_net_rr": round(staged_raw, 2),
+            "t2_counterfactual_rr_raw": t2_cf_raw,
+            "t2_counterfactual_rr": round(t2_cf_raw, 2),
+            "favorable_costs_rupees": round(c_win, 4),
+            "remainder_hurdle_rupees": round(g2_min_rupees, 4),
+        }
+    except Exception as exc_staged:
+        logger.warning(f"[executable_rr] Staged net R:R unavailable: {exc_staged}")
+        return {
+            "status": "UNAVAILABLE",
+            "passes_policy": False,
+            "staged_net_rr_raw": None,
+            "t2_counterfactual_rr_raw": None,
+            "tranches": tranches,
+        }
+
+
+def calculate_cost_aware_breakeven_tick(
+    *,
+    remaining_qty: int,
+    remaining_cost_basis: float,
+    total_entry_cost: float,
+    prior_net_exit_proceeds: float = 0.0,
+    tick_size: float = 0.05,
+    segment: SegmentType = "OPTIONS",
+    exchange: str = "NSE",
+    broker: Optional[str] = None,
+    broker_plan: Optional[str] = None,
+    trade_date: Optional[date] = None,
+) -> Optional[float]:
+    """Return the lowest valid exchange tick satisfying both remaining-position and whole-trade breakeven."""
+    q_rem = int(remaining_qty or 0)
+    tick = float(tick_size or 0.05)
+    if q_rem <= 0 or tick <= 0 or remaining_cost_basis <= 0 or total_entry_cost <= 0:
+        return None
+    charge_kw: dict[str, Any] = {"segment": segment, "exchange": exchange, "trade_date": trade_date}
+    if broker is not None:
+        charge_kw["broker"] = broker
+    if broker_plan is not None:
+        charge_kw["broker_plan"] = broker_plan
+
+    target_whole = total_entry_cost - prior_net_exit_proceeds
+    hurdle = max(remaining_cost_basis, target_whole)
+    approx_px = max(tick, hurdle / q_rem)
+    start_ticks = max(1, int(math.floor(approx_px / tick)))
+    for k in range(start_ticks, start_ticks + 400):
+        px = round(k * tick, 4)
+        try:
+            f_close = float(
+                calculate_transaction_charges(
+                    price=px, quantity=q_rem, side="SELL", **charge_kw
+                ).total_charges
+            )
+        except Exception:
+            return None
+        net_close = q_rem * px - f_close
+        if (
+            net_close >= remaining_cost_basis
+            and (prior_net_exit_proceeds + net_close) >= total_entry_cost
+        ):
+            return px
+    return None

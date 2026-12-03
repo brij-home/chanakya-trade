@@ -337,15 +337,27 @@ def analyze_order_flow(
                 bid_p = float(q.bid)
                 ask_p = float(q.ask)
                 if bid_p > 0 and ask_p > 0:
+                    bid_q = float(getattr(q, "bid_qty", 0.0) or 0.0)
+                    ask_q = float(getattr(q, "ask_qty", 0.0) or 0.0)
+                    has_l1_sizes = bid_q > 0 or ask_q > 0
                     market_state = "LIVE"
-                    top_bids = [{"price": bid_p, "volume": 100.0, "orders": 1}]
-                    top_asks = [{"price": ask_p, "volume": 100.0, "orders": 1}]
+                    top_bids = [
+                        {"price": bid_p, "volume": bid_q if has_l1_sizes else None, "orders": 1}
+                    ]
+                    top_asks = [
+                        {"price": ask_p, "volume": ask_q if has_l1_sizes else None, "orders": 1}
+                    ]
                     spread = max(0.0, ask_p - bid_p)
                     spread_pct = (spread / bid_p) * 100.0
-                    micro_price = (bid_p + ask_p) / 2.0
-                    total_buy = 100
-                    total_sell = 100
-                    imbalance = 0.0
+                    total_buy = int(bid_q) if has_l1_sizes else 0
+                    total_sell = int(ask_q) if has_l1_sizes else 0
+                    tot_l1 = total_buy + total_sell
+                    if tot_l1 > 0:
+                        imbalance = (total_buy - total_sell) / tot_l1
+                        micro_price = (ask_p * bid_q + bid_p * ask_q) / tot_l1
+                    else:
+                        imbalance = 0.0
+                        micro_price = (bid_p + ask_p) / 2.0
         except Exception as e_q:
             logger.debug(f"[analysis.order_flow] Quote fallback notice: {e_q}")
 
@@ -395,13 +407,28 @@ def analyze_order_flow(
 
     bid_ask_ratio = round(total_buy / max(1, total_sell), 2) if total_sell > 0 else 1.0
 
-    # 3. Retrieve Intraday OHLCV for Cumulative Volume Delta (CVD)
+    # 3. Retrieve Real Tick CVD from MarketMatrix first, then fall back to Intraday OHLCV CLV
     df = None
+    using_real_tick_cvd = False
     try:
-        inv = "5m" if "5" in str(timeframe) else ("15m" if "15" in str(timeframe) else "1m")
-        df = get_historical_data(clean_sym, interval=inv, days=3)
-    except Exception as e:
-        logger.warning(f"Error fetching historical bars for CVD: {e}")
+        from engine.market_matrix import get_market_matrix
+
+        inv_mm = "5m" if "5" in str(timeframe) else ("15m" if "15" in str(timeframe) else "1m")
+        mm_cvd = get_market_matrix().get_candles_cvd_df(clean_sym, timeframe=inv_mm, limit=30)
+        if mm_cvd is not None and len(mm_cvd) >= 5 and "delta" in mm_cvd.columns:
+            df = mm_cvd
+            using_real_tick_cvd = True
+    except Exception as e_mm_cvd:
+        logger.debug(
+            f"[analysis.order_flow] MarketMatrix CVD lookup skipped for {clean_sym}: {e_mm_cvd}"
+        )
+
+    if df is None:
+        try:
+            inv = "5m" if "5" in str(timeframe) else ("15m" if "15" in str(timeframe) else "1m")
+            df = get_historical_data(clean_sym, interval=inv, days=3)
+        except Exception as e:
+            logger.warning(f"Error fetching historical bars for CVD: {e}")
 
     cvd_series: List[Dict[str, Any]] = []
     current_cvd = 0.0
@@ -411,23 +438,26 @@ def analyze_order_flow(
     conviction = 50
 
     if df is not None and len(df) >= 5:
-        # Calculate volume delta per bar
-        deltas = []
-        n_bars = min(len(df), 30)
-        recent_df = df.iloc[-n_bars:]
+        if using_real_tick_cvd:
+            deltas = [float(x) for x in df["delta"].iloc[-30:].tolist()]
+            recent_df = df.iloc[-len(deltas) :]
+        else:
+            deltas = []
+            n_bars = min(len(df), 30)
+            recent_df = df.iloc[-n_bars:]
 
-        for i in range(len(recent_df)):
-            row = recent_df.iloc[i]
-            h = float(row.get("high", row.get("close", 0.0)))
-            l = float(row.get("low", row.get("close", 0.0)))
-            c = float(row.get("close", 0.0))
-            v = float(row.get("volume", 1.0))
+            for i in range(len(recent_df)):
+                row = recent_df.iloc[i]
+                h = float(row.get("high", row.get("close", 0.0)))
+                l = float(row.get("low", row.get("close", 0.0)))
+                c = float(row.get("close", 0.0))
+                v = float(row.get("volume", 0.0) or 0.0)
 
-            bar_range = max(0.01, h - l)
-            # Intraday bar close location relative to range (-1.0 at low, +1.0 at high)
-            pos = (c - l) / bar_range
-            delta_est = v * (2.0 * pos - 1.0)
-            deltas.append(delta_est)
+                bar_range = max(0.01, h - l)
+                # Intraday bar close location relative to range (-1.0 at low, +1.0 at high)
+                pos = (c - l) / bar_range
+                delta_est = v * (2.0 * pos - 1.0)
+                deltas.append(delta_est)
 
         cum_deltas = np.cumsum(deltas)
         current_cvd = float(cum_deltas[-1])

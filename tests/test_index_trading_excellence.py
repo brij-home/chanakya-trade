@@ -130,27 +130,34 @@ def test_cpr_and_camarilla_h4_confluence():
     # Range = 150. H4 = 25050 + 150 * 1.1 / 2 = 25050 + 82.5 = 25132.5
     # Since spot (25150) > H4 (25132.5), Camarilla H4 breakout is active!
 
+    from unittest.mock import MagicMock, patch
+
     chain = [
         MockOptionContract(25150.0, "CE", 130.0, volume=25000, oi=12000, pchange=22.0),
         MockOptionContract(25100.0, "CE", 165.0, volume=15000, oi=10000, pchange=18.0),
+        MockOptionContract(25350.0, "CE", 52.0, volume=15000, oi=8000, pchange=14.0),
     ]
     ohlcv = _make_dummy_5m_ohlcv(bars=15, base_price=25100.0, trend="UP")
     ref_t = datetime(2026, 10, 5, 10, 15, tzinfo=IST)
 
-    alerts = detect_index_call_setup(
-        underlying="NIFTY",
-        spot=spot,
-        chain=chain,
-        vwap=25110.0,
-        day_high=25155.0,
-        day_low=25080.0,
-        prev_day_high=pdh,
-        prev_day_low=pdl,
-        prev_close=prev_close,
-        ohlcv_5m=ohlcv,
-        ref_time=ref_t,
-        ignore_time_gate=True,
-    )
+    with (
+        patch("market.indices.get_index_polarization", return_value=MagicMock(is_polarized=False)),
+        patch("market.quotes.get_quote", return_value={}),
+    ):
+        alerts = detect_index_call_setup(
+            underlying="NIFTY",
+            spot=spot,
+            chain=chain,
+            vwap=25110.0,
+            day_high=25155.0,
+            day_low=25080.0,
+            prev_day_high=pdh,
+            prev_day_low=pdl,
+            prev_close=prev_close,
+            ohlcv_5m=ohlcv,
+            ref_time=ref_t,
+            ignore_time_gate=True,
+        )
 
     assert len(alerts) >= 1
     alert = alerts[0]
@@ -179,27 +186,34 @@ def test_cpr_and_camarilla_l4_breakdown_put():
     # Range = 150. L4 = 25000 - 150 * 1.1 / 2 = 25000 - 82.5 = 24917.5
     # Since spot (24900) < L4 (24917.5), Camarilla L4 breakdown is active!
 
+    from unittest.mock import MagicMock, patch
+
     chain = [
         MockOptionContract(24900.0, "PE", 125.0, volume=22000, oi=11000, pchange=20.0),
         MockOptionContract(24950.0, "PE", 155.0, volume=14000, oi=9000, pchange=16.0),
+        MockOptionContract(24700.0, "PE", 48.0, volume=14000, oi=8000, pchange=14.0),
     ]
     ohlcv = _make_dummy_5m_ohlcv(bars=15, base_price=24980.0, trend="DOWN")
     ref_t = datetime(2026, 10, 5, 10, 30, tzinfo=IST)
 
-    alerts = detect_index_put_setup(
-        underlying="NIFTY",
-        spot=spot,
-        chain=chain,
-        vwap=24960.0,
-        day_high=24990.0,
-        day_low=24890.0,
-        prev_day_high=pdh,
-        prev_day_low=pdl,
-        prev_close=prev_close,
-        ohlcv_5m=ohlcv,
-        ref_time=ref_t,
-        ignore_time_gate=True,
-    )
+    with (
+        patch("market.indices.get_index_polarization", return_value=MagicMock(is_polarized=False)),
+        patch("market.quotes.get_quote", return_value={}),
+    ):
+        alerts = detect_index_put_setup(
+            underlying="NIFTY",
+            spot=spot,
+            chain=chain,
+            vwap=24960.0,
+            day_high=24990.0,
+            day_low=24890.0,
+            prev_day_high=pdh,
+            prev_day_low=pdl,
+            prev_close=prev_close,
+            ohlcv_5m=ohlcv,
+            ref_time=ref_t,
+            ignore_time_gate=True,
+        )
 
     assert len(alerts) >= 1
     alert = alerts[0]

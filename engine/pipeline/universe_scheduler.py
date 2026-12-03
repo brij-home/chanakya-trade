@@ -9,7 +9,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Optional, Sequence
+
+_SCREENER_BONUS_CACHE_LOCK = threading.Lock()
+_SCREENER_BONUS_CACHE: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
+_EARLY_MOVER_CACHE_LOCK = threading.Lock()
+_EARLY_MOVER_CACHE: dict[tuple[str, int, int, int], tuple[float, list[str]]] = {}
 
 from config.discovery_policy import allows_context_symbol, get_discovery_policy
 
@@ -143,15 +149,8 @@ def score_symbol_velocity(
     return effective_move * (1.5 if is_liquid else 1.0) * rvol_boost * drive_boost
 
 
-def identify_early_fno_movers(
-    equities: Sequence[str],
-    quotes_map: Optional[dict[str, Any]],
-    *,
-    top_n: int = 60,
-    min_move_pct: float = 0.5,
-    ohlcv_map: Optional[dict[str, Any]] = None,
-) -> list[str]:
-    """Zero-chain full-F&O pre-filter surfacing opening drives & mid-session 15m reversals."""
+def _filter_policy_equities(equities: Sequence[str]) -> list[str]:
+    """Filter symbol list honoring active config.discovery_policy."""
     policy = get_discovery_policy()
     filtered: list[str] = []
     for sym in equities:
@@ -161,16 +160,82 @@ def identify_early_fno_movers(
         if policy.fno_only and not allows_context_symbol(sym if ":" in sym else f"NSE:{clean}"):
             continue
         filtered.append(sym)
+    return filtered
+
+
+def _screener_bonus_map(
+    filtered: Sequence[str],
+    *,
+    bucket: str = "intraday_movers",
+    top_n: int = 30,
+    max_bonus: float = 5.0,
+) -> dict[str, float]:
+    """Build symbol -> rank bonus map from cached Fyers Screener v3 focus bucket (30s TTL)."""
+    cache_key = (str(bucket), max(6, int(top_n)))
+    now_m = time.monotonic()
+    with _SCREENER_BONUS_CACHE_LOCK:
+        cached = _SCREENER_BONUS_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < 30.0:
+            return dict(cached[1])
+    bonus: dict[str, float] = {}
+    try:
+        from market.fyers_screener_funnel import get_fyers_focus_targets
+
+        leaders = get_fyers_focus_targets(
+            bucket,
+            top_n=max(6, int(top_n)),
+            candidate_pool=filtered,
+        )
+        for idx, sym in enumerate(leaders):
+            bonus[sym] = max(0.5, max_bonus - idx * 0.16)
+        with _SCREENER_BONUS_CACHE_LOCK:
+            _SCREENER_BONUS_CACHE[cache_key] = (time.monotonic(), dict(bonus))
+    except Exception:
+        return {}
+    return bonus
+
+
+def identify_early_fno_movers(
+    equities: Sequence[str],
+    quotes_map: Optional[dict[str, Any]],
+    *,
+    top_n: int = 60,
+    min_move_pct: float = 0.5,
+    ohlcv_map: Optional[dict[str, Any]] = None,
+    bucket: str = "intraday_movers",
+) -> list[str]:
+    """Zero-chain full-F&O pre-filter surfacing Fyers Screener leaders + 15m reversals."""
+    filtered = _filter_policy_equities(equities)
 
     if not quotes_map:
-        return filtered[: max(1, int(top_n))]
+        try:
+            from market.fyers_screener_funnel import merge_screener_priority
+
+            return merge_screener_priority(filtered, top_screener_n=min(30, top_n), bucket=bucket)[
+                : max(1, int(top_n))
+            ]
+        except Exception:
+            return filtered[: max(1, int(top_n))]
+
+    em_key = (str(bucket), max(1, int(top_n)), len(filtered), id(quotes_map))
+    now_em = time.monotonic()
+    with _EARLY_MOVER_CACHE_LOCK:
+        em_cached = _EARLY_MOVER_CACHE.get(em_key)
+        if em_cached and (now_em - em_cached[0]) < 10.0:
+            return list(em_cached[1])
+
+    screener_rank_bonus = _screener_bonus_map(
+        filtered, bucket=bucket, top_n=min(30, max(6, int(top_n)))
+    )
 
     active_movers: list[tuple[float, str]] = []
     quiet_pool: list[tuple[float, str]] = []
     for sym in filtered:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").strip()
+        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip()
         q = quotes_map.get(f"NSE:{clean}") or quotes_map.get(f"BSE:{clean}") or quotes_map.get(sym)
-        score = score_symbol_velocity(sym, quotes_map, ohlcv_map=ohlcv_map)
+        score = score_symbol_velocity(
+            sym, quotes_map, ohlcv_map=ohlcv_map
+        ) + screener_rank_bonus.get(clean, 0.0)
         chg = (
             abs(
                 float(
@@ -182,7 +247,11 @@ def identify_early_fno_movers(
             else 0.0
         )
         imp_15m = abs(_extract_signed_15m_impulse_pct(sym, q, ohlcv_map=ohlcv_map)) if q else 0.0
-        if chg >= float(min_move_pct) or imp_15m >= float(min_move_pct):
+        if (
+            chg >= float(min_move_pct)
+            or imp_15m >= float(min_move_pct)
+            or clean in screener_rank_bonus
+        ):
             active_movers.append((score, sym))
         else:
             quiet_pool.append((score, sym))
@@ -190,7 +259,12 @@ def identify_early_fno_movers(
     active_movers.sort(key=lambda item: item[0], reverse=True)
     quiet_pool.sort(key=lambda item: item[0], reverse=True)
     ranked = [sym for _, sym in active_movers] + [sym for _, sym in quiet_pool]
-    return ranked[: max(1, int(top_n))]
+    res_list = ranked[: max(1, int(top_n))]
+    with _EARLY_MOVER_CACHE_LOCK:
+        if len(_EARLY_MOVER_CACHE) >= 32:
+            _EARLY_MOVER_CACHE.clear()
+        _EARLY_MOVER_CACHE[em_key] = (time.monotonic(), list(res_list))
+    return res_list
 
 
 def identify_coiling_fno_candidates(
@@ -202,22 +276,25 @@ def identify_coiling_fno_candidates(
     max_abs_chg: float = 1.4,
 ) -> list[str]:
     """Select tight-range liquid F&O names suited for pre-inflection dryups & non-directional coils."""
-    policy = get_discovery_policy()
-    filtered: list[str] = []
-    for sym in equities:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").strip()
-        if not clean:
-            continue
-        if policy.fno_only and not allows_context_symbol(sym if ":" in sym else f"NSE:{clean}"):
-            continue
-        filtered.append(sym)
+    filtered = _filter_policy_equities(equities)
+    coil_bonus = _screener_bonus_map(
+        filtered, bucket="coiling_near_pivot", top_n=min(30, top_n), max_bonus=2.5
+    )
     if not quotes_map:
+        if coil_bonus:
+            return sorted(
+                filtered,
+                key=lambda s: coil_bonus.get(
+                    s.upper().replace("NSE:", "").replace("-EQ", "").strip(), 0.0
+                ),
+                reverse=True,
+            )[: max(1, int(top_n))]
         return filtered[: max(1, int(top_n))]
 
     tight_coils: list[tuple[float, str]] = []
     fallback_pool: list[tuple[float, str]] = []
     for sym in filtered:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").strip()
+        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip()
         q = quotes_map.get(f"NSE:{clean}") or quotes_map.get(f"BSE:{clean}") or quotes_map.get(sym)
         if not q:
             continue
@@ -239,12 +316,13 @@ def identify_coiling_fno_candidates(
         rng_pct = ((high_p - low_p) / ltp * 100.0) if (ltp > 0 and high_p >= low_p) else 99.0
         turnover_cr = (ltp * vol) / 1e7 if (ltp > 0 and vol > 0) else 0.0
         liq_weight = min(3.0, 1.0 + turnover_cr / 25.0)
+        near_pivot_boost = coil_bonus.get(clean, 0.0)
         # Tighter compression & higher liquidity rank higher; already extended >max_abs_chg goes to fallback
         if abs_chg <= max_abs_chg and rng_pct <= max_range_pct and ltp > 0:
-            compression_score = liq_weight / max(0.20, rng_pct)
+            compression_score = (liq_weight / max(0.20, rng_pct)) + near_pivot_boost
             tight_coils.append((compression_score, sym))
         else:
-            fallback_pool.append((turnover_cr, sym))
+            fallback_pool.append((turnover_cr + near_pivot_boost * 10.0, sym))
 
     tight_coils.sort(key=lambda x: x[0], reverse=True)
     fallback_pool.sort(key=lambda x: x[0], reverse=True)
@@ -259,22 +337,18 @@ def prioritize_equities_by_velocity(
     rotate_tbt: bool = False,
     ohlcv_map: Optional[dict[str, Any]] = None,
 ) -> list[str]:
-    """Sort watched equities strictly honoring config.discovery_policy & velocity rank."""
-    policy = get_discovery_policy()
-    filtered: list[str] = []
-    for sym in equities:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").strip()
-        if not clean:
-            continue
-        if policy.fno_only:
-            full = sym if ":" in sym else f"NSE:{clean}"
-            if not allows_context_symbol(full):
-                continue
-        filtered.append(sym)
+    """Sort watched equities strictly honoring config.discovery_policy, Fyers Screener v3 & velocity rank."""
+    filtered = _filter_policy_equities(equities)
+    screener_bonus = _screener_bonus_map(filtered, bucket="intraday_movers", top_n=35)
 
     scored = sorted(
         filtered,
-        key=lambda s: score_symbol_velocity(s, quotes_map, ohlcv_map=ohlcv_map),
+        key=lambda s: (
+            score_symbol_velocity(s, quotes_map, ohlcv_map=ohlcv_map)
+            + screener_bonus.get(
+                s.upper().replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip(), 0.0
+            )
+        ),
         reverse=True,
     )
     if rotate_tbt and scored:
@@ -285,6 +359,26 @@ def prioritize_equities_by_velocity(
         except Exception as exc_rot:
             logger.debug(f"[UniverseScheduler] TBT dynamic grid rotation skipped: {exc_rot}")
     return scored
+
+
+def select_mission_focus_equities(
+    equities: Sequence[str],
+    quotes_map: Optional[dict[str, Any]] = None,
+    *,
+    bucket: str = "intraday_movers",
+    top_n: int = 30,
+    ohlcv_map: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    """Return a tight mission-typed F&O shortlist merging Fyers Screener v3 + local velocity."""
+    if bucket == "coiling_near_pivot":
+        return identify_coiling_fno_candidates(equities, quotes_map=quotes_map, top_n=top_n)
+    return identify_early_fno_movers(
+        equities,
+        quotes_map=quotes_map,
+        top_n=top_n,
+        ohlcv_map=ohlcv_map,
+        bucket=bucket,
+    )
 
 
 def schedule_cycle_targets(

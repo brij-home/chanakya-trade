@@ -1001,7 +1001,7 @@ def test_hbcm_and_feature_bus_cover_midcpnifty():
     from engine.feature_bus import compute_constituent_lead_lag
 
     consts = get_hbcm_constituents("MIDCPNIFTY")
-    assert len(consts) == 5
+    assert len(consts) == 10
     syms = {c["symbol"] for c in consts}
     assert {"PERSISTENT", "COFORGE", "DIXON", "MAXHEALTH", "FEDERALBNK"}.issubset(syms)
 
@@ -1011,7 +1011,7 @@ def test_hbcm_and_feature_bus_cover_midcpnifty():
     }
     res_bull = evaluate_hbcm("MIDCPNIFTY", direction="BULLISH", mock_quotes=mock_quotes)
     assert res_bull.summary != "HBCM_NOT_APPLICABLE"
-    assert res_bull.total_heavyweights == 5
+    assert res_bull.total_heavyweights == 10
     assert res_bull.confluence_pass is False
 
     lead = compute_constituent_lead_lag("MIDCPNIFTY", quotes_map=mock_quotes)

@@ -1744,6 +1744,80 @@ def _download_chunk_yfinance(
     return results
 
 
+def _download_chunk_fyers_prime(
+    symbols: list[str],
+    days: int = 730,
+    exchange: str = "NSE",
+) -> dict[str, pd.DataFrame]:
+    """Primary EOD downloader backed by authenticated Fyers Prime (25+y daily history)."""
+    out: dict[str, pd.DataFrame] = {}
+    if not symbols:
+        return out
+    try:
+        from brokers.session import get_data_broker, get_data_broker_key
+        from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
+
+        bkey = (get_data_broker_key() or "").lower()
+        broker = get_data_broker()
+        if (
+            broker is None
+            or getattr(broker, "_is_mock", False)
+            or bkey != "fyers"
+            or not callable(getattr(broker, "get_historical_data", None))
+            or get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL)
+        ):
+            return out
+    except Exception as exc:
+        logger.debug("[eod_store] Fyers Prime EOD precheck skipped: %s", exc)
+        return out
+
+    to_dt = datetime.now()
+    from_dt = to_dt - timedelta(days=max(30, int(days)))
+    for sym in symbols:
+        clean = _clean_eod_symbol(sym)
+        if not clean:
+            continue
+        try:
+            bars = broker.get_historical_data(
+                symbol=clean,
+                exchange=exchange,
+                interval="day",
+                from_date=from_dt,
+                to_date=to_dt,
+            )
+            if not bars:
+                continue
+            df = pd.DataFrame(bars)
+            if df.empty or "close" not in df.columns:
+                continue
+            ts_col = (
+                "timestamp"
+                if "timestamp" in df.columns
+                else ("date" if "date" in df.columns else None)
+            )
+            if ts_col is None:
+                continue
+            df[ts_col] = pd.to_datetime(df[ts_col], errors="coerce")
+            df = df.dropna(subset=[ts_col]).set_index(ts_col).sort_index()
+            if getattr(df.index, "tz", None) is not None:
+                df.index = df.index.tz_localize(None)
+            norm = pd.DataFrame(
+                {
+                    "Open": pd.to_numeric(df.get("open", df["close"]), errors="coerce"),
+                    "High": pd.to_numeric(df.get("high", df["close"]), errors="coerce"),
+                    "Low": pd.to_numeric(df.get("low", df["close"]), errors="coerce"),
+                    "Close": pd.to_numeric(df["close"], errors="coerce"),
+                    "Volume": pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0),
+                },
+                index=df.index,
+            ).dropna(subset=["Close"])
+            if not norm.empty:
+                out[clean] = norm
+        except Exception as exc:
+            logger.debug("[eod_store] Fyers Prime EOD fallback for %s: %s", clean, exc)
+    return out
+
+
 def sync_universe_eod(
     symbols: list[str],
     force: bool = False,
@@ -1801,37 +1875,62 @@ def sync_universe_eod(
 
     downloaded: dict[str, pd.DataFrame] = {}
 
-    # 1. Download Delta Chunks (fast period='1mo' or '5d')
+    # 1. Download Delta Chunks (Fyers Prime first, yfinance fallback only for missing)
     if delta_targets:
-        delta_chunks = [
-            delta_targets[i : i + chunk_size] for i in range(0, len(delta_targets), chunk_size)
-        ]
+        period_days_map = {"5d": 10, "1mo": 35, "3mo": 95, "6mo": 185, "1y": 370, "2y": 735}
+        fyers_delta = _download_chunk_fyers_prime(
+            delta_targets,
+            days=period_days_map.get(delta_period, 35),
+            exchange=exchange,
+        )
+        downloaded.update(fyers_delta)
+        rem_delta = [s for s in delta_targets if _clean_eod_symbol(s) not in downloaded]
+        if rem_delta:
+            delta_chunks = [
+                rem_delta[i : i + chunk_size] for i in range(0, len(rem_delta), chunk_size)
+            ]
 
-        def _worker_delta(c):
-            return _download_chunk_yfinance(c, period=delta_period, exchange=exchange)
+            def _worker_delta(c):
+                return _download_chunk_yfinance(c, period=delta_period, exchange=exchange)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_worker_delta, ch) for ch in delta_chunks]
-            for f in concurrent.futures.as_completed(futures):
-                res = f.result()
-                if res:
-                    downloaded.update(res)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [executor.submit(_worker_delta, ch) for ch in delta_chunks]
+                for f in concurrent.futures.as_completed(futures):
+                    res = f.result()
+                    if res:
+                        downloaded.update(res)
 
-    # 2. Download New / Backfill Chunks (comprehensive initial_period='2y')
+    # 2. Download New / Backfill Chunks (Fyers Prime 25+y first, yfinance fallback only for missing)
     if new_targets:
-        new_chunks = [
-            new_targets[i : i + chunk_size] for i in range(0, len(new_targets), chunk_size)
-        ]
+        period_days_map = {
+            "1mo": 35,
+            "3mo": 95,
+            "6mo": 185,
+            "1y": 370,
+            "2y": 735,
+            "3y": 1100,
+            "5y": 1830,
+            "10y": 3655,
+        }
+        fyers_new = _download_chunk_fyers_prime(
+            new_targets,
+            days=period_days_map.get(initial_period, 735),
+            exchange=exchange,
+        )
+        downloaded.update(fyers_new)
+        rem_new = [s for s in new_targets if _clean_eod_symbol(s) not in downloaded]
+        if rem_new:
+            new_chunks = [rem_new[i : i + chunk_size] for i in range(0, len(rem_new), chunk_size)]
 
-        def _worker_new(c):
-            return _download_chunk_yfinance(c, period=initial_period, exchange=exchange)
+            def _worker_new(c):
+                return _download_chunk_yfinance(c, period=initial_period, exchange=exchange)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_worker_new, ch) for ch in new_chunks]
-            for f in concurrent.futures.as_completed(futures):
-                res = f.result()
-                if res:
-                    downloaded.update(res)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [executor.submit(_worker_new, ch) for ch in new_chunks]
+                for f in concurrent.futures.as_completed(futures):
+                    res = f.result()
+                    if res:
+                        downloaded.update(res)
 
     # Save to SQLite and update symbol_meta accurately
     total_bars = save_ohlcv_batch(downloaded)

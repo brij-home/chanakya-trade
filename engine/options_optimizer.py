@@ -157,9 +157,56 @@ class OptimizedContractPlan:
     bid_ask_spread_pct: Optional[float] = None
     status: str = "AVAILABLE"
     unavailability_reason: Optional[str] = None
+    spot_invalidation_stop: Optional[float] = None
+    net_credit_per_share: Optional[float] = None
+    credit_spread_short_strike: Optional[float] = None
+    credit_spread_wing_strike: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def select_adaptive_payoff_structure(
+    *,
+    direction: str,
+    vrp_pct: Optional[float] = None,
+    iv_rank: Optional[float] = None,
+    gex_regime: Optional[str] = None,
+    is_event_window: bool = False,
+    dte_days: float = 5.0,
+    is_0dte_afternoon: bool = False,
+    chop_14: Optional[float] = None,
+    er_12: Optional[float] = None,
+    runway_constrained: bool = False,
+    skew_25d: Optional[float] = None,
+) -> str:
+    """Choose the optimal defined-risk payoff vehicle from current volatility, GEX, and regime state."""
+    dir_u = str(direction or "BULLISH").upper().strip()
+    is_neutral = dir_u in ("NEUTRAL", "RANGE", "RANGE_BOUND")
+    gex_u = str(gex_regime or "").upper()
+    vrp_eff = (
+        float(vrp_pct) * 100.0
+        if (vrp_pct is not None and abs(float(vrp_pct)) < 1.0)
+        else (float(vrp_pct) if vrp_pct is not None else None)
+    )
+    high_vrp = bool(
+        (vrp_eff is not None and vrp_eff >= 2.5) or (iv_rank is not None and iv_rank >= 65.0)
+    )
+    choppy = bool((chop_14 is not None and chop_14 >= 60.0) or (er_12 is not None and er_12 < 0.25))
+
+    if is_event_window:
+        return "VERTICAL_DEBIT_SPREAD"
+    if is_0dte_afternoon or dte_days <= 0.25:
+        return "VERTICAL_DEBIT_SPREAD" if high_vrp else "NAKED_BUY"
+    if is_neutral or (choppy and gex_u == "POSITIVE_GEX" and high_vrp):
+        if high_vrp or gex_u == "POSITIVE_GEX":
+            return "IRON_CONDOR"
+        return "ABSTAIN"
+    if (high_vrp or runway_constrained) and gex_u != "NEGATIVE_GEX":
+        return "CREDIT_VERTICAL_SPREAD"
+    if (skew_25d is not None and abs(skew_25d) >= 0.22) or gex_u == "POSITIVE_GEX":
+        return "VERTICAL_DEBIT_SPREAD"
+    return "NAKED_BUY"
 
 
 def get_underlying_strike_step(symbol: str, spot: float) -> float:
@@ -614,11 +661,6 @@ def optimize_listed_option_contract(
 
     # Structure decision: VRP / IVR / Skew / Event Risk / GEX Regime
     gex_u = str(gex_regime or "").upper()
-    vrp_pct = (
-        vrp_val * 100.0
-        if (vrp_val is not None and abs(vrp_val) < 1.0 and raw_iv <= 1.0)
-        else vrp_val
-    )
     is_high_iv = bool(
         (iv_rank is not None and iv_rank >= 70.0)
         or (iv_pct is not None and iv_pct >= 70.0)
@@ -641,31 +683,38 @@ def optimize_listed_option_contract(
     hedge_contract_sym = None
     hedge_strike = None
     net_debit = None
+    net_credit = None
     max_loss = None
     max_profit = None
+    spot_inv_stop: Optional[float] = None
+    credit_short_k: Optional[float] = None
+    credit_wing_k: Optional[float] = None
 
-    # Neutral + Positive GEX + Rich VRP -> Defined-risk IRON_CONDOR
-    if is_neutral and (gex_u == "POSITIVE_GEX" or (vrp_pct is not None and vrp_pct >= 2.0)):
+    from datetime import time as _opt_dtime
+
+    ref_time_ist = ref_dt.time() if hasattr(ref_dt, "time") else _opt_dtime(10, 30)
+    is_0dte_pm = bool(dte_days <= 0.6 and ref_time_ist >= _opt_dtime(11, 15))
+    vrp_norm_pct = (
+        float(vrp_val) * 100.0
+        if (vrp_val is not None and abs(float(vrp_val)) < 1.0 and raw_iv <= 1.0)
+        else (float(vrp_val) if vrp_val is not None else None)
+    )
+    target_struct = select_adaptive_payoff_structure(
+        direction=norm_dir,
+        vrp_pct=vrp_norm_pct,
+        iv_rank=iv_rank,
+        gex_regime=gex_u,
+        is_event_window=is_event_window,
+        dte_days=dte_days,
+        is_0dte_afternoon=is_0dte_pm,
+        skew_25d=skew_25d,
+    )
+
+    # Neutral + Positive GEX + Rich VRP -> Defined-risk 4-leg IRON_CONDOR
+    exec_structure = ""
+    if target_struct == "IRON_CONDOR":
         exec_structure = "IRON_CONDOR"
-        otm_wings = (
-            [c for c in pool if float(c.strike) > float(best_contract.strike)]
-            if is_bull
-            else [c for c in pool if float(c.strike) < float(best_contract.strike)]
-        )
-        if otm_wings:
-            hedge_contract = min(
-                otm_wings, key=lambda c: abs(float(c.strike) - float(best_contract.strike))
-            )
-            hedge_strike = float(hedge_contract.strike)
-            hedge_contract_sym = hedge_contract.symbol
-        note = f"Defined-risk Iron Condor ({best_contract.symbol}) under {gex_u or 'NEUTRAL'} / VRP regime."
-    elif (
-        is_high_iv
-        or (gex_u == "POSITIVE_GEX" and norm_regime != "GAMMA_SQUEEZE")
-        or (skew_25d is not None and abs(skew_25d) >= 0.22)
-    ):
-        # Find listed OTM short wing (~1-3 strikes OTM on same expiry)
-        otm_candidates = sorted(
+        otm_wings = sorted(
             [
                 c
                 for c in pool
@@ -677,37 +726,137 @@ def optimize_listed_option_contract(
             ],
             key=lambda c: abs(float(c.strike) - float(best_contract.strike)),
         )
-        if otm_candidates:
-            exec_structure = "VERTICAL_DEBIT_SPREAD"
-            hedge_contract = otm_candidates[min(1, len(otm_candidates) - 1)]
-            hedge_contract_sym = hedge_contract.symbol
+        if otm_wings:
+            hedge_contract = otm_wings[min(1, len(otm_wings) - 1)]
             hedge_strike = float(hedge_contract.strike)
-            qh = _quote_for(hedge_contract)
-            h_ltp = float(qh.get("last_price") or 0.0)
-            if h_ltp <= 0:
-                hg = calculate_black_scholes_greeks(
+            hedge_contract_sym = hedge_contract.symbol
+        lot_sz = max(1, int(best_contract.lot_size))
+        spot_inv_stop = float(best_contract.strike)
+        note = f"Defined-risk Iron Condor ({best_contract.symbol}) under {gex_u or 'NEUTRAL'} / VRP regime (Spot stop at {spot_inv_stop:,.0f})."
+    elif target_struct == "CREDIT_VERTICAL_SPREAD":
+        # Morph directional signal into Bull Put (for BULLISH) or Bear Call (for BEARISH) credit spread
+        cr_type = "PE" if is_bull else "CE"
+        cr_target_delta = -0.22 if is_bull else 0.22
+        cr_pool = [
+            c for c in opt_contracts if c.expiry == chosen_expiry and c.option_type == cr_type
+        ]
+        cr_short = None
+        min_cd = 999.0
+        for c in cr_pool:
+            if (is_bull and float(c.strike) < spot) or (not is_bull and float(c.strike) > spot):
+                qc = _quote_for(c)
+                if float(qc.get("bid") or qc.get("last_price") or 0.0) <= 2.0:
+                    continue
+                cg = calculate_black_scholes_greeks(
                     spot=spot,
-                    strike=hedge_strike,
+                    strike=float(c.strike),
                     dte_days=dte_days,
                     iv=raw_iv,
-                    option_type=opt_type,
+                    option_type=cr_type,
                 )
-                h_ltp = hg.price
-            net_debit = round(max(0.5, limit_entry - h_ltp), 2)
-            spread_width = abs(hedge_strike - float(best_contract.strike))
-            lot_sz = max(1, int(best_contract.lot_size))
-            max_loss = round(net_debit * lot_sz, 2)
-            max_profit = round(max(0.0, spread_width - net_debit) * lot_sz, 2)
-            rr_val = round(max_profit / max_loss, 1) if max_loss > 0 else 2.0
-            rr_str = f"1:{rr_val}"
-            note = (
-                f"Listed Vertical Debit Spread ({best_contract.symbol} / {hedge_contract_sym}) "
-                f"mitigating IV/GEX/event crush."
-            )
+                diff_c = abs(abs(cg.delta) - abs(cr_target_delta))
+                if diff_c < min_cd:
+                    min_cd = diff_c
+                    cr_short = c
+        cr_wings = sorted(
+            [
+                c
+                for c in cr_pool
+                if cr_short is not None
+                and (
+                    (float(c.strike) < float(cr_short.strike))
+                    if is_bull
+                    else (float(c.strike) > float(cr_short.strike))
+                )
+            ],
+            key=lambda c: abs(float(c.strike) - float(cr_short.strike)),
+        )
+        cr_wing = cr_wings[min(1, len(cr_wings) - 1)] if cr_wings else None
+        if cr_short is not None and cr_wing is not None:
+            q_sh = _quote_for(cr_short)
+            q_wg = _quote_for(cr_wing)
+            sh_bid = float(q_sh.get("bid") or q_sh.get("last_price") or 0.0)
+            wg_ask = float(q_wg.get("ask") or q_wg.get("last_price") or 0.0)
+            cred = round(sh_bid - wg_ask, 2)
+            if sh_bid > 2.0 and wg_ask > 0.0 and cred >= 3.0:
+                exec_structure = "CREDIT_VERTICAL_SPREAD"
+                hedge_contract = cr_wing
+                hedge_contract_sym = cr_wing.symbol
+                hedge_strike = float(cr_wing.strike)
+                credit_short_k = float(cr_short.strike)
+                credit_wing_k = float(cr_wing.strike)
+                net_credit = cred
+                width_c = abs(credit_short_k - credit_wing_k)
+                lot_sz = max(1, int(cr_short.lot_size))
+                max_profit = round(cred * lot_sz, 2)
+                max_loss = round(max(1.0, width_c - cred) * lot_sz, 2)
+                rr_val = round(max_profit / max_loss, 2) if max_loss > 0 else 0.5
+                rr_str = f"1:{rr_val}"
+                spot_inv_stop = credit_short_k
+                limit_entry = cred
+                t1_premium = round(max(0.05, cred * 0.45), 2)
+                t2_premium = round(max(0.05, cred * 0.15), 2)
+                sl_premium = round(cred * 1.85, 2)
+                note = (
+                    f"Listed {'BULL_PUT' if is_bull else 'BEAR_CALL'} Credit Spread ({cr_short.symbol}/{cr_wing.symbol}) "
+                    f"harvesting VRP ({vrp_norm_pct if vrp_norm_pct is not None else 'HIGH'}%) with spot invalidation at {spot_inv_stop:,.0f}."
+                )
+            else:
+                target_struct = "VERTICAL_DEBIT_SPREAD"
         else:
-            exec_structure = "NAKED_BUY"
-            note = f"Listed {best_contract.symbol} long option (no OTM hedge wing available)."
-    else:
+            target_struct = "VERTICAL_DEBIT_SPREAD"
+
+    if not exec_structure and (
+        target_struct == "VERTICAL_DEBIT_SPREAD"
+        or is_high_iv
+        or (gex_u == "POSITIVE_GEX" and norm_regime != "GAMMA_SQUEEZE")
+        or (skew_25d is not None and abs(skew_25d) >= 0.22)
+    ):
+        if True:
+            # Find listed OTM short wing (~1-3 strikes OTM on same expiry)
+            otm_candidates = sorted(
+                [
+                    c
+                    for c in pool
+                    if (
+                        float(c.strike) > float(best_contract.strike)
+                        if is_bull
+                        else float(c.strike) < float(best_contract.strike)
+                    )
+                ],
+                key=lambda c: abs(float(c.strike) - float(best_contract.strike)),
+            )
+            if otm_candidates:
+                exec_structure = "VERTICAL_DEBIT_SPREAD"
+                hedge_contract = otm_candidates[min(1, len(otm_candidates) - 1)]
+                hedge_contract_sym = hedge_contract.symbol
+                hedge_strike = float(hedge_contract.strike)
+                qh = _quote_for(hedge_contract)
+                h_ltp = float(qh.get("last_price") or 0.0)
+                if h_ltp <= 0:
+                    hg = calculate_black_scholes_greeks(
+                        spot=spot,
+                        strike=hedge_strike,
+                        dte_days=dte_days,
+                        iv=raw_iv,
+                        option_type=opt_type,
+                    )
+                    h_ltp = hg.price
+                net_debit = round(max(0.5, limit_entry - h_ltp), 2)
+                spread_width = abs(hedge_strike - float(best_contract.strike))
+                lot_sz = max(1, int(best_contract.lot_size))
+                max_loss = round(net_debit * lot_sz, 2)
+                max_profit = round(max(0.0, spread_width - net_debit) * lot_sz, 2)
+                rr_val = round(max_profit / max_loss, 1) if max_loss > 0 else 2.0
+                rr_str = f"1:{rr_val}"
+                note = (
+                    f"Listed Vertical Debit Spread ({best_contract.symbol} / {hedge_contract_sym}) "
+                    f"mitigating IV/GEX/event crush."
+                )
+            else:
+                exec_structure = "NAKED_BUY"
+                note = f"Listed {best_contract.symbol} long option (no OTM hedge wing available)."
+    elif target_struct == "NAKED_BUY":
         exec_structure = "NAKED_BUY"
         note = (
             f"Listed {best_contract.symbol} long option (Delta {best_greeks.delta:.2f}, "
@@ -756,4 +905,8 @@ def optimize_listed_option_contract(
         vrp=vrp_val,
         bid_ask_spread_pct=spread_pct,
         status="AVAILABLE",
+        spot_invalidation_stop=spot_inv_stop,
+        net_credit_per_share=net_credit,
+        credit_spread_short_strike=credit_short_k,
+        credit_spread_wing_strike=credit_wing_k,
     )

@@ -111,10 +111,8 @@ All tools in [`agent/tools.py`](file:///c:/Users/brije/.gemini/antigravity/scrat
 | `get_quote` | Real-time stock quote (WebSocket → REST → yfinance) |
 | `get_options_chain` | Full option chain with Greeks |
 | `scan_multibagger_template` | Minervini 8-point, Weinstein Stage 2, VCP |
-| `magic_trend_3axis` | 3-Axis Super-Investor scoring + ATR trade tickets |
-| `scan_thematic_baskets` | 6 Institutional Baskets (100-Baggers, GARP, CAN SLIM, etc.) |
 | `audit_portfolio_health` | Portfolio Doctor: Stage 4 dead-money, HHI, tax-loss harvesting |
-| `search_web` | Web search for news & catalysts |
+| `search_stock_news` | Financial news, catalysts & geopolitical event search |
 
 ---
 

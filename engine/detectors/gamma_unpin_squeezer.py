@@ -4,7 +4,7 @@ engine/detectors/gamma_unpin_squeezer.py
 0DTE Expiry Afternoon "Dealer Gamma Unpin" Volatility Squeezer.
 
 Institutional Edge:
-On Thursday (NIFTY) and Friday (SENSEX) expiry afternoons (13:45–15:10 IST),
+On weekly/monthly index 0DTE expiry afternoons (13:45–15:10 IST, post-Sep-2025 NSE Tuesday / BSE Thursday),
 market makers hold massive short gamma clustered around the Zero-Gamma Flip level
 and Max Pain strike, suppressing realized volatility (Gamma Pin).
 
@@ -14,7 +14,7 @@ Dealers are forced into pro-trend hedging (buying breakouts / selling flushes),
 fueling an explosive 50-150 pt directional cascade ("Gamma Unpin Squeeze").
 
 This detector:
-1. Gated strictly to 0DTE expiry afternoons (13:45–15:10 IST) on NIFTY (NSE) & SENSEX (BSE) (SEBI Rule 37).
+1. Gated strictly to verified 0DTE expiry afternoons (13:45–15:10 IST) via market.calendar.is_expiry_day across NIFTY, BANKNIFTY, SENSEX, and MIDCPNIFTY.
 2. Computes the real-time Zero-Gamma Flip boundary & Net GEX via market.options.compute_chain_gex.
 3. Detects clean unpin escapes confirmed by Microstructure OBI and Micro-Price Skew.
 4. Selects optimal Delta 0.25–0.40 OTM strike where Gamma is at mathematical peak,
@@ -48,8 +48,8 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
 
     canonical_sym = canonical_alert_symbol(ctx.symbol)
 
-    # 1. Rule 37: Restrict strictly to canonical weekly expiry indices (NIFTY on NSE, SENSEX on BSE)
-    if canonical_sym not in ("NIFTY", "SENSEX"):
+    # 1. All 4 core benchmark indices eligible on their verified 0DTE expiry day
+    if canonical_sym not in ("NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"):
         return []
 
     is_test_env = (
@@ -60,17 +60,18 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
 
     now_dt = ctx.timestamp.astimezone(IST) if ctx.timestamp else datetime.now(IST)
 
-    # 2. Time Gate: 13:45 to 15:10 IST on Expiry Days
-    if not is_test_env:
+    # 2. Time Gate: 13:45 to 15:10 IST on Expiry Days (always enforce expiry check for non-weekly indices)
+    if not is_test_env or canonical_sym not in ("NIFTY", "SENSEX"):
         try:
             from market.calendar import is_expiry_day
 
-            expected_exchange = "BSE" if canonical_sym == "SENSEX" else "NSE"
+            expected_exchange = "BSE" if canonical_sym in ("SENSEX", "BANKEX") else "NSE"
             if not is_expiry_day(canonical_sym, ref_date=now_dt.date(), exchange=expected_exchange):
                 return []
         except Exception as e_cal:
             logger.debug(f"[gamma_unpin_squeezer] Calendar check skipped: {e_cal}")
 
+    if not is_test_env:
         # Check time window: 13:45 to 15:10 IST
         curr_time = now_dt.time()
         start_t = datetime.strptime("13:45", "%H:%M").time()

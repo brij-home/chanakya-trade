@@ -69,26 +69,35 @@ _READINESS_CACHE: tuple[float, dict[str, Any]] | None = None
 
 
 def audit_operational_readiness(
-    *, check_warehouse_bars: bool = True, max_cache_sec: float = 0.0
+    *,
+    check_warehouse_bars: bool = True,
+    check_tick_warehouse: bool = True,
+    max_cache_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Return an authoritative, non-mutating operational readiness and calibration audit."""
     import threading
     import time as _time
 
     global _READINESS_CACHE_LOCK, _READINESS_CACHE
+    if _READINESS_CACHE_LOCK is None:
+        _READINESS_CACHE_LOCK = threading.Lock()
     if max_cache_sec > 0:
-        if _READINESS_CACHE_LOCK is None:
-            _READINESS_CACHE_LOCK = threading.Lock()
         with _READINESS_CACHE_LOCK:
             if _READINESS_CACHE and (_time.monotonic() - _READINESS_CACHE[0]) <= max_cache_sec:
                 return dict(_READINESS_CACHE[1])
 
     from engine.calibration_runner import calibration_runner
-    from engine.detector_tournament import load_tournament_report
+    from engine.detector_tournament import (
+        compute_bandit_allocation_weights,
+        load_tournament_report,
+    )
     from engine.iv_surface import load_historical_30d_ivs
     from engine.meta_labeler import load_meta_model
+    from engine.shadow_evaluator import shadow_evaluator
     from engine.tick_warehouse import get_tick_warehouse
 
+    t_start = _time.perf_counter()
+    timings_ms: dict[str, float] = {}
     policy = get_discovery_policy()
     now_ist = datetime.now(IST)
 
@@ -123,17 +132,23 @@ def audit_operational_readiness(
     token_status = _check_fyers_token_status()
 
     # 3. Warehouse & Calibration Artifacts
+    t0 = _time.perf_counter()
     bar_counts: dict[str, int] = {}
     if check_warehouse_bars:
         try:
             from engine.historical_warehouse import historical_warehouse
 
             for sym in CORE_READINESS_UNIVERSE:
-                df_5m = historical_warehouse.load_bars(sym, interval="5m")
-                bar_counts[sym] = int(len(df_5m)) if df_5m is not None else 0
+                if hasattr(historical_warehouse, "count_bars"):
+                    bar_counts[sym] = int(historical_warehouse.count_bars(sym, interval="5m"))
+                else:
+                    df_5m = historical_warehouse.load_bars(sym, interval="5m")
+                    bar_counts[sym] = int(len(df_5m)) if df_5m is not None else 0
         except Exception:
             bar_counts = {}
+    timings_ms["warehouse_bars"] = round((_time.perf_counter() - t0) * 1000.0, 1)
 
+    t0 = _time.perf_counter()
     cal_status = calibration_runner.get_status().to_dict()
     cal_stale = calibration_runner.is_calibration_stale()
     tournament = load_tournament_report()
@@ -142,14 +157,45 @@ def audit_operational_readiness(
     promoted_detectors = [
         k for k, v in detectors.items() if v.get("governance") == "PROMOTED_SHADOW"
     ]
+    probation_detectors = [k for k, v in detectors.items() if v.get("governance") == "PROBATION"]
+    bandit_allocations = compute_bandit_allocation_weights(detectors)
+    payoff_matrix_by_det = (tournament.get("profiles") or {}).get("OPTIONS_PAYOFF_MATRIX", {}).get(
+        "by_detector_and_structure", {}
+    ) or {}
+    max_payoff_trades = max(
+        [
+            int(st.get("trades") or 0)
+            for det_m in payoff_matrix_by_det.values()
+            if isinstance(det_m, dict)
+            for st in det_m.values()
+            if isinstance(st, dict)
+        ]
+        or [0]
+    )
+    try:
+        shadow_ablation = shadow_evaluator.get_suppressor_ablation_summary()
+        shadow_recs = shadow_evaluator.recommend_gate_adjustments()
+    except Exception:
+        shadow_ablation = {}
+        shadow_recs = []
 
     meta_model = load_meta_model()
     iv_depth = {
         sym: len(load_historical_30d_ivs(sym))
         for sym in ("NIFTY", "BANKNIFTY", "SENSEX", "RELIANCE")
     }
-    wh_stats = get_tick_warehouse().get_storage_stats(max_cache_sec=max_cache_sec)
+    timings_ms["calibration_artifacts"] = round((_time.perf_counter() - t0) * 1000.0, 1)
 
+    t0 = _time.perf_counter()
+    tw = get_tick_warehouse()
+    if check_tick_warehouse:
+        wh_stats = tw.get_storage_stats(max_cache_sec=max_cache_sec)
+    else:
+        cached_tw = getattr(tw, "_storage_stats_cache", None)
+        wh_stats = dict(cached_tw[1]) if (cached_tw and isinstance(cached_tw, tuple)) else {}
+    timings_ms["tick_warehouse"] = round((_time.perf_counter() - t0) * 1000.0, 1)
+
+    t0 = _time.perf_counter()
     ws_diag: dict[str, Any] = {}
     try:
         from market.ws_subscription_manager import get_ws_subscription_manager
@@ -157,6 +203,7 @@ def audit_operational_readiness(
         ws_diag = get_ws_subscription_manager().get_diagnostics()
     except Exception:
         ws_diag = {}
+    timings_ms["ws_diagnostics"] = round((_time.perf_counter() - t0) * 1000.0, 1)
 
     bse_cap: dict[str, Any] = {}
     try:
@@ -166,8 +213,36 @@ def audit_operational_readiness(
     except Exception:
         bse_cap = {}
 
+    fno_ban_diag: dict[str, Any] = {"provenance": "UNAVAILABLE"}
+    try:
+        from market.fno_ban import get_fno_ban_snapshot
+
+        ban_snap = get_fno_ban_snapshot()
+        fno_ban_diag = {
+            "provenance": getattr(ban_snap, "provenance", "UNAVAILABLE"),
+            "as_of_date": getattr(ban_snap, "as_of_date", ""),
+            "banned_count": len(getattr(ban_snap, "banned_symbols", []) or []),
+            "mwpl_limits_count": len(getattr(ban_snap, "mwpl_limits", {}) or {}),
+        }
+    except Exception:
+        fno_ban_diag = {"provenance": "UNAVAILABLE"}
+
+    entry_precision_scorecard: dict[str, Any] = {"qualification": "UNAVAILABLE"}
+    try:
+        from engine.signal_expectancy import compute_entry_precision_scorecard
+
+        entry_precision_scorecard = compute_entry_precision_scorecard()
+    except Exception:
+        entry_precision_scorecard = {"qualification": "UNAVAILABLE"}
+
+    timings_ms["total"] = round((_time.perf_counter() - t_start) * 1000.0, 1)
+    if timings_ms["total"] > 2000.0:
+        logger.info("[operational_readiness] Audit timings_ms=%s", timings_ms)
+
     # 4. Identify Concrete Actionable Gaps Honestly
     gaps: list[str] = []
+    if fno_ban_diag.get("provenance") == "EMPTY_DEFAULT":
+        gaps.append("NSE F&O Ban / MWPL snapshot uninitialized (EMPTY_DEFAULT).")
     if policy.profile != "FNO_ONLY":
         gaps.append(
             f"Discovery profile is '{policy.profile}' rather than strict 'FNO_ONLY' default."
@@ -198,6 +273,15 @@ def audit_operational_readiness(
             "live_orders_blocked": not (
                 trading_mode == "EXECUTE" and allow_live and live_qualified
             ),
+            "live_qualification_checklist": {
+                "trading_mode_execute": trading_mode == "EXECUTE",
+                "allow_live_trading_env": allow_live,
+                "live_execution_qualified_flag": live_qualified,
+                "fyers_session_token_fresh": bool(token_status.get("fresh_since_0630_ist")),
+                "index_calibration_fresh": not cal_stale,
+                "meta_model_calibrated": bool(meta_model and meta_model.status == "CALIBRATED"),
+                "fno_only_scope_active": bool(policy.fno_only),
+            },
         },
         "discovery_policy": {
             "profile": policy.profile,
@@ -214,6 +298,7 @@ def audit_operational_readiness(
                 "retained_out_of_scope_symbols": ws_diag.get("retained_out_of_scope_symbols", []),
             },
             "bse_depth_capability": bse_cap,
+            "fno_ban_snapshot": fno_ban_diag,
         },
         "calibration_and_research": {
             "index_calibration_status": cal_status,
@@ -223,12 +308,30 @@ def audit_operational_readiness(
             or ("COMPLETED" if detectors else "UNCALIBRATED"),
             "tournament_calibrated_detectors": cal_detectors,
             "tournament_promoted_shadow": promoted_detectors,
+            "tournament_probation_detectors": probation_detectors,
+            "bandit_allocations": bandit_allocations,
+            "option_payoff_matrix_max_trades": max_payoff_trades,
+            "option_payoff_matrix_calibrated": max_payoff_trades >= 30,
             "tournament_profiles": tournament.get("profiles", {}),
             "meta_model_status": meta_model.status if meta_model else "UNCALIBRATED",
+            "meta_model_family": getattr(meta_model, "model_family", "l2_logistic")
+            if meta_model
+            else "UNAVAILABLE",
             "meta_model_samples": meta_model.sample_count if meta_model else 0,
             "meta_model_oos_brier": meta_model.oos_brier_score if meta_model else None,
+            "meta_model_linear_baseline_brier": getattr(
+                meta_model, "linear_baseline_oos_brier", None
+            )
+            if meta_model
+            else None,
+            "meta_model_conformal_q_global": getattr(meta_model, "conformal_q_global", None)
+            if meta_model
+            else None,
+            "shadow_ablation_summary": shadow_ablation,
+            "shadow_gate_recommendations": shadow_recs,
             "iv_daily_surface_sessions": iv_depth,
             "iv_rank_ready": any(v >= 20 for v in iv_depth.values()),
+            "entry_precision_scorecard": entry_precision_scorecard,
             "tick_warehouse": {
                 "total_mb": wh_stats.get("total_mb"),
                 "segment_files": wh_stats.get("segment_files"),

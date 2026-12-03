@@ -570,7 +570,8 @@ def test_tier1_stock_option_illiquidity_rejection(auditor):
         target_level=65.0,
         strike=1100.0,
         option_type="CE",
-        metrics={"oi": 2500, "volume": 850, "rvol": 2.5},
+        lot_size=500,
+        metrics={"oi": 750000, "volume": 425000, "rvol": 2.5},
         is_live=True,
         environment="LIVE",
     )
@@ -670,8 +671,9 @@ def test_tier1_stock_option_morning_ramp_up_volume(auditor):
         target_level=65.0,
         strike=1100.0,
         option_type="CE",
+        lot_size=500,
         created_at="2026-09-14 09:25:00 IST",
-        metrics={"oi": 1500, "volume": 20, "rvol": 2.5},
+        metrics={"oi": 750000, "volume": 10000, "rvol": 2.5},
         is_live=True,
         environment="LIVE",
     )

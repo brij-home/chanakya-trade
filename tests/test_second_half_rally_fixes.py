@@ -635,19 +635,40 @@ class TestHighGammaAsymmetryAndExecutionBlueprint:
             expiry="2026-10-15",
         )
 
-        alerts = detect_index_call_setup(
-            underlying="NIFTY",
-            spot=22510.0,
-            chain=[c],
-            vwap=22502.0,
-            day_high=22600.0,
-            day_low=22495.0,
-            prev_day_high=22700.0,
-            prev_day_low=22480.0,
-            ohlcv_5m=df,
-            ref_time=ref_mid,
-            ignore_time_gate=True,
+        c_hedge = MagicMock(
+            symbol="NIFTY22750CE",
+            strike=22750.0,
+            option_type="CE",
+            last_price=12.0,
+            oi=25000,
+            oi_change=-500,
+            volume=18000,
+            pchange=8.0,
+            expiry="2026-10-15",
         )
+
+        from unittest.mock import patch
+
+        with (
+            patch(
+                "market.indices.get_index_polarization",
+                return_value=MagicMock(is_polarized=False),
+            ),
+            patch("market.quotes.get_quote", return_value={}),
+        ):
+            alerts = detect_index_call_setup(
+                underlying="NIFTY",
+                spot=22510.0,
+                chain=[c, c_hedge],
+                vwap=22502.0,
+                day_high=22600.0,
+                day_low=22495.0,
+                prev_day_high=22700.0,
+                prev_day_low=22480.0,
+                ohlcv_5m=df,
+                ref_time=ref_mid,
+                ignore_time_gate=True,
+            )
         assert len(alerts) >= 1
         a = alerts[0]
         assert "VALUE_BASE_ACCUMULATION" in a.metrics["signals"]

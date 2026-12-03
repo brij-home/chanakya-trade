@@ -72,11 +72,12 @@ def _persona_council_sync(req: CouncilRequest):
 
 
 @router.post("/persona/council")
-@router.post("/skills/persona/council")
 async def skill_persona_council(req: CouncilRequest):
     """Run a specialized council of research-framework lenses on a stock symbol."""
     try:
-        return await asyncio.to_thread(_persona_council_sync, req)
+        return await asyncio.wait_for(asyncio.to_thread(_persona_council_sync, req), timeout=25.0)
+    except asyncio.TimeoutError:
+        raise _err("Council evaluation timed out waiting for market data or LLM provider.", 504)
     except Exception as e:
         raise _err(str(e))
 
@@ -113,8 +114,8 @@ def _persona_analyze_sync(req: PersonaAnalyzeRequest):
     return _ok(res)
 
 
+@router.post("/persona")
 @router.post("/persona/analyze")
-@router.post("/skills/persona/analyze")
 async def skill_persona_analyze(req: PersonaAnalyzeRequest):
     """Analyze a stock through a selected research-framework lens."""
     try:
@@ -130,8 +131,6 @@ class PersonaTrackRecordRequest(BaseModel):
 
 @router.get("/persona/track_records")
 @router.post("/persona/track_records")
-@router.get("/skills/persona/track_records")
-@router.post("/skills/persona/track_records")
 async def skill_persona_track_records(req: Optional[PersonaTrackRecordRequest] = None):
     """Retrieve self-evolving empirical track records and dynamic weighting multipliers for all 13 personas."""
     try:
@@ -157,7 +156,6 @@ class PostMortemRequest(BaseModel):
 
 
 @router.post("/persona/post_mortem")
-@router.post("/skills/persona/post_mortem")
 async def skill_persona_post_mortem(req: PostMortemRequest):
     """Generate an institutional trade retrospective analysis and update persona heuristic memory."""
     try:
@@ -186,8 +184,6 @@ class WhaleFlowsRequest(BaseModel):
 
 @router.get("/whale_flows")
 @router.post("/whale_flows")
-@router.get("/skills/whale_flows")
-@router.post("/skills/whale_flows")
 async def skill_whale_flows(req: Optional[WhaleFlowsRequest] = None):
     """Retrieve Indian marquee superstar investor bulk/block deals and SAST accumulations."""
     try:
@@ -552,9 +548,16 @@ async def get_quant_armed_radar(stage: Optional[str] = None):
 async def get_quant_tournament_report():
     """Return latest persisted Purged Walk-Forward Detector Ablation Tournament report."""
     try:
-        from engine.detector_tournament import load_tournament_report
+        from engine.detector_tournament import (
+            compute_bandit_allocation_weights,
+            load_tournament_report,
+        )
 
         report = await asyncio.to_thread(load_tournament_report)
+        det_map = report.get("detectors") or {}
+        if isinstance(det_map, dict) and det_map:
+            report = dict(report)
+            report["bandit_allocations"] = compute_bandit_allocation_weights(det_map)
         return _ok(report)
     except Exception as e:
         raise _err(str(e))
@@ -597,10 +600,40 @@ async def get_quant_meta_labeler_status():
         return _ok(
             {
                 "model_status": model.status if model else "UNCALIBRATED",
+                "model_family": getattr(model, "model_family", "l2_logistic")
+                if model
+                else "UNAVAILABLE",
+                "linear_baseline_oos_brier": getattr(model, "linear_baseline_oos_brier", None)
+                if model
+                else None,
+                "conformal_q_global": getattr(model, "conformal_q_global", None) if model else None,
                 "model": model.to_dict() if model else None,
                 "stage_telemetry": tel,
             }
         )
+    except Exception as e:
+        raise _err(str(e))
+
+
+@router.get("/quant/shadow-ablation")
+async def get_quant_shadow_ablation():
+    """Return counterfactual shadow candidate ablation & suppressor adjustment recommendations."""
+    try:
+        from engine.shadow_evaluator import shadow_evaluator
+
+        def _read_shadow():
+            summary = shadow_evaluator.get_suppressor_ablation_summary()
+            recs = shadow_evaluator.recommend_gate_adjustments()
+            latency = shadow_evaluator.compute_pipeline_latency_stats()
+            return {
+                "total_candidates": len(shadow_evaluator._candidates),
+                "suppressor_ablation": summary,
+                "recommendations": recs,
+                "latency_stats": latency,
+            }
+
+        data = await asyncio.to_thread(_read_shadow)
+        return _ok(data)
     except Exception as e:
         raise _err(str(e))
 
@@ -610,22 +643,87 @@ async def get_quant_eod_5w_postmortem():
     """Return EOD 5W Post-Mortem synthesis across persisted session alerts."""
     try:
         from agent.async_catalyst_and_postmortem import synthesize_eod_5w_postmortem
-        from engine.auto_alert_engine import auto_alert_engine
+        from engine.auto_alert_engine import get_auto_alert_engine
 
-        alerts = list(auto_alert_engine.get_alerts(limit=300) or [])
-        report = await asyncio.to_thread(synthesize_eod_5w_postmortem, alerts)
-        return _ok(report.to_dict())
+        def _compute_postmortem():
+            alerts = list(get_auto_alert_engine().get_alerts(limit=300) or [])
+            return synthesize_eod_5w_postmortem(alerts).to_dict()
+
+        report_dict = await asyncio.wait_for(asyncio.to_thread(_compute_postmortem), timeout=8.0)
+        return _ok(report_dict)
+    except asyncio.TimeoutError:
+        raise _err("EOD 5W post-mortem timed out loading alert store", 504)
     except Exception as e:
         raise _err(str(e))
+
+
+_READINESS_WARMUP_LOCK = None
+_readiness_warmup_inflight = False
 
 
 @router.get("/quant/readiness")
 async def get_quant_operational_readiness():
     """Return honest end-to-end calibration, feed, and qualification readiness audit."""
+    global _READINESS_WARMUP_LOCK, _readiness_warmup_inflight
     try:
-        from engine.operational_readiness import audit_operational_readiness
+        import threading as _thr
+        import time as _t
+        import engine.operational_readiness as op_readiness
 
-        report = await asyncio.to_thread(audit_operational_readiness, max_cache_sec=15.0)
+        if _READINESS_WARMUP_LOCK is None:
+            _READINESS_WARMUP_LOCK = _thr.Lock()
+
+        cached = getattr(op_readiness, "_READINESS_CACHE", None)
+        cache_lock = getattr(op_readiness, "_READINESS_CACHE_LOCK", None)
+        if cached is not None and cache_lock is not None:
+            with cache_lock:
+                cached = getattr(op_readiness, "_READINESS_CACHE", None)
+        if (
+            cached
+            and isinstance(cached, tuple)
+            and len(cached) == 2
+            and (_t.monotonic() - cached[0]) <= 60.0
+            and isinstance(cached[1], dict)
+        ):
+            return _ok(dict(cached[1]))
+
+        try:
+            report = await asyncio.wait_for(
+                asyncio.to_thread(op_readiness.audit_operational_readiness, max_cache_sec=60.0),
+                timeout=2.0,
+            )
+        except asyncio.TimeoutError:
+            if cached and isinstance(cached, tuple) and isinstance(cached[1], dict):
+                report = dict(cached[1])
+                report["stale_fallback"] = True
+            else:
+
+                def _warmup_worker():
+                    global _readiness_warmup_inflight
+                    try:
+                        op_readiness.audit_operational_readiness(max_cache_sec=60.0)
+                    finally:
+                        with _READINESS_WARMUP_LOCK:
+                            _readiness_warmup_inflight = False
+
+                with _READINESS_WARMUP_LOCK:
+                    should_spawn = not _readiness_warmup_inflight
+                    if should_spawn:
+                        _readiness_warmup_inflight = True
+                if should_spawn:
+                    _thr.Thread(
+                        target=_warmup_worker,
+                        name="ReadinessWarmupWorker",
+                        daemon=True,
+                    ).start()
+
+                report = await asyncio.to_thread(
+                    op_readiness.audit_operational_readiness,
+                    check_warehouse_bars=False,
+                    check_tick_warehouse=False,
+                    max_cache_sec=0.0,
+                )
+                report["fast_fallback"] = True
         return _ok(report)
     except Exception as e:
         raise _err(str(e))

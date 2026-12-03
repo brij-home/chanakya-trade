@@ -588,7 +588,11 @@ class HierarchicalSignalPipeline:
 
         # 3. WHERE: Key Structural Levels & Confluence
         location_anchors: list[str] = []
-        if metrics.get("nearest_demand_ob") or metrics.get("nearest_supply_ob"):
+        if (
+            metrics.get("nearest_demand_ob")
+            or metrics.get("nearest_supply_ob")
+            or metrics.get("nearest_ob_zone")
+        ):
             location_anchors.append("SMC_ORDER_BLOCK")
         if metrics.get("has_unmitigated_fvg") or metrics.get("fvg_zone"):
             location_anchors.append("FAIR_VALUE_GAP")
@@ -744,12 +748,26 @@ class HierarchicalSignalPipeline:
             or str(getattr(alert, "preferred_vehicle", "")).upper()
             in ("NAKED_OPTION", "OPTION", "SPREAD_ONLY")
         )
+        u_spot_val = float(
+            getattr(alert, "underlying_spot", 0.0)
+            or metrics.get("underlying_spot")
+            or metrics.get("spot")
+            or 0.0
+        )
         # Determine whether ltp + no_chase are both in option premium space, or spot space
         ltp_is_opt_space = bool(
             is_option_contract
-            and opt_prem_val > 0
             and ltp > 0
-            and abs(ltp - opt_prem_val) <= max(5.0, opt_prem_val * 0.35)
+            and (
+                (opt_prem_val > 0 and abs(ltp - opt_prem_val) <= max(5.0, opt_prem_val * 0.35))
+                or (
+                    opt_prem_val <= 0
+                    and (
+                        (u_spot_val > 0 and abs(ltp - u_spot_val) > max(5.0, u_spot_val * 0.25))
+                        or (not is_bull and t1 > trigger and stop < trigger and stop > 0)
+                    )
+                )
+            )
         )
         nc_looks_like_opt = bool(
             is_option_contract
@@ -765,7 +783,7 @@ class HierarchicalSignalPipeline:
         is_upside_profit = is_bull
 
         if ltp_is_opt_space:
-            # Comparing option premium LTP against option no-chase boundary
+            # Comparing option premium LTP against option no-chase boundary: both bought CE and PE gain upward
             is_option_long = (
                 act_plan_str.startswith("BUY")
                 or "LONG" in act_plan_str
@@ -788,9 +806,18 @@ class HierarchicalSignalPipeline:
                 and alert.target_level != alert.trigger_level
                 and not nc_looks_like_opt
             ):
-                is_upside_profit = (
-                    not is_option_contract and alert.target_level > alert.trigger_level
-                ) or is_bull
+                if (
+                    is_option_contract
+                    and alert.target_level > alert.trigger_level
+                    and not is_bull
+                    and stop < trigger
+                ):
+                    # Fallback safety if option coordinates lacked underlying_spot metadata
+                    is_upside_profit = True
+                else:
+                    is_upside_profit = (
+                        not is_option_contract and alert.target_level > alert.trigger_level
+                    ) or is_bull
             else:
                 is_upside_profit = is_bull
 

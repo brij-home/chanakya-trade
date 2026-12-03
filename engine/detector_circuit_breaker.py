@@ -105,6 +105,9 @@ class DetectorMetrics:
     confidence_multiplier: float
     last_updated: str
     today_consecutive_losses: int = 0
+    calibration_status: Literal["UNCALIBRATED", "CALIBRATED"] = "UNCALIBRATED"
+    detector_risk_state: Literal["NORMAL", "PROBATION", "HALTED"] = "NORMAL"
+    requalification_epoch: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -127,6 +130,7 @@ class DetectorCircuitBreaker:
         self._lock = threading.RLock()
         self._history: dict[str, deque[TradeOutcome]] = {}
         self._seen_outcomes: dict[str, str] = {}
+        self._requalification_epochs: dict[str, dict[str, Any]] = {}
         self._load()
 
     def record_outcome(
@@ -206,22 +210,61 @@ class DetectorCircuitBreaker:
 
     def get_metrics(self, alert_type: str) -> DetectorMetrics:
         """
-        Calculates rolling mathematical edge metrics for a detector.
+        Calculates rolling mathematical edge metrics for a detector while separating
+        calibration status from the protective loss circuit-breaker risk state.
         """
         clean_type = alert_type.upper().strip()
         with self._lock:
-            records = [
-                record
-                for record in self._history.get(clean_type, [])
-                if _is_calibratable_record(record)
-            ]
+            raw_hist = list(self._history.get(clean_type, []))
+            epoch_info = dict(self._requalification_epochs.get(clean_type) or {})
+            cutoff_idx = int(epoch_info.get("cutoff_index", 0) or 0)
+            epoch_id = epoch_info.get("epoch_id")
+            epoch_slice = raw_hist[cutoff_idx:] if cutoff_idx > 0 else raw_hist
+            records = [record for record in epoch_slice if _is_calibratable_record(record)]
 
         count = len(records)
         now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        consecutive_losses = 0
+        today_consecutive_losses = 0
+        today_realized_r = 0.0
+        today_loss_count = 0
+        for r in records:
+            if (r.timestamp or "")[:10] == today_str:
+                today_realized_r += float(r.realized_r)
+                if r.outcome == "LOSS":
+                    today_loss_count += 1
+        for r in reversed(records):
+            if r.outcome == "LOSS":
+                consecutive_losses += 1
+                r_day = (r.timestamp or "")[:10]
+                if r_day == today_str:
+                    today_consecutive_losses += 1
+            else:
+                break
+
         wins = [r for r in records if r.outcome == "WIN"]
         losses = [r for r in records if r.outcome == "LOSS"]
+        raw_expectancy_under_min = (
+            float(sum(r.realized_r for r in records) / count) if count > 0 else 0.0
+        )
+
+        def _under_min_risk_state() -> tuple[
+            DetectorStatus, Literal["NORMAL", "PROBATION", "HALTED"], float
+        ]:
+            if (
+                today_consecutive_losses >= 5
+                or (raw_expectancy_under_min < -0.60 and today_consecutive_losses >= 3)
+                or (today_realized_r <= -3.0 and today_loss_count >= 3)
+            ):
+                return "HALTED", "HALTED", 0.0
+            if today_consecutive_losses >= 2 or epoch_id is not None:
+                return "PROBATION", "PROBATION", 0.75
+            return "UNCALIBRATED", "NORMAL", 1.0
+
         if count < self.min_samples:
+            st_u, risk_u, mult_u = _under_min_risk_state()
             return DetectorMetrics(
                 alert_type=clean_type,
                 sample_count=count,
@@ -232,14 +275,18 @@ class DetectorCircuitBreaker:
                 expectancy=0.0,
                 kelly_fraction=0.0,
                 half_kelly=0.0,
-                consecutive_losses=0,
-                status="UNCALIBRATED",
-                confidence_multiplier=1.0,
+                consecutive_losses=consecutive_losses,
+                status=st_u,
+                confidence_multiplier=mult_u,
                 last_updated=now_str,
+                today_consecutive_losses=today_consecutive_losses,
+                calibration_status="UNCALIBRATED",
+                detector_risk_state=risk_u,
+                requalification_epoch=epoch_id,
             )
 
         if not wins and not losses:
-            # A sample of flat outcomes contains no directional or risk evidence.
+            st_u, risk_u, mult_u = _under_min_risk_state()
             return DetectorMetrics(
                 alert_type=clean_type,
                 sample_count=count,
@@ -251,24 +298,31 @@ class DetectorCircuitBreaker:
                 kelly_fraction=0.0,
                 half_kelly=0.0,
                 consecutive_losses=0,
-                status="UNCALIBRATED",
-                confidence_multiplier=1.0,
+                status=st_u,
+                confidence_multiplier=mult_u,
                 last_updated=now_str,
+                today_consecutive_losses=0,
+                calibration_status="UNCALIBRATED",
+                detector_risk_state=risk_u,
+                requalification_epoch=epoch_id,
             )
 
         if not wins:
             avg_loss_r = float(sum(abs(r.realized_r) for r in losses) / len(losses))
             expectancy = float(sum(r.realized_r for r in records) / count)
-            # A run with only losses can justify degradation, but cannot imply a
-            # payoff ratio or positive Kelly allocation.
             win_rate = 0.0
             avg_win_r = 0.0
             payoff_ratio = 0.0
             kelly = 0.0
             half_kelly = 0.0
+            cal_state: Literal["UNCALIBRATED", "CALIBRATED"] = "UNCALIBRATED"
         elif not losses:
-            # Wins without any observed losses do not estimate downside or a
-            # payoff ratio. Do not convert a one-sided sample into alpha.
+            # Wins without any observed losses stay UNCALIBRATED unless a requalification epoch is active.
+            st_w: DetectorStatus = "PROBATION" if epoch_id is not None else "UNCALIBRATED"
+            risk_w: Literal["NORMAL", "PROBATION", "HALTED"] = (
+                "PROBATION" if epoch_id is not None else "NORMAL"
+            )
+            mult_w = 0.75 if epoch_id is not None else 1.0
             return DetectorMetrics(
                 alert_type=clean_type,
                 sample_count=count,
@@ -280,15 +334,20 @@ class DetectorCircuitBreaker:
                 kelly_fraction=0.0,
                 half_kelly=0.0,
                 consecutive_losses=0,
-                status="UNCALIBRATED",
-                confidence_multiplier=1.0,
+                status=st_w,
+                confidence_multiplier=mult_w,
                 last_updated=now_str,
+                today_consecutive_losses=0,
+                calibration_status="UNCALIBRATED",
+                detector_risk_state=risk_w,
+                requalification_epoch=epoch_id,
             )
         else:
             win_rate = len(wins) / count
             avg_win_r = float(sum(r.realized_r for r in wins) / len(wins))
             avg_loss_r = float(sum(abs(r.realized_r) for r in losses) / len(losses))
             if avg_loss_r <= 0.01:
+                st_u, risk_u, mult_u = _under_min_risk_state()
                 return DetectorMetrics(
                     alert_type=clean_type,
                     sample_count=count,
@@ -299,37 +358,21 @@ class DetectorCircuitBreaker:
                     expectancy=0.0,
                     kelly_fraction=0.0,
                     half_kelly=0.0,
-                    consecutive_losses=0,
-                    status="UNCALIBRATED",
-                    confidence_multiplier=1.0,
+                    consecutive_losses=consecutive_losses,
+                    status=st_u,
+                    confidence_multiplier=mult_u,
                     last_updated=now_str,
+                    today_consecutive_losses=today_consecutive_losses,
+                    calibration_status="UNCALIBRATED",
+                    detector_risk_state=risk_u,
+                    requalification_epoch=epoch_id,
                 )
             payoff_ratio = avg_win_r / avg_loss_r
-            # Use observed average R per outcome rather than an assumed payoff
-            # floor; the formula is equivalent when wins/losses are directional.
             expectancy = float(sum(r.realized_r for r in records) / count)
             kelly = win_rate - ((1.0 - win_rate) / payoff_ratio) if payoff_ratio > 0 else 0.0
             half_kelly = max(0.0, 0.5 * kelly)
+            cal_state = "CALIBRATED"
 
-        # Consecutive losses from tail in CURRENT session vs historical
-        today_str = datetime.now(IST).strftime("%Y-%m-%d")
-        consecutive_losses = 0
-        today_consecutive_losses = 0
-        for r in reversed(records):
-            if r.outcome == "LOSS":
-                consecutive_losses += 1
-                r_day = (r.timestamp or "")[:10]
-                if r_day == today_str:
-                    today_consecutive_losses += 1
-            else:
-                break
-
-        # Kelly and positive-edge status require account-bound fill provenance.
-        # Alert market paths may conservatively degrade a detector, but cannot
-        # claim a tradable edge or produce a Kelly allocation.
-        # Until the account-scoped, independently reconciled fill writer exists,
-        # production cannot claim verified performance. TEST samples exercise
-        # the math in pytest but are never trusted by normal application runs.
         has_verified_performance_provenance = (
             _is_test_runtime()
             and bool(records)
@@ -338,11 +381,16 @@ class DetectorCircuitBreaker:
         if not has_verified_performance_provenance:
             kelly = 0.0
             half_kelly = 0.0
+            cal_state = "UNCALIBRATED"
 
-        # State Machine Evaluation
-        # If 5 consecutive losses occurred in TODAY's session, or deeply negative expectancy with >=3 losses today:
-        if today_consecutive_losses >= 5 or (expectancy < -0.60 and today_consecutive_losses >= 3):
+        # Independent protective risk-state evaluation
+        if (
+            today_consecutive_losses >= 5
+            or (expectancy < -0.60 and today_consecutive_losses >= 3)
+            or (today_realized_r <= -3.0 and today_loss_count >= 3)
+        ):
             status: DetectorStatus = "HALTED"
+            risk_state: Literal["NORMAL", "PROBATION", "HALTED"] = "HALTED"
             multiplier = 0.0
         elif has_verified_performance_provenance and (
             consecutive_losses >= 3
@@ -352,20 +400,21 @@ class DetectorCircuitBreaker:
             or expectancy < -0.60
         ):
             status = "PROBATION"
+            risk_state = "PROBATION"
             multiplier = 0.75
         elif not has_verified_performance_provenance and (
             today_consecutive_losses >= 2 or (expectancy < -0.55 and count >= 10)
         ):
-            # Forward-path terminal logs intentionally exclude partial/T1+ winners (SAFETY_CONTRACTS #18).
-            # Apply probation only on same-day intraday losing streaks or severe unscaled drawdown
-            # so censored historical negative expectancy does not permanently mute healthy detectors.
             status = "PROBATION"
+            risk_state = "PROBATION"
             multiplier = 0.75
         elif has_verified_performance_provenance and expectancy >= 0.20 and win_rate >= 0.40:
             status = "HEALTHY"
+            risk_state = "NORMAL"
             multiplier = 1.05
         else:
             status = "NORMAL"
+            risk_state = "NORMAL"
             multiplier = 1.0
 
         return DetectorMetrics(
@@ -383,6 +432,9 @@ class DetectorCircuitBreaker:
             confidence_multiplier=round(multiplier, 2),
             last_updated=now_str,
             today_consecutive_losses=today_consecutive_losses,
+            calibration_status=cal_state,
+            detector_risk_state=risk_state,
+            requalification_epoch=epoch_id,
         )
 
     def evaluate_alert_allowed(self, alert_type: str) -> tuple[bool, float, str]:
@@ -399,11 +451,14 @@ class DetectorCircuitBreaker:
                 f"Detector '{alert_type}' circuit tripped (E={metrics.expectancy:.2f}, {metrics.consecutive_losses} consecutive losses). Generation halted.",
             )
         if metrics.status == "PROBATION":
-            reason_detail = (
-                f"{metrics.today_consecutive_losses} intraday consecutive losses today"
-                if metrics.today_consecutive_losses >= 2
-                else f"E={metrics.expectancy:.2f}"
-            )
+            if metrics.requalification_epoch and metrics.sample_count < self.min_samples:
+                reason_detail = f"audited requalification epoch {metrics.requalification_epoch}"
+            elif metrics.today_consecutive_losses >= 2:
+                reason_detail = (
+                    f"{metrics.today_consecutive_losses} intraday consecutive losses today"
+                )
+            else:
+                reason_detail = f"E={metrics.expectancy:.2f}"
             return (
                 True,
                 0.75,
@@ -436,18 +491,66 @@ class DetectorCircuitBreaker:
         with self._lock:
             return dedup_key in self._seen_outcomes
 
+    def requalify_detector(
+        self,
+        alert_type: str,
+        *,
+        reviewer: str = "operator",
+        reason: str = "Audited requalification",
+    ) -> DetectorMetrics:
+        """Advance an audited requalification epoch in PROBATION without erasing history."""
+        clean_type = alert_type.upper().strip()
+        if not clean_type:
+            raise ValueError("alert_type is required for requalification")
+        with self._lock:
+            hist_len = len(self._history.get(clean_type, []))
+            epoch_id = f"epoch-{datetime.now(IST).strftime('%Y%m%d%H%M%S')}-{hist_len}"
+            self._requalification_epochs[clean_type] = {
+                "epoch_id": epoch_id,
+                "cutoff_index": hist_len,
+                "activated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+                "reviewer": str(reviewer or "operator").strip(),
+                "reason": str(reason or "Audited requalification").strip(),
+            }
+            self._save_unlocked()
+        return self.get_metrics(clean_type)
+
+    def requalify_all(
+        self,
+        *,
+        reviewer: str = "operator",
+        reason: str = "Audited desk requalification",
+    ) -> dict[str, dict[str, Any]]:
+        """Enter audited PROBATION requalification epochs across known detectors without erasing history."""
+        with self._lock:
+            keys = sorted(set(self._history.keys()) | set(self._requalification_epochs.keys()))
+            for k in keys:
+                hist_len = len(self._history.get(k, []))
+                epoch_id = f"epoch-{datetime.now(IST).strftime('%Y%m%d%H%M%S')}-{hist_len}"
+                self._requalification_epochs[k] = {
+                    "epoch_id": epoch_id,
+                    "cutoff_index": hist_len,
+                    "activated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+                    "reviewer": str(reviewer or "operator").strip(),
+                    "reason": str(reason or "Audited desk requalification").strip(),
+                }
+            self._save_unlocked()
+        return self.get_all_metrics()
+
     def reset_detector(self, alert_type: str) -> None:
-        """Manually clears history for a detector (e.g. after parameter tuning or regime reset)."""
+        """Hermetic reset clearing history for a single detector (for isolated tests/offline admin)."""
         clean_type = alert_type.upper().strip()
         with self._lock:
             self._history.pop(clean_type, None)
+            self._requalification_epochs.pop(clean_type, None)
             self._save_unlocked()
 
     def reset_all(self) -> None:
-        """Manually clears history for all detectors and resets ledger file."""
+        """Hermetic reset clearing all detector history and dedup keys (for isolated tests)."""
         with self._lock:
             self._history.clear()
             self._seen_outcomes.clear()
+            self._requalification_epochs.clear()
             self._save_unlocked()
 
     def _maybe_reload(self) -> None:
@@ -467,7 +570,11 @@ class DetectorCircuitBreaker:
         """Persists trade history to JSON file atomically."""
         temp_path = None
         try:
-            data = {"__schema_version__": 3, "__seen_outcomes__": self._seen_outcomes}
+            data = {
+                "__schema_version__": 4,
+                "__seen_outcomes__": self._seen_outcomes,
+                "__requalification_epochs__": self._requalification_epochs,
+            }
             for k, deq in self._history.items():
                 data[k] = [asdict(r) for r in deq]
             self.ledger_file.parent.mkdir(parents=True, exist_ok=True)
@@ -496,6 +603,7 @@ class DetectorCircuitBreaker:
         """Loads trade history from JSON file with self-healing recovery on corruption."""
         self._history.clear()
         self._seen_outcomes.clear()
+        self._requalification_epochs.clear()
         if not self.ledger_file.exists():
             return
         try:
@@ -503,6 +611,7 @@ class DetectorCircuitBreaker:
             with open(self.ledger_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self._seen_outcomes = dict(data.get("__seen_outcomes__", {}))
+            self._requalification_epochs = dict(data.get("__requalification_epochs__", {}))
             detector_data = {
                 key: records for key, records in data.items() if not key.startswith("__")
             }

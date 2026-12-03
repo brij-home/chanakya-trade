@@ -76,7 +76,7 @@ def test_fno_micro_scalp_opening_catalyst_bullish():
     a = alerts[0]
     assert a.symbol == "APOLLOHOSP"
     assert a.segment == "FNO_STOCK"
-    assert a.alert_type == "INDEX_MICRO_SCALP"
+    assert a.alert_type == "FNO_STOCK_MICRO_SCALP"
     assert a.direction == "BULLISH"
     assert a.time_horizon == "SCALP"
     assert a.option_type == "CE"

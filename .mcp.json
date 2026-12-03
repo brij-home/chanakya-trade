@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "chanakya-trade": {
+      "command": "python",
+      "args": ["-m", "web.mcp"],
+      "env": {
+        "PYTHONPATH": "."
+      }
+    }
+  }
+}

@@ -46,6 +46,9 @@ class DataSyncScheduler:
         self._last_premarket_sync_date: Optional[str] = None
         self._last_token_refresh_date: Optional[str] = None
         self._last_fno_ban_sync_date: Optional[str] = None
+        self._last_eod_fno_ban_sync_date: Optional[str] = None
+        self._last_participant_oi_sync_date: Optional[str] = None
+        self._last_offpeak_fno_sync_date: Optional[str] = None
         self._is_syncing = False
 
     def get_sync_status(self) -> Dict[str, Any]:
@@ -60,6 +63,8 @@ class DataSyncScheduler:
                 "last_premarket_sync_date": self._last_premarket_sync_date,
                 "last_token_refresh_date": self._last_token_refresh_date,
                 "last_fno_ban_sync_date": self._last_fno_ban_sync_date,
+                "last_eod_fno_ban_sync_date": self._last_eod_fno_ban_sync_date,
+                "last_participant_oi_sync_date": self._last_participant_oi_sync_date,
             }
 
     # ── 0a. Morning Broker Daily Token & TOTP Refresh ───────────────
@@ -113,7 +118,31 @@ class DataSyncScheduler:
             logger.warning(f"[DataSync] Shoonya automated token refresh failed: {e_s}")
             errors.append(f"shoonya: {e_s}")
 
-        # 3. Re-verify global broker session mappings
+        # 3. Flattrade Headless TOTP Refresh (hot standby auto-recovery across daily date rollover)
+        try:
+            from brokers.flattrade import FlattradeAPI
+            from config.credentials import get_credential
+
+            ft_uid = (
+                get_credential("FLATTRADE_USER_ID", secret=False, required=False)
+                or os.environ.get("FLATTRADE_USER_ID", "")
+            ).strip()
+            ft_totp = (
+                get_credential("FLATTRADE_TOTP_SECRET", secret=True, required=False)
+                or os.environ.get("FLATTRADE_TOTP_SECRET", "")
+            ).strip()
+            if ft_uid and ft_totp:
+                ft = FlattradeAPI()
+                if not ft.is_authenticated(headless_retry=False) or force:
+                    ft.complete_login()
+                    refreshed.append("flattrade")
+                else:
+                    refreshed.append("flattrade (valid)")
+        except Exception as e_ft:
+            logger.warning(f"[DataSync] Flattrade automated token refresh failed: {e_ft}")
+            errors.append(f"flattrade: {e_ft}")
+
+        # 4. Re-verify global broker session mappings
         try:
             from brokers.session import _try_auto_restore_sessions
 
@@ -202,6 +231,30 @@ class DataSyncScheduler:
             "mwpl_limits_count": len(getattr(active_snap, "mwpl_limits", {}) or {}),
         }
 
+    def sync_daily_participant_oi(self, force: bool = False) -> Dict[str, Any]:
+        """Synchronize EOD NSE Participant-wise Open Interest (FII/DII/Pro/Client)."""
+        from market.calendar import is_trading_day
+        from market.participant_oi import get_latest_participant_oi
+
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+
+        if not force and not is_trading_day(now_ist.date(), exchange="NSE"):
+            return {"status": "SKIPPED", "reason": f"{today_str} is not an NSE trading day"}
+
+        summary = get_latest_participant_oi(force_refresh=True)
+        if getattr(summary, "status", "UNAVAILABLE") == "UNAVAILABLE":
+            return {"status": "UNAVAILABLE", "session_date": today_str}
+
+        with self._lock:
+            self._last_participant_oi_sync_date = today_str
+        return {
+            "status": "SUCCESS",
+            "as_of_date": getattr(summary, "as_of_date", today_str),
+            "provenance": getattr(summary, "provenance", "LIVE_NSE"),
+            "market_bias": getattr(summary, "market_bias", "NEUTRAL"),
+        }
+
     # ── 1. Daily EOD Bar Sync ────────────────────────────────────────
 
     def sync_daily_eod(self, force: bool = False, universe: str = "NIFTY500") -> Dict[str, Any]:
@@ -250,12 +303,25 @@ class DataSyncScheduler:
             # 4. Truncate checkpoint WAL
             self._checkpoint_wal()
 
+            # 5. Post-market columnar warehouse compaction & retention enforcement
+            tick_compacted = 0
+            tick_purged = 0
+            try:
+                from engine.tick_warehouse import get_tick_warehouse
+
+                wh = get_tick_warehouse()
+                tick_purged = wh.purge_expired_partitions()
+                tick_compacted = wh.compact_all_partitions()
+            except Exception as e_tw:
+                logger.debug(f"[DataSync] Tick warehouse post-market compaction note: {e_tw}")
+
             with self._lock:
                 self._last_eod_sync_date = today_str
 
             logger.info(
                 f"[DataSync] EOD sync completed for {len(symbols)} symbols. "
-                f"Updated: {res.get('updated_symbols', 0)}, New bars: {res.get('total_new_bars', 0)}."
+                f"Updated: {res.get('updated_symbols', 0)}, New bars: {res.get('total_new_bars', 0)}, "
+                f"Tick segments compacted: {tick_compacted}, expired partitions purged: {tick_purged}."
             )
             return {
                 "status": "SUCCESS",
@@ -264,6 +330,8 @@ class DataSyncScheduler:
                 "symbols_count": len(symbols),
                 "sync_result": res,
                 "envelope_repairs": repair_res,
+                "tick_compacted": tick_compacted,
+                "tick_purged": tick_purged,
             }
         except Exception as e:
             logger.error(f"[DataSync] EOD sync failure: {e}", exc_info=True)
@@ -272,6 +340,50 @@ class DataSyncScheduler:
             with self._lock:
                 self._is_syncing = False
             gc.collect()
+
+    # ── 1b. Off-Peak Fyers Prime Intraday / Seconds / Expired Backfill ──
+
+    def sync_offpeak_fno_prime_backfill(
+        self,
+        symbols: Optional[List[str]] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Run off-peak Fyers Prime 5m intraday + 30S seconds + expired F&O backfill."""
+        from engine.historical_warehouse import HistoricalWarehouse
+        from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
+
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        if not force and get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
+            return {"status": "SKIPPED", "reason": "DATA_HISTORICAL circuit open"}
+
+        targets = list(symbols or ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"])
+        core_four = ["NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"]
+        try:
+            wh = HistoricalWarehouse()
+            intraday_counts = wh.sync_universe(
+                targets,
+                exchange=None,
+                interval="5minute",
+                days=10,
+                max_workers=2,
+            )
+            prime_extra = wh.capture_offpeak_seconds_and_expired(
+                symbols=core_four,
+                seconds_interval="30S",
+                expired_underlyings=core_four,
+            )
+            with self._lock:
+                self._last_offpeak_fno_sync_date = today_str
+            return {
+                "status": "SUCCESS",
+                "timestamp": now_ist.isoformat(),
+                "intraday_counts": intraday_counts,
+                "prime_extra": prime_extra,
+            }
+        except Exception as exc:
+            logger.debug(f"[DataSync] Off-peak Fyers Prime backfill note: {exc}")
+            return {"status": "ERROR", "error": str(exc)}
 
     # ── 2. Weekly Fundamentals & Forensics ───────────────────────────
 
@@ -445,6 +557,26 @@ class DataSyncScheduler:
         if 16 <= now_ist.hour < 19:
             if self._last_eod_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_eod)
+
+        # Check 1a: Official NSE EOD F&O Ban / MWPL & Participant OI (published ~18:00-19:30 IST)
+        if now_ist.weekday() < 5 and 18 <= now_ist.hour < 21:
+            if self._last_eod_fno_ban_sync_date != today_str:
+                res_ban = await asyncio.to_thread(self.sync_daily_fno_ban, force=True)
+                if isinstance(res_ban, dict) and res_ban.get("status") == "SUCCESS":
+                    with self._lock:
+                        self._last_eod_fno_ban_sync_date = today_str
+            if self._last_participant_oi_sync_date != today_str:
+                await asyncio.to_thread(self.sync_daily_participant_oi)
+
+        # Check 1b: Off-Peak Fyers Prime F&O Intraday + Seconds + Expired Archive Backfill
+        # Runs off-market (16:00-20:00 or 07:30-08:55 IST) so zero live-market DATA budget is impacted.
+        in_post_offpeak = 16 <= now_ist.hour < 20
+        in_pre_offpeak = (now_ist.hour == 7 and now_ist.minute >= 30) or (
+            now_ist.hour == 8 and now_ist.minute <= 55
+        )
+        if now_ist.weekday() < 5 and (in_post_offpeak or in_pre_offpeak):
+            if self._last_offpeak_fno_sync_date != today_str:
+                await asyncio.to_thread(self.sync_offpeak_fno_prime_backfill)
 
         # Check 2: Saturday Fundamentals Sync (Runs Saturday between 02:00 and 06:00 IST)
         if now_ist.weekday() == 5 and 2 <= now_ist.hour < 6:

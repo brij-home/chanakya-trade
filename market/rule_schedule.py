@@ -1,12 +1,15 @@
 """Effective-dated exchange rules. Sources and regression fixtures are release contracts.
 
 NSE FAOP/68685 (2025-06-23); BSE 20250617-11;
-NSE CAS modalities (2026-08-12); SEBI 23843/2026 (effective 2026-12-07).
+NSE FAOP/70382 (2025-09-23, stock option tick size eff. 2025-11-03);
+NSE FAOP/74970 (2026-07-01, F&O pre-open session eff. 2026-09-07);
+NSE CAS modalities (2026-08-12); SEBI 23843/2026 / CAS 2.0 (effective 2026-12-07 & 2027-02-08);
+BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-25+ expiries).
 """
 
 from calendar import monthrange
 from datetime import date, datetime, time, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 
 def expiry_weekday(exchange: str, as_of: date) -> int:
@@ -22,6 +25,28 @@ def monthly_expiry(year: int, month: int, exchange: str = "NSE") -> date:
     """Calendar candidate only; callers apply exchange holidays or listed master."""
     last = date(year, month, monthrange(year, month)[1])
     return last - timedelta(days=(last.weekday() - expiry_weekday(exchange, last)) % 7)
+
+
+def is_expiring_index_contract(
+    symbol: str,
+    as_of: date,
+    expiry_date: Optional[date] = None,
+) -> bool:
+    """Return True when ``symbol`` is a weekly/monthly expiring index contract on ``as_of``."""
+    raw = (symbol or "").upper().split(":", 1)[-1].strip()
+    root = raw
+    for idx in ("BANKNIFTY", "MIDCPNIFTY", "FINNIFTY", "NIFTYNXT50", "BANKEX", "SENSEX", "NIFTY"):
+        if raw.startswith(idx):
+            root = idx
+            break
+    if root not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+        return False
+    if expiry_date is not None:
+        return expiry_date == as_of
+    exch = "BFO" if root in ("SENSEX", "BANKEX") else "NFO"
+    if root in ("NIFTY", "SENSEX"):
+        return as_of.weekday() == expiry_weekday(exch, as_of)
+    return as_of == monthly_expiry(as_of.year, as_of.month, exchange=exch)
 
 
 def derivative_close(as_of: date, *, expiring_index: bool = False) -> time:
@@ -116,3 +141,171 @@ def effective_lot_size(
 def is_cas_order_transition_active(as_of: date) -> bool:
     """SEBI Oct 15, 2026 Phase 2 CAS Limit/Iceberg CTS-to-CAS carry-over rules go live 2027-02-08."""
     return as_of >= date(2027, 2, 8)
+
+
+def cas_phase(ref_dt: datetime) -> str:
+    """Return granular NSE/BSE Closing Auction Session phase at ``ref_dt``."""
+    d = ref_dt.date()
+    t = ref_dt.time()
+    if d >= date(2026, 12, 7):
+        if time(15, 30) <= t < time(15, 31):
+            return "CAS_REF_PRICE_TRANSITION"
+        if time(15, 31) <= t < time(15, 36):
+            return "CAS_ORDER_ENTRY_ALL"
+        if time(15, 36) <= t < time(15, 40):
+            return "CAS_ORDER_ENTRY_LIMIT_ONLY"
+        if time(15, 40) <= t < time(15, 45):
+            return "CAS_MATCHING"
+        if time(15, 50) <= t <= time(16, 0):
+            return "POST_CLOSE"
+        return "NONE"
+    if time(15, 15) <= t < time(15, 25):
+        return "CAS_ACTIVE"
+    if time(15, 25) <= t < time(15, 30):
+        return "CAS_MATCHING"
+    return "NONE"
+
+
+def fno_preopen_phase(
+    ref_dt: datetime,
+    *,
+    instrument_type: str = "FUT",
+    is_next_month_final_5d: bool = False,
+) -> dict[str, Any]:
+    """Return effective-dated F&O Pre-Open session status (09:00-09:15 IST).
+
+    Per NSE/FAOP/74970 (dated 2026-07-01, effective 2026-09-07) and aligned BSE BFO rules:
+      - Eligible: Current-month Futures (M1), and Next-month Futures (M2) in final 5 trading days.
+      - Excluded: Options (CE/PE), calendar spreads, and far-month futures.
+      - From 2026-09-07:
+          * 09:00-09:05 IST: ORDER_ENTRY_MARKET_AND_LIMIT
+          * 09:05-09:10 IST: ORDER_ENTRY_LIMIT_ONLY (random close 09:08-09:10; no new/mod Market orders)
+          * 09:10-09:12 IST: MATCHING
+          * 09:12-09:15 IST: BUFFER
+      - Pre-2026-09-07 (post Dec 2025 F&O pre-open rollout): 09:00-09:08 order entry, 09:08-09:12 matching.
+    """
+    itype = (instrument_type or "").upper().strip()
+    is_opt = itype in ("OPT", "OPTION", "OPTIONS", "CE", "PE", "SPREAD")
+    is_fut = itype in ("FUT", "FUTURE", "FUTURES")
+    d = ref_dt.date()
+    t = ref_dt.time()
+
+    if is_opt or not is_fut:
+        return {
+            "in_window": time(9, 0) <= t < time(9, 15),
+            "eligible": False,
+            "phase": "INELIGIBLE_OPTION_OR_SPREAD",
+            "allow_market_orders": False,
+            "allow_limit_orders": False,
+        }
+
+    if d < date(2025, 12, 8):
+        return {
+            "in_window": False,
+            "eligible": False,
+            "phase": "PRE_LAUNCH",
+            "allow_market_orders": False,
+            "allow_limit_orders": False,
+        }
+
+    if not (time(9, 0) <= t < time(9, 15)):
+        return {
+            "in_window": False,
+            "eligible": True,
+            "phase": "OUTSIDE_PREOPEN",
+            "allow_market_orders": False,
+            "allow_limit_orders": False,
+        }
+
+    if d >= date(2026, 9, 7):
+        if t < time(9, 5):
+            return {
+                "in_window": True,
+                "eligible": True,
+                "phase": "ORDER_ENTRY_MARKET_AND_LIMIT",
+                "allow_market_orders": True,
+                "allow_limit_orders": True,
+                "next_month_eligible": is_next_month_final_5d,
+            }
+        if t < time(9, 10):
+            return {
+                "in_window": True,
+                "eligible": True,
+                "phase": "ORDER_ENTRY_LIMIT_ONLY",
+                "allow_market_orders": False,
+                "allow_limit_orders": True,
+                "random_closure_active": t >= time(9, 8),
+                "next_month_eligible": is_next_month_final_5d,
+            }
+        if t < time(9, 12):
+            return {
+                "in_window": True,
+                "eligible": True,
+                "phase": "MATCHING",
+                "allow_market_orders": False,
+                "allow_limit_orders": False,
+            }
+        return {
+            "in_window": True,
+            "eligible": True,
+            "phase": "BUFFER",
+            "allow_market_orders": False,
+            "allow_limit_orders": False,
+        }
+
+    # Legacy Dec 2025 - Sep 6, 2026 structure
+    if t < time(9, 8):
+        return {
+            "in_window": True,
+            "eligible": True,
+            "phase": "ORDER_ENTRY_LEGACY",
+            "allow_market_orders": True,
+            "allow_limit_orders": True,
+        }
+    if t < time(9, 12):
+        return {
+            "in_window": True,
+            "eligible": True,
+            "phase": "MATCHING",
+            "allow_market_orders": False,
+            "allow_limit_orders": False,
+        }
+    return {
+        "in_window": True,
+        "eligible": True,
+        "phase": "BUFFER",
+        "allow_market_orders": False,
+        "allow_limit_orders": False,
+    }
+
+
+def effective_option_tick_size(
+    symbol: str,
+    *,
+    underlying_price: Optional[float] = None,
+    master_tick: Optional[float] = None,
+    as_of: Optional[date] = None,
+) -> Optional[float]:
+    """Resolve minimum tick size for option contracts.
+
+    Always prioritizes verified canonical symbol-master ``master_tick > 0``.
+    When ``master_tick`` is unavailable:
+      - Index options (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, SENSEX, BANKEX): ₹0.05.
+      - Stock options from 2025-11-03 (NSE/FAOP/70382): ₹0.01 if underlying_price < ₹250, else ₹0.05.
+      - Missing both ``master_tick`` and ``underlying_price`` for stock options returns ``None``
+        (never silently assumes ₹0.05).
+    """
+    if master_tick is not None and float(master_tick) > 0:
+        return round(float(master_tick), 4)
+
+    clean = (symbol or "").upper().split(":", 1)[-1].strip()
+    for idx in ("BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTY", "SENSEX", "BANKEX"):
+        if clean.startswith(idx):
+            return 0.05
+
+    if as_of is not None and as_of < date(2025, 11, 3):
+        return 0.05
+
+    if underlying_price is None or float(underlying_price) <= 0:
+        return None
+    return 0.01 if float(underlying_price) < 250.0 else 0.05

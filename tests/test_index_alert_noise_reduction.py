@@ -389,11 +389,27 @@ def test_hbcm_symmetric_bypass_allows_call_setup_when_heavyweights_lag():
         as_of="11:45:00 IST",
     )
 
-    with patch("engine.hbcm.evaluate_hbcm", return_value=hbcm_res):
+    c_hedge = MagicMock(
+        symbol="NIFTY22900CE",
+        strike=22900.0,
+        option_type="CE",
+        last_price=42.0,
+        oi=40000,
+        oi_change=1000,
+        volume=20000,
+        pchange=10.0,
+        expiry="2026-10-15",
+    )
+
+    with (
+        patch("engine.hbcm.evaluate_hbcm", return_value=hbcm_res),
+        patch("market.indices.get_index_polarization", return_value=MagicMock(is_polarized=False)),
+        patch("market.quotes.get_quote", return_value={}),
+    ):
         alerts = detect_index_call_setup(
             underlying="NIFTY",
             spot=spot,
-            chain=[c],
+            chain=[c, c_hedge],
             vwap=22704.0,
             day_high=day_high,
             day_low=day_low,

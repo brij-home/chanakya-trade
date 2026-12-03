@@ -373,7 +373,7 @@ def get_default_core_grid(
             .strip()
         )
         if clean_focus and (
-            clean_focus in ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY")
+            clean_focus in ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY", "BANKEX")
             or clean_focus in STANDARD_LOT_SIZES
         ):
             session = "EQUITY_NFO"
@@ -478,19 +478,23 @@ class TbtSocketWorker:
         auth_token_getter: Callable[[], str],
         on_depth: Callable[[str, Any], None],
         on_status: Callable[[int, str], None],
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> None:
         self.worker_id = worker_id
         self._auth_token_getter = auth_token_getter
         self._on_depth = on_depth
         self._on_status = on_status
+        self._on_heartbeat = on_heartbeat
         self.ws: Any = None
         self.connected: bool = False
         self.status: str = "DISCONNECTED"  # DISCONNECTED, CONNECTING, CONNECTED, DEGRADED_429
         self.subscribed: set[str] = set()
         self.desired: list[str] = []
         self._channel_symbols: dict[str, set[str]] = {"1": set()}
+        self._channel_resumed: bool = False
         self.last_connected_at: float = 0.0
         self.last_packet_at: float = 0.0
+        self.last_heartbeat_at: float = 0.0
         self.degraded_until: float = 0.0
         self._consecutive_429: int = 0
         self._thread: Optional[threading.Thread] = None
@@ -511,16 +515,52 @@ class TbtSocketWorker:
             )
             self._thread.start()
 
+    def _close_ws_instance_sync(self, ws_to_close: Any) -> None:
+        if not ws_to_close:
+            return
+        try:
+            setattr(ws_to_close, "restart_flag", False)
+            if hasattr(ws_to_close, "close_connection"):
+                ws_to_close.close_connection()
+            elif hasattr(ws_to_close, "close"):
+                ws_to_close.close()
+        except Exception as e_close:
+            logger.debug(f"[TbtWorker-{self.worker_id}] Close helper suppressed: {e_close}")
+
     def _do_connect(self) -> None:
+        acquired_slot = False
+        slot_name = f"TBT_{self.worker_id}"
         try:
             import market.fyers_socket_patch  # noqa: F401 - ensure patches are applied
+            from market.fyers_sdk_hardening import install_fyers_sdk_hardening
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
             from fyers_apiv3.FyersWebsocket.tbt_ws import FyersTbtSocket
 
+            install_fyers_sdk_hardening()
             token = self._auth_token_getter()
             if not token:
                 with self._lock:
                     self.status = "DISCONNECTED"
                 return
+
+            with self._lock:
+                prev_ws = self.ws
+                self.ws = None
+                self.connected = False
+
+            arbiter = get_fyers_ws_arbiter()
+            if not arbiter.acquire_slot(
+                slot_name,
+                close_prev_fn=(
+                    (lambda: self._close_ws_instance_sync(prev_ws)) if prev_ws is not None else None
+                ),
+                meta={"worker_id": self.worker_id},
+            ):
+                with self._lock:
+                    self.status = "DISCONNECTED"
+                    self.connected = False
+                return
+            acquired_slot = True
 
             self.ws = FyersTbtSocket(
                 access_token=token,
@@ -532,6 +572,7 @@ class TbtSocketWorker:
                 on_error=self._on_error,
                 reconnect=False,  # Autonomous control: prevent Fyers SDK uncontrolled 5s hammer loops
             )
+            setattr(self.ws, "_chanakya_on_pong", self._handle_pong)
             try:
                 from config.log_hygiene import install as _install_bounded_sdk_logs
 
@@ -542,20 +583,45 @@ class TbtSocketWorker:
             self.ws.background_flag = True
             self.ws.connect()
         except ImportError:
+            if acquired_slot:
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    get_fyers_ws_arbiter().release_slot(slot_name)
+                except Exception as exc:
+                    logger.debug(
+                        f"[TbtWorker-{self.worker_id}] Arbiter release on ImportError skipped: {exc}"
+                    )
             with self._lock:
                 self.status = "UNAVAILABLE"
             # SDK absence logged once per session by _is_fyers_sdk_available().
             # Suppress per-worker repeats -- INC-001 RCA 2026-10-30.
             logger.debug(f"[TbtWorker-{self.worker_id}] fyers_apiv3 unavailable (already logged)")
         except Exception as e:
+            if acquired_slot:
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    get_fyers_ws_arbiter().release_slot(slot_name)
+                except Exception as exc:
+                    logger.debug(
+                        f"[TbtWorker-{self.worker_id}] Arbiter release on connect error skipped: {exc}"
+                    )
             logger.warning(f"[TbtWorker-{self.worker_id}] Connect exception: {e}")
             with self._lock:
                 self.status = "DISCONNECTED"
                 self.connected = False
 
     def _handle_depth(self, symbol: str, depth_obj: Any) -> None:
-        self.last_packet_at = time.time()
+        now_t = time.time()
+        self.last_packet_at = now_t
+        self.last_heartbeat_at = now_t
         self._on_depth(symbol, depth_obj)
+
+    def _handle_pong(self) -> None:
+        self.last_heartbeat_at = time.time()
+        if callable(self._on_heartbeat):
+            self._on_heartbeat()
 
     def _on_connect(self, *args, **kwargs) -> None:
         with self._lock:
@@ -623,24 +689,31 @@ class TbtSocketWorker:
                 ws_to_close = self.ws
                 self.ws = None
                 self.connected = False
+                self.status = "DISCONNECTED"
                 self._channel_symbols = {"1": set()}
                 self.degraded_until = time.time() + 5.0
             if ws_to_close:
-                try:
-                    setattr(ws_to_close, "restart_flag", False)
-                    if hasattr(ws_to_close, "close_connection"):
-                        ws_to_close.close_connection()
-                    elif hasattr(ws_to_close, "close"):
-                        ws_to_close.close()
-                except Exception as e_close:
-                    logger.debug(f"[TbtWorker-{self.worker_id}] Socket teardown error: {e_close}")
+                self._close_ws_instance_sync(ws_to_close)
+            try:
+                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
+            except Exception as exc:
+                logger.debug(f"[TbtWorker-{self.worker_id}] Arbiter release skipped: {exc}")
 
     def _on_close(self, *args, **kwargs) -> None:
         with self._lock:
             self.connected = False
             self._channel_symbols = {"1": set()}
+            self._channel_resumed = False
             if self.status != "DEGRADED_429":
                 self.status = "DISCONNECTED"
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
+        except Exception as exc:
+            logger.debug(f"[TbtWorker-{self.worker_id}] Arbiter release skipped: {exc}")
         logger.info(f"[TbtWorker-{self.worker_id}] Disconnected")
         self._on_status(self.worker_id, self.status)
 
@@ -699,6 +772,23 @@ class TbtSocketWorker:
             self._on_status(self.worker_id, "DEGRADED_429")
         else:
             logger.debug(f"[TbtWorker-{self.worker_id}] Socket message: {err}")
+            with self._lock:
+                should_reset = (not self.connected) and (self.status == "CONNECTING")
+                if should_reset:
+                    self.status = "DISCONNECTED"
+                    ws_to_close = self.ws
+                    self.ws = None
+                else:
+                    ws_to_close = None
+            if ws_to_close is not None:
+                self._close_ws_instance_sync(ws_to_close)
+                try:
+                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                    get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
+                except Exception as exc_sym:
+                    logger.debug("[TbtManager] Symbol normalization skipped: %s", exc_sym)
+                self._on_status(self.worker_id, "DISCONNECTED")
 
     def sync(self) -> None:
         with self._lock:
@@ -722,6 +812,10 @@ class TbtSocketWorker:
             current_syms = set(self._channel_symbols.get(ch, set()))
 
             to_unsub = current_syms - target_syms
+            to_sub = target_syms - current_syms
+            if not to_unsub and not to_sub and getattr(self, "_channel_resumed", False):
+                return
+
             if to_unsub:
                 try:
                     self.ws.unsubscribe(
@@ -735,7 +829,6 @@ class TbtSocketWorker:
                 except Exception as e:
                     logger.debug(f"[TbtWorker-{self.worker_id}] Unsubscribe failed on ch {ch}: {e}")
 
-            to_sub = target_syms - current_syms
             if to_sub:
                 try:
                     self.ws.subscribe(
@@ -752,9 +845,14 @@ class TbtSocketWorker:
             self._channel_symbols[ch] = target_syms
             self.subscribed = desired_set
 
-            if hasattr(self.ws, "switchChannel") and self.subscribed:
+            if (
+                (to_sub or not getattr(self, "_channel_resumed", False))
+                and hasattr(self.ws, "switchChannel")
+                and self.subscribed
+            ):
                 try:
                     self.ws.switchChannel(resume_channels={"1"}, pause_channels=set())
+                    self._channel_resumed = True
                 except Exception as e:
                     logger.debug(f"[TbtWorker-{self.worker_id}] switchChannel failed: {e}")
 
@@ -813,16 +911,22 @@ class TbtSocketWorker:
             self.subscribed.clear()
             ws_to_close = self.ws
             self.ws = None
+            conn_thread = self._thread
+            self._thread = None
 
         if ws_to_close:
+            self._close_ws_instance_sync(ws_to_close)
+        if conn_thread and conn_thread.is_alive():
             try:
-                setattr(ws_to_close, "restart_flag", False)
-                if hasattr(ws_to_close, "close_connection"):
-                    ws_to_close.close_connection()
-                elif hasattr(ws_to_close, "close"):
-                    ws_to_close.close()
-            except Exception as e:
-                logger.debug(f"[TbtWorker-{self.worker_id}] Close error: {e}")
+                conn_thread.join(timeout=1.5)
+            except Exception as e_suppressed:
+                logger.debug(f"[fyers_tbt_manager] Non-fatal exception suppressed: {e_suppressed}")
+        try:
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
+        except Exception as exc:
+            logger.debug(f"[TbtWorker-{self.worker_id}] Arbiter release skipped: {exc}")
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -868,6 +972,53 @@ def build_sentinel_decision_intel(depth_data: dict[str, Any]) -> dict[str, Any]:
 
     obi = float(depth_data.get("obi_50", 0.0) or 0.0)
     density = float(depth_data.get("density_score", 0.0) or 0.0)
+    depth_status = str(depth_data.get("status") or "").upper()
+
+    if depth_status in ("PENDING_TBT", "WS_L1", "UNAVAILABLE"):
+        return {
+            "bias": "PENDING",
+            "badge": "⏳ AWAITING L3 TBT",
+            "tag": "PENDING TBT",
+            "color": "slate",
+            "headline": "Awaiting First 50-Depth TBT Packet",
+            "meaning": "Slot subscription is active or warm in L1 quotes, but no L3 50-level market depth packet has arrived yet.",
+            "decision": "WAIT FOR FIRST TBT SNAPSHOT: Price (LTP) may stream from L1 while L3 depth and OBI-50 initialize.",
+            "wall_price": None,
+            "wall_qty": None,
+            "book_share_pct": None,
+            "duration_seconds": None,
+        }
+
+    if depth_data.get("is_stale"):
+        age_s = float(depth_data.get("last_packet_age_seconds") or 0.0)
+        return {
+            "bias": "STALE",
+            "badge": "⏸️ STALE TBT FEED",
+            "tag": "STALE TBT",
+            "color": "slate",
+            "headline": f"TBT Feed Stale ({age_s:.0f}s)" if age_s > 0 else "TBT Feed Stale",
+            "meaning": "No fresh L3 50-depth tick packets received within the freshness window; cached resting order-book features are frozen and muted.",
+            "decision": "HOLD / AWAIT RE-SYNC: Do not act on stale depth metrics until the TBT worker stream resumes fresh packets.",
+            "wall_price": None,
+            "wall_qty": None,
+            "book_share_pct": None,
+            "duration_seconds": None,
+        }
+
+    if depth_status == "DATA_SOCKET_5L":
+        return {
+            "bias": "L2_PROXY",
+            "badge": "📡 L2 5-DEPTH PROXY",
+            "tag": "5L FALLBACK",
+            "color": "amber",
+            "headline": "Using L2 5-Level WS Proxy (Awaiting 50-Depth TBT)",
+            "meaning": "50-level TBT packets have not arrived for this slot yet. Displayed depth imbalance is computed from 5-level DataSocket quotes, not full institutional L3 depth.",
+            "decision": "AWAIT L3 CONFIRMATION: Treat 5-level OBI as a short-range proxy only; spoof and fortress-wall checks require live 50-depth TBT packets.",
+            "wall_price": None,
+            "wall_qty": None,
+            "book_share_pct": None,
+            "duration_seconds": None,
+        }
 
     # 1. Bid Spoof Detected (Bull Trap / Rugpull Risk)
     if bid_spoof:
@@ -890,7 +1041,7 @@ def build_sentinel_decision_intel(depth_data: dict[str, Any]) -> dict[str, Any]:
         }
 
     # 2. Ask Spoof Detected (Bear Trap / Short Squeeze Fuel)
-    if ask_spoof:
+    if ask_spoof and obi > -0.25:
         f_p = flee_evt.get("price") or strongest_ask.get("price")
         f_q = flee_evt.get("qty") or strongest_ask.get("qty")
         price_txt = f" near ₹{float(f_p):,.2f}" if f_p else ""
@@ -917,6 +1068,22 @@ def build_sentinel_decision_intel(depth_data: dict[str, Any]) -> dict[str, Any]:
         mult = float(strongest_bid.get("multiple_of_avg", 0.0))
         dur = float(strongest_bid.get("duration", 15.0))
         p_txt = f" @ ₹{p:,.2f}" if p > 0 else ""
+        if obi <= -0.25:
+            return {
+                "bias": "CAUTION",
+                "badge": "⚠️ FRAGILE BID FLOOR / SUPPLY",
+                "tag": "FRAGILE BID",
+                "color": "amber",
+                "headline": f"Bid Wall Tested Under Supply{p_txt} (OBI {obi:+.2f})",
+                "meaning": f"A resting buy block{p_txt} ({q:,} lots, {sh:.1f}% book share) is absorbing active sell-side pressure (OBI-50: {obi:+.2f}).",
+                "decision": f"AWAIT DEFENSE HOLD: Do not blindly buy calls into negative OBI-50 until buyers reclaim control above ₹{p:,.2f}."
+                if p > 0
+                else "AWAIT DEFENSE HOLD: Resting floor is currently under heavy selling pressure.",
+                "wall_price": p if p > 0 else None,
+                "wall_qty": q if q > 0 else None,
+                "book_share_pct": sh,
+                "duration_seconds": dur,
+            }
         return {
             "bias": "BULLISH",
             "badge": "🛡️ BULLISH DEMAND FLOOR",
@@ -941,6 +1108,22 @@ def build_sentinel_decision_intel(depth_data: dict[str, Any]) -> dict[str, Any]:
         mult = float(strongest_ask.get("multiple_of_avg", 0.0))
         dur = float(strongest_ask.get("duration", 15.0))
         p_txt = f" @ ₹{p:,.2f}" if p > 0 else ""
+        if obi >= 0.25:
+            return {
+                "bias": "CAUTION",
+                "badge": "⚠️ FRAGILE ASK WALL / SQUEEZE",
+                "tag": "FRAGILE ASK",
+                "color": "amber",
+                "headline": f"Ask Wall Absorbed By Buyers{p_txt} (OBI {obi:+.2f})",
+                "meaning": f"A resting sell wall{p_txt} ({q:,} lots, {sh:.1f}% book share) is facing heavy buy-side depth (OBI-50: {obi:+.2f}).",
+                "decision": f"SQUEEZE WATCH: Do not short blindly while OBI-50 is +{obi:.2f}. If ₹{p:,.2f} clears, expect rapid short covering."
+                if p > 0
+                else "SQUEEZE WATCH: Overhead ask wall is being pressured by strong bid depth.",
+                "wall_price": p if p > 0 else None,
+                "wall_qty": q if q > 0 else None,
+                "book_share_pct": sh,
+                "duration_seconds": dur,
+            }
         return {
             "bias": "BEARISH",
             "badge": "🏰 BEARISH SUPPLY CEILING",
@@ -1076,8 +1259,9 @@ class FyersTbtManager:
 
         # Autonomous Packet Silence Watchdog Sentinel
         self._last_packet_time: float = 0.0
+        self._last_heartbeat_at: float = 0.0
         self._silence_watchdog_threshold: float = float(
-            os.environ.get("FYERS_TBT_SILENCE_WATCHDOG_THRESHOLD", "30.0")
+            os.environ.get("FYERS_TBT_SILENCE_WATCHDOG_THRESHOLD", "60.0")
         )  # seconds
         self._reconnect_count: int = 0
 
@@ -1272,9 +1456,22 @@ class FyersTbtManager:
                         "[TbtManager] Multi-socket 429 suppression probation expired. Re-enabling multi-socket entitlement."
                     )
 
-                # 2d. Reconnect quiescent/disconnected workers if past backoff
-                if self._eval_multi_socket_entitled() and self._workers:
+                # 2d. Reconnect quiescent/disconnected workers if past backoff (active market only)
+                active_session = get_market_session()
+                if (
+                    active_session != "OFF_MARKET"
+                    and self._eval_multi_socket_entitled()
+                    and self._workers
+                ):
+                    try:
+                        from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                        _allowed_workers = get_fyers_ws_arbiter().allowed_tbt_workers()
+                    except Exception:
+                        _allowed_workers = 3
                     for w in self._workers:
+                        if w.worker_id >= _allowed_workers:
+                            continue
                         if (
                             not w.connected
                             and w.status in ("DISCONNECTED", "DEGRADED_429")
@@ -1298,19 +1495,67 @@ class FyersTbtManager:
                     except Exception:
                         is_active_market = False
 
-                    if (
-                        is_active_market
-                        and len(self._subscribed) > 0
-                        and self._last_packet_time > 0
-                    ):
-                        silence_duration = time.time() - self._last_packet_time
-                        if silence_duration > self._silence_watchdog_threshold:
-                            logger.warning(
-                                f"[TbtManager] SILENCE WATCHDOG: Packet freeze detected ({silence_duration:.1f}s > {self._silence_watchdog_threshold}s) "
-                                f"across {len(self._subscribed)} active subscriptions during market hours. Initiating self-healing reconnect."
+                    worker_last_pkt = max(
+                        (
+                            float(getattr(w, "last_packet_at", 0.0) or 0.0)
+                            for w in self._workers
+                            if getattr(w, "connected", False)
+                        ),
+                        default=0.0,
+                    )
+                    last_activity = max(
+                        self._last_packet_time,
+                        getattr(self, "_last_heartbeat_at", 0.0),
+                        worker_last_pkt,
+                    )
+                    if is_active_market and len(self._subscribed) > 0 and last_activity > 0:
+                        now_wd = time.time()
+                        silence_duration = now_wd - last_activity
+                        per_worker_limit = max(60.0, float(self._silence_watchdog_threshold))
+                        stale_workers = [
+                            w
+                            for w in self._workers
+                            if getattr(w, "connected", False)
+                            and getattr(w, "subscribed", None)
+                            and float(getattr(w, "last_packet_at", 0.0) or 0.0) > 0
+                            and (now_wd - float(getattr(w, "last_packet_at", 0.0) or 0.0))
+                            > per_worker_limit
+                        ]
+                        if silence_duration > self._silence_watchdog_threshold or stale_workers:
+                            connected_workers = [
+                                w for w in self._workers if getattr(w, "connected", False)
+                            ]
+                            partial_freeze = bool(
+                                stale_workers
+                                and len(stale_workers) < len(connected_workers)
+                                and silence_duration <= self._silence_watchdog_threshold
                             )
-                            self._last_packet_time = time.time()  # Reset to prevent storm
-                            self.force_reconnect()
+                            now_reset = time.time()
+                            if partial_freeze:
+                                logger.warning(
+                                    f"[TbtManager] SILENCE WATCHDOG: Recycling {len(stale_workers)}/{len(connected_workers)} "
+                                    f"stalled TBT worker(s) ({[w.worker_id for w in stale_workers]}) while preserving live sibling sockets."
+                                )
+                                for w_stale in stale_workers:
+                                    w_stale.last_packet_at = now_reset
+                                    w_stale.degraded_until = now_reset + 1.0
+                                    try:
+                                        w_stale.close()
+                                    except Exception as e_w_close:
+                                        logger.debug(
+                                            f"[TbtManager] Stale worker close suppressed: {e_w_close}"
+                                        )
+                            else:
+                                logger.warning(
+                                    f"[TbtManager] SILENCE WATCHDOG: Packet freeze detected "
+                                    f"(global={silence_duration:.1f}s, stale_workers={len(stale_workers)} > {per_worker_limit:.0f}s) "
+                                    f"across {len(self._subscribed)} active subscriptions during market hours. Initiating self-healing reconnect."
+                                )
+                                self._last_packet_time = now_reset  # Reset to prevent storm
+                                self._last_heartbeat_at = now_reset
+                                for w_stale in stale_workers:
+                                    w_stale.last_packet_at = now_reset
+                                self.force_reconnect()
 
                 # 5. Connection Pool Sentinel: recover disconnected or backoff-expired workers during active market sessions
                 active_session = get_market_session()
@@ -1320,9 +1565,10 @@ class FyersTbtManager:
                     for w in self._workers:
                         if not entitled and w.worker_id > 0:
                             continue
-                        if not w.connected and (
-                            w.status == "DISCONNECTED"
-                            or (w.status == "DEGRADED_429" and now_w >= w.degraded_until)
+                        if (
+                            not w.connected
+                            and now_w >= w.degraded_until
+                            and w.status in ("DISCONNECTED", "DEGRADED_429")
                         ):
                             logger.debug(
                                 f"[TbtManager] Pool sentinel reconnecting worker {w.worker_id} (status={w.status})"
@@ -1364,15 +1610,18 @@ class FyersTbtManager:
             logger.warning("[TbtManager] Cannot connect: missing auth token")
             return
 
-        # Ensure 3 workers exist
+        # Ensure 3 workers exist with staggered initial readiness so guardian loops never bypass 6s/13s stagger
         if not self._workers:
+            now_init_w = time.time()
             for wid in range(3):
                 worker = TbtSocketWorker(
                     worker_id=wid,
                     auth_token_getter=self._get_auth_token,
                     on_depth=self._handle_depth_update,
                     on_status=self._handle_worker_status,
+                    on_heartbeat=lambda: setattr(self, "_last_heartbeat_at", time.time()),
                 )
+                worker.degraded_until = now_init_w + (wid * 6.0)
                 self._workers.append(worker)
 
         session = get_market_session()
@@ -1395,7 +1644,13 @@ class FyersTbtManager:
                     "[TbtManager] Multi-socket disabled by policy/plan. Operating with primary worker (5 slots)."
                 )
                 return
-            if len(self._workers) > 1 and not self._stop_event.is_set():
+            try:
+                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                allowed_workers = get_fyers_ws_arbiter().allowed_tbt_workers()
+            except Exception:
+                allowed_workers = 3
+            if allowed_workers >= 2 and len(self._workers) > 1 and not self._stop_event.is_set():
                 time.sleep(6.0)
                 if self._workers[0].status == "DEGRADED_429":
                     logger.info(
@@ -1404,7 +1659,7 @@ class FyersTbtManager:
                     return
                 if not self._stop_event.is_set():
                     self._workers[1].connect()
-            if len(self._workers) > 2 and not self._stop_event.is_set():
+            if allowed_workers >= 3 and len(self._workers) > 2 and not self._stop_event.is_set():
                 time.sleep(7.0)
                 if (
                     self._workers[0].status == "DEGRADED_429"
@@ -2108,18 +2363,27 @@ class FyersTbtManager:
         index_configs = {
             "NIFTY": ("NSE:NIFTY50-INDEX", 50),
             "BANKNIFTY": ("NSE:NIFTYBANK-INDEX", 100),
+            "FINNIFTY": ("NSE:FINNIFTY-INDEX", 50),
             "MIDCPNIFTY": ("NSE:MIDCPNIFTY-INDEX", 25),
             "SENSEX": ("BSE:SENSEX-INDEX", 100),
+            "BANKEX": ("BSE:BANKEX-INDEX", 100),
         }
         if self._primary_focus_index and self._primary_focus_index not in index_configs:
+            from market.indices import INDEX_INSTRUMENTS
             from market.instruments import STANDARD_LOT_SIZES
             from engine.strike_revolver import get_strike_step_for_symbol
 
-            if self._primary_focus_index in STANDARD_LOT_SIZES:
-                stk_spot_sym = f"NSE:{self._primary_focus_index}-EQ"
-                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(self._primary_focus_index) or 1000.0
-                stk_step = int(get_strike_step_for_symbol(self._primary_focus_index, spot=stk_ltp))
-                index_configs[self._primary_focus_index] = (stk_spot_sym, stk_step)
+            focus_u = str(self._primary_focus_index).upper().strip()
+            if focus_u in INDEX_INSTRUMENTS:
+                stk_spot_sym = INDEX_INSTRUMENTS[focus_u]
+                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(focus_u) or 1000.0
+                stk_step = int(get_strike_step_for_symbol(focus_u, spot=stk_ltp))
+                index_configs[focus_u] = (stk_spot_sym, stk_step)
+            elif focus_u in STANDARD_LOT_SIZES:
+                stk_spot_sym = f"NSE:{focus_u}-EQ"
+                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(focus_u) or 1000.0
+                stk_step = int(get_strike_step_for_symbol(focus_u, spot=stk_ltp))
+                index_configs[focus_u] = (stk_spot_sym, stk_step)
 
         revolved = False
         new_atm_map: dict[str, int] = {}
@@ -2571,15 +2835,21 @@ class FyersTbtManager:
 
                     self._subscribed = set().union(*(w.subscribed for w in connected_workers))
                     uncovered_exposures = [s for s in self._in_flight if s not in self._subscribed]
-                    if uncovered_exposures:
+                    radar_depth_candidates = [
+                        s
+                        for s in desired_list
+                        if s not in self._subscribed and s not in uncovered_exposures
+                    ]
+                    depth_targets = (uncovered_exposures + radar_depth_candidates)[:40]
+                    if depth_targets:
                         try:
                             from market.websocket import ws_manager
 
                             if getattr(ws_manager, "connected", False):
-                                ws_manager.subscribe_depth(uncovered_exposures)
+                                ws_manager.subscribe_depth(depth_targets)
                         except Exception as e_cov:
                             logger.debug(
-                                f"[TbtManager] Exposure DepthUpdate fallback note: {e_cov}"
+                                f"[TbtManager] Exposure/radar DepthUpdate fallback note: {e_cov}"
                             )
                 else:
                     # All workers disconnected or initializing: stage chunks statically
@@ -2720,10 +2990,27 @@ class FyersTbtManager:
         Autonomous Priority 15-Slot Grid Rotator:
           - Anchor Slots (3): Near-month futures (NIFTY, BANKNIFTY, MIDCPNIFTY).
           - Option Slots (up to 6): Today's active ATM CE/PE strikes for current index expiry.
-          - Mover Slots (up to 6): Dynamically rotated with highest-velocity F&O leaders.
+          - Mover Slots (up to 6): Dynamically rotated with highest-velocity F&O leaders
+            (sourced from TX-bucket Fyers `/screeners/*` funnel when omitted).
         """
-        if top_fno_movers:
-            for s in top_fno_movers[:6]:
+        movers = list(top_fno_movers or [])
+        if not movers:
+            try:
+                from market.fyers_screener_funnel import (
+                    get_fyers_focus_targets,
+                    get_fyers_screener_fno_movers,
+                )
+
+                movers = list(
+                    dict.fromkeys(
+                        get_fyers_screener_fno_movers(top_n=4)
+                        + get_fyers_focus_targets("derivatives_oi_leaders", top_n=4)
+                    )
+                )
+            except Exception as exc:
+                logger.debug(f"[TbtManager] Screener mover lookup skipped: {exc}")
+        if movers:
+            for s in movers[:6]:
                 try:
                     self.promote_jit_scout(s, duration_sec=180.0, reason="TOP_FNO_MOVER")
                 except Exception as _e:
@@ -2749,6 +3036,23 @@ class FyersTbtManager:
             tradable
         ):
             return False
+
+        if tradable.endswith(("CE", "PE")) and str(reason or "").upper() != "IN_FLIGHT":
+            try:
+                from datetime import datetime as _dt_jit
+                from config.constants import IST as _IST_jit
+                from market.instruments import parse_derivative_contract
+
+                parsed_opt = parse_derivative_contract(tradable)
+                if parsed_opt and parsed_opt.is_option and parsed_opt.expiry_date is not None:
+                    dte_days = (parsed_opt.expiry_date - _dt_jit.now(_IST_jit).date()).days
+                    if dte_days > 14:
+                        logger.debug(
+                            f"[TbtManager] Rejected far-month option {tradable} (DTE={dte_days}d > 14d) for JIT TBT scout"
+                        )
+                        return False
+            except Exception as e_dte:
+                logger.debug(f"[TbtManager] DTE guard check skipped for {tradable}: {e_dte}")
 
         # If a cash equity of an F&O stock is promoted, upgrade to its active Stock Future for JIT TBT
         if tradable.endswith("-EQ") or tradable.endswith(":EQ"):
@@ -2857,6 +3161,7 @@ class FyersTbtManager:
                     self._evicted_cooldowns[sym] = now + 60.0
                     continue
 
+            evicted_syms = list(stale_keys)
             for k in stale_keys:
                 del self._scout[k]
                 self._scout_ttl.pop(k, None)
@@ -2891,11 +3196,15 @@ class FyersTbtManager:
                                 if sym in self._sector_scouts:
                                     self._sector_scouts.remove(sym)
                                 self._slot_allocated_at.pop(sym, None)
+                                evicted_syms.append(sym)
                                 cleansed += 1
 
             # Also scrub any invalid/BSE/MCX from core and todays_expiry if any slipped in
             self._core_grid = [s for s in self._core_grid if resolve_tradable_tbt_symbol(s)]
             self._todays_expiry = [s for s in self._todays_expiry if resolve_tradable_tbt_symbol(s)]
+
+            if evicted_syms:
+                self._purge_stale_depth_cache(evicted_syms, now)
 
             if cleansed > 0:
                 self.sync_subscriptions()
@@ -2903,6 +3212,48 @@ class FyersTbtManager:
                     f"[TbtManager] Cleaned up {cleansed} stale/dead scout slots (Scout keys: {stale_keys})"
                 )
         return cleansed
+
+    @staticmethod
+    def _depth_cache_keys(sym: str) -> list[str]:
+        cand_keys = [sym, sym.split(":")[-1]]
+        try:
+            from brokers.fyers import _to_fyers_symbol
+
+            fsym = _to_fyers_symbol(sym)
+            if fsym and fsym not in cand_keys:
+                cand_keys.insert(1, fsym)
+        except Exception as exc_sym:
+            logger.debug("[TbtManager] Symbol normalization skipped: %s", exc_sym)
+        return cand_keys
+
+    def _purge_stale_depth_cache(self, symbols: Any, now: float) -> None:
+        """Drop expired depth cache entries for evicted symbols so re-allocated scouts do not inherit ghosts."""
+        if not symbols:
+            return
+        keys_to_check: list[str] = []
+        for s in symbols:
+            if s:
+                keys_to_check.extend(self._depth_cache_keys(str(s)))
+        if not keys_to_check:
+            return
+        acq = self._depth_lock.acquire(timeout=0.05)
+        try:
+            for ck in keys_to_check:
+                entry = self._depth_cache.get(ck)
+                if not isinstance(entry, dict):
+                    continue
+                ts_raw = entry.get("received_at") or entry.get("timestamp") or 0.0
+                try:
+                    ts_val = float(ts_raw)
+                except (TypeError, ValueError):
+                    ts_val = 0.0
+                if ts_val > 2e9:
+                    ts_val /= 1000.0
+                if ts_val <= 0.0 or (now - ts_val) > TBT_LIVE_DEPTH_MAX_AGE_SECONDS:
+                    self._depth_cache.pop(ck, None)
+        finally:
+            if acq:
+                self._depth_lock.release()
 
     def evict_symbol(self, symbol: str, cooldown_sec: float = 60.0) -> dict[str, Any]:
         """
@@ -2947,6 +3298,7 @@ class FyersTbtManager:
                 self._slot_allocated_at.pop(c, None)
                 if cooldown_sec > 0:
                     self._evicted_cooldowns[c] = now + cooldown_sec
+            self._purge_stale_depth_cache(candidates, now)
 
             # Direct WebSocket unsubscribe
             # Remove from workers
@@ -3060,8 +3412,13 @@ class FyersTbtManager:
                 "workers_active": 0,
                 "workers_total": 0,
                 "current_session": getattr(self, "_current_session", "EQUITY_NFO"),
-                "session_state": "STREAMING_LIVE",
-                "session_note": "L3 50-Depth TBT streaming active on NSE benchmarks and dynamic scouts.",
+                "session_state": (
+                    "STANDBY_EOD"
+                    if getattr(self, "_current_session", "EQUITY_NFO")
+                    in ("COMMODITY_CDS", "OFF_MARKET")
+                    else "DISCONNECTED"
+                ),
+                "session_note": "TBT slot audit busy; workers_active=0 (status fallback).",
                 "primary_focus": getattr(self, "_primary_focus_index", None),
                 "last_atm_strikes": {},
                 "in_flight": list(getattr(self, "_in_flight", set())),
@@ -3105,9 +3462,60 @@ class FyersTbtManager:
                 allocated_at = self._slot_allocated_at.get(sym, now)
                 duration_sec = round(max(0.0, now - allocated_at), 1)
 
-                depth_data = self._depth_cache.get(sym, {})
-                if not depth_data or not depth_data.get("ltp"):
-                    # Institutional passive RAM resolution (0 REST API calls)
+                depth_data: dict[str, Any] = {}
+                _cand_keys = self._depth_cache_keys(sym)
+                _acq = self._depth_lock.acquire(timeout=0.05)
+                try:
+                    for _ck in _cand_keys:
+                        _found = self._depth_cache.get(_ck)
+                        if isinstance(_found, dict) and (
+                            _found.get("ltp")
+                            or _found.get("bids")
+                            or _found.get("asks")
+                            or _found.get("density_score")
+                            or _found.get("status") == "LIVE"
+                        ):
+                            _ts_raw = _found.get("received_at") or _found.get("timestamp") or 0.0
+                            try:
+                                _ts_val = float(_ts_raw)
+                            except (TypeError, ValueError):
+                                _ts_val = 0.0
+                            if _ts_val > 2e9:
+                                _ts_val /= 1000.0
+                            _is_pre_alloc_stale = (
+                                role in ("DYNAMIC_SCOUT", "SECTOR_LEADER_SCOUT")
+                                and duration_sec < 25.0
+                                and (_ts_val <= 0.0 or _ts_val < (allocated_at - 5.0))
+                                and (
+                                    _ts_val <= 0.0
+                                    or (now - _ts_val) > TBT_LIVE_DEPTH_MAX_AGE_SECONDS
+                                )
+                            )
+                            if _is_pre_alloc_stale:
+                                continue
+                            depth_data = dict(_found)
+                            break
+                finally:
+                    if _acq:
+                        self._depth_lock.release()
+
+                if not depth_data:
+                    # Passive RAM resolution: try DataSocket 5L depth first, then WS L1 tick (0 REST API calls)
+                    try:
+                        from market.websocket import ws_manager
+
+                        ws_l2 = None
+                        for _lk in _cand_keys:
+                            ws_l2 = ws_manager.get_l2_depth(_lk)
+                            if ws_l2 and (ws_l2.get("bids") or ws_l2.get("asks")):
+                                break
+                        if ws_l2 and (ws_l2.get("bids") or ws_l2.get("asks")):
+                            depth_data = self._convert_l2_to_depth_format(sym, ws_l2)
+                            depth_data["status"] = "DATA_SOCKET_5L"
+                    except Exception as e_l2_slot:
+                        logger.debug(f"[TbtManager] L2 depth slot check skipped: {e_l2_slot}")
+
+                if not depth_data:
                     try:
                         from market.websocket import ws_manager
 
@@ -3126,6 +3534,17 @@ class FyersTbtManager:
                             }
                     except Exception as e:
                         logger.debug(f"[TbtManager] Fallback depth building suppressed: {e}")
+                elif not depth_data.get("ltp"):
+                    try:
+                        from market.websocket import ws_manager
+
+                        for _tk in _cand_keys:
+                            tick = ws_manager.get_tick(_tk)
+                            if tick and getattr(tick, "ltp", 0.0) > 0:
+                                depth_data["ltp"] = tick.ltp
+                                break
+                    except Exception as e_ltp:
+                        logger.debug(f"[TbtManager] L1 LTP enrichment skipped: {e_ltp}")
 
                 ltp_val = depth_data.get("ltp")
                 if ltp_val is None or ltp_val == 0.0:
@@ -3138,6 +3557,10 @@ class FyersTbtManager:
                     except Exception as e:
                         logger.debug(f"[TbtManager] Fallback get_quote suppressed: {e}")
 
+                depth_source = str(depth_data.get("status") or "PENDING_TBT").upper()
+                if not depth_data.get("status"):
+                    depth_data["status"] = depth_source
+
                 # Prefer local packet arrival timestamp to eliminate exchange clock skew
                 last_local_ts = depth_data.get("received_at")
                 if not last_local_ts:
@@ -3149,21 +3572,23 @@ class FyersTbtManager:
                             else float(last_pkt_ts) / 1000.0
                         )
 
-                if last_local_ts and float(last_local_ts) > 0:
+                if depth_source in ("PENDING_TBT", "WS_L1", "UNAVAILABLE"):
+                    # L1 or empty slots carry zero order-book depth: do not mask missing TBT as fresh.
+                    pkt_age_s = None
+                    is_stale = True
+                elif last_local_ts and float(last_local_ts) > 0:
                     pkt_age_s = round(max(0.0, now - float(last_local_ts)), 2)
-                    threshold = (
-                        TBT_LIVE_DEPTH_MAX_AGE_SECONDS
-                        if depth_data.get("status") == "LIVE"
-                        else 30.0
-                    )
-                    is_stale = (
-                        (pkt_age_s > threshold)
-                        if depth_data.get("status") != "L2_FALLBACK"
-                        else False
-                    )
+                    threshold = TBT_LIVE_DEPTH_MAX_AGE_SECONDS if depth_source == "LIVE" else 30.0
+                    is_stale = (pkt_age_s > threshold) if depth_source != "L2_FALLBACK" else False
                 else:
                     pkt_age_s = None
                     is_stale = True
+
+                obi_display = (
+                    0.0
+                    if depth_source in ("PENDING_TBT", "WS_L1", "UNAVAILABLE")
+                    else depth_data.get("obi_50", 0.0)
+                )
 
                 slots.append(
                     {
@@ -3173,8 +3598,9 @@ class FyersTbtManager:
                         "duration_seconds": duration_sec,
                         "last_packet_age_seconds": pkt_age_s,
                         "is_stale": is_stale,
+                        "depth_source": depth_source,
                         "ltp": ltp_val,
-                        "obi_50": depth_data.get("obi_50", 0.0),
+                        "obi_50": obi_display,
                         "density_score": depth_data.get("density_score", 0.0),
                         "spread": depth_data.get("spread", 0.0),
                         "has_bid_wall": depth_data.get("has_bid_wall", False),
@@ -3186,28 +3612,78 @@ class FyersTbtManager:
                             "fortress_ask_wall_confirmed", False
                         ),
                         "spoof_trap_warning": depth_data.get("spoof_trap_warning"),
-                        "sentinel_intel": build_sentinel_decision_intel(depth_data),
+                        "sentinel_intel": build_sentinel_decision_intel(
+                            {
+                                **depth_data,
+                                "status": depth_source,
+                                "is_stale": is_stale,
+                                "last_packet_age_seconds": pkt_age_s,
+                            }
+                        ),
                     }
+                )
+
+            from datetime import datetime as _dt
+            from config.constants import IST as _IST
+            from market.rule_schedule import (
+                cash_continuous_close as _cash_close,
+                derivative_close as _deriv_close,
+            )
+
+            _now_ist = _dt.now(_IST)
+            _cash_close_t = _cash_close(_now_ist.date(), cas_eligible=False)
+            _deriv_close_t = _deriv_close(_now_ist.date(), expiring_index=False)
+            _exp_idx_close_t = _deriv_close(_now_ist.date(), expiring_index=True)
+
+            workers_active = sum(1 for w in self._workers if w.connected)
+            is_standby_eod = self._current_session in ("COMMODITY_CDS", "OFF_MARKET")
+            if is_standby_eod:
+                session_state = "STANDBY_EOD"
+                session_note = (
+                    f"NSE Cash closed at {_cash_close_t.strftime('%H:%M')} IST "
+                    f"(NFO close {_deriv_close_t.strftime('%H:%M')} IST). "
+                    "Versova L3 TBT socket on standby. "
+                    "Live evening depth for MCX Commodities is active on L2 Market Depth Radar."
+                )
+            elif workers_active > 0:
+                session_state = "STREAMING_LIVE"
+                session_note = (
+                    "L3 50-Depth TBT streaming active on NSE benchmarks and dynamic scouts."
+                )
+            else:
+                session_state = "DISCONNECTED"
+                session_note = (
+                    "Versova L3 50-Depth TBT workers disconnected/reconnecting; "
+                    "exposures falling back to 5-level DepthUpdate / REST."
                 )
 
             result = {
                 "max_slots": MAX_TBT_SYMBOLS,
-                "active_total": len(self._subscribed),
-                "free_slots": max(0, MAX_TBT_SYMBOLS - len(self._subscribed)),
+                "active_total": (
+                    sum(len(w.subscribed) for w in self._workers if w.connected)
+                    if self._workers
+                    else len(self._subscribed)
+                ),
+                "free_slots": max(
+                    0,
+                    MAX_TBT_SYMBOLS
+                    - (
+                        sum(len(w.subscribed) for w in self._workers if w.connected)
+                        if self._workers
+                        else len(self._subscribed)
+                    ),
+                ),
                 "pool_status": [w.get_status() for w in self._workers],
-                "workers_active": sum(1 for w in self._workers if w.connected),
+                "workers_active": workers_active,
                 "workers_total": len(self._workers),
                 "current_session": self._current_session,
-                "session_state": (
-                    "STANDBY_EOD"
-                    if self._current_session in ("COMMODITY_CDS", "OFF_MARKET")
-                    else "STREAMING_LIVE"
-                ),
-                "session_note": (
-                    "NSE Equity & NFO closed at 15:30 IST. Versova L3 TBT socket on standby. Live evening depth for MCX Commodities is active on L2 Market Depth Radar."
-                    if self._current_session in ("COMMODITY_CDS", "OFF_MARKET")
-                    else "L3 50-Depth TBT streaming active on NSE benchmarks and dynamic scouts."
-                ),
+                "session_state": session_state,
+                "session_note": session_note,
+                "schedule": {
+                    "cash_close": _cash_close_t.strftime("%H:%M IST"),
+                    "derivative_close": _deriv_close_t.strftime("%H:%M IST"),
+                    "expiring_index_close": _exp_idx_close_t.strftime("%H:%M IST"),
+                },
                 "primary_focus": self._primary_focus_index,
                 "last_atm_strikes": dict(self._last_atm_strikes),
                 "in_flight": list(self._in_flight),

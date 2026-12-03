@@ -461,9 +461,14 @@ def test_fyers_api_v3_nov2026_additions(monkeypatch):
     assert gtt_book[0]["leg2_order_type"] == "LIMIT"
 
     # 3. Screeners v3 screener_id, config, standard
-    assert api.get_screener_technical("cs004", force_refresh=True)["received"] == {
-        "screener_id": "cs004"
-    }
+    # Primary source verified 2026-12-01 against Fyers /screeners/config:
+    # technical/candlestick endpoints declare supported_params=[] and return -50 on 'universe';
+    # legacy 'cs004' therefore routes cleanly to screeners_standard(most_active_by_value, universe='cs004').
+    assert api.get_screener_technical("macd_crossed_above_signal_line", force_refresh=True)[
+        "received"
+    ] == {"screener_id": "macd_crossed_above_signal_line"}
+    cs004_routed = api.get_screener_technical("cs004", force_refresh=True)
+    assert cs004_routed == {"s": "ok", "screener_id": "most_active_by_value", "rows": []}
     assert api.get_screener_candlestick("hammer", force_refresh=True)["received"] == {
         "screener_id": "hammer"
     }
