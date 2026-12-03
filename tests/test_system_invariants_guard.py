@@ -254,3 +254,94 @@ def test_governance_docs_stay_aligned_with_safety_contracts() -> None:
     assert "MAX_FYERS_WS_CONNECTIONS" in broker_md
     assert "market/feed_watchdog.py" in broker_md
     assert "FyersAPI.get_smart_orders()" in broker_md
+
+
+def test_tests_never_use_naive_datetime_now_with_ist_label() -> None:
+    """Prevent Linux UTC runners from producing 5.5h-stale 'IST' timestamps in tests."""
+    violations: list[str] = []
+    tests_dir = REPO_ROOT / "tests"
+    for tf in sorted(tests_dir.glob("test_*.py")):
+        src = tf.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(tf))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "strftime"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and "IST" in node.args[0].value
+            ):
+                recv = node.func.value
+                if (
+                    isinstance(recv, ast.Call)
+                    and isinstance(recv.func, ast.Attribute)
+                    and recv.func.attr == "now"
+                    and isinstance(recv.func.value, ast.Name)
+                    and recv.func.value.id == "datetime"
+                    and not recv.args
+                    and not recv.keywords
+                ):
+                    violations.append(f"{tf.relative_to(REPO_ROOT)}:{node.lineno}")
+    assert not violations, (
+        "Naive `datetime.now().strftime('... IST')` breaks on UTC CI runners "
+        f"(use `datetime.now(IST)`): {violations}"
+    )
+
+
+def test_optional_broker_sdk_imports_are_guarded_in_tests() -> None:
+    """Optional SDKs (`fyers_apiv3`, `websocket`, etc.) must be guarded for CI .[dev] runs."""
+    optional_sdks = frozenset({"fyers_apiv3", "websocket", "kiteconnect", "py_vollib"})
+    violations: list[str] = []
+
+    class _ImportGuardVisitor(ast.NodeVisitor):
+        def __init__(self, rel_path: str) -> None:
+            self.rel_path = rel_path
+            self.guard_depth = 0
+            self.fn_has_skip = False
+
+        def visit_Try(self, node: ast.Try) -> None:
+            self.guard_depth += 1
+            self.generic_visit(node)
+            self.guard_depth -= 1
+
+        def visit_If(self, node: ast.If) -> None:
+            self.guard_depth += 1
+            self.generic_visit(node)
+            self.guard_depth -= 1
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            prev = self.fn_has_skip
+            src_seg = ast.unparse(node)
+            self.fn_has_skip = "importorskip" in src_seg or "find_spec" in src_seg
+            self.generic_visit(node)
+            self.fn_has_skip = prev
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            prev = self.fn_has_skip
+            src_seg = ast.unparse(node)
+            self.fn_has_skip = "importorskip" in src_seg or "find_spec" in src_seg
+            self.generic_visit(node)
+            self.fn_has_skip = prev
+
+        def visit_Import(self, node: ast.Import) -> None:
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in optional_sdks and self.guard_depth == 0 and not self.fn_has_skip:
+                    violations.append(f"{self.rel_path}:{node.lineno}: import {alias.name}")
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            root = (node.module or "").split(".")[0]
+            if root in optional_sdks and self.guard_depth == 0 and not self.fn_has_skip:
+                violations.append(f"{self.rel_path}:{node.lineno}: from {node.module}")
+
+    for tf in sorted((REPO_ROOT / "tests").glob("test_*.py")):
+        src = tf.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(tf))
+        _ImportGuardVisitor(tf.relative_to(REPO_ROOT).as_posix()).visit(tree)
+
+    assert not violations, (
+        "Unguarded optional SDK imports in tests fail in `pip install -e .[dev]` CI "
+        f"(use `pytest.importorskip` or `find_spec`): {violations}"
+    )
