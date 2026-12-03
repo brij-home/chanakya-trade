@@ -60,9 +60,13 @@ def test_diff_hygiene_flags_naive_datetime_now_and_allows_aware():
     assert violations_clean == []
 
 
-def test_frontend_gate_runs_only_when_macos_app_changes():
+def test_frontend_gate_runs_only_when_macos_app_changes(tmp_path):
     """Frontend hooks/typecheck/vitest trigger strictly when macos-app/ files are touched."""
     assert slc.check_frontend_if_changed(["engine/auto_alert_engine.py"]) == []
+
+    fe_dir = tmp_path / "macos-app"
+    (fe_dir / "node_modules").mkdir(parents=True)
+    (fe_dir / "package.json").write_text("{}", encoding="utf-8")
 
     calls: list[list[str]] = []
 
@@ -71,6 +75,7 @@ def test_frontend_gate_runs_only_when_macos_app_changes():
         return True, 0.2, "ok"
 
     with (
+        patch.object(slc, "ROOT_DIR", tmp_path),
         patch.object(slc.shutil, "which", return_value="npm.cmd"),
         patch.object(slc, "run_command", side_effect=_fake_run_command),
     ):
