@@ -35,6 +35,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -43,6 +44,98 @@ from rich.panel import Panel
 from rich.table import Table
 
 console = Console()
+_IST_ZONE = ZoneInfo("Asia/Kolkata")
+
+
+def _coerce_naive_ts(value: Any) -> Optional[pd.Timestamp]:
+    if value is None:
+        return None
+    raw = value.now() if callable(getattr(value, "now", None)) else value
+    ts = pd.Timestamp(raw)
+    if ts.tz is not None:
+        ts = ts.tz_localize(None)
+    return ts
+
+
+def _fetch_backtest_ohlcv(
+    symbol: str,
+    *,
+    exchange: str = "NSE",
+    interval: str = "day",
+    days: int = 365,
+    from_date: Optional[Any] = None,
+    to_date: Optional[Any] = None,
+    as_of_ts: Optional[Any] = None,
+    use_lake: bool = True,
+    allow_legacy_fallback: bool = True,
+) -> pd.DataFrame:
+    """
+    Point-in-time historical loader for event-driven backtests.
+
+    Queries ``DuckDBMarketLake`` first so multi-year backtests use partitioned Parquet
+    under DuckDB's 1.5 GB RAM cap with strict ``ts <= as_of_ts`` enforcement while
+    keeping ``official_close`` and ``expiry_settlement_price`` columns distinct.
+    """
+    as_of_norm = _coerce_naive_ts(as_of_ts)
+    end_norm = _coerce_naive_ts(to_date)
+    start_norm = _coerce_naive_ts(from_date)
+
+    if use_lake:
+        try:
+            from storage.market_lake import get_market_lake
+
+            end_ref = end_norm or as_of_norm or pd.Timestamp.now(tz=_IST_ZONE).tz_localize(None)
+            start_ref = start_norm or (end_ref - pd.Timedelta(days=days))
+            lake_df = get_market_lake().query_bars(
+                symbol=symbol,
+                exchange=exchange,
+                interval=interval,
+                start_ts=start_ref,
+                end_ts=end_norm,
+                as_of_ts=as_of_norm,
+                dataset="ohlcv",
+            )
+            if lake_df is not None and not lake_df.empty:
+                work = lake_df.copy()
+                work.columns = [str(c).lower() for c in work.columns]
+                if "ts" in work.columns:
+                    idx = pd.to_datetime(work["ts"])
+                    if getattr(idx.dt, "tz", None) is not None:
+                        idx = idx.dt.tz_localize(None)
+                    work.index = idx
+                    work = work.drop(columns=["ts"])
+                work = work[~work.index.duplicated(keep="last")].sort_index()
+                if not work.empty:
+                    return work
+        except Exception as e_lake:
+            logger.debug(f"[engine.backtest] DuckDB lake query bypassed for {symbol}: {e_lake}")
+
+    if not allow_legacy_fallback:
+        return pd.DataFrame()
+
+    from market.history import get_ohlcv
+
+    kwargs: dict[str, Any] = {
+        "symbol": symbol,
+        "exchange": exchange,
+        "interval": interval,
+        "days": days,
+    }
+    if from_date is not None:
+        kwargs["from_date"] = from_date
+    if to_date is not None:
+        kwargs["to_date"] = to_date
+    df = get_ohlcv(**kwargs)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    work = df.copy()
+    if not isinstance(work.index, pd.DatetimeIndex):
+        work.index = pd.to_datetime(work.index)
+    if getattr(work.index, "tz", None) is not None:
+        work.index = work.index.tz_localize(None)
+    if as_of_norm is not None:
+        work = work.loc[work.index <= as_of_norm]
+    return work
 
 
 # ── Data Models ──────────────────────────────────────────────
@@ -616,10 +709,9 @@ class SMTSweepStrategy(Strategy):
                 index=primary_df.index,
             )
 
-        # Attempt to load sibling from market history
+        # Attempt to load sibling from DuckDB lake first (fallback to legacy market history)
         try:
             from engine.smt_divergence import get_sibling_index
-            from market.history import get_ohlcv
 
             primary_name = self.primary_symbol or "NIFTY"
             sib_sym = self.sibling_symbol or get_sibling_index(primary_name)
@@ -632,7 +724,14 @@ class SMTSweepStrategy(Strategy):
                     if hasattr(start_dt, "days") or isinstance(start_dt, pd.Timestamp)
                     else 365
                 )
-                sib_data = get_ohlcv(symbol=sib_sym, interval="day", days=int(days))
+                sib_data = _fetch_backtest_ohlcv(
+                    symbol=sib_sym,
+                    interval="day",
+                    days=int(days),
+                    from_date=start_dt,
+                    to_date=end_dt,
+                    as_of_ts=end_dt,
+                )
                 if sib_data is not None and not sib_data.empty:
                     sib_data = sib_data.dropna(subset=["close"])
                     if hasattr(sib_data.index, "tz") and sib_data.index.tz is not None:
@@ -980,6 +1079,8 @@ class Backtester:
         include_charges: bool = True,
         segment: str = "EQUITY_DELIVERY",
         fyers_plan: str = "PRIME",
+        use_lake: bool = True,
+        allow_legacy_fallback: bool = True,
     ) -> None:
         self.symbol = symbol.upper()
         self.exchange = exchange.upper()
@@ -992,23 +1093,19 @@ class Backtester:
         self.include_charges = include_charges
         self.segment = segment
         self.fyers_plan = fyers_plan
+        self.use_lake = use_lake
+        self.allow_legacy_fallback = allow_legacy_fallback
         self._df: Optional[pd.DataFrame] = None
 
     def _load_data(self) -> pd.DataFrame:
-        """Fetch historical OHLCV data."""
+        """Fetch historical OHLCV data (DuckDBMarketLake primary, legacy fallback optional)."""
         if self._df is not None:
             df = self._df
             if self.clock is not None:
-                now_dt = (
-                    self.clock.now() if callable(getattr(self.clock, "now", None)) else self.clock
-                )
-                now_ts = pd.Timestamp(now_dt)
-                if hasattr(now_ts, "tz") and now_ts.tz is not None:
-                    now_ts = now_ts.tz_localize(None)
-                df = df.loc[df.index <= now_ts]
+                now_ts = _coerce_naive_ts(self.clock)
+                if now_ts is not None:
+                    df = df.loc[df.index <= now_ts]
             return df
-
-        from market.history import get_ohlcv
 
         norm_period = str(self.period or "1y").lower().strip()
         period_days = {
@@ -1027,11 +1124,14 @@ class Backtester:
         }
         days = period_days.get(norm_period, 365)
 
-        df = get_ohlcv(
+        df = _fetch_backtest_ohlcv(
             symbol=self.symbol,
             exchange=self.exchange,
             interval="day",
             days=days,
+            as_of_ts=self.clock,
+            use_lake=self.use_lake,
+            allow_legacy_fallback=self.allow_legacy_fallback,
         )
 
         if df.empty:
@@ -1044,11 +1144,9 @@ class Backtester:
             df.index = df.index.tz_localize(None)
 
         if self.clock is not None:
-            now_dt = self.clock.now() if callable(getattr(self.clock, "now", None)) else self.clock
-            now_ts = pd.Timestamp(now_dt)
-            if hasattr(now_ts, "tz") and now_ts.tz is not None:
-                now_ts = now_ts.tz_localize(None)
-            df = df.loc[df.index <= now_ts]
+            now_ts = _coerce_naive_ts(self.clock)
+            if now_ts is not None:
+                df = df.loc[df.index <= now_ts]
 
         self._df = df
         return df
@@ -1479,6 +1577,9 @@ class MultiBacktester:
         slippage_bps: float = 10.0,
         segment: str = "EQUITY_DELIVERY",
         fyers_plan: str = "PRIME",
+        clock: Optional[Any] = None,
+        use_lake: bool = True,
+        allow_legacy_fallback: bool = True,
     ) -> None:
         self.symbols = [s.upper() for s in symbols]
         self.exchange = exchange.upper()
@@ -1490,14 +1591,15 @@ class MultiBacktester:
         self.slippage_bps = slippage_bps
         self.segment = segment
         self.fyers_plan = fyers_plan
+        self.clock = clock
+        self.use_lake = use_lake
+        self.allow_legacy_fallback = allow_legacy_fallback
         self._data: dict[str, pd.DataFrame] = {}
 
     def _load_data(self) -> dict[str, pd.DataFrame]:
-        """Fetch and align OHLCV data for all symbols."""
+        """Fetch and align OHLCV data for all symbols (DuckDB lake primary)."""
         if self._data:
             return self._data
-
-        from market.history import get_ohlcv
 
         period_days = {
             "1mo": 30,
@@ -1513,7 +1615,15 @@ class MultiBacktester:
 
         raw = {}
         for sym in self.symbols:
-            df = get_ohlcv(symbol=sym, exchange=self.exchange, interval="day", days=days)
+            df = _fetch_backtest_ohlcv(
+                symbol=sym,
+                exchange=self.exchange,
+                interval="day",
+                days=days,
+                as_of_ts=self.clock,
+                use_lake=self.use_lake,
+                allow_legacy_fallback=self.allow_legacy_fallback,
+            )
             if df.empty:
                 raise RuntimeError(f"No historical data for {sym}")
             df = df.dropna(subset=["close"])
@@ -1992,7 +2102,7 @@ def walk_forward_test(
     strategy = factory(strategy_args or [])
 
     period_days = {"1y": 365, "2y": 730, "3y": 1095, "5y": 1825}.get(total_period, 1095)
-    end_date = datetime.now()
+    end_date = datetime.now(_IST_ZONE).replace(tzinfo=None)
     start_date = end_date - timedelta(days=period_days)
 
     # Build windows
@@ -2004,11 +2114,14 @@ def walk_forward_test(
         w_start = current
         w_end = current + timedelta(days=window_days)
 
-        bt = Backtester(symbol=symbol, period="1y", capital=capital)
-        # Override dates
-        from market.history import get_ohlcv
-
-        df = get_ohlcv(symbol=symbol, from_date=w_start, to_date=w_end, days=window_days)
+        bt = Backtester(symbol=symbol, period="1y", capital=capital, clock=w_end)
+        df = _fetch_backtest_ohlcv(
+            symbol=symbol,
+            from_date=w_start,
+            to_date=w_end,
+            as_of_ts=w_end,
+            days=window_days,
+        )
         if not df.empty:
             df = df.dropna(subset=["close"])
             bt._df = df

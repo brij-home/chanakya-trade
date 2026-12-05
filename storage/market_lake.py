@@ -316,6 +316,83 @@ class DuckDBMarketLake:
             total_rows += len(out_chunk)
         return total_rows
 
+    def upsert_bars_batch(
+        self,
+        df: pd.DataFrame,
+        *,
+        exchange: str,
+        instrument: str,
+        interval: str = "day",
+        provider: str = "udiff",
+        dataset: str = "ohlcv",
+    ) -> int:
+        """
+        Batch-write multi-symbol OHLCV bars into single-file exchange/instrument/year/month
+        Parquet partitions (avoids small-file explosion during full-market Bhavcopy sync).
+        """
+        if df is None or df.empty:
+            return 0
+        exch = str(exchange).upper().strip()
+        inst = str(instrument).upper().strip()
+        work = self._prepare_ts_index(df)
+        if "symbol" not in work.columns:
+            raise ValueError("Missing required column 'symbol' for batch lake upsert")
+        for req in ("open", "high", "low", "close"):
+            if req not in work.columns:
+                raise ValueError(f"Missing required column '{req}' for batch lake upsert")
+
+        work["symbol"] = work["symbol"].astype(str).str.upper().str.strip()
+        work["interval"] = (
+            work["interval"].astype(str).str.lower().str.strip()
+            if "interval" in work.columns
+            else str(interval).lower().strip()
+        )
+        if "volume" not in work.columns:
+            work["volume"] = 0.0
+        if "oi" not in work.columns:
+            work["oi"] = np.nan
+        if "official_close" not in work.columns:
+            work["official_close"] = pd.to_numeric(work["close"], errors="coerce")
+        if "expiry_settlement_price" not in work.columns:
+            work["expiry_settlement_price"] = np.nan
+        if "session_regime_tag" not in work.columns:
+            work["session_regime_tag"] = [session_regime_tag_for_date(t) for t in work["ts"]]
+        work["provider"] = str(provider)
+        seq = self._next_seq()
+        work["ingest_seq"] = seq
+
+        for col in (
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "oi",
+            "official_close",
+            "expiry_settlement_price",
+        ):
+            work[col] = pd.to_numeric(work[col], errors="coerce").astype("float64")
+
+        work = work[list(LAKE_BAR_COLUMNS)]
+        work["_y"] = work["ts"].dt.year
+        work["_m"] = work["ts"].dt.month
+
+        total_rows = 0
+        for (yr, mo), chunk in work.groupby(["_y", "_m"], sort=True):
+            out_chunk = chunk.drop(columns=["_y", "_m"]).reset_index(drop=True)
+            part_dir = (
+                self.base_dir
+                / dataset
+                / f"exchange={exch}"
+                / f"instrument={inst}"
+                / f"year={int(yr):04d}"
+                / f"month={int(mo):02d}"
+            )
+            part_file = part_dir / f"part-{seq}.parquet"
+            self._atomic_write_parquet(out_chunk, part_file)
+            total_rows += len(out_chunk)
+        return total_rows
+
     def upsert_expired_fno_history(
         self,
         df: pd.DataFrame,

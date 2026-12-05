@@ -26,6 +26,7 @@ logger = logging.getLogger("engine.backtest_vectorized")
 
 
 import math
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -35,11 +36,39 @@ from engine.backtest import BacktestResult
 # ── Data fetcher (thin shim — reuses yfinance or broker quotes) ─
 
 
-def _fetch_ohlcv(symbol: str, period: str = "1y", exchange: str = "NSE") -> pd.DataFrame:
+def _normalize_lake_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize DuckDBMarketLake query_bars output to tz-naive DatetimeIndex OHLCV frame."""
+    work = df.copy()
+    work.columns = [str(c).lower() for c in work.columns]
+    if "ts" in work.columns:
+        idx = pd.to_datetime(work["ts"])
+        if getattr(idx.dt, "tz", None) is not None:
+            idx = idx.dt.tz_localize(None)
+        work.index = idx
+        work = work.drop(columns=["ts"])
+    elif not isinstance(work.index, pd.DatetimeIndex):
+        work.index = pd.to_datetime(work.index)
+    if getattr(work.index, "tz", None) is not None:
+        work.index = work.index.tz_localize(None)
+    work = work[~work.index.duplicated(keep="last")].sort_index()
+    # Keep official_close and expiry_settlement_price strictly separate when present.
+    return work
+
+
+def _fetch_ohlcv(
+    symbol: str,
+    period: str = "1y",
+    exchange: str = "NSE",
+    *,
+    as_of_ts: Optional[Any] = None,
+    use_lake: bool = True,
+    allow_legacy_fallback: bool = True,
+) -> pd.DataFrame:
     """
     Fetch daily OHLCV data for the symbol.
-    Returns a DataFrame indexed by date with columns: open, high, low, close, volume.
-    Raises ValueError on empty result.
+    Primary source: DuckDBMarketLake (point-in-time bounded when ``as_of_ts`` is set).
+    Legacy fallbacks (``market.history.get_ohlcv`` / ``yfinance_provider``) run only if the
+    lake has no matching partition and ``allow_legacy_fallback`` is True.
     """
     # Map period string to lookback days
     period_days = {
@@ -54,19 +83,56 @@ def _fetch_ohlcv(symbol: str, period: str = "1y", exchange: str = "NSE") -> pd.D
     }
     days = period_days.get(period, 365)
 
-    # Tier 1: Try unified market.history get_ohlcv (which hits eod_store L1/L2 and local cache)
+    as_of_norm: Optional[pd.Timestamp] = None
+    if as_of_ts is not None:
+        as_of_norm = pd.Timestamp(as_of_ts)
+        if as_of_norm.tz is not None:
+            as_of_norm = as_of_norm.tz_localize(None)
+
+    if use_lake:
+        try:
+            from storage.market_lake import get_market_lake
+
+            end_ref = as_of_norm or pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+            start_ref = end_ref - pd.Timedelta(days=days)
+            lake_df = get_market_lake().query_bars(
+                symbol=symbol,
+                exchange=exchange,
+                interval="day",
+                start_ts=start_ref,
+                as_of_ts=as_of_norm,
+                dataset="ohlcv",
+            )
+            if lake_df is not None and not lake_df.empty:
+                norm_df = _normalize_lake_df(lake_df)
+                if not norm_df.empty:
+                    return norm_df
+        except Exception as e_lake:
+            logger.debug(f"[engine.backtest_vectorized] DuckDB lake read bypassed: {e_lake}")
+
+    if not allow_legacy_fallback:
+        raise ValueError(f"No historical OHLCV data returned from DuckDB lake for {symbol}")
+
+    # Legacy Tier 1: unified market.history get_ohlcv (hits eod_store L1/L2 and local cache)
     try:
         from market.history import get_ohlcv
 
         df = get_ohlcv(symbol=symbol, exchange=exchange, interval="day", days=days)
         if df is not None and not df.empty and len(df) >= 15:
             df = df.copy()
-            df.columns = [c.lower() for c in df.columns]
-            return df
+            df.columns = [str(c).lower() for c in df.columns]
+            if not isinstance(df.index, pd.DatetimeIndex):
+                df.index = pd.to_datetime(df.index)
+            if getattr(df.index, "tz", None) is not None:
+                df.index = df.index.tz_localize(None)
+            if as_of_norm is not None:
+                df = df.loc[df.index <= as_of_norm]
+            if not df.empty:
+                return df
     except Exception as e_suppressed:
         logger.debug(f"[engine.backtest_vectorized] Non-fatal exception suppressed: {e_suppressed}")
 
-    # Tier 2: Canonical yfinance_provider fallback
+    # Legacy Tier 2: Canonical yfinance_provider fallback
     from market.yfinance_provider import yf_get_ohlcv
 
     df = yf_get_ohlcv(symbol=symbol, exchange=exchange, period=period, interval="1d")
@@ -74,6 +140,12 @@ def _fetch_ohlcv(symbol: str, period: str = "1y", exchange: str = "NSE") -> pd.D
         df = df.copy()
         df.columns = [str(c).lower() for c in df.columns]
         df = df.dropna()
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index)
+        if getattr(df.index, "tz", None) is not None:
+            df.index = df.index.tz_localize(None)
+        if as_of_norm is not None:
+            df = df.loc[df.index <= as_of_norm]
         if not df.empty:
             return df
     raise ValueError(f"No historical OHLCV data returned for {symbol}")
@@ -362,10 +434,20 @@ def run_vectorized_backtest(
     strategy_name: str = "rsi",
     period: str = "1y",
     exchange: str = "NSE",
+    *,
+    as_of_ts: Optional[Any] = None,
+    use_lake: bool = True,
+    allow_legacy_fallback: bool = True,
 ) -> BacktestResult:
     """
-    Fetch OHLCV data and run vectorized backtest.
-    Uses yfinance for data. Returns BacktestResult.
+    Fetch OHLCV data (DuckDBMarketLake first, legacy fallback optional) and run vectorized backtest.
     """
-    df = _fetch_ohlcv(symbol, period=period, exchange=exchange)
+    df = _fetch_ohlcv(
+        symbol,
+        period=period,
+        exchange=exchange,
+        as_of_ts=as_of_ts,
+        use_lake=use_lake,
+        allow_legacy_fallback=allow_legacy_fallback,
+    )
     return vectorized_backtest(df, strategy_name=strategy_name, symbol=symbol)
