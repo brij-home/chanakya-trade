@@ -126,6 +126,18 @@ class FyersCallCategory(IntEnum):
     DATA_AUX = 7  # Market Information /market_status (DATA bucket, sheddable background)
 
 
+class OrderActionPriority(IntEnum):
+    """SEBI 10-OPS safe sub-priorities within FyersCallCategory.ORDER (lower = higher priority)."""
+
+    EXIT = 0  # Stop-loss triggers, unwinds, emergency flatten
+    CANCEL = 1  # Resting order cancellations
+    MODIFY = 2  # Limit price / SL modifications
+    ENTRY = 3  # Fresh position entries
+
+
+SEBI_SAFE_OPS_CEILING: float = 8.0  # Safe margin below SEBI 10 OPS hard cap
+
+
 _TX_CATEGORIES = frozenset({FyersCallCategory.ORDER, FyersCallCategory.TX_AUX})
 _MACRO_DATA_CATEGORIES = frozenset(
     {
@@ -210,6 +222,8 @@ class UnifiedFyersRateGate:
         self._tx_max_per_sec = float(
             max_per_sec if max_per_sec is not None else preset["tx_max_per_sec"]
         )
+        # Hard SEBI retail algo cap across ALL order actions (new/modify/cancel/SL/target): <= 8 OPS
+        self._order_max_per_sec = min(SEBI_SAFE_OPS_CEILING, self._tx_max_per_sec)
         self._tx_max_per_min = float(
             max_per_min if max_per_min is not None else preset["tx_max_per_min"]
         )
@@ -871,7 +885,10 @@ class UnifiedFyersRateGate:
         """Calculate minimum sleep needed across independent DATA vs TX buckets with AIMD scaling."""
         is_tx = _is_tx_category(category)
         aimd_scale = self._aimd_scale_tx if is_tx else self._aimd_scale_data
-        base_per_sec = self._tx_max_per_sec if is_tx else self._max_per_sec
+        if category == FyersCallCategory.ORDER:
+            base_per_sec = min(SEBI_SAFE_OPS_CEILING, self._tx_max_per_sec)
+        else:
+            base_per_sec = self._tx_max_per_sec if is_tx else self._max_per_sec
         base_per_min = self._tx_max_per_min if is_tx else self._max_per_min
         eff_per_sec = max(1.0, base_per_sec * aimd_scale) if aimd_scale < 1.0 else base_per_sec
         eff_per_min = max(3.0, base_per_min * aimd_scale) if aimd_scale < 1.0 else base_per_min
@@ -979,7 +996,12 @@ class UnifiedFyersRateGate:
 
         # 2. Check 1-second rolling window for target bucket + non-starving IP anti-burst cap
         sec_cutoff = now - 1.0
-        recent_sec = [t for t, _ in bucket_window if t >= sec_cutoff]
+        if category == FyersCallCategory.ORDER:
+            recent_sec = [
+                t for t, c in bucket_window if t >= sec_cutoff and c == FyersCallCategory.ORDER
+            ]
+        else:
+            recent_sec = [t for t, _ in bucket_window if t >= sec_cutoff]
         if len(recent_sec) >= eff_per_sec:
             oldest_in_sec = min(now, recent_sec[0])
             sleep_sec = max(sleep_sec, 1.0 - (now - oldest_in_sec) + 0.005)
@@ -1100,6 +1122,8 @@ class UnifiedFyersRateGate:
         self,
         category: FyersCallCategory = FyersCallCategory.ORDER,
         timeout: Optional[float] = None,
+        *,
+        action_priority: Optional[OrderActionPriority] = None,
     ) -> bool:
         """
         Acquire permission to dispatch a Fyers API request.
@@ -1136,7 +1160,12 @@ class UnifiedFyersRateGate:
         start_wait = _mono_epoch()
         start_mono = time.monotonic()
         tie_breaker = next(self._counter)
-        waiter_entry = (int(category), tie_breaker, category, event, start_wait)
+        sub_prio = (
+            int(action_priority if action_priority is not None else OrderActionPriority.ENTRY)
+            if category == FyersCallCategory.ORDER
+            else 0
+        )
+        waiter_entry = ((int(category), sub_prio), tie_breaker, category, event, start_wait)
 
         with self._lock:
             self._check_and_rollover_day()
@@ -1202,8 +1231,11 @@ class UnifiedFyersRateGate:
                             cat = _extract_waiter_category(entry)
                             enq_t = entry[4] if len(entry) >= 5 else now
                             if cat not in (None, FyersCallCategory.ORDER) and (now - enq_t) >= 2.5:
-                                target_prio = max(1, int(cat) - int((now - enq_t) // 2.5))
-                                if target_prio != entry[0]:
+                                target_tier = max(1, int(cat) - int((now - enq_t) // 2.5))
+                                cur_tier = (
+                                    entry[0][0] if isinstance(entry[0], tuple) else int(entry[0])
+                                )
+                                if target_tier != cur_tier:
                                     needs_aging = True
                                     break
                         if needs_aging:
@@ -1213,7 +1245,7 @@ class UnifiedFyersRateGate:
                                 enq_t = entry[4] if len(entry) >= 5 else now
                                 if cat != FyersCallCategory.ORDER:
                                     aging_boost = int(max(0.0, now - enq_t) // 2.5)
-                                    prio = max(1, int(cat) - aging_boost)
+                                    prio = (max(1, int(cat) - aging_boost), 0)
                                 aged_waiters.append((prio, tb, cat, evt, enq_t))
                             self._waiters = aged_waiters
                             heapq.heapify(self._waiters)

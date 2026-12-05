@@ -99,18 +99,12 @@ class SQLiteAlertStore:
 
     def _get_connection(self) -> _ManagedConnection:
         """Returns SQLite connection with shared institutional PRAGMAs wrapped in auto-closing manager."""
-        from engine.db_pool import configure_sqlite_connection
+        from engine.db_pool import open_sqlite_connection
 
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=30.0,
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        configure_sqlite_connection(
-            conn,
+        conn = open_sqlite_connection(
+            self.db_path,
             timeout_sec=30.0,
+            check_same_thread=False,
             page_cache_kb=65536,
             mmap_size=268435456,
         )

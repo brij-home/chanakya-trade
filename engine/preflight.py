@@ -260,14 +260,17 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
             )
         )
 
-    # 7. Database Integrity Checks (PRAGMA quick_check with 300s TTL cache)
+    # 7. Database Integrity & Single DATA_ROOT Checks (PRAGMA quick_check with 300s TTL cache)
     try:
-        import sqlite3
-        from config.paths import app_data_path
+        from config.paths import app_data_path, assert_single_data_root
+        from engine.db_pool import open_sqlite_connection
 
         global _last_db_integrity_check
         now_ts = time.time()
         corrupt_dbs = []
+        shadow_report = assert_single_data_root(raise_on_shadow=False)
+        for shadow in shadow_report.get("shadows", []):
+            corrupt_dbs.append(f"SHADOW_DB({shadow['path']})")
 
         if (
             not force_db_check
@@ -299,7 +302,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
                 if db_p.exists():
                     conn = None
                     try:
-                        conn = sqlite3.connect(str(db_p), timeout=5.0)
+                        conn = open_sqlite_connection(db_p, timeout_sec=5.0)
                         row = conn.execute("PRAGMA quick_check").fetchone()
                         if not row or row[0] != "ok":
                             corrupt_dbs.append(f"{db_p.name}: {row[0] if row else 'empty'}")

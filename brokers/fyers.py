@@ -496,7 +496,12 @@ def round_qty_to_lot(qty: int, lot_size: int = 1) -> int:
 
 
 from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
-from market.fyers_rate_gate import FyersCallCategory, UnifiedFyersRateGate, get_fyers_rate_gate
+from market.fyers_rate_gate import (
+    FyersCallCategory,
+    OrderActionPriority,
+    UnifiedFyersRateGate,
+    get_fyers_rate_gate,
+)
 
 
 class FyersRateLimiter:
@@ -3629,7 +3634,14 @@ class FyersAPI(BrokerAPI):
                 status="REJECTED",
                 message="Fyers circuit breaker is OPEN. Live order placement blocked to prevent uncoordinated submission.",
             )
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        order_prio = (
+            OrderActionPriority.EXIT
+            if any(k in fyers_tag for k in ("EXIT", "FLATTEN", "UNWIND", "SL"))
+            else OrderActionPriority.ENTRY
+        )
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=order_prio
+        ):
             return OrderResponse(
                 order_id="",
                 status="REJECTED",
@@ -3875,7 +3887,9 @@ class FyersAPI(BrokerAPI):
         """1-click square off specific position or panic square off all positions."""
         fyers = self._get_fyers()
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(
+                category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+            ):
                 return False
             data = fyers.exit_positions(id=position_id) if position_id else fyers.exit_positions()
             return data.get("s") == "ok"
@@ -4245,7 +4259,9 @@ class FyersAPI(BrokerAPI):
     def cancel_order(self, order_id: str) -> bool:
         fyers = self._get_fyers()
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(
+                category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.CANCEL
+            ):
                 _log_rate_gate_denied(f"cancel_order({order_id})", default_level=logging.WARNING)
                 return False
             data = _record_sdk_outcome(
@@ -4278,7 +4294,9 @@ class FyersAPI(BrokerAPI):
         if order_type is not None:
             payload["type"] = self._to_fyers_order_type(order_type)
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(
+                category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.MODIFY
+            ):
                 return OrderResponse(
                     order_id=str(order_id),
                     status="REJECTED",

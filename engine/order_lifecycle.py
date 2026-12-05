@@ -127,12 +127,19 @@ def _get_orders_db() -> Generator[sqlite3.Connection, None, None]:
 
 
 def close_orders_db() -> None:
-    """Close all pooled connections for orders."""
+    """Close all pooled connections for orders and clear schema-init cache."""
     global _ORDERS_POOL
     with _ORDERS_POOL_LOCK:
         if _ORDERS_POOL is not None:
             _ORDERS_POOL.close()
             _ORDERS_POOL = None
+    with _ORDERS_SCHEMA_LOCK:
+        _INITIALIZED_ORDER_DB_PATHS.clear()
+
+
+_ORDERS_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_ORDER_DB_PATHS: set[str] = set()
+ORDER_SCHEMA_VERSION = 2
 
 
 OrderStatus = Literal[
@@ -152,6 +159,48 @@ OrderStatus = Literal[
     "REJECTED",
     "UNKNOWN_FREEZE",
 ]
+
+TERMINAL_ORDER_STATES: frozenset[str] = frozenset(
+    {"FILLED", "FILLED_PAPER", "CANCELLED", "REJECTED", "EXPIRED"}
+)
+
+_ORDER_TRANSITION_RANK: dict[str, int] = {
+    "DRAFT": 0,
+    "PREVIEW": 1,
+    "PREVIEWED": 1,
+    "CONFIRMED": 2,
+    "USER_CONFIRMED": 2,
+    "SUBMITTING": 3,
+    "SUBMITTED_PAPER": 3,
+    "UNKNOWN_FREEZE": 4,
+    "OPEN": 5,
+    "PARTIALLY_FILLED": 6,
+    "CANCEL_PENDING": 7,
+    "FILLED": 10,
+    "FILLED_PAPER": 10,
+    "CANCELLED": 10,
+    "REJECTED": 10,
+    "EXPIRED": 10,
+}
+
+
+def is_valid_order_transition(current_status: Any, target_status: Any) -> bool:
+    """Enforce monotonic OMS state transitions; terminal states can never regress."""
+    curr = str(current_status or "").upper().strip()
+    tgt = str(target_status or "").upper().strip()
+    if not tgt:
+        return False
+    if not curr:
+        return True
+    if curr in TERMINAL_ORDER_STATES:
+        # Terminal states cannot transition to any non-identical state (no regression)
+        return curr == tgt
+    curr_rank = _ORDER_TRANSITION_RANK.get(curr, -1)
+    tgt_rank = _ORDER_TRANSITION_RANK.get(tgt, -1)
+    if curr_rank < 0 or tgt_rank < 0:
+        return True
+    return tgt_rank >= curr_rank
+
 
 OrderSide = Literal["BUY", "SELL"]
 OrderType = Literal["MARKET", "LIMIT", "SL_LIMIT", "SL_MARKET"]
@@ -202,212 +251,474 @@ class OrderIntent:
         return asdict(self)
 
 
+def _migrate_orders_v1(conn: sqlite3.Connection) -> None:
+    """Baseline operational ledger tables, indexes, and column upgrades."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS orders_ledger (
+            order_id TEXT PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            symbol TEXT NOT NULL,
+            exchange TEXT NOT NULL DEFAULT 'NSE',
+            segment TEXT NOT NULL DEFAULT 'EQUITY_INTRADAY',
+            side TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            price REAL NOT NULL,
+            order_type TEXT NOT NULL,
+            product TEXT NOT NULL,
+            status TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            broker_order_id TEXT,
+            charges_json TEXT,
+            rejection_reason TEXT,
+            preview_hash TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(orders_ledger)").fetchall()}
+    if "exchange" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN exchange TEXT NOT NULL DEFAULT 'NSE'")
+    if "segment" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE orders_ledger ADD COLUMN segment TEXT NOT NULL DEFAULT 'EQUITY_INTRADAY'"
+        )
+    if "preview_hash" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN preview_hash TEXT")
+    if "stop_loss" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN stop_loss REAL")
+    if "target" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN target REAL")
+    if "auto_gtt_oco" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN auto_gtt_oco INTEGER NOT NULL DEFAULT 1")
+    if "gtt_order_id" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN gtt_order_id TEXT")
+    if "ledger_status" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN ledger_status TEXT")
+    if "ledger_error" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN ledger_error TEXT")
+    if "account_id" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN account_id TEXT")
+    if "filled_quantity" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE orders_ledger ADD COLUMN filled_quantity INTEGER NOT NULL DEFAULT 0"
+        )
+    if "average_fill_price" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN average_fill_price REAL")
+    if "last_sync_at" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN last_sync_at TEXT")
+    if "parent_order_id" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN parent_order_id TEXT")
+    if "slice_index" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN slice_index INTEGER")
+    if "total_slices" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN total_slices INTEGER")
+    if "protection_status" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN protection_status TEXT")
+    if "protected_quantity" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE orders_ledger ADD COLUMN protected_quantity INTEGER NOT NULL DEFAULT 0"
+        )
+    if "episode_id" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN episode_id TEXT")
+    if "decision_version" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE orders_ledger ADD COLUMN decision_version INTEGER NOT NULL DEFAULT 1"
+        )
+    if "rejection_code" not in existing_cols:
+        conn.execute("ALTER TABLE orders_ledger ADD COLUMN rejection_code TEXT")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS account_risk_reservations (
+            reservation_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            reserved_quantity INTEGER NOT NULL,
+            reserved_cash REAL NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            episode_id TEXT,
+            order_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_risk_res_acc_sym ON account_risk_reservations(account_id, symbol, status)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idemp ON orders_ledger(idempotency_key)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders_ledger(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_parent ON orders_ledger(parent_order_id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS multi_leg_spreads (
+            spread_id TEXT PRIMARY KEY,
+            strategy_name TEXT NOT NULL,
+            underlying TEXT NOT NULL,
+            product TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            account_id TEXT,
+            status TEXT NOT NULL,
+            net_fill_price REAL NOT NULL DEFAULT 0.0,
+            unwind_performed INTEGER NOT NULL DEFAULT 0,
+            legs_json TEXT NOT NULL,
+            rejection_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spreads_status ON multi_leg_spreads(status, updated_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_account_status ON orders_ledger(account_id, status)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_broker_id ON orders_ledger(broker_order_id)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS order_events (
+            event_id TEXT PRIMARY KEY,
+            order_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            correlation_id TEXT,
+            broker_name TEXT,
+            broker_order_id TEXT,
+            payload_json TEXT NOT NULL,
+            previous_hash TEXT,
+            event_hash TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_order_events_order ON order_events(order_id, occurred_at)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ledger_cash_baselines (
+            account_id TEXT PRIMARY KEY,
+            opening_cash REAL NOT NULL,
+            established_at TEXT NOT NULL,
+            established_by TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS execution_fills (
+            fill_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            broker_name TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            broker_order_id TEXT NOT NULL,
+            broker_trade_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            exchange TEXT NOT NULL,
+            segment TEXT NOT NULL,
+            product TEXT NOT NULL DEFAULT 'MIS',
+            side TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            fill_price REAL NOT NULL,
+            fill_time TEXT NOT NULL,
+            charges REAL NOT NULL DEFAULT 0.0,
+            sequence_num INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT,
+            UNIQUE(account_id, broker_name, broker_trade_id)
+        )
+        """
+    )
+    existing_fill_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(execution_fills)").fetchall()
+    }
+    if "product" not in existing_fill_cols:
+        conn.execute("ALTER TABLE execution_fills ADD COLUMN product TEXT NOT NULL DEFAULT 'MIS'")
+    if "updated_at" not in existing_fill_cols:
+        conn.execute("ALTER TABLE execution_fills ADD COLUMN updated_at TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_account ON execution_fills(account_id)")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_account_broker_trade ON execution_fills(account_id, broker_name, broker_trade_id)"
+    )
+
+
+def _migrate_orders_v2(conn: sqlite3.Connection) -> None:
+    """Normalized Phase 1B B12 tables for MTM high-water tracking, risk breaches, and reconciliation."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_mtm_snapshots (
+            session_date TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            scope_key TEXT NOT NULL DEFAULT 'ACCOUNT',
+            realized_pnl REAL NOT NULL DEFAULT 0.0,
+            unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+            total_mtm REAL NOT NULL DEFAULT 0.0,
+            high_water_mtm REAL NOT NULL DEFAULT 0.0,
+            drawdown_from_peak REAL NOT NULL DEFAULT 0.0,
+            tier_triggered TEXT,
+            snapshot_at TEXT NOT NULL,
+            metadata_json TEXT,
+            PRIMARY KEY (session_date, account_id, scope_key)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS risk_breaches (
+            breach_id TEXT PRIMARY KEY,
+            session_date TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            rule_code TEXT NOT NULL,
+            scope_level TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            action_taken TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'CRITICAL',
+            metric_value REAL,
+            threshold_value REAL,
+            reason TEXT NOT NULL,
+            metadata_json TEXT,
+            occurred_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_risk_breaches_date ON risk_breaches(session_date, occurred_at)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS reconciliation_logs (
+            reconciliation_id TEXT PRIMARY KEY,
+            correlation_id TEXT NOT NULL,
+            broker_name TEXT NOT NULL,
+            broker_account_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            is_reconciled INTEGER NOT NULL,
+            broker_cash REAL,
+            internal_cash REAL,
+            cash_diff REAL,
+            mismatches_count INTEGER NOT NULL DEFAULT 0,
+            broker_snapshot_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            recorded_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_recon_logs_account ON reconciliation_logs(broker_account_id, recorded_at)"
+    )
+
+
 def _init_orders_db():
+    """Ensure the orders SQLite database matches ORDER_SCHEMA_VERSION once per DB path (no hot-path DDL)."""
+    from engine.db_pool import apply_sqlite_migrations
+
+    db_file = _get_db_path()
+    current_path = str(db_file)
+    if current_path in _INITIALIZED_ORDER_DB_PATHS and db_file.exists():
+        return
+    with _ORDERS_SCHEMA_LOCK:
+        if current_path in _INITIALIZED_ORDER_DB_PATHS and db_file.exists():
+            return
+        with _get_orders_db() as conn:
+            apply_sqlite_migrations(
+                conn,
+                {
+                    1: _migrate_orders_v1,
+                    2: _migrate_orders_v2,
+                },
+            )
+            _INITIALIZED_ORDER_DB_PATHS.add(current_path)
+
+
+def record_daily_mtm_snapshot(
+    *,
+    session_date: str,
+    account_id: str,
+    realized_pnl: float,
+    unrealized_pnl: float,
+    scope_key: str = "ACCOUNT",
+    tier_triggered: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Persist and monotonically update intraday MTM and high-water mark using ON CONFLICT."""
+    _init_orders_db()
+    total_mtm = float(realized_pnl) + float(unrealized_pnl)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    meta_json = json.dumps(metadata or {}, sort_keys=True, default=str)
+    with _get_orders_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT INTO daily_mtm_snapshots (
+                session_date, account_id, scope_key, realized_pnl, unrealized_pnl,
+                total_mtm, high_water_mtm, drawdown_from_peak, tier_triggered,
+                snapshot_at, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_date, account_id, scope_key) DO UPDATE SET
+                realized_pnl = excluded.realized_pnl,
+                unrealized_pnl = excluded.unrealized_pnl,
+                total_mtm = excluded.total_mtm,
+                high_water_mtm = MAX(daily_mtm_snapshots.high_water_mtm, excluded.total_mtm),
+                drawdown_from_peak = MAX(
+                    0.0,
+                    MAX(daily_mtm_snapshots.high_water_mtm, excluded.total_mtm) - excluded.total_mtm
+                ),
+                tier_triggered = COALESCE(excluded.tier_triggered, daily_mtm_snapshots.tier_triggered),
+                snapshot_at = excluded.snapshot_at,
+                metadata_json = excluded.metadata_json
+            """,
+            (
+                session_date,
+                account_id,
+                scope_key,
+                float(realized_pnl),
+                float(unrealized_pnl),
+                total_mtm,
+                max(0.0, total_mtm),
+                0.0,
+                tier_triggered,
+                now_iso,
+                meta_json,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM daily_mtm_snapshots WHERE session_date = ? AND account_id = ? AND scope_key = ?",
+            (session_date, account_id, scope_key),
+        ).fetchone()
+        conn.commit()
+    return dict(row) if row else {}
+
+
+def record_risk_breach(
+    *,
+    tier: str,
+    rule_code: str,
+    scope_level: str,
+    scope_key: str,
+    action_taken: str,
+    reason: str,
+    severity: str = "CRITICAL",
+    metric_value: Optional[float] = None,
+    threshold_value: Optional[float] = None,
+    session_date: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> str:
+    """Append an immutable risk/circuit-breaker breach record to `risk_breaches`."""
+    _init_orders_db()
+    breach_id = f"BR-{uuid.uuid4().hex[:16].upper()}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    s_date = session_date or now_iso[:10]
+    meta_json = json.dumps(metadata or {}, sort_keys=True, default=str)
     with _get_orders_db() as conn:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS orders_ledger (
-                order_id TEXT PRIMARY KEY,
-                idempotency_key TEXT NOT NULL UNIQUE,
-                symbol TEXT NOT NULL,
-                exchange TEXT NOT NULL DEFAULT 'NSE',
-                segment TEXT NOT NULL DEFAULT 'EQUITY_INTRADAY',
-                side TEXT NOT NULL,
-                quantity INTEGER NOT NULL,
-                price REAL NOT NULL,
-                order_type TEXT NOT NULL,
-                product TEXT NOT NULL,
-                status TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                broker_order_id TEXT,
-                charges_json TEXT,
-                rejection_reason TEXT,
-                preview_hash TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        existing_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(orders_ledger)").fetchall()
-        }
-        if "exchange" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE orders_ledger ADD COLUMN exchange TEXT NOT NULL DEFAULT 'NSE'"
-            )
-        if "segment" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE orders_ledger ADD COLUMN segment TEXT NOT NULL DEFAULT 'EQUITY_INTRADAY'"
-            )
-        if "preview_hash" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN preview_hash TEXT")
-        if "stop_loss" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN stop_loss REAL")
-        if "target" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN target REAL")
-        if "auto_gtt_oco" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE orders_ledger ADD COLUMN auto_gtt_oco INTEGER NOT NULL DEFAULT 1"
-            )
-        if "gtt_order_id" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN gtt_order_id TEXT")
-        if "ledger_status" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN ledger_status TEXT")
-        if "ledger_error" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN ledger_error TEXT")
-        if "account_id" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN account_id TEXT")
-        if "filled_quantity" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE orders_ledger ADD COLUMN filled_quantity INTEGER NOT NULL DEFAULT 0"
-            )
-        if "average_fill_price" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN average_fill_price REAL")
-        if "last_sync_at" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN last_sync_at TEXT")
-        if "parent_order_id" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN parent_order_id TEXT")
-        if "slice_index" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN slice_index INTEGER")
-        if "total_slices" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN total_slices INTEGER")
-        if "protection_status" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN protection_status TEXT")
-        if "protected_quantity" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE orders_ledger ADD COLUMN protected_quantity INTEGER NOT NULL DEFAULT 0"
-            )
-        if "episode_id" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN episode_id TEXT")
-        if "decision_version" not in existing_cols:
-            conn.execute(
-                "ALTER TABLE orders_ledger ADD COLUMN decision_version INTEGER NOT NULL DEFAULT 1"
-            )
-        if "rejection_code" not in existing_cols:
-            conn.execute("ALTER TABLE orders_ledger ADD COLUMN rejection_code TEXT")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS account_risk_reservations (
-                reservation_id TEXT PRIMARY KEY,
-                account_id TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                side TEXT NOT NULL,
-                reserved_quantity INTEGER NOT NULL,
-                reserved_cash REAL NOT NULL DEFAULT 0.0,
-                status TEXT NOT NULL DEFAULT 'ACTIVE',
-                episode_id TEXT,
-                order_id TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_risk_res_acc_sym ON account_risk_reservations(account_id, symbol, status)"
-        )
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idemp ON orders_ledger(idempotency_key)"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders_ledger(status)")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_orders_parent ON orders_ledger(parent_order_id)"
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS multi_leg_spreads (
-                spread_id TEXT PRIMARY KEY,
-                strategy_name TEXT NOT NULL,
-                underlying TEXT NOT NULL,
-                product TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                account_id TEXT,
-                status TEXT NOT NULL,
-                net_fill_price REAL NOT NULL DEFAULT 0.0,
-                unwind_performed INTEGER NOT NULL DEFAULT 0,
-                legs_json TEXT NOT NULL,
-                rejection_reason TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_spreads_status ON multi_leg_spreads(status, updated_at)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_orders_account_status ON orders_ledger(account_id, status)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_orders_broker_id ON orders_ledger(broker_order_id)"
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS order_events (
-                event_id TEXT PRIMARY KEY,
-                order_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                occurred_at TEXT NOT NULL,
-                correlation_id TEXT,
-                broker_name TEXT,
-                broker_order_id TEXT,
-                payload_json TEXT NOT NULL,
-                previous_hash TEXT,
-                event_hash TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_order_events_order ON order_events(order_id, occurred_at)"
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ledger_cash_baselines (
-                account_id TEXT PRIMARY KEY,
-                opening_cash REAL NOT NULL,
-                established_at TEXT NOT NULL,
-                established_by TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS execution_fills (
-                fill_id TEXT PRIMARY KEY,
-                account_id TEXT NOT NULL,
-                broker_name TEXT NOT NULL,
-                order_id TEXT NOT NULL,
-                broker_order_id TEXT NOT NULL,
-                broker_trade_id TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                exchange TEXT NOT NULL,
-                segment TEXT NOT NULL,
-                product TEXT NOT NULL DEFAULT 'MIS',
-                side TEXT NOT NULL,
-                quantity INTEGER NOT NULL,
-                fill_price REAL NOT NULL,
-                fill_time TEXT NOT NULL,
-                charges REAL NOT NULL DEFAULT 0.0,
-                sequence_num INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT,
-                UNIQUE(account_id, broker_name, broker_trade_id)
-            )
-            """
-        )
-        existing_fill_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(execution_fills)").fetchall()
-        }
-        if "product" not in existing_fill_cols:
-            conn.execute(
-                "ALTER TABLE execution_fills ADD COLUMN product TEXT NOT NULL DEFAULT 'MIS'"
-            )
-        if "updated_at" not in existing_fill_cols:
-            conn.execute("ALTER TABLE execution_fills ADD COLUMN updated_at TEXT")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_account ON execution_fills(account_id)")
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_account_broker_trade ON execution_fills(account_id, broker_name, broker_trade_id)"
+            INSERT INTO risk_breaches (
+                breach_id, session_date, tier, rule_code, scope_level, scope_key,
+                action_taken, severity, metric_value, threshold_value, reason,
+                metadata_json, occurred_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                breach_id,
+                s_date,
+                str(tier),
+                str(rule_code),
+                str(scope_level),
+                str(scope_key),
+                str(action_taken),
+                str(severity),
+                float(metric_value) if metric_value is not None else None,
+                float(threshold_value) if threshold_value is not None else None,
+                str(reason),
+                meta_json,
+                now_iso,
+            ),
         )
         conn.commit()
+    return breach_id
+
+
+def record_reconciliation_log(
+    *,
+    correlation_id: str,
+    broker_name: str,
+    broker_account_id: str,
+    status: str,
+    is_reconciled: bool,
+    broker_cash: Optional[float],
+    internal_cash: Optional[float],
+    cash_diff: Optional[float],
+    mismatches_count: int,
+    broker_snapshot_at: str,
+    payload: dict[str, Any],
+) -> str:
+    """Persist an auditable reconciliation run into `reconciliation_logs`."""
+    _init_orders_db()
+    rec_id = f"REC-{uuid.uuid4().hex[:16].upper()}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_orders_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO reconciliation_logs (
+                reconciliation_id, correlation_id, broker_name, broker_account_id,
+                status, is_reconciled, broker_cash, internal_cash, cash_diff,
+                mismatches_count, broker_snapshot_at, payload_json, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                str(correlation_id),
+                str(broker_name),
+                str(broker_account_id),
+                str(status),
+                1 if is_reconciled else 0,
+                float(broker_cash) if broker_cash is not None else None,
+                float(internal_cash) if internal_cash is not None else None,
+                float(cash_diff) if cash_diff is not None else None,
+                int(mismatches_count),
+                str(broker_snapshot_at),
+                json.dumps(payload, sort_keys=True, default=str),
+                now_iso,
+            ),
+        )
+        conn.commit()
+    return rec_id
+
+
+def query_recent_daily_mtm_snapshots(limit: int = 20) -> list[dict[str, Any]]:
+    _init_orders_db()
+    with _get_orders_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM daily_mtm_snapshots ORDER BY snapshot_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def query_recent_risk_breaches(limit: int = 50) -> list[dict[str, Any]]:
+    _init_orders_db()
+    with _get_orders_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM risk_breaches ORDER BY occurred_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def query_recent_reconciliation_logs(limit: int = 20) -> list[dict[str, Any]]:
+    _init_orders_db()
+    with _get_orders_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM reconciliation_logs ORDER BY recorded_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def _record_order_event(
@@ -1646,6 +1957,7 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
             quantity=int(d["quantity"]),
             price=float(d["price"]),
             allow_override=allow_override,
+            execution_mode=d.get("mode"),
         )
     except RiskLimitError as rle:
         raise PermissionError(f"Order execution violates risk limits: {rle}") from rle
@@ -4173,7 +4485,23 @@ def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
                 )
                 return {"updated": False, "reason": "ACCOUNT_MISMATCH"}
 
-            conn.execute(
+            cur_status = str(row["status"] or "").upper().strip()
+            if not is_valid_order_transition(cur_status, mapped_status):
+                conn.rollback()
+                logger.info(
+                    "[order_lifecycle] Ignored out-of-order/regressive OrderSocket update %s: %s -> %s",
+                    row["order_id"],
+                    cur_status,
+                    mapped_status,
+                )
+                return {
+                    "updated": False,
+                    "reason": "MONOTONIC_STATE_GUARD",
+                    "current_status": cur_status,
+                    "target_status": mapped_status,
+                }
+
+            cur_cas = conn.execute(
                 """
                 UPDATE orders_ledger
                 SET status = ?,
@@ -4182,7 +4510,7 @@ def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
                     average_fill_price = COALESCE(?, average_fill_price),
                     last_sync_at = ?,
                     updated_at = ?
-                WHERE order_id = ?
+                WHERE order_id = ? AND status = ?
                 """,
                 (
                     mapped_status,
@@ -4192,8 +4520,12 @@ def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
                     now_iso,
                     now_iso,
                     row["order_id"],
+                    row["status"],
                 ),
             )
+            if cur_cas.rowcount != 1:
+                conn.rollback()
+                return {"updated": False, "reason": "OPTIMISTIC_CAS_CONFLICT"}
             if row["parent_order_id"]:
                 _reconcile_parent_order_in_conn(conn, str(row["parent_order_id"]), now_iso)
             if mapped_status in ("FILLED", "FILLED_PAPER", "REJECTED", "CANCELLED", "EXPIRED"):
@@ -4718,14 +5050,16 @@ def sync_execution_orders() -> dict[str, Any]:
                     )
 
             effective_status = new_status or str(row["status"])
+            if new_status and not is_valid_order_transition(row["status"], effective_status):
+                continue
             if (new_status and new_status != row["status"]) or (
                 b_filled_qty > int(row["filled_quantity"] or 0)
             ):
-                conn.execute(
+                cur_sync_cas = conn.execute(
                     """
                     UPDATE orders_ledger
                     SET status = ?, filled_quantity = MAX(filled_quantity, ?), average_fill_price = COALESCE(?, average_fill_price), last_sync_at = ?, updated_at = ?
-                    WHERE order_id = ?
+                    WHERE order_id = ? AND status = ?
                     """,
                     (
                         effective_status,
@@ -4734,8 +5068,11 @@ def sync_execution_orders() -> dict[str, Any]:
                         now_sync_iso,
                         now_sync_iso,
                         row["order_id"],
+                        row["status"],
                     ),
                 )
+                if cur_sync_cas.rowcount != 1:
+                    continue
                 if effective_status in ("CANCELLED", "REJECTED", "EXPIRED"):
                     try:
                         from market.fyers_tbt_manager import FyersTbtManager

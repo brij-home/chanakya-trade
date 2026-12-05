@@ -79,8 +79,8 @@ shoonya = ["websocket-client>=1.8.0"]
 fyers = [
     "fyers-apiv3>=3.2.1",
     "aiohttp>=3.9.0",
-    "websocket-client>=1.8.0",
-    "aws-lambda-powertools>=3.0.0",
+    "websocket-client>=1.6.1",
+    "aws-lambda-powertools>=1.25.5",
     "setuptools",
 ]
 # High-speed parallel analytics for high-frequency tick and order-book data
@@ -116,7 +116,7 @@ trade = "app.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["brokers*", "market*", "analysis*", "agent*", "engine*", "ui*", "app*", "web*", "config*", "bot*", "scripts*"]
+include = ["brokers*", "market*", "analysis*", "agent*", "engine*", "storage*", "ui*", "app*", "web*", "config*", "bot*", "scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

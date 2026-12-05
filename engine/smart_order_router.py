@@ -23,7 +23,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import logging
 import math
-from typing import Any, Literal, Optional
+import time
+from typing import Any, Callable, Literal, Optional
 
 logger = logging.getLogger("engine.smart_order_router")
 
@@ -685,4 +686,238 @@ def build_smart_execution_plan(
         estimated_spread_savings_inr=savings,
         auto_submit_ready=True,
         notes=notes,
+    )
+
+
+@dataclass
+class LimitChaseResult:
+    """Deterministic outcome of a bounded marketable-limit / limit-chase sequence."""
+
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    requested_qty: int
+    filled_qty: int
+    avg_fill_price: float
+    initial_limit_price: float
+    final_limit_price: float
+    mpp_cap_price: float
+    steps_used: int
+    status: Literal["FILLED", "PARTIAL_ABORTED", "ABORTED"]
+    order_ids: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+def execute_marketable_limit_chase(
+    *,
+    symbol: str,
+    side: Literal["BUY", "SELL"],
+    quantity: int,
+    ltp: float,
+    bid_price: float = 0.0,
+    ask_price: float = 0.0,
+    tick_size: Optional[float] = None,
+    max_slippage_bps: float = 35.0,
+    step_ticks: int = 1,
+    max_steps: int = 4,
+    step_interval_ms: float = 150.0,
+    place_fn: Optional[Callable[[float, int], Any]] = None,
+    poll_fn: Optional[Callable[[str], Any]] = None,
+    modify_fn: Optional[Callable[[str, float, int], Any]] = None,
+    cancel_fn: Optional[Callable[[str], bool]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> LimitChaseResult:
+    """
+    Bounded marketable-limit / limit-chase execution guarding against exchange MPP slippage.
+
+    Quotes strictly inside/at touch bounded by max_slippage_bps ceiling, steps across
+    `step_ticks` for up to `max_steps`, cancels any unfilled residual on timeout/abort,
+    and returns deterministic fill accounting.
+    """
+    from decimal import Decimal, ROUND_HALF_UP
+
+    norm_side: Literal["BUY", "SELL"] = "BUY" if str(side).upper() == "BUY" else "SELL"
+    qty_req = int(quantity)
+    if qty_req <= 0 or float(ltp or 0.0) <= 0:
+        raise ValueError("execute_marketable_limit_chase requires positive quantity and ltp.")
+    if place_fn is None:
+        raise ValueError(
+            "execute_marketable_limit_chase requires a deterministic place_fn callback."
+        )
+
+    eff_tick = float(tick_size or resolve_tick_size(float(ltp), symbol))
+    if eff_tick <= 0:
+        eff_tick = 0.05
+    tick_dec = Decimal(str(eff_tick))
+
+    def _round_px(px: float) -> float:
+        p_dec = Decimal(str(max(eff_tick, px)))
+        return float((p_dec / tick_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick_dec)
+
+    slip_frac = max(0.0, float(max_slippage_bps)) / 10_000.0
+    if norm_side == "BUY":
+        anchor = float(ask_price) if ask_price and ask_price > 0 else float(ltp)
+        init_px = _round_px(min(anchor, float(ltp) + eff_tick))
+        mpp_cap = _round_px(max(init_px, float(ltp) * (1.0 + slip_frac)))
+    else:
+        anchor = float(bid_price) if bid_price and bid_price > 0 else float(ltp)
+        init_px = _round_px(max(anchor, float(ltp) - eff_tick))
+        mpp_cap = _round_px(min(init_px, max(eff_tick, float(ltp) * (1.0 - slip_frac))))
+
+    wait_fn = sleep_fn or time.sleep
+    curr_px = init_px
+    order_ids: list[str] = []
+    filled_qty = 0
+    avg_fill_px = 0.0
+    oid = ""
+    steps_used = 0
+
+    def _extract(res: Any) -> tuple[str, str, int, float]:
+        if isinstance(res, dict):
+            st = str(res.get("status", "")).upper()
+            fq = int(res.get("filled_quantity", res.get("filled_qty", 0)) or 0)
+            ap = float(res.get("average_price", res.get("fill_price", 0.0)) or 0.0)
+            r_oid = str(res.get("order_id", res.get("id", "")) or "")
+            return r_oid, st, fq, ap
+        return (
+            str(getattr(res, "order_id", "") or ""),
+            str(getattr(res, "status", "") or "").upper(),
+            int(getattr(res, "filled_quantity", 0) or 0),
+            float(getattr(res, "average_price", 0.0) or 0.0),
+        )
+
+    res0 = place_fn(curr_px, qty_req)
+    oid, st, filled_qty, avg_fill_px = _extract(res0)
+    if oid:
+        order_ids.append(oid)
+    steps_used = 1
+
+    if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+        return LimitChaseResult(
+            symbol=symbol,
+            side=norm_side,
+            requested_qty=qty_req,
+            filled_qty=max(filled_qty, qty_req)
+            if st in ("FILLED", "COMPLETE", "FILLED_PAPER")
+            else filled_qty,
+            avg_fill_price=avg_fill_px or curr_px,
+            initial_limit_price=init_px,
+            final_limit_price=curr_px,
+            mpp_cap_price=mpp_cap,
+            steps_used=steps_used,
+            status="FILLED",
+            order_ids=order_ids,
+            reason="Filled on initial marketable limit quote.",
+        )
+
+    if st in ("REJECTED", "CANCELLED"):
+        return LimitChaseResult(
+            symbol=symbol,
+            side=norm_side,
+            requested_qty=qty_req,
+            filled_qty=filled_qty,
+            avg_fill_price=avg_fill_px,
+            initial_limit_price=init_px,
+            final_limit_price=curr_px,
+            mpp_cap_price=mpp_cap,
+            steps_used=steps_used,
+            status="PARTIAL_ABORTED" if filled_qty > 0 else "ABORTED",
+            order_ids=order_ids,
+            reason=f"Initial limit order rejected/cancelled ({st}).",
+        )
+
+    for _ in range(max(0, int(max_steps) - 1)):
+        if step_interval_ms > 0:
+            wait_fn(step_interval_ms / 1000.0)
+        if poll_fn and oid:
+            p_res = poll_fn(oid)
+            _, st, p_fq, p_ap = _extract(p_res)
+            filled_qty = max(filled_qty, p_fq)
+            if p_ap > 0:
+                avg_fill_px = p_ap
+            if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+                return LimitChaseResult(
+                    symbol=symbol,
+                    side=norm_side,
+                    requested_qty=qty_req,
+                    filled_qty=qty_req
+                    if st in ("FILLED", "COMPLETE", "FILLED_PAPER")
+                    else filled_qty,
+                    avg_fill_price=avg_fill_px or curr_px,
+                    initial_limit_price=init_px,
+                    final_limit_price=curr_px,
+                    mpp_cap_price=mpp_cap,
+                    steps_used=steps_used,
+                    status="FILLED",
+                    order_ids=order_ids,
+                    reason="Filled during poll prior to step.",
+                )
+
+        delta = max(1, int(step_ticks)) * eff_tick
+        next_px = (
+            _round_px(min(mpp_cap, curr_px + delta))
+            if norm_side == "BUY"
+            else _round_px(max(mpp_cap, curr_px - delta))
+        )
+        if (norm_side == "BUY" and next_px <= curr_px) or (
+            norm_side == "SELL" and next_px >= curr_px
+        ):
+            break
+        curr_px = next_px
+        rem_qty = max(0, qty_req - filled_qty)
+        if rem_qty <= 0:
+            break
+        steps_used += 1
+        if modify_fn and oid:
+            m_res = modify_fn(oid, curr_px, rem_qty)
+            _, st, m_fq, m_ap = _extract(m_res)
+            filled_qty = max(filled_qty, m_fq)
+            if m_ap > 0:
+                avg_fill_px = m_ap
+        else:
+            if cancel_fn and oid:
+                cancel_fn(oid)
+            r_res = place_fn(curr_px, rem_qty)
+            n_oid, st, r_fq, r_ap = _extract(r_res)
+            if n_oid:
+                oid = n_oid
+                order_ids.append(n_oid)
+            filled_qty += r_fq
+            if r_ap > 0:
+                avg_fill_px = r_ap
+
+        if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+            return LimitChaseResult(
+                symbol=symbol,
+                side=norm_side,
+                requested_qty=qty_req,
+                filled_qty=qty_req if st in ("FILLED", "COMPLETE", "FILLED_PAPER") else filled_qty,
+                avg_fill_price=avg_fill_px or curr_px,
+                initial_limit_price=init_px,
+                final_limit_price=curr_px,
+                mpp_cap_price=mpp_cap,
+                steps_used=steps_used,
+                status="FILLED",
+                order_ids=order_ids,
+                reason=f"Filled on limit-chase step {steps_used}.",
+            )
+
+    if cancel_fn and oid:
+        try:
+            cancel_fn(oid)
+        except Exception as exc_c:
+            logger.warning("[smart_order_router] Limit-chase residual cancel error: %s", exc_c)
+
+    return LimitChaseResult(
+        symbol=symbol,
+        side=norm_side,
+        requested_qty=qty_req,
+        filled_qty=filled_qty,
+        avg_fill_price=avg_fill_px,
+        initial_limit_price=init_px,
+        final_limit_price=curr_px,
+        mpp_cap_price=mpp_cap,
+        steps_used=steps_used,
+        status="PARTIAL_ABORTED" if filled_qty > 0 else "ABORTED",
+        order_ids=order_ids,
+        reason="Limit-chase MPP boundary or max_steps reached; unfilled residual cancelled.",
     )

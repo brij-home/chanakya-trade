@@ -220,13 +220,19 @@ async def _background_cache_warmer():
                 await asyncio.to_thread(_warm_sync, False)
                 # Checkpoint eod_bars.db WAL if idle log exceeds 64 MB
                 try:
-                    _wal = Path("data/eod_bars.db-wal")
+                    from engine.db_pool import open_sqlite_connection
+                    from engine.eod_store import _get_db_path as _get_eod_db_path
+
+                    _eod_db = _get_eod_db_path()
+                    _wal = Path(f"{_eod_db}-wal")
                     if _wal.exists() and _wal.stat().st_size > 67_108_864:
-                        import sqlite3 as _sqlite3
 
                         def _ckpt():
-                            with _sqlite3.connect("data/eod_bars.db", timeout=5.0) as _c:
+                            _c = open_sqlite_connection(_eod_db, timeout_sec=5.0)
+                            try:
                                 _c.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                            finally:
+                                _c.close()
 
                         await asyncio.to_thread(_ckpt)
                 except Exception as e_wal:
@@ -406,6 +412,19 @@ async def lifespan(app: FastAPI):
         logger.debug(f"[web.api] Custom executor setup note: {e_exec}")
     if os.environ.get("DEPLOY_MODE", "") not in ("", "desktop", "local", "test"):
         get_csrf_secret()
+
+    try:
+        from config.paths import assert_single_data_root
+
+        _dr_report = assert_single_data_root(raise_on_shadow=False)
+        if not _dr_report["ok"]:
+            logger.critical(
+                "[web.api] DATA_ROOT integrity warning: shadow operational DBs detected outside %s: %s",
+                _dr_report["canonical_root"],
+                [s["path"] for s in _dr_report["shadows"]],
+            )
+    except Exception as _dr_exc:
+        logger.debug(f"[web.api] DATA_ROOT check note: {_dr_exc}")
 
     init_auth_db()
     broker_restore_task = asyncio.create_task(_auto_restore_brokers())

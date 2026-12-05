@@ -9,7 +9,6 @@ the Parquet `warehouse/day/` store.
 from __future__ import annotations
 
 import os
-import sqlite3
 from datetime import datetime
 
 import numpy as np
@@ -27,8 +26,9 @@ def purge_future_bars(cutoff_date: str | None = None) -> dict[str, int]:
     deleted_db_rows = 0
     recomputed_meta = 0
     if DEFAULT_EOD_DB_PATH.exists():
-        conn = sqlite3.connect(str(DEFAULT_EOD_DB_PATH), timeout=15)
-        conn.row_factory = sqlite3.Row
+        from engine.db_pool import open_sqlite_connection
+
+        conn = open_sqlite_connection(DEFAULT_EOD_DB_PATH, timeout_sec=15.0)
         try:
             affected = [
                 r["symbol"]
@@ -64,9 +64,18 @@ def purge_future_bars(cutoff_date: str | None = None) -> dict[str, int]:
                     med_t = float(np.median(turn)) if turn else 0.0
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO symbol_meta
+                        INSERT INTO symbol_meta
                         (symbol, last_date, first_date, bar_count, median_turnover_20d, high_52w, low_52w, last_close, updated_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol) DO UPDATE SET
+                            last_date = excluded.last_date,
+                            first_date = excluded.first_date,
+                            bar_count = excluded.bar_count,
+                            median_turnover_20d = excluded.median_turnover_20d,
+                            high_52w = excluded.high_52w,
+                            low_52w = excluded.low_52w,
+                            last_close = excluded.last_close,
+                            updated_at = excluded.updated_at
                         """,
                         (
                             s,

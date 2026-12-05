@@ -95,11 +95,9 @@ class EpisodicTradeMemoryStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        from engine.db_pool import configure_sqlite_connection
+        from engine.db_pool import open_sqlite_connection
 
-        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        return configure_sqlite_connection(conn, timeout_sec=10.0)
+        return open_sqlite_connection(self._db_path, timeout_sec=10.0)
 
     def _init_db(self) -> None:
         conn = self._connect()
@@ -152,12 +150,34 @@ class EpisodicTradeMemoryStore:
             with conn:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO trade_episodes (
+                    INSERT INTO trade_episodes (
                         episode_id, session_date, symbol, direction, entry_price, exit_price,
                         stop_loss, target_1, pnl_pts, pnl_pct, r_multiple, mfe_r, mae_r,
                         execution_efficiency, vix_regime, day_archetype, vpin_regime,
                         holding_duration_mins, exit_reason, win_loss, narrative, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(episode_id) DO UPDATE SET
+                        session_date = excluded.session_date,
+                        symbol = excluded.symbol,
+                        direction = excluded.direction,
+                        entry_price = excluded.entry_price,
+                        exit_price = excluded.exit_price,
+                        stop_loss = excluded.stop_loss,
+                        target_1 = excluded.target_1,
+                        pnl_pts = excluded.pnl_pts,
+                        pnl_pct = excluded.pnl_pct,
+                        r_multiple = excluded.r_multiple,
+                        mfe_r = excluded.mfe_r,
+                        mae_r = excluded.mae_r,
+                        execution_efficiency = excluded.execution_efficiency,
+                        vix_regime = excluded.vix_regime,
+                        day_archetype = excluded.day_archetype,
+                        vpin_regime = excluded.vpin_regime,
+                        holding_duration_mins = excluded.holding_duration_mins,
+                        exit_reason = excluded.exit_reason,
+                        win_loss = excluded.win_loss,
+                        narrative = excluded.narrative,
+                        created_at = excluded.created_at
                     """,
                     (
                         ep.episode_id,

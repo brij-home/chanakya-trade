@@ -730,11 +730,11 @@ def _trigger_critical_disarm(
         except Exception as exc_ds:
             logger.error("[multi_leg_executor] disarm_fn failed: %s", exc_ds)
     try:
-        from engine.kill_switch import get_kill_switch_registry
+        from engine.kill_switch import KillSwitchLevel, get_kill_switch_registry
 
         get_kill_switch_registry().activate(
-            scope="STRATEGY",
-            target=strategy_name,
+            level=KillSwitchLevel.STRATEGY,
+            key=strategy_name,
             reason=f"Spread {spread_id}: {reason}",
             actor="MULTI_LEG_EXECUTOR",
         )

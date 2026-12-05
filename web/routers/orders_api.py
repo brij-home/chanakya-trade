@@ -8,6 +8,7 @@ and honest ledger-broker reconciliation endpoints in ChanakyaTrade.
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -15,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+logger = logging.getLogger("web.routers.orders_api")
 router = APIRouter(tags=["Orders & Reconciliation"])
 
 
@@ -504,6 +506,25 @@ async def api_reconciliation(broker: Optional[str] = None):
     result["broker_account_id"] = broker_account_id
     result["broker_snapshot_at"] = snapshot_at
     result["correlation_id"] = correlation_id
+    try:
+        from engine.order_lifecycle import record_reconciliation_log
+
+        await asyncio.to_thread(
+            record_reconciliation_log,
+            correlation_id=correlation_id,
+            broker_name=str(result["broker_name"]),
+            broker_account_id=str(broker_account_id),
+            status=str(result.get("status", "UNKNOWN")),
+            is_reconciled=bool(result.get("is_reconciled", False)),
+            broker_cash=float(broker_cash) if broker_cash is not None else None,
+            internal_cash=float(internal["cash"]),
+            cash_diff=float(result.get("cash_diff", 0.0) or 0.0),
+            mismatches_count=len(result.get("mismatches", []) or []),
+            broker_snapshot_at=str(snapshot_at),
+            payload=result,
+        )
+    except Exception as exc_rec_log:
+        logger.debug(f"[orders_api] Non-fatal reconciliation log note: {exc_rec_log}")
     return JSONResponse(result)
 
 

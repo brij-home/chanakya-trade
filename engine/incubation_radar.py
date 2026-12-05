@@ -29,19 +29,16 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
-import os
 import sqlite3
 import threading
 from typing import Any, Optional
 
+from config.paths import app_data_path
+
 logger = logging.getLogger("engine.incubation_radar")
 
 _DB_LOCK = threading.RLock()
-_DEFAULT_DB_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data",
-    "incubation_pipeline.db",
-)
+_DEFAULT_DB_PATH = str(app_data_path("incubation_pipeline.db"))
 
 
 @dataclass
@@ -75,13 +72,10 @@ class IncubatedCandidate:
 
 
 def _get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    path = db_path or _DEFAULT_DB_PATH
-    from engine.db_pool import configure_sqlite_connection
+    path = db_path or str(app_data_path("incubation_pipeline.db"))
+    from engine.db_pool import open_sqlite_connection
 
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    conn = sqlite3.connect(path, timeout=15.0)
-    conn.row_factory = sqlite3.Row
-    configure_sqlite_connection(conn, timeout_sec=15.0)
+    conn = open_sqlite_connection(path, timeout_sec=15.0)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS incubation_pipeline (

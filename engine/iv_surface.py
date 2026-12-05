@@ -497,7 +497,6 @@ def record_iv_observation(
     overwrite_existing: bool = True,
 ) -> bool:
     """Persist one daily constant-tenor IV/skew/VRP observation (idempotent per symbol+date)."""
-    import sqlite3
 
     if (
         snapshot.status != "AVAILABLE"
@@ -508,7 +507,6 @@ def record_iv_observation(
         return False
 
     sym = str(snapshot.symbol or "").upper().strip()
-    from contextlib import closing
 
     if not sym:
         return False
@@ -535,10 +533,9 @@ def record_iv_observation(
         if overwrite_existing
         else "ON CONFLICT(symbol, session_date) DO NOTHING"
     )
-    from engine.db_pool import configure_sqlite_connection
+    from engine.db_pool import managed_sqlite_connection
 
-    with closing(sqlite3.connect(str(db_path), timeout=15.0)) as conn:
-        configure_sqlite_connection(conn, timeout_sec=15.0)
+    with managed_sqlite_connection(db_path, timeout_sec=15.0) as conn:
         with conn:
             conn.execute(
                 """
@@ -601,17 +598,13 @@ def record_iv_observation(
 
 def load_historical_30d_ivs(symbol: str, limit: int = 252) -> list[float]:
     """Load persisted chronological daily constant-30D ATM IV observations."""
-    from contextlib import closing
-    import sqlite3
-
     sym = str(symbol or "").upper().strip()
     db_path = _get_iv_db_path()
     if not sym or not db_path.exists():
         return []
-    from engine.db_pool import configure_sqlite_connection
+    from engine.db_pool import managed_sqlite_connection
 
-    with closing(sqlite3.connect(str(db_path), timeout=15.0)) as conn:
-        configure_sqlite_connection(conn, timeout_sec=15.0)
+    with managed_sqlite_connection(db_path, timeout_sec=15.0) as conn:
         rows = conn.execute(
             """
             SELECT atm_iv_30d FROM (

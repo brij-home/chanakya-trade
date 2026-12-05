@@ -202,10 +202,20 @@ def upsert_master_contracts(master_name: str, records: dict[str, Any]) -> int:
         conn.execute("DELETE FROM master_contracts WHERE master = ?", (m_key,))
         conn.executemany(
             """
-            INSERT OR REPLACE INTO master_contracts(
+            INSERT INTO master_contracts(
                 master, symbol, under_sym, opt_type, strike_price,
                 expiry_epoch, lot_size, tick_size, fy_token, ex_sym_name, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(master, symbol) DO UPDATE SET
+                under_sym = excluded.under_sym,
+                opt_type = excluded.opt_type,
+                strike_price = excluded.strike_price,
+                expiry_epoch = excluded.expiry_epoch,
+                lot_size = excluded.lot_size,
+                tick_size = excluded.tick_size,
+                fy_token = excluded.fy_token,
+                ex_sym_name = excluded.ex_sym_name,
+                updated_at = excluded.updated_at
             """,
             rows,
         )

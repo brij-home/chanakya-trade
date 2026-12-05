@@ -23385,6 +23385,21 @@ class AutoAlertEngine:
                         skip_early_warning_check=bool(fast_radar),
                     )
 
+                # 5. Deterministic Phase 1B B14 Portfolio MTM & Feed Heartbeat Circuit Breaker Check
+                if os.environ.get("CHANAKYA_TESTING") != "1":
+                    try:
+                        from engine.kill_switch import get_portfolio_circuit_breaker
+                        from market.feed_watchdog import get_feed_watchdog
+
+                        pcb = get_portfolio_circuit_breaker()
+                        wd = get_feed_watchdog()
+                        if wd is not None and hasattr(wd, "seconds_since_last_tick"):
+                            ws_age = float(wd.seconds_since_last_tick() or 0.0)
+                            if ws_age > 0:
+                                pcb.evaluate_l5_infra(ws_age_seconds=ws_age)
+                    except Exception as e_cb:
+                        logger.debug(f"[AutoAlertEngine] Circuit breaker heartbeat note: {e_cb}")
+
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] In-Flight Guardian tick error: {e}")
 
