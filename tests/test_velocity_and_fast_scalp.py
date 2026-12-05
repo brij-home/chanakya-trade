@@ -324,8 +324,8 @@ def test_defined_risk_spread_exempt_from_velocity_time_stop():
 
 
 def test_structure_holding_above_vwap_compresses_risk_instead_of_scratch(monkeypatch):
-    """At 22m, if spot is holding above VWAP, compress risk and extend runway rather than scratching."""
-    eval_dt = datetime(2026, 10, 15, 11, 22, 0, tzinfo=IST)
+    """At 32m, if spot is holding above VWAP, compress risk and extend runway rather than scratching."""
+    eval_dt = datetime(2026, 10, 15, 11, 32, 0, tzinfo=IST)
 
     class MockDateTime(datetime):
         @classmethod
@@ -333,7 +333,7 @@ def test_structure_holding_above_vwap_compresses_risk_instead_of_scratch(monkeyp
             return eval_dt
 
     monkeypatch.setattr("engine.alert_evaluator.datetime", MockDateTime)
-    created_time = (eval_dt - timedelta(minutes=22)).strftime("%Y-%m-%d %H:%M:%S IST")
+    created_time = (eval_dt - timedelta(minutes=32)).strftime("%Y-%m-%d %H:%M:%S IST")
 
     alert = AutoAlert(
         alert_id="test-coiling-compress",

@@ -360,14 +360,14 @@ class TestAlertEvaluatorRunwayCutoff:
     """Verifies that intraday runway extension is strictly capped before 15:15 IST."""
 
     def test_afternoon_runway_capped_by_session_close(self, monkeypatch):
-        """Intraday alert created at 14:45 IST has only 30 mins before 15:15 IST cutoff."""
+        """Intraday alert created at 14:35 IST has 40 mins before 15:15 IST cutoff."""
         alert = MagicMock(spec=AutoAlert)
         alert.alert_type = "INDEX_CALL_SETUP"
         alert.option_type = "CE"
         alert.symbol = "BANKNIFTY"
         alert.contract_symbol = "BANKNIFTY55900CE"
-        alert.created_at = "2026-10-15 14:45:00 IST"
-        alert.triggered_at = "2026-10-15 14:45:00 IST"
+        alert.created_at = "2026-10-15 14:35:00 IST"
+        alert.triggered_at = "2026-10-15 14:35:00 IST"
         alert.time_horizon = "INTRADAY"
         alert.exchange = "NSE"
         alert.expiry_date = None
@@ -399,8 +399,8 @@ class TestAlertEvaluatorRunwayCutoff:
         }
         alert.actionable_plan = {"fast_scalp": {"time_stop_mins": 45.0}}
 
-        # Evaluate at 15:05 IST (20 mins elapsed)
-        eval_dt = datetime(2026, 10, 15, 15, 5, 0, tzinfo=IST)
+        # Evaluate at 15:06 IST (31 mins elapsed, within 30m+ coil window and <40m cap)
+        eval_dt = datetime(2026, 10, 15, 15, 6, 0, tzinfo=IST)
 
         class MockDateTime(datetime):
             @classmethod
@@ -416,8 +416,8 @@ class TestAlertEvaluatorRunwayCutoff:
 
         assert res is not None
         assert res.new_milestone == "COMPRESS_STALL_RISK"
-        # Runway should mention 30m, NOT 60m or 112m!
-        assert "30m" in res.trailing_rationale
+        # Runway should mention 40m cap, NOT 60m or 112m!
+        assert "40m" in res.trailing_rationale
 
 
 class TestIndexCandleWickAndExhaustionRCA:
