@@ -1733,17 +1733,23 @@ async def get_system_graduation_scorecard(
 
 @app.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
 async def get_system_telemetry_red(window_seconds: float = 900.0):
-    """Read-only RED metrics, queue-age alerts, host memory pressure, and SLO readiness report."""
-    from config.runtime_profile import get_memory_pressure_snapshot
+    """Read-only RED metrics, queue-age alerts, host memory pressure, RuntimeProfile & SLOs."""
+    from config.runtime_profile import RuntimeProfile, get_memory_pressure_snapshot
     from engine.observability import get_registry
 
     obs = get_registry()
     mem_snap = get_memory_pressure_snapshot()
+    rp_summary = mem_snap.get("runtime_profile")
+    if not isinstance(rp_summary, dict):
+        rp_summary = RuntimeProfile.detect(mode="LIVE").to_summary_dict(
+            process_rss_mb=mem_snap.get("process_rss_mb")
+        )
     return {
         "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
         "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
         "readiness": obs.get_readiness(),
         "memory_pressure": mem_snap,
+        "runtime_profile": rp_summary,
     }
 
 

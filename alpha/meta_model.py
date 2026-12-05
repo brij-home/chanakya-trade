@@ -22,7 +22,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 import lightgbm as lgb
 import numpy as np
@@ -33,6 +33,7 @@ from sklearn.linear_model import LogisticRegression
 from analysis.ml_analyst import purged_walk_forward_splits
 from config.constants import IST
 from config.paths import app_data_path
+from config.runtime_profile import RuntimeProfile
 from engine.charges import calculate_transaction_charges
 from engine.meta_labeler import (
     META_FEATURE_NAMES,
@@ -172,9 +173,11 @@ def train_lgbm_purged_meta_model(
     min_samples: int = MIN_META_CALIBRATION_TRADES,
     now_dt: Optional[datetime] = None,
     provenance: str = "RESEARCH_ONLY_LGBM_PURGED_WF",
+    runtime_mode: Literal["LIVE", "RESEARCH"] = "RESEARCH",
 ) -> LGBMPurgedMetaArtifact:
     """Train purged walk-forward LightGBM meta-labeler + Isotonic probability calibration."""
     ref_now = (now_dt or datetime.now(IST)).isoformat()
+    runtime_profile = RuntimeProfile.detect(mode=runtime_mode)
 
     valid: list[dict[str, Any]] = []
     for rec in records:
@@ -279,6 +282,8 @@ def train_lgbm_purged_meta_model(
             min_child_samples=max(4, len(train_idx) // 12),
             reg_lambda=2.0,
             random_state=42,
+            n_jobs=runtime_profile.lgbm_n_jobs,
+            device_type=runtime_profile.lgbm_device_type,
             verbosity=-1,
         )
         clf.fit(X_tr, y_tr)
@@ -340,6 +345,8 @@ def train_lgbm_purged_meta_model(
         min_child_samples=max(4, n // 12),
         reg_lambda=2.0,
         random_state=42,
+        n_jobs=runtime_profile.lgbm_n_jobs,
+        device_type=runtime_profile.lgbm_device_type,
         verbosity=-1,
     )
     final_clf.fit(X_full, y)

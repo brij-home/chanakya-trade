@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from config.constants import IST_ZONE
 from config.runtime_profile import (
+    RuntimeProfile,
     get_memory_pressure_snapshot,
     is_new_entries_paused,
     set_new_entries_paused,
@@ -23,16 +24,21 @@ from web.api import app
 
 def test_runtime_profile_duckdb_limits_headless_and_memory_telemetry(tmp_path, monkeypatch):
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p_a_data"))
-    monkeypatch.setenv("HEADLESS_DESK_MODE", "1")
-    lake = DuckDBMarketLake(base_dir=tmp_path / "p_a_lake")
+    monkeypatch.setenv("CHANAKYA_HEADLESS_DESK", "1")
+    expected_profile = RuntimeProfile.detect(mode="LIVE", data_root=tmp_path / "p_a_lake")
+    lake = DuckDBMarketLake(base_dir=tmp_path / "p_a_lake", mode="LIVE")
     con = lake._open_duckdb()
     try:
         threads_val = con.execute("SELECT current_setting('threads')").fetchone()[0]
         temp_val = str(con.execute("SELECT current_setting('temp_directory')").fetchone()[0])
         mem_val = str(con.execute("SELECT current_setting('memory_limit')").fetchone()[0])
-        assert int(threads_val) == 4
+        preserve_val = con.execute("SELECT current_setting('preserve_insertion_order')").fetchone()[
+            0
+        ]
+        assert int(threads_val) == expected_profile.duckdb_threads
+        assert preserve_val is False
         assert "duckdb_tmp" in temp_val
-        assert any(u in mem_val.upper() for u in ("GIB", "GB"))
+        assert any(u in mem_val.upper() for u in ("MIB", "MB", "GIB", "GB"))
     finally:
         con.close()
 
@@ -59,9 +65,14 @@ def test_runtime_profile_duckdb_limits_headless_and_memory_telemetry(tmp_path, m
     assert res.status_code == 200
     body = res.json()
     assert "memory_pressure" in body
+    assert "runtime_profile" in body
     assert body["memory_pressure"]["headless_desk_mode"] is True
-    assert body["memory_pressure"]["duckdb_memory_limit"] == "1.5GB"
-    assert body["memory_pressure"]["duckdb_threads"] == 4
+    assert (
+        body["memory_pressure"]["duckdb_memory_limit_mb"] == expected_profile.duckdb_memory_limit_mb
+    )
+    assert body["memory_pressure"]["duckdb_threads"] == expected_profile.duckdb_threads
+    assert body["runtime_profile"]["duckdb_mem_limit_mb"] == expected_profile.duckdb_memory_limit_mb
+    assert body["runtime_profile"]["mode"] == "LIVE"
 
 
 def test_fyers_split_tunnel_order_proxy_enforces_sync_tx_client(monkeypatch):

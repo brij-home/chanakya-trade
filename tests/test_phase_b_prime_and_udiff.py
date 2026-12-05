@@ -108,18 +108,20 @@ def test_backtesters_use_duckdb_lake_pit_and_preserve_settlement_columns(tmp_pat
 
 
 def test_duckdb_lake_multi_year_query_and_backtest_under_2s(tmp_path: Path):
-    """Benchmark 20,000+ rows across 24 monthly Parquet partitions (< 2s latency, 1.5GB RAM cap)."""
+    """Benchmark 20,000+ rows across 24 monthly Parquet partitions using dynamic RuntimeProfile."""
+    from config.runtime_profile import RuntimeProfile
     from engine.backtest_vectorized import run_vectorized_backtest
 
     lake = DuckDBMarketLake(base_dir=tmp_path / "lake")
+    prof = RuntimeProfile.detect(mode=lake.mode, data_root=lake.base_dir)
     con = lake._open_duckdb()
     try:
         mem_limit = str(con.execute("SELECT current_setting('memory_limit')").fetchone()[0]).lower()
         threads = int(con.execute("SELECT current_setting('threads')").fetchone()[0])
     finally:
         con.close()
-    assert "gib" in mem_limit or "1.5" in mem_limit or "1.4" in mem_limit or "mb" in mem_limit
-    assert threads == 4
+    assert any(u in mem_limit for u in ("gib", "mib", "gb", "mb"))
+    assert threads == prof.duckdb_threads
 
     dates = pd.bdate_range("2024-01-01", "2025-12-31")
     symbols = [f"SYM{i}" for i in range(40)]

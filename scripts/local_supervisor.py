@@ -33,7 +33,7 @@ import time
 from typing import Any, Callable, Optional
 
 from config.constants import IST_ZONE
-from config.runtime_profile import is_new_entries_paused, set_new_entries_paused
+from config.runtime_profile import RuntimeProfile, is_new_entries_paused, set_new_entries_paused
 
 logger = logging.getLogger("scripts.local_supervisor")
 
@@ -235,19 +235,21 @@ def run_post_crash_recovery() -> dict[str, Any]:
 
 
 class SupervisorWatchdog:
-    """Stateful local laptop supervisor coordinating wake-locks, power guard & FastAPI restarts."""
+    """Stateful cross-platform supervisor coordinating wake-locks, battery guard & FastAPI restarts."""
 
     def __init__(
         self,
         *,
         host: str = "127.0.0.1",
         port: int = 8765,
-        headless: bool = False,
+        headless: Optional[bool] = None,
         poll_interval_sec: float = 15.0,
+        profile: Optional[RuntimeProfile] = None,
     ) -> None:
+        self.profile = profile or RuntimeProfile.detect(mode="LIVE")
         self.host = host
         self.port = int(port)
-        self.headless = bool(headless)
+        self.headless = self.profile.default_headless_ui if headless is None else bool(headless)
         self.poll_interval_sec = max(1.0, float(poll_interval_sec))
         self.crash_count = 0
         self._wake_active = False
@@ -280,17 +282,26 @@ class SupervisorWatchdog:
         wake_fn: Optional[Callable[[int], Any]] = None,
         alert_fn: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
-        """Run one deterministic wake-lock + battery watchdog cycle."""
+        """Run one deterministic wake-lock + battery watchdog cycle gated by RuntimeProfile."""
         should_wake = is_market_wake_window(ref_dt)
-        wake_ok = apply_windows_wake_lock(should_wake, execution_state_fn=wake_fn)
-        self._wake_active = should_wake and wake_ok
-        power_state = evaluate_battery_power_guard(
-            battery_reader=battery_reader,
-            alert_fn=alert_fn,
-        )
+        if self.profile.enable_windows_wakelock:
+            wake_ok = apply_windows_wake_lock(should_wake, execution_state_fn=wake_fn)
+            self._wake_active = should_wake and wake_ok
+        else:
+            self._wake_active = False
+
+        if self.profile.enable_battery_watchdog:
+            power_state = evaluate_battery_power_guard(
+                battery_reader=battery_reader,
+                alert_fn=alert_fn,
+            )
+        else:
+            power_state = {"status": "DISABLED_NO_BATTERY", "entry_paused": False}
         return {
             "wake_window": should_wake,
             "wake_lock_active": self._wake_active,
+            "wake_lock_enabled": self.profile.enable_windows_wakelock,
+            "battery_watchdog_enabled": self.profile.enable_battery_watchdog,
             "power": power_state,
         }
 
@@ -336,7 +347,8 @@ class SupervisorWatchdog:
             logger.info("[local_supervisor] Shutdown requested.")
             return 0
         finally:
-            apply_windows_wake_lock(False)
+            if self.profile.enable_windows_wakelock:
+                apply_windows_wake_lock(False)
             if proc is not None and proc.poll() is None:
                 proc.terminate()
                 try:
@@ -356,7 +368,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    sup = SupervisorWatchdog(host=args.host, port=args.port, headless=args.headless)
+    sup = SupervisorWatchdog(
+        host=args.host,
+        port=args.port,
+        headless=True if args.headless else None,
+    )
     if args.once:
         res = sup.tick_maintenance()
         print(res)

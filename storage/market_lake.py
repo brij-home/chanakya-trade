@@ -23,9 +23,9 @@ import logging
 import os
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Literal, Optional, Sequence, Union
 
 import duckdb
 import numpy as np
@@ -183,20 +183,108 @@ class DuckDBMarketLake:
       `<root>/<dataset>/exchange=<EXCH>/instrument=<INST>/year=<YYYY>/month=<MM>/part-<seq>.parquet`
     """
 
-    def __init__(self, base_dir: Optional[Union[str, Path]] = None) -> None:
+    def __init__(
+        self,
+        base_dir: Optional[Union[str, Path]] = None,
+        *,
+        mode: Optional[Literal["LIVE", "RESEARCH"]] = None,
+    ) -> None:
         self.base_dir = Path(base_dir) if base_dir is not None else _default_lake_root()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        raw_mode = str(mode or os.environ.get("CHANAKYA_RUNTIME_MODE") or "LIVE").strip().upper()
+        self.mode: Literal["LIVE", "RESEARCH"] = "RESEARCH" if raw_mode == "RESEARCH" else "LIVE"
         self._seq_lock = threading.Lock()
         self._last_seq = 0
 
-    @staticmethod
-    def _open_duckdb() -> duckdb.DuckDBPyConnection:
-        """Open an in-memory DuckDB query session bounded by local laptop memory PRAGMAs."""
-        from config.runtime_profile import apply_duckdb_runtime_pragmas
+    def _open_duckdb(
+        self, *, mode: Optional[Literal["LIVE", "RESEARCH"]] = None
+    ) -> duckdb.DuckDBPyConnection:
+        """Open an in-memory DuckDB query session bounded by dynamic RuntimeProfile PRAGMAs."""
+        from config.runtime_profile import RuntimeProfile, apply_duckdb_runtime_pragmas
 
+        eff_mode = mode or self.mode
+        profile = RuntimeProfile.detect(mode=eff_mode, data_root=self.base_dir)
         con = duckdb.connect(":memory:")
-        apply_duckdb_runtime_pragmas(con)
+        apply_duckdb_runtime_pragmas(con, mode=eff_mode, data_root=None, profile=profile)
         return con
+
+    def check_disk_headroom(self, *, raise_on_low: bool = False) -> dict[str, Any]:
+        """Verify free disk headroom meets dynamic `min_free_disk_gb` threshold before bulk writes."""
+        from config.runtime_profile import RuntimeProfile
+
+        profile = RuntimeProfile.detect(mode=self.mode, data_root=self.base_dir)
+        ok = profile.disk_headroom_ok()
+        if raise_on_low and not ok:
+            raise RuntimeError(
+                f"DISK_HEADROOM_LOW: free disk {profile.disk_free_gb:.2f} GB < "
+                f"min_free_disk_gb {profile.min_free_disk_gb:.2f} GB; bulk backfill blocked."
+            )
+        return {
+            "disk_headroom_ok": ok,
+            "disk_free_gb": profile.disk_free_gb,
+            "disk_total_gb": profile.disk_total_gb,
+            "min_free_disk_gb": profile.min_free_disk_gb,
+        }
+
+    def prune_raw_tbt_depth_files(
+        self,
+        *,
+        retention_days: Optional[int] = None,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Delete raw TBT depth files older than `CHANAKYA_TBT_RETENTION_DAYS` (default 30)."""
+        raw_env = os.environ.get("CHANAKYA_TBT_RETENTION_DAYS", "").strip()
+        if retention_days is not None:
+            eff_days = max(1, int(retention_days))
+        elif raw_env:
+            try:
+                eff_days = max(1, int(raw_env))
+            except ValueError:
+                logger.warning("[DuckDBMarketLake] Invalid CHANAKYA_TBT_RETENTION_DAYS=%r", raw_env)
+                eff_days = 30
+        else:
+            eff_days = 30
+
+        ref_now = now or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        cutoff = ref_now - timedelta(days=eff_days)
+
+        tbt_dirs = (
+            self.base_dir / "tbt_depth",
+            self.base_dir / "raw_tbt",
+            app_data_path("tbt"),
+        )
+        pruned_files = 0
+        freed_bytes = 0
+        seen_dirs: set[Path] = set()
+        for root_dir in tbt_dirs:
+            try:
+                resolved = root_dir.resolve()
+            except OSError:
+                resolved = root_dir
+            if resolved in seen_dirs or not root_dir.exists():
+                continue
+            seen_dirs.add(resolved)
+            for item in list(root_dir.rglob("*")):
+                if not item.is_file():
+                    continue
+                try:
+                    st = item.stat()
+                    mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                    if mtime_dt < cutoff:
+                        item.unlink()
+                        pruned_files += 1
+                        freed_bytes += int(st.st_size)
+                except OSError as exc:
+                    logger.debug("[DuckDBMarketLake] TBT prune skipped for %s: %s", item, exc)
+
+        return {
+            "retention_days": eff_days,
+            "cutoff_utc": cutoff.isoformat(),
+            "pruned_files": pruned_files,
+            "freed_bytes": freed_bytes,
+        }
 
     def _next_seq(self) -> int:
         with self._seq_lock:
@@ -217,7 +305,7 @@ class DuckDBMarketLake:
         )
         try:
             with open(tmp, "wb") as fh:
-                pq.write_table(table, fh, compression="snappy")
+                pq.write_table(table, fh, compression="zstd")
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, target)
@@ -332,6 +420,7 @@ class DuckDBMarketLake:
         """
         if df is None or df.empty:
             return 0
+        self.check_disk_headroom(raise_on_low=True)
         exch = str(exchange).upper().strip()
         inst = str(instrument).upper().strip()
         work = self._prepare_ts_index(df)
@@ -415,6 +504,7 @@ class DuckDBMarketLake:
         """
         if df is None or df.empty:
             return 0
+        self.check_disk_headroom(raise_on_low=True)
         inst = instrument or ("OPT" if str(option_type).upper() in ("CE", "PE") else "FUT")
         exch = exchange.upper().strip()
         work = self._prepare_ts_index(df)
@@ -622,6 +712,7 @@ class DuckDBMarketLake:
         src = Path(eod_db_path) if eod_db_path else _get_eod_path()
         if not src.exists():
             return {"status": "NOT_FOUND", "source": str(src), "symbols": 0, "rows": 0}
+        self.check_disk_headroom(raise_on_low=True)
 
         conn = open_sqlite_connection(src, timeout_sec=30.0)
         try:

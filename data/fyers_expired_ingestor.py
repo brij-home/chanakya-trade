@@ -789,6 +789,7 @@ class FyersExpiredIngestor:
         end_dt = datetime.combine(exp_d, datetime.max.time())
 
         lake = self._get_lake()
+        lake.check_disk_headroom(raise_on_low=True)
         eff_spot = spot_price
         if eff_spot is None:
             try:
