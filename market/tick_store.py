@@ -115,7 +115,9 @@ class TickArchive:
     def _run(self) -> None:
         conn = None
         try:
-            conn = sqlite3.connect(_db_path(), timeout=30.0)
+            from engine.db_pool import open_sqlite_connection
+
+            conn = open_sqlite_connection(_db_path(), timeout_sec=30.0, check_same_thread=True)
             self._init_db(conn)
             last_prune_time = time.time()
             while self._running:
@@ -202,8 +204,9 @@ def prune_tick_archive(
     deleted = 0
     conn = None
     try:
-        conn = sqlite3.connect(_db_path(), timeout=30.0)
-        conn.execute("PRAGMA busy_timeout=30000")
+        from engine.db_pool import open_sqlite_connection
+
+        conn = open_sqlite_connection(_db_path(), timeout_sec=30.0, check_same_thread=True)
         cur = conn.execute("DELETE FROM raw_market_ticks WHERE received_at < ?", (cutoff,))
         deleted += cur.rowcount
 

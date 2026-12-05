@@ -988,7 +988,7 @@ def test_neutral_not_blocked_by_unignited_stalk_watch(monkeypatch):
 
 
 def test_fno_priority_default_zero_unmapped_cash_and_ui_slot_recovery(monkeypatch):
-    """FNO_PRIORITY is default, offline cash universe maps cleanly, and invalidated options free UI quota."""
+    """FNO_ONLY is default, FNO_PRIORITY unlocks cash equities, offline cash universe maps cleanly, and invalidated options free UI quota."""
     from datetime import datetime
     from unittest.mock import patch
     from config.constants import SESSION_FOCUS_MODE, IST
@@ -1000,7 +1000,9 @@ def test_fno_priority_default_zero_unmapped_cash_and_ui_slot_recovery(monkeypatc
     monkeypatch.delenv("SESSION_FOCUS_MODE", raising=False)
     monkeypatch.setattr("analysis.fundamental.analyse", lambda sym: None)
 
-    assert SESSION_FOCUS_MODE == "FNO_PRIORITY"
+    assert SESSION_FOCUS_MODE == "FNO_ONLY"
+    assert get_discovery_policy().profile == "FNO_ONLY"
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "FNO_PRIORITY")
     pol = get_discovery_policy()
     assert pol.profile == "FNO_PRIORITY"
     assert pol.allows("CASH") is True

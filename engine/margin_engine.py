@@ -230,3 +230,229 @@ def validate_margin_solvency(
         reason += f" Includes SEBI 2% Expiry ELM of ₹{margin_req.expiry_additional_elm:,.2f}."
 
     return (False, reason)
+
+
+@dataclass
+class OptionSpreadLeg:
+    """Single option leg input for multi-leg defined-risk spread margin evaluation."""
+
+    symbol: str
+    side: OrderSide
+    option_type: str  # "CE" | "PE"
+    strike: float
+    quantity: int
+    price: float
+    expiry: str = ""
+
+
+@dataclass
+class SpreadMarginRequirement:
+    """Aggregate multi-leg margin requirement with SEBI expiry ELM and calendar trap checks."""
+
+    underlying: str
+    underlying_spot: float
+    total_legs: int
+    unhedged_margin_inr: float
+    hedged_margin_inr: float
+    hedge_margin_benefit_inr: float
+    expiry_additional_elm_inr: float
+    net_premium_flow_inr: float  # positive = net credit, negative = net debit
+    max_defined_loss_inr: Optional[float]
+    capital_efficiency_ratio: float
+    is_defined_risk: bool
+    is_expiry_day: bool
+    is_calendar_spread_trap: bool
+    warnings: list[str] = field(default_factory=list)
+
+
+def calculate_spread_margin(
+    legs: list[OptionSpreadLeg],
+    *,
+    underlying_spot: float,
+    is_expiry_day: bool = False,
+    is_calendar_spread: bool = False,
+    custom_span_pct: Optional[float] = None,
+) -> SpreadMarginRequirement:
+    """
+    Calculate multi-leg F&O spread margin preserving SEBI 2026 expiry rules.
+
+    - Same-expiry covered option verticals/condors receive defined-risk hedge relief
+      over unhedged SPAN+Exposure margin while keeping full exposure reserve + expiry ELM.
+    - Calendar spreads on expiry day suffer total hedge-relief revocation (trap safeguard).
+    - Short-option 2.0% Expiry ELM applies strictly on expiring short notional without waiver.
+    """
+    if not legs:
+        raise ValueError("calculate_spread_margin requires at least one OptionSpreadLeg")
+    spot = float(underlying_spot or 0.0)
+    if spot <= 0:
+        raise ValueError("calculate_spread_margin requires a positive underlying_spot")
+
+    warnings: list[str] = []
+    standalone_reqs: list[MarginRequirement] = []
+    net_prem_flow = 0.0
+    total_elm = 0.0
+    expiries = {str(leg.expiry or "").strip() for leg in legs if str(leg.expiry or "").strip()}
+    detected_calendar = bool(is_calendar_spread or len(expiries) > 1)
+
+    for leg in legs:
+        req = calculate_order_margin(
+            symbol=leg.symbol,
+            price=float(leg.price),
+            quantity=int(leg.quantity),
+            segment="OPTIONS",
+            side=leg.side,
+            underlying_spot=spot,
+            is_expiry_day=is_expiry_day,
+            is_calendar_spread=detected_calendar,
+            custom_span_pct=custom_span_pct,
+        )
+        standalone_reqs.append(req)
+        total_elm += req.expiry_additional_elm
+        warnings.extend(req.warnings)
+        leg_prem = float(leg.price) * abs(int(leg.quantity))
+        net_prem_flow += leg_prem if str(leg.side).upper() == "SELL" else -leg_prem
+
+    unhedged_total = round(sum(r.total_margin_required for r in standalone_reqs), 2)
+
+    if detected_calendar and is_expiry_day:
+        warnings.append(
+            "[SEBI 2026 Calendar Trap] Cross-expiry hedge relief disabled on expiry day; "
+            "full standalone unhedged margin + 2% ELM enforced."
+        )
+        return SpreadMarginRequirement(
+            underlying=legs[0].symbol,
+            underlying_spot=spot,
+            total_legs=len(legs),
+            unhedged_margin_inr=unhedged_total,
+            hedged_margin_inr=unhedged_total,
+            hedge_margin_benefit_inr=0.0,
+            expiry_additional_elm_inr=round(total_elm, 2),
+            net_premium_flow_inr=round(net_prem_flow, 2),
+            max_defined_loss_inr=None,
+            capital_efficiency_ratio=1.0,
+            is_defined_risk=False,
+            is_expiry_day=is_expiry_day,
+            is_calendar_spread_trap=True,
+            warnings=warnings,
+        )
+
+    # Evaluate defined-risk matching by option type (CE vs PE) within same expiry
+    total_defined_risk = 0.0
+    is_fully_defined = True
+    residual_short_margin = 0.0
+    total_exposure_reserve = 0.0
+
+    for opt_t in ("CE", "PE"):
+        buys = [
+            leg
+            for leg in legs
+            if str(leg.option_type).upper() == opt_t and str(leg.side).upper() == "BUY"
+        ]
+        sells = [
+            leg
+            for leg in legs
+            if str(leg.option_type).upper() == opt_t and str(leg.side).upper() == "SELL"
+        ]
+        long_qty = sum(abs(int(leg.quantity)) for leg in buys)
+        short_qty = sum(abs(int(leg.quantity)) for leg in sells)
+        if short_qty == 0:
+            # Pure long options pay upfront premium
+            total_defined_risk += sum(float(leg.price) * abs(int(leg.quantity)) for leg in buys)
+            continue
+        if long_qty < short_qty or not buys:
+            is_fully_defined = False
+            # Add standalone SPAN+Exposure for uncovered portion
+            for s_leg, req in zip(legs, standalone_reqs):
+                if str(s_leg.option_type).upper() == opt_t and str(s_leg.side).upper() == "SELL":
+                    residual_short_margin += req.span_margin + req.exposure_margin
+            continue
+
+        # Covered spread: conservative worst-case intrinsic width across strikes
+        max_short_strike_gap = max(
+            abs(float(s.strike) - float(b.strike)) for s in sells for b in buys
+        )
+        total_defined_risk += max_short_strike_gap * short_qty
+        # Keep exposure margin buffer for short legs even when defined-risk
+        for s_leg, req in zip(legs, standalone_reqs):
+            if str(s_leg.option_type).upper() == opt_t and str(s_leg.side).upper() == "SELL":
+                total_exposure_reserve += req.exposure_margin
+
+    if is_fully_defined:
+        # Floor hedged requirement by net defined loss - net credit (plus upfront long debit)
+        max_loss = max(0.0, total_defined_risk - max(0.0, net_prem_flow)) + max(0.0, -net_prem_flow)
+        hedged_total = min(
+            unhedged_total,
+            round(max_loss + total_exposure_reserve + total_elm, 2),
+        )
+        max_defined_loss_val: Optional[float] = round(max_loss, 2)
+    else:
+        hedged_total = round(
+            residual_short_margin
+            + total_elm
+            + sum(
+                float(leg.price) * abs(int(leg.quantity))
+                for leg in legs
+                if str(leg.side).upper() == "BUY"
+            ),
+            2,
+        )
+        hedged_total = min(unhedged_total, hedged_total)
+        max_defined_loss_val = None
+
+    benefit = round(max(0.0, unhedged_total - hedged_total), 2)
+    eff_ratio = round(unhedged_total / max(1.0, hedged_total), 3)
+
+    return SpreadMarginRequirement(
+        underlying=legs[0].symbol,
+        underlying_spot=spot,
+        total_legs=len(legs),
+        unhedged_margin_inr=unhedged_total,
+        hedged_margin_inr=hedged_total,
+        hedge_margin_benefit_inr=benefit,
+        expiry_additional_elm_inr=round(total_elm, 2),
+        net_premium_flow_inr=round(net_prem_flow, 2),
+        max_defined_loss_inr=max_defined_loss_val,
+        capital_efficiency_ratio=eff_ratio,
+        is_defined_risk=is_fully_defined,
+        is_expiry_day=is_expiry_day,
+        is_calendar_spread_trap=False,
+        warnings=warnings,
+    )
+
+
+def compute_capital_efficiency_metrics(
+    spread_margin: SpreadMarginRequirement,
+    *,
+    available_cash: float,
+    expected_gross_pnl_inr: float,
+    estimated_tco_inr: float = 0.0,
+    holding_days: float = 1.0,
+    min_roc_threshold_pct: float = 0.15,
+) -> dict[str, Any]:
+    """
+    Evaluate deployment capital efficiency post-SEBI ELM and execution TCO.
+
+    Computes net expected return on required margin, margin utilization %,
+    expiry-ELM capital drag %, and annualized capital efficiency score.
+    """
+    req_margin = max(1.0, float(spread_margin.hedged_margin_inr))
+    cash = max(1.0, float(available_cash))
+    net_pnl = float(expected_gross_pnl_inr) - float(estimated_tco_inr)
+    rom_pct = (net_pnl / req_margin) * 100.0
+    days = max(0.5, float(holding_days))
+    ann_rom_pct = rom_pct * (252.0 / days)
+    util_pct = (req_margin / cash) * 100.0
+    elm_drag_pct = (spread_margin.expiry_additional_elm_inr / req_margin) * 100.0
+    return {
+        "required_margin_inr": round(req_margin, 2),
+        "hedge_margin_saved_inr": round(spread_margin.hedge_margin_benefit_inr, 2),
+        "capital_efficiency_ratio": spread_margin.capital_efficiency_ratio,
+        "margin_utilization_pct": round(util_pct, 2),
+        "expiry_elm_drag_pct": round(elm_drag_pct, 2),
+        "net_expected_pnl_inr": round(net_pnl, 2),
+        "return_on_margin_pct": round(rom_pct, 3),
+        "annualized_rom_pct": round(ann_rom_pct, 2),
+        "is_efficient": (net_pnl > 0)
+        and (rom_pct >= float(min_roc_threshold_pct))
+        and (util_pct <= 95.0),
+    }

@@ -411,17 +411,61 @@ def format_fyers_option_symbol(
 # ── Precision Order Utilities (Decimal Tick Rounding & Lot Validation) ─────────
 
 
-def round_price_to_tick(price: float | None, tick_size: float = 0.05) -> float:
+def _resolve_default_tick(price: float, symbol: str = "") -> float:
+    """Resolve instrument-master tick first, else index 0.05 or NSE ₹0.01 (<₹250) / ₹0.05 (>=₹250)."""
+    clean_sym = str(symbol or "").upper().strip()
+    if clean_sym:
+        try:
+            from market.symbol_master import get_tick_size
+
+            tk = float(get_tick_size(clean_sym, fallback=0.0) or 0.0)
+            if tk > 0:
+                return tk
+        except Exception as exc_tk:
+            logger.debug(
+                "[brokers.fyers] symbol_master tick lookup skipped for %s: %s", clean_sym, exc_tk
+            )
+        if clean_sym.startswith("MCX:") or any(
+            c in clean_sym for c in ("CRUDEOIL", "GOLD", "SILVER", "COPPER", "NATURALGAS")
+        ):
+            return 1.0
+        try:
+            from market.rule_schedule import effective_option_tick_size
+
+            opt_tick = effective_option_tick_size(clean_sym, underlying_price=price)
+            if opt_tick is not None and opt_tick > 0:
+                return float(opt_tick)
+        except Exception as exc_opt_tk:
+            logger.debug(
+                "[brokers.fyers] effective_option_tick_size lookup skipped for %s: %s",
+                clean_sym,
+                exc_opt_tk,
+            )
+    if price > 0 and price < 250.0:
+        return 0.01
+    return 0.05
+
+
+def round_price_to_tick(
+    price: float | None,
+    tick_size: float | None = None,
+    symbol: str = "",
+) -> float:
     """
     Round price to the nearest valid tick increment using Decimal arithmetic.
-    Eliminates IEEE 754 floating-point drift (e.g. 805.0500000000001) that triggers
-    Fyers API -50 'invalid parameter' or -300 rejections.
+    Resolves canonical instrument-master tick size when omitted, falling back to
+    ₹0.01 for price < ₹250 and ₹0.05 for >= ₹250 (NSE circular NSE/FAOP/70382).
     """
     if price is None or price <= 0:
         return 0.0
-    if tick_size <= 0:
+    eff_tick = (
+        float(tick_size)
+        if tick_size is not None
+        else _resolve_default_tick(float(price), symbol=symbol)
+    )
+    if eff_tick <= 0:
         return float(price)
-    tick = Decimal(str(tick_size))
+    tick = Decimal(str(eff_tick))
     p = Decimal(str(price))
     rounded = (p / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
     return float(rounded)
@@ -452,7 +496,12 @@ def round_qty_to_lot(qty: int, lot_size: int = 1) -> int:
 
 
 from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
-from market.fyers_rate_gate import FyersCallCategory, UnifiedFyersRateGate, get_fyers_rate_gate
+from market.fyers_rate_gate import (
+    FyersCallCategory,
+    OrderActionPriority,
+    UnifiedFyersRateGate,
+    get_fyers_rate_gate,
+)
 
 
 class FyersRateLimiter:
@@ -836,8 +885,13 @@ class _ThreadLocalErrorResp(dict):
         return dict(self._local())
 
 
-def _patch_fyers_rest_service(fyers_obj: Any) -> None:
-    """Harden FyersModel.service REST transport: pool=32, default timeouts, safe JSON & thread-local error dicts."""
+def _resolve_order_proxy_url() -> str:
+    """Return optional static-IPv4 egress proxy URL dedicated to Fyers order TX calls."""
+    return os.environ.get("FYERS_ORDER_PROXY_URL", "").strip()
+
+
+def _patch_fyers_rest_service(fyers_obj: Any, *, proxy_url: Optional[str] = None) -> None:
+    """Harden FyersModel.service REST transport: pool=32, default timeouts, safe JSON & optional TX proxy."""
     if fyers_obj is None:
         return
     try:
@@ -850,9 +904,13 @@ def _patch_fyers_rest_service(fyers_obj: Any) -> None:
     if not any(isinstance(f, _FyersApiProbeNoiseFilter) for f in sdk_logger.filters):
         sdk_logger.addFilter(_FyersApiProbeNoiseFilter())
     service = getattr(fyers_obj, "service", None)
+    session = getattr(service, "session", None) if service is not None else None
+    clean_proxy = str(proxy_url or "").strip()
+    if clean_proxy and session is not None:
+        session.proxies = {"http": clean_proxy, "https": clean_proxy}
+        session.trust_env = False
     if service is None or getattr(service, "_chanakya_rest_patched", False):
         return
-    session = getattr(service, "session", None)
     _attach_safe_json_hook(session)
 
     # Expand HTTP connection pool to 32 and enforce default (3.05s connect, 8.0s read) timeout
@@ -1214,10 +1272,19 @@ class FyersAPI(BrokerAPI):
             or get_credential("FYERS_PIN", secret=True, required=False)
             or os.environ.get("FYERS_PIN", "")
         ).strip()
-        # Fyers API v3 requires client_id / app_id in format <APP_ID>-100 or <APP_ID>-200
+        # Fyers API v3: registered SEBI retail algo requires '-200' for LIVE;
+        # '-100' is permitted only in SHADOW / DATA_ONLY / PAPER / OBSERVE modes.
+        eff_mode = os.environ.get("TRADING_MODE", "PAPER").strip().upper()
         if app_id and "-" not in app_id:
-            app_id = f"{app_id}-100"
+            if eff_mode in ("EXECUTE", "LIVE"):
+                logger.error(
+                    "[FyersAPI] FYERS_APP_ID '%s' lacks SEBI '-200' retail algo suffix for LIVE execution.",
+                    app_id,
+                )
+            else:
+                app_id = f"{app_id}-100"
         self._app_id = app_id
+        self.is_registered_algo_app = bool(app_id and app_id.endswith("-200"))
         self._secret_key = secret_key
         redirect_uri = (
             redirect_uri
@@ -1249,7 +1316,12 @@ class FyersAPI(BrokerAPI):
         self._profile: Optional[UserProfile] = None
         self._token_ts: float = 0.0
         self._reauth_lock = _GLOBAL_FYERS_AUTH_LOCK
-        self._fyers = None  # FyersModel instance
+        self._fyers = None  # FyersModel instance (market data / general direct REST)
+        self._order_fyers = (
+            None  # Dedicated synchronous TX FyersModel when FYERS_ORDER_PROXY_URL set
+        )
+        self._order_fyers_token = ""
+        self._order_fyers_proxy = ""
         self._last_oc_metadata: dict[str, Any] = {}
         self._expiries_dates_cache: dict[str, tuple[float, list[str]]] = {}
         self._expiry_ts_cache: dict[str, tuple[float, str]] = {}
@@ -1308,6 +1380,40 @@ class FyersAPI(BrokerAPI):
             except Exception as exc:
                 logger.warning(f"[FyersAPI] SDK log rotation unavailable: {exc}")
         return self._fyers
+
+    def _get_order_fyers(self):
+        """Get dedicated synchronous TX FyersModel routed through FYERS_ORDER_PROXY_URL when set.
+
+        Enforces `is_async=False` so aiohttp cannot bypass `requests.Session.proxies`
+        and leak the home dynamic IP during split-tunnel order placement.
+        """
+        proxy_url = _resolve_order_proxy_url()
+        if not proxy_url:
+            return self._get_fyers()
+        if not self._access_token:
+            return None
+        if (
+            self._order_fyers is None
+            or self._order_fyers_token != self._access_token
+            or self._order_fyers_proxy != proxy_url
+        ):
+            fyersModel = _get_sdk()
+            self._order_fyers = fyersModel.FyersModel(
+                is_async=False,
+                token=self._access_token,
+                client_id=self._app_id,
+                log_path="",
+            )
+            _patch_fyers_rest_service(self._order_fyers, proxy_url=proxy_url)
+            self._order_fyers_token = self._access_token
+            self._order_fyers_proxy = proxy_url
+            try:
+                from config.log_hygiene import install as _install_bounded_sdk_logs
+
+                _install_bounded_sdk_logs()
+            except Exception as exc:
+                logger.warning(f"[FyersAPI] TX SDK log rotation unavailable: {exc}")
+        return self._order_fyers
 
     def _is_token_expired(self, ts: float) -> bool:
         """
@@ -1810,29 +1916,6 @@ class FyersAPI(BrokerAPI):
             self._access_token = ""
             self._profile = None
             self._fyers = None
-
-            # Attempt credential reload if headless keys are missing in memory
-            if not (self._fy_id and self._totp_secret and self._pin):
-                try:
-                    from config.credentials import get_credential
-
-                    self._fy_id = self._fy_id or get_credential(
-                        "FYERS_FY_ID", secret=False, required=False
-                    )
-                    self._totp_secret = self._totp_secret or get_credential(
-                        "FYERS_TOTP_SECRET", secret=True, required=False
-                    )
-                    self._pin = self._pin or get_credential(
-                        "FYERS_PIN", secret=True, required=False
-                    )
-                    self._app_id = self._app_id or get_credential(
-                        "FYERS_APP_ID", secret=False, required=False
-                    )
-                    self._secret_key = self._secret_key or get_credential(
-                        "FYERS_SECRET_KEY", secret=True, required=False
-                    )
-                except Exception as e_cred:
-                    logger.debug(f"[brokers.fyers] Credential re-fetch notice: {e_cred}")
 
             # Attempt credential reload if headless keys are missing in memory
             if not (self._fy_id and self._totp_secret and self._pin):
@@ -3528,7 +3611,7 @@ class FyersAPI(BrokerAPI):
                 status="REJECTED",
                 message="Fyers session is expired or unauthenticated. Order rejected.",
             )
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers:
             return OrderResponse(
                 order_id="",
@@ -3544,12 +3627,20 @@ class FyersAPI(BrokerAPI):
             "CO": "CO",
             "BO": "BO",
         }
+        from market.compliance import canonical_broker_order_tag, enforce_offline_order_false
+
         fyers_sym = _to_fyers_symbol(f"{req.exchange}:{req.symbol}" if req.exchange else req.symbol)
         eff_type = self._to_fyers_order_type(req.order_type)
         limit_px = (
-            round_price_to_tick(float(req.price)) if eff_type in (1, 4) and req.price else 0.0
+            round_price_to_tick(float(req.price), symbol=fyers_sym)
+            if eff_type in (1, 4) and req.price
+            else 0.0
         )
-        stop_px = round_price_to_tick(float(req.trigger_price)) if req.trigger_price else 0.0
+        stop_px = (
+            round_price_to_tick(float(req.trigger_price), symbol=fyers_sym)
+            if req.trigger_price
+            else 0.0
+        )
         tx_type = (req.transaction_type or "").upper()
         if tx_type == "BUY":
             side = 1
@@ -3560,6 +3651,28 @@ class FyersAPI(BrokerAPI):
                 f"Invalid transaction type: '{req.transaction_type}'. Must be 'BUY' or 'SELL'."
             )
 
+        # Phase D Smart Order Router guard: convert raw MARKET + positive ref price -> MPP-bounded LIMIT
+        sor_on = os.environ.get("SMART_ORDER_ROUTER_ENABLED", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if sor_on and eff_type == 2 and float(req.price or 0.0) > 0:
+            slip_frac = 0.0035  # +/-35 bps inside SEBI MPP band
+            ref_px = float(req.price)
+            cap_px = (
+                ref_px * (1.0 + slip_frac) if side == 1 else max(0.05, ref_px * (1.0 - slip_frac))
+            )
+            eff_type = 1
+            limit_px = round_price_to_tick(cap_px, symbol=fyers_sym)
+            logger.info(
+                "[FyersAPI] SmartOrderRouter clamped MARKET -> marketable LIMIT @ %.2f (ref=%.2f) for %s",
+                limit_px,
+                ref_px,
+                fyers_sym,
+            )
+
         prod_key = (req.product or "").upper()
         if prod_key not in product_map:
             raise ValueError(
@@ -3568,7 +3681,7 @@ class FyersAPI(BrokerAPI):
         fyers_product = product_map[prod_key]
 
         raw_tag = str(getattr(req, "tag", "") or "").strip()
-        fyers_tag = "".join(ch for ch in raw_tag if ch.isalnum())[:16]
+        fyers_tag = canonical_broker_order_tag(raw_tag)
 
         payload = {
             "symbol": fyers_sym,
@@ -3584,13 +3697,21 @@ class FyersAPI(BrokerAPI):
         }
         if fyers_tag:
             payload["orderTag"] = fyers_tag
+        payload = enforce_offline_order_false(payload)
         if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return OrderResponse(
                 order_id="",
                 status="REJECTED",
                 message="Fyers circuit breaker is OPEN. Live order placement blocked to prevent uncoordinated submission.",
             )
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        order_prio = (
+            OrderActionPriority.EXIT
+            if any(k in fyers_tag for k in ("EXIT", "FLATTEN", "UNWIND", "SL"))
+            else OrderActionPriority.ENTRY
+        )
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=order_prio
+        ):
             return OrderResponse(
                 order_id="",
                 status="REJECTED",
@@ -3603,13 +3724,19 @@ class FyersAPI(BrokerAPI):
                 f"[FyersAPI] Place order auth rejection ({data.get('message')}). Checking orderbook before retry..."
             )
             if self._handle_auth_failure(failed_ts=failed_ts):
-                fyers = self._get_fyers()
+                fyers = self._get_order_fyers()
                 already_placed = False
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                     try:
                         ob_check = fyers.orderbook()
                         if isinstance(ob_check, dict) and ob_check.get("s") == "ok":
                             for ob_item in ob_check.get("orderBook", []) or []:
+                                ob_tag = canonical_broker_order_tag(ob_item.get("orderTag"))
+                                if fyers_tag:
+                                    if not ob_tag or ob_tag != fyers_tag:
+                                        continue
+                                elif ob_tag:
+                                    continue
                                 if (
                                     ob_item.get("symbol") == fyers_sym
                                     and int(ob_item.get("qty", 0) or 0) == int(req.quantity)
@@ -3617,8 +3744,9 @@ class FyersAPI(BrokerAPI):
                                     and ob_item.get("status") in (1, 2, 4, 6)
                                 ):
                                     logger.warning(
-                                        "[FyersAPI] Orderbook already shows active/filled matching order %s after auth error; skipping duplicate place_order retry.",
+                                        "[FyersAPI] Orderbook shows matching order %s (tag=%s) after auth error; skipping duplicate place_order retry.",
                                         ob_item.get("id"),
+                                        fyers_tag or "<untagged>",
                                     )
                                     data = {
                                         "s": "ok",
@@ -3657,7 +3785,7 @@ class FyersAPI(BrokerAPI):
 
     def place_basket_orders(self, orders: list[OrderRequest]) -> list[OrderResponse]:
         """Place multiple orders atomically in a single batch network call."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         product_map = {
             "CNC": "CNC",
             "MIS": "INTRADAY",
@@ -3667,6 +3795,8 @@ class FyersAPI(BrokerAPI):
             "CO": "CO",
             "BO": "BO",
         }
+        from market.compliance import enforce_offline_order_false
+
         payload_orders = []
         for req in orders:
             fyers_sym = _to_fyers_symbol(
@@ -3674,22 +3804,30 @@ class FyersAPI(BrokerAPI):
             )
             eff_type = self._to_fyers_order_type(req.order_type)
             limit_px = (
-                round_price_to_tick(float(req.price)) if eff_type in (1, 4) and req.price else 0.0
+                round_price_to_tick(float(req.price), symbol=fyers_sym)
+                if eff_type in (1, 4) and req.price
+                else 0.0
             )
-            stop_px = round_price_to_tick(float(req.trigger_price)) if req.trigger_price else 0.0
+            stop_px = (
+                round_price_to_tick(float(req.trigger_price), symbol=fyers_sym)
+                if req.trigger_price
+                else 0.0
+            )
             payload_orders.append(
-                {
-                    "symbol": fyers_sym,
-                    "qty": int(req.quantity),
-                    "type": eff_type,
-                    "side": 1 if req.transaction_type == "BUY" else -1,
-                    "productType": product_map.get(req.product, "CNC"),
-                    "limitPrice": limit_px,
-                    "stopPrice": stop_px,
-                    "validity": req.validity or "DAY",
-                    "disclosedQty": 0,
-                    "offlineOrder": False,
-                }
+                enforce_offline_order_false(
+                    {
+                        "symbol": fyers_sym,
+                        "qty": int(req.quantity),
+                        "type": eff_type,
+                        "side": 1 if req.transaction_type == "BUY" else -1,
+                        "productType": product_map.get(req.product, "CNC"),
+                        "limitPrice": limit_px,
+                        "stopPrice": stop_px,
+                        "validity": req.validity or "DAY",
+                        "disclosedQty": 0,
+                        "offlineOrder": False,
+                    }
+                )
             )
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return [
@@ -3726,7 +3864,7 @@ class FyersAPI(BrokerAPI):
 
     def modify_basket_orders(self, orders: list[dict]) -> list[dict]:
         """Modify multiple pending orders atomically in a single batch network call."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers or not orders:
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
@@ -3738,7 +3876,7 @@ class FyersAPI(BrokerAPI):
 
     def cancel_basket_orders(self, order_ids: list[str] | list[dict]) -> list[dict]:
         """Cancel multiple pending orders atomically in a single batch network call."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers or not order_ids:
             return []
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
@@ -3759,7 +3897,7 @@ class FyersAPI(BrokerAPI):
         **kwargs,
     ) -> OrderResponse:
         """Place multi-leg options strategy order (e.g. Bull Call Spread, Straddle, Iron Condor)."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         actual_legs = legs
         actual_order_type = order_type
         if isinstance(order_type_or_legs, list):
@@ -3772,6 +3910,8 @@ class FyersAPI(BrokerAPI):
         eff_order_type = actual_order_type or f"{num_legs}L"
         eff_product = product or product_type or "MARGIN"
 
+        from market.compliance import enforce_offline_order_false
+
         payload_legs = {}
         for idx, leg in enumerate(actual_legs, start=1):
             raw_side = str(leg.get("side", "BUY")).upper()
@@ -3779,21 +3919,26 @@ class FyersAPI(BrokerAPI):
             raw_type = str(leg.get("type", "LIMIT")).upper()
             type_code = 1 if raw_type in ("1", "LIMIT") else 2
             raw_px = float(leg.get("limitPrice", leg.get("limit_price", 0.0)) or 0.0)
-            limit_px = round_price_to_tick(raw_px) if type_code == 1 and raw_px else 0.0
+            leg_sym = _to_fyers_symbol(leg["symbol"])
+            limit_px = (
+                round_price_to_tick(raw_px, symbol=leg_sym) if type_code == 1 and raw_px else 0.0
+            )
             payload_legs[f"leg{idx}"] = {
-                "symbol": _to_fyers_symbol(leg["symbol"]),
+                "symbol": leg_sym,
                 "qty": int(leg["qty"]),
                 "side": side_code,
                 "type": type_code,
                 "limitPrice": limit_px,
             }
-        payload = {
-            "productType": eff_product,
-            "offlineOrder": False,
-            "orderType": eff_order_type,
-            "validity": "IOC",
-            "legs": payload_legs,
-        }
+        payload = enforce_offline_order_false(
+            {
+                "productType": eff_product,
+                "offlineOrder": False,
+                "orderType": eff_order_type,
+                "validity": "IOC",
+                "legs": payload_legs,
+            }
+        )
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return OrderResponse(
                 order_id="",
@@ -3810,9 +3955,11 @@ class FyersAPI(BrokerAPI):
 
     def exit_positions(self, position_id: Optional[str] = None) -> bool:
         """1-click square off specific position or panic square off all positions."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(
+                category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+            ):
                 return False
             data = fyers.exit_positions(id=position_id) if position_id else fyers.exit_positions()
             return data.get("s") == "ok"
@@ -3831,7 +3978,7 @@ class FyersAPI(BrokerAPI):
         Attach or update server-managed TP/SL legs on an existing open position (PATCH /positions).
         Provides exchange-managed OCO bracket protection that remains active even if terminal disconnects.
         """
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers:
             return {"s": "error", "message": "Fyers broker session not authenticated"}
         payload: dict[str, Any] = {
@@ -3867,7 +4014,7 @@ class FyersAPI(BrokerAPI):
         Converts positions between product types (PUT /positions).
         Supports converting intraday positions to carry-forward margin or delivery.
         """
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers:
             return {"s": "error", "message": "Fyers broker session not authenticated"}
         fyers_sym = _to_fyers_symbol(symbol)
@@ -3904,7 +4051,7 @@ class FyersAPI(BrokerAPI):
         mpp: int = 0,
     ) -> dict[str, Any]:
         """Place a timed Smart Limit Order managed on Fyers servers."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers:
             return {"s": "error", "message": "Fyers broker session not authenticated"}
         fyers_sym = _to_fyers_symbol(symbol)
@@ -3919,7 +4066,7 @@ class FyersAPI(BrokerAPI):
             "qty": int(qty),
             "side": int(side),
             "productType": str(product).upper(),
-            "limitPrice": round_price_to_tick(float(limit_price)),
+            "limitPrice": round_price_to_tick(float(limit_price), symbol=fyers_sym),
             "endTime": int(end_time),
             "orderType": int(order_type),
             "onExp": int(on_exp),
@@ -3957,7 +4104,7 @@ class FyersAPI(BrokerAPI):
         end_time: Optional[int] = None,
     ) -> dict[str, Any]:
         """Place a Step Smart Order (iceberg/TWAP style ladder accumulation) on Fyers infrastructure."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers:
             return {"s": "error", "message": "Fyers broker session not authenticated"}
         fyers_sym = _to_fyers_symbol(symbol)
@@ -3983,7 +4130,7 @@ class FyersAPI(BrokerAPI):
             "endTime": int(end_time),
         }
         if limit_price is not None and limit_price > 0:
-            payload["limitPrice"] = round_price_to_tick(float(limit_price))
+            payload["limitPrice"] = round_price_to_tick(float(limit_price), symbol=fyers_sym)
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:
@@ -4003,7 +4150,7 @@ class FyersAPI(BrokerAPI):
         wait_time: int = 0,
     ) -> dict[str, Any]:
         """Create a server-side Smart Exit Trigger managed on Fyers servers."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         if not fyers:
             return {"s": "error", "message": "Fyers broker session not authenticated"}
         payload: dict[str, Any] = {
@@ -4180,9 +4327,11 @@ class FyersAPI(BrokerAPI):
         return orders
 
     def cancel_order(self, order_id: str) -> bool:
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(
+                category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.CANCEL
+            ):
                 _log_rate_gate_denied(f"cancel_order({order_id})", default_level=logging.WARNING)
                 return False
             data = _record_sdk_outcome(
@@ -4204,7 +4353,7 @@ class FyersAPI(BrokerAPI):
         order_type: Optional[str] = None,
     ) -> OrderResponse:
         """Modify an active pending order on Fyers."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         payload: dict[str, Any] = {"id": str(order_id)}
         if price is not None:
             payload["limitPrice"] = round_price_to_tick(float(price))
@@ -4215,7 +4364,9 @@ class FyersAPI(BrokerAPI):
         if order_type is not None:
             payload["type"] = self._to_fyers_order_type(order_type)
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+            if not _fyers_rate_limiter.acquire(
+                category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.MODIFY
+            ):
                 return OrderResponse(
                     order_id=str(order_id),
                     status="REJECTED",
@@ -4810,7 +4961,7 @@ class FyersAPI(BrokerAPI):
                 "s": "error",
                 "message": "Fyers GTT Market orders are restricted on BFO contracts",
             }
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         leg1_payload: dict[str, Any] = {
             "price": float(limit_price or trigger_price),
             "triggerPrice": float(trigger_price),
@@ -4860,7 +5011,7 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             _log_rate_gate_denied(f"cancel_gtt_order({order_id})", default_level=logging.WARNING)
             return False
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         try:
             data = _record_sdk_outcome(
                 fyers.cancel_gtt_order({"id": str(order_id)}), plane=CircuitPlane.EXECUTION
@@ -4926,7 +5077,7 @@ class FyersAPI(BrokerAPI):
                 status="REJECTED",
                 message="Fyers rate gate denied permit for GTT placement",
             )
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         try:
             res = _record_sdk_outcome(fyers.place_gtt_order(payload), plane=CircuitPlane.EXECUTION)
             if isinstance(res, dict) and (res.get("s") == "ok" or "id" in res):
@@ -4959,7 +5110,7 @@ class FyersAPI(BrokerAPI):
         product: str = "INTRADAY",
     ) -> dict[str, Any]:
         """Place an exchange-managed Smart Trailing Stop Loss order."""
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         fyers_sym = _to_fyers_symbol(symbol)
         payload = {
             "symbol": fyers_sym,
@@ -4987,7 +5138,7 @@ class FyersAPI(BrokerAPI):
                 "s": "error",
                 "message": "Fyers rate gate denied permit for exit_all_positions.",
             }
-        fyers = self._get_fyers()
+        fyers = self._get_order_fyers()
         payload = {"segment": segment} if segment else {"exit_all": 1}
         return _record_sdk_outcome(fyers.exit_positions(payload), plane=CircuitPlane.EXECUTION)
 

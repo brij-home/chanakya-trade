@@ -533,6 +533,14 @@ def generate_session_scorecard(
                 }
             )
 
+    ops_telemetry: dict[str, Any] = {}
+    try:
+        from engine.ops_telemetry_brief import collect_readonly_fyers_ops_snapshot
+
+        ops_telemetry = collect_readonly_fyers_ops_snapshot()
+    except Exception as exc_ops:
+        logger.debug(f"[AlertPostMortem] Ops telemetry snapshot skipped: {exc_ops}")
+
     return {
         "session_date": session_date,
         "total_alerts": len(today_alerts),
@@ -550,6 +558,7 @@ def generate_session_scorecard(
         "microstructure_attribution": microstructure_stats,
         "dimensional_attribution_5ws": dimensional_5ws,
         "calibration_recommendations": recommendations,
+        "ops_telemetry": ops_telemetry,
     }
 
 
@@ -617,12 +626,22 @@ def format_eod_scorecard_telegram(scorecard: dict[str, Any]) -> str:
 
     from bot.alert_templates import wrap_expandable_blockquote
 
+    ops_str = ""
+    ops_snap = scorecard.get("ops_telemetry")
+    try:
+        from engine.ops_telemetry_brief import format_eod_ops_appendix
+
+        ops_str = format_eod_ops_appendix(ops_snap)
+    except Exception as exc_eod_ops:
+        logger.debug(f"[AlertPostMortem] EOD ops appendix skipped: {exc_eod_ops}")
+
     extra_details = wrap_expandable_blockquote(
         [
             f"📋 <b>Strategy Attribution:</b>\n{bd_str}",
             dim_str.strip(),
             micro_str.strip(),
             recs_str.strip(),
+            ops_str.strip(),
         ],
         sep="\n\n",
     )
@@ -812,6 +831,41 @@ def run_eod_alert_postmortems(
             )
         except Exception as e_local:
             logger.debug(f"[AlertPostMortem] Optional local scorecard save note: {e_local}")
+
+    # Phase E: Daily 16:00 IST Contract-Note / Broker-Tradebook vs execution_tco_logs reconciliation
+    try:
+        from config.constants import TRADING_MODE as _CFG_MODE
+        from engine.contract_note_reconciler import reconcile_contract_note_vs_tco
+
+        eff_mode = str(os.environ.get("TRADING_MODE") or _CFG_MODE or "").strip().upper()
+        if eff_mode in ("EXECUTE", "LIVE"):
+            broker_trades: list[dict[str, Any]] | None = None
+            acct_id = ""
+            try:
+                from brokers.session import get_execution_broker
+
+                broker = get_execution_broker()
+                acct_id = str(
+                    getattr(broker, "account_id", "") or getattr(broker, "client_id", "") or ""
+                )
+                if broker is not None and hasattr(broker, "get_trades"):
+                    raw_trades = broker.get_trades()
+                    if isinstance(raw_trades, list):
+                        broker_trades = raw_trades
+            except Exception as e_brk:
+                logger.debug(
+                    "[AlertPostMortem] Broker tradebook unavailable for EOD recon: %s", e_brk
+                )
+
+            recon_res = reconcile_contract_note_vs_tco(
+                session_date=today_date,
+                contract_trades=broker_trades,
+                account_id=acct_id,
+                persist=True,
+            )
+            report["contract_note_reconciliation"] = recon_res
+    except Exception as e_recon:
+        logger.debug(f"[AlertPostMortem] Contract-note EOD reconciliation skipped: {e_recon}")
 
     if broadcast and len(today_alerts) > 0:
         broadcast_eod_scorecard(scorecard, force=force)

@@ -59,6 +59,9 @@ ENV/
 *.parquet
 .cache/
 /data/*
+!/data/__init__.py
+!/data/fyers_expired_ingestor.py
+!/data/exchange_udiff_sync.py
 !/data/universes/
 !/data/calibration/
 
@@ -102,5 +105,6 @@ docs/implementation_plan_codex/chanakya-trade-final-agent-implementation-plan.md
 
 tbt_slots.json
 0/
+1/
 
 .system_generated/

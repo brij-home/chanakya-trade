@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
+import os
 import re
 import threading
 from typing import Any, Optional
@@ -189,14 +190,13 @@ def _gate_kill_switch(
         )
 
 
-def _gate_market_session(segment: str, symbol: Optional[str] = None) -> GateResult:
+def _gate_market_session(
+    segment: str,
+    symbol: Optional[str] = None,
+    ref_dt: Optional[datetime] = None,
+) -> GateResult:
     """
-    Gate 2: Verify the market is open for this segment.
-
-    Segments:
-    - EQ/FUT/OPT (NSE/BSE): 09:15–15:30 IST Mon–Fri
-    - MCX Commodity: 09:00–23:30 IST (23:55 for some metals) Mon–Fri
-    - CDS Currency: 09:00–17:00 IST Mon–Fri
+    Gate 2: Verify the market is open for this segment using effective-dated rule_schedule.
     """
     try:
         from datetime import time as dtime
@@ -204,7 +204,12 @@ def _gate_market_session(segment: str, symbol: Optional[str] = None) -> GateResu
         import zoneinfo
 
         ist = zoneinfo.ZoneInfo("Asia/Kolkata")
-        now_ist = datetime.now(tz=ist)
+        if ref_dt is not None:
+            now_ist = (
+                ref_dt.replace(tzinfo=ist) if ref_dt.tzinfo is None else ref_dt.astimezone(ist)
+            )
+        else:
+            now_ist = datetime.now(tz=ist)
         weekday = now_ist.weekday()  # 0=Mon, 6=Sun
         now_time = now_ist.time()
 
@@ -272,11 +277,15 @@ def _gate_market_session(segment: str, symbol: Optional[str] = None) -> GateResu
                     now_ist.date(), cas_eligible=bool(symbol and is_derivative_eligible(symbol))
                 )
         elif seg == "MCX":
+            from market.rule_schedule import mcx_close
+
             open_t = dtime(9, 0)
-            close_t = dtime(23, 30)
+            close_t = mcx_close(now_ist.date())
         elif seg == "CDS":
+            from market.rule_schedule import cds_close
+
             open_t = dtime(9, 0)
-            close_t = dtime(17, 0)
+            close_t = cds_close(now_ist.date())
         else:
             # Unknown segment — pass with warning
             return GateResult(
@@ -1355,13 +1364,17 @@ def _gate_sebi_physical_settlement(
     dte: Optional[int] = None,
     underlying_spot: Optional[float] = None,
     exchange: str = "NSE",
+    side: str = "BUY",
+    held_quantity: Optional[int] = None,
+    ref_dt: Optional[datetime] = None,
 ) -> tuple[GateResult, list[str]]:
     """
     Gate 12: SEBI Compulsory Physical Settlement Risk Sentinel.
 
-    Evaluates whether single-stock derivative contracts are entering their
-    mandatory physical delivery expiry window (DTE <= 4 or E-4 trading-session window).
-    Enforces SEBI margin escalation and flags physical settlement delivery exposure.
+    Evaluates single-stock derivative contracts entering mandatory physical delivery
+    expiry window (DTE <= 4 or E-4 trading-session window).
+    Blocks non-unwinding ITM / near-ATM (<= 3% moneyness) stock options in T-4 window
+    and enforces SEBI full delivery-value capital checks.
     """
     warnings: list[str] = []
     clean = symbol.split(":")[-1].upper() if ":" in symbol else symbol.upper()
@@ -1381,7 +1394,11 @@ def _gate_sebi_physical_settlement(
         # Auto-resolve DTE & E-4 trading-session window from contract expiry
         resolved_dte = dte
         in_e4_window = False
-        cur_dt = datetime.now(IST).date()
+        cur_dt = (
+            (ref_dt.astimezone(IST).date() if ref_dt.tzinfo else ref_dt.date())
+            if ref_dt is not None
+            else datetime.now(IST).date()
+        )
         parsed = parse_option_symbol(clean)
         if parsed and parsed.get("expiry"):
             exp_dt = datetime.strptime(parsed["expiry"], "%Y-%m-%d").date()
@@ -1406,6 +1423,51 @@ def _gate_sebi_physical_settlement(
                     ref_px = None
             if ref_px is None and not is_opt_contract:
                 ref_px = price if (price and price > 0) else (ltp or 0.0)
+
+            # Determine whether order strictly reduces existing exposure (unwinding exit)
+            side_up = (side or "BUY").upper()
+            is_unwinding = held_quantity is not None and (
+                (held_quantity > 0 and side_up == "SELL" and quantity <= held_quantity)
+                or (held_quantity < 0 and side_up == "BUY" and quantity <= abs(held_quantity))
+            )
+
+            # Enforce ITM / near-ATM physical delivery block for stock options in T-4 window
+            if is_opt_contract and parsed and parsed.get("strike") and ref_px and ref_px > 0:
+                strike_px = float(parsed["strike"])
+                opt_t = str(
+                    parsed.get("option_type") or ("CE" if clean.endswith("CE") else "PE")
+                ).upper()
+                is_itm = (opt_t == "CE" and ref_px >= strike_px) or (
+                    opt_t == "PE" and ref_px <= strike_px
+                )
+                is_near_atm = (abs(ref_px - strike_px) / ref_px) <= 0.03
+                if is_itm or is_near_atm:
+                    if not is_unwinding:
+                        return (
+                            GateResult(
+                                gate="sebi_physical_settlement",
+                                passed=False,
+                                reason=(
+                                    f"SEBI Physical Settlement Block: ITM/near-ATM stock option {symbol} "
+                                    f"inside T-4 expiry week (spot ₹{ref_px:,.2f}, strike ₹{strike_px:,.2f}, "
+                                    f"DTE={effective_dte}). Close or roll to next expiry."
+                                ),
+                                details={
+                                    "symbol": symbol,
+                                    "dte": effective_dte,
+                                    "spot": ref_px,
+                                    "strike": strike_px,
+                                    "is_itm": is_itm,
+                                    "is_near_atm": is_near_atm,
+                                },
+                            ),
+                            warnings,
+                        )
+                    warnings.append(
+                        f"Unwinding ITM/near-ATM stock option {symbol} inside T-4 physical settlement window (DTE={effective_dte})."
+                    )
+                    return GateResult(gate="sebi_physical_settlement", passed=True), warnings
+
             risk_check = check_sebi_physical_settlement_risk(
                 symbol=clean,
                 dte=effective_dte,
@@ -1415,6 +1477,11 @@ def _gate_sebi_physical_settlement(
                 in_e4_window=in_e4_window,
             )
             if risk_check.get("blocked"):
+                if is_unwinding:
+                    warnings.append(
+                        f"Unwinding stock option {symbol} inside T-4 expiry week (DTE={effective_dte})."
+                    )
+                    return GateResult(gate="sebi_physical_settlement", passed=True), warnings
                 return (
                     GateResult(
                         gate="sebi_physical_settlement",
@@ -1498,6 +1565,7 @@ def validate_pretrade(
     futeq_gross_cr: Optional[float] = None,
     ref_dt: Optional[datetime] = None,
     is_modification: bool = False,
+    enforce_stage1_lot_cap: bool = False,
 ) -> PreTradeValidationResult:
     """
     Run all pre-trade validation gates and return a structured result.
@@ -1539,13 +1607,18 @@ def validate_pretrade(
     all_warnings: list[str] = []
     gate_results: dict[str, GateResult] = {}
 
+    now_ref = (
+        (ref_dt.replace(tzinfo=IST) if ref_dt.tzinfo is None else ref_dt.astimezone(IST))
+        if ref_dt is not None
+        else datetime.now(IST)
+    )
     if not is_expiry_day:
         try:
             from market.options import parse_option_symbol
 
             parsed = parse_option_symbol(symbol)
             if parsed and parsed.get("expiry"):
-                today_str = datetime.now(IST).strftime("%Y-%m-%d")
+                today_str = now_ref.strftime("%Y-%m-%d")
                 if parsed["expiry"] == today_str:
                     is_expiry_day = True
         except Exception as _e_exp:
@@ -1558,7 +1631,7 @@ def validate_pretrade(
             parsed = parse_option_symbol(symbol)
             if parsed and parsed.get("expiry"):
                 exp_dt = datetime.strptime(parsed["expiry"], "%Y-%m-%d").date()
-                cur_dt = datetime.now(IST).date()
+                cur_dt = now_ref.date()
                 dte = (exp_dt - cur_dt).days
         except Exception as _e_dte:
             logger.debug(f"[pretrade] DTE auto-resolution note: {_e_dte}")
@@ -1594,9 +1667,78 @@ def validate_pretrade(
     if ks_gate.blocked:
         blocking.append(ks_gate.reason or "Kill switch active")
 
+    # Gate 1b: Local Laptop AC Power / Battery Watchdog Entry-Pause (protective exits permitted)
+    try:
+        from config.runtime_profile import is_new_entries_paused
+
+        paused, pause_reason, pause_actor = is_new_entries_paused()
+        held_qty_int = int(held_quantity or 0)
+        is_closing_or_sl = (
+            (side.upper() == "SELL" and held_qty_int >= quantity and quantity > 0)
+            or (side.upper() == "BUY" and held_qty_int < 0)
+            or str(order_type or "").upper().strip() in ("SL", "SL-M", "SL_LIMIT", "SL_MARKET")
+        )
+        if paused and not is_closing_or_sl:
+            p_msg = pause_reason or f"New entries paused by {pause_actor or 'SUPERVISOR'}"
+            p_gate = GateResult(
+                gate="power_entry_pause",
+                passed=False,
+                reason=p_msg,
+                details={"actor": pause_actor, "exits_allowed": True},
+            )
+            gate_results["power_entry_pause"] = p_gate
+            blocking.append(p_msg)
+        else:
+            gate_results["power_entry_pause"] = GateResult(
+                gate="power_entry_pause",
+                passed=True,
+                details={"paused": paused, "closing_or_sl_bypass": is_closing_or_sl},
+            )
+    except Exception as exc_pw:
+        logger.debug("[pretrade] Power entry-pause check skipped: %s", exc_pw)
+
+    # Gate 1b: Phase E Stage-1 minimum-lot & single-sleeve live rollout guard
+    if enforce_stage1_lot_cap or os.environ.get("STAGE1_ENFORCE_IN_PRETRADE") == "1":
+        try:
+            from engine.stage1_live_guard import evaluate_stage1_order_limit
+
+            s1_dec = evaluate_stage1_order_limit(
+                symbol=symbol,
+                quantity=quantity,
+                lot_size=lot_size,
+                segment=segment,
+                side=side,
+                held_quantity=held_quantity,
+                order_type=order_type,
+                strategy=strategy,
+                account_id=account,
+            )
+            gate_results["stage1_live_guard"] = GateResult(
+                gate="stage1_live_guard",
+                passed=s1_dec.allowed,
+                reason=None if s1_dec.allowed else s1_dec.reason,
+                details={
+                    "consecutive_clean_sessions": s1_dec.consecutive_clean_sessions,
+                    "max_lots_ceiling": s1_dec.max_lots_ceiling,
+                    "requested_lots": s1_dec.requested_lots,
+                },
+            )
+            if not s1_dec.allowed:
+                blocking.append(s1_dec.reason)
+        except Exception as exc_s1:
+            _record_pretrade_exception("stage1_live_guard")
+            logger.warning("[pretrade] Stage-1 live guard check failed closed: %s", exc_s1)
+            msg_s1 = f"Stage-1 live rollout check failed closed: {exc_s1}"
+            gate_results["stage1_live_guard"] = GateResult(
+                gate="stage1_live_guard",
+                passed=False,
+                reason=msg_s1,
+            )
+            blocking.append(msg_s1)
+
     # Gate 2: Market session
     if not skip_session_check:
-        session_gate = _gate_market_session(segment, symbol=symbol)
+        session_gate = _gate_market_session(segment, symbol=symbol, ref_dt=ref_dt)
         gate_results["market_session"] = session_gate
         if session_gate.blocked:
             blocking.append(session_gate.reason or "Market closed")
@@ -1748,6 +1890,9 @@ def validate_pretrade(
         dte=dte,
         underlying_spot=underlying_spot,
         exchange=exchange,
+        side=side,
+        held_quantity=held_quantity,
+        ref_dt=ref_dt,
     )
     gate_results["sebi_physical_settlement"] = phys_gate
     all_warnings.extend(phys_warnings)
@@ -1771,3 +1916,124 @@ def validate_pretrade(
         warnings=all_warnings,
         gate_results=gate_results,
     )
+
+
+def validate_spread_pretrade(
+    legs: list[Any],
+    *,
+    underlying_spot: float,
+    available_cash: Optional[float] = None,
+    is_expiry_day: Optional[bool] = None,
+    is_calendar_spread: bool = False,
+    buffer_pct: float = 0.05,
+) -> GateResult:
+    """
+    Evaluate multi-leg F&O spread margin with defined-risk hedge relief and SEBI 2% Expiry ELM.
+
+    Accepts `OptionSpreadLeg` or any duck-typed leg object (`symbol`, `side`, `option_type`,
+    `strike`, `quantity`, `price`/`premium`/`limit_price`, optional `expiry`).
+    """
+    from config.constants import IST_ZONE
+    from engine.margin_engine import OptionSpreadLeg, calculate_spread_margin
+
+    spot = float(underlying_spot or 0.0)
+    if spot <= 0 or not legs:
+        return GateResult(
+            gate="spread_margin",
+            passed=False,
+            reason="Multi-leg spread pretrade requires non-empty legs and positive underlying_spot.",
+        )
+
+    norm_legs: list[OptionSpreadLeg] = []
+    for lg in legs:
+        if isinstance(lg, OptionSpreadLeg):
+            norm_legs.append(lg)
+            continue
+        px = getattr(lg, "price", None)
+        if px is None:
+            px = getattr(lg, "limit_price", None)
+        if px is None:
+            px = getattr(lg, "premium", 0.0)
+        norm_legs.append(
+            OptionSpreadLeg(
+                symbol=str(getattr(lg, "symbol", "")),
+                side=str(getattr(lg, "side", "BUY")).upper(),  # type: ignore[arg-type]
+                option_type=str(getattr(lg, "option_type", "CE")).upper(),
+                strike=float(getattr(lg, "strike", 0.0) or 0.0),
+                quantity=int(getattr(lg, "quantity", 0) or 0),
+                price=float(px or 0.0),
+                expiry=str(getattr(lg, "expiry", "") or ""),
+            )
+        )
+
+    eff_exp = is_expiry_day
+    if eff_exp is None:
+        today_ist = datetime.now(IST_ZONE).date()
+        eff_exp = False
+        try:
+            from market.rule_schedule import is_expiry_weekday
+
+            for nl in norm_legs:
+                if nl.expiry:
+                    try:
+                        if datetime.fromisoformat(nl.expiry[:10]).date() == today_ist:
+                            eff_exp = True
+                            break
+                    except ValueError as exc_dt:
+                        logger.debug(
+                            "[pretrade] Skipping malformed spread leg expiry %r: %s",
+                            nl.expiry,
+                            exc_dt,
+                        )
+            if not eff_exp and all(not nl.expiry for nl in norm_legs):
+                exch_hint = (
+                    "BFO"
+                    if norm_legs[0].symbol.upper().startswith(("SENSEX", "BANKEX", "BFO:"))
+                    else "NSE"
+                )
+                eff_exp = bool(is_expiry_weekday(today_ist, exch_hint))
+        except Exception as exc_exp:
+            logger.debug("[pretrade] Spread expiry-day detection fallback: %s", exc_exp)
+            eff_exp = False
+
+    spread_req = calculate_spread_margin(
+        norm_legs,
+        underlying_spot=spot,
+        is_expiry_day=bool(eff_exp),
+        is_calendar_spread=bool(is_calendar_spread),
+    )
+
+    details: dict[str, Any] = {
+        "underlying": spread_req.underlying,
+        "underlying_spot": spread_req.underlying_spot,
+        "unhedged_margin_inr": spread_req.unhedged_margin_inr,
+        "hedged_margin_inr": spread_req.hedged_margin_inr,
+        "hedge_margin_benefit_inr": spread_req.hedge_margin_benefit_inr,
+        "expiry_additional_elm_inr": spread_req.expiry_additional_elm_inr,
+        "net_premium_flow_inr": spread_req.net_premium_flow_inr,
+        "max_defined_loss_inr": spread_req.max_defined_loss_inr,
+        "capital_efficiency_ratio": spread_req.capital_efficiency_ratio,
+        "is_defined_risk": spread_req.is_defined_risk,
+        "is_expiry_day": spread_req.is_expiry_day,
+        "is_calendar_spread_trap": spread_req.is_calendar_spread_trap,
+        "warnings": list(spread_req.warnings),
+    }
+
+    if available_cash is not None:
+        cash_val = float(available_cash)
+        req_with_buf = round(spread_req.hedged_margin_inr * (1.0 + max(0.0, float(buffer_pct))), 2)
+        details["available_cash_inr"] = round(cash_val, 2)
+        details["required_with_buffer_inr"] = req_with_buf
+        if cash_val < req_with_buf:
+            reason = (
+                f"SPREAD MARGIN SHORTFALL: Required ₹{req_with_buf:,.2f} (hedged ₹{spread_req.hedged_margin_inr:,.2f}"
+                + (
+                    f", incl. 2% Expiry ELM ₹{spread_req.expiry_additional_elm_inr:,.2f}"
+                    if spread_req.expiry_additional_elm_inr > 0
+                    else ""
+                )
+                + f") exceeds available cash ₹{cash_val:,.2f}."
+            )
+            return GateResult(gate="spread_margin", passed=False, reason=reason, details=details)
+
+    return GateResult(gate="spread_margin", passed=True, details=details)

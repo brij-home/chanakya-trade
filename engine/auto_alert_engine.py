@@ -594,6 +594,8 @@ class AutoAlertEngine:
 
         self._evaluating_symbols_lock = threading.Lock()
 
+        self._alpha_bus_consumer: Optional[Any] = None
+
         self._load()
 
         # Seed dispatched milestones and daily sector quotas from loaded state across restarts
@@ -10733,11 +10735,22 @@ class AutoAlertEngine:
 
                 _env = "[LIVE]" if getattr(alert, "is_live", True) else "[TEST]"
 
-                close_time_str = (
-                    "23:30 IST"
-                    if exch == "MCX"
-                    else ("17:00 IST" if exch == "CDS" else "15:30 IST")
+                from market.rule_schedule import (
+                    cash_continuous_close,
+                    cds_close,
+                    derivative_close,
+                    mcx_close,
                 )
+
+                _d_close = datetime.now(IST).date()
+                if exch == "MCX":
+                    close_time_str = f"{mcx_close(_d_close).strftime('%H:%M')} IST"
+                elif exch == "CDS":
+                    close_time_str = f"{cds_close(_d_close).strftime('%H:%M')} IST"
+                elif exch in ("NFO", "BFO") or is_opt:
+                    close_time_str = f"{derivative_close(_d_close).strftime('%H:%M')} IST"
+                else:
+                    close_time_str = f"{cash_continuous_close(_d_close, cas_eligible=False).strftime('%H:%M')} IST"
 
                 msg = (
                     f"🔔 <b>{_env} SESSION CLOSE — {_sym}</b>\n"
@@ -17000,6 +17013,71 @@ class AutoAlertEngine:
             max_workers=8,
         )
 
+    def _get_alpha_bus_consumer(self) -> Any:
+        from alpha.live_bridge import AlphaEventBusConsumer
+
+        if self._alpha_bus_consumer is None:
+            consumer = AlphaEventBusConsumer()
+            consumer.attach()
+            self._alpha_bus_consumer = consumer
+        return self._alpha_bus_consumer
+
+    def scan_alpha_sleeves(
+        self,
+        *,
+        artifact: Optional[Any] = None,
+        as_of: Optional[datetime] = None,
+    ) -> list[AutoAlert]:
+        """
+        Evaluate Phase-C-promoted quantitative alpha sleeves consuming from `MarketEventBus`.
+
+        Strictly governed by per-sleeve feature flags (`ALPHA_SLEEVE_<NAME>_ENABLED=false`
+        by default) and Phase C OOS Profit Factor >= 1.35 promotion status (SHADOW-only).
+        """
+        from alpha.live_bridge import KNOWN_ALPHA_SLEEVES, is_alpha_sleeve_flag_enabled
+
+        if not any(is_alpha_sleeve_flag_enabled(s) for s in KNOWN_ALPHA_SLEEVES):
+            return []
+
+        consumer = self._get_alpha_bus_consumer()
+        candidates = consumer.evaluate_enabled_sleeves(artifact=artifact, as_of=as_of)
+        found: list[AutoAlert] = []
+        now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        for cand in candidates:
+            ltp_val = float(cand.get("ltp") or 0.0)
+            if ltp_val <= 0:
+                continue
+            alert = AutoAlert(
+                alert_id=str(cand["alert_id"]),
+                alert_type=f"ALPHA_{cand['sleeve']}",
+                stage="EARLY_WARNING",
+                symbol=str(cand["symbol"]),
+                exchange=str(cand.get("exchange", "NFO")),
+                direction="NEUTRAL",
+                headline=f"ALPHA [{cand['sleeve']}] {cand['symbol']} {cand['structure']} (SHADOW)",
+                summary=str(cand.get("rationale", "")),
+                ltp=ltp_val,
+                trigger_level=ltp_val,
+                target_level=ltp_val,
+                stop_loss=ltp_val,
+                confidence=int(round(float(cand.get("edge_score", 0.5)) * 100)),
+                created_at=now_iso,
+                is_live=True,
+                environment="SHADOW",
+                market_status="LIVE",
+                time_horizon="EXPIRY_SWING",
+                metrics={
+                    "sleeve": cand["sleeve"],
+                    "structure": cand["structure"],
+                    "vehicle": cand["vehicle"],
+                    "edge_score": cand["edge_score"],
+                    "execution_mode_scope": cand.get("execution_mode_scope", "SHADOW_ONLY"),
+                },
+            )
+            if self.record_alert(alert):
+                found.append(alert)
+        return found
+
     @discovery_desk("CASH")
     def scan_pairs_arbitrage(self, quotes_map: Optional[dict[str, Any]] = None) -> list[AutoAlert]:
         """
@@ -18246,6 +18324,12 @@ class AutoAlertEngine:
                 return None
 
             radar_text = format_premarket_strike_radar(plan)
+            try:
+                from engine.ops_telemetry_brief import format_premarket_ops_appendix
+
+                radar_text = f"{radar_text}{format_premarket_ops_appendix()}"
+            except Exception as _ops_err:
+                logger.debug(f"[AutoAlertEngine] Read-only ops telemetry brief skipped: {_ops_err}")
 
             # 1. Real-time SSE push to Web / Desktop Terminal
 
@@ -21760,6 +21844,9 @@ class AutoAlertEngine:
                 )
             )
 
+        if self._should_run_detector("alpha_sleeves", 120.0):
+            tasks.append(("alpha_sleeves", self.scan_alpha_sleeves))
+
         from market.rule_schedule import is_cas_derivative_dispersion_window
 
         _pos_cadence = 120.0 if is_cas_derivative_dispersion_window(now_dt_sched) else 900.0
@@ -23373,6 +23460,21 @@ class AutoAlertEngine:
                         quotes_map=quotes_map,
                         skip_early_warning_check=bool(fast_radar),
                     )
+
+                # 5. Deterministic Phase 1B B14 Portfolio MTM & Feed Heartbeat Circuit Breaker Check
+                if os.environ.get("CHANAKYA_TESTING") != "1":
+                    try:
+                        from engine.kill_switch import get_portfolio_circuit_breaker
+                        from market.feed_watchdog import get_feed_watchdog
+
+                        pcb = get_portfolio_circuit_breaker()
+                        wd = get_feed_watchdog()
+                        if wd is not None and hasattr(wd, "seconds_since_last_tick"):
+                            ws_age = float(wd.seconds_since_last_tick() or 0.0)
+                            if ws_age > 0:
+                                pcb.evaluate_l5_infra(ws_age_seconds=ws_age)
+                    except Exception as e_cb:
+                        logger.debug(f"[AutoAlertEngine] Circuit breaker heartbeat note: {e_cb}")
 
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] In-Flight Guardian tick error: {e}")

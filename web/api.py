@@ -220,13 +220,19 @@ async def _background_cache_warmer():
                 await asyncio.to_thread(_warm_sync, False)
                 # Checkpoint eod_bars.db WAL if idle log exceeds 64 MB
                 try:
-                    _wal = Path("data/eod_bars.db-wal")
+                    from engine.db_pool import open_sqlite_connection
+                    from engine.eod_store import _get_db_path as _get_eod_db_path
+
+                    _eod_db = _get_eod_db_path()
+                    _wal = Path(f"{_eod_db}-wal")
                     if _wal.exists() and _wal.stat().st_size > 67_108_864:
-                        import sqlite3 as _sqlite3
 
                         def _ckpt():
-                            with _sqlite3.connect("data/eod_bars.db", timeout=5.0) as _c:
+                            _c = open_sqlite_connection(_eod_db, timeout_sec=5.0)
+                            try:
                                 _c.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                            finally:
+                                _c.close()
 
                         await asyncio.to_thread(_ckpt)
                 except Exception as e_wal:
@@ -407,6 +413,19 @@ async def lifespan(app: FastAPI):
     if os.environ.get("DEPLOY_MODE", "") not in ("", "desktop", "local", "test"):
         get_csrf_secret()
 
+    try:
+        from config.paths import assert_single_data_root
+
+        _dr_report = assert_single_data_root(raise_on_shadow=False)
+        if not _dr_report["ok"]:
+            logger.critical(
+                "[web.api] DATA_ROOT integrity warning: shadow operational DBs detected outside %s: %s",
+                _dr_report["canonical_root"],
+                [s["path"] for s in _dr_report["shadows"]],
+            )
+    except Exception as _dr_exc:
+        logger.debug(f"[web.api] DATA_ROOT check note: {_dr_exc}")
+
     init_auth_db()
     broker_restore_task = asyncio.create_task(_auto_restore_brokers())
 
@@ -505,6 +524,23 @@ async def lifespan(app: FastAPI):
     except Exception as e_bs:
         logger.warning(f"[lifespan] Failed starting indicator bootstrap: {e_bs}")
 
+    # Start MarketEventBus drainer & seed initial queue-age telemetry samples so RED health reports live queue status at boot
+    try:
+        from config.runtime_profile import is_headless_desk_mode
+        from market.event_bus import get_market_event_bus
+        from market.websocket import ws_manager
+
+        if is_headless_desk_mode():
+            logger.info(
+                "[lifespan] HEADLESS_DESK_MODE=1 active (low-memory FastAPI + browser desk)"
+            )
+        _mbus = get_market_event_bus()
+        _mbus.start()
+        _mbus.emit_queue_telemetry(force=True)
+        ws_manager.emit_queue_telemetry(force=True)
+    except Exception as e_qt:
+        logger.debug(f"[lifespan] Initial queue telemetry emission skipped: {e_qt}")
+
     yield
     if not broker_restore_task.done():
         broker_restore_task.cancel()
@@ -512,6 +548,12 @@ async def lifespan(app: FastAPI):
     maintenance_task.cancel()
     staleness_task.cancel()
     broker_health_task.cancel()
+    try:
+        from market.event_bus import get_market_event_bus
+
+        get_market_event_bus().stop()
+    except Exception as e_suppressed:
+        logger.debug(f"[web.api] MarketEventBus stop skipped: {e_suppressed}")
     try:
         from engine.recovery_worker import stop_recovery_worker
 
@@ -1673,6 +1715,42 @@ async def get_system_diagnostics():
 from concurrent.futures import ThreadPoolExecutor as _HealthHubPool
 
 _HEALTH_HUB_EXECUTOR = _HealthHubPool(max_workers=12, thread_name_prefix="health-hub")
+
+
+@app.get("/api/system/graduation", tags=["Observability", "Operations"])
+async def get_system_graduation_scorecard(
+    account_id: Optional[str] = None,
+    min_shadow_trades: int = 30,
+):
+    """Read-only Phase 6 Paper-to-Live Graduation Readiness Scorecard."""
+    from engine.graduation_gate import evaluate_live_graduation_scorecard
+
+    return evaluate_live_graduation_scorecard(
+        account_id=account_id.strip() if account_id and account_id.strip() else None,
+        min_shadow_trades=int(min_shadow_trades),
+    ).to_dict()
+
+
+@app.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
+async def get_system_telemetry_red(window_seconds: float = 900.0):
+    """Read-only RED metrics, queue-age alerts, host memory pressure, RuntimeProfile & SLOs."""
+    from config.runtime_profile import RuntimeProfile, get_memory_pressure_snapshot
+    from engine.observability import get_registry
+
+    obs = get_registry()
+    mem_snap = get_memory_pressure_snapshot()
+    rp_summary = mem_snap.get("runtime_profile")
+    if not isinstance(rp_summary, dict):
+        rp_summary = RuntimeProfile.detect(mode="LIVE").to_summary_dict(
+            process_rss_mb=mem_snap.get("process_rss_mb")
+        )
+    return {
+        "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
+        "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
+        "readiness": obs.get_readiness(),
+        "memory_pressure": mem_snap,
+        "runtime_profile": rp_summary,
+    }
 
 
 @app.get("/api/system/health-hub", tags=["Observability", "Operations"])

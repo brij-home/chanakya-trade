@@ -213,19 +213,34 @@ def query_parquet_with_duckdb(
     *,
     parquet_glob: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Optional DuckDB SQL execution helper; fails transparently if DuckDB is unavailable."""
-    try:
-        import duckdb  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise RuntimeError(
-            "duckdb is not installed; install optional duckdb or use query_tick_partitions/scan_parquet_files."
-        ) from exc
+    """Execute SQL directly over Parquet datasets via installed DuckDB (`hive_partitioning=true`)."""
+    import duckdb
 
     con = duckdb.connect(database=":memory:")
     try:
         if parquet_glob:
-            safe_glob = str(parquet_glob).replace("'", "''")
-            con.execute(f"CREATE VIEW parquet_data AS SELECT * FROM read_parquet('{safe_glob}')")
+            safe_glob = str(parquet_glob).replace("\\", "/").replace("'", "''")
+            con.execute(
+                f"CREATE VIEW parquet_data AS SELECT * FROM read_parquet('{safe_glob}', hive_partitioning=true, union_by_name=true)"
+            )
         return con.execute(sql).df()
     finally:
         con.close()
+
+
+def query_lake_bars_pit(
+    symbol: str,
+    *,
+    as_of_ts: Optional[Any] = None,
+    exchange: Optional[str] = None,
+    interval: Optional[str] = None,
+) -> pd.DataFrame:
+    """Point-in-time SQL query helper over the unified `storage.market_lake.DuckDBMarketLake`."""
+    from storage.market_lake import get_market_lake
+
+    return get_market_lake().query_bars(
+        symbol=symbol,
+        exchange=exchange,
+        interval=interval,
+        as_of_ts=as_of_ts,
+    )

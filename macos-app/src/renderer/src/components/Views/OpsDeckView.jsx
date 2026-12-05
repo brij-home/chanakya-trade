@@ -7,6 +7,7 @@ import OpsIncidentsTab from './ops/OpsIncidentsTab'
 import OpsGatewaysTab from './ops/OpsGatewaysTab'
 import OpsCapacityTab from './ops/OpsCapacityTab'
 import OpsMaintenanceTab from './ops/OpsMaintenanceTab'
+import OpsGraduationTelemetryPanel from './ops/OpsGraduationTelemetryPanel'
 import QuantRadarPanel from './QuantRadarPanel'
 
 /**
@@ -594,6 +595,7 @@ export default function OpsDeckView() {
             label: `⚡ Capacity & TBT (${tbt.active_total || 0}/15)`,
           },
           { id: 'quant_radar', testId: 'tab-quant-radar', label: '🎯 Quant Qualification & Calibration' },
+          { id: 'graduation', testId: 'tab-graduation', label: '🏁 Graduation & Telemetry' },
           { id: 'maintenance', testId: 'tab-maintenance', label: '🧹 Storage & Maintenance' },
         ].map((tab) => {
           const isActive = activeTab === tab.id
@@ -659,6 +661,8 @@ export default function OpsDeckView() {
         {activeTab === 'quant_radar' && (
           <QuantRadarPanel onOpenLiveRadar={() => setActiveView('live_radar')} />
         )}
+
+        {activeTab === 'graduation' && <OpsGraduationTelemetryPanel />}
 
         {activeTab === 'maintenance' && (
           <OpsMaintenanceTab

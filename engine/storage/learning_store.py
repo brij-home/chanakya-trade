@@ -206,10 +206,19 @@ class LearningSQLiteStore:
             if rows:
                 conn.executemany(
                     """
-                    INSERT OR REPLACE INTO pattern_outcomes (
+                    INSERT INTO pattern_outcomes (
                         alert_id, symbol, archetype, outcome, realized_rr,
                         provenance, recorded_at, payload_json, payload_z
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(alert_id) DO UPDATE SET
+                        symbol = excluded.symbol,
+                        archetype = excluded.archetype,
+                        outcome = excluded.outcome,
+                        realized_rr = excluded.realized_rr,
+                        provenance = excluded.provenance,
+                        recorded_at = excluded.recorded_at,
+                        payload_json = excluded.payload_json,
+                        payload_z = excluded.payload_z
                     """,
                     rows,
                 )
