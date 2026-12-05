@@ -142,14 +142,23 @@ def validate_algo_app_id(
     )
 
 
-def _fetch_public_ipv4(timeout: float = 3.0) -> str:
-    """Fetch public IPv4 egress address from deterministic plain-text IP endpoints."""
+def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None) -> str:
+    """Fetch public IPv4 egress address via exact order transport (split-tunnel proxy or direct)."""
     import httpx
+
+    eff_proxy = (
+        proxy_url if proxy_url is not None else os.environ.get("FYERS_ORDER_PROXY_URL", "")
+    ).strip() or None
+    client_kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+    if eff_proxy:
+        # Enforce explicit proxy routing without ambient env fallback to verify split-tunnel egress.
+        client_kwargs["proxy"] = eff_proxy
+        client_kwargs["trust_env"] = False
 
     last_err: Exception | None = None
     for url in DEFAULT_STATIC_IP_ENDPOINTS:
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            with httpx.Client(**client_kwargs) as client:
                 resp = client.get(url)
                 resp.raise_for_status()
                 cand = resp.text.strip()
@@ -165,18 +174,23 @@ def _fetch_public_ipv4(timeout: float = 3.0) -> str:
 def verify_egress_static_ip(
     configured_ip: Optional[str] = None,
     *,
+    backup_ip: Optional[str] = None,
+    proxy_url: Optional[str] = None,
     fetcher: Optional[Callable[[], str]] = None,
     timeout: float = 3.0,
     trading_mode: str = "EXECUTE",
 ) -> ComplianceCheckResult:
-    """Compare live egress public IPv4 against whitelisted FYERS_STATIC_IP.
-
-    Blocks LIVE arming on mismatch or missing configuration while explicitly
-    permitting SHADOW / DATA_ONLY / PAPER operation.
-    """
+    """Compare live egress public IPv4 (via order proxy when set) against whitelisted primary/backup Static IP."""
     expected = str(
         configured_ip if configured_ip is not None else os.environ.get("FYERS_STATIC_IP", "")
     ).strip()
+    expected_backup = str(
+        backup_ip if backup_ip is not None else os.environ.get("FYERS_BACKUP_STATIC_IP", "")
+    ).strip()
+    eff_proxy = str(
+        proxy_url if proxy_url is not None else os.environ.get("FYERS_ORDER_PROXY_URL", "")
+    ).strip()
+    transport_label = "SPLIT_TUNNEL_PROXY" if eff_proxy else "DIRECT"
     mode_u = str(trading_mode or "SIMULATE").strip().upper()
     is_live = mode_u in ("EXECUTE", "LIVE")
 
@@ -191,27 +205,45 @@ def verify_egress_static_ip(
             ),
             details={
                 "configured_ip": None,
+                "backup_ip": expected_backup or None,
                 "egress_ip": None,
+                "order_proxy_configured": bool(eff_proxy),
+                "egress_transport": transport_label,
                 "environment": "LOCAL_OR_UNCONFIGURED",
             },
         )
 
+    allowed_ips: list[str] = []
     try:
         expected_addr = ipaddress.ip_address(expected)
         if not isinstance(expected_addr, ipaddress.IPv4Address):
             raise ValueError(f"Expected IPv4 address, got {expected!r}")
+        allowed_ips.append(str(expected_addr))
+        backup_addr: Optional[ipaddress.IPv4Address] = None
+        if expected_backup:
+            b_addr = ipaddress.ip_address(expected_backup)
+            if not isinstance(b_addr, ipaddress.IPv4Address):
+                raise ValueError(f"Expected IPv4 backup address, got {expected_backup!r}")
+            backup_addr = b_addr
+            allowed_ips.append(str(backup_addr))
     except ValueError as exc:
         return ComplianceCheckResult(
             name="SEBI Whitelisted Static IP",
             passed=False,
             status="FAIL",
-            message=f"Invalid FYERS_STATIC_IP configuration '{expected}': {exc}",
-            details={"configured_ip": expected, "error": str(exc)},
+            message=f"Invalid FYERS_STATIC_IP / FYERS_BACKUP_STATIC_IP configuration: {exc}",
+            details={
+                "configured_ip": expected,
+                "backup_ip": expected_backup or None,
+                "error": str(exc),
+            },
         )
 
     try:
         live_ip = (
-            fetcher() if fetcher is not None else _fetch_public_ipv4(timeout=timeout)
+            fetcher()
+            if fetcher is not None
+            else _fetch_public_ipv4(timeout=timeout, proxy_url=eff_proxy or None)
         ).strip()
         live_addr = ipaddress.ip_address(live_ip)
         if not isinstance(live_addr, ipaddress.IPv4Address):
@@ -222,38 +254,58 @@ def verify_egress_static_ip(
             passed=not is_live,
             status="FAIL" if is_live else "WARN",
             message=(
-                f"Static IP check could not verify public IPv4 egress against {expected}: {exc}. "
-                f"LIVE arming blocked; SHADOW / DATA_ONLY permitted."
+                f"Static IP check could not verify public IPv4 egress via {transport_label} "
+                f"against {allowed_ips}: {exc}. LIVE arming blocked; SHADOW / DATA_ONLY permitted."
             ),
-            details={"configured_ip": str(expected_addr), "egress_ip": None, "error": str(exc)},
+            details={
+                "configured_ip": str(expected_addr),
+                "backup_ip": str(backup_addr) if backup_addr else None,
+                "egress_ip": None,
+                "order_proxy_configured": bool(eff_proxy),
+                "egress_transport": transport_label,
+                "error": str(exc),
+            },
         )
 
-    if str(live_addr) != str(expected_addr):
+    live_str = str(live_addr)
+    if live_str not in allowed_ips:
         return ComplianceCheckResult(
             name="SEBI Whitelisted Static IP",
             passed=not is_live,
             status="FAIL" if is_live else "WARN",
             message=(
-                f"Egress IP {live_addr} != whitelisted Static IP {expected_addr} "
-                "(running from local Windows/non-whitelisted host instead of Static IP VM). "
+                f"Egress IP {live_addr} ({transport_label}) != whitelisted Static IPs {allowed_ips}. "
                 "LIVE execution blocked; SHADOW / DATA_ONLY allowed."
             ),
             details={
                 "configured_ip": str(expected_addr),
-                "egress_ip": str(live_addr),
+                "backup_ip": str(backup_addr) if backup_addr else None,
+                "egress_ip": live_str,
+                "order_proxy_configured": bool(eff_proxy),
+                "egress_transport": transport_label,
                 "environment": "LOCAL_DEV_WORKSTATION",
             },
         )
 
+    matched_role = "PRIMARY" if live_str == str(expected_addr) else "BACKUP"
     return ComplianceCheckResult(
         name="SEBI Whitelisted Static IP",
         passed=True,
         status="PASS",
-        message=f"Verified public IPv4 egress matches whitelisted FYERS_STATIC_IP ({live_addr}).",
+        message=(
+            f"Verified public IPv4 egress ({live_addr}, {matched_role} via {transport_label}) "
+            "matches SEBI whitelisted Static IP."
+        ),
         details={
             "configured_ip": str(expected_addr),
-            "egress_ip": str(live_addr),
-            "environment": "WHITELISTED_STATIC_IP_VM",
+            "backup_ip": str(backup_addr) if backup_addr else None,
+            "egress_ip": live_str,
+            "matched_ip_role": matched_role,
+            "order_proxy_configured": bool(eff_proxy),
+            "egress_transport": transport_label,
+            "environment": "WHITELISTED_STATIC_IP_PROXY"
+            if eff_proxy
+            else "WHITELISTED_STATIC_IP_VM",
         },
     )
 

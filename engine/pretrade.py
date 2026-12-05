@@ -1665,6 +1665,36 @@ def validate_pretrade(
     if ks_gate.blocked:
         blocking.append(ks_gate.reason or "Kill switch active")
 
+    # Gate 1b: Local Laptop AC Power / Battery Watchdog Entry-Pause (protective exits permitted)
+    try:
+        from config.runtime_profile import is_new_entries_paused
+
+        paused, pause_reason, pause_actor = is_new_entries_paused()
+        held_qty_int = int(held_quantity or 0)
+        is_closing_or_sl = (
+            (side.upper() == "SELL" and held_qty_int >= quantity and quantity > 0)
+            or (side.upper() == "BUY" and held_qty_int < 0)
+            or str(order_type or "").upper().strip() in ("SL", "SL-M", "SL_LIMIT", "SL_MARKET")
+        )
+        if paused and not is_closing_or_sl:
+            p_msg = pause_reason or f"New entries paused by {pause_actor or 'SUPERVISOR'}"
+            p_gate = GateResult(
+                gate="power_entry_pause",
+                passed=False,
+                reason=p_msg,
+                details={"actor": pause_actor, "exits_allowed": True},
+            )
+            gate_results["power_entry_pause"] = p_gate
+            blocking.append(p_msg)
+        else:
+            gate_results["power_entry_pause"] = GateResult(
+                gate="power_entry_pause",
+                passed=True,
+                details={"paused": paused, "closing_or_sl_bypass": is_closing_or_sl},
+            )
+    except Exception as exc_pw:
+        logger.debug("[pretrade] Power entry-pause check skipped: %s", exc_pw)
+
     # Gate 2: Market session
     if not skip_session_check:
         session_gate = _gate_market_session(segment, symbol=symbol, ref_dt=ref_dt)

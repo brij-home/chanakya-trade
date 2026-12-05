@@ -526,9 +526,14 @@ async def lifespan(app: FastAPI):
 
     # Start MarketEventBus drainer & seed initial queue-age telemetry samples so RED health reports live queue status at boot
     try:
+        from config.runtime_profile import is_headless_desk_mode
         from market.event_bus import get_market_event_bus
         from market.websocket import ws_manager
 
+        if is_headless_desk_mode():
+            logger.info(
+                "[lifespan] HEADLESS_DESK_MODE=1 active (low-memory FastAPI + browser desk)"
+            )
         _mbus = get_market_event_bus()
         _mbus.start()
         _mbus.emit_queue_telemetry(force=True)
@@ -1728,14 +1733,17 @@ async def get_system_graduation_scorecard(
 
 @app.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
 async def get_system_telemetry_red(window_seconds: float = 900.0):
-    """Read-only RED metrics, queue-age alerts, and SLO readiness report."""
+    """Read-only RED metrics, queue-age alerts, host memory pressure, and SLO readiness report."""
+    from config.runtime_profile import get_memory_pressure_snapshot
     from engine.observability import get_registry
 
     obs = get_registry()
+    mem_snap = get_memory_pressure_snapshot()
     return {
         "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
         "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
         "readiness": obs.get_readiness(),
+        "memory_pressure": mem_snap,
     }
 
 

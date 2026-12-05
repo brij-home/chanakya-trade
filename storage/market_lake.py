@@ -189,6 +189,15 @@ class DuckDBMarketLake:
         self._seq_lock = threading.Lock()
         self._last_seq = 0
 
+    @staticmethod
+    def _open_duckdb() -> duckdb.DuckDBPyConnection:
+        """Open an in-memory DuckDB query session bounded by local laptop memory PRAGMAs."""
+        from config.runtime_profile import apply_duckdb_runtime_pragmas
+
+        con = duckdb.connect(":memory:")
+        apply_duckdb_runtime_pragmas(con)
+        return con
+
     def _next_seq(self) -> int:
         with self._seq_lock:
             seq = max(time.time_ns(), self._last_seq + 1)
@@ -465,7 +474,7 @@ class DuckDBMarketLake:
             WHERE _rn = 1
             ORDER BY ts ASC
         """
-        con = duckdb.connect(":memory:")
+        con = self._open_duckdb()
         try:
             df = con.execute(sql, params).df()
         finally:
@@ -516,7 +525,7 @@ class DuckDBMarketLake:
             WHERE _rn = 1
             ORDER BY ts ASC
         """
-        con = duckdb.connect(":memory:")
+        con = self._open_duckdb()
         try:
             return con.execute(sql, params).df()
         finally:
