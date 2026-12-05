@@ -68,15 +68,11 @@ def init_db() -> None:
 
 
 def _get_conn() -> sqlite3.Connection:
+    from engine.db_pool import configure_sqlite_connection
+
     conn = sqlite3.connect(str(_db_path()), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-    except Exception as e_suppressed:
-        logger.debug(f"[web.auth] Non-fatal exception suppressed: {e_suppressed}")
-    return conn
+    return configure_sqlite_connection(conn, timeout_sec=30.0)
 
 
 def user_count() -> int:

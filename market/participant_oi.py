@@ -278,8 +278,9 @@ def fetch_and_cache_participant_oi() -> ParticipantOISummary:
                     summary.provenance = "LIVE_NSE"
                     with _CACHE_LOCK:
                         try:
-                            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                                json.dump(summary.to_dict(), f, indent=2)
+                            from engine.storage.atomic_json import atomic_write_json
+
+                            atomic_write_json(CACHE_FILE, summary.to_dict(), indent=2, fsync=False)
                         except Exception as write_err:
                             logger.warning("Could not persist participant OI cache: %s", write_err)
                     return summary

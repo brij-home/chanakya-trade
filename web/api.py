@@ -2149,6 +2149,99 @@ async def get_system_deployment_qualification():
     return JSONResponse(snap)
 
 
+@app.get("/api/system/shadow-attribution", tags=["Observability", "Operations"])
+async def get_system_shadow_attribution():
+    """Return closed-loop shadow outcome attribution by veto gate and 6-state directional regime."""
+    from datetime import datetime
+    from config.constants import IST_ZONE
+    from engine.shadow_evaluator import shadow_candidate_evaluator
+
+    def _compute():
+        report = shadow_candidate_evaluator.get_shadow_regime_attribution()
+        ablation = shadow_candidate_evaluator.get_suppressor_ablation_summary()
+        return {
+            "status": "AVAILABLE",
+            "as_of": datetime.now(IST_ZONE).isoformat(),
+            **report,
+            "suppressor_ablation": ablation,
+        }
+
+    return JSONResponse(await asyncio.to_thread(_compute))
+
+
+@app.get("/api/system/regime", tags=["Observability", "Operations"])
+async def get_system_regime():
+    """Return live 3-state & 6-state directional market regime posteriors and adaptive sizing policy."""
+    from datetime import datetime
+    from config.constants import IST_ZONE
+    from analysis.regime_governor import classify_market_regime
+
+    def _compute():
+        nifty_spot = None
+        nifty_chg_pct = None
+        try:
+            from market.quotes import get_quote
+
+            q_map = get_quote("NSE:NIFTY50-INDEX")
+            q_obj = None
+            if isinstance(q_map, dict):
+                q_obj = q_map.get("NSE:NIFTY50-INDEX")
+                if q_obj is None and "change_pct" not in q_map and q_map:
+                    q_obj = next(iter(q_map.values()), None)
+                elif q_obj is None:
+                    q_obj = q_map
+            if q_obj is not None:
+                raw_chg = (
+                    q_obj.get("change_pct")
+                    if isinstance(q_obj, dict)
+                    else getattr(q_obj, "change_pct", None)
+                )
+                raw_spot = (
+                    q_obj.get("last_price")
+                    if isinstance(q_obj, dict)
+                    else getattr(q_obj, "last_price", None)
+                )
+                if raw_chg is not None:
+                    nifty_chg_pct = float(raw_chg)
+                if raw_spot is not None and float(raw_spot) > 0:
+                    nifty_spot = float(raw_spot)
+        except Exception:
+            nifty_chg_pct = None
+
+        adx_14 = chop_14 = ema_slope_atr = rsi_14 = obi_cvd_div = None
+        try:
+            from engine.market_matrix import get_market_matrix
+            from engine.feature_bus import compute_shared_features
+
+            df_5m = get_market_matrix().get_candles_df("NIFTY", timeframe="5m", limit=40)
+            if df_5m is not None and len(df_5m) >= 20:
+                feats = compute_shared_features("NIFTY", df_5m, timeframe="5m")
+                if isinstance(feats, dict) and feats.get("status") == "AVAILABLE":
+                    adx_14 = feats.get("adx_14")
+                    chop_14 = feats.get("chop_14")
+                    ema_slope_atr = feats.get("ema20_slope_atr")
+                    rsi_14 = feats.get("rsi_14")
+                    obi_cvd_div = feats.get("obi_cvd_divergence")
+        except Exception as exc_fb:
+            logger.debug("[API] NIFTY 5m regime feature hydration skipped: %s", exc_fb)
+
+        cls_res = classify_market_regime(
+            nifty_spot=nifty_spot,
+            nifty_chg_pct=nifty_chg_pct,
+            adx_14=adx_14,
+            chop_14=chop_14,
+            ema_slope_atr=ema_slope_atr,
+            rsi_14=rsi_14,
+            obi_cvd_divergence=obi_cvd_div,
+        )
+        payload = cls_res.to_dict()
+        payload["status"] = getattr(cls_res, "data_status", "UNAVAILABLE")
+        payload["as_of"] = datetime.now(IST_ZONE).isoformat()
+        return payload
+
+    return JSONResponse(await asyncio.to_thread(_compute))
+
+
 @app.post("/api/system/reload", tags=["Observability", "Operations"])
 async def reload_system_service():
     """

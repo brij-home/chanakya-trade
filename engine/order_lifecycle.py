@@ -3060,6 +3060,7 @@ def modify_order_intent(
     new_trigger_price: Optional[float] = None,
     new_quantity: Optional[int] = None,
     actor: str = "SYSTEM",
+    ref_dt: Optional[datetime] = None,
 ) -> OrderIntent:
     """
     Modifies an active in-flight or resting order intent and synchronizes with broker.
@@ -3102,6 +3103,23 @@ def modify_order_intent(
             f"Cross-mode order modification prohibited (order mode={mode_str}, active={active_mode})."
         )
     correlation_id = new_correlation_id("order_modify")
+    exch_upper = str(d.get("exchange") or "").upper().strip()
+    mod_segment = d.get("segment") or (
+        "FUT" if exch_upper in ("NFO", "BFO", "MCX", "CDS") else "EQ"
+    )
+    from engine.pretrade import _gate_cas_window_transition
+
+    cas_mod_gate = _gate_cas_window_transition(
+        symbol=d["symbol"],
+        segment=mod_segment,
+        order_type=d.get("order_type", "LIMIT"),
+        ref_dt=ref_dt,
+        is_modification=True,
+    )
+    if cas_mod_gate.blocked:
+        raise ValueError(
+            cas_mod_gate.reason or "Order modification blocked during SEBI Phase 2 CAS transition."
+        )
 
     # In SIMULATE / PAPER mode
     if mode_str == "SIMULATE":
@@ -3201,9 +3219,12 @@ def modify_order_intent(
             quantity=mod_q,
             price=mod_px,
             order_type=d.get("order_type", "LIMIT"),
+            segment=mod_segment,
             product=d.get("product", "MIS"),
             mode="EXECUTE",
             exchange=d.get("exchange"),
+            ref_dt=ref_dt,
+            is_modification=True,
         )
         if hasattr(pre_res, "passed") and not pre_res.passed:
             raise ValueError(

@@ -17,30 +17,30 @@ cached lookups for high-density terminal UIs and auto-alert engines.
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import market.quotes as market_quotes
 from brokers.base import Quote
 
+from config.constants import IST_ZONE as IST
+from market.single_flight_cache import SingleFlightCache
+
 logger = logging.getLogger("analysis.relative_strength")
-IST = ZoneInfo("Asia/Kolkata")
 
-_CACHE_LOCK = None
-_RSRW_CACHE: dict[str, Any] = {}
-_CACHE_TTL_SECONDS = 15.0
+_RSRW_SINGLE_FLIGHT: SingleFlightCache["RSRWReport"] = SingleFlightCache(
+    soft_ttl=15.0,
+    hard_ttl=45.0,
+    max_size=32,
+    name="rsrw_reports",
+)
+try:
+    from engine.memory_guard import register_trim_callback
 
-
-def _get_lock():
-    global _CACHE_LOCK
-    if _CACHE_LOCK is None:
-        import threading
-
-        _CACHE_LOCK = threading.Lock()
-    return _CACHE_LOCK
+    register_trim_callback(_RSRW_SINGLE_FLIGHT.invalidate)
+except Exception as _mg_err:
+    logger.debug(f"[analysis.relative_strength] memory_guard trim hook unavailable: {_mg_err}")
 
 
 @dataclass
@@ -101,14 +101,44 @@ def compute_intraday_rs_rw(
     Returns an institutional RSRWReport separating top institutional accumulation leaders
     from distribution laggards.
     """
-    now = time.time()
     cache_key = f"rs_rw_{benchmark_symbol}_{top_n}_{len(universe or [])}"
 
-    if not bypass_cache and quotes_map is None:
-        with _get_lock():
-            cached = _RSRW_CACHE.get(cache_key)
-            if cached and (now - cached.get("timestamp", 0.0)) < _CACHE_TTL_SECONDS:
-                return cached["report"]
+    if quotes_map is None:
+        return _RSRW_SINGLE_FLIGHT.get_or_fetch_sync(
+            cache_key,
+            lambda: (
+                compute_intraday_rs_rw(
+                    universe=universe,
+                    benchmark_symbol=benchmark_symbol,
+                    top_n=top_n,
+                    bypass_cache=True,
+                    quotes_map=quotes_map or {},
+                )
+                if False
+                else _compute_rs_rw_uncached(
+                    universe=universe,
+                    benchmark_symbol=benchmark_symbol,
+                    top_n=top_n,
+                    quotes_map=None,
+                )
+            ),
+            force_refresh=bypass_cache,
+        )
+    return _compute_rs_rw_uncached(
+        universe=universe,
+        benchmark_symbol=benchmark_symbol,
+        top_n=top_n,
+        quotes_map=quotes_map,
+    )
+
+
+def _compute_rs_rw_uncached(
+    *,
+    universe: Optional[list[str]] = None,
+    benchmark_symbol: str = "NSE:NIFTY50-INDEX",
+    top_n: int = 15,
+    quotes_map: Optional[dict[str, Quote]] = None,
+) -> RSRWReport:
 
     # 1. Resolve Universe Symbols
     if universe:
@@ -294,10 +324,4 @@ def compute_intraday_rs_rw(
         total_scanned=len(items),
         generated_at=datetime.now(IST).isoformat(),
     )
-
-    # Cache report
-    if quotes_map is None:
-        with _get_lock():
-            _RSRW_CACHE[cache_key] = {"report": report, "timestamp": now}
-
     return report

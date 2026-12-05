@@ -372,17 +372,13 @@ class TestAnalyseByRegime:
         assert len(regime_result.regime_labels) > 0
 
     def test_prices_none_fetches_from_yfinance(self):
-        """When prices=None, yfinance should be called (mocked here)."""
+        """When prices=None, yfinance provider should be called (mocked here)."""
         trades = [_make_trade("2023-06-15", 2.0)]
         result = _make_backtest_result(trades)
         prices = _build_prices_with_regimes()
+        hist_df = pd.DataFrame({"Close": prices.values}, index=prices.index)
 
-        with patch("engine.backtest_regime.yf") as mock_yf:
-            mock_ticker = mock_yf.Ticker.return_value
-            mock_ticker.history.return_value = pd.DataFrame(
-                {"Close": prices.values},
-                index=prices.index,
-            )
+        with patch("market.yfinance_provider.yf_get_ohlcv", return_value=hist_df):
             regime_result = analyse_by_regime(result, prices=None)
         assert isinstance(regime_result, BacktestRegimeResult)
 

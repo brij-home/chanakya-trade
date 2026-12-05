@@ -76,9 +76,12 @@ class IncubatedCandidate:
 
 def _get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
     path = db_path or _DEFAULT_DB_PATH
+    from engine.db_pool import configure_sqlite_connection
+
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    configure_sqlite_connection(conn, timeout_sec=15.0)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS incubation_pipeline (

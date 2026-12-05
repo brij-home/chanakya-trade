@@ -23,7 +23,6 @@ Implements the Two Pillars of Institutional Equity Excellence:
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import time
 from collections import OrderedDict
@@ -31,7 +30,6 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, time as dtime
 from typing import Any, Optional
 
-import numpy as np
 import pandas as pd
 
 from config.constants import IST_ZONE as IST
@@ -115,94 +113,20 @@ _EQUITY_REGIME_CACHE_TTL = 15.0  # 15s refresh interval
 def compute_equity_choppiness_index(df: pd.DataFrame, period: int = 14) -> Optional[float]:
     """
     Computes Dreiss Choppiness Index (CHOP) for single-stock equities.
-    CHOP >= 61.8: Severe consolidation chop. Breakouts have extreme failure rate.
-    CHOP <= 38.2: Trending expansion. High follow-through.
+    Delegates to `engine.index_adaptive_regime.compute_choppiness_index` SSOT.
     """
     if df is None or len(df) < period + 1:
         return None
-    try:
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
+    from engine.index_adaptive_regime import compute_choppiness_index
 
-        highs = df[col_h].astype(float).values
-        lows = df[col_l].astype(float).values
-        closes = df[col_c].astype(float).values
-
-        tr = []
-        for i in range(1, len(df)):
-            tr.append(
-                max(
-                    float(highs[i] - lows[i]),
-                    abs(float(highs[i] - closes[i - 1])),
-                    abs(float(lows[i] - closes[i - 1])),
-                )
-            )
-
-        if len(tr) < period:
-            return None
-
-        tr_sum = sum(tr[-period:])
-        max_high = max(highs[-period:])
-        min_low = min(lows[-period:])
-        hl_range = max_high - min_low
-
-        if hl_range <= 0.0:
-            return 100.0  # Stagnant flat bars = infinite chop
-
-        ratio = tr_sum / hl_range
-        if ratio <= 0.0:
-            return 0.0
-
-        chop = 100.0 * (math.log10(ratio) / math.log10(period))
-        return round(max(0.0, min(100.0, chop)), 2)
-    except Exception as exc:
-        logger.debug("[EquityAdaptiveRegime] Choppiness calculation failed for %s", exc)
-        return None
+    return compute_choppiness_index(df, period=period)
 
 
 def compute_equity_adx(df: pd.DataFrame, period: int = 14) -> Optional[float]:
-    """Computes standard 14-period Wilder's Average Directional Index (ADX)."""
-    if df is None or len(df) < period + 2:
-        return None
-    try:
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
+    """Computes standard Wilder's ADX via `engine.index_adaptive_regime.compute_adx` SSOT."""
+    from engine.index_adaptive_regime import compute_adx
 
-        h = df[col_h].astype(float)
-        l = df[col_l].astype(float)
-        c = df[col_c].astype(float)
-
-        up_move = h - h.shift(1)
-        down_move = l.shift(1) - l
-
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-        prev_c = c.shift(1)
-        tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-
-        atr = tr.ewm(alpha=1.0 / period, min_periods=period).mean()
-        atr_clean = atr.replace(0, np.nan)
-        plus_di = 100.0 * (
-            pd.Series(plus_dm, index=df.index).ewm(alpha=1.0 / period, min_periods=period).mean()
-            / atr_clean
-        )
-        minus_di = 100.0 * (
-            pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, min_periods=period).mean()
-            / atr_clean
-        )
-
-        di_sum = (plus_di + minus_di + 1e-9).replace(0, np.nan)
-        dx = (abs(plus_di - minus_di) / di_sum) * 100.0
-        adx = dx.ewm(alpha=1.0 / period, min_periods=period).mean()
-
-        val = float(adx.iloc[-1])
-        return round(val, 2) if not np.isnan(val) and val >= 0 else None
-    except Exception as exc:
-        logger.debug("[EquityAdaptiveRegime] ADX calculation failed: %s", exc)
-        return None
+    return compute_adx(df, period=period)
 
 
 def detect_equity_squeeze_state(df: pd.DataFrame) -> str:

@@ -88,15 +88,23 @@ def get_nse_client() -> httpx.Client:
                 )
                 _NSE_LAST_INIT = 0.0
 
-    # Refresh homepage cookies if older than TTL (with 30s backoff on failure)
+    # Refresh homepage cookies if older than TTL (with 60s backoff on 403/failure)
     if now - _NSE_LAST_INIT > _NSE_COOKIE_TTL:
         with _CLIENT_LOCK:
             if now - _NSE_LAST_INIT > _NSE_COOKIE_TTL and _NSE_CLIENT and not _NSE_CLIENT.is_closed:
                 try:
-                    _NSE_CLIENT.get("https://www.nseindia.com", timeout=5.0)
-                    _NSE_LAST_INIT = now
+                    resp_warm = _NSE_CLIENT.get("https://www.nseindia.com", timeout=5.0)
+                    if resp_warm.status_code == 200 and len(_NSE_CLIENT.cookies) > 0:
+                        _NSE_LAST_INIT = now
+                    else:
+                        _NSE_LAST_INIT = now - (_NSE_COOKIE_TTL - 60.0)
+                        logger.debug(
+                            "NSE cookie warm-up deferred (status=%s, cookies=%d)",
+                            resp_warm.status_code,
+                            len(_NSE_CLIENT.cookies),
+                        )
                 except Exception as exc:
-                    _NSE_LAST_INIT = now - (_NSE_COOKIE_TTL - 30.0)
+                    _NSE_LAST_INIT = now - (_NSE_COOKIE_TTL - 60.0)
                     logger.debug("NSE cookie warm-up note: %s", exc)
 
     return _NSE_CLIENT

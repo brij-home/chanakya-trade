@@ -95,9 +95,11 @@ class EpisodicTradeMemoryStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
+        from engine.db_pool import configure_sqlite_connection
+
         conn = sqlite3.connect(str(self._db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        return configure_sqlite_connection(conn, timeout_sec=10.0)
 
     def _init_db(self) -> None:
         conn = self._connect()

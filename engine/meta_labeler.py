@@ -25,7 +25,7 @@ import json
 import logging
 import math
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -282,8 +282,8 @@ def _fit_gbdt_isotonic_bundle(
         conformal_q_by_regime["GLOBAL"] = round(
             float(np.clip(np.quantile(nonconf, 0.80), 0.04, 0.35)), 4
         )
-        cal_regs = [str(r or "GLOBAL").upper() for r in regimes_tr[fit_end:]]
-        for reg_name in ("TREND", "CHOP", "BALANCED"):
+        cal_regs = [normalize_conformal_regime_bucket(r) for r in regimes_tr[fit_end:]]
+        for reg_name in ("TREND", "CHOP", "BALANCED", "VOLATILE"):
             idx_r = [k for k, rv in enumerate(cal_regs) if rv == reg_name]
             if len(idx_r) >= 10:
                 q_r = float(np.quantile(nonconf[idx_r], 0.80))
@@ -299,10 +299,143 @@ def _fit_gbdt_isotonic_bundle(
     }
 
 
+def normalize_conformal_regime_bucket(regime: Optional[str]) -> str:
+    """Map regime_governor discrete/6-state labels onto canonical conformal quantile buckets."""
+    raw = str(regime or "GLOBAL").upper().strip()
+    if raw in (
+        "TREND",
+        "TREND_EXPANSION",
+        "BULL_TREND",
+        "BEAR_TREND",
+        "INSTITUTIONAL_ACCUMULATION",
+        "INSTITUTIONAL_DISTRIBUTION",
+    ):
+        return "TREND"
+    if raw in ("CHOP", "BALANCED_CHOP", "CHOP_MEAN_REV", "SIDEWAYS"):
+        return "CHOP"
+    if raw in (
+        "VOLATILE",
+        "VOLATILITY_EXPANSION_EXPIRY",
+        "VOL_SHOCK_EXPIRY",
+        "MACRO_SHOCK",
+        "BULL_REVERSAL",
+        "BEAR_REVERSAL",
+    ):
+        return "VOLATILE"
+    if raw in ("BALANCED", "NORMAL"):
+        return "BALANCED"
+    return "GLOBAL"
+
+
+def _default_aci_state_path() -> Path:
+    return app_data_path("calibration", "aci_state.json")
+
+
+@dataclass
+class AdaptiveConformalState:
+    """Online Adaptive Conformal Inference (ACI) state for non-stationary coverage tracking."""
+
+    target_alpha: float = 0.20
+    alpha_by_regime: dict[str, float] = field(default_factory=lambda: {"GLOBAL": 0.20})
+    updates_by_regime: dict[str, int] = field(default_factory=dict)
+    gamma: float = 0.05
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "AdaptiveConformalState":
+        return cls(
+            target_alpha=float(raw.get("target_alpha", 0.20) or 0.20),
+            alpha_by_regime={
+                str(k): float(v)
+                for k, v in (raw.get("alpha_by_regime") or {"GLOBAL": 0.20}).items()
+            },
+            updates_by_regime={
+                str(k): int(v) for k, v in (raw.get("updates_by_regime") or {}).items()
+            },
+            gamma=float(raw.get("gamma", 0.05) or 0.05),
+            updated_at=str(raw.get("updated_at") or ""),
+        )
+
+
+def load_aci_state(path: Optional[Path] = None) -> AdaptiveConformalState:
+    target = path or _default_aci_state_path()
+    if not target.exists():
+        return AdaptiveConformalState()
+    try:
+        return AdaptiveConformalState.from_dict(json.loads(target.read_text(encoding="utf-8")))
+    except Exception:
+        return AdaptiveConformalState()
+
+
+def save_aci_state(state: AdaptiveConformalState, path: Optional[Path] = None) -> Path:
+    from engine.storage.atomic_json import atomic_write_json
+
+    target = path or _default_aci_state_path()
+    return atomic_write_json(target, state.to_dict(), indent=2)
+
+
+def update_aci_coverage(
+    was_covered: bool,
+    *,
+    regime: str = "GLOBAL",
+    path: Optional[Path] = None,
+    gamma: float = 0.05,
+    target_alpha: float = 0.20,
+) -> AdaptiveConformalState:
+    """Update online ACI miscoverage level: alpha_{t+1} = clip(alpha_t + gamma * (alpha - err_t))."""
+    state = load_aci_state(path)
+    bucket = normalize_conformal_regime_bucket(regime)
+    err_t = 0.0 if was_covered else 1.0
+    for key in {bucket, "GLOBAL"}:
+        cur_a = float(state.alpha_by_regime.get(key, target_alpha))
+        next_a = max(0.04, min(0.45, cur_a + gamma * (target_alpha - err_t)))
+        state.alpha_by_regime[key] = round(next_a, 5)
+        state.updates_by_regime[key] = int(state.updates_by_regime.get(key, 0)) + 1
+    state.updated_at = datetime.now(IST).isoformat()
+    save_aci_state(state, path)
+    return state
+
+
+def _compute_aci_volatility_multiplier(
+    features: dict[str, Any],
+    *,
+    regime: str = "GLOBAL",
+    aci_state: Optional[AdaptiveConformalState] = None,
+) -> float:
+    """Combine online ACI coverage adaptation with instant live-volatility scaling."""
+    st = aci_state if aci_state is not None else load_aci_state()
+    bucket = normalize_conformal_regime_bucket(regime)
+    cur_alpha = float(
+        st.alpha_by_regime.get(bucket, st.alpha_by_regime.get("GLOBAL", st.target_alpha))
+    )
+    aci_ratio = st.target_alpha / max(0.04, cur_alpha)
+
+    vol_ratio = 1.0
+    for vk in ("rv_20", "vix", "india_vix", "iv_atm"):
+        raw_v = features.get(vk)
+        if raw_v is not None and not isinstance(raw_v, bool):
+            try:
+                v_f = float(raw_v)
+                if math.isfinite(v_f) and v_f > 0:
+                    # Only scale UP above baseline (16%) on vol spikes to prevent premature shrinking
+                    vol_ratio = max(1.0, min(1.85, (v_f / 16.0) ** 0.5))
+                    break
+            except (TypeError, ValueError) as exc_v:
+                logger.debug("[MetaLabeler] Non-numeric volatility skipped: %s", exc_v)
+    return round(max(0.75, min(2.0, aci_ratio * vol_ratio)), 4)
+
+
 def _score_gbdt_isotonic_bundle(
-    bundle: dict[str, Any], ext_vec: np.ndarray, *, regime: str = "GLOBAL"
+    bundle: dict[str, Any],
+    ext_vec: np.ndarray,
+    *,
+    regime: str = "GLOBAL",
+    aci_multiplier: float = 1.0,
 ) -> tuple[float, float, float]:
-    """Return (calibrated_prob, p_lower, p_upper) using pure-JSON GBDT + Isotonic + Split Conformal."""
+    """Return (calibrated_prob, p_lower, p_upper) using pure-JSON GBDT + Isotonic + Volatility-ACI."""
     means = np.array(bundle.get("means_ext") or [0.0] * len(ext_vec), dtype=float)
     if len(means) != len(ext_vec):
         means = np.zeros(len(ext_vec), dtype=float)
@@ -314,9 +447,12 @@ def _score_gbdt_isotonic_bundle(
     p1_cal = float(np.interp(p1_raw, iso_x, iso_y))
     prob = float(np.clip(0.7 * p1_cal + 0.3 * p2_raw, 0.02, 0.98))
     q_map = bundle.get("conformal_q_by_regime") or {}
-    q_reg = float(q_map.get(str(regime or "GLOBAL").upper(), q_map.get("GLOBAL", 0.14)))
+    reg_bucket = normalize_conformal_regime_bucket(regime)
+    q_reg = float(
+        q_map.get(reg_bucket, q_map.get(str(regime or "GLOBAL").upper(), q_map.get("GLOBAL", 0.14)))
+    ) * float(aci_multiplier)
     epistemic = abs(p1_cal - p2_raw)
-    half_band = float(np.clip(max(q_reg, epistemic * 0.75), 0.03, 0.35))
+    half_band = float(np.clip(max(q_reg, epistemic * 0.75), 0.03, 0.40))
     p_lo = float(np.clip(prob - half_band, 0.01, prob))
     p_hi = float(np.clip(prob + half_band, prob, 0.99))
     return round(prob, 4), round(p_lo, 4), round(p_hi, 4)
@@ -655,10 +791,10 @@ def train_purged_meta_model(
 
 
 def save_meta_model(model: PurgedMetaModel, path: Optional[Path] = None) -> Path:
+    from engine.storage.atomic_json import atomic_write_json
+
     target = path or _default_meta_model_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(model.to_dict(), indent=2), encoding="utf-8")
-    return target
+    return atomic_write_json(target, model.to_dict(), indent=2)
 
 
 def load_meta_model(path: Optional[Path] = None) -> Optional[PurgedMetaModel]:
@@ -738,6 +874,8 @@ def score_meta_label_and_kelly(
         return arr[:n_v]
 
     gb_bundle = getattr(active_model, "gbdt_bundle", None)
+    reg_u = str(features.get("regime") or "GLOBAL").upper()
+    aci_mult = _compute_aci_volatility_multiplier(features, regime=reg_u)
     if (
         getattr(active_model, "model_family", "l2_logistic") == "gbdt_isotonic_conformal"
         and isinstance(gb_bundle, dict)
@@ -745,8 +883,9 @@ def score_meta_label_and_kelly(
         and "gb2" in gb_bundle
     ):
         ext_vec = extract_extended_meta_feature_vector(features)
-        reg_u = str(features.get("regime") or "GLOBAL").upper()
-        prob, p_lo, p_hi = _score_gbdt_isotonic_bundle(gb_bundle, ext_vec, regime=reg_u)
+        prob, p_lo, p_hi = _score_gbdt_isotonic_bundle(
+            gb_bundle, ext_vec, regime=reg_u, aci_multiplier=aci_mult
+        )
         conf_unc = round(p_hi - p_lo, 4)
         prob_for_kelly = float(0.65 * prob + 0.35 * p_lo)
     else:
@@ -757,7 +896,7 @@ def score_meta_label_and_kelly(
         x_norm = (imp - means) / np.where(stds > 1e-6, stds, 1.0)
         raw_prob = float(_sigmoid(float(x_norm @ weights + active_model.bias)))
         prob = round(float(np.clip(raw_prob, 0.02, 0.98)), 4)
-        conf_q = float(getattr(active_model, "conformal_q_global", 0.14) or 0.14)
+        conf_q = float(getattr(active_model, "conformal_q_global", 0.14) or 0.14) * aci_mult
         p_lo = round(float(np.clip(prob - conf_q, 0.01, prob)), 4)
         p_hi = round(float(np.clip(prob + conf_q, prob, 0.99)), 4)
         conf_unc = round(p_hi - p_lo, 4)

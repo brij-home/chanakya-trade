@@ -535,7 +535,10 @@ def record_iv_observation(
         if overwrite_existing
         else "ON CONFLICT(symbol, session_date) DO NOTHING"
     )
-    with closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
+    from engine.db_pool import configure_sqlite_connection
+
+    with closing(sqlite3.connect(str(db_path), timeout=15.0)) as conn:
+        configure_sqlite_connection(conn, timeout_sec=15.0)
         with conn:
             conn.execute(
                 """
@@ -605,7 +608,10 @@ def load_historical_30d_ivs(symbol: str, limit: int = 252) -> list[float]:
     db_path = _get_iv_db_path()
     if not sym or not db_path.exists():
         return []
-    with closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
+    from engine.db_pool import configure_sqlite_connection
+
+    with closing(sqlite3.connect(str(db_path), timeout=15.0)) as conn:
+        configure_sqlite_connection(conn, timeout_sec=15.0)
         rows = conn.execute(
             """
             SELECT atm_iv_30d FROM (

@@ -24,7 +24,6 @@ import logging
 import os
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -34,10 +33,61 @@ from engine.alert_expiry import classify_expiry_type
 from engine.daily_levels import calculate_initial_balance
 from market.instruments import format_strike
 
-logger = logging.getLogger("chanakya.detectors.initial_balance")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import FNO_INDEX_ROOTS, IST_ZONE as IST
 
-_INDEX_SYMBOLS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"})
+logger = logging.getLogger("chanakya.detectors.initial_balance")
+
+_INDEX_SYMBOLS = FNO_INDEX_ROOTS
+
+
+def _resolve_extended_ib_targets(
+    spot: float,
+    ib_data: Any,
+    *,
+    is_bull: bool,
+    target_1: float,
+    target_2: float,
+    risk_pts: float = 0.0,
+    min_rr: float = 1.35,
+) -> Optional[tuple[float, float]]:
+    """Advance IB extension targets monotonically ahead of *spot* (meeting min_rr when risk_pts > 0), or return None if over-extended."""
+
+    def _meets_rr(cand_t1: float) -> bool:
+        if (is_bull and cand_t1 <= spot) or ((not is_bull) and cand_t1 >= spot):
+            return False
+        if risk_pts <= 0:
+            return True
+        reward = (cand_t1 - spot) if is_bull else (spot - cand_t1)
+        return (reward / risk_pts) >= min_rr
+
+    if _meets_rr(target_1):
+        return target_1, target_2
+
+    ib_range = float(getattr(ib_data, "ib_range_pts", 0.0) or 0.0)
+    is_trend = getattr(ib_data, "day_archetype", "") == "TREND_DAY"
+    if ib_range <= 0.0:
+        return None
+
+    anchor = float(ib_data.ib_high if is_bull else ib_data.ib_low)
+    sign = 1.0 if is_bull else -1.0
+    max_mult = 2.00 if is_trend else 1.00
+    for mult in (1.00, 1.50, 2.00):
+        if mult > max_mult:
+            break
+        cand_t1 = round(anchor + sign * mult * ib_range, 2)
+        if _meets_rr(cand_t1):
+            cand_t2 = round(anchor + sign * (mult + 0.50) * ib_range, 2)
+            return cand_t1, cand_t2
+
+    # If spot is ahead of target_1 (still monotonic) or IB extensions sit inside < min_rr of IB midpoint SL,
+    # project structural R-multiple targets only if price has not already cleared max extension.
+    max_cap_px = round(anchor + sign * max_mult * ib_range, 2)
+    already_past_max = (is_bull and spot >= max_cap_px) or ((not is_bull) and spot <= max_cap_px)
+    if already_past_max or risk_pts <= 0:
+        return None
+    proj_t1 = round(spot + sign * max(ib_range * 0.50, risk_pts * 1.50), 2)
+    proj_t2 = round(spot + sign * max(ib_range * 1.00, risk_pts * 2.50), 2)
+    return proj_t1, proj_t2
 
 
 def detect_initial_balance_setups(
@@ -227,7 +277,21 @@ def detect_initial_balance_setups(
                     risk_pts = max(1.0, invalidation_sl - spot)
                     target_1 = round(ib_data.ib_low - (0.50 * ib_data.ib_range_pts), 2)
                     target_2 = round(ib_data.ib_low - (1.00 * ib_data.ib_range_pts), 2)
-                    reward_pts = max(1.0, spot - target_1)
+                    adv_bear = _resolve_extended_ib_targets(
+                        spot,
+                        ib_data,
+                        is_bull=False,
+                        target_1=target_1,
+                        target_2=target_2,
+                        risk_pts=risk_pts,
+                    )
+                    if adv_bear is None:
+                        logger.debug(
+                            f"[InitialBalance] {clean_sym} bearish IB breakdown already extended past targets ({spot:.2f} <= {target_1:.2f}); skipping."
+                        )
+                        return []
+                    target_1, target_2 = adv_bear
+                    reward_pts = spot - target_1
                     rr_ratio = round(reward_pts / risk_pts, 2)
                     no_chase = round(spot - (risk_pts * 0.35), 2)
                     headline = f"⚡ INITIAL BALANCE BREAKDOWN PRESSURE: {clean_sym} Pressing IB Low (₹{ib_data.ib_low:,.1f}) Below VWAP"
@@ -288,7 +352,21 @@ def detect_initial_balance_setups(
             risk_pts = max(1.0, spot - invalidation_sl)
             target_1 = ib_data.extension_target_1
             target_2 = ib_data.extension_target_2
-            reward_pts = max(1.0, target_1 - spot)
+            adv_bull = _resolve_extended_ib_targets(
+                spot,
+                ib_data,
+                is_bull=True,
+                target_1=target_1,
+                target_2=target_2,
+                risk_pts=risk_pts,
+            )
+            if adv_bull is None:
+                logger.debug(
+                    f"[InitialBalance] {clean_sym} IBH_EXPANSION already beyond targets ({spot:.2f} >= {target_1:.2f}); skipping inverted breakout."
+                )
+                return []
+            target_1, target_2 = adv_bull
+            reward_pts = target_1 - spot
             rr_ratio = round(reward_pts / risk_pts, 2)
             max_chase_pts = (
                 max(1.0, spot * (calib.max_chase_pct / 100.0))
@@ -315,7 +393,21 @@ def detect_initial_balance_setups(
             risk_pts = max(1.0, invalidation_sl - spot)
             target_1 = ib_data.extension_target_1
             target_2 = ib_data.extension_target_2
-            reward_pts = max(1.0, spot - target_1)
+            adv_bear = _resolve_extended_ib_targets(
+                spot,
+                ib_data,
+                is_bull=False,
+                target_1=target_1,
+                target_2=target_2,
+                risk_pts=risk_pts,
+            )
+            if adv_bear is None:
+                logger.debug(
+                    f"[InitialBalance] {clean_sym} IBL_EXPANSION already beyond targets ({spot:.2f} <= {target_1:.2f}); skipping inverted breakout."
+                )
+                return []
+            target_1, target_2 = adv_bear
+            reward_pts = spot - target_1
             rr_ratio = round(reward_pts / risk_pts, 2)
             max_chase_pts = (
                 max(1.0, spot * (calib.max_chase_pct / 100.0))
@@ -361,10 +453,10 @@ def detect_initial_balance_setups(
 
             opt_lot = get_lot_size(clean_sym)
             if opt_prem > 0:
-                opt_sl = round(opt_prem * 0.70, 2)
-                opt_t1 = round(opt_prem * 1.40, 2)
+                opt_sl = round(opt_prem * 0.72, 2)
+                opt_t1 = round(opt_prem * 1.48, 2)
     else:
-        # Fallback parity when broker options chain is unauthenticated / offline
+        # Honest empty/unavailable chain: emit spot-anchored watch/stalk setup without fake option premiums
         from engine.position_sizer import get_lot_size, is_fno_symbol
         from market.instruments import is_derivative_eligible
         from market.options import get_atm_strike
@@ -376,11 +468,6 @@ def detect_initial_balance_setups(
         ):
             strike = get_atm_strike(clean_sym, spot)
             opt_lot = get_lot_size(clean_sym)
-            contract_sym = f"{clean_sym}{format_strike(strike)}{opt_type}"
-            prem_pct = 0.012 if clean_sym in _INDEX_SYMBOLS else 0.025
-            opt_prem = round(spot * prem_pct, 2)
-            opt_sl = round(opt_prem * 0.70, 2)
-            opt_t1 = round(opt_prem * 1.40, 2)
 
     vol_prof = None
     try:
@@ -421,6 +508,15 @@ def detect_initial_balance_setups(
         )
     )
 
+    # Final directional monotonicity safety invariant (prevent Inverted Target vetoes downstream)
+    if (direction == "BULLISH" and target_1 <= spot) or (
+        direction == "BEARISH" and target_1 >= spot
+    ):
+        logger.debug(
+            f"[InitialBalance] Suppressing {clean_sym} {atype}: non-monotonic target ({target_1:.2f} vs spot {spot:.2f})."
+        )
+        return []
+
     alert_id = generate_alert_id(
         clean_sym,
         atype,
@@ -441,12 +537,15 @@ def detect_initial_balance_setups(
         "strategy": strat_name,
         "recommended_structure": calib.preferred_vehicle if calib else "NAKED_OPTION_BUY",
         "volatility_regime": calib.volatility_regime if calib else "NORMAL_VIX",
+        "option_chain_status": "AVAILABLE" if contract_sym else "UNAVAILABLE",
+        "execution_ready": bool(contract_sym),
+        "is_watch_only": not bool(contract_sym),
     }
 
     alert = AutoAlert(
         alert_id=alert_id,
         alert_type=atype,
-        stage="IGNITED",
+        stage="IGNITED" if contract_sym else "STALK",
         symbol=clean_sym,
         exchange="BFO"
         if clean_sym in ("SENSEX", "BANKEX")
@@ -497,10 +596,11 @@ def detect_initial_balance_setups(
             "recommended_structure": calib.preferred_vehicle if calib else "NAKED_OPTION_BUY",
             "volatility_regime": calib.volatility_regime if calib else "NORMAL_VIX",
             "market_phase": calib.phase if calib else "UNKNOWN",
-            "bar_rvol": vol_prof.bar_rvol if vol_prof else 1.0,
-            "tod_rvol": vol_prof.tod_rvol if vol_prof else 1.0,
+            "bar_rvol": vol_prof.bar_rvol if vol_prof else None,
+            "tod_rvol": vol_prof.tod_rvol if vol_prof else None,
             "cvd_divergence": vol_prof.cvd_divergence if vol_prof else None,
-            "volume_surge_confirmed": vol_prof.volume_surge_confirmed if vol_prof else True,
+            "volume_surge_confirmed": bool(vol_prof.volume_surge_confirmed) if vol_prof else False,
+            "option_chain_status": "AVAILABLE" if contract_sym else "UNAVAILABLE",
         },
     )
 

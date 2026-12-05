@@ -137,6 +137,9 @@ def test_auto_alert_engine_scan_multibagger_compounders(tmp_path, monkeypatch):
             assert found.eta_label == "6–24 Months"
             assert found.confidence == 88
             assert found.is_active is True
+            assert found.actionable_plan.get("target_3") == "₹31,500.0"
+            assert found.actionable_plan.get("optimal_entry_range") is not None
+            assert found.actionable_plan.get("risk_reward") == "1:5.0"
         finally:
             auto_alert_engine._alerts = [
                 a for a in auto_alert_engine._alerts if a.symbol != "SOLARINDS"

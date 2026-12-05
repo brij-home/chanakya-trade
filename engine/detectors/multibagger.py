@@ -208,6 +208,11 @@ def detect_multibagger_breakouts(
 
             entry_rg = f"₹{entry_p:,.1f} – ₹{round(entry_p * 1.025, 1):,.1f}"
             no_chase_val = round(entry_p * 1.04, 1)
+            sl_pct = round(((entry_p - sl) / entry_p) * 100.0, 1) if entry_p > sl else 0.0
+            t1_rr_val = round((tgt1 - entry_p) / (entry_p - sl), 1) if entry_p > sl else 0.0
+            max_alloc_1pct_risk = (
+                round(min(25.0, max(1.0, 100.0 / sl_pct)), 1) if sl_pct > 0 else None
+            )
 
             # Build institutional headline
             if time_horizon == "MULTIBAGGER":
@@ -223,7 +228,7 @@ def detect_multibagger_breakouts(
 
             summary = (
                 f"{report.summary} Entry: {entry_rg}. Invalidation SL: ₹{sl:,.1f}. "
-                f"T1: ₹{tgt1:,.1f} | T2: ₹{tgt2:,.1f}. {profit_rule}"
+                f"T1: ₹{tgt1:,.1f} | T2: ₹{tgt2:,.1f} | T3: ₹{tgt_moon:,.1f}. {profit_rule}"
             )
 
             # Generate deterministic alert ID (Rule 17)
@@ -280,19 +285,28 @@ def detect_multibagger_breakouts(
                     "forensic_safe": report.forensic_safe,
                     "cfai_pct": report.cfai_pct,
                     "catalyst_notes": report.catalyst_notes,
+                    "max_allocation_1pct_risk_pct": max_alloc_1pct_risk,
                 },
                 actionable_plan={
                     "action": "BUY",
                     "segment": "EQUITY",
                     "entry_range": entry_rg,
+                    "optimal_entry_range": entry_rg,
                     "recommended_entry": entry_p,
                     "stop_loss": f"₹{sl:,.1f}",
                     "target": f"₹{tgt1:,.1f}",
+                    "target_1": f"₹{tgt1:,.1f}",
                     "target_2": f"₹{tgt2:,.1f}",
+                    "target_3": f"₹{tgt_moon:,.1f}",
                     "target_runner": f"₹{tgt_moon:,.1f}",
-                    "risk_reward": ticket.get("risk_reward_ratio", "1:4.5"),
+                    "risk_reward": f"1:{t1_rr_val}"
+                    if t1_rr_val > 0
+                    else ticket.get("risk_reward_ratio", "1:4.5"),
                     "profit_rule": profit_rule,
-                    "when_to_buy": f"Buy on volume breakout in range {entry_rg}",
+                    "fundamental_anchors": ticket.get("fundamental_anchors"),
+                    "structural_floor_50sma": ticket.get("structural_floor_50sma"),
+                    "max_allocation_1pct_risk_pct": max_alloc_1pct_risk,
+                    "when_to_buy": f"Accumulate on breakout/pullback in range {entry_rg}",
                     "when_to_wait": f"DO NOT CHASE if price exceeds ₹{no_chase_val:,.1f}",
                     "time_horizon": time_horizon,
                     "eta": eta_label,

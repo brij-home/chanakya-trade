@@ -842,6 +842,22 @@ export function formatExpiryDetails(alert) {
   const contractSym = rawContract.replace(/^(NSE|BSE|MCX|NFO|CDS):/, '').trim().toUpperCase()
 
   const cleanSym = (alert.symbol || '').replace(/^(NSE|BSE|MCX|NFO|CDS):/, '').trim().toUpperCase()
+
+  // Cash equity & multi-quarter compounder alerts with no option/futures contract must never invent an expiry badge
+  const isCashEquitySetup = Boolean(
+    !expiryDate &&
+    !contractSym &&
+    !alert.option_type &&
+    !alert.strike &&
+    !optPlan.strike &&
+    !optPlan.option_type &&
+    (
+      String(alert.segment || '').toUpperCase() === 'EQUITY' ||
+      String(alert.time_horizon || '').toUpperCase() === 'MULTIBAGGER' ||
+      String(alert.alert_type || '').toUpperCase() === 'MULTIBAGGER'
+    )
+  )
+  if (isCashEquitySetup) return null
   const isIndex = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX'].some((idx) =>
     cleanSym.includes(idx)
   )
@@ -1078,6 +1094,88 @@ export function computeNextExpiryOpportunity(alert, expiryInfo) {
   return null
 }
 
+export function resolveSpreadClassification(alert) {
+  if (!alert) {
+    return {
+      spreadObj: null,
+      strategyName: '',
+      flowType: '',
+      isDirectionalSpread: false,
+      isNeutralSpread: false,
+      isPureDebitSpread: false,
+    }
+  }
+  const plan = alert.actionable_plan || {}
+  const tradePlan = plan.trade_plan || {}
+  const optPlan = plan.option_plan || {}
+  const spreadObj =
+    alert.hedged_spread ||
+    plan.hedged_spread ||
+    alert.metrics?.hedged_spread ||
+    optPlan?.hedged_spread ||
+    tradePlan?.hedged_spread ||
+    null
+
+  const strategyName = String(
+    spreadObj?.strategy_name ||
+    alert.metrics?.strategy ||
+    plan.options_recommended_structure ||
+    plan.action ||
+    ''
+  ).toUpperCase()
+  const flowType = String(spreadObj?.flow_type || '').toUpperCase()
+  const headlineUpper = String(alert.headline || '').toUpperCase()
+  const summaryStr = String(alert.summary || '')
+  const dirStr = String(alert.direction || alert.metrics?.direction || '').toUpperCase()
+
+  const isDirectionalSpread = Boolean(
+    strategyName === 'BULL_CALL_SPREAD' ||
+    strategyName === 'BEAR_PUT_SPREAD' ||
+    flowType === 'NET_DEBIT' ||
+    headlineUpper.includes('BULL CALL SPREAD') ||
+    headlineUpper.includes('BEAR PUT SPREAD')
+  )
+
+  const isCreditVerticalSpread = Boolean(
+    strategyName === 'BULL_PUT_SPREAD' ||
+    strategyName === 'BEAR_CALL_SPREAD'
+  )
+
+  const isNeutralSpread = Boolean(
+    !isDirectionalSpread && (
+      alert.alert_type === 'DEFINED_RISK_NEUTRAL' ||
+      alert.alert_type === 'IRON_CONDOR_PINNING' ||
+      strategyName === 'IRON_CONDOR' ||
+      strategyName === 'SHORT_STRANGLE' ||
+      strategyName === 'SHORT_STRADDLE' ||
+      flowType === 'NET_CREDIT' ||
+      isCreditVerticalSpread ||
+      headlineUpper.includes('CONDOR') ||
+      summaryStr.includes('Iron Condor') ||
+      (alert.derivative_type === 'SPREAD' && dirStr === 'NEUTRAL')
+    )
+  )
+
+  const isPureDebitSpread = Boolean(
+    isDirectionalSpread &&
+    !isNeutralSpread && (
+      alert.alert_type === 'INDEX_POSITIONAL_SPREAD' ||
+      alert.derivative_type === 'SPREAD' ||
+      plan.instrument_type === 'OPTION_SPREAD' ||
+      (!optPlan?.entry_premium && !alert.option_premium)
+    )
+  )
+
+  return {
+    spreadObj,
+    strategyName,
+    flowType,
+    isDirectionalSpread,
+    isNeutralSpread,
+    isPureDebitSpread,
+  }
+}
+
 export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) {
   const dirStr = String(alert.direction || alert.metrics?.direction || '').toUpperCase()
   const plan = alert.actionable_plan || {}
@@ -1123,14 +1221,12 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     optType = optMatch[2].toUpperCase()
   }
 
-  const isNeutralSpread = Boolean(
-    alert.alert_type === 'DEFINED_RISK_NEUTRAL' ||
-    alert.alert_type === 'IRON_CONDOR_PINNING' ||
-    alert.derivative_type === 'SPREAD' ||
-    (alert.hedged_spread && (alert.hedged_spread.strategy_name === 'IRON_CONDOR' || alert.hedged_spread.flow_type === 'NET_CREDIT')) ||
-    (alert.headline || '').includes('CONDOR') ||
-    (alert.summary || '').includes('Iron Condor')
-  )
+  const {
+    spreadObj,
+    isDirectionalSpread,
+    isNeutralSpread,
+    isPureDebitSpread,
+  } = resolveSpreadClassification(alert)
 
   const resolvedIsDerivative = typeof isDerivative === 'boolean'
     ? isDerivative
@@ -1201,7 +1297,18 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
   } else if (resolvedIsDerivative) {
     if (optPlan?.entry_premium && parseCleanNumber(optPlan.entry_premium) > 0) {
       entry = parseCleanNumber(optPlan.entry_premium)
-    } else if (plan.entry_price && parseCleanNumber(plan.entry_price) > 0 && !isSpotScale(parseCleanNumber(plan.entry_price))) {
+    } else if (isPureDebitSpread && spreadObj) {
+      const effLot = alert.lot_size || alert.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+      if (spreadObj.net_debit_per_unit && parseCleanNumber(spreadObj.net_debit_per_unit) > 0) {
+        entry = parseCleanNumber(spreadObj.net_debit_per_unit)
+      } else if (Array.isArray(spreadObj.legs) && spreadObj.legs.length >= 2 && spreadObj.legs[0]?.premium != null && spreadObj.legs[1]?.premium != null) {
+        entry = Math.max(0.1, Math.round(Math.abs(Number(spreadObj.legs[0].premium) - Number(spreadObj.legs[1].premium)) * 100) / 100)
+      } else if (spreadObj.net_cashflow != null && effLot > 0) {
+        const cf = Math.abs(parseCleanNumber(spreadObj.net_cashflow) || 0)
+        entry = cf > 1000 && effLot > 1 ? Math.round((cf / effLot) * 100) / 100 : cf
+      }
+    }
+    if (!entry && plan.entry_price && parseCleanNumber(plan.entry_price) > 0 && !isSpotScale(parseCleanNumber(plan.entry_price))) {
       entry = parseCleanNumber(plan.entry_price)
     } else if (plan.entry_premium && parseCleanNumber(plan.entry_premium) > 0) {
       entry = parseCleanNumber(plan.entry_premium)
@@ -1532,8 +1639,8 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     t3 = parseCleanNumber(tradePlan.target_3)
   } else if (plan.target_3) {
     t3 = parseCleanNumber(plan.target_3)
-  } else if (plan.spot_target_3 || plan.runner_target) {
-    t3 = parseCleanNumber(plan.spot_target_3 || plan.runner_target)
+  } else if (plan.spot_target_3 || plan.runner_target || plan.target_runner || tradePlan.target_runner) {
+    t3 = parseCleanNumber(plan.spot_target_3 || plan.runner_target || plan.target_runner || tradePlan.target_runner)
   } else if (alert.t3) {
     t3 = parseCleanNumber(alert.t3)
   } else if (alert.target_3) {
@@ -1559,6 +1666,37 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     } else if (t2) {
       const spread2 = Math.abs(t2 - entry)
       t3 = isBull ? t2 + spread2 * 0.8 : t2 - spread2 * 0.8
+    }
+  }
+
+  // Directional Debit Spread Payoff Bounds (e.g. BULL_CALL_SPREAD / BEAR_PUT_SPREAD):
+  // Targets cannot exceed strike width (K2 - K1), and SL defaults to 50% of net debit when only spot SL exists.
+  let spreadWidth = null
+  if (isPureDebitSpread && spreadObj && Array.isArray(spreadObj.legs) && spreadObj.legs.length >= 2) {
+    const s0 = parseCleanNumber(spreadObj.legs[0]?.strike)
+    const s1 = parseCleanNumber(spreadObj.legs[1]?.strike)
+    if (s0 && s1 && s0 !== s1) {
+      spreadWidth = Math.abs(s1 - s0)
+    }
+  }
+  if (isPureDebitSpread && entry && entry > 0) {
+    const hasExplicitSpreadSl = Boolean(
+      optPlan?.sl_premium ||
+      (plan.stop_loss && !isSpotScale(parseCleanNumber(plan.stop_loss))) ||
+      (alert.option_stop_loss && parseCleanNumber(alert.option_stop_loss) > 0)
+    )
+    if (!hasExplicitSpreadSl) {
+      sl = Math.max(1, Math.round(entry * 0.5 * 100) / 100)
+    }
+    const hasExplicitSpreadT1 = Boolean(
+      optPlan?.t1_premium ||
+      (plan.target_1 && !isSpotScale(parseCleanNumber(plan.target_1)))
+    )
+    if (spreadWidth && spreadWidth > entry && !hasExplicitSpreadT1) {
+      const maxGain = spreadWidth - entry
+      t1 = Math.round((entry + maxGain * 0.50) * 100) / 100
+      t2 = Math.round((entry + maxGain * 0.75) * 100) / 100
+      t3 = Math.round(spreadWidth * 100) / 100
     }
   }
 
@@ -1710,13 +1848,16 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     isUpwardPayoff,
     isOptionSell,
     isNeutralSpread,
+    isDirectionalSpread,
+    isPureDebitSpread,
+    spreadWidth,
     optPlanRef: optPlan || null,
     net_risk_reward: plan.net_risk_reward || alert.metrics?.net_risk_reward || optPlan?.net_option_rr || null,
     max_loss: plan.max_loss_capped ?? plan.max_loss_rupees ?? plan.max_loss_per_lot ?? alert.metrics?.max_loss_rupees ?? optPlan?.max_loss_per_lot ?? null,
     friction_pts: plan.friction_pts || alert.metrics?.friction_pts || optPlan?.friction_pts || null,
     no_chase_boundary,
     spot_no_chase_boundary,
-    entry_range: alert.entry_range || alert.optimal_entry_range || tradePlan.optimal_entry_range || null,
+    entry_range: alert.entry_range || alert.optimal_entry_range || tradePlan.optimal_entry_range || plan.optimal_entry_range || plan.entry_range || null,
     anchored_levels: alert.anchored_levels || tradePlan.anchored_levels || null,
     time_horizon: alert.time_horizon || null,
     order_flow_signals: alert.order_flow_signals || null,
@@ -2144,7 +2285,14 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
   const strikeNum = rawStrike ? Number(String(rawStrike).replace(/[^0-9.-]/g, '')) : null
   const isFuture = Boolean(rawContract?.toUpperCase().includes('FUT') || alert.symbol?.toUpperCase().includes('FUT') || alert.derivative_type === 'FUT')
 
-  const condorCorridor = alert.hedged_spread?.profit_corridor ||
+  const {
+    isDirectionalSpread,
+    isNeutralSpread,
+    isPureDebitSpread,
+  } = resolveSpreadClassification(alert)
+
+  const condorCorridor = isNeutralSpread ? (
+    alert.hedged_spread?.profit_corridor ||
     alert.actionable_plan?.profit_corridor ||
     alert.condor_corridor ||
     alert.profit_corridor ||
@@ -2152,15 +2300,7 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
     alert.headline?.match(/Corridor\s*\[([^\]]+)\]/i)?.[1] ||
     alert.summary?.match(/Safe corridor\s*(₹?[\d,]+(?:\.\d+)?\s*(?:to|–|-)\s*₹?[\d,]+(?:\.\d+)?)/i)?.[1] ||
     null
-
-  const isNeutralSpread = Boolean(
-    alert.alert_type === 'DEFINED_RISK_NEUTRAL' ||
-    alert.alert_type === 'IRON_CONDOR_PINNING' ||
-    alert.derivative_type === 'SPREAD' ||
-    (alert.hedged_spread && (alert.hedged_spread.strategy_name === 'IRON_CONDOR' || alert.hedged_spread.flow_type === 'NET_CREDIT')) ||
-    (alert.headline || '').includes('CONDOR') ||
-    (alert.summary || '').includes('Iron Condor')
-  )
+  ) : null
 
   const hasOptionContract = Boolean(
     (rawContract && (rawContract.endsWith('CE') || rawContract.endsWith('PE'))) ||
@@ -2712,10 +2852,12 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
     isTerminal,
     isDisqualified,
     isDerivative,
-    isBull: isNeutral ? false : (levels?.isUpwardPayoff !== undefined ? levels.isUpwardPayoff : isBull),
-    isBear: isNeutral ? false : (levels?.isUpwardPayoff !== undefined ? !levels.isUpwardPayoff : isBear),
+    isBull: isNeutral ? false : (isBear && !isBull ? false : (isBull ? true : (levels?.isUpwardPayoff !== undefined ? levels.isUpwardPayoff : false))),
+    isBear: isNeutral ? false : (isBear && !isBull ? true : (isBull ? false : (levels?.isUpwardPayoff !== undefined ? !levels.isUpwardPayoff : false))),
     isNeutral,
     isNeutralSpread,
+    isDirectionalSpread,
+    isPureDebitSpread,
     condorCorridor,
     isOptionSell,
     isUpwardPayoff: levels?.isUpwardPayoff ?? (isDerivative ? !isOptionSell : isBull),

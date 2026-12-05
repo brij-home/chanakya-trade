@@ -423,10 +423,13 @@ def get_market_breadth(use_cache: bool = True, force_refresh: bool = False) -> M
             if _BREADTH_CACHE is not None and _BREADTH_CACHE.verdict != "UNAVAILABLE":
                 return _BREADTH_CACHE
 
-        # No mock data — return zeros so consumers know data is unavailable
-        return MarketBreadth(
+        # No mock data — cache unavailability briefly so blocked NSE requests don't stampede threads
+        unavail = MarketBreadth(
             advances=0, declines=0, unchanged=0, ad_ratio=0.0, verdict="UNAVAILABLE"
         )
+        _BREADTH_CACHE = unavail
+        _BREADTH_CACHE_TS = time.time()
+        return unavail
 
 
 def _build_breadth(adv: int, dec: int, unch: int) -> MarketBreadth:

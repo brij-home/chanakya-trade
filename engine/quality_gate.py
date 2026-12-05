@@ -269,6 +269,40 @@ def evaluate_institutional_quality_gate(
             except Exception:
                 target2 = None
 
+    _SWING_TYPES = {
+        "DAILY",
+        "SWING",
+        "SWING_SHORT",
+        "SWING_MID",
+        "WEEKLY",
+        "POSITIONAL",
+        "LONG_TERM",
+        "MULTIBAGGER",
+    }
+    time_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
+    setup_style = str(getattr(alert, "setup_style", "") or "").upper()
+    timeframe = str(getattr(alert, "timeframe", "") or "").upper()
+    is_swing_or_positional = (
+        time_horizon in _SWING_TYPES or setup_style in _SWING_TYPES or timeframe in _SWING_TYPES
+    )
+    atype_qg = str(getattr(alert, "alert_type", "") or "").upper()
+    headline_qg = str(getattr(alert, "headline", "") or "").upper()
+    is_structural_reversal = bool(
+        atype_qg
+        in (
+            "SMC_SWEEP",
+            "INSTITUTIONAL_REVERSAL",
+            "TOP_REVERSAL",
+            "BOTTOM_REVERSAL",
+            "LIQUIDITY_SWEEP",
+            "LIQUIDITY_INVERSION",
+            "TURTLE_SOUP",
+        )
+        or any(
+            tok in headline_qg for tok in ("SWEEP", "REVERSAL", "CAPITULATION", "V-BOTTOM", "V-TOP")
+        )
+    )
+
     # ── 2. Check 1: Headroom & Structural R:R Floor (R:R >= 1:2.0 Floor) ───────
     if is_spread:
         # For hedged multi-leg spreads (e.g. Iron Condors, Credit Spreads, Neutral Harvesters),
@@ -453,25 +487,6 @@ def evaluate_institutional_quality_gate(
                 elif is_mcx_golden_hours_window(now_dt):
                     verdict_metrics["mcx_golden_hours"] = True
         else:
-            _SWING_TYPES = {
-                "DAILY",
-                "SWING",
-                "SWING_SHORT",
-                "SWING_MID",
-                "WEEKLY",
-                "POSITIONAL",
-                "LONG_TERM",
-                "MULTIBAGGER",
-            }
-            time_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
-            setup_style = str(getattr(alert, "setup_style", "") or "").upper()
-            timeframe = str(getattr(alert, "timeframe", "") or "").upper()
-            is_swing_or_positional = (
-                time_horizon in _SWING_TYPES
-                or setup_style in _SWING_TYPES
-                or timeframe in _SWING_TYPES
-            )
-
             if not is_swing_or_positional and is_eod_close_window(now_dt):
                 return VetoVerdict(
                     is_vetoed=True,
@@ -496,13 +511,15 @@ def evaluate_institutional_quality_gate(
     # SEBI mandates physical delivery for all in-the-money (ITM) stock options during monthly
     # expiry week (final four calendar days before the listed, effective-dated expiry). Near-month stock options
     # must be strictly vetoed; trade pipelines must select the Next-Month series.
-    is_idx = clean_sym in (
-        "NIFTY",
-        "BANKNIFTY",
-        "FINNIFTY",
-        "MIDCPNIFTY",
-        "SENSEX",
-        "BANKEX",
+    import re as _re_idx
+
+    is_idx = bool(
+        clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+        or str(getattr(alert, "segment", "") or "").upper() == "FNO_INDEX"
+        or _re_idx.match(
+            r"^(NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\d",
+            clean_sym,
+        )
     )
     exp_date_str = (
         getattr(alert, "expiry_date", None)
@@ -580,16 +597,12 @@ def evaluate_institutional_quality_gate(
     vwap_val = current_vwap
     spot_val = getattr(alert, "underlying_spot", None) or (current_ltp if not is_opt else None)
     eval_vwap = (current_vwap is not None) or (not is_test)
-    if spot_val and vwap_val and vwap_val > 0 and eval_vwap:
+    if spot_val and vwap_val and vwap_val > 0 and eval_vwap and not is_swing_or_positional:
         verdict_metrics["spot"] = spot_val
         verdict_metrics["vwap"] = vwap_val
         if is_bullish and spot_val < (vwap_val * 0.995):
             # Long setup priced > 0.5% below intraday VWAP
-            is_smc_sweep = (
-                getattr(alert, "alert_type", "") == "SMC_SWEEP"
-                or "SWEEP" in str(getattr(alert, "headline", "")).upper()
-            )
-            if not is_smc_sweep:
+            if not is_structural_reversal:
                 if confidence < 88:
                     return VetoVerdict(
                         is_vetoed=True,
@@ -609,18 +622,23 @@ def evaluate_institutional_quality_gate(
 
         elif not is_bullish and spot_val > (vwap_val * 1.005):
             # Short setup priced > 0.5% above intraday VWAP
-            if confidence < 88:
-                return VetoVerdict(
-                    is_vetoed=True,
-                    veto_reason=f"VWAP Outflow Conflict: Spot ₹{spot_val:,.1f} is trading above intraday VWAP ₹{vwap_val:,.1f}.",
-                    execution_mandate="VETOED",
-                    conviction_tier="REJECTED",
-                    metrics=verdict_metrics,
-                    coaching_notes=[
-                        "Price is maintaining institutional buying support above VWAP.",
-                        "Avoid counter-trend shorting into VWAP strength.",
-                    ],
-                )
+            if not is_structural_reversal:
+                if confidence < 88:
+                    return VetoVerdict(
+                        is_vetoed=True,
+                        veto_reason=f"VWAP Outflow Conflict: Spot ₹{spot_val:,.1f} is trading above intraday VWAP ₹{vwap_val:,.1f}.",
+                        execution_mandate="VETOED",
+                        conviction_tier="REJECTED",
+                        metrics=verdict_metrics,
+                        coaching_notes=[
+                            "Price is maintaining institutional buying support above VWAP.",
+                            "Avoid counter-trend shorting into VWAP strength.",
+                        ],
+                    )
+                else:
+                    notes.append(
+                        "Spot above VWAP: Vertical spread required to protect against upward squeeze."
+                    )
 
     # ── 5. Check 4: Session Trap Pivot Proximity ─────────────────────────────
     try:
@@ -786,11 +804,13 @@ def evaluate_institutional_quality_gate(
     except Exception as e_suppressed:
         logger.debug(f"[engine.quality_gate] Non-fatal exception suppressed: {e_suppressed}")
 
-    # 1. Floor Gate: Sub-par conviction (<70) is immediately vetoed
-    if confidence < 70:
+    # 1. Floor Gate: Sub-par conviction is immediately vetoed
+    # Intraday/scalp require >= 70; multi-day swing/positional/research setups admit >= 65.
+    min_conviction_floor = 65 if is_swing_or_positional else 70
+    if confidence < min_conviction_floor:
         return VetoVerdict(
             is_vetoed=True,
-            veto_reason=f"Sub-Par Conviction ({confidence}/100 < 70 institutional floor). Mediocre expectancy rejected.",
+            veto_reason=f"Sub-Par Conviction ({confidence}/100 < {min_conviction_floor} institutional floor). Mediocre expectancy rejected.",
             execution_mandate="VETOED",
             conviction_tier="REJECTED",
             metrics=verdict_metrics,

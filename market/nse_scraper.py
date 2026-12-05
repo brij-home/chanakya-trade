@@ -13,10 +13,6 @@ Returns data in the institutional OptionsContract schema with real bids, asks, d
 """
 
 from __future__ import annotations
-import logging
-
-logger = logging.getLogger("market.nse_scraper")
-
 
 import logging
 import threading
@@ -27,8 +23,10 @@ from typing import Optional
 from brokers.base import OptionsContract
 from engine.greeks_manager import LOT_SIZES
 from market.instruments import format_strike
+from market.single_flight_cache import SingleFlightCache
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger("market.nse_scraper")
+log = logger
 
 _NSE_BASE = "https://www.nseindia.com"
 _NSE_HEADERS = {
@@ -57,9 +55,22 @@ _SESSION_TTL = 300.0  # 5 minutes
 _session_lock = threading.Lock()
 _circuit_broken_until = 0.0
 
-# Short in-memory cache for raw responses to prevent duplicate bursts
-_CACHE: dict[str, tuple[float, list[OptionsContract], Optional[float], list[str]]] = {}
+# Coalesced Single-Flight SWR cache for raw NSE chain snapshots (bounded memory)
+_NSE_SNAPSHOT_CACHE: SingleFlightCache[tuple[list[OptionsContract], Optional[float], list[str]]] = (
+    SingleFlightCache(
+        soft_ttl=15.0,
+        hard_ttl=45.0,
+        max_size=64,
+        name="nse_scraper",
+    )
+)
 _CACHE_TTL = 15.0  # 15s cache
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(_NSE_SNAPSHOT_CACHE.invalidate)
+except Exception as _mg_err:
+    logger.debug(f"[market.nse_scraper] memory_guard trim hook unavailable: {_mg_err}")
 
 
 def _is_index_underlying(underlying: str) -> bool:
@@ -317,63 +328,56 @@ def nse_fetch_full_snapshot(
     """
     clean_sym = underlying.upper().replace("NSE:", "").replace("NFO:", "").strip()
     cache_key = f"{clean_sym}:{expiry or 'nearest'}"
-    now = time.time()
 
-    if cache_key in _CACHE:
-        cached_at, cached_chain, cached_spot, cached_exp = _CACHE[cache_key]
-        if (now - cached_at) < _CACHE_TTL:
-            return cached_chain, cached_spot, cached_exp
+    def _fetch_snapshot() -> tuple[list[OptionsContract], Optional[float], list[str]]:
+        try:
+            # Step 1: Get active contract expiries
+            contract_info = nse_get_contract_info(clean_sym)
+            nse_expiries = contract_info.get("expiryDates", [])
+            if not nse_expiries:
+                return [], None, []
 
-    try:
-        # Step 1: Get active contract expiries
-        contract_info = nse_get_contract_info(clean_sym)
-        nse_expiries = contract_info.get("expiryDates", [])
-        if not nse_expiries:
-            _CACHE[cache_key] = (now, [], None, [])
+            iso_expiries = [_nse_expiry_to_iso(e) for e in nse_expiries]
+
+            # Step 2: Resolve target expiry parameter
+            selected_nse_exp = nse_expiries[0]
+            if expiry:
+                matched = _iso_to_nse_expiry(expiry, nse_expiries)
+                if matched:
+                    selected_nse_exp = matched
+
+            # Step 3: Fetch Option Chain v3
+            is_idx = _is_index_underlying(clean_sym)
+            endpoint_type = "Indices" if is_idx else "Equity"
+            session = _get_session()
+            if session is None:
+                return [], None, iso_expiries
+
+            url = (
+                f"{_NSE_BASE}/api/option-chain-v3?"
+                f"type={endpoint_type}&symbol={clean_sym}&expiry={selected_nse_exp}"
+            )
+            resp = session.get(url, timeout=7.0)
+            if resp.status_code != 200:
+                return [], None, iso_expiries
+
+            raw_json = resp.json()
+            records = raw_json.get("records", {})
+            live_spot = records.get("underlyingValue")
+            if live_spot is not None:
+                try:
+                    live_spot = float(live_spot)
+                except (ValueError, TypeError):
+                    live_spot = None
+
+            lot_sz = LOT_SIZES.get(clean_sym, 75 if is_idx else 250)
+            contracts = _parse_v3_chain(raw_json, clean_sym, lot_sz)
+            return contracts, live_spot, iso_expiries
+        except Exception as e:
+            log.warning(f"Failed to fetch live NSE options chain for {clean_sym}: {e}")
             return [], None, []
 
-        iso_expiries = [_nse_expiry_to_iso(e) for e in nse_expiries]
-
-        # Step 2: Resolve target expiry parameter
-        selected_nse_exp = nse_expiries[0]
-        if expiry:
-            matched = _iso_to_nse_expiry(expiry, nse_expiries)
-            if matched:
-                selected_nse_exp = matched
-
-        # Step 3: Fetch Option Chain v3
-        is_idx = _is_index_underlying(clean_sym)
-        endpoint_type = "Indices" if is_idx else "Equity"
-        session = _get_session()
-
-        url = (
-            f"{_NSE_BASE}/api/option-chain-v3?"
-            f"type={endpoint_type}&symbol={clean_sym}&expiry={selected_nse_exp}"
-        )
-        resp = session.get(url, timeout=7.0)
-        if resp.status_code != 200:
-            _CACHE[cache_key] = (now, [], None, iso_expiries)
-            return [], None, iso_expiries
-
-        raw_json = resp.json()
-        records = raw_json.get("records", {})
-        live_spot = records.get("underlyingValue")
-        if live_spot is not None:
-            try:
-                live_spot = float(live_spot)
-            except (ValueError, TypeError):
-                live_spot = None
-
-        lot_sz = LOT_SIZES.get(clean_sym, 75 if is_idx else 250)
-        contracts = _parse_v3_chain(raw_json, clean_sym, lot_sz)
-
-        _CACHE[cache_key] = (now, contracts, live_spot, iso_expiries)
-        return contracts, live_spot, iso_expiries
-
-    except Exception as e:
-        log.warning(f"Failed to fetch live NSE options chain for {clean_sym}: {e}")
-        _CACHE[cache_key] = (now, [], None, [])
-        return [], None, []
+    return _NSE_SNAPSHOT_CACHE.get_or_fetch_sync(cache_key, _fetch_snapshot)
 
 
 def nse_get_options_chain(

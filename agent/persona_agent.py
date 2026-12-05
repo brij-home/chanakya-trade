@@ -1050,9 +1050,36 @@ def run_council(
             "actionable": False,
         }
 
-    total_score = sum(verdict_scores[s.verdict] * (s.confidence / 100.0) for s in available_signals)
-    weight_sum = sum(s.confidence / 100.0 for s in available_signals)
-    consensus_score = total_score / weight_sum
+    # Dynamic empirical weighting from PersonaTrackerEngine (neutral 1.0x in COLD_START)
+    persona_weights: dict[str, float] = {}
+    try:
+        from agent.persona_tracker import get_persona_tracker
+
+        tracker = get_persona_tracker()
+        for s in available_signals:
+            rec_tr = tracker.get_track_record(s.persona)
+            persona_weights[s.persona] = float(
+                getattr(rec_tr, "dynamic_weight_multiplier", 1.0) or 1.0
+            )
+            if s.verdict in ("STRONG_BUY", "BUY", "SELL", "STRONG_SELL"):
+                tracker.record_recommendation(
+                    persona_id=s.persona,
+                    symbol=symbol,
+                    conviction_score=float(s.confidence),
+                    verdict=s.verdict,
+                    provenance="FORWARD_PATH_OBSERVATION",
+                )
+    except Exception as exc_pt:
+        logger.debug("[PersonaAgent] Tracker weighting/logging skipped: %s", exc_pt)
+
+    total_score = sum(
+        verdict_scores[s.verdict] * (s.confidence / 100.0) * persona_weights.get(s.persona, 1.0)
+        for s in available_signals
+    )
+    weight_sum = sum(
+        (s.confidence / 100.0) * persona_weights.get(s.persona, 1.0) for s in available_signals
+    )
+    consensus_score = total_score / max(1e-6, weight_sum)
 
     if consensus_score >= 80:
         consensus_verdict = "STRONG_BUY"

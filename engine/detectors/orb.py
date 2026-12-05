@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, time as dtime
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -150,6 +150,7 @@ def detect_opening_range_breakout(
     opening_minutes: int = 15,
     orb_levels: Optional[tuple[float, float, float, float]] = None,
     ignore_time_gate: bool = False,
+    quotes_map: Optional[dict[str, Any]] = None,
 ) -> Optional[AutoAlert]:
     """
     Detects decisive Opening Range Breakouts/Breakdowns.
@@ -619,10 +620,19 @@ def detect_opening_range_breakout(
         and (os.environ.get("CHANAKYA_TESTING") != "1")
     ):
         try:
-            from market.quotes import get_quote
+            nq = None
+            if quotes_map:
+                nq = (
+                    quotes_map.get("NSE:NIFTY 50")
+                    or quotes_map.get("NSE:NIFTY50-INDEX")
+                    or quotes_map.get("NIFTY 50")
+                    or quotes_map.get("NIFTY")
+                )
+            if nq is None:
+                from market.quotes import get_quote
 
-            n_probe = get_quote("NSE:NIFTY 50")
-            nq = n_probe.get("NSE:NIFTY 50") or n_probe.get("NIFTY 50")
+                n_probe = get_quote("NSE:NIFTY 50")
+                nq = n_probe.get("NSE:NIFTY 50") or n_probe.get("NIFTY 50")
             if nq:
                 n_chg = getattr(nq, "change_pct", 0.0) or 0.0
                 n_ltp = float(getattr(nq, "last_price", 0.0) or 0.0)

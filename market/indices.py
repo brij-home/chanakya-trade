@@ -7,7 +7,6 @@ SENSEX, sector indices, and a market posture helper.
 
 from __future__ import annotations
 import logging
-import threading
 
 logger = logging.getLogger("market.indices")
 
@@ -395,7 +394,9 @@ def _market_posture(nifty: IndexSnapshot, vix: IndexSnapshot) -> tuple[str, str]
     if vix_level > 20:
         return "VOLATILE", f"VIX={vix_level:.1f} (danger zone >20). Hedge everything."
 
-    if vix_level < 12:
+    if vix_level <= 0:
+        vix_note = "VIX=UNAVAILABLE (treat vol-selling / premium gating as degraded)"
+    elif vix_level < 12:
         vix_note = f"VIX={vix_level:.1f} (very low — sell premium)"
     elif vix_level < 15:
         vix_note = f"VIX={vix_level:.1f} (normal)"
@@ -423,6 +424,10 @@ def get_vix() -> float:
 
 # Near-month futures contract lookup table: index → Fyers NFO/BFO symbol prefix
 # Actual contract symbol is resolved dynamically from symbol master at runtime.
+from market.single_flight_cache import SingleFlightCache
+
+# Near-month futures contract lookup table: index → Fyers NFO/BFO symbol prefix
+# Actual contract symbol is resolved dynamically from symbol master at runtime.
 _INDEX_FUTURES_EXCHANGE: dict[str, str] = {
     "NIFTY": "NFO",
     "BANKNIFTY": "NFO",
@@ -432,9 +437,107 @@ _INDEX_FUTURES_EXCHANGE: dict[str, str] = {
     "BANKEX": "BFO",
 }
 
-_futures_snapshot_cache: dict[str, tuple[float, dict]] = {}
-_futures_snapshot_lock = threading.Lock()
 _FUTURES_SNAPSHOT_TTL = 15.0  # seconds
+_FUTURES_SNAPSHOT_SINGLE_FLIGHT = SingleFlightCache[dict[str, Any]](
+    soft_ttl=10.0,
+    hard_ttl=25.0,
+    max_size=64,
+    name="futures_snapshot",
+)
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(_FUTURES_SNAPSHOT_SINGLE_FLIGHT.invalidate)
+except Exception as _mg_err:
+    logger.debug(f"[market.indices] memory_guard trim hook unavailable: {_mg_err}")
+
+
+def _fetch_index_futures_snapshot(clean_idx: str) -> dict[str, Any]:
+    fut_exch = _INDEX_FUTURES_EXCHANGE.get(clean_idx)
+    if not fut_exch:
+        return {
+            "status": "UNAVAILABLE",
+            "provenance": "UNAVAILABLE",
+            "reason": f"No futures exchange for {clean_idx}",
+        }
+
+    try:
+        from market.symbol_master import resolve_active_future
+        from market.quotes import get_quote
+
+        fut_contract = resolve_active_future(clean_idx, exch=fut_exch)
+        if not fut_contract:
+            return {
+                "status": "UNAVAILABLE",
+                "provenance": "UNAVAILABLE",
+                "reason": f"Near-month futures contract not found for {clean_idx}",
+                "contract": None,
+                "ltp": None,
+                "volume": None,
+                "oi": None,
+                "basis": None,
+                "spot_ltp": None,
+            }
+
+        # Single coalesced batch quote lookup for futures + spot underlying
+        spot_inst = INDEX_INSTRUMENTS.get(clean_idx, "")
+        quote_syms = [fut_contract, spot_inst] if spot_inst else [fut_contract]
+        quotes = get_quote(quote_syms)
+        fut_q = quotes.get(fut_contract)
+        spot_q = quotes.get(spot_inst) if spot_inst else None
+
+        if not fut_q or float(getattr(fut_q, "last_price", 0.0) or 0.0) <= 0:
+            return {
+                "status": "UNAVAILABLE",
+                "provenance": "UNAVAILABLE",
+                "reason": f"No live quote for futures contract {fut_contract}",
+                "contract": fut_contract,
+                "ltp": None,
+                "volume": None,
+                "oi": None,
+                "basis": None,
+                "spot_ltp": float(getattr(spot_q, "last_price", 0.0) or 0.0) if spot_q else None,
+            }
+
+        fut_ltp = float(fut_q.last_price)
+        fut_volume = int(getattr(fut_q, "volume", 0) or 0)
+        fut_oi = int(getattr(fut_q, "oi", 0) or 0)
+        spot_ltp = float(getattr(spot_q, "last_price", 0.0) or 0.0) if spot_q else None
+        basis = round(fut_ltp - spot_ltp, 2) if spot_ltp and spot_ltp > 0 else None
+
+        provider = str(getattr(fut_q, "provider", "") or "")
+        prov = (
+            "REAL_LIVE"
+            if any(k in provider.lower() for k in ("ws", "websocket", "tbt"))
+            else "DEGRADED_CACHED"
+        )
+
+        return {
+            "status": prov,
+            "provenance": prov,
+            "contract": fut_contract,
+            "ltp": fut_ltp,
+            "volume": fut_volume if fut_volume > 0 else None,
+            "oi": fut_oi if fut_oi > 0 else None,
+            "basis": basis,
+            "spot_ltp": spot_ltp,
+        }
+    except Exception as exc:
+        logger.warning(
+            f"[market.indices] get_index_futures_snapshot({clean_idx}) error: {exc}",
+            exc_info=False,
+        )
+        return {
+            "status": "UNAVAILABLE",
+            "provenance": "UNAVAILABLE",
+            "reason": str(exc),
+            "contract": None,
+            "ltp": None,
+            "volume": None,
+            "oi": None,
+            "basis": None,
+            "spot_ltp": None,
+        }
 
 
 def get_index_futures_snapshot(index: str) -> dict[str, Any]:
@@ -457,116 +560,16 @@ def get_index_futures_snapshot(index: str) -> dict[str, Any]:
     Never raises; never fabricates values.
     """
     clean_idx = canonical_symbol(index)
-    now_ts = __import__("time").time()
-
-    with _futures_snapshot_lock:
-        if clean_idx in _futures_snapshot_cache:
-            cached_ts, cached_result = _futures_snapshot_cache[clean_idx]
-            if now_ts - cached_ts < _FUTURES_SNAPSHOT_TTL:
-                return cached_result
-
-    fut_exch = _INDEX_FUTURES_EXCHANGE.get(clean_idx)
-    if not fut_exch:
+    if clean_idx not in _INDEX_FUTURES_EXCHANGE:
         return {
             "status": "UNAVAILABLE",
             "provenance": "UNAVAILABLE",
             "reason": f"No futures exchange for {clean_idx}",
         }
-
-    try:
-        # 1. Resolve near-month futures contract symbol via instrument master
-        from market.symbol_master import resolve_active_future
-        from market.quotes import get_quote
-
-        fut_contract = resolve_active_future(clean_idx, exch=fut_exch)
-        if not fut_contract:
-            result = {
-                "status": "UNAVAILABLE",
-                "provenance": "UNAVAILABLE",
-                "reason": f"Near-month futures contract not found for {clean_idx}",
-                "contract": None,
-                "ltp": None,
-                "volume": None,
-                "oi": None,
-                "basis": None,
-                "spot_ltp": None,
-            }
-            with _futures_snapshot_lock:
-                _futures_snapshot_cache[clean_idx] = (now_ts, result)
-            return result
-
-        # 2. Fetch futures quote
-        quotes = get_quote([fut_contract])
-        fut_q = quotes.get(fut_contract)
-
-        # 3. Fetch spot LTP for basis computation
-        spot_inst = INDEX_INSTRUMENTS.get(clean_idx, "")
-        spot_quotes = get_quote([spot_inst]) if spot_inst else {}
-        spot_q = spot_quotes.get(spot_inst)
-
-        if not fut_q or float(getattr(fut_q, "last_price", 0.0) or 0.0) <= 0:
-            result = {
-                "status": "UNAVAILABLE",
-                "provenance": "UNAVAILABLE",
-                "reason": f"No live quote for futures contract {fut_contract}",
-                "contract": fut_contract,
-                "ltp": None,
-                "volume": None,
-                "oi": None,
-                "basis": None,
-                "spot_ltp": float(getattr(spot_q, "last_price", 0.0) or 0.0) if spot_q else None,
-            }
-            with _futures_snapshot_lock:
-                _futures_snapshot_cache[clean_idx] = (now_ts, result)
-            return result
-
-        fut_ltp = float(fut_q.last_price)
-        fut_volume = int(getattr(fut_q, "volume", 0) or 0)
-        fut_oi = int(getattr(fut_q, "oi", 0) or 0)
-        spot_ltp = float(getattr(spot_q, "last_price", 0.0) or 0.0) if spot_q else None
-        basis = round(fut_ltp - spot_ltp, 2) if spot_ltp and spot_ltp > 0 else None
-
-        # Determine provenance from quote provider field
-        provider = str(getattr(fut_q, "provider", "") or "")
-        prov = (
-            "REAL_LIVE"
-            if any(k in provider.lower() for k in ("ws", "websocket", "tbt"))
-            else "DEGRADED_CACHED"
-        )
-
-        result = {
-            "status": prov,
-            "provenance": prov,
-            "contract": fut_contract,
-            "ltp": fut_ltp,
-            "volume": fut_volume if fut_volume > 0 else None,
-            "oi": fut_oi if fut_oi > 0 else None,
-            "basis": basis,
-            "spot_ltp": spot_ltp,
-        }
-        with _futures_snapshot_lock:
-            _futures_snapshot_cache[clean_idx] = (now_ts, result)
-        return result
-
-    except Exception as exc:
-        logger.warning(
-            f"[market.indices] get_index_futures_snapshot({clean_idx}) error: {exc}",
-            exc_info=False,
-        )
-        result = {
-            "status": "UNAVAILABLE",
-            "provenance": "UNAVAILABLE",
-            "reason": str(exc),
-            "contract": None,
-            "ltp": None,
-            "volume": None,
-            "oi": None,
-            "basis": None,
-            "spot_ltp": None,
-        }
-        with _futures_snapshot_lock:
-            _futures_snapshot_cache[clean_idx] = (now_ts, result)
-        return result
+    return _FUTURES_SNAPSHOT_SINGLE_FLIGHT.get_or_fetch_sync(
+        f"fut:{clean_idx}",
+        lambda: _fetch_index_futures_snapshot(clean_idx),
+    )
 
 
 def get_sector_snapshot() -> list[IndexSnapshot]:
@@ -878,8 +881,12 @@ def get_premarket_battle_plan(
         if ltp <= 0 and prev_close <= 0:
             continue
 
-        pdh = round((getattr(q, "high", None) or ltp * 1.006), 1)
-        pdl = round((getattr(q, "low", None) or ltp * 0.994), 1)
+        q_high = float(getattr(q, "high", 0.0) or 0.0) if q else 0.0
+        q_low = float(getattr(q, "low", 0.0) or 0.0) if q else 0.0
+        if q_high <= 0.0 or q_low <= 0.0:
+            continue
+        pdh = round(q_high, 1)
+        pdl = round(q_low, 1)
         pdc = round(prev_close or ltp, 1)
 
         cpr_pivot = (pdh + pdl + pdc) / 3.0
@@ -981,10 +988,12 @@ def format_premarket_strike_radar(plan: Optional[dict[str, Any]] = None) -> str:
         bp = data.get("blueprint", {})
         cam = data.get("camarilla", {})
 
-        h4 = bp.get("h4_trigger") or cam.get("h4", round(spot * 1.004, 1))
-        l4 = bp.get("l4_trigger") or cam.get("l4", round(spot * 0.996, 1))
-        h5 = bp.get("h5_target") or round(h4 + (h4 - spot), 1)
-        l5 = bp.get("l5_target") or round(l4 - (spot - l4), 1)
+        h4 = bp.get("h4_trigger") or cam.get("h4")
+        l4 = bp.get("l4_trigger") or cam.get("l4")
+        if not h4 or not l4 or float(h4) <= 0 or float(l4) <= 0:
+            continue
+        h5 = bp.get("h5_target") or round(float(h4) + (float(h4) - spot), 1)
+        l5 = bp.get("l5_target") or round(float(l4) - (spot - float(l4)), 1)
 
         from market.symbol_master import get_strike_step
 
@@ -1063,10 +1072,8 @@ def get_opening_range_battle_plan(symbols: Optional[list[str]] = None) -> dict[s
 
         day_high = getattr(q, "high", 0.0) or 0.0
         day_low = getattr(q, "low", 0.0) or 0.0
-        if day_high <= 0 or day_high < spot:
-            day_high = round(spot * 1.002, 1)
-        if day_low <= 0 or day_low > spot:
-            day_low = round(spot * 0.998, 1)
+        if day_high <= 0 or day_low <= 0 or day_high < spot or day_low > spot:
+            continue
 
         orb_range = round(day_high - day_low, 1)
         midpoint = round((day_high + day_low) / 2.0, 1)

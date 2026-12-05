@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react'
 import { describe, it, expect } from 'vitest'
 import {
   formatAlertTriggerTime,
+  formatExpiryDetails,
   computeExecutionLevels,
   resolveAlertLifecycle
 } from '../renderer/src/components/Views/alerts/alertHelpers'
@@ -471,6 +472,178 @@ describe('UI Alert Fixes - Holistic Verification', () => {
       expect(screen.getByText(/Scratch Active/i)).toBeInTheDocument()
       expect(screen.getByText(/POSITION STAGNANT — EXIT AT CMP/i)).toBeInTheDocument()
       expect(screen.getByText(/Fresh entries are strictly suppressed/i)).toBeInTheDocument()
+    })
+
+    it('renders readable multibagger protocol without Monthly Expiry, broken gold opacity, or drawdown-as-progress', () => {
+      const multibaggerAlert = {
+        alert_id: 'aa-multibagger-syrma-compounder-20261202',
+        alert_type: 'MULTIBAGGER',
+        symbol: 'SYRMA',
+        segment: 'EQUITY',
+        direction: 'BULLISH',
+        time_horizon: 'MULTIBAGGER',
+        eta_label: '6–24 Months',
+        ltp: 1600.7,
+        trigger_level: 1637.1,
+        target_level: 2455.7,
+        stop_loss: 1212.1,
+        no_chase_boundary: 1702.6,
+        metrics: {
+          multibagger_score: 87,
+          trend_template_passed: 8,
+          weinstein_stage: 'STAGE_2_MARKUP',
+          forensic_safe: true,
+        },
+        actionable_plan: {
+          action: 'BUY',
+          segment: 'EQUITY',
+          entry_range: '₹1,637.1 – ₹1,678.0',
+          recommended_entry: 1637.1,
+          stop_loss: '₹1,212.1',
+          target: '₹2,455.7',
+          target_2: '₹4,092.8',
+          target_runner: '₹8,185.5',
+          fundamental_anchors: {
+            roce_pct: 20.0,
+            debt_equity: 0.3,
+          },
+        },
+      }
+
+      // Cash equity Multibagger must NOT invent a Monthly Expiry badge
+      expect(formatExpiryDetails(multibaggerAlert)).toBeNull()
+
+      const life = resolveAlertLifecycle(multibaggerAlert, { liveSpot: { ltp: 1600.7 } })
+      expect(life.levels.t3).toBeCloseTo(8185.5, 1)
+      expect(life.levels.entry_range).toBe('₹1,637.1 – ₹1,678.0')
+
+      const { container } = render(
+        <LiveSpotsProvider value={{}}>
+          <TradeExecutionMatrix
+            alert={multibaggerAlert}
+            levels={life.levels}
+            lifecycle={life}
+            isDerivative={false}
+            currentPrice={1600.7}
+            expiryInfo={formatExpiryDetails(multibaggerAlert)}
+          />
+        </LiveSpotsProvider>
+      )
+
+      // No broken dark:bg-gold/15 opacity class (which falls back to cream bg-amber-50/90)
+      expect(container.innerHTML).not.toContain('dark:bg-gold/')
+      expect(container.innerHTML).not.toContain('dark:border-gold/')
+
+      // No Monthly Expiry badge, no 1m/5m or 9-EMA scalp rules
+      expect(screen.queryByText(/Monthly Expiry/i)).toBeNull()
+      expect(screen.queryByText(/1m\/5m candle close/i)).toBeNull()
+      expect(screen.queryByText(/9-EMA TRAIL/i)).toBeNull()
+
+      // Signed T1 distance shows actual upside remaining (+53.4% left), never 4% drawdown-as-progress
+      expect(screen.getByText(/\+53\.4% left · ₹855\.0/i)).toBeInTheDocument()
+
+      // Long-horizon Multibagger playbook & OTE range rendered
+      expect(screen.getByText(/Multi-Quarter Compounding/i)).toBeInTheDocument()
+      expect(screen.getByText(/40-WK \/ 200-DMA/i)).toBeInTheDocument()
+      expect(screen.getByText(/SEPA 8\/8/i)).toBeInTheDocument()
+      expect(screen.getByText(/OTE ₹1,637\.1 – ₹1,678\.0/i)).toBeInTheDocument()
+    })
+
+    it('renders directional BULL_CALL_SPREAD with Net Debit, ascending targets, BULL direction, and 2-leg spread playbook (never Iron Condor / Credit / 50-SMA)', () => {
+      const bullCallSpreadAlert = {
+        alert_id: 'aa-index-positional-spread-sensex-bull-call-spread-20261204',
+        alert_type: 'INDEX_POSITIONAL_SPREAD',
+        stage: 'STALK',
+        symbol: 'SENSEX',
+        exchange: 'BFO',
+        segment: 'FNO_INDEX',
+        direction: 'BULLISH',
+        derivative_type: 'SPREAD',
+        time_horizon: 'SWING_SHORT',
+        headline: '📅 POSITIONAL SENSEX BULL CALL SPREAD [SWING_SHORT] (2026-12-31)',
+        summary: 'THREE CANDLE MTF LTF on SENSEX @ ₹83,987.4 (2-5 Sessions). Legs: BUY 83400CE / SELL 83600CE. Max Profit ₹1,920 / Max Risk ₹2,080 (R:R 1:0.92).',
+        ltp: 83987.4,
+        trigger_level: 83987.4,
+        stop_loss: 83100.0,
+        target_level: 84612.3,
+        underlying_spot: 83987.4,
+        no_chase_boundary: 84367.8,
+        lot_size: 20,
+        expiry_date: '2026-12-31',
+        metrics: {
+          strategy: 'BULL_CALL_SPREAD',
+          spot: 83987.4,
+          hedged_spread: {
+            strategy_name: 'BULL_CALL_SPREAD',
+            flow_type: 'NET_DEBIT',
+            spot_price: 83987.4,
+            lot_size: 20,
+            net_cashflow: 2080.04,
+            net_debit_per_unit: 104.0,
+            max_profit: 1919.96,
+            max_loss: 2080.04,
+            risk_reward_ratio: 0.92,
+            breakeven_points: [83504.0],
+            legs: [
+              { side: 'BUY', strike: 83400, option_type: 'CE', premium: 1573.21 },
+              { side: 'SELL', strike: 83600, option_type: 'CE', premium: 1469.21 },
+            ],
+          },
+        },
+        actionable_plan: {
+          action: 'BULL_CALL_SPREAD',
+          instrument_type: 'OPTION_SPREAD',
+          spot_invalidation_anchor: 83100.0,
+        },
+      }
+
+      const life = resolveAlertLifecycle(bullCallSpreadAlert, { liveSpot: { ltp: 83987.4 } })
+      expect(life.isNeutralSpread).toBe(false)
+      expect(life.isDirectionalSpread).toBe(true)
+      expect(life.isPureDebitSpread).toBe(true)
+      expect(life.isBull).toBe(true)
+      expect(life.isBear).toBe(false)
+      expect(life.isUpwardPayoff).toBe(true)
+      expect(life.condorCorridor).toBeNull()
+      expect(life.levels.entry).toBe(104)
+      expect(life.levels.sl).toBe(52)
+      expect(life.levels.t1).toBe(152)
+      expect(life.levels.t2).toBe(176)
+      expect(life.levels.t3).toBe(200)
+      expect(life.spotNoChaseNum).toBe(84367.8)
+      expect(life.noChaseNum).toBeLessThan(200)
+
+      render(
+        <LiveSpotsProvider value={{}}>
+          <>
+            <AlertCompactRow alert={bullCallSpreadAlert} />
+            <TradeExecutionMatrix
+              alert={bullCallSpreadAlert}
+              levels={life.levels}
+              lifecycle={life}
+              isBull={life.isBull}
+              isDerivative={life.isDerivative}
+              currentPrice={life.currentPrice}
+              spotPrice={life.spotNum}
+            />
+          </>
+        </LiveSpotsProvider>
+      )
+
+      // Compact row & matrix must show BULL & Debit, never BEAR or Credit or Decay
+      expect(screen.getByText(/▲ BULL/i)).toBeInTheDocument()
+      expect(screen.queryByText(/▼ BEAR/i)).toBeNull()
+      expect(screen.getAllByText(/Debit/i).length).toBeGreaterThanOrEqual(1)
+      expect(screen.queryByText(/50% DECAY TARGET/i)).toBeNull()
+      expect(screen.queryByText(/DELTA-NEUTRAL THETA HARVEST/i)).toBeNull()
+      expect(screen.queryByText(/4-LEG BASKET/i)).toBeNull()
+      expect(screen.queryByText(/PROFIT LOCKED/i)).toBeNull()
+      expect(screen.queryByText(/Rising 50-Day Moving Average/i)).toBeNull()
+
+      // Must show 2-leg Vertical Debit Spread playbook & Deep ITM Spread badge
+      expect(screen.getByText(/Defined-Risk Debit Spread/i)).toBeInTheDocument()
+      expect(screen.getByText(/2-LEG SPREAD/i)).toBeInTheDocument()
+      expect(screen.getByText(/DEEP ITM SPREAD/i)).toBeInTheDocument()
     })
   })
 })

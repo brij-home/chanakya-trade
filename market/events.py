@@ -6,17 +6,84 @@ All data sourced from public endpoints (NSE, RBI websites).
 """
 
 from __future__ import annotations
+
+import json
 import logging
+import os
+import time
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Optional
+
+from config.paths import app_data_path
+from market.http_pool import get_nse_client
+from market.single_flight_cache import SingleFlightCache
 
 logger = logging.getLogger("market.events")
 
+_EVENTS_CACHE = SingleFlightCache[Any](
+    soft_ttl=900.0,
+    hard_ttl=3600.0,
+    max_size=128,
+    name="market_events",
+)
+try:
+    from engine.memory_guard import register_trim_callback
 
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
-from typing import Any, Optional
+    register_trim_callback(_EVENTS_CACHE.invalidate)
+except Exception as _mg_err:
+    logger.debug(f"[market.events] memory_guard trim hook unavailable: {_mg_err}")
 
 
-from market.http_pool import get_nse_client
+def clear_events_cache() -> None:
+    """Evict in-memory event calendar caches for hermetic tests and memory pressure."""
+    _EVENTS_CACHE.invalidate()
+    _NEGATIVE_BACKOFF_UNTIL.clear()
+
+
+def _events_persist_enabled() -> bool:
+    return os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os.environ
+
+
+def _event_cache_file(kind: str, session_date: Optional[date] = None) -> Path:
+    d_str = (session_date or date.today()).strftime("%Y%m%d")
+    cache_dir = app_data_path("cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / f"events_{kind}_{d_str}.json"
+
+
+def _read_disk_event_cache(
+    kind: str, max_age_sec: float = 3600.0
+) -> Optional[list[dict[str, Any]]]:
+    try:
+        path = _event_cache_file(kind)
+        if not path.exists():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        ts = float(raw.get("ts", 0.0) or 0.0)
+        if (time.time() - ts) > max_age_sec:
+            return None
+        items = raw.get("items")
+        return items if isinstance(items, list) else None
+    except Exception as e_rd:
+        logger.debug(f"[market.events] Disk event cache read skipped ({kind}): {e_rd}")
+        return None
+
+
+def _write_disk_event_cache(kind: str, items: list[Any]) -> None:
+    try:
+        path = _event_cache_file(kind)
+        payload = {
+            "ts": time.time(),
+            "items": [asdict(x) if hasattr(x, "__dataclass_fields__") else x for x in items],
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as e_wr:
+        logger.debug(f"[market.events] Disk event cache write skipped ({kind}): {e_wr}")
+
 
 try:
     import feedparser
@@ -178,6 +245,61 @@ def get_expiry_dates() -> ExpiryDates:
 # ── Earnings Calendar ─────────────────────────────────────────
 
 NSE_CORP_CALENDAR_URL = "https://www.nseindia.com/api/event-calendar"
+BSE_FORTHCOMING_RESULTS_URL = "https://api.bseindia.com/BseIndiaAPI/api/DownloadCSV1/w"
+_NEGATIVE_BACKOFF_UNTIL: dict[str, float] = {}
+_NEGATIVE_BACKOFF_SEC = 600.0
+
+
+def _fetch_bse_forthcoming_results(today: date, max_cutoff: date) -> list[EarningsEvent]:
+    """Fetch upcoming corporate results from BSE's public DownloadCSV1 feed."""
+    import csv
+    import io
+    import httpx
+
+    with httpx.Client(
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://www.bseindia.com/",
+        },
+        follow_redirects=True,
+        timeout=8.0,
+    ) as client:
+        r = client.get(BSE_FORTHCOMING_RESULTS_URL)
+        r.raise_for_status()
+        text = r.text or ""
+    if not text.strip():
+        return []
+
+    events: list[EarningsEvent] = []
+    reader = csv.DictReader(io.StringIO(text))
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        sym = str(row.get("Security Name") or row.get("Symbol") or "").strip().upper()
+        comp = str(row.get("Company name") or row.get("Company Name") or sym).strip()
+        raw_dt = str(row.get("Result Date") or "").strip()
+        if not sym or not raw_dt:
+            continue
+        ev_dt = None
+        for fmt in ("%d %b %Y", "%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                ev_dt = datetime.strptime(raw_dt, fmt).date()
+                break
+            except ValueError:
+                continue
+        if ev_dt is None or not (today <= ev_dt <= max_cutoff):
+            continue
+        events.append(
+            EarningsEvent(
+                symbol=sym,
+                company=comp,
+                date=ev_dt.isoformat(),
+                purpose="Financial Results (BSE Filing)",
+                source_entity="BSE",
+            )
+        )
+    events.sort(key=lambda e: e.date)
+    return events
 
 
 def get_earnings_calendar(
@@ -191,38 +313,97 @@ def get_earnings_calendar(
         symbols: Filter to these symbols. None = all upcoming.
         days:    Look ahead this many days.
     """
-    try:
-        session = get_nse_client()
-        r = session.get(NSE_CORP_CALENDAR_URL, timeout=8)
-        r.raise_for_status()
-        data = r.json()
+    persist_ok = _events_persist_enabled()
+
+    def _fetch_all_earnings() -> list[EarningsEvent]:
+        if persist_ok:
+            disk_items = _read_disk_event_cache("earnings", max_age_sec=3600.0)
+            if disk_items is not None:
+                return [EarningsEvent(**row) for row in disk_items]
 
         today = date.today()
-        cutoff = today + timedelta(days=days)
-        events = []
-        for item in data:
-            sym = item.get("symbol", "")
-            ev_date = item.get("date", "")
-            purpose = item.get("purpose", "")
-            if symbols and sym.upper() not in [s.upper() for s in symbols]:
-                continue
-            try:
-                ev_dt = datetime.strptime(ev_date, "%d-%b-%Y").date()
-                if today <= ev_dt <= cutoff:
-                    events.append(
-                        EarningsEvent(
-                            symbol=sym,
-                            company=item.get("company", sym),
-                            date=ev_dt.isoformat(),
-                            purpose=purpose,
-                        )
-                    )
-            except (ValueError, TypeError):
-                continue
-        return sorted(events, key=lambda e: e.date)
+        max_cutoff = today + timedelta(days=max(days, 30))
+        all_events: list[EarningsEvent] = []
+        nse_err: Optional[Exception] = None
 
-    except Exception:
-        return []  # No mock data — return empty when NSE API fails
+        # Primary: NSE corporate event-calendar (skip if 403/failed within backoff window)
+        if time.time() >= _NEGATIVE_BACKOFF_UNTIL.get("nse_earnings", 0.0):
+            try:
+                session = get_nse_client()
+                r = session.get(NSE_CORP_CALENDAR_URL, timeout=8)
+                r.raise_for_status()
+                data = r.json()
+                for item in data:
+                    sym = item.get("symbol", "")
+                    ev_date = item.get("date", "")
+                    purpose = item.get("purpose", "")
+                    try:
+                        ev_dt = datetime.strptime(ev_date, "%d-%b-%Y").date()
+                        if today <= ev_dt <= max_cutoff:
+                            all_events.append(
+                                EarningsEvent(
+                                    symbol=sym,
+                                    company=item.get("company", sym),
+                                    date=ev_dt.isoformat(),
+                                    purpose=purpose,
+                                    source_entity="NSE",
+                                )
+                            )
+                    except (ValueError, TypeError):
+                        continue
+                all_events.sort(key=lambda e: e.date)
+                if persist_ok and all_events:
+                    _write_disk_event_cache("earnings", all_events)
+                return all_events
+            except Exception as e_earn:
+                nse_err = e_earn
+                _NEGATIVE_BACKOFF_UNTIL["nse_earnings"] = time.time() + _NEGATIVE_BACKOFF_SEC
+                logger.debug(
+                    "[market.events] NSE event-calendar unavailable (%s); falling back to BSE filings.",
+                    e_earn,
+                )
+
+        # Authoritative fallback: BSE Forthcoming Results CSV
+        try:
+            bse_events = _fetch_bse_forthcoming_results(today, max_cutoff)
+            if persist_ok and bse_events:
+                _write_disk_event_cache("earnings", bse_events)
+            return bse_events
+        except Exception as e_bse:
+            _NEGATIVE_BACKOFF_UNTIL["earnings_all"] = time.time() + _NEGATIVE_BACKOFF_SEC
+            logger.debug("[market.events] BSE forthcoming results unavailable: %s", e_bse)
+            if nse_err is not None:
+                raise RuntimeError(
+                    f"NSE/BSE earnings fetch unavailable: {nse_err}; BSE={e_bse}"
+                ) from e_bse
+            raise RuntimeError(f"BSE earnings fetch unavailable: {e_bse}") from e_bse
+
+    if persist_ok:
+        if time.time() < _NEGATIVE_BACKOFF_UNTIL.get("earnings_all", 0.0):
+            all_events = []
+        else:
+            try:
+                all_events = _EVENTS_CACHE.get_or_fetch_sync(
+                    "earnings", _fetch_all_earnings, log_errors=False
+                )
+            except Exception as exc_sf:
+                logger.debug("[market.events] Earnings calendar temporarily degraded: %s", exc_sf)
+                all_events = []
+    else:
+        try:
+            all_events = _fetch_all_earnings()
+        except Exception:
+            all_events = []
+
+    today = date.today()
+    cutoff_iso = (today + timedelta(days=days)).isoformat()
+    today_iso = today.isoformat()
+    sym_set = {s.upper() for s in symbols} if symbols else None
+    return [
+        ev
+        for ev in all_events
+        if today_iso <= ev.date <= cutoff_iso and (sym_set is None or ev.symbol.upper() in sym_set)
+    ]
 
 
 # ── RBI Calendar ─────────────────────────────────────────────
@@ -264,28 +445,51 @@ def get_rbi_calendar() -> list[RBIEvent]:
     """
     if not _FEEDPARSER_AVAILABLE:
         return []
-    try:
-        feed = feedparser.parse(RBI_RSS)
-        events = []
-        for entry in feed.entries[:15]:
-            title = entry.get("title", "")
-            if "monetary" in title.lower() or "policy" in title.lower() or "repo" in title.lower():
-                published = entry.get("published", "")
-                date_iso, pub_iso = _parse_rss_pub_date(published)
-                events.append(
-                    RBIEvent(
-                        date=date_iso,
-                        event=title,
-                        published_at=pub_iso,
-                        first_seen_at=pub_iso,
-                    )
-                )
-        if events:
-            return events
-    except Exception as e_suppressed:
-        logger.debug(f"[market.events] Non-fatal exception suppressed: {e_suppressed}")
+    persist_ok = _events_persist_enabled()
 
-    return []  # No mock data — return empty when RBI RSS fails
+    def _fetch_rbi() -> list[RBIEvent]:
+        if persist_ok:
+            disk_items = _read_disk_event_cache("rbi", max_age_sec=3600.0)
+            if disk_items is not None:
+                return [RBIEvent(**row) for row in disk_items]
+        try:
+            feed = feedparser.parse(RBI_RSS)
+            events = []
+            for entry in feed.entries[:15]:
+                title = entry.get("title", "")
+                if (
+                    "monetary" in title.lower()
+                    or "policy" in title.lower()
+                    or "repo" in title.lower()
+                ):
+                    published = entry.get("published", "")
+                    date_iso, pub_iso = _parse_rss_pub_date(published)
+                    events.append(
+                        RBIEvent(
+                            date=date_iso,
+                            event=title,
+                            published_at=pub_iso,
+                            first_seen_at=pub_iso,
+                        )
+                    )
+            if events:
+                if persist_ok:
+                    _write_disk_event_cache("rbi", events)
+                return events
+        except Exception as e_suppressed:
+            logger.debug(f"[market.events] Non-fatal exception suppressed: {e_suppressed}")
+            raise RuntimeError(f"RBI feed unavailable: {e_suppressed}") from e_suppressed
+        return []
+
+    if persist_ok:
+        try:
+            return _EVENTS_CACHE.get_or_fetch_sync("rbi", _fetch_rbi)
+        except Exception:
+            return []
+    try:
+        return _fetch_rbi()
+    except Exception:
+        return []
 
 
 # ── Corporate Actions ─────────────────────────────────────────
@@ -299,27 +503,62 @@ def get_corporate_actions(symbol: str, n: int = 5) -> list[CorporateAction]:
     """
     Recent dividends, splits, bonuses from NSE for a given symbol.
     """
-    try:
-        session = get_nse_client()
-        r = session.get(
-            NSE_CORP_ACTIONS_URL.format(symbol=symbol.upper()),
-            timeout=8,
-        )
-        r.raise_for_status()
-        data = r.json()
-        actions = []
-        for item in data[:n]:
-            actions.append(
-                CorporateAction(
-                    symbol=symbol.upper(),
-                    action=item.get("subject", item.get("purpose", "Action")),
-                    ex_date=item.get("exDate", item.get("ex_date", "")),
-                    details=item.get("remarks", ""),
-                )
+    clean_sym = symbol.upper().strip()
+    persist_ok = _events_persist_enabled()
+
+    def _fetch_corp() -> list[CorporateAction]:
+        if persist_ok:
+            disk_items = _read_disk_event_cache(f"corp_{clean_sym}", max_age_sec=3600.0)
+            if disk_items is not None:
+                return [CorporateAction(**row) for row in disk_items]
+        try:
+            session = get_nse_client()
+            r = session.get(
+                NSE_CORP_ACTIONS_URL.format(symbol=clean_sym),
+                timeout=8,
             )
-        return actions
-    except Exception:
-        return []
+            r.raise_for_status()
+            data = r.json()
+            actions = []
+            for item in data[: max(n, 10)]:
+                actions.append(
+                    CorporateAction(
+                        symbol=clean_sym,
+                        action=item.get("subject", item.get("purpose", "Action")),
+                        ex_date=item.get("exDate", item.get("ex_date", "")),
+                        details=item.get("remarks", ""),
+                    )
+                )
+            if persist_ok and actions:
+                _write_disk_event_cache(f"corp_{clean_sym}", actions)
+            return actions
+        except Exception as e_corp:
+            _NEGATIVE_BACKOFF_UNTIL[f"corp:{clean_sym}"] = time.time() + _NEGATIVE_BACKOFF_SEC
+            raise RuntimeError(
+                f"NSE corp actions unavailable for {clean_sym}: {e_corp}"
+            ) from e_corp
+
+    if persist_ok:
+        if time.time() < _NEGATIVE_BACKOFF_UNTIL.get(f"corp:{clean_sym}", 0.0):
+            res = []
+        else:
+            try:
+                res = _EVENTS_CACHE.get_or_fetch_sync(
+                    f"corp:{clean_sym}", _fetch_corp, log_errors=False
+                )
+            except Exception as exc_corp_sf:
+                logger.debug(
+                    "[market.events] Corp actions degraded for %s: %s",
+                    clean_sym,
+                    exc_corp_sf,
+                )
+                res = []
+    else:
+        try:
+            res = _fetch_corp()
+        except Exception:
+            res = []
+    return res[:n]
 
 
 # ── Upcoming market events summary ────────────────────────────

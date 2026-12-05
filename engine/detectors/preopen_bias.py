@@ -351,12 +351,15 @@ def detect_preopen_stock_catalyst(
 
     from engine.option_resolver import resolve_option_contract
 
-    opt_plan = resolve_option_contract(
-        symbol=clean_sym,
-        spot=preopen_price,
-        direction=direction,
-        contracts_override=chain,
-    )
+    if chain is not None and len(chain) == 0:
+        opt_plan = None
+    else:
+        opt_plan = resolve_option_contract(
+            symbol=clean_sym,
+            spot=preopen_price,
+            direction=direction,
+            contracts_override=chain,
+        )
 
     alert_id = generate_alert_id(clean_sym, "PREOPEN_STOCK_CATALYST", variant=direction.lower()[:4])
 
@@ -372,34 +375,60 @@ def detect_preopen_stock_catalyst(
         sl_prem = opt_plan.sl_premium
         t1_prem = opt_plan.t1_premium
         strike_val = opt_plan.strike
+        act_plan = {
+            "action": f"STAGE {option_type} TICKET",
+            "contract": contract_sym,
+            "instrument": contract_sym,
+            "instrument_type": "OPTION",
+            "strike": strike_val,
+            "option_type": option_type,
+            "recommended_entry": f"₹{entry_prem:,.2f}",
+            "stop_loss": f"₹{sl_prem:,.2f}",
+            "target_1": f"₹{t1_prem:,.2f}",
+            "underlying_preopen": f"₹{preopen_price:,.1f}",
+            "underlying_prev_close": f"₹{prev_close:,.1f}",
+            "gap_pct": f"{gap_pct:+.2f}%",
+            "sector": sector_name,
+            "rrg_quadrant": rrg_quadrant,
+            "when_to_buy": "Pre-stage order. Enter strictly after 09:16 AM 1-min candle confirms holding above VWAP.",
+            "option_chain_status": "AVAILABLE",
+            "autoSubmit": False,
+            "is_watch_only": False,
+            "execution_ready": True,
+        }
+        alert_ltp = entry_prem
+        alert_trigger = entry_prem
+        alert_t1 = t1_prem
+        alert_sl = sl_prem
     else:
-        atm_strike = round(preopen_price, 0)
-        contract_sym = f"{clean_sym} {format_strike(atm_strike)} {option_type}"
-        entry_prem = round(preopen_price * 0.025, 2)
-        sl_prem = round(entry_prem * 0.70, 2)
-        t1_prem = round(entry_prem * 1.50, 2)
-        strike_val = atm_strike
-
-    act_plan = {
-        "action": f"STAGE {option_type} TICKET",
-        "contract": contract_sym,
-        "instrument": contract_sym,
-        "instrument_type": "OPTION",
-        "strike": strike_val,
-        "option_type": option_type,
-        "recommended_entry": f"₹{entry_prem:,.2f}",
-        "stop_loss": f"₹{sl_prem:,.2f}",
-        "target_1": f"₹{t1_prem:,.2f}",
-        "underlying_preopen": f"₹{preopen_price:,.1f}",
-        "underlying_prev_close": f"₹{prev_close:,.1f}",
-        "gap_pct": f"{gap_pct:+.2f}%",
-        "sector": sector_name,
-        "rrg_quadrant": rrg_quadrant,
-        "when_to_buy": "Pre-stage order. Enter strictly after 09:16 AM 1-min candle confirms holding above VWAP.",
-        "autoSubmit": False,
-        "is_watch_only": False,
-        "execution_ready": True,
-    }
+        contract_sym = None
+        entry_prem = None
+        strike_val = round(preopen_price, 0)
+        act_plan = {
+            "action": f"WATCH {option_type} AT OPEN (CHAIN UNAVAILABLE)",
+            "contract": None,
+            "instrument": clean_sym,
+            "instrument_type": "EQUITY",
+            "strike": strike_val,
+            "option_type": option_type,
+            "recommended_entry": f"₹{preopen_price:,.1f}",
+            "stop_loss": f"₹{prev_close:,.1f}",
+            "target_1": None,
+            "underlying_preopen": f"₹{preopen_price:,.1f}",
+            "underlying_prev_close": f"₹{prev_close:,.1f}",
+            "gap_pct": f"{gap_pct:+.2f}%",
+            "sector": sector_name,
+            "rrg_quadrant": rrg_quadrant,
+            "when_to_buy": "Option chain unavailable pre-open; monitor live listed chain after 09:15 IST before staging.",
+            "option_chain_status": "UNAVAILABLE",
+            "autoSubmit": False,
+            "is_watch_only": True,
+            "execution_ready": False,
+        }
+        alert_ltp = preopen_price
+        alert_trigger = preopen_price
+        alert_t1 = None
+        alert_sl = prev_close
 
     return AutoAlert(
         alert_id=alert_id,
@@ -410,10 +439,10 @@ def detect_preopen_stock_catalyst(
         direction=direction,
         headline=headline,
         summary=summary,
-        ltp=entry_prem,
-        trigger_level=entry_prem,
-        target_level=t1_prem,
-        stop_loss=sl_prem,
+        ltp=alert_ltp,
+        trigger_level=alert_trigger,
+        target_level=alert_t1,
+        stop_loss=alert_sl,
         strike=strike_val,
         option_type=option_type,
         contract_symbol=contract_sym,

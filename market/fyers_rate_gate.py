@@ -34,14 +34,24 @@ import os
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from config.constants import IST_ZONE as IST
 
 logger = logging.getLogger(__name__)
+
+_BASE_EPOCH: float = time.time()
+_BASE_MONO: float = time.monotonic()
+
+
+def _mono_epoch() -> float:
+    """Return an epoch-scaled timestamp driven strictly by time.monotonic() (NTP-jump immune)."""
+    return _BASE_EPOCH + (time.monotonic() - _BASE_MONO)
+
 
 _ENABLE_CALLER_TRACKING = os.environ.get("FYERS_CALLER_TRACKING", "0") == "1"
 
@@ -117,6 +127,13 @@ class FyersCallCategory(IntEnum):
 
 
 _TX_CATEGORIES = frozenset({FyersCallCategory.ORDER, FyersCallCategory.TX_AUX})
+_MACRO_DATA_CATEGORIES = frozenset(
+    {
+        FyersCallCategory.DEPTH_CHAIN,
+        FyersCallCategory.HISTORICAL,
+        FyersCallCategory.SCREENER,
+    }
+)
 
 
 def _is_tx_category(category: Optional[FyersCallCategory]) -> bool:
@@ -224,7 +241,7 @@ class UnifiedFyersRateGate:
         self._total_throttled: int = 0
         self._total_throttle_seconds: float = 0.0
         self._peak_minute_count: int = 0
-        self._started_at: float = time.time()
+        self._started_at: float = _mono_epoch()
 
         # Daily cumulative quota tracking (resets at 00:00:00 IST)
         self._today_str: str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -237,6 +254,19 @@ class UnifiedFyersRateGate:
         self._last_tx_dispatch_ts: float = 0.0
         self._last_depth_dispatch_ts: float = 0.0
         self._last_hist_dispatch_ts: float = 0.0
+        self._last_screener_dispatch_ts: float = 0.0
+        self._last_macro_dispatch_ts: float = 0.0
+        self._gcra_tat_data: float = 0.0
+        self._gcra_tat_tx: float = 0.0
+        self._in_flight_data: int = 0
+        self._in_flight_tx: int = 0
+        self._max_in_flight_data: int = int(os.environ.get("FYERS_MAX_IN_FLIGHT_DATA", "6") or 6)
+        self._rtt_ewma_data_ms: float = 0.0
+        self._rtt_baseline_data_ms: float = 0.0
+        self._rtt_samples_data: int = 0
+        self._rtt_ewma_tx_ms: float = 0.0
+        self._rtt_baseline_tx_ms: float = 0.0
+        self._rtt_samples_tx: int = 0
         self._cooldown_until: float = 0.0
         self._cooldown_until_tx: float = 0.0
         self._daily_429_strikes: int = 0
@@ -310,6 +340,18 @@ class UnifiedFyersRateGate:
             self._last_tx_dispatch_ts = 0.0
             self._last_depth_dispatch_ts = 0.0
             self._last_hist_dispatch_ts = 0.0
+            self._last_screener_dispatch_ts = 0.0
+            self._last_macro_dispatch_ts = 0.0
+            self._gcra_tat_data = 0.0
+            self._gcra_tat_tx = 0.0
+            self._in_flight_data = 0
+            self._in_flight_tx = 0
+            self._rtt_ewma_data_ms = 0.0
+            self._rtt_baseline_data_ms = 0.0
+            self._rtt_samples_data = 0
+            self._rtt_ewma_tx_ms = 0.0
+            self._rtt_baseline_tx_ms = 0.0
+            self._rtt_samples_tx = 0
             self._cooldown_until = 0.0
             self._cooldown_until_tx = 0.0
             self._daily_429_strikes = 0
@@ -354,7 +396,7 @@ class UnifiedFyersRateGate:
         bucket_norm = (bucket or "DATA").strip().upper()
         with self._lock:
             self._check_and_rollover_day()
-            now = time.time()
+            now = _mono_epoch()
             self._last_429_ts = now
             if count_strike:
                 self._daily_429_strikes += 1
@@ -429,6 +471,11 @@ class UnifiedFyersRateGate:
             self._aimd_scale_tx = 1.0
             self._quota_dirty = False
             self._save_daily_quota()
+            if (
+                getattr(UnifiedFyersRateGate._last_instance, "_quota_file", None)
+                == self._quota_file
+            ):
+                UnifiedFyersRateGate._last_instance = self
             logger.info(
                 f"[FyersRateGate] Daily request counter set to {requests} / {int(self._max_per_day):,}"
             )
@@ -584,6 +631,11 @@ class UnifiedFyersRateGate:
             self._daily_by_category = {c: 0 for c in FyersCallCategory}
             self._quota_dirty = False
             self._save_daily_quota()
+            if (
+                getattr(UnifiedFyersRateGate._last_instance, "_quota_file", None)
+                == self._quota_file
+            ):
+                UnifiedFyersRateGate._last_instance = self
             logger.info(
                 "[FyersRateGate] Daily request counter reset for new calendar session: %s", now_day
             )
@@ -619,6 +671,147 @@ class UnifiedFyersRateGate:
                     self._aimd_scale_data = min(cap_data, self._aimd_scale_data + 0.1)
                     self._aimd_last_recover_data = now
 
+    def _effective_rtt_congestion_ratio_locked(self, *, is_tx: bool = False) -> float:
+        """Compute EWMA/baseline RTT congestion ratio once >=5 RTT samples exist."""
+        samples = self._rtt_samples_tx if is_tx else self._rtt_samples_data
+        ewma = self._rtt_ewma_tx_ms if is_tx else self._rtt_ewma_data_ms
+        baseline = self._rtt_baseline_tx_ms if is_tx else self._rtt_baseline_data_ms
+        if samples < 5 or ewma <= 180.0 or baseline <= 0.0:
+            return 1.0
+        return max(1.0, ewma / max(baseline, 50.0))
+
+    def _effective_max_in_flight_data_locked(self, now: float) -> int:
+        """Dynamically narrow allowed concurrent Fyers DATA sockets when congested or slow."""
+        base_cap = max(2, int(self._max_in_flight_data))
+        data_min_ratio = len(self._sliding_window) / max(self._max_per_min, 1.0)
+        rtt_ratio = self._effective_rtt_congestion_ratio_locked(is_tx=False)
+        if rtt_ratio >= 4.0 or self._daily_429_strikes_data >= 2 or data_min_ratio >= 0.78:
+            return min(base_cap, 2)
+        if rtt_ratio >= 2.5 or self._aimd_scale_data < 0.8 or data_min_ratio >= 0.55:
+            return min(base_cap, 3)
+        return base_cap
+
+    def begin_inflight(
+        self,
+        category: FyersCallCategory = FyersCallCategory.SCANNER_QUOTE,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Reserve a concurrent socket slot to prevent RTT jitter from causing server-side arrival bursts."""
+        is_tx = _is_tx_category(category)
+        if is_tx:
+            with self._lock:
+                self._in_flight_tx += 1
+            return True
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            with self._cond:
+                now = _mono_epoch()
+                cap = self._effective_max_in_flight_data_locked(now)
+                if category == FyersCallCategory.URGENT_QUOTE:
+                    cap = max(cap, self._max_in_flight_data)
+                if self._in_flight_data < cap:
+                    self._in_flight_data += 1
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._cond.wait(timeout=min(rem, 0.15))
+
+    def end_inflight(
+        self,
+        category: FyersCallCategory = FyersCallCategory.SCANNER_QUOTE,
+        rtt_ms: Optional[float] = None,
+        *,
+        success: bool = True,
+    ) -> None:
+        """Release an active socket slot and feed response RTT into congestion telemetry."""
+        is_tx = _is_tx_category(category)
+        with self._cond:
+            if is_tx:
+                if self._in_flight_tx > 0:
+                    self._in_flight_tx -= 1
+            else:
+                if self._in_flight_data > 0:
+                    self._in_flight_data -= 1
+            if rtt_ms is not None:
+                self._record_rtt_locked(rtt_ms, is_tx=is_tx, success=success)
+            self._cond.notify_all()
+
+    def _record_rtt_locked(self, rtt_ms: float, *, is_tx: bool, success: bool = True) -> None:
+        """Update bounded EWMA RTT and slow-drifting baseline for Vegas-style latency sensing."""
+        try:
+            sample = max(5.0, min(float(rtt_ms), 15_000.0))
+        except (TypeError, ValueError):
+            return
+        alpha = 0.20
+        if is_tx:
+            self._rtt_samples_tx += 1
+            self._rtt_ewma_tx_ms = (
+                sample
+                if self._rtt_samples_tx == 1
+                else (alpha * sample + (1.0 - alpha) * self._rtt_ewma_tx_ms)
+            )
+            if self._rtt_baseline_tx_ms <= 0.0:
+                self._rtt_baseline_tx_ms = sample
+            elif success and sample < self._rtt_baseline_tx_ms:
+                self._rtt_baseline_tx_ms = 0.25 * sample + 0.75 * self._rtt_baseline_tx_ms
+            else:
+                self._rtt_baseline_tx_ms = 0.02 * sample + 0.98 * self._rtt_baseline_tx_ms
+        else:
+            self._rtt_samples_data += 1
+            self._rtt_ewma_data_ms = (
+                sample
+                if self._rtt_samples_data == 1
+                else (alpha * sample + (1.0 - alpha) * self._rtt_ewma_data_ms)
+            )
+            if self._rtt_baseline_data_ms <= 0.0:
+                self._rtt_baseline_data_ms = sample
+            elif success and sample < self._rtt_baseline_data_ms:
+                self._rtt_baseline_data_ms = 0.25 * sample + 0.75 * self._rtt_baseline_data_ms
+            else:
+                self._rtt_baseline_data_ms = 0.02 * sample + 0.98 * self._rtt_baseline_data_ms
+
+    def record_completion(
+        self,
+        category: FyersCallCategory = FyersCallCategory.SCANNER_QUOTE,
+        rtt_ms: Optional[float] = None,
+        *,
+        success: bool = True,
+    ) -> None:
+        """Record observed request RTT without requiring begin_inflight/end_inflight pairing."""
+        if rtt_ms is None:
+            return
+        with self._lock:
+            self._record_rtt_locked(rtt_ms, is_tx=_is_tx_category(category), success=success)
+
+    @contextmanager
+    def lease(
+        self,
+        category: FyersCallCategory = FyersCallCategory.SCANNER_QUOTE,
+        timeout: Optional[float] = None,
+    ) -> Iterator[bool]:
+        """Acquire rate permit + bounded in-flight slot and automatically record RTT on exit."""
+        if not self.acquire(category=category, timeout=timeout):
+            yield False
+            return
+        inflight_taken = self.begin_inflight(
+            category=category,
+            timeout=1.5 if timeout is None else min(1.5, float(timeout)),
+        )
+        t0 = time.perf_counter()
+        ok = True
+        try:
+            yield True
+        except Exception:
+            ok = False
+            raise
+        finally:
+            rtt_ms = (time.perf_counter() - t0) * 1000.0
+            if inflight_taken:
+                self.end_inflight(category=category, rtt_ms=rtt_ms, success=ok)
+            else:
+                self.record_completion(category=category, rtt_ms=rtt_ms, success=ok)
+
     def _record_grant_locked(
         self,
         category: FyersCallCategory,
@@ -627,21 +820,36 @@ class UnifiedFyersRateGate:
         *,
         from_waiter: bool = False,
     ) -> None:
-        """Record a granted permit into the appropriate independent bucket and metrics."""
+        """Record a granted permit into the appropriate independent bucket and update GCRA TAT."""
         is_tx = _is_tx_category(category)
         self._maybe_recover_aimd_locked(now, is_tx=is_tx)
         if is_tx:
             self._sliding_window_tx.append((now, category))
             self._last_tx_dispatch_ts = now
+            tx_interval = 1.0 / max(1.0, self._tx_max_per_sec * self._aimd_scale_tx)
+            self._gcra_tat_tx = max(self._gcra_tat_tx, now) + tx_interval
             self._daily_tx_requests += 1
         else:
             self._sliding_window.append((now, category))
             self._last_dispatch_ts = now
+            eff_sec = max(1.0, self._max_per_sec * self._aimd_scale_data)
+            gcra_interval = (1.0 / eff_sec) * (1.05 if eff_sec >= 5.0 else 1.0)
+            rtt_ratio = self._effective_rtt_congestion_ratio_locked(is_tx=False)
+            if rtt_ratio >= 4.0:
+                gcra_interval *= 2.0
+            elif rtt_ratio >= 2.5:
+                gcra_interval *= 1.5
+            self._gcra_tat_data = max(self._gcra_tat_data, now) + gcra_interval
             self._daily_data_requests += 1
             if category == FyersCallCategory.DEPTH_CHAIN:
                 self._last_depth_dispatch_ts = now
+                self._last_macro_dispatch_ts = now
             elif category == FyersCallCategory.HISTORICAL:
                 self._last_hist_dispatch_ts = now
+                self._last_macro_dispatch_ts = now
+            elif category == FyersCallCategory.SCREENER:
+                self._last_screener_dispatch_ts = now
+                self._last_macro_dispatch_ts = now
 
         self._total_requests[category] += 1
         self._daily_requests += 1
@@ -688,6 +896,20 @@ class UnifiedFyersRateGate:
             time_since_last = max(0.0, now - self._last_dispatch_ts)
 
         sleep_sec = max(0.0, min_interval - time_since_last)
+
+        # 1a. GCRA virtual arrival check + Vegas RTT dilation for DATA bucket
+        if not is_tx:
+            if self._gcra_tat_data > now + 60.0:
+                self._gcra_tat_data = now
+            burst_tol = (
+                min_interval * 1.25
+                if category == FyersCallCategory.URGENT_QUOTE
+                else (min_interval * 0.5 if category == FyersCallCategory.SCANNER_QUOTE else 0.0)
+            )
+            gcra_wait = self._gcra_tat_data - now - burst_tol
+            if gcra_wait > sleep_sec:
+                sleep_sec = gcra_wait
+
         if is_tx and self._cooldown_until_tx > now and category != FyersCallCategory.ORDER:
             sleep_sec = max(sleep_sec, self._cooldown_until_tx - now)
         elif not is_tx and self._cooldown_until > now:
@@ -736,6 +958,25 @@ class UnifiedFyersRateGate:
                 oldest_hist = min(now, recent_hist[0])
                 sleep_sec = max(sleep_sec, 1.0 - (now - oldest_hist) + 0.01)
 
+        # 1d. SCREENER + Macro Conveyor stagger across heavy categories to prevent server-edge piling
+        if category == FyersCallCategory.SCREENER:
+            data_min_ratio_pre = len(bucket_window) / max(eff_per_min, 1.0)
+            base_scr_spacing = 0.35 if data_min_ratio_pre < 0.45 else 1.25
+            scr_spacing = base_scr_spacing / max(0.25, aimd_scale)
+            last_scr = self._last_screener_dispatch_ts
+            if last_scr > now:
+                self._last_screener_dispatch_ts = now
+                last_scr = now
+            sleep_sec = max(sleep_sec, scr_spacing - max(0.0, now - last_scr))
+
+        if category in _MACRO_DATA_CATEGORIES and self._plan == "PRIME" and eff_per_sec >= 5.0:
+            last_macro = self._last_macro_dispatch_ts
+            if last_macro > now:
+                self._last_macro_dispatch_ts = now
+                last_macro = now
+            macro_stagger = 0.14 if aimd_scale >= 0.9 else 0.28
+            sleep_sec = max(sleep_sec, macro_stagger - max(0.0, now - last_macro))
+
         # 2. Check 1-second rolling window for target bucket + non-starving IP anti-burst cap
         sec_cutoff = now - 1.0
         recent_sec = [t for t, _ in bucket_window if t >= sec_cutoff]
@@ -754,13 +995,28 @@ class UnifiedFyersRateGate:
                 sleep_sec = max(sleep_sec, 1.0 - (now - oldest_comb) + 0.005)
 
         # 3. Check 60-second rolling window (including queued waiters in the same bucket)
+        # Reserve 22% priority headroom on Prime/production DATA plans (>= 50/min) for URGENT_QUOTE + index flow,
+        # and prevent low-priority SCREENER bursts from consuming more than 35% of the minute budget.
+        cat_min_cap = eff_per_min
+        if not is_tx and eff_per_min >= 50.0:
+            if category == FyersCallCategory.SCREENER:
+                cat_min_cap = max(5.0, eff_per_min * 0.35)
+            elif category in (
+                FyersCallCategory.HISTORICAL,
+                FyersCallCategory.DEPTH_CHAIN,
+                FyersCallCategory.DATA_AUX,
+            ):
+                cat_min_cap = max(10.0, eff_per_min * 0.78)
+            elif category == FyersCallCategory.SCANNER_QUOTE:
+                cat_min_cap = max(15.0, eff_per_min * 0.90)
+
         waiter_load = (
             sum(1 for w in self._waiters if _is_tx_category(_extract_waiter_category(w)) == is_tx)
             if include_waiters
             else 0
         )
         effective_min_load = len(bucket_window) + waiter_load
-        if effective_min_load >= eff_per_min:
+        if effective_min_load >= cat_min_cap:
             oldest_in_min = min(now, bucket_window[0][0]) if bucket_window else now
             sleep_sec = max(sleep_sec, 60.0 - (now - oldest_in_min) + 0.02)
 
@@ -877,7 +1133,8 @@ class UnifiedFyersRateGate:
                 timeout = cap_timeout if timeout is None else min(timeout, cap_timeout)
 
         event = threading.Event()
-        start_wait = time.time()
+        start_wait = _mono_epoch()
+        start_mono = time.monotonic()
         tie_breaker = next(self._counter)
         waiter_entry = (int(category), tie_breaker, category, event, start_wait)
 
@@ -888,7 +1145,7 @@ class UnifiedFyersRateGate:
 
             shed_reason = self._should_shed_category_locked(category, now)
             if shed_reason == "DATA_DAILY_QUOTA_EXHAUSTED":
-                now_w = time.time()
+                now_w = _mono_epoch()
                 if now_w - self._last_warn_time > 60.0:
                     self._last_warn_time = now_w
                     logger.warning(
@@ -929,13 +1186,13 @@ class UnifiedFyersRateGate:
             else:
                 timeout = 8.0
 
-        deadline = start_wait + timeout
+        deadline_mono = start_mono + timeout
         acquired = False
 
         try:
             while True:
                 with self._lock:
-                    now = time.time()
+                    now = _mono_epoch()
                     self._purge_stale_timestamps(now)
 
                     # Anti-starvation priority aging (skip scan if queue length <= 1)
@@ -975,9 +1232,13 @@ class UnifiedFyersRateGate:
                             return True
                         sleep_to_use = sleep_needed
                     else:
-                        sleep_to_use = 0.25
+                        head_cat = self._waiters[0][2] if self._waiters else category
+                        head_sleep = self._calculate_sleep_needed(
+                            now, category=head_cat, include_waiters=False
+                        )
+                        sleep_to_use = max(0.02, min(0.25, head_sleep + 0.02))
 
-                    remaining = deadline - now
+                    remaining = deadline_mono - time.monotonic()
                     if remaining <= 0:
                         return False
                     sleep_to_use = min(sleep_to_use, remaining)
@@ -997,7 +1258,7 @@ class UnifiedFyersRateGate:
     def get_diagnostics(self) -> dict[str, Any]:
         """Return real-time usage telemetry, independent bucket headroom, and AIMD status."""
         with self._lock:
-            now = time.time()
+            now = _mono_epoch()
             self._purge_stale_timestamps(now)
             sec_cutoff = now - 1.0
 
@@ -1051,6 +1312,21 @@ class UnifiedFyersRateGate:
                     else ("ELEVATED" if max_bucket_strikes == 1 else "SAFE")
                 )
             )
+            rtt_ratio = round(self._effective_rtt_congestion_ratio_locked(is_tx=False), 2)
+            max_inflight_eff = self._effective_max_in_flight_data_locked(now)
+            active_cooldown = self._cooldown_until > now or self._cooldown_until_tx > now
+            if minute_shield_active or max_bucket_strikes >= 2 or data_util >= 85.0:
+                congestion_tier = "RED"
+                cadence_mult = 3.0
+            elif active_cooldown or rtt_ratio >= 3.5 or data_util >= 70.0:
+                congestion_tier = "ORANGE"
+                cadence_mult = 2.2
+            elif data_util >= 55.0 or rtt_ratio >= 2.5 or self._aimd_scale_data < 1.0:
+                congestion_tier = "YELLOW"
+                cadence_mult = 1.5
+            else:
+                congestion_tier = "GREEN"
+                cadence_mult = 1.0
 
             return {
                 "plan": self._plan,
@@ -1077,6 +1353,13 @@ class UnifiedFyersRateGate:
                 "lockout_shield_active": self._aimd_scale_data < 1.0
                 or self._aimd_scale_tx < 1.0
                 or minute_shield_active,
+                "rtt_ewma_ms": round(self._rtt_ewma_data_ms, 1),
+                "rtt_baseline_ms": round(self._rtt_baseline_data_ms, 1),
+                "rtt_congestion_ratio": rtt_ratio,
+                "in_flight_data": self._in_flight_data,
+                "max_in_flight_data": max_inflight_eff,
+                "congestion_tier": congestion_tier,
+                "recommended_cadence_multiplier": cadence_mult,
                 "daily_budget_remaining": daily_remaining,
                 "daily_tx_budget_remaining": max(
                     0, int(self._tx_max_per_day - self._daily_tx_requests)

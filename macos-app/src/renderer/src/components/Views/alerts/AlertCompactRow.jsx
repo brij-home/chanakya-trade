@@ -40,6 +40,8 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
     isBear,
     isNeutral,
     isNeutralSpread,
+    isDirectionalSpread,
+    isPureDebitSpread,
     condorCorridor,
     isOptionSell,
     optType,
@@ -71,7 +73,9 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
     horizonInfo,
   } = lifecycle
 
-  const isUpward = isDerivative ? !isOptionSell : isBull
+  const isUpward = (levels && levels.isUpwardPayoff !== undefined)
+    ? levels.isUpwardPayoff
+    : (isDerivative ? !isOptionSell : isBull)
   const isTrailedInProfit = Boolean(
     slNum && entryNum && (isUpward ? slNum >= entryNum : slNum <= entryNum)
   )
@@ -412,7 +416,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
           )
         ) : isDerivative && (premiumNum || entryNum) ? (
           <span className={`text-xs font-mono tabular-nums px-2 py-0.5 rounded transition-all duration-200 whitespace-nowrap font-black border border-border/40 ${flashClass || 'bg-panel'}`}>
-            Prem <span className="text-gold font-black">{currSym}{fmtP(premiumNum || entryNum)}</span>
+            {isPureDebitSpread ? 'Debit ' : 'Prem '}<span className="text-gold font-black">{currSym}{fmtP(premiumNum || entryNum)}</span>
             {liveContract?.ltp && !isTerminal ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse ml-1 align-middle" /> : null}
           </span>
         ) : (currentPrice || spotNum || entryNum) ? (

@@ -19,6 +19,8 @@ Usage:
 from __future__ import annotations
 import logging
 
+from config.constants import FUNDAMENTAL_INDEX_ALIASES
+
 logger = logging.getLogger("analysis.dcf")
 
 
@@ -298,18 +300,7 @@ def dcf_for_symbol(
     Auto-detects FCF, growth, beta, debt from yfinance.
     Returns dict with intrinsic_value, margin_of_safety, etc.
     """
-    _INDEX_KEYWORDS = {
-        "NIFTY",
-        "BANKNIFTY",
-        "SENSEX",
-        "VIX",
-        "FINNIFTY",
-        "MIDCAP",
-        "NIFTY BANK",
-        "NIFTY 50",
-        "INDIA VIX",
-    }
-    if symbol.upper() in _INDEX_KEYWORDS:
+    if symbol.upper() in FUNDAMENTAL_INDEX_ALIASES:
         return {"error": f"{symbol} is an index — DCF requires company financials"}
 
     try:

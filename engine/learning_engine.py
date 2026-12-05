@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
@@ -65,6 +66,10 @@ def get_pattern_post_mortems_file() -> Path:
 
 def get_pattern_lockouts_file() -> Path:
     return app_data_path("symbol_lockouts.json")
+
+
+def get_pattern_factor_weights_file() -> Path:
+    return app_data_path("calibration", "snr_factor_weights.json")
 
 
 @dataclass
@@ -197,6 +202,7 @@ class PatternLearningEngine:
             "ce_unwind": 20,
             "order_block_anchor": 15,
             "sector_tailwind": 10,
+            "trend_alignment": 10,
         }
         self._outcome_calibration_status = "UNAVAILABLE_NO_VERIFIED_EXECUTION_LEDGER"
         self._factor_weight_source = "STATIC_BASELINE"
@@ -204,118 +210,192 @@ class PatternLearningEngine:
         self._load_outcomes()
         self._load_post_mortems()
         self._load_lockouts()
+        self._load_factor_weights()
         self._recalculate_factor_weights()
 
     # ── Persistence ──────────────────────────────────────────
 
+    @staticmethod
+    def _use_sqlite_backend(resolved_path: Path, *canonical_parts: str) -> bool:
+        """Use consolidated learning_memory.db on default production paths; honor mocked test paths."""
+        if os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+            return False
+        return resolved_path == app_data_path(*canonical_parts)
+
     def _load(self) -> None:
         p = get_pattern_memory_file()
-        if p.exists():
+        data: Optional[list[dict[str, Any]]] = None
+        if self._use_sqlite_backend(p, "pattern_memory.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                self._fingerprints = [
-                    ExplosiveMoveFingerprint(**d) for d in data if isinstance(d, dict)
-                ]
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                data = get_learning_sqlite_store().load_kv_list(
+                    "pattern_memory", legacy_json_path=p
+                )
+            except Exception as exc_sql:
+                logger.debug("[PatternLearningEngine] SQLite memory load fallback: %s", exc_sql)
+        if data is None and p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                data = [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
             except Exception as e:
                 logger.debug(f"[PatternLearningEngine] Failed to load memory: {e}")
-                self._fingerprints = []
+                data = []
+        self._fingerprints = [ExplosiveMoveFingerprint(**d) for d in (data or [])]
 
     def _save(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         p = get_pattern_memory_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
         try:
             data = [f.to_dict() for f in self._fingerprints]
-            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            if self._use_sqlite_backend(p, "pattern_memory.json"):
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                get_learning_sqlite_store().save_kv_list("pattern_memory", data)
+                return
+            atomic_write_json(p, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[PatternLearningEngine] Failed to save memory: {e}")
 
     def _load_outcomes(self) -> None:
         p = get_pattern_outcomes_file()
-        if p.exists():
+        data: Optional[list[dict[str, Any]]] = None
+        if self._use_sqlite_backend(p, "pattern_outcomes.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                loaded: list[PatternTradeOutcome] = []
-                seen_ids: set[str] = set()
-                valid_fields = {f.name for f in fields(PatternTradeOutcome)}
-                for d in data:
-                    if isinstance(d, dict):
-                        # Canonicalize legacy INVALIDATED_ prefixes
-                        if "archetype" in d and str(d["archetype"]).startswith("INVALIDATED_"):
-                            d["archetype"] = str(d["archetype"]).replace("INVALIDATED_", "")
-                        aid = d.get("alert_id")
-                        if aid:
-                            if aid in seen_ids:
-                                continue
-                            seen_ids.add(aid)
-                        filtered_d = {k: v for k, v in d.items() if k in valid_fields}
-                        loaded.append(PatternTradeOutcome(**filtered_d))
-                self._outcomes = loaded
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                data = get_learning_sqlite_store().load_outcomes(legacy_json_path=p)
+            except Exception as exc_sql:
+                logger.debug("[PatternLearningEngine] SQLite outcomes load fallback: %s", exc_sql)
+        if data is None and p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                data = [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
             except Exception as e:
                 logger.debug(f"[PatternLearningEngine] Failed to load outcomes: {e}")
-                self._outcomes = []
+                data = None
+        if data is not None:
+            loaded: list[PatternTradeOutcome] = []
+            seen_ids: set[str] = set()
+            valid_fields = {f.name for f in fields(PatternTradeOutcome)}
+            for d in data:
+                if "archetype" in d and str(d["archetype"]).startswith("INVALIDATED_"):
+                    d["archetype"] = str(d["archetype"]).replace("INVALIDATED_", "")
+                aid = d.get("alert_id")
+                if aid:
+                    if aid in seen_ids:
+                        continue
+                    seen_ids.add(aid)
+                filtered_d = {k: v for k, v in d.items() if k in valid_fields}
+                loaded.append(PatternTradeOutcome(**filtered_d))
+            self._outcomes = loaded
 
     def _save_outcomes(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         p = get_pattern_outcomes_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
         try:
             data = [o.to_dict() for o in self._outcomes]
-            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            if self._use_sqlite_backend(p, "pattern_outcomes.json"):
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                get_learning_sqlite_store().save_outcomes(data)
+                return
+            atomic_write_json(p, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[PatternLearningEngine] Failed to save outcomes: {e}")
 
     def _load_post_mortems(self) -> None:
         p = get_pattern_post_mortems_file()
-        if p.exists():
+        data: Optional[list[dict[str, Any]]] = None
+        if self._use_sqlite_backend(p, "invalidation_post_mortems.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                self._post_mortems = [
-                    InvalidationPostMortem(**d) for d in data if isinstance(d, dict)
-                ]
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                data = get_learning_sqlite_store().load_kv_list(
+                    "invalidation_post_mortems", legacy_json_path=p
+                )
+            except Exception as exc_sql:
+                logger.debug(
+                    "[PatternLearningEngine] SQLite post-mortems load fallback: %s", exc_sql
+                )
+        if data is None and p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                data = [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
             except Exception as e:
                 logger.debug(f"[PatternLearningEngine] Failed to load post mortems: {e}")
-                self._post_mortems = []
+                data = None
+        if data is not None:
+            self._post_mortems = [InvalidationPostMortem(**d) for d in data]
 
     def _save_post_mortems(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         p = get_pattern_post_mortems_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
         try:
             data = [pm.to_dict() for pm in self._post_mortems[:100]]
-            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            if self._use_sqlite_backend(p, "invalidation_post_mortems.json"):
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                get_learning_sqlite_store().save_kv_list("invalidation_post_mortems", data)
+                return
+            atomic_write_json(p, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[PatternLearningEngine] Failed to save post mortems: {e}")
 
     def _load_lockouts(self) -> None:
         p = get_pattern_lockouts_file()
-        if p.exists():
+        data: Optional[dict[str, Any]] = None
+        if self._use_sqlite_backend(p, "symbol_lockouts.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                now = self._clock()
-                now_dt = datetime.fromtimestamp(now, tz=IST)
-                curr_session = now_dt.strftime("%Y%m%d")
-                with self._lock:
-                    self._lockouts = {}
-                    self._symbol_lockouts = {}
-                    for k, item in data.items():
-                        if not isinstance(item, dict):
-                            continue
-                        if item.get("expires_at", 0) <= now:
-                            continue
-                        if item.get("session_id") and item.get("session_id") != curr_session:
-                            continue
-                        self._lockouts[k] = item
-                        sym = item.get("symbol")
-                        if sym:
-                            self._symbol_lockouts[sym] = item
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                data = get_learning_sqlite_store().load_kv_dict(
+                    "symbol_lockouts", legacy_json_path=p
+                )
+            except Exception as exc_sql:
+                logger.debug("[PatternLearningEngine] SQLite lockouts load fallback: %s", exc_sql)
+        if data is None and p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = raw
             except Exception as e:
                 logger.debug(f"[PatternLearningEngine] Failed to load lockouts: {e}")
+        if data:
+            now = self._clock()
+            now_dt = datetime.fromtimestamp(now, tz=IST)
+            curr_session = now_dt.strftime("%Y%m%d")
+            with self._lock:
+                self._lockouts = {}
+                self._symbol_lockouts = {}
+                for k, item in data.items():
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("expires_at", 0) <= now:
+                        continue
+                    if item.get("session_id") and item.get("session_id") != curr_session:
+                        continue
+                    self._lockouts[k] = item
+                    sym = item.get("symbol")
+                    if sym:
+                        self._symbol_lockouts[sym] = item
 
     def _save_lockouts(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         p = get_pattern_lockouts_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
         try:
             with self._lock:
                 data = dict(self._lockouts)
-            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            if self._use_sqlite_backend(p, "symbol_lockouts.json"):
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                get_learning_sqlite_store().save_kv_dict("symbol_lockouts", data)
+                return
+            atomic_write_json(p, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[PatternLearningEngine] Failed to save lockouts: {e}")
 
@@ -427,75 +507,124 @@ class PatternLearningEngine:
         """
         self._outcome_calibration_status = "UNAVAILABLE_NO_VERIFIED_EXECUTION_LEDGER"
 
+    def _load_factor_weights(self) -> None:
+        p = get_pattern_factor_weights_file()
+        payload: Optional[dict[str, Any]] = None
+        if self._use_sqlite_backend(p, "calibration", "snr_factor_weights.json"):
+            try:
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                payload = get_learning_sqlite_store().load_kv_dict(
+                    "snr_factor_weights", legacy_json_path=p
+                )
+            except Exception as exc_sql:
+                logger.debug("[PatternLearningEngine] SQLite weights load fallback: %s", exc_sql)
+        if payload is None:
+            if not p.exists():
+                return
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    payload = raw
+            except Exception as e:
+                logger.debug(f"[PatternLearningEngine] Failed to load factor weights: {e}")
+                return
+        if isinstance(payload, dict) and isinstance(payload.get("weights"), dict):
+            loaded = {
+                k: max(5, min(50, int(v)))
+                for k, v in payload["weights"].items()
+                if k in self._factor_weights and isinstance(v, (int, float))
+            }
+            if loaded:
+                self._factor_weights.update(loaded)
+                self._factor_weight_source = str(
+                    payload.get("source") or "PERSISTED_MARKET_DATA_SNR"
+                )
+
+    def _save_factor_weights(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
+        p = get_pattern_factor_weights_file()
+        try:
+            payload = {
+                "weights": dict(self._factor_weights),
+                "source": self._factor_weight_source,
+                "updated_at": datetime.now(IST).isoformat(),
+            }
+            if self._use_sqlite_backend(p, "calibration", "snr_factor_weights.json"):
+                from engine.storage.learning_store import get_learning_sqlite_store
+
+                get_learning_sqlite_store().save_kv_dict("snr_factor_weights", payload)
+                return
+            atomic_write_json(p, payload, indent=2, fsync=False)
+        except Exception as e:
+            logger.debug(f"[PatternLearningEngine] Failed to save factor weights: {e}")
+
     def recalibrate_from_snr(self, snr_table: dict[str, float]) -> None:
         """
         Dynamically adjusts factor weights based on Discriminative Signal-to-Noise Ratio (SNR)
-        from daily mover autopsies.
-
-        Factors with high discriminative SNR (separating gainers from control) receive proportional
-        weight boosts. Low-SNR factors (noise) receive gradual reductions.
-        Weights are normalized to sum to 100 after each update to maintain scoring coherence.
-
-        SNR table keys (from mover_autopsy.py):
-          volume_dry_up, squeeze_compression, gamma_short_squeeze, sector_tailwind,
-          trend_score, smc_score, rvol_20d, forensic_safe
+        from daily mover autopsies and persists them across restarts.
         """
         if not snr_table:
             return
 
-        # Full factor mapping: autopsy SNR key -> internal weight key
+        # Full factor mapping: autopsy/drift SNR key -> internal weight key
         mapping = {
             "volume_dry_up": "volume_dry_up",
+            "vcp_score": "volume_dry_up",
             "squeeze_compression": "squeeze_coiling",
+            "squeeze_coiling": "squeeze_coiling",
             "gamma_short_squeeze": "ce_unwind",
+            "ce_unwind": "ce_unwind",
             "sector_tailwind": "sector_tailwind",
             "trend_score": "trend_alignment",
-            "smc_score": "ob_distance",
-            "rvol_20d": "volume_dry_up",  # maps to same — RVOL surge boosts volume weight
-            "forensic_safe": "sector_tailwind",  # governance quality → sector quality proxy
+            "trend_alignment": "trend_alignment",
+            "smc_score": "order_block_anchor",
+            "ob_distance": "order_block_anchor",
+            "order_block_anchor": "order_block_anchor",
+            "rvol_20d": "volume_dry_up",
+            "forensic_safe": "sector_tailwind",
         }
 
-        weights_before = dict(self._factor_weights)
+        with self._lock:
+            weights_before = dict(self._factor_weights)
 
-        for snr_key, weight_key in mapping.items():
-            if snr_key not in snr_table:
-                continue
-            if weight_key not in self._factor_weights:
-                continue
+            for snr_key, weight_key in mapping.items():
+                if snr_key not in snr_table:
+                    continue
+                if weight_key not in self._factor_weights:
+                    continue
 
-            snr_val = snr_table[snr_key]
-            current = self._factor_weights[weight_key]
+                snr_val = float(snr_table[snr_key])
+                current = self._factor_weights[weight_key]
 
-            if snr_val >= 0.50:
-                # Very high discrimination — significant boost (proportional)
-                boost = min(8, max(4, int(snr_val * 6)))
-                self._factor_weights[weight_key] = min(40, current + boost)
-            elif snr_val >= 0.25:
-                # Moderate discrimination — small boost
-                self._factor_weights[weight_key] = min(35, current + 3)
-            elif snr_val <= 0.05:
-                # Near-noise — gentle reduction
-                self._factor_weights[weight_key] = max(8, current - 2)
-            # 0.05 < snr_val < 0.25: no change (stable zone)
+                if snr_val >= 0.50:
+                    boost = min(8, max(4, int(snr_val * 6)))
+                    self._factor_weights[weight_key] = min(40, current + boost)
+                elif snr_val >= 0.25:
+                    self._factor_weights[weight_key] = min(35, current + 3)
+                elif snr_val <= 0.05:
+                    self._factor_weights[weight_key] = max(8, current - 2)
 
-        # Normalize so all weights sum to 100 (maintains scoring invariant)
-        total = sum(self._factor_weights.values())
-        if total > 0 and abs(total - 100) > 5:
-            scale = 100.0 / total
-            self._factor_weights = {
-                k: max(5, round(v * scale)) for k, v in self._factor_weights.items()
-            }
-        self._factor_weight_source = "MARKET_DATA_SNR"
+            # Normalize so all weights sum to 100 (maintains scoring invariant)
+            total = sum(self._factor_weights.values())
+            if total > 0 and abs(total - 100) > 2:
+                scale = 100.0 / total
+                self._factor_weights = {
+                    k: max(5, round(v * scale)) for k, v in self._factor_weights.items()
+                }
+            self._factor_weight_source = "MARKET_DATA_SNR"
+            self._save_factor_weights()
 
-        logger.info(
-            "[PatternLearningEngine] SNR recalibration complete. Δweights: %s → %s",
-            {
-                k: f"{weights_before.get(k, 0)}→{v}"
-                for k, v in self._factor_weights.items()
-                if weights_before.get(k) != v
-            },
-            {k: v for k, v in sorted(self._factor_weights.items(), key=lambda x: -x[1])[:5]},
-        )
+            logger.info(
+                "[PatternLearningEngine] SNR recalibration complete. Δweights: %s → %s",
+                {
+                    k: f"{weights_before.get(k, 0)}→{v}"
+                    for k, v in self._factor_weights.items()
+                    if weights_before.get(k) != v
+                },
+                {k: v for k, v in sorted(self._factor_weights.items(), key=lambda x: -x[1])[:5]},
+            )
 
     def recalibrate_factor_weights(self) -> dict[str, int]:
         """Public entrypoint for manual or nightly factor weight recalculation."""

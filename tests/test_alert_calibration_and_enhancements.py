@@ -179,8 +179,8 @@ def test_trend_day_adaptive_time_stop_bypass(monkeypatch):
             return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
 
     monkeypatch.setattr(alert_eval_mod, "datetime", _FixedDateTime)
-    # Set created_at 22 minutes ago so elapsed_mins is 22.0
-    created_time = (fixed_now - timedelta(minutes=22)).strftime("%Y-%m-%d %H:%M:%S IST")
+    # Set created_at 32 minutes ago so elapsed_mins is 32.0 (within 30m+ Tier-1 coil window)
+    created_time = (fixed_now - timedelta(minutes=32)).strftime("%Y-%m-%d %H:%M:%S IST")
     alert = AutoAlert(
         alert_id="aa-index-put-setup-nifty-pe-22450-20261008",
         alert_type="INDEX_PUT_SETUP",

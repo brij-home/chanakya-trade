@@ -19,10 +19,10 @@ import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
+
+from config.constants import IST
 
 logger = logging.getLogger("chanakya.calibration_runner")
-IST = ZoneInfo("Asia/Kolkata")
 
 
 @dataclass
@@ -148,10 +148,14 @@ class CalibrationRunner:
             from engine.meta_labeler import save_meta_model, train_purged_meta_model
             from engine.tick_warehouse import get_tick_warehouse
 
-            target_universe = [
+            from config.discovery_policy import allows_context_symbol, get_discovery_policy
+
+            policy = get_discovery_policy()
+            base_fno_universe = [
                 "NIFTY",
                 "BANKNIFTY",
                 "SENSEX",
+                "FINNIFTY",
                 "MIDCPNIFTY",
                 "RELIANCE",
                 "HDFCBANK",
@@ -163,10 +167,18 @@ class CalibrationRunner:
                 "LT",
                 "BHARTIARTL",
                 "BAJFINANCE",
-                "CRUDEOIL",
-                "NATURALGAS",
-                "GOLD",
-                "SILVER",
+            ]
+            multi_asset_extras = ["CRUDEOIL", "NATURALGAS", "GOLD", "SILVER"]
+            candidate_universe = (
+                base_fno_universe if policy.fno_only else base_fno_universe + multi_asset_extras
+            )
+            target_universe = [
+                sym
+                for sym in candidate_universe
+                if sym in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY")
+                or allows_context_symbol(
+                    f"MCX:{sym}" if sym in multi_asset_extras else f"NSE:{sym}"
+                )
             ]
             bars_by_sym: dict[str, Any] = {}
             daily_bars_by_sym: dict[str, Any] = {}

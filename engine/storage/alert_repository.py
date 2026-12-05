@@ -127,28 +127,27 @@ class AlertRepository:
                     except Exception as e_sql:
                         logger.warning(f"[AlertRepository] SQLite store save error: {e_sql}")
 
-                # Secondary snapshot: write to sibling PID-tagged temp file then atomic replace for human-readable JSON
-                if is_test_env:
-                    payload = json.dumps(data, indent=2)
-                else:
-                    payload = json.dumps(data, separators=(",", ":"))
-                temp_path = target_path.with_name(
-                    f"{target_path.name}.tmp.{os.getpid()}_{time.time_ns()}"
+                # In production with canonical path, SQLite WAL (chanakya_ledger.db) is sole SSOT;
+                # skip redundant full-array JSON rewrites unless explicitly requested or running under custom/test target.
+                write_json_snapshot = (
+                    is_test_env
+                    or target_path != base_prod
+                    or os.environ.get("CHANAKYA_WRITE_LEGACY_ALERTS_JSON") == "1"
                 )
-                try:
-                    temp_path.write_text(payload, encoding="utf-8")
-                    for attempt in range(4):
-                        try:
-                            os.replace(temp_path, target_path)
-                            break
-                        except PermissionError:
-                            if attempt == 3:
-                                target_path.write_text(payload, encoding="utf-8")
-                            else:
-                                time.sleep(0.04)
-                finally:
-                    if temp_path.exists():
-                        temp_path.unlink(missing_ok=True)
+                if not write_json_snapshot:
+                    return
+
+                # Secondary snapshot: atomic sibling temp + fsync + os.replace (never direct truncate fallback)
+                from engine.storage.atomic_json import atomic_write_json
+
+                atomic_write_json(
+                    target_path,
+                    data,
+                    indent=(2 if is_test_env else None),
+                    compact=(not is_test_env),
+                    default=None,
+                    fsync=False,
+                )
             except Exception as e:
                 logger.warning(f"[AlertRepository] save error: {e}")
 
@@ -892,16 +891,28 @@ class AlertOutbox:
             return self._store.get_outbox_entry(outbox_id)
 
     def _sync_file_unlocked(self) -> None:
-        """Optionally mirrors active outbox state to legacy JSON file for transparency."""
+        """Optionally mirrors active outbox state to legacy JSON file when custom/test or explicitly enabled."""
         try:
             target_path = self.get_target_file()
+            is_test_env = bool(
+                os.environ.get("CHANAKYA_TESTING") == "1"
+                or "PYTEST_CURRENT_TEST" in os.environ
+                or "test" in str(target_path).lower()
+                or "tmp" in str(target_path).lower()
+            )
+            if (
+                not is_test_env
+                and self._custom_file_fn is None
+                and target_path == app_data_path("auto_alerts_outbox.json")
+                and os.environ.get("CHANAKYA_WRITE_LEGACY_ALERTS_JSON") != "1"
+            ):
+                return
+
+            from engine.storage.atomic_json import atomic_write_json
+
             entries = self._store.get_pending_outbox_entries()
             data = {e["outbox_id"]: e for e in entries}
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = target_path.with_suffix(f".tmp.{os.getpid()}.{time.time_ns()}")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            tmp_path.replace(target_path)
+            atomic_write_json(target_path, data, indent=2, ensure_ascii=False, fsync=False)
         except Exception as e:
             logger.debug(f"[AlertOutbox] Non-fatal JSON mirror sync error: {e}")
 

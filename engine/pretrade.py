@@ -311,35 +311,90 @@ def _gate_cas_window_transition(
     segment: str,
     order_type: str,
     ref_dt: Optional[datetime] = None,
+    is_modification: bool = False,
 ) -> GateResult:
-    """Enforce Phase 2 CAS (2027-02-08+) limit-only restriction during late CAS (15:36-15:40 IST)."""
+    """Enforce Phase 2 CAS (2027-02-08+) phase-aware entry & modification controls (15:30-15:45 IST)."""
     try:
         from datetime import time as dtime
         from config.constants import IST_ZONE
-        from market.rule_schedule import is_cas_order_transition_active, is_cas_window
+        from market.rule_schedule import (
+            cas_phase,
+            is_cas_order_transition_active,
+            is_cas_window,
+        )
 
         now_ist = ref_dt or datetime.now(IST_ZONE)
-        seg = (segment or "").upper()
+        if now_ist.tzinfo is None:
+            now_ist = now_ist.replace(tzinfo=IST_ZONE)
+        seg = (segment or "").upper().strip()
+        sym_u = (symbol or "").upper().strip()
         if seg not in ("EQ", "EQUITY", "EQUITY_DELIVERY", "EQUITY_INTRADAY"):
             return GateResult(gate="cas_transition", passed=True)
-        if not is_cas_order_transition_active(now_ist.date()) or not is_cas_window(now_ist):
+        import re
+
+        if sym_u.startswith(("NFO:", "BFO:", "MCX:", "CDS:")) or bool(
+            re.search(r"(?:\d+(?:CE|PE)|-?FUT)$", sym_u)
+        ):
+            return GateResult(gate="cas_transition", passed=True)
+        if not is_cas_order_transition_active(now_ist.date()):
             return GateResult(gate="cas_transition", passed=True)
 
-        ot = (order_type or "LIMIT").upper().strip()
-        if ot == "MARKET" and now_ist.time() >= dtime(15, 36):
+        in_cas = is_cas_window(now_ist)
+        phase = cas_phase(now_ist)
+        if not in_cas and phase not in (
+            "CAS_REF_PRICE_TRANSITION",
+            "CAS_ORDER_ENTRY_ALL",
+            "CAS_ORDER_ENTRY_LIMIT_ONLY",
+            "CAS_MATCHING",
+        ):
+            return GateResult(gate="cas_transition", passed=True)
+
+        action_label = "Order modification" if is_modification else "Order entry"
+        if phase == "CAS_REF_PRICE_TRANSITION":
             return GateResult(
                 gate="cas_transition",
                 passed=False,
                 reason=(
-                    f"Phase 2 CAS (15:36–15:40 IST) permits only LIMIT orders for {symbol}; "
-                    "MARKET orders are rejected."
+                    f"Phase 2 CAS (15:30–15:31 IST {phase}) freezes equity {action_label.lower()} "
+                    f"for {symbol} during CTS-to-CAS reference price transition."
                 ),
+                details={"cas_phase": phase, "is_modification": is_modification},
+            )
+        if phase == "CAS_MATCHING":
+            return GateResult(
+                gate="cas_transition",
+                passed=False,
+                reason=(
+                    f"Phase 2 CAS (15:40–15:45 IST {phase}) blocks equity {action_label.lower()} "
+                    f"for {symbol} during closing auction matching."
+                ),
+                details={"cas_phase": phase, "is_modification": is_modification},
+            )
+
+        ot = (order_type or "LIMIT").upper().strip()
+        if (phase == "CAS_ORDER_ENTRY_LIMIT_ONLY" or now_ist.time() >= dtime(15, 36)) and ot in (
+            "MARKET",
+            "SL-M",
+        ):
+            return GateResult(
+                gate="cas_transition",
+                passed=False,
+                reason=(
+                    f"Phase 2 CAS (15:36–15:40 IST) permits only LIMIT orders/{action_label.lower()} "
+                    f"for {symbol}; {ot} orders are rejected."
+                ),
+                details={"cas_phase": phase, "is_modification": is_modification},
             )
         return GateResult(
             gate="cas_transition",
             passed=True,
             details={
-                "warning": "Order placed during SEBI Phase 2 CAS transition window (15:30–15:40 IST)."
+                "cas_phase": phase,
+                "is_modification": is_modification,
+                "warning": (
+                    f"{action_label} placed during SEBI Phase 2 CAS transition window "
+                    f"({phase}, 15:30–15:40 IST)."
+                ),
             },
         )
     except (ImportError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
@@ -1441,6 +1496,8 @@ def validate_pretrade(
     exchange: str = "NSE",
     futeq_net_cr: Optional[float] = None,
     futeq_gross_cr: Optional[float] = None,
+    ref_dt: Optional[datetime] = None,
+    is_modification: bool = False,
 ) -> PreTradeValidationResult:
     """
     Run all pre-trade validation gates and return a structured result.
@@ -1544,7 +1601,11 @@ def validate_pretrade(
         if session_gate.blocked:
             blocking.append(session_gate.reason or "Market closed")
         cas_gate = _gate_cas_window_transition(
-            symbol=symbol, segment=segment, order_type=order_type
+            symbol=symbol,
+            segment=segment,
+            order_type=order_type,
+            ref_dt=ref_dt,
+            is_modification=is_modification,
         )
         gate_results["cas_transition"] = cas_gate
         if cas_gate.details.get("warning"):

@@ -44,6 +44,8 @@ class DetectionContext:
     vwap: Optional[float] = None
     day_high: Optional[float] = None
     day_low: Optional[float] = None
+    candles_1m: Optional[pd.DataFrame] = None
+    candles_3m: Optional[pd.DataFrame] = None
     candles_5m: Optional[pd.DataFrame] = None
     candles_15m: Optional[pd.DataFrame] = None
     candles_daily: Optional[pd.DataFrame] = None
@@ -436,6 +438,8 @@ def build_detection_context(
     vwap: Optional[float] = None,
     day_high: Optional[float] = None,
     day_low: Optional[float] = None,
+    candles_1m: Optional[pd.DataFrame] = None,
+    candles_3m: Optional[pd.DataFrame] = None,
     candles_5m: Optional[pd.DataFrame] = None,
     candles_15m: Optional[pd.DataFrame] = None,
     candles_daily: Optional[pd.DataFrame] = None,
@@ -463,6 +467,8 @@ def build_detection_context(
         vwap=float(vwap) if vwap is not None else None,
         day_high=float(day_high) if day_high is not None else None,
         day_low=float(day_low) if day_low is not None else None,
+        candles_1m=candles_1m,
+        candles_3m=candles_3m,
         candles_5m=candles_5m,
         candles_15m=candles_15m,
         candles_daily=candles_daily,
@@ -737,6 +743,8 @@ def register_default_detectors() -> None:
                 underlying=ctx.canonical_symbol,
                 spot=ctx.ltp,
                 chain=ctx.option_chain,
+                ohlcv_1m=ctx.candles_1m,
+                ohlcv_3m=ctx.candles_3m,
                 ohlcv_5m=ctx.candles_5m,
                 vwap=ctx.vwap,
                 day_high=ctx.day_high,
@@ -761,7 +769,244 @@ def register_default_detectors() -> None:
             )
         return None
 
+    from engine.detectors.breakout_retest import detect_breakout_retest_setups
+    from engine.detectors.chart_pattern_detector import detect_chart_pattern_setups
+    from engine.detectors.initial_balance import detect_initial_balance_setups
+    from engine.detectors.institutional_reversal import detect_institutional_reversals
+    from engine.detectors.liquidity_inversion import detect_liquidity_inversion
+    from engine.detectors.strat_scalper import detect_strat_scalp_setups
+    from engine.detectors.trend_day_continuation import detect_trend_day_pullback
+    from engine.detectors.index_positional import detect_index_positional_setup
+    from engine.detectors.swing_inflection import (
+        detect_bearish_fno_swing_setups,
+        detect_swing_inflection_setups,
+    )
+    from engine.detectors.index_micro_scalp import detect_fno_micro_scalp
+    from engine.detectors.preopen_bias import detect_preopen_stock_catalyst
+
+    def _breakout_retest_adapter(ctx: DetectionContext):
+        df = ctx.candles_15m if ctx.candles_15m is not None else ctx.candles_daily
+        tf = "15m" if ctx.candles_15m is not None else "day"
+        min_bars = 15 if tf == "15m" else 25
+        if df is not None and len(df) >= min_bars and ctx.ltp > 0:
+            return detect_breakout_retest_setups(
+                symbol=ctx.canonical_symbol,
+                df=df,
+                ltp=ctx.ltp,
+                exchange=ctx.exchange,
+                rvol=ctx.rvol,
+                timeframe=tf,
+            )
+        return None
+
+    def _chart_pattern_adapter(ctx: DetectionContext):
+        df = ctx.candles_15m if ctx.candles_15m is not None else ctx.candles_daily
+        tf = "15m" if ctx.candles_15m is not None else "day"
+        min_bars = 15 if tf == "15m" else 20
+        if df is not None and len(df) >= min_bars and ctx.ltp > 0:
+            return detect_chart_pattern_setups(
+                symbol=ctx.canonical_symbol,
+                df=df,
+                ltp=ctx.ltp,
+                exchange=ctx.exchange,
+                timeframe=tf,
+            )
+        return None
+
+    def _initial_balance_adapter(ctx: DetectionContext):
+        if ctx.candles_5m is not None and len(ctx.candles_5m) >= 6 and ctx.ltp > 0:
+            return detect_initial_balance_setups(
+                symbol=ctx.canonical_symbol,
+                spot=ctx.ltp,
+                df_5m=ctx.candles_5m,
+                chain=ctx.option_chain,
+                ref_time=ctx.timestamp,
+            )
+        return None
+
+    def _institutional_reversal_adapter(ctx: DetectionContext):
+        df = ctx.candles_15m if ctx.candles_15m is not None else ctx.candles_daily
+        tf = "15m" if ctx.candles_15m is not None else "day"
+        if df is not None and len(df) >= 25 and ctx.ltp > 0:
+            return detect_institutional_reversals(
+                symbol=ctx.canonical_symbol,
+                df=df,
+                ltp=ctx.ltp,
+                exchange=ctx.exchange,
+                timeframe=tf,
+            )
+        return None
+
+    def _liquidity_inversion_adapter(ctx: DetectionContext):
+        df = ctx.candles_5m if ctx.candles_5m is not None else ctx.candles_15m
+        if df is not None and len(df) >= 15 and ctx.ltp > 0:
+            return detect_liquidity_inversion(
+                symbol=ctx.symbol,
+                df=df,
+                ltp=ctx.ltp,
+                vwap=ctx.vwap,
+                change_pct=ctx.day_change_pct,
+                rvol=ctx.rvol,
+                now_dt=ctx.timestamp,
+                day_high=ctx.day_high,
+                day_low=ctx.day_low,
+            )
+        return None
+
+    def _strat_scalp_adapter(ctx: DetectionContext):
+        df = ctx.candles_5m if ctx.candles_5m is not None else ctx.candles_15m
+        tf = "5m" if ctx.candles_5m is not None else "15m"
+        if df is not None and len(df) >= 7 and ctx.ltp > 0:
+            return detect_strat_scalp_setups(
+                symbol=ctx.canonical_symbol,
+                df=df,
+                ltp=ctx.ltp,
+                exchange=ctx.exchange,
+                timeframe=tf,
+            )
+        return None
+
+    def _trend_day_pullback_adapter(ctx: DetectionContext):
+        if ctx.candles_5m is not None and len(ctx.candles_5m) >= 4 and ctx.ltp > 0:
+            return detect_trend_day_pullback(
+                symbol=ctx.symbol,
+                df_5m=ctx.candles_5m,
+                ltp=ctx.ltp,
+                now_dt=ctx.timestamp,
+                exchange=ctx.exchange,
+                segment=ctx.segment,
+                rvol_val=ctx.rvol or 1.0,
+                prev_close=ctx.prev_close,
+            )
+        return None
+
+    def _index_positional_adapter(ctx: DetectionContext):
+        if ctx.is_index and ctx.candles_daily is not None and len(ctx.candles_daily) >= 25:
+            return detect_index_positional_setup(
+                symbol=ctx.canonical_symbol,
+                df_daily=ctx.candles_daily,
+                ltp=ctx.ltp,
+                option_chain=ctx.option_chain,
+                as_of_dt=ctx.timestamp,
+            )
+        return None
+
+    def _swing_inflection_adapter(ctx: DetectionContext):
+        univ = ctx.extra_metrics.get("universe") if isinstance(ctx.extra_metrics, dict) else None
+        if not univ or ctx.is_index:
+            return None
+        if str(ctx.extra_metrics.get("bias", "")).upper() == "BEARISH":
+            return detect_bearish_fno_swing_setups(
+                universe=str(univ),
+                symbols_override=[ctx.canonical_symbol],
+                ohlcv_map={ctx.canonical_symbol: ctx.candles_daily}
+                if ctx.candles_daily is not None
+                else None,
+                exchange=ctx.exchange,
+            )
+        return detect_swing_inflection_setups(
+            universe=str(univ),
+            session_dt=ctx.timestamp,
+            exchange=ctx.exchange,
+        )
+
+    def _fno_micro_scalp_adapter(ctx: DetectionContext):
+        if ctx.segment == "FNO_STOCK" and not ctx.is_index and ctx.option_chain and ctx.ltp > 0:
+            return detect_fno_micro_scalp(
+                underlying=ctx.canonical_symbol,
+                spot=ctx.ltp,
+                chain=ctx.option_chain,
+                ohlcv_1m=ctx.candles_1m,
+                ohlcv_3m=ctx.candles_3m,
+                ohlcv_5m=ctx.candles_5m,
+                vwap=ctx.vwap,
+                day_high=ctx.day_high,
+                day_low=ctx.day_low,
+                spot_change_pct=ctx.day_change_pct,
+                ref_time=ctx.timestamp,
+            )
+        return None
+
+    def _preopen_stock_catalyst_adapter(ctx: DetectionContext):
+        pre_p = (
+            ctx.extra_metrics.get("preopen_price") if isinstance(ctx.extra_metrics, dict) else None
+        )
+        if pre_p and ctx.prev_close and ctx.prev_close > 0 and not ctx.is_index:
+            return detect_preopen_stock_catalyst(
+                symbol=ctx.canonical_symbol,
+                preopen_price=float(pre_p),
+                prev_close=ctx.prev_close,
+                chain=ctx.option_chain,
+            )
+        return None
+
     adapters = [
+        FunctionalDetectorAdapter(
+            "breakout_retest",
+            "Institutional Breakout & Retest",
+            ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
+            _breakout_retest_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "chart_pattern_detector",
+            "Geometric Chart Pattern Setups",
+            ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
+            _chart_pattern_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "initial_balance",
+            "Market Profile Initial Balance",
+            ("FNO_INDEX", "FNO_STOCK", "EQUITY"),
+            _initial_balance_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "institutional_reversal",
+            "3-Phase Institutional Reversal",
+            ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
+            _institutional_reversal_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "liquidity_inversion",
+            "Trapped Liquidity Inversion",
+            ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
+            _liquidity_inversion_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "strat_scalper",
+            "Strat 2-1-2 & NR7 Compression Scalper",
+            ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
+            _strat_scalp_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "trend_day_continuation",
+            "Trend Day Shallow Pullback Continuation",
+            ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
+            _trend_day_pullback_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "index_positional",
+            "Multi-Day Defined-Risk Index Positional",
+            ("FNO_INDEX",),
+            _index_positional_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "swing_inflection",
+            "Multi-Day Swing & F&O Inflection",
+            ("EQUITY", "FNO_STOCK"),
+            _swing_inflection_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "fno_micro_scalp",
+            "F&O Stock Micro Scalp",
+            ("FNO_STOCK",),
+            _fno_micro_scalp_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "preopen_stock_catalyst",
+            "Pre-Open Gap Catalyst",
+            ("EQUITY", "FNO_STOCK"),
+            _preopen_stock_catalyst_adapter,
+        ),
         FunctionalDetectorAdapter(
             "afternoon_thrust",
             "Afternoon Thrust & Power Hour Breakout",
@@ -892,11 +1137,13 @@ def register_default_detectors() -> None:
     from engine.detectors.order_book_thrust import OrderBookThrustDetector
     from engine.detectors.gamma_unpin_squeezer import GammaUnpinSqueezerDetector
     from engine.detectors.darvas_box import DarvasBoxDetector
+    from engine.detectors.mtf_ote_stoch_scalp import MTFOTEStochScalpDetector
 
     detector_registry.register(OrderFlowDivergenceDetector())
     detector_registry.register(OrderBookThrustDetector())
     detector_registry.register(GammaUnpinSqueezerDetector())
     detector_registry.register(DarvasBoxDetector())
+    detector_registry.register(MTFOTEStochScalpDetector())
 
 
 # Auto-populate default institutional detectors into registry

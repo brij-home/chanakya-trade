@@ -158,18 +158,11 @@ def get_volatility_regime_strict(vix: Optional[float] = None) -> tuple[str, Opti
 
 
 def get_volatility_regime(vix: Optional[float] = None) -> tuple[str, float]:
-    """Classify the macro volatility environment using India VIX."""
-    if vix is None or vix <= 0.0:
-        # Default baseline if VIX is unavailable (prefer get_volatility_regime_strict for truthful provenance)
+    """Classify the macro volatility environment using India VIX via `get_volatility_regime_strict`."""
+    tier, val, unavailable = get_volatility_regime_strict(vix)
+    if unavailable or val is None:
         return "NORMAL_VIX", 14.0
-
-    if vix < 12.0:
-        return "LOW_VIX", vix
-    if vix <= 16.5:
-        return "NORMAL_VIX", vix
-    if vix <= 22.0:
-        return "ELEVATED_VIX", vix
-    return "CRISIS_VIX", vix
+    return tier, float(val)
 
 
 def get_instrument_tier(symbol: str) -> str:
@@ -238,6 +231,7 @@ class MarketDynamicsGovernor:
         self._vix_cache: tuple[float, Optional[float]] = (0.0, None)  # (timestamp, vix_val)
         self._vix_max_age: float = 60.0
         self._vix_fetching: bool = False
+        self._reset_seeded: bool = False
         logger.info("[MarketDynamicsGovernor] Initialized context-adaptive calibration governor.")
 
     def get_live_vix(self) -> Optional[float]:
@@ -292,6 +286,7 @@ class MarketDynamicsGovernor:
             if vix_val > 0.0:
                 with self._lock:
                     self._vix_cache = (time.time(), vix_val)
+                    self._reset_seeded = False
         except Exception as e:
             logger.debug(f"[MarketDynamicsGovernor] Background VIX refresh error: {e}")
         finally:
@@ -527,13 +522,16 @@ class MarketDynamicsGovernor:
 
     def get_diagnostics(self) -> dict[str, Any]:
         """Telemetry diagnostics for OpsDeck and API health hub."""
+        now_wall = time.time()
         with self._lock:
             cached_count = len(self._cache)
-            _, current_vix = self._vix_cache
+            vix_ts, current_vix = self._vix_cache
+            reset_seeded = self._reset_seeded
 
         now_ist = datetime.now(IST)
         current_phase = get_intraday_phase(now_ist)
-        has_live_vix = current_vix is not None and float(current_vix) > 0
+        vix_fresh = (vix_ts > 0.0 and (now_wall - vix_ts) <= self._vix_max_age) or reset_seeded
+        has_live_vix = current_vix is not None and float(current_vix) > 0 and vix_fresh
         if not has_live_vix:
             # Trigger non-blocking background refresh; never block /api/system/health-hub on REST
             self.get_live_vix()
@@ -578,6 +576,7 @@ class MarketDynamicsGovernor:
         with self._lock:
             self._cache.clear()
             self._vix_cache = (0.0, 14.0)
+            self._reset_seeded = True
 
 
 # ── Global Singleton Accessor ────────────────────────────────────────────────

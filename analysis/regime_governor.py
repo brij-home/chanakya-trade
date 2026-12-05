@@ -49,6 +49,10 @@ class MarketRegimeClassification:
     unavailable_reasons: list[str] = field(default_factory=list)
     regime_posteriors: dict[str, float] = field(default_factory=dict)
     regime_confidence: Optional[float] = None
+    directional_regime: str = "UNAVAILABLE"
+    directional_posteriors: dict[str, float] = field(default_factory=dict)
+    adaptive_size_multiplier: float = 1.0
+    recommended_vehicle: str = "NAKED_OPTION"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +70,10 @@ class MarketRegimeClassification:
             "unavailable_reasons": self.unavailable_reasons,
             "regime_posteriors": dict(self.regime_posteriors),
             "regime_confidence": self.regime_confidence,
+            "directional_regime": self.directional_regime,
+            "directional_posteriors": dict(self.directional_posteriors),
+            "adaptive_size_multiplier": self.adaptive_size_multiplier,
+            "recommended_vehicle": self.recommended_vehicle,
         }
 
 
@@ -499,6 +507,116 @@ def compute_causal_regime_posteriors(
     return posteriors
 
 
+def compute_directional_regime_posteriors(
+    *,
+    vix: Optional[float],
+    adx_14: Optional[float] = None,
+    chop_14: Optional[float] = None,
+    realized_vol_pct: Optional[float] = None,
+    nifty_chg_pct: Optional[float] = None,
+    ema_slope_atr: Optional[float] = None,
+    obi_cvd_divergence: Optional[float] = None,
+    rsi_14: Optional[float] = None,
+    is_orb_trapped: bool = False,
+    is_expiry_afternoon: bool = False,
+) -> dict[str, float]:
+    """Compute 6-state causal posteriors over {BULL_TREND, BULL_REVERSAL, CHOP_MEAN_REV, BEAR_TREND, BEAR_REVERSAL, VOL_SHOCK_EXPIRY}."""
+    if vix is None or not math.isfinite(float(vix)) or float(vix) <= 0.0:
+        return {}
+
+    vix_f = float(vix)
+    adx_f = (
+        float(adx_14)
+        if adx_14 is not None and math.isfinite(float(adx_14))
+        else (16.0 if is_orb_trapped else 24.0)
+    )
+    chop_f = (
+        float(chop_14)
+        if chop_14 is not None and math.isfinite(float(chop_14))
+        else (58.0 if is_orb_trapped else 45.0)
+    )
+    rv_f = (
+        float(realized_vol_pct)
+        if realized_vol_pct is not None and math.isfinite(float(realized_vol_pct))
+        else vix_f * 0.9
+    )
+    chg_s = (
+        float(nifty_chg_pct)
+        if nifty_chg_pct is not None and math.isfinite(float(nifty_chg_pct))
+        else 0.0
+    )
+    slope_f = (
+        float(ema_slope_atr)
+        if ema_slope_atr is not None and math.isfinite(float(ema_slope_atr))
+        else (0.12 if chg_s > 0.3 else (-0.12 if chg_s < -0.3 else 0.0))
+    )
+    div_f = (
+        float(obi_cvd_divergence)
+        if obi_cvd_divergence is not None and math.isfinite(float(obi_cvd_divergence))
+        else 0.0
+    )
+    rsi_f = (
+        float(rsi_14)
+        if rsi_14 is not None and math.isfinite(float(rsi_14))
+        else (50.0 + max(-22.0, min(22.0, chg_s * 14.0)))
+    )
+
+    obs = (vix_f, adx_f, chop_f, rv_f, chg_s, slope_f, div_f, rsi_f)
+    anchors = {
+        "BULL_TREND": (
+            (14.5, 29.0, 39.0, 14.0, 0.85, 0.22, 0.20, 63.0),
+            (3.5, 7.0, 8.0, 4.0, 0.50, 0.16, 0.35, 10.0),
+        ),
+        "BULL_REVERSAL": (
+            (16.0, 21.0, 48.0, 16.5, -0.45, -0.05, 0.45, 32.0),
+            (4.0, 7.0, 9.0, 4.5, 0.55, 0.18, 0.30, 10.0),
+        ),
+        "CHOP_MEAN_REV": (
+            (12.0, 14.5, 60.0, 10.5, 0.00, 0.00, 0.00, 50.0),
+            (2.5, 5.5, 7.0, 3.0, 0.30, 0.12, 0.25, 8.0),
+        ),
+        "BEAR_TREND": (
+            (16.5, 29.0, 39.0, 16.0, -0.85, -0.22, -0.20, 37.0),
+            (4.0, 7.0, 8.0, 4.5, 0.50, 0.16, 0.35, 10.0),
+        ),
+        "BEAR_REVERSAL": (
+            (16.0, 21.0, 48.0, 16.5, 0.45, 0.05, -0.45, 68.0),
+            (4.0, 7.0, 9.0, 4.5, 0.55, 0.18, 0.30, 10.0),
+        ),
+        "VOL_SHOCK_EXPIRY": (
+            (21.5 if not is_expiry_afternoon else 16.0, 25.0, 46.0, 22.0, 0.0, 0.0, 0.0, 50.0),
+            (4.5, 9.0, 10.0, 5.5, 1.40, 0.35, 0.50, 18.0),
+        ),
+    }
+    log_likes: dict[str, float] = {}
+    for name, (means, sigmas) in anchors.items():
+        ll = -0.5 * sum(((x - m) / s) ** 2 + math.log(s) for x, m, s in zip(obs, means, sigmas))
+        if name == "VOL_SHOCK_EXPIRY":
+            if is_expiry_afternoon:
+                ll += 1.25
+            elif vix_f < 18.5 and rv_f < 18.5:
+                ll -= 2.25
+        if name == "BULL_REVERSAL":
+            if div_f >= 0.25 and (chg_s <= -0.15 or rsi_f <= 36.0):
+                ll += 1.35
+            elif not (div_f >= 0.20 or rsi_f <= 38.0 or chg_s <= -0.35):
+                ll -= 0.85
+        if name == "BEAR_REVERSAL":
+            if div_f <= -0.25 and (chg_s >= 0.15 or rsi_f >= 64.0):
+                ll += 1.35
+            elif not (div_f <= -0.20 or rsi_f >= 62.0 or chg_s >= 0.35):
+                ll -= 0.85
+        log_likes[name] = ll
+
+    max_ll = max(log_likes.values())
+    weights = {k: math.exp(v - max_ll) for k, v in log_likes.items()}
+    denom = sum(weights.values()) or 1.0
+    dir_post = {k: round(v / denom, 4) for k, v in weights.items()}
+    top_k = max(dir_post, key=dir_post.get)  # type: ignore[arg-type]
+    dir_post[top_k] = round(max(0.0, 1.0 - sum(v for k, v in dir_post.items() if k != top_k)), 4)
+    return dir_post
+
+
 def classify_market_regime(
     vix: Optional[float] = None,
     nifty_spot: Optional[float] = None,
@@ -511,6 +629,9 @@ def classify_market_regime(
     chop_14: Optional[float] = None,
     realized_vol_pct: Optional[float] = None,
     nifty_chg_pct: Optional[float] = None,
+    ema_slope_atr: Optional[float] = None,
+    obi_cvd_divergence: Optional[float] = None,
+    rsi_14: Optional[float] = None,
     feature_history: Optional[list[dict[str, float]]] = None,
 ) -> MarketRegimeClassification:
     """Classify market regime and attach causal continuous posterior probabilities."""
@@ -534,13 +655,95 @@ def classify_market_regime(
         )
         cls_res.regime_posteriors = post
         cls_res.regime_confidence = max(post.values()) if post else None
+
+        dir_post = compute_directional_regime_posteriors(
+            vix=cls_res.vix,
+            adx_14=adx_14,
+            chop_14=chop_14,
+            realized_vol_pct=realized_vol_pct,
+            nifty_chg_pct=nifty_chg_pct,
+            ema_slope_atr=ema_slope_atr,
+            obi_cvd_divergence=obi_cvd_divergence,
+            rsi_14=rsi_14,
+            is_orb_trapped=cls_res.is_orb_trapped,
+            is_expiry_afternoon=cls_res.is_expiry_session,
+        )
+        cls_res.directional_posteriors = dir_post
+        if cls_res.regime in ("MACRO_SHOCK", "VOLATILITY_EXPANSION_EXPIRY"):
+            cls_res.directional_regime = "VOL_SHOCK_EXPIRY"
+            cls_res.adaptive_size_multiplier = 0.50 if cls_res.regime == "MACRO_SHOCK" else 0.75
+            cls_res.recommended_vehicle = (
+                "DEBIT_SPREAD" if cls_res.regime == "MACRO_SHOCK" else "NAKED_OPTION"
+            )
+        elif cls_res.regime == "BALANCED_CHOP":
+            cls_res.directional_regime = (
+                max(dir_post, key=dir_post.get)  # type: ignore[arg-type]
+                if dir_post
+                and max(dir_post.values()) >= 0.45
+                and dir_post.get("CHOP_MEAN_REV", 0.0) < 0.35
+                else "CHOP_MEAN_REV"
+            )
+            cls_res.adaptive_size_multiplier = 0.70
+            cls_res.recommended_vehicle = "IRON_CONDOR_OR_FADE"
+        elif dir_post:
+            dom_dir = max(dir_post, key=dir_post.get)  # type: ignore[arg-type]
+            no_dir_evidence = (
+                adx_14 is None
+                and chop_14 is None
+                and nifty_chg_pct is None
+                and ema_slope_atr is None
+                and obi_cvd_divergence is None
+                and rsi_14 is None
+            )
+            if cls_res.regime == "TREND_EXPANSION" and no_dir_evidence:
+                dom_dir = "UNAVAILABLE"
+            elif cls_res.regime == "INSTITUTIONAL_DISTRIBUTION" and dom_dir == "CHOP_MEAN_REV":
+                dom_dir = "BEAR_TREND"
+            elif cls_res.regime == "INSTITUTIONAL_ACCUMULATION" and dom_dir == "CHOP_MEAN_REV":
+                dom_dir = "BULL_TREND"
+            elif (
+                cls_res.regime
+                in ("TREND_EXPANSION", "INSTITUTIONAL_ACCUMULATION", "INSTITUTIONAL_DISTRIBUTION")
+                and dom_dir in ("BULL_REVERSAL", "BEAR_REVERSAL")
+                and dir_post.get(dom_dir, 0.0) < 0.35
+            ):
+                dom_dir = (
+                    "BEAR_TREND"
+                    if (
+                        cls_res.regime == "INSTITUTIONAL_DISTRIBUTION"
+                        or (nifty_chg_pct is not None and nifty_chg_pct < -0.15)
+                    )
+                    else "BULL_TREND"
+                )
+            elif (
+                dom_dir == "VOL_SHOCK_EXPIRY"
+                and not cls_res.is_expiry_session
+                and float(cls_res.vix) < 18.0
+            ):
+                dom_dir = (
+                    "BEAR_TREND"
+                    if (
+                        cls_res.regime == "INSTITUTIONAL_DISTRIBUTION"
+                        or (nifty_chg_pct is not None and nifty_chg_pct < -0.15)
+                    )
+                    else "BULL_TREND"
+                )
+            cls_res.directional_regime = dom_dir
+            cls_res.adaptive_size_multiplier = 0.75 if "REVERSAL" in dom_dir else 1.0
+            cls_res.recommended_vehicle = (
+                "DEBIT_SPREAD" if "REVERSAL" in dom_dir else "NAKED_OPTION"
+            )
     else:
         cls_res.regime_posteriors = {}
         cls_res.regime_confidence = None
+        cls_res.directional_posteriors = {}
+        cls_res.directional_regime = "UNAVAILABLE"
+        cls_res.adaptive_size_multiplier = 0.0
+        cls_res.recommended_vehicle = "UNAVAILABLE"
     return cls_res
 
 
-def is_detector_eligible_for_regime(
+def evaluate_regime_adaptation(
     alert_type: str,
     regime: MarketRegimeClassification,
     rvol: float = 1.0,
@@ -549,30 +752,64 @@ def is_detector_eligible_for_regime(
     sector_rs_leading: bool = False,
     sector_rs_lagging: bool = False,
     has_flow_confirmation: bool = False,
-) -> tuple[bool, str]:
-    """
-    Evaluates if a specific detector is eligible to fire under the current market regime.
-    Bidirectionally calibrated:
-      - In Bearish Institutional Distribution: Put setups prioritized; Bullish setups allowed
-        at calibrated 1.60x RVOL if in a Leading/Improving Relative Strength sector (e.g. IT, FMCG, Pharma).
-      - In Bullish Trend Expansion: Call setups prioritized; Bearish short setups allowed
-        at calibrated 1.60x RVOL if in a Lagging Relative Strength sector with structural breakdown.
-      - In Balanced Chop: Breakouts require >= 2.0x RVOL or verified SMC structural sweep.
-      - In Macro Shock: Naked directional breakouts prohibited; defined-risk spreads mandated.
-    Returns: (is_eligible, reason_if_suppressed)
-    """
+    time_horizon: str = "INTRADAY",
+) -> tuple[bool, str, float, Optional[str]]:
+    """Evaluate detector eligibility + adaptive size scaling & execution vehicle override across 6 directional regimes."""
     if getattr(regime, "data_status", "AVAILABLE") != "AVAILABLE" or regime.regime == "UNAVAILABLE":
         return (
             False,
             "Suppressed by Regime Governor: fresh verified volatility data is unavailable.",
+            0.0,
+            None,
         )
 
     atype = alert_type.upper()
     dir_up = str(direction or "BULLISH").upper()
     is_bull = dir_up in ("BULLISH", "LONG", "BUY")
     is_bear = dir_up in ("BEARISH", "SHORT", "SELL")
+    horizon_up = str(time_horizon or "INTRADAY").upper()
+    is_multi_day = horizon_up in (
+        "DAILY",
+        "SWING",
+        "SWING_SHORT",
+        "SWING_MID",
+        "WEEKLY",
+        "POSITIONAL",
+        "LONG_TERM",
+        "MULTIBAGGER",
+    ) or atype in (
+        "SWING_INFLECTION",
+        "PRE_INFLECTION_DRYUP",
+        "MULTIBAGGER",
+        "INDEX_POSITIONAL_SPREAD",
+    )
+    is_reversal_type = bool(
+        has_structural_sweep
+        or atype
+        in (
+            "TOP_REVERSAL",
+            "BOTTOM_REVERSAL",
+            "SMC_SWEEP",
+            "INSTITUTIONAL_REVERSAL",
+            "LIQUIDITY_INVERSION",
+            "TURTLE_SOUP_SWEEP",
+        )
+    )
+    is_neutral_income = atype in (
+        "DEFINED_RISK_NEUTRAL",
+        "INDEX_POSITIONAL_SPREAD",
+        "INITIAL_BALANCE_FADE",
+        "INITIAL_BALANCE_SFP",
+        "PAIRS_ARBITRAGE",
+    )
+    dir_reg = getattr(regime, "directional_regime", "UNAVAILABLE")
 
-    # In Macro Shock, suppress naked directional breakouts in both directions
+    if is_multi_day:
+        if regime.regime == "MACRO_SHOCK":
+            return True, "", 0.75, "DEFINED_RISK_SPREAD"
+        return True, "", 1.0, None
+
+    # In Macro Shock, suppress naked directional breakouts in both directions; allow defined-risk spreads
     if regime.regime == "MACRO_SHOCK":
         if atype in (
             "SQUEEZE_BREAKOUT",
@@ -584,11 +821,16 @@ def is_detector_eligible_for_regime(
             return (
                 False,
                 "Suppressed by Regime Governor: MACRO_SHOCK regime prohibits naked breakouts. Use defined-risk spreads.",
+                0.0,
+                None,
             )
+        return True, "", 0.50, "DEBIT_SPREAD"
 
-    # In Institutional Distribution (Bearish Benchmark State)
-    if regime.regime == "INSTITUTIONAL_DISTRIBUTION":
+    # In Institutional Distribution / Bearish Trend
+    if regime.regime == "INSTITUTIONAL_DISTRIBUTION" or dir_reg == "BEAR_TREND":
         if is_bull:
+            if is_reversal_type or dir_reg == "BULL_REVERSAL":
+                return True, "", 0.75, "DEBIT_SPREAD"
             if atype == "INDEX_CALL_SETUP":
                 if not has_structural_sweep and rvol < 2.50:
                     return (
@@ -596,6 +838,8 @@ def is_detector_eligible_for_regime(
                         f"Suppressed by Regime Governor: INSTITUTIONAL_DISTRIBUTION active (Benchmark down >= 0.40%). "
                         f"Index Call setup requires verified structural sweep (PDL/Day Low bounce/SMT) or RVOL >= 2.50x (got {rvol:.2f}x). "
                         f"Terminal dynamically pivots to Index Put setups & breakdown sparks.",
+                        0.0,
+                        None,
                     )
             elif atype in ("OPENING_DRIVE", "AFTERNOON_THRUST", "SQUEEZE_BREAKOUT"):
                 rvol_floor = 1.60 if sector_rs_leading else 2.50
@@ -609,17 +853,27 @@ def is_detector_eligible_for_regime(
                         False,
                         f"Suppressed by Regime Governor: INSTITUTIONAL_DISTRIBUTION active ({tag}). "
                         f"Bullish setup requires RVOL >= {rvol_floor:.2f}x (got {rvol:.2f}x) to confirm decoupling from benchmark selling.",
+                        0.0,
+                        None,
                     )
+            return True, "", 0.80, "DEBIT_SPREAD"
 
-    # In Bullish Trend Expansion / Institutional Accumulation (Bullish Benchmark State)
-    if regime.regime in ("TREND_EXPANSION", "INSTITUTIONAL_ACCUMULATION"):
+    # In Bullish Trend Expansion / Institutional Accumulation
+    if (
+        regime.regime in ("TREND_EXPANSION", "INSTITUTIONAL_ACCUMULATION")
+        or dir_reg == "BULL_TREND"
+    ):
         if is_bear:
+            if is_reversal_type or dir_reg == "BEAR_REVERSAL":
+                return True, "", 0.75, "DEBIT_SPREAD"
             if atype == "INDEX_PUT_SETUP":
                 if not has_structural_sweep and rvol < 2.5:
                     return (
                         False,
                         f"Suppressed by Regime Governor: {regime.regime} active (Benchmark trending up). "
                         f"Counter-trend Index Put requires verified SMC structural sweep or extreme RVOL >= 2.50x (got {rvol:.2f}x).",
+                        0.0,
+                        None,
                     )
             elif atype in ("SQUEEZE_BREAKDOWN", "INTRADAY_BREAKDOWN_SPARK"):
                 rvol_floor = 1.60 if sector_rs_lagging else 2.20
@@ -631,34 +885,82 @@ def is_detector_eligible_for_regime(
                         False,
                         f"Suppressed by Regime Governor: {regime.regime} active ({tag}). "
                         f"Short breakdown requires RVOL >= {rvol_floor:.2f}x (got {rvol:.2f}x) or verified SMC sweep to avoid bear traps.",
+                        0.0,
+                        None,
                     )
+            return True, "", 0.80, "DEBIT_SPREAD"
 
-    # In Balanced Chop, suppress directional breakouts unless confirmed by heavy volume, SMC sweep, or institutional flow footprints
-    if regime.regime == "BALANCED_CHOP":
+    # In Balanced Chop / Mean Reversion
+    if regime.regime == "BALANCED_CHOP" or dir_reg == "CHOP_MEAN_REV":
+        if is_neutral_income or is_reversal_type or atype == "SMC_OB_RETEST":
+            return True, "", 0.75, "DEFINED_RISK_SPREAD"
         if atype == "INDEX_MICRO_SCALP":
             return (
                 False,
                 f"Suppressed by Regime Governor: BALANCED_CHOP regime prohibits 1-minute micro-scalps "
                 f"(VIX {regime.vix:.1f} / range containment). Micro-scalping in chop leads to severe theta bleed.",
+                0.0,
+                None,
             )
         if atype in (
             "SQUEEZE_BREAKOUT",
             "SQUEEZE_BREAKDOWN",
             "ORB_BREAKOUT",
             "OPENING_RANGE_BREAKOUT",
-            "OPTIONS_MOMENTUM",
             "INDEX_CALL_SETUP",
             "INDEX_PUT_SETUP",
             "GAMMA_BLAST",
+            "OPTIONS_MOMENTUM",
         ):
-            # Verified SMC liquidity sweeps or institutional flow footprints (OBV/Triple-DMI/VSA) are valid
             if has_structural_sweep or has_flow_confirmation:
-                return True, ""
+                return True, "", 0.75, "DEBIT_SPREAD"
             if rvol < 2.0:
                 return (
                     False,
                     f"Suppressed by Regime Governor: BALANCED_CHOP regime (tight range / compressed VIX {regime.vix:.1f}). "
                     f"Directional breakouts require RVOL >= 2.0x (current RVOL: {rvol:.2f}x) or verified SMC sweep/flow confirmation to avoid false breakouts.",
+                    0.0,
+                    None,
                 )
+        return True, "", 0.80, "DEBIT_SPREAD"
 
-    return True, ""
+    if dir_reg in ("BULL_REVERSAL", "BEAR_REVERSAL"):
+        return (
+            True,
+            "",
+            float(getattr(regime, "adaptive_size_multiplier", 0.75) or 0.75),
+            "DEBIT_SPREAD",
+        )
+
+    return (
+        True,
+        "",
+        float(getattr(regime, "adaptive_size_multiplier", 1.0) or 1.0),
+        getattr(regime, "recommended_vehicle", None),
+    )
+
+
+def is_detector_eligible_for_regime(
+    alert_type: str,
+    regime: MarketRegimeClassification,
+    rvol: float = 1.0,
+    has_structural_sweep: bool = False,
+    direction: str = "BULLISH",
+    sector_rs_leading: bool = False,
+    sector_rs_lagging: bool = False,
+    has_flow_confirmation: bool = False,
+    time_horizon: str = "INTRADAY",
+) -> tuple[bool, str]:
+    """Evaluates if a specific detector is eligible under the current regime (backward-compatible wrapper)."""
+    ok, reason, _, _ = evaluate_regime_adaptation(
+        alert_type=alert_type,
+        regime=regime,
+        rvol=rvol,
+        has_structural_sweep=has_structural_sweep,
+        direction=direction,
+        sector_rs_leading=sector_rs_leading,
+        sector_rs_lagging=sector_rs_lagging,
+        has_flow_confirmation=has_flow_confirmation,
+        time_horizon=time_horizon,
+    )
+    return ok, reason

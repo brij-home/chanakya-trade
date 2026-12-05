@@ -35,7 +35,6 @@ import logging
 logger = logging.getLogger("engine.backtest_cache")
 
 
-import json
 from datetime import date
 from typing import Any
 
@@ -46,18 +45,17 @@ _CACHE_PATH = app_data_path("backtest_cache.json")
 
 def _load() -> dict[str, Any]:
     """Read the entire cache file; return empty dict on first run or corrupt file."""
-    try:
-        if _CACHE_PATH.exists():
-            return json.loads(_CACHE_PATH.read_text())
-    except Exception as e_suppressed:
-        logger.debug(f"[engine.backtest_cache] Non-fatal exception suppressed: {e_suppressed}")
-    return {}
+    from engine.storage.atomic_json import atomic_read_json
+
+    data = atomic_read_json(_CACHE_PATH, default={}, expected_type=dict)
+    return data if isinstance(data, dict) else {}
 
 
 def _save(data: dict[str, Any]) -> None:
     """Persist the cache atomically."""
-    _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _CACHE_PATH.write_text(json.dumps(data, indent=2))
+    from engine.storage.atomic_json import atomic_write_json
+
+    atomic_write_json(_CACHE_PATH, data, indent=2, fsync=False)
 
 
 def save_result(strategy_key: str, result, symbol: str, period: str) -> None:

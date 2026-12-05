@@ -96,6 +96,7 @@ def detect_trend_day_pullback(
     segment: str = "EQUITY",
     rvol_val: float = 1.0,
     prev_close: Optional[float] = None,
+    quotes_map: Optional[dict[str, Any]] = None,
 ) -> Optional[AutoAlert]:
     """
     Evaluates intraday 5m price action for institutional shallow pullbacks on trend days.
@@ -395,11 +396,21 @@ def detect_trend_day_pullback(
                 "FEDERALBNK",
             )
             idx_probe_sym = "NSE:NIFTY BANK" if is_bank else "NSE:NIFTY 50"
-            idx_probe = get_quote(idx_probe_sym)
-            iq = idx_probe.get(idx_probe_sym) or idx_probe.get(idx_probe_sym.replace("NSE:", ""))
-            if not iq and is_bank:
-                idx_probe = get_quote("NSE:NIFTY 50")
-                iq = idx_probe.get("NSE:NIFTY 50") or idx_probe.get("NIFTY 50")
+            clean_probe = idx_probe_sym.replace("NSE:", "")
+            iq = None
+            if quotes_map:
+                iq = (
+                    quotes_map.get(idx_probe_sym)
+                    or quotes_map.get(clean_probe)
+                    or (quotes_map.get("NSE:NIFTY 50") if is_bank else None)
+                    or (quotes_map.get("NIFTY 50") if is_bank else None)
+                )
+            if iq is None:
+                idx_probe = get_quote(idx_probe_sym)
+                iq = idx_probe.get(idx_probe_sym) or idx_probe.get(clean_probe)
+                if not iq and is_bank:
+                    idx_probe = get_quote("NSE:NIFTY 50")
+                    iq = idx_probe.get("NSE:NIFTY 50") or idx_probe.get("NIFTY 50")
             if iq:
                 i_ltp = float(getattr(iq, "last_price", 0.0) or 0.0)
                 i_vwap = float(getattr(iq, "vwap", 0.0) or 0.0)

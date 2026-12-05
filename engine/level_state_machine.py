@@ -321,7 +321,8 @@ def evaluate_symbol_stage(
     ts_str = ref_dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
     # Structural SL / Target / No-Chase boundary strictly anchored to anchor + ATR
-    risk_dist = round(max(atr_14 * 1.15, spot * 0.0015), 2)
+    # Match alert_scrutiny Sub-ATR Noise Trap floor (max(1.20 * 5m_ATR, 0.25% * spot)).
+    risk_dist = round(max(atr_14 * 1.25, spot * 0.0026), 2)
     if direction == "BULLISH":
         stop_loss = round(best_lvl.price - risk_dist, 2)
         target_1 = round(best_lvl.price + 2.2 * risk_dist, 2)
@@ -556,6 +557,29 @@ def evaluate_symbol_stage(
     )
 
 
+HORIZON_NO_CHASE_ATR: dict[str, float] = {
+    "5m": 0.45,
+    "5minute": 0.45,
+    "15m": 0.85,
+    "15minute": 0.85,
+    "intraday": 0.85,
+    "day": 1.50,
+    "1d": 1.50,
+    "swing": 1.50,
+}
+
+
+def resolve_horizon_no_chase_atr(
+    timeframe: str = "5m",
+    no_chase_atr: Optional[float] = None,
+) -> float:
+    """Resolve canonical ATR extension cap by timeframe."""
+    if no_chase_atr is not None and float(no_chase_atr) > 0:
+        return float(no_chase_atr)
+    key = str(timeframe or "5m").lower().strip()
+    return HORIZON_NO_CHASE_ATR.get(key, 0.45)
+
+
 class ArmedRadarStore:
     """Thread-safe in-memory registry of WATCH/ARMED/TRIGGERED setups for Index + Top Stock F&O."""
 
@@ -580,6 +604,9 @@ class ArmedRadarStore:
         quotes_map: Optional[dict[str, Any]] = None,
         cvd_map: Optional[dict[str, Any]] = None,
         depth_map: Optional[dict[str, dict[str, Any]]] = None,
+        features_map: Optional[dict[str, Any]] = None,
+        no_chase_atr: Optional[float] = None,
+        timeframe: str = "5m",
         as_of: Optional[datetime] = None,
         promote_tbt: bool = False,
     ) -> list[LevelStageState]:
@@ -604,6 +631,9 @@ class ArmedRadarStore:
                     None,
                 )
 
+            resolved_no_chase_atr = resolve_horizon_no_chase_atr(
+                timeframe=timeframe, no_chase_atr=no_chase_atr
+            )
             st = evaluate_symbol_stage(
                 clean,
                 df_5m,
@@ -615,8 +645,10 @@ class ArmedRadarStore:
                 cvd_metrics=(cvd_map or {}).get(clean),
                 depth_metrics=(depth_map or {}).get(clean),
                 previous_state=prev,
+                no_chase_atr=resolved_no_chase_atr,
                 as_of=as_of,
                 promote_tbt=promote_tbt,
+                precomputed_features=(features_map or {}).get(clean),
             )
             if st is None:
                 continue

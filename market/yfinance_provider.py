@@ -442,13 +442,11 @@ def _persist_dead_ticker_to_disk() -> None:
     if path is None:
         return
     try:
-        import json
+        from engine.storage.atomic_json import atomic_write_json
 
         with _dead_ticker_lock:
             cache_snapshot = dict(_DEAD_TICKER_CACHE)
-        p = path if hasattr(path, "write_text") else __import__("pathlib").Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(cache_snapshot), encoding="utf-8")
+        atomic_write_json(path, cache_snapshot, indent=None, compact=True, fsync=False)
     except Exception as e_persist:
         logger.debug(f"[yfinance_provider] Could not persist dead ticker cache: {e_persist}")
 

@@ -223,18 +223,7 @@ class DailyLevelsStore:
             self._persist_dir = app_data_path("daily_levels")
             self._persist_dir.mkdir(parents=True, exist_ok=True)
         else:
-            override = os.environ.get("TRADING_PLATFORM_DATA") or os.environ.get(
-                "TRADING_PLATFORM_HOME"
-            )
-            if override:
-                self._persist_dir = app_data_path("daily_levels")
-            else:
-                local_data = Path("data/daily_levels")
-                try:
-                    local_data.mkdir(parents=True, exist_ok=True)
-                    self._persist_dir = local_data
-                except Exception:
-                    self._persist_dir = app_data_path("daily_levels")
+            self._persist_dir = app_data_path("daily_levels")
             self._persist_dir.mkdir(parents=True, exist_ok=True)
 
         # Automatically purge stale historical session caches and load today's persisted levels
@@ -996,57 +985,43 @@ class DailyLevelsStore:
             if not payload:
                 return
 
-            temp_path = None
             try:
-                self._persist_dir.mkdir(parents=True, exist_ok=True)
-                # Sibling unique temp path with PID and monotonic timestamp to prevent concurrent collisions
-                temp_path = file_path.with_name(
-                    f"{file_path.name}.tmp.{os.getpid()}_{threading.get_ident()}_{time.time_ns()}"
-                )
-                serialized = json.dumps(payload, indent=2, ensure_ascii=False)
-                temp_path.write_text(serialized, encoding="utf-8")
+                from engine.storage.atomic_json import atomic_write_json
 
-                # Resilient atomic replace with exponential retry & sidecar fallback for Windows file locks
-                replaced = False
-                for attempt in range(5):
-                    try:
-                        os.replace(temp_path, file_path)
-                        replaced = True
-                        break
-                    except (PermissionError, OSError) as pe:
-                        if attempt == 4:
-                            # Final fallback: sidecar write to guarantee zero data loss under stubborn Windows locks
-                            side_path = file_path.with_suffix(f".side.{int(time.time())}.json")
-                            try:
-                                os.replace(temp_path, side_path)
-                                replaced = True
-                                logger.warning(
-                                    f"[DailyLevels] Atomic replace locked ({pe}); safely persisted {len(payload)} levels to sidecar {side_path.name}"
-                                )
-                            except Exception as side_err:
-                                logger.warning(
-                                    f"[DailyLevels] Sidecar save failed ({side_err}); attempting direct write"
-                                )
-                                try:
-                                    file_path.write_text(serialized, encoding="utf-8")
-                                    replaced = True
-                                except Exception as direct_err:
-                                    logger.warning(
-                                        f"[DailyLevels] Direct write degraded ({direct_err})"
-                                    )
-                        else:
-                            time.sleep(0.08 * (2**attempt))
-
-                if replaced:
-                    logger.debug(f"[DailyLevels] Persisted {len(payload)} levels to {file_path}")
+                try:
+                    atomic_write_json(
+                        file_path,
+                        payload,
+                        indent=None,
+                        compact=True,
+                        ensure_ascii=False,
+                        fsync=False,
+                    )
+                except (PermissionError, OSError) as pe:
+                    side_path = file_path.with_suffix(f".side.{int(time.time())}.json")
+                    atomic_write_json(
+                        side_path,
+                        payload,
+                        indent=None,
+                        compact=True,
+                        ensure_ascii=False,
+                        fsync=False,
+                    )
+                    logger.warning(
+                        f"[DailyLevels] Atomic replace locked ({pe}); safely persisted {len(payload)} levels to sidecar {side_path.name}"
+                    )
+                else:
+                    # Clean up any promoted sidecars left behind from prior sessions
+                    for side_f in file_path.parent.glob(f"{file_path.stem}.side.*.json"):
+                        try:
+                            side_f.unlink(missing_ok=True)
+                        except OSError as exc_side:
+                            logger.debug(
+                                f"[DailyLevels] Sidecar cleanup note for {side_f.name}: {exc_side}"
+                            )
+                logger.debug(f"[DailyLevels] Persisted {len(payload)} levels to {file_path}")
             except Exception as e:
                 logger.error(f"[DailyLevels] Failed saving levels to {file_path}: {e}")
-            finally:
-                if temp_path and temp_path.exists():
-                    try:
-                        temp_path.unlink(missing_ok=True)
-                    except Exception as e_unlink:
-                        logger.debug("Failed unlinking temp_path %s: %s", temp_path, e_unlink)
 
     def load_from_disk(self, session_date: Optional[str] = None) -> int:
         """Loads levels from daily JSON file (or newest sidecar) into L1 in-memory cache."""
@@ -1067,7 +1042,11 @@ class DailyLevelsStore:
                     logger.debug("Failed replacing sidecar to %s: %s", file_path, e_replace)
 
         if not target_path or not target_path.exists():
-            return 0
+            legacy_repo_path = Path("data/daily_levels") / f"daily_levels_{s_date}.json"
+            if legacy_repo_path.exists():
+                target_path = legacy_repo_path
+            else:
+                return 0
 
         try:
             with open(target_path, "r", encoding="utf-8") as f:

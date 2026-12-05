@@ -143,11 +143,11 @@ class TradeJournalManager:
             self._entries = []
 
     def _save(self) -> None:
-        """Save journal entries to disk."""
+        """Save journal entries atomically to disk."""
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump([e.to_dict() for e in self._entries], f, indent=2)
+            from engine.storage.atomic_json import atomic_write_json
+
+            atomic_write_json(self._path, [e.to_dict() for e in self._entries], indent=2)
         except Exception as e:
             logger.error(f"Failed to save trade journal to {self._path}: {e}")
 

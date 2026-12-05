@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Any
@@ -116,7 +117,8 @@ class RocMomentumMetric:
 
 # ── Thread-safe TTL Cache for Velocity Metrics ─────────────────────────
 _velocity_cache_lock = threading.Lock()
-_velocity_cache: dict[str, tuple[float, IndexVelocityMetric]] = {}
+_velocity_cache: OrderedDict[str, tuple[float, IndexVelocityMetric]] = OrderedDict()
+_MAX_VELOCITY_CACHE = 64
 _CACHE_TTL_SECONDS = 15.0  # 15s cache matching index polling loop
 
 
@@ -299,6 +301,9 @@ def calculate_index_velocity(
 
     with _velocity_cache_lock:
         _velocity_cache[clean_sym] = (now_ts, metric)
+        _velocity_cache.move_to_end(clean_sym)
+        while len(_velocity_cache) > _MAX_VELOCITY_CACHE:
+            _velocity_cache.popitem(last=False)
 
     return metric
 
@@ -460,7 +465,8 @@ def calculate_roc_momentum(
 # ── Option Premium Velocity Tracker (₹/min) ───────────────────────────
 _premium_velocity_lock = threading.Lock()
 # contract_symbol -> (last_timestamp, last_ltp, smoothed_velocity_rs_per_min)
-_PREMIUM_VELOCITY_CACHE: dict[str, tuple[float, float, float]] = {}
+_PREMIUM_VELOCITY_CACHE: OrderedDict[str, tuple[float, float, float]] = OrderedDict()
+_MAX_PREMIUM_VELOCITY_CACHE = 512
 
 
 def calculate_premium_velocity(
@@ -481,15 +487,17 @@ def calculate_premium_velocity(
     clean_sym = contract_symbol.strip().upper()
 
     with _premium_velocity_lock:
-        # Periodic cleanup of entries older than 10 minutes
-        if len(_PREMIUM_VELOCITY_CACHE) > 500:
+        if len(_PREMIUM_VELOCITY_CACHE) > _MAX_PREMIUM_VELOCITY_CACHE:
             stale_keys = [k for k, v in _PREMIUM_VELOCITY_CACHE.items() if (ts - v[0]) > 600.0]
             for k in stale_keys:
                 _PREMIUM_VELOCITY_CACHE.pop(k, None)
+            while len(_PREMIUM_VELOCITY_CACHE) >= _MAX_PREMIUM_VELOCITY_CACHE:
+                _PREMIUM_VELOCITY_CACHE.popitem(last=False)
 
         cached = _PREMIUM_VELOCITY_CACHE.get(clean_sym)
         if cached is None:
             _PREMIUM_VELOCITY_CACHE[clean_sym] = (ts, ltp, 0.0)
+            _PREMIUM_VELOCITY_CACHE.move_to_end(clean_sym)
             return 0.0
 
         last_ts, last_ltp, prev_vel = cached
@@ -506,12 +514,25 @@ def calculate_premium_velocity(
         # Exponential moving average smoothing: 0.6 * inst + 0.4 * prev
         smoothed_vel = round(0.6 * inst_vel + 0.4 * prev_vel, 2)
         _PREMIUM_VELOCITY_CACHE[clean_sym] = (ts, ltp, smoothed_vel)
+        _PREMIUM_VELOCITY_CACHE.move_to_end(clean_sym)
         return smoothed_vel
 
 
-def clear_velocity_cache() -> None:
+def clear_velocity_cache() -> int:
     """Hermetically clear real-time index velocity and option premium velocity caches for test isolation."""
+    cnt = 0
     with _velocity_cache_lock:
+        cnt += len(_velocity_cache)
         _velocity_cache.clear()
     with _premium_velocity_lock:
+        cnt += len(_PREMIUM_VELOCITY_CACHE)
         _PREMIUM_VELOCITY_CACHE.clear()
+    return cnt
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(clear_velocity_cache)
+except Exception as _mg_err:
+    logger.debug(f"[IndexVelocity] memory_guard trim hook unavailable: {_mg_err}")

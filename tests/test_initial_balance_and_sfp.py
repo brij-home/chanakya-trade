@@ -211,17 +211,54 @@ def test_initial_balance_trend_day_expansion_governor_alignment():
 
 
 def test_initial_balance_normal_variation_day_expansion():
-    """Normal Variation Day range expansion outside IB must be detected and not dropped."""
+    """Normal Variation Day range expansion outside IB must resolve live options and never fabricate offline premiums."""
+    from datetime import date, timedelta
+    from brokers.base import OptionsContract
+
     # IB Range: 80 pts (24480 - 24400). ATR: 190. Baseline: 190 * 0.42 = 79.8 pts.
     # Ratio = 80 / 79.8 = 1.00 -> NORMAL_VARIATION_DAY
     post_moves = [(24482.0, 24510.0, 24481.0, 24505.0)] * 15
     df = _generate_synthetic_5m_bars(ib_high=24480.0, ib_low=24400.0, post_ib_moves=post_moves)
     test_time = datetime(2026, 10, 30, 11, 0, tzinfo=IST)
 
+    # 1. Offline / unavailable option chain: honest watch-only spot alert, zero fake premium
+    alerts_offline = detect_initial_balance_setups(
+        symbol="BANKBARODA",
+        spot=24505.0,
+        df_5m=df,
+        atr_14=190.0,
+        ref_time=test_time,
+        ignore_time_gate=True,
+    )
+    assert len(alerts_offline) == 1
+    offline_a = alerts_offline[0]
+    assert offline_a.alert_type == "INITIAL_BALANCE_BREAKOUT"
+    assert offline_a.option_premium is None
+    assert offline_a.contract_symbol is None
+    assert offline_a.actionable_plan["option_chain_status"] == "UNAVAILABLE"
+    assert offline_a.actionable_plan["execution_ready"] is False
+
+    # 2. Live option chain supplied: real listed option contract & actionable premium plan
+    fut_exp = (date.today() + timedelta(days=10)).isoformat()
+    mock_chain = [
+        OptionsContract(
+            symbol="NFO:BANKBARODA26DEC24500CE",
+            underlying="BANKBARODA",
+            strike=24500.0,
+            option_type="CE",
+            expiry=fut_exp,
+            last_price=620.0,
+            oi=50000,
+            oi_change=4000,
+            volume=15000,
+            iv=21.0,
+        )
+    ]
     alerts = detect_initial_balance_setups(
         symbol="BANKBARODA",
         spot=24505.0,
         df_5m=df,
+        chain=mock_chain,
         atr_14=190.0,
         ref_time=test_time,
         ignore_time_gate=True,
@@ -233,8 +270,10 @@ def test_initial_balance_normal_variation_day_expansion():
     assert alert.direction == "BULLISH"
     assert alert.option_type == "CE"
     assert "RANGE EXTENSION" in alert.headline
-    assert alert.contract_symbol is not None
-    assert alert.option_premium is not None
+    assert alert.contract_symbol == "NFO:BANKBARODA26DEC24500CE"
+    assert alert.option_premium == 620.0
+    assert alert.actionable_plan["option_chain_status"] == "AVAILABLE"
+    assert alert.actionable_plan["execution_ready"] is True
     assert alert.actionable_plan["strategy"] == "TREND_DAY_EXPANSION"
 
 

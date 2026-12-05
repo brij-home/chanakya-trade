@@ -10,7 +10,7 @@ logger = logging.getLogger("engine.alert_expiry")
 
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
-from config.constants import IST_ZONE as IST
+from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS, IST_ZONE as IST
 from market.instruments import canonical_symbol, parse_derivative_contract
 
 
@@ -595,10 +595,10 @@ def is_expiry_day(symbol: str, ref_date: Optional[Any] = None) -> bool:
     if isinstance(d, datetime):
         d = d.date()
     clean = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
-    if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+    if clean in FNO_INDEX_ROOTS:
         from market.rule_schedule import expiry_weekday
 
-        exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+        exch = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
         return d.weekday() == expiry_weekday(exch, d)
     return False
 

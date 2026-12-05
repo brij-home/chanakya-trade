@@ -15,7 +15,16 @@ from market.order_book import get_depth_book, clear_depth_books
 
 
 @pytest.fixture(autouse=True)
-def clean_books():
+def clean_books_and_regime(monkeypatch):
+    from analysis import regime_governor
+
+    _orig = regime_governor.classify_market_regime
+    monkeypatch.setattr(
+        "analysis.regime_governor.classify_market_regime",
+        lambda **_kw: _orig(
+            vix=15.0, nifty_spot=25000.0, orb_high=24900.0, orb_low=24800.0, nifty_chg_pct=0.5
+        ),
+    )
     clear_depth_books()
     yield
     clear_depth_books()

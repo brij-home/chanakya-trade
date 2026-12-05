@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from datetime import datetime
@@ -134,36 +133,14 @@ class VwapSessionCache:
         cache_file = self._get_cache_file(today)
         with self._disk_lock:
             try:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                from engine.storage.atomic_json import atomic_write_json
+
                 with self._lock:
                     payload = {
                         sym: {"vwap": val, "timestamp": ts}
                         for sym, (ts, val) in self._memory_cache.items()
                     }
-                temp_file = cache_file.with_name(
-                    f"{cache_file.name}.tmp.{os.getpid()}_{threading.get_ident()}_{time.time_ns()}"
-                )
-                try:
-                    with open(temp_file, "w", encoding="utf-8") as f:
-                        json.dump(payload, f, indent=2)
-                    for attempt in range(4):
-                        try:
-                            os.replace(temp_file, cache_file)
-                            break
-                        except PermissionError:
-                            if attempt == 3:
-                                with open(cache_file, "w", encoding="utf-8") as f:
-                                    json.dump(payload, f, indent=2)
-                            else:
-                                time.sleep(0.04)
-                finally:
-                    if temp_file.exists():
-                        try:
-                            temp_file.unlink(missing_ok=True)
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[market.vwap_session_cache] Non-fatal exception suppressed: {e_suppressed}"
-                            )
+                atomic_write_json(cache_file, payload, indent=2, fsync=False)
             except PermissionError as p_err:
                 logger.debug(
                     f"[VwapCache] Disk write contention on {cache_file} non-fatal: {p_err}"

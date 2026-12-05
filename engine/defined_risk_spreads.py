@@ -28,7 +28,7 @@ logger = logging.getLogger("engine.defined_risk_spreads")
 
 from dataclasses import dataclass
 from typing import Literal, Optional, Any
-from engine.options_backtest import bs_premium
+from engine.options_backtest import bs_delta, bs_premium
 
 
 StrategyName = Literal[
@@ -265,8 +265,13 @@ def _select_debit_spread_short_wing(
     )
 
     if not has_valid_pinned_strike and not (short_premium and short_premium > 0):
+        long_d = abs(float(bs_delta(spot, buy_strike, max(1, dte), eff_iv, option_type) or 0.5))
+        use_dte_widening = int(dte or 0) >= 10
+        mults = (2, 3, 4, 5, 6, 8, 10) if use_dte_widening else (2, 3, 4, 5)
+        best_score: Optional[tuple[int, float, float]] = None
+        best_pair: Optional[tuple[float, float]] = None
         fallback_positive: Optional[tuple[float, float]] = None
-        for mult in (2, 3, 4, 5):
+        for mult in mults:
             cand_s = buy_strike + (mult * step if is_call else -(mult * step))
             if cand_s <= 0:
                 continue
@@ -277,11 +282,33 @@ def _select_debit_spread_short_wing(
                 if fallback_positive is None:
                     fallback_positive = (cand_s, cand_p)
                 if net_debit < (width_c * 0.85):
-                    best_sell = cand_s
-                    best_sell_prem = cand_p
-                    break
+                    if not use_dte_widening:
+                        best_sell = cand_s
+                        best_sell_prem = cand_p
+                        break
+                    short_d = abs(
+                        float(bs_delta(spot, cand_s, max(1, dte), eff_iv, option_type) or 0.3)
+                    )
+                    net_delta_c = abs(long_d - short_d)
+                    rr_c = (width_c - net_debit) / max(0.01, net_debit)
+                    debit_frac = net_debit / width_c
+                    # Require meaningful R:R and spread delta before terminating early on >= 10 DTE
+                    if debit_frac <= 0.48 and net_delta_c >= 0.16:
+                        best_sell = cand_s
+                        best_sell_prem = cand_p
+                        break
+                    cand_score = (
+                        1 if (rr_c >= 1.05 and net_delta_c >= 0.15) else 0,
+                        round(min(net_delta_c, 0.30), 3),
+                        round(rr_c, 3),
+                    )
+                    if best_score is None or cand_score > best_score:
+                        best_score = cand_score
+                        best_pair = (cand_s, cand_p)
         else:
-            if best_sell_prem >= buy_prem and fallback_positive is not None:
+            if use_dte_widening and best_pair is not None:
+                best_sell, best_sell_prem = best_pair
+            elif best_sell_prem >= buy_prem and fallback_positive is not None:
                 best_sell, best_sell_prem = fallback_positive
 
     return best_sell, best_sell_prem
@@ -445,7 +472,13 @@ def build_defined_risk_spread(
         rr = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
         breakevens = [buy_strike + net_debit_per_unit]
         capital = max_loss
-        thesis = f"Moderately Bullish: Buy {buy_strike:.0f} CE & Sell OTM {sell_strike:.0f} CE. Caps upside to hedge Theta bleed."
+        sell_moneyness = (
+            "ATM"
+            if abs(sell_strike - spot) <= (step * 0.5)
+            else ("ITM" if sell_strike < spot else "OTM")
+        )
+        _hedge_goal = "reduce net debit & breakeven" if dte >= 10 else "hedge Theta bleed"
+        thesis = f"Moderately Bullish: Buy {buy_strike:.0f} CE & Sell {sell_moneyness} {sell_strike:.0f} CE. Caps upside to {_hedge_goal}."
 
     elif strategy == "BEAR_PUT_SPREAD":
         sentiment = "BEARISH"
@@ -500,8 +533,13 @@ def build_defined_risk_spread(
         breakevens = [buy_strike - net_debit_per_unit]
         capital = max_loss
         _anchor_note = " [Anchored to alert strike]" if primary_strike else ""
+        sell_moneyness = (
+            "ATM"
+            if abs(sell_strike - spot) <= (step * 0.5)
+            else ("ITM" if sell_strike > spot else "OTM")
+        )
         thesis = (
-            f"Moderately Bearish: Buy {buy_strike:.0f} PE & Sell OTM {sell_strike:.0f} PE."
+            f"Moderately Bearish: Buy {buy_strike:.0f} PE & Sell {sell_moneyness} {sell_strike:.0f} PE."
             f" Defined downside play with reduced premium outlay.{_anchor_note}"
         )
 

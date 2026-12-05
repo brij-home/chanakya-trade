@@ -73,10 +73,16 @@ def enrich_alert_with_feature_bus(
         try:
             from engine.feature_bus import compute_shared_features
 
-            feats = compute_shared_features(sym, df_5m)
+            feats = compute_shared_features(sym, df_5m, timeframe="5m")
             if isinstance(feats, dict) and feats.get("status") == "AVAILABLE":
                 alert.details["feature_bus"] = feats
                 enriched["feature_bus"] = feats
+                if feats.get("atr_5m") is not None:
+                    metrics["atr_5m"] = feats["atr_5m"]
+                if str(metrics.get("atr_timeframe") or "").lower() not in ("day", "daily"):
+                    metrics.setdefault("atr_timeframe", feats.get("atr_timeframe", "5m"))
+                    if feats.get("atr_14") is not None:
+                        metrics.setdefault("atr_14", feats["atr_14"])
                 for m_key in (
                     "move_3b_atr",
                     "move_3b_signed_atr",
@@ -89,10 +95,21 @@ def enrich_alert_with_feature_bus(
                     "session_bar_count",
                     "tod_rvol",
                     "amt_poc_migration",
-                    "atr_14",
+                    "adx_14",
+                    "chop_14",
+                    "er_12",
+                    "htf_ema_diff_atr",
+                    "rv_20",
                 ):
                     if m_key in feats and feats[m_key] is not None:
                         metrics.setdefault(m_key, feats[m_key])
+                if feats.get("ofi_bar") is not None:
+                    metrics.setdefault("ofi_bar", feats["ofi_bar"])
+                if feats.get("vpin_bar") is not None:
+                    metrics.setdefault("vpin_bar", feats["vpin_bar"])
+                    metrics.setdefault("vpin_toxicity", feats["vpin_bar"])
+                    metrics.setdefault("vpin", feats["vpin_bar"])
+                    metrics.setdefault("vpin_source", "BAR_CLV_PROXY")
                 vw_val = float(feats.get("vwap") or 0.0)
                 if vw_val > 0:
                     if float(metrics.get("vwap") or 0.0) <= 0:
@@ -183,10 +200,20 @@ def enrich_alert_with_feature_bus(
                 resolved_live_source = True
                 obi_val = round(float(book_cand.obi(n=5)), 4)
                 metrics.setdefault("obi_at_ignition", obi_val)
-                metrics.setdefault("ofi_imbalance", obi_val)
                 metrics.setdefault("obi_5", obi_val)
                 if metrics.get("obi") is None:
                     metrics["obi"] = obi_val
+                if hasattr(book_cand, "compute_ofi_metrics"):
+                    ofi_meta = book_cand.compute_ofi_metrics()
+                    if int(ofi_meta.get("sample_count") or 0) >= 3:
+                        metrics["ofi_imbalance"] = float(ofi_meta["ofi_normalized"])
+                        metrics["ofi_source"] = "LIVE_L2_OFI"
+                        metrics["hawkes_imbalance"] = float(ofi_meta["hawkes_imbalance"])
+                if metrics.get("ofi_imbalance") is None:
+                    metrics["ofi_imbalance"] = (
+                        metrics["ofi_bar"] if metrics.get("ofi_bar") is not None else obi_val
+                    )
+                    metrics.setdefault("ofi_source", "OBI_5_FALLBACK")
                 if getattr(book_cand, "best_bid", 0.0) > 0 and getattr(
                     book_cand, "best_ask", 0.0
                 ) >= getattr(book_cand, "best_bid", 0.0):
@@ -206,10 +233,38 @@ def enrich_alert_with_feature_bus(
             obi_rounded = round(float(metrics["obi"]), 4)
             if metrics.get("ofi_imbalance") is None:
                 metrics["ofi_imbalance"] = obi_rounded
+                metrics.setdefault("ofi_source", "EXPLICIT_OBI_PROXY")
             if metrics.get("obi_5") is None:
                 metrics["obi_5"] = obi_rounded
+        elif metrics.get("ofi_imbalance") is None and metrics.get("ofi_bar") is not None:
+            metrics["ofi_imbalance"] = metrics["ofi_bar"]
+            metrics.setdefault("ofi_source", "BAR_CLV_PROXY")
     except Exception as exc_obi:
         logger.debug("[SignalEnrichment] In-RAM OBI/TBT enrichment skipped: %s", exc_obi)
+
+    # Prefer true live volume-clock VPIN from SymbolCVDTracker when >= 20 ticks exist
+    try:
+        from engine.cvd_engine import get_cvd_tracker
+
+        for cvd_cand in (getattr(alert, "contract_symbol", None), sym, clean_fb_sym):
+            if not cvd_cand:
+                continue
+            c_met = get_cvd_tracker(str(cvd_cand)).get_metrics()
+            if c_met.vpin is not None and c_met.sample_count >= 20:
+                metrics["vpin_toxicity"] = float(c_met.vpin)
+                metrics["vpin"] = float(c_met.vpin)
+                metrics["vpin_source"] = "LIVE_VOLUME_CLOCK_VPIN"
+                break
+    except Exception as exc_vpin:
+        logger.debug("[SignalEnrichment] Live volume-clock VPIN lookup skipped: %s", exc_vpin)
+
+    # Populate charm_decay_pressure consistently with meta_labeler / tournament convention
+    dte_val = metrics.get("dte") if metrics.get("dte") is not None else getattr(alert, "dte", None)
+    if dte_val is not None and metrics.get("charm_decay_pressure") is None:
+        try:
+            metrics["charm_decay_pressure"] = round(1.0 / max(1.0, float(dte_val)), 4)
+        except (TypeError, ValueError) as exc_charm:
+            logger.debug("[SignalEnrichment] Charm decay pressure parse skipped: %s", exc_charm)
 
     cur_prov = str(metrics.get("data_provenance") or "").upper().strip()
     if not cur_prov or cur_prov == "UNKNOWN_PROVENANCE":
@@ -327,7 +382,17 @@ def enrich_alert_with_feature_bus(
                     )
                     fb_features = enriched.get("feature_bus") or {}
                     if atr_fb <= 0 and isinstance(fb_features, dict):
-                        atr_fb = float(fb_features.get("atr_14") or 0.0)
+                        atr_fb = float(
+                            fb_features.get("atr_5m")
+                            or fb_features.get("atr_15m")
+                            or (
+                                fb_features.get("atr_14")
+                                if str(fb_features.get("atr_timeframe") or "").lower()
+                                not in ("day", "daily")
+                                else 0.0
+                            )
+                            or 0.0
+                        )
                     spot_dist = (
                         max(spot_val * 0.0035, min(spot_val * 0.012, atr_fb * 1.5))
                         if 0 < atr_fb < spot_val * 0.03
@@ -689,10 +754,63 @@ def normalize_alert_metrics_schema(
                         sk_info = compute_options_iv_skew(cached_chain, spot_sk, underlying=sym)
                         if isinstance(sk_info, dict) and sk_info.get("skew_25d") is not None:
                             cand_skew = sk_info.get("skew_25d")
+            if cand_skew is None:
+                try:
+                    from engine.iv_surface import build_iv_surface_from_warehouse
+
+                    iv_snap = build_iv_surface_from_warehouse(sym, persist=False)
+                    if getattr(iv_snap, "status", "") == "AVAILABLE":
+                        if getattr(iv_snap, "skew_25d", None) is not None:
+                            cand_skew = iv_snap.skew_25d
+                        if (
+                            getattr(iv_snap, "term_structure_slope", None) is not None
+                            and metrics.get("iv_term_structure_slope") is None
+                        ):
+                            metrics["iv_term_structure_slope"] = round(
+                                float(iv_snap.term_structure_slope), 4
+                            )
+                        if getattr(iv_snap, "vrp", None) is not None and metrics.get("vrp") is None:
+                            metrics["vrp"] = round(float(iv_snap.vrp), 4)
+                except Exception as exc_ivs:
+                    logger.debug("[SignalEnrichment] Warehouse IV surface skipped: %s", exc_ivs)
             if cand_skew is not None:
                 metrics["iv_skew_25d"] = round(float(cand_skew), 4)
         except Exception as exc_skw:
             logger.debug("[SignalEnrichment] IV skew extraction skipped: %s", exc_skw)
+
+    # Causal exchange ban / MWPL / physical-settlement / RBI event-window risk telemetry (offline cache only)
+    if metrics.get("event_shield_level") is None:
+        try:
+            from engine.event_risk_shield import evaluate_symbol_event_shield
+
+            sh_res = evaluate_symbol_event_shield(sym, include_network_calendar=False)
+            if isinstance(sh_res, dict) and sh_res.get("shield_level"):
+                sh_level = str(sh_res["shield_level"])
+                metrics["event_shield_level"] = sh_level
+                metrics.setdefault(
+                    "event_risk_elevated",
+                    sh_level in ("ELEVATED_EVENT_RISK", "BLOCK_FRESH_ENTRY"),
+                )
+                metrics.setdefault(
+                    "physical_delivery_quarantine",
+                    bool(sh_res.get("physical_delivery_quarantine", False)),
+                )
+                if sh_res.get("lot_scale") is not None:
+                    metrics.setdefault("event_lot_scale", float(sh_res["lot_scale"]))
+                fno_ban_d = sh_res.get("fno_ban")
+                if isinstance(fno_ban_d, dict):
+                    if fno_ban_d.get("status"):
+                        metrics.setdefault("fno_ban_status", str(fno_ban_d["status"]))
+                    if fno_ban_d.get("mwpl_utilization_pct") is not None:
+                        metrics.setdefault(
+                            "mwpl_utilization_pct",
+                            float(fno_ban_d["mwpl_utilization_pct"]),
+                        )
+                if not isinstance(getattr(alert, "details", None), dict):
+                    alert.details = {}
+                alert.details.setdefault("event_shield", sh_res)
+        except Exception as exc_sh:
+            logger.debug("[SignalEnrichment] Event risk shield hydration skipped: %s", exc_sh)
 
     metrics.setdefault("data_provenance", str(metrics.get("provenance") or "UNKNOWN_PROVENANCE"))
     return {

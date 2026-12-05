@@ -15,6 +15,8 @@ Usage:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import logging
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -24,6 +26,8 @@ import numpy as np
 import pandas as pd
 
 from market.history import get_ohlcv
+
+logger = logging.getLogger("analysis.feature_pipeline")
 
 
 # ── FeatureSet ────────────────────────────────────────────────
@@ -97,11 +101,12 @@ class FeatureSet:
 
 
 class FeatureCache:
-    """Thread-safe in-memory cache keyed by (symbol, exchange)."""
+    """Thread-safe bounded LRU cache keyed by (symbol, exchange)."""
 
-    def __init__(self, ttl_seconds: int = 60) -> None:
+    def __init__(self, ttl_seconds: int = 60, max_size: int = 512) -> None:
         self._ttl = ttl_seconds
-        self._store: dict[tuple[str, str], FeatureSet] = {}
+        self._max_size = max(32, int(max_size))
+        self._store: OrderedDict[tuple[str, str], FeatureSet] = OrderedDict()
         self._lock = threading.Lock()
 
     def get(self, symbol: str, exchange: str) -> Optional[FeatureSet]:
@@ -112,23 +117,48 @@ class FeatureCache:
             if (time.time() - fs.timestamp) >= self._ttl:
                 del self._store[(symbol, exchange)]
                 return None
+            self._store.move_to_end((symbol, exchange))
             return fs
 
     def set(self, fs: FeatureSet) -> None:
         with self._lock:
-            self._store[(fs.symbol, fs.exchange)] = fs
+            key = (fs.symbol, fs.exchange)
+            self._store[key] = fs
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_size:
+                self._store.popitem(last=False)
 
     def invalidate(self, symbol: str, exchange: str) -> None:
         with self._lock:
             self._store.pop((symbol, exchange), None)
 
-    def clear(self) -> None:
+    def clear(self) -> int:
         with self._lock:
+            cnt = len(self._store)
             self._store.clear()
+        sf = globals().get("_FEATURE_SINGLE_FLIGHT")
+        if sf is not None and self is globals().get("_cache"):
+            sf.invalidate()
+        return cnt
 
 
-# Module-level singleton
+# Module-level bounded singleton + SingleFlight SWR coordinator
 _cache = FeatureCache()
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(_cache.clear)
+except Exception as _mg_err:
+    logger.debug(f"[analysis.feature_pipeline] memory_guard trim hook unavailable: {_mg_err}")
+
+from market.single_flight_cache import SingleFlightCache
+
+_FEATURE_SINGLE_FLIGHT = SingleFlightCache[FeatureSet](
+    soft_ttl=60.0,
+    hard_ttl=180.0,
+    max_size=512,
+    name="feature_pipeline",
+)
 
 
 # ── ADX (Wilder's 14-period) ──────────────────────────────────
@@ -376,7 +406,7 @@ def get_features(
     force_refresh: bool = False,
 ) -> FeatureSet:
     """
-    Return cached FeatureSet if fresh, else compute and cache.
+    Return cached FeatureSet if fresh, else compute once via SingleFlightCache SWR.
     Thread-safe. Returns a zero-filled FeatureSet on any error (never raises).
     """
     if not force_refresh:
@@ -384,10 +414,17 @@ def get_features(
         if cached is not None:
             return cached
 
-    try:
+    def _compute() -> FeatureSet:
         fs = compute_features(symbol=symbol, exchange=exchange)
-    except Exception:
-        return FeatureSet(symbol=symbol, exchange=exchange, timestamp=time.time())
+        if getattr(fs, "ltp", 0.0) > 0:
+            _cache.set(fs)
+        return fs
 
-    _cache.set(fs)
-    return fs
+    try:
+        key = f"{exchange.upper()}:{symbol.upper()}"
+        fs = _FEATURE_SINGLE_FLIGHT.get_or_fetch_sync(key, _compute, force_refresh=force_refresh)
+        if getattr(fs, "ltp", 0.0) > 0:
+            _cache.set(fs)
+        return fs
+    except Exception:
+        return FeatureSet(symbol=symbol, exchange=exchange, timestamp=0.0)

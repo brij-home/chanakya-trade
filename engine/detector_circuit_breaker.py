@@ -45,11 +45,14 @@ from config.paths import app_data_path
 DetectorStatus = Literal["UNCALIBRATED", "HEALTHY", "NORMAL", "PROBATION", "HALTED"]
 OutcomeProvenance = Literal[
     "ALERT_FORWARD_PATH_TERMINAL",
+    "ALERT_FORWARD_PATH_BLENDED",
     "VERIFIED_BROKER_FILL",
     "TEST",
     "LEGACY_UNVERIFIED",
 ]
-CALIBRATABLE_OUTCOME_PROVENANCE = frozenset({"ALERT_FORWARD_PATH_TERMINAL", "TEST"})
+CALIBRATABLE_OUTCOME_PROVENANCE = frozenset(
+    {"ALERT_FORWARD_PATH_TERMINAL", "ALERT_FORWARD_PATH_BLENDED", "TEST"}
+)
 
 
 def _is_test_runtime() -> bool:
@@ -58,7 +61,7 @@ def _is_test_runtime() -> bool:
 
 
 def _is_calibratable_record(record: "TradeOutcome") -> bool:
-    if record.provenance == "ALERT_FORWARD_PATH_TERMINAL":
+    if record.provenance in ("ALERT_FORWARD_PATH_TERMINAL", "ALERT_FORWARD_PATH_BLENDED"):
         return True
     return record.provenance == "TEST" and _is_test_runtime()
 
@@ -141,7 +144,12 @@ class DetectorCircuitBreaker:
         outcome: Literal["WIN", "LOSS", "FLAT"],
         realized_r: float,
         *,
-        provenance: Literal["ALERT_FORWARD_PATH_TERMINAL", "VERIFIED_BROKER_FILL", "TEST"],
+        provenance: Literal[
+            "ALERT_FORWARD_PATH_TERMINAL",
+            "ALERT_FORWARD_PATH_BLENDED",
+            "VERIFIED_BROKER_FILL",
+            "TEST",
+        ],
     ) -> DetectorMetrics:
         """
         Records a completed trade outcome and returns recalibrated detector metrics.
@@ -383,15 +391,50 @@ class DetectorCircuitBreaker:
             half_kelly = 0.0
             cal_state = "UNCALIBRATED"
 
-        # Independent protective risk-state evaluation
-        if (
-            today_consecutive_losses >= 5
-            or (expectancy < -0.60 and today_consecutive_losses >= 3)
+        # Distinguish meaningful structural SL losses (<= -0.35R) from minor theta/time-stop scratches
+        # so rapid opening scratches trigger PROBATION rather than full-day HALTED lockout.
+        _today_recs = [
+            _rec
+            for _rec in records
+            if str(getattr(_rec, "timestamp", "") or "").startswith(today_str)
+        ]
+        _structural_today_consec = 0
+        _last_loss_ts_str = ""
+        for _rec in reversed(_today_recs):
+            if _rec.outcome == "LOSS":
+                if not _last_loss_ts_str:
+                    _last_loss_ts_str = str(_rec.timestamp or "")
+                if float(_rec.realized_r) <= -0.35:
+                    _structural_today_consec += 1
+            elif _rec.outcome == "WIN":
+                break
+
+        _cooldown_elapsed = False
+        if _last_loss_ts_str:
+            try:
+                _clean_lts = _last_loss_ts_str.replace(" IST", "").strip()
+                _lts_dt = datetime.fromisoformat(_clean_lts)
+                if _lts_dt.tzinfo is None:
+                    _lts_dt = _lts_dt.replace(tzinfo=IST)
+                _cooldown_elapsed = (datetime.now(IST) - _lts_dt).total_seconds() >= 5400.0
+            except Exception:
+                _cooldown_elapsed = False
+
+        _halt_triggered = bool(
+            _structural_today_consec >= 5
+            or (expectancy < -0.60 and _structural_today_consec >= 3)
             or (today_realized_r <= -3.0 and today_loss_count >= 3)
-        ):
+        )
+
+        # Independent protective risk-state evaluation (with 90m intraday cooldown -> PROBATION, never HEALTHY)
+        if _halt_triggered and (not _cooldown_elapsed or today_realized_r <= -4.5):
             status: DetectorStatus = "HALTED"
             risk_state: Literal["NORMAL", "PROBATION", "HALTED"] = "HALTED"
             multiplier = 0.0
+        elif _halt_triggered and _cooldown_elapsed:
+            status = "PROBATION"
+            risk_state = "PROBATION"
+            multiplier = 0.65
         elif has_verified_performance_provenance and (
             consecutive_losses >= 3
             or today_consecutive_losses >= 2
@@ -568,7 +611,8 @@ class DetectorCircuitBreaker:
 
     def _save_unlocked(self) -> None:
         """Persists trade history to JSON file atomically."""
-        temp_path = None
+        from engine.storage.atomic_json import atomic_write_json
+
         try:
             data = {
                 "__schema_version__": 4,
@@ -577,27 +621,11 @@ class DetectorCircuitBreaker:
             }
             for k, deq in self._history.items():
                 data[k] = [asdict(r) for r in deq]
-            self.ledger_file.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = self.ledger_file.with_suffix(f".tmp.{os.getpid()}")
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_path, self.ledger_file)
+            atomic_write_json(self.ledger_file, data, indent=2, ensure_ascii=False, fsync=True)
             if self.ledger_file.exists():
                 self._last_mtime = self.ledger_file.stat().st_mtime
         except Exception as e:
             logger.error(f"[DetectorCircuitBreaker] Failed to save ledger: {e}")
-        finally:
-            if temp_path and temp_path.exists():
-                try:
-                    temp_path.unlink(missing_ok=True)
-                except Exception as e_unlink:
-                    logger.debug(
-                        "[DetectorCircuitBreaker] Failed to unlink temp_path %s: %s",
-                        temp_path,
-                        e_unlink,
-                    )
 
     def _load(self) -> None:
         """Loads trade history from JSON file with self-healing recovery on corruption."""

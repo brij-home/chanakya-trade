@@ -26,7 +26,8 @@ import math
 import os
 from datetime import datetime, time as dtime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
+
+from config.constants import FNO_INDEX_ROOTS, IST
 
 from engine.alert_identity import generate_alert_id, canonical_alert_symbol
 from engine.alert_identity import get_session_phase_slot
@@ -35,22 +36,25 @@ from engine.alert_expiry import classify_expiry_type
 from engine.options_hedging import classify_vix_strategy_regime
 from market.instruments import format_strike
 from engine.detectors.index_directional_core import (
+    audit_directional_option_liquidity_and_friction,
     check_constituent_lead_alignment,
     check_effective_option_entry_cutoff,
     check_futures_basis_directional_gate,
     check_opening_stabilization_gate,
     check_tbt_obi_directional_gate,
+    compute_synthetic_spot_anchored_stop,
+    dampen_choppy_directional_confidence,
+    evaluate_institutional_flow_confluence,
     isolate_and_validate_today_5m_ohlcv,
     prepare_directional_index_chain,
-    refine_index_fractal_entry,
     resolve_contract_greeks_and_dte,
+    resolve_index_session_open_price,
 )
 
 logger = logging.getLogger(__name__)
-IST = ZoneInfo("Asia/Kolkata")
 
-# Index universe for this detector
-_INDEX_SYMBOLS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"})
+# Index universe for this detector (SSOT)
+_INDEX_SYMBOLS = FNO_INDEX_ROOTS
 
 # Setup type → headline icon map
 _SETUP_ICONS = {
@@ -127,64 +131,14 @@ def detect_index_call_setup(
         or (os.environ.get("CHANAKYA_TESTING") == "1")
         or (os.environ.get("DEPLOY_MODE") == "test")
     )
-    _day_open_price_ce: Optional[float] = None
     _is_h5_expansion: bool = False
-    if quotes_map:
-        possible_keys = (
-            (
-                clean_sym,
-                f"NSE:{clean_sym}",
-                "NSE:NIFTYBANK-INDEX",
-                "NSE:NIFTY BANK",
-                "NIFTY BANK",
-                underlying,
-            )
-            if clean_sym == "BANKNIFTY"
-            else (
-                (
-                    clean_sym,
-                    f"NSE:{clean_sym}",
-                    "NSE:NIFTY50-INDEX",
-                    "NSE:NIFTY 50",
-                    "NIFTY 50",
-                    underlying,
-                )
-                if clean_sym == "NIFTY"
-                else (
-                    (
-                        clean_sym,
-                        f"BSE:{clean_sym}",
-                        f"BSE:{clean_sym}-INDEX",
-                        f"NSE:{clean_sym}",
-                        underlying,
-                    )
-                    if clean_sym in ("SENSEX", "BANKEX")
-                    else (clean_sym, f"NSE:{clean_sym}", underlying)
-                )
-            )
-        )
-        for k in possible_keys:
-            if k in quotes_map:
-                q_obj = quotes_map[k]
-                q_open = getattr(q_obj, "open", 0.0) or getattr(q_obj, "day_open", 0.0) or 0.0
-                if q_open and float(q_open) > 0:
-                    _day_open_price_ce = float(q_open)
-                    break
-    if _day_open_price_ce is None and ohlcv_5m is not None:
-        try:
-            col_o = "open" if "open" in ohlcv_5m.columns else "Open"
-            now_dt_ref = ref_time or datetime.now(IST)
-            today_str = now_dt_ref.strftime("%Y-%m-%d")
-            if hasattr(ohlcv_5m, "index") and hasattr(ohlcv_5m.index, "strftime"):
-                today_bars = ohlcv_5m[ohlcv_5m.index.strftime("%Y-%m-%d") == today_str]
-                if len(today_bars) >= 1:
-                    _day_open_price_ce = float(today_bars[col_o].iloc[0])
-            if _day_open_price_ce is None and hasattr(ohlcv_5m, "iloc") and len(ohlcv_5m) >= 1:
-                _day_open_price_ce = float(ohlcv_5m[col_o].iloc[-1])
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[engine.detectors.index_call_setup] Non-fatal exception suppressed: {e_suppressed}"
-            )
+    _day_open_price_ce = resolve_index_session_open_price(
+        underlying=underlying,
+        clean_sym=clean_sym,
+        quotes_map=quotes_map,
+        ohlcv_5m=ohlcv_5m,
+        ref_time=ref_time,
+    )
     _spot_above_open_escape = bool(
         _day_open_price_ce
         and _day_open_price_ce > 0
@@ -2588,7 +2542,7 @@ def detect_index_call_setup(
     # Severe Rejection from Day High: If market dumped >= 0.35% from Day High and trades below VWAP,
     # require a verified structural reversal setup; suppress trend-following or pure OI setups.
     if _is_severe_dh_rejection:
-        _REVERSAL_CALL_SIGNALS = {
+        reversal_call_signals = {
             "INTRADAY_CAPITULATION_REVERSAL",
             "DAY_LOW_DEMAND_BOUNCE",
             "FAILED_DAY_LOW_BREAKDOWN",
@@ -2599,7 +2553,7 @@ def detect_index_call_setup(
             "ACCUMULATION_BOTTOM",
             "V_BOTTOM",
         }
-        if not any(s in _REVERSAL_CALL_SIGNALS for s in signals):
+        if not any(s in reversal_call_signals for s in signals):
             logger.info(
                 f"[IndexCallSetup] Suppressed CE setup on {clean_sym} ({', '.join(signals)}): "
                 f"Severe Rejection from Day High (-{((day_high - spot) / day_high * 100.0):.2f}% from high ₹{day_high:,.1f}) "
@@ -2745,6 +2699,7 @@ def detect_index_call_setup(
                 is_institutional_thrust
                 or is_liq_sweep
                 or "SHORT_SQUEEZE_UNWIND" in signals
+                or "INTRADAY_CAPITULATION_REVERSAL" in signals
                 or "INTRADAY_CAPITULATION_BOTTOM" in signals
                 or (not is_midday and any(s in structural_breakouts for s in signals))
             )
@@ -2849,46 +2804,22 @@ def detect_index_call_setup(
         confidence += 6
 
     # ── Institutional Flow Engine: OBV, Triple-DMI, VSA & AVWAP Confluence ──
-    vsa_signal_val = "NEUTRAL"
-    avwap_bias_val = "NEUTRAL"
-    obv_div_val = "NONE"
-    dmi_model_val = "NEUTRAL"
-    flow_penalty = 0
-
-    if active_ohlcv is not None and len(active_ohlcv) >= 5:
-        try:
-            from analysis.obv import analyse_obv
-            from analysis.dmi_filter import evaluate_triple_dmi
-            from analysis.vsa import analyse_vsa
-            from analysis.anchored_vwap import detect_intraday_anchors
-
-            _obv = analyse_obv(active_ohlcv, is_intraday=True)
-            obv_div_val = _obv.divergence
-            if _obv.divergence in ("BULLISH_DIVERGENCE", "BULLISH_CONVERGENCE"):
-                confidence += 6
-            elif _obv.divergence == "BEARISH_DIVERGENCE":
-                flow_penalty += 10
-
-            _dmi = evaluate_triple_dmi(active_ohlcv, is_intraday=True)
-            dmi_model_val = _dmi.verdict
-            if _dmi.verdict in ("TRIPLE_BULLISH_CONFIRMED", "BULLISH_ESTABLISHED"):
-                confidence += 6
-            elif _dmi.verdict == "TRIPLE_BEARISH_CONFIRMED":
-                flow_penalty += 10
-
-            _vsa = analyse_vsa(active_ohlcv, symbol=clean_sym, is_intraday=True)
-            vsa_signal_val = _vsa.vsa_signal
-            if _vsa.bias == "BULLISH":
-                confidence += min(8, max(4, _vsa.conviction_modifier))
-            elif _vsa.is_fake_breakout_risk:
-                flow_penalty += 8
-
-            _avwap = detect_intraday_anchors(active_ohlcv, spot_price=spot)
-            avwap_bias_val = _avwap.get("bias", "NEUTRAL")
-            if avwap_bias_val == "BULLISH":
-                confidence += 5
-        except Exception as e_flow:
-            logger.debug(f"[IndexCallSetup] Flow analysis skipped: {e_flow}")
+    (
+        vsa_signal_val,
+        avwap_bias_val,
+        obv_div_val,
+        dmi_model_val,
+        _flow_bonus,
+        flow_penalty,
+    ) = evaluate_institutional_flow_confluence(
+        active_ohlcv=active_ohlcv,
+        clean_sym=clean_sym,
+        spot=spot,
+        direction="BULLISH",
+        curr_time=curr_time,
+        logger=logger,
+    )
+    confidence += _flow_bonus
 
     # Counter-Trend Knife-Catch Veto: block CE when spot < VWAP, 15m trend is BEARISH,
     # Triple-DMI is TRIPLE_BEARISH_CONFIRMED, and AVWAP is BEARISH without live futures absorption.
@@ -2955,35 +2886,14 @@ def detect_index_call_setup(
 
     confidence = max(50, min(92, confidence) - flow_penalty)
 
-    # Chop / Balanced Range Confidence Dampener:
-    # In choppy non-trending regimes, breakout continuation setups have negative edge; damp confidence <= 78%.
-    # EXEMPTION: Mean-reversion & structural boundary fades thrive at range edges; do not penalize them for low ADX.
-    is_range_boundary_fade = any(
-        s in signals
-        for s in (
-            "DISTRIBUTION_TOP",
-            "ACCUMULATION_BOTTOM",
-            "LONG_UNWINDING_FLUSH",
-            "SHORT_SQUEEZE_UNWIND",
-            "SUPPLY_ZONE_SWEEP",
-            "DEMAND_ZONE_SWEEP",
-            "INTRADAY_CAPITULATION_REVERSAL",
-            "FAILED_DAY_HIGH_BREAKOUT",
-            "FAILED_DAY_LOW_BREAKDOWN",
-        )
+    confidence = dampen_choppy_directional_confidence(
+        confidence=confidence,
+        signals=signals,
+        eagle_regime=eagle_regime,
+        direction="BULLISH",
+        curr_time=curr_time,
+        is_institutional_thrust=is_institutional_thrust,
     )
-    if (
-        eagle_regime is not None
-        and not is_range_boundary_fade
-        and not is_institutional_thrust
-        and "INSTITUTIONAL_EXPANSION_THRUST" not in signals
-    ):
-        if (
-            eagle_regime.chop_index >= 50.0
-            or eagle_regime.overall_environment in ("WHIPSAW_CHOP_TRAP", "BALANCED_RANGE")
-            or eagle_regime.adx_14 < 22.0
-        ):
-            confidence = min(78, max(50, confidence - 10))
 
     # Single-signal unconfirmed guard: if only 1 signal and without explosive momentum, cap at 72%
     # (Exempt PRIMED proximity surveillance setups which require >= 85 confidence for advance heads-up dispatch)
@@ -3145,172 +3055,60 @@ def detect_index_call_setup(
     t1_pct = round(((t1_premium - opt_ltp) / max(0.1, opt_ltp)) * 100, 1) if opt_ltp > 0 else 30.0
 
     # ── Synthetic Spot-Anchored Stop Loss Engine ─────────────────
-    has_qualified_delta = bool(opt_delta and float(opt_delta) > 0)
-    eff_delta = abs(float(opt_delta)) if has_qualified_delta else 0.50
-    spot_risk_pts = round(calc_risk / max(0.20, eff_delta), 1)
-
-    # --- Dynamic Volatility-Floor Stop Loss Engine (Zero Hardcoded Anchors) ---
-    # Derived dynamically from live 5-minute ATR(14), India VIX regime, and spot price dynamics.
-    # Institutional Invariant: Stop loss distance and structural buffer dynamically scale with volatility.
-    if not (vix_val and float(vix_val) > 0):
-        try:
-            from engine.market_regime_gate import get_cached_regime
-
-            _reg_v = get_cached_regime()
-            if _reg_v and getattr(_reg_v, "vix", None) and float(_reg_v.vix) > 0:
-                vix_val = float(_reg_v.vix)
-        except Exception:
-            vix_val = None
-    vix_scalar = (
-        max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
-        if (vix_val and float(vix_val) > 0)
-        else 1.0
-    )
-    effective_atr_5m = atr_14 if ("atr_14" in locals() and atr_14 and atr_14 > 0) else 0.0
-    if effective_atr_5m <= 0 and "dl" in locals() and dl and getattr(dl, "atr_14", None):
-        effective_atr_5m = float(dl.atr_14) * 0.12  # Daily ATR to 5m conversion
-
-    if effective_atr_5m > 0:
-        # Dynamic noise floor: 0.85x of live 5m ATR scaled by India VIX
-        dynamic_spot_sl_floor = round(max(effective_atr_5m * 0.85 * vix_scalar, spot * 0.0015), 1)
-        # Dynamic structural buffer: 0.25x of live 5m ATR
-        dynamic_buffer = round(max(effective_atr_5m * 0.25, spot * 0.0008), 1)
-    else:
-        # Volatility fallback derived from spot price scaled by VIX regime
-        dynamic_spot_sl_floor = round(spot * 0.0018 * vix_scalar, 1)
-        dynamic_buffer = round(spot * 0.0010, 1)
-
-    # Base stop loss from risk points (floored dynamically by live volatility)
-    effective_spot_risk = max(spot_risk_pts, dynamic_spot_sl_floor)
-    underlying_spot_sl = round(spot - effective_spot_risk, 1)
-    if day_low and day_low > 0 and day_low < spot:
-        # Anchor below day low with dynamic volatility buffer (safe from opening liquidity wicks)
-        buffered_dl = round(day_low - dynamic_buffer, 1)
-        max_allowable_spot_risk = max(effective_spot_risk * 1.6, spot * 0.005)
-        if (spot - buffered_dl) <= max_allowable_spot_risk:
-            underlying_spot_sl = min(buffered_dl, round(spot - dynamic_spot_sl_floor, 1))
-        else:
-            # Day low is too distant (>0.5% away) to serve as tight intraday stop;
-            # anchor structural SL to recent 5m swing low to maintain risk-reward coherence.
-            local_swing_l = spot - effective_spot_risk
-            if (
-                active_ohlcv is not None
-                and hasattr(active_ohlcv, "iloc")
-                and len(active_ohlcv) >= 3
-            ):
-                try:
-                    local_swing_l = float(active_ohlcv[col_l].iloc[-4:].min()) - dynamic_buffer
-                except Exception as e_swing:
-                    logger.debug(f"[IndexCallSetup] Local swing calculation fallback: {e_swing}")
-            underlying_spot_sl = round(
-                max(
-                    spot - max_allowable_spot_risk, min(local_swing_l, spot - dynamic_spot_sl_floor)
-                ),
-                1,
-            )
-
-    if (
-        0 < effective_vwap < spot
-        and "VWAP_BREAKOUT" in signals
-        and not any(
-            s in signals
-            for s in ("ACCUMULATION_BOTTOM", "FAILED_DAY_LOW_BREAKDOWN", "PDL_DEMAND_REJECTION")
-        )
-    ):
-        vwap_sl_floor = round(min(spot - dynamic_spot_sl_floor, effective_vwap - dynamic_buffer), 1)
-        underlying_spot_sl = max(underlying_spot_sl, vwap_sl_floor)
-
-    _fractal_ce = refine_index_fractal_entry(
+    _sl_res_ce = compute_synthetic_spot_anchored_stop(
         clean_sym=clean_sym,
         direction="BULLISH",
         spot=spot,
-        underlying_spot_sl=underlying_spot_sl,
-        htf_target=day_high if (day_high and day_high > spot) else prev_day_high,
-        df_ltf=active_ohlcv,
-        atr_5m=effective_atr_5m,
-        dynamic_spot_sl_floor=dynamic_spot_sl_floor,
+        strike=strike,
         opt_ltp=opt_ltp,
-        eff_delta=eff_delta,
-        opt_gamma=opt_gamma or 0.0,
+        opt_delta=opt_delta,
+        opt_gamma=opt_gamma,
+        calc_risk=calc_risk,
+        vix_val=vix_val,
+        atr_14_local=atr_14 if ("atr_14" in locals() and atr_14 and atr_14 > 0) else 0.0,
+        daily_levels=dl if "dl" in locals() else None,
+        day_low=day_low,
+        day_high=day_high,
+        prev_day_low=prev_day_low,
+        prev_day_high=prev_day_high,
+        effective_vwap=effective_vwap,
+        signals=signals,
+        active_ohlcv=active_ohlcv,
+        curr_time=curr_time,
+        lot_sz=lot_sz,
+        opt_exchange=opt_exchange,
+        best_contract=best_ce,
+        stage=stage,
+        has_prox_cue=has_prox_cue,
+        is_institutional_thrust=is_institutional_thrust,
         logger=logger,
     )
-    if _fractal_ce.get("refined_spot_sl", 0.0) > 0:
-        underlying_spot_sl = _fractal_ce["refined_spot_sl"]
-
-    # Harmonize Option Stop Loss directly to Spot Stop Loss via Delta without shrinking structural risk:
-    actual_spot_risk = max(1.0, spot - underlying_spot_sl)
-    delta_derived_opt_risk = round(actual_spot_risk * eff_delta, 1)
-
-    max_naked_spot_distance = 55.0 if clean_sym in ("NIFTY", "FINNIFTY", "MIDCPNIFTY") else 125.0
-    is_wide_spot_risk = bool(
-        actual_spot_risk > max_naked_spot_distance or delta_derived_opt_risk > (opt_ltp * 0.28)
-    )
-
-    afternoon_scale = 0.75 if curr_time >= dtime(14, 0) else 1.0
-    max_opt_risk = min(
-        max(2.0, round(opt_ltp * 0.25, 1)),
-        round(max(calc_risk, delta_derived_opt_risk) * afternoon_scale, 1),
-    )
-    min_opt_risk = min(max_opt_risk, max(3.0, round(opt_ltp * 0.08, 1)))
-    eff_opt_risk = (
-        max(min_opt_risk, delta_derived_opt_risk)
-        if is_wide_spot_risk
-        else max(min_opt_risk, min(delta_derived_opt_risk, max_opt_risk))
-    )
-    _cal_ce_final = calibrate_index_option_risk_and_targets(
-        clean_sym=clean_sym,
-        opt_ltp=opt_ltp,
-        sl_premium=round(max(0.5, opt_ltp - eff_opt_risk), 1),
-        t0_5_premium=round(opt_ltp + (eff_opt_risk * 1.15), 1),
-        t1_premium=round(opt_ltp + (eff_opt_risk * 2.0), 1),
-        t2_premium=round(opt_ltp + (eff_opt_risk * 3.5), 1),
-        t3_premium=round(opt_ltp + (eff_opt_risk * 5.5), 1),
-        opt_delta=eff_delta,
-        vix_val=vix_val,
-        atr_5m=effective_atr_5m,
-        lot_sz=lot_sz,
-        exchange=opt_exchange,
-        bid=getattr(best_ce, "bid", None),
-        ask=getattr(best_ce, "ask", None),
-        preserve_raw_risk=True,
-    )
-    sl_premium = _cal_ce_final["sl_premium"]
-    calc_risk = _cal_ce_final["calc_risk"]
-    t0_5_premium = _cal_ce_final["t0_5_premium"]
-    t1_premium = _cal_ce_final["t1_premium"]
-    t2_premium = _cal_ce_final["t2_premium"]
-    t3_premium = _cal_ce_final["t3_premium"]
-    rr_str = _cal_ce_final["rr_str"]
-    net_rr_str = _cal_ce_final["net_rr_str"]
-    max_loss_rupees = round(max(0.1, opt_ltp - sl_premium) * lot_sz, 0)
-    t1_pct = round(((t1_premium - opt_ltp) / max(0.1, opt_ltp)) * 100, 1) if opt_ltp > 0 else 20.0
-    sl_pct = round(((sl_premium - opt_ltp) / max(0.1, opt_ltp)) * 100, 1) if opt_ltp > 0 else -12.0
-
-    _ext_atr_ce = float(_fractal_ce.get("extension_atr") or 0.0)
-    is_limit_pullback_ce = bool(
-        stage == "IGNITED"
-        and not has_prox_cue
-        and _fractal_ce.get("pullback_recommended")
-        and (not is_institutional_thrust or _ext_atr_ce > 0.65)
-        and float(_fractal_ce.get("limit_opt_entry") or 0.0)
-        > (sl_premium + max(3.0, opt_ltp * 0.05))
-    )
-    effective_entry_type_ce = "MOMENTUM_BREAKOUT"
-    effective_trigger_opt_ce = opt_ltp if (opt_ltp and opt_ltp > 0) else strike
-    if is_limit_pullback_ce:
-        _pb_entry_ce = round(float(_fractal_ce["limit_opt_entry"]), 1)
-        _pb_risk_ce = max(3.0, round(_pb_entry_ce - sl_premium, 1))
-        t0_5_premium = round(_pb_entry_ce + (_pb_risk_ce * 1.15), 1)
-        t1_premium = round(_pb_entry_ce + (_pb_risk_ce * 2.0), 1)
-        t2_premium = round(_pb_entry_ce + (_pb_risk_ce * 3.5), 1)
-        t3_premium = round(_pb_entry_ce + (_pb_risk_ce * 5.5), 1)
-        calc_risk = _pb_risk_ce
-        stage = "PRIMED"
-        effective_entry_type_ce = "LIMIT_ON_PULLBACK"
-        effective_trigger_opt_ce = _pb_entry_ce
-        max_loss_rupees = round(max(0.1, _pb_entry_ce - sl_premium) * lot_sz, 0)
-        t1_pct = round(((t1_premium - _pb_entry_ce) / max(0.1, _pb_entry_ce)) * 100, 1)
-        sl_pct = round(((sl_premium - _pb_entry_ce) / max(0.1, _pb_entry_ce)) * 100, 1)
+    _fractal_ce = _sl_res_ce["fractal_info"]
+    has_qualified_delta = _sl_res_ce["has_qualified_delta"]
+    vix_val = _sl_res_ce["vix_val"]
+    eff_delta = _sl_res_ce["eff_delta"]
+    effective_atr_5m = _sl_res_ce["effective_atr_5m"]
+    dynamic_spot_sl_floor = _sl_res_ce["dynamic_spot_sl_floor"]
+    dynamic_buffer = _sl_res_ce["dynamic_buffer"]
+    underlying_spot_sl = _sl_res_ce["underlying_spot_sl"]
+    actual_spot_risk = _sl_res_ce["actual_spot_risk"]
+    delta_derived_opt_risk = _sl_res_ce["delta_derived_opt_risk"]
+    is_wide_spot_risk = _sl_res_ce["is_wide_spot_risk"]
+    sl_premium = _sl_res_ce["sl_premium"]
+    calc_risk = _sl_res_ce["calc_risk"]
+    t0_5_premium = _sl_res_ce["t0_5_premium"]
+    t1_premium = _sl_res_ce["t1_premium"]
+    t2_premium = _sl_res_ce["t2_premium"]
+    t3_premium = _sl_res_ce["t3_premium"]
+    rr_str = _sl_res_ce["rr_str"]
+    net_rr_str = _sl_res_ce["net_rr_str"]
+    max_loss_rupees = _sl_res_ce["max_loss_rupees"]
+    t1_pct = _sl_res_ce["t1_pct"]
+    sl_pct = _sl_res_ce["sl_pct"]
+    stage = _sl_res_ce["stage"]
+    is_limit_pullback_ce = _sl_res_ce["is_limit_pullback"]
+    effective_entry_type_ce = _sl_res_ce["effective_entry_type"]
+    effective_trigger_opt_ce = _sl_res_ce["effective_trigger_opt"]
 
     # ── Velocity Regime Check ────────────────────────────────────
     vel_regime = "NORMAL_TREND"
@@ -3569,65 +3367,26 @@ def detect_index_call_setup(
         )
 
     # ── Liquidity Audit & Execution Friction Invariant ──────────────────────
-    try:
-        from market.options import audit_option_liquidity
-
-        liq_audit = audit_option_liquidity(best_ce, underlying=underlying, lot_size=lot_sz)
-    except Exception:
-        liq_audit = {"liquidity_status": "UNKNOWN", "bid_ask_spread_pct": 0.0}
-
-    bid_ask_spread_pct = (
-        float(liq_audit.get("bid_ask_spread_pct"))
-        if liq_audit.get("bid_ask_spread_pct") is not None
-        else 0.0
+    (
+        liq_audit,
+        bid_ask_spread_pct,
+        liquidity_status,
+        execution_friction_badge,
+        _liq_veto,
+    ) = audit_directional_option_liquidity_and_friction(
+        best_contract=best_ce,
+        underlying=underlying,
+        clean_sym=clean_sym,
+        direction="BULLISH",
+        lot_sz=lot_sz,
+        opt_ltp=opt_ltp,
+        t1_premium=t1_premium,
+        sl_premium=sl_premium,
+        is_test_runner=is_test_runner,
+        logger=logger,
     )
-    liquidity_status = str(liq_audit.get("liquidity_status") or "UNKNOWN")
-
-    if not is_test_runner and (
-        liquidity_status == "ILLIQUID"
-        or (liq_audit.get("bid_ask_spread_pct") is not None and bid_ask_spread_pct > 6.0)
-    ):
-        logger.warning(
-            f"[{clean_sym}] Index call setup rejected due to illiquid option contract: "
-            f"status={liquidity_status}, spread={bid_ask_spread_pct:.1f}%"
-        )
+    if _liq_veto is not None:
         return []
-
-    if not is_test_runner and opt_ltp > 0 and t1_premium > opt_ltp and 0 < sl_premium < opt_ltp:
-        try:
-            from engine.option_target_calibration import evaluate_option_friction_viability
-
-            _ce_bid = float(
-                getattr(best_ce, "best_bid", 0.0) or getattr(best_ce, "bid", 0.0) or 0.0
-            )
-            _ce_ask = float(
-                getattr(best_ce, "best_ask", 0.0) or getattr(best_ce, "ask", 0.0) or 0.0
-            )
-            _ce_fric = evaluate_option_friction_viability(
-                entry_price=opt_ltp,
-                target_1=t1_premium,
-                stop_loss=sl_premium,
-                quantity=lot_sz,
-                bid=_ce_bid,
-                ask=_ce_ask,
-                segment="OPTIONS",
-                max_spread_pct=5.5,
-                max_friction_drag_pct=28.0,
-                min_net_rr=1.05,
-            )
-            if not _ce_fric["viable"]:
-                logger.info(
-                    f"[{clean_sym}] Index call setup rejected pre-creation on friction/spread: {_ce_fric['reason']}"
-                )
-                return []
-        except Exception as _e_fric:
-            logger.debug(f"[{clean_sym}] Index call friction check skipped: {_e_fric}")
-
-    execution_friction_badge = (
-        f"⚠️ WIDE SPREAD ({bid_ask_spread_pct:.1f}%) — STRICT LIMIT ONLY"
-        if (bid_ask_spread_pct > 2.5)
-        else None
-    )
 
     is_authentic = bool(opt_ltp and opt_ltp > 0.0)
     alert_env = "LIVE" if is_authentic else "TEST"
@@ -3640,7 +3399,7 @@ def detect_index_call_setup(
     # Coiling Escape Hatch: VCP, double-bottom, VWAP reclaim, and capitulation reversal signals
     # ARE the pre-expansion coiling patterns — they should fire DURING the midday lull, not be
     # suppressed by it. Low velocity is expected in coiling; it is the defining characteristic.
-    _COILING_SIGNALS = {
+    coiling_signals = {
         "VCP_COILING",
         "DOUBLE_BOTTOM_BREAKOUT",
         "VWAP_RECLAIM",
@@ -3650,7 +3409,7 @@ def detect_index_call_setup(
         "ACCUMULATION_BOTTOM",
     }
     is_midday_coiling_escape = is_midday_chop_window and bool(
-        any(s in _COILING_SIGNALS for s in signals)
+        any(s in coiling_signals for s in signals)
     )
     # Only apply chop gate to non-coiling signals; coiling signals bypass the gate
     is_midday_chop_window = is_midday_chop_window and not is_midday_coiling_escape

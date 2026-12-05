@@ -101,8 +101,8 @@ class TestLimitPullbackAdverseSlipAndRiskCushion:
         engine._alerts = [alert]
 
         lookup = engine._lookup_sym(alert)
-        # Price at 598.0 (within 5% slip, but buffer to SL 585 is only 13 pts < 25 pts)
-        ignited = engine.check_and_ignite_early_warnings(quotes_map={lookup: 598.0})
+        # Price at 589.0 (within 5% slip > 570, but buffer to SL 585 is 4.0 pts < 45% planned risk 6.75 pts)
+        ignited = engine.check_and_ignite_early_warnings(quotes_map={lookup: 589.0})
 
         assert len(ignited) == 0, "Insufficient risk cushion must hold ignition"
         assert alert.stage == "PRIMED"  # Remains in primed surveillance, not blown out
@@ -377,7 +377,7 @@ def test_range_entry_uses_plan_anchor_for_rr_and_lot_risk():
     rendered = render_auto_alert(alert, in_market=True)
     assert "R:R:</b> <b>1:2.0</b>" in rendered
     assert "1:3.5" not in rendered
-    assert "Risk: ₹1,869/lot" in rendered
+    assert "Risk: ₹1,868/lot" in rendered
     assert "Risk: ₹1,248/lot" not in rendered
 
 

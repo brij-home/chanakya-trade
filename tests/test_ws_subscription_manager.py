@@ -299,11 +299,17 @@ def test_mcx_option_expiry_cycle_and_is_expired():
     assert is_contract_expired("MCX:NATURALGAS26NOVFUT", ref_dt=date(2026, 11, 24)) is False
 
 
-def test_ws_subscription_manager_remove_invalid_symbols(tmp_path):
+def test_ws_subscription_manager_remove_invalid_symbols(tmp_path, monkeypatch):
     """Verify remove_invalid_symbols purges unlisted symbols from both dynamic & core sets and persists."""
     from unittest.mock import patch
+    from market import ws_subscription_manager
     from market.ws_subscription_manager import WsSubscriptionManager
 
+    monkeypatch.setattr(
+        ws_subscription_manager,
+        "_WS_SYMBOL_BLACKLIST",
+        set(ws_subscription_manager._WS_SYMBOL_BLACKLIST),
+    )
     sub_file = tmp_path / "sub.json"
     with patch("market.ws_subscription_manager._get_cache_path", return_value=sub_file):
         mgr = WsSubscriptionManager(max_subscriptions=5000)

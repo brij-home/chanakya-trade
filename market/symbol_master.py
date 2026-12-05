@@ -61,7 +61,48 @@ from config.constants import IST
 _MASTER_CHECKED_ON: dict[str, dt.date] = {}
 _DEGRADED_MASTERS: set[str] = set()
 _MASTER_CACHE_PATHS: dict[str, Path] = {}
+_UNDERLYING_ROWS_INDEX: dict[str, tuple[int, dict[str, list[dict[str, Any]]]]] = {}
 _MASTER_LOCKS = {name: threading.RLock() for name in MASTERS}
+
+
+def _schedule_sqlite_master_index(master_name: str, data: dict[str, Any]) -> None:
+    """Persist loaded exchange master rows into SQLite index cleanly in background."""
+    if os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    if not isinstance(data, dict) or not data:
+        return
+
+    def _index_job() -> None:
+        try:
+            from market.instrument_master import upsert_master_contracts
+
+            upsert_master_contracts(master_name, data)
+        except Exception as exc_idx:
+            logger.debug(
+                "[SymbolMaster] SQLite index sync skipped for %s: %s", master_name, exc_idx
+            )
+
+    threading.Thread(target=_index_job, daemon=True, name=f"SymMasterIdx-{master_name}").start()
+
+
+def _get_underlying_rows_index(
+    master: str, data: dict[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """O(1) per-underlying bucket cache keyed by (master, id(data)) so mocked/fresh dicts stay exact."""
+    data_id = id(data)
+    with _MASTER_LOCKS.get(master, _MASTER_LOCKS["NSE_FO"]):
+        cached = _UNDERLYING_ROWS_INDEX.get(master)
+        if cached is not None and cached[0] == data_id:
+            return cached[1]
+        by_under: dict[str, list[dict[str, Any]]] = {}
+        for row in data.values():
+            if not isinstance(row, dict):
+                continue
+            u = str(row.get("underSym") or row.get("exSymbol") or "").upper().strip()
+            if u:
+                by_under.setdefault(u, []).append(row)
+        _UNDERLYING_ROWS_INDEX[master] = (data_id, by_under)
+        return by_under
 
 
 def _cache_path(master: str) -> Path:
@@ -138,16 +179,19 @@ def _load_master_snapshot(
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            from engine.storage.atomic_json import atomic_write_json
+
             dest_cache = _cache_path(master_upper)
-            dest_cache.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = dest_cache.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(data), encoding="utf-8")
-            tmp_path.replace(dest_cache)
+            atomic_write_json(
+                dest_cache, data, indent=None, compact=True, default=None, fsync=False
+            )
             _IN_MEMORY_CACHE[master_upper] = data
             _MASTER_CACHE_PATHS[master_upper] = _cache_path(master_upper)
             _MASTER_CHECKED_ON[master_upper] = dt.datetime.now(IST).date()
             _DEGRADED_MASTERS.discard(master_upper)
             globals().get("_UNDERLYING_STRIKES_INDEX", {}).pop(master_upper, None)
+            _UNDERLYING_ROWS_INDEX.pop(master_upper, None)
+            _schedule_sqlite_master_index(master_upper, data)
             return data
         except Exception as e:
             if offline_fallback and path.exists():
@@ -174,6 +218,8 @@ def _load_master_snapshot(
     _MASTER_CACHE_PATHS[master_upper] = _cache_path(master_upper)
     _MASTER_CHECKED_ON[master_upper] = dt.datetime.now(IST).date()
     _DEGRADED_MASTERS.discard(master_upper)
+    _UNDERLYING_ROWS_INDEX.pop(master_upper, None)
+    _schedule_sqlite_master_index(master_upper, data)
     return data
 
 
@@ -248,6 +294,30 @@ def get_symbol_info(symbol: str, *, require_fresh: bool = False) -> Optional[dic
     candidates = _EXCHANGE_MASTERS.get(exch, ("NSE_CM", "NSE_FO"))
     master_exchange = {"NFO": "NSE", "BFO": "BSE"}.get(exch, exch)
     master_qualified = f"{master_exchange}:{bare}"
+
+    # Fast indexed SQLite lookup when master JSON isn't already in RAM (avoids 87 MB NSE_FO.json parse)
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not require_fresh and not is_test_runner:
+        try:
+            from market.instrument_master import get_master_contract_by_symbol
+
+            today_utc_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            key_cands = [s, master_qualified]
+            if bare != s:
+                key_cands.append(bare)
+            else:
+                key_cands.append(f"{exch}:{s}")
+            for master in candidates:
+                if master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
+                    rec = get_master_contract_by_symbol(
+                        master, key_cands, fresh_date_prefix=today_utc_prefix
+                    )
+                    if rec is not None:
+                        return rec
+        except Exception as exc_sql:
+            logger.debug("[market.symbol_master] SQLite index lookup fallback: %s", exc_sql)
 
     for master in candidates:
         try:
@@ -825,15 +895,14 @@ def resolve_active_future(
 
     try:
         m = load_master(master, offline_fallback=True)
-        now_ts = int(dt.datetime.now().timestamp())
+        now_ts = int(dt.datetime.now(IST).timestamp())
+        by_under = _get_underlying_rows_index(master, m)
         cands = []
-        for v in m.values():
-            if v.get("optType") in ("XX", "", None) and v.get("symTicker", "").endswith("FUT"):
-                u = v.get("underSym") or v.get("exSymbol")
-                if u == clean:
-                    exp = int(v.get("expiryDate", 0))
-                    if exp >= now_ts - 86400:
-                        cands.append((exp, v.get("symTicker", "")))
+        for v in by_under.get(clean, ()):
+            if v.get("optType") in ("XX", "", None) and str(v.get("symTicker", "")).endswith("FUT"):
+                exp = int(v.get("expiryDate", 0))
+                if exp >= now_ts - 86400:
+                    cands.append((exp, v.get("symTicker", "")))
         if cands:
             cands.sort(key=lambda x: x[0])
             return cands[0][1]
@@ -841,6 +910,29 @@ def resolve_active_future(
         logger.warning(
             f"[market.symbol_master] Exception resolving active future for '{symbol}': {e}"
         )
+
+    # Secondary SQLite master_contracts lookup before pure date arithmetic fallback
+    try:
+        from market.instrument_master import query_master_contracts
+
+        now_ts = int(dt.datetime.now(IST).timestamp())
+        db_rows = query_master_contracts(
+            master,
+            underlying=clean,
+            opt_type="XX",
+            min_expiry_epoch=now_ts - 86400,
+            limit=50,
+        )
+        fut_rows = [
+            (int(r.get("expiry_epoch") or 0), str(r.get("symbol") or ""))
+            for r in db_rows
+            if str(r.get("symbol") or "").endswith("FUT")
+        ]
+        if fut_rows:
+            fut_rows.sort(key=lambda x: x[0])
+            return fut_rows[0][1]
+    except Exception as _e_sql:
+        logger.debug(f"[market.symbol_master] SQLite future lookup fallback note: {_e_sql}")
 
     # Fallback to date arithmetic if symbol master is offline
     from market.calendar import get_nearest_monthly_expiry
@@ -881,15 +973,14 @@ def get_active_expiries(underlying: str, exch: Optional[str] = None) -> list[dt.
 
     try:
         m = load_master(master, offline_fallback=True)
-        now_ts = int(dt.datetime.now().timestamp())
+        now_ts = int(dt.datetime.now(IST).timestamp())
+        by_under = _get_underlying_rows_index(master, m)
         exps = set()
-        for v in m.values():
-            u = v.get("underSym") or v.get("exSymbol")
-            if u == clean:
-                ep = v.get("expiryDate")
-                if ep and int(ep) >= now_ts - 86400:
-                    d = dt.datetime.fromtimestamp(int(ep), dt.timezone.utc).date()
-                    exps.add(d)
+        for v in by_under.get(clean, ()):
+            ep = v.get("expiryDate")
+            if ep and int(ep) >= now_ts - 86400:
+                d = dt.datetime.fromtimestamp(int(ep), dt.timezone.utc).date()
+                exps.add(d)
         return sorted(list(exps))
     except Exception as e:
         logger.debug(f"[market.symbol_master] get_active_expiries failed: {e}")

@@ -69,6 +69,8 @@ class AnalysisSearch:
     def _get_conn(self) -> sqlite3.Connection:
         with self._lock:
             if self._conn is None:
+                from engine.db_pool import configure_sqlite_connection
+
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(
                     str(self._db_path),
@@ -76,11 +78,7 @@ class AnalysisSearch:
                     check_same_thread=False,
                 )
                 conn.row_factory = sqlite3.Row
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    conn.execute("PRAGMA synchronous=NORMAL")
-                except Exception as e_suppressed:
-                    logger.debug(f"[engine.search] Non-fatal exception suppressed: {e_suppressed}")
+                configure_sqlite_connection(conn, timeout_sec=30.0)
                 self._conn = conn
                 self._init_schema()
             return self._conn

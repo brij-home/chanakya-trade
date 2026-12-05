@@ -63,8 +63,17 @@ _INTRADAY_TTL_SECONDS = 300.0  # 5 minutes in-memory cache for intraday (5m, 15m
 
 _IN_FLIGHT_HISTORY_LOCK = threading.Lock()
 _IN_FLIGHT_HISTORY_EVENTS: dict[str, tuple[threading.Event, list[Any]]] = {}
+_BG_HISTORY_REFRESH_KEYS: set[str] = set()
 _RECENT_FLIGHT_RAW: OrderedDict[str, tuple[float, Any, str]] = OrderedDict()
 _RECENT_FLIGHT_TTL_SEC = 3.0
+
+
+def _is_test_runner() -> bool:
+    return (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or ("PYTEST_CURRENT_TEST" in os.environ)
+    )
 
 
 def clear_df_memory_cache() -> int:
@@ -95,6 +104,7 @@ def get_ohlcv(
     as_of: Optional[datetime] = None,
     include_live_candle: bool = False,
     period: Optional[str] = None,
+    _skip_swr: bool = False,
     **kwargs,
 ) -> pd.DataFrame:
     """
@@ -188,19 +198,34 @@ def get_ohlcv(
             and abs((to_date - datetime.now(to_date.tzinfo or None)).total_seconds()) < 600
         )
     )
-    if is_live_request:
+    if is_live_request and not _skip_swr:
+        swr_candidate: Optional[pd.DataFrame] = None
         with _df_memory_cache_lock:
             # 1a. Check exact cache key
             if cache_key in _df_memory_cache:
                 stored_ts, cached_df = _df_memory_cache[cache_key]
                 eff_ttl = 60.0 if cached_df.empty else ttl_limit
-                if now_ts - stored_ts < eff_ttl:
+                age_sec = now_ts - stored_ts
+                if age_sec < eff_ttl:
                     _df_memory_cache.move_to_end(cache_key)
                     return cached_df.copy()
+                if (
+                    not cached_df.empty
+                    and orig_from_date is None
+                    and not _is_test_runner()
+                    and age_sec < max(eff_ttl * 2.5, eff_ttl + 120.0)
+                ):
+                    _df_memory_cache.move_to_end(cache_key)
+                    swr_candidate = cached_df.copy()
             # 1b. Check normalized intraday cache key (shares 5d slice across Squeeze, ORB, Options Momentum)
-            if kite_interval != "day" and norm_intraday_key in _df_memory_cache:
+            if (
+                swr_candidate is None
+                and kite_interval != "day"
+                and norm_intraday_key in _df_memory_cache
+            ):
                 stored_ts, master_df = _df_memory_cache[norm_intraday_key]
-                if now_ts - stored_ts < ttl_limit and not master_df.empty:
+                age_master = now_ts - stored_ts
+                if not master_df.empty and age_master < ttl_limit:
                     _df_memory_cache.move_to_end(norm_intraday_key)
                     # Slice for requested days with timezone-aware compatibility
                     cutoff_dt = pd.Timestamp(now_ts - days * 86400, unit="s")
@@ -218,9 +243,47 @@ def get_ohlcv(
                             res_df, symbol=symbol, exchange=exchange, interval=kite_interval
                         )
                     return res_df
+        if swr_candidate is not None:
+            with _IN_FLIGHT_HISTORY_LOCK:
+                spawn_hist_bg = cache_key not in _BG_HISTORY_REFRESH_KEYS
+                if spawn_hist_bg:
+                    _BG_HISTORY_REFRESH_KEYS.add(cache_key)
+            if spawn_hist_bg:
+
+                def _bg_hist_refresh() -> None:
+                    try:
+                        get_ohlcv(
+                            symbol=symbol,
+                            exchange=exchange,
+                            interval=interval,
+                            to_date=effective_to,
+                            days=days,
+                            include_live_candle=include_live_candle,
+                            _skip_swr=True,
+                        )
+                    except Exception as exc_bg:
+                        logger.debug(
+                            f"[market.history] Background SWR refresh error for {clean_sym}: {exc_bg}"
+                        )
+                    finally:
+                        with _IN_FLIGHT_HISTORY_LOCK:
+                            _BG_HISTORY_REFRESH_KEYS.discard(cache_key)
+
+                threading.Thread(
+                    target=_bg_hist_refresh,
+                    daemon=True,
+                    name=f"SWR-Hist-{clean_sym[:12]}",
+                ).start()
+            if include_live_candle:
+                swr_candidate = inject_live_tick(
+                    swr_candidate, symbol=symbol, exchange=exchange, interval=kite_interval
+                )
+            return swr_candidate
 
     to_date = effective_to or datetime.now()
     from_date = from_date or (to_date - timedelta(days=days))
+    wh_prefix_df: Optional[pd.DataFrame] = None
+    wh_delta_from: Optional[datetime] = None
 
     # Tier 1.5: Local SQLite EOD Store & L1 Process Cache (<1ms)
     if kite_interval == "day" and not as_of:
@@ -448,6 +511,43 @@ def get_ohlcv(
                             _df_memory_cache.popitem(last=False)
                         _df_memory_cache[cache_key] = (now_ts, res_df.copy())
                     return res_df
+                elif (
+                    is_stale
+                    and wh_covers_horizon
+                    and not wh_df.empty
+                    and len(wh_df) >= min_expected
+                    and orig_from_date is None
+                    and not is_seconds
+                ):
+                    try:
+                        latest_bar_dt = wh_df.index[-1]
+                        if hasattr(latest_bar_dt, "to_pydatetime"):
+                            latest_bar_dt = latest_bar_dt.to_pydatetime()
+                        if getattr(latest_bar_dt, "tzinfo", None) is not None:
+                            latest_bar_dt = latest_bar_dt.replace(tzinfo=None)
+                        to_naive = (
+                            to_date.replace(tzinfo=None)
+                            if getattr(to_date, "tzinfo", None)
+                            else to_date
+                        )
+                        from_naive = (
+                            from_date.replace(tzinfo=None)
+                            if getattr(from_date, "tzinfo", None)
+                            else from_date
+                        )
+                        overlap = (
+                            timedelta(days=1) if kite_interval == "day" else timedelta(minutes=30)
+                        )
+                        cand_delta = max(from_naive, latest_bar_dt - overlap)
+                        min_savings_sec = 86400.0 if kite_interval == "day" else 3600.0
+                        if (
+                            cand_delta < to_naive
+                            and (cand_delta - from_naive).total_seconds() >= min_savings_sec
+                        ):
+                            wh_prefix_df = wh_df.copy()
+                            wh_delta_from = cand_delta
+                    except Exception as e_delta:
+                        logger.debug(f"[market.history] Warehouse delta calc skipped: {e_delta}")
         except Exception as e_suppressed:
             logger.debug(f"[market.history] Warehouse load non-fatal exception: {e_suppressed}")
 
@@ -695,14 +795,61 @@ def get_ohlcv(
 
                 broker = get_data_broker()
                 pri_key = get_data_broker_key() or "broker"
-                # Only use broker for real data — skip if it's the mock broker
-                if not getattr(broker, "_is_mock", False):
+                req_broker_from = wh_delta_from if wh_delta_from is not None else from_date
+                # Phase 4 Read Federation: under ORANGE/RED Fyers congestion on eligible historical ranges
+                # (non-seconds, <= 90 days), proactively offload read to healthy standby broker first.
+                offloaded_to_standby = False
+                if (
+                    not _is_test_runner()
+                    and not getattr(broker, "_is_mock", False)
+                    and pri_key == "fyers"
+                    and not is_seconds
+                    and days <= 90
+                ):
+                    try:
+                        from brokers.session import get_standby_data_brokers
+                        from market.feed_watchdog import is_standby_healthy_for_offload
+                        from market.fyers_rate_gate import get_fyers_rate_gate
+
+                        cg_tier = str(
+                            get_fyers_rate_gate().get_diagnostics().get("congestion_tier", "GREEN")
+                        ).upper()
+                        if cg_tier in ("ORANGE", "RED"):
+                            for sec_key, sec_broker in get_standby_data_brokers().items():
+                                if not is_standby_healthy_for_offload(sec_key):
+                                    continue
+                                if hasattr(sec_broker, "get_historical_data"):
+                                    sec_raw = sec_broker.get_historical_data(
+                                        symbol=symbol,
+                                        exchange=exchange,
+                                        interval=kite_interval,
+                                        from_date=req_broker_from,
+                                        to_date=to_date,
+                                    )
+                                    if sec_raw:
+                                        raw = sec_raw
+                                        provider_name = sec_key
+                                        is_partial_provider_data = bool(
+                                            getattr(sec_broker, "_last_history_partial", False)
+                                        )
+                                        offloaded_to_standby = True
+                                        logger.info(
+                                            f"[market.history] Read-offloaded {symbol} ({kite_interval}) to healthy standby ({sec_key}) under Fyers {cg_tier}."
+                                        )
+                                        break
+                    except Exception as exc_off_h:
+                        logger.debug(
+                            f"[market.history] Congestion read-offload skipped for {symbol}: {exc_off_h}"
+                        )
+
+                # Only use broker for real data — skip if it's the mock broker or already offloaded
+                if not offloaded_to_standby and not getattr(broker, "_is_mock", False):
                     try:
                         raw = broker.get_historical_data(
                             symbol=symbol,
                             exchange=exchange,
                             interval=kite_interval,
-                            from_date=from_date,
+                            from_date=req_broker_from,
                             to_date=to_date,
                         )
                         if raw:
@@ -755,7 +902,7 @@ def get_ohlcv(
                                     symbol=symbol,
                                     exchange=exchange,
                                     interval=kite_interval,
-                                    from_date=from_date,
+                                    from_date=req_broker_from,
                                     to_date=to_date,
                                 )
                                 if sec_raw:
@@ -813,8 +960,8 @@ def get_ohlcv(
         if raw and kite_interval == "day":
             save_ohlcv_cache(f"ohlcv_{symbol}", raw)
 
-    if not raw:
-        # Tier 4: disk cache — last-resort when both broker and yfinance fail
+    if not raw and kite_interval == "day":
+        # Tier 4: disk cache — strictly for daily EOD series (never contaminate intraday slots)
         raw, _ = load_ohlcv_cache(f"ohlcv_{symbol}")
         provider_name = "disk_cache"
 
@@ -957,6 +1104,41 @@ def get_ohlcv(
             )
             df = df[~future_mask]
 
+    # Prevent daily midnight / 05:30 IST placeholder timestamps from contaminating intraday intervals
+    if (
+        not df.empty
+        and isinstance(df.index, pd.DatetimeIndex)
+        and kite_interval not in ("day", "week", "month")
+        and not is_crypto
+    ):
+        hm_pairs = set(zip(df.index.hour.tolist(), df.index.minute.tolist()))
+        if hm_pairs.issubset({(0, 0), (5, 30)}):
+            logger.warning(
+                f"[market.history] Rejected daily-timestamped bars for intraday interval={kite_interval} "
+                f"on {clean_sym} (provider={provider_name}) to avoid 05:30:00 contamination"
+            )
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    # Stitch Parquet warehouse historical prefix onto freshly fetched delta tail
+    delta_merged = False
+    if wh_prefix_df is not None and not wh_prefix_df.empty and not df.empty:
+        try:
+            prefix = wh_prefix_df.copy()
+            if getattr(prefix.index, "tz", None) is not None:
+                prefix.index = prefix.index.tz_convert("Asia/Kolkata").tz_localize(None)
+            combined = pd.concat([prefix[["open", "high", "low", "close", "volume"]], df])
+            combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+            from_naive = (
+                from_date.replace(tzinfo=None) if getattr(from_date, "tzinfo", None) else from_date
+            )
+            to_naive = to_date.replace(tzinfo=None) if getattr(to_date, "tzinfo", None) else to_date
+            if kite_interval == "day":
+                from_naive = from_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+            df = combined.loc[from_naive:to_naive].copy()
+            delta_merged = True
+        except Exception as e_merge:
+            logger.debug(f"[market.history] Delta prefix stitch skipped for {clean_sym}: {e_merge}")
+
     # Live/incomplete candle enrichment is opt-in and is never cached as EOD.
     if include_live_candle and not df.empty:
         df = inject_live_tick(df, symbol=symbol, exchange=exchange, interval=kite_interval)
@@ -974,6 +1156,7 @@ def get_ohlcv(
         and not include_live_candle
         and not is_partial_provider_data,
         "is_partial": is_partial_provider_data,
+        "delta_sync": delta_merged,
     }
 
     # Save into Local SQLite EOD Store for universe-wide reuse (skip truncated PARTIAL_DATA series)

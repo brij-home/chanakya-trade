@@ -43,6 +43,10 @@ from engine.detectors.institutional_reversal import detect_institutional_reversa
 from engine.detectors.chart_pattern_detector import detect_chart_pattern_setups
 from engine.detectors.strat_scalper import detect_strat_scalp_setups
 from engine.detectors.darvas_box import detect_darvas_box_setups, DarvasBoxDetector
+from engine.detectors.mtf_ote_stoch_scalp import (
+    detect_mtf_ote_stoch_scalps,
+    MTFOTEStochScalpDetector,
+)
 
 from engine.detection_context import (
     BaseDetector,
@@ -104,4 +108,6 @@ __all__ = [
     "detect_strat_scalp_setups",
     "detect_darvas_box_setups",
     "DarvasBoxDetector",
+    "detect_mtf_ote_stoch_scalps",
+    "MTFOTEStochScalpDetector",
 ]

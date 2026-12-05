@@ -150,20 +150,22 @@ class StrategyStore:
 
         py_file.write_text(code)
 
+        from engine.storage.atomic_json import atomic_write_json
+
         metadata.setdefault("name", name)
         metadata.setdefault("created", datetime.now().isoformat())
-        with open(meta_file, "w") as f:
-            json.dump(metadata, f, indent=2, default=str)
+        atomic_write_json(meta_file, metadata, indent=2, default=str, fsync=False)
 
         return py_file
 
     def update_metadata(self, name: str, updates: dict) -> None:
         """Merge updates into existing metadata."""
+        from engine.storage.atomic_json import atomic_write_json
+
         meta = self.get_metadata(name) or {"name": name}
         meta.update(updates)
         meta_file = self.base_dir / f"{name}.json"
-        with open(meta_file, "w") as f:
-            json.dump(meta, f, indent=2, default=str)
+        atomic_write_json(meta_file, meta, indent=2, default=str, fsync=False)
 
     def delete_strategy(self, name: str) -> bool:
         """Delete strategy files. Returns True if something was deleted."""
@@ -207,9 +209,10 @@ class StrategyStore:
             "license": meta.get("license", "MIT"),
         }
 
+        from engine.storage.atomic_json import atomic_write_json
+
         out = Path(output_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(package, indent=2, default=str))
+        atomic_write_json(out, package, indent=2, default=str, fsync=False)
         return str(out)
 
     # ── Marketplace: Import (#161) ───────────────────────────

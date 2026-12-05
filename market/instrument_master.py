@@ -74,6 +74,29 @@ def _init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS master_contracts (
+                master TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                under_sym TEXT NOT NULL,
+                opt_type TEXT NOT NULL,
+                strike_price REAL NOT NULL,
+                expiry_epoch INTEGER NOT NULL,
+                lot_size INTEGER NOT NULL,
+                tick_size REAL NOT NULL,
+                fy_token TEXT NOT NULL,
+                ex_sym_name TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (master, symbol)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_master_under_exp "
+            "ON master_contracts(master, under_sym, expiry_epoch, opt_type)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_master_token ON master_contracts(fy_token)")
         conn.commit()
 
 
@@ -134,3 +157,132 @@ def get_verified_contract(symbol: str) -> Optional[dict[str, Any]]:
             "SELECT * FROM verified_contracts WHERE lookup_symbol = ?", ((symbol or "").upper(),)
         ).fetchone()
     return dict(row) if row else None
+
+
+def upsert_master_contracts(master_name: str, records: dict[str, Any]) -> int:
+    """Index downloaded exchange symbol master dicts into SQLite for O(1) queries."""
+    if not master_name or not isinstance(records, dict) or not records:
+        return 0
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rows: list[tuple[Any, ...]] = []
+    for sym, rec in records.items():
+        if not isinstance(rec, dict):
+            continue
+        sym_t = str(rec.get("symTicker") or sym or "").strip()
+        if not sym_t:
+            continue
+        under = str(rec.get("underSym") or rec.get("exSymbol") or "").upper().strip()
+        opt_t = str(rec.get("optType") or "").upper().strip()
+        try:
+            stk = float(rec.get("strikePrice", -1.0) or -1.0)
+        except (TypeError, ValueError):
+            stk = -1.0
+        try:
+            exp_ep = int(rec.get("expiryDate") or 0)
+        except (TypeError, ValueError):
+            exp_ep = 0
+        try:
+            lot_sz = max(1, int(rec.get("minLotSize", 1) or 1))
+        except (TypeError, ValueError):
+            lot_sz = 1
+        try:
+            tick_sz = float(rec.get("tickSize", 0.05) or 0.05)
+        except (TypeError, ValueError):
+            tick_sz = 0.05
+        tok = str(rec.get("fyToken") or "")
+        ex_name = str(rec.get("exSymName") or rec.get("symDetails") or "")
+        rows.append(
+            (m_key, sym_t, under, opt_t, stk, exp_ep, lot_sz, tick_sz, tok, ex_name, now_iso)
+        )
+    if not rows:
+        return 0
+    with _get_db() as conn:
+        conn.execute("DELETE FROM master_contracts WHERE master = ?", (m_key,))
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO master_contracts(
+                master, symbol, under_sym, opt_type, strike_price,
+                expiry_epoch, lot_size, tick_size, fy_token, ex_sym_name, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    return len(rows)
+
+
+def query_master_contracts(
+    master_name: str,
+    *,
+    underlying: Optional[str] = None,
+    opt_type: Optional[str] = None,
+    min_expiry_epoch: Optional[int] = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Query indexed SQLite master_contracts in sub-millisecond latency without JSON scans."""
+    _init_db()
+    clauses = ["master = ?"]
+    params: list[Any] = [str(master_name).upper().strip()]
+    if underlying:
+        clauses.append("under_sym = ?")
+        params.append(str(underlying).upper().strip())
+    if opt_type:
+        clauses.append("opt_type = ?")
+        params.append(str(opt_type).upper().strip())
+    if min_expiry_epoch is not None:
+        clauses.append("expiry_epoch >= ?")
+        params.append(int(min_expiry_epoch))
+    sql = (
+        "SELECT master, symbol, under_sym, opt_type, strike_price, expiry_epoch, "
+        "lot_size, tick_size, fy_token, ex_sym_name "
+        f"FROM master_contracts WHERE {' AND '.join(clauses)} "
+        "ORDER BY expiry_epoch ASC, strike_price ASC LIMIT ?"
+    )
+    params.append(max(1, int(limit)))
+    with _get_db() as conn:
+        conn.row_factory = sqlite3.Row
+        fetched = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in fetched]
+
+
+def get_master_contract_by_symbol(
+    master_name: str,
+    symbol_candidates: list[str] | tuple[str, ...],
+    *,
+    fresh_date_prefix: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Fast primary-key SQLite contract lookup avoiding loading 87+ MB JSON masters."""
+    cands = [str(c).strip() for c in symbol_candidates if c]
+    if not master_name or not cands:
+        return None
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    placeholders = ",".join("?" for _ in cands)
+    sql = (
+        "SELECT symbol, under_sym, opt_type, strike_price, expiry_epoch, "
+        "lot_size, tick_size, fy_token, ex_sym_name, updated_at "
+        f"FROM master_contracts WHERE master = ? AND symbol IN ({placeholders}) "
+        "LIMIT 1"
+    )
+    with _get_db() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(sql, [m_key, *cands]).fetchone()
+    if not row:
+        return None
+    if fresh_date_prefix and not str(row["updated_at"] or "").startswith(fresh_date_prefix):
+        return None
+    return {
+        "symTicker": row["symbol"],
+        "underSym": row["under_sym"],
+        "exSymbol": row["under_sym"],
+        "optType": row["opt_type"],
+        "strikePrice": float(row["strike_price"]),
+        "expiryDate": int(row["expiry_epoch"]),
+        "minLotSize": int(row["lot_size"]),
+        "tickSize": float(row["tick_size"]),
+        "fyToken": row["fy_token"],
+        "exSymName": row["ex_sym_name"],
+        "_from_sqlite_index": True,
+    }

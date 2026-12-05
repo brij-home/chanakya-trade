@@ -14,6 +14,7 @@ Implements docs/FNO_DESK_ROADMAP.md §5.3:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -28,6 +29,8 @@ DEFAULT_WATCHDOG_SYMBOLS: tuple[str, ...] = (
     "BSE:SENSEX",
 )
 DEFAULT_DIVERGENCE_BPS_THRESHOLD = 25.0
+_WATCHDOG_CACHE_LOCK = threading.Lock()
+_LAST_WATCHDOG_REPORT: tuple[float, dict[str, Any]] = (0.0, {})
 
 
 def _extract_quote_price_and_meta(raw: Any) -> dict[str, Any]:
@@ -201,7 +204,7 @@ def check_feed_watchdog(
     else:
         overall_status = "HEALTHY"
 
-    return {
+    result = {
         "status": overall_status,
         "as_of": now_ist.isoformat(),
         "primary_provider": pri_key,
@@ -211,3 +214,52 @@ def check_feed_watchdog(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "comparisons": comparisons,
     }
+    with _WATCHDOG_CACHE_LOCK:
+        global _LAST_WATCHDOG_REPORT
+        _LAST_WATCHDOG_REPORT = (time.monotonic(), result)
+    return result
+
+
+def is_standby_healthy_for_offload(
+    broker_key: str = "flattrade",
+    *,
+    divergence_veto_ttl_sec: float = 180.0,
+) -> bool:
+    """Return True if standby broker is authenticated, unthrottled, and has no recent divergence veto."""
+    sec_norm = str(broker_key or "").strip().lower()
+    if not sec_norm or sec_norm == "mock":
+        return False
+    try:
+        from brokers.session import get_standby_data_brokers
+
+        standbys = get_standby_data_brokers()
+        if sec_norm not in standbys:
+            return False
+    except Exception as exc_sb:
+        logger.debug("[FeedWatchdog] Standby lookup skipped: %s", exc_sb)
+        return False
+
+    # Veto offloading if a recent cross-feed divergence check flagged > threshold bps
+    with _WATCHDOG_CACHE_LOCK:
+        ts, report = _LAST_WATCHDOG_REPORT
+    if report and (time.monotonic() - ts) <= divergence_veto_ttl_sec:
+        if (
+            report.get("standby_provider") == sec_norm
+            and report.get("status") == "DIVERGENCE_WARNING"
+        ):
+            return False
+
+    if sec_norm == "flattrade":
+        try:
+            from contextlib import nullcontext
+            from market.flattrade_rate_gate import get_flattrade_rate_gate
+
+            rg = get_flattrade_rate_gate()
+            if getattr(rg, "_cooldown_until", 0.0) > time.time():
+                return False
+            with getattr(rg, "_lock", None) or nullcontext():
+                if len(getattr(rg, "_waiters", ())) >= 2:
+                    return False
+        except Exception as exc_ft:
+            logger.debug("[FeedWatchdog] Flattrade rate gate check skipped: %s", exc_ft)
+    return True

@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from config.constants import IST
+from config.constants import AblationVerdict, DataAvailabilityStatus, IST
 from config.paths import app_data_path
 from engine.level_state_machine import evaluate_symbol_stage
 from engine.options_replay import (
@@ -771,15 +771,25 @@ def _classify_tournament_governance(
 
 
 def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Compute discounted Beta/UCB allocation multipliers across tournament detector entries."""
+    """Compute discounted Beta/UCB + Bayesian Thompson & Deflated Sharpe weights across detectors."""
     out: dict[str, dict[str, Any]] = {}
+    valid_entries = [v for v in detectors_map.values() if isinstance(v, dict)]
+    n_trials = max(1, len(valid_entries))
     total_trades = max(
         1,
-        sum(
-            int((v or {}).get("trades") or 0) for v in detectors_map.values() if isinstance(v, dict)
-        ),
+        sum(int(v.get("trades") or 0) for v in valid_entries),
     )
     log_total = float(np.log(max(total_trades, 2)))
+    # Multiple-testing deflated Sharpe hurdle (Euler-Mascheroni approximation for max of N normals)
+    euler_gamma = 0.5772156649
+    if n_trials > 1:
+        z_max_exp = float(
+            (1.0 - euler_gamma) * np.sqrt(2.0 * np.log(n_trials))
+            + euler_gamma / max(1e-6, np.sqrt(2.0 * np.log(n_trials)))
+        )
+    else:
+        z_max_exp = 0.0
+
     for name, stats in detectors_map.items():
         if not isinstance(stats, dict):
             continue
@@ -792,11 +802,18 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             if stats.get("net_expectancy_r") is not None
             else 0.0
         )
-        # Beta posterior mean with symmetric weak prior (2, 2) + bounded UCB exploration bonus
+        # Beta posterior with symmetric weak prior (2, 2) + bounded UCB + conservative lower quantile
         alpha = 2.0 + max(0, wins)
         beta_p = 2.0 + max(0, losses)
         wr_post = alpha / (alpha + beta_p)
+        post_std = float(
+            np.sqrt((alpha * beta_p) / (((alpha + beta_p) ** 2) * (alpha + beta_p + 1.0)))
+        )
         ucb = wr_post + float(np.sqrt(0.5 * log_total / max(1, trades + 2)))
+        # Approximate Sharpe-like t-stat vs multiple-testing selection hurdle
+        t_stat = net_e * float(np.sqrt(max(1, trades)))
+        dsr_z = round(t_stat - z_max_exp, 4)
+
         if gov == "SHADOW_QUARANTINE":
             weight = 0.0
             stage = "SHADOW_QUARANTINE"
@@ -816,8 +833,51 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             "bandit_weight": weight,
             "bandit_stage": stage,
             "ucb_score": round(ucb + net_e, 4),
+            "thompson_posterior_mean": round(wr_post, 4),
+            "thompson_posterior_std": round(post_std, 4),
+            "deflated_sharpe_z": dsr_z,
         }
     return out
+
+
+def compute_contextual_strategy_weights(
+    prior_weights: dict[str, float],
+    *,
+    report: Optional[dict[str, Any]] = None,
+    min_calibrated_trades: int = 30,
+) -> dict[str, float]:
+    """Blend regime priors with empirical Beta-posterior tournament performance when calibrated."""
+    rep = report if isinstance(report, dict) else load_tournament_report()
+    det_map = rep.get("detectors") or {}
+    if not isinstance(det_map, dict) or not det_map:
+        return dict(prior_weights)
+
+    family_map = {
+        "trend": ("ORB_BREAKOUT", "DARVAS_BOX_BREAKOUT", "VWAP_PULLBACK"),
+        "momentum": ("GAMMA_BLAST", "OPTIONS_MOMENTUM", "LEVEL_ARMED_TRIGGER"),
+        "mean_rev": ("FAILED_SWEEP_REVERSAL", "SMC_VALID_OB_IFVG", "GAME_THEORY_TRAP_FADE"),
+        "volatility": ("SQUEEZE_BREAKOUT", "GAMMA_BLAST"),
+        "statistical": ("ORDER_FLOW_MULTI_BAR_CVD", "STRAT_CONTEXT_FILTERED"),
+    }
+    blended: dict[str, float] = {}
+    for bucket, base_w in prior_weights.items():
+        fams = family_map.get(bucket, ())
+        mults: list[float] = []
+        for f_name in fams:
+            st = det_map.get(f_name)
+            if not isinstance(st, dict):
+                continue
+            tr = int(st.get("trades") or 0)
+            wins = int(st.get("wins") or 0)
+            losses = int(st.get("losses") or 0)
+            if tr >= min_calibrated_trades and wins >= 5 and losses >= 5:
+                net_e = float(st.get("net_expectancy_r") or 0.0)
+                mults.append(max(0.5, min(1.5, 1.0 + net_e)))
+        emp_mult = (sum(mults) / len(mults)) if mults else 1.0
+        blended[bucket] = max(0.05, float(base_w) * emp_mult)
+
+    tot = sum(blended.values()) or 1.0
+    return {k: round(v / tot, 4) for k, v in blended.items()}
 
 
 def run_detector_tournament(
@@ -924,9 +984,9 @@ def run_detector_tournament(
     from market.instruments import get_fno_lot_size
 
     try:
-        from market.instruments import COMMODITY_SYMBOLS as _COMM_SYMS
+        from market.instruments import COMMODITY_SYMBOLS as commodity_symbols
     except Exception:
-        _COMM_SYMS = ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER")
+        commodity_symbols = ("CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER")
 
     sym_prep: dict[str, dict[str, Any]] = {}
     for sym, raw_df in bars_by_symbol.items():
@@ -956,54 +1016,17 @@ def run_detector_tournament(
             risk_s = atr_s
 
         if collect_meta_samples:
-            _h_s = df["high"].astype(float)
-            _l_s = df["low"].astype(float)
-            _ema60_s = close_s.ewm(span=60, adjust=False).mean()
-            _ema150_s = close_s.ewm(span=150, adjust=False).mean()
-            _htf_diff_arr = (
-                ((_ema60_s - _ema150_s) / atr_s.clip(lower=1e-6)).fillna(0.0).to_numpy(dtype=float)
-            )
-            _er12_arr = (
-                (
-                    (close_s - close_s.shift(12)).abs()
-                    / close_s.diff().abs().rolling(12, min_periods=1).sum().clip(lower=1e-6)
-                )
-                .clip(0.0, 1.0)
-                .fillna(0.4)
-                .to_numpy(dtype=float)
-            )
-            _up_m = _h_s.diff()
-            _dn_m = -_l_s.diff()
-            _pdm = (
-                pd.Series(np.where((_up_m > _dn_m) & (_up_m > 0), _up_m, 0.0), index=df.index)
-                .ewm(alpha=1 / 14, adjust=False)
-                .mean()
-            )
-            _mdm = (
-                pd.Series(np.where((_dn_m > _up_m) & (_dn_m > 0), _dn_m, 0.0), index=df.index)
-                .ewm(alpha=1 / 14, adjust=False)
-                .mean()
-            )
-            _dx_s = (100.0 * (_pdm - _mdm).abs() / (_pdm + _mdm).replace(0, np.nan)).fillna(20.0)
-            _adx_arr = (
-                _dx_s.ewm(alpha=1 / 14, adjust=False).mean().fillna(20.0).to_numpy(dtype=float)
-            )
-            _rv20_arr = (
-                np.log(close_s / close_s.shift(1).clip(lower=1e-6))
-                .rolling(20, min_periods=5)
-                .std()
-                .mul(np.sqrt(75.0 * 252.0) * 100.0)
-                .fillna(15.0)
-                .to_numpy(dtype=float)
-            )
-            _hl_rng = (_h_s - _l_s).clip(lower=1e-6)
-            _clv_s = ((2.0 * close_s - _h_s - _l_s) / _hl_rng).clip(-1.0, 1.0).fillna(0.0)
-            _ofi_arr = _clv_s.rolling(3, min_periods=1).mean().to_numpy(dtype=float)
-            _vpin_arr = _clv_s.abs().rolling(10, min_periods=1).mean().to_numpy(dtype=float)
+            from engine.feature_bus import compute_causal_bar_microstructure
+
+            _m_arrs = compute_causal_bar_microstructure(df, atr_series=atr_s)
+            _htf_diff_arr = _m_arrs["htf_ema_diff_atr"]
+            _er12_arr = _m_arrs["er_12"]
+            _adx_arr = _m_arrs["adx_14"]
+            _rv20_arr = _m_arrs["rv_20"]
+            _ofi_arr = _m_arrs["ofi_bar"]
+            _vpin_arr = _m_arrs["vpin_bar"]
             _chop_arr = chop_s.to_numpy(dtype=float)
-            _atr_pct_arr = (
-                ((atr_s / close_s.clip(lower=1e-6)) * 100.0).fillna(0.2).to_numpy(dtype=float)
-            )
+            _atr_pct_arr = _m_arrs["atr_pct"]
             _chain_ts_arr, _chain_ctx_rows = chain_ctx_cache.get(sym, (None, []))
         else:
             _htf_diff_arr = _er12_arr = _adx_arr = _rv20_arr = _ofi_arr = _vpin_arr = _chop_arr = (
@@ -1012,7 +1035,7 @@ def run_detector_tournament(
             _chain_ts_arr, _chain_ctx_rows = None, []
 
         is_idx = sym.upper() in ("NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY", "FINNIFTY", "BANKEX")
-        is_comm = sym.upper() in _COMM_SYMS
+        is_comm = sym.upper() in commodity_symbols
         try:
             eval_qty = max(1, int(get_fno_lot_size(sym) or 1))
         except Exception:
@@ -1919,10 +1942,10 @@ def get_tournament_report_path() -> Path:
 
 
 def save_tournament_report(report: dict[str, Any], path: Optional[Path] = None) -> Path:
+    from engine.storage.atomic_json import atomic_write_json
+
     target = path or get_tournament_report_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    return target
+    return atomic_write_json(target, report, indent=2, default=str)
 
 
 def load_tournament_report(path: Optional[Path] = None) -> dict[str, Any]:
@@ -1939,13 +1962,13 @@ def load_tournament_report(path: Optional[Path] = None) -> dict[str, Any]:
 TOURNAMENT_FAMILY_ALIASES: dict[str, str] = {
     "ORB": "ORB_BREAKOUT",
     "ORB_BREAKOUT": "ORB_BREAKOUT",
-    "OPENING_DRIVE_IGNITION": "ORB_BREAKOUT",
-    "INTRADAY_BREAKOUT_SPARK": "ORB_BREAKOUT",
-    "OPTIONS_MOMENTUM": "ORB_BREAKOUT",
+    "OPENING_DRIVE_IGNITION": "OPENING_DRIVE_IGNITION",
+    "INTRADAY_BREAKOUT_SPARK": "INTRADAY_BREAKOUT_SPARK",
+    "OPTIONS_MOMENTUM": "OPTIONS_MOMENTUM",
     "SQUEEZE": "SQUEEZE_BREAKOUT",
     "SQUEEZE_BREAKOUT": "SQUEEZE_BREAKOUT",
     "GAMMA_BLAST": "GAMMA_BLAST",
-    "PRE_INFLECTION_DRYUP": "SQUEEZE_BREAKOUT",
+    "PRE_INFLECTION_DRYUP": "PRE_INFLECTION_DRYUP",
     "VWAP_PULLBACK": "VWAP_PULLBACK",
     "VWAP_RECLAIM": "VWAP_PULLBACK",
     "TREND_DAY_PULLBACK": "VWAP_PULLBACK",
@@ -1979,6 +2002,8 @@ def get_tournament_governance_status(
     *,
     profile: Optional[str] = None,
     report: Optional[dict[str, Any]] = None,
+    session_bucket: Optional[str] = None,
+    derivative_type: Optional[str] = None,
 ) -> dict[str, Any]:
     """Resolve causal OOS tournament governance classification for a detector family."""
     clean = str(detector_type or "").upper().strip()
@@ -2003,18 +2028,103 @@ def get_tournament_governance_status(
             "mapped_family": mapped_family,
             "governance_source": "UNMAPPED",
         }
+    base_gov = str(entry.get("governance") or "UNCALIBRATED")
+    eff_gov = base_gov
+    eff_weight = float(
+        entry.get("bandit_weight") if entry.get("bandit_weight") is not None else 1.0
+    )
+    eff_stage = str(entry.get("bandit_stage") or "NORMAL")
+    net_exp_val = entry.get("net_expectancy_r")
+
+    # Condition SHADOW_QUARANTINE on active session bucket / defined-risk structure when data exists
+    if base_gov == "SHADOW_QUARANTINE":
+        s_buckets = entry.get("session_buckets") or entry.get("session_breakdown")
+        if session_bucket and isinstance(s_buckets, dict):
+            sb = s_buckets.get(session_bucket)
+            if isinstance(sb, dict):
+                sb_tr = int(sb.get("trades") or 0)
+                sb_exp = float(sb.get("net_expectancy_r") or -1.0)
+                if (
+                    sb_tr >= 8
+                    and sb_exp >= -0.05
+                    and (net_exp_val is None or float(net_exp_val) > -0.35)
+                ):
+                    eff_gov = "PROBATION"
+                    eff_weight = max(0.35, min(0.65, eff_weight if eff_weight > 0 else 0.50))
+                    eff_stage = f"SESSION_PROBATION:{session_bucket}"
+        if (
+            eff_gov == "SHADOW_QUARANTINE"
+            and str(derivative_type or "").upper() == "SPREAD"
+            and (net_exp_val is None or float(net_exp_val) > -0.35)
+        ):
+            eff_gov = "PROBATION"
+            eff_weight = max(0.35, min(0.65, eff_weight if eff_weight > 0 else 0.50))
+            eff_stage = "SPREAD_PROBATION"
+
     return {
         "status": str(entry.get("status") or "UNCALIBRATED"),
-        "governance": str(entry.get("governance") or "UNCALIBRATED"),
+        "governance": eff_gov,
+        "base_governance": base_gov,
         "trades": int(entry.get("trades") or 0),
         "win_rate_pct": entry.get("win_rate_pct"),
-        "net_expectancy_r": entry.get("net_expectancy_r"),
+        "net_expectancy_r": net_exp_val,
         "mapped_family": mapped_family,
         "governance_source": gov_source,
-        "bandit_weight": float(
-            entry.get("bandit_weight") if entry.get("bandit_weight") is not None else 1.0
-        ),
-        "bandit_stage": str(entry.get("bandit_stage") or "NORMAL"),
+        "bandit_weight": eff_weight,
+        "bandit_stage": eff_stage,
         "best_profile": entry.get("best_profile"),
         "best_structure": entry.get("best_structure"),
     }
+
+
+def run_family_staged_ablation(
+    bars: pd.DataFrame,
+    family_name: str,
+    *,
+    symbol: Optional[str] = None,
+    direction: str = "BULLISH",
+    horizon_bars: int = 12,
+    pt_r: float = 2.0,
+    sl_r: float = 1.0,
+    segment: str = "FUTURES",
+    slippage_bps: float = 5.0,
+    quantity: Optional[int] = None,
+    n_folds: int = 4,
+    min_rvol: float = 1.25,
+    max_vpin: float = 0.85,
+    min_er: float = 0.20,
+    event_elevated_mask: Optional[Sequence[bool]] = None,
+) -> dict[str, Any]:
+    """Run 4-stage causal ablation (price -> RVOL -> OFI/VPIN -> ER/HTF/Event) for a registered family."""
+    from engine.options_replay import run_staged_detector_ablation
+
+    fam_key = str(family_name or "").upper().strip()
+    gen_fn = DETECTOR_FAMILIES.get(fam_key)
+    if gen_fn is None:
+        return {
+            "status": DataAvailabilityStatus.UNCALIBRATED.value,
+            "family": fam_key,
+            "stages": {},
+            "recommended_stage": None,
+            "keep_feature_verdict": AblationVerdict.UNKNOWN_FAMILY.value,
+        }
+    raw_entries = gen_fn(bars, direction=direction)
+    res = run_staged_detector_ablation(
+        bars,
+        raw_entries,
+        symbol=symbol,
+        direction=direction,
+        horizon_bars=horizon_bars,
+        pt_r=pt_r,
+        sl_r=sl_r,
+        segment=segment,
+        slippage_bps=slippage_bps,
+        quantity=quantity,
+        n_folds=n_folds,
+        min_rvol=min_rvol,
+        max_vpin=max_vpin,
+        min_er=min_er,
+        event_elevated_mask=event_elevated_mask,
+    )
+    res["family"] = fam_key
+    return res

@@ -892,6 +892,71 @@ class SMCStrategy(Strategy):
         return signals
 
 
+class MTFOTEStochStrategy(Strategy):
+    """Causal 1m/3m/5m (+ optional 15m) Trend-Pullback OTE + StochRSI + Free-Runaway Strategy."""
+
+    name: str = "MTF_OTE_STOCH"
+
+    def __init__(
+        self,
+        *,
+        use_ote_zone: bool = True,
+        use_stoch_rsi: bool = True,
+        use_free_runaway: bool = True,
+        allow_neutral_extremes: bool = True,
+        min_runway_rr: float = 2.0,
+        cutoff_time: Optional[Any] = None,
+    ):
+        from datetime import time as _dtime
+
+        self.use_ote_zone = use_ote_zone
+        self.use_stoch_rsi = use_stoch_rsi
+        self.use_free_runaway = use_free_runaway
+        self.allow_neutral_extremes = allow_neutral_extremes
+        self.min_runway_rr = min_runway_rr
+        self.cutoff_time = _dtime(14, 45) if cutoff_time is None else cutoff_time
+
+    def generate_signals(self, df: pd.DataFrame) -> pd.Series:
+        from analysis.mtf_ote_stoch import evaluate_mtf_ote_stoch_setup
+        from analysis.mtf_ote_stoch_zones import classify_timeframe_regime, resample_causal_bars
+
+        signals = pd.Series(0, index=df.index)
+        if df is None or len(df) < 30:
+            return signals
+
+        for i in range(29, len(df)):
+            ts_i = df.index[i]
+            if (
+                self.cutoff_time
+                and hasattr(ts_i, "time")
+                and ts_i.time() != ts_i.time().min
+                and ts_i.time() > self.cutoff_time
+            ):
+                continue
+            prefix = df.iloc[: i + 1]
+            if not self.use_ote_zone and not self.use_stoch_rsi and not self.use_free_runaway:
+                df_5m = resample_causal_bars(prefix, 5)
+                reg = classify_timeframe_regime(df_5m if df_5m is not None else prefix)
+                signals.iloc[i] = (
+                    1 if reg["regime"] == "BULLISH" else (-1 if reg["regime"] == "BEARISH" else 0)
+                )
+                continue
+
+            ev = evaluate_mtf_ote_stoch_setup(
+                "BACKTEST",
+                ohlcv_1m=prefix,
+                min_runway_rr=self.min_runway_rr if self.use_free_runaway else 0.0,
+            )
+            if ev.status == "SIGNAL":
+                if not self.allow_neutral_extremes and ev.setup_mode == "NEUTRAL_RANGE_EXTREME":
+                    continue
+                signals.iloc[i] = (
+                    1 if ev.direction == "BULLISH" else (-1 if ev.direction == "BEARISH" else 0)
+                )
+
+        return signals
+
+
 # ── Backtester Engine ────────────────────────────────────────
 
 

@@ -66,11 +66,17 @@ def _calc_atr(df: pd.DataFrame, period: int = 14) -> float:
 def _get_order_book_imbalance_hint(symbol: str) -> Optional[float]:
     """Attempts to inspect Fyers TBT 50-level Depth Order Book Imbalance if available."""
     try:
-        from market.fyers_tbt_manager import get_tbt_manager
+        from market.fyers_tbt_manager import fyers_tbt_manager, resolve_tradable_tbt_symbol
 
-        mgr = get_tbt_manager()
-        if mgr:
-            obi = mgr.get_obi_50(symbol)
+        tradable = resolve_tradable_tbt_symbol(symbol) or symbol
+        depth = fyers_tbt_manager.get_50_depth(tradable, allow_rest_fallback=False)
+        if isinstance(depth, dict) and depth.get("status") not in (
+            "UNAVAILABLE",
+            "STALE",
+            "ERROR",
+            None,
+        ):
+            obi = depth.get("obi_50")
             if obi is not None:
                 return float(obi)
     except Exception as e_suppressed:

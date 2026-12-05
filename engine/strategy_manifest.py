@@ -26,26 +26,58 @@ from typing import Any, Optional
 
 @dataclass
 class CostAssumptions:
-    """Realistic statutory and execution cost model for Indian equity markets."""
+    """Realistic statutory and execution cost model delegating to engine.charges SSOT."""
 
-    brokerage_pct: float = 0.0003  # 0.03% per leg (typical flat-fee broker)
-    stt_delivery_pct: float = 0.001  # 0.1% on sell side for equity delivery
+    brokerage_pct: float = 0.0003  # 0.03% per leg (typical flat-fee broker cap)
+    stt_delivery_pct: float = 0.001  # 0.1% on buy & sell for equity delivery
     stt_intraday_pct: float = 0.00025  # 0.025% on sell side intraday
-    stt_fno_options_pct: float = 0.0625  # ₹62.5 per ₹1L premium (sold options)
-    exchange_txn_charge_pct: float = 0.0000297  # NSE transaction charge
+    stt_fno_options_pct: float = 0.0015  # 0.15% on option sell premium (eff. Apr 1, 2026)
+    stt_fno_futures_pct: float = 0.0005  # 0.05% on futures sell turnover (eff. Apr 1, 2026)
+    exchange_txn_charge_pct: float = 0.0000297  # NSE cash transaction charge
     sebi_turnover_fee_pct: float = 0.000001  # ₹10 per crore
     gst_on_brokerage_pct: float = 0.18  # 18% GST on brokerage + txn charges
     slippage_bps: float = 5.0  # Worst-case 5 basis point slippage per side
     stamp_duty_pct: float = 0.00015  # 0.015% on buy side equity delivery
     segment: str = "EQUITY_DELIVERY"
+    exchange: str = "NSE"
+    effective_date: str = "2026-04-01"
 
-    def total_round_trip_bps(self) -> float:
-        """Estimate total round-trip cost in basis points for a buy+sell cycle."""
-        entry = (self.brokerage_pct + self.exchange_txn_charge_pct + self.stamp_duty_pct) * 10000
-        exit_ = (self.brokerage_pct + self.stt_delivery_pct + self.exchange_txn_charge_pct) * 10000
-        gst_impact = (self.brokerage_pct * 2 * self.gst_on_brokerage_pct) * 10000
-        slip = self.slippage_bps * 2
-        return round(entry + exit_ + gst_impact + slip, 2)
+    def total_round_trip_bps(self, *, reference_notional: float = 100_000.0) -> float:
+        """Compute total round-trip cost in bps using canonical engine.charges SSOT."""
+        from engine.charges import calculate_transaction_charges
+
+        seg_map = {
+            "EQUITY_DELIVERY": "EQUITY_DELIVERY",
+            "DELIVERY": "EQUITY_DELIVERY",
+            "EQUITY_INTRADAY": "EQUITY_INTRADAY",
+            "INTRADAY": "EQUITY_INTRADAY",
+            "FUTURES": "FUTURES",
+            "FUT": "FUTURES",
+            "OPTIONS": "OPTIONS",
+            "OPT": "OPTIONS",
+        }
+        seg = seg_map.get(str(self.segment or "EQUITY_DELIVERY").upper().strip(), "EQUITY_DELIVERY")
+        notional = max(1000.0, float(reference_notional))
+        buy_cost = calculate_transaction_charges(
+            price=notional,
+            quantity=1,
+            segment=seg,
+            side="BUY",
+            brokerage_rate=self.brokerage_pct if seg != "EQUITY_DELIVERY" else None,
+            trade_date=self.effective_date,
+            exchange=self.exchange,
+        )
+        sell_cost = calculate_transaction_charges(
+            price=notional,
+            quantity=1,
+            segment=seg,
+            side="SELL",
+            brokerage_rate=self.brokerage_pct if seg != "EQUITY_DELIVERY" else None,
+            trade_date=self.effective_date,
+            exchange=self.exchange,
+        )
+        statutory_bps = float(buy_cost.effective_pct + sell_cost.effective_pct) * 100.0
+        return round(statutory_bps + (self.slippage_bps * 2.0), 2)
 
 
 @dataclass
