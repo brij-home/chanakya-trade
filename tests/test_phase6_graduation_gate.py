@@ -36,6 +36,11 @@ def test_graduation_scorecard_fails_closed_without_evidence(tmp_path, monkeypatc
         assert card.overall_qualified is False
         assert card.zero_futures_policy_active is True
         assert card.owner_live_flag_set is False
+        by_id = {c.check_id: c for c in card.checks}
+        assert by_id["alpha_purged_oos_validation"].passed is False
+        assert by_id["alpha_purged_oos_validation"].details["evaluated"] is False
+        assert by_id["observability_queue_age_clean"].passed is False
+        assert by_id["observability_queue_age_clean"].details["status"] == "NO_SAMPLES"
         assert len(card.blockers) >= 2
         assert os.environ.get("LIVE_EXECUTION_QUALIFIED") is None
     finally:
@@ -110,6 +115,8 @@ def test_graduation_scorecard_passes_options_and_futures_with_verified_evidence(
             ),
         ]
 
+        # At least one healthy queue-age telemetry sample must exist before passing
+        obs.record_queue_sample("market_event_bus", depth=2, oldest_age_ms=12.0, capacity=16384)
         with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
             card = evaluate_live_graduation_scorecard(
                 account_id="ACC-P6",
@@ -174,6 +181,178 @@ def test_graduation_scorecard_api_and_mcp_endpoints(tmp_path, monkeypatch):
         mcp_grad = server.read_resource("chanakya://system/graduation")
         assert "overall_qualified" in mcp_grad
         assert "checks" in mcp_grad
+    finally:
+        ol.close_orders_db()
+        obs.clear_metrics()
+
+
+def test_patch_a_hot_path_tco_queue_spread_margin_and_baseline(tmp_path, monkeypatch):
+    """Verify automatic paper/live TCO logging, queue-age samples, spread pretrade ELM, and baseline helper."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from engine.defined_risk_spreads import DefinedRiskSpread, SpreadLeg
+    from engine.multi_leg_executor import execute_defined_risk_spread
+    from engine.pretrade import validate_spread_pretrade
+    from market.event_bus import BarEvent, MarketEventBus
+    from market.websocket import WebSocketManager
+    from storage.state_db import establish_reconciliation_baseline, summarize_execution_tco
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_hooks"))
+    monkeypatch.setenv("TRADING_MODE", "SIMULATE")
+    monkeypatch.setenv("FYERS_PLAN", "PRIME")
+    ol.close_orders_db()
+    obs = get_registry()
+    obs.clear_metrics()
+    try:
+        # 1. Establish PAPER/SHADOW reconciliation baseline without requiring live broker
+        base_res = establish_reconciliation_baseline(500_000.0, actor="TEST_PATCH_A")
+        assert base_res["status"] == "ok"
+        assert base_res["account_id"] == "SIMULATED_PAPER_ACCOUNT"
+        assert base_res["opening_cash"] == 500_000.0
+
+        # 2. Automatic TCO logging on PAPER execution completion + idempotent broker ingestion safety
+        monkeypatch.setattr(
+            "market.symbol_master.get_symbol_info",
+            lambda sym: {"exchange": "NSE", "segment": "EQUITY_INTRADAY", "lot_size": 1},
+            raising=False,
+        )
+        monkeypatch.setattr(
+            "market.symbol_master.get_quantity_freeze_info",
+            lambda sym, *, segment=None: {"quantity": 1000, "lot_size": 1, "source": "TEST"},
+        )
+        preview = ol.preview_order_intent(
+            symbol="INFY",
+            side="BUY",
+            quantity=10,
+            price=1500.0,
+            order_type="LIMIT",
+            product="MIS",
+            idempotency_key="PATCH-A-PAPER-TCO-1",
+        )
+        ol.confirm_order_intent(preview.order_id, preview.preview_hash or "")
+        filled = ol.execute_order_intent(preview.order_id)
+        assert filled.status == "FILLED_PAPER"
+        tco_after_paper = summarize_execution_tco()
+        assert tco_after_paper["trade_count"] >= 1
+        # EQUITY_INTRADAY brokerage = min(0.03% * 15,000, ₹15 Prime cap) = ₹4.50
+        assert tco_after_paper["total_brokerage_inr"] == 4.5
+
+        # Live ingestion records TCO once and skips idempotent retry
+        broker_res = SimpleNamespace(
+            trades=[
+                {
+                    "trade_id": "EXCH-TRD-9001",
+                    "price": 1500.5,
+                    "quantity": 10,
+                    "fill_time": datetime.now(timezone.utc).isoformat(),
+                }
+            ]
+        )
+        ol.ingest_broker_executions(
+            order_id=preview.order_id,
+            broker_order_id="FY-LIVE-9001",
+            live_broker=SimpleNamespace(account_id="ACC-P6", client_id="ACC-P6"),
+            broker_res=broker_res,
+            order_details={
+                "account_id": "ACC-P6",
+                "broker": "FYERS",
+                "symbol": "INFY",
+                "exchange": "NSE",
+                "segment": "EQUITY_INTRADAY",
+                "product": "MIS",
+                "side": "BUY",
+                "price": 1500.0,
+            },
+        )
+        cnt_first = summarize_execution_tco(account_id="ACC-P6")["trade_count"]
+        ol.ingest_broker_executions(
+            order_id=preview.order_id,
+            broker_order_id="FY-LIVE-9001",
+            live_broker=SimpleNamespace(account_id="ACC-P6", client_id="ACC-P6"),
+            broker_res=broker_res,
+            order_details={
+                "account_id": "ACC-P6",
+                "broker": "FYERS",
+                "symbol": "INFY",
+                "exchange": "NSE",
+                "segment": "EQUITY_INTRADAY",
+                "product": "MIS",
+                "side": "BUY",
+                "price": 1500.0,
+            },
+        )
+        assert summarize_execution_tco(account_id="ACC-P6")["trade_count"] == cnt_first == 1
+
+        # 3. Queue-age telemetry emitted from MarketEventBus and WebSocketManager
+        bus = MarketEventBus(maxsize=256)
+        bus.publish_nowait(
+            BarEvent(
+                symbol="NIFTY",
+                exchange="NSE",
+                interval="1m",
+                ts=datetime.now(timezone.utc),
+                open=24500.0,
+                high=24520.0,
+                low=24490.0,
+                close=24510.0,
+                volume=1000.0,
+            )
+        )
+        ws = WebSocketManager()
+        ws.emit_queue_telemetry(force=True)
+        queues = obs.get_red_metrics_report()["queues"]
+        assert "market_event_bus" in queues
+        assert "ws_dispatch_queue" in queues
+        assert "ws_depth_queue" in queues
+
+        # 4. Multi-leg spread pretrade & executor compute hedged margin + 2% expiry ELM
+        spread = DefinedRiskSpread(
+            strategy_name="BULL_CALL_SPREAD",
+            underlying="NIFTY",
+            spot_price=24500.0,
+            lot_size=65,
+            legs=[
+                SpreadLeg("NIFTY26DEC24500CE", "CE", 24500.0, "BUY", 180.0, 65, 65),
+                SpreadLeg("NIFTY26DEC24700CE", "CE", 24700.0, "SELL", 80.0, 65, 65),
+            ],
+            net_debit_or_credit=6500.0,
+            max_profit=6500.0,
+            max_loss=6500.0,
+            risk_reward_ratio=1.0,
+            breakeven_points=[24600.0],
+            capital_required=6500.0,
+            sentiment="BULLISH",
+            thesis="Patch A spread margin test",
+        )
+        low_cash = validate_spread_pretrade(
+            spread.legs, underlying_spot=24500.0, available_cash=5000.0, is_expiry_day=True
+        )
+        assert low_cash.passed is False
+        assert low_cash.details["expiry_additional_elm_inr"] == 0.02 * 24500.0 * 65
+
+        monkeypatch.setattr(
+            "engine.multi_leg_executor.preview_order_intent",
+            lambda **kw: MagicMock(order_id=f"ord-{kw['side']}", preview_hash="hash"),
+        )
+        monkeypatch.setattr("engine.multi_leg_executor.confirm_order_intent", lambda o, h: None)
+        res_spread = execute_defined_risk_spread(
+            spread=spread,
+            executor_fn=lambda oid: ol.OrderIntent(
+                order_id=oid,
+                idempotency_key=f"id-{oid}",
+                symbol="NIFTY26DEC24500CE",
+                side="BUY",
+                quantity=65,
+                price=120.0,
+                status="FILLED",
+                broker_order_id=f"BRK-{oid}",
+            ),
+        )
+        assert res_spread.status == "FILLED"
+        assert res_spread.spread_margin is not None
+        assert res_spread.spread_margin["hedge_margin_benefit_inr"] > 0.0
+        assert any(ev["action"] == "MARGIN_EVALUATED" for ev in res_spread.audit_events)
     finally:
         ol.close_orders_db()
         obs.clear_metrics()

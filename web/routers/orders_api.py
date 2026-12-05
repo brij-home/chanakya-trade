@@ -115,6 +115,7 @@ class ReconciliationBaselineRequest(BaseModel):
     """User-declared opening cash for the immutable local execution ledger."""
 
     opening_cash: float = Field(..., ge=0)
+    account_id: Optional[str] = None
 
 
 class WingLockExecuteRequest(BaseModel):
@@ -531,19 +532,19 @@ async def api_reconciliation(broker: Optional[str] = None):
 @router.post("/api/reconciliation/baseline")
 async def api_reconciliation_baseline(req: ReconciliationBaselineRequest):
     """Establish or deliberately reset the local reconciliation baseline."""
-    from brokers.session import get_execution_broker
-    from engine.order_lifecycle import set_ledger_cash_baseline
+    from engine.order_lifecycle import establish_reconciliation_baseline
 
-    broker = get_execution_broker()
-    account_id = getattr(broker, "account_id", None) or getattr(broker, "client_id", None)
-    if not account_id:
-        raise HTTPException(
-            status_code=503, detail="An authenticated execution broker is required."
+    try:
+        res = establish_reconciliation_baseline(
+            req.opening_cash,
+            account_id=req.account_id,
+            actor="USER_API",
         )
-    set_ledger_cash_baseline(str(account_id), req.opening_cash, actor="USER_API")
+    except RuntimeError as exc_rt:
+        raise HTTPException(status_code=503, detail=str(exc_rt)) from exc_rt
     return {
         "status": "ok",
-        "account_id": str(account_id),
+        "account_id": res["account_id"],
         "opening_cash": req.opening_cash,
         "message": "Independent ledger baseline saved. Run reconciliation to compare it with the broker.",
     }

@@ -221,9 +221,9 @@ def evaluate_live_graduation_scorecard(
         )
     )
 
-    # 4. Out-of-Sample Meta-Model Gate (Required to unlock Index Futures; optional for options unless specified)
-    meta_ok = True
-    meta_details: dict[str, Any] = {"evaluated": False}
+    # 4. Out-of-Sample Meta-Model Gate (Required to unlock Index Futures; fail-closed when unevaluated)
+    meta_ok = False
+    meta_details: dict[str, Any] = {"evaluated": False, "reason": "NO_META_ARTIFACT_SUPPLIED"}
     if meta_artifact is not None:
         st = str(getattr(meta_artifact, "status", "UNCALIBRATED")).upper()
         beats = bool(getattr(meta_artifact, "beats_baseline", False))
@@ -242,8 +242,6 @@ def evaluate_live_graduation_scorecard(
                 f"Alpha meta-model not futures-qualified (status={st}, beats_baseline={beats}, folds={folds})"
             )
     elif require_meta_calibration:
-        meta_ok = False
-        meta_details = {"evaluated": False, "reason": "NO_META_ARTIFACT_SUPPLIED"}
         blockers.append("Alpha meta-model artifact missing while calibration required")
 
     checks.append(
@@ -288,25 +286,39 @@ def evaluate_live_graduation_scorecard(
         )
     )
 
-    # 6. RED & Queue-Age Observability
-    obs_ok = True
-    obs_details: dict[str, Any] = {}
+    # 6. RED & Queue-Age Observability (fail-closed on NO_SAMPLES)
+    obs_ok = False
+    obs_details: dict[str, Any] = {"status": "UNAVAILABLE"}
     try:
         from engine.observability import get_registry
 
         obs = get_registry()
         red = obs.get_red_metrics_report(window_seconds=900.0)
+        queues = dict(red.get("queues") or {})
         q_alerts = list(red.get("queue_age_alerts") or [])
-        obs_ok = len(q_alerts) == 0
-        obs_details = {
-            "queue_age_alerts": q_alerts,
-            "red_status": red.get("overall_status"),
-        }
-        if not obs_ok:
-            blockers.append(f"Observability queue-age alert active ({len(q_alerts)} queue(s))")
+        if not queues:
+            obs_ok = False
+            obs_details = {
+                "status": "NO_SAMPLES",
+                "queues_observed": 0,
+                "queue_age_alerts": [],
+                "red_status": red.get("overall_status"),
+            }
+            blockers.append("No observability queue-age samples recorded (status=NO_SAMPLES)")
+        else:
+            obs_ok = len(q_alerts) == 0
+            obs_details = {
+                "status": "OK" if obs_ok else "ALERT",
+                "queues_observed": len(queues),
+                "queue_names": sorted(queues.keys()),
+                "queue_age_alerts": q_alerts,
+                "red_status": red.get("overall_status"),
+            }
+            if not obs_ok:
+                blockers.append(f"Observability queue-age alert active ({len(q_alerts)} queue(s))")
     except Exception as exc:
         obs_ok = False
-        obs_details = {"error": str(exc)}
+        obs_details = {"status": "ERROR", "error": str(exc)}
         blockers.append(f"Observability check failed: {exc}")
 
     checks.append(

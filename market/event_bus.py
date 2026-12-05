@@ -130,6 +130,8 @@ class MarketEventBus:
         self._subscribers: dict[Optional[type], list[Callable[[Any], None]]] = {}
         self._running = False
         self._worker: Optional[threading.Thread] = None
+        self._head_enqueue_mono: Optional[float] = None
+        self._last_telemetry_mono: float = 0.0
 
     def next_seq(self) -> int:
         with self._lock:
@@ -155,21 +157,28 @@ class MarketEventBus:
 
     def publish_nowait(self, event: MarketBusEvent) -> bool:
         """Non-blocking producer enqueue; drops oldest event when full rather than blocking WS."""
+        now_m = time.monotonic()
         with self._lock:
             self._published_count += 1
+            if self._head_enqueue_mono is None:
+                self._head_enqueue_mono = now_m
+        enqueued = False
         try:
             self._queue.put_nowait(event)
-            return True
+            enqueued = True
         except queue.Full:
             try:
                 _ = self._queue.get_nowait()
                 self._queue.put_nowait(event)
                 with self._lock:
                     self._dropped_count += 1
-                return True
+                    self._head_enqueue_mono = now_m
+                enqueued = True
             except Exception as exc:
                 logger.debug(f"[MarketEventBus] Overflow drop failed: {exc}")
-                return False
+                enqueued = False
+        self.emit_queue_telemetry(force=False)
+        return enqueued
 
     def _deliver(self, event: MarketBusEvent) -> None:
         with self._lock:
@@ -189,10 +198,40 @@ class MarketEventBus:
             try:
                 ev = self._queue.get_nowait()
             except queue.Empty:
+                with self._lock:
+                    self._head_enqueue_mono = None
                 break
             self._deliver(ev)
             processed += 1
+        if self._queue.empty():
+            with self._lock:
+                self._head_enqueue_mono = None
+        self.emit_queue_telemetry(force=False)
         return processed
+
+    def emit_queue_telemetry(self, *, force: bool = False) -> Optional[dict[str, Any]]:
+        """Throttled non-blocking queue depth and oldest-age telemetry emission."""
+        now_m = time.monotonic()
+        with self._lock:
+            if not force and (now_m - self._last_telemetry_mono) < 2.0:
+                return None
+            self._last_telemetry_mono = now_m
+            depth = self._queue.qsize()
+            head_ts = self._head_enqueue_mono if depth > 0 else None
+            oldest_age_ms = max(0.0, (now_m - head_ts) * 1000.0) if head_ts is not None else 0.0
+        try:
+            from engine.observability import get_registry
+
+            return get_registry().record_queue_sample(
+                "market_event_bus",
+                depth=depth,
+                oldest_age_ms=oldest_age_ms,
+                capacity=self._maxsize,
+                warn_age_ms=5000.0,
+            )
+        except Exception as exc:
+            logger.debug(f"[MarketEventBus] Queue telemetry sample skipped: {exc}")
+            return None
 
     def start(self) -> None:
         with self._lock:
@@ -221,8 +260,15 @@ class MarketEventBus:
             try:
                 ev = self._queue.get(timeout=0.1)
             except queue.Empty:
+                with self._lock:
+                    self._head_enqueue_mono = None
+                self.emit_queue_telemetry(force=False)
                 continue
             self._deliver(ev)
+            if self._queue.empty():
+                with self._lock:
+                    self._head_enqueue_mono = None
+            self.emit_queue_telemetry(force=False)
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

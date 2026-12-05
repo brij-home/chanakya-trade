@@ -2162,12 +2162,21 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
 
         d = dict(row)
 
-    from engine.observability import set_correlation_context
+    from engine.observability import reset_correlation_context, set_correlation_context
 
-    set_correlation_context(
+    _corr_tokens = set_correlation_context(
         correlation_id=d.get("correlation_id") or order_id,
         symbol=d.get("symbol"),
     )
+    try:
+        return _execute_order_intent_body(order_id, d=d, allow_override=allow_override)
+    finally:
+        reset_correlation_context(_corr_tokens)
+
+
+def _execute_order_intent_body(
+    order_id: str, *, d: dict[str, Any], allow_override: bool = False
+) -> OrderIntent:
 
     from engine.risk_limits import risk_limits, RiskLimitError
 
@@ -2668,6 +2677,19 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                     product=prod,
                 )
                 d["ledger_status"] = "RECORDED"
+                _record_tco_nonfatal(
+                    order_id=order_id,
+                    account_id=paper_account,
+                    symbol=d["symbol"],
+                    exchange=d.get("exchange", "NSE"),
+                    segment=resolved_seg,
+                    side=d["side"],
+                    quantity=qty,
+                    arrival_price=float(d.get("price") or f_price),
+                    fill_price=f_price,
+                    broker=str(d.get("broker") or "PAPER").upper(),
+                    routing_mode=str(d.get("routing_mode") or "PAPER_SIM"),
+                )
             except Exception as e_fill_record:
                 logger.error(f"[order_lifecycle] Paper fill recording error: {e_fill_record}")
                 d["ledger_status"] = "INGESTION_FAILED"
@@ -3893,6 +3915,44 @@ def ratchet_stop_loss_on_milestone(
     return modified
 
 
+def _record_tco_nonfatal(
+    *,
+    order_id: str,
+    account_id: str,
+    symbol: str,
+    exchange: str,
+    segment: str,
+    side: str,
+    quantity: int,
+    arrival_price: float,
+    fill_price: float,
+    broker: str,
+    routing_mode: str,
+) -> None:
+    """Persist post-trade TCO non-fatally so telemetry logging never blocks execution."""
+    try:
+        brk_u = str(broker or "FYERS").upper().strip()
+        if brk_u in ("PAPER", "MOCK"):
+            brk_u = "FYERS"
+        plan = os.environ.get("FYERS_PLAN", "PRIME").upper() if "FYERS" in brk_u else "STANDARD"
+        record_execution_tco(
+            order_id=order_id,
+            account_id=account_id,
+            symbol=symbol,
+            exchange=exchange,
+            segment=segment,
+            side=side,
+            quantity=quantity,
+            arrival_price=arrival_price,
+            fill_price=fill_price,
+            broker=brk_u,
+            broker_plan=plan,
+            routing_mode=routing_mode,
+        )
+    except Exception as exc_tco:
+        logger.debug(f"[order_lifecycle] Non-fatal TCO logging skipped for {order_id}: {exc_tco}")
+
+
 def set_ledger_cash_baseline(account_id: str, opening_cash: float, *, actor: str = "USER") -> None:
     """Explicitly establish a cash baseline for honest broker reconciliation.
 
@@ -3926,6 +3986,50 @@ def set_ledger_cash_baseline(account_id: str, opening_cash: float, *, actor: str
             ),
         )
         conn.commit()
+
+
+def establish_reconciliation_baseline(
+    opening_cash: float,
+    *,
+    account_id: Optional[str] = None,
+    actor: str = "USER_CLI",
+) -> dict[str, Any]:
+    """Resolve active/paper account identity and store explicit opening-cash reconciliation baseline."""
+    resolved_acct = str(account_id or "").strip()
+    if not resolved_acct:
+        try:
+            from brokers.session import get_execution_broker
+
+            brk = get_execution_broker()
+            resolved_acct = str(
+                getattr(brk, "account_id", None) or getattr(brk, "client_id", None) or ""
+            ).strip()
+        except Exception as exc_brk:
+            logger.debug(
+                "[order_lifecycle] Execution broker account lookup skipped for baseline: %s",
+                exc_brk,
+            )
+    if not resolved_acct:
+        try:
+            from engine.modes import get_trading_mode
+
+            if get_trading_mode().is_execute:
+                raise RuntimeError(
+                    "Authenticated broker account_id is required to set LIVE reconciliation baseline."
+                )
+        except RuntimeError:
+            raise
+        except Exception as exc_mode:
+            logger.debug("[order_lifecycle] Trading mode check skipped for baseline: %s", exc_mode)
+        resolved_acct = "SIMULATED_PAPER_ACCOUNT"
+
+    set_ledger_cash_baseline(resolved_acct, float(opening_cash), actor=actor)
+    return {
+        "status": "ok",
+        "account_id": resolved_acct,
+        "opening_cash": float(opening_cash),
+        "actor": actor,
+    }
 
 
 def record_execution_fill(
@@ -4391,6 +4495,20 @@ def ingest_broker_executions(
                 product=prod,
             )
             recorded_fills.append(res_fill)
+            if not res_fill.get("is_idempotent_retry"):
+                _record_tco_nonfatal(
+                    order_id=order_id,
+                    account_id=clean_account,
+                    symbol=d["symbol"],
+                    exchange=d.get("exchange", "NSE"),
+                    segment=resolved_seg,
+                    side=d["side"],
+                    quantity=f_qty,
+                    arrival_price=float(d.get("price") or f_price),
+                    fill_price=f_price,
+                    broker=provider,
+                    routing_mode=str(d.get("routing_mode") or "DIRECT_LIMIT"),
+                )
 
         with _get_orders_db() as conn:
             conn.execute(

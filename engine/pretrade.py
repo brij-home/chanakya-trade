@@ -1845,3 +1845,124 @@ def validate_pretrade(
         warnings=all_warnings,
         gate_results=gate_results,
     )
+
+
+def validate_spread_pretrade(
+    legs: list[Any],
+    *,
+    underlying_spot: float,
+    available_cash: Optional[float] = None,
+    is_expiry_day: Optional[bool] = None,
+    is_calendar_spread: bool = False,
+    buffer_pct: float = 0.05,
+) -> GateResult:
+    """
+    Evaluate multi-leg F&O spread margin with defined-risk hedge relief and SEBI 2% Expiry ELM.
+
+    Accepts `OptionSpreadLeg` or any duck-typed leg object (`symbol`, `side`, `option_type`,
+    `strike`, `quantity`, `price`/`premium`/`limit_price`, optional `expiry`).
+    """
+    from config.constants import IST_ZONE
+    from engine.margin_engine import OptionSpreadLeg, calculate_spread_margin
+
+    spot = float(underlying_spot or 0.0)
+    if spot <= 0 or not legs:
+        return GateResult(
+            gate="spread_margin",
+            passed=False,
+            reason="Multi-leg spread pretrade requires non-empty legs and positive underlying_spot.",
+        )
+
+    norm_legs: list[OptionSpreadLeg] = []
+    for lg in legs:
+        if isinstance(lg, OptionSpreadLeg):
+            norm_legs.append(lg)
+            continue
+        px = getattr(lg, "price", None)
+        if px is None:
+            px = getattr(lg, "limit_price", None)
+        if px is None:
+            px = getattr(lg, "premium", 0.0)
+        norm_legs.append(
+            OptionSpreadLeg(
+                symbol=str(getattr(lg, "symbol", "")),
+                side=str(getattr(lg, "side", "BUY")).upper(),  # type: ignore[arg-type]
+                option_type=str(getattr(lg, "option_type", "CE")).upper(),
+                strike=float(getattr(lg, "strike", 0.0) or 0.0),
+                quantity=int(getattr(lg, "quantity", 0) or 0),
+                price=float(px or 0.0),
+                expiry=str(getattr(lg, "expiry", "") or ""),
+            )
+        )
+
+    eff_exp = is_expiry_day
+    if eff_exp is None:
+        today_ist = datetime.now(IST_ZONE).date()
+        eff_exp = False
+        try:
+            from market.rule_schedule import is_expiry_weekday
+
+            for nl in norm_legs:
+                if nl.expiry:
+                    try:
+                        if datetime.fromisoformat(nl.expiry[:10]).date() == today_ist:
+                            eff_exp = True
+                            break
+                    except ValueError as exc_dt:
+                        logger.debug(
+                            "[pretrade] Skipping malformed spread leg expiry %r: %s",
+                            nl.expiry,
+                            exc_dt,
+                        )
+            if not eff_exp and all(not nl.expiry for nl in norm_legs):
+                exch_hint = (
+                    "BFO"
+                    if norm_legs[0].symbol.upper().startswith(("SENSEX", "BANKEX", "BFO:"))
+                    else "NSE"
+                )
+                eff_exp = bool(is_expiry_weekday(today_ist, exch_hint))
+        except Exception as exc_exp:
+            logger.debug("[pretrade] Spread expiry-day detection fallback: %s", exc_exp)
+            eff_exp = False
+
+    spread_req = calculate_spread_margin(
+        norm_legs,
+        underlying_spot=spot,
+        is_expiry_day=bool(eff_exp),
+        is_calendar_spread=bool(is_calendar_spread),
+    )
+
+    details: dict[str, Any] = {
+        "underlying": spread_req.underlying,
+        "underlying_spot": spread_req.underlying_spot,
+        "unhedged_margin_inr": spread_req.unhedged_margin_inr,
+        "hedged_margin_inr": spread_req.hedged_margin_inr,
+        "hedge_margin_benefit_inr": spread_req.hedge_margin_benefit_inr,
+        "expiry_additional_elm_inr": spread_req.expiry_additional_elm_inr,
+        "net_premium_flow_inr": spread_req.net_premium_flow_inr,
+        "max_defined_loss_inr": spread_req.max_defined_loss_inr,
+        "capital_efficiency_ratio": spread_req.capital_efficiency_ratio,
+        "is_defined_risk": spread_req.is_defined_risk,
+        "is_expiry_day": spread_req.is_expiry_day,
+        "is_calendar_spread_trap": spread_req.is_calendar_spread_trap,
+        "warnings": list(spread_req.warnings),
+    }
+
+    if available_cash is not None:
+        cash_val = float(available_cash)
+        req_with_buf = round(spread_req.hedged_margin_inr * (1.0 + max(0.0, float(buffer_pct))), 2)
+        details["available_cash_inr"] = round(cash_val, 2)
+        details["required_with_buffer_inr"] = req_with_buf
+        if cash_val < req_with_buf:
+            reason = (
+                f"SPREAD MARGIN SHORTFALL: Required ₹{req_with_buf:,.2f} (hedged ₹{spread_req.hedged_margin_inr:,.2f}"
+                + (
+                    f", incl. 2% Expiry ELM ₹{spread_req.expiry_additional_elm_inr:,.2f}"
+                    if spread_req.expiry_additional_elm_inr > 0
+                    else ""
+                )
+                + f") exceeds available cash ₹{cash_val:,.2f}."
+            )
+            return GateResult(gate="spread_margin", passed=False, reason=reason, details=details)
+
+    return GateResult(gate="spread_margin", passed=True, details=details)

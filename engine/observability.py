@@ -47,12 +47,33 @@ _CORRELATION_SYMBOL_VAR: contextvars.ContextVar[Optional[str]] = contextvars.Con
 
 def set_correlation_context(
     correlation_id: Optional[str] = None, symbol: Optional[str] = None
+) -> tuple[
+    Optional[contextvars.Token[Optional[str]]],
+    Optional[contextvars.Token[Optional[str]]],
+]:
+    """Set the correlation context and return reset tokens for try/finally cleanup."""
+    tok_cid = _CORRELATION_ID_VAR.set(correlation_id) if correlation_id is not None else None
+    tok_sym = _CORRELATION_SYMBOL_VAR.set(symbol) if symbol is not None else None
+    return (tok_cid, tok_sym)
+
+
+def reset_correlation_context(
+    tokens: Optional[
+        tuple[
+            Optional[contextvars.Token[Optional[str]]],
+            Optional[contextvars.Token[Optional[str]]],
+        ]
+    ] = None,
 ) -> None:
-    """Set the correlation context for the current async task / thread."""
-    if correlation_id is not None:
-        _CORRELATION_ID_VAR.set(correlation_id)
-    if symbol is not None:
-        _CORRELATION_SYMBOL_VAR.set(symbol)
+    """Restore previous correlation context from tokens (or clear if tokens is None)."""
+    if tokens is None:
+        clear_correlation_context()
+        return
+    tok_cid, tok_sym = tokens
+    if tok_cid is not None:
+        _CORRELATION_ID_VAR.reset(tok_cid)
+    if tok_sym is not None:
+        _CORRELATION_SYMBOL_VAR.reset(tok_sym)
 
 
 def get_current_correlation_id() -> Optional[str]:

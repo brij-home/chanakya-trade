@@ -328,6 +328,9 @@ class WebSocketManager:
         self._last_packet_at: float = 0.0
         self._watchdog_thread: Optional[threading.Thread] = None
         self._last_day_volume: dict[str, int] = {}
+        self._dispatch_head_ts: Optional[float] = None
+        self._depth_head_ts: Optional[float] = None
+        self._last_queue_telemetry_ts: float = 0.0
 
     @staticmethod
     def _get_data_socket_cap() -> int:
@@ -404,11 +407,16 @@ class WebSocketManager:
             try:
                 item = self._depth_queue.get(timeout=0.2)
             except queue.Empty:
+                self._depth_head_ts = None
+                self.emit_queue_telemetry(force=False)
                 continue
             if item is None:
                 break
             clean_sym, b_raw, a_raw, tick = item
             self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
+            if self._depth_queue.empty():
+                self._depth_head_ts = None
+            self.emit_queue_telemetry(force=False)
 
     def _check_connection_health(self) -> bool:
         """Evaluates connection health. Returns False and initiates reconnect if connection is a zombie."""
@@ -464,9 +472,14 @@ class WebSocketManager:
             try:
                 tick = self._dispatch_queue.get(timeout=0.2)
             except queue.Empty:
+                self._dispatch_head_ts = None
+                self.emit_queue_telemetry(force=False)
                 continue
             if tick is None:
                 break
+            if self._dispatch_queue.empty():
+                self._dispatch_head_ts = None
+            self.emit_queue_telemetry(force=False)
             # Ingest into MarketMatrix for ultra-low latency RAM stats and live candle weaving
             try:
                 from engine.market_matrix import get_market_matrix
@@ -1661,15 +1674,19 @@ class WebSocketManager:
 
                 if self._depth_thread is not None and self._depth_thread.is_alive():
                     try:
+                        if self._depth_head_ts is None:
+                            self._depth_head_ts = time.monotonic()
                         self._depth_queue.put_nowait((clean_sym, b_raw, a_raw, tick))
                     except queue.Full:
                         try:
                             _ = self._depth_queue.get_nowait()
+                            self._depth_head_ts = time.monotonic()
                             self._depth_queue.put_nowait((clean_sym, b_raw, a_raw, tick))
                         except Exception as exc:
                             logger.debug(
                                 "[market.websocket] Depth queue drop/re-enqueue skipped: %s", exc
                             )
+                    self.emit_queue_telemetry(force=False)
                 else:
                     self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
 
@@ -1750,18 +1767,61 @@ class WebSocketManager:
 
                 # Fire callbacks asynchronously via bounded queue to decouple WS thread
                 try:
+                    if self._dispatch_head_ts is None:
+                        self._dispatch_head_ts = time.monotonic()
                     self._dispatch_queue.put_nowait(tick)
                 except queue.Full:
                     try:
                         _ = self._dispatch_queue.get_nowait()
+                        self._dispatch_head_ts = time.monotonic()
                         self._dispatch_queue.put_nowait(tick)
                     except Exception as e_suppressed:
                         logger.debug(
                             f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
                         )
+                self.emit_queue_telemetry(force=False)
 
         except Exception as e:
             logger.debug(f"Tick parse error: {e}")
+
+    def emit_queue_telemetry(self, *, force: bool = False) -> None:
+        """Emit throttled queue depth and age metrics for WS dispatch & depth queues."""
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_queue_telemetry_ts) < 2.0:
+            return
+        self._last_queue_telemetry_ts = now_m
+        try:
+            from engine.observability import get_registry
+
+            reg = get_registry()
+            d_depth = self._dispatch_queue.qsize()
+            d_age = (
+                max(0.0, (now_m - self._dispatch_head_ts) * 1000.0)
+                if d_depth > 0 and self._dispatch_head_ts is not None
+                else 0.0
+            )
+            reg.record_queue_sample(
+                "ws_dispatch_queue",
+                depth=d_depth,
+                oldest_age_ms=d_age,
+                capacity=32768,
+                warn_age_ms=5000.0,
+            )
+            dp_depth = self._depth_queue.qsize()
+            dp_age = (
+                max(0.0, (now_m - self._depth_head_ts) * 1000.0)
+                if dp_depth > 0 and self._depth_head_ts is not None
+                else 0.0
+            )
+            reg.record_queue_sample(
+                "ws_depth_queue",
+                depth=dp_depth,
+                oldest_age_ms=dp_age,
+                capacity=16384,
+                warn_age_ms=5000.0,
+            )
+        except Exception as exc:
+            logger.debug(f"[market.websocket] Queue telemetry emission skipped: {exc}")
 
 
 # ── Singleton ────────────────────────────────────────────────

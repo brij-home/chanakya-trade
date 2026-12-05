@@ -13,11 +13,29 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 import pandas as pd
+import pytest
 
 from engine.detectors.index_call_setup import detect_index_call_setup
 from engine.detectors.index_put_setup import detect_index_put_setup
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_cross_index_caches(monkeypatch):
+    """Prevent shared MarketMatrix/screener caches from prior xdist tests leaking confidence deltas."""
+    monkeypatch.setattr(
+        "engine.detectors.index_directional_core.check_cross_index_divergence_guard",
+        lambda **kwargs: {"status": "UNAVAILABLE", "divergent": False, "conf_delta": 0},
+    )
+    monkeypatch.setattr(
+        "engine.detectors.index_directional_core.get_cached_screener_alignment",
+        lambda **kwargs: {
+            "provenance": "UNAVAILABLE",
+            "conf_delta": 0,
+            "hot_contract_match": False,
+        },
+    )
 
 
 class MockContract:

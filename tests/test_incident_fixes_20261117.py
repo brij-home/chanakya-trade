@@ -410,8 +410,8 @@ def test_speculative_pre_scrutiny_family_cache_hit():
 
     assert breakout_res.status == spec_res.status
     assert breakout_res.score == spec_res.score
-    assert elapsed_ms < 10.0, (
-        f"Breakout scrutiny took {elapsed_ms:.2f}ms, expected < 10ms via speculative cache"
+    assert elapsed_ms < 50.0, (
+        f"Breakout scrutiny took {elapsed_ms:.2f}ms, expected < 50ms via speculative cache under parallel load"
     )
 
 

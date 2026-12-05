@@ -91,6 +91,7 @@ class SpreadExecutionResult:
     unwind_performed: bool = False
     rejection_reason: str = ""
     audit_events: list[dict[str, Any]] = field(default_factory=list)
+    spread_margin: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +105,7 @@ class SpreadExecutionResult:
             "total_duration_ms": round(self.total_duration_ms, 2),
             "unwind_performed": self.unwind_performed,
             "rejection_reason": self.rejection_reason,
+            "spread_margin": self.spread_margin,
             "legs": [
                 {
                     "leg_index": l.leg_index,
@@ -203,6 +205,47 @@ def execute_defined_risk_spread(
         "INITIATED",
         {"spread_id": spread_id, "strategy": spread.strategy_name, "legs_count": len(child_legs)},
     )
+
+    # Evaluate defined-risk multi-leg margin & SEBI 2% Expiry ELM before placing hedges
+    if float(getattr(spread, "spot_price", 0.0) or 0.0) > 0 and child_legs:
+        try:
+            from engine.pretrade import validate_spread_pretrade
+
+            avail_cash: Optional[float] = None
+            if executor_fn is None:
+                try:
+                    from brokers.session import get_execution_broker
+
+                    brk = get_execution_broker()
+                    if brk and hasattr(brk, "get_funds") and not getattr(brk, "_is_mock", False):
+                        funds = brk.get_funds()
+                        raw_c = (
+                            funds.get("available_cash", funds.get("net"))
+                            if isinstance(funds, dict)
+                            else getattr(funds, "available_cash", None)
+                        )
+                        if raw_c is not None and float(raw_c) >= 0:
+                            avail_cash = float(raw_c)
+                except Exception as exc_f:
+                    logger.debug(
+                        "[multi_leg_executor] Funds check skipped before spread: %s", exc_f
+                    )
+
+            spread_gate = validate_spread_pretrade(
+                child_legs,
+                underlying_spot=float(spread.spot_price),
+                available_cash=avail_cash,
+            )
+            result.spread_margin = spread_gate.details
+            _log_event("MARGIN_EVALUATED", spread_gate.details or {})
+            if not spread_gate.passed:
+                result.status = "REJECTED"
+                result.rejection_reason = spread_gate.reason or "Spread margin solvency failed"
+                result.execution_end_time = datetime.now(timezone.utc).isoformat()
+                result.total_duration_ms = (time.monotonic() - start_t) * 1000.0
+                return result
+        except Exception as exc_mg:
+            logger.debug("[multi_leg_executor] Spread margin evaluation skipped: %s", exc_mg)
 
     def _legs_snapshot() -> list[dict[str, Any]]:
         return [

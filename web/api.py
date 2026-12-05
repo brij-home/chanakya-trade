@@ -524,6 +524,18 @@ async def lifespan(app: FastAPI):
     except Exception as e_bs:
         logger.warning(f"[lifespan] Failed starting indicator bootstrap: {e_bs}")
 
+    # Start MarketEventBus drainer & seed initial queue-age telemetry samples so RED health reports live queue status at boot
+    try:
+        from market.event_bus import get_market_event_bus
+        from market.websocket import ws_manager
+
+        _mbus = get_market_event_bus()
+        _mbus.start()
+        _mbus.emit_queue_telemetry(force=True)
+        ws_manager.emit_queue_telemetry(force=True)
+    except Exception as e_qt:
+        logger.debug(f"[lifespan] Initial queue telemetry emission skipped: {e_qt}")
+
     yield
     if not broker_restore_task.done():
         broker_restore_task.cancel()
@@ -531,6 +543,12 @@ async def lifespan(app: FastAPI):
     maintenance_task.cancel()
     staleness_task.cancel()
     broker_health_task.cancel()
+    try:
+        from market.event_bus import get_market_event_bus
+
+        get_market_event_bus().stop()
+    except Exception as e_suppressed:
+        logger.debug(f"[web.api] MarketEventBus stop skipped: {e_suppressed}")
     try:
         from engine.recovery_worker import stop_recovery_worker
 
