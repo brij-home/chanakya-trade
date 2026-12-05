@@ -30,22 +30,50 @@ logger = logging.getLogger("engine.smart_order_router")
 RoutingMode = Literal["DIRECT_LIMIT", "PASSIVE_PEG", "ICEBERG", "TWAP", "VWAP_POV"]
 UrgencyLevel = Literal["PASSIVE", "NORMAL", "AGGRESSIVE"]
 
-# Canonical Indian Intraday Volume Profile (30-min bins, 09:15 to 15:30 IST)
-# Normalized percentage of average daily equity and F&O turnover
+# Canonical Indian Intraday Volume Profile (continuous + post-Dec 7 2026 F&O tail)
+# Normalized percentage of average daily turnover
 INDIAN_INTRADAY_VOLUME_PROFILE: list[tuple[str, str, float]] = [
-    ("09:15", "09:45", 0.160),  # Opening price discovery & morning gap unwinding
-    ("09:45", "10:15", 0.120),  # Trend expansion follow-through
-    ("10:15", "10:45", 0.085),  # Morning peak moderation
-    ("10:45", "11:15", 0.065),  # Pre-midday slow down
-    ("11:15", "11:45", 0.050),  # Midday liquidity valley
-    ("11:45", "12:15", 0.045),  # Lunchtime consolidation
+    ("09:15", "09:45", 0.150),  # Opening price discovery & morning gap unwinding
+    ("09:45", "10:15", 0.115),  # Trend expansion follow-through
+    ("10:15", "10:45", 0.080),  # Morning peak moderation
+    ("10:45", "11:15", 0.060),  # Pre-midday slow down
+    ("11:15", "11:45", 0.045),  # Midday liquidity valley
+    ("11:45", "12:15", 0.040),  # Lunchtime consolidation
     ("12:15", "12:45", 0.045),  # European open positioning begins
     ("12:45", "13:15", 0.055),  # Early European cross-arbitrage
-    ("13:15", "13:45", 0.070),  # US pre-market & afternoon momentum ignition
+    ("13:15", "13:45", 0.065),  # US pre-market & afternoon momentum ignition
     ("13:45", "14:15", 0.085),  # Expiry unwinding & afternoon trend wave
-    ("14:15", "14:45", 0.105),  # Intraday square-off initiation
-    ("14:45", "15:30", 0.115),  # Final settlement, MOC institutional index rebalance
+    ("14:15", "14:45", 0.100),  # Intraday square-off initiation
+    ("14:45", "15:30", 0.115),  # Closing settlement VWAP window
+    ("15:30", "15:45", 0.045),  # Post-Dec 7 2026 F&O extended tail (non-expiring)
 ]
+
+
+def get_intraday_volume_profile(
+    ref_date: Optional[Any] = None,
+    *,
+    is_derivative: bool = True,
+    expiring_index: bool = False,
+) -> list[tuple[str, str, float]]:
+    """Return session-aware volume bins terminating at effective rule_schedule close."""
+    from datetime import date as dt_date, time as dtime
+    from config.constants import IST
+    from datetime import datetime
+    from market.rule_schedule import cash_continuous_close, derivative_close
+
+    d = ref_date if isinstance(ref_date, dt_date) else datetime.now(IST).date()
+    close_t = (
+        derivative_close(d, expiring_index=expiring_index)
+        if is_derivative
+        else cash_continuous_close(d, cas_eligible=False)
+    )
+    bins = [
+        b
+        for b in INDIAN_INTRADAY_VOLUME_PROFILE
+        if not (b[0] == "15:30" and close_t <= dtime(15, 30))
+    ]
+    total_w = sum(w for _, _, w in bins) or 1.0
+    return [(s, e, round(w / total_w, 6)) for s, e, w in bins]
 
 
 @dataclass
@@ -165,14 +193,47 @@ def slice_quantity_by_freeze_limit(
 def resolve_tick_size(price: float, symbol: str = "") -> float:
     """
     Returns standard exchange tick size for Indian markets.
-    NSE Equity/F&O: 0.05 paise (for price >= 250) or 0.01 / 0.05.
-    MCX Gold/Crude: 1.00 / 0.05.
+    Prefers canonical instrument-master tick size, preserving ₹0.05 for index
+    derivatives and resolving ₹0.01 (<₹250) / ₹0.05 (>=₹250) for equities/stock options.
     """
-    clean_sym = symbol.upper()
-    if "MCX" in clean_sym or clean_sym in ("CRUDEOIL", "GOLD"):
-        return 1.00
+    clean_sym = symbol.upper().strip()
+    if clean_sym:
+        try:
+            from market.symbol_master import get_tick_size
+
+            master_tick = float(get_tick_size(clean_sym, fallback=0.0) or 0.0)
+            if master_tick > 0:
+                return master_tick
+        except Exception as exc_tk:
+            logger.debug(
+                "[smart_order_router] symbol_master tick lookup skipped for %s: %s",
+                clean_sym,
+                exc_tk,
+            )
+        if "MCX" in clean_sym or clean_sym in (
+            "CRUDEOIL",
+            "GOLD",
+            "SILVER",
+            "COPPER",
+            "NATURALGAS",
+        ):
+            return 1.00
+        try:
+            from market.rule_schedule import effective_option_tick_size
+
+            opt_tick = effective_option_tick_size(clean_sym, underlying_price=price)
+            if opt_tick is not None and opt_tick > 0:
+                return float(opt_tick)
+        except Exception as exc_opt_tk:
+            logger.debug(
+                "[smart_order_router] effective_option_tick_size lookup skipped for %s: %s",
+                clean_sym,
+                exc_opt_tk,
+            )
     if price >= 250.0:
         return 0.05
+    if price > 0:
+        return 0.01
     return 0.05
 
 

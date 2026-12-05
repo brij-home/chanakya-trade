@@ -309,3 +309,15 @@ def effective_option_tick_size(
     if underlying_price is None or float(underlying_price) <= 0:
         return None
     return 0.01 if float(underlying_price) < 250.0 else 0.05
+
+
+def mcx_close(d: Optional[date] = None) -> time:
+    """Return authoritative MCX evening session close in IST (23:30 IST)."""
+    _ = d
+    return time(23, 30)
+
+
+def cds_close(d: Optional[date] = None) -> time:
+    """Return authoritative NSE/BSE currency derivatives close in IST (17:00 IST)."""
+    _ = d
+    return time(17, 0)

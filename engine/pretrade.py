@@ -189,14 +189,13 @@ def _gate_kill_switch(
         )
 
 
-def _gate_market_session(segment: str, symbol: Optional[str] = None) -> GateResult:
+def _gate_market_session(
+    segment: str,
+    symbol: Optional[str] = None,
+    ref_dt: Optional[datetime] = None,
+) -> GateResult:
     """
-    Gate 2: Verify the market is open for this segment.
-
-    Segments:
-    - EQ/FUT/OPT (NSE/BSE): 09:15–15:30 IST Mon–Fri
-    - MCX Commodity: 09:00–23:30 IST (23:55 for some metals) Mon–Fri
-    - CDS Currency: 09:00–17:00 IST Mon–Fri
+    Gate 2: Verify the market is open for this segment using effective-dated rule_schedule.
     """
     try:
         from datetime import time as dtime
@@ -204,7 +203,12 @@ def _gate_market_session(segment: str, symbol: Optional[str] = None) -> GateResu
         import zoneinfo
 
         ist = zoneinfo.ZoneInfo("Asia/Kolkata")
-        now_ist = datetime.now(tz=ist)
+        if ref_dt is not None:
+            now_ist = (
+                ref_dt.replace(tzinfo=ist) if ref_dt.tzinfo is None else ref_dt.astimezone(ist)
+            )
+        else:
+            now_ist = datetime.now(tz=ist)
         weekday = now_ist.weekday()  # 0=Mon, 6=Sun
         now_time = now_ist.time()
 
@@ -272,11 +276,15 @@ def _gate_market_session(segment: str, symbol: Optional[str] = None) -> GateResu
                     now_ist.date(), cas_eligible=bool(symbol and is_derivative_eligible(symbol))
                 )
         elif seg == "MCX":
+            from market.rule_schedule import mcx_close
+
             open_t = dtime(9, 0)
-            close_t = dtime(23, 30)
+            close_t = mcx_close(now_ist.date())
         elif seg == "CDS":
+            from market.rule_schedule import cds_close
+
             open_t = dtime(9, 0)
-            close_t = dtime(17, 0)
+            close_t = cds_close(now_ist.date())
         else:
             # Unknown segment — pass with warning
             return GateResult(
@@ -1355,13 +1363,17 @@ def _gate_sebi_physical_settlement(
     dte: Optional[int] = None,
     underlying_spot: Optional[float] = None,
     exchange: str = "NSE",
+    side: str = "BUY",
+    held_quantity: Optional[int] = None,
+    ref_dt: Optional[datetime] = None,
 ) -> tuple[GateResult, list[str]]:
     """
     Gate 12: SEBI Compulsory Physical Settlement Risk Sentinel.
 
-    Evaluates whether single-stock derivative contracts are entering their
-    mandatory physical delivery expiry window (DTE <= 4 or E-4 trading-session window).
-    Enforces SEBI margin escalation and flags physical settlement delivery exposure.
+    Evaluates single-stock derivative contracts entering mandatory physical delivery
+    expiry window (DTE <= 4 or E-4 trading-session window).
+    Blocks non-unwinding ITM / near-ATM (<= 3% moneyness) stock options in T-4 window
+    and enforces SEBI full delivery-value capital checks.
     """
     warnings: list[str] = []
     clean = symbol.split(":")[-1].upper() if ":" in symbol else symbol.upper()
@@ -1381,7 +1393,11 @@ def _gate_sebi_physical_settlement(
         # Auto-resolve DTE & E-4 trading-session window from contract expiry
         resolved_dte = dte
         in_e4_window = False
-        cur_dt = datetime.now(IST).date()
+        cur_dt = (
+            (ref_dt.astimezone(IST).date() if ref_dt.tzinfo else ref_dt.date())
+            if ref_dt is not None
+            else datetime.now(IST).date()
+        )
         parsed = parse_option_symbol(clean)
         if parsed and parsed.get("expiry"):
             exp_dt = datetime.strptime(parsed["expiry"], "%Y-%m-%d").date()
@@ -1406,6 +1422,51 @@ def _gate_sebi_physical_settlement(
                     ref_px = None
             if ref_px is None and not is_opt_contract:
                 ref_px = price if (price and price > 0) else (ltp or 0.0)
+
+            # Determine whether order strictly reduces existing exposure (unwinding exit)
+            side_up = (side or "BUY").upper()
+            is_unwinding = held_quantity is not None and (
+                (held_quantity > 0 and side_up == "SELL" and quantity <= held_quantity)
+                or (held_quantity < 0 and side_up == "BUY" and quantity <= abs(held_quantity))
+            )
+
+            # Enforce ITM / near-ATM physical delivery block for stock options in T-4 window
+            if is_opt_contract and parsed and parsed.get("strike") and ref_px and ref_px > 0:
+                strike_px = float(parsed["strike"])
+                opt_t = str(
+                    parsed.get("option_type") or ("CE" if clean.endswith("CE") else "PE")
+                ).upper()
+                is_itm = (opt_t == "CE" and ref_px >= strike_px) or (
+                    opt_t == "PE" and ref_px <= strike_px
+                )
+                is_near_atm = (abs(ref_px - strike_px) / ref_px) <= 0.03
+                if is_itm or is_near_atm:
+                    if not is_unwinding:
+                        return (
+                            GateResult(
+                                gate="sebi_physical_settlement",
+                                passed=False,
+                                reason=(
+                                    f"SEBI Physical Settlement Block: ITM/near-ATM stock option {symbol} "
+                                    f"inside T-4 expiry week (spot ₹{ref_px:,.2f}, strike ₹{strike_px:,.2f}, "
+                                    f"DTE={effective_dte}). Close or roll to next expiry."
+                                ),
+                                details={
+                                    "symbol": symbol,
+                                    "dte": effective_dte,
+                                    "spot": ref_px,
+                                    "strike": strike_px,
+                                    "is_itm": is_itm,
+                                    "is_near_atm": is_near_atm,
+                                },
+                            ),
+                            warnings,
+                        )
+                    warnings.append(
+                        f"Unwinding ITM/near-ATM stock option {symbol} inside T-4 physical settlement window (DTE={effective_dte})."
+                    )
+                    return GateResult(gate="sebi_physical_settlement", passed=True), warnings
+
             risk_check = check_sebi_physical_settlement_risk(
                 symbol=clean,
                 dte=effective_dte,
@@ -1415,6 +1476,11 @@ def _gate_sebi_physical_settlement(
                 in_e4_window=in_e4_window,
             )
             if risk_check.get("blocked"):
+                if is_unwinding:
+                    warnings.append(
+                        f"Unwinding stock option {symbol} inside T-4 expiry week (DTE={effective_dte})."
+                    )
+                    return GateResult(gate="sebi_physical_settlement", passed=True), warnings
                 return (
                     GateResult(
                         gate="sebi_physical_settlement",
@@ -1539,13 +1605,18 @@ def validate_pretrade(
     all_warnings: list[str] = []
     gate_results: dict[str, GateResult] = {}
 
+    now_ref = (
+        (ref_dt.replace(tzinfo=IST) if ref_dt.tzinfo is None else ref_dt.astimezone(IST))
+        if ref_dt is not None
+        else datetime.now(IST)
+    )
     if not is_expiry_day:
         try:
             from market.options import parse_option_symbol
 
             parsed = parse_option_symbol(symbol)
             if parsed and parsed.get("expiry"):
-                today_str = datetime.now(IST).strftime("%Y-%m-%d")
+                today_str = now_ref.strftime("%Y-%m-%d")
                 if parsed["expiry"] == today_str:
                     is_expiry_day = True
         except Exception as _e_exp:
@@ -1558,7 +1629,7 @@ def validate_pretrade(
             parsed = parse_option_symbol(symbol)
             if parsed and parsed.get("expiry"):
                 exp_dt = datetime.strptime(parsed["expiry"], "%Y-%m-%d").date()
-                cur_dt = datetime.now(IST).date()
+                cur_dt = now_ref.date()
                 dte = (exp_dt - cur_dt).days
         except Exception as _e_dte:
             logger.debug(f"[pretrade] DTE auto-resolution note: {_e_dte}")
@@ -1596,7 +1667,7 @@ def validate_pretrade(
 
     # Gate 2: Market session
     if not skip_session_check:
-        session_gate = _gate_market_session(segment, symbol=symbol)
+        session_gate = _gate_market_session(segment, symbol=symbol, ref_dt=ref_dt)
         gate_results["market_session"] = session_gate
         if session_gate.blocked:
             blocking.append(session_gate.reason or "Market closed")
@@ -1748,6 +1819,9 @@ def validate_pretrade(
         dte=dte,
         underlying_spot=underlying_spot,
         exchange=exchange,
+        side=side,
+        held_quantity=held_quantity,
+        ref_dt=ref_dt,
     )
     gate_results["sebi_physical_settlement"] = phys_gate
     all_warnings.extend(phys_warnings)

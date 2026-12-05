@@ -72,7 +72,9 @@ class ChildLegExecution:
     broker_order_id: Optional[str] = None
     status: OrderStatus = "DRAFT"
     fill_price: float = 0.0
+    filled_quantity: int = 0
     error_message: str = ""
+    short_closed: bool = False
 
 
 @dataclass
@@ -128,6 +130,10 @@ def execute_defined_risk_spread(
     max_legging_timeout_ms: float = 1500.0,
     executor_fn: Optional[Callable[[str], OrderIntent]] = None,
     unwind_fn: Optional[Callable[[str, int, str], bool]] = None,
+    cancel_fn: Optional[Callable[[ChildLegExecution], str]] = None,
+    poll_fn: Optional[Callable[[ChildLegExecution], str]] = None,
+    alert_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    disarm_fn: Optional[Callable[[str], None]] = None,
 ) -> SpreadExecutionResult:
     """
     Atomically execute a defined-risk options spread with hedge-first sequencing
@@ -280,8 +286,30 @@ def execute_defined_risk_spread(
             leg.fill_price = (
                 getattr(exec_res, "fill_price", None) or exec_res.price or leg.limit_price
             )
+            leg.filled_quantity = (
+                int(getattr(exec_res, "filled_quantity", 0) or leg.quantity)
+                if exec_res.status in ("FILLED", "FILLED_PAPER")
+                else int(getattr(exec_res, "filled_quantity", 0) or 0)
+            )
 
-            if exec_res.status not in ("FILLED", "FILLED_PAPER"):
+            if exec_res.status in ("OPEN", "SUBMITTED", "PARTIALLY_FILLED"):
+                # Attempt clean cancellation of resting hedge before aborting Phase 1.
+                if cancel_fn is not None or _is_oms_order_present(leg.order_id):
+                    term = _cancel_open_leg(leg, cancel_fn=cancel_fn, poll_fn=poll_fn)
+                    if term == "UNKNOWN_FREEZE":
+                        leg.status = "UNKNOWN_FREEZE"
+                        raise RuntimeError(
+                            f"Hedge leg {leg.symbol} remained OPEN/UNKNOWN after cancel attempt."
+                        )
+                    if term not in ("FILLED", "FILLED_PAPER"):
+                        raise RuntimeError(
+                            f"Hedge leg {leg.symbol} status is {exec_res.status} (must be FILLED before proceeding with short legs)."
+                        )
+                else:
+                    raise RuntimeError(
+                        f"Hedge leg {leg.symbol} status is {exec_res.status} (must be FILLED before proceeding with short legs)."
+                    )
+            elif exec_res.status not in ("FILLED", "FILLED_PAPER"):
                 raise RuntimeError(
                     f"Hedge leg {leg.symbol} status is {exec_res.status} (must be FILLED before proceeding with short legs)."
                 )
@@ -292,25 +320,44 @@ def execute_defined_risk_spread(
             logger.error(
                 f"[multi_leg_executor] Hedge leg submission failed for {leg.symbol}: {e_hedge}"
             )
-            leg.status = "REJECTED"
+            if leg.status in ("DRAFT", "SUBMITTING"):
+                leg.status = "REJECTED"
             leg.error_message = str(e_hedge)
-            result.status = "REJECTED"
+            prior_filled_buys = [
+                bl for bl in buy_legs if bl.status in ("FILLED", "FILLED_PAPER") and bl.order_id
+            ]
+            if leg.status == "UNKNOWN_FREEZE":
+                result.status = "UNKNOWN_FREEZE"
+            elif prior_filled_buys:
+                # Multi-BUY hedge structure (e.g. Iron Condor): liquidate earlier filled BUY legs safely.
+                unwound_prior = _unwind_filled_hedges(
+                    prior_filled_buys,
+                    unwind_fn,
+                    spread_id=spread_id,
+                    base_leg_count=len(child_legs),
+                    product=product,
+                )
+                result.unwind_performed = unwound_prior
+                result.status = "REJECTED" if unwound_prior else "UNKNOWN_FREEZE"
+            else:
+                result.status = "REJECTED"
             result.rejection_reason = f"Hedge leg {leg.symbol} rejected: {e_hedge}"
             result.execution_end_time = datetime.now(timezone.utc).isoformat()
             result.total_duration_ms = (time.monotonic() - start_t) * 1000.0
             try:
                 update_spread_order_status(
                     spread_id,
-                    "REJECTED",
+                    result.status,
+                    unwind_performed=result.unwind_performed,
                     legs_snapshot=_legs_snapshot(),
                     rejection_reason=result.rejection_reason,
                 )
             except Exception as e_u1:
                 logger.debug("[multi_leg_executor] Rejection update skipped: %s", e_u1)
-            _log_event("FAILED_AT_HEDGE", {"error": str(e_hedge)})
+            _log_event("FAILED_AT_HEDGE", {"error": str(e_hedge), "status": result.status})
             return result
 
-    # ── Phase 2: Submit Short (SELL) Legs with Auto-Unwind Guard ───────────
+    # ── Phase 2: Submit Short (SELL) Legs with Short-First Unwind Shield ──
     result.status = "SUBMITTING_SHORTS"
     try:
         update_spread_order_status(spread_id, "SUBMITTING_SHORTS", legs_snapshot=_legs_snapshot())
@@ -362,6 +409,11 @@ def execute_defined_risk_spread(
             leg.fill_price = (
                 getattr(exec_res, "fill_price", None) or exec_res.price or leg.limit_price
             )
+            leg.filled_quantity = (
+                int(getattr(exec_res, "filled_quantity", 0) or leg.quantity)
+                if exec_res.status in ("FILLED", "FILLED_PAPER")
+                else int(getattr(exec_res, "filled_quantity", 0) or 0)
+            )
 
             if exec_res.status not in ("FILLED", "FILLED_PAPER"):
                 raise RuntimeError(f"Short leg {leg.symbol} failed with status {exec_res.status}")
@@ -370,34 +422,80 @@ def execute_defined_risk_spread(
 
         except Exception as e_short:
             logger.critical(
-                f"[multi_leg_executor] LEGGING RISK TRIGGERED: Short leg {leg.symbol} failed! Initiating auto-unwind. Error: {e_short}"
+                f"[multi_leg_executor] LEGGING RISK TRIGGERED: Short leg {leg.symbol} failed! "
+                f"Initiating cancel-open -> close-short -> unwind-hedge sequence. Error: {e_short}"
             )
-            leg.status = "REJECTED"
+            if leg.status in ("DRAFT", "SUBMITTING"):
+                leg.status = "REJECTED"
             leg.error_message = str(e_short)
-            result.status = "LEGGING_FAILED_UNWOUND"
-            result.rejection_reason = f"Short leg failed ({e_short}). Auto-unwind executed."
 
-            # ── Emergency Auto-Unwind: Liquidate Filled BUY Legs ───────────
-            unwind_ok = _unwind_filled_hedges(
-                buy_legs,
+            # Step 1: Cancel all resting OPEN legs and wait for terminal confirmation
+            for sl in sell_legs:
+                if sl.status in ("OPEN", "SUBMITTED", "PARTIALLY_FILLED"):
+                    _cancel_open_leg(sl, cancel_fn=cancel_fn, poll_fn=poll_fn)
+
+            # Step 2: Close any filled / partially-filled SHORT legs FIRST (never drop hedges first)
+            shorts_closed_ok = _close_filled_short_legs(
+                sell_legs,
                 unwind_fn,
                 spread_id=spread_id,
                 base_leg_count=len(child_legs),
                 product=product,
             )
-            result.unwind_performed = unwind_ok
-            if unwind_ok:
-                result.status = "LEGGING_FAILED_UNWOUND"
-                result.rejection_reason = f"Short leg failed ({e_short}). Auto-unwind executed."
+
+            net_short_qty, blocking_shorts = _assess_short_exposure(sell_legs)
+            if not shorts_closed_ok or net_short_qty != 0 or blocking_shorts:
+                # INVARIANT: NEVER unwind BUY hedges while ANY short leg is OPEN, FILLED, or UNKNOWN_FREEZE
+                result.status = "UNKNOWN_FREEZE"
+                result.unwind_performed = False
+                result.rejection_reason = (
+                    f"Short leg failed ({e_short}). Active/unconfirmed short exposure remains "
+                    f"(net_short_qty={net_short_qty}, blocked={blocking_shorts}); "
+                    "protective BUY hedges preserved INTACT and strategy disarmed."
+                )
                 _log_event(
-                    "EMERGENCY_UNWIND_COMPLETED", {"unwound_legs": [l.symbol for l in buy_legs]}
+                    "EMERGENCY_SHORT_RETAINED_HEDGES",
+                    {
+                        "net_short_qty": net_short_qty,
+                        "blocking_shorts": blocking_shorts,
+                        "preserved_hedges": [l.symbol for l in buy_legs],
+                    },
+                )
+                _trigger_critical_disarm(
+                    spread_id=spread_id,
+                    strategy_name=spread.strategy_name,
+                    reason=result.rejection_reason,
+                    alert_fn=alert_fn,
+                    disarm_fn=disarm_fn,
                 )
             else:
-                result.status = "UNKNOWN_FREEZE"
-                result.rejection_reason = f"Short leg failed ({e_short}) AND auto-unwind failed! Naked exposure requires manual intervention."
-                _log_event(
-                    "EMERGENCY_UNWIND_FAILED", {"unwound_legs": [l.symbol for l in buy_legs]}
+                # Step 3: Net short exposure confirmed 0 -> safe to liquidate BUY hedges
+                unwind_ok = _unwind_filled_hedges(
+                    buy_legs,
+                    unwind_fn,
+                    short_legs=sell_legs,
+                    spread_id=spread_id,
+                    base_leg_count=len(child_legs) + len(sell_legs),
+                    product=product,
                 )
+                result.unwind_performed = unwind_ok
+                if unwind_ok:
+                    result.status = "LEGGING_FAILED_UNWOUND"
+                    result.rejection_reason = f"Short leg failed ({e_short}). Auto-unwind executed."
+                    _log_event(
+                        "EMERGENCY_UNWIND_COMPLETED",
+                        {"unwound_legs": [l.symbol for l in buy_legs]},
+                    )
+                else:
+                    result.status = "UNKNOWN_FREEZE"
+                    result.rejection_reason = (
+                        f"Short leg failed ({e_short}) AND auto-unwind failed! "
+                        "Naked exposure requires manual intervention."
+                    )
+                    _log_event(
+                        "EMERGENCY_UNWIND_FAILED",
+                        {"unwound_legs": [l.symbol for l in buy_legs]},
+                    )
 
             try:
                 update_spread_order_status(
@@ -444,18 +542,228 @@ def execute_defined_risk_spread(
     return result
 
 
-def _unwind_filled_hedges(
-    filled_buy_legs: list[ChildLegExecution],
+def _is_oms_order_present(order_id: Optional[str]) -> bool:
+    if not order_id:
+        return False
+    try:
+        from engine.order_lifecycle import _get_orders_db
+
+        with _get_orders_db() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM orders_ledger WHERE order_id = ? LIMIT 1", (order_id,)
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
+def _cancel_open_leg(
+    leg: ChildLegExecution,
+    *,
+    cancel_fn: Optional[Callable[[ChildLegExecution], str]] = None,
+    poll_fn: Optional[Callable[[ChildLegExecution], str]] = None,
+    max_polls: int = 3,
+) -> str:
+    """Cancel a resting OPEN leg and resolve terminal state conservatively."""
+    if cancel_fn is not None:
+        try:
+            st = str(cancel_fn(leg) or "").upper()
+            if st in ("CANCELLED", "CANCELED"):
+                leg.status = "CANCELLED"
+                return "CANCELLED"
+            if st in ("FILLED", "FILLED_PAPER"):
+                leg.status = st  # type: ignore[assignment]
+                leg.filled_quantity = leg.filled_quantity or leg.quantity
+                return st
+            if st == "REJECTED":
+                leg.status = "REJECTED"
+                return "REJECTED"
+        except Exception as exc_c:
+            logger.critical(
+                "[multi_leg_executor] Custom cancel failed for %s: %s", leg.symbol, exc_c
+            )
+            leg.status = "UNKNOWN_FREEZE"
+            return "UNKNOWN_FREEZE"
+
+    # Broker/OMS cancellation attempt
+    try:
+        from brokers.session import get_execution_broker
+
+        brk = get_execution_broker()
+        if brk is not None and leg.broker_order_id:
+            brk.cancel_order(str(leg.broker_order_id))
+            for _ in range(max_polls):
+                st_str = str(poll_fn(leg)).upper() if poll_fn else ""
+                if not st_str and hasattr(brk, "get_orders"):
+                    for bo in brk.get_orders() or []:
+                        if str(getattr(bo, "order_id", "")) == str(leg.broker_order_id):
+                            st_str = str(getattr(bo, "status", "")).upper()
+                            break
+                if st_str in ("CANCELLED", "CANCELED"):
+                    leg.status = "CANCELLED"
+                    return "CANCELLED"
+                if st_str in ("COMPLETE", "FILLED"):
+                    leg.status = "FILLED"
+                    leg.filled_quantity = leg.filled_quantity or leg.quantity
+                    return "FILLED"
+                if st_str == "REJECTED":
+                    leg.status = "REJECTED"
+                    return "REJECTED"
+                time.sleep(0.05)
+    except Exception as exc_brk:
+        logger.critical(
+            "[multi_leg_executor] Broker cancel/poll failed for %s (%s): %s",
+            leg.symbol,
+            leg.broker_order_id,
+            exc_brk,
+        )
+
+    leg.status = "UNKNOWN_FREEZE"
+    return "UNKNOWN_FREEZE"
+
+
+def _assess_short_exposure(sell_legs: list[ChildLegExecution]) -> tuple[int, list[str]]:
+    """Return (net_unclosed_short_qty, list_of_blocking_leg_descriptions)."""
+    net_short = 0
+    blocking: list[str] = []
+    for sl in sell_legs:
+        if sl.short_closed:
+            continue
+        if sl.status in ("FILLED", "FILLED_PAPER"):
+            q = int(sl.filled_quantity or sl.quantity or 0)
+            net_short += q
+            blocking.append(f"{sl.symbol}:{sl.status}({q})")
+        elif sl.status in ("OPEN", "SUBMITTED", "PARTIALLY_FILLED", "UNKNOWN_FREEZE"):
+            q = int(sl.filled_quantity or sl.quantity or 0)
+            net_short += q
+            blocking.append(f"{sl.symbol}:{sl.status}")
+    return net_short, blocking
+
+
+def _close_filled_short_legs(
+    sell_legs: list[ChildLegExecution],
     custom_unwind_fn: Optional[Callable[[str, int, str], bool]] = None,
     *,
     spread_id: Optional[str] = None,
     base_leg_count: int = 0,
     product: str = "MIS",
 ) -> bool:
+    """Close already-filled SHORT legs FIRST (BUY to cover) before touching BUY hedges."""
+    all_closed = True
+    for s_idx, leg in enumerate(sell_legs):
+        if leg.short_closed or leg.status not in ("FILLED", "FILLED_PAPER", "PARTIALLY_FILLED"):
+            continue
+        cover_qty = int(leg.filled_quantity or leg.quantity or 0)
+        if cover_qty <= 0:
+            continue
+        try:
+            if custom_unwind_fn:
+                ok = custom_unwind_fn(leg.symbol, cover_qty, "BUY")
+                if ok is False:
+                    raise RuntimeError("Custom short cover returned False")
+            else:
+                ref_px = float(leg.fill_price or leg.limit_price or 0.0)
+                if ref_px <= 0.0:
+                    from market.quotes import get_quote
+
+                    q = get_quote([leg.symbol]).get(leg.symbol)
+                    ref_px = float(getattr(q, "last_price", 0.0) or 0.0)
+                    if ref_px <= 0.0:
+                        raise RuntimeError(f"Cannot cover short {leg.symbol}: quote unavailable")
+
+                cover_intent = preview_order_intent(
+                    symbol=leg.symbol,
+                    side="BUY",
+                    quantity=cover_qty,
+                    price=round(ref_px, 2),
+                    order_type="LIMIT",
+                    product=product,
+                )
+                if spread_id:
+                    try:
+                        link_child_order_to_spread(
+                            cover_intent.order_id,
+                            spread_id,
+                            base_leg_count + s_idx,
+                            base_leg_count + len(sell_legs),
+                        )
+                    except Exception as e_clnk:
+                        logger.debug("[multi_leg_executor] Short cover link skipped: %s", e_clnk)
+                confirm_order_intent(cover_intent.order_id, cover_intent.preview_hash)
+                c_exec = execute_order_intent(cover_intent.order_id)
+                if c_exec.status not in ("FILLED", "FILLED_PAPER"):
+                    raise RuntimeError(
+                        f"Short cover execution unconfirmed (status: {c_exec.status})"
+                    )
+            leg.short_closed = True
+            logger.info(
+                "[multi_leg_executor] Closed filled short leg %s (%d qty).", leg.symbol, cover_qty
+            )
+        except Exception as exc_cov:
+            logger.critical(
+                "[multi_leg_executor] CRITICAL: Failed to close short leg %s: %s. Preserving BUY hedges!",
+                leg.symbol,
+                exc_cov,
+            )
+            leg.status = "UNKNOWN_FREEZE"
+            all_closed = False
+    return all_closed
+
+
+def _trigger_critical_disarm(
+    *,
+    spread_id: str,
+    strategy_name: str,
+    reason: str,
+    alert_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    disarm_fn: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Trigger immediate kill-switch disarm and critical alert on unclosed short exposure."""
+    if alert_fn:
+        try:
+            alert_fn("MULTI_LEG_UNKNOWN_SHORT_EXPOSURE", {"spread_id": spread_id, "reason": reason})
+        except Exception as exc_al:
+            logger.error("[multi_leg_executor] alert_fn failed: %s", exc_al)
+    if disarm_fn:
+        try:
+            disarm_fn(strategy_name)
+        except Exception as exc_ds:
+            logger.error("[multi_leg_executor] disarm_fn failed: %s", exc_ds)
+    try:
+        from engine.kill_switch import get_kill_switch_registry
+
+        get_kill_switch_registry().activate(
+            scope="STRATEGY",
+            target=strategy_name,
+            reason=f"Spread {spread_id}: {reason}",
+            actor="MULTI_LEG_EXECUTOR",
+        )
+    except Exception as exc_ks:
+        logger.debug("[multi_leg_executor] Kill switch activate note: %s", exc_ks)
+
+
+def _unwind_filled_hedges(
+    filled_buy_legs: list[ChildLegExecution],
+    custom_unwind_fn: Optional[Callable[[str, int, str], bool]] = None,
+    *,
+    short_legs: Optional[list[ChildLegExecution]] = None,
+    spread_id: Optional[str] = None,
+    base_leg_count: int = 0,
+    product: str = "MIS",
+) -> bool:
     """
-    Emergency liquidation of already-filled long hedge legs to neutralize naked exposure.
-    Returns True if ALL filled legs were successfully liquidated, False if any failed.
+    Emergency liquidation of already-filled long hedge legs ONLY AFTER short exposure is 0.
+    Returns True if ALL filled legs were successfully liquidated, False if refused or failed.
     """
+    if short_legs:
+        net_short_qty, blocking = _assess_short_exposure(short_legs)
+        if net_short_qty != 0 or blocking:
+            logger.critical(
+                "[multi_leg_executor] REFUSED to unwind BUY hedges while active/unconfirmed short legs exist: %s",
+                blocking,
+            )
+            return False
+
     all_ok = True
     for u_idx, leg in enumerate(filled_buy_legs):
         if leg.status in ("FILLED", "FILLED_PAPER") and leg.order_id:

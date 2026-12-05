@@ -128,6 +128,8 @@ def run_recovery_cycle() -> dict[str, Any]:
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    from market.compliance import canonical_broker_order_tag
+
     by_broker_id: dict[str, Any] = {}
     by_tag: dict[str, Any] = {}
 
@@ -139,7 +141,11 @@ def run_recovery_cycle() -> dict[str, Any]:
         if oid:
             by_broker_id[str(oid)] = bo
         if tag:
-            by_tag[str(tag)] = bo
+            tag_s = str(tag).strip()
+            by_tag[tag_s] = bo
+            canon_t = canonical_broker_order_tag(tag_s)
+            if canon_t:
+                by_tag[canon_t] = bo
 
     recovered = 0
     affected_parents: set[str] = set()
@@ -154,10 +160,13 @@ def run_recovery_cycle() -> dict[str, Any]:
         curr_status = row["status"]
 
         matched_order = None
+        canon_oid_tag = canonical_broker_order_tag(order_id)
         if broker_oid and broker_oid in by_broker_id:
             matched_order = by_broker_id[broker_oid]
         elif order_id in by_tag:
             matched_order = by_tag[order_id]
+        elif canon_oid_tag and canon_oid_tag in by_tag:
+            matched_order = by_tag[canon_oid_tag]
 
         if matched_order:
             raw_st = getattr(matched_order, "status", None) or (

@@ -107,6 +107,21 @@ def assert_can_mutate(action_name: str = "order execution") -> None:
         )
 
 
+def _is_testing_env() -> bool:
+    return bool(
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or "PYTEST_CURRENT_TEST" in os.environ
+        or os.environ.get("DEPLOY_MODE") == "test"
+    )
+
+
+def assert_sebi_live_compliance() -> None:
+    """Enforce SEBI Retail Algo `-200` App ID & Static IP egress guardrails before arming LIVE."""
+    from market.compliance import assert_sebi_live_arming_compliant
+
+    assert_sebi_live_arming_compliant()
+
+
 def assert_live_execution_allowed(account_id: str | None = None) -> None:
     """
     Strict safety gate before live broker order submission.
@@ -116,6 +131,8 @@ def assert_live_execution_allowed(account_id: str | None = None) -> None:
       2. Server flag ALLOW_LIVE_TRADING=1
       3. LIVE_EXECUTION_QUALIFIED=1 after account, fill-ledger, recovery and
          broker acceptance criteria have passed owner-controlled qualification.
+      4. SEBI Algo Compliance (`-200` App ID + `FYERS_STATIC_IP` egress match)
+         outside hermetic unit tests or whenever `FYERS_ENFORCE_SEBI_IP=1`.
     """
     mode = get_current_mode()
     if mode != TradingMode.EXECUTE:
@@ -137,6 +154,9 @@ def assert_live_execution_allowed(account_id: str | None = None) -> None:
             "Account-scoped execution facts, unknown-attempt recovery, protective-fill lifecycle, "
             "and broker acceptance criteria are still required."
         )
+
+    if os.environ.get("FYERS_ENFORCE_SEBI_IP", "").strip() == "1" or not _is_testing_env():
+        assert_sebi_live_compliance()
 
     # Account allowlist verification (SEC-14)
     allowed_accounts_str = os.environ.get("LIVE_EXECUTION_ALLOWED_ACCOUNTS", "").strip()

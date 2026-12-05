@@ -10733,11 +10733,22 @@ class AutoAlertEngine:
 
                 _env = "[LIVE]" if getattr(alert, "is_live", True) else "[TEST]"
 
-                close_time_str = (
-                    "23:30 IST"
-                    if exch == "MCX"
-                    else ("17:00 IST" if exch == "CDS" else "15:30 IST")
+                from market.rule_schedule import (
+                    cash_continuous_close,
+                    cds_close,
+                    derivative_close,
+                    mcx_close,
                 )
+
+                _d_close = datetime.now(IST).date()
+                if exch == "MCX":
+                    close_time_str = f"{mcx_close(_d_close).strftime('%H:%M')} IST"
+                elif exch == "CDS":
+                    close_time_str = f"{cds_close(_d_close).strftime('%H:%M')} IST"
+                elif exch in ("NFO", "BFO") or is_opt:
+                    close_time_str = f"{derivative_close(_d_close).strftime('%H:%M')} IST"
+                else:
+                    close_time_str = f"{cash_continuous_close(_d_close, cas_eligible=False).strftime('%H:%M')} IST"
 
                 msg = (
                     f"🔔 <b>{_env} SESSION CLOSE — {_sym}</b>\n"

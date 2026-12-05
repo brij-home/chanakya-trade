@@ -651,7 +651,15 @@ class AlertRepository:
                     ):
                         cutoff = "23:15 IST"
                     else:
-                        cutoff = "15:15 IST"
+                        from market.rule_schedule import intraday_squareoff_cutoff
+
+                        _is_deriv_repo = exch in ("NFO", "BFO") or bool(
+                            getattr(a, "contract_symbol", None)
+                        )
+                        _sq_t = intraday_squareoff_cutoff(
+                            datetime.now(IST).date(), is_derivative=_is_deriv_repo
+                        )
+                        cutoff = f"{_sq_t.strftime('%H:%M')} IST"
 
                     if has_won:
                         reason = (

@@ -411,17 +411,61 @@ def format_fyers_option_symbol(
 # ── Precision Order Utilities (Decimal Tick Rounding & Lot Validation) ─────────
 
 
-def round_price_to_tick(price: float | None, tick_size: float = 0.05) -> float:
+def _resolve_default_tick(price: float, symbol: str = "") -> float:
+    """Resolve instrument-master tick first, else index 0.05 or NSE ₹0.01 (<₹250) / ₹0.05 (>=₹250)."""
+    clean_sym = str(symbol or "").upper().strip()
+    if clean_sym:
+        try:
+            from market.symbol_master import get_tick_size
+
+            tk = float(get_tick_size(clean_sym, fallback=0.0) or 0.0)
+            if tk > 0:
+                return tk
+        except Exception as exc_tk:
+            logger.debug(
+                "[brokers.fyers] symbol_master tick lookup skipped for %s: %s", clean_sym, exc_tk
+            )
+        if clean_sym.startswith("MCX:") or any(
+            c in clean_sym for c in ("CRUDEOIL", "GOLD", "SILVER", "COPPER", "NATURALGAS")
+        ):
+            return 1.0
+        try:
+            from market.rule_schedule import effective_option_tick_size
+
+            opt_tick = effective_option_tick_size(clean_sym, underlying_price=price)
+            if opt_tick is not None and opt_tick > 0:
+                return float(opt_tick)
+        except Exception as exc_opt_tk:
+            logger.debug(
+                "[brokers.fyers] effective_option_tick_size lookup skipped for %s: %s",
+                clean_sym,
+                exc_opt_tk,
+            )
+    if price > 0 and price < 250.0:
+        return 0.01
+    return 0.05
+
+
+def round_price_to_tick(
+    price: float | None,
+    tick_size: float | None = None,
+    symbol: str = "",
+) -> float:
     """
     Round price to the nearest valid tick increment using Decimal arithmetic.
-    Eliminates IEEE 754 floating-point drift (e.g. 805.0500000000001) that triggers
-    Fyers API -50 'invalid parameter' or -300 rejections.
+    Resolves canonical instrument-master tick size when omitted, falling back to
+    ₹0.01 for price < ₹250 and ₹0.05 for >= ₹250 (NSE circular NSE/FAOP/70382).
     """
     if price is None or price <= 0:
         return 0.0
-    if tick_size <= 0:
+    eff_tick = (
+        float(tick_size)
+        if tick_size is not None
+        else _resolve_default_tick(float(price), symbol=symbol)
+    )
+    if eff_tick <= 0:
         return float(price)
-    tick = Decimal(str(tick_size))
+    tick = Decimal(str(eff_tick))
     p = Decimal(str(price))
     rounded = (p / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
     return float(rounded)
@@ -1214,10 +1258,19 @@ class FyersAPI(BrokerAPI):
             or get_credential("FYERS_PIN", secret=True, required=False)
             or os.environ.get("FYERS_PIN", "")
         ).strip()
-        # Fyers API v3 requires client_id / app_id in format <APP_ID>-100 or <APP_ID>-200
+        # Fyers API v3: registered SEBI retail algo requires '-200' for LIVE;
+        # '-100' is permitted only in SHADOW / DATA_ONLY / PAPER / OBSERVE modes.
+        eff_mode = os.environ.get("TRADING_MODE", "PAPER").strip().upper()
         if app_id and "-" not in app_id:
-            app_id = f"{app_id}-100"
+            if eff_mode in ("EXECUTE", "LIVE"):
+                logger.error(
+                    "[FyersAPI] FYERS_APP_ID '%s' lacks SEBI '-200' retail algo suffix for LIVE execution.",
+                    app_id,
+                )
+            else:
+                app_id = f"{app_id}-100"
         self._app_id = app_id
+        self.is_registered_algo_app = bool(app_id and app_id.endswith("-200"))
         self._secret_key = secret_key
         redirect_uri = (
             redirect_uri
@@ -1810,29 +1863,6 @@ class FyersAPI(BrokerAPI):
             self._access_token = ""
             self._profile = None
             self._fyers = None
-
-            # Attempt credential reload if headless keys are missing in memory
-            if not (self._fy_id and self._totp_secret and self._pin):
-                try:
-                    from config.credentials import get_credential
-
-                    self._fy_id = self._fy_id or get_credential(
-                        "FYERS_FY_ID", secret=False, required=False
-                    )
-                    self._totp_secret = self._totp_secret or get_credential(
-                        "FYERS_TOTP_SECRET", secret=True, required=False
-                    )
-                    self._pin = self._pin or get_credential(
-                        "FYERS_PIN", secret=True, required=False
-                    )
-                    self._app_id = self._app_id or get_credential(
-                        "FYERS_APP_ID", secret=False, required=False
-                    )
-                    self._secret_key = self._secret_key or get_credential(
-                        "FYERS_SECRET_KEY", secret=True, required=False
-                    )
-                except Exception as e_cred:
-                    logger.debug(f"[brokers.fyers] Credential re-fetch notice: {e_cred}")
 
             # Attempt credential reload if headless keys are missing in memory
             if not (self._fy_id and self._totp_secret and self._pin):
@@ -3544,12 +3574,20 @@ class FyersAPI(BrokerAPI):
             "CO": "CO",
             "BO": "BO",
         }
+        from market.compliance import canonical_broker_order_tag, enforce_offline_order_false
+
         fyers_sym = _to_fyers_symbol(f"{req.exchange}:{req.symbol}" if req.exchange else req.symbol)
         eff_type = self._to_fyers_order_type(req.order_type)
         limit_px = (
-            round_price_to_tick(float(req.price)) if eff_type in (1, 4) and req.price else 0.0
+            round_price_to_tick(float(req.price), symbol=fyers_sym)
+            if eff_type in (1, 4) and req.price
+            else 0.0
         )
-        stop_px = round_price_to_tick(float(req.trigger_price)) if req.trigger_price else 0.0
+        stop_px = (
+            round_price_to_tick(float(req.trigger_price), symbol=fyers_sym)
+            if req.trigger_price
+            else 0.0
+        )
         tx_type = (req.transaction_type or "").upper()
         if tx_type == "BUY":
             side = 1
@@ -3568,7 +3606,7 @@ class FyersAPI(BrokerAPI):
         fyers_product = product_map[prod_key]
 
         raw_tag = str(getattr(req, "tag", "") or "").strip()
-        fyers_tag = "".join(ch for ch in raw_tag if ch.isalnum())[:16]
+        fyers_tag = canonical_broker_order_tag(raw_tag)
 
         payload = {
             "symbol": fyers_sym,
@@ -3584,6 +3622,7 @@ class FyersAPI(BrokerAPI):
         }
         if fyers_tag:
             payload["orderTag"] = fyers_tag
+        payload = enforce_offline_order_false(payload)
         if get_fyers_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return OrderResponse(
                 order_id="",
@@ -3610,6 +3649,12 @@ class FyersAPI(BrokerAPI):
                         ob_check = fyers.orderbook()
                         if isinstance(ob_check, dict) and ob_check.get("s") == "ok":
                             for ob_item in ob_check.get("orderBook", []) or []:
+                                ob_tag = canonical_broker_order_tag(ob_item.get("orderTag"))
+                                if fyers_tag:
+                                    if not ob_tag or ob_tag != fyers_tag:
+                                        continue
+                                elif ob_tag:
+                                    continue
                                 if (
                                     ob_item.get("symbol") == fyers_sym
                                     and int(ob_item.get("qty", 0) or 0) == int(req.quantity)
@@ -3617,8 +3662,9 @@ class FyersAPI(BrokerAPI):
                                     and ob_item.get("status") in (1, 2, 4, 6)
                                 ):
                                     logger.warning(
-                                        "[FyersAPI] Orderbook already shows active/filled matching order %s after auth error; skipping duplicate place_order retry.",
+                                        "[FyersAPI] Orderbook shows matching order %s (tag=%s) after auth error; skipping duplicate place_order retry.",
                                         ob_item.get("id"),
+                                        fyers_tag or "<untagged>",
                                     )
                                     data = {
                                         "s": "ok",
@@ -3667,6 +3713,8 @@ class FyersAPI(BrokerAPI):
             "CO": "CO",
             "BO": "BO",
         }
+        from market.compliance import enforce_offline_order_false
+
         payload_orders = []
         for req in orders:
             fyers_sym = _to_fyers_symbol(
@@ -3674,22 +3722,30 @@ class FyersAPI(BrokerAPI):
             )
             eff_type = self._to_fyers_order_type(req.order_type)
             limit_px = (
-                round_price_to_tick(float(req.price)) if eff_type in (1, 4) and req.price else 0.0
+                round_price_to_tick(float(req.price), symbol=fyers_sym)
+                if eff_type in (1, 4) and req.price
+                else 0.0
             )
-            stop_px = round_price_to_tick(float(req.trigger_price)) if req.trigger_price else 0.0
+            stop_px = (
+                round_price_to_tick(float(req.trigger_price), symbol=fyers_sym)
+                if req.trigger_price
+                else 0.0
+            )
             payload_orders.append(
-                {
-                    "symbol": fyers_sym,
-                    "qty": int(req.quantity),
-                    "type": eff_type,
-                    "side": 1 if req.transaction_type == "BUY" else -1,
-                    "productType": product_map.get(req.product, "CNC"),
-                    "limitPrice": limit_px,
-                    "stopPrice": stop_px,
-                    "validity": req.validity or "DAY",
-                    "disclosedQty": 0,
-                    "offlineOrder": False,
-                }
+                enforce_offline_order_false(
+                    {
+                        "symbol": fyers_sym,
+                        "qty": int(req.quantity),
+                        "type": eff_type,
+                        "side": 1 if req.transaction_type == "BUY" else -1,
+                        "productType": product_map.get(req.product, "CNC"),
+                        "limitPrice": limit_px,
+                        "stopPrice": stop_px,
+                        "validity": req.validity or "DAY",
+                        "disclosedQty": 0,
+                        "offlineOrder": False,
+                    }
+                )
             )
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return [
@@ -3772,6 +3828,8 @@ class FyersAPI(BrokerAPI):
         eff_order_type = actual_order_type or f"{num_legs}L"
         eff_product = product or product_type or "MARGIN"
 
+        from market.compliance import enforce_offline_order_false
+
         payload_legs = {}
         for idx, leg in enumerate(actual_legs, start=1):
             raw_side = str(leg.get("side", "BUY")).upper()
@@ -3779,21 +3837,26 @@ class FyersAPI(BrokerAPI):
             raw_type = str(leg.get("type", "LIMIT")).upper()
             type_code = 1 if raw_type in ("1", "LIMIT") else 2
             raw_px = float(leg.get("limitPrice", leg.get("limit_price", 0.0)) or 0.0)
-            limit_px = round_price_to_tick(raw_px) if type_code == 1 and raw_px else 0.0
+            leg_sym = _to_fyers_symbol(leg["symbol"])
+            limit_px = (
+                round_price_to_tick(raw_px, symbol=leg_sym) if type_code == 1 and raw_px else 0.0
+            )
             payload_legs[f"leg{idx}"] = {
-                "symbol": _to_fyers_symbol(leg["symbol"]),
+                "symbol": leg_sym,
                 "qty": int(leg["qty"]),
                 "side": side_code,
                 "type": type_code,
                 "limitPrice": limit_px,
             }
-        payload = {
-            "productType": eff_product,
-            "offlineOrder": False,
-            "orderType": eff_order_type,
-            "validity": "IOC",
-            "legs": payload_legs,
-        }
+        payload = enforce_offline_order_false(
+            {
+                "productType": eff_product,
+                "offlineOrder": False,
+                "orderType": eff_order_type,
+                "validity": "IOC",
+                "legs": payload_legs,
+            }
+        )
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return OrderResponse(
                 order_id="",
@@ -3919,7 +3982,7 @@ class FyersAPI(BrokerAPI):
             "qty": int(qty),
             "side": int(side),
             "productType": str(product).upper(),
-            "limitPrice": round_price_to_tick(float(limit_price)),
+            "limitPrice": round_price_to_tick(float(limit_price), symbol=fyers_sym),
             "endTime": int(end_time),
             "orderType": int(order_type),
             "onExp": int(on_exp),
@@ -3983,7 +4046,7 @@ class FyersAPI(BrokerAPI):
             "endTime": int(end_time),
         }
         if limit_price is not None and limit_price > 0:
-            payload["limitPrice"] = round_price_to_tick(float(limit_price))
+            payload["limitPrice"] = round_price_to_tick(float(limit_price), symbol=fyers_sym)
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             return {"s": "error", "message": "Fyers rate gate denied permit"}
         try:

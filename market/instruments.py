@@ -1131,6 +1131,13 @@ def get_market_session_state(
 
     # Weekend check
     if weekday in (5, 6):
+        from market.rule_schedule import cash_continuous_close, derivative_close
+
+        _wknd_close = (
+            derivative_close(ist_now.date())
+            if exchange in ("NFO", "BFO")
+            else cash_continuous_close(ist_now.date(), cas_eligible=False)
+        )
         return MarketSessionState(
             exchange=exchange,
             session_state="CLOSED",
@@ -1138,7 +1145,7 @@ def get_market_session_state(
             as_of_ist=as_of_str,
             current_time_ist=formatted_time,
             session_open_ist="09:15:00 IST",
-            session_close_ist="15:30:00 IST",
+            session_close_ist=_wknd_close.strftime("%H:%M:%S IST"),
             reason="Market closed on weekends",
         )
 
@@ -1263,6 +1270,11 @@ def get_market_session_state(
                 reason="Currency derivatives market closed",
             )
 
+    from market.rule_schedule import cash_continuous_close
+
+    _fallback_close = cash_continuous_close(ist_now.date(), cas_eligible=False).strftime(
+        "%H:%M:%S IST"
+    )
     return MarketSessionState(
         exchange=exchange,
         session_state="CLOSED",
@@ -1270,7 +1282,7 @@ def get_market_session_state(
         as_of_ist=as_of_str,
         current_time_ist=formatted_time,
         session_open_ist="09:15:00 IST",
-        session_close_ist="15:30:00 IST",
+        session_close_ist=_fallback_close,
     )
 
 

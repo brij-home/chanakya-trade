@@ -973,7 +973,7 @@ def preview_order_intent(
     exec_key = get_execution_broker_key() or "fyers"
     is_zero_brokerage = exec_key.lower() == "flattrade"
     active_plan = (
-        os.environ.get("FYERS_PLAN", "STANDARD").upper() if exec_key.lower() == "fyers" else None
+        os.environ.get("FYERS_PLAN", "PRIME").upper() if exec_key.lower() == "fyers" else None
     )
 
     charges = calculate_transaction_charges(
@@ -2111,7 +2111,7 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                     exchange=d.get("exchange", "NSE"),
                     broker=d.get("broker"),
                     broker_plan=(
-                        os.environ.get("FYERS_PLAN", "STANDARD").upper()
+                        os.environ.get("FYERS_PLAN", "PRIME").upper()
                         if str(d.get("broker") or "").lower() == "fyers"
                         else None
                     ),
@@ -2485,6 +2485,8 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
             )
             trigger_px = charges_dict.get("trigger_price")
 
+            from market.compliance import canonical_broker_order_tag
+
             if len(slices) == 1:
                 broker_req = OrderRequest(
                     symbol=d["symbol"],
@@ -2495,7 +2497,7 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                     quantity=d["quantity"],
                     price=d["price"],
                     trigger_price=trigger_px,
-                    tag=order_id,
+                    tag=canonical_broker_order_tag(order_id),
                 )
 
                 broker_res = live_broker.place_order(broker_req)
@@ -2765,6 +2767,8 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                         )
                         conn.commit()
 
+                    from market.compliance import canonical_broker_order_tag
+
                     broker_req = OrderRequest(
                         symbol=d["symbol"],
                         exchange=_live_exchange,
@@ -2774,7 +2778,7 @@ def execute_order_intent(order_id: str, *, allow_override: bool = False) -> Orde
                         quantity=s_qty,
                         price=d["price"],
                         trigger_price=trigger_px,
-                        tag=c_order_id,
+                        tag=canonical_broker_order_tag(c_order_id),
                     )
                     try:
                         b_res = live_broker.place_order(broker_req)
@@ -3061,6 +3065,7 @@ def modify_order_intent(
     new_quantity: Optional[int] = None,
     actor: str = "SYSTEM",
     ref_dt: Optional[datetime] = None,
+    skip_session_check: bool = False,
 ) -> OrderIntent:
     """
     Modifies an active in-flight or resting order intent and synchronizes with broker.
@@ -3217,19 +3222,19 @@ def modify_order_intent(
             symbol=d["symbol"],
             side=mod_side,
             quantity=mod_q,
-            price=mod_px,
             order_type=d.get("order_type", "LIMIT"),
+            price=mod_px,
             segment=mod_segment,
-            product=d.get("product", "MIS"),
-            mode="EXECUTE",
-            exchange=d.get("exchange"),
+            exchange=d.get("exchange") or "NSE",
             ref_dt=ref_dt,
+            skip_session_check=skip_session_check,
             is_modification=True,
         )
-        if hasattr(pre_res, "passed") and not pre_res.passed:
-            raise ValueError(
-                f"Live modification blocked by pre-trade risk check: {getattr(pre_res, 'reasons', pre_res)}"
+        if hasattr(pre_res, "is_eligible") and not pre_res.is_eligible:
+            reasons = getattr(pre_res, "blocking_reasons", None) or getattr(
+                pre_res, "reasons", pre_res
             )
+            raise ValueError(f"Live modification blocked by pre-trade risk check: {reasons}")
 
         execution_provider = get_execution_broker_key() or live_broker.__class__.__name__.lower()
         res = live_broker.modify_order(
@@ -3829,7 +3834,7 @@ def ingest_broker_executions(
                 exchange=d.get("exchange", "NSE"),
                 broker=provider,
                 broker_plan=(
-                    os.environ.get("FYERS_PLAN", "STANDARD").upper()
+                    os.environ.get("FYERS_PLAN", "PRIME").upper()
                     if str(provider or "").lower() == "fyers"
                     else None
                 ),
@@ -4240,7 +4245,9 @@ _MAX_EARLY_TRADE_ORDERS = 200
 
 
 def _normalize_fyers_tag(tag: Any) -> str:
-    return "".join(ch for ch in str(tag or "").upper() if ch.isalnum())[:16]
+    from market.compliance import canonical_broker_order_tag
+
+    return canonical_broker_order_tag(str(tag or ""))
 
 
 def _buffer_early_fyers_trade(broker_order_id: str, payload: dict[str, Any]) -> None:
