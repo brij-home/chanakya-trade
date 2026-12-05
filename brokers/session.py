@@ -35,7 +35,7 @@ import os
 import threading
 import time
 import webbrowser
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -535,6 +535,46 @@ def get_data_broker_key() -> str:
     if _data_key and _data_key in _brokers:
         return _data_key
     return _primary_key
+
+
+_STANDBY_READ_PREFERENCE: tuple[str, ...] = (
+    "flattrade",
+    "shoonya",
+    "upstox",
+    "zerodha",
+    "angelone",
+    "kotak",
+    "groww",
+    "stoxkart",
+    "mstock",
+)
+
+
+def get_standby_data_brokers() -> dict[str, BrokerAPI]:
+    """Return authenticated, non-mock secondary brokers ordered for read-only offload/failover."""
+    pri_key = get_data_broker_key() or "fyers"
+    all_connected = get_all_brokers() or {}
+    ordered: dict[str, BrokerAPI] = {}
+
+    def _eligible(key: str, broker: Any) -> bool:
+        if key == pri_key or not broker or getattr(broker, "_is_mock", False):
+            return False
+        try:
+            if hasattr(broker, "is_authenticated") and not broker.is_authenticated():
+                return False
+        except Exception as exc_auth:
+            logger.debug("[Session] Standby auth check skipped for %s: %s", key, exc_auth)
+            return False
+        return True
+
+    for pref in _STANDBY_READ_PREFERENCE:
+        b = all_connected.get(pref)
+        if _eligible(pref, b):
+            ordered[pref] = b
+    for k, b in all_connected.items():
+        if k not in ordered and _eligible(k, b):
+            ordered[k] = b
+    return ordered
 
 
 def get_execution_broker() -> BrokerAPI:

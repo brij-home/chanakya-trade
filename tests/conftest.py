@@ -82,10 +82,11 @@ threading.Thread.__init__ = _test_safe_thread_init
 
 @pytest.fixture(autouse=True)
 def _ensure_chanakya_testing_env():
-    """Defensively guarantee CHANAKYA_TESTING=1 is always intact before and after every test."""
+    """Defensively guarantee CHANAKYA_TESTING=1 is always intact and reset drift R:R env leakage."""
     os.environ["CHANAKYA_TESTING"] = "1"
     yield
     os.environ["CHANAKYA_TESTING"] = "1"
+    os.environ.pop("CHANAKYA_MIN_RR_OVERRIDE", None)
 
 
 @pytest.fixture(autouse=True)

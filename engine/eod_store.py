@@ -38,16 +38,9 @@ from config.paths import app_data_path
 
 logger = logging.getLogger(__name__)
 
-# SQLite Store Location
-DEFAULT_EOD_DB_PATH = Path("data/eod_bars.db")
-if not DEFAULT_EOD_DB_PATH.parent.exists():
-    try:
-        DEFAULT_EOD_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    except Exception as e:
-        logger.warning(
-            f"[eod_store] Failed creating {DEFAULT_EOD_DB_PATH.parent}, falling back to app_data_path: {e}"
-        )
-        DEFAULT_EOD_DB_PATH = app_data_path("eod_bars.db")
+# SQLite Store Location (canonical app_data_path with repo-relative legacy fallback)
+_REPO_LEGACY_EOD_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "eod_bars.db"
+DEFAULT_EOD_DB_PATH = app_data_path("eod_bars.db")
 
 _store_lock = threading.Lock()
 _local_connections: dict[int, sqlite3.Connection] = {}
@@ -69,7 +62,10 @@ def _get_db_path() -> Path:
         test_dir = Path(os.environ.get("TRADING_PLATFORM_DATA", ".pytest_trading_platform"))
         test_dir.mkdir(parents=True, exist_ok=True)
         return test_dir / "test_eod_bars.db"
-    return DEFAULT_EOD_DB_PATH
+    canonical = app_data_path("eod_bars.db")
+    if not canonical.exists() and _REPO_LEGACY_EOD_DB_PATH.exists():
+        return _REPO_LEGACY_EOD_DB_PATH
+    return canonical
 
 
 def _get_connection() -> sqlite3.Connection:
@@ -326,8 +322,12 @@ def get_latest_expected_trading_date(
     exch = (exchange or "NSE").upper()
 
     if is_trading_day(today, exchange=exch):
-        # During active trading day before 16:00 IST, today's daily bar is incomplete/unsettled.
-        if now.time() < dtime(16, 0):
+        # Prior to post-close EOD settlement cutoff, today's daily bar is incomplete/unsettled.
+        from market.rule_schedule import derivative_close as _sched_deriv_close
+
+        _close_t = _sched_deriv_close(today)
+        _eod_ready_t = dtime(16, 0) if _close_t >= dtime(15, 45) else dtime(15, 45)
+        if now.time() < _eod_ready_t:
             prev_day = today - timedelta(days=1)
             return get_latest_trading_day(prev_day, exchange=exch).strftime("%Y-%m-%d")
         return today.strftime("%Y-%m-%d")

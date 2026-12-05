@@ -519,9 +519,11 @@ class BatchBacktester:
     def _persist(self, report: BatchBacktestReport) -> None:
         """Persist batch report to SQLite for crash-resume and historical comparison."""
         try:
+            from engine.db_pool import configure_sqlite_connection
+
             self.results_db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.results_db_path))
-            conn.execute("PRAGMA journal_mode = WAL")
+            conn = sqlite3.connect(str(self.results_db_path), timeout=30.0)
+            configure_sqlite_connection(conn, timeout_sec=30.0)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS batch_results (
                     run_id TEXT NOT NULL,

@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Optional
 
 logger = logging.getLogger("market.universe_depth_radar")
@@ -91,14 +92,25 @@ TOP_FNO_STOCKS: list[str] = LIQUID_FNO_LEADERS + [
 ]
 
 _RADAR_CACHE_LOCK = threading.Lock()
-_RADAR_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_RADAR_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+_MAX_RADAR_CACHE = 64
 _RADAR_CACHE_TTL = 10.0  # 10.0s in-memory coalescing cache window (zero REST during UI polling)
 
 
-def clear_radar_cache() -> None:
+def clear_radar_cache() -> int:
     """Hermetically purge the in-memory Universe Depth Radar cache for test isolation."""
     with _RADAR_CACHE_LOCK:
+        cnt = len(_RADAR_CACHE)
         _RADAR_CACHE.clear()
+        return cnt
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(clear_radar_cache)
+except Exception as _mg_err:
+    logger.debug(f"[universe_depth_radar] memory_guard trim hook unavailable: {_mg_err}")
 
 
 def _get_active_commodity_symbols() -> list[str]:
@@ -810,5 +822,8 @@ def get_universe_depth_radar(
 
     with _RADAR_CACHE_LOCK:
         _RADAR_CACHE[cache_key] = (now_mono, rows)
+        _RADAR_CACHE.move_to_end(cache_key)
+        while len(_RADAR_CACHE) > _MAX_RADAR_CACHE:
+            _RADAR_CACHE.popitem(last=False)
 
     return rows

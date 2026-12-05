@@ -21,7 +21,6 @@ from enum import Enum
 from typing import Optional
 
 import pandas as pd
-import yfinance as yf
 from rich.console import Console
 from rich.table import Table
 
@@ -227,9 +226,13 @@ def analyse_by_regime(
     If prices is None, fetches from yfinance using result.symbol.
     """
     if prices is None:
-        ticker = yf.Ticker(f"{result.symbol}.NS")
-        hist = ticker.history(period="5y")
-        prices = hist["Close"]
+        from market.yfinance_provider import yf_get_ohlcv
+
+        hist = yf_get_ohlcv(result.symbol, period="5y", interval="1d")
+        if hist is None or hist.empty:
+            raise ValueError(f"Historical price series unavailable for {result.symbol}")
+        col = "close" if "close" in hist.columns else "Close"
+        prices = hist[col]
         if prices.index.tz is not None:
             prices.index = prices.index.tz_localize(None)
         prices.index = pd.to_datetime(prices.index)

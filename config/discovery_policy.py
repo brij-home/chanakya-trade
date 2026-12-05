@@ -70,11 +70,10 @@ def _persist_profile(prof: str) -> None:
         return
     try:
         from config.paths import app_data_path
-        import json
+        from engine.storage.atomic_json import atomic_write_json
 
         p = app_data_path("discovery_profile.json")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"profile": prof}), encoding="utf-8")
+        atomic_write_json(p, {"profile": prof}, indent=None, compact=True, fsync=False)
     except Exception as e_write:
         logger.debug(f"[discovery_policy] Could not persist discovery profile: {e_write}")
 

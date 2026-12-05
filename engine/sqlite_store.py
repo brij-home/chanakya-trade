@@ -21,12 +21,38 @@ import json
 import logging
 import sqlite3
 import threading
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger("engine.sqlite_store")
 from config.constants import IST
+
+_PAYLOAD_COMPRESS_THRESHOLD = 512
+
+
+def _encode_payload(obj: Any, *, default: Any = str) -> tuple[str, Optional[bytes]]:
+    """Encode JSON payload, storing zlib-compressed bytes in payload_z when >512B."""
+    raw_str = json.dumps(obj, separators=(",", ":"), default=default, ensure_ascii=False)
+    raw_bytes = raw_str.encode("utf-8")
+    if len(raw_bytes) > _PAYLOAD_COMPRESS_THRESHOLD:
+        return "{}", zlib.compress(raw_bytes, level=6)
+    return raw_str, None
+
+
+def _decode_payload(row: Any) -> Any:
+    """Decode JSON from compressed payload_z (preferred) or legacy payload_json."""
+    try:
+        pz = row["payload_z"] if "payload_z" in row.keys() else None
+    except Exception:
+        pz = None
+    if pz:
+        return json.loads(zlib.decompress(bytes(pz)).decode("utf-8"))
+    pj = row["payload_json"]
+    if not pj:
+        return {}
+    return json.loads(pj)
 
 
 def get_default_db_path() -> Path:
@@ -72,7 +98,9 @@ class SQLiteAlertStore:
         self._init_db()
 
     def _get_connection(self) -> _ManagedConnection:
-        """Returns SQLite connection with WAL pragmas wrapped in auto-closing manager."""
+        """Returns SQLite connection with shared institutional PRAGMAs wrapped in auto-closing manager."""
+        from engine.db_pool import configure_sqlite_connection
+
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self.db_path),
@@ -80,12 +108,12 @@ class SQLiteAlertStore:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        # Set busy timeout first before any other pragma to prevent lock contention
-        conn.execute("PRAGMA busy_timeout = 10000;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA cache_size = -65536;")  # 64 MB RAM cache (negative = KiB)
-        conn.execute("PRAGMA mmap_size = 268435456;")  # 256 MB memory-mapped file I/O
-        conn.execute("PRAGMA temp_store = MEMORY;")  # Intermediate tables and sorts in RAM
+        configure_sqlite_connection(
+            conn,
+            timeout_sec=30.0,
+            page_cache_kb=65536,
+            mmap_size=268435456,
+        )
         return _ManagedConnection(conn)
 
     def _init_db(self) -> None:
@@ -114,7 +142,8 @@ class SQLiteAlertStore:
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json TEXT NOT NULL,
+                    payload_z BLOB
                 );
                 """
             )
@@ -199,6 +228,16 @@ class SQLiteAlertStore:
             )
             conn.commit()
 
+            from engine.db_pool import apply_sqlite_migrations
+
+            def _migrate_v1_payload_compression(c: sqlite3.Connection) -> None:
+                for tbl in ("alerts", "alert_outbox", "alert_events"):
+                    cols = {r[1] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                    if "payload_z" not in cols:
+                        c.execute(f"ALTER TABLE {tbl} ADD COLUMN payload_z BLOB;")
+
+            apply_sqlite_migrations(conn, {1: _migrate_v1_payload_compression})
+
     def save_alert(self, alert_or_dict: Any) -> None:
         """
         Saves or updates an alert atomically (UPSERT).
@@ -256,7 +295,7 @@ class SQLiteAlertStore:
         now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
         created_at = str(d.get("created_at") or d.get("timestamp") or now_str)
         updated_at = now_str
-        payload_json = json.dumps(d)
+        payload_json, payload_z = _encode_payload(d)
 
         with self._lock, self._get_connection() as conn:
             conn.execute(
@@ -264,14 +303,15 @@ class SQLiteAlertStore:
                 INSERT INTO alerts (
                     alert_id, symbol, exchange, segment, alert_type, stage, direction,
                     session_date, ltp, trigger_level, target_level, stop_loss, confidence,
-                    status, created_at, updated_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, updated_at, payload_json, payload_z
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(alert_id) DO UPDATE SET
                     stage = excluded.stage,
                     ltp = excluded.ltp,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json;
+                    payload_json = excluded.payload_json,
+                    payload_z = excluded.payload_z;
                 """,
                 (
                     alert_id,
@@ -291,6 +331,7 @@ class SQLiteAlertStore:
                     created_at,
                     updated_at,
                     payload_json,
+                    payload_z,
                 ),
             )
             conn.commit()
@@ -353,7 +394,7 @@ class SQLiteAlertStore:
                 status = "ARCHIVED"
 
             created_at = str(d.get("created_at") or d.get("timestamp") or now_str)
-            payload_json = json.dumps(d)
+            payload_json, payload_z = _encode_payload(d)
             rows_to_insert.append(
                 (
                     alert_id,
@@ -373,6 +414,7 @@ class SQLiteAlertStore:
                     created_at,
                     now_str,
                     payload_json,
+                    payload_z,
                 )
             )
 
@@ -385,14 +427,15 @@ class SQLiteAlertStore:
                 INSERT INTO alerts (
                     alert_id, symbol, exchange, segment, alert_type, stage, direction,
                     session_date, ltp, trigger_level, target_level, stop_loss, confidence,
-                    status, created_at, updated_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, updated_at, payload_json, payload_z
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(alert_id) DO UPDATE SET
                     stage = excluded.stage,
                     ltp = excluded.ltp,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json;
+                    payload_json = excluded.payload_json,
+                    payload_z = excluded.payload_z;
                 """,
                 rows_to_insert,
             )
@@ -463,7 +506,7 @@ class SQLiteAlertStore:
         now_iso = datetime.now(timezone.utc).isoformat()
         created_at = str(d.get("created_at") or d.get("timestamp") or now_str)
         updated_at = now_str
-        payload_json = json.dumps(d)
+        payload_json, payload_z = _encode_payload(d)
         alert_version = int(d.get("version") or d.get("event_version") or 1)
 
         staged_ids: list[str] = []
@@ -475,14 +518,15 @@ class SQLiteAlertStore:
                 INSERT INTO alerts (
                     alert_id, symbol, exchange, segment, alert_type, stage, direction,
                     session_date, ltp, trigger_level, target_level, stop_loss, confidence,
-                    status, created_at, updated_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, updated_at, payload_json, payload_z
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(alert_id) DO UPDATE SET
                     stage = excluded.stage,
                     ltp = excluded.ltp,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json;
+                    payload_json = excluded.payload_json,
+                    payload_z = excluded.payload_z;
                 """,
                 (
                     alert_id,
@@ -502,6 +546,7 @@ class SQLiteAlertStore:
                     created_at,
                     updated_at,
                     payload_json,
+                    payload_z,
                 ),
             )
 
@@ -515,7 +560,7 @@ class SQLiteAlertStore:
                 item_dec_ver = int(item.get("decision_version") or d.get("decision_version") or 1)
                 item_dest = str(item.get("destination") or "")
                 item_payload = item.get("payload") if item.get("payload") is not None else d
-                entry_payload_json = json.dumps(item_payload)
+                entry_payload_json, entry_payload_z = _encode_payload(item_payload)
                 max_attempts = int(item.get("max_attempts") or 3)
                 outbox_id = str(
                     item.get("outbox_id") or f"outbox-{alert_id}-v{entry_version}-{channel.lower()}"
@@ -523,12 +568,12 @@ class SQLiteAlertStore:
 
                 # Check if entry already exists
                 existing = conn.execute(
-                    "SELECT outbox_id, payload_json, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ?;",
+                    "SELECT outbox_id, payload_json, payload_z, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ?;",
                     (alert_id, entry_version, channel),
                 ).fetchone()
 
                 if existing:
-                    existing_payload = json.loads(existing["payload_json"])
+                    existing_payload = _decode_payload(existing)
                     if existing_payload == item_payload:
                         # Idempotent retry: payload is identical
                         staged_ids.append(existing["outbox_id"])
@@ -542,9 +587,9 @@ class SQLiteAlertStore:
                     """
                     INSERT INTO alert_outbox (
                         outbox_id, alert_id, event_version, episode_id, decision_version,
-                        destination, channel, status, delivery_state, payload_json,
+                        destination, channel, status, delivery_state, payload_json, payload_z,
                         attempts, max_attempts, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, 0, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, ?, 0, ?, ?, ?);
                     """,
                     (
                         outbox_id,
@@ -555,6 +600,7 @@ class SQLiteAlertStore:
                         item_dest,
                         channel,
                         entry_payload_json,
+                        entry_payload_z,
                         max_attempts,
                         now_iso,
                         now_iso,
@@ -598,15 +644,15 @@ class SQLiteAlertStore:
             else f"outbox-{alert_id}-v{event_version}-{channel_upper.lower()}"
         )
         now_iso = datetime.now(timezone.utc).isoformat()
-        payload_json = json.dumps(payload)
+        payload_json, payload_z = _encode_payload(payload)
 
         with self._lock, self._get_connection() as conn:
             existing = conn.execute(
-                "SELECT outbox_id, payload_json, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ? AND destination = ?;",
+                "SELECT outbox_id, payload_json, payload_z, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ? AND destination = ?;",
                 (alert_id, event_version, channel_upper, dest_clean),
             ).fetchone()
             if existing:
-                existing_payload = json.loads(existing["payload_json"])
+                existing_payload = _decode_payload(existing)
                 if existing_payload == payload:
                     return str(existing["outbox_id"])
                 raise ValueError(
@@ -617,9 +663,9 @@ class SQLiteAlertStore:
                 """
                 INSERT INTO alert_outbox (
                     outbox_id, alert_id, event_version, episode_id, decision_version,
-                    destination, channel, status, delivery_state, payload_json,
+                    destination, channel, status, delivery_state, payload_json, payload_z,
                     attempts, max_attempts, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, 0, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, ?, 0, ?, ?, ?);
                 """,
                 (
                     outbox_id,
@@ -630,6 +676,7 @@ class SQLiteAlertStore:
                     str(destination or ""),
                     channel_upper,
                     payload_json,
+                    payload_z,
                     max_attempts,
                     now_iso,
                     now_iso,
@@ -661,7 +708,7 @@ class SQLiteAlertStore:
 
         with self._lock, self._get_connection() as conn:
             query = """
-                SELECT outbox_id, alert_id, event_version, channel, status, payload_json,
+                SELECT outbox_id, alert_id, event_version, channel, status, payload_json, payload_z,
                        attempts, max_attempts, last_error, claimed_by, claimed_at,
                        lease_expires_at, dispatched_at, acknowledged_at, created_at, updated_at
                 FROM alert_outbox
@@ -711,7 +758,8 @@ class SQLiteAlertStore:
                 d["lease_expires_at"] = lease_expiry_iso
                 d["attempts"] = int(d.get("attempts", 0)) + 1
                 d["updated_at"] = now_iso
-                d["payload"] = json.loads(d["payload_json"])
+                d["payload"] = _decode_payload(r)
+                d.pop("payload_z", None)
                 claimed_rows.append(d)
 
             return claimed_rows
@@ -914,12 +962,13 @@ class SQLiteAlertStore:
 
         event_id = f"aev-{uuid.uuid4().hex[:16]}"
         now_iso = datetime.now(timezone.utc).isoformat()
+        pj, pz = _encode_payload(payload or {})
         with self._lock, self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO alert_events (
-                    event_id, alert_id, episode_id, decision_version, event_type, occurred_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    event_id, alert_id, episode_id, decision_version, event_type, occurred_at, payload_json, payload_z
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     event_id,
@@ -928,7 +977,8 @@ class SQLiteAlertStore:
                     int(decision_version or 1),
                     str(event_type),
                     now_iso,
-                    json.dumps(payload or {}, default=str),
+                    pj,
+                    pz,
                 ),
             )
             conn.commit()
@@ -949,7 +999,8 @@ class SQLiteAlertStore:
             out = []
             for r in rows:
                 d = dict(r)
-                d["payload"] = json.loads(d["payload_json"])
+                d["payload"] = _decode_payload(r)
+                d.pop("payload_z", None)
                 out.append(d)
             return out
 
@@ -962,7 +1013,8 @@ class SQLiteAlertStore:
             if not row:
                 return None
             d = dict(row)
-            d["payload"] = json.loads(d["payload_json"])
+            d["payload"] = _decode_payload(row)
+            d.pop("payload_z", None)
             return d
 
     def get_pending_outbox_entries(self, channel: Optional[str] = None) -> list[dict[str, Any]]:
@@ -977,7 +1029,8 @@ class SQLiteAlertStore:
             results = []
             for r in rows:
                 d = dict(r)
-                d["payload"] = json.loads(d["payload_json"])
+                d["payload"] = _decode_payload(r)
+                d.pop("payload_z", None)
                 results.append(d)
             return results
 
@@ -1004,7 +1057,8 @@ class SQLiteAlertStore:
             results = []
             for r in rows:
                 d = dict(r)
-                d["payload"] = json.loads(d["payload_json"])
+                d["payload"] = _decode_payload(r)
+                d.pop("payload_z", None)
                 results.append(d)
             return results
 
@@ -1074,11 +1128,11 @@ class SQLiteAlertStore:
         """Retrieves single alert payload by alert_id."""
         with self._lock, self._get_connection() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM alerts WHERE alert_id = ? LIMIT 1;",
+                "SELECT payload_json, payload_z FROM alerts WHERE alert_id = ? LIMIT 1;",
                 (alert_id,),
             ).fetchone()
             if row:
-                return json.loads(row["payload_json"])
+                return _decode_payload(row)
             return None
 
     def get_alerts(
@@ -1090,7 +1144,7 @@ class SQLiteAlertStore:
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         """Queries stored alert payloads with optional filters."""
-        query = "SELECT payload_json FROM alerts WHERE 1=1"
+        query = "SELECT payload_json, payload_z FROM alerts WHERE 1=1"
         params: list[Any] = []
 
         if session_date:
@@ -1112,7 +1166,7 @@ class SQLiteAlertStore:
 
         with self._lock, self._get_connection() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
-            return [json.loads(r["payload_json"]) for r in rows]
+            return [_decode_payload(r) for r in rows]
 
     def update_alert_status(
         self,
@@ -1124,13 +1178,13 @@ class SQLiteAlertStore:
         now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
         with self._lock, self._get_connection() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM alerts WHERE alert_id = ? LIMIT 1;",
+                "SELECT payload_json, payload_z FROM alerts WHERE alert_id = ? LIMIT 1;",
                 (alert_id,),
             ).fetchone()
             if not row:
                 return False
 
-            payload = json.loads(row["payload_json"])
+            payload = _decode_payload(row)
             payload["status"] = status
             if ltp is not None:
                 payload["ltp"] = ltp
@@ -1141,28 +1195,58 @@ class SQLiteAlertStore:
             elif status == "ARCHIVED":
                 payload["is_archived"] = True
 
-            payload_json = json.dumps(payload)
+            payload_json, payload_z = _encode_payload(payload)
 
             if ltp is not None:
                 conn.execute(
                     """
                     UPDATE alerts
-                    SET status = ?, ltp = ?, updated_at = ?, payload_json = ?
+                    SET status = ?, ltp = ?, updated_at = ?, payload_json = ?, payload_z = ?
                     WHERE alert_id = ?;
                     """,
-                    (status, ltp, now_str, payload_json, alert_id),
+                    (status, ltp, now_str, payload_json, payload_z, alert_id),
                 )
             else:
                 conn.execute(
                     """
                     UPDATE alerts
-                    SET status = ?, updated_at = ?, payload_json = ?
+                    SET status = ?, updated_at = ?, payload_json = ?, payload_z = ?
                     WHERE alert_id = ?;
                     """,
-                    (status, now_str, payload_json, alert_id),
+                    (status, now_str, payload_json, payload_z, alert_id),
                 )
             conn.commit()
             return True
+
+    def compact_bloated_payloads(self, min_bytes: int = 1024) -> int:
+        """Losslessly compress legacy plain payload_json rows into payload_z."""
+        updated = 0
+        with self._lock, self._get_connection() as conn:
+            for tbl, pk in (
+                ("alerts", "alert_id"),
+                ("alert_outbox", "outbox_id"),
+                ("alert_events", "event_id"),
+            ):
+                rows = conn.execute(
+                    f"SELECT {pk}, payload_json FROM {tbl} WHERE payload_z IS NULL AND LENGTH(payload_json) > ?",
+                    (min_bytes,),
+                ).fetchall()
+                batch = []
+                for r in rows:
+                    raw_str = r["payload_json"]
+                    if not raw_str:
+                        continue
+                    pz = zlib.compress(raw_str.encode("utf-8"), level=6)
+                    batch.append(("{}", pz, r[pk]))
+                if batch:
+                    conn.executemany(
+                        f"UPDATE {tbl} SET payload_json = ?, payload_z = ? WHERE {pk} = ?",
+                        batch,
+                    )
+                    updated += len(batch)
+            if updated > 0:
+                conn.commit()
+        return updated
 
     def sync_from_legacy_json(self, json_path: Path) -> int:
         """Ingests legacy JSON alerts into SQLite database."""
@@ -1185,14 +1269,14 @@ class SQLiteAlertStore:
             return 0
 
     def export_to_legacy_json(self, json_path: Path, session_date: Optional[str] = None) -> int:
-        """Exports SQLite alerts to legacy JSON file for backward compatibility."""
+        """Atomically exports SQLite alerts to legacy JSON file for backward compatibility."""
+        from engine.storage.atomic_json import atomic_write_json
+
         p = Path(json_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
         alerts = self.get_alerts(session_date=session_date, limit=500)
         # Reverse to chronological order (oldest first)
         alerts.reverse()
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(alerts, f, indent=2, ensure_ascii=False)
+        atomic_write_json(p, alerts, indent=2, ensure_ascii=False)
         return len(alerts)
 
 

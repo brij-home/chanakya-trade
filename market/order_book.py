@@ -19,10 +19,12 @@ Computes:
 
 from __future__ import annotations
 
+from collections import deque
 import bisect
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import logging
+import math
 import threading
 import time
 from typing import Any, Optional, Union
@@ -53,13 +55,26 @@ def get_depth_book(symbol: str, max_depth: int = 50) -> BisectDepthBook:
         # Benchmark Spot Indices (-INDEX) do not have limit order books on any exchange.
         # If the spot index book is empty, transparently link to its active near-month Futures book.
         if book.total_bid_qty == 0 and book.total_ask_qty == 0:
-            if canonical in (
+            if canonical in ("SENSEX", "BANKEX", "BSESN"):
+                # Fyers 50-depth TBT supports NSE/NFO only; BSE/BFO indices resolve 5-level L2 futures book.
+                try:
+                    from engine.index_flow_proxy import resolve_front_month_index_future
+
+                    fut_name = resolve_front_month_index_future(canonical)
+                    fut_clean = canonical_symbol(str(fut_name)) if fut_name else ""
+                    if fut_clean and fut_clean != canonical and fut_clean in _DEPTH_BOOKS:
+                        fut_book = _DEPTH_BOOKS[fut_clean]
+                        if fut_book.total_bid_qty > 0 or fut_book.total_ask_qty > 0:
+                            return fut_book
+                except Exception as e_fut_bse:
+                    logger.debug(
+                        f"[market.order_book] BSE/BFO fallback fut book suppressed: {e_fut_bse}"
+                    )
+            elif canonical in (
                 "NIFTY",
                 "BANKNIFTY",
                 "MIDCPNIFTY",
-                "SENSEX",
                 "FINNIFTY",
-                "BANKEX",
             ) or canonical.endswith("INDEX"):
                 try:
                     from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
@@ -116,6 +131,14 @@ class BisectDepthBook:
         self._total_bid_qty = 0
         self._total_ask_qty = 0
         self._tick_buffer = RollingTickBuffer(capacity=tick_buffer_capacity)
+        # Dynamic Cont-Kukanov-Stoikov OFI & Hawkes self-exciting flow state
+        self._prev_top: Optional[tuple[float, int, float, int]] = None
+        self._ofi_window: deque[float] = deque(maxlen=60)
+        self._top_depth_window: deque[float] = deque(maxlen=60)
+        self._hawkes_buy: float = 0.0
+        self._hawkes_sell: float = 0.0
+        self._hawkes_last_ts: Optional[float] = None
+        self._last_ofi_raw: float = 0.0
 
     def update_level(self, side: str, price: float, quantity: int, orders: int = 1) -> None:
         """Update or remove a price level in O(log K) + bounded O(K) where K <= 50."""
@@ -176,8 +199,19 @@ class BisectDepthBook:
         self._total_bid_qty = 0
         self._total_ask_qty = 0
 
-    def batch_update(self, bids: list[dict[str, Any]], asks: list[dict[str, Any]]) -> None:
+    def batch_update(
+        self,
+        bids: list[dict[str, Any]],
+        asks: list[dict[str, Any]],
+        *,
+        timestamp: Optional[float] = None,
+    ) -> None:
         """Batch update depth levels without wiping accumulated rolling tick stats."""
+        prev_top = (
+            (self._bids[0][1], self._bids[0][2], self._asks[0][0], self._asks[0][1])
+            if (self._bids and self._asks)
+            else self._prev_top
+        )
         self.clear_levels()
         for b in bids:
             p = float(b.get("price") or b.get("bp") or 0.0)
@@ -191,6 +225,89 @@ class BisectDepthBook:
             o = int(a.get("orders") or a.get("ord") or a.get("sno") or 1)
             if p > 0 and q > 0:
                 self.update_level("SELL", p, q, o)
+        self._record_ofi_transition(prev_top=prev_top, timestamp=timestamp)
+
+    def _record_ofi_transition(
+        self,
+        *,
+        prev_top: Optional[tuple[float, int, float, int]],
+        timestamp: Optional[float] = None,
+    ) -> None:
+        """Compute Cont-Kukanov-Stoikov L1 OFI & Hawkes self-exciting arrival intensities."""
+        if not self._bids or not self._asks:
+            return
+        bb, bq = self._bids[0][1], int(self._bids[0][2])
+        ba, aq = self._asks[0][0], int(self._asks[0][1])
+        cur_top = (bb, bq, ba, aq)
+        top_depth = max(1.0, float(bq + aq) * 0.5)
+        self._top_depth_window.append(top_depth)
+
+        if prev_top is not None:
+            p_bb, p_bq, p_ba, p_aq = prev_top
+            if bb > p_bb:
+                delta_b = float(bq)
+            elif bb == p_bb:
+                delta_b = float(bq - p_bq)
+            else:
+                delta_b = -float(p_bq)
+
+            if ba > p_ba:
+                delta_a = -float(p_aq)
+            elif ba == p_ba:
+                delta_a = float(aq - p_aq)
+            else:
+                delta_a = float(aq)
+
+            ofi_raw = delta_b - delta_a
+            self._last_ofi_raw = ofi_raw
+            self._ofi_window.append(ofi_raw)
+
+            now_ts = float(timestamp) if timestamp is not None else time.time()
+            beta = 0.15  # ~4.6s decay constant
+            if self._hawkes_last_ts is not None and now_ts >= self._hawkes_last_ts:
+                dt = min(60.0, now_ts - self._hawkes_last_ts)
+                decay = math.exp(-beta * dt)
+                self._hawkes_buy *= decay
+                self._hawkes_sell *= decay
+            self._hawkes_last_ts = now_ts
+
+            norm_impulse = abs(ofi_raw) / max(1.0, top_depth)
+            if ofi_raw > 0:
+                self._hawkes_buy += min(5.0, norm_impulse)
+            elif ofi_raw < 0:
+                self._hawkes_sell += min(5.0, norm_impulse)
+
+        self._prev_top = cur_top
+
+    def compute_ofi_metrics(self) -> dict[str, Any]:
+        """Return normalized multi-tick Cont-Kukanov-Stoikov OFI and Hawkes intensity ratio."""
+        n_obs = len(self._ofi_window)
+        if n_obs == 0:
+            return {
+                "ofi_raw": 0.0,
+                "ofi_normalized": 0.0,
+                "hawkes_buy": 0.0,
+                "hawkes_sell": 0.0,
+                "hawkes_imbalance": 0.0,
+                "sample_count": 0,
+            }
+        # Exponentially decay recent OFI events across the window
+        recent = list(self._ofi_window)[-15:]
+        weights = [0.85 ** (len(recent) - 1 - i) for i in range(len(recent))]
+        ew_ofi = sum(w * v for w, v in zip(weights, recent)) / max(1e-6, sum(weights))
+        depths = sorted(self._top_depth_window)
+        med_depth = depths[len(depths) // 2] if depths else 1.0
+        ofi_norm = max(-1.0, min(1.0, ew_ofi / max(1.0, med_depth)))
+        h_tot = self._hawkes_buy + self._hawkes_sell
+        h_imb = ((self._hawkes_buy - self._hawkes_sell) / h_tot) if h_tot > 1e-9 else 0.0
+        return {
+            "ofi_raw": round(self._last_ofi_raw, 2),
+            "ofi_normalized": round(ofi_norm, 4),
+            "hawkes_buy": round(self._hawkes_buy, 4),
+            "hawkes_sell": round(self._hawkes_sell, 4),
+            "hawkes_imbalance": round(max(-1.0, min(1.0, h_imb)), 4),
+            "sample_count": n_obs,
+        }
 
     @property
     def best_bid(self) -> float:

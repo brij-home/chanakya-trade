@@ -2208,7 +2208,13 @@ def test_scan_options_momentum_monthly_put_surge(tmp_path, monkeypatch):
         oi_change=200,
         volume=9000,
     )
-    setattr(mock_contract, "expiry", "2026-09-29")
+    from datetime import datetime as _dt_exp, timedelta as _td_exp
+    from zoneinfo import ZoneInfo as _ZI_exp
+    from market.calendar import get_nearest_monthly_expiry
+
+    _today_d = _dt_exp.now(_ZI_exp("Asia/Kolkata")).date()
+    _mo_exp = get_nearest_monthly_expiry("DIXON", ref_date=_today_d + _td_exp(days=14))
+    setattr(mock_contract, "expiry", _mo_exp.strftime("%Y-%m-%d"))
 
     monkeypatch.setattr("market.quotes.get_ltp", lambda sym: 13520.0)
     monkeypatch.setattr("market.quotes.get_quote", lambda sym: {})

@@ -273,7 +273,7 @@ def detect_index_positional_setup(
 
     # 5. Neutral Range-Bound Compression (Multi-day Iron Condor / Iron Fly)
     if not setup_archetype and is_coiled and abs(c_last - e20) / max(1.0, spot) <= 0.008:
-        if vrp_val is None or float(vrp_val) >= 0.5:
+        if vrp_val is not None and float(vrp_val) >= 0.5:
             setup_archetype = "POSITIONAL_RANGE_INCOME"
             direction = "NEUTRAL"
             time_horizon = "SWING_MID"
@@ -346,6 +346,55 @@ def detect_index_positional_setup(
     max_profit = float(spread_d.get("max_profit", 0.0) or 0.0)
     rr_ratio = float(spread_d.get("risk_reward_ratio", 0.0) or 0.0)
     net_cashflow = float(spread_d.get("net_cashflow", 0.0) or 0.0)
+    flow_type = str(spread_d.get("flow_type", "") or "").upper()
+    net_debit_unit = float(spread_d.get("net_debit_per_unit", 0.0) or 0.0)
+    spread_legs = spread_d.get("legs") or []
+    strike_width = 0.0
+    if len(spread_legs) >= 2:
+        try:
+            k0 = float(spread_legs[0].get("strike", 0.0) or 0.0)
+            k1 = float(spread_legs[1].get("strike", 0.0) or 0.0)
+            if k0 > 0 and k1 > 0:
+                strike_width = abs(k1 - k0)
+        except Exception:
+            strike_width = 0.0
+
+    spread_unit_plan: dict[str, Any] = {}
+    if flow_type == "NET_DEBIT" and net_debit_unit > 0:
+        spread_sl_unit = round(max(1.0, net_debit_unit * 0.5), 2)
+        spread_unit_plan = {
+            "entry_price": round(net_debit_unit, 2),
+            "stop_loss": spread_sl_unit,
+            "net_debit_per_unit": round(net_debit_unit, 2),
+        }
+        if strike_width > net_debit_unit:
+            max_gain_unit = strike_width - net_debit_unit
+            spread_unit_plan.update(
+                {
+                    "strike_width": round(strike_width, 2),
+                    "target_1": round(net_debit_unit + max_gain_unit * 0.50, 2),
+                    "target_2": round(net_debit_unit + max_gain_unit * 0.75, 2),
+                    "target_3": round(strike_width, 2),
+                }
+            )
+    elif flow_type == "NET_CREDIT":
+        net_credit_unit = (
+            abs(net_debit_unit) if net_debit_unit != 0 else (abs(net_cashflow) / max(1, lot_sz))
+        )
+        if net_credit_unit > 0:
+            max_loss_unit = (
+                round(max(1.0, max_loss / max(1, lot_sz)), 2)
+                if max_loss > 0
+                else round(net_credit_unit * 2.0, 2)
+            )
+            spread_unit_plan = {
+                "entry_price": round(net_credit_unit, 2),
+                "stop_loss": max_loss_unit,
+                "net_credit": round(net_credit_unit, 2),
+                "target_1": round(net_credit_unit * 0.50, 2),
+                "target_2": round(net_credit_unit * 0.20, 2),
+                "target_3": 0.0,
+            }
 
     is_test_env = bool(
         os.environ.get("CHANAKYA_TESTING") == "1"
@@ -420,7 +469,8 @@ def detect_index_positional_setup(
             "vrp": vrp_val,
             "term_structure_slope": ts_slope,
             "compression_ratio": round(compression_ratio, 3),
-            "atr_14": round(atr14, 2),
+            "atr_daily": round(atr14, 2),
+            "atr_timeframe": "day",
             "spot": spot,
             "spot_invalidation_anchor": spot_sl,
             "underlying_sl": spot_sl,
@@ -455,6 +505,7 @@ def detect_index_positional_setup(
             "structural_spot_sl": spot_sl,
             "target_1_spot": t1_spot,
             "target_2_spot": t2_spot,
+            **spread_unit_plan,
             "recommended_action": f"Positional NRML {payoff.structure}: {legs_summary}",
             "profit_rule": "Take 60–75% max profit on spreads or roll before expiry week; honor EOD spot invalidation.",
         },

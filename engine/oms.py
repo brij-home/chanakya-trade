@@ -295,14 +295,15 @@ class OrderBook:
                 "order_snapshot": order.to_dict(),
                 "logged_at": datetime.now(timezone.utc).isoformat(),
             }
-            with self._log_file.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(entry) + "\n")
-            # Update live index
+            from engine.storage.atomic_json import append_jsonl_record, atomic_write_json
+
+            append_jsonl_record(self._log_file, entry)
+            # Update live index atomically
             index_data = {
                 "as_of": datetime.now(timezone.utc).isoformat(),
                 "orders": {oid: o.to_dict() for oid, o in self._orders.items()},
             }
-            self._index_file.write_text(json.dumps(index_data, indent=2), encoding="utf-8")
+            atomic_write_json(self._index_file, index_data, indent=2, fsync=False)
         except Exception as e_suppressed:
             logger.debug(f"[engine.oms] Non-fatal exception suppressed: {e_suppressed}")
 

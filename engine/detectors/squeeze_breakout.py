@@ -566,8 +566,8 @@ def detect_squeeze_breakout(
                     f"[SqueezeBreakout] FeatureBus/CHOP calculation skipped for {clean_sym}: {e_fb_sq}"
                 )
 
-        # Time-of-Day Gates for Squeezes
-        if not is_test_env:
+        # Time-of-Day Gates for Squeezes (intraday setups only — never gate daily/weekly squeezes)
+        if not is_test_env and is_intraday:
             # 1. Opening Auction Discovery Freeze (09:15 - 09:25 IST)
             if now_dt.hour == 9 and now_dt.minute < 25:
                 return None
@@ -793,7 +793,7 @@ def detect_squeeze_breakout(
                 elif obv_res.divergence == "BEARISH_DIVERGENCE":
                     conf -= 12
                     flow_metrics["obv_divergence"] = obv_res.divergence
-            if dmi_res and dmi_res.verdict == "TRIPLE_DMI_BULLISH_CONFIRMED":
+            if dmi_res and dmi_res.verdict == "TRIPLE_BULLISH_CONFIRMED":
                 conf += 6
                 has_flow = True
                 flow_metrics["dmi_triple_verdict"] = dmi_res.verdict
@@ -993,7 +993,7 @@ def detect_squeeze_breakout(
                 elif obv_res.divergence == "BULLISH_DIVERGENCE":
                     conf_be -= 12
                     flow_metrics_be["obv_divergence"] = obv_res.divergence
-            if dmi_res and dmi_res.verdict == "TRIPLE_DMI_BEARISH_CONFIRMED":
+            if dmi_res and dmi_res.verdict == "TRIPLE_BEARISH_CONFIRMED":
                 conf_be += 6
                 has_flow_be = True
                 flow_metrics_be["dmi_triple_verdict"] = dmi_res.verdict
@@ -1182,7 +1182,7 @@ def detect_squeeze_breakout(
                 elif obv_res.divergence == "BEARISH_DIVERGENCE":
                     conf_ig -= 12
                     flow_metrics_ig["obv_divergence"] = obv_res.divergence
-            if dmi_res and dmi_res.verdict == "TRIPLE_DMI_BULLISH_CONFIRMED":
+            if dmi_res and dmi_res.verdict == "TRIPLE_BULLISH_CONFIRMED":
                 conf_ig += 6
                 has_flow_ig = True
                 flow_metrics_ig["dmi_triple_verdict"] = dmi_res.verdict
@@ -1391,7 +1391,7 @@ def detect_squeeze_breakout(
                 elif obv_res.divergence == "BULLISH_DIVERGENCE":
                     conf_big -= 12
                     flow_metrics_big["obv_divergence"] = obv_res.divergence
-            if dmi_res and dmi_res.verdict == "TRIPLE_DMI_BEARISH_CONFIRMED":
+            if dmi_res and dmi_res.verdict == "TRIPLE_BEARISH_CONFIRMED":
                 conf_big += 6
                 has_flow_big = True
                 flow_metrics_big["dmi_triple_verdict"] = dmi_res.verdict

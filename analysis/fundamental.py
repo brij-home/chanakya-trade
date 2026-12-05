@@ -15,6 +15,7 @@ Main entry points:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import dataclasses
 import logging
 import math
@@ -26,13 +27,24 @@ from typing import Any, Optional
 
 import httpx
 
+from config.constants import FUNDAMENTAL_INDEX_ALIASES
+
 logger = logging.getLogger(__name__)
 
 
-# In-memory snapshot cache (5-minute TTL)
-_fund_cache: dict[str, tuple[float, "FundamentalSnapshot"]] = {}
+# Bounded LRU snapshot cache (5-minute TTL)
+_MAX_FUND_CACHE = 512
+_fund_cache: OrderedDict[str, tuple[float, "FundamentalSnapshot"]] = OrderedDict()
 _fund_cache_lock = threading.Lock()
 _FUND_TTL_SECONDS = 300.0
+
+
+def _put_fund_cache(key: str, ts: float, snap: "FundamentalSnapshot") -> None:
+    _fund_cache[key] = (ts, snap)
+    if hasattr(_fund_cache, "move_to_end"):
+        _fund_cache.move_to_end(key)
+        while len(_fund_cache) > _MAX_FUND_CACHE:
+            _fund_cache.popitem(last=False)
 
 
 # ── Result dataclass ─────────────────────────────────────────
@@ -573,8 +585,28 @@ def _score(parsed: dict) -> tuple[int, list[FundamentalFlag]]:
 # ── Main entry point ─────────────────────────────────────────
 
 
-_yf_data_cache: dict[str, tuple[float, dict]] = {}
+_yf_data_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
 _yf_data_lock = threading.Lock()
+
+
+def clear_fundamental_caches() -> int:
+    """Evict in-RAM fundamental & yfinance caches for memory_guard trims."""
+    cleared = 0
+    with _fund_cache_lock:
+        cleared += len(_fund_cache)
+        _fund_cache.clear()
+    with _yf_data_lock:
+        cleared += len(_yf_data_cache)
+        _yf_data_cache.clear()
+    return cleared
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(clear_fundamental_caches)
+except Exception as exc_mg:
+    logger.debug(f"[analysis.fundamental] memory_guard register skipped: {exc_mg}")
 
 
 def _get_analysis_cache():
@@ -663,18 +695,7 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
     When fast=True, skips downloading 4 heavy statements and parses metrics directly from info.
     """
     # Indices don't have fundamentals (no P/E, ROE, etc.)
-    _INDEX_KEYWORDS = {
-        "NIFTY",
-        "BANKNIFTY",
-        "SENSEX",
-        "VIX",
-        "FINNIFTY",
-        "MIDCAP",
-        "NIFTY BANK",
-        "NIFTY 50",
-        "INDIA VIX",
-    }
-    if symbol.upper() in _INDEX_KEYWORDS:
+    if symbol.upper() in FUNDAMENTAL_INDEX_ALIASES:
         return {}
 
     sym_clean = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
@@ -1251,6 +1272,8 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
         if sym_upper in _fund_cache:
             ts, snap = _fund_cache[sym_upper]
             if now_ts - ts < _FUND_TTL_SECONDS:
+                if hasattr(_fund_cache, "move_to_end"):
+                    _fund_cache.move_to_end(sym_upper)
                 return snap
 
     # Tier 2: Persistent eod_store company_fundamentals (30-day TTL)
@@ -1265,7 +1288,7 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
         ):
             snap = _snapshot_from_dict(cached_eod)
             with _fund_cache_lock:
-                _fund_cache[sym_upper] = (now_ts, snap)
+                _put_fund_cache(sym_upper, now_ts, snap)
             return snap
     except Exception as e_suppressed:
         logger.debug(f"[analysis.fundamental] Non-fatal exception suppressed: {e_suppressed}")
@@ -1278,7 +1301,7 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
             try:
                 snap = _snapshot_from_dict(cached_sql)
                 with _fund_cache_lock:
-                    _fund_cache[sym_upper] = (now_ts, snap)
+                    _put_fund_cache(sym_upper, now_ts, snap)
                 return snap
             except Exception as e_suppressed:
                 logger.debug(

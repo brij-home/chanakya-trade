@@ -21,7 +21,10 @@ def _db_path() -> Path:
 
 @contextmanager
 def _get_db() -> Generator[sqlite3.Connection, None, None]:
+    from engine.db_pool import configure_sqlite_connection
+
     conn = sqlite3.connect(_db_path(), timeout=30.0)
+    configure_sqlite_connection(conn, timeout_sec=30.0)
     try:
         yield conn
     finally:

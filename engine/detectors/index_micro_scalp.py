@@ -25,17 +25,17 @@ import logging
 import os
 from datetime import datetime, time as dtime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from engine.alert_identity import generate_alert_id, canonical_alert_symbol
 from engine.alert_model import AutoAlert, ActionableBlueprint
 
-logger = logging.getLogger("chanakya.detectors.index_micro_scalp")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import FNO_INDEX_ROOTS, IST_ZONE as IST
 
-_INDEX_SYMBOLS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"})
+logger = logging.getLogger("chanakya.detectors.index_micro_scalp")
+
+_INDEX_SYMBOLS = FNO_INDEX_ROOTS
 
 
 def detect_index_micro_scalp(
@@ -86,9 +86,20 @@ def detect_index_micro_scalp(
         # EXEMPTION: Trend day expansions slicing Day Low (PE) or Day High (CE) with institutional thrust
         # are active directional runners and must NOT be blocked.
         if dtime(11, 15) <= curr_time <= dtime(13, 15):
+            is_15m_vwap_break = False
+            if ohlcv_1m is not None and len(ohlcv_1m) >= 16 and vwap and vwap > 0:
+                try:
+                    _w15_hi = float(ohlcv_1m["high"].iloc[-16:-1].max())
+                    _w15_lo = float(ohlcv_1m["low"].iloc[-16:-1].min())
+                    is_15m_vwap_break = bool(
+                        (spot > vwap and spot > _w15_hi) or (spot < vwap and spot < _w15_lo)
+                    )
+                except Exception:
+                    is_15m_vwap_break = False
             is_trend_expansion = bool(
                 (day_low and day_low > 0 and spot <= day_low * 1.0010)
                 or (day_high and day_high > 0 and spot >= day_high * 0.9990)
+                or is_15m_vwap_break
             )
             if not is_trend_expansion:
                 logger.debug(
@@ -520,6 +531,13 @@ def detect_index_micro_scalp(
             tgt1 = _cal_scalp["t1_premium"]
             tgt2 = _cal_scalp["t2_premium"]
             tgt3 = _cal_scalp["t3_premium"]
+            if (
+                c_ltp <= 0
+                or sl_level >= min(c_ltp, trigger_level)
+                or tgt1 <= max(c_ltp, trigger_level)
+                or (abs(trigger_level - c_ltp) / max(1.0, c_ltp)) > 0.035
+            ):
+                continue
             rr_val = round((tgt1 - trigger_level) / max(0.1, trigger_level - sl_level), 2)
             net_rr_str = _cal_scalp["net_rr_str"]
 
@@ -608,7 +626,7 @@ def detect_index_micro_scalp(
                 },
                 when_to_buy=f"Buy above ₹{trigger_level:,.1f} on 1-min candle close confirmation or limit bid on micro-pullback into ₹{trigger_level:,.1f}–₹{no_chase:,.1f}.",
                 when_to_wait=f"DO NOT CHASE above ₹{no_chase:,.1f}. If premium exceeds ₹{no_chase:,.1f}, wait for 1m pullback retest into entry zone.",
-                profit_rule=f"Institutional Blueprint: Scale 35% at +1.15R (₹{tgt0_5:,.1f}) -> compress risk; Book 50% at Target 1 (+2.0R: ₹{tgt1:,.1f}) -> Cost-BE; Book 25% at T2 (₹{tgt2:,.1f}).",
+                profit_rule=f"Institutional Blueprint: Scale 35% at +1.15R (₹{tgt0_5:,.1f}) -> compress risk; Book 40% at Target 1 (+2.0R: ₹{tgt1:,.1f}) -> Cost-BE; Book 25% at T2 (₹{tgt2:,.1f}) [1 lot: trail SL to Cost-BE at +1.15R, exit at T1/T2].",
                 segment="FNO_INDEX",
                 contract=c_sym,
                 strike=c_strk,

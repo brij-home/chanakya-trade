@@ -155,11 +155,12 @@ class ShadowCandidateEvaluator:
                 self._candidates = []
 
     def _save(self) -> None:
-        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+        from engine.storage.atomic_json import atomic_write_json
+
         try:
             with self._lock:
                 data = [c.to_dict() for c in self._candidates[-500:]]  # Retain last 500
-            self._storage_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            atomic_write_json(self._storage_path, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[ShadowCandidateEvaluator] Save error: {e}")
 
@@ -258,6 +259,20 @@ class ShadowCandidateEvaluator:
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
         episode_id = self.generate_episode_id(clean_sym, direction, session_id, dt=now_dt)
 
+        snap = dict(feature_snapshot) if isinstance(feature_snapshot, dict) else {}
+        if not snap.get("directional_regime"):
+            try:
+                from analysis.regime_governor import classify_market_regime
+
+                reg_cls = classify_market_regime()
+                if getattr(reg_cls, "data_status", "UNAVAILABLE") == "AVAILABLE":
+                    if getattr(reg_cls, "directional_regime", "UNAVAILABLE") != "UNAVAILABLE":
+                        snap["directional_regime"] = reg_cls.directional_regime
+                    if getattr(reg_cls, "regime", "UNAVAILABLE") != "UNAVAILABLE":
+                        snap.setdefault("market_regime", reg_cls.regime)
+            except Exception as exc_reg:
+                logger.debug(f"[ShadowCandidateEvaluator] Regime tag skipped: {exc_reg}")
+
         cid = f"sc-{clean_sym}-{direction.lower()}-{int(now_ts)}"
 
         cand = ShadowCandidate(
@@ -276,7 +291,7 @@ class ShadowCandidateEvaluator:
             recorded_at=now_str,
             recorded_ts=now_ts,
             episode_id=episode_id,
-            feature_snapshot=feature_snapshot or {},
+            feature_snapshot=snap,
         )
 
         with self._lock:
@@ -606,6 +621,97 @@ class ShadowCandidateEvaluator:
                     }
                 )
         return recommendations
+
+    def get_shadow_regime_attribution(self) -> dict[str, Any]:
+        """Attribute suppressed-candidate MFE/MAE outcomes by (veto_gate, 6-state directional_regime)."""
+        with self._lock:
+            by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+            by_regime: dict[str, dict[str, Any]] = {}
+
+            def _empty_bucket() -> dict[str, Any]:
+                return {
+                    "total_suppressed": 0,
+                    "evaluated_count": 0,
+                    "avoided_adverse_moves": 0,
+                    "missed_favorable_moves": 0,
+                    "censored_count": 0,
+                    "net_r_saved": 0.0,
+                    "_outcomes_r": [],
+                }
+
+            for cand in self._candidates:
+                gate = str(cand.suppressed_by_gate or "UNKNOWN").upper()
+                fs = cand.feature_snapshot if isinstance(cand.feature_snapshot, dict) else {}
+                regime = str(
+                    fs.get("directional_regime") or fs.get("regime") or "UNCLASSIFIED"
+                ).upper()
+
+                pair_k = (gate, regime)
+                if pair_k not in by_pair:
+                    by_pair[pair_k] = _empty_bucket()
+                if regime not in by_regime:
+                    by_regime[regime] = _empty_bucket()
+
+                for b in (by_pair[pair_k], by_regime[regime]):
+                    b["total_suppressed"] += 1
+                    if cand.evaluated:
+                        b["evaluated_count"] += 1
+                        if cand.avoided_adverse_move:
+                            b["avoided_adverse_moves"] += 1
+                            b["net_r_saved"] += 1.0
+                            b["_outcomes_r"].append(1.0)
+                        elif cand.missed_favorable_move:
+                            missed_r = float(cand.net_outcome_r or 1.0)
+                            b["missed_favorable_moves"] += 1
+                            b["net_r_saved"] -= missed_r
+                            b["_outcomes_r"].append(-missed_r)
+                        else:
+                            b["censored_count"] += 1
+
+            def _finalize(b: dict[str, Any]) -> dict[str, Any]:
+                avoided = b["avoided_adverse_moves"]
+                missed = b["missed_favorable_moves"]
+                prec = (
+                    round((avoided / (avoided + missed)) * 100.0, 1)
+                    if (avoided + missed) > 0
+                    else None
+                )
+                outs = b.pop("_outcomes_r")
+                avg_r = round(sum(outs) / len(outs), 3) if outs else None
+                b["gate_precision_pct"] = prec
+                b["avg_outcome_r"] = avg_r
+                b["net_r_saved"] = round(b["net_r_saved"], 2)
+                return b
+
+            nested_pairs: dict[str, dict[str, Any]] = {}
+            over_vetoed: list[dict[str, Any]] = []
+            for (g, r), bucket in sorted(by_pair.items()):
+                fin = _finalize(bucket)
+                nested_pairs.setdefault(g, {})[r] = fin
+                if (
+                    fin["evaluated_count"] >= 2
+                    and fin["net_r_saved"] < 0
+                    and fin["missed_favorable_moves"] > fin["avoided_adverse_moves"]
+                ):
+                    over_vetoed.append({"gate": g, "regime": r, **fin})
+
+            final_regimes = {r: _finalize(b) for r, b in sorted(by_regime.items())}
+            return {
+                "by_veto_gate_and_regime": nested_pairs,
+                "by_directional_regime": final_regimes,
+                "over_vetoed_pairs": over_vetoed,
+            }
+
+    def get_pending_symbols(self) -> list[str]:
+        """Thread-safe snapshot of unique unevaluated candidate symbols."""
+        with self._lock:
+            return sorted(
+                {
+                    str(c.symbol).upper()
+                    for c in (self._candidates or [])
+                    if not getattr(c, "evaluated", False) and getattr(c, "symbol", None)
+                }
+            )
 
 
 # Global singleton evaluator

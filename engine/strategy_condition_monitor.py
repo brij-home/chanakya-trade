@@ -389,10 +389,11 @@ class StrategyConditionMonitor:
     # ── Persistence ───────────────────────────────────────────
 
     def _save(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         try:
-            self._alerts_file.parent.mkdir(parents=True, exist_ok=True)
             data = [_alert_to_dict(a) for a in self._alerts]
-            self._alerts_file.write_text(json.dumps(data, indent=2))
+            atomic_write_json(self._alerts_file, data, indent=2, fsync=False)
         except Exception as e_suppressed:
             logger.debug(
                 f"[engine.strategy_condition_monitor] Non-fatal exception suppressed: {e_suppressed}"

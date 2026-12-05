@@ -76,6 +76,7 @@ def _new_plane_record(cooldown_sec: float) -> dict[str, Any]:
         "daily_quota_exhausted": False,
         "active_cooldown_sec": cooldown_sec,
         "failure_timestamps": [],
+        "micro_burst_timestamps": [],
         "tripped_at": 0.0,
         "trip_reason": "",
     }
@@ -163,6 +164,7 @@ class FyersCircuitBreaker:
                 rec["state"] = CircuitState.CLOSED
                 rec["active_cooldown_sec"] = self._cooldown_sec
                 rec["failure_timestamps"].clear()
+                rec.setdefault("micro_burst_timestamps", []).clear()
                 if self._state == CircuitState.HALF_OPEN:
                     self._state = CircuitState.CLOSED
                     self._active_cooldown_sec = self._cooldown_sec
@@ -184,6 +186,7 @@ class FyersCircuitBreaker:
                         rec["state"] = CircuitState.CLOSED
                         rec["active_cooldown_sec"] = self._cooldown_sec
                         rec["failure_timestamps"].clear()
+                        rec.setdefault("micro_burst_timestamps", []).clear()
         if recovered_global:
             self._notify_recovery()
 
@@ -208,6 +211,7 @@ class FyersCircuitBreaker:
                     rec["state"] = CircuitState.CLOSED
                     rec["active_cooldown_sec"] = self._cooldown_sec
                     rec["failure_timestamps"].clear()
+                    rec.setdefault("micro_burst_timestamps", []).clear()
                     rec["tripped_at"] = 0.0
                     rec["trip_reason"] = ""
         if cleared:
@@ -289,15 +293,19 @@ class FyersCircuitBreaker:
         is_429: bool = False,
         retry_after_sec: Optional[float] = None,
         plane: Optional[CircuitPlane | str] = None,
+        micro_burst: bool = False,
     ) -> None:
         """
         Record failed Fyers call.
         Trips only the affected failure plane on scoped DATA/SCREENER/EXECUTION errors;
         AUTH failures or unqualified calls trip GLOBAL.
+        Transient scoped `-360` micro-bursts cool down briefly on the affected plane before
+        escalating to full 60s circuit trips or counting daily 429 strikes.
         """
         now = time.time()
         target = _coerce_plane(plane)
         trip_needed = False
+        suppress_trip_notify = False
         reason = ""
         with self._lock:
             is_daily_limit, is_token_expired, is_rate_limit = self._classify_failure(
@@ -358,6 +366,45 @@ class FyersCircuitBreaker:
                     self._trip_reason = reason
             elif is_rate_limit:
                 trip_needed = True
+                is_scoped_micro = bool(
+                    micro_burst
+                    and not scope_is_global
+                    and not is_429
+                    and int(status_code or 0) == -360
+                )
+                if is_scoped_micro:
+                    rec = self._planes[target]  # type: ignore[index]
+                    mb_list = rec.setdefault("micro_burst_timestamps", [])
+                    mb_list = [t for t in mb_list if now - t <= 30.0]
+                    mb_list.append(now)
+                    rec["micro_burst_timestamps"] = mb_list
+                    if len(mb_list) < 2:
+                        short_cd = max(3.5, min(bounded_retry or 4.5, 10.0))
+                        suppress_trip_notify = True
+                        try:
+                            from market.fyers_rate_gate import get_fyers_rate_gate
+
+                            get_fyers_rate_gate().notify_rate_limited(
+                                cooldown_sec=short_cd,
+                                count_strike=False,
+                                bucket="TX" if target == CircuitPlane.EXECUTION else "DATA",
+                            )
+                        except Exception as exc_gate:
+                            logger.debug(
+                                f"[CircuitBreaker] Micro-burst gate notify skipped: {exc_gate}"
+                            )
+                        reason = (
+                            f"Fyers [{target.value}] transient -360 micro-burst "
+                            f"({short_cd:.1f}s cooldown): {error_message}"
+                        )
+                        rec["active_cooldown_sec"] = short_cd
+                        if rec["state"] != CircuitState.OPEN:
+                            rec["state"] = CircuitState.OPEN
+                            rec["tripped_at"] = now
+                            rec["trip_reason"] = reason
+                        logger.warning("[CircuitBreaker:%s] %s", target.value, reason)
+                        return
+
                 cooldown_eff = max(self._cooldown_sec, bounded_retry)
                 try:
                     from market.fyers_rate_gate import get_fyers_rate_gate
@@ -457,7 +504,7 @@ class FyersCircuitBreaker:
                     reason,
                 )
 
-        if trip_needed:
+        if trip_needed and not suppress_trip_notify:
             self._dispatch_trip_notifications(reason)
 
     def _dispatch_trip_notifications(self, reason: str) -> None:

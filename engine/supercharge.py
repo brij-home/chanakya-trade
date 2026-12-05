@@ -208,11 +208,17 @@ def evaluate_variant_vetoes(
     else:
         veto_status["Risk"] = "CLEARED"
 
-    # 2. Backtest Integrity Veto
+    # 2. Backtest Integrity Veto (Out-of-sample robustness + Multiple-Testing Deflated Sharpe guard)
     rob = variant_scorecard.get("robustness_score", 0.5)
+    dsr_prob = variant_scorecard.get("deflated_sharpe_prob")
+    n_trials = int(params.get("num_trials") or 1)
     if rob < 0.35:
         veto_status["Backtest Integrity"] = (
             f"VETOED: Robustness score {rob:.2f} < 0.35 (out-of-sample edge collapse)."
+        )
+    elif dsr_prob is not None and n_trials >= 4 and float(dsr_prob) < 0.45:
+        veto_status["Backtest Integrity"] = (
+            f"VETOED: Deflated Sharpe probability {float(dsr_prob):.2f} < 0.45 across {n_trials} trials (selection bias risk)."
         )
     else:
         veto_status["Backtest Integrity"] = "CLEARED"
@@ -366,16 +372,68 @@ def evaluate_multi_payoff_supercharge_round(
     if not matrix:
         return None, [], f"### Supercharge ({detector}/{symbol}): No eligible chain payoff replays."
 
+    num_trials = max(1, len(matrix))
+
     def _to_scorecard(rep: dict[str, Any]) -> dict[str, Any]:
+        import math
+
         trades = max(1, int(rep.get("trades", 0) or 0))
         net_exp = float(rep.get("net_expectancy_r") or 0.0)
         wr_pct = float(rep.get("win_rate_pct") or 0.0)
         pf_val = rep.get("profit_factor")
         pf_num = float(pf_val) if isinstance(pf_val, (int, float)) else 2.5
-        dd_pct = round(max(1.0, (1.0 - (wr_pct / 100.0)) * min(20.0, trades * 0.5)), 2)
-        sharpe = round(net_exp * (trades**0.5) * 0.35, 3)
-        sample_bonus = 0.004 * min(trades, 25) if net_exp > 0 else 0.0
-        rob = round(min(0.95, max(0.05, 0.32 + (net_exp * 0.65) + sample_bonus)), 3)
+
+        # Prefer true chronological trade-sequence equity curve when outcomes are present
+        raw_seq = rep.get("net_r_series")
+        if raw_seq is None and isinstance(rep.get("outcomes"), list):
+            raw_seq = [
+                float(o.get("net_r", 0.0))
+                for o in rep["outcomes"]
+                if isinstance(o, dict) and o.get("net_r") is not None
+            ]
+        if isinstance(raw_seq, list) and len(raw_seq) >= 2:
+            seq = [float(x) for x in raw_seq]
+            mean_r = sum(seq) / len(seq)
+            var_r = sum((x - mean_r) ** 2 for x in seq) / max(1, len(seq) - 1)
+            std_r = math.sqrt(max(1e-9, var_r))
+            sr_trade = mean_r / std_r
+            sharpe = round(sr_trade * math.sqrt(min(252, len(seq))), 3)
+            # Peak-to-trough drawdown in R converted assuming 1.5% risk per R
+            cum = 0.0
+            peak = 0.0
+            max_dd_r = 0.0
+            for r_v in seq:
+                cum += r_v
+                if cum > peak:
+                    peak = cum
+                dd_r = peak - cum
+                if dd_r > max_dd_r:
+                    max_dd_r = dd_r
+            dd_pct = round(max(0.5, max_dd_r * 1.5), 2)
+            # Deflated Sharpe Ratio vs multiple-testing threshold across trials
+            sr_zero = (
+                (
+                    math.sqrt(2.0 * math.log(num_trials)) * (1.0 - 0.5772)
+                    + 0.5772 / max(1e-6, math.sqrt(2.0 * math.log(num_trials)))
+                )
+                / math.sqrt(max(1, len(seq)))
+                if num_trials > 1
+                else 0.0
+            )
+            z_dsr = (sr_trade - sr_zero) * math.sqrt(max(1, len(seq) - 1))
+            dsr_prob = round(0.5 * (1.0 + math.erf(z_dsr / math.sqrt(2.0))), 4)
+            rob = round(
+                min(0.95, max(0.05, 0.45 * dsr_prob + 0.55 * min(1.0, max(0.0, 0.5 + net_exp)))), 3
+            )
+            metric_source = "REAL_TRADE_SEQUENCE"
+        else:
+            dd_pct = round(max(1.0, (1.0 - (wr_pct / 100.0)) * min(20.0, trades * 0.5)), 2)
+            sharpe = round(net_exp * (trades**0.5) * 0.35, 3)
+            sample_bonus = 0.004 * min(trades, 25) if net_exp > 0 else 0.0
+            rob = round(min(0.95, max(0.05, 0.32 + (net_exp * 0.65) + sample_bonus)), 3)
+            dsr_prob = None
+            metric_source = "SUMMARY_PROXY"
+
         return {
             "total_return_pct": round(net_exp * trades * 1.5, 2),
             "cagr": round(net_exp * trades * 4.0, 2),
@@ -384,6 +442,8 @@ def evaluate_multi_payoff_supercharge_round(
             "trade_win_rate": round(wr_pct, 2),
             "profit_factor": round(pf_num, 2),
             "robustness_score": rob,
+            "deflated_sharpe_prob": dsr_prob,
+            "metric_source": metric_source,
             "trade_count": int(rep.get("trades", 0) or 0),
             "net_expectancy_r": round(net_exp, 4),
             "structure": rep.get("structure", ""),
@@ -398,7 +458,13 @@ def evaluate_multi_payoff_supercharge_round(
         if int(rep.get("trades", 0) or 0) <= 0:
             continue
         sc = _to_scorecard(rep)
-        params = {"structure": st_name, "detector": detector, "symbol": symbol, "added_rules": []}
+        params = {
+            "structure": st_name,
+            "detector": detector,
+            "symbol": symbol,
+            "added_rules": [],
+            "num_trials": num_trials,
+        }
         accepted, veto_map, rej_reason = evaluate_variant_vetoes(baseline_card, sc, params)
         variants.append(
             StrategyVariant(

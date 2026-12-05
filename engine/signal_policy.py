@@ -101,6 +101,7 @@ DETECTOR_MIGRATION_REGISTRY: dict[str, DetectorMigrationState] = {
     "OPENING_RANGE_BREAKOUT": "MIGRATED",
     "OPTIONS_MOMENTUM": "MIGRATED",
     "INDEX_MICRO_SCALP": "MIGRATED",
+    "MTF_OTE_STOCH_SCALP": "MIGRATED",
     "FNO_STOCK_MICRO_SCALP": "MIGRATED",
     "VWAP_RECLAIM": "MIGRATED",
     "INSTITUTIONAL_REVERSAL": "MIGRATED",
@@ -1387,38 +1388,107 @@ def evaluate_candidate_policy(
             )
 
             if tide_res.is_vetoed:
-                blocking = GateVerdict(
-                    gate_name="INDEX_TIDE_GATE",
-                    category="CONTEXT",
-                    status="REJECT",
-                    reason=tide_res.veto_reason
-                    or "Index tide veto: counter-trend against prevailing benchmark",
-                    evidence={
-                        "benchmark": tide_res.benchmark_symbol,
-                        "benchmark_ltp": tide_res.benchmark_ltp,
-                        "benchmark_vwap": tide_res.benchmark_vwap,
-                        "benchmark_chg": tide_res.benchmark_change_pct,
-                    },
-                    is_safety_gate=False,
-                    veto_code=PolicyVetoCode.QUALITY_GATE_VETO.value,
+                _b2_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
+                _b2_sigs = {str(s).upper() for s in (ctx.feature_snapshot.get("signals") or [])}
+                _b2_tf = str(
+                    getattr(alert, "timeframe", "") or ctx.feature_snapshot.get("timeframe") or ""
+                ).upper()
+                _is_b2_multiday = (
+                    _b2_horizon
+                    in (
+                        "DAILY",
+                        "WEEKLY",
+                        "POSITIONAL",
+                        "LONG_TERM",
+                        "MULTIBAGGER",
+                    )
+                    or _b2_tf in ("DAY", "DAILY", "WEEK", "WEEKLY")
+                    or detector_slug
+                    in (
+                        "SWING_INFLECTION",
+                        "PRE_INFLECTION_DRYUP",
+                        "MULTIBAGGER",
+                        "INDEX_POSITIONAL_SPREAD",
+                    )
                 )
-
-                gate_verdicts.append(blocking)
-
-                latency = (time.perf_counter() - t0) * 1000.0
-
-                return _build_result(
-                    "REJECT",
-                    "SHADOW_ONLY",
-                    "REJECTED",
-                    "VETOED",
-                    gate_verdicts,
-                    blocking,
-                    ctx,
-                    now_str,
-                    latency,
-                    cache_key,
+                _is_b2_reversal = bool(
+                    detector_slug
+                    in (
+                        "TOP_REVERSAL",
+                        "BOTTOM_REVERSAL",
+                        "SMC_SWEEP",
+                        "INSTITUTIONAL_REVERSAL",
+                        "LIQUIDITY_INVERSION",
+                        "TURTLE_SOUP_SWEEP",
+                    )
+                    or ctx.feature_snapshot.get("has_structural_sweep")
+                    or ctx.feature_snapshot.get("is_structural_reversal")
+                    or bool(
+                        _b2_sigs
+                        & {
+                            "INTRADAY_CAPITULATION_REVERSAL",
+                            "INTRADAY_CAPITULATION_TOP",
+                            "TOP_REVERSAL",
+                            "BOTTOM_REVERSAL",
+                            "FAILED_DAY_LOW_BREAKDOWN",
+                            "FAILED_DAY_HIGH_BREAKOUT",
+                        }
+                    )
                 )
+                if _is_b2_multiday or _is_b2_reversal:
+                    gate_verdicts.append(
+                        GateVerdict(
+                            gate_name="INDEX_TIDE_GATE",
+                            category="CONTEXT",
+                            status="ADAPT",
+                            reason=(
+                                f"Counter-tide adaptation on {'multi-day' if _is_b2_multiday else 'structural reversal'} setup: "
+                                f"require defined-risk spread & 0.75x size ({tide_res.veto_reason})"
+                            ),
+                            evidence={
+                                "benchmark": tide_res.benchmark_symbol,
+                                "benchmark_ltp": tide_res.benchmark_ltp,
+                                "benchmark_vwap": tide_res.benchmark_vwap,
+                                "benchmark_chg": tide_res.benchmark_change_pct,
+                                "size_multiplier": 0.75 if _is_b2_reversal else 1.0,
+                                "recommended_vehicle": "DEBIT_SPREAD" if _is_b2_reversal else None,
+                            },
+                            is_safety_gate=False,
+                        )
+                    )
+                else:
+                    blocking = GateVerdict(
+                        gate_name="INDEX_TIDE_GATE",
+                        category="CONTEXT",
+                        status="REJECT",
+                        reason=tide_res.veto_reason
+                        or "Index tide veto: counter-trend against prevailing benchmark",
+                        evidence={
+                            "benchmark": tide_res.benchmark_symbol,
+                            "benchmark_ltp": tide_res.benchmark_ltp,
+                            "benchmark_vwap": tide_res.benchmark_vwap,
+                            "benchmark_chg": tide_res.benchmark_change_pct,
+                        },
+                        is_safety_gate=False,
+                        veto_code=PolicyVetoCode.QUALITY_GATE_VETO.value,
+                    )
+
+                    gate_verdicts.append(blocking)
+
+                    latency = (time.perf_counter() - t0) * 1000.0
+
+                    return _build_result(
+                        "REJECT",
+                        "SHADOW_ONLY",
+                        "REJECTED",
+                        "VETOED",
+                        gate_verdicts,
+                        blocking,
+                        ctx,
+                        now_str,
+                        latency,
+                        cache_key,
+                    )
 
             else:
                 gate_verdicts.append(

@@ -49,18 +49,12 @@ _INDEX_BENCHMARKS = frozenset(
 )
 
 
+from engine.alert_identity import canonical_alert_symbol
+
+
 def clean_canonical_symbol(symbol: str) -> str:
-    """Normalize raw exchange:symbol to canonical uppercase symbol."""
-    return (
-        (symbol or "")
-        .replace("NSE:", "")
-        .replace("BSE:", "")
-        .replace("MCX:", "")
-        .replace("NFO:", "")
-        .replace("BFO:", "")
-        .strip()
-        .upper()
-    )
+    """Normalize raw exchange:symbol via authoritative canonical_alert_symbol SSOT."""
+    return canonical_alert_symbol(symbol or "").upper()
 
 
 class CoherenceGate:
@@ -106,34 +100,106 @@ class CoherenceGate:
 
         direction = str(getattr(alert, "direction", "NEUTRAL")).upper()
 
-        # Find other active index alerts
-        existing_indices = [
-            a
-            for a in existing_active_alerts
-            if getattr(a, "is_active", False)
-            and not getattr(a, "is_invalidated", False)
-            and getattr(a, "stage", "")
-            in (
+        # Find other active index alerts (excluding UI-only / shadow / stale unconfirmed secondary proxies)
+        try:
+            from engine.alert_preferences import alert_preferences as _apref
+        except Exception:
+            _apref = None
+
+        _secondary_ui_proxies = frozenset({"FINNIFTY", "BANKEX"})
+        _primary_liquid_indices = frozenset({"NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"})
+        _committed_stages = frozenset(
+            {"TRIGGERED", "PARTIAL_PROFIT_TAKEN", "CONFIRMED", "IN_FLIGHT"}
+        )
+
+        def _is_relevant_index_blocker(a_obj: Any) -> bool:
+            if not getattr(a_obj, "is_active", False) or getattr(a_obj, "is_invalidated", False):
+                return False
+            st_u = str(getattr(a_obj, "stage", "") or "").upper()
+            if st_u not in (
                 "IGNITED",
                 "TRIGGERED",
                 "PARTIAL_PROFIT_TAKEN",
                 "CONFIRMED",
                 "ACTIVE",
                 "IN_FLIGHT",
+            ):
+                return False
+            if getattr(a_obj, "alert_id", "") == getattr(alert, "alert_id", ""):
+                return False
+            a_sym = clean_canonical_symbol(getattr(a_obj, "symbol", ""))
+            if a_sym not in self.index_benchmarks:
+                return False
+            m_a = getattr(a_obj, "metrics", None)
+            m_a = m_a if isinstance(m_a, dict) else {}
+            if m_a.get("shadow_only"):
+                return False
+            is_committed = bool(st_u in _committed_stages or m_a.get("executed"))
+            # UI-only / Telegram-excluded secondary benchmarks (e.g. FINNIFTY, BANKEX) must never
+            # freeze primary Telegram-eligible index benchmarks unless actually executed/triggered.
+            is_tg_excluded_proxy = a_sym in _secondary_ui_proxies or (
+                _apref is not None
+                and hasattr(_apref, "is_fno_index_symbol_allowed")
+                and not _apref.is_fno_index_symbol_allowed(a_sym)
             )
-            and clean_canonical_symbol(getattr(a, "symbol", "")) in self.index_benchmarks
-            and getattr(a, "alert_id", "") != getattr(alert, "alert_id", "")
-        ]
+            if (
+                is_tg_excluded_proxy
+                and clean_target in _primary_liquid_indices
+                and not is_committed
+            ):
+                return False
+            return True
+
+        existing_indices = [a for a in existing_active_alerts if _is_relevant_index_blocker(a)]
 
         if not existing_indices:
             return True, "No existing active benchmark positions in flight"
 
-        # 1. Opposing Directional Conflict Guard
+        # 1. Opposing Directional Conflict Guard (stale un-triggered morning alerts > 35m with no milestones
+        # do not lock out confirmed opposing directional setups later in the session)
+        def _compute_age_seconds(a_obj: Any) -> Optional[float]:
+            c_str = getattr(a_obj, "created_at", None)
+            if not c_str:
+                return None
+            try:
+                from datetime import datetime, timezone
+                from config.constants import IST as _IST_CG
+
+                s_clean = str(c_str).strip()
+                if s_clean.endswith(" IST"):
+                    dt_p = datetime.fromisoformat(s_clean[:-4].strip()).replace(tzinfo=_IST_CG)
+                else:
+                    dt_p = datetime.fromisoformat(s_clean.replace("Z", "+00:00"))
+                    if dt_p.tzinfo is None:
+                        dt_p = dt_p.replace(tzinfo=_IST_CG)
+                return max(
+                    0.0,
+                    (datetime.now(timezone.utc) - dt_p.astimezone(timezone.utc)).total_seconds(),
+                )
+            except Exception:
+                return None
+
+        def _is_fresh_or_committed_opposing(a_obj: Any) -> bool:
+            st_u = str(getattr(a_obj, "stage", "") or "").upper()
+            m_a = getattr(a_obj, "metrics", None)
+            m_a = m_a if isinstance(m_a, dict) else {}
+            if (
+                st_u in _committed_stages
+                or m_a.get("executed")
+                or getattr(a_obj, "achieved_milestones", None)
+            ):
+                return True
+            age_s = _compute_age_seconds(a_obj)
+            if age_s is not None and age_s > 2100.0:  # >35m untriggered/no-milestone alert
+                return False
+            return True
+
         opposing_indices = [
             a
             for a in existing_indices
             if str(getattr(a, "direction", "")).upper() in ("BULLISH", "BEARISH")
             and str(getattr(a, "direction", "")).upper() != direction
+            and _is_fresh_or_committed_opposing(a)
         ]
 
         if opposing_indices:
@@ -302,7 +368,7 @@ class CoherenceGate:
         holding_period = str(getattr(alert, "holding_period", "") or "").upper()
         time_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
         setup_style = str(getattr(alert, "setup_style", "") or "").upper()
-        _SWING_TYPES = {
+        swing_types = {
             "DAILY",
             "SWING",
             "SWING_SHORT",
@@ -313,10 +379,10 @@ class CoherenceGate:
             "MULTIBAGGER",
         }
         if (
-            timeframe in _SWING_TYPES
-            or holding_period in _SWING_TYPES
-            or time_horizon in _SWING_TYPES
-            or setup_style in _SWING_TYPES
+            timeframe in swing_types
+            or holding_period in swing_types
+            or time_horizon in swing_types
+            or setup_style in swing_types
         ):
             return True, "Positional/Swing setup: exempt from intraday entry cutoff"
 
@@ -427,24 +493,13 @@ class CoherenceGate:
                         f"[engine.pipeline.coherence_gate] Non-fatal exception suppressed: {e_suppressed}"
                     )
 
-        from market.rule_schedule import derivative_close, intraday_squareoff_cutoff
-        from datetime import date as ddate
+        from engine.session_runway import resolve_effective_entry_cutoffs
 
-        is_post_cas = now_dt.date() >= ddate(2026, 12, 7)
-        if is_post_cas:
-            close_t = derivative_close(now_dt.date(), expiring_index=is_0dte)
-            # Effective-dated runway extension: non-expiring derivatives gain +15m when closing at 15:45 IST
-            cutoff_time = (
-                dtime(13, 45)
-                if is_0dte
-                else (dtime(14, 15) if close_t >= dtime(15, 45) else dtime(14, 0))
-            )
-            sqoff_t = intraday_squareoff_cutoff(
-                now_dt.date(), is_derivative=True, expiring_index=is_0dte
-            )
-        else:
-            cutoff_time = dtime(13, 45) if is_0dte else dtime(14, 0)
-            sqoff_t = dtime(15, 15)
+        cutoffs = resolve_effective_entry_cutoffs(
+            now_dt.date(), is_derivative=True, is_0dte=is_0dte
+        )
+        cutoff_time = cutoffs["option_cutoff"]
+        sqoff_t = cutoffs["squareoff"]
 
         if now_time >= cutoff_time:
             msg = (

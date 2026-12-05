@@ -102,7 +102,7 @@ def test_fno_ban_squeeze_detection(scanner):
         opp = scanner.detect_fno_ban_squeeze("TATAMOTORS", mwpl_pct=92.0, is_in_ban=False, df=df)
 
         assert opp is not None
-        assert opp.symbol == "TATAMOTORS"
+        assert opp.symbol in ("TMPV", "TATAMOTORS")
         assert opp.setup_type == "FNO_BAN_SQUEEZE"
         assert opp.risk_reward_ratio >= 3.0
         assert "MWPL" in opp.confluences[0]

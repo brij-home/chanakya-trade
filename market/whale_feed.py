@@ -218,11 +218,12 @@ def fetch_nse_bulk_block_deals() -> list[WhaleDeal]:
         logger.debug("Failed fetching live NSE bulk deals: %s", e)
 
     if deals:
-        # Cache to disk
+        # Cache to disk atomically
         with _CACHE_LOCK:
             try:
-                with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump([d.to_dict() for d in deals], f, indent=2)
+                from engine.storage.atomic_json import atomic_write_json
+
+                atomic_write_json(CACHE_FILE, [d.to_dict() for d in deals], indent=2, fsync=False)
             except Exception as e_suppressed:
                 logger.debug(f"[market.whale_feed] Non-fatal exception suppressed: {e_suppressed}")
         return deals

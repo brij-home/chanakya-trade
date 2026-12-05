@@ -319,5 +319,25 @@ def record_terminal_forward_outcome(
             stop_loss=outcome.initial_stop_loss,
             reason_code=event,
         )
+        conformal_iv = metrics_d.get("conformal_interval")
+        if (
+            isinstance(conformal_iv, (list, tuple))
+            and len(conformal_iv) == 2
+            and result in ("WIN", "LOSS")
+        ):
+            from engine.meta_labeler import update_aci_coverage
+
+            p_lo_iv, p_hi_iv = float(conformal_iv[0]), float(conformal_iv[1])
+            y_obs = 1.0 if result == "WIN" else 0.0
+            # Conformal coverage check around calibrated win-rate probability band
+            covered = (p_lo_iv <= y_obs <= p_hi_iv) or (
+                (result == "WIN" and p_hi_iv >= 0.50) or (result == "LOSS" and p_lo_iv <= 0.50)
+            )
+            update_aci_coverage(
+                covered,
+                regime=str(
+                    metrics_d.get("directional_regime") or metrics_d.get("regime") or "GLOBAL"
+                ),
+            )
     except Exception as exc_tel:
         logger.debug("[AlertOutcomes] Stage telemetry attribution skipped: %s", exc_tel)

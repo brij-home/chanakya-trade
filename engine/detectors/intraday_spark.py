@@ -156,6 +156,7 @@ def compute_time_of_day_rvol(
 def detect_intraday_mover_sparks(
     universe: Optional[list[str]] = None,
     quotes_map: Optional[dict[str, Any]] = None,
+    ohlcv_map: Optional[dict[str, Any]] = None,
 ) -> list[AutoAlert]:
     """
     Scans liquid universe for explosive intraday sparks.
@@ -303,7 +304,16 @@ def detect_intraday_mover_sparks(
                 # even when the breakout 5m candle surges >= 2.0x vs prior bars today.
                 if seg != "INDEX" and 0.65 <= rvol < min_rvol:
                     try:
-                        df_5m_cur = get_ohlcv(clean_sym, period="2d", interval="5m")
+                        df_5m_cur = (
+                            (
+                                ohlcv_map.get(f"{clean_sym}:5m")
+                                or ohlcv_map.get(f"{clean_sym}:5minute")
+                            )
+                            if ohlcv_map
+                            else None
+                        )
+                        if df_5m_cur is None or df_5m_cur.empty:
+                            df_5m_cur = get_ohlcv(clean_sym, period="2d", interval="5m")
                         if df_5m_cur is not None and not df_5m_cur.empty:
                             idx_dt = df_5m_cur.index
                             if hasattr(idx_dt, "tz") and hasattr(idx_dt, "date"):
@@ -879,7 +889,12 @@ def detect_intraday_mover_sparks(
                 or (os.environ.get("DEPLOY_MODE") == "test")
                 or ("PYTEST_CURRENT_TEST" in os.environ)
             )
-            if not is_test_env:
+            df_5m = (
+                (ohlcv_map.get(f"{clean_sym}:5m") or ohlcv_map.get(f"{clean_sym}:5minute"))
+                if ohlcv_map
+                else None
+            )
+            if (df_5m is None or len(df_5m) < 6) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix
 
@@ -904,8 +919,12 @@ def detect_intraday_mover_sparks(
                             f"[IntradaySpark] MarketMatrix 5m seed skipped for {clean_sym}: {e_seed5}"
                         )
 
-            df_15m = None
-            if not is_test_env:
+            df_15m = (
+                (ohlcv_map.get(f"{clean_sym}:15m") or ohlcv_map.get(f"{clean_sym}:15minute"))
+                if ohlcv_map
+                else None
+            )
+            if (df_15m is None or len(df_15m) < 10) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix
 

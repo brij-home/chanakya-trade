@@ -80,10 +80,11 @@ def _load_persisted_snapshot() -> Optional[FnoBanSnapshot]:
 
 
 def _save_persisted_snapshot(snapshot: FnoBanSnapshot) -> None:
-    """Persists ban snapshot to disk."""
+    """Persists ban snapshot atomically to disk."""
+    from engine.storage.atomic_json import atomic_write_json
+
     try:
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        _BAN_CACHE_FILE.write_text(json.dumps(snapshot.to_dict(), indent=2), encoding="utf-8")
+        atomic_write_json(_BAN_CACHE_FILE, snapshot.to_dict(), indent=2, fsync=False)
     except Exception as e:
         logger.debug(f"[FnoBan] Failed saving ban cache: {e}")
 

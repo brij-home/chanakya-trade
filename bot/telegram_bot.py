@@ -2604,16 +2604,15 @@ def _load_threads_if_needed() -> None:
 
 
 def _save_threads() -> None:
+    from engine.storage.atomic_json import atomic_write_json
+
     try:
-        _THREADS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _signal_map_lock:
             data = dict(_signal_message_map)
             text_data = dict(_signal_text_map)
-        with open(_THREADS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        atomic_write_json(_THREADS_FILE, data, indent=None, compact=True, fsync=False)
         if text_data:
-            with open(_ROOT_TEXTS_FILE, "w", encoding="utf-8") as f:
-                json.dump(text_data, f)
+            atomic_write_json(_ROOT_TEXTS_FILE, text_data, indent=None, compact=True, fsync=False)
     except Exception as e_suppressed:
         logger.debug(f"[bot.telegram_bot] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -2817,12 +2816,12 @@ def _load_callbacks_if_needed() -> None:
 
 
 def _save_callbacks() -> None:
+    from engine.storage.atomic_json import atomic_write_json
+
     try:
-        _CALLBACKS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _callback_lock:
             data = dict(_callback_data_registry)
-        with open(_CALLBACKS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        atomic_write_json(_CALLBACKS_FILE, data, indent=None, compact=True, fsync=False)
     except Exception as e_suppressed:
         logger.debug(f"[bot.telegram_bot] Non-fatal exception suppressed: {e_suppressed}")
 

@@ -119,13 +119,15 @@ class KillSwitchRegistry:
             self._active = {rec.ks_id: rec}
 
     def _persist_state(self) -> None:
-        """Persist active kill switches to disk."""
+        """Persist active kill switches atomically to disk."""
+        from engine.storage.atomic_json import atomic_write_json
+
         try:
             state = {
                 "as_of": datetime.now(timezone.utc).isoformat(),
                 "active_switches": [r.to_dict() for r in self._active.values() if r.active],
             }
-            self._state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            atomic_write_json(self._state_file, state, indent=2)
         except Exception as e_suppressed:
             logger.debug(f"[engine.kill_switch] Non-fatal exception suppressed: {e_suppressed}")
 

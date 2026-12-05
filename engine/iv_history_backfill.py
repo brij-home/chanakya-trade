@@ -36,11 +36,9 @@ from engine.iv_surface import (
     record_iv_observation,
 )
 
+from market.option_pricing_kernel import std_norm_cdf as _norm_cdf
+
 logger = logging.getLogger("chanakya.iv_history_backfill")
-
-
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
 def black76_option_price(

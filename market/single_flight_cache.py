@@ -75,6 +75,7 @@ class SingleFlightCache(Generic[T]):
         key: str,
         fetcher: Callable[[], T],
         force_refresh: bool = False,
+        log_errors: bool = True,
     ) -> T:
         """
         Synchronously get from cache or coalesce concurrent fetchers.
@@ -129,7 +130,10 @@ class SingleFlightCache(Generic[T]):
             return val
         except Exception as exc:
             box[1] = exc
-            logger.warning(f"[{self.name}] Fetch error for key '{key}': {exc}")
+            if log_errors:
+                logger.warning(f"[{self.name}] Fetch error for key '{key}': {exc}")
+            else:
+                logger.debug(f"[{self.name}] Fetch error for key '{key}': {exc}")
             raise
         finally:
             with self._lock:

@@ -152,9 +152,9 @@ def _format_swing_inflection_alert(
     setup_nc = float(getattr(setup, "no_chase_boundary", 0.0) or 0.0)
     no_chase_val = round(setup_nc, 1) if setup_nc > 0 else round(entry_anchor * 1.025, 1)
 
-    # 2. Timing State & Interception Pipeline Stage
+    # 2. Timing State & Interception Pipeline Stage (multi-day swings are exempt from intraday 09:25 lock)
     is_weekend = now_dt.weekday() in (5, 6)
-    is_opening_auction = now_dt.hour == 9 and now_dt.minute < 25
+    is_opening_auction = time_horizon == "INTRADAY" and now_dt.hour == 9 and now_dt.minute < 25
     if is_extended:
         stage_val = "PRIMED"
         timing_badge = "⏳ WAIT PULLBACK (NO CHASE)"

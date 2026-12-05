@@ -29,6 +29,9 @@ _DEFAULT_INDEX_SUBSCRIPTIONS = frozenset(
 )
 
 
+_PRIMARY_WEEKLY_INDICES = frozenset({"NIFTY", "SENSEX", "BANKNIFTY"})
+
+
 class OptionsChainManager:
     """
     Singleton authority managing scheduled background options chain refreshes.
@@ -39,7 +42,7 @@ class OptionsChainManager:
         self,
         refresh_interval_live: float = 45.0,
         refresh_interval_closed: float = 180.0,
-        equity_refresh_interval_live: float = 120.0,
+        equity_refresh_interval_live: float = 180.0,
         max_dynamic_equities: int = 25,
         dynamic_equity_ttl: float = 900.0,
     ) -> None:
@@ -56,6 +59,7 @@ class OptionsChainManager:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._last_refresh_ts: dict[str, float] = {}
+        self._last_spot_at_refresh: dict[str, float] = {}
 
     def subscribe(self, underlying: str, *, allow_out_of_scope: bool = False) -> None:
         """Subscribe an underlying symbol (index, commodity, or F&O stock) for background chain refreshes."""
@@ -175,13 +179,19 @@ class OptionsChainManager:
                     return cached_chain
         return []
 
-    def refresh_symbol(self, symbol: str, *, bypass_cache: bool = False) -> bool:
+    def refresh_symbol(
+        self,
+        symbol: str,
+        *,
+        bypass_cache: bool = False,
+        strikecount: int = 20,
+    ) -> bool:
         """Refresh options chain for a single symbol and populate unified cache."""
         try:
-            from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+            from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
             from brokers.session import get_all_brokers, get_data_broker_key
 
-            if get_fyers_circuit_breaker().is_tripped():
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_CHAIN):
                 all_brks = get_all_brokers()
                 pri_key = get_data_broker_key() or "fyers"
                 has_secondary = any(
@@ -192,10 +202,31 @@ class OptionsChainManager:
 
             from market.options import get_options_chain
 
-            chain = get_options_chain(symbol, bypass_cache=bypass_cache)
+            try:
+                chain = get_options_chain(
+                    symbol, bypass_cache=bypass_cache, strikecount=strikecount
+                )
+            except TypeError:
+                chain = get_options_chain(symbol, bypass_cache=bypass_cache)
             self._last_refresh_ts[symbol] = time.time()
             if chain:
                 self._record_chain_iv_observation(symbol, chain)
+                try:
+                    from market.quotes import get_ltp
+
+                    clean = (
+                        symbol.upper()
+                        .replace("NSE:", "")
+                        .replace("BSE:", "")
+                        .replace("-INDEX", "")
+                        .strip()
+                    )
+                    exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+                    spot_now = float(get_ltp(f"{exch}:{clean}") or get_ltp(clean) or 0.0)
+                    if spot_now > 0:
+                        self._last_spot_at_refresh[clean] = spot_now
+                except Exception as exc_spot:
+                    logger.debug(f"[OCM] Spot snapshot capture skipped for {symbol}: {exc_spot}")
             return bool(chain)
         except Exception as exc:
             logger.debug(f"[OCM] Options chain refresh error for {symbol}: {exc}")
@@ -329,9 +360,13 @@ class OptionsChainManager:
                         gate_diag = get_fyers_rate_gate().get_diagnostics()
                         strikes_data = int(gate_diag.get("daily_429_strikes_data", 0) or 0)
                         minute_shield = bool(gate_diag.get("minute_shield_active", False))
+                        cadence_mult = float(
+                            gate_diag.get("recommended_cadence_multiplier", 1.0) or 1.0
+                        )
                     except Exception:
                         strikes_data = 0
                         minute_shield = False
+                        cadence_mult = 1.0
 
                     is_index_bench = clean_sym in _DEFAULT_INDEX_SUBSCRIPTIONS
                     # Conserve DATA budget under -429 strike pressure: pause dynamic equities immediately
@@ -340,13 +375,18 @@ class OptionsChainManager:
 
                     last_ts = self._last_refresh_ts.get(sym, 0.0)
                     if market_open:
-                        interval = (
-                            self._refresh_interval_live
-                            if is_index_bench
-                            else self._equity_refresh_interval_live
-                        )
+                        if is_index_bench:
+                            interval = (
+                                self._refresh_interval_live
+                                if clean_sym in _PRIMARY_WEEKLY_INDICES
+                                else max(105.0, self._refresh_interval_live * 2.2)
+                            )
+                        else:
+                            interval = self._equity_refresh_interval_live
                         if strikes_data >= 1:
                             interval *= 2.0
+                        elif cadence_mult > 1.0:
+                            interval *= cadence_mult
                     else:
                         # Off-market: allow initial cache warmup, then space subsequent overnight checks cleanly
                         if last_ts > 0.0 and not is_index_bench:
@@ -357,10 +397,64 @@ class OptionsChainManager:
                             interval = self._refresh_interval_closed
 
                     now = time.time()
-                    if now - last_ts >= interval:
-                        self.refresh_symbol(sym)
-                        # Micro-pacing between consecutive options chains (0.5s)
-                        time.sleep(0.5)
+                    elapsed = now - last_ts
+                    if elapsed >= interval:
+                        # Demand & Spot-Drift Suppression: during live market, if chain was already warmed
+                        # and underlying spot moved < 0.15% within 3x interval ceiling, overlay WS quotes +
+                        # recompute vectorized Greeks in-RAM instead of spending a REST optionchain call.
+                        skip_for_low_drift = False
+                        if market_open and last_ts > 0.0 and not is_commodity:
+                            hard_ceiling = max(interval, 60.0 if is_index_bench else 180.0)
+                            last_spot = self._last_spot_at_refresh.get(clean_sym, 0.0)
+                            if last_spot > 0.0 and elapsed < hard_ceiling:
+                                try:
+                                    from market.quotes import _QUOTE_CACHE, _quote_cache_lock
+
+                                    exch = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
+                                    spot_now = 0.0
+                                    with _quote_cache_lock:
+                                        for sk in (
+                                            f"{exch}:{clean_sym}",
+                                            f"{exch}:{clean_sym}-INDEX",
+                                            f"{exch}:{clean_sym}-EQ",
+                                            clean_sym,
+                                        ):
+                                            rec_q = _QUOTE_CACHE.get(sk)
+                                            if rec_q:
+                                                lp = float(
+                                                    getattr(rec_q[1], "last_price", 0.0) or 0.0
+                                                )
+                                                if lp > 0:
+                                                    spot_now = lp
+                                                    break
+                                    if spot_now > 0.0:
+                                        drift_pct = abs(spot_now - last_spot) / last_spot * 100.0
+                                        if drift_pct < 0.15:
+                                            from market.options import (
+                                                _CHAIN_CACHE,
+                                                _CHAIN_CACHE_LOCK,
+                                                _overlay_live_quotes_on_chain,
+                                            )
+
+                                            cached_c = None
+                                            with _CHAIN_CACHE_LOCK:
+                                                p = _CHAIN_CACHE.get(f"{clean_sym}:nearest")
+                                                if p and p[1]:
+                                                    cached_c = p[1]
+                                            if cached_c:
+                                                _overlay_live_quotes_on_chain(
+                                                    cached_c, refresh_greeks=True
+                                                )
+                                                skip_for_low_drift = True
+                                except Exception as exc_drift:
+                                    logger.debug(
+                                        f"[OCM] Spot drift check skipped for {clean_sym}: {exc_drift}"
+                                    )
+                        if not skip_for_low_drift:
+                            eff_sc = 20 if clean_sym in _PRIMARY_WEEKLY_INDICES else 12
+                            self.refresh_symbol(sym, strikecount=eff_sc)
+                            # Micro-pacing between consecutive options chains (0.5s)
+                            time.sleep(0.5)
 
             except Exception as e:
                 logger.warning(f"[OCM] Refresh loop error: {e}", exc_info=True)

@@ -20,6 +20,7 @@ import threading
 from typing import Any, Optional
 
 import pandas as pd
+import numpy as np
 
 from engine.alert_identity import canonical_alert_symbol
 
@@ -112,14 +113,125 @@ def _normalize_ohlcv_columns(df: pd.DataFrame) -> Optional[dict[str, pd.Series]]
     return out
 
 
+def compute_causal_bar_microstructure(
+    df_bars: pd.DataFrame,
+    *,
+    atr_series: Optional[pd.Series] = None,
+) -> dict[str, np.ndarray]:
+    """
+    Canonical causal bar-level microstructure & regime feature arrays (SSOT shared
+    by live SharedFeatureBus and offline detector_tournament walk-forward training).
+    """
+    norm = _normalize_ohlcv_columns(df_bars)
+    if norm is None or len(df_bars) == 0:
+        empty = np.zeros(0, dtype=float)
+        return {
+            "htf_ema_diff_atr": empty,
+            "er_12": empty,
+            "adx_14": empty,
+            "rv_20": empty,
+            "ofi_bar": empty,
+            "vpin_bar": empty,
+            "atr_pct": empty,
+        }
+    high = norm["high"]
+    low = norm["low"]
+    close = norm["close"]
+    if atr_series is None:
+        prev_close = close.shift(1).fillna(close)
+        tr = pd.concat(
+            [(high - low).abs(), (high - prev_close).abs(), (low - prev_close).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr_s = tr.rolling(14, min_periods=1).mean().clip(lower=1e-6)
+    else:
+        atr_s = atr_series.clip(lower=1e-6)
+
+    ema60_s = close.ewm(span=60, adjust=False).mean()
+    ema150_s = close.ewm(span=150, adjust=False).mean()
+    htf_diff = ((ema60_s - ema150_s) / atr_s).fillna(0.0).to_numpy(dtype=float)
+
+    er12 = (
+        (
+            (close - close.shift(12)).abs()
+            / close.diff().abs().rolling(12, min_periods=1).sum().clip(lower=1e-6)
+        )
+        .clip(0.0, 1.0)
+        .fillna(0.4)
+        .to_numpy(dtype=float)
+    )
+
+    up_m = high.diff()
+    dn_m = -low.diff()
+    pdm = (
+        pd.Series(np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0), index=df_bars.index)
+        .ewm(alpha=1 / 14, adjust=False)
+        .mean()
+    )
+    mdm = (
+        pd.Series(np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0), index=df_bars.index)
+        .ewm(alpha=1 / 14, adjust=False)
+        .mean()
+    )
+    dx_s = (100.0 * (pdm - mdm).abs() / (pdm + mdm).replace(0, np.nan)).fillna(20.0)
+    adx14 = dx_s.ewm(alpha=1 / 14, adjust=False).mean().fillna(20.0).to_numpy(dtype=float)
+
+    rv20 = (
+        np.log(close / close.shift(1).clip(lower=1e-6))
+        .rolling(20, min_periods=5)
+        .std()
+        .mul(np.sqrt(75.0 * 252.0) * 100.0)
+        .fillna(15.0)
+        .to_numpy(dtype=float)
+    )
+
+    hl_rng = (high - low).clip(lower=1e-6)
+    clv_s = ((2.0 * close - high - low) / hl_rng).clip(-1.0, 1.0).fillna(0.0)
+    ofi_bar = clv_s.rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+    vpin_bar = clv_s.abs().rolling(10, min_periods=1).mean().to_numpy(dtype=float)
+    atr_pct = ((atr_s / close.clip(lower=1e-6)) * 100.0).fillna(0.2).to_numpy(dtype=float)
+
+    return {
+        "htf_ema_diff_atr": htf_diff,
+        "er_12": er12,
+        "adx_14": adx14,
+        "rv_20": rv20,
+        "ofi_bar": ofi_bar,
+        "vpin_bar": vpin_bar,
+        "atr_pct": atr_pct,
+    }
+
+
 def compute_shared_features(
     symbol: str,
     df_intraday: Optional[pd.DataFrame],
     *,
     use_cache: bool = True,
+    timeframe: str = "5m",
 ) -> dict[str, Any]:
     """Compute vectorized technical + pre-breakout staging features once per symbol/bar."""
     clean = canonical_alert_symbol(symbol).upper()
+    tf_raw = str(timeframe or "5m").strip().lower()
+    tf_alias = {
+        "minute": "1m",
+        "1minute": "1m",
+        "1m": "1m",
+        "3minute": "3m",
+        "3m": "3m",
+        "5minute": "5m",
+        "5m": "5m",
+        "15minute": "15m",
+        "15m": "15m",
+        "30minute": "30m",
+        "30m": "30m",
+        "60minute": "60m",
+        "60m": "60m",
+        "1h": "60m",
+        "day": "day",
+        "daily": "day",
+        "1d": "day",
+    }
+    tf_norm = tf_alias.get(tf_raw, tf_raw or "5m")
     if df_intraday is None or len(df_intraday) < 15:
         return {"symbol": clean, "status": "INSUFFICIENT_DATA"}
 
@@ -130,7 +242,7 @@ def compute_shared_features(
     close = norm["close"]
     last_close = float(close.iloc[-1])
     last_idx = str(df_intraday.index[-1])
-    cache_key = (clean, len(df_intraday), last_idx, round(last_close, 4))
+    cache_key = (clean, tf_norm, len(df_intraday), last_idx, round(last_close, 4))
 
     if use_cache:
         with _FEATURE_CACHE_LOCK:
@@ -302,6 +414,18 @@ def compute_shared_features(
     else:
         pre_breakout_stage = "STALK" if ema_dist_atr <= 0.80 else "NEUTRAL"
 
+    micro_arrs = compute_causal_bar_microstructure(df_intraday, atr_series=atr_series)
+    adx_14 = round(float(micro_arrs["adx_14"][-1]), 2) if len(micro_arrs["adx_14"]) else 20.0
+    er_12 = round(float(micro_arrs["er_12"][-1]), 4) if len(micro_arrs["er_12"]) else 0.4
+    htf_ema_diff_atr = (
+        round(float(micro_arrs["htf_ema_diff_atr"][-1]), 4)
+        if len(micro_arrs["htf_ema_diff_atr"])
+        else 0.0
+    )
+    rv_20 = round(float(micro_arrs["rv_20"][-1]), 2) if len(micro_arrs["rv_20"]) else 15.0
+    ofi_bar = round(float(micro_arrs["ofi_bar"][-1]), 4) if len(micro_arrs["ofi_bar"]) else 0.0
+    vpin_bar = round(float(micro_arrs["vpin_bar"][-1]), 4) if len(micro_arrs["vpin_bar"]) else 0.0
+
     features: dict[str, Any] = {
         "symbol": clean,
         "status": "AVAILABLE",
@@ -311,7 +435,14 @@ def compute_shared_features(
         "ema_50": round(ema_50, 4),
         "rsi_14": round(float(rsi_14), 2),
         "atr_14": round(atr_14, 4),
+        "atr_timeframe": tf_norm,
         "natr_pct": round(natr_pct, 4),
+        "adx_14": adx_14,
+        "er_12": er_12,
+        "htf_ema_diff_atr": htf_ema_diff_atr,
+        "rv_20": rv_20,
+        "ofi_bar": ofi_bar,
+        "vpin_bar": vpin_bar,
         "vwap": round(vwap, 4) if vwap is not None else None,
         "vwap_source": vwap_source,
         "vwap_dist_atr": round(vwap_dist_atr, 3),
@@ -342,6 +473,17 @@ def compute_shared_features(
         "amt_80pct_rule": None,
         "amt_opening_type": None,
     }
+    _atr_tf_field = {
+        "1m": "atr_1m",
+        "3m": "atr_3m",
+        "5m": "atr_5m",
+        "15m": "atr_15m",
+        "30m": "atr_30m",
+        "60m": "atr_60m",
+        "day": "atr_daily",
+    }.get(tf_norm)
+    if _atr_tf_field:
+        features[_atr_tf_field] = round(atr_14, 4)
     try:
         if df_intraday is not None and len(df_intraday) >= 12 and float(vol.sum()) > 0:
             from analysis.auction_market_profile import (

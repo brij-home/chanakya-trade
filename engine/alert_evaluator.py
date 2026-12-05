@@ -14,7 +14,7 @@ from typing import Any, Optional
 from engine.alert_expiry import is_alert_option_premium_level
 
 logger = logging.getLogger(__name__)
-from config.constants import IST
+from config.constants import FNO_INDEX_ROOTS, IST
 
 
 def evaluate_alert_invalidation(
@@ -458,8 +458,8 @@ def evaluate_alert_invalidation(
                         f"[AlertEvaluator] Synthetic SL check bypassed for {alert.symbol}: {e_synth}"
                     )
 
-                # Resolve option milestone progression and enforce breakeven floor before checking stop breach
-                has_hit_target = bool(
+                # Resolve genuine milestone progression (T1+ vs Cost-BE vs sub-BE risk compression)
+                has_hit_t1_plus = bool(
                     any(
                         m in (getattr(alert, "achieved_milestones", []) or [])
                         for m in (
@@ -467,64 +467,46 @@ def evaluate_alert_invalidation(
                             "T2_ACHIEVED",
                             "T3_ACHIEVED",
                             "TARGET_ACHIEVED",
+                        )
+                    )
+                    or getattr(alert, "target_status", "")
+                    in (
+                        "T1_ACHIEVED",
+                        "T2_ACHIEVED",
+                        "FINAL_TARGET",
+                        "TARGET_ACHIEVED",
+                        "RUNNER_CLOSED",
+                    )
+                    or getattr(alert, "stage", "")
+                    in (
+                        "TARGET_1",
+                        "T1_ACHIEVED",
+                        "TARGET_2",
+                        "FINAL_TARGET",
+                        "TARGET_ACHIEVED",
+                    )
+                )
+                has_hit_target = bool(
+                    has_hit_t1_plus
+                    or any(
+                        m in (getattr(alert, "achieved_milestones", []) or [])
+                        for m in (
                             "T0_5_ACHIEVED",
                             "BREAKEVEN_LOCKED",
-                            "DE_RISK_0_5R",
                         )
                     )
                     or getattr(alert, "target_status", "")
                     in (
-                        "T1_ACHIEVED",
-                        "T2_ACHIEVED",
-                        "FINAL_TARGET",
-                        "TARGET_ACHIEVED",
                         "T0_5_ACHIEVED",
                         "BREAKEVEN_LOCKED",
-                        "RUNNER_CLOSED",
                     )
                     or getattr(alert, "stage", "")
                     in (
-                        "TARGET_1",
-                        "T1_ACHIEVED",
-                        "TARGET_2",
-                        "FINAL_TARGET",
-                        "TARGET_ACHIEVED",
                         "T0_5_ACHIEVED",
                         "BREAKEVEN_LOCKED",
-                        "RUNNER_EXIT",
                     )
                 )
-                has_hit_breakeven_milestone = bool(
-                    any(
-                        m in (getattr(alert, "achieved_milestones", []) or [])
-                        for m in (
-                            "T1_ACHIEVED",
-                            "T2_ACHIEVED",
-                            "T3_ACHIEVED",
-                            "TARGET_ACHIEVED",
-                            "BREAKEVEN_LOCKED",
-                        )
-                    )
-                    or getattr(alert, "target_status", "")
-                    in (
-                        "T1_ACHIEVED",
-                        "T2_ACHIEVED",
-                        "FINAL_TARGET",
-                        "TARGET_ACHIEVED",
-                        "BREAKEVEN_LOCKED",
-                        "RUNNER_CLOSED",
-                    )
-                    or getattr(alert, "stage", "")
-                    in (
-                        "TARGET_1",
-                        "T1_ACHIEVED",
-                        "TARGET_2",
-                        "FINAL_TARGET",
-                        "TARGET_ACHIEVED",
-                        "BREAKEVEN_LOCKED",
-                        "RUNNER_EXIT",
-                    )
-                )
+                has_hit_breakeven_milestone = bool(has_hit_t1_plus or has_hit_target)
                 opt_entry = float(
                     ref_entry
                     or getattr(alert, "entry_price", None)
@@ -571,18 +553,18 @@ def evaluate_alert_invalidation(
                             if runner_pnl > 0.5:
                                 tgt_note = (
                                     "Target profit secured; runner also closed in profit."
-                                    if has_hit_target
+                                    if has_hit_t1_plus
                                     else "Profit secured."
                                 )
                                 prefix_lbl = "Trailing runner stop"
                             else:
                                 tgt_note = (
                                     "T1 profit banked earlier; runner stopped at scratch/breakeven."
-                                    if has_hit_target
+                                    if has_hit_t1_plus
                                     else "Runner stopped out at scratch/breakeven (capital protected)."
                                 )
                                 prefix_lbl = "Trailing breakeven stop"
-                        elif has_hit_target:
+                        elif has_hit_t1_plus:
                             tgt_note = "T1 profit banked earlier; runner closed below breakeven."
                             prefix_lbl = "Trailing runner stop"
                         elif alert.stop_loss >= opt_entry - 0.5:
@@ -1590,8 +1572,7 @@ def evaluate_alert_targets_and_trailing(
             # Institutional risk corridor: 22% for stock options, 25% for index options
             is_idx = bool(
                 getattr(alert, "is_index", False)
-                or str(getattr(alert, "symbol", "")).upper()
-                in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+                or str(getattr(alert, "symbol", "")).upper() in FNO_INDEX_ROOTS
             )
             initial_risk = max(min_risk_pts, entry * (0.25 if is_idx else 0.22))
     elif tp_dist and tp_dist >= min_risk_pts:
@@ -2775,18 +2756,18 @@ def evaluate_alert_targets_and_trailing(
                                     effective_time_limit, remaining_to_cutoff
                                 )
 
-                        # Tier 1: Coiling Base Risk Compression (20m - 44m) for structurally healthy setups
+                        # Tier 1: Coiling Base Risk Compression (30m+) for structurally healthy setups
                         # (On 0-DTE, skip extension and enforce 20m scratch directly)
                         if (
                             not is_0dte
-                            and 20.0 <= elapsed_mins < effective_time_limit
+                            and 30.0 <= elapsed_mins < effective_time_limit
                             and is_struct_intact
                             and "COMPRESS_STALL_RISK" not in achieved
                             and "DE_RISK_0_5R" not in achieved
                             and "BREAKEVEN_LOCKED" not in achieved
                         ):
                             cur_trail = getattr(alert, "trailing_stop", None) or stop
-                            risk_factor = 0.75 if (is_option and is_dir_aligned) else 0.60
+                            risk_factor = 0.85 if (is_option and is_dir_aligned) else 0.65
                             stall_stop = round(
                                 entry - (initial_risk * risk_factor)
                                 if is_bullish

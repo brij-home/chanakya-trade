@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -367,7 +368,8 @@ class IndexTideGateResult:
 
 
 _index_tide_lock = threading.Lock()
-_index_tide_cache: dict[str, tuple[float, Any]] = {}
+_index_tide_cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+_MAX_INDEX_TIDE_CACHE = 32
 _INDEX_TIDE_TTL: float = 30.0
 
 BANKING_SYMBOLS = frozenset(
@@ -401,11 +403,21 @@ INDEX_EXCLUSIONS = frozenset(
 )
 
 
-def clear_index_tide_cache() -> None:
+def clear_index_tide_cache() -> int:
     """Clear benchmark index tide cache. Used in conftest test isolation."""
     global _index_tide_cache
     with _index_tide_lock:
+        cnt = len(_index_tide_cache)
         _index_tide_cache.clear()
+        return cnt
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(clear_index_tide_cache)
+except Exception as _mg_err:
+    logger.debug(f"[IndexTideGate] memory_guard trim hook unavailable: {_mg_err}")
 
 
 def evaluate_index_tide_gate(
@@ -472,6 +484,9 @@ def evaluate_index_tide_gate(
             if bench_q:
                 with _index_tide_lock:
                     _index_tide_cache[bench_sym] = (now, bench_q)
+                    _index_tide_cache.move_to_end(bench_sym)
+                    while len(_index_tide_cache) > _MAX_INDEX_TIDE_CACHE:
+                        _index_tide_cache.popitem(last=False)
         except Exception as e_quote:
             logger.debug(f"[IndexTideGate] Benchmark quote query error for {bench_sym}: {e_quote}")
 

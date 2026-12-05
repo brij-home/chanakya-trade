@@ -22,9 +22,12 @@ logger = logging.getLogger(__name__)
 
 def _retention_days() -> int:
     try:
-        return min(60, max(7, int(os.environ.get("RAW_TICK_RETENTION_DAYS", "30"))))
+        return min(30, max(1, int(os.environ.get("RAW_TICK_RETENTION_DAYS", "7"))))
     except ValueError:
-        return 30
+        return 7
+
+
+_DEFAULT_MAX_TICKS = 50_000
 
 
 def _db_path() -> Path:
@@ -79,15 +82,14 @@ class TickArchive:
             self._worker_thread = None
 
     def _init_db(self, conn: sqlite3.Connection) -> None:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA cache_size=-65536")  # 64 MB RAM cache
-            conn.execute("PRAGMA mmap_size=268435456")  # 256 MB memory-mapped file I/O
-            conn.execute("PRAGMA temp_store=MEMORY")  # Temporary tables in RAM
-        except Exception as e:
-            logger.warning(f"[TickArchive] Could not set full high-performance SQLite pragmas: {e}")
+        from engine.db_pool import configure_sqlite_connection
+
+        configure_sqlite_connection(
+            conn,
+            timeout_sec=30.0,
+            page_cache_kb=65536,
+            mmap_size=268435456,
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS raw_market_ticks (
@@ -163,12 +165,17 @@ class TickArchive:
                         datetime.now(timezone.utc) - timedelta(days=_retention_days())
                     ).isoformat()
                     conn.execute("DELETE FROM raw_market_ticks WHERE received_at < ?", (cutoff,))
-                    try:
-                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[market.tick_store] Non-fatal exception suppressed: {e_suppressed}"
+                    row_cnt = (
+                        conn.execute("SELECT COUNT(*) FROM raw_market_ticks").fetchone() or [0]
+                    )[0]
+                    if row_cnt > _DEFAULT_MAX_TICKS:
+                        conn.execute(
+                            "DELETE FROM raw_market_ticks WHERE rowid IN (SELECT rowid FROM raw_market_ticks ORDER BY received_at ASC LIMIT ?)",
+                            (row_cnt - _DEFAULT_MAX_TICKS,),
                         )
+                    from engine.db_pool import vacuum_sqlite_db
+
+                    vacuum_sqlite_db(conn, full=False, incremental_pages=2048)
                 conn.commit()
         except Exception as e_suppressed:
             # Archival is diagnostic; the live path remains available if disk is full or locked.
@@ -186,7 +193,9 @@ class TickArchive:
                     )
 
 
-def prune_tick_archive(retention_days: Optional[int] = None, max_rows: int = 500_000) -> int:
+def prune_tick_archive(
+    retention_days: Optional[int] = None, max_rows: int = _DEFAULT_MAX_TICKS
+) -> int:
     """Explicitly prune tick archive to retain within storage budget."""
     days = retention_days or _retention_days()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -211,7 +220,9 @@ def prune_tick_archive(retention_days: Optional[int] = None, max_rows: int = 500
 
         conn.commit()
         if deleted > 0:
-            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            from engine.db_pool import vacuum_sqlite_db
+
+            vacuum_sqlite_db(conn, full=False, incremental_pages=8192)
     except Exception as e_suppressed:
         logger.debug(f"[market.tick_store] Non-fatal exception suppressed: {e_suppressed}")
     finally:

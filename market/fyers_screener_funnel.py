@@ -39,13 +39,14 @@ from config.discovery_policy import allows_context_symbol, get_discovery_policy
 
 logger = logging.getLogger("market.fyers_screener_funnel")
 
-_SCREENER_FUNNEL_TTL = 120.0
-_EOD_SCREEN_TTL = 1800.0
-_LIVE_FNO_TTL = 600.0
+_SCREENER_FUNNEL_TTL = 300.0
+_EOD_SCREEN_TTL = 3600.0
+_LIVE_FNO_TTL = 900.0
 
 _CACHE_LOCK = threading.Lock()
 _INFLIGHT_LOCK = threading.Lock()
 _SNAPSHOT_CACHE: dict[str, tuple[float, "ScreenerFocusSnapshot"]] = {}
+_BG_REFRESH_KEYS: set[str] = set()
 _EOD_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
 _LIVE_FNO_CACHE: tuple[float, list[str]] = (0.0, [])
 
@@ -518,7 +519,7 @@ def _fetch_eod_screens_cached(
     if not jobs:
         return results
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="fyers-scr-eod")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="fyers-scr-eod")
     try:
         fmap = {pool.submit(fn): key for key, fn in jobs}
         try:
@@ -1123,9 +1124,28 @@ def _compute_snapshot(
     except Exception:
         _active_close_t = dtime(15, 45)
     is_test = _is_testing_env()
-    eq_window = is_test or (nse_open and dtime(9, 0) <= curr_t <= _active_close_t)
-    opening_window = is_test or (dtime(9, 15) <= curr_t <= dtime(10, 15))
-    afternoon_window = is_test or (dtime(12, 45) <= curr_t <= _active_close_t)
+    congestion_tier = "GREEN"
+    if not is_test and not (is_mock_std or is_mock_cfg):
+        try:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            congestion_tier = str(
+                get_fyers_rate_gate().get_diagnostics().get("congestion_tier", "GREEN")
+            ).upper()
+        except Exception as exc_cg:
+            logger.debug("[FyersScreenerFunnel] Rate-gate congestion check skipped: %s", exc_cg)
+
+    eq_window = is_test or (
+        nse_open
+        and dtime(9, 0) <= curr_t <= _active_close_t
+        and congestion_tier in ("GREEN", "YELLOW")
+    )
+    opening_window = is_test or (
+        dtime(9, 15) <= curr_t <= dtime(10, 15) and congestion_tier == "GREEN"
+    )
+    afternoon_window = is_test or (
+        dtime(12, 45) <= curr_t <= _active_close_t and congestion_tier == "GREEN"
+    )
     mcx_window = policy.allows("COMMODITY") and (is_test or mcx_open)
 
     jobs: list[tuple[str, Any]] = []
@@ -1493,7 +1513,7 @@ def _compute_snapshot(
                         ),
                     )
                 )
-        if mcx_window or (policy.allows("COMMODITY") and not eq_window):
+        if policy.allows("COMMODITY") and (mcx_window or not eq_window):
             jobs.extend(
                 [
                     (
@@ -1545,7 +1565,7 @@ def _compute_snapshot(
     t_live0 = time.monotonic()
     if jobs:
         pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="fyers-scr-live"
+            max_workers=1, thread_name_prefix="fyers-scr-live"
         )
         try:
             fmap = {pool.submit(fn): key for key, fn in jobs}
@@ -1572,7 +1592,7 @@ def _compute_snapshot(
     t_live_elapsed = time.monotonic() - t_live0
 
     t_eod0 = time.monotonic()
-    if include_eod:
+    if include_eod and congestion_tier in ("GREEN", "YELLOW"):
         raw_results.update(_fetch_eod_screens_cached(broker, snap.screens_queried, snap.errors))
     t_eod_elapsed = time.monotonic() - t_eod0
     logger.info(
@@ -2360,30 +2380,96 @@ def get_fyers_screener_focus_snapshot(
     full_key = f"snap:{eff_strict}:True"
     now = time.monotonic()
 
+    def _effective_funnel_ttl() -> float:
+        ttl_s = _SCREENER_FUNNEL_TTL
+        try:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            g_diag = get_fyers_rate_gate().get_diagnostics()
+            if int(g_diag.get("daily_429_strikes_data", 0) or 0) >= 1 or bool(
+                g_diag.get("minute_shield_active", False)
+            ):
+                ttl_s = max(ttl_s, 900.0)
+            elif float(g_diag.get("minute_utilization", 0.0) or 0.0) >= 0.45:
+                ttl_s = max(ttl_s, 600.0)
+        except Exception as _e_rg:
+            logger.debug(f"[FyersScreenerFunnel] RateGate TTL lookup skipped: {_e_rg}")
+        return ttl_s
+
+    eff_ttl = _effective_funnel_ttl()
+
     def _check_cache(now_ts: float) -> Optional[ScreenerFocusSnapshot]:
         with _CACHE_LOCK:
             entry = _SNAPSHOT_CACHE.get(cache_key)
             if not entry and not include_eod:
                 entry = _SNAPSHOT_CACHE.get(full_key)
-            if entry and (now_ts - entry[0]) < _SCREENER_FUNNEL_TTL:
+            if entry and (now_ts - entry[0]) < eff_ttl:
                 snap = entry[1]
                 snap.cache_age_sec = max(0.0, now_ts - entry[0])
                 return snap
+        return None
+
+    def _stale_cached(max_stale_sec: float = 1800.0) -> Optional[ScreenerFocusSnapshot]:
+        with _CACHE_LOCK:
+            stale = _SNAPSHOT_CACHE.get(cache_key) or (
+                _SNAPSHOT_CACHE.get(full_key) if not include_eod else None
+            )
+            if stale and (time.monotonic() - stale[0]) < max_stale_sec:
+                snap_stale = stale[1]
+                snap_stale.cache_age_sec = max(0.0, time.monotonic() - stale[0])
+                return snap_stale
         return None
 
     if not force_refresh:
         cached = _check_cache(now)
         if cached is not None:
             return cached
+        # True non-blocking SWR in live operation: serve warm-stale up to hard_ttl and refresh asynchronously
+        if not _is_testing_env():
+            hard_ttl = max(eff_ttl * 2.5, 900.0)
+            stale_swr = _stale_cached(max_stale_sec=hard_ttl)
+            if stale_swr is not None:
+                with _CACHE_LOCK:
+                    should_spawn = cache_key not in _BG_REFRESH_KEYS
+                    if should_spawn:
+                        _BG_REFRESH_KEYS.add(cache_key)
+                if should_spawn:
+
+                    def _bg_screener_refresh() -> None:
+                        try:
+                            get_fyers_screener_focus_snapshot(
+                                force_refresh=True,
+                                include_eod=include_eod,
+                                strict_fno=strict_fno,
+                            )
+                        except Exception as exc_bg:
+                            logger.debug(
+                                "[FyersScreenerFunnel] Background SWR refresh failed: %s", exc_bg
+                            )
+                        finally:
+                            with _CACHE_LOCK:
+                                _BG_REFRESH_KEYS.discard(cache_key)
+
+                    threading.Thread(
+                        target=_bg_screener_refresh,
+                        daemon=True,
+                        name=f"SWR-Screener-{cache_key[:16]}",
+                    ).start()
+                return stale_swr
+        # Respect tripped SCREENERS circuit breaker or heavy DATA pressure: serve stale cache cleanly
+        try:
+            from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
+
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.SCREENERS):
+                stale_cb = _stale_cached(max_stale_sec=3600.0)
+                if stale_cb is not None:
+                    return stale_cb
+        except Exception as _e_cb:
+            logger.debug(f"[FyersScreenerFunnel] Circuit breaker fallback check skipped: {_e_cb}")
         if _INFLIGHT_LOCK.locked():
-            with _CACHE_LOCK:
-                stale = _SNAPSHOT_CACHE.get(cache_key) or (
-                    _SNAPSHOT_CACHE.get(full_key) if not include_eod else None
-                )
-                if stale and (time.monotonic() - stale[0]) < 1800.0:
-                    snap_stale = stale[1]
-                    snap_stale.cache_age_sec = max(0.0, time.monotonic() - stale[0])
-                    return snap_stale
+            stale_snap = _stale_cached(max_stale_sec=1800.0)
+            if stale_snap is not None:
+                return stale_snap
 
     acq_timeout = 45.0 if force_refresh else 15.0
     if not _INFLIGHT_LOCK.acquire(timeout=acq_timeout):

@@ -187,11 +187,12 @@ class MoverAutopsyEngine:
                 self._autopsies = []
 
     def _save(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         target = get_mover_autopsies_file()
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
             data = [a.to_dict() for a in self._autopsies[:30]]  # retain last 30 daily dossiers
-            target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            atomic_write_json(target, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[MoverAutopsyEngine] Failed to save autopsies: {e}")
 

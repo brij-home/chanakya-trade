@@ -344,34 +344,33 @@ def evaluate_session_runway(
                 )
 
     # 6. Hard Runway Gate:
-    # a) Intraday Cash Equities initiated after 14:00 have < 75m before mandatory 15:15 broker square-off.
-    if is_equity_intraday and now_dt.time() >= dtime(14, 0):
+    # Unified effective-dated cutoffs derived from market.rule_schedule (CAS / Dec 7 +15m extension).
+    _is_0dte = bool(locals().get("is_0dte", False))
+    _cutoffs = resolve_effective_entry_cutoffs(
+        now_dt.date(), is_derivative=(is_fno_stock_intraday or is_fno_index), is_0dte=_is_0dte
+    )
+    if is_equity_intraday and now_dt.time() >= _cutoffs["equity_cutoff"]:
         return RunwayEvaluation(
             is_allowed=False,
             phase=phase,
             runway_minutes=runway_mins,
-            veto_reason=f"Session Runway Exhaustion: New intraday cash equity entries silenced after 14:00 IST (remaining {runway_mins}m < 75m minimum runway).",
+            veto_reason=f"Session Runway Exhaustion: New intraday cash equity entries silenced after {_cutoffs['equity_cutoff'].strftime('%H:%M')} IST (remaining {runway_mins}m < 75m minimum runway).",
         )
 
-    # b) F&O Stock Options & High-Velocity Afternoon Thrusts:
-    # Options momentum moves have fast 15-30m execution horizons. They are permitted
-    # until 14:45 IST before 0DTE theta collapse or mandatory 15:15 square-off.
-    if is_fno_stock_intraday and now_dt.time() >= dtime(14, 45):
+    if is_fno_stock_intraday and now_dt.time() >= _cutoffs["fno_stock_runway"]:
         return RunwayEvaluation(
             is_allowed=False,
             phase=phase,
             runway_minutes=runway_mins,
-            veto_reason=f"Session Runway Exhaustion: New F&O stock option entries silenced after 14:45 IST ({runway_mins}m remaining).",
+            veto_reason=f"Session Runway Exhaustion: New F&O stock option entries silenced after {_cutoffs['fno_stock_runway'].strftime('%H:%M')} IST ({runway_mins}m remaining).",
         )
 
-    # 7. Index Options Late Entry Gate:
-    # After 14:40 IST, 0DTE options face rapid theta collapse.
-    if is_fno_index and now_dt.time() >= dtime(14, 40):
+    if is_fno_index and now_dt.time() >= _cutoffs["fno_index_runway"]:
         return RunwayEvaluation(
             is_allowed=False,
             phase=phase,
             runway_minutes=runway_mins,
-            veto_reason=f"0DTE Theta Cannibalization: Index option entries silenced after 14:40 IST ({runway_mins}m remaining).",
+            veto_reason=f"0DTE Theta Cannibalization: Index option entries silenced after {_cutoffs['fno_index_runway'].strftime('%H:%M')} IST ({runway_mins}m remaining).",
         )
 
     # 8. Dynamic Flow & Regime Alignment
@@ -396,6 +395,32 @@ def evaluate_session_runway(
         conviction_bonus=conviction_bon,
         conviction_penalty=conviction_pen,
     )
+
+
+def resolve_effective_entry_cutoffs(
+    ref_date: Any,
+    *,
+    is_derivative: bool = True,
+    is_0dte: bool = False,
+) -> dict[str, dtime]:
+    """Single effective-dated session entry cutoff authority backed by market.rule_schedule."""
+    from datetime import date as _ddate
+    from market.rule_schedule import derivative_close, intraday_squareoff_cutoff
+
+    d = ref_date if isinstance(ref_date, _ddate) else datetime.now(IST).date()
+    close_t = derivative_close(d, expiring_index=is_0dte)
+    sqoff_t = intraday_squareoff_cutoff(d, is_derivative=is_derivative, expiring_index=is_0dte)
+    post_cas_deriv = bool(close_t >= dtime(15, 45) and not is_0dte)
+    return {
+        "equity_cutoff": dtime(14, 0),
+        "option_cutoff": dtime(13, 45)
+        if is_0dte
+        else (dtime(14, 15) if post_cas_deriv else dtime(14, 0)),
+        "fno_index_runway": dtime(14, 55) if post_cas_deriv else dtime(14, 40),
+        "fno_stock_runway": dtime(15, 0) if post_cas_deriv else dtime(14, 45),
+        "squareoff": sqoff_t,
+        "close": close_t,
+    }
 
 
 def classify_session_phase(t: Optional[dtime] = None) -> SessionPhase:

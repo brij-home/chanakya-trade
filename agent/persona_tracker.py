@@ -55,8 +55,11 @@ class PersonaTrackerEngine:
 
     @contextmanager
     def _get_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        from engine.db_pool import configure_sqlite_connection
+
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
+        configure_sqlite_connection(conn, timeout_sec=30.0)
         try:
             yield conn
         finally:
@@ -81,10 +84,18 @@ class PersonaTrackerEngine:
                     realized_r REAL,
                     sector TEXT,
                     regime TEXT,
+                    provenance TEXT NOT NULL DEFAULT 'FORWARD_PATH_OBSERVATION',
                     notes TEXT
                 )
                 """
             )
+            cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(persona_calls)").fetchall()
+            }
+            if "provenance" not in cols:
+                conn.execute(
+                    "ALTER TABLE persona_calls ADD COLUMN provenance TEXT NOT NULL DEFAULT 'FORWARD_PATH_OBSERVATION'"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS persona_metrics (
@@ -115,6 +126,7 @@ class PersonaTrackerEngine:
         stop_loss: float | None = None,
         sector: str | None = None,
         regime: str | None = None,
+        provenance: str = "FORWARD_PATH_OBSERVATION",
     ) -> int:
         """Store a live persona recommendation."""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -123,8 +135,8 @@ class PersonaTrackerEngine:
                 """
                 INSERT INTO persona_calls (
                     persona_id, symbol, timestamp, conviction_score, verdict,
-                    entry_price, target_1, stop_loss, sector, regime
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    entry_price, target_1, stop_loss, sector, regime, provenance
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     persona_id.lower(),
@@ -137,6 +149,7 @@ class PersonaTrackerEngine:
                     stop_loss,
                     sector,
                     regime,
+                    provenance,
                 ),
             )
             conn.commit()
@@ -149,18 +162,71 @@ class PersonaTrackerEngine:
         exit_price: float,
         realized_r: float,
         notes: str = "",
+        provenance: str = "FORWARD_PATH_OBSERVATION",
     ) -> None:
         """Update a recommendation outcome and recompute metrics."""
         with self._get_connection() as conn:
             conn.execute(
                 """
                 UPDATE persona_calls
-                SET status = ?, exit_price = ?, realized_r = ?, notes = ?
+                SET status = ?, exit_price = ?, realized_r = ?, notes = ?, provenance = ?
                 WHERE id = ?
                 """,
-                (status.upper(), exit_price, realized_r, notes, call_id),
+                (status.upper(), exit_price, realized_r, notes, provenance, call_id),
             )
             conn.commit()
+
+    def resolve_symbol_pending_calls(
+        self,
+        symbol: str,
+        *,
+        trade_direction: str,
+        exit_price: float,
+        realized_r: float,
+        status: str,
+        provenance: str = "FORWARD_PATH_OBSERVATION",
+        notes: str = "",
+    ) -> int:
+        """Resolve PENDING persona calls for a symbol using directional alignment with the outcome."""
+        sym_u = str(symbol or "").upper().strip()
+        if not sym_u:
+            return 0
+        dir_u = str(trade_direction or "").upper().strip()
+        trade_is_bull = dir_u in ("BULLISH", "LONG", "BUY", "STRONG_BUY")
+        trade_is_bear = dir_u in ("BEARISH", "SHORT", "SELL", "STRONG_SELL")
+        if not (trade_is_bull or trade_is_bear):
+            return 0
+
+        resolved = 0
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, verdict FROM persona_calls WHERE symbol = ? AND status = 'PENDING'",
+                (sym_u,),
+            ).fetchall()
+            for row in rows:
+                v_u = str(row["verdict"] or "").upper().strip()
+                if v_u in ("BUY", "STRONG_BUY"):
+                    aligned = trade_is_bull
+                elif v_u in ("SELL", "STRONG_SELL"):
+                    aligned = trade_is_bear
+                else:
+                    continue
+                signed_r = round(float(realized_r) if aligned else -float(realized_r), 3)
+                out_status = (
+                    "TARGET_HIT" if signed_r > 0 else ("SL_HIT" if signed_r < 0 else status.upper())
+                )
+                conn.execute(
+                    """
+                    UPDATE persona_calls
+                    SET status = ?, exit_price = ?, realized_r = ?, notes = ?, provenance = ?
+                    WHERE id = ?
+                    """,
+                    (out_status, exit_price, signed_r, notes, provenance, row["id"]),
+                )
+                resolved += 1
+            if resolved:
+                conn.commit()
+        return resolved
 
     def get_track_record(
         self,

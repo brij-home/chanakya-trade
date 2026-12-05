@@ -38,9 +38,11 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import pandas as pd
@@ -215,13 +217,26 @@ def compute_market_session_eta(
         return f"~{eta_minutes} mins ({days_rolled + 1} sessions / ~{arr_time.strftime('%b %d %H:%M')} IST)"
 
 
-_TRADE_PLAN_CACHE: dict[str, tuple[float, TradePlan]] = {}
+_TRADE_PLAN_CACHE: OrderedDict[str, tuple[float, TradePlan]] = OrderedDict()
+_TRADE_PLAN_LOCK = threading.Lock()
 _TRADE_PLAN_TTL = 180.0  # 3 minutes cache for historical structural plan
+_TRADE_PLAN_MAX_SIZE = 256
 
 
-def clear_trade_plan_cache() -> None:
+def clear_trade_plan_cache() -> int:
     """Evict all cached trade plans from RAM. Hermetic test isolation."""
-    _TRADE_PLAN_CACHE.clear()
+    with _TRADE_PLAN_LOCK:
+        cnt = len(_TRADE_PLAN_CACHE)
+        _TRADE_PLAN_CACHE.clear()
+        return cnt
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(clear_trade_plan_cache)
+except Exception as _mg_err:
+    logger.debug(f"[trade_plan] memory_guard trim hook unavailable: {_mg_err}")
 
 
 def calculate_trade_plan(
@@ -253,10 +268,14 @@ def calculate_trade_plan(
             f"{clean_sym}:{canonical_dir}:{round(spot, 0)}:{timeframe}:{has_active_blast}:{ref_key}"
         )
         now_ts = time.time()
-        if cache_key in _TRADE_PLAN_CACHE:
-            ts, cached_plan = _TRADE_PLAN_CACHE[cache_key]
-            if now_ts - ts < _TRADE_PLAN_TTL:
-                return cached_plan
+        with _TRADE_PLAN_LOCK:
+            entry = _TRADE_PLAN_CACHE.get(cache_key)
+            if entry is not None:
+                ts, cached_plan = entry
+                if now_ts - ts < _TRADE_PLAN_TTL:
+                    _TRADE_PLAN_CACHE.move_to_end(cache_key)
+                    return cached_plan
+                _TRADE_PLAN_CACHE.pop(cache_key, None)
 
     # ── 1. Resolve Live Spot Price ────────────────────────────────────────────
     ltp = spot
@@ -416,14 +435,18 @@ def calculate_trade_plan(
                 if getattr(now, "tzinfo", None):
                     curr_ist = now.astimezone(IST)
                 else:
-                    curr_ist = now.replace(tzinfo=timezone.utc).astimezone(IST)
+                    curr_ist = now.replace(tzinfo=IST)
+                from market.rule_schedule import intraday_squareoff_cutoff
+
                 market_open_mins = (
                     9 * 60 + 0 if is_mcx else (9 * 60 + 15)
                 )  # 09:00 for MCX, 09:15 for NSE
-                market_close_mins = (
-                    23 * 60 + 15 if is_mcx else (15 * 60 + 15)
-                )  # 23:15 for MCX, 15:15 for NSE
-                total_session_mins = 855.0 if is_mcx else 360.0
+                if is_mcx:
+                    market_close_mins = 23 * 60 + 15
+                else:
+                    _sq_cutoff = intraday_squareoff_cutoff(curr_ist.date(), is_derivative=is_index)
+                    market_close_mins = _sq_cutoff.hour * 60 + _sq_cutoff.minute
+                total_session_mins = float(max(60, market_close_mins - market_open_mins))
                 now_mins = curr_ist.hour * 60 + curr_ist.minute
                 if market_open_mins <= now_mins < market_close_mins:
                     mins_remaining = max(15, market_close_mins - now_mins)
@@ -1033,8 +1056,25 @@ def calculate_trade_plan(
         or clean_sym.startswith("MCX:")
         or clean_sym in ("GOLD", "SILVER", "CRUDEOIL", "NATURALGAS", "COPPER")
     )
+    from market.rule_schedule import (
+        cash_continuous_close,
+        derivative_close,
+        intraday_squareoff_cutoff,
+    )
+
     market_open_time = (9, 0) if is_mcx else (9, 15)
-    market_close_time = (23, 30) if is_mcx else (15, 30)
+    if is_mcx:
+        market_close_time = (23, 30)
+        square_off_close_minute = 23 * 60 + 15
+    else:
+        _close_obj = (
+            derivative_close(now.date())
+            if is_index
+            else cash_continuous_close(now.date(), cas_eligible=False)
+        )
+        _sq_obj = intraday_squareoff_cutoff(now.date(), is_derivative=is_index)
+        market_close_time = (_close_obj.hour, _close_obj.minute)
+        square_off_close_minute = _sq_obj.hour * 60 + _sq_obj.minute
 
     eta_t1_str = compute_market_session_eta(
         now, eta_t1_minutes, market_open_time=market_open_time, market_close_time=market_close_time
@@ -1046,8 +1086,6 @@ def calculate_trade_plan(
         now, eta_t3_minutes, market_open_time=market_open_time, market_close_time=market_close_time
     )
 
-    # Market close check (15:15 IST intraday square-off limit for equities, 23:15 for MCX)
-    square_off_close_minute = (23 * 60 + 15) if is_mcx else (15 * 60 + 15)
     now_minute = now.hour * 60 + now.minute
     remaining_session_mins = max(0, square_off_close_minute - now_minute)
 
@@ -1245,6 +1283,13 @@ def calculate_trade_plan(
     try:
         from engine.breakout_classifier import classify_breakout_mode, BreakoutMode
 
+        _obs_rvol: Optional[float] = None
+        if df is not None and "volume" in df.columns and len(df) >= 20:
+            _v20 = float(df["volume"].iloc[-21:-1].mean() or 0.0)
+            _vcur = float(df["volume"].iloc[-1] or 0.0)
+            if _v20 > 0:
+                _obs_rvol = round(_vcur / _v20, 2)
+
         breakout_eval = classify_breakout_mode(
             df=df,
             ltp=ltp,
@@ -1252,7 +1297,7 @@ def calculate_trade_plan(
             if base_price > 0
             else (swing_leg_high if is_long else swing_leg_low),
             direction="BULLISH" if is_long else "BEARISH",
-            rvol=1.5,
+            rvol=_obs_rvol if _obs_rvol is not None else 1.0,
             atr=atr,
             base_price=base_price if base_price > 0 else None,
         )
@@ -1353,12 +1398,17 @@ def calculate_trade_plan(
         cache_key = (
             f"{clean_sym}:{canonical_dir}:{round(ltp, 0)}:{timeframe}:{has_active_blast}:{ref_key}"
         )
-        _TRADE_PLAN_CACHE[cache_key] = (time.time(), res)
-        if len(_TRADE_PLAN_CACHE) > 100:
-            cutoff = time.time() - _TRADE_PLAN_TTL
-            for k in list(_TRADE_PLAN_CACHE.keys()):
-                if _TRADE_PLAN_CACHE[k][0] < cutoff:
-                    _TRADE_PLAN_CACHE.pop(k, None)
+        now_ts = time.time()
+        cutoff = now_ts - _TRADE_PLAN_TTL
+        with _TRADE_PLAN_LOCK:
+            _TRADE_PLAN_CACHE[cache_key] = (now_ts, res)
+            _TRADE_PLAN_CACHE.move_to_end(cache_key)
+            if len(_TRADE_PLAN_CACHE) > _TRADE_PLAN_MAX_SIZE:
+                for k in list(_TRADE_PLAN_CACHE.keys()):
+                    if _TRADE_PLAN_CACHE[k][0] < cutoff:
+                        _TRADE_PLAN_CACHE.pop(k, None)
+                while len(_TRADE_PLAN_CACHE) > _TRADE_PLAN_MAX_SIZE:
+                    _TRADE_PLAN_CACHE.popitem(last=False)
 
     return res
 

@@ -533,12 +533,22 @@ def evaluate_hbcm(
             else f"Heavyweight breadth unaligned: only {bear_count}/{total_n} constituents ({', '.join(aligned) or 'None'}) bearish below VWAP (institutional breakdown requires >= {unweighted_min}/{total_n} or >= 55% weight)."
         )
 
-    # In synthetic test environments where constituent quotes were not provided:
-    has_constituent_data = any(st.ltp > 0 for st in statuses) or (mock_quotes is not None)
+    # Fail-open cleanly when constituent live quotes are unavailable (never fabricate a 0/5 None veto)
+    priced_count = sum(1 for st in statuses if st.ltp > 0)
+    has_constituent_data = priced_count > 0 or (mock_quotes is not None)
+    min_live_required = max(2, total_n // 2) if total_n >= 4 else 1
     if is_testing and not has_constituent_data:
         confluence_pass = True
         rejection_reason = None
         summary = "HBCM_TEST_PASSTHROUGH (No constituent quotes in test environment)"
+    elif mock_quotes is None and priced_count < min_live_required:
+        confluence_pass = True
+        rejection_reason = None
+        summary = (
+            f"HBCM_UNAVAILABLE ({priced_count}/{total_n} constituent quotes available — "
+            f"fail-open pass-through)"
+        )
+        logger.info(f"[HBCM] {clean_und} {direction}: {summary}")
 
     res = HBCMResult(
         index_symbol=clean_und,

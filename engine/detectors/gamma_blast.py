@@ -21,7 +21,7 @@ from market.instruments import format_strike
 import time
 
 logger = logging.getLogger(__name__)
-from config.constants import IST
+from config.constants import FNO_INDEX_ROOTS, IST
 
 # Short-term strike snapshot cache: contract_key -> (timestamp, oi, volume)
 _STRIKE_OI_SNAPSHOTS: dict[str, tuple[float, int, int]] = {}
@@ -131,6 +131,34 @@ def compute_gamma_conviction(
     return min(98, max(60, int(round(score))))
 
 
+def _resolve_option_ltp(
+    contract_sym: str,
+    quotes_map: Optional[dict[str, Any]] = None,
+) -> float:
+    """Resolve option LTP from shared cycle quotes_map first, then quote cache/REST fallback."""
+    if quotes_map and contract_sym:
+        clean_k = contract_sym.split(":", 1)[-1].strip()
+        q_hit = (
+            quotes_map.get(contract_sym)
+            or quotes_map.get(f"NFO:{clean_k}")
+            or quotes_map.get(f"BFO:{clean_k}")
+            or quotes_map.get(clean_k)
+        )
+        if q_hit is not None:
+            val = float(getattr(q_hit, "last_price", 0.0) or getattr(q_hit, "ltp", 0.0) or 0.0)
+            if val > 0.0:
+                return val
+    try:
+        from market.quotes import get_ltp
+
+        fetched = get_ltp(contract_sym)
+        if fetched and fetched > 0:
+            return float(fetched)
+    except Exception as e_suppressed:
+        logger.debug(f"[engine.detectors.gamma_blast] Quote fallback skipped: {e_suppressed}")
+    return 0.0
+
+
 def detect_gamma_blast(
     underlying: str,
     spot: float,
@@ -141,6 +169,7 @@ def detect_gamma_blast(
     prev_day_high: Optional[float] = None,
     prev_day_low: Optional[float] = None,
     now_dt: Optional[datetime] = None,
+    quotes_map: Optional[dict[str, Any]] = None,
 ) -> list[AutoAlert]:
     """
     Evaluates options chain for explosive Gamma Blast early-warning and ignite triggers.
@@ -280,20 +309,20 @@ def detect_gamma_blast(
     #
     # Bypass: If a sweep is already confirmed (_pdl_sweep_active / _pdh_sweep_active),
     # these gates are skipped — the sweep itself confirms directional intent.
-    _PDL_PROXIMITY_THRESHOLD = 0.0025  # 0.25% of spot = "at PDL"
-    _PDH_PROXIMITY_THRESHOLD = 0.0025  # 0.25% of spot = "at PDH"
+    pdl_proximity_threshold = 0.0025  # 0.25% of spot = "at PDL"
+    pdh_proximity_threshold = 0.0025  # 0.25% of spot = "at PDH"
 
     _near_pdl = bool(
         prev_day_low
         and prev_day_low > 0
         and spot >= prev_day_low  # spot is above PDL (not broken yet)
-        and (spot - prev_day_low) / spot <= _PDL_PROXIMITY_THRESHOLD
+        and (spot - prev_day_low) / spot <= pdl_proximity_threshold
     )
     _near_pdh = bool(
         prev_day_high
         and prev_day_high > 0
         and spot <= prev_day_high  # spot is below PDH (not broken yet)
-        and (prev_day_high - spot) / spot <= _PDH_PROXIMITY_THRESHOLD
+        and (prev_day_high - spot) / spot <= pdh_proximity_threshold
     )
 
     # For PE: being at PDL means the demand wall is right below — extra headroom risk
@@ -455,10 +484,13 @@ def detect_gamma_blast(
         # Lower the floor to 5000 when pchange >= 10% and oi_change signals real activity.
         pchange_ce_pre = float(getattr(c, "pchange", 0.0) or 0.0)
         oi_change_ce_pre = int(getattr(c, "oi_change", 0) or 0)
+        from datetime import time as _dtime
+
+        _t_ce = now_dt.time()
         _is_early_momentum_ce = (
             is_index
             and not is_opening_drive
-            and now_dt.minute <= 45  # Before 09:45 IST
+            and _dtime(9, 25) <= _t_ce <= _dtime(9, 45)
             and pchange_ce_pre >= 10.0
             and (oi_change_ce_pre != 0)
         )
@@ -889,16 +921,7 @@ def detect_gamma_blast(
                     e_tp,
                 )
                 if not opt_ltp or opt_ltp <= 0.0:
-                    try:
-                        from market.quotes import get_ltp
-
-                        fetched = get_ltp(contract_sym)
-                        if fetched and fetched > 0:
-                            opt_ltp = float(fetched)
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.detectors.gamma_blast] Quote fallback skipped: {e_suppressed}"
-                        )
+                    opt_ltp = _resolve_option_ltp(contract_sym, quotes_map=quotes_map)
                 if not opt_ltp or opt_ltp <= 0.0:
                     logger.debug(
                         f"[GammaBlast CE] Fail-closed skip {contract_sym}: no live option LTP available."
@@ -968,18 +991,6 @@ def detect_gamma_blast(
                 f"{oi_desc}Vol/OI turnover {vol_oi_ratio}x. Spot ₹{spot:,.1f} {vwap_text_ce}. "
                 f"{'Explosive short-covering underway!' if is_ignited else 'Early-warning coiling before gamma surge!'}"
             )
-
-            if not opt_ltp or opt_ltp <= 0.0:
-                try:
-                    from market.quotes import get_ltp
-
-                    fetched = get_ltp(contract_sym)
-                    if fetched and fetched > 0:
-                        opt_ltp = float(fetched)
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[engine.detectors.gamma_blast] Non-fatal exception suppressed: {e_suppressed}"
-                    )
 
             is_authentic_opt = bool(opt_ltp and opt_ltp > 0.0)
             alert_env = "LIVE" if is_authentic_opt else "TEST"
@@ -1145,10 +1156,7 @@ def detect_gamma_blast(
                     environment=alert_env,
                     liquidity_status=liq_audit["liquidity_status"],
                     bid_ask_spread_pct=liq_audit["bid_ask_spread_pct"],
-                    segment="FNO_INDEX"
-                    if underlying
-                    in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
-                    else "FNO_STOCK",
+                    segment="FNO_INDEX" if underlying in FNO_INDEX_ROOTS else "FNO_STOCK",
                     metrics={
                         "structural_spot_sl": structural_spot_sl_ce,
                         "underlying_sl": structural_spot_sl_ce,
@@ -1407,10 +1415,13 @@ def detect_gamma_blast(
         # Lower the floor to 5000 when pchange >= 10% and oi_change signals real activity.
         pchange_pre = float(getattr(c, "pchange", 0.0) or 0.0)
         oi_change_pre = int(getattr(c, "oi_change", 0) or 0)
+        from datetime import time as _dtime
+
+        _t_pe = now_dt.time()
         _is_early_momentum_pe = (
             is_index
             and not is_opening_drive
-            and now_dt.minute <= 45  # Before 09:45 IST
+            and _dtime(9, 25) <= _t_pe <= _dtime(9, 45)
             and pchange_pre >= 10.0
             and (oi_change_pre != 0)
         )
@@ -1845,16 +1856,7 @@ def detect_gamma_blast(
                     e_tp,
                 )
                 if not opt_ltp or opt_ltp <= 0.0:
-                    try:
-                        from market.quotes import get_ltp
-
-                        fetched = get_ltp(contract_sym)
-                        if fetched and fetched > 0:
-                            opt_ltp = float(fetched)
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.detectors.gamma_blast] Quote fallback skipped: {e_suppressed}"
-                        )
+                    opt_ltp = _resolve_option_ltp(contract_sym, quotes_map=quotes_map)
                 if not opt_ltp or opt_ltp <= 0.0:
                     logger.debug(
                         f"[GammaBlast PE] Fail-closed skip {contract_sym}: no live option LTP available."
@@ -1926,18 +1928,6 @@ def detect_gamma_blast(
                 f"{oi_desc}Vol/OI turnover {vol_oi_ratio}x. Spot ₹{spot:,.1f} {vwap_text_pe}. "
                 f"{'Aggressive long put / short spot momentum!' if is_ignited else 'Early-warning coiling before put gamma surge!'}"
             )
-
-            if not opt_ltp or opt_ltp <= 0.0:
-                try:
-                    from market.quotes import get_ltp
-
-                    fetched = get_ltp(contract_sym)
-                    if fetched and fetched > 0:
-                        opt_ltp = float(fetched)
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[engine.detectors.gamma_blast] Non-fatal exception suppressed: {e_suppressed}"
-                    )
 
             is_authentic_opt = bool(opt_ltp and opt_ltp > 0.0)
             alert_env = "LIVE" if is_authentic_opt else "TEST"
@@ -2103,10 +2093,7 @@ def detect_gamma_blast(
                     environment=alert_env,
                     liquidity_status=liq_audit["liquidity_status"],
                     bid_ask_spread_pct=liq_audit["bid_ask_spread_pct"],
-                    segment="FNO_INDEX"
-                    if underlying
-                    in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
-                    else "FNO_STOCK",
+                    segment="FNO_INDEX" if underlying in FNO_INDEX_ROOTS else "FNO_STOCK",
                     metrics={
                         "structural_spot_sl": structural_spot_sl_pe,
                         "underlying_sl": structural_spot_sl_pe,

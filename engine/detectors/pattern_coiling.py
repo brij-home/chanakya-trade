@@ -5,7 +5,6 @@ Learned pattern coiling detector (Volume dry-up + Squeeze coiling + Order Block 
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -31,13 +30,6 @@ def detect_learned_pattern_coiling(
         return None
 
     try:
-        now_dt = datetime.now(IST)
-        is_test_env = (os.environ.get("CHANAKYA_TESTING") == "1") or (
-            "PYTEST_CURRENT_TEST" in os.environ
-        )
-        if not is_test_env and now_dt.hour == 9 and now_dt.minute < 25:
-            return None
-
         from engine.learning_engine import pattern_learning_engine
 
         # Negative Feedback Invalidation Lockout Gate: Prevent knife-catching after stop-loss breach
@@ -51,15 +43,8 @@ def detect_learned_pattern_coiling(
             )
             return None
 
-        # Gate 31: Institutional Index Tide Gate
-        from engine.market_regime_gate import evaluate_index_tide_gate
-
-        tide_res = evaluate_index_tide_gate(symbol, direction="BULLISH", ltp=ltp)
-        if tide_res.is_vetoed:
-            logger.info(
-                f"[PatternCoiling] Gating alert for {symbol}: Under Index Tide Veto ({tide_res.veto_reason})"
-            )
-            return None
+        # Multi-day SWING_SHORT coiling setup: do not apply intraday 09:25 clock freeze or
+        # intraday 5m NIFTY VWAP tide blocks against daily base contractions.
 
         res = pattern_learning_engine.evaluate_candidate(
             symbol=symbol, df=df, chain=None, ltp=ltp, allow_network=False

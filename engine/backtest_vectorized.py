@@ -66,24 +66,17 @@ def _fetch_ohlcv(symbol: str, period: str = "1y", exchange: str = "NSE") -> pd.D
     except Exception as e_suppressed:
         logger.debug(f"[engine.backtest_vectorized] Non-fatal exception suppressed: {e_suppressed}")
 
-    # Tier 2: yfinance fallback
-    try:
-        import yfinance as yf
+    # Tier 2: Canonical yfinance_provider fallback
+    from market.yfinance_provider import yf_get_ohlcv
 
-        suffix = ".NS" if exchange.upper() in ("NSE", "NFO") else ".BO"
-        ticker = f"{symbol}{suffix}"
-        df = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=True)
-        # yfinance may return MultiIndex columns like ('Close', 'INFY.NS') — flatten to plain strings
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = [c[0].lower() for c in df.columns]
-        else:
-            df.columns = [c.lower() for c in df.columns]
+    df = yf_get_ohlcv(symbol=symbol, exchange=exchange, period=period, interval="1d")
+    if df is not None and not df.empty:
+        df = df.copy()
+        df.columns = [str(c).lower() for c in df.columns]
         df = df.dropna()
-        if df.empty:
-            raise ValueError(f"No data returned for {ticker}")
-        return df
-    except ImportError:
-        raise ImportError("yfinance is required for vectorized backtest. Run: pip install yfinance")
+        if not df.empty:
+            return df
+    raise ValueError(f"No historical OHLCV data returned for {symbol}")
 
 
 # ── Signal generators ──────────────────────────────────────────

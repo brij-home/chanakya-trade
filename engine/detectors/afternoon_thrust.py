@@ -28,7 +28,7 @@ from typing import Any, Optional
 import pandas as pd
 import numpy as np
 
-from config.constants import IST
+from config.constants import FNO_INDEX_ROOTS, IST
 from engine.alert_identity import (
     generate_alert_id,
     canonical_alert_symbol,
@@ -92,7 +92,7 @@ def detect_afternoon_thrust(
         now_dt = now_dt.astimezone(IST)
 
     clean_sym = canonical_alert_symbol(symbol)
-    is_index = clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+    is_index = clean_sym in FNO_INDEX_ROOTS
     is_heavyweight = clean_sym in (
         "RELIANCE",
         "HDFCBANK",
@@ -526,12 +526,12 @@ def detect_afternoon_thrust(
             if dmi_res:
                 dmi_verdict = dmi_res.verdict
                 if is_bull_thrust and (
-                    dmi_res.verdict == "TRIPLE_DMI_BULLISH_CONFIRMED" or dmi_res.plus_di >= 22.0
+                    dmi_res.verdict == "TRIPLE_BULLISH_CONFIRMED" or dmi_res.plus_di >= 22.0
                 ):
                     confidence_score += 5
                     has_flow = True
                 elif is_bear_flush and (
-                    dmi_res.verdict == "TRIPLE_DMI_BEARISH_CONFIRMED" or dmi_res.minus_di >= 22.0
+                    dmi_res.verdict == "TRIPLE_BEARISH_CONFIRMED" or dmi_res.minus_di >= 22.0
                 ):
                     confidence_score += 5
                     has_flow = True

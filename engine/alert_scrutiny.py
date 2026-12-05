@@ -34,9 +34,14 @@ from typing import Any, Optional
 logger = logging.getLogger("engine.alert_scrutiny")
 from engine.alert_identity import canonical_alert_symbol
 from config.constants import (
+    FNO_INDEX_ROOTS,
     IST,
-    MIN_OPTION_PREMIUM_SL_PTS,
     MIN_OPTION_PREMIUM_SL_PCT,
+    MIN_OPTION_PREMIUM_SL_PTS,
+    SWING_ALERT_TYPES,
+    SWING_HORIZONS,
+    is_bearish_direction,
+    is_bullish_direction,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -79,24 +84,87 @@ INDEX_MIN_SL_FLOORS: dict[str, float] = {
 }
 
 
+def _active_drift_min_rr_override() -> float:
+    try:
+        from engine.drift import get_persisted_min_rr_override
+
+        return float(get_persisted_min_rr_override())
+    except Exception:
+        return float(os.environ.get("CHANAKYA_MIN_RR_OVERRIDE", "0") or 0.0)
+
+
 def get_dynamic_index_min_sl_floor(
     symbol: str,
     spot: float = 0.0,
     atr_14: float = 0.0,
     vix: Optional[float] = None,
+    atr_timeframe: Optional[str] = None,
 ) -> float:
     """
     Computes dynamic minimum stop loss floor for index futures or underlying spot
-    scaled by India VIX and live 5m ATR to eliminate static hardcoding.
+    scaled by verified India VIX (neutral 1.0x when unavailable) and live 5m ATR.
     """
     clean = canonical_alert_symbol(symbol).upper()
     base_floor = INDEX_MIN_SL_FLOORS.get(clean, 25.0)
-    vix_val = float(vix) if (vix and float(vix) > 0) else 15.0
-    vix_scalar = max(0.75, min(2.0, (vix_val / 15.0) ** 0.5))
+    if vix is not None and float(vix) > 0:
+        vix_scalar = max(0.75, min(2.0, (float(vix) / 15.0) ** 0.5))
+    else:
+        vix_scalar = 1.0
 
-    if atr_14 and atr_14 > 0:
-        return round(max(atr_14 * 0.85 * vix_scalar, base_floor * 0.70 * vix_scalar), 1)
+    tf_clean = str(atr_timeframe or "").strip().lower()
+    use_atr = float(atr_14 or 0.0)
+    if tf_clean in ("day", "daily", "1d", "week", "month"):
+        use_atr = 0.0
+    elif not tf_clean and spot > 0 and use_atr > (spot * 0.008):
+        # Sanity guard: daily index ATR (~1.0%-2.5% of spot) masquerading as intraday atr_14
+        use_atr = 0.0
+
+    if use_atr and use_atr > 0:
+        return round(max(use_atr * 0.85 * vix_scalar, base_floor * 0.70 * vix_scalar), 1)
     return round(base_floor * vix_scalar, 1)
+
+
+def _resolve_intraday_index_atr(
+    alert: Any,
+    metrics: Any,
+    spot_val: float = 0.0,
+) -> tuple[float, Optional[str]]:
+    """Resolve intraday 5m/15m ATR strictly without allowing daily ATR to inflate SL floors."""
+    m = metrics if isinstance(metrics, dict) else {}
+    for key, tf_name in (
+        ("atr_5m", "5m"),
+        ("atr_15m", "15m"),
+        ("atr_3m", "3m"),
+        ("atr_1m", "1m"),
+    ):
+        val = float(m.get(key) or 0.0)
+        if val > 0:
+            return val, tf_name
+
+    details = (
+        getattr(alert, "details", None) if not isinstance(alert, dict) else alert.get("details")
+    )
+    fb = details.get("feature_bus") if isinstance(details, dict) else None
+    if isinstance(fb, dict):
+        fb_tf = str(fb.get("atr_timeframe") or "").strip().lower()
+        for key, tf_name in (("atr_5m", "5m"), ("atr_15m", "15m"), ("atr_14", fb_tf or "5m")):
+            if key == "atr_14" and fb_tf in ("day", "daily", "1d"):
+                continue
+            val = float(fb.get(key) or 0.0)
+            if val > 0:
+                return val, tf_name
+
+    m_tf = str(m.get("atr_timeframe") or "").strip().lower()
+    if m_tf in ("day", "daily", "1d", "week", "month"):
+        return 0.0, m_tf
+
+    raw_atr = float(m.get("atr") or m.get("atr_14") or 0.0)
+    atr_daily_val = float(m.get("atr_daily") or 0.0)
+    if raw_atr > 0 and atr_daily_val > 0 and abs(raw_atr - atr_daily_val) < 1e-3:
+        return 0.0, "day"
+    if spot_val > 0 and raw_atr > (spot_val * 0.008):
+        return 0.0, None
+    return raw_atr, (m_tf or None)
 
 
 @dataclass
@@ -128,7 +196,7 @@ class AlertScrutinyAuditor:
     """
 
     def __init__(self, min_rr_ratio: float = 1.3, max_intraday_risk_pct: float = 8.0) -> None:
-        drift_rr = float(os.environ.get("CHANAKYA_MIN_RR_OVERRIDE", "0"))
+        drift_rr = _active_drift_min_rr_override()
         self.min_rr_ratio = max(min_rr_ratio, drift_rr) if drift_rr > 0 else min_rr_ratio
         self.max_intraday_risk_pct = max_intraday_risk_pct
         self._cache: dict[str, tuple[float, ScrutinyResult]] = {}
@@ -398,6 +466,20 @@ class AlertScrutinyAuditor:
                     f"Inverted Target: Target (Rs.{t1:,.2f}) <= Entry (Rs.{entry_anchor:,.2f})",
                     flags,
                 )
+            if is_option_premium_levels and ltp > 0:
+                _e_type = str(getattr(alert, "entry_type", "") or "").upper()
+                if sl >= ltp:
+                    return (
+                        False,
+                        f"Incoherent Option Stop-Loss: SL (Rs.{sl:,.2f}) >= CMP (Rs.{ltp:,.2f})",
+                        flags,
+                    )
+                if _e_type != "LIMIT_ON_PULLBACK" and t1 <= ltp:
+                    return (
+                        False,
+                        f"Incoherent Option Target: T1 (Rs.{t1:,.2f}) <= CMP (Rs.{ltp:,.2f})",
+                        flags,
+                    )
             risk_pts = entry_anchor - sl
             reward_pts = t1 - entry_anchor
 
@@ -512,17 +594,38 @@ class AlertScrutinyAuditor:
                 logger.debug(f"[AlertScrutiny] Cached regime VIX lookup skipped: {e_reg_vix}")
             return None
 
-        if clean_sym in INDEX_MIN_SL_FLOORS and not is_option_premium_levels:
+        _is_neutral_spread = bool(
+            direction in ("NEUTRAL", "IRON_CONDOR")
+            or getattr(alert, "derivative_type", "") == "SPREAD"
+            or (isinstance(alert, dict) and alert.get("derivative_type") == "SPREAD")
+            or atype
+            in (
+                "DEFINED_RISK_NEUTRAL",
+                "IRON_CONDOR",
+                "CREDIT_SPREAD",
+                "CREDIT_VERTICAL_SPREAD",
+                "INDEX_POSITIONAL_SPREAD",
+            )
+            or "SPREAD" in atype
+            or "IRON_CONDOR"
+            in str((metrics or {}).get("strategy", "") if isinstance(metrics, dict) else "").upper()
+        )
+
+        if (
+            clean_sym in INDEX_MIN_SL_FLOORS
+            and not is_option_premium_levels
+            and not _is_neutral_spread
+        ):
             idx_vix = _resolve_live_vix(metrics)
             if idx_vix is None:
                 flags["vix_unavailable"] = True
-            idx_atr = float(
-                (metrics.get("atr") or metrics.get("atr_14") or 0.0)
-                if isinstance(metrics, dict)
-                else 0.0
-            )
+            idx_atr, idx_atr_tf = _resolve_intraday_index_atr(alert, metrics, spot_val=ltp)
             dynamic_idx_floor = get_dynamic_index_min_sl_floor(
-                clean_sym, spot=ltp, atr_14=idx_atr, vix=idx_vix
+                clean_sym,
+                spot=ltp,
+                atr_14=idx_atr,
+                vix=idx_vix,
+                atr_timeframe=idx_atr_tf,
             )
             if risk_pts < (dynamic_idx_floor * 0.95):
                 flags["risk_within_bounds"] = False
@@ -533,7 +636,11 @@ class AlertScrutinyAuditor:
                 )
 
         # For index option setups: verify that the structural spot anchor is not pinned inside normal candle noise
-        if is_option_premium_levels and (clean_sym in INDEX_MIN_SL_FLOORS or underlying_idx):
+        if (
+            is_option_premium_levels
+            and not _is_neutral_spread
+            and (clean_sym in INDEX_MIN_SL_FLOORS or underlying_idx)
+        ):
             spot_anchor = float(
                 getattr(alert, "structural_spot_sl", 0.0)
                 or (metrics.get("spot_invalidation_anchor") if isinstance(metrics, dict) else 0.0)
@@ -550,13 +657,13 @@ class AlertScrutinyAuditor:
                 idx_vix = _resolve_live_vix(metrics)
                 if idx_vix is None:
                     flags["vix_unavailable"] = True
-                idx_atr = float(
-                    (metrics.get("atr") or metrics.get("atr_14") or 0.0)
-                    if isinstance(metrics, dict)
-                    else 0.0
-                )
+                idx_atr, idx_atr_tf = _resolve_intraday_index_atr(alert, metrics, spot_val=und_spot)
                 dynamic_spot_floor = get_dynamic_index_min_sl_floor(
-                    target_sym or "NIFTY", spot=und_spot, atr_14=idx_atr, vix=idx_vix
+                    target_sym or "NIFTY",
+                    spot=und_spot,
+                    atr_14=idx_atr,
+                    vix=idx_vix,
+                    atr_timeframe=idx_atr_tf,
                 )
                 if spot_risk < (dynamic_spot_floor * 0.70):
                     flags["risk_within_bounds"] = False
@@ -565,19 +672,6 @@ class AlertScrutinyAuditor:
                         f"Sub-Noise Spot Trap: {target_sym} structural spot SL distance ({spot_risk:.1f} pts) < minimum dynamic volatility floor ({dynamic_spot_floor:.1f} pts). Stop is inside candle noise.",
                         flags,
                     )
-        _is_neutral_spread = bool(
-            direction in ("NEUTRAL", "IRON_CONDOR")
-            or getattr(alert, "derivative_type", "") == "SPREAD"
-            or atype
-            in (
-                "DEFINED_RISK_NEUTRAL",
-                "IRON_CONDOR",
-                "CREDIT_SPREAD",
-                "CREDIT_VERTICAL_SPREAD",
-            )
-            or "IRON_CONDOR"
-            in str((metrics or {}).get("strategy", "") if isinstance(metrics, dict) else "").upper()
-        )
         if (
             not is_option_premium_levels
             and not _is_neutral_spread
@@ -734,7 +828,7 @@ class AlertScrutinyAuditor:
                     rvol_raw = metrics_d.get("rvol_val")
                 rvol_val = float(rvol_raw) if rvol_raw is not None else 0.0
                 signals = metrics_d.get("signals") or []
-                _SMC_STRUCTURAL_SIGNALS = {
+                smc_structural_signals = {
                     "PDL_DEMAND_REJECTION",
                     "PDH_SUPPLY_REJECTION",
                     "DAY_HIGH_SUPPLY_REJECTION",
@@ -765,7 +859,7 @@ class AlertScrutinyAuditor:
                     metrics_d.get("pdl_sweep")
                     or metrics_d.get("pdh_sweep")
                     or metrics_d.get("is_institutional_thrust")
-                    or any(s in _SMC_STRUCTURAL_SIGNALS for s in signals)
+                    or any(s in smc_structural_signals for s in signals)
                 )
                 has_flow = bool(
                     metrics_d.get("obv_divergence")
@@ -950,6 +1044,38 @@ class AlertScrutinyAuditor:
                         )
                     )
                 )
+                if not is_rev:
+                    _fb_m = (
+                        (getattr(alert, "details", {}) or {}).get("feature_bus")
+                        if not isinstance(alert, dict)
+                        else {}
+                    ) or {}
+                    _m_3d = metrics if isinstance(metrics, dict) else {}
+                    _v_slp = float(
+                        _m_3d.get("vwap_slope_atr") or _fb_m.get("vwap_slope_atr") or 0.0
+                    )
+                    _n_roc = float(
+                        _m_3d.get("normalized_roc") or _fb_m.get("normalized_roc") or 0.0
+                    )
+                    _p_d = getattr(alert, "actionable_plan", None)
+                    _is_pb_entry = bool(
+                        isinstance(_p_d, dict)
+                        and str(_p_d.get("entry_mode", "") or "").upper() == "LIMIT_ON_PULLBACK"
+                    )
+                    if _is_pb_entry:
+                        is_rev = True
+                    elif (
+                        direction in ("BULLISH", "LONG", "BUY")
+                        and _v_slp >= 0.08
+                        and _n_roc >= 0.35
+                    ):
+                        is_rev = True
+                    elif (
+                        direction in ("BEARISH", "SHORT", "SELL")
+                        and _v_slp <= -0.08
+                        and _n_roc <= -0.35
+                    ):
+                        is_rev = True
                 if direction in ("BULLISH", "LONG", "BUY") and u_spot < u_vwap and not is_rev:
                     flags["level_coherence"] = False
                     return (
@@ -1360,7 +1486,7 @@ class AlertScrutinyAuditor:
         except Exception:
             vix_val = None
 
-        drift_rr = float(os.environ.get("CHANAKYA_MIN_RR_OVERRIDE", "0"))
+        drift_rr = _active_drift_min_rr_override()
         active_min_rr = max(self.min_rr_ratio, drift_rr) if drift_rr > 0 else self.min_rr_ratio
         req_rr = active_min_rr
         if vix_val and vix_val > 0:
@@ -1904,15 +2030,22 @@ class AlertScrutinyAuditor:
                         no_chase_bound = None
 
         if no_chase_bound is not None and no_chase_bound > 0:
+            pullback_anchor = (
+                plan_d.get("pullback_limit_entry")
+                or metrics_d.get("pullback_limit_entry")
+                or (round(float(trigger), 2) if trigger > 0 else round(float(no_chase_bound), 2))
+            )
             if (
                 is_option_premium_levels or direction in ("BULLISH", "LONG", "BUY")
             ) and ltp > no_chase_bound:
                 flags["no_chase"] = False
+                flags["action_directive"] = "LIMIT_ON_PULLBACK"
+                flags["pullback_limit_entry"] = pullback_anchor
                 chase_pct = ((ltp / trigger) - 1.0) * 100.0 if trigger > 0 else 0.0
                 return (
                     False,
                     f"No-Chase Violation (FOMO Trap Veto): Live price ₹{ltp:,.2f} has already exceeded No-Chase Boundary ₹{no_chase_bound:,.2f} "
-                    f"(+{chase_pct:.2f}% from trigger). Do not chase climax breakouts; wait for pullback limit.",
+                    f"(+{chase_pct:.2f}% from trigger). Do not chase climax breakouts; wait for pullback limit (₹{pullback_anchor:,.2f}).",
                     flags,
                 )
             elif (
@@ -1921,23 +2054,28 @@ class AlertScrutinyAuditor:
                 and ltp < no_chase_bound
             ):
                 flags["no_chase"] = False
+                flags["action_directive"] = "LIMIT_ON_PULLBACK"
+                flags["pullback_limit_entry"] = pullback_anchor
                 chase_pct = ((trigger / ltp) - 1.0) * 100.0 if ltp > 0 else 0.0
                 return (
                     False,
                     f"No-Chase Violation (FOMO Trap Veto): Live price ₹{ltp:,.2f} has dropped below No-Chase Boundary ₹{no_chase_bound:,.2f} "
-                    f"(-{chase_pct:.2f}% from trigger). Do not chase extended selloffs; wait for pullback.",
+                    f"(-{chase_pct:.2f}% from trigger). Do not chase extended selloffs; wait for pullback limit (₹{pullback_anchor:,.2f}).",
                     flags,
                 )
         elif trigger > 0 and ltp > 0:
             # Fallback when explicit no_chase_boundary was unpopulated: max 1.25% for equity, 2.5% for options
             max_pct = 0.025 if is_option_premium_levels else 0.0125
+            pullback_anchor = round(float(trigger), 2)
             if (is_option_premium_levels or direction in ("BULLISH", "LONG", "BUY")) and ltp > (
                 trigger * (1.0 + max_pct)
             ):
                 flags["no_chase"] = False
+                flags["action_directive"] = "LIMIT_ON_PULLBACK"
+                flags["pullback_limit_entry"] = pullback_anchor
                 return (
                     False,
-                    f"No-Chase Violation: Price already extended {((ltp / trigger) - 1) * 100:.2f}% above trigger (limit {max_pct * 100:.1f}%)",
+                    f"No-Chase Violation: Price already extended {((ltp / trigger) - 1) * 100:.2f}% above trigger (limit {max_pct * 100:.1f}%); wait for pullback near ₹{pullback_anchor:,.2f}",
                     flags,
                 )
             elif (
@@ -1946,9 +2084,11 @@ class AlertScrutinyAuditor:
                 and ltp < (trigger * (1.0 - max_pct))
             ):
                 flags["no_chase"] = False
+                flags["action_directive"] = "LIMIT_ON_PULLBACK"
+                flags["pullback_limit_entry"] = pullback_anchor
                 return (
                     False,
-                    f"No-Chase Violation: Price already extended {((trigger / ltp) - 1) * 100:.2f}% below trigger (limit {max_pct * 100:.1f}%)",
+                    f"No-Chase Violation: Price already extended {((trigger / ltp) - 1) * 100:.2f}% below trigger (limit {max_pct * 100:.1f}%); wait for pullback near ₹{pullback_anchor:,.2f}",
                     flags,
                 )
 
@@ -2392,217 +2532,70 @@ class AlertScrutinyAuditor:
                 ):
                     max_ext = 3.50 if rvol_val >= 2.0 else 2.50
 
+            _plan_7c = getattr(alert, "actionable_plan", None)
+            _pb_mandated_7c = bool(
+                (
+                    isinstance(_plan_7c, dict)
+                    and str(_plan_7c.get("entry_mode", "") or "").upper() == "LIMIT_ON_PULLBACK"
+                )
+                or str(getattr(alert, "entry_type", "") or "").upper() == "LIMIT_ON_PULLBACK"
+            )
             if (
-                direction in ("BULLISH", "LONG", "BUY") or getattr(alert, "option_type", "") == "CE"
-            ) and spot_vwap_pct > max_ext:
+                not _pb_mandated_7c
+                and (
+                    direction in ("BULLISH", "LONG", "BUY")
+                    or getattr(alert, "option_type", "") == "CE"
+                )
+                and spot_vwap_pct > max_ext
+            ):
                 return (
                     False,
                     f"Climax Exhaustion: Spot is extended +{spot_vwap_pct:.2f}% above VWAP (>{max_ext:.2f}% threshold); wait for pullback to VWAP/20-EMA",
                     flags,
                 )
             elif (
-                direction in ("BEARISH", "SHORT", "SELL")
-                or getattr(alert, "option_type", "") == "PE"
-            ) and spot_vwap_pct < -max_ext:
+                not _pb_mandated_7c
+                and (
+                    direction in ("BEARISH", "SHORT", "SELL")
+                    or getattr(alert, "option_type", "") == "PE"
+                )
+                and spot_vwap_pct < -max_ext
+            ):
                 return (
                     False,
                     f"Capitulation Exhaustion: Spot is extended {spot_vwap_pct:.2f}% below VWAP (<-{max_ext:.2f}% threshold); wait for relief bounce",
                     flags,
                 )
 
-        # 7d. Institutional TBT 50-Depth Microstructure & L2 Order Book Gate:
-        # 1. Reject setups trading straight into a massive resting Iceberg Ask/Bid wall within <= 0.20% headroom
-        # 2. Reject setups with severe adverse Order Book Imbalance (OBI-50 <= -0.20 for index, -0.35 for stock on BUY; opposite on SELL)
-        # 3. Reject setups with confirmed Bid/Ask Spoof (fleeing liquidity rugpull risk)
-        # 4. Reject setups capped by confirmed Fortress Ask/Bid walls
-        # 5. Seamlessly fallback to L2 5-depth BisectDepthBook for BSE (SENSEX/BANKEX) or when TBT is unavailable
-        try:
-            from market.fyers_tbt_manager import (
-                FyersTbtManager,
-                fyers_tbt_manager,
-                resolve_tradable_tbt_symbol,
-            )
+        # 7d. Institutional TBT 50-Depth Microstructure & L2 Order Book Gate
+        from engine.pipeline.scrutiny_validators import (
+            validate_circuit_limit_headroom_gate,
+            validate_l2_l3_resting_wall_gate,
+            validate_market_breadth_alignment_gate,
+            validate_option_spread_friction_gate,
+            validate_physical_settlement_gate,
+            validate_sector_rrg_alignment_gate,
+            validate_statutory_friction_expectancy,
+            validate_tbt_and_l2_depth_gate,
+        )
 
-            if getattr(fyers_tbt_manager, "is_connected", False):
-                tbt_mgr = fyers_tbt_manager
-            else:
-                try:
-                    tbt_mgr = FyersTbtManager()
-                except Exception:
-                    tbt_mgr = fyers_tbt_manager
-
-            depth = None
-            is_index_sym = clean_sym in INDEX_MIN_SL_FLOORS or any(
-                idx in clean_sym
-                for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
-            )
-            # Calibrated OBI thresholds: in index futures, -0.20 represents 60% sellers across 50 tiers
-            obi_limit_buy = -0.20 if is_index_sym else -0.35
-            obi_limit_sell = 0.20 if is_index_sym else 0.35
-
-            tradable_sym = resolve_tradable_tbt_symbol(alert.symbol) or resolve_tradable_tbt_symbol(
-                clean_sym
-            )
-            contract_sym = getattr(alert, "contract_symbol", None) or getattr(
-                alert, "option_symbol", None
-            )
-
-            depth_sym_used = None
-            if tbt_mgr and getattr(tbt_mgr, "is_connected", False):
-                for sym_cand in (tradable_sym, contract_sym, alert.symbol, clean_sym):
-                    if sym_cand and not depth:
-                        d = tbt_mgr.get_50_depth(sym_cand)
-                        if d and d.get("status") not in ("UNAVAILABLE", None):
-                            depth = d
-                            depth_sym_used = str(sym_cand).upper()
-                            break
-
-                # If candidate is not yet streaming in 15 TBT slots, promote JIT so depth streams immediately
-                if not depth and tbt_mgr:
-                    prom_sym = tradable_sym or contract_sym or getattr(alert, "symbol", None)
-                    if prom_sym:
-                        try:
-                            tbt_mgr.promote_jit_scout(
-                                prom_sym,
-                                duration_sec=120.0,
-                                reason=str(getattr(alert, "alert_type", "SCRUTINY_FINALIST")),
-                            )
-                        except Exception as _prom_err:
-                            logger.debug(
-                                f"[AlertScrutiny] JIT TBT promotion exception: {_prom_err}"
-                            )
-
-            if depth and depth.get("status") != "UNAVAILABLE":
-                obi_50 = float(depth.get("obi_50", 0.0) or 0.0)
-                ltp_d = float(depth.get("ltp", 0.0) or 0.0)
-                is_opt_contract_book = bool(
-                    depth_sym_used
-                    and (
-                        depth_sym_used.endswith(("CE", "PE"))
-                        or (contract_sym and depth_sym_used == str(contract_sym).upper())
-                    )
-                )
-                eff_bull_depth = (is_bull_setup and not is_bear_setup) or is_opt_contract_book
-                eff_bear_depth = (is_bear_setup and not is_bull_setup) and not is_opt_contract_book
-                if hasattr(alert, "metrics") and isinstance(alert.metrics, dict):
-                    alert.metrics["tbt_depth_audit"] = {
-                        "obi_50": obi_50,
-                        "density_score": float(depth.get("density_score", 0.0) or 0.0),
-                        "fortress_ask": bool(depth.get("fortress_ask_wall_confirmed")),
-                        "fortress_bid": bool(depth.get("fortress_bid_wall_confirmed")),
-                        "spoof_warning": depth.get("spoof_trap_warning"),
-                        "tbt_status": depth.get("status", "ACTIVE"),
-                    }
-                if eff_bull_depth:
-                    # Spoof / Rugpull Warning Veto
-                    spoof_msg = depth.get("spoof_trap_warning")
-                    if spoof_msg or depth.get("fleeing_bid_wall_detected"):
-                        flags["spoof_rugpull_detected"] = True
-                        return (
-                            False,
-                            f"TBT L3 Spoof Rugpull Veto: {spoof_msg or 'Resting buy wall fled as price approached (deceptive liquidity).'}",
-                            flags,
-                        )
-                    # Fortress Ask Wall Veto
-                    if depth.get("fortress_ask_wall_confirmed"):
-                        flags["fortress_ask_wall"] = True
-                        return (
-                            False,
-                            "TBT L3 Fortress Ask Wall Veto: Confirmed immovable institutional ask wall blocking upside.",
-                            flags,
-                        )
-                    # Adverse order book imbalance
-                    if obi_50 <= obi_limit_buy:
-                        flags["adverse_tbt_imbalance"] = True
-                        return (
-                            False,
-                            f"TBT Order Book Imbalance Veto: Severe ask pressure overhead (OBI-50: {obi_50:+.2f} <= {obi_limit_buy:+.2f}). Heavy institutional supply on 50-depth book.",
-                            flags,
-                        )
-                    # Resting iceberg ask walls
-                    ask_walls = depth.get("ask_walls", [])
-                    if ask_walls and ltp_d > 0:
-                        closest_wall = ask_walls[0]["price"]
-                        wall_headroom_pct = ((closest_wall - ltp_d) / ltp_d) * 100.0
-                        if 0.0 < wall_headroom_pct <= 0.20:
-                            wall_qty = ask_walls[0]["qty"]
-                            flags["trap_immediate_resistance"] = True
-                            return (
-                                False,
-                                f"TBT Iceberg Wall Veto: Massive resting ask wall ({wall_qty:,} contracts at ₹{closest_wall:,.1f}, only {wall_headroom_pct:.2f}% headroom). High rejection risk.",
-                                flags,
-                            )
-                elif eff_bear_depth:
-                    # Spoof / Rugpull Warning Veto
-                    spoof_msg = depth.get("spoof_trap_warning")
-                    if spoof_msg or depth.get("fleeing_ask_wall_detected"):
-                        flags["spoof_rugpull_detected"] = True
-                        return (
-                            False,
-                            f"TBT L3 Spoof Rugpull Veto: {spoof_msg or 'Resting ask wall fled as price approached (deceptive liquidity).'}",
-                            flags,
-                        )
-                    # Fortress Bid Wall Veto
-                    if depth.get("fortress_bid_wall_confirmed"):
-                        flags["fortress_bid_wall"] = True
-                        return (
-                            False,
-                            "TBT L3 Fortress Bid Wall Veto: Confirmed immovable institutional bid wall blocking downside.",
-                            flags,
-                        )
-                    # Adverse order book imbalance
-                    if obi_50 >= obi_limit_sell:
-                        flags["adverse_tbt_imbalance"] = True
-                        return (
-                            False,
-                            f"TBT Order Book Imbalance Veto: Severe bid absorption beneath (OBI-50: {obi_50:+.2f} >= {obi_limit_sell:+.2f}). Heavy institutional demand on 50-depth book.",
-                            flags,
-                        )
-                    # Resting iceberg bid walls
-                    bid_walls = depth.get("bid_walls", [])
-                    if bid_walls and ltp_d > 0:
-                        closest_wall = bid_walls[0]["price"]
-                        wall_headroom_pct = ((ltp_d - closest_wall) / ltp_d) * 100.0
-                        if 0.0 < wall_headroom_pct <= 0.20:
-                            wall_qty = bid_walls[0]["qty"]
-                            flags["trap_immediate_support"] = True
-                            return (
-                                False,
-                                f"TBT Iceberg Wall Veto: Massive resting bid wall ({wall_qty:,} contracts at ₹{closest_wall:,.1f}, only {wall_headroom_pct:.2f}% headroom). High bounce risk.",
-                                flags,
-                            )
-            else:
-                # L2 5-depth fallback for BSE/MCX or when TBT stream is not available
-                try:
-                    from market.order_book import get_depth_book
-
-                    book_sym = tradable_sym or clean_sym
-                    book = get_depth_book(book_sym)
-                    if book and book.total_bid_qty > 0 and book.total_ask_qty > 0:
-                        obi_5 = book.obi(5)
-                        l2_limit_buy = -0.22 if is_index_sym else -0.35
-                        l2_limit_sell = 0.22 if is_index_sym else 0.35
-                        _is_opt_l2 = str(book_sym or "").upper().endswith(("CE", "PE"))
-                        _l2_bull = (is_bull_setup and not is_bear_setup) or _is_opt_l2
-                        _l2_bear = (is_bear_setup and not is_bull_setup) and not _is_opt_l2
-                        if _l2_bull and obi_5 <= l2_limit_buy:
-                            flags["adverse_l2_imbalance"] = True
-                            return (
-                                False,
-                                f"L2 Order Book Imbalance Veto: Heavy ask dominance on 5-depth book (OBI-5: {obi_5:+.2f} <= {l2_limit_buy:+.2f}).",
-                                flags,
-                            )
-                        elif _l2_bear and obi_5 >= l2_limit_sell:
-                            flags["adverse_l2_imbalance"] = True
-                            return (
-                                False,
-                                f"L2 Order Book Imbalance Veto: Heavy bid dominance on 5-depth book (OBI-5: {obi_5:+.2f} >= {l2_limit_sell:+.2f}).",
-                                flags,
-                            )
-                except Exception as e_l2:
-                    logger.debug(f"[AlertScrutiny] L2 fallback depth check skipped: {e_l2}")
-        except Exception as e:
-            logger.debug(f"[AlertScrutiny] TBT depth microstructure evaluation passed through: {e}")
+        _is_idx_flag = bool(
+            sym in FNO_INDEX_ROOTS
+            or clean_sym in INDEX_MIN_SL_FLOORS
+            or any(idx in sym for idx in FNO_INDEX_ROOTS)
+            or any(idx in clean_sym for idx in FNO_INDEX_ROOTS)
+        )
+        _opt_side_7d = getattr(alert, "option_type", "")
+        _ok, _msg, flags = validate_tbt_and_l2_depth_gate(
+            alert=alert,
+            clean_sym=clean_sym,
+            is_index_sym=_is_idx_flag,
+            is_bull_setup=is_bullish_direction(direction, _opt_side_7d),
+            is_bear_setup=is_bearish_direction(direction, _opt_side_7d),
+            flags=flags,
+        )
+        if not _ok:
+            return False, _msg, flags
 
         # 7e. Institutional SMT Inter-Index Non-Confirmation Gate:
         # Vetoes index breakout/breakdown setups when sibling index displays severe SMT non-confirmation.
@@ -2726,8 +2719,17 @@ class AlertScrutinyAuditor:
             rsi_overbought = 82.0 if is_momentum_breakout else (74.0 if is_intraday else 78.0)
             rsi_oversold = 18.0 if is_momentum_breakout else (24.0 if is_intraday else 22.0)
 
+            _plan_8 = getattr(alert, "actionable_plan", None)
+            _pb_mandated_8 = bool(
+                (
+                    isinstance(_plan_8, dict)
+                    and str(_plan_8.get("entry_mode", "") or "").upper() == "LIMIT_ON_PULLBACK"
+                )
+                or str(getattr(alert, "entry_type", "") or "").upper() == "LIMIT_ON_PULLBACK"
+            )
+
             # Long equity / Call option: reject when RSI exceeds threshold
-            if is_call_option and not is_put_option:
+            if is_call_option and not is_put_option and not _pb_mandated_8:
                 if rsi_val > rsi_overbought:
                     return (
                         False,
@@ -2735,7 +2737,7 @@ class AlertScrutinyAuditor:
                         flags,
                     )
             # Short equity / Put option (underlying): reject when underlying RSI breaches oversold floor
-            elif is_put_option and not is_call_option:
+            elif is_put_option and not is_call_option and not _pb_mandated_8:
                 if rsi_val < rsi_oversold:
                     return (
                         False,
@@ -2745,9 +2747,17 @@ class AlertScrutinyAuditor:
 
         # 9. Mean Reversion Extension Filter (Price extended from 20-EMA):
         if isinstance(metrics_dict, dict) and not is_option_premium_levels:
+            _plan_9 = getattr(alert, "actionable_plan", None)
+            _pb_mandated_9 = bool(
+                (
+                    isinstance(_plan_9, dict)
+                    and str(_plan_9.get("entry_mode", "") or "").upper() == "LIMIT_ON_PULLBACK"
+                )
+                or str(getattr(alert, "entry_type", "") or "").upper() == "LIMIT_ON_PULLBACK"
+            )
             ema20 = metrics_dict.get("ema20") or metrics_dict.get("ema_20")
             atr_val = metrics_dict.get("atr")
-            if ema20 and atr_val:
+            if ema20 and atr_val and not _pb_mandated_9:
                 try:
                     ema20_f = float(ema20)
                     atr_f = float(atr_val)
@@ -3741,15 +3751,31 @@ class AlertScrutinyAuditor:
                     or "DEMAND REJECTION" in (getattr(alert, "headline", "") or "").upper()
                 )
 
-                # True decoupling requires price displacement (>= 0.30% from high/low or below/above VWAP) AND constituent support
-                # For structural reversal setups (V-bottom / V-top capitulation), price displacement alone establishes decoupling
+                # Verified structural reversal sweeps (TOP_REVERSAL, BOTTOM_REVERSAL, V-top/V-bottom capitulation)
+                # fire at the inflection before a full 0.30% displacement develops; routine breakouts require displacement + HBCM.
+                _has_explicit_rev = bool(
+                    is_reversal_alert
+                    or (
+                        isinstance(metrics_dict, dict)
+                        and (
+                            metrics_dict.get("has_structural_sweep")
+                            or metrics_dict.get("is_structural_reversal")
+                        )
+                    )
+                )
                 bullish_decoupled = bool(
-                    (hbcm_allows_long or is_reversal_alert)
-                    and (sym_bounce_from_low >= 0.30 or sym_above_vwap_pct >= 0.30)
+                    _has_explicit_rev
+                    or (
+                        hbcm_allows_long
+                        and (sym_bounce_from_low >= 0.30 or sym_above_vwap_pct >= 0.30)
+                    )
                 )
                 bearish_decoupled = bool(
-                    (hbcm_allows_short or is_reversal_alert)
-                    and (sym_drop_from_high >= 0.30 or sym_below_vwap_pct >= 0.30)
+                    _has_explicit_rev
+                    or (
+                        hbcm_allows_short
+                        and (sym_drop_from_high >= 0.30 or sym_below_vwap_pct >= 0.30)
+                    )
                 )
 
                 # Counter-benchmark short trap: Nifty is green (>= +0.05%) and holding above VWAP
@@ -3979,21 +4005,46 @@ class AlertScrutinyAuditor:
         # overnight inventory rebalancing, and unanchored VWAP cause elevated whipsaw risk.
         # Routine breakouts require confirmed institutional volume (RVOL >= 2.0x or is_institutional_thrust)
         # to prevent opening false break stops (RCA: 40 opening chop post-mortems).
+        _is_non_intraday_14d = atype in (
+            "SWING_INFLECTION",
+            "PRE_INFLECTION_DRYUP",
+            "MULTIBAGGER",
+            "RRG_SECTOR_ROTATION",
+            "INDEX_POSITIONAL_SPREAD",
+        ) or (
+            time_horizon
+            in (
+                "DAILY",
+                "WEEKLY",
+                "POSITIONAL",
+                "LONG_TERM",
+                "MULTIBAGGER",
+            )
+            and atype != "STAGE_1_TO_2_EXPANSION"
+        )
         is_opening_auction_window = (
-            dtime(9, 15) <= alert_time < dtime(9, 25)
-        ) and not is_non_equity_desk
+            (dtime(9, 15) <= alert_time < dtime(9, 25))
+            and not is_non_equity_desk
+            and not _is_non_intraday_14d
+        )
         enforce_opening_auction = os.environ.get("ENFORCE_OPENING_AUCTION_GATE") == "1"
         if is_opening_auction_window and (not is_test_runner or enforce_opening_auction):
             rvol_curr = float(
                 (metrics_dict or {}).get("rvol", 0.0)
                 or (metrics_dict or {}).get("tod_rvol", 0.0)
+                or (metrics_dict or {}).get("futures_rvol", 0.0)
                 or 0.0
             )
+            opt_vol_oi = float((metrics_dict or {}).get("vol_oi_ratio", 0.0) or 0.0)
             is_thrust = bool(
                 (metrics_dict or {}).get("is_institutional_thrust", False)
                 or (metrics_dict or {}).get("institutional_thrust", False)
+                or opt_vol_oi >= 1.5
             )
-            if rvol_curr < 2.0 and not is_thrust:
+            # Cash index spot feeds do not carry exchange traded volume (rvol_curr == 0.0).
+            # Only apply the < 2.0x volume veto to equities or to indices with measurable RVOL > 0.
+            spot_volume_absent_index = bool(is_index or is_index_sym) and rvol_curr <= 0.0
+            if not spot_volume_absent_index and rvol_curr < 2.0 and not is_thrust:
                 flags["opening_auction_safe"] = False
                 return (
                     False,
@@ -4510,736 +4561,79 @@ class AlertScrutinyAuditor:
                 )
         flags["adr_exhaustion_valid"] = True
 
-        # 21. Circuit Limit Headroom Gate (Cash Equities & Price Bands):
-        # Disallow setups where price is boxed in by upper or lower circuit limit, truncating R:R.
-        uc_raw = metrics_dict.get("upper_circuit")
-        if uc_raw is None:
-            alert_uc = getattr(alert, "upper_circuit", None)
-            if isinstance(alert_uc, (int, float, str)):
-                uc_raw = alert_uc
-        try:
-            upper_circuit = float(uc_raw or 0.0)
-        except (ValueError, TypeError):
-            upper_circuit = 0.0
-
-        lc_raw = metrics_dict.get("lower_circuit")
-        if lc_raw is None:
-            alert_lc = getattr(alert, "lower_circuit", None)
-            if isinstance(alert_lc, (int, float, str)):
-                lc_raw = alert_lc
-        try:
-            lower_circuit = float(lc_raw or 0.0)
-        except (ValueError, TypeError):
-            lower_circuit = 0.0
-
-        if not is_option_premium_levels and ltp > 0:
-            if (direction in ("BULLISH", "LONG", "BUY")) and upper_circuit > 0:
-                if t1 > upper_circuit:
-                    flags["circuit_headroom_valid"] = False
-                    return (
-                        False,
-                        f"Circuit Ceiling Veto: Target 1 (₹{t1:,.2f}) exceeds Upper Circuit (₹{upper_circuit:,.2f}); target is mathematically unreachable within current session price band.",
-                        flags,
-                    )
-                if upper_circuit > ltp:
-                    uc_headroom_pts = upper_circuit - ltp
-                    uc_headroom_pct = (uc_headroom_pts / ltp) * 100.0
-                    if uc_headroom_pts < (1.25 * risk_pts) or uc_headroom_pct < 0.8:
-                        flags["circuit_headroom_valid"] = False
-                        return (
-                            False,
-                            f"Insufficient Circuit Headroom: Spot ₹{ltp:,.2f} is within {uc_headroom_pct:.2f}% of Upper Circuit (₹{upper_circuit:,.2f}); risk-reward ratio is truncated by exchange price band.",
-                            flags,
-                        )
-            elif (direction in ("BEARISH", "SHORT", "SELL")) and lower_circuit > 0:
-                if t1 < lower_circuit:
-                    flags["circuit_headroom_valid"] = False
-                    return (
-                        False,
-                        f"Circuit Floor Veto: Target 1 (₹{t1:,.2f}) is below Lower Circuit (₹{lower_circuit:,.2f}); target is mathematically unreachable within current session price band.",
-                        flags,
-                    )
-                if lower_circuit < ltp:
-                    lc_headroom_pts = ltp - lower_circuit
-                    lc_headroom_pct = (lc_headroom_pts / ltp) * 100.0
-                    if lc_headroom_pts < (1.25 * risk_pts) or lc_headroom_pct < 0.8:
-                        flags["circuit_headroom_valid"] = False
-                        return (
-                            False,
-                            f"Insufficient Circuit Headroom: Spot ₹{ltp:,.2f} is within {lc_headroom_pct:.2f}% of Lower Circuit (₹{lower_circuit:,.2f}); risk-reward ratio is truncated by exchange price band.",
-                            flags,
-                        )
-        flags["circuit_headroom_valid"] = True
-
-        # 22. Market Breadth & Macro Tide Alignment Gate (Advance / Decline Ratio):
-        # Disallow buying calls or entering bullish index setups into broad market liquidation (BROAD_DECLINE or A/D < 0.60).
-        # Disallow buying puts or entering bearish index setups into broad market rally (BROAD_RALLY or A/D > 1.80).
-        is_test_runner = (
-            ("PYTEST_CURRENT_TEST" in os.environ)
-            or (os.environ.get("CHANAKYA_TESTING") == "1")
-            or (os.environ.get("DEPLOY_MODE") == "test")
+        # 21–26. Circuit Limit, Breadth, Sector RRG, Physical Settlement, L2/L3 & Spread Gates
+        _ok, _msg, flags = validate_circuit_limit_headroom_gate(
+            alert=alert,
+            metrics_dict=metrics_dict,
+            direction=direction,
+            ltp=ltp,
+            t1=t1,
+            risk_pts=risk_pts,
+            is_option_premium_levels=is_option_premium_levels,
+            flags=flags,
         )
-        # Note: Non-equity desks (Crypto, Commodities, Currency) skip Dalal Street A/D breadth
-        # while still flowing through downstream velocity, trap, exhaustion, and friction gates.
-        enforce_breadth = (not is_non_equity_desk) and (
-            not is_test_runner
-            or (os.environ.get("ENFORCE_TEST_BREADTH") == "1")
-            or ("market_breadth" in metrics_dict)
-            or ("enforce_breadth" in metrics_dict)
+        if not _ok:
+            return False, _msg, flags
+
+        _ok, _msg, flags = validate_market_breadth_alignment_gate(
+            alert=alert,
+            metrics_dict=metrics_dict,
+            sym=sym,
+            direction=direction,
+            ltp=ltp,
+            is_non_equity_desk=is_non_equity_desk,
+            flags=flags,
         )
-        if is_non_equity_desk:
-            flags["market_breadth_valid"] = True
-        if enforce_breadth:
-            try:
-                from market.sentiment import get_market_breadth
+        if not _ok:
+            return False, _msg, flags
 
-                mb = get_market_breadth()
-                if mb and mb.verdict != "UNAVAILABLE" and getattr(mb, "ad_ratio", 0.0) > 0:
-                    is_index_sym = (
-                        sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
-                        or getattr(alert, "segment", "") == "FNO_INDEX"
-                    )
-                    is_call_side = (
-                        direction in ("BULLISH", "LONG", "BUY")
-                        or getattr(alert, "option_type", "") == "CE"
-                    )
-                    is_put_side = (
-                        direction in ("BEARISH", "SHORT", "SELL")
-                        or getattr(alert, "option_type", "") == "PE"
-                    )
-
-                    _alert_hz = (getattr(alert, "time_horizon", "INTRADAY") or "INTRADAY").upper()
-                    is_multi_session = _alert_hz in (
-                        "SWING_SHORT",
-                        "SWING_MID",
-                        "SWING",
-                        "LONG_TERM",
-                        "POSITIONAL",
-                        "MULTIBAGGER",
-                    )
-
-                    # Broad market liquidation (declines heavily outnumber advances)
-                    if (
-                        (mb.verdict == "BROAD_DECLINE" and mb.ad_ratio <= 0.75)
-                        or mb.ad_ratio <= 0.65
-                        or (mb.declines >= 1.5 * max(1, mb.advances))
-                    ):
-                        u_spot_ref = float(
-                            getattr(alert, "underlying_spot", 0.0)
-                            or (
-                                metrics_dict.get("spot", 0.0)
-                                if isinstance(metrics_dict, dict)
-                                else 0.0
-                            )
-                            or ltp
-                            or 0.0
-                        )
-                        if is_call_side:
-                            has_bull_order_flow = bool(
-                                (metrics_dict.get("order_flow_bullish") is True)
-                                or (metrics_dict.get("cvd_aligned") is True)
-                                or (float(metrics_dict.get("tbt_imbalance", 0.0) or 0.0) >= 1.5)
-                                or (metrics_dict.get("is_institutional_thrust") is True)
-                            )
-                            has_price_momentum = bool(
-                                (
-                                    float(
-                                        metrics_dict.get("rvol", 0.0)
-                                        or metrics_dict.get("rvol_val", 0.0)
-                                        or metrics_dict.get("bar_rvol", 0.0)
-                                        or metrics_dict.get("tod_rvol", 0.0)
-                                        or 0.0
-                                    )
-                                    >= 1.5
-                                )
-                                or (metrics_dict.get("day_high_breakout") is True)
-                                or (
-                                    getattr(alert, "alert_type", "")
-                                    in (
-                                        "INITIAL_BALANCE_BREAKOUT",
-                                        "INTRADAY_BREAKOUT_SPARK",
-                                        "OPTIONS_MOMENTUM",
-                                    )
-                                )
-                                or (
-                                    getattr(alert, "strategy", "")
-                                    in (
-                                        "INITIAL_BALANCE_BREAKOUT",
-                                        "INTRADAY_BREAKOUT_SPARK",
-                                        "OPTIONS_MOMENTUM",
-                                    )
-                                )
-                                or (float(metrics_dict.get("day_change_pct", 0.0) or 0.0) >= 0.80)
-                            )
-                            is_equity_decoupled = bool(
-                                not is_index_sym
-                                and (
-                                    (metrics_dict.get("is_decoupler") is True)
-                                    or (float(metrics_dict.get("sector_rs", 0.0) or 0.0) >= 1.5)
-                                    or is_multi_session
-                                    or has_bull_order_flow
-                                    or has_price_momentum
-                                )
-                            )
-                            hbcm_meta_mb = (
-                                metrics_dict.get("hbcm") if isinstance(metrics_dict, dict) else None
-                            )
-                            hbcm_allows_ce = True
-                            if (
-                                isinstance(hbcm_meta_mb, dict)
-                                and hbcm_meta_mb.get("total_heavyweights", 0) > 0
-                            ):
-                                hbcm_allows_ce = (hbcm_meta_mb.get("bullish_count", 0) >= 2) and (
-                                    hbcm_meta_mb.get("bearish_count", 0) <= 2
-                                )
-
-                            prev_close_ref = float(
-                                metrics_dict.get("prev_close", 0.0)
-                                or getattr(alert, "prev_close", 0.0)
-                                or 0.0
-                            )
-                            is_gap_or_trend_expansion = bool(
-                                prev_close_ref > 0
-                                and (u_spot_ref - prev_close_ref) / prev_close_ref * 100 >= 0.40
-                            ) or bool(has_bull_order_flow)
-                            is_index_reversal = bool(
-                                is_index_sym
-                                and hbcm_allows_ce
-                                and (
-                                    (
-                                        metrics_dict.get("day_low")
-                                        and (u_spot_ref - float(metrics_dict["day_low"]))
-                                        / max(1.0, float(metrics_dict["day_low"]))
-                                        * 100
-                                        >= 0.40
-                                    )
-                                    or is_gap_or_trend_expansion
-                                )
-                            )
-                            is_decoupled = is_equity_decoupled or is_index_reversal
-                            if not is_decoupled:
-                                flags["market_breadth_valid"] = False
-                                return (
-                                    False,
-                                    f"Market Breadth Liquidation Veto: Broad market is in severe decline "
-                                    f"(Adv: {mb.advances} / Dec: {mb.declines}, A/D ratio: {mb.ad_ratio:.2f}, verdict: {mb.verdict}). "
-                                    f"Disallow Call / Bullish setups into widespread institutional market liquidation without constituent breakout.",
-                                    flags,
-                                )
-
-                    # Broad market rally (advances heavily outnumber declines)
-                    elif (
-                        mb.verdict == "BROAD_RALLY"
-                        or mb.ad_ratio >= 1.50
-                        or (mb.advances >= 1.5 * max(1, mb.declines))
-                    ):
-                        u_spot_ref = float(
-                            getattr(alert, "underlying_spot", 0.0)
-                            or (
-                                metrics_dict.get("spot", 0.0)
-                                if isinstance(metrics_dict, dict)
-                                else 0.0
-                            )
-                            or ltp
-                            or 0.0
-                        )
-                        if is_put_side:
-                            has_bear_order_flow = bool(
-                                (metrics_dict.get("order_flow_bearish") is True)
-                                or (metrics_dict.get("cvd_aligned") is True)
-                                or (
-                                    "tbt_imbalance" in metrics_dict
-                                    and float(metrics_dict.get("tbt_imbalance", 0.0) or 0.0) > 0
-                                    and float(metrics_dict.get("tbt_imbalance", 0.0) or 0.0) <= 0.65
-                                )
-                                or (metrics_dict.get("is_institutional_thrust") is True)
-                            )
-                            has_price_breakdown = bool(
-                                (
-                                    float(
-                                        metrics_dict.get("rvol", 0.0)
-                                        or metrics_dict.get("rvol_val", 0.0)
-                                        or 0.0
-                                    )
-                                    >= 1.6
-                                )
-                                or (metrics_dict.get("day_low_breakdown") is True)
-                                or (float(metrics_dict.get("day_change_pct", 0.0) or 0.0) <= -0.80)
-                            )
-                            is_equity_decoupled = bool(
-                                not is_index_sym
-                                and (
-                                    (metrics_dict.get("is_decoupler") is True)
-                                    or (float(metrics_dict.get("sector_rs", 0.0) or 0.0) <= -1.5)
-                                    or is_multi_session
-                                    or has_bear_order_flow
-                                    or has_price_breakdown
-                                )
-                            )
-                            hbcm_meta_mb = (
-                                metrics_dict.get("hbcm") if isinstance(metrics_dict, dict) else None
-                            )
-                            hbcm_allows_pe = True
-                            if (
-                                isinstance(hbcm_meta_mb, dict)
-                                and hbcm_meta_mb.get("total_heavyweights", 0) > 0
-                            ):
-                                hbcm_allows_pe = (hbcm_meta_mb.get("bearish_count", 0) >= 2) and (
-                                    hbcm_meta_mb.get("bullish_count", 0) <= 2
-                                )
-
-                            prev_close_ref = float(
-                                metrics_dict.get("prev_close", 0.0)
-                                or getattr(alert, "prev_close", 0.0)
-                                or 0.0
-                            )
-                            day_high_ref = float(
-                                metrics_dict.get("day_high", 0.0)
-                                or getattr(alert, "day_high", 0.0)
-                                or 0.0
-                            )
-                            u_vwap_ref = float(
-                                metrics_dict.get("underlying_vwap", 0.0)
-                                or metrics_dict.get("vwap", 0.0)
-                                or getattr(alert, "underlying_vwap", 0.0)
-                                or 0.0
-                            )
-                            is_below_vwap = bool(u_vwap_ref > 0 and u_spot_ref < u_vwap_ref * 0.999)
-                            is_retreat_from_high = bool(
-                                day_high_ref > 0
-                                and (day_high_ref - u_spot_ref) / day_high_ref * 100 >= 0.35
-                            )
-                            is_intraday_liq = bool(
-                                getattr(mb, "intraday_verdict", "") == "INTRADAY_LIQUIDATION"
-                                or (
-                                    getattr(mb, "vwap_ratio", 1.0) > 0
-                                    and getattr(mb, "vwap_ratio", 1.0) <= 0.65
-                                )
-                            )
-                            is_gap_down_or_breakdown = (
-                                bool(
-                                    prev_close_ref > 0
-                                    and (prev_close_ref - u_spot_ref) / prev_close_ref * 100 >= 0.40
-                                )
-                                or bool(has_bear_order_flow)
-                                or is_below_vwap
-                                or is_retreat_from_high
-                            )
-
-                            is_index_breakdown = bool(
-                                is_index_sym
-                                and hbcm_allows_pe
-                                and (
-                                    is_retreat_from_high
-                                    or is_below_vwap
-                                    or is_gap_down_or_breakdown
-                                    or is_intraday_liq
-                                )
-                            )
-                            is_decoupled = (
-                                is_equity_decoupled or is_index_breakdown or is_intraday_liq
-                            )
-                            if not is_decoupled:
-                                flags["market_breadth_valid"] = False
-                                return (
-                                    False,
-                                    f"Market Breadth Rally Veto: Broad market is in strong rally "
-                                    f"(Adv: {mb.advances} / Dec: {mb.declines}, A/D ratio: {mb.ad_ratio:.2f}, verdict: {mb.verdict}). "
-                                    f"Disallow Put / Bearish setups into widespread institutional market buying without constituent breakdown.",
-                                    flags,
-                                )
-            except Exception as e_br:
-                logger.debug(f"[Scrutiny] Market breadth gate evaluation bypassed: {e_br}")
-        flags["market_breadth_valid"] = True
-
-        # 23. Institutional Sector RRG Alignment Gate (Top-Down Sector Alignment for Bottom-Up Setups):
-        # Even the cleanest bottom-up setup struggles when swimming against a severe sector liquidation.
-        # Disallow buying an equity/stock F&O whose sector is in RRG LAGGING quadrant with negative momentum
-        # and negative intraday relative strength, unless explicitly flagged as a decoupled relative strength leader.
-        if not is_non_equity_desk:
-            try:
-                is_index_sym = (
-                    sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
-                    or clean_sym in INDEX_MIN_SL_FLOORS
-                    or any(
-                        idx in sym
-                        for idx in (
-                            "NIFTY",
-                            "BANKNIFTY",
-                            "FINNIFTY",
-                            "MIDCPNIFTY",
-                            "SENSEX",
-                            "BANKEX",
-                        )
-                    )
-                    or getattr(alert, "segment", "") == "FNO_INDEX"
-                )
-                target_stock = clean_sym if clean_sym else sym
-                if not is_index_sym and target_stock:
-                    from analysis.sector_rotation import get_stock_tailwind
-
-                    tw = get_stock_tailwind(target_stock)
-                    if tw and getattr(tw, "status", "") != "UNAVAILABLE":
-                        is_call_side = (
-                            direction in ("BULLISH", "LONG", "BUY")
-                            or getattr(alert, "option_type", "") == "CE"
-                        )
-                        is_put_side = (
-                            direction in ("BEARISH", "SHORT", "SELL")
-                            or getattr(alert, "option_type", "") == "PE"
-                        )
-                        is_decoupled = bool(
-                            metrics_dict.get("is_decoupler") is True
-                            or flags.get("decoupler_status") == "VERIFIED_DECOUPLER"
-                            or float(metrics_dict.get("sector_rs", 0.0) or 0.0) >= 1.5
-                        )
-                        # Long setup in a lagging sector with negative momentum & intraday divergence
-                        if (
-                            is_call_side
-                            and tw.quadrant == "LAGGING"
-                            and tw.rs_momentum < 98.0
-                            and not is_decoupled
-                        ):
-                            if (
-                                tw.intraday_alignment == "INTRADAY_BEARISH_DIVERGENCE"
-                                or tw.intraday_rs <= -1.0
-                            ):
-                                flags["sector_rrg_valid"] = False
-                                return (
-                                    False,
-                                    f"Sector RRG Headwind Veto: Parent sector {tw.sector} is in RRG LAGGING quadrant "
-                                    f"(RS-Ratio: {tw.rs_ratio:.1f}, RS-Momentum: {tw.rs_momentum:.1f}) with intraday bearish divergence. "
-                                    f"Disallow bottom-up Call/Long setups against institutional sector liquidation.",
-                                    flags,
-                                )
-                        # Short setup in a leading sector with strong positive momentum & intraday rally
-                        elif (
-                            is_put_side
-                            and tw.quadrant == "LEADING"
-                            and tw.rs_momentum > 102.0
-                            and not is_decoupled
-                        ):
-                            if (
-                                tw.intraday_alignment == "INTRADAY_BULLISH_DIVERGENCE"
-                                or tw.intraday_rs >= 1.0
-                            ):
-                                flags["sector_rrg_valid"] = False
-                                return (
-                                    False,
-                                    f"Sector RRG Tailwind Veto: Parent sector {tw.sector} is in RRG LEADING quadrant "
-                                    f"(RS-Ratio: {tw.rs_ratio:.1f}, RS-Momentum: {tw.rs_momentum:.1f}) with intraday bullish divergence. "
-                                    f"Disallow bottom-up Put/Short setups against institutional sector accumulation.",
-                                    flags,
-                                )
-            except Exception as e_rrg:
-                logger.debug(f"[Scrutiny] Sector RRG gate evaluation bypassed: {e_rrg}")
-        flags["sector_rrg_valid"] = True
-
-        # 24. SEBI Physical Settlement Expiry Week Prohibition Gate (Single-Stock Options):
-        # Under SEBI regulations, single-stock options on NSE are physically settled.
-        # Trading current month stock options during settlement week exposes traders
-        # to 100% full-value delivery margins, broker forced square-off, and severe gamma collapse.
-        # Prohibit current-month stock options during expiry week; only next-month contracts are permitted.
-        if not is_non_equity_desk and not is_index_sym:
-            try:
-                csym = getattr(alert, "contract_symbol", "") or metrics_dict.get(
-                    "contract_symbol", ""
-                )
-                opt_type_val = getattr(alert, "option_type", "") or metrics_dict.get(
-                    "option_type", ""
-                )
-                is_stock_opt = bool(
-                    opt_type_val in ("CE", "PE")
-                    or (csym and (csym.endswith("CE") or csym.endswith("PE")))
-                )
-                if is_stock_opt:
-                    from engine.alert_expiry import is_monthly_physical_expiry_week
-
-                    contract_exp = getattr(alert, "expiry_date", "") or metrics_dict.get(
-                        "expiry_date", ""
-                    )
-                    if contract_exp and is_monthly_physical_expiry_week(
-                        str(contract_exp), symbol=sym
-                    ):
-                        is_next_month = bool(
-                            metrics_dict.get("is_next_month_routed")
-                            or metrics_dict.get("rollover_series") == "NEXT_MONTH"
-                            or metrics_dict.get("rollover_protected") is True
-                        )
-                        if not is_next_month:
-                            flags["physical_expiry_valid"] = False
-                            return (
-                                False,
-                                f"SEBI Physical Delivery Expiry Week Veto: Single-stock option {csym or sym} "
-                                f"belongs to current-month settlement week ({contract_exp}). "
-                                f"Trading current-month stock options during settlement week is prohibited due to "
-                                f"elevated delivery margin and expiry risk. "
-                                f"Route exclusively to Next-Month contract.",
-                                flags,
-                            )
-            except Exception as e_pexp:
-                logger.debug(f"[Scrutiny] Physical expiry gate bypassed: {e_pexp}")
-        flags["physical_expiry_valid"] = True
-
-        # 25. Institutional L2/L3 Order Book Microstructure & Resting Wall Barrier Gate:
-        # Prevents buying into massive institutional resting ask walls capping upside before Target 1,
-        # or buying into a disappearing bid wall (spoof/rugpull alert), and vice-versa for short setups.
-        l3_data = None
-        if isinstance(metrics_dict, dict):
-            l3_data = metrics_dict.get("l3_microstructure") or metrics_dict.get("order_book_audit")
-        if (
-            not l3_data
-            and hasattr(alert, "extra_metrics")
-            and isinstance(alert.extra_metrics, dict)
-        ):
-            l3_data = alert.extra_metrics.get("l3_microstructure") or alert.extra_metrics.get(
-                "order_book_audit"
-            )
-
-        # Fall back to in-memory FyersTbtManager depth cache if active
-        if not l3_data and not is_non_equity_desk:
-            try:
-                from market.fyers_tbt_manager import fyers_tbt_manager
-
-                with fyers_tbt_manager._depth_lock:
-                    l3_data = fyers_tbt_manager._depth_cache.get(
-                        clean_sym
-                    ) or fyers_tbt_manager._depth_cache.get(sym)
-            except Exception as e:
-                logger.debug(f"[AlertScrutiny] Depth cache lookup suppressed: {e}")
-
-        if l3_data and isinstance(l3_data, dict):
-            is_call_side = (
-                direction in ("BULLISH", "LONG", "BUY") or getattr(alert, "option_type", "") == "CE"
-            )
-            is_put_side = (
-                direction in ("BEARISH", "SHORT", "SELL")
-                or getattr(alert, "option_type", "") == "PE"
-            )
-
-            # 25a. Order Book Spoof / Fleeing Wall Trap
-            fleeing_bid = bool(l3_data.get("fleeing_bid_wall_detected"))
-            fleeing_ask = bool(l3_data.get("fleeing_ask_wall_detected"))
-            spoof_msg = l3_data.get("spoof_trap_warning")
-
-            if is_call_side and (fleeing_bid or (spoof_msg and "BID_SPOOF" in spoof_msg)):
-                flags["order_book_sanctity_valid"] = False
-                return (
-                    False,
-                    "Order Book Spoof Trap: Resting institutional bid floor abruptly fled as price approached. "
-                    "Disallow long entry into an artificial liquidity rugpull.",
-                    flags,
-                )
-            elif is_put_side and (fleeing_ask or (spoof_msg and "ASK_SPOOF" in spoof_msg)):
-                flags["order_book_sanctity_valid"] = False
-                return (
-                    False,
-                    "Order Book Spoof Trap: Resting institutional ask ceiling abruptly fled as price approached. "
-                    "Disallow short entry into an artificial bear trap.",
-                    flags,
-                )
-
-            # 25b. Immovable Fortress Wall Blocking Target 1 / Entry Headroom
-            fortress_ask = bool(l3_data.get("fortress_ask_wall_confirmed"))
-            fortress_bid = bool(l3_data.get("fortress_bid_wall_confirmed"))
-            ask_walls = l3_data.get("ask_walls", [])
-            bid_walls = l3_data.get("bid_walls", [])
-
-            if is_call_side and fortress_ask:
-                near_ask_walls = [
-                    w
-                    for w in ask_walls
-                    if ltp > 0
-                    and (w.get("strength") in ("FORTRESS", "STRONG"))
-                    and (float(w.get("price", 0)) <= max(t1, ltp * 1.025))
-                    and (float(w.get("price", 0)) >= ltp)
-                ]
-                if near_ask_walls:
-                    w_obj = near_ask_walls[0]
-                    flags["order_book_sanctity_valid"] = False
-                    return (
-                        False,
-                        f"Institutional Fortress Ask Wall Veto: Immovable resting ask wall holding at ₹{w_obj.get('price')} "
-                        f"({w_obj.get('qty', 0):,} contracts, {w_obj.get('book_share_pct', 0)}% book share) "
-                        f"caps upside before Target 1 (₹{t1:,.2f}).",
-                        flags,
-                    )
-
-            elif is_put_side and fortress_bid:
-                near_bid_walls = [
-                    w
-                    for w in bid_walls
-                    if ltp > 0
-                    and (w.get("strength") in ("FORTRESS", "STRONG"))
-                    and (float(w.get("price", 0)) >= min(t1, ltp * 0.975))
-                    and (float(w.get("price", 0)) <= ltp)
-                ]
-                if near_bid_walls:
-                    w_obj = near_bid_walls[0]
-                    flags["order_book_sanctity_valid"] = False
-                    return (
-                        False,
-                        f"Institutional Fortress Bid Floor Veto: Immovable resting bid floor holding at ₹{w_obj.get('price')} "
-                        f"({w_obj.get('qty', 0):,} contracts, {w_obj.get('book_share_pct', 0)}% book share) "
-                        f"blocks downside before Target 1 (₹{t1:,.2f}).",
-                        flags,
-                    )
-
-            # 25c. Dynamic Regime-Aware Order Book Imbalance (OBI-50) Against the Trade
-            obi_val = l3_data.get("obi_50") or l3_data.get("obi")
-            if obi_val is not None:
-                try:
-                    obi_f = float(obi_val)
-                    flags["l3_obi_50"] = obi_f
-
-                    # Adaptive OBI threshold calibration based on market regime
-                    base_threshold = 0.45
-                    time_mult = 1.0
-                    try:
-                        now_ist = datetime.now(IST).time()
-                        # Opening Impulse (09:15-09:45 IST): order books naturally flash thin on breakouts
-                        if (now_ist.hour == 9 and now_ist.minute >= 15) or (
-                            now_ist.hour == 9 and now_ist.minute <= 45
-                        ):
-                            time_mult = 1.20
-                        # Lunch Doldrums (11:30-13:30 IST): tighten against fake low-volume traps
-                        elif (
-                            (now_ist.hour == 11 and now_ist.minute >= 30)
-                            or (now_ist.hour == 12)
-                            or (now_ist.hour == 13 and now_ist.minute <= 30)
-                        ):
-                            time_mult = 0.80
-                        # Closing Drive (14:30-15:30 IST): short-covering liquidity expansion
-                        elif (now_ist.hour == 14 and now_ist.minute >= 30) or (
-                            now_ist.hour == 15 and now_ist.minute <= 30
-                        ):
-                            time_mult = 1.10
-                    except Exception:
-                        time_mult = 1.0
-
-                    vix_mult = 1.0
-                    try:
-                        from market.indices import get_vix
-
-                        vix_val = get_vix()
-                        if vix_val and vix_val >= 20.0:
-                            vix_mult = 1.20
-                        elif vix_val and vix_val <= 12.0:
-                            vix_mult = 0.85
-                    except Exception:
-                        vix_mult = 1.0
-
-                    adaptive_threshold = round(
-                        min(0.60, max(0.30, base_threshold * time_mult * vix_mult)), 2
-                    )
-                    flags["l3_adaptive_threshold"] = adaptive_threshold
-
-                    if is_call_side and obi_f <= -adaptive_threshold:
-                        flags["order_book_sanctity_valid"] = False
-                        return (
-                            False,
-                            f"Order Book Imbalance Veto: Severe ask supply overhead (OBI-50: {obi_f:+.2f} vs adaptive limit -{adaptive_threshold:.2f}). "
-                            f"Total visible ask depth heavily overwhelms bids by >2.5x.",
-                            flags,
-                        )
-                    elif is_put_side and obi_f >= +adaptive_threshold:
-                        flags["order_book_sanctity_valid"] = False
-                        return (
-                            False,
-                            f"Order Book Imbalance Veto: Heavy bid demand support (OBI-50: {obi_f:+.2f} vs adaptive limit +{adaptive_threshold:.2f}). "
-                            f"Total visible bid depth heavily absorbs selling by >2.5x.",
-                            flags,
-                        )
-                except (ValueError, TypeError) as e:
-                    logger.debug(f"[AlertScrutiny] OBI parsing suppressed: {e}")
-
-        flags["order_book_sanctity_valid"] = True
-
-        # 26. Option Contract Bid-Ask Spread Friction & Depth Sanity Gate:
-        # Prevents recommending illiquid option strikes with excessive bid-ask spreads
-        # (>4.5% of mid for index options, >8.0% for stock options), where immediate
-        # execution slippage destroys the mathematical risk:reward asymmetry.
-        is_opt_contract = (
-            getattr(alert, "option_type", "") in ("CE", "PE")
-            or getattr(alert, "segment", "") in ("OPT", "OPTIONS", "FNO_OPTIONS")
-            or (
-                getattr(alert, "contract_symbol", "")
-                and (
-                    "CE" in getattr(alert, "contract_symbol", "")
-                    or "PE" in getattr(alert, "contract_symbol", "")
-                )
-            )
+        _ok, _msg, flags = validate_sector_rrg_alignment_gate(
+            alert=alert,
+            metrics_dict=metrics_dict,
+            sym=sym,
+            clean_sym=clean_sym,
+            direction=direction,
+            is_non_equity_desk=is_non_equity_desk,
+            is_index_sym=_is_idx_flag,
+            flags=flags,
         )
-        if is_opt_contract:
-            try:
-                opt_sym = getattr(alert, "contract_symbol", None) or getattr(alert, "symbol", "")
-                opt_book = None
-                from market.order_book import get_depth_book
+        if not _ok:
+            return False, _msg, flags
 
-                if opt_sym:
-                    clean_opt = opt_sym.split(":")[-1].strip().upper()
-                    opt_book = get_depth_book(opt_sym)
-                    if (
-                        not (opt_book and (opt_book.best_bid > 0 or opt_book.best_ask > 0))
-                        and clean_opt != opt_sym
-                    ):
-                        opt_book = get_depth_book(clean_opt)
+        # 24–26. Physical Settlement, Institutional L2/L3 Resting Wall & Spread Friction Gates
+        _ok, _msg, flags = validate_physical_settlement_gate(
+            alert=alert,
+            metrics_dict=metrics_dict,
+            sym=sym,
+            is_non_equity_desk=is_non_equity_desk,
+            is_index_sym=_is_idx_flag,
+            flags=flags,
+        )
+        if not _ok:
+            return False, _msg, flags
 
-                bid_p = 0.0
-                ask_p = 0.0
-                if opt_book and opt_book.best_bid > 0 and opt_book.best_ask > 0:
-                    bid_p = opt_book.best_bid
-                    ask_p = opt_book.best_ask
-                elif isinstance(metrics_dict, dict):
-                    bid_p = float(metrics_dict.get("bid") or metrics_dict.get("best_bid") or 0.0)
-                    ask_p = float(metrics_dict.get("ask") or metrics_dict.get("best_ask") or 0.0)
+        _ok, _msg, flags = validate_l2_l3_resting_wall_gate(
+            alert=alert,
+            metrics_dict=metrics_dict,
+            clean_sym=clean_sym,
+            sym=sym,
+            direction=direction,
+            ltp=ltp,
+            t1=t1,
+            is_non_equity_desk=is_non_equity_desk,
+            flags=flags,
+            now_time=datetime.now(IST).time(),
+        )
+        if not _ok:
+            return False, _msg, flags
 
-                # Fallback to option_plan if order book depth is unavailable
-                plan_obj = getattr(alert, "actionable_plan", {}) or {}
-                if (bid_p <= 0 or ask_p <= 0) and isinstance(plan_obj, dict):
-                    opt_p = plan_obj.get("option_plan")
-                    if isinstance(opt_p, dict):
-                        bid_p = float(opt_p.get("bid") or 0.0)
-                        ask_p = float(opt_p.get("ask") or 0.0)
-                        raw_spr = opt_p.get("bid_ask_spread_pct") or opt_p.get("spread_pct")
-                        if raw_spr is not None:
-                            try:
-                                raw_spr_f = float(raw_spr)
-                                spr_pct_cand = raw_spr_f * 100.0 if raw_spr_f <= 1.0 else raw_spr_f
-                                flags["option_spread_pct"] = round(spr_pct_cand, 2)
-                            except (ValueError, TypeError) as e_spr:
-                                logger.debug(
-                                    f"[alert_scrutiny] Raw spread conversion error: {e_spr}"
-                                )
-
-                if bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
-                    mid_p = (bid_p + ask_p) / 2.0
-                    spread_val = ask_p - bid_p
-                    spread_pct = (spread_val / mid_p) * 100.0 if mid_p > 0 else 0.0
-                    flags["option_spread_pct"] = round(spread_pct, 2)
-                    flags["option_bid"] = bid_p
-                    flags["option_ask"] = ask_p
-
-                is_index_opt = any(
-                    idx in str(opt_sym).upper()
-                    for idx in ("NIFTY", "BANKNIFTY", "SENSEX", "BANKEX", "FINNIFTY", "MIDCPNIFTY")
-                )
-                max_allowed_spread = 2.5 if is_index_opt else 4.5
-
-                chk_spread = flags.get("option_spread_pct")
-                if chk_spread is not None and chk_spread > max_allowed_spread:
-                    flags["option_spread_friction_valid"] = False
-                    return (
-                        False,
-                        f"Option Bid-Ask Spread Friction Veto: Spread of {chk_spread:.1f}% "
-                        f"exceeds maximum allowable threshold ({max_allowed_spread:.1f}% for {'Index' if is_index_opt else 'Stock'} options). "
-                        f"Punitive execution slippage destroys setup edge.",
-                        flags,
-                    )
-            except Exception as e_opt_spread:
-                logger.debug(f"[Scrutiny] Option spread friction check error: {e_opt_spread}")
-
-        flags["option_spread_friction_valid"] = True
+        _ok, _msg, flags = validate_option_spread_friction_gate(
+            alert=alert,
+            metrics_dict=metrics_dict,
+            flags=flags,
+        )
+        if not _ok:
+            return False, _msg, flags
 
         # 16. Directional Momentum & Velocity Sanctity Gate (ROC & Premium Velocity)
         # When underlying ROC velocity is actively accelerating against trade direction, or option premium
@@ -5678,154 +5072,24 @@ class AlertScrutinyAuditor:
             logger.debug(f"[AlertScrutiny] Exhaustion radar check non-fatal: {e_exh}")
 
         # 4c-v. Institutional Statutory Friction & Net Expectancy Gate
-        # Every alert must maintain positive net expectancy after statutory roundtrip friction
-        # (STT, exchange turnover fees, GST, stamp duty, brokerage, and bid-ask spread).
-        # Eliminates sub-breakeven scalps that win gross but bleed negative after Indian taxes.
-        try:
-            from engine.charges import calculate_net_expectancy
-            from market.instruments import get_fno_lot_size
-
-            is_spread_setup = (
-                getattr(alert, "derivative_type", "") == "SPREAD"
-                or atype == "DEFINED_RISK_NEUTRAL"
-                or "SPREAD" in atype
-            )
-
-            if is_spread_setup:
-                # Multi-leg defined-risk options spread (Iron Condor, Bull Call / Bear Put spread)
-                num_legs = (
-                    4
-                    if (
-                        "CONDOR" in str(getattr(alert, "headline", "")).upper()
-                        or "CONDOR"
-                        in str(
-                            (getattr(alert, "actionable_plan", None) or {}).get("action", "")
-                        ).upper()
-                        or (metrics_d or {}).get("strategy") == "IRON_CONDOR"
-                    )
-                    else 2
-                )
-                spread_lot = get_fno_lot_size(clean_sym) or getattr(alert, "lot_size", 1) or 1
-                spread_friction = float(
-                    num_legs * 50.0
-                )  # ~₹50 roundtrip statutory+brokerage per leg
-
-                max_prof = float((metrics_d or {}).get("max_profit", 0.0) or 0.0)
-                max_ls = float((metrics_d or {}).get("max_loss", 0.0) or 0.0)
-                spread_rr_val = float((metrics_d or {}).get("risk_reward_ratio", 0.0) or 0.0)
-                if spread_rr_val <= 0.0:
-                    plan_rr_str = str(
-                        (getattr(alert, "actionable_plan", None) or {}).get("risk_reward", "")
-                    )
-                    m_rr_match = re.findall(r"[\d.]+", plan_rr_str)
-                    if m_rr_match:
-                        spread_rr_val = float(m_rr_match[-1])
-
-                if max_prof <= 0.0:
-                    net_cred = float(
-                        (metrics_d or {}).get("net_credit", 0.0)
-                        or (getattr(alert, "actionable_plan", None) or {}).get("entry_price", 0.0)
-                        or 30.0
-                    )
-                    gross_prof = net_cred * spread_lot
-                    gross_ls = (
-                        (gross_prof / spread_rr_val) if spread_rr_val > 0 else (gross_prof * 1.5)
-                    )
-                else:
-                    gross_prof = max_prof
-                    gross_ls = max_ls if max_ls > 0 else (gross_prof / max(0.5, spread_rr_val))
-
-                net_reward_val = gross_prof - spread_friction
-                net_risk_val = gross_ls + spread_friction
-                net_rr_val = (net_reward_val / net_risk_val) if net_risk_val > 0 else 0.0
-                friction_drag = (spread_friction / max(1.0, gross_prof)) * 100.0
-
-                net_exp = {
-                    "gross_reward": gross_prof,
-                    "gross_risk": gross_ls,
-                    "net_reward": net_reward_val,
-                    "net_risk": net_risk_val,
-                    "net_rr": net_rr_val,
-                    "friction_drag_pct": friction_drag,
-                    "total_friction": spread_friction,
-                }
-                flags["friction_net_expectancy"] = net_exp
-
-                if net_exp["net_reward"] <= 0.0 or (net_exp["net_rr"] < 0.8 and not is_swing_setup):
-                    flags["friction_valid"] = False
-                    return (
-                        False,
-                        f"Statutory Friction Veto: Multi-leg spread post-tax net reward (₹{net_exp['net_reward']:.2f}) or net R:R (1:{net_exp['net_rr']:.2f}) fails minimum viable expectancy ({net_exp['friction_drag_pct']:.1f}% friction drag).",
-                        flags,
-                    )
-                flags["friction_valid"] = True
-            else:
-                # Determine segment and quantity (resolve underlying/contract lot size cleanly)
-                eval_qty = 1
-                _lot_candidates = [
-                    getattr(alert, "contract_symbol", None),
-                    getattr(alert, "underlying", None),
-                    clean_sym,
-                ]
-                _explicit_lot = int(getattr(alert, "lot_size", 0) or 0) or int(
-                    (metrics_d or {}).get("lot_size") or 0
-                )
-                if is_option_premium_levels or is_futures:
-                    eval_seg = "OPTIONS" if is_option_premium_levels else "FUTURES"
-                    resolved_lot = _explicit_lot if _explicit_lot > 1 else 0
-                    if resolved_lot <= 1:
-                        for _cand in _lot_candidates:
-                            if not _cand:
-                                continue
-                            _l = get_fno_lot_size(str(_cand))
-                            if _l and _l > 1:
-                                resolved_lot = _l
-                                break
-                    eval_qty = max(1, int(resolved_lot or 1))
-                else:
-                    eval_seg = (
-                        "EQUITY_INTRADAY"
-                        if time_horizon in ("INTRADAY", "SCALP", "INTRADAY_SCALP_ONLY")
-                        else "EQUITY_DELIVERY"
-                    )
-                    eval_qty = max(1, int(50000.0 / entry_anchor)) if entry_anchor > 0 else 1
-
-                eval_side = (
-                    "BUY"
-                    if (is_option_premium_levels or direction in ("BULLISH", "LONG", "BUY"))
-                    else "SELL"
-                )
-
-                # Check bid-ask half spread if available in metrics
-                spread_bps = 0.0005
-                if isinstance(metrics_d, dict) and "spread_bps" in metrics_d:
-                    try:
-                        spread_bps = max(0.0002, float(metrics_d["spread_bps"]) / 10000.0)
-                    except (ValueError, TypeError):
-                        spread_bps = 0.0005
-
-                net_exp = calculate_net_expectancy(
-                    entry_price=entry_anchor,
-                    target_price=t1,
-                    stop_price=sl,
-                    quantity=eval_qty,
-                    segment=eval_seg,
-                    entry_side=eval_side,
-                    half_spread_pct=spread_bps,
-                )
-                flags["friction_net_expectancy"] = net_exp
-
-                if net_exp["net_reward"] <= 0.0 or (net_exp["net_rr"] < 0.8 and not is_swing_setup):
-                    flags["friction_valid"] = False
-                    return (
-                        False,
-                        f"Statutory Friction Veto: Post-tax net reward (₹{net_exp['net_reward']:.2f}) or net R:R (1:{net_exp['net_rr']:.2f}) fails minimum viable expectancy after Indian statutory charges and slippage ({net_exp['friction_drag_pct']:.1f}% friction drag).",
-                        flags,
-                    )
-                flags["friction_valid"] = True
-        except Exception as e_fric:
-            logger.debug(f"[AlertScrutiny] Friction net expectancy check note: {e_fric}")
-            flags["friction_valid"] = True
+        _is_swing = bool(time_horizon in SWING_HORIZONS or atype in SWING_ALERT_TYPES)
+        _ok, _msg, flags = validate_statutory_friction_expectancy(
+            alert=alert,
+            metrics_dict=metrics_d,
+            clean_sym=clean_sym,
+            atype=atype,
+            direction=direction,
+            time_horizon=time_horizon,
+            entry_anchor=entry_anchor,
+            t1=t1,
+            sl=sl,
+            is_option_premium_levels=is_option_premium_levels,
+            is_futures=is_futures,
+            is_swing_setup=_is_swing,
+            flags=flags,
+        )
+        if not _ok:
+            return False, _msg, flags
 
         return True, "", flags
 
@@ -6346,6 +5610,82 @@ class AlertScrutinyAuditor:
         # so PRIMED -> IGNITED transitions with stale/broken levels or tripped circuit breakers never bypass Tier-1.
         passed_t1, failure_reason_t1, flags = self.verify_tier1_sanity(alert)
         if not passed_t1:
+            # Instead of discarding stretched/parabolic momentum moves dead-on-arrival, adapt chaseable
+            # timing blocks into PRIMED LIMIT_ON_PULLBACK waiting orders when valid structural room exists.
+            _adaptable_prefixes = (
+                "Parabolic Velocity Climax",
+                "Climax Exhaustion",
+                "Capitulation Exhaustion",
+                "Oversold Exhaustion",
+                "Mean Reversion Risk",
+            )
+            if (
+                not isinstance(alert, dict)
+                and any(str(failure_reason_t1).startswith(p) for p in _adaptable_prefixes)
+                and str(getattr(alert, "entry_type", "") or "").upper() != "LIMIT_ON_PULLBACK"
+                and "SPREAD" not in str(getattr(alert, "instrument_type", "") or "").upper()
+            ):
+                _ltp_a = float(getattr(alert, "ltp", 0.0) or 0.0)
+                _trig_a = float(getattr(alert, "trigger_level", 0.0) or _ltp_a)
+                _sl_a = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+                _t1_a = float(getattr(alert, "target_level", 0.0) or 0.0)
+                _dir_a = str(getattr(alert, "direction", "BULLISH") or "BULLISH").upper()
+                _is_opt_a = bool(getattr(alert, "option_type", None) in ("CE", "PE"))
+                _up_payoff = _is_opt_a or _dir_a in ("BULLISH", "LONG", "BUY")
+                _m_a = getattr(alert, "metrics", None)
+                _m_a = _m_a if isinstance(_m_a, dict) else {}
+                _plan_a = getattr(alert, "actionable_plan", None)
+                _pb_target = 0.0
+                if isinstance(_plan_a, dict) and _plan_a.get("fractal_limit_opt_entry"):
+                    try:
+                        _pb_target = float(_plan_a["fractal_limit_opt_entry"])
+                    except (TypeError, ValueError):
+                        _pb_target = 0.0
+                if _pb_target <= 0 and not _is_opt_a and _trig_a > 0:
+                    _anchor_lv = float(
+                        _m_a.get("ema20") or _m_a.get("ema_20") or _m_a.get("vwap") or 0.0
+                    )
+                    if _anchor_lv > 0:
+                        _pb_target = round(0.5 * (_trig_a + _anchor_lv), 2)
+                if _pb_target <= 0 and _trig_a > 0:
+                    _pb_target = round(
+                        (_trig_a * (0.93 if _is_opt_a else 0.994))
+                        if _up_payoff
+                        else (_trig_a * 1.006),
+                        1 if _is_opt_a else 2,
+                    )
+                _min_sl_buf = (
+                    max(0.03 * _sl_a, 0.5)
+                    if _is_opt_a
+                    else max(_sl_a * 0.002, abs(_trig_a - _sl_a) * 0.25)
+                )
+                _room_ok = (
+                    (_pb_target > (_sl_a + _min_sl_buf) and (_t1_a <= 0 or _t1_a > _pb_target))
+                    if _up_payoff
+                    else (_pb_target < (_sl_a - _min_sl_buf) and (_t1_a <= 0 or _t1_a < _pb_target))
+                )
+                if _pb_target > 0 and _sl_a > 0 and _room_ok:
+                    alert.stage = "PRIMED"
+                    alert.entry_type = "LIMIT_ON_PULLBACK"
+                    alert.trigger_level = _pb_target
+                    if not isinstance(_plan_a, dict):
+                        _plan_a = {}
+                        try:
+                            alert.actionable_plan = _plan_a
+                        except Exception as _e_ap:
+                            logger.debug(
+                                f"[AlertScrutinyAuditor] Unable to attach actionable_plan: {_e_ap}"
+                            )
+                    if isinstance(_plan_a, dict):
+                        _plan_a["entry_mode"] = "LIMIT_ON_PULLBACK"
+                        _plan_a["confirmation_rule"] = "LIMIT_ON_PULLBACK_OTE"
+                        _plan_a["execution_trigger"] = f"LIMIT_ON_PULLBACK_₹{_pb_target:,.1f}"
+                        if _is_opt_a:
+                            _plan_a["broker_order_type"] = "BUY LIMIT"
+                    _m_a["climax_adapted_to_pullback"] = failure_reason_t1
+                    passed_t1, failure_reason_t1, flags = self.verify_tier1_sanity(alert)
+
+        if not passed_t1:
             return _commit_cache(
                 ScrutinyResult(
                     status="REJECTED",
@@ -6580,7 +5920,7 @@ class AlertScrutinyAuditor:
         """
         Computes the adaptive minimum scrutiny score based on the current market regime.
         """
-        _BREAKOUT_TYPES = (
+        breakout_types = (
             "SQUEEZE_BREAKOUT",
             "OPTIONS_MOMENTUM",
             "GAMMA_BLAST",
@@ -6591,7 +5931,7 @@ class AlertScrutinyAuditor:
             "BREAKOUT",
         )
         atype = str(getattr(alert, "alert_type", "") or "").upper()
-        if atype not in _BREAKOUT_TYPES:
+        if atype not in breakout_types:
             return 70  # Standard threshold for non-breakout types
 
         try:

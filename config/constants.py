@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 
 from datetime import datetime, timezone, timedelta
+from enum import StrEnum
+from typing import Any
 from zoneinfo import ZoneInfo
 
 # ── Timezone ─────────────────────────────────────────────────────────────────
@@ -187,3 +189,101 @@ DEFAULT_PAIR_MAX_ADVERSE_PCT: float = 5.0
 
 #: Minimum relative volume for thematic sympathy follower qualification (institutional participation floor)
 MIN_SYMPATHY_FOLLOWER_RVOL: float = 1.80
+
+
+# ── Canonical Domain Enums & Shared Sets (SSOT) ──────────────────────────────
+
+
+class TradeDirection(StrEnum):
+    """Canonical directional labels across detectors, scrutiny, and OMS."""
+
+    BULLISH = "BULLISH"
+    BEARISH = "BEARISH"
+    NEUTRAL = "NEUTRAL"
+    LONG = "LONG"
+    SHORT = "SHORT"
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OptionSide(StrEnum):
+    """Canonical exchange option contract types."""
+
+    CE = "CE"
+    PE = "PE"
+
+
+class DataAvailabilityStatus(StrEnum):
+    """Canonical provenance / calibration availability states (null-honest contracts)."""
+
+    AVAILABLE = "AVAILABLE"
+    UNAVAILABLE = "UNAVAILABLE"
+    DEGRADED = "DEGRADED"
+    CALIBRATED = "CALIBRATED"
+    UNCALIBRATED = "UNCALIBRATED"
+
+
+class AblationStage(StrEnum):
+    """Cumulative stages evaluated in causal staged detector ablation."""
+
+    PRICE_BASELINE = "STAGE_0_PRICE_BASELINE"
+    PARTICIPATION = "STAGE_1_PARTICIPATION"
+    MICROSTRUCTURE = "STAGE_2_MICROSTRUCTURE"
+    REGIME_AND_CONTEXT = "STAGE_3_REGIME_AND_CONTEXT"
+
+
+class AblationVerdict(StrEnum):
+    """Quantitative filter governance recommendation from staged ablation."""
+
+    KEEP = "KEEP"
+    NEUTRAL = "NEUTRAL"
+    PRUNE = "PRUNE"
+    INSUFFICIENT_SAMPLE = "INSUFFICIENT_SAMPLE"
+    UNKNOWN_FAMILY = "UNKNOWN_FAMILY"
+
+
+#: Canonical NSE + BSE F&O option index roots (single source across pipeline & detectors)
+NSE_INDEX_OPTION_ROOTS: frozenset[str] = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"})
+BSE_INDEX_OPTION_ROOTS: frozenset[str] = frozenset({"SENSEX", "BANKEX"})
+FNO_INDEX_ROOTS: frozenset[str] = NSE_INDEX_OPTION_ROOTS | BSE_INDEX_OPTION_ROOTS
+
+#: Extended index keywords without company fundamentals (DCF / Screener.in exclusion guard)
+FUNDAMENTAL_INDEX_ALIASES: frozenset[str] = FNO_INDEX_ROOTS | frozenset(
+    {"VIX", "MIDCAP", "NIFTY BANK", "NIFTY 50", "INDIA VIX"}
+)
+
+#: Direction token sets & normalized predicates
+BULLISH_DIRECTIONS: frozenset[str] = frozenset(
+    {TradeDirection.BULLISH, TradeDirection.LONG, TradeDirection.BUY}
+)
+BEARISH_DIRECTIONS: frozenset[str] = frozenset(
+    {TradeDirection.BEARISH, TradeDirection.SHORT, TradeDirection.SELL}
+)
+
+#: Multi-leg defined-risk neutral / credit spread alert types
+DEFINED_RISK_SPREAD_ALERT_TYPES: frozenset[str] = frozenset(
+    {"DEFINED_RISK_NEUTRAL", "IRON_CONDOR", "CREDIT_SPREAD"}
+)
+
+#: Positional / multi-session time horizons & alert families
+SWING_HORIZONS: frozenset[str] = frozenset({"POSITIONAL", "MULTIBAGGER", "LONG_TERM"})
+MULTI_SESSION_HORIZONS: frozenset[str] = SWING_HORIZONS | frozenset(
+    {"SWING", "SWING_SHORT", "SWING_MID"}
+)
+SWING_ALERT_TYPES: frozenset[str] = frozenset(
+    {"STAGE_1_TO_2_EXPANSION", "MULTIBAGGER", "RRG_SECTOR_ROTATION"}
+)
+
+
+def is_bullish_direction(direction: Any, option_type: Any = None) -> bool:
+    """Return True if normalized trade direction or option side represents bullish exposure."""
+    if str(option_type or "").upper().strip() == OptionSide.CE:
+        return True
+    return str(direction or "").upper().strip() in BULLISH_DIRECTIONS
+
+
+def is_bearish_direction(direction: Any, option_type: Any = None) -> bool:
+    """Return True if normalized trade direction or option side represents bearish exposure."""
+    if str(option_type or "").upper().strip() == OptionSide.PE:
+        return True
+    return str(direction or "").upper().strip() in BEARISH_DIRECTIONS

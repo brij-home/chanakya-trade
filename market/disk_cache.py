@@ -106,7 +106,11 @@ def save_cache(key: str, data: list, cache_dir: Optional[Path] = None) -> None:
         "data": data,
     }
     try:
-        _cache_file(key, target_dir).write_text(json.dumps(payload, default=str))
+        from engine.storage.atomic_json import atomic_write_json
+
+        atomic_write_json(
+            _cache_file(key, target_dir), payload, indent=None, compact=True, fsync=False
+        )
     except Exception as e_suppressed:
         logger.debug(f"[market.disk_cache] Non-fatal exception suppressed: {e_suppressed}")
 

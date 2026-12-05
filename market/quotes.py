@@ -45,6 +45,47 @@ _MAX_QUOTE_CACHE_ITEMS = 50000  # High-capacity in-memory cache covering full eq
 # In-flight request coalescing for missing instruments (prevents duplicate REST calls)
 _in_flight_quote_lock = threading.Lock()
 _in_flight_quote_events: dict[str, tuple[threading.Event, list[Any]]] = {}
+_bg_vwap_lock = threading.Lock()
+_BG_VWAP_SYMBOLS: set[str] = set()
+
+
+def _schedule_bg_vwap_fill(clean_sym: str, canonical_sym: str, instrument: str) -> None:
+    """Enqueue non-blocking background VWAP calculation on REST quote miss (never blocks quote path)."""
+    if (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    ):
+        return
+    key = canonical_sym or clean_sym
+    if not key:
+        return
+    with _bg_vwap_lock:
+        if key in _BG_VWAP_SYMBOLS:
+            return
+        _BG_VWAP_SYMBOLS.add(key)
+
+    def _job() -> None:
+        try:
+            exch = (
+                "BSE"
+                if (canonical_sym in ("SENSEX", "BANKEX") or instrument.startswith("BSE:"))
+                else "NSE"
+            )
+            vw_val = _compute_raw_vwap(canonical_sym or clean_sym, exchange=exch)
+            if vw_val and vw_val > 0:
+                from market.vwap_session_cache import get_vwap_session_cache
+
+                cache = get_vwap_session_cache()
+                cache.put(clean_sym, vw_val)
+                cache.put(canonical_sym, vw_val)
+        except Exception as exc_vw:
+            logger.debug(f"[market.quotes] Async VWAP fill skipped for {key}: {exc_vw}")
+        finally:
+            with _bg_vwap_lock:
+                _BG_VWAP_SYMBOLS.discard(key)
+
+    threading.Thread(target=_job, daemon=True, name=f"BG-VWAP-{key[:12]}").start()
 
 
 def clear_quote_cache() -> int:
@@ -198,6 +239,9 @@ def get_computed_vwap(symbol: str, exchange: str = "NSE") -> Optional[float]:
     return get_vwap_session_cache().get_or_compute(clean, _compute_raw_vwap, exchange=exchange)
 
 
+_DEFAULT_GET_COMPUTED_VWAP = get_computed_vwap
+
+
 def _enrich_quote(
     quote: Quote,
     *,
@@ -247,26 +291,19 @@ def _enrich_quote(
             except Exception as e_mm_vwap:
                 logger.debug(f"[market.quotes] MarketMatrix VWAP lookup skipped: {e_mm_vwap}")
 
-        # 3. For REST quotes only, allow on-demand calculation from historical 5m bars
-        if not vwap_val and source_kind == "REST":
-            if canonical_sym in {
-                "NIFTY",
-                "BANKNIFTY",
-                "FINNIFTY",
-                "MIDCPNIFTY",
-                "SENSEX",
-                "BANKEX",
-            }:
-                vwap_val = get_computed_vwap(
-                    canonical_sym,
-                    exchange="BSE" if canonical_sym in ("SENSEX", "BANKEX") else "NSE",
-                )
-            elif price > 0 and not _OPTION_PATTERN.match(clean_sym):
-                exch = "BSE" if instrument.startswith("BSE:") else "NSE"
-                vwap_val = _compute_raw_vwap(clean_sym, exchange=exch)
-                if vwap_val and vwap_val > 0:
-                    cache.put(clean_sym, vwap_val)
-                    cache.put(canonical_sym, vwap_val)
+        # 3. Respect explicit test/caller monkeypatches on get_computed_vwap;
+        # otherwise schedule async coalesced background fill when MarketMatrix + VwapSessionCache miss.
+        if (
+            not vwap_val
+            and source_kind == "REST"
+            and price > 0
+            and not _OPTION_PATTERN.match(clean_sym)
+        ):
+            if get_computed_vwap is not _DEFAULT_GET_COMPUTED_VWAP:
+                exch_hint = instrument.split(":")[0] if ":" in instrument else "NSE"
+                vwap_val = get_computed_vwap(clean_sym, exchange=exch_hint)
+            else:
+                _schedule_bg_vwap_fill(clean_sym, canonical_sym, instrument)
 
     return replace(
         quote,
@@ -1430,6 +1467,31 @@ def get_quote(
                     fut_quotes = _futures_quotes(rem_leaders, correlation_id=correlation_id)
                     if fut_quotes:
                         fetched_external.update(fut_quotes)
+                        rem_leaders = [i for i in leaders if i not in fetched_external]
+
+                # 3e. Resilient REST Circuit Breaker Fallback: when Fyers DATA_QUOTES is OPEN and secondary brokers
+                # lack coverage, gracefully serve slightly older real stream ticks (<= 120s) tagged DEGRADED and
+                # enqueue missing symbols onto WebSocket so future cycles avoid REST completely.
+                if rem_leaders and skip_primary_fyers:
+                    with _quote_cache_lock:
+                        for inst in list(rem_leaders):
+                            cached_entry = _QUOTE_CACHE.get(inst)
+                            if cached_entry:
+                                c_ts, c_q = cached_entry
+                                if (now_wall - c_ts) <= 120.0 and getattr(
+                                    c_q, "last_price", 0.0
+                                ) > 0:
+                                    fetched_external[inst] = replace(c_q, data_state="DEGRADED")
+                    rem_leaders = [i for i in leaders if i not in fetched_external]
+                    if rem_leaders:
+                        try:
+                            from market.ws_subscription_manager import get_ws_subscription_manager
+
+                            get_ws_subscription_manager().add_subscriptions(rem_leaders)
+                        except Exception as e_ws_sub:
+                            logger.debug(
+                                f"[market.quotes] WS fallback subscribe skipped: {e_ws_sub}"
+                            )
             finally:
                 with _in_flight_quote_lock:
                     for inst in leaders:

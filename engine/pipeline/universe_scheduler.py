@@ -18,6 +18,7 @@ _EARLY_MOVER_CACHE_LOCK = threading.Lock()
 _EARLY_MOVER_CACHE: dict[tuple[str, int, int, int], tuple[float, list[str]]] = {}
 
 from config.discovery_policy import allows_context_symbol, get_discovery_policy
+from engine.alert_identity import canonical_alert_symbol
 
 logger = logging.getLogger("engine.pipeline.universe_scheduler")
 
@@ -48,7 +49,7 @@ def _extract_signed_15m_impulse_pct(
     )
     if abs(q_imp) > 0 or not ohlcv_map:
         return q_imp
-    clean = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
+    clean = canonical_alert_symbol(symbol).upper()
     df = None
     for k in (f"{clean}:5m", clean, symbol):
         cand = ohlcv_map.get(k)
@@ -75,7 +76,7 @@ def score_symbol_velocity(
     ohlcv_map: Optional[dict[str, Any]] = None,
 ) -> float:
     """Rank equity/F&O symbol priority symmetrically from day change, signed 15m impulse & TOD RVOL."""
-    clean = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
+    clean = canonical_alert_symbol(symbol).upper()
     q = quotes_map.get(f"NSE:{clean}") or quotes_map.get(f"BSE:{clean}") or quotes_map.get(symbol)
     if not q:
         return 0.0
@@ -154,7 +155,7 @@ def _filter_policy_equities(equities: Sequence[str]) -> list[str]:
     policy = get_discovery_policy()
     filtered: list[str] = []
     for sym in equities:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").strip()
+        clean = canonical_alert_symbol(sym).upper()
         if not clean:
             continue
         if policy.fno_only and not allows_context_symbol(sym if ":" in sym else f"NSE:{clean}"):
@@ -231,7 +232,7 @@ def identify_early_fno_movers(
     active_movers: list[tuple[float, str]] = []
     quiet_pool: list[tuple[float, str]] = []
     for sym in filtered:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip()
+        clean = canonical_alert_symbol(sym).upper()
         q = quotes_map.get(f"NSE:{clean}") or quotes_map.get(f"BSE:{clean}") or quotes_map.get(sym)
         score = score_symbol_velocity(
             sym, quotes_map, ohlcv_map=ohlcv_map
@@ -284,9 +285,7 @@ def identify_coiling_fno_candidates(
         if coil_bonus:
             return sorted(
                 filtered,
-                key=lambda s: coil_bonus.get(
-                    s.upper().replace("NSE:", "").replace("-EQ", "").strip(), 0.0
-                ),
+                key=lambda s: coil_bonus.get(canonical_alert_symbol(s).upper(), 0.0),
                 reverse=True,
             )[: max(1, int(top_n))]
         return filtered[: max(1, int(top_n))]
@@ -294,7 +293,7 @@ def identify_coiling_fno_candidates(
     tight_coils: list[tuple[float, str]] = []
     fallback_pool: list[tuple[float, str]] = []
     for sym in filtered:
-        clean = sym.upper().replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip()
+        clean = canonical_alert_symbol(sym).upper()
         q = quotes_map.get(f"NSE:{clean}") or quotes_map.get(f"BSE:{clean}") or quotes_map.get(sym)
         if not q:
             continue
@@ -345,9 +344,7 @@ def prioritize_equities_by_velocity(
         filtered,
         key=lambda s: (
             score_symbol_velocity(s, quotes_map, ohlcv_map=ohlcv_map)
-            + screener_bonus.get(
-                s.upper().replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip(), 0.0
-            )
+            + screener_bonus.get(canonical_alert_symbol(s).upper(), 0.0)
         ),
         reverse=True,
     )

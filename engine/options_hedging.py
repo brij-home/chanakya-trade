@@ -990,6 +990,9 @@ def build_defined_risk_hedge_plan(
     except Exception as e_suppressed:
         logger.debug(f"[engine.options_hedging] Non-fatal exception suppressed: {e_suppressed}")
 
+    is_low_delta_spread = strat_type == "DEBIT_SPREAD" and abs(net_spread_delta) < 0.15
+    is_poor_rr = is_poor_rr or is_low_delta_spread
+
     strat_title = strat_name.replace("_", " ").title()
     desc = f"Buy {format_strike(strike)} {opt_type} & Sell {format_strike(sell_strike)} {opt_type} (Defined Risk / Capped Loss)"
     buy_desc = f"BUY {clean_sym} {format_strike(strike)} {opt_type} @ ₹{opt_ltp:,.1f}"
@@ -1085,22 +1088,33 @@ def build_defined_risk_hedge_plan(
 
     # Preferred Vehicle & Asymmetry Routing
     debit_rr_warning = ""
-    if vix_strategy.mandate_spread:
-        pref_veh = "SPREAD_ONLY"
-    elif not is_idx and is_poor_rr:
+    if is_poor_rr and strat_type == "DEBIT_SPREAD":
         debit_rr_warning = (
-            f"⚠️ DEBIT SPREAD R:R DEGRADED (1:{rr_spread:.1f}, Net Debit {int(debit_ratio * 100)}% of width). "
-            f"Auto-promoted 1x2 Ratio Spread for Zero-Downside / Net Credit entry."
+            f"⚠️ ILL-CONDITIONED DEBIT SPREAD (1:{rr_spread:.1f} R:R, Net Delta {net_spread_delta:+.2f}, "
+            f"Debit {int(debit_ratio * 100)}% of width): Narrow wing kills intraday convexity. "
+            f"Widen short strike or trade 50% size Naked Option with strict SL."
         )
-        if ratio_plan and (
-            ratio_plan.get("downside_loss", 999) == 0
-            or "Credit" in str(ratio_plan.get("entry_cost_desc", ""))
+    if vix_strategy.mandate_spread and not (strat_type == "DEBIT_SPREAD" and is_poor_rr):
+        pref_veh = "SPREAD_ONLY"
+    elif is_poor_rr:
+        if not is_idx:
+            debit_rr_warning = (
+                f"⚠️ DEBIT SPREAD R:R DEGRADED (1:{rr_spread:.1f}, Net Debit {int(debit_ratio * 100)}% of width). "
+                f"Auto-promoted 1x2 Ratio Spread for Zero-Downside / Net Credit entry."
+            )
+        if (
+            (not is_idx)
+            and ratio_plan
+            and (
+                ratio_plan.get("downside_loss", 999) == 0
+                or "Credit" in str(ratio_plan.get("entry_cost_desc", ""))
+            )
         ):
             pref_veh = "RATIO_SPREAD_1X2"
         elif is_midday_chop:
             pref_veh = "HEDGED_SPREAD"
         else:
-            pref_veh = "HEDGED_SPREAD"
+            pref_veh = "NAKED_OPTION_OR_SPREAD" if is_idx else "HEDGED_SPREAD"
     elif not is_idx and stock_sector_warning:
         if ratio_plan and (
             ratio_plan.get("downside_loss", 999) == 0
@@ -1191,7 +1205,11 @@ def build_defined_risk_hedge_plan(
         "booking_target_70": booking_target_70,
         "spread_stop_loss": stop_loss_val,
         "booking_rule": booking_rule,
-        "margin_benefit_note": "SEBI Hedged Margin: ~70% margin reduction when executing both legs simultaneously.",
+        "margin_benefit_note": (
+            "SEBI Hedged Margin: ~70% SPAN margin reduction vs naked short when executing both legs together."
+            if strat_type == "CREDIT_SPREAD"
+            else "SEBI Hedged Margin (Defined-Risk Debit Spread): Capped max loss equal to Net Debit (short leg reduces cash outlay vs naked buy)."
+        ),
         "execution_guidance": exec_guidance,
         "counter_trend_warning": counter_trend_warning,
         "is_counter_trend": is_counter_trend,

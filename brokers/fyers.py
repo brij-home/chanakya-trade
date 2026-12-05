@@ -1016,16 +1016,26 @@ def _extract_fy_id_from_token(token: str) -> Optional[str]:
 
 
 def _extract_retry_after_seconds(headers: Any) -> Optional[float]:
-    """Parse Fyers X-Retry-After-Ms or Retry-After HTTP headers into seconds."""
+    """Parse Fyers X-Retry-After-Ms or Retry-After from HTTP headers or SDK error dicts."""
     if not headers:
         return None
     try:
-        ms_raw = headers.get("X-Retry-After-Ms") or headers.get("x-retry-after-ms")
+        ms_raw = (
+            headers.get("X-Retry-After-Ms")
+            or headers.get("x-retry-after-ms")
+            or headers.get("retry_after_ms")
+            or headers.get("retryAfterMs")
+        )
         if ms_raw is not None and str(ms_raw).strip():
             ms_val = float(ms_raw)
             if ms_val > 0:
                 return max(0.5, ms_val / 1000.0)
-        sec_raw = headers.get("Retry-After") or headers.get("retry-after")
+        sec_raw = (
+            headers.get("Retry-After")
+            or headers.get("retry-after")
+            or headers.get("retry_after_sec")
+            or headers.get("retryAfter")
+        )
         if sec_raw is not None and str(sec_raw).strip():
             sec_val = float(sec_raw)
             if sec_val > 0:
@@ -1035,18 +1045,57 @@ def _extract_retry_after_seconds(headers: Any) -> Optional[float]:
     return None
 
 
+def _begin_fyers_inflight(category: FyersCallCategory) -> bool:
+    """Acquire bounded concurrent HTTP socket slot if supported by active rate gate."""
+    begin_fn = getattr(_fyers_rate_limiter, "begin_inflight", None)
+    if callable(begin_fn):
+        try:
+            return bool(begin_fn(category=category, timeout=1.5))
+        except Exception:
+            return False
+    return False
+
+
+def _end_fyers_inflight(
+    category: FyersCallCategory,
+    start_perf: float,
+    *,
+    acquired_inflight: bool,
+    success: bool = True,
+) -> None:
+    """Release concurrent slot and feed RTT latency telemetry into FyersRateGate."""
+    rtt_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+    if acquired_inflight:
+        end_fn = getattr(_fyers_rate_limiter, "end_inflight", None)
+        if callable(end_fn):
+            try:
+                end_fn(category=category, rtt_ms=rtt_ms, success=success)
+                return
+            except Exception as exc:
+                logger.debug(f"[brokers.fyers] end_inflight suppressed: {exc}")
+    comp_fn = getattr(_fyers_rate_limiter, "record_completion", None)
+    if callable(comp_fn):
+        try:
+            comp_fn(category=category, rtt_ms=rtt_ms, success=success)
+        except Exception as exc:
+            logger.debug(f"[brokers.fyers] record_completion suppressed: {exc}")
+
+
 def _record_fyers_failure_if_applicable(
     data: Any = None,
     err_msg: str = "",
     default_status_code: int = 0,
     plane: Optional[CircuitPlane] = None,
     retry_after_sec: Optional[float] = None,
+    micro_burst: Optional[bool] = None,
 ) -> bool:
     """Record auth, rate-limit (-429/429/-360), or SDK transport failures onto the scoped Fyers circuit breaker."""
     raw_msg = err_msg or (
         str(data.get("message", "Unknown error")) if isinstance(data, dict) else str(data)
     )
     code = data.get("code", default_status_code) if isinstance(data, dict) else default_status_code
+    if retry_after_sec is None and isinstance(data, dict):
+        retry_after_sec = _extract_retry_after_seconds(data)
 
     if _is_fyers_auth_error(data):
         get_fyers_circuit_breaker().record_failure(
@@ -1056,14 +1105,31 @@ def _record_fyers_failure_if_applicable(
 
     if _is_fyers_rate_limit_error(data, raw_msg):
         rate_code = code if code in (-429, -360, 429) else 429
+        msg_lower = raw_msg.lower()
+        eff_is_429 = bool(
+            rate_code in (-429, 429)
+            or "429" in raw_msg
+            or "req/min" in msg_lower
+            or "per-minute" in msg_lower
+        )
+        if micro_burst is None:
+            eff_micro_burst = bool(
+                rate_code == -360
+                and not eff_is_429
+                and plane
+                in (CircuitPlane.SCREENERS, CircuitPlane.DATA_CHAIN, CircuitPlane.DATA_QUOTES)
+            )
+        else:
+            eff_micro_burst = bool(micro_burst)
         # FyersCircuitBreaker.record_failure() performs the single authoritative
         # strike + cooldown notification to UnifiedFyersRateGate (no double strike count).
         get_fyers_circuit_breaker().record_failure(
             status_code=rate_code,
             error_message=raw_msg,
-            is_429=(rate_code in (-429, 429) or "429" in raw_msg),
+            is_429=eff_is_429,
             retry_after_sec=retry_after_sec,
             plane=plane,
+            micro_burst=eff_micro_burst,
         )
         return True
 
@@ -2362,7 +2428,18 @@ class FyersAPI(BrokerAPI):
                         continue
                 else:
                     rate_gate_acquired = False
-                data = _dispatch_quotes_chunk(fyers, chunk)
+                _q_inflight = _begin_fyers_inflight(category)
+                _q_t0 = time.perf_counter()
+                data = None
+                try:
+                    data = _dispatch_quotes_chunk(fyers, chunk)
+                finally:
+                    _end_fyers_inflight(
+                        category,
+                        _q_t0,
+                        acquired_inflight=_q_inflight,
+                        success=isinstance(data, dict) and data.get("s") == "ok",
+                    )
                 if _is_fyers_auth_error(data):
                     failed_ts = self._token_ts
                     logger.warning(
@@ -2702,6 +2779,9 @@ class FyersAPI(BrokerAPI):
         self,
         underlying: str,
         expiry: Optional[str] = None,
+        *,
+        strikecount: int = 20,
+        rate_gate_acquired: bool = False,
     ) -> list[OptionsContract]:
         """Fyers options chain with live Greeks, ΔOI, and institutional PCR via SDK."""
         fyers = self._get_fyers()
@@ -2719,7 +2799,12 @@ class FyersAPI(BrokerAPI):
             ):
                 fyers_sym = f"NSE:{fyers_sym.split(':')[-1]}-EQ"
 
-            params: dict[str, Any] = {"symbol": fyers_sym, "strikecount": 20, "greeks": "1"}
+            eff_strikecount = max(2, min(int(strikecount or 20), 50))
+            params: dict[str, Any] = {
+                "symbol": fyers_sym,
+                "strikecount": eff_strikecount,
+                "greeks": "1",
+            }
 
             # If specific expiry requested, map YYYY-MM-DD to Fyers expiry timestamp
             if expiry:
@@ -2730,13 +2815,25 @@ class FyersAPI(BrokerAPI):
                     if exp_ts:
                         params["timestamp"] = str(exp_ts)
 
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
-                _log_rate_gate_denied(
-                    f"DEPTH_CHAIN optionchain ({underlying})",
-                    default_level=logging.INFO,
+            if not rate_gate_acquired:
+                if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
+                    _log_rate_gate_denied(
+                        f"DEPTH_CHAIN optionchain ({underlying})",
+                        default_level=logging.INFO,
+                    )
+                    return []
+            _oc_inflight = _begin_fyers_inflight(FyersCallCategory.DEPTH_CHAIN)
+            _oc_t0 = time.perf_counter()
+            data = None
+            try:
+                data = fyers.optionchain(params)
+            finally:
+                _end_fyers_inflight(
+                    FyersCallCategory.DEPTH_CHAIN,
+                    _oc_t0,
+                    acquired_inflight=_oc_inflight,
+                    success=isinstance(data, dict) and data.get("s") == "ok",
                 )
-                return []
-            data = fyers.optionchain(params)
             if _is_fyers_auth_error(data):
                 failed_ts = self._token_ts
                 logger.warning(
@@ -2906,7 +3003,15 @@ class FyersAPI(BrokerAPI):
                     exchange=(
                         "MCX"
                         if (contract_sym.startswith("MCX:") or fyers_sym.startswith("MCX:"))
-                        else "NFO"
+                        else (
+                            "BFO"
+                            if (
+                                contract_sym.startswith("BSE:")
+                                or fyers_sym.startswith("BSE:")
+                                or str(underlying or "").upper() in ("SENSEX", "BANKEX", "SENSEX50")
+                            )
+                            else "NFO"
+                        )
                     ),
                 )
                 chain.append(contract_obj)
@@ -4302,7 +4407,18 @@ class FyersAPI(BrokerAPI):
                 "cont_flag": cont_flag,
             }
             try:
-                data = fyers.history(payload)
+                _h_inflight = _begin_fyers_inflight(FyersCallCategory.HISTORICAL)
+                _h_t0 = time.perf_counter()
+                data = None
+                try:
+                    data = fyers.history(payload)
+                finally:
+                    _end_fyers_inflight(
+                        FyersCallCategory.HISTORICAL,
+                        _h_t0,
+                        acquired_inflight=_h_inflight,
+                        success=isinstance(data, dict) and data.get("s") == "ok",
+                    )
                 if _is_fyers_auth_error(data):
                     failed_ts = self._token_ts
                     logger.warning(
@@ -4878,7 +4994,19 @@ class FyersAPI(BrokerAPI):
     def _invoke_screener_call(self, sdk_call: Any, *, is_mock_sdk: bool = False) -> Any:
         """Pace Fyers /screeners/* calls; retry once ONLY on transient -360 micro-burst (never on -429/429)."""
         _pace_screener_call(is_mock_sdk=is_mock_sdk)
-        res = sdk_call()
+        _s_inflight = False if is_mock_sdk else _begin_fyers_inflight(FyersCallCategory.SCREENER)
+        _s_t0 = time.perf_counter()
+        res = None
+        try:
+            res = sdk_call()
+        finally:
+            if not is_mock_sdk:
+                _end_fyers_inflight(
+                    FyersCallCategory.SCREENER,
+                    _s_t0,
+                    acquired_inflight=_s_inflight,
+                    success=isinstance(res, dict) and res.get("s", "ok") == "ok",
+                )
         if is_mock_sdk or not isinstance(res, dict) or res.get("s", "ok") == "ok":
             return res
         code = res.get("code")
@@ -4896,7 +5024,19 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.SCREENER):
             return res
         _pace_screener_call(is_mock_sdk=False)
-        return sdk_call()
+        _s2_inflight = _begin_fyers_inflight(FyersCallCategory.SCREENER)
+        _s2_t0 = time.perf_counter()
+        res2 = None
+        try:
+            res2 = sdk_call()
+            return res2
+        finally:
+            _end_fyers_inflight(
+                FyersCallCategory.SCREENER,
+                _s2_t0,
+                acquired_inflight=_s2_inflight,
+                success=isinstance(res2, dict) and res2.get("s", "ok") == "ok",
+            )
 
     def get_screener_technical(
         self,
@@ -5702,7 +5842,14 @@ class FyersAPI(BrokerAPI):
 
             exec_price = p["price"]
             if exec_price <= 0:
-                exec_price = self.get_ltp(sym) or 100.0
+                exec_price = float(self.get_ltp(sym) or 0.0)
+            if exec_price <= 0:
+                return {
+                    "status": "error",
+                    "message": f"Price unavailable for margin/charge preflight of {sym}",
+                    "preflight_verdict": "UNAVAILABLE",
+                    "is_sufficient": False,
+                }
 
             costs = calculate_transaction_charges(
                 price=Decimal(str(round(exec_price, 2))),

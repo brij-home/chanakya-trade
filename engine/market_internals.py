@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -114,7 +115,8 @@ class IndexInternalsReport:
         return asdict(self)
 
 
-_INTERNALS_CACHE: dict[str, tuple[float, IndexInternalsReport]] = {}
+_INTERNALS_CACHE: OrderedDict[str, tuple[float, IndexInternalsReport]] = OrderedDict()
+_MAX_INTERNALS_CACHE = 32
 _INTERNALS_LOCK = threading.Lock()
 _CACHE_TTL_SECS = 15.0
 
@@ -362,11 +364,24 @@ def compute_index_internals(index: str = "NIFTY", *, ws_only: bool = False) -> I
 
     with _INTERNALS_LOCK:
         _INTERNALS_CACHE[target_idx] = (now, report)
+        _INTERNALS_CACHE.move_to_end(target_idx)
+        while len(_INTERNALS_CACHE) > _MAX_INTERNALS_CACHE:
+            _INTERNALS_CACHE.popitem(last=False)
 
     return report
 
 
-def clear_index_internals_cache() -> None:
+def clear_index_internals_cache() -> int:
     """Clears the in-memory internals cache (for testing or session reset)."""
     with _INTERNALS_LOCK:
+        cnt = len(_INTERNALS_CACHE)
         _INTERNALS_CACHE.clear()
+        return cnt
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(clear_index_internals_cache)
+except Exception as _mg_err:
+    logger.debug(f"[MarketInternals] memory_guard trim hook unavailable: {_mg_err}")

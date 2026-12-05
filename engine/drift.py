@@ -38,6 +38,43 @@ console = Console()
 from config.constants import IST
 
 
+def _drift_calibration_path():
+    from config.paths import app_data_path
+
+    return app_data_path("calibration", "drift_calibration.json")
+
+
+def get_persisted_min_rr_override() -> float:
+    """Return persisted drift min R:R override (with env override fallback)."""
+    import json
+    import os
+
+    env_val = float(os.environ.get("CHANAKYA_MIN_RR_OVERRIDE", "0") or 0.0)
+    persisted_val = 0.0
+    try:
+        p = _drift_calibration_path()
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                persisted_val = float(data.get("min_rr_override") or 0.0)
+    except Exception as exc:
+        logger.debug("Drift calibration read failed: %s", exc)
+    return max(env_val, persisted_val)
+
+
+def _persist_drift_calibration(min_rr_override: float, delta: float, trend: str) -> None:
+    from engine.storage.atomic_json import atomic_write_json
+
+    p = _drift_calibration_path()
+    payload = {
+        "min_rr_override": round(float(min_rr_override), 2),
+        "win_rate_delta": round(float(delta), 2),
+        "win_rate_trend": str(trend),
+        "updated_at": datetime.now(IST).isoformat(),
+    }
+    atomic_write_json(p, payload, indent=2)
+
+
 @dataclass
 class DriftReport:
     """Model drift analysis results."""
@@ -95,15 +132,15 @@ class DriftReport:
         if self.win_rate_trend not in ("DECLINING",) or self.trades_with_outcome < 5:
             return correction_event  # No-op for STABLE / IMPROVING
 
-        # 1. Raise AlertScrutiny minimum R:R threshold during declining phase
+        # 1. Raise AlertScrutiny minimum R:R threshold during declining phase (persisted + env)
         try:
-            # Patch the module-level singleton if instantiated, else flag via env
             import os
 
-            current_rr = float(os.environ.get("CHANAKYA_MIN_RR_OVERRIDE", "1.3"))
+            current_rr = max(1.3, get_persisted_min_rr_override())
             adjusted_rr = 1.6 if self.win_rate_delta < -15 else 1.45
             if adjusted_rr > current_rr:
                 os.environ["CHANAKYA_MIN_RR_OVERRIDE"] = str(adjusted_rr)
+                _persist_drift_calibration(adjusted_rr, self.win_rate_delta, self.win_rate_trend)
                 correction_event["actions_taken"].append(
                     f"AlertScrutiny min_rr_ratio raised: {current_rr:.2f} → {adjusted_rr:.2f} (win rate declining {self.win_rate_delta:+.0f}%)"
                 )
@@ -116,10 +153,10 @@ class DriftReport:
         except Exception as e:
             logger.debug("Drift correction: rr_ratio adjustment failed: %s", e)
 
-        # 2. Trigger mover autopsy → SNR → recalibrate_from_snr pipeline
+        # 2. Trigger mover autopsy → SNR → singleton pattern_learning_engine.recalibrate_from_snr
         try:
             from engine.mover_autopsy import run_daily_autopsy
-            from engine.learning_engine import PatternLearningEngine
+            from engine.learning_engine import pattern_learning_engine
 
             autopsy = run_daily_autopsy()
             if autopsy and hasattr(autopsy, "gainers") and hasattr(autopsy, "control_cohort"):
@@ -156,9 +193,8 @@ class DriftReport:
                             snr_table[fk] = round(spread / noise, 3)
 
                     if snr_table:
-                        learning_engine = PatternLearningEngine()
-                        if hasattr(learning_engine, "recalibrate_from_snr"):
-                            learning_engine.recalibrate_from_snr(snr_table)
+                        if hasattr(pattern_learning_engine, "recalibrate_from_snr"):
+                            pattern_learning_engine.recalibrate_from_snr(snr_table)
                             correction_event["actions_taken"].append(
                                 f"PatternLearningEngine recalibrated from SNR table ({len(snr_table)} factors): "
                                 + ", ".join(

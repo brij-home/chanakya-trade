@@ -220,6 +220,7 @@ const AutoAlertCard = memo(function AutoAlertCard({
   archiving,
   historyAttempts = [],
   densityMode = 'compact',
+  embedded = false,
 }) {
   // Subscribe to live prices for this card's symbol & contract individually.
   const cleanSym = alert.symbol?.replace(/^(NSE|BSE|MCX|NFO):/, '').trim().toUpperCase()
@@ -315,7 +316,7 @@ const AutoAlertCard = memo(function AutoAlertCard({
 
   return (
     <article
-      className="rounded-2xl p-3 sm:p-3.5 space-y-2.5 transition-all duration-150 hover:border-gold/40 shadow-sm"
+      className={embedded ? 'rounded-xl p-2 sm:p-2.5 space-y-1.5 transition-all duration-150 shadow-sm' : 'rounded-2xl p-3 sm:p-3.5 space-y-2.5 transition-all duration-150 hover:border-gold/40 shadow-sm'}
       style={{
         background: (isInvalidated || isSLHit) ? 'rgba(255, 79, 123, 0.04)' : isTimeStop ? 'rgba(245, 158, 11, 0.04)' : 'var(--color-panel)',
         border: (isInvalidated || isSLHit) ? '1px solid rgba(255, 79, 123, 0.45)' : isTimeStop ? '1px solid rgba(245, 158, 11, 0.4)' : `1px solid ${style.border}`,
@@ -326,8 +327,8 @@ const AutoAlertCard = memo(function AutoAlertCard({
           : '0 0 16px rgba(245, 166, 35, 0.08)',
       }}
     >
-      {/* ── CARD HEADER ─────────────────────────────────────────────────── */}
-      {/* Power Header: 3-column Bloomberg-style — Symbol | Thesis | Actions */}
+      {/* ── CARD HEADER (Hidden when embedded under AlertCompactRow to avoid 2x duplication) ── */}
+      {!embedded ? (
       <div className="flex items-center gap-2 min-w-0">
 
         {/* Col A: Stage icon + Symbol + Contract chip */}
@@ -642,6 +643,50 @@ const AutoAlertCard = memo(function AutoAlertCard({
           </button>
         </div>
       </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] pb-1 border-b border-border/20">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            <span className="font-bold text-text truncate" title={alert.headline}>
+              {alert.headline}
+            </span>
+            {alert.metrics?.scrutiny && (
+              <span className="font-mono font-bold px-1 py-px rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap">
+                {alert.metrics.scrutiny.status === 'APPROVED' ? '🛡️ AI ' : '⚡ QNT '}
+                {alert.metrics.scrutiny.score}
+              </span>
+            )}
+            {(executionLevels?.spot_no_chase_boundary || executionLevels?.no_chase_boundary || alert.no_chase_boundary) && (
+              <span className="font-mono font-bold px-1 py-px rounded bg-rose-500/10 text-rose-300 border border-rose-500/30 whitespace-nowrap">
+                🛑 {executionLevels?.spot_no_chase_boundary ? `Spot NoChase ₹${Number(executionLevels.spot_no_chase_boundary).toLocaleString('en-IN', { maximumFractionDigits: 1 })}` : `NoChase ₹${Number(executionLevels?.no_chase_boundary || alert.no_chase_boundary).toLocaleString('en-IN', { maximumFractionDigits: 1 })}`}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 flex-shrink-0">
+            <button onClick={() => onAnalyze(alert.symbol)} className="btn btn-xs btn-ghost text-[10px] px-1.5 hover:bg-surface border border-border/40" title={`Deep analyze ${alert.symbol}`}>📊</button>
+            {(alert.metrics?.predatory_pipeline || alert.metrics?.expected_value_r !== undefined) && (
+              <button
+                onClick={() => setShowPredatoryDrawer((v) => !v)}
+                className={`btn btn-xs text-[10px] font-bold px-2 border transition-all ${showPredatoryDrawer ? 'bg-gold/25 text-gold border-gold/50' : 'bg-gold/10 hover:bg-gold/20 text-gold/90 border-gold/30'}`}
+              >
+                🏛️ Council {showPredatoryDrawer ? '▲' : '▼'}
+              </button>
+            )}
+            <button
+              onClick={() => setShowDomLadder((v) => !v)}
+              className={`btn btn-xs text-[10px] font-bold px-2 border transition-all ${showDomLadder ? 'bg-cyan-500/25 text-cyan-300 border-cyan-500/50' : 'bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300/90 border-cyan-500/30'}`}
+            >
+              📊 DOM {showDomLadder ? '▲' : '▼'}
+            </button>
+            <button
+              onClick={() => setShowDetails((v) => !v)}
+              className={`btn btn-xs text-[10px] font-mono px-1.5 border transition-all ${showDetails ? 'bg-gold/20 text-gold border-gold/40' : 'btn-ghost text-muted hover:text-text border-border/40'}`}
+              title="Toggle full plan & metrics"
+            >
+              {showDetails ? 'Plan ▲' : 'Plan ▼'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ── Thesis Summary Bar (single slim line below header) ─────────── */}
       {(alert.trailing_rationale || alert.summary) && (
@@ -967,6 +1012,9 @@ const AutoAlertCard = memo(function AutoAlertCard({
         marketStatus={alert.market_status || alert.actionable_plan?.market_status?.status || 'SESSION_CLOSED'}
         expiryInfo={expiryInfo}
         densityMode={densityMode}
+        defaultPlaybookExpanded={!embedded}
+        hideHeaderBadges={embedded}
+        spotPrice={spotNum}
       />
 
       {/* ── L2/L3 Order Book DOM Ladder ── */}
@@ -1243,7 +1291,8 @@ const AutoAlertCard = memo(function AutoAlertCard({
         </div>
       )}
 
-      {/* Footer Timestamp Strip */}
+      {/* Footer Timestamp Strip (hidden when embedded under CompactRow since row already displays timestamp) */}
+      {!embedded && (
       <div className="flex items-center justify-between text-[11px] font-mono text-muted/70 pt-1.5 border-t border-border/20 flex-wrap gap-1.5">
         <div className="flex items-center gap-2 flex-wrap">
           <span>🕒 Triggered: {alert.timestamp || alert.created_at ? (formatAlertTriggerTime(alert.timestamp || alert.created_at)?.full || alert.timestamp || alert.created_at) : 'Live'}</span>
@@ -1258,6 +1307,7 @@ const AutoAlertCard = memo(function AutoAlertCard({
           ID: {alert.alert_id?.slice(-8) || alert.symbol}
         </span>
       </div>
+      )}
     </article>
   )
 }, (prev, next) => {
@@ -1265,6 +1315,7 @@ const AutoAlertCard = memo(function AutoAlertCard({
   if (prev.archiving !== next.archiving) return false
   if (prev.historyAttempts?.length !== next.historyAttempts?.length) return false
   if (prev.densityMode !== next.densityMode) return false
+  if (prev.embedded !== next.embedded) return false
   return true
 })
 
@@ -3304,7 +3355,8 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
                       onDismiss={handleDismissAlert}
                       archiving={archiving}
                       historyAttempts={history}
-                      densityMode="expanded"
+                      densityMode="compact"
+                      embedded={true}
                     />
                   </div>
                 )}

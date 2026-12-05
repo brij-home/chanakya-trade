@@ -263,7 +263,6 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
     # 7. Database Integrity Checks (PRAGMA quick_check with 300s TTL cache)
     try:
         import sqlite3
-        from pathlib import Path
         from config.paths import app_data_path
 
         global _last_db_integrity_check
@@ -277,6 +276,12 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
         ):
             corrupt_dbs = list(_last_db_integrity_check[1])
         else:
+            try:
+                from engine.eod_store import _get_db_path as _get_eod_db_path
+
+                eod_db_path = _get_eod_db_path()
+            except Exception:
+                eod_db_path = app_data_path("eod_bars.db")
             dbs_to_check = [
                 app_data_path("users.db"),
                 app_data_path("orders.db"),
@@ -286,7 +291,9 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
                 app_data_path("analysis_search.db"),
                 app_data_path("chanakya_ledger.db"),
                 app_data_path("risk_limits.db"),
-                Path("data/eod_bars.db"),
+                app_data_path("instrument_master.db"),
+                app_data_path("iv_history.db"),
+                eod_db_path,
             ]
             for db_p in dbs_to_check:
                 if db_p.exists():
@@ -350,7 +357,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
                 import json
 
                 data = json.loads(p.read_text(encoding="utf-8"))
-                tok = str(data.get("token", "")).strip()
+                tok = str(data.get("token") or data.get("access_token") or "").strip()
                 return bool(tok and tok != "dummy_token" and not tok.startswith("dummy"))
             except Exception:
                 return False

@@ -127,7 +127,12 @@ def get_regime_weights(vix: Optional[float] = None) -> dict[str, float]:
                 logger.debug(f"[SignalEnsemble] Regime shift event publish skipped: {e_reg}")
         _last_vix_regime = regime_name
 
-    return weights
+    try:
+        from engine.detector_tournament import compute_contextual_strategy_weights
+
+        return compute_contextual_strategy_weights(weights)
+    except Exception:
+        return weights
 
 
 _SIGNAL_LABELS = {1: "BULLISH", -1: "BEARISH", 0: "NEUTRAL"}

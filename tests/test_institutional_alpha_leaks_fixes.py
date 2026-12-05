@@ -185,8 +185,9 @@ def test_thematic_sympathy_requires_high_rvol_and_rrg_when_enabled():
 
 
 def test_preopen_stock_catalyst_detector_bullish():
-    """Verify that pre-market gap in a stock matching its bullish RRG sector generates PREOPEN_STOCK_CATALYST."""
-    alert = detect_preopen_stock_catalyst(
+    """Verify pre-market gap in a stock matching bullish RRG fires safely with or without live option chain."""
+    # 1. Explicit offline / unavailable option chain: honest watch-only spot catalyst, zero fake premium
+    offline_alert = detect_preopen_stock_catalyst(
         symbol="APOLLOHOSP",
         preopen_price=7150.0,
         prev_close=7000.0,  # +2.14% gap
@@ -194,17 +195,54 @@ def test_preopen_stock_catalyst_detector_bullish():
         sector_name="PHARMA",
         rrg_quadrant="LEADING",
         min_gap_pct=1.0,
+        chain=[],
     )
 
-    assert alert is not None
-    assert alert.alert_type == "PREOPEN_STOCK_CATALYST"
-    assert alert.stage == "EARLY_WARNING"
-    assert alert.direction == "BULLISH"
-    assert alert.option_type == "CE"
-    assert alert.metrics["gap_pct"] == 2.14
-    assert alert.actionable_plan["sector"] == "PHARMA"
-    assert alert.actionable_plan["execution_ready"] is True
-    assert "PRE-OPEN CATALYST" in alert.headline
+    assert offline_alert is not None
+    assert offline_alert.alert_type == "PREOPEN_STOCK_CATALYST"
+    assert offline_alert.stage == "EARLY_WARNING"
+    assert offline_alert.direction == "BULLISH"
+    assert offline_alert.option_type == "CE"
+    assert offline_alert.option_premium is None
+    assert offline_alert.metrics["gap_pct"] == 2.14
+    assert offline_alert.actionable_plan["sector"] == "PHARMA"
+    assert offline_alert.actionable_plan["execution_ready"] is False
+    assert offline_alert.actionable_plan["option_chain_status"] == "UNAVAILABLE"
+    assert "PRE-OPEN CATALYST" in offline_alert.headline
+
+    # 2. Live option chain supplied: real listed option contract & execution_ready=True
+    from datetime import date, timedelta
+    from brokers.base import OptionsContract
+
+    fut_exp = (date.today() + timedelta(days=10)).isoformat()
+    mock_chain = [
+        OptionsContract(
+            symbol="NFO:APOLLOHOSP26DEC7200CE",
+            underlying="APOLLOHOSP",
+            strike=7200.0,
+            option_type="CE",
+            expiry=fut_exp,
+            last_price=180.0,
+            oi=45000,
+            oi_change=5000,
+            volume=12000,
+            iv=22.0,
+        )
+    ]
+    live_alert = detect_preopen_stock_catalyst(
+        symbol="APOLLOHOSP",
+        preopen_price=7150.0,
+        prev_close=7000.0,
+        direction_bias="BULLISH",
+        sector_name="PHARMA",
+        rrg_quadrant="LEADING",
+        min_gap_pct=1.0,
+        chain=mock_chain,
+    )
+    assert live_alert is not None
+    assert live_alert.option_premium == 180.0
+    assert live_alert.actionable_plan["execution_ready"] is True
+    assert live_alert.actionable_plan["option_chain_status"] == "AVAILABLE"
 
 
 def test_preopen_stock_catalyst_detector_bearish():

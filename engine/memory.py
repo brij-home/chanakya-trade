@@ -696,9 +696,10 @@ class TradeMemory:
 
     def _save(self) -> None:
         try:
-            MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            from engine.storage.atomic_json import atomic_write_json
+
             data = [asdict(r) for r in self._records]
-            MEMORY_FILE.write_text(json.dumps(data, indent=2, default=str))
+            atomic_write_json(MEMORY_FILE, data, indent=2, default=str)
         except Exception as e_suppressed:
             logger.debug(f"[engine.memory] Non-fatal exception suppressed: {e_suppressed}")
         # Auto-index into FTS5 search DB so `search` command stays fresh (#90)

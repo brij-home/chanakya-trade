@@ -130,11 +130,13 @@ class CompounderScanner:
             logger.debug(f"[CompounderScanner] Failed to load cache: {e}")
 
     def _save_cache(self) -> None:
-        """Persists current compounder roster to disk."""
+        """Persists current compounder roster atomically to disk."""
+        from engine.storage.atomic_json import atomic_write_json
+
         try:
             with self._lock:
                 data = self._roster.to_dict()
-            self._cache_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            atomic_write_json(self._cache_file, data, indent=2, fsync=False)
         except Exception as e:
             logger.debug(f"[CompounderScanner] Failed to save cache: {e}")
 

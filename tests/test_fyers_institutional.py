@@ -33,7 +33,12 @@ def test_multi_segment_symbol_resolution():
 
     # MCX Commodities
     assert _to_fyers_symbol("MCX:CRUDEOIL").startswith("MCX:CRUDEOIL")
-    assert _to_fyers_symbol("GOLD") in ("MCX:GOLD26OCTFUT", "MCX:GOLD26DECFUT")
+    assert _to_fyers_symbol("GOLD") in (
+        "MCX:GOLD26OCTFUT",
+        "MCX:GOLD26DECFUT",
+        "MCX:GOLD27FEBFUT",
+        "MCX:GOLD27APRFUT",
+    )
     assert _to_fyers_symbol("SILVER") in ("MCX:SILVER26DECFUT", "MCX:SILVER27MARFUT")
     assert _to_fyers_symbol("NATURALGAS").startswith("MCX:NATURALGAS")
 
@@ -53,7 +58,12 @@ def test_multi_segment_symbol_resolution():
 
 def test_ws_symbol_delegation():
     """Verify WebSocket symbol mapping uses institutional converter."""
-    assert _to_ws_symbol("GOLD") in ("MCX:GOLD26OCTFUT", "MCX:GOLD26DECFUT")
+    assert _to_ws_symbol("GOLD") in (
+        "MCX:GOLD26OCTFUT",
+        "MCX:GOLD26DECFUT",
+        "MCX:GOLD27FEBFUT",
+        "MCX:GOLD27APRFUT",
+    )
     assert _to_ws_symbol("USDINR").startswith("NSE:USDINR")
     assert _to_ws_symbol("NSE:NIFTY 50") == "NSE:NIFTY50-INDEX"
     assert _to_ws_symbol("RELIANCE") == "NSE:RELIANCE-EQ"
@@ -320,6 +330,8 @@ def test_fyers_order_stream_subscription():
     ):
         manager.start(access_token="test_token", app_id="APP-100")
         assert manager._access_token == "APP-100:test_token"
+        if manager._thread is not None:
+            manager._thread.join(timeout=2.0)
 
         # Trigger on_connect callback
         manager._handle_connect()

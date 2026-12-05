@@ -45,7 +45,7 @@ from engine.dynamic_risk import resolve_price_tier
 
 logger = logging.getLogger("chanakya.asymmetric_radar")
 
-from config.constants import IST
+from config.constants import FNO_INDEX_ROOTS, IST, is_bullish_direction
 
 
 def _extract_price(obj: Any, *attr_names: str) -> float:
@@ -199,7 +199,9 @@ def resolve_recommended_option_contract(
         _parse_expiry_date,
     )
 
-    clean_sym = symbol.upper().replace("NSE:", "").replace("NFO:", "").strip()
+    from engine.alert_identity import canonical_alert_symbol
+
+    clean_sym = canonical_alert_symbol(symbol).upper()
     # Resolve feed-variant names (e.g. "NIFTY 50" → "NIFTY") via the canonical alias map
     try:
         from engine.position_sizer import _SYMBOL_ALIASES
@@ -207,9 +209,9 @@ def resolve_recommended_option_contract(
         clean_sym = _SYMBOL_ALIASES.get(clean_sym, clean_sym)
     except Exception as e_suppressed:
         logger.debug(f"[engine.asymmetric_radar] Non-fatal exception suppressed: {e_suppressed}")
-    opt_type = "CE" if direction.upper() in ("BULLISH", "BUY", "LONG") else "PE"
+    opt_type = "CE" if is_bullish_direction(direction) else "PE"
     lot_sz = get_lot_size(clean_sym)
-    is_index = clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+    is_index = clean_sym in FNO_INDEX_ROOTS
 
     now_dt = ref_dt or datetime.now(IST)
     now_d = now_dt.date()
@@ -695,7 +697,9 @@ class AsymmetricOpportunityRadar:
         Detects pocket pivot volume signature inside constructive bases before 52W high breakout.
         Volume > max down-volume day of prior 10 sessions while holding near 10-EMA / 50-SMA.
         """
-        clean_sym = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
+        from engine.alert_identity import canonical_alert_symbol
+
+        clean_sym = canonical_alert_symbol(symbol).upper()
 
         # Fetch Quote & OHLCV if not provided
         if quote is None:
@@ -924,7 +928,9 @@ class AsymmetricOpportunityRadar:
         Detects derivatives short squeeze asymmetry when MWPL >= 88% (pre-ban squeeze)
         or MWPL drops < 80% (ban exit institutional momentum).
         """
-        clean_sym = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
+        from engine.alert_identity import canonical_alert_symbol
+
+        clean_sym = canonical_alert_symbol(symbol).upper()
         seg = classify_symbol_segment(clean_sym)
         if seg != "FNO":
             return None
@@ -1122,11 +1128,13 @@ class AsymmetricOpportunityRadar:
         Detects deep value mean-reversion in Tier-1 institutional franchises
         testing their 200-day EMA with oversold RSI (<= 35) and clean forensics.
         """
-        clean_sym = symbol.upper().replace("NSE:", "").replace("BSE:", "").strip()
+        from engine.alert_identity import canonical_alert_symbol
+
+        clean_sym = canonical_alert_symbol(symbol).upper()
 
         # Positional 200-EMA mean-reversion is strictly an individual equity franchise model,
         # never applicable to macro index benchmarks where wide daily SLs distort intraday channels.
-        if clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+        if clean_sym in FNO_INDEX_ROOTS:
             return None
 
         if quote is None:
@@ -1753,9 +1761,9 @@ class AsymmetricOpportunityRadar:
           3. Micro stop-loss anchored immediately above the sweep wick high (+0.20x ATR).
           4. Targets opposing dealing range equilibrium (50%) and demand pool (1:4 to 1:7 R:R).
         """
-        clean_sym = (
-            symbol.upper().replace("NSE:", "").replace("BSE:", "").replace("NFO:", "").strip()
-        )
+        from engine.alert_identity import canonical_alert_symbol
+
+        clean_sym = canonical_alert_symbol(symbol).upper()
 
         if quote is None:
             from market.quotes import get_quote
@@ -1941,7 +1949,9 @@ class AsymmetricOpportunityRadar:
         Detects range-bound high-probability volatility pinning and generates
         an institutional defined-risk Iron Condor setup.
         """
-        clean_sym = symbol.upper().replace("NSE:", "").replace("NFO:", "").strip()
+        from engine.alert_identity import canonical_alert_symbol
+
+        clean_sym = canonical_alert_symbol(symbol).upper()
         seg = classify_symbol_segment(clean_sym)
         if seg not in ("INDEX", "FNO"):
             return None
@@ -2103,9 +2113,9 @@ class AsymmetricOpportunityRadar:
         where Volatility Compression, Structural Liquidity Headroom, Order Book Thrust, and
         Sector Relative Strength align simultaneously to produce multi-R explosive expansion.
         """
-        clean_sym = (
-            symbol.upper().replace("NSE:", "").replace("BSE:", "").replace("MCX:", "").strip()
-        )
+        from engine.alert_identity import canonical_alert_symbol
+
+        clean_sym = canonical_alert_symbol(symbol).upper()
 
         # 1. Fetch / Resolve Quote
         if quote is None:

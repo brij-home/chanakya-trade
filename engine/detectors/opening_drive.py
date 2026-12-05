@@ -28,7 +28,7 @@ from typing import Any, Optional
 
 import pandas as pd
 
-from config.constants import IST
+from config.constants import FNO_INDEX_ROOTS, IST
 from engine.alert_identity import generate_alert_id, canonical_alert_symbol
 from engine.alert_model import AutoAlert
 
@@ -84,7 +84,7 @@ def detect_opening_drive(
     else:
         now_dt = now_dt.astimezone(IST)
     clean_sym = canonical_alert_symbol(symbol)
-    is_index = clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+    is_index = clean_sym in FNO_INDEX_ROOTS
     is_heavyweight = clean_sym in (
         "RELIANCE",
         "HDFCBANK",

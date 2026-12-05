@@ -101,26 +101,19 @@ class PaperBroker(BrokerAPI):
                 return data
             except (json.JSONDecodeError, KeyError) as e_suppressed:
                 logger.debug(f"[engine.paper] Non-fatal exception suppressed: {e_suppressed}")
+        from engine.storage.atomic_json import atomic_write_json
+
         state = deepcopy(DEFAULT_STATE)
         state["cash"] = capital
-        target_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        atomic_write_json(target_path, state, indent=2)
         return state
 
     def _save(self) -> None:
+        from engine.storage.atomic_json import atomic_write_json
+
         with _PAPER_LOCK:
             target_path = get_paper_file()
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self._state, indent=2, default=str)
-        import os
-        import time
-
-        temp_path = target_path.with_name(f"{target_path.name}.tmp.{os.getpid()}_{time.time_ns()}")
-        try:
-            temp_path.write_text(payload, encoding="utf-8")
-            os.replace(temp_path, target_path)
-        finally:
-            if temp_path.exists():
-                temp_path.unlink(missing_ok=True)
+        atomic_write_json(target_path, self._state, indent=2, default=str)
 
     def reset(self, capital: float | None = None) -> None:
         """Wipe portfolio and start fresh with given capital."""

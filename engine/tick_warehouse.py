@@ -59,7 +59,26 @@ from config.constants import IST
 
 logger = logging.getLogger("engine.tick_warehouse")
 
-DEFAULT_WAREHOUSE_DIR = Path("data/warehouse")
+_REPO_LEGACY_WAREHOUSE_DIR = Path(__file__).resolve().parent.parent / "data" / "warehouse"
+
+
+def _default_tick_warehouse_dir() -> Path:
+    """Resolve canonical TickWarehouse directory independent of process CWD."""
+    env_dir = os.environ.get("CHANAKYA_TICK_WAREHOUSE_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    if _REPO_LEGACY_WAREHOUSE_DIR.exists():
+        return _REPO_LEGACY_WAREHOUSE_DIR
+    from config.paths import app_data_path
+
+    p = app_data_path("tick_warehouse")
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+DEFAULT_WAREHOUSE_DIR = _default_tick_warehouse_dir()
 
 # Segment count per symbol/date that triggers opportunistic compaction.
 _SEGMENT_COMPACT_THRESHOLD = 8
@@ -173,7 +192,7 @@ class TickWarehouse:
             test_dir = Path(os.environ.get("TRADING_PLATFORM_DATA", ".pytest_trading_platform"))
             self.base_dir = test_dir / "tick_warehouse"
         else:
-            self.base_dir = Path(DEFAULT_WAREHOUSE_DIR)
+            self.base_dir = _default_tick_warehouse_dir()
         self.auto_flush_threshold = max(10, auto_flush_threshold)
         self.retention_days = max(1, retention_days)
 
@@ -266,13 +285,15 @@ class TickWarehouse:
         finally:
             os.close(fd)
 
-    def _write_table_atomic(self, table: pa.Table, target: Path) -> None:
+    def _write_table_atomic(
+        self, table: pa.Table, target: Path, *, compression: str = "SNAPPY"
+    ) -> None:
         """Write a table durably: temp file -> fsync -> atomic rename."""
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
         try:
             with open(temp, "wb") as fh:
-                pq.write_table(table, fh, compression="SNAPPY")
+                pq.write_table(table, fh, compression=compression)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(temp, target)
@@ -633,7 +654,7 @@ class TickWarehouse:
             total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=2)
             return total
 
-    def compact_all_partitions(self) -> int:
+    def compact_all_partitions(self, rollup_closed: bool = False) -> int:
         """Compact pending segments across every non-expired date partition on disk."""
         total = 0
         stats = self.get_storage_stats()
@@ -644,7 +665,206 @@ class TickWarehouse:
                 total += self.compact_all_symbols(date_str=d_part)
         if not partitions:
             total += self.compact_all_symbols()
+        self.cleanup_sidecar_bloat()
+        if rollup_closed:
+            self.rollup_closed_partitions()
         return total
+
+    def rollup_closed_partitions(self, min_age_days: int = 1) -> dict[str, int]:
+        """Roll up closed historical per-contract tick directories into ZSTD category bundles.
+
+        Reduces thousands of per-option-strike directories per past day into ~10-12
+        sorted Parquet bundles under `date=YYYYMMDD/bundles/<CATEGORY>.parquet`,
+        verified readable before removing the source `parts/<SYM>` directories.
+        """
+        from engine.storage.parquet_query import bundle_key_for_symbol, resolve_generation_files
+
+        summary = {"dates_rolled": 0, "symbols_rolled": 0, "bundles_written": 0}
+        if not self.base_dir.exists():
+            return summary
+
+        cutoff_dt = (datetime.now(IST).date() - timedelta(days=max(1, int(min_age_days)))).strftime(
+            "%Y%m%d"
+        )
+        schema_names = set(TICK_SCHEMA.names)
+
+        with self._compact_lock:
+            for date_dir in sorted(self.base_dir.iterdir()):
+                if not (date_dir.is_dir() and date_dir.name.startswith("date=")):
+                    continue
+                d_str = date_dir.name.replace("date=", "").strip()
+                if not (d_str and len(d_str) == 8 and d_str.isdigit() and d_str <= cutoff_dt):
+                    continue
+                parts_root = date_dir / "parts"
+                if not parts_root.exists():
+                    continue
+
+                # Group source symbol directories by category bundle key
+                by_bundle: dict[str, list[Path]] = {}
+                for sym_dir in sorted(parts_root.iterdir()):
+                    if sym_dir.is_dir():
+                        by_bundle.setdefault(bundle_key_for_symbol(sym_dir.name), []).append(
+                            sym_dir
+                        )
+
+                if not by_bundle:
+                    continue
+
+                date_had_rollup = False
+                bundles_dir = date_dir / "bundles"
+                for b_key, sym_dirs in by_bundle.items():
+                    bundle_path = bundles_dir / f"{b_key}.parquet"
+                    tables: list[pa.Table] = []
+                    rolled_dirs: list[Path] = []
+
+                    if bundle_path.exists():
+                        existing_tbl = self._read_parquet_with_retry(bundle_path)
+                        if existing_tbl is None:
+                            logger.warning(
+                                "[engine.tick_warehouse] Skipping rollup for %s/%s: existing bundle unreadable",
+                                date_dir.name,
+                                b_key,
+                            )
+                            continue
+                        tables.append(existing_tbl)
+
+                    for sdir in sym_dirs:
+                        src_files = resolve_generation_files(sdir)
+                        sym_tables: list[pa.Table] = []
+                        sym_ok = True
+                        for sf in src_files:
+                            tbl = self._read_parquet_with_retry(sf)
+                            if tbl is None:
+                                sym_ok = False
+                                break
+                            extra = [c for c in tbl.column_names if c not in schema_names]
+                            if extra:
+                                tbl = tbl.drop(extra)
+                            sym_tables.append(tbl.cast(TICK_SCHEMA))
+                        if not sym_ok:
+                            continue
+                        tables.extend(sym_tables)
+                        rolled_dirs.append(sdir)
+
+                    if not rolled_dirs:
+                        continue
+
+                    if tables:
+                        combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+                        df = combined.to_pandas()
+                        if not df.empty:
+                            df = (
+                                df.drop_duplicates()
+                                .sort_values(["symbol", "timestamp"])
+                                .reset_index(drop=True)
+                            )
+                        clean_tbl = pa.Table.from_pandas(
+                            df, schema=TICK_SCHEMA, preserve_index=False
+                        )
+                        self._write_table_atomic(clean_tbl, bundle_path, compression="ZSTD")
+                        # Verify committed bundle is readable before unlinking source folders
+                        if self._read_parquet_with_retry(bundle_path) is None:
+                            logger.warning(
+                                "[engine.tick_warehouse] Rollup verification failed for %s; keeping parts",
+                                bundle_path,
+                            )
+                            continue
+                        summary["bundles_written"] += 1
+
+                    for rdir in rolled_dirs:
+                        shutil.rmtree(rdir, ignore_errors=True)
+                        summary["symbols_rolled"] += 1
+                    date_had_rollup = True
+
+                # Remove parts/ directory cleanly once empty
+                try:
+                    if parts_root.exists() and not any(parts_root.iterdir()):
+                        parts_root.rmdir()
+                except OSError as exc_rmdir:
+                    logger.debug(
+                        "[engine.tick_warehouse] Empty parts dir cleanup note for %s: %s",
+                        date_dir.name,
+                        exc_rmdir,
+                    )
+
+                if date_had_rollup:
+                    summary["dates_rolled"] += 1
+                    self._storage_stats_cache = None
+                    p_cache = getattr(self, "_partition_stats_cache", None)
+                    if isinstance(p_cache, dict):
+                        p_cache.pop(date_dir.name, None)
+
+        return summary
+
+    def cleanup_sidecar_bloat(self, stale_tmp_age_sec: float = 3600.0) -> dict[str, int]:
+        """Reap orphaned .tmp files, obsolete compaction manifests, and closed-date .lock sidecars."""
+        reaped = {"tmp_files": 0, "manifests": 0, "closed_locks": 0}
+        if not self.base_dir.exists():
+            return reaped
+
+        today_str = self._get_current_date_partition()
+        now_ts = time.time()
+
+        with self._compact_lock:
+            for date_dir in sorted(self.base_dir.iterdir()):
+                if not (date_dir.is_dir() and date_dir.name.startswith("date=")):
+                    continue
+                d_str = date_dir.name.replace("date=", "").strip()
+                is_closed_session = bool(
+                    d_str and len(d_str) == 8 and d_str.isdigit() and d_str < today_str
+                )
+
+                for bucket_name in ("parts", "option_chains"):
+                    bucket = date_dir / bucket_name
+                    if not bucket.exists():
+                        continue
+                    for sub_dir in bucket.iterdir():
+                        if not sub_dir.is_dir():
+                            continue
+                        # 1. Reap orphaned *.tmp files older than threshold
+                        for tmp_f in sub_dir.glob("*.tmp"):
+                            try:
+                                if (now_ts - tmp_f.stat().st_mtime) >= stale_tmp_age_sec:
+                                    tmp_f.unlink(missing_ok=True)
+                                    reaped["tmp_files"] += 1
+                            except OSError as exc_tmp:
+                                logger.debug(
+                                    f"[engine.tick_warehouse] Temp reap skipped for {tmp_f.name}: {exc_tmp}"
+                                )
+
+                        # 2. Prune bloated .manifest.json when none of its absorbed parts exist on disk
+                        existing_parts = {p.name for p in sub_dir.glob("part-*.parquet")}
+                        for mf in sub_dir.glob("merged-*.manifest.json"):
+                            try:
+                                raw = json.loads(mf.read_text(encoding="utf-8"))
+                                absorbed_list = (
+                                    raw.get("absorbed") if isinstance(raw, dict) else None
+                                )
+                                still_present = (
+                                    [str(x) for x in absorbed_list if str(x) in existing_parts]
+                                    if isinstance(absorbed_list, list)
+                                    else []
+                                )
+                                if not still_present:
+                                    mf.unlink(missing_ok=True)
+                                    reaped["manifests"] += 1
+                            except Exception as exc_mf:
+                                logger.debug(
+                                    f"[engine.tick_warehouse] Manifest check skipped for {mf.name}: {exc_mf}"
+                                )
+
+                        # 3. For strictly closed past dates with zero uncompacted parts, reap compact.lock
+                        if is_closed_session and not existing_parts:
+                            lock_f = sub_dir / "compact.lock"
+                            if lock_f.exists():
+                                try:
+                                    lock_f.unlink(missing_ok=True)
+                                    reaped["closed_locks"] += 1
+                                except OSError as exc_lk:
+                                    logger.debug(
+                                        f"[engine.tick_warehouse] Closed lock reap skipped for {lock_f.name}: {exc_lk}"
+                                    )
+        return reaped
 
     def compact_increments(
         self, symbol: Optional[str] = None, date_str: Optional[str] = None
@@ -760,17 +980,46 @@ class TickWarehouse:
                         logger.debug(
                             f"[engine.tick_warehouse] Manifest temp cleanup skipped: {exc_m_tmp}"
                         )
-            self._write_table_atomic(combined, out_path)
+            self._write_table_atomic(combined, out_path, compression="ZSTD")
 
             removed = 0
+            failed_names: set[str] = set()
             for part in absorbed:
                 try:
                     part.unlink(missing_ok=True)
                     removed += 1
                 except OSError as e_unlink:
+                    failed_names.add(part.name)
                     logger.warning(
                         f"[engine.tick_warehouse] Could not delete merged segment "
                         f"{part.name}: {e_unlink}"
+                    )
+
+            # Prune obsolete manifest entries once covered parts are deleted from disk:
+            # only still-existing covered segments need manifest tracking against double-counting.
+            existing_part_names = {p.name for p in parts_dir.glob("part-*.parquet")}
+            remaining_absorbed = sorted((set(all_absorbed) | failed_names) & existing_part_names)
+            if not remaining_absorbed:
+                try:
+                    m_out.unlink(missing_ok=True)
+                except OSError as exc_munlink:
+                    logger.debug(
+                        f"[engine.tick_warehouse] Manifest unlink skipped for {m_out.name}: {exc_munlink}"
+                    )
+            elif len(remaining_absorbed) < len(all_absorbed):
+                from engine.storage.atomic_json import atomic_write_json
+
+                try:
+                    atomic_write_json(
+                        m_out,
+                        {"merged_gen": new_gen, "absorbed": remaining_absorbed},
+                        indent=None,
+                        compact=True,
+                        fsync=False,
+                    )
+                except OSError as exc_mwrite:
+                    logger.debug(
+                        f"[engine.tick_warehouse] Manifest rewrite skipped for {m_out.name}: {exc_mwrite}"
                     )
             self._bump("compaction_runs")
             self._bump("segments_compacted", removed)
@@ -815,6 +1064,19 @@ class TickWarehouse:
                 pq_filters.append(("timestamp", "<=", end_time_ms))
 
         tables: list[pa.Table] = []
+
+        # Closed-session category bundle (checked after rollup merges parts/<SYM>)
+        from engine.storage.parquet_query import bundle_key_for_symbol, symbol_filter_candidates
+
+        bundle_path = (
+            self._get_partition_path(d_str) / "bundles" / f"{bundle_key_for_symbol(symbol)}.parquet"
+        )
+        if bundle_path.exists():
+            sym_cands = symbol_filter_candidates(symbol)
+            bundle_filters = [("symbol", "in", sym_cands)] + list(pq_filters or [])
+            b_table = self._read_parquet_with_retry(bundle_path, filters=bundle_filters)
+            if b_table is not None and b_table.num_rows > 0:
+                tables.append(b_table)
 
         # Legacy base (read-only, disjoint from segments).
         legacy = self._legacy_path(symbol, d_str)
@@ -899,6 +1161,28 @@ class TickWarehouse:
                 df = df.sort_values("timestamp").reset_index(drop=True)
             return df
         return combined
+
+    def query_ticks_range(
+        self,
+        symbol: str,
+        *,
+        dates: Optional[Sequence[str]] = None,
+        start_time_ms: Optional[int] = None,
+        end_time_ms: Optional[int] = None,
+        columns: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """Multi-date columnar Parquet scan delegating generation resolution & pushdown to parquet_query."""
+        from engine.storage.parquet_query import query_tick_partitions
+
+        self.flush(symbol)
+        return query_tick_partitions(
+            symbol,
+            dates=dates,
+            start_time_ms=start_time_ms,
+            end_time_ms=end_time_ms,
+            columns=columns,
+            base_dir=self.base_dir,
+        )
 
     def build_seconds_bars(
         self,

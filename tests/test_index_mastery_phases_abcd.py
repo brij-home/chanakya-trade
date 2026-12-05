@@ -410,6 +410,15 @@ def test_phase_c_positional_index_scanner_and_cas_dispersion(monkeypatch):
     assert alert_nifty.metrics["product"] == "NRML"
     assert alert_nifty.metrics["dte"] >= 5
     assert alert_nifty.metrics["cas_dispersion"]["is_cas_dispersion_window"] is True
+    assert alert_nifty.actionable_plan["entry_price"] > 0
+    if alert_nifty.metrics["hedged_spread"]["flow_type"] == "NET_DEBIT":
+        assert alert_nifty.actionable_plan["stop_loss"] < alert_nifty.actionable_plan["entry_price"]
+        if "target_1" in alert_nifty.actionable_plan:
+            assert (
+                alert_nifty.actionable_plan["target_1"] > alert_nifty.actionable_plan["entry_price"]
+            )
+    else:
+        assert alert_nifty.actionable_plan["target_1"] < alert_nifty.actionable_plan["entry_price"]
     # BS fallback must never claim LIVE
     assert alert_nifty.is_live is False
 

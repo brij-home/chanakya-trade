@@ -8,6 +8,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Optional
 
 from config.constants import IST_ZONE as IST
@@ -27,13 +28,27 @@ INDEX_WEEKLY_EXPIRY_WEEKDAY: dict[str, int] = {
 }
 
 # ── Interception Pipeline Stages ───────────────────────────────────────────
-STAGE_STALK = "STALK"  # Radar tracking & coiling base identified
-STAGE_PRIMED = "PRIMED"  # High-frequency surveillance (within ±0.35% of trigger)
-STAGE_EARLY_WARNING = "EARLY_WARNING"  # Backward-compatible early warning
-STAGE_IGNITED = "IGNITED"  # Trigger level crossed with micro-confirmation
-STAGE_INVALIDATED = "INVALIDATED"  # Stop-loss breached or setup structure broken
-STAGE_EXPIRED = "EXPIRED"  # Session or TTL expired
-STAGE_COMPLETED = "COMPLETED"  # Final profit targets or runner exited
+
+
+class AlertStage(StrEnum):
+    """Canonical AutoAlert lifecycle & interception pipeline stages."""
+
+    STALK = "STALK"  # Radar tracking & coiling base identified
+    PRIMED = "PRIMED"  # High-frequency surveillance (within ±0.35% of trigger)
+    EARLY_WARNING = "EARLY_WARNING"  # Backward-compatible early warning
+    IGNITED = "IGNITED"  # Trigger level crossed with micro-confirmation
+    INVALIDATED = "INVALIDATED"  # Stop-loss breached or setup structure broken
+    EXPIRED = "EXPIRED"  # Session or TTL expired
+    COMPLETED = "COMPLETED"  # Final profit targets or runner exited
+
+
+STAGE_STALK: str = AlertStage.STALK
+STAGE_PRIMED: str = AlertStage.PRIMED
+STAGE_EARLY_WARNING: str = AlertStage.EARLY_WARNING
+STAGE_IGNITED: str = AlertStage.IGNITED
+STAGE_INVALIDATED: str = AlertStage.INVALIDATED
+STAGE_EXPIRED: str = AlertStage.EXPIRED
+STAGE_COMPLETED: str = AlertStage.COMPLETED
 
 PULLBACK_ABSORPTION_ALERT_TYPES: frozenset[str] = frozenset(
     {
@@ -57,6 +72,7 @@ PULLBACK_ABSORPTION_ALERT_TYPES: frozenset[str] = frozenset(
         "TREND_PULLBACK_BOUNCE",
         "LIMIT_ON_PULLBACK",
         "LIMIT_ON_RETEST",
+        "MTF_OTE_STOCH_SCALP",
     }
 )
 
@@ -3321,12 +3337,10 @@ class AutoAlert:
         d["is_expired"] = self.is_expired
         d["has_triggered"] = self.has_triggered
 
-        plan_opt = (
-            (self.actionable_plan or {}).get("option_plan", {})
-            if isinstance(self.actionable_plan, dict)
-            else {}
-        )
         plan_dict = self.actionable_plan if isinstance(self.actionable_plan, dict) else {}
+        plan_opt = plan_dict.get("option_plan") or {}
+        if not isinstance(plan_opt, dict):
+            plan_opt = {}
         d["hedged_spread"] = (
             getattr(self, "hedged_spread", None)
             or plan_dict.get("hedged_spread")

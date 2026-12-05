@@ -299,6 +299,32 @@ class AntiFomoEntryAssessment:
     atr_14: float
     pullback_signal: Optional[PullbackSignal] = None
     action_directive: str = "ENTER_AT_PIVOT"
+    timeframe: str = "day"
+    no_chase_atr: float = 1.50
+    extension_atr: float = 0.0
+
+
+HORIZON_NO_CHASE_ATR: dict[str, float] = {
+    "5m": 0.45,
+    "5minute": 0.45,
+    "15m": 0.85,
+    "15minute": 0.85,
+    "intraday": 0.85,
+    "day": 1.50,
+    "1d": 1.50,
+    "swing": 1.50,
+}
+
+
+def resolve_no_chase_atr(
+    timeframe: str = "day",
+    no_chase_atr: Optional[float] = None,
+) -> float:
+    """Resolve canonical ATR extension ceiling unified with engine.level_state_machine."""
+    if no_chase_atr is not None and float(no_chase_atr) > 0:
+        return float(no_chase_atr)
+    key = str(timeframe or "day").lower().strip()
+    return HORIZON_NO_CHASE_ATR.get(key, 1.50)
 
 
 def evaluate_anti_fomo_entry(
@@ -308,16 +334,43 @@ def evaluate_anti_fomo_entry(
     pivot_price: float = 0.0,
     direction: str = "BULLISH",
     symbol: str = "",
+    timeframe: str = "day",
+    no_chase_atr: Optional[float] = None,
 ) -> AntiFomoEntryAssessment:
     """Evaluate price extension against structural anchors (Pivot, 20-EMA, 50-SMA, AVWAP).
 
-    Strictly prevents chasing extended price action by locking `no_chase_boundary`
-    to the structural anchor (+2.5% for longs, -2.5% for shorts) and anchoring
-    `pullback_limit_entry` to reachable support/resistance levels rather than `ltp`.
+    Strictly prevents chasing extended price action using horizon-appropriate ATR
+    ceilings (0.45 ATR on 5m, 0.85 ATR on 15m/intraday, 1.50 ATR / 2.5% on daily)
+    and routing extended entries cleanly to pullback limit anchors instead of LTP.
     """
+    tf_norm = str(timeframe or "day").lower().strip()
+    cap_atr = resolve_no_chase_atr(tf_norm, no_chase_atr=no_chase_atr)
     ltp_val = float(ltp or 0.0)
     is_bearish = str(direction).upper() == "BEARISH"
     if df is None or df.empty or ltp_val <= 0:
+        anchor = float(pivot_price or ltp_val)
+        nc = round(anchor * (0.975 if is_bearish else 1.025), 2) if anchor > 0 else 0.0
+        return AntiFomoEntryAssessment(
+            extension_status="AT_PIVOT",
+            is_extended=False,
+            recommended_entry=round(ltp_val, 2),
+            pullback_limit_entry=round(anchor, 2),
+            no_chase_boundary=nc,
+            structural_anchor=round(anchor, 2),
+            ema20=0.0,
+            sma50=0.0,
+            sma200=0.0,
+            avwap_anchor=0.0,
+            dist_pivot_pct=0.0,
+            dist_ema20_atr=0.0,
+            dist_sma50_pct=0.0,
+            atr_14=0.0,
+            pullback_signal=None,
+            action_directive="WAIT_FOR_DATA",
+            timeframe=tf_norm,
+            no_chase_atr=cap_atr,
+            extension_atr=0.0,
+        )
         anchor = float(pivot_price or ltp_val)
         nc = round(anchor * (0.975 if is_bearish else 1.025), 2) if anchor > 0 else 0.0
         return AntiFomoEntryAssessment(
@@ -440,20 +493,48 @@ def evaluate_anti_fomo_entry(
         except Exception:
             pullback_sig = None
 
-    pivot_extended = pivot_val > 0 and dist_pivot_pct > 2.5
-    ema_extended = ema20_val > 0 and atr_val > 0 and dist_ema20_atr > 2.0
-    sma_extended = sma50_val > 0 and dist_sma50_pct > 18.0
+    is_intraday_horizon = tf_norm in ("5m", "5minute", "15m", "15minute", "intraday")
+    extension_atr = (
+        ((structural_anchor - ltp_val) / atr_val)
+        if is_bearish and atr_val > 0 and structural_anchor > 0
+        else (
+            ((ltp_val - structural_anchor) / atr_val)
+            if atr_val > 0 and structural_anchor > 0
+            else 0.0
+        )
+    )
+
+    if is_intraday_horizon:
+        pivot_extended = pivot_val > 0 and atr_val > 0 and extension_atr > cap_atr
+        ema_extended = ema20_val > 0 and atr_val > 0 and dist_ema20_atr > max(cap_atr * 1.6, 1.0)
+        sma_extended = False
+    else:
+        pivot_extended = pivot_val > 0 and (
+            dist_pivot_pct > 2.5 or (atr_val > 0 and extension_atr > cap_atr)
+        )
+        ema_extended = (
+            ema20_val > 0
+            and atr_val > 0
+            and dist_ema20_atr > (float(no_chase_atr) if no_chase_atr is not None else 2.0)
+        )
+        sma_extended = sma50_val > 0 and dist_sma50_pct > 18.0
     is_extended = bool(pivot_extended or ema_extended or sma_extended)
 
     if is_bearish:
-        no_chase_boundary = round(structural_anchor * 0.975, 2)
+        if is_intraday_horizon and atr_val > 0 and structural_anchor > 0:
+            no_chase_boundary = round(max(0.05, structural_anchor - cap_atr * atr_val), 2)
+        else:
+            no_chase_boundary = round(structural_anchor * 0.975, 2)
         res_candidates = [v for v in (structural_anchor, ema20_val, avwap_val) if v > ltp_val]
         if pullback_limit := (min(res_candidates) if res_candidates else 0.0):
             pullback_limit_entry = round(min(pullback_limit, ltp_val * 1.15), 2)
         else:
             pullback_limit_entry = round(max(structural_anchor, ltp_val * 1.015), 2)
     else:
-        no_chase_boundary = round(structural_anchor * 1.025, 2)
+        if is_intraday_horizon and atr_val > 0 and structural_anchor > 0:
+            no_chase_boundary = round(structural_anchor + cap_atr * atr_val, 2)
+        else:
+            no_chase_boundary = round(structural_anchor * 1.025, 2)
         sup_candidates = [v for v in (structural_anchor, ema20_val, avwap_val) if 0 < v < ltp_val]
         if pullback_sig is not None and 0 < pullback_sig.anchor_level < ltp_val:
             sup_candidates.append(float(pullback_sig.anchor_level))
@@ -506,6 +587,9 @@ def evaluate_anti_fomo_entry(
         atr_14=round(atr_val, 2),
         pullback_signal=pullback_sig,
         action_directive=action_directive,
+        timeframe=tf_norm,
+        no_chase_atr=cap_atr,
+        extension_atr=round(extension_atr, 3),
     )
 
 

@@ -260,7 +260,26 @@ def is_valid_ws_symbol(symbol: str) -> bool:
         if not _VALID_OPTION_RE.match(clean_name):
             return False
 
-    # 2. Reject unnormalized NSE/BSE equities that have hyphens without valid segment suffix
+    # 2. Reject index names disguised with equity segment suffixes (e.g. NSE:NIFTY-EQ)
+    _idx_base_names = {
+        "NIFTY",
+        "NIFTY50",
+        "NIFTY 50",
+        "BANKNIFTY",
+        "NIFTYBANK",
+        "FINNIFTY",
+        "MIDCPNIFTY",
+        "SENSEX",
+        "BANKEX",
+        "INDIAVIX",
+        "INDIA VIX",
+    }
+    if "-" in clean_name:
+        base_part, suffix_part = clean_name.rsplit("-", 1)
+        if suffix_part in ("EQ", "BE", "SM", "BZ") and base_part.strip() in _idx_base_names:
+            return False
+
+    # 3. Reject unnormalized NSE/BSE equities that have hyphens without valid segment suffix
     if "-EQ-INDEX" in clean_name or "-INDEX-INDEX" in clean_name or "-BE-INDEX" in clean_name:
         return False
     if (s.startswith("NSE:") or s.startswith("BSE:")) and "-" in clean_name:
@@ -881,7 +900,9 @@ class WsSubscriptionManager:
         }
 
     def _save_to_disk(self) -> None:
-        """Save active subscription list to disk."""
+        """Save active subscription list atomically to disk."""
+        from engine.storage.atomic_json import atomic_write_json
+
         path = _get_cache_path()
         try:
             with self._lock:
@@ -890,20 +911,7 @@ class WsSubscriptionManager:
                     "dynamic": list(self._dynamic_symbols.keys()),
                     "purposes": dict(self._purposes),
                 }
-            temp = path.with_name(f"{path.stem}_{os.getpid()}_{time.time_ns()}.tmp")
-            with open(temp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            try:
-                temp.replace(path)
-            except Exception:
-                # Fallback for Windows file locks
-                if temp.exists():
-                    try:
-                        temp.unlink()
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[market.ws_subscription_manager] Non-fatal exception suppressed: {e_suppressed}"
-                        )
+            atomic_write_json(path, payload, indent=2, fsync=False)
         except Exception as exc:
             logger.warning(f"[WsSubManager] Failed saving disk subscriptions: {exc}", exc_info=True)
 

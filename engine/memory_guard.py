@@ -270,7 +270,9 @@ def trim_memory_if_needed(force: bool = False) -> dict:
 
         for cb in callbacks:
             try:
-                evicted_total += cb()
+                res = cb()
+                if isinstance(res, (int, float)):
+                    evicted_total += int(res)
             except Exception as e:
                 logger.warning(f"Error in memory trim callback: {e}")
 

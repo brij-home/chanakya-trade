@@ -67,10 +67,18 @@ def run_nightly_post_market_chain(
         logger.info("[NightlyChain] Skipped — weekend")
         return result
 
+    from market.rule_schedule import derivative_close
+
+    deriv_close_t = derivative_close(now_ist.date())
     market_open = now_ist.replace(hour=9, minute=10, second=0, microsecond=0)
-    market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+    market_close = now_ist.replace(
+        hour=deriv_close_t.hour,
+        minute=deriv_close_t.minute,
+        second=0,
+        microsecond=0,
+    )
     if market_open <= now_ist <= market_close and not force:
-        result["reason"] = "Market hours — run after 15:30 IST"
+        result["reason"] = f"Market hours — run after {deriv_close_t.strftime('%H:%M')} IST"
         logger.info("[NightlyChain] Skipped — market still open")
         return result
 

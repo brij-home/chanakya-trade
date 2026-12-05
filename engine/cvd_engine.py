@@ -50,6 +50,7 @@ class CVDMetrics:
     as_of: str
     unknown_volume: float = 0.0
     classified_fraction: Optional[float] = None
+    vpin: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -105,6 +106,8 @@ class SymbolCVDTracker:
 
         # Rolling history of (timestamp, price, delta, cum_delta)
         self._history: deque[tuple[float, float, float, float]] = deque(maxlen=window_size)
+        # Equal-volume bucketing buffer: (buy_vol, sell_vol)
+        self._tick_sides: deque[tuple[float, float]] = deque(maxlen=window_size)
 
     def record_tick(
         self,
@@ -125,7 +128,7 @@ class SymbolCVDTracker:
 
         with self._lock:
             last_sign = self._history[-1][2] if self._history else 0.0
-            _, _, delta, cls_method = classify_tick_aggressor(
+            buy_vol, sell_vol, delta, cls_method = classify_tick_aggressor(
                 price=price,
                 volume=volume,
                 best_bid=best_bid,
@@ -140,8 +143,49 @@ class SymbolCVDTracker:
                 self._unclassified_volume += float(volume)
             self._last_price = price
             self._history.append((ts, price, delta, self._cum_delta))
+            self._tick_sides.append((buy_vol, sell_vol))
 
             return delta
+
+    def compute_volume_clock_vpin(self, num_buckets: int = 20) -> Optional[float]:
+        """Compute true Easley-Lopez de Prado-O'Hara volume-bucketed VPIN in [0.0, 1.0]."""
+        if len(self._tick_sides) < 20:
+            return None
+        sides = list(self._tick_sides)
+        total_v = sum(b + s for b, s in sides)
+        if total_v <= 0:
+            return None
+        n_b = max(4, min(int(num_buckets), len(sides) // 2))
+        bucket_v = total_v / float(n_b)
+        if bucket_v <= 0:
+            return None
+
+        imbalances: list[float] = []
+        cur_b = 0.0
+        cur_s = 0.0
+        cur_tot = 0.0
+        for b_v, s_v in sides:
+            tot_t = b_v + s_v
+            if tot_t <= 0:
+                continue
+            b_frac = b_v / tot_t
+            s_frac = s_v / tot_t
+            rem = tot_t
+            while rem > 1e-9:
+                need = bucket_v - cur_tot
+                take = min(rem, need)
+                cur_b += take * b_frac
+                cur_s += take * s_frac
+                cur_tot += take
+                rem -= take
+                if cur_tot >= bucket_v - 1e-9:
+                    imbalances.append(abs(cur_b - cur_s) / bucket_v)
+                    cur_b = 0.0
+                    cur_s = 0.0
+                    cur_tot = 0.0
+        if not imbalances:
+            return None
+        return round(max(0.0, min(1.0, sum(imbalances) / len(imbalances))), 4)
 
     def get_metrics(self) -> CVDMetrics:
         """Computes current CVD metrics and detects institutional absorption/divergence."""
@@ -243,6 +287,7 @@ class SymbolCVDTracker:
                 as_of=now_iso,
                 unknown_volume=round(self._unclassified_volume, 2),
                 classified_fraction=classified_frac,
+                vpin=self.compute_volume_clock_vpin(),
             )
 
     def reset(self) -> None:

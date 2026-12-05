@@ -140,13 +140,15 @@ class HistoricalWarehouse:
         )
 
     # ── Durable IO ───────────────────────────────────────────────────────────
-    def _write_frame_atomic(self, df: pd.DataFrame, target: Path) -> None:
+    def _write_frame_atomic(
+        self, df: pd.DataFrame, target: Path, *, compression: str = "snappy"
+    ) -> None:
         """Write a dataframe durably: temp file -> fsync -> atomic rename."""
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
         try:
             with open(temp, "wb") as fh:
-                df.to_parquet(fh, compression="snappy")
+                df.to_parquet(fh, compression=compression)
                 fh.flush()
                 os.fsync(fh.fileno())
             for attempt in range(5):
@@ -402,7 +404,7 @@ class HistoricalWarehouse:
                 combined = combined.sort_index()
 
                 out_path = dataset_dir / f"merged-{new_gen:020d}.parquet"
-                self._write_frame_atomic(combined, out_path)
+                self._write_frame_atomic(combined, out_path, compression="zstd")
 
                 removed = 0
                 for segment in absorbed:
@@ -440,13 +442,22 @@ class HistoricalWarehouse:
                                 )
                 return removed
 
-    def compact_all(self) -> int:
-        """Compacts every dataset with pending segments. Returns segments absorbed."""
+    def compact_all(self, stale_tmp_age_sec: float = 3600.0) -> int:
+        """Compacts every dataset with pending segments and reaps stale .tmp files."""
         total = 0
+        now_ts = time.time()
         for symbol_dir in sorted(self.base_dir.glob("*/*")):
             if not symbol_dir.is_dir():
                 continue
             interval = symbol_dir.parent.name
+            for tmp_f in symbol_dir.glob("*.tmp"):
+                try:
+                    if (now_ts - tmp_f.stat().st_mtime) >= stale_tmp_age_sec:
+                        tmp_f.unlink(missing_ok=True)
+                except OSError as exc_tmp:
+                    logger.debug(
+                        f"[HistoricalWarehouse] Temp reap skipped for {tmp_f.name}: {exc_tmp}"
+                    )
             try:
                 if self._count_segments(symbol_dir.name, interval) >= 2:
                     total += self.compact(symbol_dir.name, interval, lock_timeout_s=0.5)

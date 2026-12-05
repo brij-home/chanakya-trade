@@ -106,11 +106,12 @@ def _inspect_microstructure(symbol: str) -> dict[str, Any]:
     if is_bse:
         # Fyers TBT supports NSE/NFO only; BSE/BFO uses 5-level Data Socket depth.
         try:
-            from market.order_book import analyze_symbol_order_book
+            from market.order_book import analyze_symbol_order_book, get_depth_book
 
             snap = analyze_symbol_order_book(clean)
             snap_dict = snap.to_dict() if hasattr(snap, "to_dict") else {}
             prov = str(snap_dict.get("provenance") or "UNAVAILABLE").upper()
+            ofi_meta = get_depth_book(clean).compute_ofi_metrics()
             return {
                 "exchange": "BFO",
                 "tbt_50_supported": False,
@@ -119,6 +120,12 @@ def _inspect_microstructure(symbol: str) -> dict[str, Any]:
                 "provenance": prov,
                 "obi": _safe_float(snap_dict.get("obi")),
                 "spread_bps": _safe_float(snap_dict.get("spread_bps")),
+                "ofi_normalized": ofi_meta.get("ofi_normalized")
+                if ofi_meta.get("sample_count")
+                else None,
+                "hawkes_imbalance": ofi_meta.get("hawkes_imbalance")
+                if ofi_meta.get("sample_count")
+                else None,
             }
         except Exception as exc:
             return {
@@ -131,8 +138,10 @@ def _inspect_microstructure(symbol: str) -> dict[str, Any]:
 
     try:
         from market.fyers_tbt_manager import fyers_tbt_manager
+        from market.order_book import get_depth_book
 
         d50 = fyers_tbt_manager.get_50_depth(clean, allow_rest_fallback=False)
+        ofi_meta = get_depth_book(clean).compute_ofi_metrics()
         if isinstance(d50, dict) and d50.get("status") not in (None, "UNAVAILABLE"):
             return {
                 "exchange": "NFO",
@@ -143,6 +152,12 @@ def _inspect_microstructure(symbol: str) -> dict[str, Any]:
                 "obi_50": _safe_float(d50.get("obi_50")),
                 "spread": _safe_float(d50.get("spread")),
                 "wall_signal": d50.get("wall_signal"),
+                "ofi_normalized": ofi_meta.get("ofi_normalized")
+                if ofi_meta.get("sample_count")
+                else None,
+                "hawkes_imbalance": ofi_meta.get("hawkes_imbalance")
+                if ofi_meta.get("sample_count")
+                else None,
             }
     except Exception as exc:
         logger.debug("[FnoEdge] TBT lookup failed for %s: %s", clean, exc)
@@ -355,18 +370,22 @@ def synthesize_fno_desk_edge(
             and micro_layer.get("status") != "UNAVAILABLE"
         ):
             scr_dir = screener_layer.get("direction", "NEUTRAL")
-            obi_val = (
-                micro_layer.get("obi_50")
-                if micro_layer.get("obi_50") is not None
-                else micro_layer.get("obi")
+            ofi_or_obi = (
+                micro_layer.get("ofi_normalized")
+                if micro_layer.get("ofi_normalized") is not None
+                else (
+                    micro_layer.get("obi_50")
+                    if micro_layer.get("obi_50") is not None
+                    else micro_layer.get("obi")
+                )
             )
-            if obi_val is not None:
-                if (scr_dir == "BULLISH" and obi_val > 0.1) or (
-                    scr_dir == "BEARISH" and obi_val < -0.1
+            if ofi_or_obi is not None:
+                if (scr_dir == "BULLISH" and ofi_or_obi > 0.1) or (
+                    scr_dir == "BEARISH" and ofi_or_obi < -0.1
                 ):
                     alignment = "SCREENER_AND_BOOK_ALIGNED"
-                elif (scr_dir == "BULLISH" and obi_val < -0.1) or (
-                    scr_dir == "BEARISH" and obi_val > 0.1
+                elif (scr_dir == "BULLISH" and ofi_or_obi < -0.1) or (
+                    scr_dir == "BEARISH" and ofi_or_obi > 0.1
                 ):
                     alignment = "SCREENER_VS_BOOK_DIVERGENT"
                 else:

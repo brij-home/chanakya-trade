@@ -24,7 +24,7 @@ import logging
 from datetime import datetime
 from typing import Any, Optional
 
-from config.constants import IST
+from config.constants import FNO_INDEX_ROOTS, IST
 from engine.alert_identity import canonical_alert_symbol, generate_alert_id
 from engine.alert_model import AutoAlert
 from market.instruments import format_strike
@@ -216,7 +216,7 @@ class AlertFactory:
         # ── Hard Invariant 1: Scale Contamination Guard ─────────────────────────
         # Option premiums in Indian markets rarely exceed ₹3,500 even for deep ITM index contracts.
         # Underlying spot for NIFTY/BANKNIFTY/SENSEX is always > ₹5,000.
-        is_index = clean_und in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+        is_index = clean_und in FNO_INDEX_ROOTS
         if is_index:
             if option_sl >= 1500.0 or option_premium >= 4500.0 or option_trigger >= 4500.0:
                 raise ScaleContaminationError(

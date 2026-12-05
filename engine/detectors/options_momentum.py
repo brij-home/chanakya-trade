@@ -56,6 +56,7 @@ def detect_options_momentum_breakouts(
     batch_quotes: Optional[dict[str, Any]] = None,
     now_dt: Optional[datetime] = None,
     chains_map: Optional[dict[str, Any]] = None,
+    ohlcv_map: Optional[dict[str, Any]] = None,
 ) -> list[AutoAlert]:
     """
     Scans liquid indices and Tier-1 F&O leaders for directional Options Momentum Breakouts.
@@ -111,16 +112,26 @@ def detect_options_momentum_breakouts(
     else:
         target_list = list(targets)
 
-    # Resolve benchmark NIFTY regime once for the scan cycle
+    # Resolve benchmark NIFTY regime once for the scan cycle (reuse CycleContext batch_quotes first)
     nifty_change = None
     nifty_below_vwap = None
     try:
-        nq = get_quote("NSE:NIFTY50-INDEX") or get_quote("NSE:NIFTY 50")
-        q_obj = (
-            nq.get("NSE:NIFTY50-INDEX") or nq.get("NSE:NIFTY 50") or nq.get("NIFTY 50")
-            if isinstance(nq, dict)
-            else nq
-        )
+        q_obj = None
+        if batch_quotes:
+            q_obj = (
+                batch_quotes.get("NSE:NIFTY 50")
+                or batch_quotes.get("NSE:NIFTY50-INDEX")
+                or batch_quotes.get("NSE:NIFTY")
+                or batch_quotes.get("NIFTY 50")
+                or batch_quotes.get("NIFTY")
+            )
+        if q_obj is None:
+            nq = get_quote("NSE:NIFTY50-INDEX") or get_quote("NSE:NIFTY 50")
+            q_obj = (
+                nq.get("NSE:NIFTY50-INDEX") or nq.get("NSE:NIFTY 50") or nq.get("NIFTY 50")
+                if isinstance(nq, dict)
+                else nq
+            )
         if q_obj:
             n_ltp = float(getattr(q_obj, "last_price", 0.0) or getattr(q_obj, "ltp", 0.0) or 0.0)
             n_vwap = float(getattr(q_obj, "vwap", 0.0) or 0.0)
@@ -365,7 +376,9 @@ def detect_options_momentum_breakouts(
         try:
             # ── Spot-First Pre-Filter Funnel (compute 5m/VWAP/RVOL BEFORE cold REST option-chain calls) ──
             df_5m = None
-            if not is_test_env:
+            if ohlcv_map:
+                df_5m = ohlcv_map.get(f"{clean_sym}:5m") or ohlcv_map.get(f"{clean_sym}:5minute")
+            if (df_5m is None or len(df_5m) < 6) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix
 
@@ -1007,7 +1020,12 @@ def detect_options_momentum_breakouts(
                 mtf_15m_trend = "NEUTRAL"
                 try:
                     df_15m = None
-                    if not is_test_env:
+                    df_15m = None
+                    if ohlcv_map:
+                        df_15m = ohlcv_map.get(f"{clean_sym}:15m") or ohlcv_map.get(
+                            f"{clean_sym}:15minute"
+                        )
+                    if (df_15m is None or len(df_15m) < 15) and not is_test_env:
                         try:
                             from engine.market_matrix import get_market_matrix
 

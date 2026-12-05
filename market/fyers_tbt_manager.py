@@ -247,6 +247,81 @@ def _tbt_symbol_priority(
     return 10
 
 
+def _extract_tbt_index_group(symbol: str) -> Optional[str]:
+    """Return index group name if *symbol* is an index option contract, else None."""
+    if not symbol:
+        return None
+    s = symbol.upper().strip()
+    if not s.endswith(("CE", "PE")):
+        return None
+    if "BANKNIFTY" in s:
+        return "BANKNIFTY"
+    if "MIDCPNIFTY" in s or "MIDCAP" in s:
+        return "MIDCPNIFTY"
+    if "FINNIFTY" in s:
+        return "FINNIFTY"
+    if "NIFTY" in s:
+        return "NIFTY"
+    if "SENSEX" in s:
+        return "SENSEX"
+    if "BANKEX" in s:
+        return "BANKEX"
+    return None
+
+
+def _select_multi_index_balanced_scouts(
+    sorted_items: list[tuple[str, float]],
+    max_count: int,
+    primary_focus: Optional[str] = None,
+) -> list[str]:
+    """
+    Select up to *max_count* scout symbols from priority-sorted *(symbol, ts)* pairs
+    while preventing one index underlying (e.g. 12 NIFTY options across two expiries)
+    from starving BANKNIFTY / MIDCPNIFTY ATM options.
+    """
+    if max_count <= 0 or not sorted_items:
+        return []
+    focus_norm = (
+        str(primary_focus)
+        .upper()
+        .replace("NSE:", "")
+        .replace("BSE:", "")
+        .replace("-EQ", "")
+        .strip()
+        if primary_focus
+        else None
+    )
+    selected: list[str] = []
+    selected_set: set[str] = set()
+    group_counts: dict[str, int] = {}
+
+    # Pass 1: Enforce per-index quota so multi-index ATM options share TBT slots fairly.
+    for sym, _ in sorted_items:
+        if len(selected) >= max_count:
+            break
+        if not sym or sym in selected_set:
+            continue
+        grp = _extract_tbt_index_group(sym)
+        if grp is not None:
+            quota = 6 if (focus_norm and grp == focus_norm) else 4
+            if group_counts.get(grp, 0) >= quota:
+                continue
+            group_counts[grp] = group_counts.get(grp, 0) + 1
+        selected.append(sym)
+        selected_set.add(sym)
+
+    # Pass 2: Backfill any spare slots strictly by priority order.
+    if len(selected) < max_count:
+        for sym, _ in sorted_items:
+            if len(selected) >= max_count:
+                break
+            if sym and sym not in selected_set:
+                selected.append(sym)
+                selected_set.add(sym)
+
+    return selected
+
+
 def resolve_tradable_tbt_symbol(symbol: str) -> str:
     """
     Ensure symbol has an order book before sending to Fyers TBT WebSocket.
@@ -362,16 +437,9 @@ def get_default_core_grid(
         if session != "EQUITY_NFO":
             return [], []
     if session == "AUTO":
-        from market.instruments import STANDARD_LOT_SIZES
+        from market.instruments import STANDARD_LOT_SIZES, canonical_symbol
 
-        clean_focus = (
-            (primary_focus or "")
-            .upper()
-            .replace("NSE:", "")
-            .replace("BSE:", "")
-            .replace("-EQ", "")
-            .strip()
-        )
+        clean_focus = canonical_symbol(primary_focus or "").upper().strip()
         if clean_focus and (
             clean_focus in ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY", "BANKEX")
             or clean_focus in STANDARD_LOT_SIZES
@@ -1264,6 +1332,7 @@ class FyersTbtManager:
             os.environ.get("FYERS_TBT_SILENCE_WATCHDOG_THRESHOLD", "60.0")
         )  # seconds
         self._reconnect_count: int = 0
+        self._consecutive_silence_reconnects: int = 0
 
         # Institutional Wall Durability & Spoof History Tracker
         self._wall_history: dict[str, dict[str, Any]] = {}
@@ -1503,15 +1572,24 @@ class FyersTbtManager:
                         ),
                         default=0.0,
                     )
+                    last_conn_ts = max(
+                        (
+                            float(getattr(w, "last_connected_at", 0.0) or 0.0)
+                            for w in self._workers
+                            if getattr(w, "connected", False)
+                        ),
+                        default=0.0,
+                    )
                     last_activity = max(
                         self._last_packet_time,
                         getattr(self, "_last_heartbeat_at", 0.0),
                         worker_last_pkt,
+                        last_conn_ts,
                     )
                     if is_active_market and len(self._subscribed) > 0 and last_activity > 0:
                         now_wd = time.time()
                         silence_duration = now_wd - last_activity
-                        per_worker_limit = max(60.0, float(self._silence_watchdog_threshold))
+                        per_worker_limit = max(120.0, float(self._silence_watchdog_threshold) * 3.0)
                         stale_workers = [
                             w
                             for w in self._workers
@@ -1531,31 +1609,86 @@ class FyersTbtManager:
                                 and silence_duration <= self._silence_watchdog_threshold
                             )
                             now_reset = time.time()
-                            if partial_freeze:
+                            last_429_ts = float(getattr(self, "_last_429_ts", 0.0) or 0.0)
+                            last_reconn_ts = float(
+                                getattr(self, "_last_force_reconnect_at", 0.0) or 0.0
+                            )
+                            reconn_cooldown = min(
+                                600.0,
+                                90.0
+                                * (
+                                    2
+                                    ** min(
+                                        int(getattr(self, "_consecutive_silence_reconnects", 0)), 3
+                                    )
+                                ),
+                            )
+                            if (now_reset - last_429_ts) < 90.0:
+                                logger.debug(
+                                    f"[TbtManager] SILENCE WATCHDOG deferred during 429 cooldown ({now_reset - last_429_ts:.1f}s < 90s)"
+                                )
+                            elif partial_freeze:
                                 logger.warning(
                                     f"[TbtManager] SILENCE WATCHDOG: Recycling {len(stale_workers)}/{len(connected_workers)} "
                                     f"stalled TBT worker(s) ({[w.worker_id for w in stale_workers]}) while preserving live sibling sockets."
                                 )
                                 for w_stale in stale_workers:
+                                    if now_reset < float(
+                                        getattr(w_stale, "degraded_until", 0.0) or 0.0
+                                    ):
+                                        continue
                                     w_stale.last_packet_at = now_reset
-                                    w_stale.degraded_until = now_reset + 1.0
+                                    w_stale.degraded_until = max(
+                                        float(getattr(w_stale, "degraded_until", 0.0) or 0.0),
+                                        now_reset + 15.0,
+                                    )
                                     try:
                                         w_stale.close()
                                     except Exception as e_w_close:
                                         logger.debug(
                                             f"[TbtManager] Stale worker close suppressed: {e_w_close}"
                                         )
-                            else:
-                                logger.warning(
-                                    f"[TbtManager] SILENCE WATCHDOG: Packet freeze detected "
-                                    f"(global={silence_duration:.1f}s, stale_workers={len(stale_workers)} > {per_worker_limit:.0f}s) "
-                                    f"across {len(self._subscribed)} active subscriptions during market hours. Initiating self-healing reconnect."
-                                )
-                                self._last_packet_time = now_reset  # Reset to prevent storm
-                                self._last_heartbeat_at = now_reset
-                                for w_stale in stale_workers:
-                                    w_stale.last_packet_at = now_reset
-                                self.force_reconnect()
+                            elif (now_reset - last_reconn_ts) >= reconn_cooldown:
+                                ws_l2_alive = False
+                                try:
+                                    from market.websocket import ws_manager as _l2_ws
+
+                                    ws_l2_alive = bool(
+                                        getattr(_l2_ws, "connected", False)
+                                        and (
+                                            now_reset
+                                            - float(getattr(_l2_ws, "last_tick_at", 0.0) or 0.0)
+                                        )
+                                        <= 30.0
+                                    )
+                                except Exception:
+                                    ws_l2_alive = False
+                                if (
+                                    ws_l2_alive
+                                    and not stale_workers
+                                    and getattr(self, "_consecutive_silence_reconnects", 0) >= 1
+                                ):
+                                    self._last_heartbeat_at = now_reset
+                                    self._last_force_reconnect_at = now_reset
+                                    logger.debug(
+                                        "[TbtManager] SILENCE WATCHDOG: L2 DataSocket live; skipping redundant multi-socket tear-down during backoff (cooldown=%.0fs).",
+                                        reconn_cooldown,
+                                    )
+                                else:
+                                    logger.warning(
+                                        f"[TbtManager] SILENCE WATCHDOG: Packet freeze detected "
+                                        f"(global={silence_duration:.1f}s, stale_workers={len(stale_workers)} > {per_worker_limit:.0f}s) "
+                                        f"across {len(self._subscribed)} active subscriptions during market hours. Initiating self-healing reconnect."
+                                    )
+                                    self._last_packet_time = now_reset  # Reset to prevent storm
+                                    self._last_heartbeat_at = now_reset
+                                    self._last_force_reconnect_at = now_reset
+                                    self._consecutive_silence_reconnects = (
+                                        int(getattr(self, "_consecutive_silence_reconnects", 0)) + 1
+                                    )
+                                    for w_stale in stale_workers:
+                                        w_stale.last_packet_at = now_reset
+                                    self.force_reconnect()
 
                 # 5. Connection Pool Sentinel: recover disconnected or backoff-expired workers during active market sessions
                 active_session = get_market_session()
@@ -1732,6 +1865,7 @@ class FyersTbtManager:
         """Process incoming 50-depth packet from Fyers TBT socket and bridge to central quote cache."""
         try:
             self._last_packet_time = time.time()
+            self._consecutive_silence_reconnects = 0
             parsed = self._parse_depth_object(symbol, depth_obj)
             with self._depth_lock:
                 self._depth_cache[symbol] = parsed
@@ -2095,18 +2229,29 @@ class FyersTbtManager:
             },
         )
         sym_u = str(symbol or "").upper()
-        # Index futures have far higher per-level liquidity (lot sizes 30-120); require institutional size (>= ~100 lots)
-        if "FUT" in sym_u:
-            if "MIDCPNIFTY" in sym_u:
-                spoof_min_qty = 10000
-            elif "NIFTY" in sym_u or "FINNIFTY" in sym_u:
-                spoof_min_qty = 6500
-            elif "BANKNIFTY" in sym_u or "SENSEX" in sym_u or "BANKEX" in sym_u:
-                spoof_min_qty = 3000
-            else:
-                spoof_min_qty = 2500
+        # Adaptive spoof threshold scaled by empirical resting level depth (p90 * 2.0) and lot size
+        level_qtys = sorted(
+            int(r.get("qty", 0) or r.get("quantity", 0) or 0)
+            for r in ((bids or [])[:25] + (asks or [])[:25])
+            if int(r.get("qty", 0) or r.get("quantity", 0) or 0) > 0
+        )
+        lot_floor = 1000
+        try:
+            from market.instruments import get_lot_size
+
+            lot_sz = int(get_lot_size(sym_u) or 0)
+            if lot_sz > 1:
+                lot_floor = lot_sz * (35 if "FUT" in sym_u else 15)
+        except Exception:
+            lot_floor = 2500 if "FUT" in sym_u else 1500
+        if level_qtys:
+            med_q = level_qtys[len(level_qtys) // 2]
+            prev_ema = float(state.get("ema_wall_floor") or med_q * 2.5)
+            ema_floor = 0.85 * prev_ema + 0.15 * (med_q * 2.5)
+            state["ema_wall_floor"] = ema_floor
+            spoof_min_qty = max(lot_floor, int(round(ema_floor)))
         else:
-            spoof_min_qty = 2000
+            spoof_min_qty = max(lot_floor, int(state.get("ema_wall_floor") or lot_floor))
         top2_bid_floor = (
             min(float(r["price"]) for r in (bids or [])[:2] if float(r.get("price", 0) or 0) > 0)
             if bids
@@ -2376,14 +2521,16 @@ class FyersTbtManager:
             focus_u = str(self._primary_focus_index).upper().strip()
             if focus_u in INDEX_INSTRUMENTS:
                 stk_spot_sym = INDEX_INSTRUMENTS[focus_u]
-                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(focus_u) or 1000.0
-                stk_step = int(get_strike_step_for_symbol(focus_u, spot=stk_ltp))
-                index_configs[focus_u] = (stk_spot_sym, stk_step)
+                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(focus_u)
+                if stk_ltp and float(stk_ltp) > 0:
+                    stk_step = int(get_strike_step_for_symbol(focus_u, spot=float(stk_ltp)))
+                    index_configs[focus_u] = (stk_spot_sym, stk_step)
             elif focus_u in STANDARD_LOT_SIZES:
                 stk_spot_sym = f"NSE:{focus_u}-EQ"
-                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(focus_u) or 1000.0
-                stk_step = int(get_strike_step_for_symbol(focus_u, spot=stk_ltp))
-                index_configs[focus_u] = (stk_spot_sym, stk_step)
+                stk_ltp = get_ltp(stk_spot_sym) or get_ltp(focus_u)
+                if stk_ltp and float(stk_ltp) > 0:
+                    stk_step = int(get_strike_step_for_symbol(focus_u, spot=float(stk_ltp)))
+                    index_configs[focus_u] = (stk_spot_sym, stk_step)
 
         revolved = False
         new_atm_map: dict[str, int] = {}
@@ -2750,7 +2897,7 @@ class FyersTbtManager:
                 if s and s not in desired and s not in self._evicted_cooldowns:
                     desired.append(s)
 
-            # 4. Ephemeral Scout slots (Elastic: fills all remaining unallocated slots up to 15)
+            # 4. Ephemeral Scout slots (Elastic + Multi-index balanced: prevents single-index option saturation)
             remaining_slots = MAX_TBT_SYMBOLS - len(desired)
             if remaining_slots > 0 and self._scout:
                 # Prioritize index options and futures ahead of stock options and equities
@@ -2762,11 +2909,17 @@ class FyersTbtManager:
                     ),
                     reverse=True,
                 )
-                for s, _ in sorted_scout:
-                    if len(desired) >= MAX_TBT_SYMBOLS:
-                        break
-                    if s and s not in desired and s not in self._evicted_cooldowns:
-                        desired.append(s)
+                eligible_scout = [
+                    (s, ts)
+                    for s, ts in sorted_scout
+                    if s and s not in desired and s not in self._evicted_cooldowns
+                ]
+                chosen_scouts = _select_multi_index_balanced_scouts(
+                    eligible_scout,
+                    remaining_slots,
+                    primary_focus=self._primary_focus_index,
+                )
+                desired.extend(chosen_scouts[: max(0, MAX_TBT_SYMBOLS - len(desired))])
 
             # 5. Opportunistic Sector Momentum Leaders (Elastic preemption baseline)
             # Fills any remaining empty slots up to MAX_TBT_SYMBOLS (15) with market-leading sector heavies.
@@ -2912,18 +3065,25 @@ class FyersTbtManager:
                     self._scout[tradable] = now_ts
                     changed = True
 
-            # If scout exceeds capacity, evict lowest-priority items first, protecting young scouts from thrashing
+            # If scout exceeds capacity, keep highest-priority & balanced multi-index options, protecting young scouts
             if len(self._scout) > MAX_SCOUT_SLOTS:
-                sorted_by_eviction = sorted(
+                sorted_by_keep = sorted(
                     self._scout.items(),
                     key=lambda item: (
                         _tbt_symbol_priority(item[0], primary_focus=self._primary_focus_index),
-                        0 if (now_ts - item[1]) >= MIN_SCOUT_DWELL_SECONDS else 1,
+                        1 if (now_ts - item[1]) < MIN_SCOUT_DWELL_SECONDS else 0,
                         item[1],
                     ),
+                    reverse=True,
                 )
-                excess = len(self._scout) - MAX_SCOUT_SLOTS
-                for k, _ in sorted_by_eviction[:excess]:
+                keep_syms = set(
+                    _select_multi_index_balanced_scouts(
+                        sorted_by_keep,
+                        MAX_SCOUT_SLOTS,
+                        primary_focus=self._primary_focus_index,
+                    )
+                )
+                for k in [sym for sym in self._scout if sym not in keep_syms]:
                     del self._scout[k]
                     changed = True
 
@@ -3834,11 +3994,20 @@ class FyersTbtManager:
         ltp = float(l2.get("ltp", bids[0]["price"] if bids else 0.0))
         spread = round(asks[0]["price"] - bids[0]["price"], 2) if bids and asks else 0.0
 
+        raw_ts = l2.get("timestamp") or l2.get("exch_feed_time") or l2.get("last_traded_time")
+        try:
+            packet_ts = int(float(raw_ts)) if raw_ts else None
+        except (TypeError, ValueError):
+            packet_ts = None
+        now_wall = time.time()
         res = {
             "symbol": symbol,
             "status": "L2_FALLBACK",
-            "timestamp": int(time.time()),
-            "received_at": time.time(),
+            "timestamp": packet_ts if (packet_ts and packet_ts > 0) else int(now_wall),
+            "timestamp_source": "L2_EXCHANGE"
+            if (packet_ts and packet_ts > 0)
+            else "LOCAL_WALLCLOCK_FALLBACK",
+            "received_at": now_wall,
             "ltp": ltp,
             "spread": spread,
             "tbq": tbq,

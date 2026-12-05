@@ -118,6 +118,26 @@ def rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi_series
 
 
+def stoch_rsi(
+    close: pd.Series,
+    rsi_period: int = 14,
+    stoch_period: int = 14,
+    k_smooth: int = 3,
+    d_smooth: int = 3,
+) -> tuple[pd.Series, pd.Series]:
+    """Causal Stochastic RSI returning (%K, %D) bounded in [0.0, 100.0]."""
+    rsi_s = rsi(close.astype(float), period=rsi_period)
+    rsi_min = rsi_s.rolling(window=stoch_period, min_periods=stoch_period).min()
+    rsi_max = rsi_s.rolling(window=stoch_period, min_periods=stoch_period).max()
+    span = rsi_max - rsi_min
+    raw = 100.0 * (rsi_s - rsi_min) / span.replace(0.0, np.nan)
+    flat_mask = rsi_min.notna() & ((span <= 0.0) | span.isna())
+    raw = raw.where(~flat_mask, 50.0)
+    k_pct = raw.rolling(window=k_smooth, min_periods=1).mean().clip(0.0, 100.0)
+    d_pct = k_pct.rolling(window=d_smooth, min_periods=1).mean().clip(0.0, 100.0)
+    return k_pct, d_pct
+
+
 def ema(series: pd.Series, period: int) -> pd.Series:
     return series.ewm(span=period, adjust=False).mean()
 

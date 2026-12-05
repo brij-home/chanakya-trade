@@ -43,6 +43,31 @@ PROTECTED_MODULES: tuple[str, ...] = (
     "engine/operational_readiness.py",
     "engine/data_sync_scheduler.py",
     "engine/security_360.py",
+    "engine/meta_labeler.py",
+    "engine/learning_engine.py",
+    "engine/drift.py",
+    "engine/strategy_manifest.py",
+    "engine/calibration_runner.py",
+    "engine/nightly_chain.py",
+    "engine/pipeline/gate_evaluator.py",
+    "engine/pipeline/coherence_gate.py",
+    "engine/pipeline/universe_scheduler.py",
+    "engine/pipeline/telegram_gate.py",
+    "engine/pipeline/alert_dispatcher.py",
+    "engine/pipeline/index_directional_scanner.py",
+    "engine/pipeline/scrutiny_validators.py",
+    "engine/pipeline/record_stages.py",
+    "engine/detection_context.py",
+    "engine/detectors/index_directional_core.py",
+    "engine/options_replay.py",
+    "engine/equity_adaptive_regime.py",
+    "engine/market_dynamics_governor.py",
+    "engine/supercharge.py",
+    "engine/signal_enrichment.py",
+    "engine/cvd_engine.py",
+    "engine/detector_tournament.py",
+    "engine/alert_outcomes.py",
+    "market/order_book.py",
     "market/feed_watchdog.py",
     "market/fno_ban.py",
     "market/events.py",
@@ -51,6 +76,7 @@ PROTECTED_MODULES: tuple[str, ...] = (
     "market/fyers_circuit_breaker.py",
     "market/oc_manager.py",
     "market/ws_subscription_manager.py",
+    "agent/persona_tracker.py",
     "web/mcp.py",
     "web/skills.py",
     "web/routers/market_data.py",
@@ -345,3 +371,275 @@ def test_optional_broker_sdk_imports_are_guarded_in_tests() -> None:
         "Unguarded optional SDK imports in tests fail in `pip install -e .[dev]` CI "
         f"(use `pytest.importorskip` or `find_spec`): {violations}"
     )
+
+
+def test_ssot_canonicalization_and_no_stale_stt_or_direct_yfinance_in_backtesters() -> None:
+    """Enforce single SSOT for symbol normalization, Apr-2026 STT, and backtester data feeds."""
+    # 1. No stale 0.0625 option STT in strategy_manifest or charges
+    manifest_src = (REPO_ROOT / "engine" / "strategy_manifest.py").read_text(encoding="utf-8")
+    assert "0.0625" not in manifest_src, "Stale 0.0625 option STT forbidden in strategy_manifest.py"
+    assert "calculate_transaction_charges" in manifest_src
+
+    # 2. No direct yfinance import in backtest_regime or backtest_vectorized
+    for rel in ("engine/backtest_regime.py", "engine/backtest_vectorized.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(a.name == "yfinance" for a in node.names):
+                raise AssertionError(f"Direct `import yfinance` forbidden in {rel}:{node.lineno}")
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("yfinance"):
+                raise AssertionError(f"Direct `from yfinance` forbidden in {rel}:{node.lineno}")
+
+    # 3. No inline `.replace("NSE:", "")` symbol stripping in consolidated pipeline/radar/postmortem modules
+    for rel in (
+        "engine/pipeline/coherence_gate.py",
+        "engine/pipeline/universe_scheduler.py",
+        "engine/asymmetric_radar.py",
+        "engine/alert_postmortem_runner.py",
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert '.replace("NSE:", "")' not in src, (
+            f"Inline symbol stripping forbidden in {rel}; use canonical_alert_symbol()"
+        )
+
+    # 4. BSE/BFO indices in market/order_book.py must never call NSE-only resolve_tradable_tbt_symbol
+    ob_src = (REPO_ROOT / "market" / "order_book.py").read_text(encoding="utf-8")
+    assert 'if canonical in ("SENSEX", "BANKEX", "BSESN"):' in ob_src
+
+
+def test_phase2_consolidation_and_detector_registry_completeness() -> None:
+    """Enforce Phase 2 monolith split, dead orphan pruning, and full DetectorRegistry wiring."""
+    # 1. Verified dead orphan engine/paper_execute.py remains removed
+    assert not (REPO_ROOT / "engine" / "paper_execute.py").exists()
+
+    # 2. All standalone detectors under engine/detectors/ (excluding helper libs) are registered
+    from engine.detection_context import detector_registry, register_default_detectors
+
+    register_default_detectors()
+    slugs = set(detector_registry.list_registered_slugs())
+    required_phase2_slugs = {
+        "breakout_retest",
+        "chart_pattern_detector",
+        "initial_balance",
+        "institutional_reversal",
+        "liquidity_inversion",
+        "strat_scalper",
+        "trend_day_continuation",
+        "index_positional",
+        "swing_inflection",
+        "fno_micro_scalp",
+        "preopen_stock_catalyst",
+    }
+    missing = required_phase2_slugs - slugs
+    assert not missing, f"Unregistered detectors in DetectorRegistry: {sorted(missing)}"
+
+    # 3. AutoAlertEngine delegates extracted gate, dispatch, and directional index scanners
+    aae_src = (REPO_ROOT / "engine" / "auto_alert_engine.py").read_text(encoding="utf-8")
+    assert "evaluate_telegram_apex_gate" in aae_src
+    assert "dispatch_alert" in aae_src
+    assert "scan_index_directional_setups" in aae_src
+    assert "compute_alert_policy_fingerprint" in aae_src
+    assert len(aae_src.splitlines()) < 27000, (
+        f"engine/auto_alert_engine.py regrew above Phase 2 ceiling ({len(aae_src.splitlines())}L)"
+    )
+
+    # 4. alert_dispatcher reuses classify_alert_dispatch and equity_adaptive_regime delegates to ADX SSOT
+    disp_src = (REPO_ROOT / "engine" / "pipeline" / "alert_dispatcher.py").read_text(
+        encoding="utf-8"
+    )
+    assert "classify_alert_dispatch(" in disp_src
+    eq_reg_src = (REPO_ROOT / "engine" / "equity_adaptive_regime.py").read_text(encoding="utf-8")
+    assert "from engine.index_adaptive_regime import compute_adx" in eq_reg_src
+
+
+def test_phase3_decomposition_ablation_and_enrichment_invariants() -> None:
+    """Enforce Phase 3 monolith ceiling, CE/PE symmetry extraction, staged ablation & offline enrichment."""
+    aae_src = (REPO_ROOT / "engine" / "auto_alert_engine.py").read_text(encoding="utf-8")
+    assert "run_pre_scrutiny_record_stages" in aae_src
+    assert "evaluate_post_stop_and_quarantine_gates" in aae_src
+    assert len(aae_src.splitlines()) < 25100, (
+        f"engine/auto_alert_engine.py exceeded Phase 3 ceiling ({len(aae_src.splitlines())}L)"
+    )
+
+    scr_src = (REPO_ROOT / "engine" / "alert_scrutiny.py").read_text(encoding="utf-8")
+    assert "validate_statutory_friction_expectancy" in scr_src
+    assert "validate_l2_l3_resting_wall_gate" in scr_src
+    assert "validate_tbt_and_l2_depth_gate" in scr_src
+    assert "validate_circuit_limit_headroom_gate" in scr_src
+    assert "validate_market_breadth_alignment_gate" in scr_src
+    assert "validate_sector_rrg_alignment_gate" in scr_src
+    assert len(scr_src.splitlines()) < 7050, (
+        f"engine/alert_scrutiny.py exceeded Phase 3 ceiling ({len(scr_src.splitlines())}L)"
+    )
+
+    ce_src = (REPO_ROOT / "engine" / "detectors" / "index_call_setup.py").read_text(
+        encoding="utf-8"
+    )
+    pe_src = (REPO_ROOT / "engine" / "detectors" / "index_put_setup.py").read_text(encoding="utf-8")
+    for src in (ce_src, pe_src):
+        assert "evaluate_institutional_flow_confluence" in src
+        assert "audit_directional_option_liquidity_and_friction" in src
+        assert "dampen_choppy_directional_confidence" in src
+        assert "compute_synthetic_spot_anchored_stop" in src
+    assert len(ce_src.splitlines()) < 4500
+    assert len(pe_src.splitlines()) < 4260
+
+    se_src = (REPO_ROOT / "engine" / "signal_enrichment.py").read_text(encoding="utf-8")
+    assert "evaluate_symbol_event_shield" in se_src
+    assert "build_iv_surface_from_warehouse" in se_src
+
+    from engine.detector_tournament import run_family_staged_ablation
+    from engine.options_replay import run_staged_detector_ablation
+
+    assert callable(run_staged_detector_ablation)
+    assert callable(run_family_staged_ablation)
+
+
+def test_canonical_domain_enums_and_shared_constants_ssot() -> None:
+    """Enforce centralized domain StrEnums and F&O index/direction/spread constants."""
+    from config.constants import (
+        AblationStage,
+        AblationVerdict,
+        BEARISH_DIRECTIONS,
+        BULLISH_DIRECTIONS,
+        DEFINED_RISK_SPREAD_ALERT_TYPES,
+        DataAvailabilityStatus,
+        FNO_INDEX_ROOTS,
+        MULTI_SESSION_HORIZONS,
+        OptionSide,
+        SWING_ALERT_TYPES,
+        SWING_HORIZONS,
+        TradeDirection,
+        is_bearish_direction,
+        is_bullish_direction,
+    )
+    from engine.alert_model import AlertStage, STAGE_IGNITED, STAGE_PRIMED
+
+    assert FNO_INDEX_ROOTS == frozenset(
+        {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
+    )
+    assert STAGE_IGNITED == AlertStage.IGNITED
+    assert STAGE_PRIMED == AlertStage.PRIMED
+    assert is_bullish_direction(TradeDirection.BULLISH) is True
+    assert is_bullish_direction(TradeDirection.NEUTRAL, OptionSide.CE) is True
+    assert is_bearish_direction(TradeDirection.SELL) is True
+    assert TradeDirection.BUY in BULLISH_DIRECTIONS
+    assert TradeDirection.SHORT in BEARISH_DIRECTIONS
+    assert "IRON_CONDOR" in DEFINED_RISK_SPREAD_ALERT_TYPES
+    assert "POSITIONAL" in SWING_HORIZONS
+    assert "SWING_MID" in MULTI_SESSION_HORIZONS
+    assert "MULTIBAGGER" in SWING_ALERT_TYPES
+    assert AblationStage.PRICE_BASELINE == "STAGE_0_PRICE_BASELINE"
+    assert AblationVerdict.KEEP == "KEEP"
+    assert DataAvailabilityStatus.CALIBRATED == "CALIBRATED"
+
+    # Ensure consolidated pipeline/detector modules reuse FNO_INDEX_ROOTS instead of local sets
+    for rel in (
+        "engine/pipeline/alert_dispatcher.py",
+        "engine/pipeline/scrutiny_validators.py",
+        "engine/pipeline/record_stages.py",
+        "engine/detectors/index_call_setup.py",
+        "engine/detectors/index_put_setup.py",
+        "engine/detectors/index_micro_scalp.py",
+        "engine/detectors/initial_balance.py",
+        "engine/detectors/afternoon_thrust.py",
+        "engine/detectors/opening_drive.py",
+        "engine/detectors/gamma_blast.py",
+        "engine/alert_evaluator.py",
+        "engine/alert_expiry.py",
+        "engine/alert_factory.py",
+        "engine/asymmetric_radar.py",
+        "engine/auto_alert_engine.py",
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "FNO_INDEX_ROOTS" in src, f"{rel} must import FNO_INDEX_ROOTS from config.constants"
+        assert 'frozenset({"NIFTY"' not in src, f"{rel} redefines local index root frozenset"
+
+    for rel in ("analysis/dcf.py", "analysis/fundamental.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "FUNDAMENTAL_INDEX_ALIASES" in src, (
+            f"{rel} must import FUNDAMENTAL_INDEX_ALIASES from config.constants"
+        )
+
+
+def test_persistence_layer_standardization_invariants() -> None:
+    """Enforce centralized atomic JSON helpers, SQLite PRAGMAs, migrations, and cleanup guards."""
+    pool_src = (REPO_ROOT / "engine" / "db_pool.py").read_text(encoding="utf-8")
+    assert "PRAGMA foreign_keys" in pool_src
+    assert "PRAGMA auto_vacuum = INCREMENTAL" in pool_src
+    assert "def apply_sqlite_migrations" in pool_src
+    assert "PRAGMA user_version" in pool_src
+    assert "def vacuum_sqlite_db" in pool_src
+
+    atom_src = (REPO_ROOT / "engine" / "storage" / "atomic_json.py").read_text(encoding="utf-8")
+    for fn_name in (
+        "def atomic_write_text",
+        "def atomic_write_json",
+        "def atomic_read_json",
+        "def append_jsonl_record",
+    ):
+        assert fn_name in atom_src
+    assert "os.fsync" in atom_src
+    assert "os.replace" in atom_src
+
+    for rel in (
+        "config/discovery_policy.py",
+        "engine/backtest_cache.py",
+        "engine/drift.py",
+        "engine/journal.py",
+        "engine/memory.py",
+        "engine/meta_labeler.py",
+        "engine/oms.py",
+        "engine/shadow_evaluator.py",
+        "engine/sqlite_store.py",
+        "engine/storage/alert_repository.py",
+        "engine/learning_engine.py",
+        "engine/compounder_scanner.py",
+        "engine/paper.py",
+        "engine/strategy_condition_monitor.py",
+        "engine/detector_tournament.py",
+        "engine/daily_levels.py",
+        "engine/kill_switch.py",
+        "engine/detector_circuit_breaker.py",
+        "engine/mover_autopsy.py",
+        "engine/strategy_builder.py",
+        "market/fno_ban.py",
+        "market/yfinance_provider.py",
+        "market/disk_cache.py",
+        "market/whale_feed.py",
+        "market/participant_oi.py",
+        "market/vwap_session_cache.py",
+        "market/ws_subscription_manager.py",
+        "market/symbol_master.py",
+        "bot/telegram_bot.py",
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "atomic_write_json" in src, f"{rel} must persist JSON via atomic_write_json"
+
+    for rel in (
+        "engine/sqlite_store.py",
+        "market/tick_store.py",
+        "market/eod_store.py",
+        "web/auth.py",
+        "engine/search.py",
+        "engine/iv_surface.py",
+        "engine/batch_backtest.py",
+        "engine/episodic_memory.py",
+        "engine/incubation_radar.py",
+        "agent/persona_tracker.py",
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "configure_sqlite_connection" in src, (
+            f"{rel} must apply shared PRAGMAs via configure_sqlite_connection"
+        )
+
+    assert "append_jsonl_record" in (REPO_ROOT / "engine" / "oms.py").read_text(encoding="utf-8")
+    assert "get_master_contract_by_symbol" in (REPO_ROOT / "market" / "symbol_master.py").read_text(
+        encoding="utf-8"
+    )
+    tw_src = (REPO_ROOT / "engine" / "tick_warehouse.py").read_text(encoding="utf-8")
+    assert "def rollup_closed_partitions" in tw_src
+    assert "def query_ticks_range" in tw_src
+    ls_src = (REPO_ROOT / "engine" / "storage" / "learning_store.py").read_text(encoding="utf-8")
+    assert "apply_sqlite_migrations" in ls_src
+    assert "SQLiteConnectionPool" in ls_src

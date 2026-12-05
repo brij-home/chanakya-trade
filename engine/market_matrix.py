@@ -980,6 +980,28 @@ class MarketMatrix:
             "timestamp": time.time(),
         }
 
+    def get_top_velocity_symbols(self, top_n: int = 20) -> list[str]:
+        """Rank symbols streaming live in RAM by intraday absolute move % * relative volume burst."""
+        scored: list[tuple[float, str]] = []
+        with self._lock:
+            syms = list(self._buffers.keys())
+        for sym in syms:
+            try:
+                stats = self.get_quant_stats(sym)
+                ltp = float(stats.get("ltp") or 0.0)
+                if ltp <= 0:
+                    continue
+                prev_c = float(stats.get("prev_close") or stats.get("day_open") or 0.0)
+                chg_pct = abs((ltp - prev_c) / prev_c * 100.0) if prev_c > 0 else 0.0
+                rvol = float(stats.get("rvol") or 1.0)
+                score = chg_pct * max(0.5, min(5.0, rvol))
+                if score > 0:
+                    scored.append((score, sym))
+            except Exception:
+                continue
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [s for _, s in scored[: max(1, int(top_n))]]
+
     def clear(self) -> int:
         """Evicts buffers to free RAM under memory pressure."""
         with self._lock:

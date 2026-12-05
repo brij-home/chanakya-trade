@@ -16,7 +16,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -299,7 +298,9 @@ def run_maintenance_purge(
     try:
         from market.tick_store import prune_tick_archive
 
-        deleted_ticks = prune_tick_archive(retention_days=raw_tick_retention_days, max_rows=250_000)
+        deleted_ticks = prune_tick_archive(
+            retention_days=min(raw_tick_retention_days, 7), max_rows=50_000
+        )
         if deleted_ticks > 0:
             actions.append(
                 f"Pruned {deleted_ticks} ephemeral market ticks older than {raw_tick_retention_days} days."
@@ -324,7 +325,7 @@ def run_maintenance_purge(
                 f"older than {raw_tick_retention_days} days."
             )
             items_deleted += purged_partitions
-        absorbed_segments = warehouse.compact_all_partitions()
+        absorbed_segments = warehouse.compact_all_partitions(rollup_closed=True)
         if absorbed_segments > 0:
             actions.append(
                 f"Compacted {absorbed_segments} tick warehouse segments into merged generations."
@@ -448,6 +449,16 @@ def run_maintenance_purge(
     except Exception as e:
         logger.warning(f"Error pruning temporary files: {e}")
 
+    # 4c. Compress legacy bloated SQLite alert/outbox JSON payloads before vacuum pass
+    try:
+        from engine.sqlite_store import alert_sqlite_store
+
+        compacted_rows = alert_sqlite_store.compact_bloated_payloads()
+        if compacted_rows > 0:
+            actions.append(f"Compressed {compacted_rows} legacy alert/outbox SQLite payloads.")
+    except Exception as e_cmp:
+        logger.debug(f"Alert payload compression note: {e_cmp}")
+
     # 5. Checkpoint WAL logs for SQLite databases with active TRUNCATE
     try:
         from engine.eod_store import _get_db_path as _get_eod_db_path
@@ -464,32 +475,39 @@ def run_maintenance_purge(
         app_data_path("analysis_search.db"),
         app_data_path("chanakya_ledger.db"),
         app_data_path("risk_limits.db"),
+        app_data_path("instrument_master.db"),
+        app_data_path("iv_history.db"),
+        app_data_path("learning_memory.db"),
         app_data_path("persona_track_records.db"),
+        app_data_path("memory", "trade_episodes.db"),
+        app_data_path("incubation_pipeline.db"),
+        app_data_path("backtest_results.db"),
         _eod_db_path,
     ]
 
+    from engine.db_pool import vacuum_sqlite_db
+
+    vacuumed_dbs: list[str] = []
     for db_file in databases:
         if db_file.exists():
-            conn = None
             try:
-                conn = sqlite3.connect(str(db_file), timeout=10.0)
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                if vacuum_databases:
-                    conn.execute("VACUUM")
+                vres = vacuum_sqlite_db(db_file, full=vacuum_databases)
+                if vres.get("action") != "none":
+                    vacuumed_dbs.append(
+                        f"{db_file.name}({vres['action']}: {vres['size_before_mb']}MB->{vres['size_after_mb']}MB)"
+                    )
             except Exception as e_wal:
-                logger.debug(f"WAL checkpoint note for {db_file.name}: {e_wal}")
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.maintenance] Non-fatal exception suppressed: {e_suppressed}"
-                        )
+                logger.debug(f"WAL/vacuum maintenance note for {db_file.name}: {e_wal}")
 
     if vacuum_databases:
+        detail = f" ({', '.join(vacuumed_dbs)})" if vacuumed_dbs else ""
         actions.append(
-            "Checkpointed SQLite WAL logs and executed VACUUM across databases to reclaim fragmented pages."
+            f"Checkpointed SQLite WAL logs and executed VACUUM across databases to reclaim fragmented pages{detail}."
+        )
+    elif vacuumed_dbs:
+        actions.append(
+            "Checkpointed SQLite WAL logs & reclaimed fragmented pages (VACUUM): "
+            + ", ".join(vacuumed_dbs)
         )
 
     after_breakdown = get_storage_breakdown()

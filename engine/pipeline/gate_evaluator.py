@@ -44,6 +44,9 @@ class UnifiedGateDecision:
     bandit_stage: str = "NORMAL"
     abstain_recommended: bool = False
     conformal_interval: Optional[tuple[float, float]] = None
+    directional_regime: str = "UNAVAILABLE"
+    regime_size_multiplier: float = 1.0
+    recommended_vehicle: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +63,9 @@ class UnifiedGateDecision:
             "conformal_interval": (
                 list(self.conformal_interval) if self.conformal_interval is not None else None
             ),
+            "directional_regime": self.directional_regime,
+            "regime_size_multiplier": self.regime_size_multiplier,
+            "recommended_vehicle": self.recommended_vehicle,
             "policy_decision": self.policy_result.decision,
             "calibration": self.calibration_report.to_dict(),
             "meta_label": self.meta_prediction.to_dict(),
@@ -72,6 +78,54 @@ class UnifiedGateDecision:
         }
 
 
+def _resolve_numeric_obi_cvd_divergence(feats: dict[str, Any]) -> Optional[float]:
+    """Resolve numeric flow divergence safely without passing string labels to float()."""
+    for key in ("obi_50", "obi", "cvd_slope"):
+        val = feats.get(key)
+        if val is not None and not isinstance(val, bool):
+            try:
+                f = float(val)
+                if f == f:
+                    return f
+            except (TypeError, ValueError) as exc_div:
+                logger.debug("[GateEvaluator] Flow divergence parse skipped: %s", exc_div)
+    raw_div = feats.get("cvd_divergence")
+    if raw_div is None or isinstance(raw_div, bool):
+        return None
+    if isinstance(raw_div, (int, float)):
+        f = float(raw_div)
+        return f if f == f else None
+    label = str(raw_div).upper().strip()
+    if label == "BULLISH_ABSORPTION":
+        return 0.35
+    if label == "BEARISH_EXHAUSTION":
+        return -0.35
+    if label in ("ALIGNED", "NEUTRAL", "NONE", ""):
+        return 0.0
+    return None
+
+
+def compute_alert_policy_fingerprint(alert: Any) -> tuple[Any, ...]:
+    """Capture policy-relevant geometry/contract state to detect post-policy enrichment mutations."""
+    plan = getattr(alert, "actionable_plan", None)
+    plan_order_type = str(plan.get("order_type") or "") if isinstance(plan, dict) else ""
+    metrics = getattr(alert, "metrics", None)
+    margin_status = ""
+    if isinstance(metrics, dict):
+        margin_status = str(
+            metrics.get("margin_status") or metrics.get("fno_margin_preflight_status") or ""
+        )
+    return (
+        str(getattr(alert, "contract_symbol", "") or ""),
+        round(float(getattr(alert, "ltp", 0.0) or 0.0), 4),
+        round(float(getattr(alert, "trigger_level", 0.0) or 0.0), 4),
+        round(float(getattr(alert, "stop_loss", 0.0) or 0.0), 4),
+        round(float(getattr(alert, "target_level", 0.0) or 0.0), 4),
+        plan_order_type,
+        margin_status,
+    )
+
+
 def evaluate_unified_candidate_gates(
     alert: Any,
     *,
@@ -81,10 +135,14 @@ def evaluate_unified_candidate_gates(
     enforce_calibrated_meta_gate: bool = False,
     require_reconciled_fills: Optional[bool] = None,
     enforce_tournament_quarantine: bool = True,
+    policy_result: Optional[CandidatePolicyResult] = None,
 ) -> UnifiedGateDecision:
     """Run SignalPolicy -> ConfidenceCalibrator -> Tournament Governance -> MetaLabeler Half-Kelly gate."""
-    ctx = build_policy_context_from_alert(alert)
-    pol_res = evaluate_candidate_policy(ctx, alert)
+    if policy_result is not None:
+        pol_res = policy_result
+    else:
+        ctx = build_policy_context_from_alert(alert)
+        pol_res = evaluate_candidate_policy(ctx, alert)
     cal_res = calibrate_alert_confidence(alert)
     t_gov = "UNCALIBRATED"
     t_family = ""
@@ -93,8 +151,30 @@ def evaluate_unified_candidate_gates(
         from engine.detector_tournament import get_tournament_governance_status
 
         atype = str(getattr(alert, "alert_type", "") or "").upper()
+        deriv_t = str(getattr(alert, "derivative_type", "") or "").upper()
+        # Derive current IST session bucket for session-conditioned tournament governance
+        from datetime import datetime as _dt
+        from config.constants import IST as _IST
+
+        _sess_bucket = "AFTERNOON_1330_1545"
+        try:
+            _ts_raw = getattr(alert, "created_at", None)
+            if _ts_raw:
+                _t_parsed = _dt.fromisoformat(str(_ts_raw).replace(" IST", "").strip()).time()
+            else:
+                _t_parsed = _dt.now(_IST).time()
+            if _t_parsed.hour < 10 or (_t_parsed.hour == 10 and _t_parsed.minute < 30):
+                _sess_bucket = "OPENING_0915_1030"
+            elif _t_parsed.hour < 12:
+                _sess_bucket = "MID_MORNING_1030_1200"
+            elif _t_parsed.hour < 13 or (_t_parsed.hour == 13 and _t_parsed.minute < 30):
+                _sess_bucket = "MIDDAY_1200_1330"
+        except Exception:
+            _sess_bucket = "AFTERNOON_1330_1545"
         if atype:
-            t_gov_info = get_tournament_governance_status(atype)
+            t_gov_info = get_tournament_governance_status(
+                atype, session_bucket=_sess_bucket, derivative_type=deriv_t or None
+            )
             t_gov = str(t_gov_info.get("governance") or "UNCALIBRATED")
             t_family = str(t_gov_info.get("mapped_family") or atype)
     except Exception as exc:
@@ -157,13 +237,43 @@ def evaluate_unified_candidate_gates(
         and t_gov == "SHADOW_QUARANTINE"
         and (is_live_mode or is_live_signal)
     ):
-        accepted = False
-        lots = 0
-        shadow_quarantined = True
         exp_val = t_gov_info.get("net_expectancy_r")
-        exp_txt = f" (OOS net_exp={exp_val:+.2f}R)" if isinstance(exp_val, (int, float)) else ""
-        quarantine_reason = f"Tournament SHADOW_QUARANTINE on {t_family or getattr(alert, 'alert_type', 'UNKNOWN')}{exp_txt}: restricted to shadow tracking."
-        reason = quarantine_reason
+        conf_val = float(getattr(alert, "confidence", 0) or 0)
+        m_dict = feats if isinstance(feats, dict) else {}
+        rvol_val = float(m_dict.get("rvol") or m_dict.get("tod_rvol") or 0.0)
+        is_spread_setup = bool(
+            deriv_t == "SPREAD"
+            or "SPREAD" in atype
+            or "SPREAD" in str(getattr(alert, "instrument_type", "") or "").upper()
+        )
+        hbcm_d = m_dict.get("hbcm") if isinstance(m_dict.get("hbcm"), dict) else {}
+        has_strong_confluence = bool(
+            conf_val >= 88
+            and rvol_val >= 1.8
+            and (
+                hbcm_d.get("confluence_pass") is True
+                or m_dict.get("three_pillar_aligned") is True
+                or m_dict.get("cvd_confirmed") is True
+            )
+        )
+        mild_negative = (exp_val is None) or (float(exp_val) > -0.30)
+        if mild_negative and (is_spread_setup or has_strong_confluence):
+            lots = max(1, int(round(budget_lots * 0.50)))
+            shadow_quarantined = False
+            exp_txt = f" (OOS net_exp={exp_val:+.2f}R)" if isinstance(exp_val, (int, float)) else ""
+            reason = (
+                f"Policy ACCEPTED (Adaptive PROBATION 0.50x on {t_family or atype}{exp_txt}: "
+                f"{'defined-risk spread' if is_spread_setup else 'high-conviction multi-pillar confluence'})"
+            )
+            if isinstance(metrics, dict):
+                metrics["tournament_adaptation"] = "ADAPTIVE_PROBATION_REDUCED_SIZE"
+        else:
+            accepted = False
+            lots = 0
+            shadow_quarantined = True
+            exp_txt = f" (OOS net_exp={exp_val:+.2f}R)" if isinstance(exp_val, (int, float)) else ""
+            quarantine_reason = f"Tournament SHADOW_QUARANTINE on {t_family or getattr(alert, 'alert_type', 'UNKNOWN')}{exp_txt}: restricted to shadow tracking."
+            reason = quarantine_reason
     elif accepted and t_gov == "PROBATION" and lots > 0:
         lots = max(1, int(round(lots * max(0.25, min(0.75, bandit_weight)))))
         reason = f"Policy ACCEPTED (Bandit PROBATION sizing {bandit_weight:.2f}x on {t_family or getattr(alert, 'alert_type', 'UNKNOWN')})"
@@ -251,6 +361,63 @@ def evaluate_unified_candidate_gates(
     _c_hi = getattr(_active_meta_for_conformal, "conformal_p_upper", None)
     _c_iv = (float(_c_lo), float(_c_hi)) if (_c_lo is not None and _c_hi is not None) else None
 
+    # Contextual soft sizing & vehicle adaptation from Policy ADAPT verdicts + 6-state RegimeGovernor
+    regime_size_mult = 1.0
+    directional_regime = "UNAVAILABLE"
+    rec_vehicle: Optional[str] = None
+    for gv in getattr(pol_res, "gate_verdicts", ()) or ():
+        if getattr(gv, "status", "") == "ADAPT" and isinstance(getattr(gv, "evidence", None), dict):
+            ev_m = gv.evidence.get("size_multiplier")
+            if ev_m is not None:
+                try:
+                    regime_size_mult = min(regime_size_mult, max(0.25, float(ev_m)))
+                except (TypeError, ValueError) as exc_mult:
+                    logger.debug("[GateEvaluator] Size multiplier parse skipped: %s", exc_mult)
+            if gv.evidence.get("recommended_vehicle"):
+                rec_vehicle = str(gv.evidence.get("recommended_vehicle"))
+
+    _vix_obs = feats.get("vix") or feats.get("india_vix")
+    if _vix_obs is not None:
+        try:
+            from analysis.regime_governor import classify_market_regime, evaluate_regime_adaptation
+
+            _reg_cls = classify_market_regime(
+                vix=float(_vix_obs),
+                adx_14=feats.get("adx_14") or feats.get("adx"),
+                chop_14=feats.get("chop_14"),
+                nifty_chg_pct=feats.get("nifty_change_pct") or feats.get("change_pct"),
+                ema_slope_atr=feats.get("ema20_slope_atr"),
+                obi_cvd_divergence=_resolve_numeric_obi_cvd_divergence(feats),
+                rsi_14=feats.get("rsi") or feats.get("rsi_14"),
+            )
+            if _reg_cls.data_status == "AVAILABLE":
+                directional_regime = _reg_cls.directional_regime
+                _reg_ok, _reg_reason, _reg_mult, _reg_veh = evaluate_regime_adaptation(
+                    alert_type=str(getattr(alert, "alert_type", "") or ""),
+                    regime=_reg_cls,
+                    rvol=float(feats.get("rvol") or feats.get("tod_rvol") or 1.0),
+                    has_structural_sweep=bool(
+                        feats.get("has_structural_sweep") or feats.get("is_structural_reversal")
+                    ),
+                    direction=str(getattr(alert, "direction", "BULLISH") or "BULLISH"),
+                    has_flow_confirmation=bool(feats.get("has_flow") or feats.get("cvd_confirmed")),
+                    time_horizon=str(getattr(alert, "time_horizon", "INTRADAY") or "INTRADAY"),
+                )
+                if accepted and not _reg_ok:
+                    accepted = False
+                    lots = 0
+                    reason = _reg_reason
+                    regime_size_mult = 0.0
+                else:
+                    regime_size_mult = min(regime_size_mult, max(0.25, float(_reg_mult)))
+                    if _reg_veh:
+                        rec_vehicle = _reg_veh
+        except Exception as exc_reg:
+            logger.debug("[GateEvaluator] 6-state regime adaptation skipped: %s", exc_reg)
+
+    if accepted and lots > 1 and regime_size_mult < 1.0:
+        lots = max(1, int(round(lots * regime_size_mult)))
+
     return UnifiedGateDecision(
         policy_result=pol_res,
         calibration_report=cal_res,
@@ -268,4 +435,7 @@ def evaluate_unified_candidate_gates(
         bandit_stage=bandit_stage,
         abstain_recommended=_abstain_rec,
         conformal_interval=_c_iv,
+        directional_regime=directional_regime,
+        regime_size_multiplier=round(regime_size_mult, 2),
+        recommended_vehicle=rec_vehicle,
     )

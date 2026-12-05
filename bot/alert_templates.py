@@ -5842,12 +5842,77 @@ def _resolve_renderable_hedge_plan(
     if exec_mand == "HEDGED_SPREAD_MANDATORY":
         pref_v = "SPREAD_ONLY"
 
+    b_prem = float(buy_d.get("premium", 0.0) or 0.0) if isinstance(buy_d, dict) else 0.0
+    s_prem = float(sell_d.get("premium", 0.0) or 0.0) if isinstance(sell_d, dict) else 0.0
+    opt_t_hp = str(
+        (buy_d.get("option_type") if isinstance(buy_d, dict) else None)
+        or getattr(alert, "option_type", "CE")
+        or "CE"
+    ).upper()
+    spot_hp = float(
+        hs.get("spot_price")
+        or getattr(alert, "underlying_spot", 0.0)
+        or ap.get("underlying_spot", 0.0)
+        or 0.0
+    )
+    dte_hp = int((buy_d.get("dte") if isinstance(buy_d, dict) else None) or 7)
+    long_d_hp = short_d_hp = net_d_hp = None
+    if spot_hp > 0 and b_strk > 0 and s_strk > 0:
+        try:
+            from engine.options_backtest import bs_delta, bs_iv
+
+            eff_dte_hp = max(1, dte_hp)
+            iv_hp = bs_iv(b_prem, spot_hp, b_strk, eff_dte_hp, opt_t_hp) if b_prem > 0 else None
+            eff_iv_hp = float(iv_hp) if (iv_hp is not None and 0.08 <= iv_hp <= 2.5) else 0.15
+            s_iv_hp = bs_iv(s_prem, spot_hp, s_strk, eff_dte_hp, opt_t_hp) if s_prem > 0 else None
+            eff_s_iv_hp = (
+                float(s_iv_hp) if (s_iv_hp is not None and 0.08 <= s_iv_hp <= 2.5) else eff_iv_hp
+            )
+            long_d_hp = round(float(bs_delta(spot_hp, b_strk, eff_dte_hp, eff_iv_hp, opt_t_hp)), 2)
+            short_d_hp = round(
+                float(bs_delta(spot_hp, s_strk, eff_dte_hp, eff_s_iv_hp, opt_t_hp)), 2
+            )
+            net_d_hp = round(long_d_hp - short_d_hp, 2)
+        except Exception:
+            long_d_hp = short_d_hp = net_d_hp = None
+
+    debit_frac_hp = (net_deb / width) if (width > 0 and net_deb > 0) else 0.0
+    rr_num_hp = (max_p / max(1.0, max_l)) if (max_l > 0 and max_p > 0) else 1.5
+    low_delta_hp = bool(net_deb > 0 and net_d_hp is not None and abs(net_d_hp) < 0.15)
+    is_poor_rr_hp = bool(
+        (net_deb > 0 and rr_num_hp < 0.85)
+        or (
+            dte_hp >= 10
+            and net_deb > 0
+            and (debit_frac_hp > 0.48 or rr_num_hp < 1.1 or low_delta_hp)
+        )
+    )
+    debit_warn_hp = None
+    if is_poor_rr_hp:
+        delta_txt = f", Net Delta {net_d_hp:+.2f}" if net_d_hp is not None else ""
+        debit_warn_hp = (
+            f"⚠️ ILL-CONDITIONED SPREAD (1:{rr_num_hp:.1f} max R:R{delta_txt}, {dte_hp} DTE): "
+            "Spread target is unrealistic intraday; prefer wider wing or 50% size Naked Option with strict SL."
+        )
+        if pref_v == "SPREAD_ONLY":
+            pref_v = "NAKED_OPTION_OR_SPREAD"
+
+    is_credit_hp = net_deb <= 0 and float(hs.get("net_cashflow") or 0.0) < 0
+    margin_note_hp = (
+        "SEBI Hedged Margin: ~70% SPAN margin reduction vs naked short option."
+        if is_credit_hp
+        else "SEBI Hedged Margin (Defined-Risk Debit Spread): Max loss capped at Net Debit (short leg reduces cash outlay vs naked buy)."
+    )
+
     return {
         "strategy": hs.get("strategy_name") or hs.get("strategy") or "DEFINED_RISK_SPREAD",
         "preferred_vehicle": pref_v,
         "buy_leg": buy_leg_s,
         "sell_leg": sell_leg_s,
         "legs": legs or [],
+        "long_delta": long_d_hp,
+        "short_delta": short_d_hp,
+        "net_spread_delta": net_d_hp,
         "net_debit_per_share": round(net_deb, 2),
         "max_loss": max_l,
         "max_profit": max_p,
@@ -5855,6 +5920,9 @@ def _resolve_renderable_hedge_plan(
         "booking_target_70": bk_70,
         "spread_stop_loss": sl_50,
         "short_strike": s_strk,
+        "is_poor_rr": is_poor_rr_hp,
+        "debit_rr_warning": debit_warn_hp,
+        "margin_benefit_note": margin_note_hp,
         "adaptive_regime": hs.get("thesis") or "",
     }
 
@@ -6363,7 +6431,11 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
             # Prevents OPENING_DRIVE_IGNITION CE from being labelled "OPTIONS PUT SURGE".
             alert_type_val = getattr(alert, "alert_type", "")
             th_val = (getattr(alert, "time_horizon", "") or "").upper()
-            if alert_type_val in (
+            if alert_type_val == "MTF_OTE_STOCH_SCALP":
+                opt_tag = (
+                    f"MTF OTE STOCH SCALP ({'PUT' if is_put else 'CALL'}) [1m/3m/5m SNIPER ⚡]"
+                )
+            elif alert_type_val in (
                 "INDEX_MICRO_SCALP",
                 "FNO_STOCK_MICRO_SCALP",
                 "MICRO_SCALP",
@@ -6613,7 +6685,11 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
             if exec_mandate_chk == "HEDGED_SPREAD_MANDATORY" or (
                 getattr(alert, "preferred_vehicle", "") == "SPREAD_ONLY"
             ):
-                pref_veh = "SPREAD_ONLY"
+                if not (isinstance(resolved_hp, dict) and resolved_hp.get("is_poor_rr")):
+                    pref_veh = "SPREAD_ONLY"
+            if isinstance(resolved_hp, dict) and resolved_hp.get("is_poor_rr"):
+                if pref_veh == "SPREAD_ONLY":
+                    pref_veh = "NAKED_OPTION_OR_SPREAD"
             if pref_veh == "SPREAD_ONLY" and not is_primed:
                 act = "EXECUTE HEDGED SPREAD"
                 spread_ref_inline = " <b>[🛡️ HEDGED SPREAD MANDATED 👇 — DO NOT BUY NAKED]</b>"
@@ -6719,16 +6795,20 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
             ]
             if len(_e_nums) >= 2:
                 lo_e, hi_e = min(_e_nums[0], _e_nums[1]), max(_e_nums[0], _e_nums[1])
-                _anchor_e = float(
-                    getattr(alert, "option_premium", None)
-                    or getattr(alert, "trigger_level", None)
-                    or getattr(alert, "ltp", 0.0)
-                    or 0.0
-                )
-                if lo_e * 0.98 <= _anchor_e <= hi_e * 1.02:
-                    entry_val = _anchor_e
+                _trig_e = float(getattr(alert, "trigger_level", None) or 0.0)
+                if _trig_e > 0 and lo_e <= _trig_e <= hi_e:
+                    entry_val = _trig_e
                 else:
-                    entry_val = round((lo_e + hi_e) / 2.0, 2)
+                    _anchor_e = float(
+                        getattr(alert, "option_premium", None)
+                        or _trig_e
+                        or getattr(alert, "ltp", 0.0)
+                        or 0.0
+                    )
+                    if lo_e * 0.98 <= _anchor_e <= hi_e * 1.02:
+                        entry_val = _anchor_e
+                    else:
+                        entry_val = round((lo_e + hi_e) / 2.0, 2)
             elif len(_e_nums) == 1:
                 entry_val = _e_nums[0]
         except Exception:
@@ -6962,11 +7042,10 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                             _pref_veh_risk == "SPREAD_ONLY"
                             and isinstance(_hp_risk, dict)
                             and _hp_risk.get("max_loss")
+                            and not _hp_risk.get("is_poor_rr")
                         ):
                             max_loss = float(_hp_risk["max_loss"])
-                        elif (not max_loss) or abs(float(max_loss) - computed_lot_risk) > max(
-                            500.0, computed_lot_risk * 0.25
-                        ):
+                        elif (not max_loss) or abs(float(max_loss) - computed_lot_risk) > 5.0:
                             max_loss = computed_lot_risk
             except Exception as e_suppressed:
                 logger.debug(
@@ -7829,11 +7908,7 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
     # Dual-Blueprint Regime Verdict Tag
     # Check whether a defined-risk hedge box is present so secondary regime telemetry
     # (0DTE Phase / IV Skew) doesn't crowd above the Entry / SL / Targets block.
-    _hp_chk = actionable_plan.get("hedge_plan") or (
-        alert.metrics.get("hedge_plan")
-        if isinstance(getattr(alert, "metrics", None), dict)
-        else None
-    )
+    _hp_chk = _resolve_renderable_hedge_plan(actionable_plan, alert)
     _has_hedge_box = bool(
         isinstance(_hp_chk, dict)
         and (
@@ -7851,6 +7926,8 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
         or actionable_plan.get("preferred_vehicle")
         or getattr(alert, "preferred_vehicle", None)
     )
+    if isinstance(_hp_chk, dict) and _hp_chk.get("is_poor_rr") and pref_veh_banner == "SPREAD_ONLY":
+        pref_veh_banner = "NAKED_OPTION_OR_SPREAD"
     rv = actionable_plan.get("regime_verdict") or (
         alert.metrics.get("regime_verdict")
         if isinstance(getattr(alert, "metrics", None), dict)
@@ -8017,9 +8094,10 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
         adapt_note = hedge_plan.get("adaptive_regime")
         adapt_str = f" · <i>{adapt_note}</i>" if adapt_note else ""
 
-        margin_benefit_str = (
-            hedge_plan.get("margin_benefit_note")
-            or "SEBI Hedged Margin: ~70% margin reduction. Defined-risk payoff structure."
+        margin_benefit_str = hedge_plan.get("margin_benefit_note") or (
+            "SEBI Hedged Margin: ~70% SPAN margin reduction vs naked short option."
+            if net_deb <= 0
+            else "SEBI Hedged Margin (Defined-Risk Debit Spread): Max loss capped at Net Debit (short leg reduces cash outlay vs naked buy)."
         )
 
         hedge_box = (
@@ -9202,11 +9280,30 @@ def render_auto_alert(alert: Any, in_market: bool = True) -> str:
                         lc_str,
                     )
                     lc_str = re.sub(r"\s+", " ", lc_str).strip()
-                    c_excerpt = _clean_sig_phrase(lc_str, 110)
-                    if c_excerpt and len(c_excerpt) < len(lc_str) and ". " in c_excerpt:
-                        last_sent_end = c_excerpt.rfind(". ")
-                        if last_sent_end >= 25:
-                            c_excerpt = c_excerpt[:last_sent_end].strip()
+                    c_excerpt = _clean_sig_phrase(lc_str, 135)
+                    if c_excerpt and len(c_excerpt) < len(lc_str):
+                        if ". " in c_excerpt and c_excerpt.rfind(". ") >= 25:
+                            c_excerpt = c_excerpt[: c_excerpt.rfind(". ")].strip()
+                        else:
+                            words = c_excerpt.split()
+                            while len(words) > 4 and words[-1].lower().strip(",;:-") in (
+                                "a",
+                                "an",
+                                "the",
+                                "on",
+                                "at",
+                                "to",
+                                "for",
+                                "with",
+                                "in",
+                                "of",
+                                "and",
+                                "or",
+                                "by",
+                                "tight",
+                            ):
+                                words.pop()
+                            c_excerpt = " ".join(words).rstrip(",;:- ") + "…"
                     if c_excerpt and c_excerpt not in clean_summary and c_excerpt not in plan_str:
                         sigs.append(f"AI: {c_excerpt}")
 

@@ -180,6 +180,9 @@ class EODReport:
     ui_total_realized_r: float = 0.0
     ui_avg_r_multiple: float = 0.0
     ui_profit_factor: float = 0.0
+    # ── Shadow Gate Attribution (Suppressed Candidate Efficacy) ─────────────
+    shadow_gate_ablation: dict[str, dict[str, Any]] = field(default_factory=dict)
+    shadow_recommendations: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -421,6 +424,36 @@ class EODReport:
         )
         for p in self.system_improvement_points:
             lines.append(f"- {p}")
+
+        if self.shadow_gate_ablation:
+            lines.extend(
+                [
+                    "",
+                    "### 🔍 Shadow Suppression & Gate Efficacy Attribution",
+                    "",
+                    "| Blocking Gate | Suppressed | Evaluated | Avoided Adverse | Missed Favorable | Precision % | Net R Saved |",
+                    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+                ]
+            )
+            for gate_k, st in sorted(
+                self.shadow_gate_ablation.items(),
+                key=lambda kv: int((kv[1] or {}).get("total_suppressed", 0) or 0),
+                reverse=True,
+            ):
+                prec_v = st.get("gate_precision_pct")
+                prec_s = f"{float(prec_v):.1f}%" if prec_v is not None else "N/A"
+                net_rs = float(st.get("net_r_saved", 0.0) or 0.0)
+                lines.append(
+                    f"| `{gate_k}` | {int(st.get('total_suppressed', 0) or 0)} | "
+                    f"{int(st.get('evaluated_count', 0) or 0)} | "
+                    f"{int(st.get('avoided_adverse_moves', 0) or 0)} | "
+                    f"{int(st.get('missed_favorable_moves', 0) or 0)} | "
+                    f"{prec_s} | {net_rs:+.2f}R |"
+                )
+            for rec in self.shadow_recommendations:
+                rationale = rec.get("rationale")
+                if rationale:
+                    lines.append(f"- **Gate Action (`{rec.get('gate', 'GATE')}`):** {rationale}")
 
         # ─────────────────────────────────────────────────────────────────────
         # Section 8: Strategic Recommendations for Tomorrow
@@ -3226,6 +3259,68 @@ class EODReportGenerator:
 
         key_levels = self._compute_key_levels(mkt)
 
+        # Evaluate pending Shadow Candidates against local historical warehouse / RAM bars
+        shadow_ablation: dict[str, dict[str, Any]] = {}
+        shadow_recs: list[dict[str, Any]] = []
+        try:
+            from engine.shadow_evaluator import shadow_evaluator
+            from engine.historical_warehouse import historical_warehouse
+            from engine.market_matrix import get_market_matrix
+
+            pending_syms = set(shadow_evaluator.get_pending_symbols())
+
+            bars_by_symbol: dict[str, list[dict[str, Any]]] = {}
+            mm_inst = None
+            try:
+                mm_inst = get_market_matrix()
+            except Exception:
+                mm_inst = None
+
+            for _psym in sorted(pending_syms):
+                df_b = None
+                try:
+                    df_b = historical_warehouse.load_bars(_psym, interval="5minute", days=3)
+                except Exception:
+                    df_b = None
+                if (df_b is None or len(df_b) == 0) and mm_inst is not None:
+                    try:
+                        df_b = mm_inst.get_candles_df(
+                            _psym, timeframe="5m", limit=100, fallback_to_warehouse=False
+                        )
+                    except Exception:
+                        df_b = None
+                if df_b is not None and len(df_b) > 0:
+                    rows_b: list[dict[str, Any]] = []
+                    for _idx_t, _row_b in df_b.iterrows():
+                        try:
+                            _ts_val = (
+                                _idx_t.timestamp()
+                                if hasattr(_idx_t, "timestamp")
+                                else float(_idx_t)
+                            )
+                            rows_b.append(
+                                {
+                                    "ts": _ts_val,
+                                    "high": float(_row_b.get("high", 0.0) or 0.0),
+                                    "low": float(_row_b.get("low", 0.0) or 0.0),
+                                }
+                            )
+                        except Exception:
+                            continue
+                    if rows_b:
+                        bars_by_symbol[_psym] = rows_b
+
+            if bars_by_symbol:
+                shadow_evaluator.evaluate_pending_from_bars(bars_by_symbol, max_horizon_bars=75)
+
+            shadow_ablation = shadow_evaluator.get_suppressor_ablation_summary()
+            shadow_recs = shadow_evaluator.recommend_gate_adjustments(min_evaluated=3)
+            for _srec in shadow_recs:
+                if _srec.get("action") == "RELAX_OR_MORPH_PAYOFF" and _srec.get("rationale"):
+                    system_better.append(f"Shadow Gate Audit: {_srec['rationale']}")
+        except Exception as e_shadow_eod:
+            logger.debug(f"[EODReportGenerator] Shadow evaluation step skipped: {e_shadow_eod}")
+
         # CIO Executive Debrief via AI (Fast-LLM / Cascading Provider with timeout)
         ai_cio_debrief = self._synthesize_ai_commentary(
             date_str=date_str,
@@ -3322,6 +3417,8 @@ class EODReportGenerator:
             ui_total_realized_r=round(ui_total_realized_r, 2),
             ui_avg_r_multiple=round(ui_avg_r, 2),
             ui_profit_factor=round(ui_profit_factor, 2),
+            shadow_gate_ablation=shadow_ablation,
+            shadow_recommendations=shadow_recs,
         )
 
     def export_to_excel(self, report: EODReport, path: Optional[Path] = None) -> Path:

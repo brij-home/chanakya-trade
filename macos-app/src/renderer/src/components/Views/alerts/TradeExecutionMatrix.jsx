@@ -14,6 +14,9 @@ export function TradeExecutionMatrix({
   marketStatus,
   expiryInfo,
   densityMode = 'compact',
+  defaultPlaybookExpanded = true,
+  hideHeaderBadges = false,
+  spotPrice: spotPriceProp = null,
 }) {
   const tp = tradePlan || alert?.actionable_plan?.trade_plan || {}
   const optPlan = alert?.actionable_plan?.option_plan || {}
@@ -128,19 +131,23 @@ export function TradeExecutionMatrix({
       allLegs.length === 4
     )
 
-    // Condor strikes resolution (robust synthesis when raw legs array is absent)
-    const corridorRaw = alert?.condor_corridor ||
-      alert?.profit_corridor ||
-      alert?.actionable_plan?.profit_corridor ||
-      hedgedSpread?.profit_corridor ||
-      alert?.headline ||
-      alert?.summary || ''
-    const cMatch = corridorRaw.match(/(\d[\d,]+)\s*(?:[-–to\s]+)[₹$]?\s*(\d[\d,]+)/i)
+    // Condor strikes resolution (only for Iron Condors — never scrape dates/numbers from vertical debit spreads)
+    const corridorRaw = isIronCondor
+      ? (alert?.condor_corridor ||
+        alert?.profit_corridor ||
+        alert?.actionable_plan?.profit_corridor ||
+        hedgedSpread?.profit_corridor ||
+        alert?.headline ||
+        alert?.summary || '')
+      : ''
+    const cMatch = isIronCondor
+      ? corridorRaw.match(/(?:Corridor\s*\[|Safe corridor\s*)?₹?(\d[\d,]+)\s*(?:[-–]|to)\s*₹?(\d[\d,]+)/i)
+      : null
 
     let shortPut = hedgedSpread?.short_put_strike ? Number(hedgedSpread.short_put_strike) : (alert?.metrics?.short_put_strike ? Number(alert.metrics.short_put_strike) : null)
     let shortCall = hedgedSpread?.short_call_strike ? Number(hedgedSpread.short_call_strike) : (alert?.metrics?.short_call_strike ? Number(alert.metrics.short_call_strike) : null)
-    if (!shortPut && cMatch) shortPut = Number(cMatch[1].replace(/,/g, ''))
-    if (!shortCall && cMatch) shortCall = Number(cMatch[2].replace(/,/g, ''))
+    if (isIronCondor && !shortPut && cMatch) shortPut = Number(cMatch[1].replace(/,/g, ''))
+    if (isIronCondor && !shortCall && cMatch) shortCall = Number(cMatch[2].replace(/,/g, ''))
 
     let longPut = hedgedSpread?.long_put_strike ? Number(hedgedSpread.long_put_strike) : (alert?.metrics?.long_put_strike ? Number(alert.metrics.long_put_strike) : null)
     let longCall = hedgedSpread?.long_call_strike ? Number(hedgedSpread.long_call_strike) : (alert?.metrics?.long_call_strike ? Number(alert.metrics.long_call_strike) : null)
@@ -203,12 +210,16 @@ export function TradeExecutionMatrix({
     }
 
     const flowType = isIronCondor ? 'NET_CREDIT' : (hedgedSpread?.flow_type || (hedgedSpread?.net_cashflow < 0 ? 'NET_CREDIT' : 'NET_DEBIT'))
-    const profitCorridor = hedgedSpread?.profit_corridor || (shortPut && shortCall ? `₹${formatNum(shortPut)} – ₹${formatNum(shortCall)}` : null)
+    const profitCorridor = isIronCondor
+      ? (hedgedSpread?.profit_corridor || (shortPut && shortCall ? `₹${formatNum(shortPut)} – ₹${formatNum(shortCall)}` : null))
+      : null
     const netCreditUnit = levels?.entry || (alert?.entry ? Number(alert.entry) : null)
-    const breakevensStr = hedgedSpread?.breakevens ||
-      (hedgedSpread?.breakeven_points && hedgedSpread.breakeven_points.length >= 2
-        ? `₹${formatNum(hedgedSpread.breakeven_points[0])} – ₹${formatNum(hedgedSpread.breakeven_points[1])}`
-        : (shortPut && shortCall && netCreditUnit ? `₹${formatNum(shortPut - netCreditUnit)} – ₹${formatNum(shortCall + netCreditUnit)}` : null))
+    const breakevensStr = isIronCondor
+      ? (hedgedSpread?.breakevens ||
+        (hedgedSpread?.breakeven_points && hedgedSpread.breakeven_points.length >= 2
+          ? `₹${formatNum(hedgedSpread.breakeven_points[0])} – ₹${formatNum(hedgedSpread.breakeven_points[1])}`
+          : (shortPut && shortCall && netCreditUnit ? `₹${formatNum(shortPut - netCreditUnit)} – ₹${formatNum(shortCall + netCreditUnit)}` : null)))
+      : null
 
     // Fallbacks if vertical spread legs were not complete:
     const fallbackBuyStrike = hedgedSpread?.buy_strike || optPlan?.strike || alert?.strike
@@ -245,24 +256,24 @@ export function TradeExecutionMatrix({
     }
 
     const _lotSz = lotSize || 1
-    const netDebit = hedgedSpread?.net_debit_per_unit
+    const netDebit = (hedgedSpread?.net_debit_per_unit != null ? Math.round(Number(hedgedSpread.net_debit_per_unit) * 100) / 100 : null)
       ?? (buyLeg?.premium != null && sellLeg?.premium != null
           ? Math.max(0.1, Math.round(Math.abs(buyLeg.premium - sellLeg.premium) * 100) / 100)
           : null)
       ?? (hedgedSpread?.net_cashflow != null && lotSize
-          ? Math.round((hedgedSpread.net_cashflow / _lotSz) * 100) / 100
+          ? Math.round((Math.abs(hedgedSpread.net_cashflow) / _lotSz) * 100) / 100
           : null)
       ?? hedgedSpread?.net_debit
       ?? null
 
-    let maxProfit = hedgedSpread?.max_profit_pts ?? hedgedSpread?.max_profit ?? null
+    let maxProfit = hedgedSpread?.max_profit_pts ?? (hedgedSpread?.max_profit != null ? Math.round(Number(hedgedSpread.max_profit) * 100) / 100 : null)
     if (maxProfit === null && isIronCondor && netCreditUnit) {
       maxProfit = Math.round(netCreditUnit * _lotSz)
     } else if (maxProfit === null && buyLeg?.strike && sellLeg?.strike && netDebit) {
       maxProfit = Math.max(0, Math.round((Math.abs(buyLeg.strike - sellLeg.strike) - netDebit) * 100) / 100)
     }
 
-    let maxLoss = hedgedSpread?.max_loss ?? null
+    let maxLoss = hedgedSpread?.max_loss != null ? Math.round(Number(hedgedSpread.max_loss) * 100) / 100 : null
     if (maxLoss === null && isIronCondor) {
       const slUnit = levels?.sl || (alert?.sl ? Number(alert.sl) : null)
       if (slUnit) maxLoss = Math.round(slUnit * _lotSz)
@@ -277,13 +288,29 @@ export function TradeExecutionMatrix({
     )
 
     const _rawBreakeven = hedgedSpread?.breakeven_point ?? hedgedSpread?.breakeven_spot ?? (
+      Array.isArray(hedgedSpread?.breakeven_points) && hedgedSpread.breakeven_points.length === 1
+        ? hedgedSpread.breakeven_points[0]
+        : null
+    ) ?? (
       buyLeg?.strike && netDebit
-        ? (isBull ? buyLeg.strike + netDebit : buyLeg.strike - netDebit)
+        ? (buyLeg.optionType === 'PE' ? buyLeg.strike - netDebit : buyLeg.strike + netDebit)
         : null
     )
     const breakeven = (_rawBreakeven && buyLeg?.strike && _rawBreakeven > 0 && _rawBreakeven < buyLeg.strike * 1.5)
-      ? _rawBreakeven
+      ? Math.round(Number(_rawBreakeven) * 100) / 100
       : null
+
+    const refSpot = Number(spotPriceProp || lifecycle?.spotNum || hedgedSpread?.spot_price || alert?.underlying_spot || alert?.metrics?.spot || 0) || null
+    let spreadMoneyness = null
+    if (!isIronCondor && refSpot && buyLeg?.strike && sellLeg?.strike) {
+      const loK = Math.min(buyLeg.strike, sellLeg.strike)
+      const hiK = Math.max(buyLeg.strike, sellLeg.strike)
+      if (buyLeg.optionType === 'CE') {
+        spreadMoneyness = refSpot > hiK * 1.002 ? 'DEEP ITM SPREAD' : refSpot >= loK * 0.998 ? 'ITM/ATM SPREAD' : 'OTM SPREAD'
+      } else if (buyLeg.optionType === 'PE') {
+        spreadMoneyness = refSpot < loK * 0.998 ? 'DEEP ITM SPREAD' : refSpot <= hiK * 1.002 ? 'ITM/ATM SPREAD' : 'OTM SPREAD'
+      }
+    }
 
     const spreadName = hedgedSpread?.spread_name || (
       hedgedSpread?.strategy_name ? hedgedSpread.strategy_name.replace(/_/g, ' ') : (isIronCondor ? 'Defined-Risk Iron Condor' : isBull ? 'Bull Call Spread' : 'Bear Put Spread')
@@ -314,8 +341,10 @@ export function TradeExecutionMatrix({
       flowType,
       profitCorridor,
       breakevensStr,
+      refSpot,
+      spreadMoneyness,
     }
-  }, [hedgedSpread, optPlan, alert, isBull, levels, lotSize, cleanSym])
+  }, [hedgedSpread, optPlan, alert, isBull, levels, lotSize, cleanSym, spotPriceProp, lifecycle?.spotNum])
 
   const hasLevels = Boolean(
     (levels?.entry !== null && levels?.entry !== undefined) ||
@@ -337,6 +366,10 @@ export function TradeExecutionMatrix({
     (alert?.headline || '').includes('CONDOR') ||
     hedgedSpreadData?.isIronCondor
   )
+  const isPureDebitSpread = Boolean(
+    !isNeutralSpread && (levels?.isPureDebitSpread || lifecycle?.isPureDebitSpread || (hedgedSpreadData && hedgedSpreadData.flowType === 'NET_DEBIT' && (alert?.alert_type === 'INDEX_POSITIONAL_SPREAD' || alert?.derivative_type === 'SPREAD' || alert?.actionable_plan?.instrument_type === 'OPTION_SPREAD')))
+  )
+  const spotInvalidation = alert?.structural_spot_sl || alert?.underlying_sl || alert?.metrics?.spot_invalidation_anchor || alert?.actionable_plan?.spot_invalidation_anchor || null
 
   const isUpward = (levels && levels.isUpwardPayoff !== undefined)
     ? levels.isUpwardPayoff
@@ -366,33 +399,27 @@ export function TradeExecutionMatrix({
   // Active Target Stage in Flight
   const activeStage = isTimeStop ? 'TIME_STOP' : isSLHit ? 'SL' : isExpired ? 'EXPIRED' : isInvalidated ? 'INVALIDATED' : isT3Hit ? 'T3_DONE' : isT2Hit ? 'T3' : isT1Hit ? 'T2' : 'T1'
 
-  // Distance & Progress to Active Stage
-  let t1DistInfo = null
-  if (levels?.entry && levels?.t1 && currentPrice && !isSLHit && !isT1Hit) {
-    const total = Math.abs(levels?.t1 - levels?.entry)
-    const current = Math.abs(currentPrice - levels?.entry)
-    const pct = total > 0 ? Math.min(99, Math.max(0, Math.round((current / total) * 100))) : 0
-    const remPts = Math.abs(levels?.t1 - currentPrice)
-    t1DistInfo = { pct, remPts }
+  // Distance & Progress to Active Stage (signed directional progress; never treats drawdown as progress)
+  const computeStageDist = (fromLevel, targetLevel) => {
+    if (!fromLevel || !targetLevel || !currentPrice) return null
+    const total = Math.abs(targetLevel - fromLevel)
+    const signedMove = isUpward ? (currentPrice - fromLevel) : (fromLevel - currentPrice)
+    const pct = total > 0 ? Math.min(99, Math.max(0, Math.round((signedMove / total) * 100))) : 0
+    const remPts = Math.abs(targetLevel - currentPrice)
+    const remPctVal = currentPrice > 0 ? (remPts / currentPrice) * 100 : 0
+    const remDir = isUpward
+      ? (targetLevel >= currentPrice ? '+' : '-')
+      : (targetLevel <= currentPrice ? '-' : '+')
+    return {
+      pct,
+      remPts,
+      remPct: `${remDir}${remPctVal.toFixed(1)}%`,
+    }
   }
 
-  let t2DistInfo = null
-  if (levels?.t1 && levels?.t2 && currentPrice && isT1Hit && !isT2Hit) {
-    const total = Math.abs(levels?.t2 - levels?.t1)
-    const current = Math.abs(currentPrice - levels?.t1)
-    const pct = total > 0 ? Math.min(99, Math.max(0, Math.round((current / total) * 100))) : 0
-    const remPts = Math.abs(levels?.t2 - currentPrice)
-    t2DistInfo = { pct, remPts }
-  }
-
-  let t3DistInfo = null
-  if (levels?.t2 && levels?.t3 && currentPrice && isT2Hit && !isT3Hit) {
-    const total = Math.abs(levels?.t3 - levels?.t2)
-    const current = Math.abs(currentPrice - levels?.t2)
-    const pct = total > 0 ? Math.min(99, Math.max(0, Math.round((current / total) * 100))) : 0
-    const remPts = Math.abs(levels?.t3 - currentPrice)
-    t3DistInfo = { pct, remPts }
-  }
+  const t1DistInfo = (!isSLHit && !isT1Hit) ? computeStageDist(levels?.entry, levels?.t1) : null
+  const t2DistInfo = (isT1Hit && !isT2Hit) ? computeStageDist(levels?.t1, levels?.t2) : null
+  const t3DistInfo = (isT2Hit && !isT3Hit) ? computeStageDist(levels?.t2, levels?.t3) : null
 
   // Visual Runway Progress Percentage
   let progressPct = 30
@@ -436,13 +463,21 @@ export function TradeExecutionMatrix({
   const pyramidRule = alert.actionable_plan?.pyramid_rule || alert.metrics?.pyramid_rule || tp.pyramid_rule
   const structuralFloor50 = alert.actionable_plan?.structural_floor_50sma || alert.metrics?.structural_floor_50sma || tp.structural_floor_50sma
 
-  const expBadge = expiryInfo?.formatted
+  const rawHorizonKey = String(horizonInfo?.key || alert?.time_horizon || '').toUpperCase()
+  const isLongHorizon = rawHorizonKey === 'MULTIBAGGER' || rawHorizonKey === 'LONG_TERM' || String(alert?.alert_type || '').toUpperCase() === 'MULTIBAGGER'
+  const isSwingMid = rawHorizonKey === 'SWING_MID' || rawHorizonKey === 'POSITIONAL'
+  const actualT1RR = levels?.t1_rr ? `${levels.t1_rr}R` : '+2R'
+  const maxRiskAllocPct = levels?.sl_pct && Number(levels.sl_pct) > 0
+    ? Math.min(25, Math.max(1, Number((100 / Number(levels.sl_pct)).toFixed(1))))
+    : null
+
+  const expBadge = (isDerivative || isNeutralSpread) && expiryInfo?.formatted
     ? `⏳ ${expiryInfo.formatted}${expiryInfo.dte !== null ? ` (${expiryInfo.dte} DTE)` : ''}`
-    : expiryInfo?.expiry_date
+    : (isDerivative || isNeutralSpread) && expiryInfo?.expiry_date
     ? `⏳ Exp: ${expiryInfo.expiry_date}`
     : null
 
-  const [isPlaybookExpanded, setIsPlaybookExpanded] = React.useState(true)
+  const [isPlaybookExpanded, setIsPlaybookExpanded] = React.useState(defaultPlaybookExpanded)
   const [isSpreadExpanded, setIsSpreadExpanded] = React.useState(true)
 
   return (
@@ -480,12 +515,13 @@ export function TradeExecutionMatrix({
               🎯 T1 HIT · 50% BOOKED · SL RISK-FREE
             </span>
           ) : currentPrice && levels?.entry ? (
-            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 dark:bg-gold/15 dark:text-gold dark:border-gold/30">
+            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/35">
               ⚡ ACTIVE · IN FLIGHT
             </span>
           ) : null}
         </div>
 
+        {!hideHeaderBadges && (
         <div className="flex items-center gap-1.5 text-[11px] font-mono font-bold flex-wrap">
           <span className={`px-1.5 py-0.5 rounded border ${mktBadge.cls}`}>
             {mktBadge.label}
@@ -512,6 +548,7 @@ export function TradeExecutionMatrix({
             </span>
           )}
         </div>
+        )}
       </div>
 
       {/* 5-Column High-Density Stage Grid */}
@@ -558,18 +595,18 @@ export function TradeExecutionMatrix({
             : isExtended
             ? 'bg-amber-100/80 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/40 shadow-sm'
             : currentPrice && !isSLHit
-            ? 'bg-amber-50/90 dark:bg-gold/15 border border-amber-300 dark:border-gold/50 shadow-sm'
-            : 'bg-amber-50/60 dark:bg-gold/5 border border-amber-200 dark:border-gold/25'
+            ? 'bg-amber-50/90 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/35 shadow-sm'
+            : 'bg-amber-50/60 dark:bg-amber-500/5 border border-amber-200 dark:border-amber-500/20'
         }`}>
           <div className="flex items-center justify-between text-[11px]">
-            <span className={`font-black uppercase tracking-wider ${isScratchDirective ? 'text-amber-800 dark:text-amber-300' : isExtended ? 'text-amber-800 dark:text-amber-400' : 'text-amber-800 dark:text-gold'}`}>
-              {isScratchDirective ? '⏱️ Scratch Active' : isNeutralSpread ? '⚡ Net Credit' : isExtended ? '🛑 No Chase' : '⚡ Entry Trigger'}
+            <span className={`font-black uppercase tracking-wider ${isScratchDirective ? 'text-amber-800 dark:text-amber-300' : isExtended ? 'text-amber-800 dark:text-amber-400' : 'text-amber-800 dark:text-amber-300'}`}>
+              {isScratchDirective ? '⏱️ Scratch Active' : isNeutralSpread ? '⚡ Net Credit' : isPureDebitSpread ? '⚡ Net Debit' : isExtended ? '🛑 No Chase' : '⚡ Entry Trigger'}
             </span>
-            <span className={`font-bold ${isScratchDirective ? 'text-amber-900 bg-amber-200/90 dark:text-amber-200 dark:bg-amber-500/30 px-1 rounded' : isExtended ? 'text-amber-900 bg-amber-200/80 dark:text-amber-300 dark:bg-amber-500/20 px-1 rounded' : 'text-amber-800 dark:text-amber-300'}`}>
-              {isScratchDirective ? 'SCRATCH CMP' : isNeutralSpread ? 'CREDIT' : isExtended ? `EXTENDED +${extendedPct}%` : (isUpward ? 'BUY' : 'SELL')}
+            <span className={`font-bold ${isScratchDirective ? 'text-amber-900 bg-amber-200/90 dark:text-amber-200 dark:bg-amber-500/30 px-1 rounded' : isExtended ? 'text-amber-900 bg-amber-200/80 dark:text-amber-300 dark:bg-amber-500/20 px-1 rounded' : 'text-amber-900 bg-amber-200/70 dark:text-amber-200 dark:bg-amber-500/20 px-1 rounded'}`}>
+              {isScratchDirective ? 'SCRATCH CMP' : isNeutralSpread ? 'CREDIT' : isPureDebitSpread ? 'DEBIT' : isExtended ? `EXTENDED +${extendedPct}%` : (isUpward ? 'BUY' : 'SELL')}
             </span>
           </div>
-          <div className="text-xs font-black text-amber-950 dark:text-amber-200 mt-0.5">
+          <div className="text-xs font-black text-amber-950 dark:text-white mt-0.5">
             {currSym}{formatNum(levels?.entry)}
           </div>
           {isScratchDirective ? (
@@ -624,8 +661,11 @@ export function TradeExecutionMatrix({
             {currSym}{formatNum(levels?.t1)}
           </div>
           {t1DistInfo && !isT1Hit ? (
-            <div className="text-[10px] text-emerald-800 dark:text-emerald-300 font-bold truncate">
-              {t1DistInfo.pct}% · {currSym}{formatNum(t1DistInfo.remPts)} away
+            <div
+              className="text-[10px] text-emerald-800 dark:text-emerald-300 font-bold truncate"
+              title={`Progress from entry: ${t1DistInfo.pct}% | Remaining to T1: ${currSym}${formatNum(t1DistInfo.remPts)} (${t1DistInfo.remPct})`}
+            >
+              {t1DistInfo.remPct} left · {currSym}{formatNum(t1DistInfo.remPts)}
             </div>
           ) : isT1Hit ? (
             <div className="text-[10px] text-emerald-800 dark:text-emerald-200 font-bold truncate">
@@ -654,8 +694,11 @@ export function TradeExecutionMatrix({
             {currSym}{formatNum(levels?.t2)}
           </div>
           {t2DistInfo && !isT2Hit ? (
-            <div className="text-[10px] text-cyan-800 dark:text-cyan-300 font-bold truncate">
-              {t2DistInfo.pct}% · {currSym}{formatNum(t2DistInfo.remPts)} away
+            <div
+              className="text-[10px] text-cyan-800 dark:text-cyan-300 font-bold truncate"
+              title={`Progress from T1: ${t2DistInfo.pct}% | Remaining to T2: ${currSym}${formatNum(t2DistInfo.remPts)} (${t2DistInfo.remPct})`}
+            >
+              {t2DistInfo.remPct} left · {currSym}{formatNum(t2DistInfo.remPts)}
             </div>
           ) : isT2Hit ? (
             <div className="text-[10px] text-cyan-800 dark:text-cyan-200 font-bold truncate">
@@ -684,8 +727,11 @@ export function TradeExecutionMatrix({
             {currSym}{formatNum(isNeutralSpread ? levels?.entry : levels?.t3)}
           </div>
           {t3DistInfo && !isT3Hit ? (
-            <div className="text-[10px] text-purple-800 dark:text-purple-300 font-bold truncate">
-              {t3DistInfo.pct}% · {currSym}{formatNum(t3DistInfo.remPts)} away
+            <div
+              className="text-[10px] text-purple-800 dark:text-purple-300 font-bold truncate"
+              title={`Progress from T2: ${t3DistInfo.pct}% | Remaining to T3: ${currSym}${formatNum(t3DistInfo.remPts)} (${t3DistInfo.remPct})`}
+            >
+              {t3DistInfo.remPct} left · {currSym}{formatNum(t3DistInfo.remPts)}
             </div>
           ) : isT3Hit ? (
             <div className="text-[10px] text-purple-800 dark:text-purple-200 font-bold truncate">
@@ -745,7 +791,7 @@ export function TradeExecutionMatrix({
       {hasLevels && (
       <div className="relative w-full h-1.5 rounded-full bg-surface border border-border/40 overflow-hidden flex items-center">
         <div className={`h-full border-r ${isSLHit ? 'bg-rose-500/60 border-rose-500' : 'bg-rose-500/30 border-rose-500/60'}`} style={{ width: '20%' }} title="Stop Loss Zone" />
-        <div className="h-full bg-gold/30 border-r border-gold/60" style={{ width: '10%' }} title="Entry Zone" />
+        <div className="h-full bg-amber-500/30 border-r border-amber-500/60" style={{ width: '10%' }} title="Entry Zone" />
         <div className={`h-full border-r ${isT1Hit ? 'bg-emerald-500/50 border-emerald-400' : 'bg-emerald-500/25 border-emerald-500/60'}`} style={{ width: '30%' }} title="T1 Profit Zone" />
         <div className={`h-full border-r ${isT2Hit ? 'bg-cyan-500/50 border-cyan-400' : 'bg-cyan-500/25 border-cyan-500/60'}`} style={{ width: '20%' }} title="T2 Expansion Zone" />
         <div className={`h-full ${isT3Hit ? 'bg-purple-500/60' : 'bg-purple-500/25'}`} style={{ width: '20%' }} title="T3 Runner Moonshot Zone" />
@@ -760,7 +806,7 @@ export function TradeExecutionMatrix({
                 ? 'bg-cyan-400 border-cyan-100 ring-1 ring-cyan-300 animate-pulse'
                 : isT1Hit
                 ? 'bg-emerald-400 border-emerald-100 ring-1 ring-emerald-300 animate-pulse'
-                : 'bg-gold border-gold/50'
+                : 'bg-amber-400 border-amber-100'
             }`}
             style={{ left: `${progressPct}%` }}
             title={`Live Position: ${currSym}${formatNum(currentPrice)} (${progressPct}% runway)`}
@@ -831,6 +877,16 @@ export function TradeExecutionMatrix({
             </button>
 
             <div className="flex items-center gap-1.5 flex-wrap font-mono">
+              {hedgedSpreadData.spreadMoneyness && (
+                <span className="px-2 py-0.5 rounded-md bg-purple-100 text-purple-900 border border-purple-300 dark:bg-purple-500/20 dark:text-purple-200 dark:border-purple-400/35 font-bold text-[10px]">
+                  {hedgedSpreadData.spreadMoneyness}
+                </span>
+              )}
+              {hedgedSpreadData.refSpot && (
+                <span className="px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-800 border border-zinc-300 dark:bg-zinc-800/80 dark:text-zinc-200 dark:border-zinc-600/40 font-bold text-[10px]">
+                  Spot ₹{formatNum(hedgedSpreadData.refSpot)}
+                </span>
+              )}
               <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-900 border border-sky-300 dark:bg-sky-900/60 dark:text-sky-200 dark:border-sky-400/30 font-bold text-[10.5px]">
                 R:R <span className="text-slate-950 dark:text-white font-black">{hedgedSpreadData.rrRatio}</span>
               </span>
@@ -1089,9 +1145,52 @@ export function TradeExecutionMatrix({
             </button>
           </div>
           <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30 uppercase tracking-wider">
-            {isNeutralSpread ? 'Delta-Neutral Theta Harvest' : isOptionSell ? 'Short Option Decay' : 'Directional Asymmetric Convexity'}
+            {isNeutralSpread ? 'Delta-Neutral Theta Harvest' : isPureDebitSpread ? 'Defined-Risk Debit Spread' : isOptionSell ? 'Short Option Decay' : isLongHorizon ? 'Multi-Quarter Compounding' : isSwingMid ? 'Positional Stage-2 Markup' : 'Directional Asymmetric Convexity'}
           </span>
         </div>
+
+        {/* Fundamental & Risk-Sizing Strip for Multibagger / Long-Term Setups */}
+        {isLongHorizon && (alert?.metrics?.multibagger_score || alert?.actionable_plan?.fundamental_anchors || maxRiskAllocPct) && (
+          <div className="flex items-center flex-wrap gap-1.5 px-2 py-1 rounded-lg bg-purple-500/10 border border-purple-500/25 text-[10px] font-mono">
+            {alert?.metrics?.trend_template_passed !== undefined && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">
+                SEPA {alert.metrics.trend_template_passed}/8
+              </span>
+            )}
+            {alert?.metrics?.weinstein_stage && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-bold">
+                {String(alert.metrics.weinstein_stage).replace(/_/g, ' ')}
+              </span>
+            )}
+            {alert?.metrics?.forensic_safe !== undefined && (
+              <span className={`px-1.5 py-0.5 rounded border font-bold ${
+                alert.metrics.forensic_safe
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+              }`}>
+                Forensic: {alert.metrics.forensic_safe ? 'PASS' : 'WARN'}
+              </span>
+            )}
+            {alert?.actionable_plan?.fundamental_anchors?.roce_pct !== undefined && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
+                ROCE {alert.actionable_plan.fundamental_anchors.roce_pct}%
+              </span>
+            )}
+            {alert?.actionable_plan?.fundamental_anchors?.debt_equity !== undefined && (
+              <span className="px-1.5 py-0.5 rounded bg-zinc-500/15 text-zinc-200 border border-zinc-500/30 font-bold">
+                D/E {alert.actionable_plan.fundamental_anchors.debt_equity}
+              </span>
+            )}
+            {maxRiskAllocPct && (
+              <span
+                className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200 border border-purple-400/35 font-bold"
+                title={`With -${levels?.sl_pct}% structural SL, sizing <= ${maxRiskAllocPct}% of portfolio keeps max portfolio drawdown at 1%`}
+              >
+                ⚖️ 1%-Risk Sizing Cap: ≤{maxRiskAllocPct}% cap
+              </span>
+            )}
+          </div>
+        )}
 
         {/* 4-Step Execution Grid & Recommendation Banner */}
         {isPlaybookExpanded && (
@@ -1102,7 +1201,7 @@ export function TradeExecutionMatrix({
               <div className="flex items-center justify-between pb-1 border-b border-border/30 dark:border-white/5">
                 <span className="font-bold text-emerald-800 dark:text-emerald-400 uppercase text-[10px]">1. Entry Execution</span>
                 <span className="px-1.5 py-0.2 rounded text-[9.5px] font-black bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
-                  {isNeutralSpread ? '4-LEG BASKET' : 'LIMIT / STOP'}
+                  {isNeutralSpread ? '4-LEG BASKET' : isPureDebitSpread ? '2-LEG SPREAD' : isLongHorizon ? 'ACCUMULATE' : 'LIMIT / STOP'}
                 </span>
               </div>
               <div className="my-1.5 font-sans text-slate-700 dark:text-slate-200 text-[11px] leading-snug">
@@ -1114,27 +1213,39 @@ export function TradeExecutionMatrix({
                   <>
                     Execute wings first ({hedgedSpreadData?.allLegs?.[0]?.strikeLabel || 'BUY PE'} &amp; {hedgedSpreadData?.allLegs?.[3]?.strikeLabel || 'BUY CE'}) for margin relief, then SELL short corridor strikes ({hedgedSpreadData?.profitCorridor || 'Corridor'}). Collect net credit.
                   </>
-                ) : levels?.entry ? (
+                ) : isPureDebitSpread && hedgedSpreadData ? (
                   <>
-                    Enter {isDerivative ? `${cleanSym} ${alert.strike || ''} ${alert.option_type || ''}` : cleanSym} at <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>. Max chase ceiling: <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
+                    Execute 2-leg {hedgedSpreadData.spreadName || 'Vertical Spread'}: <span className="font-bold text-emerald-800 dark:text-emerald-300">BUY {hedgedSpreadData.buyLeg?.strikeLabel || 'Long Leg'}</span> &amp; <span className="font-bold text-rose-800 dark:text-rose-300">SELL {hedgedSpreadData.sellLeg?.strikeLabel || 'Hedge Leg'}</span> near Net Debit <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels?.entry)}</span>{levels?.spot_no_chase_boundary ? ` (Spot max ₹${formatNum(levels.spot_no_chase_boundary)})` : ''}.
                   </>
+                ) : levels?.entry ? (
+                  isLongHorizon ? (
+                    <>
+                      Accumulate {cleanSym} near <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>{levels?.entry_range ? ` (${levels.entry_range})` : ''}. Max chase ceiling: <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
+                    </>
+                  ) : (
+                    <>
+                      Enter {isDerivative ? `${cleanSym} ${alert.strike || ''} ${alert.option_type || ''}` : cleanSym} at <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>. Max chase ceiling: <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
+                    </>
+                  )
                 ) : (
                   <>
-                    Enter {isDerivative ? `${cleanSym} ${alert.strike || ''} ${alert.option_type || 'CE'}` : cleanSym} on confirmed 1m breakout with volume expansion.
+                    Enter {isDerivative ? `${cleanSym} ${alert.strike || ''} ${alert.option_type || 'CE'}` : cleanSym} on confirmed {isLongHorizon ? 'daily/weekly' : '1m'} breakout with volume expansion.
                   </>
                 )}
               </div>
               <div className="text-[10px] text-slate-500 dark:text-zinc-400 font-mono pt-1 border-t border-border/30 dark:border-white/5">
-                Trigger: {isNeutralSpread ? 'Within safe corridor' : '1m/5m candle close confirmation'}
+                Trigger: {isNeutralSpread ? 'Within safe corridor' : isPureDebitSpread ? 'Combined spread limit order' : isLongHorizon ? 'Daily/Weekly breakout close + vol' : isSwingMid ? 'Daily/1H close confirmation' : '1m/5m candle close confirmation'}
               </div>
             </div>
 
             {/* Step 2: Target 1 Milestone */}
             <div className="p-2 rounded-lg bg-panel/90 dark:bg-surface/80 border border-emerald-300/60 dark:border-emerald-500/25 flex flex-col justify-between">
               <div className="flex items-center justify-between pb-1 border-b border-border/30 dark:border-white/5">
-                <span className="font-bold text-emerald-800 dark:text-emerald-300 uppercase text-[10px]">2. T1 Milestone (+2R)</span>
+                <span className="font-bold text-emerald-800 dark:text-emerald-300 uppercase text-[10px]">
+                  {isLongHorizon ? `2. T1 Milestone (${actualT1RR})` : `2. T1 Milestone (${actualT1RR})`}
+                </span>
                 <span className="px-1.5 py-0.2 rounded text-[9.5px] font-black bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200">
-                  {isNeutralSpread ? '50% DECAY' : 'SCALE 50%'}
+                  {isNeutralSpread ? '50% DECAY' : isLongHorizon ? 'CORE HOLD' : 'SCALE 50%'}
                 </span>
               </div>
               <div className="my-1.5 font-sans text-slate-700 dark:text-slate-200 text-[11px] leading-snug">
@@ -1142,9 +1253,17 @@ export function TradeExecutionMatrix({
                   <>
                     At ₹{formatNum(levels?.t1)} (+50% decay), <span className="font-bold text-emerald-800 dark:text-emerald-300">book 50% profit</span> and ratchet Stop-Loss to Breakeven (Credit cost).
                   </>
+                ) : isPureDebitSpread && levels?.t1 ? (
+                  <>
+                    At spread value ₹{formatNum(levels.t1)} ({actualT1RR}), <span className="font-bold text-emerald-800 dark:text-emerald-300">book 50% partial profit</span> and trail stop toward Net Debit cost (₹{formatNum(levels.entry)}).
+                  </>
+                ) : isLongHorizon && levels?.t1 ? (
+                  <>
+                    At ₹{formatNum(levels.t1)} ({actualT1RR}), <span className="font-bold text-emerald-800 dark:text-emerald-300">do not prematurely exit core</span>; let multi-quarter earnings compound and trail base stop toward cost.
+                  </>
                 ) : levels?.t1 ? (
                   <>
-                    At ₹{formatNum(levels.t1)} (+2R), <span className="font-bold text-emerald-800 dark:text-emerald-300">book 50% partial profit</span> and immediately ratchet SL to Breakeven (₹{formatNum(levels.entry)}).
+                    At ₹{formatNum(levels.t1)} ({actualT1RR}), <span className="font-bold text-emerald-800 dark:text-emerald-300">book 50% partial profit</span> and immediately ratchet SL to Breakeven (₹{formatNum(levels.entry)}).
                   </>
                 ) : (
                   <>
@@ -1153,7 +1272,9 @@ export function TradeExecutionMatrix({
                 )}
               </div>
               <div className="text-[10px] text-emerald-800 dark:text-emerald-300/80 font-mono pt-1 border-t border-border/30 dark:border-white/5">
-                Result: Trade de-risked to 100% Free-Roll (₹0 risk)
+                {isLongHorizon
+                  ? (maxRiskAllocPct ? `Size ≤ ${maxRiskAllocPct}% portfolio for 1% max risk` : 'Zero premature 2R profit-taking')
+                  : 'Result: Trade de-risked to 100% Free-Roll (₹0 risk)'}
               </div>
             </div>
 
@@ -1162,13 +1283,25 @@ export function TradeExecutionMatrix({
               <div className="flex items-center justify-between pb-1 border-b border-border/30 dark:border-white/5">
                 <span className="font-bold text-cyan-800 dark:text-cyan-300 uppercase text-[10px]">3. Target 2 / Runner</span>
                 <span className="px-1.5 py-0.2 rounded text-[9.5px] font-black bg-cyan-100 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-200">
-                  {isNeutralSpread ? '80% DECAY' : '9-EMA TRAIL'}
+                  {isNeutralSpread ? '80% DECAY' : isPureDebitSpread ? 'SPREAD WIDTH' : isLongHorizon ? '40-WK / 200-DMA' : isSwingMid ? '50-SMA TRAIL' : '9-EMA TRAIL'}
                 </span>
               </div>
               <div className="my-1.5 font-sans text-slate-700 dark:text-slate-200 text-[11px] leading-snug">
                 {isNeutralSpread ? (
                   <>
                     At ₹{formatNum(levels?.t2)} (80% decay), harvest remaining premium. Allow final 20% lots to expire worthless if spot is stable.
+                  </>
+                ) : isPureDebitSpread && levels?.t2 ? (
+                  <>
+                    Hold remaining 50% toward T2 (₹{formatNum(levels.t2)}) and max spread payoff T3 (₹{formatNum(levels.t3)}). Exit before expiry week if momentum stalls.
+                  </>
+                ) : isLongHorizon && levels?.t2 ? (
+                  <>
+                    Hold core position for T2 (₹{formatNum(levels.t2)}) and T3 (₹{formatNum(levels.t3)}). Trail strictly on weekly closes above the 40-Week (200-Day) MA.
+                  </>
+                ) : isSwingMid && levels?.t2 ? (
+                  <>
+                    Hold remaining 50% runner for T2 (₹{formatNum(levels.t2)}) and T3 (₹{formatNum(levels.t3)}). Trail stop below rising 20/50-Day SMA on daily closes.
                   </>
                 ) : levels?.t2 ? (
                   <>
@@ -1181,7 +1314,7 @@ export function TradeExecutionMatrix({
                 )}
               </div>
               <div className="text-[10px] text-cyan-800 dark:text-cyan-300/80 font-mono pt-1 border-t border-border/30 dark:border-white/5">
-                Max upside capture on trending expansion
+                {isLongHorizon ? 'Ride routine 15%–20% corrections' : 'Max upside capture on trending expansion'}
               </div>
             </div>
 
@@ -1190,13 +1323,21 @@ export function TradeExecutionMatrix({
               <div className="flex items-center justify-between pb-1 border-b border-border/30 dark:border-white/5">
                 <span className="font-bold text-rose-800 dark:text-rose-400 uppercase text-[10px]">4. Strict Invalidation</span>
                 <span className="px-1.5 py-0.2 rounded text-[9.5px] font-black bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300">
-                  HARD STOP
+                  {isLongHorizon ? 'WEEKLY / THESIS' : isPureDebitSpread ? 'DEBIT / SPOT SL' : 'HARD STOP'}
                 </span>
               </div>
               <div className="my-1.5 font-sans text-slate-700 dark:text-slate-200 text-[11px] leading-snug">
                 {isNeutralSpread ? (
                   <>
                     If spot breaks outside corridor [{hedgedSpreadData?.profitCorridor || 'Corridor'}], exit tested spread. Max loss strictly capped at ₹{formatNum(levels?.sl)}.
+                  </>
+                ) : isPureDebitSpread && levels?.sl ? (
+                  <>
+                    Close spread if debit falls below <span className="font-bold text-rose-800 dark:text-rose-300">₹{formatNum(levels.sl)}</span>{spotInvalidation ? ` or spot breaks ₹${formatNum(spotInvalidation)}` : ''}. Max loss strictly capped at Net Debit.
+                  </>
+                ) : isLongHorizon && levels?.sl ? (
+                  <>
+                    Exit if weekly close breaches <span className="font-bold text-rose-800 dark:text-rose-300">₹{formatNum(levels.sl)}</span>, forensic audit flags manipulation, ROCE drops &lt; 15%, or Stage 3 distribution begins.
                   </>
                 ) : levels?.sl ? (
                   <>
@@ -1209,7 +1350,7 @@ export function TradeExecutionMatrix({
                 )}
               </div>
               <div className="text-[10px] text-rose-800 dark:text-rose-400/80 font-mono pt-1 border-t border-border/30 dark:border-white/5">
-                Disciplined institutional capital protection
+                {isLongHorizon ? 'Structural & fundamental capital shield' : 'Disciplined institutional capital protection'}
               </div>
             </div>
           </div>
@@ -1239,6 +1380,16 @@ export function TradeExecutionMatrix({
                         Sell safe corridor strikes while buying wings for defined risk. Collect ₹{formatNum(levels?.entry)} credit. Close 50% at ₹{formatNum(levels?.t1)} decay to de-risk.
                       </>
                     )}
+                  </>
+                ) : isPureDebitSpread && hedgedSpreadData ? (
+                  <>
+                    <span className="font-bold text-slate-950 dark:text-white">RECOMMENDATION: </span>
+                    Execute {hedgedSpreadData.spreadName || 'Vertical Spread'}: <span className="font-mono text-emerald-800 dark:text-emerald-300 font-bold">BUY {hedgedSpreadData.buyLeg?.strikeLabel || 'Long Leg'}</span> &amp; <span className="font-mono text-rose-800 dark:text-rose-300 font-bold">SELL {hedgedSpreadData.sellLeg?.strikeLabel || 'Hedge Leg'}</span> for Net Debit ₹{formatNum(levels?.entry)}{hedgedSpreadData.maxLoss !== null ? ` (Max Risk ₹${formatNum(hedgedSpreadData.maxLoss)}/lot` : ''}{hedgedSpreadData.breakeven ? `, BE ₹${formatNum(hedgedSpreadData.breakeven)})` : ')'}. Scale 50% at T1 (₹{formatNum(levels?.t1)}) and hold runner toward ₹{formatNum(levels?.t2)}–₹{formatNum(levels?.t3)}.
+                  </>
+                ) : isLongHorizon && levels?.entry ? (
+                  <>
+                    <span className="font-bold text-slate-950 dark:text-white">RECOMMENDATION: </span>
+                    ACCUMULATE <span className="font-mono font-bold text-emerald-800 dark:text-emerald-300">{cleanSym}</span> near ₹{formatNum(levels.entry)} (No-Chase ceiling ₹{formatNum(noChaseLimit || levels.entry)}). Set structural Stop-Loss at ₹{formatNum(levels.sl)}{maxRiskAllocPct ? ` (size ≤ ${maxRiskAllocPct}% portfolio for 1% max risk)` : ''}. Trail core investment on weekly closes above the 40-Week (200-Day) MA toward T1 ₹{formatNum(levels.t1)}, T2 ₹{formatNum(levels.t2)}, and T3 ₹{formatNum(levels.t3)} without premature 2R profit-taking.
                   </>
                 ) : levels?.entry ? (
                   <>
@@ -1275,8 +1426,8 @@ export function TradeExecutionMatrix({
         </div>
       )}
 
-      {/* Dynamic Institutional Guidance: Extended / Pullback / Pyramiding */}
-      {isExtended && (
+      {/* Dynamic Institutional Guidance: Extended / Pullback / Pyramiding (Equity & Long-Horizon only; never 50-DMA equity text on options) */}
+      {isExtended && !isDerivative && !isNeutralSpread && (
         <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/25 flex items-center justify-between text-[11px] text-amber-900 dark:text-amber-200 flex-wrap gap-1">
           <div className="flex items-center gap-1.5 font-bold">
             <span>⏳</span>

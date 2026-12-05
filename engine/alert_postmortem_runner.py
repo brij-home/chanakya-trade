@@ -1029,12 +1029,9 @@ def run_eod_alert_postmortems(
         mem_store = get_episodic_memory_store()
         for alert in today_alerts:
             alert_id = getattr(alert, "alert_id", "") or str(getattr(alert, "id", ""))
-            clean_sym = (
-                str(getattr(alert, "symbol", "") or "")
-                .replace("NSE:", "")
-                .replace("BSE:", "")
-                .strip()
-            )
+            from engine.alert_identity import canonical_alert_symbol
+
+            clean_sym = canonical_alert_symbol(str(getattr(alert, "symbol", "") or "")).upper()
             has_trig = getattr(alert, "has_triggered", True)
             is_dq = (
                 getattr(alert, "target_status", "")
@@ -1158,6 +1155,24 @@ def run_eod_alert_postmortems(
             )
             mem_store.record_episode(episode)
             episodic_ingested += 1
+            if (
+                bool(getattr(alert, "is_live", False))
+                and str(getattr(alert, "environment", "")).upper() == "LIVE"
+            ):
+                try:
+                    from agent.persona_tracker import get_persona_tracker
+
+                    get_persona_tracker().resolve_symbol_pending_calls(
+                        clean_sym,
+                        trade_direction=direction,
+                        exit_price=cur_p,
+                        realized_r=realized_r,
+                        status=exit_reason,
+                        provenance="FORWARD_PATH_OBSERVATION",
+                        notes=f"PostMortem EOD {alert_id}",
+                    )
+                except Exception as exc_pt_res:
+                    logger.debug(f"[AlertPostMortem] Persona outcome sync skipped: {exc_pt_res}")
     except Exception as e_mem:
         logger.warning(f"[AlertPostMortem] Episodic trade memory ingestion degraded: {e_mem}")
 

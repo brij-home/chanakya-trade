@@ -49,6 +49,9 @@ class DataSyncScheduler:
         self._last_eod_fno_ban_sync_date: Optional[str] = None
         self._last_participant_oi_sync_date: Optional[str] = None
         self._last_offpeak_fno_sync_date: Optional[str] = None
+        self._last_matrix_warmup_date: Optional[str] = None
+        self._last_events_sync_date: Optional[str] = None
+        self._last_tick_compact_date: Optional[str] = None
         self._is_syncing = False
 
     def get_sync_status(self) -> Dict[str, Any]:
@@ -65,6 +68,9 @@ class DataSyncScheduler:
                 "last_fno_ban_sync_date": self._last_fno_ban_sync_date,
                 "last_eod_fno_ban_sync_date": self._last_eod_fno_ban_sync_date,
                 "last_participant_oi_sync_date": self._last_participant_oi_sync_date,
+                "last_matrix_warmup_date": self._last_matrix_warmup_date,
+                "last_events_sync_date": self._last_events_sync_date,
+                "last_tick_compact_date": self._last_tick_compact_date,
             }
 
     # ── 0a. Morning Broker Daily Token & TOTP Refresh ───────────────
@@ -385,6 +391,108 @@ class DataSyncScheduler:
             logger.debug(f"[DataSync] Off-peak Fyers Prime backfill note: {exc}")
             return {"status": "ERROR", "error": str(exc)}
 
+    def warm_market_matrix_from_warehouse(
+        self,
+        symbols: Optional[List[str]] = None,
+        days: int = 3,
+        interval: str = "5minute",
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Pre-warm MarketMatrix RAM candle buffers from local Parquet warehouse (0 REST calls)."""
+        from engine.historical_warehouse import HistoricalWarehouse
+        from engine.market_matrix import get_market_matrix
+
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        with self._lock:
+            if not force and self._last_matrix_warmup_date == today_str:
+                return {"status": "SKIPPED", "reason": "already_warmed_today"}
+
+        wh = HistoricalWarehouse()
+        matrix = get_market_matrix()
+        tf_key = wh._interval_key(interval)
+        tf_folder = wh.base_dir / tf_key
+
+        targets: List[str] = []
+        if symbols:
+            targets = [str(s) for s in symbols if s]
+        else:
+            seen: set[str] = set()
+            for base_sym in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]:
+                if base_sym not in seen:
+                    seen.add(base_sym)
+                    targets.append(base_sym)
+            try:
+                for sym in self._resolve_universe_symbols("NIFTY_FNO") or []:
+                    if sym not in seen:
+                        seen.add(sym)
+                        targets.append(sym)
+            except Exception as _u_err:
+                logger.debug(f"[DataSync] Matrix warmup universe resolve note: {_u_err}")
+            if tf_folder.exists():
+                for child in sorted(tf_folder.iterdir()):
+                    sym_name = child.stem if child.is_file() else child.name
+                    if sym_name and sym_name not in seen and len(targets) < 300:
+                        seen.add(sym_name)
+                        targets.append(sym_name)
+
+        seeded_symbols = 0
+        seeded_bars = 0
+        for sym in targets:
+            try:
+                df = wh.load_bars(sym, interval=interval, days=max(1, int(days)))
+                if df is not None and not df.empty:
+                    added = matrix.seed_historical_candles(sym, tf_key, df)
+                    if added > 0:
+                        seeded_symbols += 1
+                        seeded_bars += added
+            except Exception as _seed_err:
+                logger.debug(f"[DataSync] Matrix warmup skip {sym}: {_seed_err}")
+
+        with self._lock:
+            self._last_matrix_warmup_date = today_str
+        logger.info(
+            f"[DataSync] Pre-open Parquet -> MarketMatrix warmup: {seeded_symbols} symbols, "
+            f"{seeded_bars} {tf_key} bars loaded (0 REST calls)."
+        )
+        return {
+            "status": "SUCCESS",
+            "timestamp": now_ist.isoformat(),
+            "interval": tf_key,
+            "seeded_symbols": seeded_symbols,
+            "seeded_bars": seeded_bars,
+        }
+
+    def sync_daily_event_calendar(self, force: bool = False) -> Dict[str, Any]:
+        """Pre-warm earnings & RBI event calendars into disk + SingleFlightCache (once per day)."""
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        with self._lock:
+            if not force and self._last_events_sync_date == today_str:
+                return {"status": "SKIPPED", "reason": "already_synced_today"}
+
+        from market.events import get_earnings_calendar, get_rbi_calendar
+
+        earnings_cnt = 0
+        rbi_cnt = 0
+        try:
+            earnings_cnt = len(get_earnings_calendar(days=21) or [])
+        except Exception as _e_ec:
+            logger.debug(f"[DataSync] Event calendar earnings warmup note: {_e_ec}")
+        try:
+            rbi_cnt = len(get_rbi_calendar() or [])
+        except Exception as _e_rc:
+            logger.debug(f"[DataSync] Event calendar RBI warmup note: {_e_rc}")
+
+        with self._lock:
+            self._last_events_sync_date = today_str
+        return {
+            "status": "SUCCESS",
+            "timestamp": now_ist.isoformat(),
+            "earnings_count": earnings_cnt,
+            "rbi_count": rbi_cnt,
+        }
+
     # ── 2. Weekly Fundamentals & Forensics ───────────────────────────
 
     def sync_weekly_fundamentals(self, limit: int = 500, force: bool = False) -> Dict[str, Any]:
@@ -449,17 +557,21 @@ class DataSyncScheduler:
         """
         Downloads and verifies fresh symbol masters for NSE and BSE.
         """
-        from market.symbol_master import download_symbol_master
+        from market.symbol_master import _cache_path, load_master
 
         now_ist = datetime.now(IST)
         today_str = now_ist.strftime("%Y-%m-%d")
 
         logger.info("[DataSync] Starting weekly symbol master sync...")
         results = {}
-        for market in ("NSE_CM", "NSE_FO", "BSE_CM"):
+        for market in ("NSE_CM", "NSE_FO", "BSE_CM", "BSE_FO"):
             try:
-                p = download_symbol_master(market, force=force)
-                results[market] = {"status": "SUCCESS", "path": str(p)}
+                master_data = load_master(market, force=force, offline_fallback=not force)
+                results[market] = {
+                    "status": "SUCCESS",
+                    "count": len(master_data or {}),
+                    "path": str(_cache_path(market)),
+                }
             except Exception as e:
                 results[market] = {"status": "ERROR", "error": str(e)}
 
@@ -535,8 +647,15 @@ class DataSyncScheduler:
 
         _deriv_close = derivative_close(now_ist.date())
         if now_ist.weekday() < 5 and (now_ist.hour >= 8 and now_ist.time() <= _deriv_close):
+            # Pre-open Parquet -> MarketMatrix warmup (08:45+ IST or cold intraday restart, 0 REST)
+            if (
+                now_ist.hour > 8 or now_ist.minute >= 45
+            ) and self._last_matrix_warmup_date != today_str:
+                await asyncio.to_thread(self.warm_market_matrix_from_warehouse)
             if self._last_fno_ban_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_fno_ban)
+            if self._last_events_sync_date != today_str:
+                await asyncio.to_thread(self.sync_daily_event_calendar)
             if self._last_premarket_sync_date != today_str:
                 from engine.daily_levels import get_daily_levels_store
 
@@ -557,6 +676,29 @@ class DataSyncScheduler:
         if 16 <= now_ist.hour < 19:
             if self._last_eod_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_eod)
+
+        # Check 1c: Evening/Night TickWarehouse Compaction Sweep (handles restarts outside 16-19 IST)
+        if now_ist.hour >= 16 and self._last_tick_compact_date != today_str:
+
+            def _compact_ticks() -> None:
+                from engine.tick_warehouse import get_tick_warehouse
+
+                wh = get_tick_warehouse()
+                wh.purge_expired_partitions()
+                compacted = wh.compact_all_partitions(rollup_closed=True)
+                try:
+                    from engine.historical_warehouse import historical_warehouse
+
+                    historical_warehouse.compact_all()
+                except Exception as e_hw:
+                    logger.debug(f"[DataSync] HistoricalWarehouse compaction note: {e_hw}")
+                with self._lock:
+                    self._last_tick_compact_date = today_str
+                logger.info(
+                    f"[DataSync] Off-market TickWarehouse compaction sweep absorbed {compacted} segment(s)."
+                )
+
+            await asyncio.to_thread(_compact_ticks)
 
         # Check 1a: Official NSE EOD F&O Ban / MWPL & Participant OI (published ~18:00-19:30 IST)
         if now_ist.weekday() < 5 and 18 <= now_ist.hour < 21:
@@ -666,28 +808,39 @@ class DataSyncScheduler:
         return []
 
     def _checkpoint_wal(self, vacuum: bool = False) -> None:
-        """Run SQLite WAL checkpoint with active TRUNCATE."""
-        from pathlib import Path
-        import sqlite3
+        """Run SQLite WAL checkpoint, payload compaction, and incremental/full vacuum across core DBs."""
+        from config.paths import app_data_path
+        from engine.db_pool import vacuum_sqlite_db
 
-        db_path = Path("data/eod_bars.db")
-        if db_path.exists():
-            conn = None
+        try:
+            from engine.sqlite_store import alert_sqlite_store
+
+            alert_sqlite_store.compact_bloated_payloads()
+        except Exception as e_cmp:
+            logger.debug(f"[DataSync] Alert payload compaction note: {e_cmp}")
+
+        try:
+            from engine.eod_store import _get_db_path as _get_eod_db_path
+
+            eod_db = _get_eod_db_path()
+        except Exception:
+            eod_db = app_data_path("eod_bars.db")
+
+        db_targets = [
+            eod_db,
+            app_data_path("instrument_master.db"),
+            app_data_path("iv_history.db"),
+            app_data_path("market_data.db"),
+            app_data_path("chanakya_ledger.db"),
+            app_data_path("analysis_cache.db"),
+        ]
+        for db_path in db_targets:
+            if not db_path.exists():
+                continue
             try:
-                conn = sqlite3.connect(str(db_path), timeout=10.0)
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                if vacuum:
-                    conn.execute("VACUUM")
+                vacuum_sqlite_db(db_path, full=vacuum)
             except Exception as e:
-                logger.debug(f"[DataSync] WAL checkpoint note: {e}")
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.data_sync_scheduler] Non-fatal exception suppressed: {e_suppressed}"
-                        )
+                logger.debug(f"[DataSync] WAL checkpoint/vacuum note for {db_path.name}: {e}")
 
 
 # Canonical singleton
