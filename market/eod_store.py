@@ -1,4 +1,12 @@
-"""Versioned local EOD snapshots for reproducible research and backtests."""
+"""Versioned local EOD snapshots for reproducible research and backtests.
+
+.. deprecated:: Phase 2 (2026-12-05)
+   Legacy per-symbol SQLite EOD snapshots remain supported as a compatibility
+   facade for existing snapshot callers (`save_eod_snapshot` / `load_eod_snapshot`).
+   New analytical & multi-year queries should use `storage.market_lake.DuckDBMarketLake`
+   (`partitioned Parquet + DuckDB`) with distinct `official_close` and
+   `expiry_settlement_price` columns.
+"""
 
 from __future__ import annotations
 

@@ -325,7 +325,7 @@ def compute_shared_features(
     vwap_slope_atr = 0.0
     if session_bar_count >= 4 and sess_vol_sum > 0:
         cum_sv = sess_vol.cumsum().replace(0.0, float("nan"))
-        sess_vwap_s = ((sess_tp * sess_vol).cumsum() / cum_sv).bfill()
+        sess_vwap_s = ((sess_tp * sess_vol).cumsum() / cum_sv).ffill()
         if not pd.isna(sess_vwap_s.iloc[-1]) and not pd.isna(sess_vwap_s.iloc[-4]):
             vwap_slope_atr = (float(sess_vwap_s.iloc[-1]) - float(sess_vwap_s.iloc[-4])) / atr_14
 
@@ -338,7 +338,7 @@ def compute_shared_features(
 
     from analysis.technical import choppiness_index, normalized_roc, roc_acceleration
 
-    atr_clean_s = atr_series.bfill().clip(lower=1e-6)
+    atr_clean_s = atr_series.ffill().clip(lower=1e-6)
     norm_roc_val = float(normalized_roc(close, atr_clean_s, period=12).iloc[-1])
     roc_acc_val = float(roc_acceleration(close, period=12).iloc[-1])
     chop_s = choppiness_index(df_intraday, period=14)

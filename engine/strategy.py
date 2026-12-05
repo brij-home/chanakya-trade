@@ -185,8 +185,10 @@ def recommend(
     # ── 4. Bull Call Spread ───────────────────────────────────
     if view_up == "BULLISH" and atm_ce_premium:
         otm_strike = round(atm_strike + spot * 0.03, -2)  # ~3% OTM
-        otm_premium = max(1.0, atm_ce_premium * 0.45)  # OTM is cheaper
-        net_debit = round(atm_ce_premium - otm_premium, 2)
+        otm_premium = _theoretical_or_chain_option_price(
+            symbol, spot, otm_strike, "CE", dte=dte, atm_premium=atm_ce_premium
+        )
+        net_debit = max(0.05, round(atm_ce_premium - otm_premium, 2))
         max_p = round((otm_strike - atm_strike - net_debit) * lot_size, 2)
         max_l = round(-net_debit * lot_size, 2)
         be = round(atm_strike + net_debit, 2)
@@ -228,8 +230,10 @@ def recommend(
     # ── 5. Bear Put Spread ────────────────────────────────────
     if view_up == "BEARISH" and atm_pe_premium:
         otm_put_strike = round(atm_strike - spot * 0.03, -2)
-        otm_put_prem = max(1.0, atm_pe_premium * 0.45)
-        net_debit = round(atm_pe_premium - otm_put_prem, 2)
+        otm_put_prem = _theoretical_or_chain_option_price(
+            symbol, spot, otm_put_strike, "PE", dte=dte, atm_premium=atm_pe_premium
+        )
+        net_debit = max(0.05, round(atm_pe_premium - otm_put_prem, 2))
         max_p = round((atm_strike - otm_put_strike - net_debit) * lot_size, 2)
         max_l = round(-net_debit * lot_size, 2)
         be = round(atm_strike - net_debit, 2)
@@ -281,9 +285,19 @@ def recommend(
         sp = round(atm_strike - wing, -2)  # short put
         lp = round(sp - wing, -2)  # long put (wing)
 
-        sc_p, lc_p = atm_ce_premium * 0.55, atm_ce_premium * 0.30
-        sp_p, lp_p = atm_pe_premium * 0.55, atm_pe_premium * 0.30
-        net_credit = round((sc_p + sp_p) - (lc_p + lp_p), 2)
+        sc_p = _theoretical_or_chain_option_price(
+            symbol, spot, sc, "CE", dte=dte, atm_premium=atm_ce_premium
+        )
+        lc_p = _theoretical_or_chain_option_price(
+            symbol, spot, lc, "CE", dte=dte, atm_premium=atm_ce_premium
+        )
+        sp_p = _theoretical_or_chain_option_price(
+            symbol, spot, sp, "PE", dte=dte, atm_premium=atm_pe_premium
+        )
+        lp_p = _theoretical_or_chain_option_price(
+            symbol, spot, lp, "PE", dte=dte, atm_premium=atm_pe_premium
+        )
+        net_credit = max(0.05, round((sc_p + sp_p) - (lc_p + lp_p), 2))
         max_l = round(-(wing / spot * spot - net_credit) * lot_size, 2)
         max_p = round(net_credit * lot_size, 2)
 
@@ -322,8 +336,10 @@ def recommend(
     # ── 7. Sell Cash-Secured Put ──────────────────────────────
     if view_up in ("BULLISH", "NEUTRAL") and atm_pe_premium:
         otm_put = round(spot * 0.97, -1)
-        premium = atm_pe_premium * 0.65  # OTM put is cheaper
-        margin_r = round(otm_put * lot_size * 0.10, 2)  # ~10% margin for CSP
+        premium = _theoretical_or_chain_option_price(
+            symbol, spot, otm_put, "PE", dte=dte, atm_premium=atm_pe_premium
+        )
+        margin_r = round(otm_put * lot_size * 0.20, 2)  # SEBI SPAN + Exposure baseline (~20%)
         max_p = round(premium * lot_size, 2)
         max_l = round(-otm_put * lot_size, 2)
 
@@ -363,6 +379,62 @@ def recommend(
 
 
 # ── Market data helpers ───────────────────────────────────────
+
+
+def _theoretical_or_chain_option_price(
+    symbol: str,
+    spot: float,
+    strike: float,
+    option_type: str,
+    *,
+    dte: int = 30,
+    atm_premium: float = 0.0,
+    risk_free_rate: float = 0.065,
+) -> float:
+    """Resolve live option chain premium if present, else compute Black-Scholes theoretical value."""
+    import math
+
+    opt_u = str(option_type or "CE").upper().strip()
+    try:
+        from market.options import get_options_chain
+
+        chain = get_options_chain(symbol)
+        matched = next(
+            (
+                float(c.last_price)
+                for c in chain
+                if abs(float(c.strike) - float(strike)) < 0.01
+                and str(c.option_type).upper() == opt_u
+                and float(c.last_price or 0.0) > 0
+            ),
+            None,
+        )
+        if matched is not None and matched > 0:
+            return round(matched, 2)
+    except Exception as exc_chain:
+        logger.debug(f"[engine.strategy] Live chain leg lookup fallback to BS: {exc_chain}")
+
+    t_years = max(1 / 365.0, float(dte) / 365.0)
+    # Infer annualized ATM volatility from ATM premium when available (~ atm_prem / (0.4 * spot * sqrt(T)))
+    if atm_premium > 0 and spot > 0:
+        sigma = max(0.08, min(1.20, atm_premium / (0.3989 * spot * math.sqrt(t_years))))
+    else:
+        sigma = 0.15
+
+    d1 = (
+        math.log(max(spot, 1e-6) / max(strike, 1e-6))
+        + (risk_free_rate + 0.5 * sigma * sigma) * t_years
+    ) / (sigma * math.sqrt(t_years))
+    d2 = d1 - sigma * math.sqrt(t_years)
+
+    def _norm_cdf(x: float) -> float:
+        return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+    if opt_u == "CE":
+        px = spot * _norm_cdf(d1) - strike * math.exp(-risk_free_rate * t_years) * _norm_cdf(d2)
+    else:
+        px = strike * math.exp(-risk_free_rate * t_years) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+    return round(max(0.5, px), 2)
 
 
 def get_atm_data(symbol: str, spot: float) -> tuple[float, float, float, int]:

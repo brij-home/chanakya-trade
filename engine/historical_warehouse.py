@@ -770,6 +770,26 @@ class HistoricalWarehouse:
                                         df=df_exp,
                                         provider="fyers_expired",
                                     )
+                                    try:
+                                        from storage.market_lake import get_market_lake
+
+                                        get_market_lake().upsert_bars(
+                                            df_exp,
+                                            symbol=c_sym,
+                                            exchange="BFO"
+                                            if und.upper() in ("SENSEX", "BANKEX")
+                                            else "NFO",
+                                            instrument="FUT" if "FUT" in c_sym.upper() else "OPT",
+                                            interval="1m",
+                                            provider="fyers_expired",
+                                            dataset="fno_history",
+                                        )
+                                    except Exception as exc_lake:
+                                        logger.debug(
+                                            "[HistoricalWarehouse] Market lake replication skipped (%s): %s",
+                                            c_sym,
+                                            exc_lake,
+                                        )
                 except Exception as exc:
                     logger.debug(
                         "[HistoricalWarehouse] Expired F&O capture skipped (%s): %s", und, exc

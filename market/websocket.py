@@ -1700,6 +1700,54 @@ class WebSocketManager:
                         if ":" in symbol:
                             self._depth_5_cache[symbol.split(":", 1)[1]] = depth_snap
 
+                # Publish typed TickEvent / DepthEvent non-blocking to MarketEventBus
+                try:
+                    from market.event_bus import DepthEvent, TickEvent, get_market_event_bus
+
+                    bus = get_market_event_bus()
+                    exch_code = symbol.split(":", 1)[0].upper() if ":" in symbol else "NSE"
+                    bus.publish_nowait(
+                        TickEvent(
+                            symbol=symbol,
+                            exchange=exch_code,
+                            ltp=tick.ltp,
+                            open=tick.open,
+                            high=tick.high,
+                            low=tick.low,
+                            close=tick.close,
+                            volume=tick.volume,
+                            delta_volume=tick.delta_volume,
+                            oi=tick.oi,
+                            bid=tick.bid,
+                            ask=tick.ask,
+                            bid_qty=tick.bid_qty,
+                            ask_qty=tick.ask_qty,
+                            atp=tick.atp,
+                            event_ts=tick.timestamp,
+                            ingest_ts=tick.received_at,
+                            provenance="LIVE_WS",
+                            seq=bus.next_seq(),
+                        )
+                    )
+                    if depth_bids_5 or depth_asks_5:
+                        bus.publish_nowait(
+                            DepthEvent(
+                                symbol=symbol,
+                                exchange=exch_code,
+                                bids=tuple(depth_bids_5),
+                                asks=tuple(depth_asks_5),
+                                ltp=tick.ltp if tick.ltp > 0 else None,
+                                total_buy_qty=sum(int(x.get("qty", 0) or 0) for x in depth_bids_5),
+                                total_sell_qty=sum(int(x.get("qty", 0) or 0) for x in depth_asks_5),
+                                event_ts=tick.timestamp,
+                                ingest_ts=tick.received_at,
+                                provenance="LIVE_WS_DEPTH",
+                                seq=bus.next_seq(),
+                            )
+                        )
+                except Exception as exc_bus:
+                    logger.debug(f"[market.websocket] MarketEventBus publish note: {exc_bus}")
+
                 # Fire callbacks asynchronously via bounded queue to decouple WS thread
                 try:
                     self._dispatch_queue.put_nowait(tick)

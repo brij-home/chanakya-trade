@@ -189,10 +189,15 @@ def vectorized_backtest(
     segment: str = "EQUITY_DELIVERY",
     slippage_bps: float = 5.0,
     include_charges: bool = True,
+    notional_per_trade: float = 100_000.0,
+    quantity: int | None = None,
+    fyers_plan: str = "PRIME",
+    execute_on_next_bar: bool = True,
 ) -> BacktestResult:
     """
-    Run genuinely vectorized NumPy/pandas backtest on OHLCV DataFrame with statutory charges & slippage.
-    Returns BacktestResult matching event-driven schema.
+    Run genuinely vectorized NumPy/pandas backtest on OHLCV DataFrame with
+    next-bar causal execution, real trade quantity, date-aware statutory charges
+    (`Fyers Prime ₹15/order`), and slippage.
     """
     from engine.charges import calculate_transaction_charges
 
@@ -207,7 +212,14 @@ def vectorized_backtest(
     sig_arr = signals.to_numpy(dtype=np.int8)
     raw_state = np.where(sig_arr != 0, sig_arr, np.nan)
     pos_series = pd.Series(raw_state, index=close.index).ffill().fillna(0.0)
-    pos_arr = (pos_series.to_numpy(dtype=np.float64) == 1.0).astype(np.int8)
+    raw_pos_arr = (pos_series.to_numpy(dtype=np.float64) == 1.0).astype(np.int8)
+
+    # Causal execution: bar i-1 signal only executes on bar i open/close (zero lookahead)
+    if execute_on_next_bar:
+        pos_arr = np.roll(raw_pos_arr, 1)
+        pos_arr[0] = 0
+    else:
+        pos_arr = raw_pos_arr
 
     # Close any open position on final bar cleanly so trade round-trips are balanced
     prev_pos = np.roll(pos_arr, 1)
@@ -222,6 +234,9 @@ def vectorized_backtest(
     entry_indices = np.flatnonzero(entry_mask)
     exit_indices = np.flatnonzero(exit_mask)
     close_arr = close.to_numpy(dtype=np.float64)
+    open_arr = (
+        df["open"].astype(float).to_numpy(dtype=np.float64) if "open" in df.columns else close_arr
+    )
     idx_arr = close.index
 
     slip_frac = max(0.0, float(slippage_bps)) / 10_000.0
@@ -235,36 +250,57 @@ def vectorized_backtest(
         x_idx = int(exit_indices[k])
         if x_idx <= e_idx:
             continue
-        raw_e = float(close_arr[e_idx])
-        raw_x = float(close_arr[x_idx])
+        raw_e = float(open_arr[e_idx] if execute_on_next_bar else close_arr[e_idx])
+        raw_x = float(open_arr[x_idx] if execute_on_next_bar else close_arr[x_idx])
         eff_e = raw_e * (1.0 + slip_frac)
         eff_x = raw_x * (1.0 - slip_frac)
 
+        eff_qty = (
+            int(quantity)
+            if quantity is not None and int(quantity) > 0
+            else max(1, int(float(notional_per_trade) / max(eff_e, 1e-6)))
+        )
+
         cost_pct = 0.0
         if include_charges and eff_e > 0:
+            entry_dt = pd.Timestamp(idx_arr[e_idx]).date()
+            exit_dt = pd.Timestamp(idx_arr[x_idx]).date()
             buy_c = float(
                 calculate_transaction_charges(
-                    price=eff_e, quantity=1, segment=segment, side="BUY"
+                    price=eff_e,
+                    quantity=eff_qty,
+                    segment=segment,
+                    side="BUY",
+                    trade_date=entry_dt,
+                    broker="fyers",
+                    broker_plan=fyers_plan,
                 ).total_charges
             )
             sell_c = float(
                 calculate_transaction_charges(
-                    price=eff_x, quantity=1, segment=segment, side="SELL"
+                    price=eff_x,
+                    quantity=eff_qty,
+                    segment=segment,
+                    side="SELL",
+                    trade_date=exit_dt,
+                    broker="fyers",
+                    broker_plan=fyers_plan,
                 ).total_charges
             )
-            cost_pct = (buy_c + sell_c) / eff_e
+            cost_pct = (buy_c + sell_c) / max(eff_e * eff_qty, 1e-9)
             trade_bar_costs[x_idx] = cost_pct
 
         net_pct = ((eff_x / max(eff_e, 1e-9)) - 1.0 - cost_pct) * 100.0
         entries.append((idx_arr[e_idx], round(eff_e, 4)))
         exits.append((idx_arr[x_idx], round(eff_x, 4), net_pct))
 
-    # Vectorized net strategy return stream (apply execution slippage & statutory drag on transitions)
+    # Vectorized net strategy return stream aligned strictly with held positions
     position = pd.Series(pos_arr, index=close.index, dtype=float)
     daily_returns = close.pct_change().fillna(0.0)
+    held_pos = position.shift(1).fillna(0.0) if not execute_on_next_bar else position
     entry_drag = pd.Series(np.where(entry_mask, slip_frac, 0.0), index=close.index)
     exit_drag = pd.Series(np.where(exit_mask, slip_frac, 0.0) + trade_bar_costs, index=close.index)
-    strategy_returns = (daily_returns * position.shift(1).fillna(0.0)) - entry_drag - exit_drag
+    strategy_returns = (daily_returns * held_pos) - entry_drag - exit_drag
     equity = (1.0 + strategy_returns).cumprod() * 100.0
     equity_list = equity.tolist()
 

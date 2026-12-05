@@ -1664,3 +1664,106 @@ def evaluate_option_chain_payoffs(
         "profit_factor": pf if n_tr > 0 else None,
         "outcomes": outcomes,
     }
+
+
+def replay_bars_through_bus(
+    bars_df: pd.DataFrame,
+    *,
+    symbol: str,
+    exchange: str = "NSE",
+    interval: str = "5m",
+    bus: Any = None,
+    as_of_ts: Optional[datetime] = None,
+) -> list[Any]:
+    """
+    Replay historical bars into `MarketEventBus` using identical `BarEvent` schema as live streams.
+    Respects point-in-time cutoff `as_of_ts` so future bars are never replayed.
+    """
+    from market.event_bus import BarEvent, get_market_event_bus
+    from storage.market_lake import session_regime_tag_for_date
+
+    target_bus = bus or get_market_event_bus()
+    if bars_df is None or bars_df.empty:
+        return []
+    df = bars_df.copy()
+    if "ts" in df.columns and not isinstance(df.index, pd.DatetimeIndex):
+        df = df.set_index(pd.to_datetime(df["ts"]))
+    elif not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index)
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    if as_of_ts is not None:
+        cutoff = pd.Timestamp(as_of_ts)
+        if cutoff.tz is not None:
+            cutoff = cutoff.tz_localize(None)
+        df = df.loc[df.index <= cutoff]
+
+    events: list[BarEvent] = []
+    for ts_val, row in df.sort_index().iterrows():
+        dt_val = ts_val.to_pydatetime()
+        ev = BarEvent(
+            symbol=str(symbol).upper().strip(),
+            exchange=str(exchange).upper().strip(),
+            interval=str(interval).lower().strip(),
+            ts=dt_val,
+            open=float(row.get("open", row.get("close", 0.0))),
+            high=float(row.get("high", row.get("close", 0.0))),
+            low=float(row.get("low", row.get("close", 0.0))),
+            close=float(row.get("close", 0.0)),
+            volume=float(row.get("volume", 0.0) or 0.0),
+            oi=float(row.get("oi", 0.0) or 0.0),
+            official_close=(
+                float(row["official_close"])
+                if "official_close" in row and pd.notna(row["official_close"])
+                else float(row.get("close", 0.0))
+            ),
+            expiry_settlement_price=(
+                float(row["expiry_settlement_price"])
+                if "expiry_settlement_price" in row and pd.notna(row["expiry_settlement_price"])
+                else None
+            ),
+            session_regime_tag=str(
+                row.get("session_regime_tag") or session_regime_tag_for_date(dt_val)
+            ),
+            provenance="REPLAY_BAR",
+            seq=target_bus.next_seq(),
+        )
+        target_bus.publish_nowait(ev)
+        events.append(ev)
+    target_bus.drain_once(max_events=len(events) + 16)
+    return events
+
+
+def replay_option_chain_through_bus(
+    snapshots: Sequence[dict[str, Any]],
+    *,
+    underlying: str,
+    bus: Any = None,
+) -> list[Any]:
+    """Emit historical option-chain snapshots through `MarketEventBus` with live `OptionChainEvent` schema."""
+    from config.constants import IST_ZONE as _IST_Z
+    from market.event_bus import OptionChainEvent, get_market_event_bus
+
+    target_bus = bus or get_market_event_bus()
+    events: list[OptionChainEvent] = []
+    for snap in snapshots:
+        dt_raw = snap.get("dt") or snap.get("ts")
+        dt_val = (
+            pd.Timestamp(dt_raw).to_pydatetime()
+            if dt_raw is not None
+            else datetime.now(_IST_Z).replace(tzinfo=None)
+        )
+        contracts = tuple(list(snap.get("ce", [])) + list(snap.get("pe", [])))
+        ev = OptionChainEvent(
+            underlying=str(underlying).upper().strip(),
+            expiry_date=str(snap.get("expiry_date") or snap.get("expiry") or ""),
+            spot_price=float(snap.get("spot", 0.0) or 0.0),
+            ts=dt_val,
+            contracts=contracts,
+            provenance="REPLAY_OPTION_CHAIN",
+            seq=target_bus.next_seq(),
+        )
+        target_bus.publish_nowait(ev)
+        events.append(ev)
+    target_bus.drain_once(max_events=len(events) + 16)
+    return events
