@@ -234,6 +234,82 @@ class BackfillReport:
     errors: list[str] = field(default_factory=list)
 
 
+_MONTH_1CHAR = {
+    1: "1",
+    2: "2",
+    3: "3",
+    4: "4",
+    5: "5",
+    6: "6",
+    7: "7",
+    8: "8",
+    9: "9",
+    10: "O",
+    11: "N",
+    12: "D",
+}
+_MONTH_3CHAR = {
+    1: "JAN",
+    2: "FEB",
+    3: "MAR",
+    4: "APR",
+    5: "MAY",
+    6: "JUN",
+    7: "JUL",
+    8: "AUG",
+    9: "SEP",
+    10: "OCT",
+    11: "NOV",
+    12: "DEC",
+}
+
+
+def _extract_strike_from_symbol(upper_sym: str, underlying: str, expiry_date: str) -> float:
+    """Extract numeric option strike cleanly across Fyers weekly (`YY[1-9OND]DD`) & monthly (`YYMMM`) formats."""
+    core = upper_sym.split(":", 1)[-1]
+    if core.endswith(("CE", "PE")):
+        core = core[:-2]
+    und_clean = re.sub(r"[^A-Z0-9]", "", str(underlying).upper())
+    if und_clean and core.startswith(und_clean):
+        core = core[len(und_clean) :]
+
+    # Strip known date tag from expiry_date so weekly day digits never glue into strike
+    try:
+        exp_d = date.fromisoformat(_normalize_date_str(expiry_date))
+        yy = f"{exp_d.year % 100:02d}"
+        m1 = _MONTH_1CHAR[exp_d.month]
+        mmm = _MONTH_3CHAR[exp_d.month]
+        mm = f"{exp_d.month:02d}"
+        dd = f"{exp_d.day:02d}"
+        date_prefixes = (
+            f"{yy}{mmm}{dd}",
+            f"{yy}{m1}{dd}",
+            f"{yy}{mm}{dd}",
+            f"{yy}{mmm}",
+            f"{dd}{mmm}{yy}",
+        )
+        for pfx in date_prefixes:
+            if core.startswith(pfx):
+                core = core[len(pfx) :]
+                break
+    except ValueError:
+        pass
+
+    m = re.search(r"(\d+(?:\.\d+)?)$", core)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return 0.0
+    m2 = _STRIKE_SUFFIX_RE.search(upper_sym)
+    if m2:
+        try:
+            return float(m2.group(1))
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def parse_contract_spec(
     item: Any,
     *,
@@ -286,22 +362,7 @@ def parse_contract_spec(
         return None
 
     if option_type in ("CE", "PE") and strike <= 0.0:
-        m = _STRIKE_SUFFIX_RE.search(upper_sym)
-        if m:
-            try:
-                strike = float(m.group(1))
-            except ValueError:
-                strike = 0.0
-        # Handle YYYY + strike glued ticker (e.g. NIFTY26NOV24500CE -> 24500 if > 1000000)
-        if strike > 1_000_000:
-            tail = m.group(1) if m else ""
-            # Try last 4 or 5 digits as heuristic only if year prefix glued
-            for width in (5, 4, 3):
-                if len(tail) > width:
-                    cand = float(tail[-width:])
-                    if cand > 0:
-                        strike = cand
-                        break
+        strike = _extract_strike_from_symbol(upper_sym, underlying, expiry_date)
 
     exch = (
         exchange.upper().strip()
@@ -485,9 +546,9 @@ class FyersExpiredIngestor:
 
     def _get_broker(self) -> Any:
         if self._broker is None:
-            from brokers.session import get_active_broker
+            from brokers.fyers import FyersAPI
 
-            self._broker = get_active_broker()
+            self._broker = FyersAPI()
         return self._broker
 
     def _get_lake(self) -> DuckDBMarketLake:
@@ -503,15 +564,37 @@ class FyersExpiredIngestor:
         to_date: Optional[str] = None,
     ) -> list[str]:
         broker = self._get_broker()
-        self.rate_limiter.acquire()
-        if hasattr(broker, "get_expired_expiries"):
+        if not hasattr(broker, "get_expired_expiries"):
+            return []
+        end_d = (
+            date.fromisoformat(_normalize_date_str(to_date))
+            if to_date
+            else datetime.now(_IST_ZONE).date() - timedelta(days=1)
+        )
+        start_d = (
+            date.fromisoformat(_normalize_date_str(from_date))
+            if from_date
+            else end_d - timedelta(days=150)
+        )
+        if start_d > end_d:
+            start_d, end_d = end_d, start_d
+
+        # Fyers /expiry-dates rejects wide multi-month windows; chunk <= 150 days cleanly.
+        discovered: set[str] = set()
+        cursor = start_d
+        while cursor <= end_d:
+            w_end = min(cursor + timedelta(days=149), end_d)
+            self.rate_limiter.acquire()
             raw = broker.get_expired_expiries(
                 underlying,
-                from_date=from_date,
-                to_date=to_date,
+                from_date=cursor.isoformat(),
+                to_date=w_end.isoformat(),
             )
-            return sorted({_normalize_date_str(x) for x in (raw or []) if str(x).strip()})
-        return []
+            for x in raw or []:
+                if str(x).strip():
+                    discovered.add(_normalize_date_str(x))
+            cursor = w_end + timedelta(days=1)
+        return sorted(discovered)
 
     def fetch_contracts(
         self,
@@ -530,13 +613,26 @@ class FyersExpiredIngestor:
         if not isinstance(res, dict) or str(res.get("s", "")).lower() != "ok":
             return []
         data_blk = res.get("data")
-        raw_contracts = (
+        raw_contracts_obj = (
             res.get("contracts")
             or (data_blk.get("contracts") if isinstance(data_blk, dict) else None)
             or (data_blk.get("symbols") if isinstance(data_blk, dict) else None)
             or (data_blk if isinstance(data_blk, list) else None)
             or []
         )
+        if isinstance(raw_contracts_obj, dict):
+            raw_contracts: list[Any] = []
+            for key in ("futures", "options"):
+                vals = raw_contracts_obj.get(key)
+                if isinstance(vals, list):
+                    raw_contracts.extend(vals)
+            for key, vals in raw_contracts_obj.items():
+                if key not in ("futures", "options") and isinstance(vals, list):
+                    raw_contracts.extend(vals)
+        elif isinstance(raw_contracts_obj, list):
+            raw_contracts = raw_contracts_obj
+        else:
+            raw_contracts = []
         parsed = [
             spec
             for item in raw_contracts
@@ -692,15 +788,31 @@ class FyersExpiredIngestor:
         )
         end_dt = datetime.combine(exp_d, datetime.max.time())
 
+        lake = self._get_lake()
+        eff_spot = spot_price
+        if eff_spot is None:
+            try:
+                spot_df = lake.query_bars(
+                    symbol=underlying,
+                    start_ts=exp_d - timedelta(days=10),
+                    end_ts=exp_d,
+                    dataset="ohlcv",
+                )
+                if spot_df is not None and not spot_df.empty:
+                    eff_spot = float(spot_df.iloc[-1]["close"])
+            except Exception as exc_spot:
+                logger.debug(
+                    "[ExpiredIngestor] Spot lookup skipped for %s: %s", underlying, exc_spot
+                )
+
         contracts = self.fetch_contracts(
             underlying,
             exp_str,
-            spot_price=spot_price,
+            spot_price=eff_spot,
             atm_band=atm_band,
             include_futures=include_futures,
         )
         report.contracts_selected += len(contracts)
-        lake = self._get_lake()
 
         for contract in contracts:
             m_key = self.manifest.make_key(contract.underlying, exp_str, contract.symbol, interval)

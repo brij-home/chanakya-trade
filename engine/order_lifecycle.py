@@ -520,6 +520,20 @@ def _migrate_orders_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_tco_mode_column(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure `execution_tco_logs.mode` exists on legacy SQLite DBs."""
+    cols = {
+        str(r[1]).lower() for r in conn.execute("PRAGMA table_info(execution_tco_logs)").fetchall()
+    }
+    if cols and "mode" not in cols:
+        conn.execute(
+            "ALTER TABLE execution_tco_logs ADD COLUMN mode TEXT NOT NULL DEFAULT 'SHADOW'"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tco_mode_acct_time ON execution_tco_logs(mode, account_id, recorded_at)"
+    )
+
+
 def _migrate_orders_v3(conn: sqlite3.Connection) -> None:
     """Phase 4 Execution TCO / Implementation Shortfall attribution ledger."""
     conn.execute(
@@ -543,6 +557,7 @@ def _migrate_orders_v3(conn: sqlite3.Connection) -> None:
             total_tco_bps REAL NOT NULL,
             broker_plan TEXT NOT NULL DEFAULT 'PRIME',
             routing_mode TEXT NOT NULL DEFAULT 'DIRECT_LIMIT',
+            mode TEXT NOT NULL DEFAULT 'SHADOW',
             recorded_at TEXT NOT NULL
         )
         """
@@ -551,6 +566,7 @@ def _migrate_orders_v3(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_tco_symbol_time ON execution_tco_logs(symbol, recorded_at)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tco_order ON execution_tco_logs(order_id)")
+    _ensure_tco_mode_column(conn)
 
 
 def _init_orders_db():
@@ -573,6 +589,7 @@ def _init_orders_db():
                     3: _migrate_orders_v3,
                 },
             )
+            _ensure_tco_mode_column(conn)
             _INITIALIZED_ORDER_DB_PATHS.add(current_path)
 
 
@@ -775,6 +792,8 @@ def record_execution_tco(
     broker: str = "FYERS",
     broker_plan: str = "PRIME",
     routing_mode: str = "DIRECT_LIMIT",
+    mode: str = "SHADOW",
+    recorded_at: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Persist deterministic Execution Implementation Shortfall (IS) and Total Cost of Ownership (TCO).
@@ -829,7 +848,8 @@ def record_execution_tco(
 
     _init_orders_db()
     tco_id = f"TCO-{uuid.uuid4().hex[:16].upper()}"
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = recorded_at or datetime.now(timezone.utc).isoformat()
+    mode_u = str(mode or "SHADOW").upper().strip() or "SHADOW"
     with _get_orders_db() as conn:
         conn.execute(
             """
@@ -837,8 +857,8 @@ def record_execution_tco(
                 tco_id, order_id, account_id, symbol, exchange, segment, side,
                 quantity, arrival_price, fill_price, slippage_bps, slippage_inr,
                 brokerage_inr, statutory_charges_inr, total_tco_inr, total_tco_bps,
-                broker_plan, routing_mode, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                broker_plan, routing_mode, mode, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tco_id,
@@ -859,6 +879,7 @@ def record_execution_tco(
                 total_tco_bps,
                 str(chg.broker_plan),
                 str(routing_mode or "DIRECT_LIMIT").upper().strip(),
+                mode_u,
                 now_iso,
             ),
         )
@@ -882,6 +903,7 @@ def record_execution_tco(
         "total_tco_bps": total_tco_bps,
         "broker_plan": str(chg.broker_plan),
         "routing_mode": str(routing_mode or "DIRECT_LIMIT").upper().strip(),
+        "mode": mode_u,
         "recorded_at": now_iso,
     }
 
@@ -890,9 +912,11 @@ def summarize_execution_tco(
     *,
     account_id: Optional[str] = None,
     symbol: Optional[str] = None,
+    mode: Optional[str] = None,
+    exclude_modes: tuple[str, ...] = ("REPLAY",),
     limit: int = 100,
 ) -> dict[str, Any]:
-    """Aggregate recorded execution slippage and Fyers Prime charge attribution."""
+    """Aggregate recorded execution slippage and Fyers Prime charge attribution (excluding offline REPLAY by default)."""
     _init_orders_db()
     clauses: list[str] = []
     params: list[Any] = []
@@ -902,6 +926,15 @@ def summarize_execution_tco(
     if symbol:
         clauses.append("UPPER(symbol) = ?")
         params.append(str(symbol).upper().strip())
+    if mode is not None:
+        clauses.append("UPPER(COALESCE(mode, 'SHADOW')) = ?")
+        params.append(str(mode).upper().strip())
+    elif exclude_modes:
+        excl = [str(m).upper().strip() for m in exclude_modes if str(m).strip()]
+        if excl:
+            placeholders = ", ".join("?" for _ in excl)
+            clauses.append(f"UPPER(COALESCE(mode, 'SHADOW')) NOT IN ({placeholders})")
+            params.extend(excl)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, int(limit)))
     with _get_orders_db() as conn:

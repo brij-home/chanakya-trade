@@ -222,20 +222,41 @@ def evaluate_live_graduation_scorecard(
     )
 
     # 4. Out-of-Sample Meta-Model Gate (Required to unlock Index Futures; fail-closed when unevaluated)
+    eff_meta = meta_artifact
+    if eff_meta is None:
+        try:
+            from alpha.meta_model import load_persisted_meta_artifact
+
+            eff_meta = load_persisted_meta_artifact()
+        except Exception as exc_meta:
+            logger.debug("[graduation_gate] Persisted meta artifact lookup skipped: %s", exc_meta)
+
     meta_ok = False
     meta_details: dict[str, Any] = {"evaluated": False, "reason": "NO_META_ARTIFACT_SUPPLIED"}
-    if meta_artifact is not None:
-        st = str(getattr(meta_artifact, "status", "UNCALIBRATED")).upper()
-        beats = bool(getattr(meta_artifact, "beats_baseline", False))
-        folds = int(getattr(meta_artifact, "oos_folds_evaluated", 0))
-        samples = int(getattr(meta_artifact, "sample_count", 0))
+    if eff_meta is not None:
+        st = str(getattr(eff_meta, "status", "UNCALIBRATED")).upper()
+        beats = bool(getattr(eff_meta, "beats_baseline", False))
+        folds = int(getattr(eff_meta, "oos_folds_evaluated", 0))
+        samples = int(getattr(eff_meta, "sample_count", 0))
+        brier = getattr(eff_meta, "oos_brier_lgbm", None)
+        base_brier = getattr(eff_meta, "oos_brier_baseline", None)
+        pf_tco = getattr(eff_meta, "profit_factor_after_tco", None)
+        mdd_pct = getattr(eff_meta, "max_drawdown_pct", None)
+        sharpe_val = getattr(eff_meta, "sharpe", None)
         meta_ok = st == "CALIBRATED" and beats and folds >= 2 and samples >= 30
         meta_details = {
             "evaluated": True,
             "status": st,
             "beats_baseline": beats,
             "oos_folds_evaluated": folds,
+            "fold_count": folds,
             "sample_count": samples,
+            "brier_score": brier,
+            "baseline_brier": base_brier,
+            "profit_factor_after_tco": pf_tco,
+            "max_drawdown_pct": mdd_pct,
+            "sharpe": sharpe_val,
+            "promoted_sleeves": list(getattr(eff_meta, "promoted_sleeves", ()) or ()),
         }
         if not meta_ok:
             blockers.append(
@@ -346,7 +367,7 @@ def evaluate_live_graduation_scorecard(
 
     can_live_opts = all(c.passed for c in checks if c.required_for_live_options)
     can_fut = all(c.passed for c in checks if c.required_for_futures) and (
-        meta_artifact is not None and meta_ok
+        eff_meta is not None and meta_ok
     )
 
     return GraduationScorecard(

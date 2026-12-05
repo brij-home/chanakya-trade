@@ -10,9 +10,17 @@ Phase 3 Multi-Sleeve Quantitative Alpha Factory:
 """
 
 from alpha.dispersion import DispersionSleeveSignal, evaluate_dispersion_sleeve
+from alpha.live_bridge import (
+    AlphaEventBusConsumer,
+    KNOWN_ALPHA_SLEEVES,
+    is_alpha_sleeve_flag_enabled,
+    is_alpha_sleeve_qualified,
+)
 from alpha.meta_model import (
     LGBMPurgedMetaArtifact,
     LGBMScoreResult,
+    load_persisted_meta_artifact,
+    save_calibration_artifact,
     score_sleeve_with_lgbm,
     synthesize_alpha_sleeves,
     train_lgbm_purged_meta_model,
@@ -31,8 +39,10 @@ from alpha.regime_hmm import CausalMarkovRegimeModel, RegimeStateSnapshot, extra
 from alpha.vrp import VRPSleeveSignal, evaluate_vrp_sleeve
 
 __all__ = [
+    "AlphaEventBusConsumer",
     "CausalMarkovRegimeModel",
     "DispersionSleeveSignal",
+    "KNOWN_ALPHA_SLEEVES",
     "KalmanPairResult",
     "LGBMPurgedMetaArtifact",
     "LGBMScoreResult",
@@ -49,7 +59,11 @@ __all__ = [
     "evaluate_mtm_circuit_state",
     "evaluate_vrp_sleeve",
     "extract_regime_features",
+    "is_alpha_sleeve_flag_enabled",
+    "is_alpha_sleeve_qualified",
+    "load_persisted_meta_artifact",
     "run_kalman_hedge_filter",
+    "save_calibration_artifact",
     "score_sleeve_with_lgbm",
     "synthesize_alpha_sleeves",
     "train_lgbm_purged_meta_model",

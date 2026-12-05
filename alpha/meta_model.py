@@ -15,10 +15,13 @@ Enforces institutional invariants:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 import lightgbm as lgb
@@ -29,6 +32,7 @@ from sklearn.linear_model import LogisticRegression
 
 from analysis.ml_analyst import purged_walk_forward_splits
 from config.constants import IST
+from config.paths import app_data_path
 from engine.charges import calculate_transaction_charges
 from engine.meta_labeler import (
     META_FEATURE_NAMES,
@@ -55,9 +59,94 @@ class LGBMPurgedMetaArtifact:
     feature_names: tuple[str, ...] = META_FEATURE_NAMES
     trained_at: str = ""
     provenance: str = "RESEARCH_ONLY_LGBM_PURGED_WF"
+    profit_factor_after_tco: Optional[float] = None
+    max_drawdown_pct: Optional[float] = None
+    sharpe: Optional[float] = None
+    promoted_sleeves: tuple[str, ...] = ()
+    parked_sleeves: tuple[str, ...] = ()
+    sleeve_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
     _model: Any = field(default=None, repr=False)
     _calibrator: Any = field(default=None, repr=False)
     _means: Optional[np.ndarray] = field(default=None, repr=False)
+
+
+def default_calibration_artifact_path() -> Path:
+    return app_data_path("calibration", "alpha_oos_calibration.json")
+
+
+def save_calibration_artifact(
+    artifact: LGBMPurgedMetaArtifact,
+    *,
+    path: Optional[Path] = None,
+) -> Path:
+    """Persist quantitative OOS evaluation metrics atomically under DATA_ROOT/calibration/."""
+    target = Path(path) if path else default_calibration_artifact_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "status": artifact.status,
+        "sample_count": int(artifact.sample_count),
+        "win_count": int(artifact.win_count),
+        "loss_count": int(artifact.loss_count),
+        "avg_win_r": float(artifact.avg_win_r),
+        "avg_loss_r": float(artifact.avg_loss_r),
+        "oos_folds_evaluated": int(artifact.oos_folds_evaluated),
+        "fold_count": int(artifact.oos_folds_evaluated),
+        "brier_score": float(artifact.oos_brier_lgbm),
+        "baseline_brier": float(artifact.oos_brier_baseline),
+        "oos_brier_lgbm": float(artifact.oos_brier_lgbm),
+        "oos_brier_baseline": float(artifact.oos_brier_baseline),
+        "beats_baseline": bool(artifact.beats_baseline),
+        "profit_factor_after_tco": artifact.profit_factor_after_tco,
+        "max_drawdown_pct": artifact.max_drawdown_pct,
+        "sharpe": artifact.sharpe,
+        "promoted_sleeves": list(artifact.promoted_sleeves),
+        "parked_sleeves": list(artifact.parked_sleeves),
+        "sleeve_summary": dict(artifact.sleeve_summary or {}),
+        "feature_names": list(artifact.feature_names),
+        "trained_at": artifact.trained_at,
+        "provenance": artifact.provenance,
+    }
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def load_persisted_meta_artifact(
+    *,
+    path: Optional[Path] = None,
+) -> Optional[LGBMPurgedMetaArtifact]:
+    """Load persisted OOS evaluation metrics artifact cleanly (returns None if absent)."""
+    target = Path(path) if path else default_calibration_artifact_path()
+    if not target.exists():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        return LGBMPurgedMetaArtifact(
+            status=str(raw.get("status", "UNCALIBRATED")).upper(),
+            sample_count=int(raw.get("sample_count", 0)),
+            win_count=int(raw.get("win_count", 0)),
+            loss_count=int(raw.get("loss_count", 0)),
+            avg_win_r=float(raw.get("avg_win_r", 0.0)),
+            avg_loss_r=float(raw.get("avg_loss_r", 0.0)),
+            oos_folds_evaluated=int(raw.get("oos_folds_evaluated", raw.get("fold_count", 0))),
+            oos_brier_lgbm=float(raw.get("oos_brier_lgbm", raw.get("brier_score", 1.0))),
+            oos_brier_baseline=float(raw.get("oos_brier_baseline", raw.get("baseline_brier", 1.0))),
+            beats_baseline=bool(raw.get("beats_baseline", False)),
+            profit_factor_after_tco=raw.get("profit_factor_after_tco"),
+            max_drawdown_pct=raw.get("max_drawdown_pct"),
+            sharpe=raw.get("sharpe"),
+            promoted_sleeves=tuple(str(s).upper() for s in (raw.get("promoted_sleeves") or [])),
+            parked_sleeves=tuple(str(s).upper() for s in (raw.get("parked_sleeves") or [])),
+            sleeve_summary=dict(raw.get("sleeve_summary") or {}),
+            trained_at=str(raw.get("trained_at", "")),
+            provenance=str(raw.get("provenance", "PERSISTED_OOS_CALIBRATION")),
+        )
+    except Exception as exc:
+        logger.warning("[alpha.meta_model] Failed loading calibration artifact %s: %s", target, exc)
+        return None
 
 
 @dataclass(frozen=True)
