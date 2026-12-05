@@ -18,6 +18,15 @@ from alpha.meta_model import (
     train_lgbm_purged_meta_model,
 )
 from alpha.pairs_kalman import KalmanPairResult, evaluate_kalman_pair, run_kalman_hedge_filter
+from alpha.portfolio_allocator import (
+    MTMProfitLockState,
+    PortfolioAllocationPlan,
+    SleeveAllocation,
+    SleeveBudgetInput,
+    allocate_portfolio_sleeves,
+    build_live_portfolio_allocation_snapshot,
+    evaluate_mtm_circuit_state,
+)
 from alpha.regime_hmm import CausalMarkovRegimeModel, RegimeStateSnapshot, extract_regime_features
 from alpha.vrp import VRPSleeveSignal, evaluate_vrp_sleeve
 
@@ -27,10 +36,17 @@ __all__ = [
     "KalmanPairResult",
     "LGBMPurgedMetaArtifact",
     "LGBMScoreResult",
+    "MTMProfitLockState",
+    "PortfolioAllocationPlan",
     "RegimeStateSnapshot",
+    "SleeveAllocation",
+    "SleeveBudgetInput",
     "VRPSleeveSignal",
+    "allocate_portfolio_sleeves",
+    "build_live_portfolio_allocation_snapshot",
     "evaluate_dispersion_sleeve",
     "evaluate_kalman_pair",
+    "evaluate_mtm_circuit_state",
     "evaluate_vrp_sleeve",
     "extract_regime_features",
     "run_kalman_hedge_filter",

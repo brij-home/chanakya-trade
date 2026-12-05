@@ -110,6 +110,24 @@ RESOURCES_REGISTRY: list[dict[str, Any]] = [
         "description": "Truthful broker-vs-ledger reconciliation status (UNAVAILABLE when disconnected).",
         "mimeType": "application/json",
     },
+    {
+        "uri": "chanakya://execution/tco",
+        "name": "Execution Implementation Shortfall & TCO Audit",
+        "description": "Read-only post-trade slippage bps, Fyers Prime brokerage, and statutory charge attribution.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://telemetry/red-slos",
+        "name": "RED Metrics, Queue-Age & SLO Health",
+        "description": "Rate/Error/Duration percentiles per journey & provider, queue-age alerts, and readiness probes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://portfolio/allocation",
+        "name": "Multi-Sleeve Portfolio Capital Allocation & MTM Lock",
+        "description": "Read-only deterministic sleeve risk-parity weights, ZERO_FUTURES_POLICY guard, and MTM profit-lock status.",
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -359,6 +377,12 @@ class MCPServer:
             eng = get_auto_alert_engine()
             alerts = [a.to_dict() if hasattr(a, "to_dict") else a for a in eng.get_alerts(limit=50)]
             return {"count": len(alerts), "alerts": alerts}
+        if uri == "chanakya://execution/tco":
+            return self.registry.execute("get_execution_tco_summary", {})
+        if uri == "chanakya://telemetry/red-slos":
+            return self.registry.execute("get_telemetry_red_report", {})
+        if uri == "chanakya://portfolio/allocation":
+            return self.registry.execute("get_portfolio_sleeve_allocation", {})
         if uri == "chanakya://portfolio/reconciliation":
             from brokers.session import get_execution_broker
             from engine.order_lifecycle import get_internal_ledger_snapshot
