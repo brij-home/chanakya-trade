@@ -2442,17 +2442,36 @@ def _execute_order_intent_body(
             trigger_px = charges_dict.get("trigger_price")
 
             if len(slices) == 1:
-                req = OrderRequest(
-                    symbol=d["symbol"],
-                    exchange=_paper_exchange,
-                    transaction_type=d["side"],
-                    order_type=d["order_type"],
-                    product=d["product"],
-                    quantity=d["quantity"],
-                    price=d["price"],
-                    trigger_price=trigger_px,
-                )
-                paper_res = paper_broker.place_order(req)
+                if (
+                    str(d["order_type"]).upper() == "MARKET"
+                    and _smart_router_chase_enabled()
+                    and float(d.get("price") or 0.0) > 0
+                ):
+                    paper_res, sor_meta = _execute_via_marketable_limit_chase(
+                        broker_obj=paper_broker,
+                        symbol=d["symbol"],
+                        exchange=_paper_exchange,
+                        side=d["side"],
+                        product=d["product"],
+                        quantity=int(d["quantity"]),
+                        ltp=float(d["price"]),
+                        trigger_price=trigger_px,
+                        enable_multi_step=False,
+                    )
+                    d["routing_mode"] = sor_meta["routing_mode"]
+                    d["mpp_cap_price"] = sor_meta["mpp_cap_price"]
+                else:
+                    req = OrderRequest(
+                        symbol=d["symbol"],
+                        exchange=_paper_exchange,
+                        transaction_type=d["side"],
+                        order_type=d["order_type"],
+                        product=d["product"],
+                        quantity=d["quantity"],
+                        price=d["price"],
+                        trigger_price=trigger_px,
+                    )
+                    paper_res = paper_broker.place_order(req)
                 if paper_res.status == "COMPLETE":
                     d["status"] = "FILLED_PAPER"
                     d["broker_order_id"] = f"PAPER-EXEC-{paper_res.order_id}"
@@ -3076,19 +3095,50 @@ def _execute_order_intent_body(
             from market.compliance import canonical_broker_order_tag
 
             if len(slices) == 1:
-                broker_req = OrderRequest(
-                    symbol=d["symbol"],
-                    exchange=_live_exchange,
-                    transaction_type=d["side"],
-                    order_type=d["order_type"],
-                    product=d["product"],
-                    quantity=d["quantity"],
-                    price=d["price"],
-                    trigger_price=trigger_px,
-                    tag=canonical_broker_order_tag(order_id),
-                )
+                _ref_ltp = float(_ltp or d.get("price") or 0.0)
+                if (
+                    str(d["order_type"]).upper() == "MARKET"
+                    and _smart_router_chase_enabled()
+                    and _ref_ltp > 0
+                ):
+                    _multi_chase = bool(
+                        live_broker.__class__.__name__ == "FyersAPI"
+                        or getattr(live_broker, "_enable_multi_step_chase", False)
+                    )
+                    broker_res, sor_meta = _execute_via_marketable_limit_chase(
+                        broker_obj=live_broker,
+                        symbol=d["symbol"],
+                        exchange=_live_exchange,
+                        side=d["side"],
+                        product=d["product"],
+                        quantity=int(d["quantity"]),
+                        ltp=_ref_ltp,
+                        bid_price=float(getattr(_q, "bid", 0.0) or 0.0)
+                        if "_q" in locals() and _q
+                        else 0.0,
+                        ask_price=float(getattr(_q, "ask", 0.0) or 0.0)
+                        if "_q" in locals() and _q
+                        else 0.0,
+                        trigger_price=trigger_px,
+                        tag=canonical_broker_order_tag(order_id),
+                        enable_multi_step=_multi_chase,
+                    )
+                    d["routing_mode"] = sor_meta["routing_mode"]
+                    d["mpp_cap_price"] = sor_meta["mpp_cap_price"]
+                else:
+                    broker_req = OrderRequest(
+                        symbol=d["symbol"],
+                        exchange=_live_exchange,
+                        transaction_type=d["side"],
+                        order_type=d["order_type"],
+                        product=d["product"],
+                        quantity=d["quantity"],
+                        price=d["price"],
+                        trigger_price=trigger_px,
+                        tag=canonical_broker_order_tag(order_id),
+                    )
 
-                broker_res = live_broker.place_order(broker_req)
+                    broker_res = live_broker.place_order(broker_req)
 
                 from brokers.order_types import normalize_order_status
 
@@ -3946,6 +3996,109 @@ def ratchet_stop_loss_on_milestone(
             )
 
     return modified
+
+
+def _smart_router_chase_enabled() -> bool:
+    """Return True when MARKET orders should route through bounded marketable limit chase (default ON)."""
+    raw = os.environ.get("SMART_ORDER_ROUTER_ENABLED", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _execute_via_marketable_limit_chase(
+    *,
+    broker_obj: Any,
+    symbol: str,
+    exchange: str,
+    side: str,
+    product: str,
+    quantity: int,
+    ltp: float,
+    bid_price: float = 0.0,
+    ask_price: float = 0.0,
+    trigger_price: Optional[float] = None,
+    tag: str = "",
+    max_slippage_bps: float = 35.0,
+    enable_multi_step: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """
+    Route a naive MARKET request through ``execute_marketable_limit_chase`` so zero
+    unbounded market orders hit exchange MPP. Returns ``(broker_response, router_meta)``.
+    """
+    from brokers.base import OrderRequest
+    from engine.smart_order_router import execute_marketable_limit_chase
+
+    last_resp: dict[str, Any] = {"val": None}
+
+    def _place_fn(limit_px: float, qty_chunk: int) -> Any:
+        req = OrderRequest(
+            symbol=symbol,
+            exchange=exchange,
+            transaction_type=side,
+            order_type="LIMIT",
+            product=product,
+            quantity=int(qty_chunk),
+            price=float(limit_px),
+            trigger_price=trigger_price,
+            tag=tag,
+        )
+        res = broker_obj.place_order(req)
+        last_resp["val"] = res
+        return res
+
+    def _poll_fn(oid: str) -> Any:
+        if not enable_multi_step or not hasattr(broker_obj, "get_order_status"):
+            return last_resp["val"] or {}
+        try:
+            return broker_obj.get_order_status(oid)
+        except Exception as exc_p:
+            logger.debug(f"[order_lifecycle] Limit-chase poll note for {oid}: {exc_p}")
+            return last_resp["val"] or {}
+
+    def _cancel_fn(oid: str) -> bool:
+        if not enable_multi_step or not hasattr(broker_obj, "cancel_order"):
+            return False
+        try:
+            return bool(broker_obj.cancel_order(oid))
+        except Exception as exc_c:
+            logger.debug(f"[order_lifecycle] Limit-chase cancel note for {oid}: {exc_c}")
+            return False
+
+    chase_res = execute_marketable_limit_chase(
+        symbol=symbol,
+        side="BUY" if str(side).upper() == "BUY" else "SELL",
+        quantity=int(quantity),
+        ltp=float(ltp),
+        bid_price=float(bid_price or 0.0),
+        ask_price=float(ask_price or 0.0),
+        max_slippage_bps=float(max_slippage_bps),
+        max_steps=4 if enable_multi_step else 1,
+        step_interval_ms=100.0 if enable_multi_step else 0.0,
+        place_fn=_place_fn,
+        poll_fn=_poll_fn if enable_multi_step else None,
+        cancel_fn=_cancel_fn if enable_multi_step else None,
+    )
+    meta = {
+        "routing_mode": "MARKETABLE_LIMIT_CHASE",
+        "initial_limit_price": chase_res.initial_limit_price,
+        "final_limit_price": chase_res.final_limit_price,
+        "mpp_cap_price": chase_res.mpp_cap_price,
+        "steps_used": chase_res.steps_used,
+        "chase_status": chase_res.status,
+    }
+    if last_resp["val"] is not None:
+        return last_resp["val"], meta
+    from brokers.base import OrderResponse
+
+    return (
+        OrderResponse(
+            order_id=chase_res.order_ids[-1] if chase_res.order_ids else "",
+            status="COMPLETE" if chase_res.status == "FILLED" else "REJECTED",
+            message=chase_res.reason,
+            filled_quantity=chase_res.filled_qty,
+            average_price=chase_res.avg_fill_price,
+        ),
+        meta,
+    )
 
 
 def _record_tco_nonfatal(
@@ -5428,7 +5581,17 @@ def reconcile_cas_carryover_orders(
 
 def recover_stale_inflight_orders(account_id: Optional[str] = None) -> dict[str, Any]:
     """Reconcile broker orders and report remaining SUBMITTING / UNKNOWN_FREEZE intents."""
-    sync_report = sync_execution_orders()
+    try:
+        sync_report = sync_execution_orders()
+        sync_status = "SYNCED"
+    except Exception as exc_sync:
+        logger.debug(f"[order_lifecycle] Broker sync skipped in stale recovery: {exc_sync}")
+        sync_report = {
+            "ledger_orders_updated": 0,
+            "unknown_broker_orders": 0,
+            "reason": str(exc_sync),
+        }
+        sync_status = "SKIPPED_NO_BROKER"
     clean_acct = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
     _init_orders_db()
     with _get_orders_db() as conn:
@@ -5446,6 +5609,7 @@ def recover_stale_inflight_orders(account_id: Optional[str] = None) -> dict[str,
     remaining_frozen = [r["order_id"] for r in rows if r["status"] == "UNKNOWN_FREEZE"]
     return {
         "account_id": clean_acct,
+        "sync_status": sync_status,
         "resolved_via_sync": int(sync_report.get("ledger_orders_updated", 0)),
         "remaining_submitting": remaining_submitting,
         "remaining_unknown_freeze": remaining_frozen,

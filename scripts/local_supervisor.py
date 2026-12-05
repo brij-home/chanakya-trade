@@ -217,7 +217,14 @@ def run_post_crash_recovery() -> dict[str, Any]:
     """Run immediate OMS stale-order & broker-state reconciliation after crash recovery."""
     from engine.order_lifecycle import recover_stale_inflight_orders, sync_execution_orders
 
-    sync_res = sync_execution_orders()
+    try:
+        sync_res = sync_execution_orders()
+    except Exception as exc_sync:
+        logger.warning(
+            "[local_supervisor] Broker sync skipped during recovery (non-live or unauthenticated): %s",
+            exc_sync,
+        )
+        sync_res = {"status": "SKIPPED", "reason": str(exc_sync), "ledger_orders_updated": 0}
     rec_res = recover_stale_inflight_orders()
     logger.warning(
         "[local_supervisor] Post-crash recovery complete: sync_updated=%s, remaining_frozen=%s",

@@ -3651,6 +3651,28 @@ class FyersAPI(BrokerAPI):
                 f"Invalid transaction type: '{req.transaction_type}'. Must be 'BUY' or 'SELL'."
             )
 
+        # Phase D Smart Order Router guard: convert raw MARKET + positive ref price -> MPP-bounded LIMIT
+        sor_on = os.environ.get("SMART_ORDER_ROUTER_ENABLED", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if sor_on and eff_type == 2 and float(req.price or 0.0) > 0:
+            slip_frac = 0.0035  # +/-35 bps inside SEBI MPP band
+            ref_px = float(req.price)
+            cap_px = (
+                ref_px * (1.0 + slip_frac) if side == 1 else max(0.05, ref_px * (1.0 - slip_frac))
+            )
+            eff_type = 1
+            limit_px = round_price_to_tick(cap_px, symbol=fyers_sym)
+            logger.info(
+                "[FyersAPI] SmartOrderRouter clamped MARKET -> marketable LIMIT @ %.2f (ref=%.2f) for %s",
+                limit_px,
+                ref_px,
+                fyers_sym,
+            )
+
         prod_key = (req.product or "").upper()
         if prod_key not in product_map:
             raise ValueError(

@@ -18324,6 +18324,12 @@ class AutoAlertEngine:
                 return None
 
             radar_text = format_premarket_strike_radar(plan)
+            try:
+                from engine.ops_telemetry_brief import format_premarket_ops_appendix
+
+                radar_text = f"{radar_text}{format_premarket_ops_appendix()}"
+            except Exception as _ops_err:
+                logger.debug(f"[AutoAlertEngine] Read-only ops telemetry brief skipped: {_ops_err}")
 
             # 1. Real-time SSE push to Web / Desktop Terminal
 

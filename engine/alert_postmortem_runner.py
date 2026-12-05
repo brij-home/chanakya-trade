@@ -533,6 +533,14 @@ def generate_session_scorecard(
                 }
             )
 
+    ops_telemetry: dict[str, Any] = {}
+    try:
+        from engine.ops_telemetry_brief import collect_readonly_fyers_ops_snapshot
+
+        ops_telemetry = collect_readonly_fyers_ops_snapshot()
+    except Exception as exc_ops:
+        logger.debug(f"[AlertPostMortem] Ops telemetry snapshot skipped: {exc_ops}")
+
     return {
         "session_date": session_date,
         "total_alerts": len(today_alerts),
@@ -550,6 +558,7 @@ def generate_session_scorecard(
         "microstructure_attribution": microstructure_stats,
         "dimensional_attribution_5ws": dimensional_5ws,
         "calibration_recommendations": recommendations,
+        "ops_telemetry": ops_telemetry,
     }
 
 
@@ -617,12 +626,22 @@ def format_eod_scorecard_telegram(scorecard: dict[str, Any]) -> str:
 
     from bot.alert_templates import wrap_expandable_blockquote
 
+    ops_str = ""
+    ops_snap = scorecard.get("ops_telemetry")
+    try:
+        from engine.ops_telemetry_brief import format_eod_ops_appendix
+
+        ops_str = format_eod_ops_appendix(ops_snap)
+    except Exception as exc_eod_ops:
+        logger.debug(f"[AlertPostMortem] EOD ops appendix skipped: {exc_eod_ops}")
+
     extra_details = wrap_expandable_blockquote(
         [
             f"📋 <b>Strategy Attribution:</b>\n{bd_str}",
             dim_str.strip(),
             micro_str.strip(),
             recs_str.strip(),
+            ops_str.strip(),
         ],
         sep="\n\n",
     )
