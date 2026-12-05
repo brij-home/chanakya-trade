@@ -24,7 +24,10 @@ logger = logging.getLogger("scripts.shift_left_check")
 
 
 import argparse
+import ast
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -101,16 +104,23 @@ def run_command(
     allow_failure: bool = False,
     timeout: float | None = 600.0,
     stream: bool = False,
+    env_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, float, str]:
     """Runs a command with optional real-time streaming, safety timeout, and returns (success, duration_seconds, output)."""
     print(f"\n[RUNNING] {title} ...", flush=True)
     start = time.perf_counter()
     lines: list[str] = []
 
+    proc_env = None
+    if env_overrides:
+        proc_env = os.environ.copy()
+        proc_env.update(env_overrides)
+
     try:
         proc = subprocess.Popen(
             cmd_args,
             cwd=str(cwd),
+            env=proc_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -268,37 +278,268 @@ exit 0
         return False
 
 
-def get_affected_test_suites(already_covered: set[str]) -> list[tuple[str, str]]:
+_TOP_LEVEL_PACKAGE_PREFIXES: tuple[str, ...] = (
+    "agent.",
+    "analysis.",
+    "app.",
+    "bot.",
+    "brokers.",
+    "config.",
+    "engine.",
+    "market.",
+    "scripts.",
+    "ui.",
+    "web.",
+)
+
+_TIMEZONE_SCOPED_PREFIXES: tuple[str, ...] = (
+    "agent/",
+    "analysis/",
+    "app/",
+    "bot/",
+    "brokers/",
+    "engine/",
+    "market/",
+    "web/",
+    "tests/",
+)
+
+_NAIVE_DATETIME_NOW_RE = re.compile(r"\bdatetime\.now\(\s*\)")
+_DATETIME_UTCNOW_RE = re.compile(r"\bdatetime\.utcnow\(")
+
+
+def get_changed_files() -> tuple[list[str], str]:
+    """Return `(changed_paths, diff_scope)` prioritizing staged -> working tree -> last commit."""
+    res_cached = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+    )
+    changed_files = [
+        f.strip().replace("\\", "/") for f in res_cached.stdout.splitlines() if f.strip()
+    ]
+    if changed_files:
+        return changed_files, "cached"
+
+    res_work = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD"],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+    )
+    changed_files = [
+        f.strip().replace("\\", "/") for f in res_work.stdout.splitlines() if f.strip()
+    ]
+    if changed_files:
+        return changed_files, "head"
+
+    res_last = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+    )
+    changed_files = [
+        f.strip().replace("\\", "/") for f in res_last.stdout.splitlines() if f.strip()
+    ]
+    return changed_files, "last_commit"
+
+
+def build_test_reverse_import_index(tests_dir: Path | None = None) -> dict[str, set[str]]:
+    """Build dotted-module -> set[relative test path] index via AST imports and patch strings."""
+    base_dir = tests_dir or (ROOT_DIR / "tests")
+    rev_index: dict[str, set[str]] = {}
+    if not base_dir.exists():
+        return rev_index
+
+    for tf in sorted(base_dir.glob("test_*.py")):
+        try:
+            src = tf.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(tf))
+        except Exception as e_ast:
+            logger.debug(f"[shift_left_check] AST parse skipped for {tf.name}: {e_ast}")
+            continue
+
+        try:
+            rel_test = tf.relative_to(ROOT_DIR).as_posix()
+        except ValueError:
+            rel_test = f"tests/{tf.name}"
+
+        referenced_mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    referenced_mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                referenced_mods.add(node.module)
+                for alias in node.names:
+                    if alias.name != "*":
+                        referenced_mods.add(f"{node.module}.{alias.name}")
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value.startswith(_TOP_LEVEL_PACKAGE_PREFIXES)
+            ):
+                parts = node.value.split(".")
+                if len(parts) >= 2:
+                    referenced_mods.add(".".join(parts[:2]))
+                    if len(parts) >= 3:
+                        referenced_mods.add(".".join(parts[:3]))
+
+        for mod in referenced_mods:
+            rev_index.setdefault(mod, set()).add(rel_test)
+
+    return rev_index
+
+
+def check_changed_diff_hygiene(
+    changed_files: list[str] | None = None,
+    diff_scope: str = "cached",
+) -> tuple[bool, list[str]]:
+    """Reject newly added timezone-naive `datetime.now()` / `datetime.utcnow()` in guarded paths."""
+    if diff_scope == "cached":
+        diff_cmd = ["git", "diff", "--cached", "-U0", "--", "*.py"]
+    elif diff_scope == "head":
+        diff_cmd = ["git", "diff", "HEAD", "-U0", "--", "*.py"]
+    else:
+        return True, []
+
+    res = subprocess.run(
+        diff_cmd,
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode != 0 or not res.stdout:
+        return True, []
+
+    violations: list[str] = []
+    curr_file = ""
+    curr_lineno = 0
+    for raw_line in res.stdout.splitlines():
+        if raw_line.startswith("+++ b/"):
+            curr_file = raw_line[6:].strip().replace("\\", "/")
+            curr_lineno = 0
+        elif raw_line.startswith("@@ "):
+            m_hunk = re.search(r"\+(\d+)", raw_line)
+            curr_lineno = int(m_hunk.group(1)) if m_hunk else 0
+        elif raw_line.startswith("+") and not raw_line.startswith("+++"):
+            added = raw_line[1:]
+            if curr_file.startswith(_TIMEZONE_SCOPED_PREFIXES) and "# noqa: DTZ" not in added:
+                stripped = added.lstrip()
+                if not stripped.startswith(("#", '"""', "'''")):
+                    # Mask string literals so error messages/docs mentioning `datetime.now()` do not false-positive
+                    code_only = re.sub(
+                        r'(?:"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')', '""', added
+                    )
+                    if _DATETIME_UTCNOW_RE.search(code_only):
+                        violations.append(
+                            f"{curr_file}:{curr_lineno}: deprecated naive `datetime.utcnow()` (use `datetime.now(timezone.utc)` or `datetime.now(IST)`)"
+                        )
+                    elif _NAIVE_DATETIME_NOW_RE.search(code_only) and (
+                        ".replace(tzinfo=" not in code_only and ".astimezone(" not in code_only
+                    ):
+                        violations.append(
+                            f"{curr_file}:{curr_lineno}: timezone-naive `datetime.now()` breaks on UTC CI runners (use `datetime.now(IST)`)"
+                        )
+            curr_lineno += 1
+
+    return len(violations) == 0, violations
+
+
+def check_frontend_if_changed(changed_files: list[str]) -> list[tuple[str, bool, float]]:
+    """Run macos-app React hook audit, typecheck, and Vitest suite if frontend files changed."""
+    fe_changed = [f for f in changed_files if f.startswith("macos-app/")]
+    if not fe_changed:
+        return []
+
+    fe_dir = ROOT_DIR / "macos-app"
+    if not (fe_dir / "package.json").exists():
+        return []
+    if not (fe_dir / "node_modules").exists():
+        print(
+            "\n[INFO] Frontend files modified, but macos-app/node_modules missing — skipping local frontend gate.",
+            flush=True,
+        )
+        return []
+
+    npm_bin = shutil.which("npm.cmd") or shutil.which("npm")
+    if not npm_bin:
+        print("\n[INFO] npm not found on PATH — skipping local frontend gate.", flush=True)
+        return []
+
+    fe_results: list[tuple[str, bool, float]] = []
+    for label, script_name in (
+        ("Frontend Hook AST Audit", "lint:hooks"),
+        ("Frontend TypeScript Typecheck", "typecheck"),
+        ("Frontend Vitest Suite", "test"),
+    ):
+        ok, dur, _ = run_command(
+            f"Tier 1.5: {label}",
+            [npm_bin, "run", script_name],
+            cwd=fe_dir,
+            timeout=180.0,
+        )
+        fe_results.append((label, ok, dur))
+        if not ok:
+            break
+    return fe_results
+
+
+def check_pyright_if_available(
+    py_exe: str, changed_files: list[str]
+) -> tuple[str, bool, float] | None:
+    """Optionally run pyright on modified Python files if installed locally."""
+    py_targets = [
+        f
+        for f in changed_files
+        if f.endswith(".py") and f.startswith(_TIMEZONE_SCOPED_PREFIXES) and (ROOT_DIR / f).exists()
+    ]
+    if not py_targets:
+        return None
+
+    pyright_cmd: list[str] | None = None
+    exe_path = shutil.which("pyright")
+    if exe_path:
+        pyright_cmd = [exe_path]
+    else:
+        probe = subprocess.run(
+            [py_exe, "-m", "pyright", "--version"],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            pyright_cmd = [py_exe, "-m", "pyright"]
+
+    if not pyright_cmd:
+        return None
+
+    ok, dur, _ = run_command(
+        f"Tier 1.3: Pyright Scoped Check ({len(py_targets)} files)",
+        [*pyright_cmd, *py_targets],
+        timeout=60.0,
+    )
+    return ("Pyright Scoped Check", ok, dur)
+
+
+def get_affected_test_suites(
+    already_covered: set[str],
+    changed_files: list[str] | None = None,
+) -> list[tuple[str, str]]:
     """
     Dynamically identifies test suites impacted by currently staged or modified files.
-    Ensures that domain changes (alert models, detectors, brokers, configs)
-    automatically trigger their corresponding unit tests in shift-left pre-commit.
+    Combines direct test edits, stem matching, curated domain mappings, and AST reverse-imports.
     """
-    cmd = ["git", "diff", "--cached", "--name-only"]
-    res = subprocess.run(cmd, cwd=str(ROOT_DIR), capture_output=True, text=True)
-    changed_files = [f.strip().replace("\\", "/") for f in res.stdout.splitlines() if f.strip()]
-    if not changed_files:
-        # Check unstaged working tree diff against HEAD
-        res_work = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-        )
-        changed_files = [
-            f.strip().replace("\\", "/") for f in res_work.stdout.splitlines() if f.strip()
-        ]
-    if not changed_files:
-        # Check last commit diff
-        res_last = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-        )
-        changed_files = [
-            f.strip().replace("\\", "/") for f in res_last.stdout.splitlines() if f.strip()
-        ]
+    if changed_files is None:
+        changed_files, _ = get_changed_files()
+
+    rev_index = (
+        build_test_reverse_import_index() if any(f.endswith(".py") for f in changed_files) else {}
+    )
 
     impacted: list[str] = []
 
@@ -321,7 +562,13 @@ def get_affected_test_suites(already_covered: set[str]) -> list[tuple[str, str]]
         if (ROOT_DIR / candidate).exists():
             impacted.append(candidate)
 
-        # 3. Known domain mappings
+        # 3. Reverse AST import / mock-patch lookup for Python source modules
+        if path_str.endswith(".py") and not path_str.startswith("tests/"):
+            mod_name = ".".join(p.with_suffix("").parts)
+            if mod_name in rev_index:
+                impacted.extend(sorted(rev_index[mod_name]))
+
+        # 4. Known domain mappings
         if "alert_model" in stem or "auto_alert_engine" in stem or "interception_engine" in stem:
             for extra in [
                 "tests/test_interception_engine.py",
@@ -553,8 +800,39 @@ def main() -> int:
         ),
     ]
 
+    changed_files, diff_scope = get_changed_files()
+
+    t_diff = time.perf_counter()
+    diff_ok, diff_violations = check_changed_diff_hygiene(changed_files, diff_scope=diff_scope)
+    diff_dur = time.perf_counter() - t_diff
+    results.append(("Tier 1.2: Diff TZ Hygiene Guard", diff_ok, diff_dur))
+    if not diff_ok:
+        print("\n❌ Tier 1.2: Diff TZ Hygiene Guard failed:")
+        for v in diff_violations:
+            print(f"   • {v}")
+        return 1
+    print(f"  ✅ PASS ({diff_dur:.2f}s): Tier 1.2: Diff TZ Hygiene Guard")
+
+    pyright_res = check_pyright_if_available(py_exe, changed_files)
+    if pyright_res is not None:
+        results.append(pyright_res)
+        if not pyright_res[1]:
+            return 1
+
+    fe_results = check_frontend_if_changed(changed_files)
+    if fe_results:
+        results.extend(fe_results)
+        if any(not ok_fe for _, ok_fe, _ in fe_results):
+            return 1
+
+    ci_test_env = {
+        "KEYRING_DISABLE": "1",
+        "PYTHONKEYRING_BACKEND": "keyring.backends.null.Keyring",
+        "CHANAKYA_TESTING": "1",
+    }
+
     covered_files = set(invariant_files) | {f for _, f in pipeline_suites}
-    affected_suites = get_affected_test_suites(covered_files)
+    affected_suites = get_affected_test_suites(covered_files, changed_files=changed_files)
     affected_files = [f for _, f in affected_suites]
 
     if args.invariants_only:
@@ -584,6 +862,7 @@ def main() -> int:
             ],
             timeout=300.0,
             stream=True,
+            env_overrides=ci_test_env,
         )
         results.append(("Tier 2: Core Safety Invariants", ok, dur))
         if not ok:
@@ -630,6 +909,7 @@ def main() -> int:
             ],
             timeout=max(480.0, float(len(all_test_files)) * 10.0),
             stream=True,
+            env_overrides=ci_test_env,
         )
         results.append(("Unified Shift-Left Test Gate", ok, dur))
         if not ok:
@@ -655,6 +935,7 @@ def main() -> int:
             ],
             timeout=360.0,
             stream=True,
+            env_overrides=ci_test_env,
         )
         results.append(("Tier 4: Full Fast Regression Suite", ok, dur))
         if not ok:
