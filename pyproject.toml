@@ -46,6 +46,7 @@ dependencies = [
     "numpy>=1.26.0",
     "pyarrow>=14.0.0",
     "duckdb>=1.2.0",
+    "lightgbm>=4.0.0",
     "scikit-learn>=1.3.0",
     "scipy>=1.13.0",
     # py_vollib is optional: depends on numba which breaks on Python 3.13+.
@@ -117,7 +118,7 @@ trade = "app.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["brokers*", "market*", "analysis*", "agent*", "engine*", "storage*", "ui*", "app*", "web*", "config*", "bot*", "scripts*"]
+include = ["alpha*", "brokers*", "market*", "analysis*", "agent*", "engine*", "storage*", "ui*", "app*", "web*", "config*", "bot*", "scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
