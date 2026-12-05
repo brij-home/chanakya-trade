@@ -832,6 +832,41 @@ def run_eod_alert_postmortems(
         except Exception as e_local:
             logger.debug(f"[AlertPostMortem] Optional local scorecard save note: {e_local}")
 
+    # Phase E: Daily 16:00 IST Contract-Note / Broker-Tradebook vs execution_tco_logs reconciliation
+    try:
+        from config.constants import TRADING_MODE as _CFG_MODE
+        from engine.contract_note_reconciler import reconcile_contract_note_vs_tco
+
+        eff_mode = str(os.environ.get("TRADING_MODE") or _CFG_MODE or "").strip().upper()
+        if eff_mode in ("EXECUTE", "LIVE"):
+            broker_trades: list[dict[str, Any]] | None = None
+            acct_id = ""
+            try:
+                from brokers.session import get_execution_broker
+
+                broker = get_execution_broker()
+                acct_id = str(
+                    getattr(broker, "account_id", "") or getattr(broker, "client_id", "") or ""
+                )
+                if broker is not None and hasattr(broker, "get_trades"):
+                    raw_trades = broker.get_trades()
+                    if isinstance(raw_trades, list):
+                        broker_trades = raw_trades
+            except Exception as e_brk:
+                logger.debug(
+                    "[AlertPostMortem] Broker tradebook unavailable for EOD recon: %s", e_brk
+                )
+
+            recon_res = reconcile_contract_note_vs_tco(
+                session_date=today_date,
+                contract_trades=broker_trades,
+                account_id=acct_id,
+                persist=True,
+            )
+            report["contract_note_reconciliation"] = recon_res
+    except Exception as e_recon:
+        logger.debug(f"[AlertPostMortem] Contract-note EOD reconciliation skipped: {e_recon}")
+
     if broadcast and len(today_alerts) > 0:
         broadcast_eod_scorecard(scorecard, force=force)
 

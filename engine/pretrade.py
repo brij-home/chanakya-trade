@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
+import os
 import re
 import threading
 from typing import Any, Optional
@@ -1564,6 +1565,7 @@ def validate_pretrade(
     futeq_gross_cr: Optional[float] = None,
     ref_dt: Optional[datetime] = None,
     is_modification: bool = False,
+    enforce_stage1_lot_cap: bool = False,
 ) -> PreTradeValidationResult:
     """
     Run all pre-trade validation gates and return a structured result.
@@ -1694,6 +1696,45 @@ def validate_pretrade(
             )
     except Exception as exc_pw:
         logger.debug("[pretrade] Power entry-pause check skipped: %s", exc_pw)
+
+    # Gate 1b: Phase E Stage-1 minimum-lot & single-sleeve live rollout guard
+    if enforce_stage1_lot_cap or os.environ.get("STAGE1_ENFORCE_IN_PRETRADE") == "1":
+        try:
+            from engine.stage1_live_guard import evaluate_stage1_order_limit
+
+            s1_dec = evaluate_stage1_order_limit(
+                symbol=symbol,
+                quantity=quantity,
+                lot_size=lot_size,
+                segment=segment,
+                side=side,
+                held_quantity=held_quantity,
+                order_type=order_type,
+                strategy=strategy,
+                account_id=account,
+            )
+            gate_results["stage1_live_guard"] = GateResult(
+                gate="stage1_live_guard",
+                passed=s1_dec.allowed,
+                reason=None if s1_dec.allowed else s1_dec.reason,
+                details={
+                    "consecutive_clean_sessions": s1_dec.consecutive_clean_sessions,
+                    "max_lots_ceiling": s1_dec.max_lots_ceiling,
+                    "requested_lots": s1_dec.requested_lots,
+                },
+            )
+            if not s1_dec.allowed:
+                blocking.append(s1_dec.reason)
+        except Exception as exc_s1:
+            _record_pretrade_exception("stage1_live_guard")
+            logger.warning("[pretrade] Stage-1 live guard check failed closed: %s", exc_s1)
+            msg_s1 = f"Stage-1 live rollout check failed closed: {exc_s1}"
+            gate_results["stage1_live_guard"] = GateResult(
+                gate="stage1_live_guard",
+                passed=False,
+                reason=msg_s1,
+            )
+            blocking.append(msg_s1)
 
     # Gate 2: Market session
     if not skip_session_check:

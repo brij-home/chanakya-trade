@@ -2991,6 +2991,8 @@ def _execute_order_intent_body(
             require_context=True,
             correlation_id=pretrade_correlation_id,
             pending_exit_quantity=_pending_exit_qty,
+            strategy=(charges_d.get("strategy") if isinstance(charges_d, dict) else None),
+            enforce_stage1_lot_cap=True,
         )
         if not pretrade.is_eligible:
             reasons = "; ".join(pretrade.blocking_reasons)
