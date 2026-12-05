@@ -302,10 +302,15 @@ def test_b12_single_data_root_and_zero_hot_path_ddl(tmp_path, monkeypatch):
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-    assert ver == ol.ORDER_SCHEMA_VERSION == 2
+    assert ver == ol.ORDER_SCHEMA_VERSION >= 2
     assert jmode == "wal"
     assert fk == 1
-    assert {"daily_mtm_snapshots", "risk_breaches", "reconciliation_logs"}.issubset(tables)
+    assert {
+        "daily_mtm_snapshots",
+        "risk_breaches",
+        "reconciliation_logs",
+        "execution_tco_logs",
+    }.issubset(tables)
 
     # Monotonic MTM high-water mark via ON CONFLICT
     record_daily_mtm_snapshot(

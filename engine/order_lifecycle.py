@@ -139,7 +139,7 @@ def close_orders_db() -> None:
 
 _ORDERS_SCHEMA_LOCK = threading.Lock()
 _INITIALIZED_ORDER_DB_PATHS: set[str] = set()
-ORDER_SCHEMA_VERSION = 2
+ORDER_SCHEMA_VERSION = 3
 
 
 OrderStatus = Literal[
@@ -152,11 +152,13 @@ OrderStatus = Literal[
     "SUBMITTED_PAPER",
     "OPEN",
     "PARTIALLY_FILLED",
+    "CARRIED_TO_CAS",
     "CANCEL_PENDING",
     "FILLED",
     "FILLED_PAPER",
     "CANCELLED",
     "REJECTED",
+    "EXPIRED",
     "UNKNOWN_FREEZE",
 ]
 
@@ -175,7 +177,8 @@ _ORDER_TRANSITION_RANK: dict[str, int] = {
     "UNKNOWN_FREEZE": 4,
     "OPEN": 5,
     "PARTIALLY_FILLED": 6,
-    "CANCEL_PENDING": 7,
+    "CARRIED_TO_CAS": 7,
+    "CANCEL_PENDING": 8,
     "FILLED": 10,
     "FILLED_PAPER": 10,
     "CANCELLED": 10,
@@ -195,6 +198,9 @@ def is_valid_order_transition(current_status: Any, target_status: Any) -> bool:
     if curr in TERMINAL_ORDER_STATES:
         # Terminal states cannot transition to any non-identical state (no regression)
         return curr == tgt
+    if curr == "CARRIED_TO_CAS" and tgt == "PARTIALLY_FILLED":
+        # Feb 2027 Phase 2 CAS carried-over order may receive partial auction fill
+        return True
     curr_rank = _ORDER_TRANSITION_RANK.get(curr, -1)
     tgt_rank = _ORDER_TRANSITION_RANK.get(tgt, -1)
     if curr_rank < 0 or tgt_rank < 0:
@@ -514,6 +520,39 @@ def _migrate_orders_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_orders_v3(conn: sqlite3.Connection) -> None:
+    """Phase 4 Execution TCO / Implementation Shortfall attribution ledger."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS execution_tco_logs (
+            tco_id TEXT PRIMARY KEY,
+            order_id TEXT NOT NULL,
+            account_id TEXT NOT NULL DEFAULT '',
+            symbol TEXT NOT NULL,
+            exchange TEXT NOT NULL DEFAULT 'NSE',
+            segment TEXT NOT NULL,
+            side TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            arrival_price REAL NOT NULL,
+            fill_price REAL NOT NULL,
+            slippage_bps REAL NOT NULL,
+            slippage_inr REAL NOT NULL,
+            brokerage_inr REAL NOT NULL,
+            statutory_charges_inr REAL NOT NULL,
+            total_tco_inr REAL NOT NULL,
+            total_tco_bps REAL NOT NULL,
+            broker_plan TEXT NOT NULL DEFAULT 'PRIME',
+            routing_mode TEXT NOT NULL DEFAULT 'DIRECT_LIMIT',
+            recorded_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tco_symbol_time ON execution_tco_logs(symbol, recorded_at)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tco_order ON execution_tco_logs(order_id)")
+
+
 def _init_orders_db():
     """Ensure the orders SQLite database matches ORDER_SCHEMA_VERSION once per DB path (no hot-path DDL)."""
     from engine.db_pool import apply_sqlite_migrations
@@ -531,6 +570,7 @@ def _init_orders_db():
                 {
                     1: _migrate_orders_v1,
                     2: _migrate_orders_v2,
+                    3: _migrate_orders_v3,
                 },
             )
             _INITIALIZED_ORDER_DB_PATHS.add(current_path)
@@ -719,6 +759,187 @@ def query_recent_reconciliation_logs(limit: int = 20) -> list[dict[str, Any]]:
             (max(1, int(limit)),),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def record_execution_tco(
+    *,
+    order_id: str,
+    symbol: str,
+    segment: str,
+    side: str,
+    quantity: int,
+    arrival_price: float,
+    fill_price: float,
+    account_id: str = "",
+    exchange: str = "NSE",
+    broker: str = "FYERS",
+    broker_plan: str = "PRIME",
+    routing_mode: str = "DIRECT_LIMIT",
+) -> dict[str, Any]:
+    """
+    Persist deterministic Execution Implementation Shortfall (IS) and Total Cost of Ownership (TCO).
+
+    Computes signed slippage relative to `arrival_price` plus full statutory fees and
+    brokerage via `engine.charges.calculate_charges` (defaulting to Fyers Prime ₹15).
+    """
+    qty = abs(int(quantity))
+    arr_px = float(arrival_price)
+    fil_px = float(fill_price)
+    if qty <= 0 or arr_px <= 0 or fil_px <= 0:
+        raise ValueError(
+            "record_execution_tco requires positive quantity, arrival_price, and fill_price"
+        )
+
+    side_u = "BUY" if str(side).upper().strip() in ("BUY", "LONG") else "SELL"
+    seg_raw = str(segment or "EQUITY_INTRADAY").upper().strip()
+    seg_norm = {
+        "EQ": "EQUITY_INTRADAY",
+        "EQUITY": "EQUITY_INTRADAY",
+        "OPT": "OPTIONS",
+        "FUT": "FUTURES",
+    }.get(seg_raw, seg_raw)
+
+    from config.constants import IST_ZONE
+    from engine.charges import calculate_transaction_charges
+
+    chg = calculate_transaction_charges(
+        price=fil_px,
+        quantity=qty,
+        segment=seg_norm,  # type: ignore[arg-type]
+        side=side_u,  # type: ignore[arg-type]
+        exchange=exchange,
+        broker=broker,
+        broker_plan=broker_plan,
+        trade_date=datetime.now(IST_ZONE).date(),
+    )
+    brokerage_inr = float(chg.brokerage)
+    total_charges_inr = float(chg.total_charges)
+    statutory_inr = round(max(0.0, total_charges_inr - brokerage_inr), 2)
+
+    if side_u == "BUY":
+        slippage_inr = round((fil_px - arr_px) * qty, 2)
+        slippage_bps = round(((fil_px - arr_px) / arr_px) * 10_000.0, 2)
+    else:
+        slippage_inr = round((arr_px - fil_px) * qty, 2)
+        slippage_bps = round(((arr_px - fil_px) / arr_px) * 10_000.0, 2)
+
+    notional = arr_px * qty
+    total_tco_inr = round(slippage_inr + total_charges_inr, 2)
+    total_tco_bps = round((total_tco_inr / max(0.01, notional)) * 10_000.0, 2)
+
+    _init_orders_db()
+    tco_id = f"TCO-{uuid.uuid4().hex[:16].upper()}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_orders_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO execution_tco_logs (
+                tco_id, order_id, account_id, symbol, exchange, segment, side,
+                quantity, arrival_price, fill_price, slippage_bps, slippage_inr,
+                brokerage_inr, statutory_charges_inr, total_tco_inr, total_tco_bps,
+                broker_plan, routing_mode, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tco_id,
+                str(order_id),
+                str(account_id or ""),
+                str(symbol).upper().strip(),
+                str(exchange or "NSE").upper().strip(),
+                seg_norm,
+                side_u,
+                qty,
+                arr_px,
+                fil_px,
+                slippage_bps,
+                slippage_inr,
+                brokerage_inr,
+                statutory_inr,
+                total_tco_inr,
+                total_tco_bps,
+                str(chg.broker_plan),
+                str(routing_mode or "DIRECT_LIMIT").upper().strip(),
+                now_iso,
+            ),
+        )
+        conn.commit()
+    return {
+        "tco_id": tco_id,
+        "order_id": str(order_id),
+        "account_id": str(account_id or ""),
+        "symbol": str(symbol).upper().strip(),
+        "segment": seg_norm,
+        "side": side_u,
+        "quantity": qty,
+        "arrival_price": arr_px,
+        "fill_price": fil_px,
+        "slippage_bps": slippage_bps,
+        "slippage_inr": slippage_inr,
+        "brokerage_inr": brokerage_inr,
+        "statutory_charges_inr": statutory_inr,
+        "total_charges_inr": total_charges_inr,
+        "total_tco_inr": total_tco_inr,
+        "total_tco_bps": total_tco_bps,
+        "broker_plan": str(chg.broker_plan),
+        "routing_mode": str(routing_mode or "DIRECT_LIMIT").upper().strip(),
+        "recorded_at": now_iso,
+    }
+
+
+def summarize_execution_tco(
+    *,
+    account_id: Optional[str] = None,
+    symbol: Optional[str] = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Aggregate recorded execution slippage and Fyers Prime charge attribution."""
+    _init_orders_db()
+    clauses: list[str] = []
+    params: list[Any] = []
+    if account_id:
+        clauses.append("account_id = ?")
+        params.append(str(account_id).strip())
+    if symbol:
+        clauses.append("UPPER(symbol) = ?")
+        params.append(str(symbol).upper().strip())
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, int(limit)))
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT * FROM execution_tco_logs {where_sql} ORDER BY recorded_at DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+    records = [dict(r) for r in rows]
+    n = len(records)
+    if n == 0:
+        return {
+            "trade_count": 0,
+            "total_notional_inr": 0.0,
+            "total_slippage_inr": 0.0,
+            "total_brokerage_inr": 0.0,
+            "total_statutory_inr": 0.0,
+            "total_tco_inr": 0.0,
+            "avg_slippage_bps": 0.0,
+            "avg_total_tco_bps": 0.0,
+            "records": [],
+        }
+    total_notional = sum(float(r["arrival_price"]) * int(r["quantity"]) for r in records)
+    total_slip = round(sum(float(r["slippage_inr"]) for r in records), 2)
+    total_brok = round(sum(float(r["brokerage_inr"]) for r in records), 2)
+    total_stat = round(sum(float(r["statutory_charges_inr"]) for r in records), 2)
+    total_tco = round(sum(float(r["total_tco_inr"]) for r in records), 2)
+    return {
+        "trade_count": n,
+        "total_notional_inr": round(total_notional, 2),
+        "total_slippage_inr": total_slip,
+        "total_brokerage_inr": total_brok,
+        "total_statutory_inr": total_stat,
+        "total_tco_inr": total_tco,
+        "avg_slippage_bps": round(sum(float(r["slippage_bps"]) for r in records) / n, 2),
+        "avg_total_tco_bps": round(sum(float(r["total_tco_bps"]) for r in records) / n, 2),
+        "records": records,
+    }
 
 
 def _record_order_event(
@@ -959,7 +1180,7 @@ def get_account_commitment_summary(
             SELECT order_id, side, quantity, COALESCE(filled_quantity, 0) AS filled_qty, status
             FROM orders_ledger
             WHERE account_id = ? AND UPPER(symbol) = ?
-              AND status IN ('CONFIRMED', 'SUBMITTING', 'OPEN', 'PARTIALLY_FILLED', 'UNKNOWN_FREEZE')
+              AND status IN ('CONFIRMED', 'SUBMITTING', 'OPEN', 'PARTIALLY_FILLED', 'UNKNOWN_FREEZE', 'CARRIED_TO_CAS')
             """,
             (clean_acc, clean_sym),
         ).fetchall()
@@ -1057,7 +1278,7 @@ def reserve_account_risk_allocation(
             SELECT order_id, side, quantity, COALESCE(filled_quantity, 0), status
             FROM orders_ledger
             WHERE account_id = ? AND UPPER(symbol) = ?
-              AND status IN ('CONFIRMED', 'SUBMITTING', 'OPEN', 'PARTIALLY_FILLED', 'UNKNOWN_FREEZE')
+              AND status IN ('CONFIRMED', 'SUBMITTING', 'OPEN', 'PARTIALLY_FILLED', 'UNKNOWN_FREEZE', 'CARRIED_TO_CAS')
             """,
             (clean_acc, clean_sym),
         ).fetchall()
@@ -4414,6 +4635,10 @@ _BROKER_ORDER_STATUS_MAP: dict[str, str] = {
     "TRANSIT": "OPEN",
     "PARTIAL": "PARTIALLY_FILLED",
     "PARTIALLY_FILLED": "PARTIALLY_FILLED",
+    "CARRIED_TO_CAS": "CARRIED_TO_CAS",
+    "CAS_PENDING": "CARRIED_TO_CAS",
+    "CARRIED_FORWARD_CAS": "CARRIED_TO_CAS",
+    "AUC_PENDING": "CARRIED_TO_CAS",
     "CANCELLED": "CANCELLED",
     "CANCELED": "CANCELLED",
     "REJECTED": "REJECTED",
@@ -4468,7 +4693,7 @@ def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
                 ).fetchone()
             if row is None and local_tag:
                 row = conn.execute(
-                    "SELECT * FROM orders_ledger WHERE order_id = ? AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE', 'OPEN', 'PARTIALLY_FILLED') LIMIT 1",
+                    "SELECT * FROM orders_ledger WHERE order_id = ? AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE', 'OPEN', 'PARTIALLY_FILLED', 'CARRIED_TO_CAS') LIMIT 1",
                     (local_tag,),
                 ).fetchone()
             if row is None:
@@ -4942,6 +5167,112 @@ def bind_fyers_order_stream() -> bool:
         fyers_order_stream.on_trade(apply_fyers_stream_trade_fill)
         _FYERS_STREAM_BOUND = True
         return True
+
+
+def mark_order_carried_to_cas(
+    order_id: str,
+    *,
+    cas_phase: str = "CAS_ORDER_ENTRY_ALL",
+    reason: str = "Carried over from CTS into Feb 2027 Phase 2 Closing Auction Session",
+) -> dict[str, Any]:
+    """Transition a resting OPEN / PARTIALLY_FILLED limit/iceberg order into CARRIED_TO_CAS."""
+    _init_orders_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_oid = str(order_id or "").strip()
+    if not clean_oid:
+        return {"updated": False, "reason": "EMPTY_ORDER_ID"}
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM orders_ledger WHERE order_id = ?", (clean_oid,)
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return {"updated": False, "order_id": clean_oid, "reason": "ORDER_NOT_FOUND"}
+        curr = str(row["status"] or "").upper().strip()
+        if not is_valid_order_transition(curr, "CARRIED_TO_CAS"):
+            conn.rollback()
+            return {
+                "updated": False,
+                "order_id": clean_oid,
+                "current_status": curr,
+                "reason": "INVALID_TRANSITION",
+            }
+        cur = conn.execute(
+            """
+            UPDATE orders_ledger
+            SET status = 'CARRIED_TO_CAS', last_sync_at = ?, updated_at = ?
+            WHERE order_id = ? AND status IN ('OPEN', 'PARTIALLY_FILLED')
+            """,
+            (now_iso, now_iso, clean_oid),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return {
+                "updated": False,
+                "order_id": clean_oid,
+                "current_status": curr,
+                "reason": "CAS_RACE_CONFLICT",
+            }
+        conn.commit()
+    _record_order_event(
+        clean_oid,
+        "CAS_CARRY_OVER",
+        payload={
+            "from_status": curr,
+            "to_status": "CARRIED_TO_CAS",
+            "cas_phase": cas_phase,
+            "reason": reason,
+        },
+    )
+    return {"updated": True, "order_id": clean_oid, "from_status": curr, "status": "CARRIED_TO_CAS"}
+
+
+def reconcile_cas_carryover_orders(
+    *,
+    account_id: Optional[str] = None,
+    expire_unfilled_after_close: bool = False,
+) -> dict[str, Any]:
+    """Inspect CARRIED_TO_CAS orders and optionally finalize unfilled auction expiries post-close."""
+    _init_orders_db()
+    clean_acct = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    expired_ids: list[str] = []
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        if clean_acct:
+            rows = conn.execute(
+                "SELECT order_id, symbol, account_id, filled_quantity, quantity FROM orders_ledger WHERE account_id = ? AND status = 'CARRIED_TO_CAS'",
+                (clean_acct,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT order_id, symbol, account_id, filled_quantity, quantity FROM orders_ledger WHERE status = 'CARRIED_TO_CAS'"
+            ).fetchall()
+        pending_ids = [str(r["order_id"]) for r in rows]
+        if expire_unfilled_after_close and pending_ids:
+            conn.execute("BEGIN IMMEDIATE")
+            for oid in pending_ids:
+                cur = conn.execute(
+                    "UPDATE orders_ledger SET status = 'EXPIRED', last_sync_at = ?, updated_at = ? WHERE order_id = ? AND status = 'CARRIED_TO_CAS'",
+                    (now_iso, now_iso, oid),
+                )
+                if cur.rowcount == 1:
+                    conn.execute(
+                        "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                        (now_iso, oid),
+                    )
+                    expired_ids.append(oid)
+            conn.commit()
+    for oid in expired_ids:
+        _record_order_event(oid, "CAS_POST_CLOSE_EXPIRED", payload={"status": "EXPIRED"})
+    return {
+        "account_id": clean_acct,
+        "carried_to_cas_count": len(pending_ids),
+        "carried_order_ids": pending_ids,
+        "expired_order_ids": expired_ids,
+    }
 
 
 def recover_stale_inflight_orders(account_id: Optional[str] = None) -> dict[str, Any]:

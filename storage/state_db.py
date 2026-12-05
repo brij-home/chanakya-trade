@@ -27,12 +27,16 @@ from engine.db_pool import (
 )
 from engine.order_lifecycle import (
     ORDER_SCHEMA_VERSION,
+    mark_order_carried_to_cas,
     query_recent_daily_mtm_snapshots,
     query_recent_reconciliation_logs,
     query_recent_risk_breaches,
+    reconcile_cas_carryover_orders,
     record_daily_mtm_snapshot,
+    record_execution_tco,
     record_reconciliation_log,
     record_risk_breach,
+    summarize_execution_tco,
 )
 
 __all__ = [
@@ -47,13 +51,17 @@ __all__ = [
     "detect_shadow_data_roots",
     "get_sqlite_pool",
     "managed_sqlite_connection",
+    "mark_order_carried_to_cas",
     "migrate_runtime_databases_to_wal",
     "open_sqlite_connection",
     "query_recent_daily_mtm_snapshots",
     "query_recent_reconciliation_logs",
     "query_recent_risk_breaches",
+    "reconcile_cas_carryover_orders",
     "record_daily_mtm_snapshot",
+    "record_execution_tco",
     "record_reconciliation_log",
     "record_risk_breach",
+    "summarize_execution_tco",
     "vacuum_sqlite_db",
 ]

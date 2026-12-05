@@ -21,8 +21,11 @@ Mathematical Rationale:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 import math
+import re
 import time
 from typing import Any, Callable, Literal, Optional
 
@@ -112,6 +115,13 @@ class SmartExecutionPlan:
     estimated_spread_savings_inr: float = 0.0
     auto_submit_ready: bool = True
     notes: str = ""
+    arrival_price: float = 0.0
+    tick_size: float = 0.05
+    cas_phase: str = "NONE"
+
+    def __post_init__(self) -> None:
+        if self.arrival_price <= 0:
+            self.arrival_price = float(self.base_price)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -238,6 +248,80 @@ def resolve_tick_size(price: float, symbol: str = "") -> float:
     return 0.05
 
 
+def round_price_to_tick(price: float, tick_size: float) -> float:
+    """Snap a positive price strictly to the nearest valid exchange tick multiple."""
+    tick = float(tick_size) if tick_size and tick_size > 0 else 0.05
+    px = max(tick, float(price))
+    decimals = 4 if tick < 0.01 else 2
+    tick_dec = Decimal(str(tick))
+    snapped = (Decimal(str(px)) / tick_dec).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    ) * tick_dec
+    return round(float(snapped), decimals)
+
+
+def check_cas_order_eligibility(
+    symbol: str,
+    *,
+    order_type: str = "LIMIT",
+    segment: str | None = None,
+    ref_dt: Optional[datetime] = None,
+) -> tuple[bool, str, str]:
+    """
+    Validate SEBI Phase 2 (eff. Feb 8, 2027) equity Closing Auction Session (CAS) routing constraints.
+
+    Returns `(eligible, cas_phase_name, reason)`. Derivatives & pre-2027-02-08 windows remain
+    unrestricted by cash CAS phase 2 transition rules.
+    """
+    if ref_dt is None:
+        return True, "NONE", ""
+    try:
+        from datetime import time as dtime
+        from config.constants import IST_ZONE
+        from market.rule_schedule import cas_phase as _cas_phase, is_cas_order_transition_active
+
+        now_ist = ref_dt if ref_dt.tzinfo is not None else ref_dt.replace(tzinfo=IST_ZONE)
+        now_ist = now_ist.astimezone(IST_ZONE)
+        seg = (segment or "").upper().strip()
+        sym_u = (symbol or "").upper().strip()
+        if seg and seg not in ("EQ", "EQUITY", "EQUITY_DELIVERY", "EQUITY_INTRADAY"):
+            return True, "NONE", ""
+        if sym_u.startswith(("NFO:", "BFO:", "MCX:", "CDS:")) or bool(
+            re.search(r"(?:\d+(?:CE|PE)|-?FUT)$", sym_u)
+        ):
+            return True, "NONE", ""
+        if not is_cas_order_transition_active(now_ist.date()):
+            return True, "NONE", ""
+
+        phase = _cas_phase(now_ist)
+        if phase == "CAS_REF_PRICE_TRANSITION":
+            return (
+                False,
+                phase,
+                f"Phase 2 CAS ({phase}, 15:30-15:31 IST) freezes equity routing for {symbol}.",
+            )
+        if phase == "CAS_MATCHING":
+            return (
+                False,
+                phase,
+                f"Phase 2 CAS ({phase}, 15:40-15:45 IST) closes auction matching for {symbol}.",
+            )
+        ot = (order_type or "LIMIT").upper().strip()
+        if (phase == "CAS_ORDER_ENTRY_LIMIT_ONLY" or now_ist.time() >= dtime(15, 36)) and ot in (
+            "MARKET",
+            "SL-M",
+        ):
+            return (
+                False,
+                "CAS_ORDER_ENTRY_LIMIT_ONLY",
+                f"Phase 2 CAS (15:36-15:40 IST) permits only LIMIT orders for {symbol}; {ot} blocked.",
+            )
+        return True, phase, ""
+    except (ImportError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
+        logger.warning("[smart_order_router] CAS eligibility check failed for %s: %s", symbol, exc)
+        return False, "UNAVAILABLE", f"CAS eligibility unavailable (fail-closed): {exc}"
+
+
 def build_twap_execution_plan(
     symbol: str,
     side: Literal["BUY", "SELL"],
@@ -252,6 +336,8 @@ def build_twap_execution_plan(
     tick_size: Optional[float] = None,
     randomize_jitter: bool = True,
     segment: str | None = None,
+    order_type: str = "LIMIT",
+    ref_dt: Optional[datetime] = None,
 ) -> SmartExecutionPlan:
     """
     Institutional Time-Weighted Average Price (TWAP) Slicing Engine.
@@ -278,8 +364,16 @@ def build_twap_execution_plan(
     resolved_qty = total_quantity
 
     eff_tick = tick_size or resolve_tick_size(ltp, clean_sym)
-    b_price = float(bid_price) if bid_price and bid_price > 0 else round(ltp - eff_tick, 2)
-    a_price = float(ask_price) if ask_price and ask_price > 0 else round(ltp + eff_tick, 2)
+    b_price = (
+        round_price_to_tick(float(bid_price), eff_tick)
+        if bid_price and bid_price > 0
+        else round_price_to_tick(ltp - eff_tick, eff_tick)
+    )
+    a_price = (
+        round_price_to_tick(float(ask_price), eff_tick)
+        if ask_price and ask_price > 0
+        else round_price_to_tick(ltp + eff_tick, eff_tick)
+    )
     spread_pts = round(max(0.0, a_price - b_price), 2)
     spread_pct = round((spread_pts / max(0.01, ltp)) * 100.0, 3)
 
@@ -310,9 +404,9 @@ def build_twap_execution_plan(
     current_delay_ms = 0
 
     if is_buy:
-        peg_price = round(min(ltp, b_price + eff_tick), 2)
+        peg_price = round_price_to_tick(min(ltp, b_price + eff_tick), eff_tick)
     else:
-        peg_price = round(max(ltp, a_price - eff_tick), 2)
+        peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
 
     for i in range(resolved_slices):
         slice_lots = lots_per_slice + (1 if i < remainder_lots else 0)
@@ -342,10 +436,15 @@ def build_twap_execution_plan(
         )
 
     savings = round(resolved_qty * (spread_pts * 0.5), 2)
+    cas_ok, cas_ph, cas_reason = check_cas_order_eligibility(
+        symbol, order_type=order_type, segment=segment, ref_dt=ref_dt
+    )
     notes = (
         f"⚡ Institutional TWAP Active: Dispersing {resolved_qty} ({total_lots} lots) across "
         f"{duration_minutes}m in {len(tranches)} tranches. Micro-jitter active to defeat HFT sniffing."
     )
+    if not cas_ok:
+        notes = f"⛔ {cas_reason} | {notes}"
 
     return SmartExecutionPlan(
         symbol=clean_sym,
@@ -365,8 +464,11 @@ def build_twap_execution_plan(
         peg_limit_price=peg_price,
         tranches=tranches,
         estimated_spread_savings_inr=savings,
-        auto_submit_ready=True,
+        auto_submit_ready=cas_ok,
         notes=notes,
+        arrival_price=round(ltp, 4),
+        tick_size=float(eff_tick),
+        cas_phase=cas_ph,
     )
 
 
@@ -383,6 +485,8 @@ def build_vwap_pov_execution_plan(
     urgency: UrgencyLevel = "NORMAL",
     tick_size: Optional[float] = None,
     segment: str | None = None,
+    order_type: str = "LIMIT",
+    ref_dt: Optional[datetime] = None,
 ) -> SmartExecutionPlan:
     """
     Volume-Weighted Average Price & Percentage of Volume (VWAP / POV) Engine.
@@ -408,8 +512,16 @@ def build_vwap_pov_execution_plan(
     resolved_qty = total_quantity
 
     eff_tick = tick_size or resolve_tick_size(ltp, clean_sym)
-    b_price = float(bid_price) if bid_price and bid_price > 0 else round(ltp - eff_tick, 2)
-    a_price = float(ask_price) if ask_price and ask_price > 0 else round(ltp + eff_tick, 2)
+    b_price = (
+        round_price_to_tick(float(bid_price), eff_tick)
+        if bid_price and bid_price > 0
+        else round_price_to_tick(ltp - eff_tick, eff_tick)
+    )
+    a_price = (
+        round_price_to_tick(float(ask_price), eff_tick)
+        if ask_price and ask_price > 0
+        else round_price_to_tick(ltp + eff_tick, eff_tick)
+    )
     spread_pts = round(max(0.0, a_price - b_price), 2)
     spread_pct = round((spread_pts / max(0.01, ltp)) * 100.0, 3)
 
@@ -444,9 +556,9 @@ def build_vwap_pov_execution_plan(
         remaining_lots -= extra_l
 
     if is_buy:
-        peg_price = round(min(ltp, b_price + eff_tick), 2)
+        peg_price = round_price_to_tick(min(ltp, b_price + eff_tick), eff_tick)
     else:
-        peg_price = round(max(ltp, a_price - eff_tick), 2)
+        peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
 
     total_ms = duration_minutes * 60 * 1000
     slice_step_ms = total_ms // max(1, len(allocated_lots))
@@ -464,11 +576,16 @@ def build_vwap_pov_execution_plan(
             )
         )
 
+    cas_ok, cas_ph, cas_reason = check_cas_order_eligibility(
+        symbol, order_type=order_type, segment=segment, ref_dt=ref_dt
+    )
     savings = round(resolved_qty * (spread_pts * 0.5), 2)
     notes = (
         f"⚡ Institutional VWAP / POV Active: Sizing across {len(tranches)} tranches using Indian "
         f"intraday volume distribution curve. Target participation capped at {target_pov_pct * 100:.0f}%."
     )
+    if not cas_ok:
+        notes = f"⛔ {cas_reason} | {notes}"
 
     return SmartExecutionPlan(
         symbol=clean_sym,
@@ -488,8 +605,11 @@ def build_vwap_pov_execution_plan(
         peg_limit_price=peg_price,
         tranches=tranches,
         estimated_spread_savings_inr=savings,
-        auto_submit_ready=True,
+        auto_submit_ready=cas_ok,
         notes=notes,
+        arrival_price=round(ltp, 4),
+        tick_size=float(eff_tick),
+        cas_phase=cas_ph,
     )
 
 
@@ -508,11 +628,13 @@ def build_smart_execution_plan(
     duration_minutes: int = 30,
     target_pov_pct: float = 0.10,
     segment: str | None = None,
+    order_type: str = "LIMIT",
+    ref_dt: Optional[datetime] = None,
 ) -> SmartExecutionPlan:
     """
     Builds an optimized institutional execution plan.
 
-    Evaluates spread width, total lots, urgency, and exchange freeze limits
+    Evaluates spread width, total lots, urgency, exchange freeze limits, and Feb 2027 CAS rules
     to determine whether DIRECT_LIMIT, PASSIVE_PEG, ICEBERG, TWAP, or VWAP_POV yields maximum edge.
     """
     if routing_mode_override == "TWAP":
@@ -528,6 +650,8 @@ def build_smart_execution_plan(
             urgency=urgency,
             tick_size=tick_size,
             segment=segment,
+            order_type=order_type,
+            ref_dt=ref_dt,
         )
     elif routing_mode_override == "VWAP_POV":
         return build_vwap_pov_execution_plan(
@@ -543,6 +667,8 @@ def build_smart_execution_plan(
             urgency=urgency,
             tick_size=tick_size,
             segment=segment,
+            order_type=order_type,
+            ref_dt=ref_dt,
         )
 
     clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
@@ -571,8 +697,16 @@ def build_smart_execution_plan(
 
     # Fallbacks for bid/ask
     eff_tick = tick_size or resolve_tick_size(ltp, clean_sym)
-    b_price = float(bid_price) if bid_price and bid_price > 0 else round(ltp - eff_tick, 2)
-    a_price = float(ask_price) if ask_price and ask_price > 0 else round(ltp + eff_tick, 2)
+    b_price = (
+        round_price_to_tick(float(bid_price), eff_tick)
+        if bid_price and bid_price > 0
+        else round_price_to_tick(ltp - eff_tick, eff_tick)
+    )
+    a_price = (
+        round_price_to_tick(float(ask_price), eff_tick)
+        if ask_price and ask_price > 0
+        else round_price_to_tick(ltp + eff_tick, eff_tick)
+    )
 
     spread_pts = round(max(0.0, a_price - b_price), 2)
     spread_pct = round((spread_pts / max(0.01, ltp)) * 100.0, 3)
@@ -593,9 +727,9 @@ def build_smart_execution_plan(
         tranche_size = tranche_lots * resolved_lot_size
 
         if is_buy:
-            peg_price = round(min(ltp, b_price + eff_tick), 2)
+            peg_price = round_price_to_tick(min(ltp, b_price + eff_tick), eff_tick)
         else:
-            peg_price = round(max(ltp, a_price - eff_tick), 2)
+            peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
 
         savings = round(resolved_qty * (spread_pts * 0.5), 2)
         notes = (
@@ -606,7 +740,7 @@ def build_smart_execution_plan(
     # If single small lot and tight spread (<= 1 tick), direct limit is optimal
     elif total_lots <= 1 and spread_pts <= eff_tick:
         routing_mode = "DIRECT_LIMIT"
-        peg_price = a_price if is_buy else b_price
+        peg_price = round_price_to_tick(a_price if is_buy else b_price, eff_tick)
         num_tranches = 1
         tranche_size = resolved_qty
         savings = 0.0
@@ -619,9 +753,9 @@ def build_smart_execution_plan(
         tranche_size = tranche_lots * resolved_lot_size
 
         if is_buy:
-            peg_price = round(min(ltp, b_price + eff_tick), 2)
+            peg_price = round_price_to_tick(min(ltp, b_price + eff_tick), eff_tick)
         else:
-            peg_price = round(max(ltp, a_price - eff_tick), 2)
+            peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
 
         # Spread savings: half-spread captured across all shares
         savings = round(resolved_qty * (spread_pts * 0.5), 2)
@@ -635,9 +769,9 @@ def build_smart_execution_plan(
         num_tranches = 1
         tranche_size = resolved_qty
         if is_buy:
-            peg_price = round(min(ltp, b_price + eff_tick), 2)
+            peg_price = round_price_to_tick(min(ltp, b_price + eff_tick), eff_tick)
         else:
-            peg_price = round(max(ltp, a_price - eff_tick), 2)
+            peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
 
         savings = round(resolved_qty * (spread_pts * 0.5), 2)
         notes = (
@@ -666,6 +800,11 @@ def build_smart_execution_plan(
         )
         remaining_qty -= curr_qty
 
+    cas_ok, cas_ph, cas_reason = check_cas_order_eligibility(
+        symbol, order_type=order_type, segment=segment, ref_dt=ref_dt
+    )
+    final_notes = f"⛔ {cas_reason} | {notes}" if not cas_ok else notes
+
     return SmartExecutionPlan(
         symbol=clean_sym,
         side=norm_side,
@@ -684,8 +823,11 @@ def build_smart_execution_plan(
         peg_limit_price=peg_price,
         tranches=tranches,
         estimated_spread_savings_inr=savings,
-        auto_submit_ready=True,
-        notes=notes,
+        auto_submit_ready=cas_ok,
+        notes=final_notes,
+        arrival_price=round(ltp, 4),
+        tick_size=float(eff_tick),
+        cas_phase=cas_ph,
     )
 
 
@@ -705,6 +847,17 @@ class LimitChaseResult:
     status: Literal["FILLED", "PARTIAL_ABORTED", "ABORTED"]
     order_ids: list[str] = field(default_factory=list)
     reason: str = ""
+    arrival_price: float = 0.0
+    implementation_shortfall_bps: float = 0.0
+
+
+def _compute_is_bps(side: Literal["BUY", "SELL"], arrival_px: float, fill_px: float) -> float:
+    """Compute signed implementation shortfall in bps (positive = slippage paid vs arrival)."""
+    if arrival_px <= 0 or fill_px <= 0:
+        return 0.0
+    if side == "BUY":
+        return round(((fill_px - arrival_px) / arrival_px) * 10_000.0, 2)
+    return round(((arrival_px - fill_px) / arrival_px) * 10_000.0, 2)
 
 
 def execute_marketable_limit_chase(
@@ -791,7 +944,9 @@ def execute_marketable_limit_chase(
         order_ids.append(oid)
     steps_used = 1
 
+    arrival_px = float(ltp)
     if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+        eff_fill_px = avg_fill_px or curr_px
         return LimitChaseResult(
             symbol=symbol,
             side=norm_side,
@@ -799,7 +954,7 @@ def execute_marketable_limit_chase(
             filled_qty=max(filled_qty, qty_req)
             if st in ("FILLED", "COMPLETE", "FILLED_PAPER")
             else filled_qty,
-            avg_fill_price=avg_fill_px or curr_px,
+            avg_fill_price=eff_fill_px,
             initial_limit_price=init_px,
             final_limit_price=curr_px,
             mpp_cap_price=mpp_cap,
@@ -807,6 +962,8 @@ def execute_marketable_limit_chase(
             status="FILLED",
             order_ids=order_ids,
             reason="Filled on initial marketable limit quote.",
+            arrival_price=arrival_px,
+            implementation_shortfall_bps=_compute_is_bps(norm_side, arrival_px, eff_fill_px),
         )
 
     if st in ("REJECTED", "CANCELLED"):
@@ -823,6 +980,8 @@ def execute_marketable_limit_chase(
             status="PARTIAL_ABORTED" if filled_qty > 0 else "ABORTED",
             order_ids=order_ids,
             reason=f"Initial limit order rejected/cancelled ({st}).",
+            arrival_price=arrival_px,
+            implementation_shortfall_bps=_compute_is_bps(norm_side, arrival_px, avg_fill_px),
         )
 
     for _ in range(max(0, int(max_steps) - 1)):
@@ -835,6 +994,7 @@ def execute_marketable_limit_chase(
             if p_ap > 0:
                 avg_fill_px = p_ap
             if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+                eff_fill_px = avg_fill_px or curr_px
                 return LimitChaseResult(
                     symbol=symbol,
                     side=norm_side,
@@ -842,7 +1002,7 @@ def execute_marketable_limit_chase(
                     filled_qty=qty_req
                     if st in ("FILLED", "COMPLETE", "FILLED_PAPER")
                     else filled_qty,
-                    avg_fill_price=avg_fill_px or curr_px,
+                    avg_fill_price=eff_fill_px,
                     initial_limit_price=init_px,
                     final_limit_price=curr_px,
                     mpp_cap_price=mpp_cap,
@@ -850,6 +1010,10 @@ def execute_marketable_limit_chase(
                     status="FILLED",
                     order_ids=order_ids,
                     reason="Filled during poll prior to step.",
+                    arrival_price=arrival_px,
+                    implementation_shortfall_bps=_compute_is_bps(
+                        norm_side, arrival_px, eff_fill_px
+                    ),
                 )
 
         delta = max(1, int(step_ticks)) * eff_tick
@@ -886,12 +1050,13 @@ def execute_marketable_limit_chase(
                 avg_fill_px = r_ap
 
         if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+            eff_fill_px = avg_fill_px or curr_px
             return LimitChaseResult(
                 symbol=symbol,
                 side=norm_side,
                 requested_qty=qty_req,
                 filled_qty=qty_req if st in ("FILLED", "COMPLETE", "FILLED_PAPER") else filled_qty,
-                avg_fill_price=avg_fill_px or curr_px,
+                avg_fill_price=eff_fill_px,
                 initial_limit_price=init_px,
                 final_limit_price=curr_px,
                 mpp_cap_price=mpp_cap,
@@ -899,6 +1064,8 @@ def execute_marketable_limit_chase(
                 status="FILLED",
                 order_ids=order_ids,
                 reason=f"Filled on limit-chase step {steps_used}.",
+                arrival_price=arrival_px,
+                implementation_shortfall_bps=_compute_is_bps(norm_side, arrival_px, eff_fill_px),
             )
 
     if cancel_fn and oid:
@@ -920,4 +1087,6 @@ def execute_marketable_limit_chase(
         status="PARTIAL_ABORTED" if filled_qty > 0 else "ABORTED",
         order_ids=order_ids,
         reason="Limit-chase MPP boundary or max_steps reached; unfilled residual cancelled.",
+        arrival_price=arrival_px,
+        implementation_shortfall_bps=_compute_is_bps(norm_side, arrival_px, avg_fill_px),
     )
