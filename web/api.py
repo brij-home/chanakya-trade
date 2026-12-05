@@ -1694,6 +1694,33 @@ from concurrent.futures import ThreadPoolExecutor as _HealthHubPool
 _HEALTH_HUB_EXECUTOR = _HealthHubPool(max_workers=12, thread_name_prefix="health-hub")
 
 
+@app.get("/api/system/graduation", tags=["Observability", "Operations"])
+async def get_system_graduation_scorecard(
+    account_id: Optional[str] = None,
+    min_shadow_trades: int = 30,
+):
+    """Read-only Phase 6 Paper-to-Live Graduation Readiness Scorecard."""
+    from engine.graduation_gate import evaluate_live_graduation_scorecard
+
+    return evaluate_live_graduation_scorecard(
+        account_id=account_id.strip() if account_id and account_id.strip() else None,
+        min_shadow_trades=int(min_shadow_trades),
+    ).to_dict()
+
+
+@app.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
+async def get_system_telemetry_red(window_seconds: float = 900.0):
+    """Read-only RED metrics, queue-age alerts, and SLO readiness report."""
+    from engine.observability import get_registry
+
+    obs = get_registry()
+    return {
+        "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
+        "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
+        "readiness": obs.get_readiness(),
+    }
+
+
 @app.get("/api/system/health-hub", tags=["Observability", "Operations"])
 async def get_system_health_hub(
     priority: Optional[str] = None,

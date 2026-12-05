@@ -128,6 +128,12 @@ RESOURCES_REGISTRY: list[dict[str, Any]] = [
         "description": "Read-only deterministic sleeve risk-parity weights, ZERO_FUTURES_POLICY guard, and MTM profit-lock status.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "chanakya://system/graduation",
+        "name": "Paper-to-Live Graduation Readiness Scorecard",
+        "description": "Read-only quantitative graduation scorecard across OMS, reconciliation, TCO slippage, SEBI preflight, and telemetry.",
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -383,6 +389,8 @@ class MCPServer:
             return self.registry.execute("get_telemetry_red_report", {})
         if uri == "chanakya://portfolio/allocation":
             return self.registry.execute("get_portfolio_sleeve_allocation", {})
+        if uri == "chanakya://system/graduation":
+            return self.registry.execute("get_live_graduation_scorecard", {})
         if uri == "chanakya://portfolio/reconciliation":
             from brokers.session import get_execution_broker
             from engine.order_lifecycle import get_internal_ledger_snapshot

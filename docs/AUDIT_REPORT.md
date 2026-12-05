@@ -185,3 +185,21 @@ chanakya-trade/
 - **Pre-Existing Failures Recorded (2 of 6,435):**
   1. [`tests/test_equities_quality_guardrails.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/tests/test_equities_quality_guardrails.py#L771)::`test_turtle_soup_sweep_inverts_chop_trap` — R:R assertion `(505.42 - 497.0) / (497.0 - 491.39) = 1.5008 < 2.0`.
   2. [`tests/test_phase123_signal_desk_upgrades.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/tests/test_phase123_signal_desk_upgrades.py#L308)::`test_circuit_breaker_scratches_cooldown_and_tier1_pullback_adaptation` — returns `ScrutinyResult(status='REJECTED', score=25, ...)`.
+
+---
+
+## 7. Phases 1A–6 Delivery & Graduation Summary (2026-12-05 IST)
+
+| Phase | Git Commit | Delivered Scope |
+| :--- | :--- | :--- |
+| **1A** (`fix/phase-1a-pre-monday-safety`) | `8bb4a11` | Pre-Monday SEBI compliance, Static IP / `-200` / 2FA readiness, Fyers Prime defaults, F&O ban & ELM hardening (`test_phase1a_pre_monday_safety.py`). |
+| **1B** (`feat/phase-1b-hardening-and-hygiene`) | `194ec7c` | Locked `.venv` (Python `3.13.15`), `<= 8 OPS` priority queue, SQLite WAL pool + `orders.db` migrations, 5-tier circuit breakers, root hygiene (`test_phase1b_hardening.py`). |
+| **2** (`feat/phase-2-duckdb-parquet-pit`) | `07f318a` | `duckdb` Parquet PIT warehouse (`storage/market_lake.py`), typed `market/event_bus.py` replay parity, lookahead & cost bias fixes (`test_phase2_lake_and_bias.py`). |
+| **3** (`feat/phase-3-alpha-factory-lgbm`) | `cccdc8f` | `alpha/` causal package (`regime_hmm.py`, `vrp.py`, `dispersion.py`, `pairs_kalman.py`, `meta_model.py` with LightGBM purged CV & 0-lot cost gate) (`test_phase3_alpha_factory.py`). |
+| **4** (`feat/phase-4-execution-alpha-cas`) | `ed2b248` | Tick-snapped SOR (`engine/smart_order_router.py`), Feb 2027 Phase 2 `CARRIED_TO_CAS` OMS state + `execution_tco_logs` (`ORDER_SCHEMA_VERSION = 3`), multi-leg spread margin + expiry 2% ELM (`engine/margin_engine.py`) (`test_phase4_execution_and_margin.py`). |
+| **5** (`feat/phase-5-portfolio-telemetry-mcp`) | `fadc897` | Deterministic multi-sleeve allocator + MTM profit lock (`alpha/portfolio_allocator.py`), `trace_span` RED/queue-age metrics (`engine/observability.py`), read-only MCP resources (`chanakya://execution/tco`, `chanakya://telemetry/red-slos`, `chanakya://portfolio/allocation`) (`test_phase5_portfolio_telemetry_mcp.py`). |
+| **6** (`feat/phase-6-graduation-and-ops-gate`) | *HEAD* | Shadow-to-Live Graduation Scorecard (`engine/graduation_gate.py`), read-only `/api/system/graduation`, `/api/system/telemetry-red`, and MCP `chanakya://system/graduation` (`test_phase6_graduation_gate.py`). |
+
+### Owner Governance Sign-Off Boundaries (Preserved)
+- `LIVE_EXECUTION_QUALIFIED` remains unset/false by default; [`evaluate_live_graduation_scorecard`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/graduation_gate.py) audits readiness without ever modifying execution flags.
+- `ZERO_FUTURES_POLICY` remains active (`can_unlock_futures` requires calibrated OOS meta-model evidence plus explicit owner matrix approval).

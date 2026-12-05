@@ -174,6 +174,13 @@ def _resolve_zero_futures_policy(explicit_override: Optional[bool] = None) -> bo
         snap = get_deployment_qualification_snapshot() or {}
         if "zero_futures_policy" in snap:
             return bool(snap["zero_futures_policy"])
+        z_gate = (
+            snap.get("qualification_matrix", {})
+            .get("global_safety_gates", {})
+            .get("zero_futures_domestic", {})
+        )
+        if "qualified" in z_gate:
+            return not bool(z_gate["qualified"])
     except Exception as exc:
         logger.debug("[portfolio_allocator] Deployment qualification lookup failed: %s", exc)
     return True

@@ -3136,6 +3136,30 @@ def build_registry() -> ToolRegistry:
         fn=_get_portfolio_sleeve_allocation,
     )
 
+    def _get_live_graduation_scorecard(account_id: str = "", min_shadow_trades: int = 30) -> dict:
+        from engine.graduation_gate import evaluate_live_graduation_scorecard
+
+        return evaluate_live_graduation_scorecard(
+            account_id=account_id.strip() or None,
+            min_shadow_trades=int(min_shadow_trades),
+        ).to_dict()
+
+    reg.register(
+        name="get_live_graduation_scorecard",
+        description=(
+            "Read-only Paper-to-Live graduation scorecard auditing OMS WAL integrity, reconciliation, "
+            "Fyers Prime TCO slippage parity, SEBI algo preflight, and RED queue-age health."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string", "default": ""},
+                "min_shadow_trades": {"type": "integer", "default": 30},
+            },
+        },
+        fn=_get_live_graduation_scorecard,
+    )
+
     # ── Tag tools with explicit read-only vs mutating/notification permissions ──
     # Pure analysis tools default to read-only + auto; stateful alert/Telegram
     # dispatch tools require confirmation so MCP read-only boundaries hold.

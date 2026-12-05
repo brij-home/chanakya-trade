@@ -1,0 +1,350 @@
+"""
+engine/graduation_gate.py
+────────────────────────
+Phase 6 Institutional Shadow-to-Live Graduation Scorecard & Readiness Evaluator.
+
+Aggregates hard deterministic proof across Phases 1–5 before an owner may manually
+arm `LIVE_EXECUTION_QUALIFIED=1` or relax `ZERO_FUTURES_POLICY`:
+  1. OMS & SQLite WAL Integrity (`ORDER_SCHEMA_VERSION >= 3`, 0 hanging UNKNOWN_FREEZE/SUBMITTING)
+  2. Independent Broker Reconciliation (`reconciliation_logs` clean runs with 0 mismatches)
+  3. Shadow / Paper TCO & Slippage Parity (`execution_tco_logs` IS & net TCO within bounds)
+  4. Causal Alpha Out-of-Sample Meta-Model Validation (Brier beats baseline, calibrated >= 30 trades)
+  5. SEBI Retail Algo Compliance (`-200` App ID, Static IPv4, 2FA freshness) & RED Telemetry
+
+Strictly READ-ONLY and advisory: this module NEVER mutates `LIVE_EXECUTION_QUALIFIED`,
+`ALLOW_LIVE_TRADING`, or `ZERO_FUTURES_POLICY`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import logging
+import os
+from typing import Any, Optional
+
+logger = logging.getLogger("engine.graduation_gate")
+
+
+@dataclass
+class GraduationCheckItem:
+    """Single deterministic check criterion on the Paper-to-Live scorecard."""
+
+    check_id: str
+    passed: bool
+    required_for_live_options: bool
+    required_for_futures: bool
+    summary: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GraduationScorecard:
+    """Institutional Phase 6 Paper-to-Live Readiness Scorecard."""
+
+    evaluated_at: str
+    owner_live_flag_set: bool
+    owner_allow_live_env: bool
+    zero_futures_policy_active: bool
+    can_unlock_live_options: bool
+    can_unlock_futures: bool
+    overall_qualified: bool
+    blockers: list[str] = field(default_factory=list)
+    checks: list[GraduationCheckItem] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evaluated_at": self.evaluated_at,
+            "owner_live_flag_set": self.owner_live_flag_set,
+            "owner_allow_live_env": self.owner_allow_live_env,
+            "zero_futures_policy_active": self.zero_futures_policy_active,
+            "can_unlock_live_options": self.can_unlock_live_options,
+            "can_unlock_futures": self.can_unlock_futures,
+            "overall_qualified": self.overall_qualified,
+            "blockers": list(self.blockers),
+            "checks": [asdict(c) for c in self.checks],
+        }
+
+
+def evaluate_live_graduation_scorecard(
+    *,
+    account_id: Optional[str] = None,
+    min_shadow_trades: int = 30,
+    max_avg_slippage_bps: float = 25.0,
+    max_avg_tco_bps: float = 45.0,
+    min_clean_reconciliations: int = 1,
+    meta_artifact: Optional[Any] = None,
+    require_meta_calibration: bool = False,
+    verify_live_sebi_preflight: bool = True,
+) -> GraduationScorecard:
+    """
+    Evaluate all deterministic prerequisites for LIVE options and futures graduation.
+
+    Returns a read-only `GraduationScorecard` without mutating any runtime mode flags.
+    """
+    checks: list[GraduationCheckItem] = []
+    blockers: list[str] = []
+
+    # 1. OMS Schema & Clean In-Flight Order Book
+    oms_ok = False
+    oms_details: dict[str, Any] = {}
+    try:
+        from engine.order_lifecycle import ORDER_SCHEMA_VERSION, _get_orders_db, _init_orders_db
+
+        _init_orders_db()
+        with _get_orders_db() as conn:
+            ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if account_id:
+                hang = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM orders_ledger WHERE account_id = ? AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE', 'CARRIED_TO_CAS')",
+                        (str(account_id).strip(),),
+                    ).fetchone()[0]
+                    or 0
+                )
+            else:
+                hang = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM orders_ledger WHERE status IN ('SUBMITTING', 'UNKNOWN_FREEZE', 'CARRIED_TO_CAS')"
+                    ).fetchone()[0]
+                    or 0
+                )
+        oms_ok = ver >= 3 and ORDER_SCHEMA_VERSION >= 3 and hang == 0
+        oms_details = {
+            "db_schema_version": ver,
+            "code_schema_version": ORDER_SCHEMA_VERSION,
+            "hanging_inflight_orders": hang,
+        }
+        if not oms_ok:
+            blockers.append(f"OMS not clean: schema_v={ver}, hanging_inflight={hang}")
+    except Exception as exc:
+        oms_details = {"error": str(exc)}
+        blockers.append(f"OMS verification failed: {exc}")
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="oms_schema_and_clean_inflight",
+            passed=oms_ok,
+            required_for_live_options=True,
+            required_for_futures=True,
+            summary="Orders SQLite WAL v3+ schema and zero unresolved inflight/frozen intents",
+            details=oms_details,
+        )
+    )
+
+    # 2. Independent Broker Reconciliation History
+    recon_ok = False
+    recon_details: dict[str, Any] = {}
+    try:
+        from storage.state_db import query_recent_reconciliation_logs
+
+        logs = query_recent_reconciliation_logs(limit=20)
+        if account_id:
+            logs = [
+                r
+                for r in logs
+                if str(r.get("broker_account_id") or "").strip() == str(account_id).strip()
+            ]
+        clean_runs = [
+            r
+            for r in logs
+            if bool(r.get("is_reconciled")) and int(r.get("mismatches_count") or 0) == 0
+        ]
+        recon_ok = len(clean_runs) >= max(1, int(min_clean_reconciliations))
+        recon_details = {
+            "total_logs_inspected": len(logs),
+            "clean_reconciliations": len(clean_runs),
+            "required": max(1, int(min_clean_reconciliations)),
+        }
+        if not recon_ok:
+            blockers.append(
+                f"Need >= {max(1, int(min_clean_reconciliations))} clean broker reconciliation(s); found {len(clean_runs)}"
+            )
+    except Exception as exc:
+        recon_details = {"error": str(exc)}
+        blockers.append(f"Reconciliation history unavailable: {exc}")
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="independent_reconciliation_history",
+            passed=recon_ok,
+            required_for_live_options=True,
+            required_for_futures=True,
+            summary="Zero-mismatch independent broker vs local ledger reconciliation log",
+            details=recon_details,
+        )
+    )
+
+    # 3. Execution TCO & Slippage Parity
+    tco_ok = False
+    tco_details: dict[str, Any] = {}
+    try:
+        from storage.state_db import summarize_execution_tco
+
+        tco = summarize_execution_tco(
+            account_id=account_id.strip() if account_id else None,
+            limit=max(100, int(min_shadow_trades)),
+        )
+        n_trades = int(tco.get("trade_count", 0))
+        avg_slip = float(tco.get("avg_slippage_bps", 0.0))
+        avg_tco = float(tco.get("avg_total_tco_bps", 0.0))
+        tco_ok = (
+            n_trades >= int(min_shadow_trades)
+            and avg_slip <= float(max_avg_slippage_bps)
+            and avg_tco <= float(max_avg_tco_bps)
+        )
+        tco_details = {
+            "trade_count": n_trades,
+            "required_trades": int(min_shadow_trades),
+            "avg_slippage_bps": avg_slip,
+            "max_avg_slippage_bps": float(max_avg_slippage_bps),
+            "avg_total_tco_bps": avg_tco,
+            "max_avg_tco_bps": float(max_avg_tco_bps),
+        }
+        if not tco_ok:
+            blockers.append(
+                f"Shadow TCO parity unmet: trades={n_trades}/{min_shadow_trades}, "
+                f"slip={avg_slip:.1f}bps, tco={avg_tco:.1f}bps"
+            )
+    except Exception as exc:
+        tco_details = {"error": str(exc)}
+        blockers.append(f"Execution TCO verification failed: {exc}")
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="execution_tco_slippage_parity",
+            passed=tco_ok,
+            required_for_live_options=True,
+            required_for_futures=True,
+            summary="Verified shadow/paper Implementation Shortfall & Fyers Prime TCO bounds",
+            details=tco_details,
+        )
+    )
+
+    # 4. Out-of-Sample Meta-Model Gate (Required to unlock Index Futures; optional for options unless specified)
+    meta_ok = True
+    meta_details: dict[str, Any] = {"evaluated": False}
+    if meta_artifact is not None:
+        st = str(getattr(meta_artifact, "status", "UNCALIBRATED")).upper()
+        beats = bool(getattr(meta_artifact, "beats_baseline", False))
+        folds = int(getattr(meta_artifact, "oos_folds_evaluated", 0))
+        samples = int(getattr(meta_artifact, "sample_count", 0))
+        meta_ok = st == "CALIBRATED" and beats and folds >= 2 and samples >= 30
+        meta_details = {
+            "evaluated": True,
+            "status": st,
+            "beats_baseline": beats,
+            "oos_folds_evaluated": folds,
+            "sample_count": samples,
+        }
+        if not meta_ok:
+            blockers.append(
+                f"Alpha meta-model not futures-qualified (status={st}, beats_baseline={beats}, folds={folds})"
+            )
+    elif require_meta_calibration:
+        meta_ok = False
+        meta_details = {"evaluated": False, "reason": "NO_META_ARTIFACT_SUPPLIED"}
+        blockers.append("Alpha meta-model artifact missing while calibration required")
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="alpha_purged_oos_validation",
+            passed=meta_ok,
+            required_for_live_options=bool(require_meta_calibration),
+            required_for_futures=True,
+            summary="Purged OOS LightGBM meta-model beat baseline Brier on >=30 samples & >=2 folds",
+            details=meta_details,
+        )
+    )
+
+    # 5. SEBI Retail Algo Preflight & Observability Readiness
+    sebi_ok = True
+    sebi_details: dict[str, Any] = {}
+    if verify_live_sebi_preflight:
+        try:
+            from market.compliance import run_sebi_live_preflight
+
+            res_list = run_sebi_live_preflight(trading_mode="EXECUTE")
+            sebi_ok = all(bool(r.passed) for r in res_list)
+            sebi_details = {
+                "checks": [r.to_dict() for r in res_list],
+            }
+            if not sebi_ok:
+                failed_names = [r.name for r in res_list if not r.passed]
+                blockers.append(f"SEBI LIVE preflight failed: {', '.join(failed_names)}")
+        except Exception as exc:
+            sebi_ok = False
+            sebi_details = {"error": str(exc)}
+            blockers.append(f"SEBI preflight error: {exc}")
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="sebi_algo_static_ip_2fa_preflight",
+            passed=sebi_ok,
+            required_for_live_options=True,
+            required_for_futures=True,
+            summary="SEBI -200 Algo App ID, whitelisted Static IPv4 egress, and 06:30 IST 2FA session readiness",
+            details=sebi_details,
+        )
+    )
+
+    # 6. RED & Queue-Age Observability
+    obs_ok = True
+    obs_details: dict[str, Any] = {}
+    try:
+        from engine.observability import get_registry
+
+        obs = get_registry()
+        red = obs.get_red_metrics_report(window_seconds=900.0)
+        q_alerts = list(red.get("queue_age_alerts") or [])
+        obs_ok = len(q_alerts) == 0
+        obs_details = {
+            "queue_age_alerts": q_alerts,
+            "red_status": red.get("overall_status"),
+        }
+        if not obs_ok:
+            blockers.append(f"Observability queue-age alert active ({len(q_alerts)} queue(s))")
+    except Exception as exc:
+        obs_ok = False
+        obs_details = {"error": str(exc)}
+        blockers.append(f"Observability check failed: {exc}")
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="observability_queue_age_clean",
+            passed=obs_ok,
+            required_for_live_options=True,
+            required_for_futures=True,
+            summary="Zero active RED queue-age saturation alerts",
+            details=obs_details,
+        )
+    )
+
+    owner_live = os.environ.get("LIVE_EXECUTION_QUALIFIED", "").strip() == "1"
+    allow_live = os.environ.get("ALLOW_LIVE_TRADING", "").strip() == "1"
+    zero_fut = True
+    try:
+        from market.deployment_qualification import get_broker_venue_qualification_matrix
+
+        mat = get_broker_venue_qualification_matrix()
+        z_entry = mat.get("global_safety_gates", {}).get("zero_futures_domestic", {})
+        zero_fut = not bool(z_entry.get("qualified", False))
+    except Exception as exc:
+        logger.debug("[graduation_gate] Zero-futures matrix lookup skipped: %s", exc)
+
+    can_live_opts = all(c.passed for c in checks if c.required_for_live_options)
+    can_fut = all(c.passed for c in checks if c.required_for_futures) and (
+        meta_artifact is not None and meta_ok
+    )
+
+    return GraduationScorecard(
+        evaluated_at=datetime.now(timezone.utc).isoformat(),
+        owner_live_flag_set=owner_live,
+        owner_allow_live_env=allow_live,
+        zero_futures_policy_active=zero_fut,
+        can_unlock_live_options=can_live_opts,
+        can_unlock_futures=can_fut,
+        overall_qualified=(can_live_opts and owner_live and allow_live),
+        blockers=blockers,
+        checks=checks,
+    )
