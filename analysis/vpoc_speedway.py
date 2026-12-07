@@ -23,18 +23,67 @@ import numpy as np
 import pandas as pd
 
 from analysis.volume_profile import compute_volume_profile
+from market.ohlcv_utils import ensure_tz_naive_index
 
 logger = logging.getLogger("analysis.vpoc_speedway")
+
+
+def _compute_session_tpo_poc(sess_df: pd.DataFrame, num_bins: int = 24) -> Optional[float]:
+    """Fallback intraday TPO modal POC when bar volumes are unavailable/zero."""
+    if sess_df is None or sess_df.empty:
+        return None
+    cols = {c.lower(): c for c in sess_df.columns}
+    if "high" not in cols or "low" not in cols:
+        return None
+    highs = pd.to_numeric(sess_df[cols["high"]], errors="coerce").dropna().values
+    lows = pd.to_numeric(sess_df[cols["low"]], errors="coerce").dropna().values
+    if len(highs) == 0 or len(lows) == 0:
+        return None
+    lo, hi = float(np.min(lows)), float(np.max(highs))
+    if hi <= lo:
+        return round(hi, 2)
+    edges = np.linspace(lo, hi, num_bins + 1)
+    mids = (edges[:-1] + edges[1:]) / 2.0
+    counts = np.zeros(num_bins, dtype=np.int64)
+    for b_lo, b_hi in zip(lows, highs):
+        touched = (mids >= min(b_lo, b_hi)) & (mids <= max(b_lo, b_hi))
+        if np.any(touched):
+            counts[touched] += 1
+        else:
+            idx = int(np.clip(np.searchsorted(edges, (b_lo + b_hi) / 2.0) - 1, 0, num_bins - 1))
+            counts[idx] += 1
+    if int(counts.sum()) <= 0:
+        return None
+    return round(float(mids[int(np.argmax(counts))]), 2)
+
+
+def _group_intraday_sessions(
+    intraday_df: Optional[pd.DataFrame],
+) -> dict[str, pd.DataFrame]:
+    """Group intraday bars by IST calendar date string (YYYY-MM-DD)."""
+    if intraday_df is None or intraday_df.empty:
+        return {}
+    if not isinstance(intraday_df.index, pd.DatetimeIndex):
+        return {}
+    work = ensure_tz_naive_index(intraday_df, tz_convert="Asia/Kolkata")
+    sessions: dict[str, pd.DataFrame] = {}
+    for d_key, grp in work.groupby(work.index.strftime("%Y-%m-%d")):
+        sessions[str(d_key)] = grp
+    return sessions
 
 
 def find_virgin_pocs(
     df: pd.DataFrame,
     current_ltp: float,
     max_lookback_days: int = 30,
+    intraday_df: Optional[pd.DataFrame] = None,
 ) -> list[dict[str, Any]]:
     """
-    Identifies all untested Virgin Points of Control (VPOCs) from historical daily bars.
-    A daily POC is 'Virgin' if no subsequent day's [Low, High] range ever touched it.
+    Identifies all untested Virgin Points of Control (VPOCs) from historical sessions.
+    Computes true volume-histogram / TPO modal POC whenever intraday bars are available
+    for a historical date, retaining the `(H+L+C)/3` proxy only when intraday history
+    is genuinely absent (`poc_source="DAILY_PROXY"`).
+    A POC is 'Virgin' if no subsequent day's [Low, High] range ever touched it.
     """
     if df is None or len(df) < 3:
         return []
@@ -59,7 +108,13 @@ def find_virgin_pocs(
     vols = records[vol_col].values
     if float(np.nansum(np.clip(vols, 0.0, None))) <= 0.0:
         return []
-    dates = [str(d)[:10] for d in records.index]
+    norm_records = ensure_tz_naive_index(records, tz_convert="Asia/Kolkata")
+    if isinstance(norm_records.index, pd.DatetimeIndex):
+        dates = [d.strftime("%Y-%m-%d") for d in norm_records.index]
+    else:
+        dates = [str(d)[:10] for d in norm_records.index]
+
+    intraday_sessions = _group_intraday_sessions(intraday_df)
 
     vpocs: list[dict[str, Any]] = []
 
@@ -73,9 +128,41 @@ def find_virgin_pocs(
         if np.isnan(day_h) or np.isnan(day_l) or day_h <= day_l:
             continue
 
-        # Approximate session POC via high-volume center or typical price weighted by volume
-        # Typical price = (H + L + C) / 3
-        day_poc = round((day_h + day_l + day_c) / 3.0, 2)
+        day_poc: Optional[float] = None
+        poc_source = "DAILY_PROXY"
+        sess_bars = intraday_sessions.get(dates[i])
+        if sess_bars is not None and len(sess_bars) >= 3:
+            sess_cols = {c.lower(): c for c in sess_bars.columns}
+            has_intraday_vol = (
+                "volume" in sess_cols
+                and float(
+                    pd.to_numeric(sess_bars[sess_cols["volume"]], errors="coerce")
+                    .fillna(0.0)
+                    .clip(lower=0.0)
+                    .sum()
+                )
+                > 0.0
+            )
+            if has_intraday_vol:
+                try:
+                    modal_poc, _, _, buckets = compute_volume_profile(sess_bars)
+                    if buckets and modal_poc > 0:
+                        day_poc = round(float(modal_poc), 2)
+                        poc_source = "INTRADAY_MODAL_POC"
+                except Exception as exc:
+                    logger.debug(
+                        f"[vpoc_speedway] Intraday volume profile failed for {dates[i]}: {exc}"
+                    )
+            if day_poc is None:
+                tpo_poc = _compute_session_tpo_poc(sess_bars)
+                if tpo_poc is not None and tpo_poc > 0:
+                    day_poc = tpo_poc
+                    poc_source = "INTRADAY_TPO_POC"
+
+        # Retain daily typical price proxy ONLY when intraday bars are genuinely absent
+        if day_poc is None:
+            day_poc = round((day_h + day_l + day_c) / 3.0, 2)
+            poc_source = "DAILY_PROXY"
 
         # Check all subsequent sessions up to the latest bar
         is_touched = False
@@ -102,6 +189,7 @@ def find_virgin_pocs(
                     "distance_pct": dist_pct,
                     "side": side,
                     "volume": float(day_v),
+                    "poc_source": poc_source,
                 }
             )
 
@@ -116,6 +204,7 @@ def evaluate_liquidity_vacuum_speedway(
     direction: str,
     df: Optional[pd.DataFrame] = None,
     candidate_vpocs: Optional[list[dict[str, Any]]] = None,
+    intraday_df: Optional[pd.DataFrame] = None,
 ) -> Optional[dict[str, Any]]:
     """
     Evaluates whether a trade setup points into an open Liquidity Vacuum Speedway
@@ -130,7 +219,7 @@ def evaluate_liquidity_vacuum_speedway(
     # 1. Resolve active VPOCs
     vpocs = candidate_vpocs
     if vpocs is None and df is not None and len(df) >= 5:
-        vpocs = find_virgin_pocs(df, current_ltp=ltp)
+        vpocs = find_virgin_pocs(df, current_ltp=ltp, intraday_df=intraday_df)
 
     if not vpocs:
         return None
@@ -186,6 +275,7 @@ def evaluate_liquidity_vacuum_speedway(
         "vacuum_spread_pts": dist_pts,
         "vacuum_spread_pct": dist_pct,
         "magnetic_pull_score": pull_score,
+        "poc_source": str(top_vpoc.get("poc_source") or "DAILY_PROXY"),
         "summary_badge": badge,
     }
 
@@ -193,6 +283,7 @@ def evaluate_liquidity_vacuum_speedway(
 def check_alert_speedway(
     alert: Any,
     df: Optional[pd.DataFrame] = None,
+    intraday_df: Optional[pd.DataFrame] = None,
 ) -> Optional[dict[str, Any]]:
     """
     Convenience evaluator to check whether an alert points into a Liquidity Vacuum Speedway.
@@ -259,4 +350,5 @@ def check_alert_speedway(
         direction=direction,
         df=df,
         candidate_vpocs=cand_vpocs,
+        intraday_df=intraday_df,
     )

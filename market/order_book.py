@@ -109,6 +109,32 @@ class DepthLevel:
         return self.quantity
 
 
+def validate_hawkes_params(
+    mu: float,
+    alpha: float,
+    beta: float,
+    *,
+    clamp: bool = True,
+) -> tuple[float, float, float]:
+    """Validate self-exciting Hawkes parameters and enforce stationarity (alpha / beta < 1)."""
+    mu_v = float(mu)
+    alpha_v = float(alpha)
+    beta_v = float(beta)
+    if mu_v <= 0.0:
+        raise ValueError(f"Hawkes baseline intensity mu must be > 0 (got {mu_v})")
+    if beta_v <= 0.0:
+        raise ValueError(f"Hawkes decay rate beta must be > 0 (got {beta_v})")
+    if alpha_v < 0.0:
+        raise ValueError(f"Hawkes excitation alpha must be >= 0 (got {alpha_v})")
+    if alpha_v >= beta_v:
+        if not clamp:
+            raise ValueError(
+                f"Non-stationary Hawkes parameters: branching ratio alpha/beta={alpha_v / beta_v:.4f} >= 1.0"
+            )
+        alpha_v = round(0.98 * beta_v, 6)
+    return mu_v, alpha_v, beta_v
+
+
 class BisectDepthBook:
     """
     High-frequency L3 (up to 50 levels) depth book utilizing binary search insertion.
@@ -122,7 +148,17 @@ class BisectDepthBook:
       6. Integrated RollingTickBuffer for O(1) online rolling VWAP & tick volatility.
     """
 
-    def __init__(self, max_depth: int = 50, tick_buffer_capacity: int = 1000) -> None:
+    def __init__(
+        self,
+        max_depth: int = 50,
+        tick_buffer_capacity: int = 1000,
+        *,
+        hawkes_mu: float = 0.25,
+        hawkes_alpha: float = 0.60,
+        hawkes_beta: float = 1.00,
+        hawkes_surge_threshold: float = 2.25,
+        clamp_hawkes: bool = True,
+    ) -> None:
         self.max_depth = int(max_depth)
         # Bids stored as (-price, price, quantity, orders) so bisect_left sorts highest price first
         self._bids: list[tuple[float, float, int, int]] = []
@@ -131,13 +167,28 @@ class BisectDepthBook:
         self._total_bid_qty = 0
         self._total_ask_qty = 0
         self._tick_buffer = RollingTickBuffer(capacity=tick_buffer_capacity)
-        # Dynamic Cont-Kukanov-Stoikov OFI & Hawkes self-exciting flow state
+        # Dynamic Cont-Kukanov-Stoikov OFI & O(1) recursive self-exciting Hawkes kernel state
         self._prev_top: Optional[tuple[float, int, float, int]] = None
         self._ofi_window: deque[float] = deque(maxlen=60)
         self._top_depth_window: deque[float] = deque(maxlen=60)
+        mu_v, alpha_v, beta_v = validate_hawkes_params(
+            hawkes_mu, hawkes_alpha, hawkes_beta, clamp=clamp_hawkes
+        )
+        self._hawkes_mu: float = mu_v
+        self._hawkes_alpha: float = alpha_v
+        self._hawkes_beta: float = beta_v
+        self._hawkes_branching_ratio: float = alpha_v / beta_v
+        self._hawkes_surge_threshold: float = max(1.05, float(hawkes_surge_threshold))
+        self._hawkes_r_buy: float = 0.0
+        self._hawkes_r_sell: float = 0.0
         self._hawkes_buy: float = 0.0
         self._hawkes_sell: float = 0.0
         self._hawkes_last_ts: Optional[float] = None
+        self._hawkes_wall_clock: bool = False
+        self._hawkes_peak_surge: float = 1.0
+        self._hawkes_peak_side: str = "NONE"
+        self._hawkes_peak_price: float = 0.0
+        self._hawkes_trough_price: float = 0.0
         self._last_ofi_raw: float = 0.0
 
     def update_level(self, side: str, price: float, quantity: int, orders: int = 1) -> None:
@@ -263,32 +314,62 @@ class BisectDepthBook:
             self._ofi_window.append(ofi_raw)
 
             now_ts = float(timestamp) if timestamp is not None else time.time()
-            beta = 0.15  # ~4.6s decay constant
+            self._hawkes_wall_clock = timestamp is None
             if self._hawkes_last_ts is not None and now_ts >= self._hawkes_last_ts:
-                dt = min(60.0, now_ts - self._hawkes_last_ts)
-                decay = math.exp(-beta * dt)
-                self._hawkes_buy *= decay
-                self._hawkes_sell *= decay
+                dt = min(300.0, now_ts - self._hawkes_last_ts)
+                decay = math.exp(-self._hawkes_beta * dt)
+                self._hawkes_r_buy *= decay
+                self._hawkes_r_sell *= decay
+                self._hawkes_peak_surge = max(
+                    1.0,
+                    1.0
+                    + (self._hawkes_peak_surge - 1.0) * math.exp(-0.05 * self._hawkes_beta * dt),
+                )
             self._hawkes_last_ts = now_ts
 
-            norm_impulse = abs(ofi_raw) / max(1.0, top_depth)
             if ofi_raw > 0:
-                self._hawkes_buy += min(5.0, norm_impulse)
+                self._hawkes_r_buy = min(100.0, self._hawkes_r_buy + 1.0)
             elif ofi_raw < 0:
-                self._hawkes_sell += min(5.0, norm_impulse)
+                self._hawkes_r_sell = min(100.0, self._hawkes_r_sell + 1.0)
+
+            self._hawkes_buy = self._hawkes_alpha * self._hawkes_r_buy
+            self._hawkes_sell = self._hawkes_alpha * self._hawkes_r_sell
+
+            cur_mid = (bb + ba) * 0.5
+            lam_buy = self._hawkes_mu + self._hawkes_buy
+            lam_sell = self._hawkes_mu + self._hawkes_sell
+            surge_now = (lam_buy + lam_sell) / (2.0 * self._hawkes_mu)
+            if surge_now >= self._hawkes_peak_surge:
+                self._hawkes_peak_surge = surge_now
+                self._hawkes_peak_side = "BUY" if lam_buy >= lam_sell else "SELL"
+                if cur_mid > 0:
+                    self._hawkes_peak_price = cur_mid
+                    self._hawkes_trough_price = cur_mid
+            elif cur_mid > 0:
+                if self._hawkes_peak_price <= 0 or cur_mid > self._hawkes_peak_price:
+                    self._hawkes_peak_price = cur_mid
+                if self._hawkes_trough_price <= 0 or cur_mid < self._hawkes_trough_price:
+                    self._hawkes_trough_price = cur_mid
 
         self._prev_top = cur_top
 
-    def compute_ofi_metrics(self) -> dict[str, Any]:
-        """Return normalized multi-tick Cont-Kukanov-Stoikov OFI and Hawkes intensity ratio."""
+    def compute_ofi_metrics(self, as_of: Optional[float] = None) -> dict[str, Any]:
+        """Return normalized multi-tick Cont-Kukanov-Stoikov OFI and O(1) Hawkes intensity metrics."""
         n_obs = len(self._ofi_window)
         if n_obs == 0:
+            base_lam = round(self._hawkes_mu, 4)
             return {
                 "ofi_raw": 0.0,
                 "ofi_normalized": 0.0,
                 "hawkes_buy": 0.0,
                 "hawkes_sell": 0.0,
                 "hawkes_imbalance": 0.0,
+                "hawkes_lambda_buy": base_lam,
+                "hawkes_lambda_sell": base_lam,
+                "hawkes_surge_ratio": 1.0,
+                "hawkes_branching_ratio": round(self._hawkes_branching_ratio, 4),
+                "hawkes_ignition": False,
+                "hawkes_exhaustion_divergence": False,
                 "sample_count": 0,
             }
         # Exponentially decay recent OFI events across the window
@@ -298,14 +379,50 @@ class BisectDepthBook:
         depths = sorted(self._top_depth_window)
         med_depth = depths[len(depths) // 2] if depths else 1.0
         ofi_norm = max(-1.0, min(1.0, ew_ofi / max(1.0, med_depth)))
-        h_tot = self._hawkes_buy + self._hawkes_sell
-        h_imb = ((self._hawkes_buy - self._hawkes_sell) / h_tot) if h_tot > 1e-9 else 0.0
+
+        # Apply passive exponential decay on read
+        dt_read = 0.0
+        if self._hawkes_last_ts is not None:
+            if as_of is not None:
+                dt_read = max(0.0, float(as_of) - self._hawkes_last_ts)
+            elif self._hawkes_wall_clock:
+                dt_read = max(0.0, time.time() - self._hawkes_last_ts)
+        read_decay = math.exp(-self._hawkes_beta * min(300.0, dt_read)) if dt_read > 0 else 1.0
+
+        r_buy = self._hawkes_r_buy * read_decay
+        r_sell = self._hawkes_r_sell * read_decay
+        exc_buy = self._hawkes_alpha * r_buy
+        exc_sell = self._hawkes_alpha * r_sell
+        lam_buy = self._hawkes_mu + exc_buy
+        lam_sell = self._hawkes_mu + exc_sell
+        lam_total = lam_buy + lam_sell
+        mu_total = 2.0 * self._hawkes_mu
+        surge_ratio = lam_total / max(1e-9, mu_total)
+        h_imb = ((lam_buy - lam_sell) / lam_total) if lam_total > 1e-9 else 0.0
+        hawkes_ignition = bool(surge_ratio >= self._hawkes_surge_threshold)
+
+        cur_mid = (self.best_bid + self.best_ask) * 0.5 if (self._bids and self._asks) else 0.0
+        pressing_extreme = (
+            self._hawkes_peak_side == "BUY" and cur_mid >= self._hawkes_peak_price > 0
+        ) or (self._hawkes_peak_side == "SELL" and 0 < cur_mid <= self._hawkes_trough_price)
+        hawkes_exhaustion_divergence = bool(
+            self._hawkes_peak_surge >= self._hawkes_surge_threshold
+            and surge_ratio <= 0.72 * self._hawkes_peak_surge
+            and pressing_extreme
+        )
+
         return {
             "ofi_raw": round(self._last_ofi_raw, 2),
             "ofi_normalized": round(ofi_norm, 4),
-            "hawkes_buy": round(self._hawkes_buy, 4),
-            "hawkes_sell": round(self._hawkes_sell, 4),
+            "hawkes_buy": round(exc_buy, 4),
+            "hawkes_sell": round(exc_sell, 4),
             "hawkes_imbalance": round(max(-1.0, min(1.0, h_imb)), 4),
+            "hawkes_lambda_buy": round(lam_buy, 4),
+            "hawkes_lambda_sell": round(lam_sell, 4),
+            "hawkes_surge_ratio": round(surge_ratio, 4),
+            "hawkes_branching_ratio": round(self._hawkes_branching_ratio, 4),
+            "hawkes_ignition": hawkes_ignition,
+            "hawkes_exhaustion_divergence": hawkes_exhaustion_divergence,
             "sample_count": n_obs,
         }
 

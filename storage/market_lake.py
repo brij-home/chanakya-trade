@@ -99,12 +99,13 @@ def session_regime_tag_for_date(dt_val: Union[date, datetime, pd.Timestamp, str]
     return "LEGACY_PRE_AUG2026"
 
 
-def compute_expiry_settlement_vwap(bars_df: pd.DataFrame) -> Optional[float]:
-    """
-    Compute the 30-minute closing VWAP (15:00-15:30 IST) from continuous trading bars.
-
-    Never uses post-15:30 Closing Auction Session equilibrium prices for expiry settlement.
-    """
+def _compute_window_vwap(
+    bars_df: pd.DataFrame,
+    *,
+    start_time: Any,
+    end_time: Any,
+) -> Optional[float]:
+    """Compute volume-weighted closing price (fallback: time-weighted mean) in an exact IST window."""
     if bars_df is None or bars_df.empty:
         return None
     df = bars_df.copy()
@@ -115,11 +116,9 @@ def compute_expiry_settlement_vwap(bars_df: pd.DataFrame) -> Optional[float]:
     if df.index.tz is not None:
         df.index = df.index.tz_convert("Asia/Kolkata").tz_localize(None)
 
-    from market.rule_schedule import closing_vwap_window
-
     last_d = df.index[-1].date()
     mask = [
-        (ts_val.date() == last_d) and closing_vwap_window(ts_val.to_pydatetime(), is_expiry=True)
+        (ts_val.date() == last_d) and (start_time <= ts_val.time() <= end_time)
         for ts_val in df.index
     ]
     win = df.loc[mask]
@@ -136,9 +135,81 @@ def compute_expiry_settlement_vwap(bars_df: pd.DataFrame) -> Optional[float]:
     if tot_vol > 0:
         vwap = float((close_s * vol_s).sum() / tot_vol)
     else:
-        # Index spot feeds with zero reported volume fall back to time-weighted continuous mean
         vwap = float(close_s.mean())
     return round(vwap, 4) if np.isfinite(vwap) and vwap > 0 else None
+
+
+def compute_expiry_settlement_vwap(bars_df: pd.DataFrame) -> Optional[float]:
+    """
+    Compute the 30-minute expiry closing VWAP (15:00-15:30 IST) from continuous trading bars.
+
+    Never uses post-15:30 Closing Auction Session or 15:30-15:45 extended F&O prices for expiry settlement.
+    """
+    from datetime import time as dtime
+
+    return _compute_window_vwap(bars_df, start_time=dtime(15, 0), end_time=dtime(15, 30))
+
+
+def compute_fno_daily_close_vwap(
+    bars_df: pd.DataFrame,
+    *,
+    as_of: Optional[date] = None,
+) -> Optional[float]:
+    """Compute non-expiring F&O daily closing 30-min VWAP (15:15-15:45 IST post-Dec 7, 2026)."""
+    from datetime import time as dtime
+
+    if bars_df is None or bars_df.empty:
+        return None
+    ref_d = as_of
+    if ref_d is None:
+        idx = (
+            bars_df.index
+            if isinstance(bars_df.index, pd.DatetimeIndex)
+            else pd.to_datetime(bars_df.index)
+        )
+        ref_d = idx[-1].date()
+    if ref_d >= date(2026, 12, 7):
+        return _compute_window_vwap(bars_df, start_time=dtime(15, 15), end_time=dtime(15, 45))
+    return _compute_window_vwap(bars_df, start_time=dtime(15, 0), end_time=dtime(15, 30))
+
+
+def resolve_session_close_price(
+    bars_df: pd.DataFrame,
+    *,
+    is_derivative: bool = False,
+    is_expiry: bool = False,
+    as_of: Optional[date] = None,
+) -> dict[str, Any]:
+    """Cleanly distinguish non-expiring F&O daily close (15:15-15:45 VWAP), expiry settlement (15:00-15:30 VWAP), and cash CAS close."""
+    from datetime import time as dtime
+
+    if is_derivative and is_expiry:
+        px = compute_expiry_settlement_vwap(bars_df)
+        return {
+            "close_type": "EXPIRY_SETTLEMENT_VWAP",
+            "window": "15:00-15:30",
+            "official_close": px,
+            "expiry_settlement_price": px,
+        }
+    if is_derivative:
+        px = compute_fno_daily_close_vwap(bars_df, as_of=as_of)
+        return {
+            "close_type": "FNO_DAILY_CLOSE_VWAP",
+            "window": "15:15-15:45",
+            "official_close": px,
+            "expiry_settlement_price": None,
+        }
+    # Cash equities: official close comes from CAS window (15:30-15:40), fallback last continuous bar
+    cas_px = _compute_window_vwap(bars_df, start_time=dtime(15, 30), end_time=dtime(15, 40))
+    if cas_px is None and bars_df is not None and not bars_df.empty:
+        last_close = float(pd.to_numeric(bars_df["close"], errors="coerce").iloc[-1])
+        cas_px = round(last_close, 4) if np.isfinite(last_close) and last_close > 0 else None
+    return {
+        "close_type": "CASH_CAS_CLOSE",
+        "window": "15:30-15:40",
+        "official_close": cas_px,
+        "expiry_settlement_price": None,
+    }
 
 
 def _default_lake_root() -> Path:

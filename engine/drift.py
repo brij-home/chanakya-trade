@@ -129,8 +129,30 @@ class DriftReport:
             "actions_taken": [],
         }
 
+        # Check sequential CUSUM watchdog even when trade_memory sample count is small
+        cusum_snap: dict[str, Any] = {}
+        try:
+            from engine.cusum_watchdog import get_cusum_watchdog
+
+            cusum_snap = get_cusum_watchdog().get_status_report()
+            if cusum_snap.get("overall_state") in ("ALARM_THROTTLED", "COOLDOWN"):
+                import os
+
+                current_rr = max(1.3, get_persisted_min_rr_override())
+                cusum_rr = 1.8 if cusum_snap.get("overall_state") == "ALARM_THROTTLED" else 1.65
+                if cusum_rr > current_rr:
+                    os.environ["CHANAKYA_MIN_RR_OVERRIDE"] = str(cusum_rr)
+                    _persist_drift_calibration(cusum_rr, self.win_rate_delta, "CUSUM_ALARM")
+                    correction_event["actions_taken"].append(
+                        f"CUSUM {cusum_snap['overall_state']} on {cusum_snap.get('alarmed_detectors')}: min_rr_ratio raised {current_rr:.2f} -> {cusum_rr:.2f}"
+                    )
+        except Exception as exc_cusum:
+            logger.debug("Drift correction CUSUM check skipped: %s", exc_cusum)
+        correction_event["cusum_drift"] = cusum_snap
+
         if self.win_rate_trend not in ("DECLINING",) or self.trades_with_outcome < 5:
-            return correction_event  # No-op for STABLE / IMPROVING
+            correction_event["correction_applied"] = len(correction_event["actions_taken"]) > 0
+            return correction_event  # No-op for STABLE / IMPROVING unless CUSUM alarmed
 
         # 1. Raise AlertScrutiny minimum R:R threshold during declining phase (persisted + env)
         try:
@@ -457,4 +479,5 @@ def nightly_drift_check() -> dict[str, Any]:
             "alerts": report.alerts,
         },
         "corrections": corrections,
+        "cusum_drift": corrections.get("cusum_drift") or {},
     }

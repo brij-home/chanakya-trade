@@ -1735,6 +1735,7 @@ async def get_system_graduation_scorecard(
 async def get_system_telemetry_red(window_seconds: float = 900.0):
     """Read-only RED metrics, queue-age alerts, host memory pressure, RuntimeProfile & SLOs."""
     from config.runtime_profile import RuntimeProfile, get_memory_pressure_snapshot
+    from engine.cusum_watchdog import get_cusum_watchdog
     from engine.observability import get_registry
 
     obs = get_registry()
@@ -1744,12 +1745,15 @@ async def get_system_telemetry_red(window_seconds: float = 900.0):
         rp_summary = RuntimeProfile.detect(mode="LIVE").to_summary_dict(
             process_rss_mb=mem_snap.get("process_rss_mb")
         )
+    cusum_wd = get_cusum_watchdog()
+    cusum_wd.ingest_execution_tco_logs(limit=100)
     return {
         "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
         "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
         "readiness": obs.get_readiness(),
         "memory_pressure": mem_snap,
         "runtime_profile": rp_summary,
+        "cusum_drift": cusum_wd.get_status_report(),
     }
 
 

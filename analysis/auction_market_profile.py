@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from analysis.technical import atr
+from market.ohlcv_utils import isolate_session_bars
 
 logger = logging.getLogger("chanakya.analysis.auction_market_profile")
 
@@ -81,17 +82,18 @@ def analyze_market_profile(
 ) -> Optional[MarketProfileSnapshot]:
     """
     Evaluates Auction Market Theory and Dalton Market Profile parameters
-    from 5m or 15m intraday OHLCV bars.
+    from 5m or 15m intraday OHLCV bars, strictly isolated to the current session.
     """
-    if df_intraday is None or len(df_intraday) < 12:  # Need at least 1-hour IB (12x 5m bars)
+    sess_df = isolate_session_bars(df_intraday, fallback_to_latest_date=True)
+    if sess_df is None or len(sess_df) < 12:  # Need at least 1-hour IB (12x 5m bars) in session
         return None
 
-    cols = {c.lower(): c for c in df_intraday.columns}
-    h_s = df_intraday[cols["high"]].astype(float)
-    l_s = df_intraday[cols["low"]].astype(float)
-    c_s = df_intraday[cols["close"]].astype(float)
+    cols = {c.lower(): c for c in sess_df.columns}
+    h_s = sess_df[cols["high"]].astype(float)
+    l_s = sess_df[cols["low"]].astype(float)
+    c_s = sess_df[cols["close"]].astype(float)
 
-    # Compute ATR baseline
+    # Compute ATR baseline (may use full history if available for stable volatility scaling)
     if daily_atr is None or daily_atr <= 0:
         atr_s = atr(df_intraday, 14)
         daily_atr = (
@@ -101,8 +103,8 @@ def analyze_market_profile(
         )
     daily_atr = max(daily_atr, 1.0)
 
-    # First 12 bars (09:15 to 10:15 IST) represent the Initial Balance
-    ib_bars = df_intraday.iloc[:12]
+    # First 12 bars (09:15 to 10:15 IST) of the isolated session represent the Initial Balance
+    ib_bars = sess_df.iloc[:12]
     ib_high = float(ib_bars[cols["high"]].max())
     ib_low = float(ib_bars[cols["low"]].min())
     ib_range = max(ib_high - ib_low, 0.001)
@@ -167,7 +169,7 @@ def analyze_market_profile(
 
     # Excess Tail check on the lowest bar (Buying tail: long lower wick >= 40% of bar range at session low)
     lowest_idx = l_s.idxmin()
-    lowest_bar = df_intraday.loc[lowest_idx]
+    lowest_bar = sess_df.loc[lowest_idx]
     l_b_range = max(float(lowest_bar[cols["high"]]) - float(lowest_bar[cols["low"]]), 0.001)
     l_b_wick = min(
         float(lowest_bar[cols["open"]] if "open" in cols else lowest_bar["close"]),
@@ -177,7 +179,7 @@ def analyze_market_profile(
 
     # Selling Tail check on the highest bar (Selling tail: long upper wick >= 40% of bar range at session high)
     highest_idx = h_s.idxmax()
-    highest_bar = df_intraday.loc[highest_idx]
+    highest_bar = sess_df.loc[highest_idx]
     h_b_range = max(float(highest_bar[cols["high"]]) - float(highest_bar[cols["low"]]), 0.001)
     h_b_wick = float(highest_bar[cols["high"]]) - max(
         float(highest_bar[cols["open"]] if "open" in cols else highest_bar["close"]),
@@ -190,9 +192,7 @@ def analyze_market_profile(
         f"Expansion: {expansion_mult:.2f}x IB. Poor High: {has_poor_high}, Poor Low: {has_poor_low}, Buying Tail: {has_buying_tail}."
     )
 
-    date_str = (
-        str(df_intraday.index[-1].date()) if hasattr(df_intraday.index[-1], "date") else "LIVE"
-    )
+    date_str = str(sess_df.index[-1].date()) if hasattr(sess_df.index[-1], "date") else "LIVE"
 
     return MarketProfileSnapshot(
         symbol=symbol,
@@ -220,6 +220,19 @@ def analyze_market_profile(
 # ─────────────────────────────────────────────────────────────
 
 
+def _resolve_open_value_context(
+    open_price: float, pdh: float, pdl: float, vah: float, val: float
+) -> str:
+    """Classify opening location relative to Prior Value Area (or PDH/PDL fallback)."""
+    upper = vah if vah > 0 else pdh
+    lower = val if val > 0 else pdl
+    if upper > lower > 0:
+        if lower <= open_price <= upper:
+            return "OPEN_IN_VALUE"
+        return "OPEN_OUT_VALUE"
+    return "OPEN_IN_VALUE"
+
+
 def classify_opening_auction_type(
     df_opening: pd.DataFrame,
     pdh: float,
@@ -229,27 +242,32 @@ def classify_opening_auction_type(
     val: float = 0.0,
 ) -> dict[str, Any]:
     """
-    Evaluates Dalton's 4 Opening Auction Types from initial 3 to 6 intraday bars (15m–30m):
+    Evaluates Dalton's 4 Opening Auction Types from initial 3 to 6 intraday bars (15m–30m),
+    isolated strictly to the active session so prior days/gaps never bleed:
       1. OPEN_DRIVE: Price opens near/outside prior extremes and drives aggressively with zero overlap.
       2. OPEN_TEST_DRIVE: Price probes a reference level (PDH/PDL/VAH/VAL/PDC), fails to break, and drives away.
       3. OPEN_REJECTION_REVERSE: Price auctions one way, hits strong responsive rejection, and reverses across open.
       4. OPEN_AUCTION_IN_RANGE: Rotational balance around the opening price inside prior range.
     """
-    if df_opening is None or len(df_opening) < 3:
+    sess_open = isolate_session_bars(df_opening, fallback_to_latest_date=True)
+    if sess_open is None or len(sess_open) < 3:
         return {
             "opening_type": "OPEN_AUCTION_IN_RANGE",
+            "open_value_context": "OPEN_IN_VALUE",
             "conviction": "LOW",
             "direction": "NEUTRAL",
             "rationale": "Insufficient opening bars to classify auction type.",
         }
 
-    cols = {c.lower(): c for c in df_opening.columns}
-    o_s = df_opening[cols["open"]].astype(float)
-    h_s = df_opening[cols["high"]].astype(float)
-    l_s = df_opening[cols["low"]].astype(float)
-    c_s = df_opening[cols["close"]].astype(float)
+    open_slice = sess_open.iloc[:6]
+    cols = {c.lower(): c for c in open_slice.columns}
+    o_s = open_slice[cols["open"]].astype(float)
+    h_s = open_slice[cols["high"]].astype(float)
+    l_s = open_slice[cols["low"]].astype(float)
+    c_s = open_slice[cols["close"]].astype(float)
 
     open_price = float(o_s.iloc[0])
+    open_value_ctx = _resolve_open_value_context(open_price, pdh, pdl, vah, val)
     session_high = float(h_s.max())
     session_low = float(l_s.min())
     curr_close = float(c_s.iloc[-1])
@@ -277,10 +295,11 @@ def classify_opening_auction_type(
     if bullish_drive or bearish_drive:
         return {
             "opening_type": "OPEN_DRIVE",
+            "open_value_context": open_value_ctx,
             "conviction": "HIGH",
             "direction": "BULLISH" if bullish_drive else "BEARISH",
             "rationale": (
-                f"Aggressive Open-Drive detected. Price opened at ₹{open_price:,.2f} and expanded with zero overlap. "
+                f"Aggressive Open-Drive detected ({open_value_ctx}). Price opened at ₹{open_price:,.2f} and expanded with zero overlap. "
                 "Initiative buyers/sellers in full control — favor pullback/retest entries."
             ),
         }
@@ -316,6 +335,7 @@ def classify_opening_auction_type(
     if test_rejection and tested_level:
         return {
             "opening_type": "OPEN_TEST_DRIVE",
+            "open_value_context": open_value_ctx,
             "conviction": "HIGH",
             "direction": drive_dir,
             "rationale": (
@@ -332,6 +352,7 @@ def classify_opening_auction_type(
     if initial_rally_pct >= 0.25 and curr_close < open_price - (0.15 * first_bar_range):
         return {
             "opening_type": "OPEN_REJECTION_REVERSE",
+            "open_value_context": open_value_ctx,
             "conviction": "MEDIUM",
             "direction": "BEARISH",
             "rationale": (
@@ -342,6 +363,7 @@ def classify_opening_auction_type(
     elif initial_drop_pct >= 0.25 and curr_close > open_price + (0.15 * first_bar_range):
         return {
             "opening_type": "OPEN_REJECTION_REVERSE",
+            "open_value_context": open_value_ctx,
             "conviction": "MEDIUM",
             "direction": "BULLISH",
             "rationale": (
@@ -352,6 +374,7 @@ def classify_opening_auction_type(
 
     return {
         "opening_type": "OPEN_AUCTION_IN_RANGE",
+        "open_value_context": open_value_ctx,
         "conviction": "LOW",
         "direction": "NEUTRAL",
         "rationale": f"Price rotating quietly around open ₹{open_price:,.2f} within prior balance. Rotational day expected.",
@@ -405,14 +428,15 @@ def evaluate_dalton_80_percent_rule(
 
     Returns actionable trade setup dictionary or None if condition not met.
     """
-    if df_intraday is None or len(df_intraday) < 4:
+    sess_df = isolate_session_bars(df_intraday, fallback_to_latest_date=True)
+    if sess_df is None or len(sess_df) < 4:
         return None
     if prior_vah <= 0 or prior_val <= 0 or prior_vah <= prior_val:
         return None
 
-    cols = {c.lower(): c for c in df_intraday.columns}
-    o_s = df_intraday[cols["open"]].astype(float)
-    c_s = df_intraday[cols["close"]].astype(float)
+    cols = {c.lower(): c for c in sess_df.columns}
+    o_s = sess_df[cols["open"]].astype(float)
+    c_s = sess_df[cols["close"]].astype(float)
 
     open_price = float(o_s.iloc[0])
     va_width = prior_vah - prior_val

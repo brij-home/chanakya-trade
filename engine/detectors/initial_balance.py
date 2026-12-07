@@ -32,6 +32,7 @@ from engine.alert_model import AutoAlert
 from engine.alert_expiry import classify_expiry_type
 from engine.daily_levels import calculate_initial_balance
 from market.instruments import format_strike
+from market.ohlcv_utils import ensure_tz_naive_index, isolate_session_bars
 
 from config.constants import FNO_INDEX_ROOTS, IST_ZONE as IST
 
@@ -90,6 +91,98 @@ def _resolve_extended_ib_targets(
     return proj_t1, proj_t2
 
 
+def _compute_amt_value_context(
+    df_5m: pd.DataFrame,
+    spot: float,
+    *,
+    ref_dt: datetime,
+    prior_vah: Optional[float] = None,
+    prior_val: Optional[float] = None,
+    df_daily: Optional[pd.DataFrame] = None,
+) -> dict[str, Any]:
+    """Compute developing POC migration, Value Area relationship, and Virgin POC proximity."""
+    from analysis.auction_market_profile import evaluate_value_area_relationship
+    from analysis.volume_profile import compute_developing_poc_migration, compute_volume_profile
+    from analysis.vpoc_speedway import find_virgin_pocs
+
+    ctx: dict[str, Any] = {
+        "poc_migration": None,
+        "developing_poc": None,
+        "developing_vah": None,
+        "developing_val": None,
+        "value_area_relationship": None,
+        "nearest_virgin_poc": None,
+        "virgin_poc_distance_pct": None,
+        "virgin_poc_source": None,
+    }
+    today_df = isolate_session_bars(
+        df_5m, ref_dt=ref_dt, fallback_to_latest_date=True, fallback_to_input=True
+    )
+    if today_df is not None and len(today_df) >= 4:
+        try:
+            mig = compute_developing_poc_migration(today_df)
+            ctx["poc_migration"] = mig.get("poc_migration")
+            ctx["developing_poc"] = mig.get("developing_poc")
+            ctx["developing_vah"] = mig.get("developing_vah")
+            ctx["developing_val"] = mig.get("developing_val")
+        except Exception as exc:
+            logger.debug(f"[InitialBalance] POC migration skipped: {exc}")
+
+    # Resolve prior session VA either from caller or prior date slice inside multi-day df_5m
+    p_vah = float(prior_vah or 0.0)
+    p_val = float(prior_val or 0.0)
+    if (p_vah <= 0 or p_val <= 0) and isinstance(df_5m.index, pd.DatetimeIndex):
+        norm_5m = ensure_tz_naive_index(df_5m, tz_convert="Asia/Kolkata")
+        unique_dates = sorted({d.date() for d in norm_5m.index})
+        if len(unique_dates) >= 2:
+            prev_df = norm_5m[norm_5m.index.date == unique_dates[-2]]
+            if len(prev_df) >= 4:
+                try:
+                    _, p_vah_calc, p_val_calc, _ = compute_volume_profile(prev_df)
+                    p_vah = float(p_vah_calc or 0.0)
+                    p_val = float(p_val_calc or 0.0)
+                except Exception as exc:
+                    logger.debug(f"[InitialBalance] Prior VA derivation skipped: {exc}")
+
+    t_vah = float(ctx.get("developing_vah") or 0.0)
+    t_val = float(ctx.get("developing_val") or 0.0)
+    if t_vah > t_val > 0 and p_vah > p_val > 0:
+        ctx["value_area_relationship"] = evaluate_value_area_relationship(
+            t_vah, t_val, p_vah, p_val
+        )
+
+    # Virgin POC proximity (using intraday modal POC when multi-day df_5m is supplied)
+    daily_for_vpoc = df_daily
+    if daily_for_vpoc is None and isinstance(df_5m.index, pd.DatetimeIndex):
+        norm_5m = ensure_tz_naive_index(df_5m, tz_convert="Asia/Kolkata")
+        cols = {str(c).lower(): c for c in norm_5m.columns}
+        if {"high", "low", "close"}.issubset(cols):
+            agg: dict[str, tuple[str, str]] = {
+                "high": (cols["high"], "max"),
+                "low": (cols["low"], "min"),
+                "close": (cols["close"], "last"),
+            }
+            if "volume" in cols:
+                agg["volume"] = (cols["volume"], "sum")
+            daily_syn = norm_5m.groupby(norm_5m.index.normalize()).agg(**agg)
+            if "volume" not in daily_syn.columns:
+                daily_syn["volume"] = 1.0
+            if len(daily_syn) >= 3:
+                daily_for_vpoc = daily_syn
+
+    if daily_for_vpoc is not None and len(daily_for_vpoc) >= 3:
+        try:
+            vpocs = find_virgin_pocs(daily_for_vpoc, current_ltp=spot, intraday_df=df_5m)
+            if vpocs:
+                nearest = vpocs[0]
+                ctx["nearest_virgin_poc"] = float(nearest["price"])
+                ctx["virgin_poc_distance_pct"] = float(nearest["distance_pct"])
+                ctx["virgin_poc_source"] = str(nearest.get("poc_source") or "DAILY_PROXY")
+        except Exception as exc:
+            logger.debug(f"[InitialBalance] VPOC proximity lookup skipped: {exc}")
+    return ctx
+
+
 def detect_initial_balance_setups(
     symbol: str,
     spot: float,
@@ -98,6 +191,9 @@ def detect_initial_balance_setups(
     atr_14: Optional[float] = None,
     ref_time: Optional[datetime] = None,
     ignore_time_gate: bool = False,
+    prior_vah: Optional[float] = None,
+    prior_val: Optional[float] = None,
+    df_daily: Optional[pd.DataFrame] = None,
 ) -> list[AutoAlert]:
     """
     Scans for Market Profile Initial Balance setups:
@@ -480,6 +576,15 @@ def detect_initial_balance_setups(
     except Exception as e_vol:
         logger.debug(f"[InitialBalance] Volume profile computation suppressed: {e_vol}")
 
+    amt_ctx = _compute_amt_value_context(
+        df_5m,
+        spot,
+        ref_dt=now_dt,
+        prior_vah=prior_vah,
+        prior_val=prior_val,
+        df_daily=df_daily,
+    )
+
     confidence = 88 if ("sfp" in variant or "fade" in variant or "bounce" in variant) else 82
     if calib is not None:
         if (
@@ -537,6 +642,9 @@ def detect_initial_balance_setups(
         "strategy": strat_name,
         "recommended_structure": calib.preferred_vehicle if calib else "NAKED_OPTION_BUY",
         "volatility_regime": calib.volatility_regime if calib else "NORMAL_VIX",
+        "value_area_relationship": amt_ctx.get("value_area_relationship"),
+        "poc_migration": amt_ctx.get("poc_migration"),
+        "nearest_virgin_poc": amt_ctx.get("nearest_virgin_poc"),
         "option_chain_status": "AVAILABLE" if contract_sym else "UNAVAILABLE",
         "execution_ready": bool(contract_sym),
         "is_watch_only": not bool(contract_sym),
@@ -600,6 +708,12 @@ def detect_initial_balance_setups(
             "tod_rvol": vol_prof.tod_rvol if vol_prof else None,
             "cvd_divergence": vol_prof.cvd_divergence if vol_prof else None,
             "volume_surge_confirmed": bool(vol_prof.volume_surge_confirmed) if vol_prof else False,
+            "value_area_relationship": amt_ctx.get("value_area_relationship"),
+            "poc_migration": amt_ctx.get("poc_migration"),
+            "developing_poc": amt_ctx.get("developing_poc"),
+            "nearest_virgin_poc": amt_ctx.get("nearest_virgin_poc"),
+            "virgin_poc_distance_pct": amt_ctx.get("virgin_poc_distance_pct"),
+            "virgin_poc_source": amt_ctx.get("virgin_poc_source"),
             "option_chain_status": "AVAILABLE" if contract_sym else "UNAVAILABLE",
         },
     )

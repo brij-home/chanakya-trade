@@ -95,6 +95,70 @@ def intraday_squareoff_cutoff(
     )
 
 
+def fyers_mis_auto_squareoff(
+    as_of: date,
+    *,
+    is_derivative: bool = True,
+    is_fno_stock: bool = False,
+) -> time:
+    """Fyers RMS MIS auto-square-off reference time in IST.
+
+    Eff. Dec 7, 2026 (SEBI CAS 2.0 / Fyers parity):
+      - `15:20 IST` uniformly for BOTH Equity / F&O stocks (updated from old `15:05 IST`)
+        and F&O derivatives.
+    Pre-Dec 7, 2026:
+      - `15:05 IST` for Equity / F&O stocks; `15:15 IST` for index derivatives.
+    """
+    if as_of >= date(2026, 12, 7):
+        return time(15, 20)
+    if (not is_derivative) or is_fno_stock:
+        return time(15, 5)
+    return time(15, 15)
+
+
+def bot_mis_squareoff_buffer_cutoff(
+    as_of: date,
+    *,
+    is_derivative: bool = True,
+    is_fno_stock: bool = False,
+    buffer_minutes: int = 5,
+) -> time:
+    """Return internal bot MIS square-off trigger strictly ahead of Fyers auto-square-off."""
+    rms_t = fyers_mis_auto_squareoff(
+        as_of,
+        is_derivative=is_derivative,
+        is_fno_stock=is_fno_stock,
+    )
+    buf = max(1, int(buffer_minutes))
+    return (datetime.combine(as_of, rms_t) - timedelta(minutes=buf)).time()
+
+
+def resolve_sweep_squareoff_cutoff(
+    as_of: date,
+    *,
+    symbol: str = "",
+    exchange: str = "NSE",
+    segment: str = "",
+    product: str = "",
+    contract_symbol: Optional[str] = None,
+) -> time:
+    """Resolve authoritative intraday square-off cutoff for EOD sweeps (MIS 15:15 buffer vs NRML F&O)."""
+    exch = (exchange or "NSE").upper()
+    if exch == "MCX":
+        return time(23, 15)
+    seg_u = str(segment or "").upper()
+    is_deriv = exch in ("NFO", "BFO") or "FNO" in seg_u or bool(contract_symbol)
+    if str(product or "").upper() == "MIS" and as_of >= date(2026, 12, 7):
+        from engine.option_resolver import is_index_symbol
+
+        return bot_mis_squareoff_buffer_cutoff(
+            as_of,
+            is_derivative=is_deriv,
+            is_fno_stock=(is_deriv and not is_index_symbol(str(symbol or ""))),
+        )
+    return intraday_squareoff_cutoff(as_of, is_derivative=is_deriv)
+
+
 def is_cas_window(ref_dt: datetime) -> bool:
     """True when ref_dt falls inside NSE/BSE Closing Auction Session (15:30-15:40 IST from 2026-12-07)."""
     d = ref_dt.date()
