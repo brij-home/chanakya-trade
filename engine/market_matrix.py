@@ -507,8 +507,18 @@ class MarketMatrix:
     LiveCandleWeaver for real-time streaming bar synthesis.
     """
 
-    def __init__(self, buffer_capacity: int = 2000) -> None:
+    def __init__(
+        self, buffer_capacity: int = 2000, max_non_protected_symbols: Optional[int] = None
+    ) -> None:
         self.buffer_capacity = buffer_capacity
+        if max_non_protected_symbols is not None:
+            self.max_non_protected_symbols = max(50, int(max_non_protected_symbols))
+        else:
+            raw_cap = os.environ.get("CHANAKYA_MATRIX_MAX_SYMBOLS", "").strip()
+            try:
+                self.max_non_protected_symbols = max(50, int(raw_cap)) if raw_cap else 600
+            except ValueError:
+                self.max_non_protected_symbols = 600
         self._lock = threading.RLock()
         self._buffers: dict[str, RollingTickBuffer] = {}
         self._latest_ticks: dict[str, dict[str, Any]] = {}
@@ -1141,15 +1151,25 @@ class MarketMatrix:
         self.candle_weaver.clear()
         return cnt
 
-    def trim_for_memory_pressure(self, stale_seconds: float = 600.0) -> int:
-        """Evict option contracts and stale symbols while preserving active index/equity bars."""
+    def trim_for_memory_pressure(
+        self,
+        stale_seconds: float = 600.0,
+        max_non_protected_symbols: Optional[int] = None,
+    ) -> int:
+        """Evict option contracts, stale symbols, and excess non-protected symbols while preserving core index bars."""
         from config.constants import FNO_INDEX_ROOTS
 
         protected = FNO_INDEX_ROOTS | {"INDIAVIX", "NIFTYNXT50"}
+        sym_cap = (
+            max(1, int(max_non_protected_symbols))
+            if max_non_protected_symbols is not None
+            else getattr(self, "max_non_protected_symbols", 600)
+        )
         now_ts = time.time()
         to_evict: set[str] = set()
         with self._lock:
             all_syms = set(self._buffers.keys()) | set(self._latest_ticks.keys())
+            survivors: list[tuple[float, str]] = []
             for sym in all_syms:
                 if sym in protected:
                     continue
@@ -1159,6 +1179,15 @@ class MarketMatrix:
                 latest = self._latest_ticks.get(sym)
                 last_ts = float(latest.get("timestamp", 0.0) or 0.0) if latest else 0.0
                 if last_ts <= 0.0 or (now_ts - last_ts) > stale_seconds:
+                    to_evict.add(sym)
+                else:
+                    survivors.append((last_ts, sym))
+
+            # Enforce hard upper bound on active non-protected symbols to prevent multi-GB RAM bloat
+            if len(survivors) > sym_cap:
+                survivors.sort(key=lambda item: item[0])
+                excess = len(survivors) - sym_cap
+                for _, sym in survivors[:excess]:
                     to_evict.add(sym)
 
             for sym in to_evict:

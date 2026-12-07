@@ -196,9 +196,9 @@ def test_purged_oos_artifact_persistence_and_graduation_wiring(tmp_path: Path, m
 
         art = LGBMPurgedMetaArtifact(
             status="CALIBRATED",
-            sample_count=48,
-            win_count=31,
-            loss_count=17,
+            sample_count=260,
+            win_count=165,
+            loss_count=95,
             avg_win_r=1.65,
             avg_loss_r=-0.85,
             oos_folds_evaluated=4,
@@ -229,7 +229,7 @@ def test_purged_oos_artifact_persistence_and_graduation_wiring(tmp_path: Path, m
         assert alpha_check.details["evaluated"] is True
         assert alpha_check.details["brier_score"] == pytest.approx(0.172)
         assert alpha_check.details["baseline_brier"] == pytest.approx(0.235)
-        assert alpha_check.details["sample_count"] == 48
+        assert alpha_check.details["sample_count"] == 260
         assert alpha_check.details["fold_count"] == 4
         assert alpha_check.details["profit_factor_after_tco"] == pytest.approx(1.92)
     finally:

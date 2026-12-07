@@ -580,16 +580,28 @@ class TickWarehouse:
             if not records:
                 continue
             try:
-                table = pa.Table.from_pylist([r.to_dict() for r in records], schema=TICK_SCHEMA)
-                # Idempotent ingestion: multi-feed pollers can deliver the same
-                # tick more than once; identical rows add no information and
-                # would double count in VWAP/volume downstream.
-                if table.num_rows > 1:
-                    table = pa.Table.from_pandas(
-                        table.to_pandas().drop_duplicates(),
-                        schema=TICK_SCHEMA,
-                        preserve_index=False,
+                # Deduplicate in Python before Arrow/Pandas allocation to avoid redundant
+                # PyArrow->Pandas->PyArrow buffer churn in the native memory pool.
+                seen_keys: set[tuple[Any, ...]] = set()
+                dedup_dicts: list[dict[str, Any]] = []
+                for r in records:
+                    d = r.to_dict()
+                    k = (
+                        d["timestamp"],
+                        d["symbol"],
+                        d["ltp"],
+                        d["bid"],
+                        d["ask"],
+                        d["bid_qty"],
+                        d["ask_qty"],
+                        d["volume"],
+                        d["oi"],
+                        d["flag"],
                     )
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        dedup_dicts.append(d)
+                table = pa.Table.from_pylist(dedup_dicts, schema=TICK_SCHEMA)
                 parts_dir = self._symbol_parts_dir(sym, date_str)
                 merged_gen, _ = self._latest_merged(parts_dir)
                 # PID suffix: Windows timer granularity (~15.6 ms) lets two
@@ -625,6 +637,15 @@ class TickWarehouse:
                     f"[engine.tick_warehouse] Opportunistic compaction failed for "
                     f"{sym}: {e_compact}"
                 )
+
+        if total_flushed > 0:
+            try:
+                with self._counter_lock:
+                    segs = int(self._counters.get("segments_written", 0))
+                if segs % 25 == 0:
+                    pa.default_memory_pool().release_unused()
+            except Exception as exc_pa:
+                logger.debug(f"[engine.tick_warehouse] Arrow pool release skipped: {exc_pa}")
 
         return total_flushed
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import logging
+import math
 import os
 from typing import Any, Optional
 
@@ -243,7 +244,21 @@ def evaluate_live_graduation_scorecard(
         pf_tco = getattr(eff_meta, "profit_factor_after_tco", None)
         mdd_pct = getattr(eff_meta, "max_drawdown_pct", None)
         sharpe_val = getattr(eff_meta, "sharpe", None)
-        meta_ok = st == "CALIBRATED" and beats and folds >= 2 and samples >= 30
+        brier_val = float(brier) if isinstance(brier, (int, float)) else None
+        base_brier_val = float(base_brier) if isinstance(base_brier, (int, float)) else None
+        pf_val = float(pf_tco) if isinstance(pf_tco, (int, float)) else None
+        brier_ok = (
+            brier_val is not None
+            and base_brier_val is not None
+            and math.isfinite(brier_val)
+            and math.isfinite(base_brier_val)
+            and brier_val < 0.24
+            and brier_val < base_brier_val
+        )
+        pf_ok = pf_val is not None and math.isfinite(pf_val) and pf_val >= 1.35
+        meta_ok = (
+            st == "CALIBRATED" and beats and samples >= 250 and folds >= 4 and brier_ok and pf_ok
+        )
         meta_details = {
             "evaluated": True,
             "status": st,
@@ -260,7 +275,8 @@ def evaluate_live_graduation_scorecard(
         }
         if not meta_ok:
             blockers.append(
-                f"Alpha meta-model not futures-qualified (status={st}, beats_baseline={beats}, folds={folds})"
+                f"Alpha meta-model not futures-qualified (status={st}, samples={samples}/250, "
+                f"folds={folds}/4, brier={brier_val}, base_brier={base_brier_val}, pf_tco={pf_val})"
             )
     elif require_meta_calibration:
         blockers.append("Alpha meta-model artifact missing while calibration required")
@@ -271,7 +287,10 @@ def evaluate_live_graduation_scorecard(
             passed=meta_ok,
             required_for_live_options=bool(require_meta_calibration),
             required_for_futures=True,
-            summary="Purged OOS LightGBM meta-model beat baseline Brier on >=30 samples & >=2 folds",
+            summary=(
+                "Purged OOS LightGBM meta-model: >=250 samples, >=4 folds, "
+                "Brier <0.24 & <baseline, PF after TCO >=1.35"
+            ),
             details=meta_details,
         )
     )

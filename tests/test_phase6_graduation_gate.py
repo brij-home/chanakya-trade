@@ -88,14 +88,15 @@ def test_graduation_scorecard_passes_options_and_futures_with_verified_evidence(
 
         meta_art = LGBMPurgedMetaArtifact(
             status="CALIBRATED",
-            sample_count=45,
-            win_count=27,
-            loss_count=18,
+            sample_count=260,
+            win_count=160,
+            loss_count=100,
             avg_win_r=1.8,
             avg_loss_r=-0.9,
-            oos_folds_evaluated=3,
+            oos_folds_evaluated=4,
             oos_brier_lgbm=0.18,
             oos_brier_baseline=0.24,
+            profit_factor_after_tco=1.45,
             beats_baseline=True,
             trained_at=datetime.now(timezone.utc).isoformat(),
             provenance="test_p6",
@@ -405,3 +406,139 @@ def test_storage_state_db_imports_without_duckdb_and_scorecard_picks_loaded_fyer
         broker_session._brokers.clear()
         broker_session._brokers.update(orig_brokers)
         ol.close_orders_db()
+
+
+def test_alpha_purged_oos_validation_tightened_thresholds(tmp_path, monkeypatch):
+    """Verify tightened OOS meta-model gate rejects weak Brier/PF/sample metrics."""
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_oos_strict"))
+    ol.close_orders_db()
+    obs = get_registry()
+    obs.clear_metrics()
+    try:
+        ol._init_orders_db()
+        record_reconciliation_log(
+            correlation_id="corr-p6-strict",
+            broker_name="FYERS",
+            broker_account_id="ACC-STRICT",
+            status="RECONCILED",
+            is_reconciled=True,
+            broker_cash=0.0,
+            internal_cash=0.0,
+            cash_diff=0.0,
+            mismatches_count=0,
+            broker_snapshot_at=datetime.now(timezone.utc).isoformat(),
+            payload={"ok": True},
+        )
+        for idx in range(5):
+            record_execution_tco(
+                order_id=f"PAPER-STRICT-{idx}",
+                account_id="ACC-STRICT",
+                symbol="NIFTY26DEC24500CE",
+                segment="OPTIONS",
+                side="BUY",
+                quantity=65,
+                arrival_price=200.0,
+                fill_price=200.05,
+                broker="FYERS",
+                broker_plan="PRIME",
+            )
+        obs.record_queue_sample("market_event_bus", depth=1, oldest_age_ms=5.0, capacity=16384)
+        ok_sebi = [
+            ComplianceCheckResult(
+                name="FYERS Algo App ID",
+                passed=True,
+                status="PASS",
+                message="Verified -200 App ID",
+            ),
+        ]
+
+        # Replicate Day-1 weak artifact (110 samples, Brier 0.2608 >= 0.24, PF 1.28 < 1.35) -> must FAIL
+        day1_weak = LGBMPurgedMetaArtifact(
+            status="CALIBRATED",
+            sample_count=110,
+            win_count=60,
+            loss_count=50,
+            avg_win_r=1.5,
+            avg_loss_r=-1.0,
+            oos_folds_evaluated=4,
+            oos_brier_lgbm=0.2608,
+            oos_brier_baseline=0.264,
+            profit_factor_after_tco=1.28,
+            beats_baseline=True,
+            trained_at=datetime.now(timezone.utc).isoformat(),
+            provenance="test_strict",
+        )
+        with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+            c_weak = evaluate_live_graduation_scorecard(
+                account_id="ACC-STRICT",
+                min_shadow_trades=5,
+                meta_artifact=day1_weak,
+                verify_live_sebi_preflight=True,
+            )
+        assert c_weak.can_unlock_futures is False
+        assert {c.check_id: c for c in c_weak.checks}["alpha_purged_oos_validation"].passed is False
+
+        # Individual threshold breaches must each fail
+        cases = [
+            {"sample_count": 249},
+            {"oos_folds_evaluated": 3},
+            {"oos_brier_lgbm": 0.24},
+            {"oos_brier_lgbm": 0.23, "oos_brier_baseline": 0.22},
+            {"profit_factor_after_tco": 1.34},
+        ]
+        for overrides in cases:
+            kw = {
+                "status": "CALIBRATED",
+                "sample_count": 260,
+                "win_count": 160,
+                "loss_count": 100,
+                "avg_win_r": 1.8,
+                "avg_loss_r": -0.9,
+                "oos_folds_evaluated": 4,
+                "oos_brier_lgbm": 0.21,
+                "oos_brier_baseline": 0.24,
+                "profit_factor_after_tco": 1.40,
+                "beats_baseline": True,
+                "trained_at": datetime.now(timezone.utc).isoformat(),
+                "provenance": "test_strict",
+            }
+            kw.update(overrides)
+            with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+                c_fail = evaluate_live_graduation_scorecard(
+                    account_id="ACC-STRICT",
+                    min_shadow_trades=5,
+                    meta_artifact=LGBMPurgedMetaArtifact(**kw),
+                    verify_live_sebi_preflight=True,
+                )
+            assert {c.check_id: c for c in c_fail.checks}[
+                "alpha_purged_oos_validation"
+            ].passed is False, f"Expected failure for {overrides}"
+
+        # Passing artifact meeting every tightened criterion
+        strong = LGBMPurgedMetaArtifact(
+            status="CALIBRATED",
+            sample_count=250,
+            win_count=155,
+            loss_count=95,
+            avg_win_r=1.8,
+            avg_loss_r=-0.9,
+            oos_folds_evaluated=4,
+            oos_brier_lgbm=0.22,
+            oos_brier_baseline=0.24,
+            profit_factor_after_tco=1.35,
+            beats_baseline=True,
+            trained_at=datetime.now(timezone.utc).isoformat(),
+            provenance="test_strict",
+        )
+        with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+            c_pass = evaluate_live_graduation_scorecard(
+                account_id="ACC-STRICT",
+                min_shadow_trades=5,
+                meta_artifact=strong,
+                verify_live_sebi_preflight=True,
+            )
+        assert c_pass.can_unlock_futures is True
+        assert {c.check_id: c for c in c_pass.checks}["alpha_purged_oos_validation"].passed is True
+    finally:
+        ol.close_orders_db()
+        obs.clear_metrics()

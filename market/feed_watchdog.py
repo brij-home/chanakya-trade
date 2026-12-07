@@ -252,8 +252,17 @@ def is_standby_healthy_for_offload(
     if sec_norm == "flattrade":
         try:
             from contextlib import nullcontext
+            from datetime import datetime, time as dtime
+            from config.constants import IST
             from market.flattrade_rate_gate import get_flattrade_rate_gate
 
+            sec_broker = standbys.get(sec_norm)
+            if (
+                sec_broker is not None
+                and datetime.now(IST).time() >= dtime(15, 30)
+                and not getattr(sec_broker, "_ws_connected", True)
+            ):
+                return False
             rg = get_flattrade_rate_gate()
             if getattr(rg, "_cooldown_until", 0.0) > time.time():
                 return False

@@ -14,11 +14,12 @@ import time
 import threading
 from collections import OrderedDict
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, time as dtime, timezone
 from typing import Any, Optional
 
 from brokers.base import Quote
 from brokers.session import get_data_broker, get_data_broker_key
+from config.constants import IST
 from engine.observability import get_registry, new_correlation_id
 from market.data_events import classify_data_state, utc_now_iso
 
@@ -1319,118 +1320,183 @@ def get_quote(
         fetched_external: dict[str, Quote] = {}
         if leaders:
             try:
-                # 3a. Try broker REST API (skipping primary immediately if Fyers DATA_QUOTES is OPEN)
-                provider = get_data_broker_key() or "broker"
+                primary_fetch_failed = False
                 try:
-                    skip_primary_fyers = False
-                    if provider == "fyers":
+                    # 3a. Try broker REST API (skipping primary immediately if Fyers DATA_QUOTES is OPEN)
+                    provider = get_data_broker_key() or "broker"
+                    try:
+                        skip_primary_fyers = False
+                        if provider == "fyers":
+                            try:
+                                from market.fyers_circuit_breaker import (
+                                    CircuitPlane,
+                                    get_fyers_circuit_breaker,
+                                )
+
+                                if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
+                                    skip_primary_fyers = True
+                            except Exception:
+                                skip_primary_fyers = False
+                        call_category = category
+                        if call_category is None and priority == "URGENT":
+                            from market.fyers_rate_gate import FyersCallCategory
+
+                            call_category = FyersCallCategory.URGENT_QUOTE
+
+                        broker = get_data_broker()
+                        if skip_primary_fyers:
+                            broker_quotes = {}
+                            primary_fetch_failed = True
+                        elif call_category is not None:
+                            try:
+                                broker_quotes = broker.get_quote(
+                                    leaders,
+                                    category=call_category,
+                                    rate_gate_acquired=rate_gate_acquired,
+                                )
+                            except TypeError:
+                                try:
+                                    broker_quotes = broker.get_quote(
+                                        leaders, category=call_category
+                                    )
+                                except TypeError:
+                                    broker_quotes = broker.get_quote(leaders)
+                        else:
+                            try:
+                                broker_quotes = broker.get_quote(
+                                    leaders,
+                                    rate_gate_acquired=rate_gate_acquired,
+                                )
+                            except TypeError:
+                                broker_quotes = broker.get_quote(leaders)
+                        valid_broker_quotes = {
+                            instrument: _enrich_quote(
+                                quote,
+                                instrument=instrument,
+                                provider=provider,
+                                source="REST",
+                                correlation_id=correlation_id,
+                            )
+                            for instrument, quote in broker_quotes.items()
+                            if quote and getattr(quote, "last_price", 0.0) > 0
+                        }
+                        fetched_external.update(valid_broker_quotes)
+                        get_registry().record_provider_success(provider)
+                    except Exception as e_broker:
+                        primary_fetch_failed = True
+                        logger.debug(f"[Quotes] Primary broker quote fetch failed: {e_broker}")
+                        try:
+                            from market.calendar import is_market_open
+
+                            if is_market_open("NSE"):
+                                get_registry().record_provider_error(
+                                    get_data_broker_key() or "broker"
+                                )
+                        except Exception:
+                            get_registry().record_provider_error(get_data_broker_key() or "broker")
+
+                    rem_leaders = [i for i in leaders if i not in fetched_external]
+
+                    # 3a-ii. Multi-Broker Failover: When Fyers Prime is healthy (CB CLOSED, error_rate == 0,
+                    # and primary call succeeded), never stall SCANNER_QUOTE on Flattrade rate-gate timeouts
+                    # or post-15:30 Flattrade WS drops.
+                    is_scanner_call = (
+                        call_category is None
+                        or getattr(call_category, "name", "") == "SCANNER_QUOTE"
+                    ) and priority != "URGENT"
+                    fyers_healthy_for_scanner = False
+                    if provider == "fyers" and not primary_fetch_failed and not skip_primary_fyers:
                         try:
                             from market.fyers_circuit_breaker import (
                                 CircuitPlane,
                                 get_fyers_circuit_breaker,
                             )
 
-                            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
-                                skip_primary_fyers = True
-                        except Exception:
-                            skip_primary_fyers = False
-                    call_category = category
-                    if call_category is None and priority == "URGENT":
-                        from market.fyers_rate_gate import FyersCallCategory
-
-                        call_category = FyersCallCategory.URGENT_QUOTE
-
-                    broker = get_data_broker()
-                    if skip_primary_fyers:
-                        broker_quotes = {}
-                    elif call_category is not None:
-                        try:
-                            broker_quotes = broker.get_quote(
-                                leaders,
-                                category=call_category,
-                                rate_gate_acquired=rate_gate_acquired,
+                            cb = get_fyers_circuit_breaker()
+                            cb_closed = not cb.is_tripped(CircuitPlane.DATA_QUOTES)
+                            fyers_fresh = get_registry().get_provider_freshness("fyers")
+                            err_cnt = (
+                                int(getattr(fyers_fresh, "error_count", 0) or 0)
+                                if fyers_fresh
+                                else 0
                             )
-                        except TypeError:
-                            try:
-                                broker_quotes = broker.get_quote(leaders, category=call_category)
-                            except TypeError:
-                                broker_quotes = broker.get_quote(leaders)
-                    else:
-                        try:
-                            broker_quotes = broker.get_quote(
-                                leaders,
-                                rate_gate_acquired=rate_gate_acquired,
+                            req_cnt = (
+                                int(getattr(fyers_fresh, "total_requests", 0) or 0)
+                                if fyers_fresh
+                                else 0
                             )
-                        except TypeError:
-                            broker_quotes = broker.get_quote(leaders)
-                    valid_broker_quotes = {
-                        instrument: _enrich_quote(
-                            quote,
-                            instrument=instrument,
-                            provider=provider,
-                            source="REST",
-                            correlation_id=correlation_id,
-                        )
-                        for instrument, quote in broker_quotes.items()
-                        if quote and getattr(quote, "last_price", 0.0) > 0
-                    }
-                    fetched_external.update(valid_broker_quotes)
-                    get_registry().record_provider_success(provider)
-                except Exception as e_broker:
-                    logger.debug(f"[Quotes] Primary broker quote fetch failed: {e_broker}")
-                    try:
-                        from market.calendar import is_market_open
+                            err_rate = (err_cnt / req_cnt) if req_cnt > 0 else 0.0
+                            fyers_healthy_for_scanner = cb_closed and err_rate == 0.0
+                        except Exception as exc_fh:
+                            logger.debug(f"[Quotes] Fyers health check note: {exc_fh}")
 
-                        if is_market_open("NSE"):
-                            get_registry().record_provider_error(get_data_broker_key() or "broker")
-                    except Exception:
-                        get_registry().record_provider_error(get_data_broker_key() or "broker")
+                    if rem_leaders and not (is_scanner_call and fyers_healthy_for_scanner):
+                        try:
+                            from contextlib import nullcontext
+                            from brokers.session import get_all_brokers
 
-                rem_leaders = [i for i in leaders if i not in fetched_external]
-
-                # 3a-ii. Multi-Broker Failover: Try secondary connected brokers for remaining missing quotes
-                if rem_leaders:
-                    try:
-                        from brokers.session import get_all_brokers
-
-                        all_connected = get_all_brokers()
-                        for sec_key, sec_broker in all_connected.items():
-                            if sec_key == provider:
-                                continue
-                            if not hasattr(sec_broker, "get_quote"):
-                                continue
-                            try:
-                                sec_quotes = sec_broker.get_quote(rem_leaders)
-                                if sec_quotes:
-                                    valid_sec_quotes = {
-                                        instrument: _enrich_quote(
-                                            quote,
-                                            instrument=instrument,
-                                            provider=sec_key,
-                                            source="REST",
-                                            correlation_id=correlation_id,
+                            all_connected = get_all_brokers()
+                            for sec_key, sec_broker in all_connected.items():
+                                if sec_key == provider:
+                                    continue
+                                if not hasattr(sec_broker, "get_quote"):
+                                    continue
+                                if sec_key == "flattrade" and is_scanner_call:
+                                    try:
+                                        from market.flattrade_rate_gate import (
+                                            get_flattrade_rate_gate,
                                         )
-                                        for instrument, quote in sec_quotes.items()
-                                        if quote and getattr(quote, "last_price", 0.0) > 0
-                                    }
-                                    if valid_sec_quotes:
-                                        fetched_external.update(valid_sec_quotes)
-                                        get_registry().record_provider_success(sec_key)
-                                        logger.info(
-                                            f"[Quotes] 🔄 Secondary broker failover succeeded ({sec_key}) for {list(valid_sec_quotes.keys())}"
+
+                                        ft_rg = get_flattrade_rate_gate()
+                                        if getattr(ft_rg, "_cooldown_until", 0.0) > time.time():
+                                            continue
+                                        with getattr(ft_rg, "_lock", None) or nullcontext():
+                                            if len(getattr(ft_rg, "_waiters", ())) >= 2:
+                                                continue
+                                        # Post-15:30 IST: skip Flattrade scanner fallback if its WS dropped
+                                        now_ist_t = datetime.now(IST).time()
+                                        if now_ist_t >= dtime(15, 30) and not getattr(
+                                            sec_broker, "_ws_connected", True
+                                        ):
+                                            continue
+                                    except Exception as exc_ft_g:
+                                        logger.debug(
+                                            f"[Quotes] Flattrade failover guard note: {exc_ft_g}"
                                         )
-                                        rem_leaders = [
-                                            i for i in leaders if i not in fetched_external
-                                        ]
-                                        if not rem_leaders:
-                                            break
-                            except Exception as e_sec:
-                                logger.debug(
-                                    f"[Quotes] Secondary broker failover failed for {sec_key}: {e_sec}"
-                                )
-                                get_registry().record_provider_error(sec_key)
-                    except Exception as e_all:
-                        logger.debug(f"[Quotes] Secondary broker discovery error: {e_all}")
+                                try:
+                                    sec_quotes = sec_broker.get_quote(rem_leaders)
+                                    if sec_quotes:
+                                        valid_sec_quotes = {
+                                            instrument: _enrich_quote(
+                                                quote,
+                                                instrument=instrument,
+                                                provider=sec_key,
+                                                source="REST",
+                                                correlation_id=correlation_id,
+                                            )
+                                            for instrument, quote in sec_quotes.items()
+                                            if quote and getattr(quote, "last_price", 0.0) > 0
+                                        }
+                                        if valid_sec_quotes:
+                                            fetched_external.update(valid_sec_quotes)
+                                            get_registry().record_provider_success(sec_key)
+                                            logger.info(
+                                                f"[Quotes] 🔄 Secondary broker failover succeeded ({sec_key}) for {list(valid_sec_quotes.keys())}"
+                                            )
+                                            rem_leaders = [
+                                                i for i in leaders if i not in fetched_external
+                                            ]
+                                            if not rem_leaders:
+                                                break
+                                except Exception as e_sec:
+                                    logger.debug(
+                                        f"[Quotes] Secondary broker failover failed for {sec_key}: {e_sec}"
+                                    )
+                                    get_registry().record_provider_error(sec_key)
+                        except Exception as e_all:
+                            logger.debug(f"[Quotes] Secondary broker discovery error: {e_all}")
+                except Exception as exc_outer_q:
+                    logger.debug(f"[Quotes] Quote failover outer guard: {exc_outer_q}")
 
                 # 3b. Try derivative options snapshot
                 if rem_leaders:

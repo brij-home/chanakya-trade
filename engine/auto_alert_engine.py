@@ -561,42 +561,26 @@ class AutoAlertEngine:
         self._load()
 
         # Seed dispatched milestones and daily sector quotas from loaded state across restarts
-
         with self._lock:
             for a in self._alerts:
                 aid = getattr(a, "alert_id", "")
-
                 sym = getattr(a, "symbol", "")
-
                 atype = getattr(a, "alert_type", "")
-
                 csym = getattr(a, "contract_symbol", "") or ""
-
                 c_tag = csym if csym else sym
-
                 if getattr(a, "in_flight_warning_sent", False) or a.stage == "IN_FLIGHT_WARNING":
                     self._dispatched_milestones.add(f"{sym}:{aid}:IN_FLIGHT_WARNING")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:IN_FLIGHT_WARNING")
-
                 if a.is_invalidated or a.stage == "INVALIDATED":
                     if aid:
                         self._dispatched_milestones.add(f"{aid}:TERMINAL_EXIT")
-
                     self._dispatched_milestones.add(f"{sym}:{aid}:INVALIDATED")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:INVALIDATED")
-
                     self._dispatched_milestones.add(f"{sym}:{atype}:INVALIDATED")
-
                     self._dispatched_milestones.add(f"{c_tag}:{atype}:INVALIDATED")
-
                 achieved = set(getattr(a, "achieved_milestones", []) or [])
-
                 tstatus = getattr(a, "target_status", "") or ""
-
                 astage = getattr(a, "stage", "") or ""
-
                 if (
                     astage in ("RUNNER_EXIT", "PROFIT_SECURED", "BREAKEVEN_EXIT")
                     or "RUNNER_EXIT" in achieved
@@ -604,11 +588,8 @@ class AutoAlertEngine:
                 ):
                     if aid:
                         self._dispatched_milestones.add(f"{aid}:TERMINAL_EXIT")
-
                     self._dispatched_milestones.add(f"{sym}:{atype}:RUNNER_EXIT")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:RUNNER_EXIT")
-
                 if (
                     "T0_5_ACHIEVED" in achieved
                     or astage in ("T0_5_ACHIEVED", "DE_RISK_0_5R")
@@ -617,31 +598,19 @@ class AutoAlertEngine:
                     or "TARGET_0_5" in tstatus
                 ):
                     self._dispatched_milestones.add(f"{sym}:{atype}:T0_5")
-
                     self._dispatched_milestones.add(f"{c_tag}:{atype}:T0_5")
-
                     self._dispatched_milestones.add(f"{sym}:{aid}:T0_5")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:T0_5")
-
                 if "T1_ACHIEVED" in achieved or astage == "T1_ACHIEVED" or "T1" in tstatus:
                     self._dispatched_milestones.add(f"{sym}:{atype}:T1")
-
                     self._dispatched_milestones.add(f"{c_tag}:{atype}:T1")
-
                     self._dispatched_milestones.add(f"{sym}:{aid}:T1")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:T1")
-
                 if "T2_ACHIEVED" in achieved or astage == "T2_ACHIEVED" or "T2" in tstatus:
                     self._dispatched_milestones.add(f"{sym}:{atype}:T2")
-
                     self._dispatched_milestones.add(f"{c_tag}:{atype}:T2")
-
                     self._dispatched_milestones.add(f"{sym}:{aid}:T2")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:T2")
-
                 if (
                     "FINAL_ACHIEVED" in achieved
                     or "TARGET_ACHIEVED" in achieved
@@ -649,81 +618,59 @@ class AutoAlertEngine:
                     or "FINAL" in tstatus
                 ):
                     self._dispatched_milestones.add(f"{sym}:{atype}:FINAL")
-
                     self._dispatched_milestones.add(f"{c_tag}:{atype}:FINAL")
-
                     self._dispatched_milestones.add(f"{sym}:{aid}:FINAL")
-
                     self._dispatched_milestones.add(f"{c_tag}:{aid}:FINAL")
 
                 # Seed winner cooldowns for index assets reaching target within the last 900s
-
                 is_win_stage = (
                     "T1_ACHIEVED" in achieved
                     or astage in ("T1_ACHIEVED", "TARGET_ACHIEVED", "COMPLETED")
                     or "T1" in tstatus
                     or "FINAL" in tstatus
                 )
-
                 if is_win_stage and getattr(a, "direction", ""):
                     now_epoch = time.time()
-
                     a_ts = None
-
                     if getattr(a, "created_at", None):
                         try:
                             c_str = str(a.created_at).replace(" IST", "").strip()
-
                             a_dt = datetime.fromisoformat(c_str)
                             if a_dt.tzinfo is None:
                                 a_dt = a_dt.replace(tzinfo=IST)
-
                             a_ts = a_dt.timestamp()
-
                         except Exception as e_suppressed:
                             logger.debug(
                                 f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
                             )
-
                     if a_ts and (now_epoch - a_ts) < 900.0:
                         _raw_s = (getattr(a, "contract_symbol", "") or sym or "").upper()
-
                         for _idx_k in _INDEX_SYMS_SET:
                             if _idx_k in _raw_s:
                                 self._winner_cooldowns[(_idx_k, a.direction.upper())] = a_ts
-
                                 break
 
                 # Seed sector daily cap ledger (UI: up to 5 per sector/day)
-
                 is_stock_opt = (getattr(a, "segment", "") == "FNO_STOCK") or (
                     sym not in self._watched_indices
                     and atype in ("OPTIONS_MOMENTUM", "GAMMA_BLAST")
                 )
-
                 c_at = getattr(a, "created_at", "") or ""
-
                 d_key = c_at.split(" ")[0] if " " in c_at else c_at[:10]
-
                 sec = (getattr(a, "metrics", {}) or {}).get("sector_id")
-
                 if not sec and sym not in self._watched_indices:
                     try:
                         from analysis.universe import get_stock_sector
 
                         sec, _ = get_stock_sector(sym)
-
                     except Exception:
                         sec = None
-
                 if is_stock_opt and d_key and sec and sec != "index":
                     self._sector_daily_dispatched[d_key].add(sec)
 
                 # Seed Telegram ledgers based on whether this alert was Telegram-dispatched
-
                 if getattr(a, "telegram_dispatched", False):
                     seg_cl = getattr(a, "segment", "") or ""
-
                     is_idx_a = (
                         seg_cl == "FNO_INDEX"
                         or a.symbol in self._watched_indices
@@ -739,87 +686,71 @@ class AutoAlertEngine:
                             )
                         )
                     )
-
                     now_epoch = time.time()
-
                     a_epoch = None
-
                     a_time = None
-
                     if a.created_at:
                         try:
                             c_str = str(a.created_at).replace(" IST", "").strip()
-
                             a_dt = datetime.fromisoformat(c_str)
                             if a_dt.tzinfo is None:
                                 a_dt = a_dt.replace(tzinfo=IST)
-
                             a_epoch = a_dt.timestamp()
-
                             a_time = a_dt.time()
-
                         except Exception as e_suppressed:
                             logger.debug(
                                 f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
                             )
-
                     if is_idx_a:
                         if d_key:
                             self._daily_index_telegram[d_key] = (
                                 self._daily_index_telegram.get(d_key, 0) + 1
                             )
-
                             a_half = (
                                 "FIRST_HALF"
                                 if (a_time and a_time < dtime(12, 30))
                                 else "SECOND_HALF"
                             )
-
                             self._index_half_telegram[d_key][a_half] = (
                                 self._index_half_telegram[d_key].get(a_half, 0) + 1
                             )
-
                         if a_epoch and (now_epoch - a_epoch) < 3600.0:
                             self._hourly_telegram_dispatches["INDEX"].append(a_epoch)
-
                             a_dir = (getattr(a, "direction", "") or "BULLISH").upper()
-
                             getattr(self, "_hourly_index_directional", []).append((a_epoch, a_dir))
-
                     else:
                         if d_key and sec and sec != "index":
                             sec_k = str(sec).lower()
-
                             self._sector_daily_telegram[d_key][sec_k] = (
                                 self._sector_daily_telegram[d_key].get(sec_k, 0) + 1
                             )
-
                         if a_epoch and (now_epoch - a_epoch) < 3600.0:
                             self._hourly_telegram_dispatches["STOCKS"].append(a_epoch)
-
                             is_fno_a = (a.segment == "FNO_STOCK") or bool(
                                 a.contract_symbol
                                 and any(x in a.contract_symbol for x in ("CE", "PE"))
                             )
-
                             if is_fno_a:
                                 self._hourly_telegram_dispatches.setdefault("FNO_STOCK", []).append(
                                     a_epoch
                                 )
-
                                 a_dir_stk = (getattr(a, "direction", "") or "BULLISH").upper()
-
                                 getattr(self, "_hourly_fno_stock_directional", []).append(
                                     (a_epoch, a_dir_stk)
                                 )
-
                             else:
                                 self._hourly_telegram_dispatches.setdefault("EQUITY", []).append(
                                     a_epoch
                                 )
-
                             if sec and sec != "index":
                                 self._sector_hourly_telegram[str(sec).lower()].append(a_epoch)
+
+        try:
+            from engine.memory_guard import register_trim_callback
+
+            register_trim_callback(self.trim_caches_for_memory_pressure)
+        except Exception as exc_mem_reg:
+            logger.debug(f"[AutoAlertEngine] Memory trim registration skipped: {exc_mem_reg}")
 
     def revalidate_pre_dispatch(
         self,
@@ -6115,7 +6046,12 @@ class AutoAlertEngine:
                 logger.debug(f"[AutoAlertEngine] Sympathy leader registration error: {e_symp}")
 
             self._dispatch(to_dispatch)
+            try:
+                from engine.paper_shadow_executor import maybe_execute_shadow_paper_entry
 
+                maybe_execute_shadow_paper_entry(to_dispatch)
+            except Exception as exc_pse:
+                logger.debug(f"[AutoAlertEngine] Shadow paper entry skipped: {exc_pse}")
             return True
 
         # 3. Only if alert passed deduplication & cooldown: sanitize actionable plan
@@ -7280,7 +7216,12 @@ class AutoAlertEngine:
                 logger.debug(f"[AutoAlertEngine] Sympathy leader registration error: {e_symp}")
 
             self._dispatch(to_dispatch)
+            try:
+                from engine.paper_shadow_executor import maybe_execute_shadow_paper_entry
 
+                maybe_execute_shadow_paper_entry(to_dispatch)
+            except Exception as exc_pse:
+                logger.debug(f"[AutoAlertEngine] Shadow paper entry skipped: {exc_pse}")
             return True
 
         return False
@@ -11964,6 +11905,17 @@ class AutoAlertEngine:
                     exc_info=True,
                 )
 
+        try:
+            from engine.paper_shadow_executor import manage_shadow_paper_exits
+
+            with self._lock:
+                _all_alerts_map = {
+                    a.alert_id: a for a in self._alerts if getattr(a, "alert_id", None)
+                }
+            manage_shadow_paper_exits(alerts_by_id=_all_alerts_map, quotes_map=quotes_map)
+        except Exception as exc_pse_exit:
+            logger.debug(f"[AutoAlertEngine] Shadow paper exit check skipped: {exc_pse_exit}")
+
         return updated_alerts
 
     # ── In-Flight Decay & Danger Zone Warning Monitoring ────────
@@ -13069,6 +13021,12 @@ class AutoAlertEngine:
             )
             if df is not None and len(df) > 0 and not _is_daily_contaminated(df) and is_final_fresh:
                 with self._cached_index_ohlcv_lock:
+                    if (
+                        len(self._cached_index_ohlcv) >= 64
+                        and cache_key not in self._cached_index_ohlcv
+                    ):
+                        oldest_k = min(self._cached_index_ohlcv.items(), key=lambda kv: kv[1][0])[0]
+                        self._cached_index_ohlcv.pop(oldest_k, None)
                     self._cached_index_ohlcv[cache_key] = (now_ts, df)
 
             return df
@@ -13077,8 +13035,38 @@ class AutoAlertEngine:
             logger.debug(
                 f"[AutoAlertEngine] Cached index OHLCV fetch error for {sym} ({interval}): {e}"
             )
-
             return None
+
+    def trim_caches_for_memory_pressure(self) -> int:
+        """Evict cached OHLCV DataFrames, quote maps, and expired cooldowns under memory pressure."""
+        evicted = 0
+        with getattr(self, "_cached_index_ohlcv_lock", threading.Lock()):
+            c_idx = getattr(self, "_cached_index_ohlcv", None)
+            if isinstance(c_idx, dict):
+                evicted += len(c_idx)
+                c_idx.clear()
+        with getattr(self, "_shared_intraday_cache_lock", threading.Lock()):
+            c_intra = getattr(self, "_shared_intraday_cache", None)
+            if isinstance(c_intra, dict):
+                evicted += len(c_intra)
+                c_intra.clear()
+        with getattr(self, "_shared_intraday_inflight_lock", threading.Lock()):
+            c_inf = getattr(self, "_shared_intraday_inflight", None)
+            if isinstance(c_inf, dict):
+                evicted += len(c_inf)
+                c_inf.clear()
+        with getattr(self, "_cycle_quotes_lock", threading.Lock()):
+            c_q = getattr(self, "_cycle_quotes_cache", None)
+            if isinstance(c_q, dict):
+                evicted += len(c_q)
+                c_q.clear()
+            self._cycle_quotes_ts = 0.0
+        for attr in ("_last_cycle_ohlcv_map", "_last_cycle_features_map"):
+            m = getattr(self, attr, None)
+            if isinstance(m, dict) and m:
+                evicted += len(m)
+                m.clear()
+        return evicted
 
     def _get_cycle_quotes(self, symbols: Optional[list[str]] = None) -> dict[str, Any]:
         """
@@ -14783,6 +14771,8 @@ class AutoAlertEngine:
         sym_lock = None
         if inflight_map is not None and inflight_guard is not None:
             with inflight_guard:
+                if len(inflight_map) >= 256 and (clean_sym, str(interval)) not in inflight_map:
+                    inflight_map.clear()
                 sym_lock = inflight_map.get((clean_sym, str(interval)))
                 if sym_lock is None:
                     sym_lock = threading.Lock()
@@ -21096,34 +21086,30 @@ class AutoAlertEngine:
 
     def scan_equity_nfo_now(self) -> list[AutoAlert]:
         """Runs all daytime Equity and NFO derivative detectors (09:15 - 15:30 IST)."""
-
         session = get_current_ist_session()
-
         is_test = (
             os.environ.get("CHANAKYA_TESTING") == "1"
             or os.environ.get("DEPLOY_MODE") == "test"
             or ("PYTEST_CURRENT_TEST" in os.environ)
         )
-
         if not session.get("equity_nfo") and not is_test:
             logger.debug(
                 "[AutoAlertEngine] scan_equity_nfo_now skipped: Market session is closed for domestic Equity & NFO."
             )
-
             return []
 
+        _cycle_t0 = time.perf_counter()
+        _stage_timings: dict[str, float] = {}
+        _t_stage = _cycle_t0
+
         # Step 1: Pre-fetch cycle quotes map (< 300ms) for watched universe
-
         quotes_map = self._get_cycle_quotes()
-
+        _stage_timings["quotes"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
         chains_map: dict[str, Any] = {}
-
         ohlcv_map: dict[str, Any] = {}
 
         # Step 1.2: Pre-warm chains_map and ohlcv_map for all active index contracts
-
-        # Prevents 12 parallel detector threads from racing on cold options chain and history REST endpoints
-
         try:
             from market.options import get_options_chain
 
@@ -21132,36 +21118,28 @@ class AutoAlertEngine:
                 "_watched_indices",
                 ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
             )
-
             for _c_sym in _idx_to_warm:
                 try:
                     _chain = get_options_chain(_c_sym)
-
                     if _chain:
                         chains_map[_c_sym] = _chain
-
                 except Exception as _ce:
                     logger.debug(f"[AutoAlertEngine] Pre-warm chain failed for {_c_sym}: {_ce}")
-
                 try:
                     _exch = self._resolve_index_exchange(_c_sym)
-
                     _df_5m = self._get_cached_index_ohlcv(
                         _c_sym, interval="5minute", exchange=_exch, days=2
                     )
-
                     if _df_5m is not None:
                         ohlcv_map[f"{_c_sym}:5m"] = _df_5m
-
                 except Exception as _oe:
                     logger.debug(f"[AutoAlertEngine] Pre-warm ohlcv failed for {_c_sym}: {_oe}")
-
         except Exception as _e_chain_warm:
             logger.debug(f"[AutoAlertEngine] Pre-warming chains_map suppressed: {_e_chain_warm}")
+        _stage_timings["idx_warm"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
 
         # Step 1.3: Single-Pass Shared OHLCV + FeatureBus Snapshot for Top F&O Equities
-        # Hydrates ohlcv_map in-memory (<10ms) from RAM MarketMatrix + SQLite EOD batch so
-        # 26 concurrent detectors share cached DataFrames instead of fighting the 3/s /history limit.
         if not is_test:
             try:
                 _eq_pool = list(self.watched_equities)
@@ -21194,6 +21172,8 @@ class AutoAlertEngine:
                         logger.debug(f"[AutoAlertEngine] Batch EOD snapshot skipped: {_e_batch}")
             except Exception as _e_warm_eq:
                 logger.debug(f"[AutoAlertEngine] Single-pass equity snapshot skipped: {_e_warm_eq}")
+        _stage_timings["eq_ohlcv"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
 
         # Step 1.3b: Pre-compute Shared FeatureBus vectors once per symbol for CycleContext reuse
         features_map: dict[str, Any] = {}
@@ -21216,6 +21196,8 @@ class AutoAlertEngine:
             logger.debug(f"[AutoAlertEngine] Cycle FeatureBus warmup skipped: {_e_fb}")
         self._last_cycle_features_map = features_map
         self._last_cycle_ohlcv_map = ohlcv_map
+        _stage_timings["features"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
 
         # Step 1.5: Dynamic Top Mover Prioritization via bounded pipeline scheduler:
         if quotes_map and not getattr(self, "_override_watched_equities", False):
@@ -21233,11 +21215,11 @@ class AutoAlertEngine:
                 logger.debug(f"[AutoAlertEngine] Dynamic equity prioritization skipped: {e_sort}")
 
         # Step 1.8: In-Memory Universe Velocity Rotator (Frontier 4):
-        # Resolve active cycle targets (<= 35 targets: Benchmark Indices + Screener Leaders + Surge Stocks)
         active_cycle_targets = self._get_prioritized_targets(max_targets=35)
+        _stage_timings["targets"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
 
         # Step 1.9: Pre-populate chains_map ONLY for active top movers (capped at 10 equities)
-        # to eliminate boot/cycle 30-60x /options-chain-v3 storms & DEPTH_CHAIN gate saturation.
         if active_cycle_targets:
             _warm_chain_budget = 0
             for _tgt in active_cycle_targets:
@@ -21274,7 +21256,6 @@ class AutoAlertEngine:
                         if _chg_w < 0.35:
                             continue
                 try:
-                    # Reads directly from RAM / SWR cache, or fetches sequentially with pacing
                     _ch = get_options_chain(_c_tgt)
                     if _ch:
                         chains_map[_c_tgt] = _ch
@@ -21285,6 +21266,8 @@ class AutoAlertEngine:
                     logger.debug(
                         f"[AutoAlertEngine] Target chain pre-warm skipped for {_tgt}: {_ce_tgt}"
                     )
+        _stage_timings["tgt_chains"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
 
         # Step 1.9b: Stagger heavy secondary scanners out of the very first cold-boot cycle (t=0)
         # so Fast Tier + Index + core Breakout/SMC finish well inside the 45s SLA without FyersRateGate starvation.
@@ -21552,12 +21535,16 @@ class AutoAlertEngine:
             except Exception as e_arm:
                 logger.debug(f"[AutoAlertEngine] Pre-trigger armed radar pass note: {e_arm}")
 
-        # Step 2: Concurrent evaluation of all orthogonal detectors (bounded soft deadline inside 45s SLA)
+        _stage_timings["armed_radar"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
 
+        # Step 2: Concurrent evaluation of all orthogonal detectors (bounded soft deadline inside 45s SLA)
         import concurrent.futures
 
         _scan_sla_sec = 45.0
         _worker_soft_deadline = time.monotonic() + (_scan_sla_sec - 8.0)
+        _detector_timings: dict[str, float] = {}
+        _detector_timings_lock = threading.Lock()
 
         def _safe_run(name: str, fn) -> list[AutoAlert]:
             tls = getattr(self, "_pool_tls", None)
@@ -21575,9 +21562,12 @@ class AutoAlertEngine:
                 prev_rate_dl = _set_rate_dl(_worker_soft_deadline)
             except Exception:
                 set_rate_dl = None
+            _dt0 = time.perf_counter()
             try:
                 return self._run_detector_singleflight(name, fn)
             finally:
+                with _detector_timings_lock:
+                    _detector_timings[name] = round(time.perf_counter() - _dt0, 2)
                 if tls is not None:
                     tls.deadline = prev_deadline
                 if set_rate_dl is not None:
@@ -22067,46 +22057,51 @@ class AutoAlertEngine:
             )
 
         results: list[AutoAlert] = list(pre_armed_results)
+        _stage_timings["prep_filter"] = round(time.perf_counter() - _t_stage, 2)
+        _t_det_pool = time.perf_counter()
 
         # Allow all ~26 active detectors to launch concurrently at t=0s without head-of-line queue wait
         pool_workers = min(28, max(16, len(tasks)))
-
         executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=pool_workers, thread_name_prefix="chanakya-scan-worker"
         )
-
         try:
             future_to_name = {executor.submit(_safe_run, name, fn): name for name, fn in tasks}
-
             try:
                 # SLA protection: Cap total scan cycle wait to prevent desk freeze (45.0s scan SLA)
-
                 for fut in concurrent.futures.as_completed(future_to_name, timeout=45.0):
                     try:
                         res = fut.result()
-
                         if res:
                             results.extend(res)
-
                     except Exception as e_task:
                         task_name = future_to_name.get(fut, "unknown")
-
                         logger.warning(
                             f"[AutoAlertEngine] Scanner worker '{task_name}' failed: {e_task}"
                         )
-
             except concurrent.futures.TimeoutError:
                 stalled = [name for fut, name in future_to_name.items() if not fut.done()]
-
                 logger.warning(
                     f"[AutoAlertEngine] Scan cycle timeout (45.0s) reached! {len(stalled)} detectors stalled: {stalled}. "
                     f"Proceeding safely with {len(results)} alerts from completed detectors."
                 )
-
         finally:
             # NON-BLOCKING SHUTDOWN: cancels queued tasks and never freezes the main thread on exit
-
             _shutdown_executor_nonblocking(executor)
+
+        _stage_timings["detectors"] = round(time.perf_counter() - _t_det_pool, 2)
+        _cycle_total = round(time.perf_counter() - _cycle_t0, 2)
+        if _cycle_total > 25.0:
+            with _detector_timings_lock:
+                _slowest = sorted(_detector_timings.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            _stalled_now = [name for fut, name in future_to_name.items() if not fut.done()]
+            logger.warning(
+                "[AutoAlertEngine] Slow scan cycle (total=%.2fs > 25.0s): stages=%s slowest_detectors=%s pending=%s",
+                _cycle_total,
+                _stage_timings,
+                _slowest,
+                _stalled_now,
+            )
 
         return results
 

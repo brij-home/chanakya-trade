@@ -627,6 +627,27 @@ def apply_duckdb_runtime_pragmas(
     }
 
 
+def classify_memory_pressure(
+    system_ram_pct: float,
+    process_rss_mb: float,
+    profile: RuntimeProfile,
+) -> tuple[str, bool]:
+    """
+    Single source of truth for memory pressure classification.
+    Both `pressure_level` and `high_pressure_warning` derive strictly from
+    the same `RuntimeProfile` thresholds (`ram_warn_pct`, `process_rss_warn_mb`).
+    """
+    sys_pct = float(system_ram_pct)
+    rss_mb = float(process_rss_mb)
+    if (sys_pct > profile.ram_warn_pct) or (rss_mb > profile.process_rss_warn_mb):
+        return "CRITICAL", True
+    if (sys_pct >= (profile.ram_warn_pct * 0.90)) or (
+        rss_mb >= (profile.process_rss_warn_mb * 0.75)
+    ):
+        return "MODERATE", False
+    return "NORMAL", False
+
+
 def get_memory_pressure_snapshot(
     *,
     mode: RuntimeMode = "LIVE",
@@ -641,7 +662,7 @@ def get_memory_pressure_snapshot(
         st = get_memory_status(force=True)
         sys_pct = round(float(st.used_ram_pct), 2)
         rss_mb = round(float(st.process_rss_mb), 2)
-        high_warn = (sys_pct > profile.ram_warn_pct) or (rss_mb > profile.process_rss_warn_mb)
+        pressure_level, high_warn = classify_memory_pressure(sys_pct, rss_mb, profile)
         return {
             "telemetry_source": "engine.memory_guard",
             "process_rss_mb": rss_mb,
@@ -651,7 +672,7 @@ def get_memory_pressure_snapshot(
             "warning_threshold_pct": profile.ram_warn_pct,
             "process_rss_warn_mb": profile.process_rss_warn_mb,
             "high_pressure_warning": high_warn,
-            "pressure_level": st.pressure_level,
+            "pressure_level": pressure_level,
             "headless_desk_mode": profile.default_headless_ui,
             "duckdb_memory_limit": profile.duckdb_memory_limit,
             "duckdb_memory_limit_mb": profile.duckdb_memory_limit_mb,
@@ -673,6 +694,7 @@ def get_memory_pressure_snapshot(
             "warning_threshold_pct": profile.ram_warn_pct,
             "process_rss_warn_mb": profile.process_rss_warn_mb,
             "high_pressure_warning": False,
+            "pressure_level": "UNKNOWN",
             "headless_desk_mode": profile.default_headless_ui,
             "duckdb_memory_limit": profile.duckdb_memory_limit,
             "duckdb_memory_limit_mb": profile.duckdb_memory_limit_mb,

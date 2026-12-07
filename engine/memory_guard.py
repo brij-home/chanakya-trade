@@ -173,23 +173,25 @@ def _get_system_ram_mb() -> tuple[float, float, float]:
 
 def get_memory_budget_mb(total_ram_mb: float) -> tuple[float, float, float, float]:
     """
-    Computes dynamic process RSS budget and warning thresholds based on total host physical RAM.
+    Computes dynamic process RSS budget and warning thresholds aligned with RuntimeProfile.
     Returns: (target_budget_mb, moderate_rss_mb, critical_rss_mb, min_avail_mb)
     """
-    # Dynamically scales process budget while keeping sidecar RSS disciplined on developer laptops:
-    # 8 GB RAM   -> ~1,000 MB target budget, moderate ~850 MB, critical ~1,200 MB
-    # 16-32 GB   -> capped at 1,500 MB default (moderate ~1,275 MB; override via CHANAKYA_MEM_BUDGET_MB)
     env_override = os.environ.get("CHANAKYA_MEM_BUDGET_MB", "").strip()
-    target_budget = 0.0
+    critical_rss = 0.0
     if env_override:
         try:
-            target_budget = max(512.0, float(env_override))
+            critical_rss = max(512.0, float(env_override))
         except ValueError:
-            target_budget = 0.0
-    if target_budget <= 0.0:
-        target_budget = min(1500.0, max(1000.0, total_ram_mb * 0.12))
-    moderate_rss = target_budget * 0.85
-    critical_rss = target_budget * 1.20
+            critical_rss = 0.0
+    if critical_rss <= 0.0:
+        try:
+            from config.runtime_profile import RuntimeProfile
+
+            critical_rss = float(RuntimeProfile.detect().process_rss_warn_mb)
+        except Exception:
+            critical_rss = min(8192.0, max(1024.0, total_ram_mb * 0.25))
+    target_budget = critical_rss * 0.85
+    moderate_rss = critical_rss * 0.75
     min_avail_mb = min(2000.0, max(500.0, total_ram_mb * 0.06))
     return target_budget, moderate_rss, critical_rss, min_avail_mb
 
@@ -223,22 +225,36 @@ def get_memory_status(force: bool = False, stale_ok: bool = False) -> MemoryStat
         rss_mb = _get_process_rss_mb()
         target_budget, moderate_rss, critical_rss, min_avail = get_memory_budget_mb(total_mb)
 
-        # Dynamic classification boundaries adapting to detected host RAM
-        if avail_mb < (min_avail * 0.6) or rss_mb > critical_rss:
-            level = "CRITICAL"
+        # Unify classification with RuntimeProfile (`ram_warn_pct`, `process_rss_warn_mb`)
+        try:
+            from config.runtime_profile import RuntimeProfile, classify_memory_pressure
+
+            prof = RuntimeProfile.detect()
+            level, _ = classify_memory_pressure(used_pct, rss_mb, prof)
+            eff_warn_pct = prof.ram_warn_pct
+            eff_crit_rss = float(prof.process_rss_warn_mb)
+        except Exception:
+            eff_warn_pct = 85.0
+            eff_crit_rss = critical_rss
+            if used_pct > eff_warn_pct or rss_mb > eff_crit_rss:
+                level = "CRITICAL"
+            elif used_pct >= (eff_warn_pct * 0.90) or rss_mb >= moderate_rss:
+                level = "MODERATE"
+            else:
+                level = "NORMAL"
+
+        if level == "CRITICAL":
             rec = (
-                f"Memory pressure is severe (RSS {rss_mb:.0f} MB > {critical_rss:.0f} MB or available < {min_avail * 0.6:.0f} MB). "
-                f"Aggressive cache trimming and garbage collection required."
+                f"Memory pressure is CRITICAL (RSS {rss_mb:.0f} MB / {eff_crit_rss:.0f} MB, "
+                f"RAM {used_pct:.1f}% / {eff_warn_pct:.1f}%). Aggressive cache trimming and GC required."
             )
-        elif avail_mb < min_avail or rss_mb > moderate_rss:
-            level = "MODERATE"
+        elif level == "MODERATE":
             rec = (
-                f"Memory usage approaching limits for {total_mb / 1024:.1f} GB RAM profile "
-                f"(RSS {rss_mb:.0f} MB > {moderate_rss:.0f} MB). Trimming expired in-memory items."
+                f"Memory usage elevated for {total_mb / 1024:.1f} GB RAM profile "
+                f"(RSS {rss_mb:.0f} MB, RAM {used_pct:.1f}%). Trimming expired in-memory items."
             )
         else:
-            level = "NORMAL"
-            rec = f"Memory consumption optimal within {total_mb / 1024:.1f} GB RAM / {target_budget:.0f} MB process budget."
+            rec = f"Memory consumption optimal within {total_mb / 1024:.1f} GB RAM / {eff_crit_rss:.0f} MB process ceiling."
 
         status = MemoryStatus(
             total_ram_mb=total_mb,
@@ -276,8 +292,14 @@ def trim_memory_if_needed(force: bool = False) -> dict:
             except Exception as e:
                 logger.warning(f"Error in memory trim callback: {e}")
 
-        # Explicit garbage collection pass
+        # Explicit garbage collection pass + native PyArrow arena release
         gc.collect()
+        try:
+            import pyarrow as pa
+
+            pa.default_memory_pool().release_unused()
+        except Exception as exc_pa:
+            logger.debug(f"PyArrow memory pool release skipped: {exc_pa}")
 
     return {
         "triggered": triggered,
