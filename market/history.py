@@ -62,7 +62,7 @@ _DF_TTL_SECONDS = 3600.0  # 1 hour in-memory cache for daily EOD history (immuta
 _INTRADAY_TTL_SECONDS = 300.0  # 5 minutes in-memory cache for intraday (5m, 15m) bars
 
 _IN_FLIGHT_HISTORY_LOCK = threading.Lock()
-_IN_FLIGHT_HISTORY_EVENTS: dict[str, tuple[threading.Event, list[Any]]] = {}
+_IN_FLIGHT_HISTORY_EVENTS: dict[str, tuple[int, threading.Event, list[Any]]] = {}
 _BG_HISTORY_REFRESH_KEYS: set[str] = set()
 _RECENT_FLIGHT_RAW: OrderedDict[str, tuple[float, Any, str]] = OrderedDict()
 _RECENT_FLIGHT_TTL_SEC = 3.0
@@ -81,7 +81,11 @@ def clear_df_memory_cache() -> int:
     with _df_memory_cache_lock:
         count = len(_df_memory_cache)
         _df_memory_cache.clear()
-        return count
+    with _IN_FLIGHT_HISTORY_LOCK:
+        for _, evt_obj, _ in list(_IN_FLIGHT_HISTORY_EVENTS.values()):
+            evt_obj.set()
+        _IN_FLIGHT_HISTORY_EVENTS.clear()
+    return count
 
 
 # Register with memory guard sentinel
@@ -199,18 +203,31 @@ def get_ohlcv(
         )
     )
     if is_live_request and not _skip_swr:
+        from market.ohlcv_utils import is_intraday_ohlcv_fresh
+
         swr_candidate: Optional[pd.DataFrame] = None
+        enforce_intraday_fresh = (
+            kite_interval not in ("day", "week", "month")
+        ) and not _is_test_runner()
         with _df_memory_cache_lock:
             # 1a. Check exact cache key
             if cache_key in _df_memory_cache:
                 stored_ts, cached_df = _df_memory_cache[cache_key]
                 eff_ttl = 60.0 if cached_df.empty else ttl_limit
                 age_sec = now_ts - stored_ts
-                if age_sec < eff_ttl:
+                cache_bar_fresh = (
+                    True
+                    if (not enforce_intraday_fresh or cached_df.empty)
+                    else is_intraday_ohlcv_fresh(
+                        cached_df, interval=kite_interval, exchange=exchange
+                    )
+                )
+                if age_sec < eff_ttl and cache_bar_fresh:
                     _df_memory_cache.move_to_end(cache_key)
                     return cached_df.copy()
                 if (
                     not cached_df.empty
+                    and cache_bar_fresh
                     and orig_from_date is None
                     and not _is_test_runner()
                     and age_sec < max(eff_ttl * 2.5, eff_ttl + 120.0)
@@ -225,7 +242,14 @@ def get_ohlcv(
             ):
                 stored_ts, master_df = _df_memory_cache[norm_intraday_key]
                 age_master = now_ts - stored_ts
-                if not master_df.empty and age_master < ttl_limit:
+                master_bar_fresh = (
+                    True
+                    if (not enforce_intraday_fresh or master_df.empty)
+                    else is_intraday_ohlcv_fresh(
+                        master_df, interval=kite_interval, exchange=exchange
+                    )
+                )
+                if not master_df.empty and age_master < ttl_limit and master_bar_fresh:
                     _df_memory_cache.move_to_end(norm_intraday_key)
                     # Slice for requested days with timezone-aware compatibility
                     cutoff_dt = pd.Timestamp(now_ts - days * 86400, unit="s")
@@ -695,11 +719,32 @@ def get_ohlcv(
                 )
                 min_mm_bars = 1 if days <= 1 else 3
                 if mm_df is not None and len(mm_df) >= min_mm_bars:
-                    with _df_memory_cache_lock:
-                        while len(_df_memory_cache) >= MAX_MEMORY_DFS:
-                            _df_memory_cache.popitem(last=False)
-                        _df_memory_cache[cache_key] = (now_ts, mm_df.copy())
-                    return mm_df.copy()
+                    from market.ohlcv_utils import is_intraday_ohlcv_fresh
+
+                    is_mm_fresh = _is_test_runner() or is_intraday_ohlcv_fresh(
+                        mm_df, interval=kite_interval, exchange=exchange
+                    )
+                    if is_mm_fresh:
+                        res_mm = mm_df.copy()
+                        if include_live_candle:
+                            res_mm = inject_live_tick(
+                                res_mm, symbol=symbol, exchange=exchange, interval=kite_interval
+                            )
+                        res_mm.attrs["provenance"] = {
+                            "data_source": "LIVE_RAM_MATRIX",
+                            "provider": "market_matrix",
+                            "as_of": to_date.isoformat(),
+                            "snapshot_id": None,
+                            "reproducible": False,
+                        }
+                        with _df_memory_cache_lock:
+                            while len(_df_memory_cache) >= MAX_MEMORY_DFS:
+                                _df_memory_cache.popitem(last=False)
+                            _df_memory_cache[cache_key] = (now_ts, res_mm.copy())
+                        return res_mm
+                    logger.debug(
+                        f"[market.history] Skipping stale MarketMatrix {tf} bars for {clean_sym}; falling through to broker REST /history."
+                    )
         except Exception as e_mm:
             logger.debug(f"[market.history] MarketMatrix check non-fatal: {e_mm}")
 
@@ -758,16 +803,21 @@ def get_ohlcv(
 
     # Tier 3: explicit data-provider API → yfinance → disk cache with in-flight coalescing.
     # CRITICAL: Indian equity brokers (Fyers, Zerodha, etc.) do not host crypto assets.
+    follower_timed_out = False
     if not raw and not is_crypto:
         flight_key = f"{_brk_key}:{clean_sym}:{exchange}:{kite_interval}:{orig_from_date}:{effective_to}:{days}:{as_of}"
         is_leader = False
         reused_recent = False
+        is_reentrant = False
+        current_tid = threading.get_ident()
         evt: Optional[threading.Event] = None
         box: Optional[list[Any]] = None
 
         with _IN_FLIGHT_HISTORY_LOCK:
             if flight_key in _IN_FLIGHT_HISTORY_EVENTS:
-                evt, box = _IN_FLIGHT_HISTORY_EVENTS[flight_key]
+                leader_tid, evt, box = _IN_FLIGHT_HISTORY_EVENTS[flight_key]
+                if leader_tid == current_tid:
+                    is_reentrant = True
             else:
                 recent = _RECENT_FLIGHT_RAW.get(flight_key)
                 if recent is not None and (time.monotonic() - recent[0]) < _RECENT_FLIGHT_TTL_SEC:
@@ -779,16 +829,18 @@ def get_ohlcv(
                     is_leader = True
                     evt = threading.Event()
                     box = [None, None]  # [raw, provider_name]
-                    _IN_FLIGHT_HISTORY_EVENTS[flight_key] = (evt, box)
+                    _IN_FLIGHT_HISTORY_EVENTS[flight_key] = (current_tid, evt, box)
 
         if reused_recent:
             pass
-        elif not is_leader and evt is not None and box is not None:
+        elif not is_leader and not is_reentrant and evt is not None and box is not None:
             # Follower thread: wait for leader to complete fetch without issuing duplicate broker calls
             if evt.wait(timeout=15.0):
                 if box[0] is not None:
                     raw = box[0]
                     provider_name = box[1] or "broker_coalesced"
+            else:
+                follower_timed_out = True
         else:
             try:
                 from brokers.session import get_data_broker, get_data_broker_key, get_all_brokers
@@ -854,8 +906,11 @@ def get_ohlcv(
                         )
                         if raw:
                             provider_name = pri_key
+                            partial_fn = getattr(broker, "get_last_history_partial", None)
                             is_partial_provider_data = bool(
-                                getattr(broker, "_last_history_partial", False)
+                                partial_fn()
+                                if callable(partial_fn)
+                                else getattr(broker, "_last_history_partial", False)
                             )
                     except Exception as e_pri_hist:
                         logger.debug(
@@ -1040,10 +1095,11 @@ def get_ohlcv(
                 )
 
         empty_df = pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
-        with _df_memory_cache_lock:
-            while len(_df_memory_cache) >= MAX_MEMORY_DFS:
-                _df_memory_cache.popitem(last=False)
-            _df_memory_cache[cache_key] = (now_ts, empty_df)
+        if not follower_timed_out:
+            with _df_memory_cache_lock:
+                while len(_df_memory_cache) >= MAX_MEMORY_DFS:
+                    _df_memory_cache.popitem(last=False)
+                _df_memory_cache[cache_key] = (now_ts, empty_df)
         return empty_df
 
     df = pd.DataFrame(raw)
@@ -1306,10 +1362,24 @@ def inject_live_tick(
                 bucket_min = (now.minute // interval_mins) * interval_mins
                 new_bar_time = now.replace(minute=bucket_min, second=0, microsecond=0)
                 if new_bar_time > last_idx and new_bar_time.date() == now.date():
-                    bar_open = float(q.open or q.last_price)
                     bar_close = float(q.last_price)
-                    bar_high = max(float(q.high or q.last_price), bar_open, bar_close)
-                    bar_low = min(float(q.low or q.last_price), bar_open, bar_close)
+                    if last_date == now.date():
+                        # Subsequent intraday bar: anchor open to prior bar close rather than full-day OHLC
+                        bar_open = float(df.loc[last_idx, "close"])
+                        bar_high = max(bar_open, bar_close)
+                        bar_low = min(bar_open, bar_close)
+                        today_mask = df.index.date == last_date
+                        prior_today_vol = (
+                            float(df.loc[today_mask, "volume"].sum())
+                            if "volume" in df.columns and int(today_mask.sum()) > 0
+                            else 0.0
+                        )
+                        bar_vol = max(0.0, float(q.volume or 0.0) - prior_today_vol)
+                    else:
+                        bar_open = float(q.open or bar_close)
+                        bar_high = max(float(q.high or bar_close), bar_open, bar_close)
+                        bar_low = min(float(q.low or bar_close), bar_open, bar_close)
+                        bar_vol = float(q.volume or 0.0)
                     new_row = pd.DataFrame(
                         [
                             {
@@ -1317,7 +1387,7 @@ def inject_live_tick(
                                 "high": bar_high,
                                 "low": bar_low,
                                 "close": bar_close,
-                                "volume": float(q.volume or 0.0),
+                                "volume": bar_vol,
                             }
                         ],
                         index=[new_bar_time],

@@ -106,28 +106,15 @@ class LevelStageState:
 
 
 def _normalize_bars(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
-    if df is None or df.empty:
-        return None
-    cols = {str(c).lower(): c for c in df.columns}
-    if not {"high", "low", "close"}.issubset(cols.keys()):
-        return None
-    out = pd.DataFrame(
-        {
-            "open": df[cols["open"]].astype(float)
-            if "open" in cols
-            else df[cols["close"]].astype(float),
-            "high": df[cols["high"]].astype(float),
-            "low": df[cols["low"]].astype(float),
-            "close": df[cols["close"]].astype(float),
-            "volume": df[cols["volume"]].astype(float)
-            if "volume" in cols
-            else pd.Series(0.0, index=df.index, dtype=float),
-        },
-        index=df.index,
+    from market.ohlcv_utils import normalize_ohlcv_df
+
+    return normalize_ohlcv_df(
+        df,
+        min_bars=1,
+        require_open=False,
+        sort_index=True,
+        tz_convert="Asia/Kolkata",
     )
-    if isinstance(out.index, pd.DatetimeIndex) and out.index.tz is not None:
-        out.index = out.index.tz_convert("Asia/Kolkata").tz_localize(None)
-    return out.sort_index()
 
 
 def _latest_session_bars(bars: pd.DataFrame) -> pd.DataFrame:

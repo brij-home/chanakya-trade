@@ -195,6 +195,7 @@ def resolve_pullback_entry(
     prefer_options: bool = True,
     df_5m: Optional[Any] = None,
     gex_context: Optional[dict[str, Any]] = None,
+    require_listed_contract: bool = True,
 ) -> PullbackLevelPlan:
     """
     Computes an institutional limit entry plan for a trending asset.
@@ -322,7 +323,7 @@ def resolve_pullback_entry(
             if inferred_atr > 0
             else max(effective_spot * 0.003, 1.5 if not is_index else 20.0)
         )
-        if sl_anchor is not None and sl_anchor < entry_zone_mid:
+        if sl_anchor is not None and sl_anchor < entry_zone_min:
             pad = max(inferred_atr * 0.25, effective_spot * 0.0006)
             raw_sl = sl_anchor - pad
             stop_loss = round(raw_sl, 2)
@@ -398,7 +399,7 @@ def resolve_pullback_entry(
             if inferred_atr > 0
             else max(effective_spot * 0.003, 1.5 if not is_index else 20.0)
         )
-        if sl_anchor is not None and sl_anchor > entry_zone_mid:
+        if sl_anchor is not None and sl_anchor > entry_zone_max:
             pad = max(inferred_atr * 0.25, effective_spot * 0.0006)
             raw_sl = sl_anchor + pad
             stop_loss = round(raw_sl, 2)
@@ -451,16 +452,39 @@ def resolve_pullback_entry(
     try:
         resolved_opt = resolve_option_contract(
             symbol=clean_sym,
-            spot=entry_zone_mid,  # Price when the limit order fills!
+            spot=effective_spot,
             direction="BULLISH" if is_bull else "BEARISH",
             underlying_sl=stop_loss,
             underlying_target=target_1,
             prefer_options=prefer_options or is_index,
+            require_listed_contract=require_listed_contract,
         )
-        if resolved_opt and resolved_opt.entry_premium > 0:
+        if (
+            resolved_opt
+            and resolved_opt.entry_premium > 0
+            and not (require_listed_contract and getattr(resolved_opt, "is_estimated", False))
+        ):
+            opt_delta = abs(float(getattr(resolved_opt, "delta", 0.5) or 0.5))
+            spot_discount = max(
+                0.0,
+                (effective_spot - entry_zone_mid) if is_bull else (entry_zone_mid - effective_spot),
+            )
+            # Cap linear delta discount at 30% of live option premium so deep spot pullbacks
+            # never collapse opt_entry_limit/no_chase_boundary to unachievable fractions.
+            min_pullback_premium = round(max(0.05, resolved_opt.entry_premium * 0.70), 2)
+            adj_entry = round(
+                max(min_pullback_premium, resolved_opt.entry_premium - opt_delta * spot_discount),
+                2,
+            )
             opt_symbol = resolved_opt.contract_symbol
-            opt_entry_limit = resolved_opt.entry_premium
-            opt_sl = resolved_opt.sl_premium
+            opt_entry_limit = adj_entry
+            if adj_entry < resolved_opt.entry_premium and adj_entry > 0:
+                opt_sl = round(
+                    max(0.05, min(resolved_opt.sl_premium, adj_entry * 0.78)),
+                    2,
+                )
+            else:
+                opt_sl = resolved_opt.sl_premium
             opt_t1 = resolved_opt.t1_premium
             opt_t2 = resolved_opt.t2_premium
     except Exception as e_opt:

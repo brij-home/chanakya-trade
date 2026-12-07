@@ -228,8 +228,11 @@ class ScrutinyResult:
 1. **Create the detector file**: `engine/detectors/my_new_detector.py`
 2. **Implement the standard signature**:
    ```python
-   from engine.alert_model import AutoAlert
    import pandas as pd
+   from analysis.dmi_filter import compute_adx
+   from analysis.technical import compute_atr_value, compute_rsi_value, session_vwap_series
+   from engine.alert_model import AutoAlert
+   from market.ohlcv_utils import isolate_session_bars, normalize_ohlcv_df
 
    def detect_my_new_setup(
        symbol: str,
@@ -238,8 +241,11 @@ class ScrutinyResult:
        options_data: dict | None = None,
    ) -> AutoAlert | None:
        # 1. Pass through 4-stage pre-LLM filter first
-       # 2. Compute signals deterministically
-       # 3. Build and return AutoAlert if detected
+       # 2. Normalize timestamps & isolate current-session bars (NEVER fall back to df.iloc[:N] on DatetimeIndex)
+       df = normalize_ohlcv_df(ohlcv)
+       today_df = isolate_session_bars(df)
+       # 3. Compute indicators deterministically via analysis.technical / analysis.dmi_filter
+       # 4. Build and return AutoAlert if detected
        return None  # if not detected
    ```
 3. **Register in `engine/detectors/__init__.py`**:
@@ -250,8 +256,9 @@ class ScrutinyResult:
    ```python
    alert = detect_my_new_setup(symbol, quote, ohlcv, options_data)
    ```
-5. **Write tests**: `tests/test_my_new_detector.py` using synthetic OHLCV data
+5. **Write tests**: `tests/test_my_new_detector.py` using multi-session synthetic OHLCV fixtures (verify previous-day bars do not bleed into today's ORB/VWAP/opening metrics) — no network calls
 6. **Add alert_type constant**: Add the new type string to `engine/alert_model.py` type list
+7. **Reuse SSOT helpers**: Import ATR/RSI/CHOP/Squeeze/Session-VWAP from `analysis.technical`, DMI/ADX from `analysis.dmi_filter`, DataFrame normalization/`isolate_session_bars()` from `market.ohlcv_utils`, and bounded caches from `market.single_flight_cache.BoundedTTLCache` (never clone `_calc_atr`, raw `tz_localize(None)`, or bespoke `OrderedDict` TTL caches)
 
 ---
 
@@ -453,9 +460,9 @@ python -m pytest tests/test_alert_revamp.py tests/test_alert_horizon_and_liquidi
 - **Daily Bar Calendar Validation**: Both `eod_store` (Tier 1.5) and `analysis_cache` (Tier 2) assert that cached daily rows reach the latest completed trading session (`get_latest_trading_day()`), preventing historical sessions from masquerading as current.
 
 ### 2. VWAP Session Dynamism & include_live_candle Mandate
-- **Dynamic VWAP TTL**: In `market/vwap_session_cache.py`, VWAP is cached for at most `60.0s` during active market hours (09:15–15:30 IST), with negative caches retrying after `30.0s`.
-- **Day Rollover Quarantine**: `_ensure_current_session()` purges memory cache whenever calendar date changes, preventing previous session VWAP leakage.
-- **Live Candle Synthesis**: `_compute_raw_vwap` in `market/quotes.py` passes `include_live_candle=True` to `get_ohlcv`, embedding the latest live price tick directly into the VWAP accumulation.
+- **Dynamic VWAP TTL**: In `market/vwap_session_cache.py`, VWAP uses `60.0s` active TTL aligned to `market.rule_schedule` segment clocks (`09:15–15:30` cash/expiring index, `09:15–15:45` non-expiring derivatives from `2026-12-07`, `09:00–23:55` MCX, 24/7 Crypto). Negative caches retry after `30.0s` and expire by segment open so pre-open failures never leak into the active session.
+- **Day Rollover Quarantine**: `_ensure_current_session()` purges memory cache whenever calendar date (or segment session) changes, preventing previous session VWAP leakage; `MarketMatrix` clears day OHLC/ATP on symbol/segment rollover.
+- **Live Candle Synthesis**: `market/quotes.py` isolates current-session bars (`session_vwap_series` / `compute_latest_session_vwap` in `analysis.technical`) with `include_live_candle=True`, preventing prior-session OHLCV rows from bleeding into today's VWAP.
 
 ### 3. Temporal Bar Freshness Invariant
 - All intraday detectors (`index_put_setup`, `index_call_setup`, `gamma_blast`, etc.) and `DetectionContext` inspect `active_ohlcv.index[-1]`.

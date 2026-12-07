@@ -120,16 +120,47 @@ class TestAfternoonThrustTimeGates:
     def test_rejected_after_1515(self):
         from engine.detectors.afternoon_thrust import detect_afternoon_thrust
 
-        df = _generate_intraday_5m_bars(end_time=dtime(15, 20))
+        # Pre-CAS 2.0 (2026-12-04): derivative cutoff is 15:15 IST -> 15:20 rejected
+        pre_cas_day = date(2026, 12, 4)
+        cur = datetime.combine(pre_cas_day, dtime(9, 15), tzinfo=IST)
+        end_dt = datetime.combine(pre_cas_day, dtime(15, 20), tzinfo=IST)
+        rows = []
+        price = 25000.0
+        while cur <= end_dt:
+            rows.append(
+                {
+                    "timestamp": cur.replace(tzinfo=None),
+                    "open": price,
+                    "high": price + 10.0,
+                    "low": price - 5.0,
+                    "close": price + 5.0,
+                    "volume": 10000,
+                }
+            )
+            price += 5.0
+            cur += timedelta(minutes=5)
+        df_pre = pd.DataFrame(rows).set_index("timestamp")
         alert = detect_afternoon_thrust(
             symbol="NIFTY",
-            df_5m=df,
+            df_5m=df_pre,
             ltp=25150.0,
             vwap=25050.0,
-            ref_time=_make_dt(15, 20),
+            ref_time=datetime(2026, 12, 4, 15, 20, tzinfo=IST),
             ignore_time_gate=False,
         )
-        assert alert is None, "Afternoon thrust must not fire after 15:15 IST"
+        assert alert is None, "Afternoon thrust must not fire after 15:15 IST pre-CAS 2.0"
+
+        # Post-CAS 2.0 (>= 2026-12-07): derivative cutoff is 15:30 IST -> 15:31 rejected
+        df_post = _generate_intraday_5m_bars(end_time=dtime(15, 31))
+        alert_post = detect_afternoon_thrust(
+            symbol="NIFTY",
+            df_5m=df_post,
+            ltp=25150.0,
+            vwap=25050.0,
+            ref_time=datetime(2026, 12, 7, 15, 31, tzinfo=IST),
+            ignore_time_gate=False,
+        )
+        assert alert_post is None, "Afternoon thrust must not fire after 15:30 IST post-CAS 2.0"
 
     def test_active_during_power_hour(self):
         from engine.detectors.afternoon_thrust import detect_afternoon_thrust

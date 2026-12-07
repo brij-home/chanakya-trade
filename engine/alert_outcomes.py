@@ -252,21 +252,31 @@ def record_terminal_forward_outcome(
 
     realized_r = outcome.realized_r
     result = "WIN" if realized_r > 0 else "LOSS" if realized_r < 0 else "FLAT"
+    aid_str = str(getattr(alert, "alert_id", ""))
+    atype_str = str(getattr(alert, "alert_type", ""))
     try:
         from engine.detector_circuit_breaker import detector_circuit_breaker
 
-        detector_circuit_breaker.record_outcome(
-            alert_id=str(getattr(alert, "alert_id", "")),
-            symbol=str(getattr(alert, "symbol", "")),
-            alert_type=str(getattr(alert, "alert_type", "")),
-            outcome=result,
-            realized_r=realized_r,
-            provenance=(
-                "ALERT_FORWARD_PATH_BLENDED"
-                if getattr(outcome, "outcome_mode", "TERMINAL") == "BLENDED_TRANCHE"
-                else "ALERT_FORWARD_PATH_TERMINAL"
-            ),
-        )
+        if detector_circuit_breaker.has_recorded_outcome(aid_str, atype_str) is True:
+            logger.debug(
+                "[AlertOutcomes] Terminal forward outcome already persisted for %s (%s) at %s; skipping duplicate replay.",
+                aid_str,
+                atype_str,
+                event,
+            )
+        else:
+            detector_circuit_breaker.record_outcome(
+                alert_id=aid_str,
+                symbol=str(getattr(alert, "symbol", "")),
+                alert_type=atype_str,
+                outcome=result,
+                realized_r=realized_r,
+                provenance=(
+                    "ALERT_FORWARD_PATH_BLENDED"
+                    if getattr(outcome, "outcome_mode", "TERMINAL") == "BLENDED_TRANCHE"
+                    else "ALERT_FORWARD_PATH_TERMINAL"
+                ),
+            )
     except Exception as exc:
         # Outcome persistence must never fabricate success. The close itself is
         # already persisted; retain a trace if calibration persistence fails.

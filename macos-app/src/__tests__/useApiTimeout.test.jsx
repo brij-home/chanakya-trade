@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
-import { useAPI } from '../renderer/src/hooks/useAPI'
+import { useAPI, resolveDefaultTimeoutMs } from '../renderer/src/hooks/useAPI'
 import { useChatStore } from '../renderer/src/store/chatStore'
 
 describe('useAPI bounded timeout & external signal composition', () => {
@@ -77,5 +77,33 @@ describe('useAPI bounded timeout & external signal composition', () => {
     }
     expect(caught).toBeTruthy()
     expect(caught.name).toBe('AbortError')
+  })
+
+  it('assigns extended default timeouts to heavy multi-agent/funnel/backtest endpoints and preserves 15s for fast ones', () => {
+    expect(resolveDefaultTimeoutMs('/skills/funnel')).toBe(90000)
+    expect(resolveDefaultTimeoutMs('/skills/deep_analyze')).toBe(90000)
+    expect(resolveDefaultTimeoutMs('/skills/top_conviction')).toBe(90000)
+    expect(resolveDefaultTimeoutMs('/skills/persona/council')).toBe(90000)
+    expect(resolveDefaultTimeoutMs('/skills/walkforward')).toBe(60000)
+    expect(resolveDefaultTimeoutMs('/skills/chat')).toBe(60000)
+    expect(resolveDefaultTimeoutMs('/skills/morning_brief')).toBe(45000)
+    expect(resolveDefaultTimeoutMs('/skills/quote')).toBe(15000)
+    expect(resolveDefaultTimeoutMs('/api/status')).toBe(15000)
+  })
+
+  it('passes resolved extended timeoutMs through IPC for /skills/funnel when options.timeoutMs is omitted', async () => {
+    window.electronAPI = {
+      sidecarRequest: vi.fn().mockResolvedValue({ ok: true, status: 200, data: { status: 'ok' } }),
+    }
+    const { result } = renderHook(() => useAPI())
+    await act(async () => {
+      await result.current.call('/skills/funnel', { symbols: 'nifty_50', top_n: 2 })
+    })
+    expect(window.electronAPI.sidecarRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        endpoint: '/skills/funnel',
+        timeoutMs: 90000,
+      })
+    )
   })
 })

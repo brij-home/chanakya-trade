@@ -233,8 +233,9 @@ class HistoricalWarehouse:
         if not isinstance(norm_df.index, pd.DatetimeIndex):
             norm_df.index = pd.to_datetime(norm_df.index, format="mixed", dayfirst=True)
 
-        if norm_df.index.tz is not None:
-            norm_df.index = norm_df.index.tz_convert("Asia/Kolkata").tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index
+
+        norm_df = ensure_tz_naive_index(norm_df, tz_convert="Asia/Kolkata")
 
         norm_inv = str(interval).lower()
         if norm_inv not in _DAILY_INTERVALS and not norm_df.empty:

@@ -30,7 +30,6 @@ from datetime import datetime, date
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 
 from engine.alert_identity import canonical_alert_symbol, generate_alert_id
@@ -43,26 +42,11 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def _calc_atr(df: pd.DataFrame, period: int = 14) -> float:
-    """Computes Average True Range (ATR) with fallback."""
-    if df is None or len(df) < period:
-        return 0.0
-    try:
-        cols = {c.lower(): c for c in df.columns}
-        h = df[cols["high"]]
-        l = df[cols["low"]]
-        c = df[cols["close"]]
-        tr1 = h - l
-        tr2 = (h - c.shift(1)).abs()
-        tr3 = (l - c.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        val = tr.rolling(period).mean().iloc[-1]
-        if not np.isnan(val) and val > 0:
-            return float(val)
-    except Exception as e_suppressed:
-        logger.debug(
-            f"[engine.detectors.turtle_soup] Non-fatal exception suppressed: {e_suppressed}"
-        )
-    return 0.0
+    """Computes Average True Range (ATR) via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(df, period=period, smoothing="sma", default=0.0)
+    return float(val) if val is not None else 0.0
 
 
 def detect_turtle_soup_sweep(

@@ -635,18 +635,32 @@ def test_fno_stock_options_permitted_until_1445():
             f"F&O stock option was unexpectedly vetoed at 14:15: {res_fno.veto_reason}"
         )
 
-        # 3. F&O Stock Option at 14:46 -> Must be vetoed
-        late_time = datetime.combine(datetime.now(IST).date(), dtime(14, 46, 0), tzinfo=IST)
-        res_fno_late = evaluate_session_runway(
+        # 3. F&O Stock Option at cutoff+1m -> Must be vetoed (14:46 pre-CAS 2.0; 15:01 post-CAS 2.0)
+        from datetime import date as _ddate
+
+        pre_cas_late = datetime.combine(_ddate(2026, 12, 4), dtime(14, 46, 0), tzinfo=IST)
+        res_fno_pre_late = evaluate_session_runway(
             symbol="TRENT",
             alert_type="AFTERNOON_THRUST",
             time_horizon="INTRADAY",
             segment="FNO_STOCK",
             rvol=2.0,
-            now_dt=late_time,
+            now_dt=pre_cas_late,
         )
-        assert res_fno_late.is_allowed is False
-        assert "silenced after 14:45 IST" in res_fno_late.veto_reason
+        assert res_fno_pre_late.is_allowed is False
+        assert "silenced after 14:45 IST" in res_fno_pre_late.veto_reason
+
+        post_cas_late = datetime.combine(_ddate(2026, 12, 7), dtime(15, 1, 0), tzinfo=IST)
+        res_fno_post_late = evaluate_session_runway(
+            symbol="TRENT",
+            alert_type="AFTERNOON_THRUST",
+            time_horizon="INTRADAY",
+            segment="FNO_STOCK",
+            rvol=2.0,
+            now_dt=post_cas_late,
+        )
+        assert res_fno_post_late.is_allowed is False
+        assert "silenced after 15:00 IST" in res_fno_post_late.veto_reason
 
 
 def test_midday_compression_rvol_floor_allows_130_breakout():

@@ -366,6 +366,13 @@ def scan_index_directional_setups(
                         return local_alerts
 
             df_5m = ohlcv_map.get(f"{sym}:5m") if ohlcv_map is not None else None
+            if df_5m is not None and not is_test_runner:
+                from market.ohlcv_utils import is_intraday_ohlcv_fresh
+
+                if not is_intraday_ohlcv_fresh(
+                    df_5m, interval="5minute", exchange=exch, max_age_sec=720.0
+                ):
+                    df_5m = None
             if df_5m is None:
                 df_5m = engine_owner._get_cached_index_ohlcv(
                     sym, interval="5minute", exchange=exch, days=2

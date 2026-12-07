@@ -47,6 +47,22 @@ _in_flight_quote_lock = threading.Lock()
 _in_flight_quote_events: dict[str, tuple[threading.Event, list[Any]]] = {}
 _bg_vwap_lock = threading.Lock()
 _BG_VWAP_SYMBOLS: set[str] = set()
+_WS_SUB_EXECUTOR_LOCK = threading.Lock()
+_WS_SUB_EXECUTOR = None
+
+
+def _submit_ws_bg_sub(fn, *args) -> None:
+    global _WS_SUB_EXECUTOR
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _WS_SUB_EXECUTOR_LOCK:
+        if _WS_SUB_EXECUTOR is None or getattr(_WS_SUB_EXECUTOR, "_shutdown", False):
+            _WS_SUB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="QuoteWS-Sub")
+        ex = _WS_SUB_EXECUTOR
+    try:
+        ex.submit(fn, *args)
+    except Exception as exc_sub:
+        logger.debug(f"[market.quotes] Bounded WS bg subscribe submit note: {exc_sub}")
 
 
 def _schedule_bg_vwap_fill(clean_sym: str, canonical_sym: str, instrument: str) -> None:
@@ -94,6 +110,8 @@ def clear_quote_cache() -> int:
         cnt = len(_QUOTE_CACHE)
         _QUOTE_CACHE.clear()
     with _in_flight_quote_lock:
+        for _, evt_obj, _ in list(_in_flight_quote_events.values()):
+            evt_obj.set()
         _in_flight_quote_events.clear()
     return cnt
 
@@ -134,28 +152,28 @@ except Exception as e_suppressed:
 
 
 def _compute_raw_vwap(clean_sym: str, exchange: str = "NSE") -> Optional[float]:
-    """Calculate session VWAP from today's 5-minute bars."""
+    """Calculate session VWAP from today's 5-minute bars (never blends prior sessions)."""
     try:
-        # Check LiveCandleWeaver first for in-RAM synthesized 5m bars
+        from analysis.technical import compute_latest_session_vwap
+        from config.constants import IST_ZONE as IST
+
+        today_dt = datetime.now(IST).date()
+
+        # Check LiveCandleWeaver first for in-RAM synthesized 5m bars (isolated to today's date)
         try:
             from engine.market_matrix import get_market_matrix
 
             mm_df = get_market_matrix().get_candles_df(clean_sym, timeframe="5m", limit=80)
             if mm_df is not None and len(mm_df) >= 3:
-                typical = (mm_df["high"] + mm_df["low"] + mm_df["close"]) / 3.0
-                vol_sum = mm_df["volume"].sum()
-                if vol_sum > 0:
-                    vw = float((typical * mm_df["volume"]).sum() / vol_sum)
-                    if vw > 0:
-                        return vw
+                vw = compute_latest_session_vwap(mm_df, session_date=today_dt)
+                if vw is not None and vw > 0:
+                    return vw
         except Exception as e_suppressed:
             logger.debug(f"[market.quotes] Non-fatal exception suppressed: {e_suppressed}")
 
         from market.history import get_ohlcv
-        from config.constants import IST_ZONE as IST
 
-        today_str = datetime.now(IST).strftime("%Y-%m-%d")
-
+        today_str = today_dt.strftime("%Y-%m-%d")
         df = get_ohlcv(
             clean_sym, exchange=exchange, interval="5minute", days=1, include_live_candle=False
         )
@@ -168,48 +186,25 @@ def _compute_raw_vwap(clean_sym: str, exchange: str = "NSE") -> Optional[float]:
         if len(df) < 1:
             return None
 
-        col_c = "close" if "close" in df.columns else ("Close" if "Close" in df.columns else None)
-        if col_c is None:
-            return None
-        col_h = "high" if "high" in df.columns else ("High" if "High" in df.columns else col_c)
-        col_l = "low" if "low" in df.columns else ("Low" if "Low" in df.columns else col_c)
-        col_v = (
-            "volume" if "volume" in df.columns else ("Volume" if "Volume" in df.columns else None)
-        )
+        vwap_val = compute_latest_session_vwap(df, session_date=today_dt)
+        if vwap_val is not None:
+            return vwap_val
 
-        h = df[col_h].astype(float)
-        lo = df[col_l].astype(float)
-        c = df[col_c].astype(float)
-        v = df[col_v].astype(float) if col_v else (c * 0.0)
+        # Zero-volume spot indices must resolve aligned front-month Index Future volume
+        # rather than fabricating equal-weight TWAP. Return None if Futures volume unavailable.
+        try:
+            from engine.index_flow_proxy import resolve_index_flow_dataframe
+            from engine.option_resolver import is_index_symbol
 
-        typical = (h + lo + c) / 3.0
-        total_vol = v.sum()
-
-        if total_vol <= 0:
-            # Zero-volume spot indices must resolve aligned front-month Index Future volume
-            # rather than fabricating equal-weight TWAP. Return None if Futures volume unavailable.
-            try:
-                from engine.index_flow_proxy import resolve_index_flow_dataframe
-                from engine.option_resolver import is_index_symbol
-
-                if is_index_symbol(clean_sym):
-                    aug_df, _, _ = resolve_index_flow_dataframe(
-                        clean_sym, df, timeframe="5m", allow_rest_futures=True
-                    )
-                    if aug_df is not None and "volume" in aug_df.columns:
-                        fut_v = aug_df["volume"].astype(float).clip(lower=0.0)
-                        fut_tot = float(fut_v.sum())
-                        if fut_tot > 0:
-                            vwap_val = float((typical * fut_v).sum() / fut_tot)
-                            return vwap_val if vwap_val > 0 else None
-            except Exception as e_fut_vw:
-                logger.debug(
-                    f"[Quotes] Futures VWAP resolution skipped for {clean_sym}: {e_fut_vw}"
+            if is_index_symbol(clean_sym):
+                aug_df, _, _ = resolve_index_flow_dataframe(
+                    clean_sym, df, timeframe="5m", allow_rest_futures=True
                 )
-            return None
-
-        vwap_val = float((typical * v).sum() / total_vol)
-        return vwap_val if vwap_val > 0 else None
+                if aug_df is not None and "volume" in aug_df.columns:
+                    return compute_latest_session_vwap(aug_df, session_date=today_dt)
+        except Exception as e_fut_vw:
+            logger.debug(f"[Quotes] Futures VWAP resolution skipped for {clean_sym}: {e_fut_vw}")
+        return None
     except Exception as exc:
         logger.warning(
             f"[Quotes] Failed computing raw VWAP for {clean_sym} ({exchange}): {exc}",
@@ -530,9 +525,7 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                     filtered = filter_fn(missing) if callable(filter_fn) else None
                     to_sub = list(filtered) if isinstance(filtered, (list, tuple, set)) else missing
                     if to_sub:
-                        threading.Thread(
-                            target=ws_manager.subscribe, args=(to_sub,), daemon=True
-                        ).start()
+                        _submit_ws_bg_sub(ws_manager.subscribe, to_sub)
 
                 if len(result) >= len(instruments):
                     return result
@@ -781,9 +774,7 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                         if getattr(b, "name", "").lower() == "flattrade" and hasattr(
                             b, "subscribe_websocket"
                         ):
-                            threading.Thread(
-                                target=b.subscribe_websocket, args=(missing,), daemon=True
-                            ).start()
+                            _submit_ws_bg_sub(b.subscribe_websocket, missing)
                     except Exception as e_sub:
                         logger.debug(f"[Quotes] Flattrade ws subscribe fallback notice: {e_sub}")
 
@@ -1126,11 +1117,17 @@ def normalize_instrument(inst: str) -> str:
     """Intelligently prefix EXCHANGE: if omitted or canonicalize mis-prefixed venue."""
     s = inst.strip()
     clean = s.split(":")[-1].upper().strip()
+    clean_base = clean[:-3] if clean.endswith("-EQ") else clean
     # Crypto symbols always resolve to CRYPTO venue (e.g. accidental NSE:SOLUSDT -> CRYPTO:SOLUSDT)
     if clean in _CRYPTO_SYMBOLS or s.upper().startswith(
         ("CRYPTO:", "BINANCE:", "BYBIT:", "COINBASE:")
     ):
         return f"CRYPTO:{clean}"
+    # Commodities and currencies must never stay mis-prefixed as NSE:<SYM>-EQ
+    if clean_base in _MCX_SYMBOLS:
+        return f"MCX:{clean_base}"
+    if clean_base in _CDS_SYMBOLS:
+        return f"CDS:{clean_base}"
     if ":" in s:
         return s
     upper = s.upper()
@@ -1503,7 +1500,7 @@ def get_quote(
 
         # Follower threads await the leader result instead of dispatching duplicate HTTP requests
         for inst, evt, box in followers:
-            evt.wait(timeout=5.0)
+            evt.wait(timeout=12.0)
             if box[0] is not None:
                 fetched_external[inst] = box[0]
 
@@ -1571,20 +1568,24 @@ def get_quote(
     is_success = bool(result) or not is_live_venue
 
     missing_symbols = [inst for inst in canonical_instruments if inst not in result]
-    get_registry().record_metric(
-        "quote_fetch",
-        latency_ms=(time.monotonic() - started) * 1000,
-        success=is_success,
-        correlation_id=correlation_id,
-        provider=get_data_broker_key() or "fallback",
-        error_type=None if is_success else "QUOTE_UNAVAILABLE",
-        metadata={
-            "requested": len(canonical_instruments),
-            "resolved": len(result),
-            "off_market": not is_live_venue,
-            "missing": missing_symbols[:5] if missing_symbols else [],
-        },
-    )
+    # ws_only=True is an intentional non-blocking L1 cache probe (callers fall back to REST on miss);
+    # only record quote_fetch SLO failures when live external resolution was attempted or succeeded.
+    if not ws_only or result:
+        get_registry().record_metric(
+            "quote_fetch",
+            latency_ms=(time.monotonic() - started) * 1000,
+            success=is_success,
+            correlation_id=correlation_id,
+            provider=get_data_broker_key() or "fallback",
+            error_type=None if is_success else "QUOTE_UNAVAILABLE",
+            metadata={
+                "requested": len(canonical_instruments),
+                "resolved": len(result),
+                "off_market": not is_live_venue,
+                "ws_only": bool(ws_only),
+                "missing": missing_symbols[:5] if missing_symbols else [],
+            },
+        )
     return final_result
 
 

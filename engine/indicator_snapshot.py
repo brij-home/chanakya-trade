@@ -23,13 +23,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
 from config.constants import IST_ZONE as IST
 from engine.alert_identity import canonical_alert_symbol
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("engine.indicator_snapshot")
 
@@ -44,8 +44,11 @@ PROVENANCE_UNAVAILABLE = "UNAVAILABLE"
 
 _SNAPSHOT_CACHE_TTL = 15.0  # seconds — matches regime cache refresh interval
 _MAX_SNAPSHOT_CACHE = 512
-_SNAPSHOT_CACHE: OrderedDict[str, tuple[float, "IndicatorSnapshot"]] = OrderedDict()
-_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE: BoundedTTLCache[str, "IndicatorSnapshot"] = BoundedTTLCache(
+    ttl_seconds=_SNAPSHOT_CACHE_TTL,
+    max_size=_MAX_SNAPSHOT_CACHE,
+    name="indicator_snapshot",
+)
 
 
 # ── Data Model ────────────────────────────────────────────────────────────────
@@ -326,11 +329,9 @@ def get_indicator_snapshot(
     now_ts = time.time()
 
     if not force_refresh:
-        with _SNAPSHOT_CACHE_LOCK:
-            if cache_key in _SNAPSHOT_CACHE:
-                cached_ts, cached_snap = _SNAPSHOT_CACHE[cache_key]
-                if now_ts - cached_ts < _SNAPSHOT_CACHE_TTL:
-                    return cached_snap
+        cached_snap = _SNAPSHOT_CACHE.get(cache_key)
+        if cached_snap is not None:
+            return cached_snap
 
     # Bootstrap MarketMatrix if needed (non-blocking: returns immediately if already warm)
     if sym in _BOOTSTRAP_INDEX_SYMBOLS:
@@ -685,11 +686,7 @@ def get_indicator_snapshot(
         snap.overall_status = "FULL_LIVE"
 
     # Cache result
-    with _SNAPSHOT_CACHE_LOCK:
-        _SNAPSHOT_CACHE[cache_key] = (now_ts, snap)
-        _SNAPSHOT_CACHE.move_to_end(cache_key)
-        while len(_SNAPSHOT_CACHE) > _MAX_SNAPSHOT_CACHE:
-            _SNAPSHOT_CACHE.popitem(last=False)
+    _SNAPSHOT_CACHE.set(cache_key, snap, timestamp=now_ts)
 
     return snap
 
@@ -699,11 +696,8 @@ def get_indicator_snapshot(
 
 def invalidate_snapshot_cache(symbol: Optional[str] = None) -> None:
     """Clears snapshot cache. If symbol is None, clears all entries."""
-    with _SNAPSHOT_CACHE_LOCK:
-        if symbol:
-            sym = canonical_alert_symbol(symbol)
-            keys_to_del = [k for k in _SNAPSHOT_CACHE if k.startswith(f"{sym}:")]
-            for k in keys_to_del:
-                _SNAPSHOT_CACHE.pop(k, None)
-        else:
-            _SNAPSHOT_CACHE.clear()
+    if symbol:
+        sym = canonical_alert_symbol(symbol)
+        _SNAPSHOT_CACHE.invalidate_prefix(f"{sym}:")
+    else:
+        _SNAPSHOT_CACHE.clear()

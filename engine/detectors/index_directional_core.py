@@ -172,13 +172,19 @@ def isolate_and_validate_today_5m_ohlcv(
     """
     tag = "[IndexCallSetup]" if direction == "BULLISH" else "[IndexPutSetup]"
     trap_label = "false breakout traps" if direction == "BULLISH" else "false breakdown traps"
-    today_str = now_dt.strftime("%Y-%m-%d")
     df_today_5m = None
     if ohlcv_5m is not None:
         try:
             if hasattr(ohlcv_5m, "index") and hasattr(ohlcv_5m.index, "strftime"):
-                filtered = ohlcv_5m[ohlcv_5m.index.strftime("%Y-%m-%d") == today_str]
-                if len(filtered) >= 1:
+                from market.ohlcv_utils import isolate_session_bars
+
+                filtered = isolate_session_bars(
+                    ohlcv_5m,
+                    ref_dt=now_dt,
+                    tz_convert="Asia/Kolkata",
+                    fallback_to_input=False,
+                )
+                if filtered is not None and len(filtered) >= 1:
                     df_today_5m = filtered
                 elif is_test_runner or ignore_time_gate:
                     df_today_5m = ohlcv_5m

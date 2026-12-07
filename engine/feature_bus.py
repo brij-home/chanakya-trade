@@ -13,22 +13,24 @@ index option timing without emitting cash-equity trade setups (honoring AGENTS.m
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from datetime import datetime
 import logging
-import threading
 from typing import Any, Optional
 
 import pandas as pd
 import numpy as np
 
 from engine.alert_identity import canonical_alert_symbol
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("engine.feature_bus")
 
-_FEATURE_CACHE_LOCK = threading.Lock()
-_FEATURE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _MAX_FEATURE_CACHE = 1024
+_FEATURE_CACHE: BoundedTTLCache[tuple[Any, ...], dict[str, Any]] = BoundedTTLCache(
+    ttl_seconds=None,
+    max_size=_MAX_FEATURE_CACHE,
+    name="feature_bus",
+)
 
 # Representative free-float constituent weight priors (SSOT across feature_bus, market_internals, index_contagion)
 INDEX_CONSTITUENT_WEIGHTS: dict[str, dict[str, float]] = {
@@ -89,8 +91,7 @@ INDEX_CONSTITUENT_WEIGHTS: dict[str, dict[str, float]] = {
 
 def clear_feature_bus_cache() -> None:
     """Clear shared feature cache (used in tests and memory trim hooks)."""
-    with _FEATURE_CACHE_LOCK:
-        _FEATURE_CACHE.clear()
+    _FEATURE_CACHE.clear()
 
 
 def _normalize_ohlcv_columns(df: pd.DataFrame) -> Optional[dict[str, pd.Series]]:
@@ -134,16 +135,20 @@ def compute_causal_bar_microstructure(
             "vpin_bar": empty,
             "atr_pct": empty,
         }
+    from analysis.dmi_filter import compute_dmi_arrays
+    from analysis.technical import atr_array
+
     high = norm["high"]
     low = norm["low"]
     close = norm["close"]
+    h_arr = high.to_numpy(dtype=np.float64)
+    l_arr = low.to_numpy(dtype=np.float64)
+    c_arr = close.to_numpy(dtype=np.float64)
     if atr_series is None:
-        prev_close = close.shift(1).fillna(close)
-        tr = pd.concat(
-            [(high - low).abs(), (high - prev_close).abs(), (low - prev_close).abs()],
-            axis=1,
-        ).max(axis=1)
-        atr_s = tr.rolling(14, min_periods=1).mean().clip(lower=1e-6)
+        atr_arr = np.maximum(
+            1e-6, atr_array(h_arr, l_arr, c_arr, period=14, smoothing="sma", min_periods=1)
+        )
+        atr_s = pd.Series(atr_arr, index=df_bars.index, dtype=float)
     else:
         atr_s = atr_series.clip(lower=1e-6)
 
@@ -161,20 +166,8 @@ def compute_causal_bar_microstructure(
         .to_numpy(dtype=float)
     )
 
-    up_m = high.diff()
-    dn_m = -low.diff()
-    pdm = (
-        pd.Series(np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0), index=df_bars.index)
-        .ewm(alpha=1 / 14, adjust=False)
-        .mean()
-    )
-    mdm = (
-        pd.Series(np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0), index=df_bars.index)
-        .ewm(alpha=1 / 14, adjust=False)
-        .mean()
-    )
-    dx_s = (100.0 * (pdm - mdm).abs() / (pdm + mdm).replace(0, np.nan)).fillna(20.0)
-    adx14 = dx_s.ewm(alpha=1 / 14, adjust=False).mean().fillna(20.0).to_numpy(dtype=float)
+    _, _, dmi_adx = compute_dmi_arrays(h_arr, l_arr, c_arr, period=14, min_bars=1, fill_na=True)
+    adx14 = np.where(np.isfinite(dmi_adx), dmi_adx, 20.0)
 
     rv20 = (
         np.log(close / close.shift(1).clip(lower=1e-6))
@@ -245,10 +238,9 @@ def compute_shared_features(
     cache_key = (clean, tf_norm, len(df_intraday), last_idx, round(last_close, 4))
 
     if use_cache:
-        with _FEATURE_CACHE_LOCK:
-            if cache_key in _FEATURE_CACHE:
-                _FEATURE_CACHE.move_to_end(cache_key)
-                return dict(_FEATURE_CACHE[cache_key])
+        cached = _FEATURE_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
 
     high = norm["high"]
     low = norm["low"]
@@ -259,27 +251,28 @@ def compute_shared_features(
     ema_20 = float(ema_20_s.iloc[-1])
     ema_50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
 
-    # ATR(14)
-    prev_close = close.shift(1)
-    tr = pd.concat(
-        [(high - low).abs(), (high - prev_close).abs(), (low - prev_close).abs()],
-        axis=1,
-    ).max(axis=1)
-    atr_series = tr.rolling(14, min_periods=5).mean()
-    atr_14 = (
-        float(atr_series.iloc[-1])
-        if not pd.isna(atr_series.iloc[-1])
-        else max(0.01, last_close * 0.005)
+    # ATR(14) via analysis.technical SSOT
+    from analysis.technical import atr_array
+
+    atr_arr = atr_array(
+        high.to_numpy(dtype=np.float64),
+        low.to_numpy(dtype=np.float64),
+        close.to_numpy(dtype=np.float64),
+        period=14,
+        smoothing="sma",
+        min_periods=5,
     )
+    atr_series = pd.Series(atr_arr, index=df_intraday.index, dtype=float)
+    last_atr = atr_arr[-1] if len(atr_arr) else np.nan
+    atr_14 = float(last_atr) if np.isfinite(last_atr) else max(0.01, last_close * 0.005)
     atr_14 = max(1e-6, atr_14)
     natr_pct = (atr_14 / max(last_close, 1e-6)) * 100.0
 
-    # RSI(14)
-    delta = close.diff()
-    gain = delta.clip(lower=0.0).ewm(com=13, min_periods=5).mean()
-    loss = (-delta).clip(lower=0.0).ewm(com=13, min_periods=5).mean()
-    rs = float(gain.iloc[-1]) / max(float(loss.iloc[-1]), 1e-9)
-    rsi_14 = 100.0 - (100.0 / (1.0 + rs))
+    # RSI(14) via analysis.technical SSOT
+    from analysis.technical import rsi_array
+
+    rsi_arr = rsi_array(close.to_numpy(dtype=np.float64), period=14, min_periods=5)
+    rsi_14 = float(rsi_arr[-1]) if len(rsi_arr) and np.isfinite(rsi_arr[-1]) else 50.0
 
     # Session VWAP (today's session isolated; zero-volume indices route through front-month Future volume)
     vwap_source = "SPOT_VOLUME"
@@ -300,16 +293,28 @@ def compute_shared_features(
         except Exception as e_fb_fut:
             logger.debug(f"[feature_bus] Futures volume overlay skipped for {clean}: {e_fb_fut}")
 
+    from market.ohlcv_utils import ensure_tz_naive_index
+
+    idx_norm = (
+        ensure_tz_naive_index(df_intraday, tz_convert="Asia/Kolkata").index
+        if isinstance(df_intraday.index, pd.DatetimeIndex)
+        else df_intraday.index
+    )
     tp = (high + low + close) / 3.0
-    if isinstance(df_intraday.index, pd.DatetimeIndex) and len(df_intraday) >= 1:
-        last_sess_d = df_intraday.index[-1].date()
-        sess_mask = df_intraday.index.date == last_sess_d
+    if isinstance(idx_norm, pd.DatetimeIndex) and len(df_intraday) >= 1:
+        last_sess_d = idx_norm[-1].date()
+        sess_mask = idx_norm.date == last_sess_d
         sess_tp = tp[sess_mask]
         sess_vol = vol[sess_mask]
+        sess_close = close[sess_mask]
+        sess_ema20 = ema_20_s[sess_mask]
     else:
         last_sess_d = None
+        sess_mask = None
         sess_tp = tp
         sess_vol = vol
+        sess_close = close
+        sess_ema20 = ema_20_s
     session_bar_count = int(len(sess_tp))
 
     sess_vol_sum = float(sess_vol.sum())
@@ -329,12 +334,35 @@ def compute_shared_features(
         if not pd.isna(sess_vwap_s.iloc[-1]) and not pd.isna(sess_vwap_s.iloc[-4]):
             vwap_slope_atr = (float(sess_vwap_s.iloc[-1]) - float(sess_vwap_s.iloc[-4])) / atr_14
 
-    # Symmetric 3-bar EMA-20 slope, 3-bar ATR impulse, and ATR-normalized ROC derivatives
-    ema20_slope_atr = (float(ema_20_s.iloc[-1]) - float(ema_20_s.iloc[-4])) / atr_14
-    move_3b_signed_atr = (last_close - float(close.iloc[-4])) / atr_14
-    move_3b_atr = abs(move_3b_signed_atr)
-    c_prev3 = float(close.iloc[-4])
-    roc_3bar = ((last_close - c_prev3) / c_prev3) * 100.0 if c_prev3 > 0 else 0.0
+    # Session-isolated 3-bar slopes (never cross yesterday's 15:25 close on opening 3 bars)
+    if session_bar_count >= 4:
+        ema20_slope_atr = (float(sess_ema20.iloc[-1]) - float(sess_ema20.iloc[-4])) / atr_14
+        c_prev3 = float(sess_close.iloc[-4])
+        move_3b_signed_atr = (last_close - c_prev3) / atr_14
+        move_3b_atr = abs(move_3b_signed_atr)
+        roc_3bar = ((last_close - c_prev3) / c_prev3) * 100.0 if c_prev3 > 0 else 0.0
+    elif session_bar_count >= 2:
+        ema20_slope_atr = (float(sess_ema20.iloc[-1]) - float(sess_ema20.iloc[0])) / atr_14
+        c_anchor = float(sess_close.iloc[0])
+        move_3b_signed_atr = (last_close - c_anchor) / atr_14
+        move_3b_atr = abs(move_3b_signed_atr)
+        roc_3bar = ((last_close - c_anchor) / c_anchor) * 100.0 if c_anchor > 0 else 0.0
+    else:
+        ema20_slope_atr = 0.0
+        move_3b_signed_atr = 0.0
+        move_3b_atr = 0.0
+        roc_3bar = 0.0
+
+    overnight_gap_atr = 0.0
+    if last_sess_d is not None and isinstance(idx_norm, pd.DatetimeIndex):
+        prior_mask = idx_norm.date < last_sess_d
+        if bool(prior_mask.any()):
+            prev_sess_close = float(close[prior_mask].iloc[-1])
+            today_open = (
+                float(norm["open"][sess_mask].iloc[0]) if sess_mask is not None else last_close
+            )
+            if prev_sess_close > 0:
+                overnight_gap_atr = (today_open - prev_sess_close) / atr_14
 
     from analysis.technical import choppiness_index, normalized_roc, roc_acceleration
 
@@ -363,12 +391,13 @@ def compute_shared_features(
     )
     bb_width_s = ((bb_upper - bb_lower) / bb_mid.clip(lower=1e-6)) * 100.0
     bb_width_pct = float(bb_width_s.iloc[-1]) if not pd.isna(bb_width_s.iloc[-1]) else 0.0
+    bb_w_sess = bb_width_s[sess_mask] if sess_mask is not None else bb_width_s
     bb_width_slope_pct = (
-        float(bb_width_s.iloc[-1] - bb_width_s.iloc[-4])
+        float(bb_w_sess.iloc[-1] - bb_w_sess.iloc[-4])
         if (
-            len(bb_width_s) >= 4
-            and not pd.isna(bb_width_s.iloc[-1])
-            and not pd.isna(bb_width_s.iloc[-4])
+            len(bb_w_sess) >= 4
+            and not pd.isna(bb_w_sess.iloc[-1])
+            and not pd.isna(bb_w_sess.iloc[-4])
         )
         else 0.0
     )
@@ -451,6 +480,7 @@ def compute_shared_features(
         "move_3b_atr": round(move_3b_atr, 3),
         "move_3b_signed_atr": round(move_3b_signed_atr, 3),
         "roc_3bar": round(roc_3bar, 4),
+        "overnight_gap_atr": round(overnight_gap_atr, 3),
         "normalized_roc": round(norm_roc_val, 3),
         "roc_acceleration": round(roc_acc_val, 3),
         "chop_14": chop_val,
@@ -512,16 +542,46 @@ def compute_shared_features(
                     float(getattr(vp_res, "val_price", 0.0) or getattr(vp_res, "val", 0.0) or 0.0),
                 )
 
-            df_norm = pd.DataFrame(norm, index=df_intraday.index)
-            if isinstance(df_norm.index, pd.DatetimeIndex) and df_norm.index.tz is not None:
-                df_norm.index = df_norm.index.tz_localize(None)
+            df_norm = ensure_tz_naive_index(
+                pd.DataFrame(norm, index=df_intraday.index), tz_convert="Asia/Kolkata"
+            )
 
-            amt = analyze_market_profile(df_norm, symbol=clean)
-            poc_val, vah_val, val_val = _unpack_vp(compute_volume_profile(df_norm))
+            has_multi_session = (
+                last_sess_d is not None
+                and isinstance(df_norm.index, pd.DatetimeIndex)
+                and bool((df_norm.index.date < last_sess_d).any())
+            )
+            today_bars = (
+                df_norm[df_norm.index.date == last_sess_d]
+                if (last_sess_d is not None and isinstance(df_norm.index, pd.DatetimeIndex))
+                else df_norm
+            )
+            prior_bars = (
+                df_norm[df_norm.index.date < last_sess_d]
+                if has_multi_session
+                else df_norm.iloc[0:0]
+            )
+
+            amt_df = today_bars if len(today_bars) >= 6 else df_norm
+            amt = analyze_market_profile(amt_df, symbol=clean)
+            poc_val, vah_val, val_val = _unpack_vp(compute_volume_profile(amt_df))
 
             poc_mig = "NONE"
             rule80_sig = None
-            if len(df_norm) >= 24:
+            if has_multi_session and len(prior_bars) >= 6 and len(today_bars) >= 1:
+                prior_poc, prior_vah, prior_val = _unpack_vp(compute_volume_profile(prior_bars))
+                if prior_poc > 0 and poc_val > 0:
+                    if poc_val > prior_poc * 1.001:
+                        poc_mig = "UP"
+                    elif poc_val < prior_poc * 0.999:
+                        poc_mig = "DOWN"
+                if prior_vah > prior_val > 0:
+                    r80 = evaluate_dalton_80_percent_rule(
+                        today_bars, prior_vah, prior_val, prior_poc
+                    )
+                    if isinstance(r80, dict):
+                        rule80_sig = r80.get("setup_type") or r80.get("direction")
+            elif not has_multi_session and len(df_norm) >= 24:
                 mid = len(df_norm) // 2
                 prior_poc, prior_vah, prior_val = _unpack_vp(
                     compute_volume_profile(df_norm.iloc[:mid])
@@ -539,22 +599,15 @@ def compute_shared_features(
                         rule80_sig = r80.get("setup_type") or r80.get("direction")
 
             open_info = None
-            if (
-                last_sess_d is not None
-                and isinstance(df_norm.index, pd.DatetimeIndex)
-                and bool((df_norm.index.date < last_sess_d).any())
-            ):
-                prior_bars = df_norm[df_norm.index.date < last_sess_d]
-                today_bars = df_norm[df_norm.index.date == last_sess_d]
-                if len(today_bars) > 0 and len(prior_bars) > 0:
-                    open_info = classify_opening_auction_type(
-                        today_bars.iloc[: min(6, len(today_bars))],
-                        pdh=float(prior_bars["high"].max()),
-                        pdl=float(prior_bars["low"].min()),
-                        pdc=float(prior_bars["close"].iloc[-1]),
-                        vah=vah_val,
-                        val=val_val,
-                    )
+            if has_multi_session and len(today_bars) > 0 and len(prior_bars) > 0:
+                open_info = classify_opening_auction_type(
+                    today_bars.iloc[: min(6, len(today_bars))],
+                    pdh=float(prior_bars["high"].max()),
+                    pdl=float(prior_bars["low"].min()),
+                    pdc=float(prior_bars["close"].iloc[-1]),
+                    vah=vah_val,
+                    val=val_val,
+                )
 
             features["amt_day_type"] = getattr(amt, "day_type", None)
             features["amt_poc"] = round(poc_val, 2)
@@ -570,10 +623,7 @@ def compute_shared_features(
     except Exception as _e_amt:
         logger.debug(f"[feature_bus] AMT wiring skipped for {clean}: {_e_amt}")
 
-    with _FEATURE_CACHE_LOCK:
-        while len(_FEATURE_CACHE) >= _MAX_FEATURE_CACHE:
-            _FEATURE_CACHE.popitem(last=False)
-        _FEATURE_CACHE[cache_key] = dict(features)
+    _FEATURE_CACHE.set(cache_key, dict(features))
 
     return features
 

@@ -66,13 +66,13 @@ def test_naturalgas_confirmed_breakout_allows_momentum_rsi(monkeypatch):
     mock_quote = MagicMock()
     mock_quote.force_live_eval = True
     mock_quote.symbol = "MCX:NATURALGAS"
-    mock_quote.last_price = 345.0
-    mock_quote.ltp = 345.0
+    mock_quote.last_price = 341.8
+    mock_quote.ltp = 341.8
     mock_quote.open = 334.0
-    mock_quote.high = 345.2
+    mock_quote.high = 342.0
     mock_quote.low = 333.0
-    mock_quote.vwap = 338.0
-    mock_quote.change_pct = 3.29
+    mock_quote.vwap = 337.0
+    mock_quote.change_pct = 2.34
     mock_quote.volume = 80000
 
     dates = pd.date_range("2026-11-24 18:00", periods=25, freq="5min")
@@ -99,17 +99,17 @@ def test_naturalgas_confirmed_breakout_allows_momentum_rsi(monkeypatch):
         335.5,
         338.5,
         337.5,
-        341.0,
-        343.0,
-        345.0,
+        339.5,
+        340.5,
+        341.8,
     ]
     opens = [c - 0.5 for c in closes]
     highs = [c + 0.2 for c in closes]
     lows = [c - 0.8 for c in closes]
-    highs[-1] = 345.2
-    lows[-1] = 340.0
-    opens[-1] = 340.5
-    closes[-1] = 345.0
+    highs[-1] = 342.0
+    lows[-1] = 339.8
+    opens[-1] = 340.0
+    closes[-1] = 341.8
     volumes = [1000.0] * 20 + [2500.0] * 5
 
     df_5m = pd.DataFrame(
@@ -124,7 +124,7 @@ def test_naturalgas_confirmed_breakout_allows_momentum_rsi(monkeypatch):
 
     with patch("market.quotes.get_quote", return_value={"MCX:NATURALGAS": mock_quote}):
         with patch("market.history.get_ohlcv", return_value=df_5m):
-            with patch("market.quotes.get_ltp", return_value=345.0):
+            with patch("market.quotes.get_ltp", return_value=341.8):
                 alerts = detect_commodity_breakouts(universe=["NATURALGAS"])
                 assert len(alerts) >= 1, (
                     "Confirmed NatGas breakout must NOT be suppressed by rigid 68.0 RSI cap!"

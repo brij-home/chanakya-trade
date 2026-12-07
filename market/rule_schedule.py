@@ -311,10 +311,33 @@ def effective_option_tick_size(
     return 0.01 if float(underlying_price) < 250.0 else 0.05
 
 
+def _is_us_dst_active(d: date) -> bool:
+    """Return True when US Eastern Daylight Time applies (2nd Sun in Mar to 1st Sun in Nov)."""
+    # 2nd Sunday in March:
+    mar_1 = date(d.year, 3, 1)
+    first_sun_mar = 1 + (6 - mar_1.weekday()) % 7
+    second_sun_mar = date(d.year, 3, first_sun_mar + 7)
+    # 1st Sunday in November:
+    nov_1 = date(d.year, 11, 1)
+    first_sun_nov = 1 + (6 - nov_1.weekday()) % 7
+    first_sun_nov_d = date(d.year, 11, first_sun_nov)
+    return second_sun_mar <= d < first_sun_nov_d
+
+
 def mcx_close(d: Optional[date] = None) -> time:
-    """Return authoritative MCX evening session close in IST (23:30 IST)."""
-    _ = d
-    return time(23, 30)
+    """Return authoritative MCX non-agri evening session close in IST.
+
+    Matches official MCX circulars synchronized to US DST transitions:
+      - Summer (US DST active, ~Mar 2nd Sun to Nov 1st Sun): 23:30 IST
+      - Winter (US Standard Time, ~Nov early to Mar early, e.g. Nov 2, 2026 - Mar 12, 2027): 23:55 IST
+    """
+    if d is None:
+        from config.constants import IST
+
+        ref_d = datetime.now(IST).date()
+    else:
+        ref_d = d
+    return time(23, 30) if _is_us_dst_active(ref_d) else time(23, 55)
 
 
 def cds_close(d: Optional[date] = None) -> time:

@@ -118,33 +118,23 @@ def compute_ttm_squeeze(
             kc_lower=0.0,
         )
 
-    closes = df["close"].values
-    highs = df["high"].values
-    lows = df["low"].values
+    from analysis.technical import compute_squeeze_arrays, extract_hlc_arrays
 
-    # 1. Bollinger Bands (20 SMA, 2.0 StdDev)
-    sma20 = pd.Series(closes).rolling(bb_period).mean().values
-    std20 = pd.Series(closes).rolling(bb_period).std().values
-    bb_upper = sma20 + (bb_mult * std20)
-    bb_lower = sma20 - (bb_mult * std20)
-
-    # 2. Keltner Channels (20 EMA, 1.5 ATR)
-    ema20 = pd.Series(closes).ewm(span=bb_period, adjust=False).mean().values
-    tr1 = highs[1:] - lows[1:]
-    tr2 = np.abs(highs[1:] - closes[:-1])
-    tr3 = np.abs(lows[1:] - closes[:-1])
-    tr = np.maximum(tr1, np.maximum(tr2, tr3))
-    tr = np.insert(tr, 0, highs[0] - lows[0])
-    atr20 = pd.Series(tr).ewm(span=bb_period, adjust=False).mean().values
-
-    kc_upper = ema20 + (kc_mult * atr20)
-    kc_lower = ema20 - (kc_mult * atr20)
-
-    # Squeeze Condition Series
-    squeeze_series = (bb_lower > kc_lower) & (bb_upper < kc_upper)
+    highs, lows, closes = extract_hlc_arrays(df)
+    squeeze_series, bb_upper, bb_lower, kc_upper, kc_lower, sma20 = compute_squeeze_arrays(
+        highs,
+        lows,
+        closes,
+        bb_period=bb_period,
+        bb_mult=bb_mult,
+        bb_ddof=1,
+        kc_ma="ema",
+        kc_atr_period=bb_period,
+        kc_atr_smoothing="ema",
+        kc_mult=kc_mult,
+    )
     is_squeeze_now = bool(squeeze_series[-1])
     was_squeeze_prev = bool(squeeze_series[-2]) if len(squeeze_series) > 1 else False
-
     squeeze_fired = was_squeeze_prev and not is_squeeze_now
 
     # Count consecutive squeeze bars

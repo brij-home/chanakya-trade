@@ -3204,10 +3204,33 @@ class AutoAlert:
     def is_do_not_miss(self) -> bool:
         """
         Flags top-tier 'DoNotMiss' institutional setups (Advisor model):
-        Requires both apex conviction (confidence >= 85 or tier in APEX_CONFLUENCE/DO_NOT_MISS)
-        AND strong mathematical asymmetry (effective R:R >= 2.5).
-        Highlighted prominently without suppressing other setups.
+        Requires both apex conviction (confidence >= 85 or tier in APEX_CONFLUENCE/DO_NOT_MISS),
+        strong mathematical asymmetry (effective R:R >= 2.5), non-estimated option pricing,
+        viable positive EV when scored, and constructed spread legs when spread-mandated.
         """
+        plan = self.actionable_plan if isinstance(self.actionable_plan, dict) else {}
+        metrics = self.metrics if isinstance(self.metrics, dict) else {}
+        opt_plan = plan.get("option_plan") if isinstance(plan.get("option_plan"), dict) else {}
+        if opt_plan.get("is_estimated"):
+            return False
+        ev_raw = metrics.get("expected_value_r")
+        if ev_raw is None and isinstance(metrics.get("predatory_pipeline"), dict):
+            ev_raw = metrics["predatory_pipeline"].get("expected_value_r")
+        if ev_raw is None:
+            ev_raw = plan.get("expected_value_r")
+        if ev_raw is not None:
+            try:
+                if float(ev_raw) < 0.50:
+                    return False
+            except (TypeError, ValueError) as exc_ev:
+                logger.debug(f"[AutoAlert] Non-numeric expected_value_r {ev_raw!r}: {exc_ev}")
+        if self.execution_style_mandate == "HEDGED_SPREAD_MANDATORY":
+            has_spread = bool(
+                plan.get("hedged_spread") or metrics.get("hedged_spread") or plan.get("hedge_plan")
+            )
+            if not has_spread:
+                return False
+
         tier_match = (
             self.conviction_tier in ("APEX_CONFLUENCE", "DO_NOT_MISS") or self.confidence >= 85
         )

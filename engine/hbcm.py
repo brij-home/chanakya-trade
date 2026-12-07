@@ -18,11 +18,11 @@ from __future__ import annotations
 import logging
 import math
 import os
-import threading
 import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
+
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.hbcm")
 
@@ -95,9 +95,12 @@ MIN_CONFLUENCE_THRESHOLD = 4  # >= 4 of 5 must agree concurrently
 # Weighted fallback: 3/5 pass if their combined weight >= this % of the index
 MIN_WEIGHTED_CONFLUENCE_PCT = 55.0
 _MAX_HBCM_CACHE = 128
-_HBCM_CACHE: OrderedDict[str, tuple[float, HBCMResult]] = OrderedDict()
-_HBCM_LOCK = threading.Lock()
 _HBCM_TTL = 15.0  # Reduced 30s→15s: halves stale-data window on fast moves
+_HBCM_CACHE: BoundedTTLCache[str, "HBCMResult"] = BoundedTTLCache(
+    ttl_seconds=_HBCM_TTL,
+    max_size=_MAX_HBCM_CACHE,
+    name="hbcm",
+)
 
 
 @dataclass
@@ -193,11 +196,9 @@ def evaluate_hbcm(
     cache_key = f"{clean_und}:{dir_norm}"
     now_ts = time.time()
     if not is_testing:
-        with _HBCM_LOCK:
-            if cache_key in _HBCM_CACHE:
-                cached_time, cached_res = _HBCM_CACHE[cache_key]
-                if now_ts - cached_time < _HBCM_TTL:
-                    return cached_res
+        cached_res = _HBCM_CACHE.get(cache_key)
+        if cached_res is not None:
+            return cached_res
 
     config = get_hbcm_constituents(clean_und)
     if not config:
@@ -568,10 +569,6 @@ def evaluate_hbcm(
     )
 
     if not is_testing:
-        with _HBCM_LOCK:
-            _HBCM_CACHE[cache_key] = (now_ts, res)
-            _HBCM_CACHE.move_to_end(cache_key)
-            while len(_HBCM_CACHE) > _MAX_HBCM_CACHE:
-                _HBCM_CACHE.popitem(last=False)
+        _HBCM_CACHE.set(cache_key, res, timestamp=now_ts)
 
     return res

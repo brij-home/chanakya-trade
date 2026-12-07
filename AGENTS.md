@@ -91,7 +91,7 @@
    - Fail-Closed Gate: Any error, timeout, or ambiguity in broker order pipelines must fail closed (status `REJECTED` or `UNKNOWN_FREEZE`).
    - Connection Hygiene: Wrap `httpx` and WebSockets in context managers. No dangling TCP sockets.
    - Concurrency Safety: Shared caches must use thread locks and bounded LRU/TTL stores (see [`config/constants.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/config/constants.py)).
-   - Timezone Normalization: Enforce timezone-naive DatetimeIndex (`df.index.tz_localize(None)`) across pandas computations.
+   - Timezone & Session Isolation: Normalize DataFrames via [`market/ohlcv_utils.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/ohlcv_utils.py) (`ensure_tz_naive_index`, `normalize_ohlcv_df`) — convert aware timestamps to IST before stripping tz rather than raw `df.index.tz_localize(None)`. Isolate today's bars via `isolate_session_bars()` before intraday VWAP, ORB, AMT, or opening-bar metrics; never fall back to `df.iloc[:N]` on a `DatetimeIndex`, and clear day OHLC/ATP on rollover per symbol/segment.
    - Clean UTF-8: Call `fix_windows_console()` from [`config/encoding.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/config/encoding.py) at entrypoints. Zero mojibake encoding corruption.
 14. **Niche Institutional UI Aesthetics & Density**:
    - Bloomberg / TradingView institutional density, compact padding (`p-2.5`, `gap-2`, `py-1 px-2` table cells), dark theme default with Inter font and tabular monospace numbers.
@@ -290,7 +290,7 @@
     - All market feeds, caches, warehouse stores, and calculated metrics (VWAP, daily levels, ATR, OHLCV) MUST strictly enforce active-market session freshness.
     - Active Market Warehouse Freshness: In-market historical warehouse bars (`kite_interval != "day"`) must never lag by more than 1.5 bar intervals (`max(intv_sec * 1.5, 90.0s)`) before evicting and re-fetching live broker bars from Fyers.
     - Granular In-Memory Caching: High-frequency intraday bars in Tier 1 (`_df_memory_cache`) enforce strict sub-minute TTLs (15s for 1m, 30s for 3m, 45s for 5m, 90s for 15m).
-    - Session VWAP Dynamism: During active trading hours (`09:15` to canonical `market.rule_schedule` close — `15:30` cash/expiring index, `15:45` non-expiring derivatives from `2026-12-07`), `VwapSessionCache` enforces a reactive TTL of $\le 60\text{s}$, with day-rollover purging and `include_live_candle=True`.
+    - Session VWAP Dynamism: During active segment hours via `market.rule_schedule` (`09:15` to `15:30` cash/expiring index, `15:45` non-expiring derivatives from `2026-12-07`; `09:00–23:55` MCX; 24/7 Crypto), `VwapSessionCache` enforces a reactive TTL of $\le 60\text{s}$ (with pre-open negative caches expiring by segment open), day-rollover purging, `include_live_candle=True`, and shared math via `analysis.technical` (`session_vwap_series`, `compute_latest_session_vwap`).
     - Detector Temporal Gate: All intraday setup detectors (`index_put_setup`, `index_call_setup`, `gamma_blast`, etc.) must assert that the latest bar timestamp in `active_ohlcv` is within 15 minutes of the current live clock during market hours; any scan with lagging bars must fail closed immediately with `DATA_FEED_STALE`.
     - Historical Chunk Fidelity: Multi-chunk OHLCV fetches (`market/history.py`, `brokers/fyers.py`) track partial chunk failures explicitly via `PARTIAL_DATA` provenance and never write partial history to EOD warehouse stores.
 
@@ -352,6 +352,7 @@
       - Catch explicit exceptions, log structured diagnostics (`logger.warning`/`error`), and surface honest `UNAVAILABLE` or `DEGRADED` payloads with explicit provenance tags.
     - **Zero Duplication & Single-Source Utility Imports**:
       - Never redefine local `IST = timezone(...)`, hardcoded `Path.home() / ".trading_platform"` paths, ad-hoc symbol normalizers, or local market-close clocks. Always import `IST` from `config.constants`, paths from `config.paths`, symbols from `market.instruments.canonical_symbol`, and cutoffs from `market.rule_schedule`.
+      - Never clone indicator math, DataFrame tz-stripping/session slicing, or bounded TTL caches locally: import ATR/RSI/CHOP/Squeeze/EMA/MACD/BB/Session-VWAP (Wilder EWM `alpha = 1/period`) from [`analysis/technical.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/technical.py), DMI/ADX from [`analysis/dmi_filter.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/dmi_filter.py), `ensure_tz_naive_index` / `normalize_ohlcv_df` / `isolate_session_bars` from [`market/ohlcv_utils.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/ohlcv_utils.py), and `BoundedTTLCache` / `SingleFlightCache` from [`market/single_flight_cache.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/single_flight_cache.py).
     - **Shift-Left Regression Guards**:
       - Pair bug fixes and invariant updates with deterministic assertions in `tests/` (`tests/test_verified_market_safety.py`, `tests/test_system_invariants_guard.py`, `tests/test_alert_identity_invariants.py`).
 

@@ -49,26 +49,12 @@ LIQUID_COMMODITY_OPTIONS = {
 
 
 def compute_commodity_rsi(df_5m: Optional[pd.DataFrame], period: int = 14) -> Optional[float]:
-    """Calculates 14-period Wilder RSI from 5m OHLCV bars for momentum corridor gating."""
-    if df_5m is None or len(df_5m) < period + 1:
-        return None
-    try:
-        close_s = df_5m["close"] if "close" in df_5m.columns else df_5m.get("Close")
-        if close_s is None or len(close_s) < period + 1:
-            return None
-        delta = close_s.diff()
-        gain = delta.clip(lower=0)
-        loss = -delta.clip(upper=0)
-        avg_gain = gain.rolling(window=period, min_periods=period).mean()
-        avg_loss = loss.rolling(window=period, min_periods=period).mean()
-        last_gain = float(avg_gain.iloc[-1])
-        last_loss = float(avg_loss.iloc[-1])
-        if last_loss == 0:
-            return 100.0 if last_gain > 0 else 50.0
-        rs = last_gain / last_loss
-        return round(100.0 - (100.0 / (1.0 + rs)), 2)
-    except Exception:
-        return None
+    """Calculates 14-period Wilder RSI from 5m OHLCV bars via analysis.technical SSOT."""
+    from analysis.technical import compute_rsi_value
+
+    return compute_rsi_value(
+        df_5m, period=period, min_bars=period + 1, round_digits=2, default=None
+    )
 
 
 def get_commodity_max_chase(clean_sym: str, risk_pts: float) -> float:
@@ -109,42 +95,37 @@ def detect_commodity_volatility_squeeze(df: Optional[pd.DataFrame]) -> dict[str,
     if df is None or len(df) < 21:
         return empty_result
     try:
-        closes = df["close"] if "close" in df.columns else df.get("Close")
-        highs = df["high"] if "high" in df.columns else df.get("High")
-        lows = df["low"] if "low" in df.columns else df.get("Low")
-        if closes is None or len(closes) < 21:
-            return empty_result
+        from analysis.technical import compute_squeeze_arrays, extract_hlc_arrays
 
-        # Bollinger Bands (20, 2.0)
-        sma20 = closes.rolling(20).mean()
-        std20 = closes.rolling(20).std()
-        bb_upper = sma20 + 2.0 * std20
-        bb_lower = sma20 - 2.0 * std20
+        highs, lows, closes = extract_hlc_arrays(df)
+        squeeze_mask, _, _, _, _, _ = compute_squeeze_arrays(
+            highs,
+            lows,
+            closes,
+            bb_period=20,
+            bb_mult=2.0,
+            bb_ddof=1,
+            kc_ma="ema",
+            kc_atr_period=14,
+            kc_atr_smoothing="sma",
+            kc_mult=1.5,
+        )
+        from analysis.technical import ema_array
 
-        # Keltner Channels (20, 1.5 ATR)
-        ema20 = closes.ewm(span=20, adjust=False).mean()
-        tr1 = highs - lows
-        tr2 = (highs - closes.shift(1)).abs()
-        tr3 = (lows - closes.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr14 = tr.rolling(14).mean()
-        kc_upper = ema20 + 1.5 * atr14
-        kc_lower = ema20 - 1.5 * atr14
-
-        # Squeeze condition: BB inside KC
-        squeeze_mask = (bb_upper < kc_upper) & (bb_lower > kc_lower)
-        is_squeeze_on = bool(squeeze_mask.iloc[-1])
+        ema20 = ema_array(closes, 20)
+        is_squeeze_on = bool(squeeze_mask[-1])
 
         # How many bars coiled in the last 10 bars
-        recent_squeezes = squeeze_mask.iloc[-10:].tolist()
-        squeeze_bars = sum(1 for s in recent_squeezes if s)
+        squeeze_bars = int(squeeze_mask[-10:].sum())
 
         # Squeeze fired: was in squeeze within the last 1-6 bars, but current bar broke out
-        was_in_squeeze_recently = any(squeeze_mask.iloc[-7:-1]) if len(squeeze_mask) >= 7 else False
+        was_in_squeeze_recently = (
+            bool(squeeze_mask[-7:-1].any()) if len(squeeze_mask) >= 7 else False
+        )
         is_squeeze_fired = was_in_squeeze_recently and not is_squeeze_on
 
-        last_close = float(closes.iloc[-1])
-        last_ema = float(ema20.iloc[-1])
+        last_close = float(closes[-1])
+        last_ema = float(ema20[-1])
         squeeze_dir = "BULLISH" if last_close >= last_ema else "BEARISH"
 
         return {

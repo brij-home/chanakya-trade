@@ -378,10 +378,18 @@ async def lifespan(app: FastAPI):
         loop = asyncio.get_running_loop()
         loop.set_default_executor(
             ThreadPoolExecutor(
-                max_workers=min(16, max(8, (os.cpu_count() or 4) * 2)),
+                max_workers=min(32, max(16, (os.cpu_count() or 4) * 4)),
                 thread_name_prefix="chanakya-bg",
             )
         )
+        try:
+            import anyio
+
+            limiter = anyio.to_thread.current_default_thread_limiter()
+            if getattr(limiter, "total_tokens", 0) < 64:
+                limiter.total_tokens = 64
+        except Exception as e_anyio:
+            logger.debug(f"[web.api] AnyIO thread limiter tuning note: {e_anyio}")
         if sys.platform == "win32":
             _prev_loop_exc_handler = loop.get_exception_handler()
 
@@ -1618,7 +1626,8 @@ async def set_mode(payload: dict[str, Any]):
     try:
         from engine.security_audit import record_audit_event
 
-        record_audit_event(
+        await asyncio.to_thread(
+            record_audit_event,
             event_type="MODE_CHANGED",
             mode=target_backend_mode,
             details={
@@ -1725,10 +1734,12 @@ async def get_system_graduation_scorecard(
     """Read-only Phase 6 Paper-to-Live Graduation Readiness Scorecard."""
     from engine.graduation_gate import evaluate_live_graduation_scorecard
 
-    return evaluate_live_graduation_scorecard(
+    res = await asyncio.to_thread(
+        evaluate_live_graduation_scorecard,
         account_id=account_id.strip() if account_id and account_id.strip() else None,
         min_shadow_trades=int(min_shadow_trades),
-    ).to_dict()
+    )
+    return res.to_dict()
 
 
 @app.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
@@ -1737,20 +1748,23 @@ async def get_system_telemetry_red(window_seconds: float = 900.0):
     from config.runtime_profile import RuntimeProfile, get_memory_pressure_snapshot
     from engine.observability import get_registry
 
-    obs = get_registry()
-    mem_snap = get_memory_pressure_snapshot()
-    rp_summary = mem_snap.get("runtime_profile")
-    if not isinstance(rp_summary, dict):
-        rp_summary = RuntimeProfile.detect(mode="LIVE").to_summary_dict(
-            process_rss_mb=mem_snap.get("process_rss_mb")
-        )
-    return {
-        "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
-        "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
-        "readiness": obs.get_readiness(),
-        "memory_pressure": mem_snap,
-        "runtime_profile": rp_summary,
-    }
+    def _collect_red() -> dict[str, Any]:
+        obs = get_registry()
+        mem_snap = get_memory_pressure_snapshot()
+        rp_summary = mem_snap.get("runtime_profile")
+        if not isinstance(rp_summary, dict):
+            rp_summary = RuntimeProfile.detect(mode="LIVE").to_summary_dict(
+                process_rss_mb=mem_snap.get("process_rss_mb")
+            )
+        return {
+            "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
+            "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
+            "readiness": obs.get_readiness(),
+            "memory_pressure": mem_snap,
+            "runtime_profile": rp_summary,
+        }
+
+    return await asyncio.to_thread(_collect_red)
 
 
 @app.get("/api/system/health-hub", tags=["Observability", "Operations"])

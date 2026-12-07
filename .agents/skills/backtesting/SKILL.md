@@ -79,7 +79,7 @@ report_path = generate_html_tear_sheet(
    - Conflating them is prohibited — report both distinctly.
 2. **Out-of-Sample Robustness Gate**:
    - A strategy variant with `robustness_score < 0.35` indicates severe curve-fitting or vanishing edge out-of-sample and fails the Backtest Integrity gate.
-3. **Timezone Normalization**: All input OHLCV DataFrames must have tz-naive DatetimeIndex (`df.index.tz_localize(None)`). Never mix tz-aware and tz-naive timestamps.
+3. **Timezone Normalization & Session Isolation**: Normalize input OHLCV DataFrames via [`market/ohlcv_utils.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/ohlcv_utils.py) (`ensure_tz_naive_index`, `normalize_ohlcv_df`) rather than raw `df.index.tz_localize(None)`. Use `isolate_session_bars()` for single-session intraday windows (ORB/VWAP/AMT) and never mix tz-aware and tz-naive timestamps.
 4. **Deterministic Tests**: Always pass synthetic OHLCV data in unit tests — no network calls to Yahoo Finance or brokers.
 5. **Cache Reuse**: Historical OHLCV cached via SQLite `analysis_cache` (15min TTL). Reuse across strategy iterations.
 6. **Realistic Institutional Transaction Costs & Nov 2026 / Apr 2026 STT Mandate**:
@@ -90,6 +90,8 @@ report_path = generate_html_tear_sheet(
 7. **Dynamic Price-Tier Slippage & Timeframe-Adaptive Stops**:
    - Slippage models and minimum stops must dynamically scale using [`engine.dynamic_risk.resolve_price_tier(ltp)`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/dynamic_risk.py) and `clamp_dynamic_risk(...)`.
    - Never use arbitrary fixed 1-point stops (`max(1.0, ...)`) or flat basis-point slippage that fails on high-ticket or micro-cap instruments. Adaptive timeframe multipliers (`INTRADAY` $0.35\times-1.50\times$, `SWING_SHORT` $0.80\times-2.20\times$, `SWING_MID` $1.20\times-3.50\times$, `POSITIONAL` $1.80\times-5.00\times$) are mandatory.
+8. **Canonical Technical Indicator SSOT**:
+   - Use vectorized indicator primitives from [`analysis/technical.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/technical.py) (`atr_array`, `compute_atr_value`, `rsi_array`, `ema_array`, `sma_array`, `macd_arrays`, `bollinger_arrays`, `session_vwap_series`, `compute_squeeze_arrays`) and [`analysis/dmi_filter.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/dmi_filter.py) (`compute_dmi_arrays`, `compute_adx`) rather than local rolling/True-Range loops.
 
 ---
 

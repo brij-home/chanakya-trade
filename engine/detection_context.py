@@ -222,25 +222,11 @@ class DetectionContext:
         return None
 
     def compute_atr(self, period: int = 14) -> Optional[float]:
-        """Computes Average True Range (ATR) across available candles."""
+        """Computes Average True Range (ATR) across available candles via SSOT."""
+        from analysis.technical import compute_atr_value
+
         df = self.candles_5m if self.candles_5m is not None else self.candles_daily
-        if df is None or len(df) < period:
-            return None
-        try:
-            req_cols = {"high", "low", "close"}
-            cols_lower = {str(c).lower(): c for c in df.columns}
-            if not req_cols.issubset(set(cols_lower.keys())):
-                return None
-            h = df[cols_lower["high"]]
-            l = df[cols_lower["low"]]
-            c = df[cols_lower["close"]]
-            prev_c = c.shift(1)
-            tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-            atr_series = tr.rolling(window=period).mean()
-            val = float(atr_series.iloc[-1])
-            return round(val, 2) if not pd.isna(val) and val > 0 else None
-        except Exception:
-            return None
+        return compute_atr_value(df, period=period, smoothing="sma", round_digits=2, default=None)
 
     def get_dynamic_stop_loss(self, direction: str = "BULLISH", multiplier: float = 1.5) -> float:
         """

@@ -99,7 +99,7 @@ console = Console(legacy_windows=False)
 ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-7"
 OPENAI_DEFAULT_MODEL = "gpt-4o"
 GEMINI_DEFAULT_MODEL = (
-    "gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest"
+    "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest"
 )
 OLLAMA_DEFAULT_MODEL = "llama3.3"
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3.5-bolt-e4b"
@@ -2463,12 +2463,12 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
 
         if discovered:
             preferred_order = [
-                "gemini-3-flash-preview",
+                "gemini-3.6-flash",
+                "gemini-3.7-flash",
+                "gemini-3.5-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
-                "gemini-3.5-flash",
-                "gemini-3.6-flash",
             ]
             ranked = [p for p in preferred_order if p in discovered]
             for d in discovered:
@@ -2485,7 +2485,7 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
         logger.debug(f"[GeminiProvider] Dynamic model discovery failed: {e}; using modern defaults")
 
     fallback = [
-        "gemini-3-flash-preview",
+        "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-flash-lite-latest",
@@ -2726,7 +2726,7 @@ class GeminiProvider(LLMProvider):
             candidate_models = list(discovered_live_models)
         if not candidate_models:
             candidate_models = [
-                "gemini-3-flash-preview",
+                "gemini-3.6-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
@@ -2836,62 +2836,80 @@ class GeminiProvider(LLMProvider):
                         )
                     )
                 if is_fallback_candidate:
-                    cooldown_sec = self._parse_retry_after(err_str, default=8.0)
-                    self._mark_key_cooldown(client_idx, cooldown_seconds=cooldown_sec)
-
-                    try:
-                        from engine.telemetry import (
-                            record_event,
-                            EVENT_LLM_COOLDOWN,
-                            EVENT_LLM_FAILOVER,
-                        )
-
-                        record_event(
-                            event_type=EVENT_LLM_COOLDOWN,
-                            component="gemini_provider",
-                            action_taken=f"Marked API key #{client_idx + 1} on {cooldown_sec:.1f}s cooldown",
-                            reason=err_str[:120],
-                            details={
-                                "model": active_model,
-                                "key_index": client_idx,
-                                "cooldown_seconds": cooldown_sec,
-                            },
-                            severity="INFO" if self.is_pool_available() else "WARNING",
-                        )
-                    except Exception as e_suppressed:
-                        logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
-
-                    # 1. Try other keys in the pool first for the current model
+                    is_model_not_found = any(
+                        term in err_str
+                        for term in ("not found", "404", "not supported", "is not valid")
+                    ) and not any(
+                        term in err_str
+                        for term in ("429", "rate limit", "quota", "resource_exhausted")
+                    )
                     key_recovered = False
-                    if len(self._clients) > 1:
-                        for next_idx in range(len(self._clients)):
-                            if next_idx == client_idx:
-                                continue
-                            try:
-                                fb_session = _create_session(self._clients[next_idx], active_model)
-                                response = fb_session.send_message(current_input)
-                                chat_session = fb_session
-                                client_idx = next_idx
-                                key_recovered = True
-                                try:
-                                    from engine.telemetry import record_event, EVENT_LLM_FAILOVER
+                    if not is_model_not_found:
+                        cooldown_sec = self._parse_retry_after(err_str, default=8.0)
+                        self._mark_key_cooldown(client_idx, cooldown_seconds=cooldown_sec)
 
-                                    record_event(
-                                        event_type=EVENT_LLM_FAILOVER,
-                                        component="gemini_provider",
-                                        action_taken=f"Rotated to API key #{next_idx + 1} for {active_model}",
-                                        reason="Active key throttled or rate-limited",
-                                        details={"new_key_index": next_idx, "model": active_model},
-                                        severity="INFO",
+                        try:
+                            from engine.telemetry import (
+                                record_event,
+                                EVENT_LLM_COOLDOWN,
+                                EVENT_LLM_FAILOVER,
+                            )
+
+                            record_event(
+                                event_type=EVENT_LLM_COOLDOWN,
+                                component="gemini_provider",
+                                action_taken=f"Marked API key #{client_idx + 1} on {cooldown_sec:.1f}s cooldown",
+                                reason=err_str[:120],
+                                details={
+                                    "model": active_model,
+                                    "key_index": client_idx,
+                                    "cooldown_seconds": cooldown_sec,
+                                },
+                                severity="INFO" if self.is_pool_available() else "WARNING",
+                            )
+                        except Exception as e_suppressed:
+                            logger.debug(
+                                f"[agent.core] Non-fatal exception suppressed: {e_suppressed}"
+                            )
+
+                        # 1. Try other keys in the pool first for the current model
+                        if len(self._clients) > 1:
+                            for next_idx in range(len(self._clients)):
+                                if next_idx == client_idx:
+                                    continue
+                                try:
+                                    fb_session = _create_session(
+                                        self._clients[next_idx], active_model
                                     )
-                                except Exception as e_suppressed:
-                                    logger.debug(
-                                        f"[agent.core] Non-fatal exception suppressed: {e_suppressed}"
-                                    )
-                                break
-                            except Exception:
-                                self._mark_key_cooldown(next_idx, cooldown_seconds=cooldown_sec)
-                                continue
+                                    response = fb_session.send_message(current_input)
+                                    chat_session = fb_session
+                                    client_idx = next_idx
+                                    key_recovered = True
+                                    try:
+                                        from engine.telemetry import (
+                                            record_event,
+                                            EVENT_LLM_FAILOVER,
+                                        )
+
+                                        record_event(
+                                            event_type=EVENT_LLM_FAILOVER,
+                                            component="gemini_provider",
+                                            action_taken=f"Rotated to API key #{next_idx + 1} for {active_model}",
+                                            reason="Active key throttled or rate-limited",
+                                            details={
+                                                "new_key_index": next_idx,
+                                                "model": active_model,
+                                            },
+                                            severity="INFO",
+                                        )
+                                    except Exception as e_suppressed:
+                                        logger.debug(
+                                            f"[agent.core] Non-fatal exception suppressed: {e_suppressed}"
+                                        )
+                                    break
+                                except Exception:
+                                    self._mark_key_cooldown(next_idx, cooldown_seconds=cooldown_sec)
+                                    continue
 
                     if key_recovered:
                         pass

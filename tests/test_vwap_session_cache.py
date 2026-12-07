@@ -60,3 +60,28 @@ def test_vwap_single_flight_deduplication():
             assert all(r == 52300.0 for r in results)
             # Single-flight deduplication must ensure compute was only executed ONCE!
             assert call_count == 1
+
+
+def test_vwap_cache_mcx_and_preopen_ttl():
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        with patch("market.vwap_session_cache._get_cache_dir", return_value=Path(tmp_dir)):
+            cache = VwapSessionCache(ttl_seconds=60.0)
+
+            # 19:00 IST on Tuesday (US Golden Hours): MCX must stay dynamic (60s), NSE frozen (inf)
+            golden_dt = datetime(2026, 12, 1, 19, 0, 0, tzinfo=ist)
+            with patch("market.vwap_session_cache.datetime") as mock_dt:
+                mock_dt.now.return_value = golden_dt
+                assert cache._get_effective_ttl(6200.0, symbol="CRUDEOIL", exchange="MCX") == 60.0
+                assert cache._get_effective_ttl(2500.0, symbol="RELIANCE", exchange="NSE") == float(
+                    "inf"
+                )
+
+            # 09:14:30 IST pre-open: negative cache TTL must expire at 09:15:00 open (<= 30s)
+            preopen_dt = datetime(2026, 12, 1, 9, 14, 30, tzinfo=ist)
+            with patch("market.vwap_session_cache.datetime") as mock_dt:
+                mock_dt.now.return_value = preopen_dt
+                ttl_neg = cache._get_effective_ttl(0.0, symbol="RELIANCE", exchange="NSE")
+                assert 29.0 <= ttl_neg <= 30.0

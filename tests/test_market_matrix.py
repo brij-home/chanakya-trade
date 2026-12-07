@@ -116,3 +116,65 @@ def test_market_matrix_singleton_and_memory_clear():
     cleared = matrix.clear()
     assert cleared >= 1
     assert matrix.get_ltp("HDFCBANK") is None
+
+
+def test_market_matrix_session_rollover_resets_day_ohlc_atp_and_isolates_crypto():
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    matrix = MarketMatrix(buffer_capacity=100)
+
+    d1_ts = datetime(2026, 12, 1, 14, 0, 0, tzinfo=ist).timestamp()
+    matrix.on_tick(
+        {
+            "symbol": "NSE:NIFTY",
+            "ltp": 25200.0,
+            "high": 25250.0,
+            "low": 25000.0,
+            "open": 25050.0,
+            "atp": 25150.0,
+            "volume": 50000,
+            "timestamp": d1_ts,
+        }
+    )
+
+    # Crypto midnight rollover (2026-12-02 00:05 IST) must NOT wipe NIFTY candles
+    crypto_d2 = datetime(2026, 12, 2, 0, 5, 0, tzinfo=ist).timestamp()
+    matrix.on_tick(
+        {"symbol": "CRYPTO:BTCUSDT", "ltp": 95000.0, "volume": 100, "timestamp": crypto_d2}
+    )
+    assert len(matrix.candle_weaver.get_candles("NIFTY", include_active=True)) == 1
+    assert matrix._current_session_date == "2026-12-01"
+
+    # Day 2 NSE open gaps down; sparse tick with atp=0 and day_low=0 must NOT inherit Day 1 high/ATP or 0.0 low
+    d2_ts = datetime(2026, 12, 2, 9, 15, 0, tzinfo=ist).timestamp()
+    matrix.on_tick(
+        {
+            "symbol": "NSE:NIFTY",
+            "ltp": 24800.0,
+            "high": 24810.0,
+            "low": 0.0,
+            "atp": 0.0,
+            "volume": 1200,
+            "timestamp": d2_ts,
+        }
+    )
+    snap = matrix.get_quant_stats("NIFTY")
+    assert snap["last_price"] == 24800.0
+    with matrix._lock:
+        latest = dict(matrix._latest_ticks["NIFTY"])
+    assert latest["high"] == 24810.0
+    assert latest["low"] == 24800.0
+    assert latest["atp"] == 0.0
+    assert latest["prev_close"] == 25200.0
+
+    # Stale Day 1 tick arriving on Day 2 must NOT overwrite Day 2 LTP or pollute session_vwap
+    matrix.on_tick(
+        {"symbol": "NSE:NIFTY", "ltp": 25200.0, "volume": 999999, "timestamp": d1_ts + 60}
+    )
+    assert matrix.get_ltp("NIFTY") == 24800.0
+
+    # LiveCandleWeaver day-volume delta resets cleanly on Day 2 opening bar
+    candles_d2 = matrix.candle_weaver.get_candles("NIFTY", timeframe="1m", include_active=True)
+    assert len(candles_d2) == 1
+    assert candles_d2[0]["volume"] == 1200

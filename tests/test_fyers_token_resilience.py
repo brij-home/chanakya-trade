@@ -415,3 +415,129 @@ def test_fyers_complete_login_profile_minus_360_triggers_backoff_and_preserves_t
     finally:
         cb.record_auth_success()
         _reset_auth_backoff()
+
+
+def test_handle_auth_failure_deletes_rejected_token_before_reauth_and_prevents_recursion(
+    tmp_path, monkeypatch
+):
+    """
+    RCA Verification: _handle_auth_failure must purge the rejected on-disk TOKEN_FILE
+    and skip stale-token reuse in complete_login(), calling _auto_login_totp() directly
+    instead of reloading the dead token and recursing on get_profile().
+    """
+    from brokers.fyers import _reset_auth_backoff
+    from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+
+    _reset_auth_backoff()
+    cb = get_fyers_circuit_breaker()
+    cb.record_auth_success()
+
+    now_ts = time.time()
+    fake_token = tmp_path / "fyers.json"
+    fake_token.write_text(f'{{"access_token": "revoked_same_day_tok", "timestamp": {now_ts}}}')
+    monkeypatch.setattr("brokers.fyers.TOKEN_FILE", fake_token)
+
+    api = FyersAPI(
+        app_id="TEST-100",
+        secret_key="secret",
+        fy_id="FAK999",
+        totp_secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        pin="1234",
+    )
+    api._access_token = "revoked_same_day_tok"
+    api._token_ts = now_ts
+
+    # 1. Recovery succeeds in one shot without reloading the revoked token from disk
+    mock_sdk = MagicMock()
+    mock_sdk.get_profile.side_effect = [
+        {"s": "error", "code": -16, "message": "Token is Invalid or Expired"},
+        {"s": "ok", "data": {"fy_id": "FAK999", "name": "Test User", "email_id": "t@x.in"}},
+        {"s": "ok", "data": {"fy_id": "FAK999", "name": "Test User", "email_id": "t@x.in"}},
+    ]
+
+    try:
+        with (
+            patch.object(api, "_get_fyers", return_value=mock_sdk),
+            patch.object(api, "_auto_login_totp", return_value="fresh_tok_999") as mock_totp,
+            patch("market.fyers_order_stream.fyers_order_stream.update_token"),
+            patch("market.websocket.ws_manager.update_token"),
+            patch("market.fyers_tbt_manager.fyers_tbt_manager.update_token"),
+            patch("web.api._invalidate_auth_cache"),
+        ):
+            profile = api.get_profile()
+            assert profile.user_id == "FAK999"
+            assert mock_totp.call_count == 1
+            assert api._access_token == "fresh_tok_999"
+
+        # 2. If the freshly minted token is also rejected, recovery must NOT recurse endlessly
+        _reset_auth_backoff()
+        cb.record_auth_success()
+        api._profile = None
+        api._access_token = "revoked_again"
+        api._token_ts = time.time()
+        fake_token.write_text(f'{{"access_token": "revoked_again", "timestamp": {api._token_ts}}}')
+
+        mock_sdk_fail = MagicMock()
+        mock_sdk_fail.get_profile.return_value = {
+            "s": "error",
+            "code": -16,
+            "message": "Token is Invalid or Expired",
+        }
+        with (
+            patch.object(api, "_get_fyers", return_value=mock_sdk_fail),
+            patch.object(api, "_auto_login_totp", return_value="still_bad_tok") as mock_totp_2,
+            patch("market.fyers_order_stream.fyers_order_stream.stop"),
+            patch("market.websocket.ws_manager.stop"),
+            patch("market.fyers_tbt_manager.fyers_tbt_manager.stop"),
+            patch("market.fyers_order_stream.fyers_order_stream.update_token"),
+            patch("market.websocket.ws_manager.update_token"),
+            patch("market.fyers_tbt_manager.fyers_tbt_manager.update_token"),
+            patch("web.api._invalidate_auth_cache"),
+        ):
+            recovered = api._handle_auth_failure(failed_ts=api._token_ts)
+            assert recovered is False
+            assert mock_totp_2.call_count == 1
+            assert mock_sdk_fail.get_profile.call_count == 1
+            assert not fake_token.exists()
+    finally:
+        cb.record_auth_success()
+        _reset_auth_backoff()
+
+
+def test_cloudflare_1015_rate_limit_classified_and_extracts_retry_after():
+    """Cloudflare Error 1015 JSON (status=429, title/detail, retry_after) must never degrade to 'Unknown error'."""
+    from brokers.fyers import (
+        _extract_fyers_error_message,
+        _extract_retry_after_seconds,
+        _is_fyers_rate_limit_error,
+    )
+    from market.fyers_circuit_breaker import CircuitPlane, CircuitState, get_fyers_circuit_breaker
+
+    cf_payload = {
+        "title": "Error 1015: You are being rate limited",
+        "status": 429,
+        "detail": "You are being rate-limited by the website owner's configuration.",
+        "error_code": 1015,
+        "error_name": "rate_limited",
+        "retry_after": 30,
+    }
+    assert _is_fyers_rate_limit_error(cf_payload) is True
+    assert _extract_retry_after_seconds(cf_payload) == 30.0
+    assert "Error 1015" in _extract_fyers_error_message(cf_payload)
+
+    api = FyersAPI(app_id="TEST-100", secret_key="secret")
+    api._access_token = "valid_tok"
+    api._token_ts = time.time()
+    mock_sdk = MagicMock()
+    mock_sdk.get_profile.return_value = cf_payload
+    api._fyers = mock_sdk
+
+    cb = get_fyers_circuit_breaker()
+    cb.record_auth_success()
+    try:
+        with pytest.raises(PermissionError, match="Error 1015"):
+            api.get_profile()
+        assert cb.is_tripped(CircuitPlane.EXECUTION) is True
+        assert cb._planes[CircuitPlane.EXECUTION]["state"] == CircuitState.OPEN
+    finally:
+        cb.record_auth_success()

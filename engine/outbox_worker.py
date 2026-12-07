@@ -325,7 +325,10 @@ class OutboxWorker:
                     raise RuntimeError("Telegram send_push returned False")
                 return True
             except Exception as e_tg:
-                logger.error(f"[OutboxWorker] Telegram delivery error: {e_tg}")
+                if "Pre-dispatch revalidation held" in str(e_tg):
+                    logger.warning(f"[OutboxWorker] Telegram entry held: {e_tg}")
+                else:
+                    logger.error(f"[OutboxWorker] Telegram delivery error: {e_tg}")
                 raise
 
         elif channel == "FREE_TELEGRAM":
@@ -360,7 +363,10 @@ class OutboxWorker:
                     raise RuntimeError(f"FreeIndexRouter dispatch returned False for {aid}")
                 return True
             except Exception as e_free:
-                logger.error(f"[OutboxWorker] FREE_TELEGRAM delivery error: {e_free}")
+                if "Pre-dispatch revalidation held" in str(e_free):
+                    logger.warning(f"[OutboxWorker] FREE_TELEGRAM entry held: {e_free}")
+                else:
+                    logger.error(f"[OutboxWorker] FREE_TELEGRAM delivery error: {e_free}")
                 raise
 
         else:
@@ -389,7 +395,10 @@ class OutboxWorker:
                 self.store.mark_outbox_acknowledged(outbox_id, worker_id=self.worker_id)
                 processed += 1
             except Exception as e:
-                logger.error(f"[OutboxWorker] Delivery error for {outbox_id}: {e}")
+                if "Pre-dispatch revalidation held" in str(e):
+                    logger.warning(f"[OutboxWorker] Held {outbox_id}: {e}")
+                else:
+                    logger.error(f"[OutboxWorker] Delivery error for {outbox_id}: {e}")
                 self.store.mark_outbox_failed(outbox_id, error=str(e), worker_id=self.worker_id)
 
         return processed

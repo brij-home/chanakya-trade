@@ -174,7 +174,7 @@ report = analyze_market_structure("RELIANCE")
 | **Tier 1 Strategic** (180–365D) | Historical quant: Minervini, Weinstein, SMC, RRG, Forensics | Strategic Conviction Score (0–100) |
 | **Tier 2 Tactical** (Live) | Entry zone proximity, RVOL surge (≥1.3×), OI flow, TTM Squeeze | Tactical Score (0–100), Verdict (`🟢 READY` / `🟡 STALK` / `🔴 STAND_DOWN`) |
 
-**Data Efficiency**: Single-source 250D OHLCV fetch, passed in-memory across analyzers (66% network reduction). SQLite cache (15min TTL). Enforced tz-naive DatetimeIndex.
+**Data Efficiency**: Single-source 250D OHLCV fetch, passed in-memory across analyzers (66% network reduction). SQLite cache (15min TTL). Normalize timestamps and isolate intraday sessions via [`market/ohlcv_utils.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/ohlcv_utils.py) (`ensure_tz_naive_index`, `normalize_ohlcv_df`, `isolate_session_bars`).
 
 ---
 
@@ -358,5 +358,19 @@ python -m pytest tests/test_interception_engine.py tests/test_turtle_soup.py tes
 3. **Honest Empty State & Provenance**:
    - When a quant screen returns zero candidates, emit an honest empty list with status `COMPLETE_ZERO_MATCHES` or `UNAVAILABLE`.
    - Never substitute pre-baked static tickers or synthetic prices to populate UI cards.
+
+---
+
+## 20. Shared Vectorized Indicators & Session Isolation SSOT
+
+Always import canonical vectorized NumPy/SciPy primitives rather than cloning ATR, Wilder smoothing, RSI, ADX, Squeeze, or Session VWAP locally:
+
+- **Indicators ([`analysis/technical.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/technical.py))**:
+  - Volatility / Range: `extract_hlc_arrays`, `true_range_array`, `wilder_ewm_array`, `atr_array`, `compute_atr_value`
+  - Momentum / Trend / Volatility Regime: `rsi_array`, `compute_rsi_value` (Wilder EWM `alpha = 1/period`), `compute_choppiness_value`, `compute_squeeze_arrays`, `ema_array`, `sma_array`, `macd_arrays`, `bollinger_arrays`
+  - Intraday VWAP: `session_vwap_series`, `compute_latest_session_vwap`
+- **Directional Index ([`analysis/dmi_filter.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/dmi_filter.py))**: `compute_dmi_arrays`, `compute_wilder_sum_adx`, `compute_dmi_series`, `compute_adx`
+- **OHLCV & Session Boundaries ([`market/ohlcv_utils.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/ohlcv_utils.py))**: `ensure_tz_naive_index`, `normalize_ohlcv_df`, `isolate_session_bars` (required before VWAP/ORB/AMT/opening-bar metrics; never fall back to `df.iloc[:N]` on multi-session `DatetimeIndex`)
+- **Bounded Caches ([`market/single_flight_cache.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/single_flight_cache.py))**: `BoundedTTLCache`, `SingleFlightCache` (prefer over new bespoke `OrderedDict` + `Lock` TTL wrappers)
 
 

@@ -110,10 +110,15 @@ class FyersOrderStreamManager:
             t.start()
             t.join(timeout=timeout)
 
-        if self._thread and self._thread.is_alive():
+        cur_t = threading.current_thread()
+        if self._thread and self._thread is not cur_t and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self._thread = None
-        if self._reconnect_thread and self._reconnect_thread.is_alive():
+        if (
+            self._reconnect_thread
+            and self._reconnect_thread is not cur_t
+            and self._reconnect_thread.is_alive()
+        ):
             self._reconnect_thread.join(timeout=timeout)
         self._reconnect_thread = None
         try:

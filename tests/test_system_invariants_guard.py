@@ -281,6 +281,39 @@ def test_governance_docs_stay_aligned_with_safety_contracts() -> None:
     assert "market/feed_watchdog.py" in broker_md
     assert "FyersAPI.get_smart_orders()" in broker_md
 
+    # Ensure governance docs and rules point to indicator/OHLCV/cache SSOTs without stale cache recipes
+    quant_rule_md = (
+        REPO_ROOT / ".agents" / "rules" / "quantitative-metrics-and-data-invariants.md"
+    ).read_text(encoding="utf-8")
+    for doc_name, content in (
+        ("AGENTS.md", agents_md),
+        ("institutional-standards.md", inst_md),
+    ):
+        for required in (
+            "analysis/technical.py" if doc_name == "AGENTS.md" else "analysis.technical",
+            "analysis.dmi_filter" if doc_name != "AGENTS.md" else "analysis/dmi_filter.py",
+            "ohlcv_utils",
+            "isolate_session_bars",
+            "BoundedTTLCache",
+        ):
+            assert required in content, f"{doc_name} missing SSOT reference: {required}"
+    assert "or a capped `collections.OrderedDict` for any cache" not in inst_md
+    assert "analysis/technical.py" in quant_rule_md
+    assert "isolate_session_bars" in quant_rule_md
+
+    for skill_rel in (
+        ".agents/skills/alert-system/SKILL.md",
+        ".agents/skills/quantitative-analysis/SKILL.md",
+        ".agents/skills/backtesting/SKILL.md",
+    ):
+        skill_md = (REPO_ROOT / skill_rel).read_text(encoding="utf-8")
+        assert "analysis/technical.py" in skill_md or "analysis.technical" in skill_md, (
+            f"{skill_rel} must reference canonical indicator SSOT analysis.technical"
+        )
+        assert "ohlcv_utils" in skill_md, (
+            f"{skill_rel} must reference canonical OHLCV/session helper market.ohlcv_utils"
+        )
+
 
 def test_tests_never_use_naive_datetime_now_with_ist_label() -> None:
     """Prevent Linux UTC runners from producing 5.5h-stale 'IST' timestamps in tests."""
@@ -648,3 +681,183 @@ def test_persistence_layer_standardization_invariants() -> None:
     ls_src = (REPO_ROOT / "engine" / "storage" / "learning_store.py").read_text(encoding="utf-8")
     assert "apply_sqlite_migrations" in ls_src
     assert "SQLiteConnectionPool" in ls_src
+
+
+def test_indicator_ohlcv_cache_and_session_isolation_ssot_invariants() -> None:
+    """Prevent indicator/cache/tz clones, True-Range Python loops, and multi-session bleed."""
+    import re
+
+    # 1. Core SSOT surface availability
+    tech_src = (REPO_ROOT / "analysis" / "technical.py").read_text(encoding="utf-8")
+    for fn_name in (
+        "def true_range_array",
+        "def atr_array",
+        "def compute_atr_value",
+        "def rsi_array",
+        "def compute_rsi_value",
+        "def compute_squeeze_arrays",
+        "def compute_choppiness_value",
+        "def session_vwap_series",
+        "def compute_latest_session_vwap",
+    ):
+        assert fn_name in tech_src, f"analysis/technical.py missing SSOT {fn_name}"
+
+    ohlcv_src = (REPO_ROOT / "market" / "ohlcv_utils.py").read_text(encoding="utf-8")
+    for fn_name in (
+        "def ensure_tz_naive_index",
+        "def isolate_session_bars",
+        "def normalize_ohlcv_df",
+    ):
+        assert fn_name in ohlcv_src, f"market/ohlcv_utils.py missing SSOT {fn_name}"
+
+    # 2. Only audited thin backward-compat wrappers may define local ATR/ADX names,
+    # and every wrapper must delegate to analysis.technical / analysis.dmi_filter / SSOT.
+    banned_indicator_fn_re = re.compile(
+        r"^(_?(calc|compute)_atr|_?(calc|compute)_rsi|_?(calc|compute)_adx"
+        r"|compute_adx|_?wilder_smooth|_?(calc|compute)_choppiness"
+        r"|_?(calc|compute)_squeeze|compute_session_vwap)$"
+    )
+    allowed_wrapper_fns: dict[tuple[str, str], tuple[str, ...]] = {
+        ("engine/asymmetric_radar.py", "_compute_atr"): ("analysis.technical",),
+        ("engine/detection_context.py", "compute_atr"): ("analysis.technical",),
+        ("engine/detectors/breakout_retest.py", "_compute_atr"): ("analysis.technical",),
+        ("engine/detectors/liquidity_sweep.py", "_calc_atr"): ("analysis.technical",),
+        ("engine/detectors/smc_orderblock_retest.py", "_compute_atr"): ("analysis.technical",),
+        ("engine/detectors/squeeze_breakout.py", "compute_adx"): ("analysis.dmi_filter",),
+        ("engine/detectors/turtle_soup.py", "_calc_atr"): ("analysis.technical",),
+        ("engine/index_adaptive_regime.py", "compute_adx"): ("analysis.dmi_filter",),
+        ("engine/strategy_condition_monitor.py", "compute_adx"): ("analysis.dmi_filter",),
+        ("analysis/feature_pipeline.py", "_compute_adx"): ("analysis.dmi_filter",),
+    }
+
+    # 3. Raw tz_localize(None) and OrderedDict growth must stay bounded to legacy allowlists.
+    allowed_tz_localize_files: set[str] = {
+        "brokers/mstock.py",
+        "engine/backtest.py",
+        "engine/backtest_regime.py",
+        "engine/backtest_vectorized.py",
+        "engine/cas_dispersion.py",
+        "engine/detector_tournament.py",
+        "engine/detectors/index_positional.py",
+        "engine/eod_store.py",
+        "engine/historical_warehouse.py",
+        "engine/index_flow_proxy.py",
+        "engine/iv_history_backfill.py",
+        "engine/market_matrix.py",
+        "engine/options_backtest.py",
+        "engine/options_replay.py",
+        "engine/quantstats_report.py",
+        "engine/smt_benchmark.py",
+        "engine/tick_warehouse.py",
+        "market/history.py",
+        "market/ohlcv_utils.py",
+    }
+    allowed_ordered_dict_files: set[str] = {
+        "analysis/fundamental.py",
+        "engine/conviction_score.py",
+        "engine/detectors/intraday_spark.py",
+        "engine/equity_adaptive_regime.py",
+        "engine/index_velocity.py",
+        "engine/market_internals.py",
+        "engine/market_regime_gate.py",
+        "engine/trade_plan.py",
+        "market/fyers_tbt_manager.py",
+        "market/history.py",
+        "market/quotes.py",
+        "market/single_flight_cache.py",
+        "market/universe_depth_radar.py",
+        "market/ws_subscription_manager.py",
+        "web/skills.py",
+    }
+
+    wrapper_violations: list[str] = []
+    tr_loop_violations: list[str] = []
+    tz_violations: list[str] = []
+    od_violations: list[str] = []
+
+    for path in _iter_py_files(STORAGE_SCAN_DIRS):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        src = path.read_text(encoding="utf-8")
+
+        if "tz_localize(None)" in src and rel not in allowed_tz_localize_files:
+            tz_violations.append(rel)
+        if "OrderedDict" in src and rel not in allowed_ordered_dict_files:
+            od_violations.append(rel)
+
+        if rel in ("analysis/technical.py", "analysis/dmi_filter.py"):
+            continue
+
+        tree = ast.parse(src, filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and banned_indicator_fn_re.match(node.name):
+                key = (rel, node.name)
+                if key not in allowed_wrapper_fns:
+                    wrapper_violations.append(f"{rel}:{node.lineno} def {node.name}")
+                else:
+                    body_src = ast.get_source_segment(src, node) or ""
+                    expected_ssots = allowed_wrapper_fns[key]
+                    if len(body_src.splitlines()) > 25 or not any(
+                        s in body_src or s in src for s in expected_ssots
+                    ):
+                        wrapper_violations.append(
+                            f"{rel}:{node.lineno} wrapper {node.name} must delegate concisely to {expected_ssots}"
+                        )
+            elif isinstance(node, ast.For) and rel.startswith(("engine/", "market/", "analysis/")):
+                seg = ast.get_source_segment(src, node) or ""
+                if (
+                    ("trs." in seg or "tr_list." in seg or "true_range" in seg.lower())
+                    and "max(" in seg
+                    and "abs(" in seg
+                ):
+                    tr_loop_violations.append(f"{rel}:{node.lineno}")
+
+    assert not wrapper_violations, (
+        "Duplicate local indicator helpers forbidden; use analysis.technical / analysis.dmi_filter: "
+        f"{wrapper_violations}"
+    )
+    assert not tr_loop_violations, (
+        "Python True-Range loops forbidden; use vectorized analysis.technical.true_range_array: "
+        f"{tr_loop_violations}"
+    )
+    assert not tz_violations, (
+        "New raw `tz_localize(None)` forbidden; use market.ohlcv_utils.ensure_tz_naive_index: "
+        f"{tz_violations}"
+    )
+    assert not od_violations, (
+        "New `OrderedDict` cache boilerplate forbidden; use market.single_flight_cache.BoundedTTLCache: "
+        f"{od_violations}"
+    )
+
+    # 4. Consolidated callers & multi-session bleed protections must remain intact
+    for rel, required_marker in (
+        ("analysis/multibagger.py", "compute_atr_value"),
+        ("engine/strategy_condition_monitor.py", "compute_adx"),
+        ("engine/detectors/squeeze_breakout.py", "compute_squeeze_arrays"),
+        ("engine/detectors/index_call_setup.py", "atr_array"),
+        ("engine/detectors/index_put_setup.py", "atr_array"),
+        ("engine/detectors/gamma_unpin_squeezer.py", "compute_atr_value"),
+        ("engine/detectors/pattern_coiling.py", "compute_atr_value"),
+        ("engine/detectors/commodity.py", "compute_rsi_value"),
+        ("engine/detectors/crypto.py", "compute_rsi_value"),
+        ("engine/options_replay.py", "atr_array"),
+        ("engine/backtest.py", "normalize_ohlcv_df"),
+        ("engine/backtest_vectorized.py", "rsi_array"),
+        ("engine/signal_ensemble.py", "compute_dmi_arrays"),
+        ("market/quotes.py", "compute_latest_session_vwap"),
+        ("engine/feature_bus.py", "BoundedTTLCache"),
+        ("engine/detectors/orb.py", "isolate_session_bars"),
+        ("engine/detectors/opening_drive.py", "isolate_session_bars"),
+        ("engine/detectors/afternoon_thrust.py", "isolate_session_bars"),
+        ("engine/detectors/index_directional_core.py", "isolate_session_bars"),
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert required_marker in src, f"{rel} regressed from SSOT helper {required_marker}"
+
+    orb_src = (REPO_ROOT / "engine" / "detectors" / "orb.py").read_text(encoding="utf-8")
+    assert "fallback_to_input=False" in orb_src
+
+    vwap_cache_src = (REPO_ROOT / "market" / "vwap_session_cache.py").read_text(encoding="utf-8")
+    assert "rule_schedule" in vwap_cache_src and "MCX" in vwap_cache_src
+
+    mm_src = (REPO_ROOT / "engine" / "market_matrix.py").read_text(encoding="utf-8")
+    assert "rollover" in mm_src.lower() and "CRYPTO" in mm_src

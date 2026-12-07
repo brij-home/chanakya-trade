@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections import defaultdict, deque
 from typing import Any, AsyncGenerator, Optional
 
@@ -42,33 +43,47 @@ class SSEEventBus:
     REPLAY_BUFFER_SIZE = 500
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._channels: dict[str, list[asyncio.Queue]] = defaultdict(list)
         self._seq: int = 0
         self._replay: dict[str, deque[tuple[int, dict]]] = defaultdict(
             lambda: deque(maxlen=self.REPLAY_BUFFER_SIZE)
         )
 
-    def _dispatch_to_queues(self, channel: str, data: dict) -> int:
-        """Assign monotonic seq ID, append to replay buffer, and push to active queues."""
-        self._seq += 1
-        seq = self._seq
-        envelope = {"_sse_seq": seq, "payload": data}
-        self._replay[channel].append((seq, data))
-        queues = list(self._channels.get(channel, []))
-        count = 0
-        for q in queues:
+    @staticmethod
+    def _push_to_queue(q: asyncio.Queue, envelope: dict[str, Any]) -> bool:
+        try:
+            q.put_nowait(envelope)
+            return True
+        except asyncio.QueueFull:
             try:
+                q.get_nowait()
                 q.put_nowait(envelope)
-                count += 1
-            except asyncio.QueueFull:
-                try:
-                    q.get_nowait()
-                    q.put_nowait(envelope)
-                    count += 1
-                except Exception as e_suppressed:
-                    logger.debug(f"[web.sse] Non-fatal exception suppressed: {e_suppressed}")
+                return True
             except Exception as e_suppressed:
                 logger.debug(f"[web.sse] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_suppressed:
+            logger.debug(f"[web.sse] Non-fatal exception suppressed: {e_suppressed}")
+        return False
+
+    def _record_and_snapshot(
+        self, channel: str, data: dict
+    ) -> tuple[int, dict[str, Any], list[asyncio.Queue]]:
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            envelope = {"_sse_seq": seq, "payload": data}
+            self._replay[channel].append((seq, data))
+            queues = list(self._channels.get(channel, []))
+        return seq, envelope, queues
+
+    def _dispatch_to_queues(self, channel: str, data: dict) -> int:
+        """Assign monotonic seq ID, append to replay buffer, and push to active queues on loop thread."""
+        seq, envelope, queues = self._record_and_snapshot(channel, data)
+        count = 0
+        for q in queues:
+            if self._push_to_queue(q, envelope):
+                count += 1
         if count > 0 or queues:
             logger.debug(
                 f"[SSEEventBus] Dispatched {channel}#{seq} event to {count}/{len(queues)} queues"
@@ -83,29 +98,42 @@ class SSEEventBus:
         self, channel: str, last_event_id: Optional[int] = None
     ) -> AsyncGenerator[str, None]:
         """Yield SSE-formatted strings with monotonic id: 'id: <seq>\\ndata: {...}\\n\\n'"""
-        total_subs = sum(len(qs) for qs in self._channels.values())
-        if (
-            len(self._channels[channel]) >= self.MAX_SUBSCRIBERS_PER_CHANNEL
-            or total_subs >= self.MAX_TOTAL_SUBSCRIBERS
-        ):
+        with self._lock:
+            total_subs = sum(len(qs) for qs in self._channels.values())
+            channel_count = len(self._channels[channel])
+            if (
+                channel_count >= self.MAX_SUBSCRIBERS_PER_CHANNEL
+                or total_subs >= self.MAX_TOTAL_SUBSCRIBERS
+            ):
+                rejected = True
+                replay_snapshot: list[tuple[int, dict]] = []
+                q: Optional[asyncio.Queue] = None
+            else:
+                rejected = False
+                q = asyncio.Queue(maxsize=self.MAX_QUEUE_SIZE)
+                self._channels[channel].append(q)
+                replay_snapshot = (
+                    list(self._replay.get(channel, ())) if last_event_id is not None else []
+                )
+                channel_count_after = len(self._channels[channel])
+
+        if rejected or q is None:
             logger.warning(
                 f"[SSEEventBus] Subscriber rejected: channel '{channel}' cap reached "
-                f"(channel={len(self._channels[channel])}/{self.MAX_SUBSCRIBERS_PER_CHANNEL}, "
+                f"(channel={channel_count}/{self.MAX_SUBSCRIBERS_PER_CHANNEL}, "
                 f"total={total_subs}/{self.MAX_TOTAL_SUBSCRIBERS})"
             )
             yield f"event: error\ndata: {json.dumps({'error': 'Channel subscriber capacity reached'})}\n\n"
             return
 
-        q: asyncio.Queue = asyncio.Queue(maxsize=self.MAX_QUEUE_SIZE)
-        self._channels[channel].append(q)
         logger.info(
-            f"[SSEEventBus] Subscriber connected to '{channel}' (total={len(self._channels[channel])})"
+            f"[SSEEventBus] Subscriber connected to '{channel}' (total={channel_count_after})"
         )
 
         try:
             # Replay missed sequence-indexed events on reconnect when Last-Event-ID is provided
             if last_event_id is not None:
-                for seq, missed_data in list(self._replay.get(channel, ())):
+                for seq, missed_data in replay_snapshot:
                     if seq > last_event_id:
                         yield f"id: {seq}\ndata: {json.dumps(missed_data, default=str)}\n\n"
 
@@ -119,13 +147,14 @@ class SSEEventBus:
                 except asyncio.TimeoutError:
                     yield ": heartbeat\n\n"
         finally:
-            try:
-                self._channels[channel].remove(q)
-                logger.info(
-                    f"[SSEEventBus] Subscriber disconnected from '{channel}' (remaining={len(self._channels[channel])})"
-                )
-            except ValueError as e_suppressed:
-                logger.debug(f"[web.sse] Non-fatal exception suppressed: {e_suppressed}")
+            with self._lock:
+                try:
+                    self._channels[channel].remove(q)
+                    rem = len(self._channels[channel])
+                except ValueError as e_suppressed:
+                    rem = len(self._channels[channel])
+                    logger.debug(f"[web.sse] Non-fatal exception suppressed: {e_suppressed}")
+            logger.info(f"[SSEEventBus] Subscriber disconnected from '{channel}' (remaining={rem})")
 
     def publish_sync(self, channel: str, data: dict) -> None:
         """Thread-safe publish from sync code (e.g. background polling threads)."""
@@ -140,8 +169,20 @@ class SSEEventBus:
         try:
             loop = asyncio.get_running_loop()
             loop.call_soon_threadsafe(self._dispatch_to_queues, channel, data)
-        except RuntimeError:
-            self._dispatch_to_queues(channel, data)
+            return
+        except RuntimeError as e_no_loop:
+            logger.debug(f"[web.sse] No active running event loop in publish_sync: {e_no_loop}")
+
+        # Fallback outside any active main loop: record replay deterministically under lock,
+        # and only wake queues whose own bound loop is alive (never mutate asyncio.Queue from foreign threads).
+        _, envelope, queues = self._record_and_snapshot(channel, data)
+        for q in queues:
+            q_loop = getattr(q, "_loop", None)
+            if q_loop is not None and q_loop.is_running():
+                try:
+                    q_loop.call_soon_threadsafe(self._push_to_queue, q, envelope)
+                except Exception as e_suppressed:
+                    logger.debug(f"[web.sse] Loop queue wakeup skipped: {e_suppressed}")
 
     def publish_domain_event(self, event: Any) -> None:
         """

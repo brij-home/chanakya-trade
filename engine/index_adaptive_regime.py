@@ -32,17 +32,16 @@ Implements the Three Pillars of Institutional Trading Excellence:
 from __future__ import annotations
 
 import logging
-import math
 import os
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime, time as dtime
 from typing import Any, Optional
 
-import numpy as np
 import pandas as pd
+
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.index_adaptive_regime")
 from config.constants import IST_ZONE as IST
@@ -160,10 +159,13 @@ class AdaptiveIndexDecision:
 
 # ── Thread-safe TTL Cache for Regime Decisions ────────────────────────────────
 
-_REGIME_CACHE_LOCK = threading.Lock()
 _MAX_INDEX_REGIME_CACHE = 64
-_REGIME_CACHE: OrderedDict[str, tuple[float, AdaptiveIndexDecision]] = OrderedDict()
 _REGIME_CACHE_TTL = 15.0  # 15s refresh interval
+_REGIME_CACHE: BoundedTTLCache[str, AdaptiveIndexDecision] = BoundedTTLCache(
+    ttl_seconds=_REGIME_CACHE_TTL,
+    max_size=_MAX_INDEX_REGIME_CACHE,
+    name="index_adaptive_regime",
+)
 
 
 # ── Mathematical Indicators: Choppiness Index & ADX ──────────────────────────
@@ -171,61 +173,16 @@ _REGIME_CACHE_TTL = 15.0  # 15s refresh interval
 
 def compute_choppiness_index(df: pd.DataFrame, period: int = 14) -> Optional[float]:
     """
-    Computes standard Choppiness Index (CHOP) developed by E.W. Dreiss.
-
-    Formula:
-        CHOP = 100 * log10(Sum(TR, period) / (MaxHigh(period) - MinLow(period))) / log10(period)
-
-    Interpretation:
-        - CHOP >= 61.8 (Fibonacci upper boundary): Consolidation / Severe sideways chop.
-          Directional breakouts have >75% failure rate.
-        - CHOP <= 38.2 (Fibonacci lower boundary): Strong directional trend / Expansion.
-        - 38.2 < CHOP < 61.8: Transition / Neutral consolidation.
+    Computes standard Choppiness Index (CHOP) developed by E.W. Dreiss via SSOT.
     """
-    if df is None or len(df) < period:
-        return None
-    try:
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
+    from analysis.technical import compute_choppiness_value
 
-        highs = df[col_h].astype(float).values
-        lows = df[col_l].astype(float).values
-        closes = df[col_c].astype(float).values
-
-        n = len(df)
-        tr = [float(highs[0] - lows[0])]
-        for i in range(1, n):
-            tr.append(
-                max(
-                    float(highs[i] - lows[i]),
-                    abs(float(highs[i] - closes[i - 1])),
-                    abs(float(lows[i] - closes[i - 1])),
-                )
-            )
-
-        tr_sum = sum(tr[-period:])
-        max_high = max(highs[-period:])
-        min_low = min(lows[-period:])
-        hl_range = max_high - min_low
-
-        if hl_range <= 0.0:
-            return 100.0  # Stagnant flat bars = infinite chop
-
-        ratio = tr_sum / hl_range
-        if ratio <= 0.0:
-            return 0.0
-
-        chop = 100.0 * (math.log10(ratio) / math.log10(period))
-        return round(max(0.0, min(100.0, chop)), 2)
-    except Exception as exc:
-        logger.debug("[AdaptiveRegime] Choppiness calculation failed: %s", exc)
-        return None
+    return compute_choppiness_value(df, period=period, min_bars=period)
 
 
 def compute_adx(df: pd.DataFrame, period: int = 14) -> Optional[float]:
     """
-    Computes standard 14-period Wilder's Average Directional Index (ADX).
+    Computes standard 14-period Wilder's Average Directional Index (ADX) via SSOT.
 
     Interpretation:
         - ADX < 20.0: Non-trending, weak directional momentum, rangebound drift.
@@ -233,47 +190,16 @@ def compute_adx(df: pd.DataFrame, period: int = 14) -> Optional[float]:
         - ADX >= 25.0: Healthy directional trend.
         - ADX >= 40.0: Strong or parabolic impulse trend.
     """
-    if df is None or len(df) < period + 2:
-        return None
-    try:
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
+    from analysis.dmi_filter import compute_adx as _ssot_compute_adx
 
-        h = df[col_h].astype(float)
-        l = df[col_l].astype(float)
-        c = df[col_c].astype(float)
-
-        up_move = h - h.shift(1)
-        down_move = l.shift(1) - l
-
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-        prev_c = c.shift(1)
-        tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-
-        # Exponential moving average / Wilder smoothing
-        atr = tr.ewm(alpha=1.0 / period, min_periods=period).mean()
-        atr_clean = atr.replace(0, np.nan)
-        plus_di = 100.0 * (
-            pd.Series(plus_dm, index=df.index).ewm(alpha=1.0 / period, min_periods=period).mean()
-            / atr_clean
-        )
-        minus_di = 100.0 * (
-            pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, min_periods=period).mean()
-            / atr_clean
-        )
-
-        di_sum = (plus_di + minus_di + 1e-9).replace(0, np.nan)
-        dx = (abs(plus_di - minus_di) / di_sum) * 100.0
-        adx = dx.ewm(alpha=1.0 / period, min_periods=period).mean()
-
-        val = float(adx.iloc[-1])
-        return round(val, 2) if not np.isnan(val) and val >= 0 else None
-    except Exception as exc:
-        logger.debug("[AdaptiveRegime] ADX calculation failed: %s", exc)
-        return None
+    return _ssot_compute_adx(
+        df,
+        period=period,
+        min_bars=period + 2,
+        adjust=True,
+        min_periods=period,
+        fill_na=True,
+    )
 
 
 # ── Market Phase & Time of Day Analysis ──────────────────────────────────────
@@ -809,10 +735,9 @@ def evaluate_index_adaptive_regime(
     )
 
     if not force_refresh and not is_testing:
-        with _REGIME_CACHE_LOCK:
-            cached = _REGIME_CACHE.get(clean_sym)
-            if cached and (now_ts - cached[0]) < _REGIME_CACHE_TTL:
-                return cached[1]
+        cached = _REGIME_CACHE.get(clean_sym)
+        if cached is not None:
+            return cached
 
     eagle = evaluate_eagle_regime(
         symbol=clean_sym,
@@ -839,10 +764,6 @@ def evaluate_index_adaptive_regime(
         evaluated_at=now_iso,
     )
 
-    with _REGIME_CACHE_LOCK:
-        _REGIME_CACHE[clean_sym] = (now_ts, decision)
-        _REGIME_CACHE.move_to_end(clean_sym)
-        while len(_REGIME_CACHE) > _MAX_INDEX_REGIME_CACHE:
-            _REGIME_CACHE.popitem(last=False)
+    _REGIME_CACHE.set(clean_sym, decision, timestamp=now_ts)
 
     return decision

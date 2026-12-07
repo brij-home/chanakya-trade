@@ -38,6 +38,19 @@ from engine.backtest import BacktestResult
 
 def _normalize_lake_df(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize DuckDBMarketLake query_bars output to tz-naive DatetimeIndex OHLCV frame."""
+    from market.ohlcv_utils import normalize_ohlcv_df
+
+    norm = normalize_ohlcv_df(
+        df,
+        min_bars=0,
+        require_open=False,
+        sort_index=True,
+        dedup_index=True,
+        preserve_extra_cols=True,
+    )
+    if norm is not None:
+        return norm
+    # Preserve fallback behavior for partial frames (e.g. close-only test mocks)
     work = df.copy()
     work.columns = [str(c).lower() for c in work.columns]
     if "ts" in work.columns:
@@ -51,7 +64,6 @@ def _normalize_lake_df(df: pd.DataFrame) -> pd.DataFrame:
     if getattr(work.index, "tz", None) is not None:
         work.index = work.index.tz_localize(None)
     work = work[~work.index.duplicated(keep="last")].sort_index()
-    # Keep official_close and expiry_settlement_price strictly separate when present.
     return work
 
 
@@ -158,13 +170,10 @@ def _signals_rsi(
     close: pd.Series, period: int = 14, oversold: int = 30, overbought: int = 70
 ) -> pd.Series:
     """RSI strategy: buy on oversold→above cross, sell on overbought→below cross."""
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = (-delta).clip(lower=0)
-    avg_gain = gain.ewm(com=period - 1, min_periods=period).mean()
-    avg_loss = loss.ewm(com=period - 1, min_periods=period).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    rsi = 100 - (100 / (1 + rs))
+    from analysis.technical import rsi_array
+
+    rsi_vals = rsi_array(np.asarray(close.to_numpy(), dtype=np.float64), period=period)
+    rsi = pd.Series(rsi_vals, index=close.index)
 
     # Signal: +1 = buy, -1 = sell, 0 = hold
     signal = pd.Series(0, index=close.index)
@@ -177,11 +186,9 @@ def _signals_macd(
     close: pd.Series, fast: int = 12, slow: int = 26, signal_period: int = 9
 ) -> pd.Series:
     """MACD crossover: buy when MACD crosses above signal, sell on reverse."""
-    ema_fast = close.ewm(span=fast, min_periods=fast).mean()
-    ema_slow = close.ewm(span=slow, min_periods=slow).mean()
-    macd = ema_fast - ema_slow
-    sig = macd.ewm(span=signal_period, min_periods=signal_period).mean()
-    hist = macd - sig
+    from analysis.technical import macd
+
+    _, _, hist = macd(close, fast=fast, slow=slow, signal_span=signal_period)
 
     # Cross detection
     signal = pd.Series(0, index=close.index)
@@ -192,10 +199,9 @@ def _signals_macd(
 
 def _signals_bollinger(close: pd.Series, period: int = 20, std_dev: float = 2.0) -> pd.Series:
     """Bollinger Bands: buy when price crosses above lower band, sell on upper."""
-    sma = close.rolling(period).mean()
-    std = close.rolling(period).std()
-    lower = sma - std_dev * std
-    upper = sma + std_dev * std
+    from analysis.technical import bollinger_bands
+
+    upper, _, lower = bollinger_bands(close, period=period, std_k=std_dev)
 
     signal = pd.Series(0, index=close.index)
     signal[(close < lower) & (close.shift(1) >= lower.shift(1))] = 1
@@ -205,8 +211,10 @@ def _signals_bollinger(close: pd.Series, period: int = 20, std_dev: float = 2.0)
 
 def _signals_ma_cross(close: pd.Series, fast: int = 20, slow: int = 50) -> pd.Series:
     """Moving average crossover: buy on fast>slow cross, sell on reverse."""
-    ma_fast = close.rolling(fast).mean()
-    ma_slow = close.rolling(slow).mean()
+    from analysis.technical import sma
+
+    ma_fast = sma(close, fast)
+    ma_slow = sma(close, slow)
 
     signal = pd.Series(0, index=close.index)
     signal[(ma_fast > ma_slow) & (ma_fast.shift(1) <= ma_slow.shift(1))] = 1

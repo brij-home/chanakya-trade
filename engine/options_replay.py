@@ -356,15 +356,11 @@ def evaluate_triple_barrier_outcomes(
     if risk_series is not None:
         risk_arr = risk_series.to_numpy(dtype=np.float64)
     else:
-        tr = np.maximum(
-            high_arr - low_arr,
-            np.maximum(
-                np.abs(high_arr - np.roll(close_arr, 1)),
-                np.abs(low_arr - np.roll(close_arr, 1)),
-            ),
+        from analysis.technical import atr_array
+
+        risk_arr = atr_array(
+            high_arr, low_arr, close_arr, period=14, smoothing="sma", min_periods=1
         )
-        tr[0] = high_arr[0] - low_arr[0]
-        risk_arr = pd.Series(tr).rolling(14, min_periods=1).mean().to_numpy(dtype=np.float64)
 
     outcomes: list[dict[str, Any]] = []
     last_exit_bar = -1
@@ -1013,15 +1009,9 @@ def evaluate_option_greek_barrier_outcomes(
     low_arr = spot_bars[cols["low"]].to_numpy(dtype=np.float64)
     n_bars = len(close_arr)
 
-    tr = np.maximum(
-        high_arr - low_arr,
-        np.maximum(
-            np.abs(high_arr - np.roll(close_arr, 1)),
-            np.abs(low_arr - np.roll(close_arr, 1)),
-        ),
-    )
-    tr[0] = high_arr[0] - low_arr[0]
-    atr_arr = pd.Series(tr).rolling(14, min_periods=1).mean().to_numpy(dtype=np.float64)
+    from analysis.technical import atr_array
+
+    atr_arr = atr_array(high_arr, low_arr, close_arr, period=14, smoothing="sma", min_periods=1)
     risk_arr = np.maximum(atr_arr * 2.2, close_arr * 0.0018)
 
     is_short = str(direction).upper() in ("BEARISH", "SHORT", "SELL")

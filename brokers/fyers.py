@@ -82,6 +82,7 @@ _SCREENER_MIN_INTERVAL_SEC: float = max(
     0.0, float(os.getenv("FYERS_SCREENER_MIN_INTERVAL_SEC", "0.28"))
 )
 _FYERS_SDK_TLS = threading.local()
+_FYERS_AUTH_RECOVERY_TLS = threading.local()
 
 
 def _pace_screener_call(
@@ -668,27 +669,32 @@ def to_fyers_symbol(instrument: str) -> str:
     ):
         return f"{exch_upper}:{sym_upper}"
 
-    # MCX Commodities
-    if exch_upper == "MCX" or sym_upper in (
+    # MCX Commodities (strip accidental -EQ suffix if mis-prefixed by a caller)
+    sym_base = sym_upper[:-3] if sym_upper.endswith("-EQ") else sym_upper
+    if exch_upper == "MCX" or sym_base in (
         "GOLD",
         "GOLDM",
         "SILVER",
         "SILVERM",
+        "SILVERMIC",
         "CRUDEOIL",
         "CRUDEOILM",
         "NATURALGAS",
+        "NATGASMINI",
         "COPPER",
         "ZINC",
         "ALUMINIUM",
+        "LEAD",
+        "NICKEL",
     ):
         if any(sym_upper.endswith(suffix) for suffix in ("FUT", "CE", "PE")) and any(
             c.isdigit() for c in sym_upper
         ):
             return f"MCX:{sym_upper}"
-        return _resolve_commodity_contract(sym_upper)
+        return _resolve_commodity_contract(sym_base)
 
     # Currency CDS / Forex
-    if exch_upper in ("CDS", "FX", "FOREX") or sym_upper in (
+    if exch_upper in ("CDS", "FX", "FOREX") or sym_base in (
         "USDINR",
         "EURINR",
         "GBPINR",
@@ -698,7 +704,7 @@ def to_fyers_symbol(instrument: str) -> str:
             c.isdigit() for c in sym_upper
         ):
             return f"NSE:{sym_upper}"
-        return _resolve_currency_contract(sym_upper)
+        return _resolve_currency_contract(sym_base)
 
     # F&O derivative contract on NSE/NFO or BSE/BFO (e.g. NIFTY26OCT25000CE, SENSEX26O0872000PE, RELIANCE26OCTFUT)
     if any(sym_upper.endswith(suffix) for suffix in ("FUT", "CE", "PE")) and any(
@@ -1011,12 +1017,35 @@ def _is_fyers_auth_error(data: Any) -> bool:
     )
 
 
+def _extract_fyers_error_message(data: Any, default: str = "Unknown error") -> str:
+    """Extract human-readable error message from Fyers SDK dicts or Cloudflare error JSON."""
+    if not isinstance(data, dict):
+        return str(data) if data not in (None, "") else default
+    msg = str(data.get("message") or "").strip()
+    if msg:
+        return msg
+    title = str(data.get("title") or "").strip()
+    detail = str(data.get("detail") or "").strip()
+    if title and detail:
+        return f"{title} — {detail}"
+    return title or detail or default
+
+
 def _is_fyers_rate_limit_error(data: Any = None, err_msg: str = "") -> bool:
-    """Check if Fyers API response or exception indicates HTTP 429 / Error Code -429 / -360 throttling."""
-    code = data.get("code") if isinstance(data, dict) else None
-    if code in (-429, -360, 429):
-        return True
-    msg = (err_msg or (str(data.get("message", "")) if isinstance(data, dict) else "")).lower()
+    """Check if Fyers API response or exception indicates HTTP 429 / Error Code -429 / -360 / CF 1015 throttling."""
+    if isinstance(data, dict):
+        code = data.get("code")
+        status = data.get("status")
+        err_code = data.get("error_code")
+        err_name = str(data.get("error_name") or "").lower()
+        if (
+            code in (-429, -360, 429)
+            or status == 429
+            or err_code == 1015
+            or err_name == "rate_limited"
+        ):
+            return True
+    msg = (err_msg or _extract_fyers_error_message(data, default="")).lower()
     return any(
         token in msg
         for token in (
@@ -1091,6 +1120,7 @@ def _extract_retry_after_seconds(headers: Any) -> Optional[float]:
         sec_raw = (
             headers.get("Retry-After")
             or headers.get("retry-after")
+            or headers.get("retry_after")
             or headers.get("retry_after_sec")
             or headers.get("retryAfter")
         )
@@ -1148,10 +1178,16 @@ def _record_fyers_failure_if_applicable(
     micro_burst: Optional[bool] = None,
 ) -> bool:
     """Record auth, rate-limit (-429/429/-360), or SDK transport failures onto the scoped Fyers circuit breaker."""
-    raw_msg = err_msg or (
-        str(data.get("message", "Unknown error")) if isinstance(data, dict) else str(data)
+    raw_msg = err_msg or _extract_fyers_error_message(data)
+    code = (
+        (
+            data.get("code")
+            if data.get("code") is not None
+            else data.get("status", default_status_code)
+        )
+        if isinstance(data, dict)
+        else default_status_code
     )
-    code = data.get("code", default_status_code) if isinstance(data, dict) else default_status_code
     if retry_after_sec is None and isinstance(data, dict):
         retry_after_sec = _extract_retry_after_seconds(data)
 
@@ -1323,6 +1359,10 @@ class FyersAPI(BrokerAPI):
         self._order_fyers_token = ""
         self._order_fyers_proxy = ""
         self._last_oc_metadata: dict[str, Any] = {}
+        self._oc_meta_by_sym: dict[str, dict[str, Any]] = {}
+        self._oc_meta_lock = threading.Lock()
+        self._history_partial_tls = threading.local()
+        self._last_history_partial: bool = False
         self._expiries_dates_cache: dict[str, tuple[float, list[str]]] = {}
         self._expiry_ts_cache: dict[str, tuple[float, str]] = {}
         self._screener_cache: dict[str, tuple[float, Any]] = {}
@@ -1342,6 +1382,13 @@ class FyersAPI(BrokerAPI):
         self._load_token()
         if not self._fy_id and self._access_token:
             self._fy_id = _extract_fy_id_from_token(self._access_token)
+
+    def get_last_history_partial(self) -> bool:
+        """Thread-safe lookup for whether the current thread's last history fetch was partial."""
+        tls = getattr(self, "_history_partial_tls", None)
+        if tls is not None and hasattr(tls, "value"):
+            return bool(tls.value)
+        return bool(getattr(self, "_last_history_partial", False))
 
     @property
     def account_id(self) -> Optional[str]:
@@ -1750,7 +1797,9 @@ class FyersAPI(BrokerAPI):
                     continue
                 raise
 
-    def complete_login(self, auth_code: str = "", **kwargs) -> UserProfile:
+    def complete_login(
+        self, auth_code: str = "", *, force_refresh: bool = False, **kwargs
+    ) -> UserProfile:
         """
         Exchange an OAuth auth code for an access token.
 
@@ -1778,20 +1827,24 @@ class FyersAPI(BrokerAPI):
                         f"Fyers auto-login in cooldown ({backoff_rem:.1f}s remaining): {_GLOBAL_AUTH_LAST_ERROR}"
                     )
 
-                # Double-check if token was already refreshed while waiting for lock
-                if self._access_token and not self._is_token_expired(self._token_ts):
-                    profile = self.get_profile()
-                    _reset_auth_backoff()
-                    get_fyers_circuit_breaker().record_auth_success()
-                    return profile
+                skip_reuse = force_refresh or bool(
+                    getattr(_FYERS_AUTH_RECOVERY_TLS, "in_recovery", False)
+                )
+                if not skip_reuse:
+                    # Double-check if token was already refreshed while waiting for lock
+                    if self._access_token and not self._is_token_expired(self._token_ts):
+                        profile = self.get_profile()
+                        _reset_auth_backoff()
+                        get_fyers_circuit_breaker().record_auth_success()
+                        return profile
 
-                # Check if token on disk was refreshed by another process
-                self._load_token()
-                if self._access_token and not self._is_token_expired(self._token_ts):
-                    profile = self.get_profile()
-                    _reset_auth_backoff()
-                    get_fyers_circuit_breaker().record_auth_success()
-                    return profile
+                    # Check if token on disk was refreshed by another process
+                    self._load_token()
+                    if self._access_token and not self._is_token_expired(self._token_ts):
+                        profile = self.get_profile()
+                        _reset_auth_backoff()
+                        get_fyers_circuit_breaker().record_auth_success()
+                        return profile
                 try:
                     _GLOBAL_AUTH_LAST_ATTEMPT_TS = time.time()
                     token = self._auto_login_totp()
@@ -1802,8 +1855,12 @@ class FyersAPI(BrokerAPI):
                     # Only clear a token-expiry circuit breaker trip before the verification
                     # get_profile() probe; rate-limit/transport trips must wait for cooldown.
                     cb = get_fyers_circuit_breaker()
+                    try:
+                        cb_tripped = cb.is_tripped(consume_probe=False)
+                    except TypeError:
+                        cb_tripped = cb.is_tripped()
                     if (
-                        cb.is_tripped()
+                        cb_tripped
                         and not cb._daily_quota_exhausted
                         and "token invalid or expired" in cb._trip_reason.lower()
                     ):
@@ -1893,6 +1950,11 @@ class FyersAPI(BrokerAPI):
         Thread-safe self-healing recovery when Fyers API rejects the token.
         Clears expired token and triggers headless auto-login.
         """
+        if getattr(_FYERS_AUTH_RECOVERY_TLS, "in_recovery", False):
+            logger.warning("[FyersAPI] Re-entrant auth recovery suppressed to prevent recursion.")
+            return False
+
+        stop_streams_after_unlock = False
         with _GLOBAL_FYERS_AUTH_LOCK:
             if failed_ts and self._token_ts > failed_ts and self._access_token:
                 return True
@@ -1916,6 +1978,13 @@ class FyersAPI(BrokerAPI):
             self._access_token = ""
             self._profile = None
             self._fyers = None
+
+            # Delete the rejected token from disk BEFORE attempting re-login so neither
+            # complete_login() nor concurrent threads reload the dead session token.
+            try:
+                TOKEN_FILE.unlink(missing_ok=True)
+            except Exception as e_suppressed:
+                logger.debug(f"[brokers.fyers] Error deleting invalid token file: {e_suppressed}")
 
             # Attempt credential reload if headless keys are missing in memory
             if not (self._fy_id and self._totp_secret and self._pin):
@@ -1947,6 +2016,7 @@ class FyersAPI(BrokerAPI):
                 and self._app_id
                 and self._secret_key
             ):
+                _FYERS_AUTH_RECOVERY_TLS.in_recovery = True
                 try:
                     self.complete_login()
                     if self._access_token:
@@ -1956,7 +2026,18 @@ class FyersAPI(BrokerAPI):
                         return True
                 except Exception as exc:
                     logger.error(f"[FyersAPI] Headless re-authentication failed: {exc}")
+                finally:
+                    _FYERS_AUTH_RECOVERY_TLS.in_recovery = False
 
+            try:
+                TOKEN_FILE.unlink(missing_ok=True)
+            except Exception as e_suppressed:
+                logger.debug(f"[brokers.fyers] Error deleting invalid token file: {e_suppressed}")
+            stop_streams_after_unlock = True
+
+        # Teardown streaming sockets outside _GLOBAL_FYERS_AUTH_LOCK so socket joins
+        # never block sibling threads waiting on token state.
+        if stop_streams_after_unlock:
             # Headless TOTP not configured or auto-login failed:
             # Stop streaming sockets to halt infinite 403 Forbidden reconnect storms
             try:
@@ -1993,12 +2074,8 @@ class FyersAPI(BrokerAPI):
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.fyers] Error invalidating auth cache: {e_suppressed}")
 
-            try:
-                TOKEN_FILE.unlink(missing_ok=True)
-            except Exception as e_suppressed:
-                logger.debug(f"[brokers.fyers] Error deleting invalid token file: {e_suppressed}")
-
             return False
+        return False
 
     def is_authenticated(self, headless_retry: bool = True) -> bool:
         if not self._access_token:
@@ -2103,20 +2180,20 @@ class FyersAPI(BrokerAPI):
             self._profile = None
             raise PermissionError("Fyers SDK instance unavailable (missing or expired token).")
 
+        req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.get_profile()
         if _is_fyers_auth_error(data):
-            failed_ts = self._token_ts
             logger.warning(
                 f"[FyersAPI] Profile API auth rejection ({data.get('message')}). Retrying after auto-reauth..."
             )
-            if self._handle_auth_failure(failed_ts=failed_ts):
+            if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_fyers()
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                     data = fyers.get_profile()
 
         if not isinstance(data, dict) or data.get("s") != "ok" or not data.get("data"):
             self._profile = None
-            err_msg = data.get("message", "Unknown error") if isinstance(data, dict) else str(data)
+            err_msg = _extract_fyers_error_message(data)
             _record_fyers_failure_if_applicable(
                 data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
             )
@@ -2156,19 +2233,19 @@ class FyersAPI(BrokerAPI):
         fyers = self._get_fyers()
         if not fyers:
             raise PermissionError("Fyers SDK instance unavailable.")
+        req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.funds()
         if _is_fyers_auth_error(data):
-            failed_ts = self._token_ts
             logger.warning(
                 f"[FyersAPI] Funds API auth rejection ({data.get('message')}). Retrying after auto-reauth..."
             )
-            if self._handle_auth_failure(failed_ts=failed_ts):
+            if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_fyers()
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                     data = fyers.funds()
 
         if not isinstance(data, dict) or data.get("s") != "ok":
-            err_msg = data.get("message", "Unknown error") if isinstance(data, dict) else str(data)
+            err_msg = _extract_fyers_error_message(data)
             _record_fyers_failure_if_applicable(
                 data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.EXECUTION
             )
@@ -2211,11 +2288,11 @@ class FyersAPI(BrokerAPI):
         fyers = self._get_fyers()
         if not fyers:
             return []
+        req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.holdings()
         if _is_fyers_auth_error(data):
-            failed_ts = self._token_ts
             logger.warning(f"[FyersAPI] Holdings API auth rejection ({data.get('message')}).")
-            if self._handle_auth_failure(failed_ts=failed_ts):
+            if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_fyers()
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
                     data = fyers.holdings()
@@ -2270,11 +2347,11 @@ class FyersAPI(BrokerAPI):
         fyers = self._get_fyers()
         if not fyers:
             return []
+        req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.positions()
         if _is_fyers_auth_error(data):
-            failed_ts = self._token_ts
             logger.warning(f"[FyersAPI] Positions API auth rejection ({data.get('message')}).")
-            if self._handle_auth_failure(failed_ts=failed_ts):
+            if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_fyers()
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                     data = fyers.positions()
@@ -2513,6 +2590,7 @@ class FyersAPI(BrokerAPI):
                     rate_gate_acquired = False
                 _q_inflight = _begin_fyers_inflight(category)
                 _q_t0 = time.perf_counter()
+                req_token_ts = getattr(self, "_token_ts", 0.0)
                 data = None
                 try:
                     data = _dispatch_quotes_chunk(fyers, chunk)
@@ -2524,11 +2602,10 @@ class FyersAPI(BrokerAPI):
                         success=isinstance(data, dict) and data.get("s") == "ok",
                     )
                 if _is_fyers_auth_error(data):
-                    failed_ts = self._token_ts
                     logger.warning(
                         f"[FyersAPI] Quotes API auth rejection ({data.get('message')}). Retrying after auto-reauth..."
                     )
-                    if self._handle_auth_failure(failed_ts=failed_ts):
+                    if self._handle_auth_failure(failed_ts=req_token_ts):
                         fyers = self._get_fyers()
                         if fyers and _fyers_rate_limiter.acquire(category=category):
                             data = _dispatch_quotes_chunk(fyers, chunk)
@@ -2584,6 +2661,18 @@ class FyersAPI(BrokerAPI):
                         except (TypeError, ValueError):
                             return None
 
+                    exch_ts: Optional[str] = None
+                    raw_tt = v.get("tt")
+                    if raw_tt not in (None, "", 0, "0"):
+                        try:
+                            tt_sec = float(raw_tt)
+                            if tt_sec > 0:
+                                exch_ts = datetime.fromtimestamp(
+                                    tt_sec, tz=dt.timezone.utc
+                                ).isoformat()
+                        except (TypeError, ValueError, OSError):
+                            exch_ts = None
+
                     def _make_quote(sym_str: str) -> Quote:
                         return Quote(
                             symbol=sym_str,
@@ -2593,6 +2682,8 @@ class FyersAPI(BrokerAPI):
                             low=low_price,
                             close=prev_close,
                             volume=int(v.get("volume", 0) or 0),
+                            bid=float(v.get("bid", 0.0) or 0.0) or None,
+                            ask=float(v.get("ask", 0.0) or 0.0) or None,
                             change=ch,
                             change_pct=chp,
                             vwap=float(v.get("atp", 0.0) or 0.0) or None,
@@ -2602,6 +2693,11 @@ class FyersAPI(BrokerAPI):
                             indicative_price=_opt_float(v.get("indicative_price")),
                             imbalance=_opt_float(v.get("imbalance")),
                             mkt_imbalance=_opt_float(v.get("mkt_imbalance")),
+                            provider="fyers",
+                            source="REST",
+                            data_state="LIVE",
+                            provider_symbol=str(v.get("symbol") or raw or sym_str),
+                            exchange_timestamp=exch_ts,
                         )
 
                     orig_keys = key_map.get(raw, [raw])
@@ -2762,13 +2858,13 @@ class FyersAPI(BrokerAPI):
         try:
             if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
                 return {"status": "UNAVAILABLE", "message": "Fyers rate gate denied permit"}
+            req_token_ts = getattr(self, "_token_ts", 0.0)
             data = fyers.depth({"symbol": fyers_sym, "ohlcv_flag": 1})
             if _is_fyers_auth_error(data):
-                failed_ts = self._token_ts
                 logger.warning(
                     f"[FyersAPI] Market depth auth rejection ({data.get('message')}). Retrying after auto-reauth..."
                 )
-                if self._handle_auth_failure(failed_ts=failed_ts):
+                if self._handle_auth_failure(failed_ts=req_token_ts):
                     fyers = self._get_fyers()
                     if fyers and _fyers_rate_limiter.acquire(
                         category=FyersCallCategory.DEPTH_CHAIN
@@ -2907,6 +3003,7 @@ class FyersAPI(BrokerAPI):
                     return []
             _oc_inflight = _begin_fyers_inflight(FyersCallCategory.DEPTH_CHAIN)
             _oc_t0 = time.perf_counter()
+            req_token_ts = getattr(self, "_token_ts", 0.0)
             data = None
             try:
                 data = fyers.optionchain(params)
@@ -2918,11 +3015,10 @@ class FyersAPI(BrokerAPI):
                     success=isinstance(data, dict) and data.get("s") == "ok",
                 )
             if _is_fyers_auth_error(data):
-                failed_ts = self._token_ts
                 logger.warning(
                     f"[FyersAPI] Optionchain auth rejection ({data.get('message')}). Retrying after auto-reauth..."
                 )
-                if self._handle_auth_failure(failed_ts=failed_ts):
+                if self._handle_auth_failure(failed_ts=req_token_ts):
                     fyers = self._get_fyers()
                     if fyers and _fyers_rate_limiter.acquire(
                         category=FyersCallCategory.DEPTH_CHAIN
@@ -3000,8 +3096,8 @@ class FyersAPI(BrokerAPI):
             except Exception as exc:
                 logger.debug("[FyersAPI] Optionchain quote cache injection skipped: %s", exc)
 
-            # Store root metadata for snapshot inspection
-            self._last_oc_metadata = {
+            # Store root metadata keyed by underlying for thread-safe snapshot inspection
+            oc_meta = {
                 "underlying": underlying,
                 "spot_ltp": spot_ltp if spot_ltp > 0 else None,
                 "call_oi": payload.get("callOi", 0),
@@ -3014,6 +3110,15 @@ class FyersAPI(BrokerAPI):
                 "expiry_data": payload.get("expiryData", []),
                 "indiavix": vix_ltp if vix_ltp > 0 else None,
             }
+            meta_lock = getattr(self, "_oc_meta_lock", None)
+            if meta_lock is not None:
+                with meta_lock:
+                    if not hasattr(self, "_oc_meta_by_sym"):
+                        self._oc_meta_by_sym = {}
+                    self._oc_meta_by_sym[str(underlying or "").upper().strip()] = oc_meta
+                    self._last_oc_metadata = oc_meta
+            else:
+                self._last_oc_metadata = oc_meta
 
             # Proactively cache all expiry timestamps to eliminate exploratory API calls
             now_ts = time.time()
@@ -3316,7 +3421,17 @@ class FyersAPI(BrokerAPI):
         from datetime import timezone
 
         chain = self.get_options_chain(underlying, expiry)
-        meta = getattr(self, "_last_oc_metadata", {})
+        meta_lock = getattr(self, "_oc_meta_lock", None)
+        u_key = str(underlying or "").upper().strip()
+        if meta_lock is not None:
+            with meta_lock:
+                meta = dict(
+                    getattr(self, "_oc_meta_by_sym", {}).get(u_key)
+                    or getattr(self, "_last_oc_metadata", {})
+                    or {}
+                )
+        else:
+            meta = getattr(self, "_last_oc_metadata", {})
         cached_spot = meta.get("spot_ltp") if isinstance(meta, dict) else None
         spot = (
             float(cached_spot)
@@ -3717,13 +3832,13 @@ class FyersAPI(BrokerAPI):
                 status="REJECTED",
                 message="Fyers rate gate rejected order: emergency order cap reached or rate limit exceeded.",
             )
+        req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.place_order(payload)
         if _is_fyers_auth_error(data):
-            failed_ts = self._token_ts
             logger.warning(
                 f"[FyersAPI] Place order auth rejection ({data.get('message')}). Checking orderbook before retry..."
             )
-            if self._handle_auth_failure(failed_ts=failed_ts):
+            if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_order_fyers()
                 already_placed = False
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
@@ -4227,14 +4342,14 @@ class FyersAPI(BrokerAPI):
             }
         try:
             payload = dict(filters) if isinstance(filters, dict) and filters else None
+            req_token_ts = getattr(self, "_token_ts", 0.0)
             res = (
                 fyers.smart_orderbook_with_filter(payload)
                 if payload is not None
                 else fyers.smart_orderbook_with_filter()
             )
             if _is_fyers_auth_error(res):
-                failed_ts = self._token_ts
-                if self._handle_auth_failure(failed_ts=failed_ts):
+                if self._handle_auth_failure(failed_ts=req_token_ts):
                     fyers = self._get_fyers()
                     if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                         res = (
@@ -4277,13 +4392,13 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
             _log_rate_gate_denied("orderbook query", default_level=logging.WARNING)
             return []
+        req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.orderbook()
         if _is_fyers_auth_error(data):
-            failed_ts = self._token_ts
             logger.warning(
                 f"[FyersAPI] Orderbook auth rejection ({data.get('message')}). Retrying after auto-reauth..."
             )
-            if self._handle_auth_failure(failed_ts=failed_ts):
+            if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_fyers()
                 if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
                     data = fyers.orderbook()
@@ -4537,6 +4652,8 @@ class FyersAPI(BrokerAPI):
         all_candles: list[list] = []
         partial_chunks = False
         self._last_history_partial = False
+        if getattr(self, "_history_partial_tls", None) is not None:
+            self._history_partial_tls.value = False
         for c_from, c_to in chunks:
             if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
                 _warn_circuit_breaker_open("historical data", fyers_sym)
@@ -4560,6 +4677,7 @@ class FyersAPI(BrokerAPI):
             try:
                 _h_inflight = _begin_fyers_inflight(FyersCallCategory.HISTORICAL)
                 _h_t0 = time.perf_counter()
+                req_token_ts = getattr(self, "_token_ts", 0.0)
                 data = None
                 try:
                     data = fyers.history(payload)
@@ -4571,11 +4689,10 @@ class FyersAPI(BrokerAPI):
                         success=isinstance(data, dict) and data.get("s") == "ok",
                     )
                 if _is_fyers_auth_error(data):
-                    failed_ts = self._token_ts
                     logger.warning(
                         f"[FyersAPI] History API auth rejection ({data.get('message')}). Retrying after auto-reauth..."
                     )
-                    if self._handle_auth_failure(failed_ts=failed_ts):
+                    if self._handle_auth_failure(failed_ts=req_token_ts):
                         fyers = self._get_fyers()
                         if fyers and _fyers_rate_limiter.acquire(
                             category=FyersCallCategory.HISTORICAL
@@ -4638,6 +4755,8 @@ class FyersAPI(BrokerAPI):
                 continue
 
         self._last_history_partial = partial_chunks
+        if getattr(self, "_history_partial_tls", None) is not None:
+            self._history_partial_tls.value = partial_chunks
         if partial_chunks and all_candles:
             logger.warning(
                 f"[FyersAPI] PARTIAL_DATA: {fyers_sym} historical series truncated mid-chunk ({len(all_candles)} candles returned)."

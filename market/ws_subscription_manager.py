@@ -386,12 +386,20 @@ def get_active_stock_options_grid(
         return []
 
     from market.indices import INDEX_INSTRUMENTS
+    from market.instruments import COMMODITY_SYMBOLS, CURRENCY_SYMBOLS
 
     # Batch quote resolution for all target stocks in 1 single call to avoid sequential latency
     instruments = []
+    filtered_stocks = []
     for s in target_stocks:
-        clean_s = str(s).upper().replace("NSE:", "").replace("-EQ", "").strip()
+        clean_s = str(s).upper().replace("NSE:", "").replace("MCX:", "").replace("-EQ", "").strip()
+        if clean_s in COMMODITY_SYMBOLS or clean_s in CURRENCY_SYMBOLS:
+            continue
+        filtered_stocks.append(s)
         instruments.append(INDEX_INSTRUMENTS.get(clean_s, f"NSE:{clean_s}-EQ"))
+    target_stocks = filtered_stocks
+    if not target_stocks:
+        return []
     try:
         quotes_map = get_quote(instruments, ws_only=True)
     except Exception as exc:
@@ -899,11 +907,11 @@ class WsSubscriptionManager:
             "total_subscribed": len(self.get_all_desired_subscriptions()),
         }
 
-    def _save_to_disk(self) -> None:
-        """Save active subscription list atomically to disk."""
+    def _save_to_disk(self, target_path: Optional[Path] = None) -> None:
+        """Save active subscription list atomically to disk outside self._lock."""
         from engine.storage.atomic_json import atomic_write_json
 
-        path = _get_cache_path()
+        path = target_path if target_path is not None else _get_cache_path()
         try:
             with self._lock:
                 payload = {
@@ -915,10 +923,23 @@ class WsSubscriptionManager:
         except Exception as exc:
             logger.warning(f"[WsSubManager] Failed saving disk subscriptions: {exc}", exc_info=True)
 
-    def remove_invalid_symbols(self, invalid_symbols: list[str]) -> None:
+    def _schedule_disk_save(self, target_path: Optional[Path] = None) -> None:
+        """Offload subscription registry save off hot WS receive threads."""
+        path = target_path if target_path is not None else _get_cache_path()
+        ex = getattr(self, "_save_executor", None)
+        if ex is None or getattr(ex, "_shutdown", False):
+            from concurrent.futures import ThreadPoolExecutor
+
+            ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="WsSub-Save")
+            self._save_executor = ex
+        ex.submit(self._save_to_disk, path)
+
+    def remove_invalid_symbols(
+        self, invalid_symbols: list[str], *, async_persist: bool = False
+    ) -> None:
         """Purge invalid symbols returned by broker from core and dynamic subscriptions and persist."""
+        changed = False
         with self._lock:
-            changed = False
             for s in invalid_symbols:
                 _WS_SYMBOL_BLACKLIST.add(s)
                 if s in self._dynamic_symbols:
@@ -927,11 +948,14 @@ class WsSubscriptionManager:
                 if s in self._core_symbols:
                     self._core_symbols.discard(s)
                     changed = True
-            if changed:
+        if changed:
+            if async_persist:
+                self._schedule_disk_save()
+            else:
                 self._save_to_disk()
-                logger.info(
-                    f"[WsSubManager] Purged {len(invalid_symbols)} invalid symbols from subscription registry and blacklisted: {invalid_symbols}"
-                )
+            logger.info(
+                f"[WsSubManager] Purged {len(invalid_symbols)} invalid symbols from subscription registry and blacklisted: {invalid_symbols}"
+            )
 
     def get_all_desired_subscriptions(self) -> list[str]:
         """Return full list of desired subscriptions (core + dynamic)."""

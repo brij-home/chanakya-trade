@@ -87,32 +87,29 @@ def compute_ttm_squeeze_bars(df: pd.DataFrame, max_lookback: int = 20) -> int:
         return 0
 
     try:
-        c = df["Close"] if "Close" in df.columns else df["close"]
-        h = df["High"] if "High" in df.columns else df["high"]
-        l = df["Low"] if "Low" in df.columns else df["low"]
+        from analysis.technical import compute_squeeze_arrays, extract_hlc_arrays
 
-        # 20-period SMA & StDev
-        sma20 = c.rolling(20).mean()
-        std20 = c.rolling(20).std(ddof=0)
-        bb_upper = sma20 + 2.0 * std20
-        bb_lower = sma20 - 2.0 * std20
-
-        # Keltner Channels (20 SMA +/- 1.5 * ATR20)
-        tr = np.maximum(h - l, np.maximum((h - c.shift(1)).abs(), (l - c.shift(1)).abs()))
-        atr20 = tr.rolling(20).mean()
-        kc_upper = sma20 + 1.5 * atr20
-        kc_lower = sma20 - 1.5 * atr20
-
-        # Squeeze condition: BB inside KC
-        in_squeeze = (bb_upper < kc_upper) & (bb_lower > kc_lower)
+        h, l, c = extract_hlc_arrays(df)
+        in_squeeze, _, _, _, _, _ = compute_squeeze_arrays(
+            h,
+            l,
+            c,
+            bb_period=20,
+            bb_mult=2.0,
+            bb_ddof=0,
+            kc_ma="sma",
+            kc_atr_period=20,
+            kc_atr_smoothing="sma",
+            kc_mult=1.5,
+        )
 
         # Count consecutive squeeze bars backwards from candle before current (t-1)
         squeeze_count = 0
         # Exclude the very latest bar (which might be the expansion/breakout bar)
         seq = (
-            in_squeeze.iloc[-max_lookback - 1 : -1].values
+            in_squeeze[-max_lookback - 1 : -1]
             if len(in_squeeze) > max_lookback
-            else in_squeeze.iloc[:-1].values
+            else in_squeeze[:-1]
         )
         for val in reversed(seq):
             if bool(val):

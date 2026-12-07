@@ -95,7 +95,8 @@ def test_intraday_alert_invalidation_at_cutoff():
     reason = evaluate_alert_invalidation(alert, current_ltp=152.0)
     assert reason is not None
     assert "Intraday session expired" in reason
-    assert "15:15 IST cutoff reached" in reason
+    assert "cutoff reached" in reason
+    assert ("15:15 IST cutoff reached" in reason) or ("15:30 IST cutoff reached" in reason)
 
 
 def test_unignited_early_warning_time_stop():

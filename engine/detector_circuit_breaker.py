@@ -216,6 +216,15 @@ class DetectorCircuitBreaker:
 
         return self.get_metrics(clean_type)
 
+    def has_recorded_outcome(self, alert_id: str, alert_type: str) -> bool:
+        """Return True if an outcome has already been recorded for `(alert_type, alert_id)`."""
+        clean_type = str(alert_type or "").upper().strip()
+        clean_id = str(alert_id or "").strip()
+        if not clean_type or not clean_id:
+            return False
+        with self._lock:
+            return f"{clean_type}:{clean_id}" in self._seen_outcomes
+
     def get_metrics(self, alert_type: str) -> DetectorMetrics:
         """
         Calculates rolling mathematical edge metrics for a detector while separating

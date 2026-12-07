@@ -14,9 +14,11 @@ overwrites across the codebase with a single durable pattern:
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
@@ -24,6 +26,37 @@ from typing import Any, Callable, Optional, Union
 logger = logging.getLogger("engine.storage.atomic_json")
 
 PathLike = Union[str, Path]
+
+_TEMP_SEQ = itertools.count()
+_JSONL_LOCKS_GUARD = threading.Lock()
+_JSONL_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_jsonl_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _JSONL_LOCKS_GUARD:
+        lock = _JSONL_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _JSONL_LOCKS[resolved] = lock
+        return lock
+
+
+def _replace_with_windows_retry(
+    src: Path,
+    dst: Path,
+    *,
+    retries: int = 5,
+    retry_delay_s: float = 0.03,
+) -> None:
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(retry_delay_s * (attempt + 1))
 
 
 def atomic_write_text(
@@ -38,7 +71,9 @@ def atomic_write_text(
     """Atomically write UTF-8 text via sibling temp file, fsync, and os.replace()."""
     target_path = Path(target)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = target_path.with_name(f"{target_path.name}.tmp.{os.getpid()}_{time.time_ns()}")
+    temp_path = target_path.with_name(
+        f"{target_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{next(_TEMP_SEQ)}_{time.time_ns()}"
+    )
 
     try:
         with open(temp_path, "w", encoding=encoding) as fh:
@@ -51,14 +86,9 @@ def atomic_write_text(
                     # Virtual/in-memory or restricted filesystems may reject fsync.
                     logger.debug("[atomic_json] fsync skipped for %s: %s", temp_path, exc_fsync)
 
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(temp_path, target_path)
-                return target_path
-            except PermissionError:
-                if attempt >= retries - 1:
-                    raise
-                time.sleep(retry_delay_s * (attempt + 1))
+        _replace_with_windows_retry(
+            temp_path, target_path, retries=retries, retry_delay_s=retry_delay_s
+        )
         return target_path
     finally:
         if temp_path.exists():
@@ -151,9 +181,9 @@ def _rotate_jsonl_if_needed(target_path: Path, max_bytes: int, max_backups: int)
             )
             dst = target_path.with_name(f"{target_path.stem}.{idx}{target_path.suffix}")
             if src.exists():
-                os.replace(src, dst)
+                _replace_with_windows_retry(src, dst)
     except OSError as exc:
-        logger.debug("[atomic_json] JSONL rotation note for %s: %s", target_path, exc)
+        logger.warning("[atomic_json] JSONL rotation failed for %s: %s", target_path, exc)
 
 
 def append_jsonl_record(
@@ -165,19 +195,23 @@ def append_jsonl_record(
     default: Optional[Callable[[Any], Any]] = str,
     fsync: bool = False,
 ) -> Path:
-    """Append a single JSON line with optional size-based log rotation."""
+    """Append a single JSON line atomically under a per-path lock with size-based rotation."""
     target_path = Path(target)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    if max_bytes is not None and max_bytes > 0:
-        _rotate_jsonl_if_needed(target_path, max_bytes, max_backups)
-
     line = json.dumps(record, default=default, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with open(target_path, "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
-        if fsync:
-            try:
-                os.fsync(fh.fileno())
-            except OSError as exc_fsync:
-                logger.debug("[atomic_json] JSONL fsync skipped for %s: %s", target_path, exc_fsync)
+    path_lock = _get_jsonl_lock(target_path)
+    with path_lock:
+        if max_bytes is not None and max_bytes > 0:
+            _rotate_jsonl_if_needed(target_path, max_bytes, max_backups)
+
+        with open(target_path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            if fsync:
+                try:
+                    os.fsync(fh.fileno())
+                except OSError as exc_fsync:
+                    logger.debug(
+                        "[atomic_json] JSONL fsync skipped for %s: %s", target_path, exc_fsync
+                    )
     return target_path

@@ -10,9 +10,10 @@ Fallback chain:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import Any, Optional
 
+import copy
 import inspect
 import logging
 import os
@@ -25,6 +26,7 @@ from brokers.base import OptionsContract
 from brokers.session import get_data_broker
 from engine import alert_expiry
 from market.nse_scraper import nse_get_options_chain
+from market.single_flight_cache import BoundedTTLCache
 from market.source_tracker import record_source, warn_fallback
 from market.instruments import format_strike
 
@@ -38,8 +40,19 @@ _MAX_BASELINE_OI_ITEMS = 10000
 _CHAIN_CACHE: dict[str, tuple[float, list[OptionsContract]]] = {}
 _CHAIN_CACHE_LOCK = threading.RLock()
 _IN_FLIGHT_CHAIN_LOCK = threading.RLock()
-_IN_FLIGHT_CHAIN_EVENTS: dict[str, tuple[threading.Event, list[Any]]] = {}
+_IN_FLIGHT_CHAIN_EVENTS: dict[str, tuple[int, threading.Event, list[Any]]] = {}
 _BG_CHAIN_REFRESH_KEYS: set[str] = set()
+
+
+def _clone_options_chain(chain: list[OptionsContract]) -> list[OptionsContract]:
+    """Shallow-clone OptionsContract instances so live overlays never mutate shared cache items."""
+    cloned: list[OptionsContract] = []
+    for item in chain:
+        if is_dataclass(item):
+            cloned.append(replace(item))
+        else:
+            cloned.append(copy.copy(item))
+    return cloned
 
 
 def _is_test_runner() -> bool:
@@ -363,7 +376,12 @@ def clear_options_caches() -> int:
         cleared += len(_SNAPSHOT_CACHE)
         _SNAPSHOT_CACHE.clear()
     with _IN_FLIGHT_CHAIN_LOCK:
+        for _, evt_obj, _ in list(_IN_FLIGHT_CHAIN_EVENTS.values()):
+            evt_obj.set()
         _IN_FLIGHT_CHAIN_EVENTS.clear()
+    with _EXPIRIES_CACHE_LOCK:
+        cleared += len(_EXPIRIES_CACHE)
+        _EXPIRIES_CACHE.clear()
     with _BASELINE_LOCK:
         cleared += len(_STRIKE_BASELINE_OI)
         _STRIKE_BASELINE_OI.clear()
@@ -386,8 +404,17 @@ _CHAIN_CACHE_TTL_LIVE = (
 )
 _CHAIN_CACHE_TTL_SCRAPER = 45.0  # 45s for scraper fallback
 _CHAIN_CACHE_TTL_EMPTY = 60.0  # 60s negative cache when options chain is empty or broker is tripped
-_EXPIRIES_CACHE: dict[str, tuple[float, list[str]]] = {}
+_EXPIRIES_CACHE: BoundedTTLCache[str, tuple[float, list[str]]] = BoundedTTLCache(
+    ttl_seconds=None,
+    max_size=_MAX_EXPIRIES_CACHE_ITEMS,
+    name="options_expiries",
+)
+_EXPIRIES_CACHE_LOCK = threading.Lock()
 _EXPIRIES_CACHE_TTL = 43200.0  # 12 hours cache for expiry dates (immutable exchange schedules)
+
+
+def _store_expiries_cache(clean_u: str, ts: float, dates: list[str]) -> None:
+    _EXPIRIES_CACHE.set(clean_u, (ts, list(dates)), timestamp=ts)
 
 
 def get_chain_cache_ttl(is_broker: bool = True, is_empty: bool = False, symbol: str = "") -> float:
@@ -726,6 +753,8 @@ def get_options_chain(
     cache_key = f"{clean_sym}:{expiry or 'nearest'}"
     now = time.time()
     if not bypass_cache:
+        hit_chain: Optional[list[OptionsContract]] = None
+        hit_swr = False
         with _CHAIN_CACHE_LOCK:
             if cache_key in _CHAIN_CACHE:
                 cached_at, cached_chain = _CHAIN_CACHE[cache_key]
@@ -734,39 +763,46 @@ def get_options_chain(
                 )
                 age_sec = now - cached_at
                 if age_sec < ttl:
-                    _overlay_live_quotes_on_chain(cached_chain)
-                    return cached_chain
+                    hit_chain = _clone_options_chain(cached_chain)
                 # Non-blocking background SWR in live production between soft TTL and hard TTL
-                if cached_chain and not _is_test_runner() and age_sec < max(ttl * 2.5, ttl + 60.0):
-                    _overlay_live_quotes_on_chain(cached_chain, refresh_greeks=True)
-                    with _IN_FLIGHT_CHAIN_LOCK:
-                        spawn_bg = cache_key not in _BG_CHAIN_REFRESH_KEYS
-                        if spawn_bg:
-                            _BG_CHAIN_REFRESH_KEYS.add(cache_key)
+                elif (
+                    cached_chain and not _is_test_runner() and age_sec < max(ttl * 2.5, ttl + 60.0)
+                ):
+                    hit_chain = _clone_options_chain(cached_chain)
+                    hit_swr = True
+        if hit_chain is not None:
+            if hit_swr:
+                _overlay_live_quotes_on_chain(hit_chain, refresh_greeks=True)
+                with _IN_FLIGHT_CHAIN_LOCK:
+                    spawn_bg = cache_key not in _BG_CHAIN_REFRESH_KEYS
                     if spawn_bg:
+                        _BG_CHAIN_REFRESH_KEYS.add(cache_key)
+                if spawn_bg:
 
-                        def _bg_refresh_chain() -> None:
-                            try:
-                                get_options_chain(
-                                    underlying,
-                                    expiry,
-                                    bypass_cache=True,
-                                    strikecount=strikecount,
-                                )
-                            except Exception as exc_bg:
-                                logger.debug(
-                                    f"[Options] Background SWR chain refresh failed for {clean_sym}: {exc_bg}"
-                                )
-                            finally:
-                                with _IN_FLIGHT_CHAIN_LOCK:
-                                    _BG_CHAIN_REFRESH_KEYS.discard(cache_key)
+                    def _bg_refresh_chain() -> None:
+                        try:
+                            get_options_chain(
+                                underlying,
+                                expiry,
+                                bypass_cache=True,
+                                strikecount=strikecount,
+                            )
+                        except Exception as exc_bg:
+                            logger.debug(
+                                f"[Options] Background SWR chain refresh failed for {clean_sym}: {exc_bg}"
+                            )
+                        finally:
+                            with _IN_FLIGHT_CHAIN_LOCK:
+                                _BG_CHAIN_REFRESH_KEYS.discard(cache_key)
 
-                        threading.Thread(
-                            target=_bg_refresh_chain,
-                            daemon=True,
-                            name=f"SWR-OC-{clean_sym[:12]}",
-                        ).start()
-                    return cached_chain
+                    threading.Thread(
+                        target=_bg_refresh_chain,
+                        daemon=True,
+                        name=f"SWR-OC-{clean_sym[:12]}",
+                    ).start()
+                return hit_chain
+            _overlay_live_quotes_on_chain(hit_chain)
+            return hit_chain
 
     # Institutional Single-Stock Physical Expiry Rollover:
     # Single-stock options are physically settled. In the final four calendar days
@@ -793,6 +829,7 @@ def get_options_chain(
                             f"routed to next-month contract {expiry} and its live data."
                         )
                         # Re-check cache for the resolved next-month contract
+                        resolved_hit: Optional[list[OptionsContract]] = None
                         with _CHAIN_CACHE_LOCK:
                             if cache_key in _CHAIN_CACHE:
                                 cached_at, cached_chain = _CHAIN_CACHE[cache_key]
@@ -803,29 +840,36 @@ def get_options_chain(
                                 )
                                 if (now - cached_at) < ttl:
                                     _store_in_chain_cache(f"{clean_sym}:nearest", cached_chain)
-                                    return cached_chain
+                                    resolved_hit = _clone_options_chain(cached_chain)
+                        if resolved_hit is not None:
+                            return resolved_hit
         except Exception as e_exp:
             logger.debug(f"[Options] Physical expiry check error for {clean_sym}: {e_exp}")
 
     # Single-Flight: Coalesce concurrent requests for the exact same underlying option chain
     is_leader = False
+    is_reentrant_follower = False
+    current_tid = threading.get_ident()
     with _IN_FLIGHT_CHAIN_LOCK:
         if cache_key in _IN_FLIGHT_CHAIN_EVENTS:
-            evt, box = _IN_FLIGHT_CHAIN_EVENTS[cache_key]
+            leader_tid, evt, box = _IN_FLIGHT_CHAIN_EVENTS[cache_key]
+            if leader_tid == current_tid:
+                is_reentrant_follower = True
         else:
             evt = threading.Event()
             box = [None]
-            _IN_FLIGHT_CHAIN_EVENTS[cache_key] = (evt, box)
+            _IN_FLIGHT_CHAIN_EVENTS[cache_key] = (current_tid, evt, box)
             is_leader = True
-            t0 = time.time()
+            t0 = time.monotonic()
 
-    if not is_leader:
+    if not is_leader and not is_reentrant_follower:
         evt.wait(timeout=20.0)
         with _CHAIN_CACHE_LOCK:
             if cache_key in _CHAIN_CACHE:
-                return _CHAIN_CACHE[cache_key][1]
+                return _clone_options_chain(_CHAIN_CACHE[cache_key][1])
         if box[0] is not None:
-            return box[0]
+            return _clone_options_chain(box[0])
+        return []
 
     chain_result: list[OptionsContract] = []
     try:
@@ -1041,20 +1085,23 @@ def get_options_chain(
         # If live broker request was throttled by rate gate, timed out, or returned empty,
         # fallback to the existing valid cached chain in RAM overlayed with live quotes.
         if not is_commodity:
+            prior_snap: Optional[tuple[float, list[OptionsContract]]] = None
             with _CHAIN_CACHE_LOCK:
                 prior = _CHAIN_CACHE.get(cache_key) or (
                     _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
                 )
                 if prior and prior[1] and len(prior[1]) > 0:
-                    cached_at, cached_chain = prior
-                    _overlay_live_quotes_on_chain(cached_chain)
-                    record_source("options", "broker_swr_cached")
-                    logger.info(
-                        f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
-                        f"({len(cached_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
-                    )
-                    chain_result = cached_chain
-                    return cached_chain
+                    prior_snap = (prior[0], _clone_options_chain(prior[1]))
+            if prior_snap is not None:
+                cached_at, cloned_chain = prior_snap
+                _overlay_live_quotes_on_chain(cloned_chain)
+                record_source("options", "broker_swr_cached")
+                logger.info(
+                    f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
+                    f"({len(cloned_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
+                )
+                chain_result = cloned_chain
+                return cloned_chain
 
         # Tier 4: Synthetic chain ONLY in explicit Mock/Demo mode (never during LIVE/PAPER trading with real brokers)
 
@@ -1135,7 +1182,7 @@ def get_options_chain(
 
                 get_registry().record_metric(
                     journey_id="options_chain",
-                    latency_ms=(time.time() - t0) * 1000.0,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
                     success=is_success,
                     metadata={
                         "symbol": clean_sym,
@@ -1259,8 +1306,9 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
         return []
 
     now = time.time()
-    if clean_u in _EXPIRIES_CACHE:
-        cached_at, cached_exp = _EXPIRIES_CACHE[clean_u]
+    cached_pair = _EXPIRIES_CACHE.get(clean_u)
+    if cached_pair is not None:
+        cached_at, cached_exp = cached_pair
         ttl = _EXPIRIES_CACHE_TTL if cached_exp else 15.0
         if (now - cached_at) < ttl:
             return list(cached_exp)
@@ -1270,7 +1318,7 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
         if hasattr(broker, "get_expiries"):
             exp = broker.get_expiries(underlying)
             if exp:
-                _EXPIRIES_CACHE[clean_u] = (now, exp)
+                _store_expiries_cache(clean_u, now, exp)
                 return exp
     except Exception as e_suppressed:
         logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -1283,7 +1331,7 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
 
             exp_date, _ = get_mcx_prompt_expiry_and_dte(clean_u)
             if exp_date:
-                _EXPIRIES_CACHE[clean_u] = (now, [exp_date])
+                _store_expiries_cache(clean_u, now, [exp_date])
                 return [exp_date]
         except Exception as e_suppressed:
             logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -1293,7 +1341,7 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
 
         exp = nse_get_expiries(underlying)
         if exp:
-            _EXPIRIES_CACHE[clean_u] = (now, exp)
+            _store_expiries_cache(clean_u, now, exp)
             return exp
     except Exception as e_suppressed:
         logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -1302,13 +1350,13 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
         try:
             chain = get_options_chain(underlying)
             dates = sorted({c.expiry for c in chain if c.expiry})
-            _EXPIRIES_CACHE[clean_u] = (now, dates)
+            _store_expiries_cache(clean_u, now, dates)
             return dates
         except Exception as e_suppressed:
             logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 
     # Negative caching to prevent hot rate-limit retry loops
-    _EXPIRIES_CACHE[clean_u] = (now, [])
+    _store_expiries_cache(clean_u, now, [])
     return []
 
 

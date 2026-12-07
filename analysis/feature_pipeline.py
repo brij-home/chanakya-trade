@@ -15,9 +15,7 @@ Usage:
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import logging
-import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Optional
@@ -26,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from market.history import get_ohlcv
+from market.single_flight_cache import BoundedTTLCache, SingleFlightCache
 
 logger = logging.getLogger("analysis.feature_pipeline")
 
@@ -100,42 +99,27 @@ class FeatureSet:
 # ── FeatureCache ──────────────────────────────────────────────
 
 
-class FeatureCache:
-    """Thread-safe bounded LRU cache keyed by (symbol, exchange)."""
+class FeatureCache(BoundedTTLCache[tuple[str, str], FeatureSet]):
+    """Thread-safe bounded LRU/TTL cache keyed by (symbol, exchange)."""
 
     def __init__(self, ttl_seconds: int = 60, max_size: int = 512) -> None:
-        self._ttl = ttl_seconds
-        self._max_size = max(32, int(max_size))
-        self._store: OrderedDict[tuple[str, str], FeatureSet] = OrderedDict()
-        self._lock = threading.Lock()
+        super().__init__(
+            ttl_seconds=ttl_seconds,
+            max_size=max(32, int(max_size)),
+            name="feature_pipeline_l1",
+        )
 
-    def get(self, symbol: str, exchange: str) -> Optional[FeatureSet]:
-        with self._lock:
-            fs = self._store.get((symbol, exchange))
-            if fs is None:
-                return None
-            if (time.time() - fs.timestamp) >= self._ttl:
-                del self._store[(symbol, exchange)]
-                return None
-            self._store.move_to_end((symbol, exchange))
-            return fs
+    def get(self, symbol: str, exchange: str) -> Optional[FeatureSet]:  # type: ignore[override]
+        return super().get((symbol, exchange))
 
-    def set(self, fs: FeatureSet) -> None:
-        with self._lock:
-            key = (fs.symbol, fs.exchange)
-            self._store[key] = fs
-            self._store.move_to_end(key)
-            while len(self._store) > self._max_size:
-                self._store.popitem(last=False)
+    def set(self, fs: FeatureSet) -> None:  # type: ignore[override]
+        super().set((fs.symbol, fs.exchange), fs, timestamp=fs.timestamp)
 
-    def invalidate(self, symbol: str, exchange: str) -> None:
-        with self._lock:
-            self._store.pop((symbol, exchange), None)
+    def invalidate(self, symbol: str, exchange: str) -> None:  # type: ignore[override]
+        super().invalidate((symbol, exchange))
 
     def clear(self) -> int:
-        with self._lock:
-            cnt = len(self._store)
-            self._store.clear()
+        cnt = super().clear()
         sf = globals().get("_FEATURE_SINGLE_FLIGHT")
         if sf is not None and self is globals().get("_cache"):
             sf.invalidate()
@@ -151,8 +135,6 @@ try:
 except Exception as _mg_err:
     logger.debug(f"[analysis.feature_pipeline] memory_guard trim hook unavailable: {_mg_err}")
 
-from market.single_flight_cache import SingleFlightCache
-
 _FEATURE_SINGLE_FLIGHT = SingleFlightCache[FeatureSet](
     soft_ttl=60.0,
     hard_ttl=180.0,
@@ -165,70 +147,15 @@ _FEATURE_SINGLE_FLIGHT = SingleFlightCache[FeatureSet](
 
 
 def _compute_adx(df: pd.DataFrame, period: int = 14) -> float:
-    """
-    Compute 14-period Wilder's ADX using pure pandas/numpy.
-
-    Steps:
-      1. True Range = max(high-low, |high-prev_close|, |low-prev_close|)
-      2. +DM = high - prev_high  if > 0 and > (prev_low - low), else 0
-      3. -DM = prev_low - low    if > 0 and > (high - prev_high), else 0
-      4. Smooth TR, +DM, -DM with Wilder's EWM (alpha = 1/period)
-      5. +DI = 100 * smooth_+DM / smooth_TR
-      6. -DI = 100 * smooth_-DM / smooth_TR
-      7. DX  = 100 * |+DI - -DI| / (+DI + -DI)
-      8. ADX = Wilder EWM of DX
-    """
-    if len(df) < period * 2:
+    """Compute 14-period Wilder's ADX via analysis.dmi_filter SSOT."""
+    if df is None or len(df) < period * 2:
         return 0.0
+    from analysis.dmi_filter import compute_adx
 
-    high = df["high"]
-    low = df["low"]
-    close = df["close"]
-
-    prev_high = high.shift(1)
-    prev_low = low.shift(1)
-    prev_close = close.shift(1)
-
-    # True Range
-    tr = pd.concat(
-        [
-            high - low,
-            (high - prev_close).abs(),
-            (low - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-
-    # Directional movement
-    up_move = high - prev_high
-    down_move = prev_low - low
-
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-    plus_dm_s = pd.Series(plus_dm, index=df.index)
-    minus_dm_s = pd.Series(minus_dm, index=df.index)
-
-    # Wilder smoothing (alpha = 1/period)
-    alpha = 1.0 / period
-    smooth_tr = tr.ewm(alpha=alpha, adjust=False).mean()
-    smooth_plus = plus_dm_s.ewm(alpha=alpha, adjust=False).mean()
-    smooth_minus = minus_dm_s.ewm(alpha=alpha, adjust=False).mean()
-
-    # Directional indices
-    plus_di = 100 * smooth_plus / smooth_tr.replace(0, np.nan)
-    minus_di = 100 * smooth_minus / smooth_tr.replace(0, np.nan)
-
-    di_sum = (plus_di + minus_di).replace(0, np.nan)
-    dx = 100 * (plus_di - minus_di).abs() / di_sum
-
-    # ADX = Wilder EWM of DX
-    adx_series = dx.ewm(alpha=alpha, adjust=False).mean()
-
-    val = float(adx_series.iloc[-1])
-    if np.isnan(val) or np.isinf(val):
+    val = compute_adx(df, period=period, min_bars=period * 2, fill_na=False)
+    if val is None or not np.isfinite(val):
         return 0.0
-    return max(0.0, min(100.0, val))
+    return max(0.0, min(100.0, float(val)))
 
 
 # ── compute_features ─────────────────────────────────────────

@@ -40,6 +40,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Callable, Optional
 
 from dotenv import load_dotenv
@@ -56,6 +57,67 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+_TG_HTTP_CLIENT_LOCK = threading.Lock()
+_TG_HTTP_CLIENT: Any = None
+_TG_CHAT_RETRY_LOCK = threading.Lock()
+_TG_CHAT_RETRY_UNTIL: dict[str, float] = {}
+try:
+    import httpx as _httpx_boot
+
+    _ORIG_HTTPX_POST: Any = _httpx_boot.post
+except Exception:
+    _ORIG_HTTPX_POST = None
+
+
+def _get_telegram_http_client():
+    import httpx
+
+    global _TG_HTTP_CLIENT
+    with _TG_HTTP_CLIENT_LOCK:
+        if _TG_HTTP_CLIENT is None or getattr(_TG_HTTP_CLIENT, "is_closed", False):
+            _TG_HTTP_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8)
+            )
+        return _TG_HTTP_CLIENT
+
+
+def _telegram_post(
+    url: str,
+    *,
+    json: dict[str, Any],
+    timeout: float = 12.0,
+    chat_id: Optional[str] = None,
+):
+    """Connection-pooled Telegram HTTP POST with shared per-chat 429 retry_after pacing."""
+    import httpx
+
+    chat_key = str(chat_id or (json or {}).get("chat_id") or "").strip()
+    if chat_key:
+        with _TG_CHAT_RETRY_LOCK:
+            until = _TG_CHAT_RETRY_UNTIL.get(chat_key, 0.0)
+            wait_sec = min(max(0.0, until - time.monotonic()), 15.0)
+        if wait_sec > 0.0:
+            time.sleep(wait_sec)
+
+    if _ORIG_HTTPX_POST is not None and httpx.post is not _ORIG_HTTPX_POST:
+        resp = httpx.post(url, json=json, timeout=timeout)
+    else:
+        resp = _get_telegram_http_client().post(url, json=json, timeout=timeout)
+
+    if chat_key and getattr(resp, "status_code", 0) == 429:
+        try:
+            err_data = resp.json() or {}
+            ra = float((err_data.get("parameters") or {}).get("retry_after", 5) or 5)
+        except Exception:
+            ra = 5.0
+        capped = max(1.0, min(ra, 15.0))
+        with _TG_CHAT_RETRY_LOCK:
+            _TG_CHAT_RETRY_UNTIL[chat_key] = max(
+                _TG_CHAT_RETRY_UNTIL.get(chat_key, 0.0), time.monotonic() + capped
+            )
+    return resp
+
 
 try:
     from config.credentials import load_all as _load_keychain
@@ -4332,13 +4394,17 @@ def send_push(
 
             def _post_with_transient_retry(req_payload: dict[str, Any], req_timeout: float = 12.0):
                 try:
-                    return httpx.post(url, json=req_payload, timeout=req_timeout)
+                    return _telegram_post(
+                        url, json=req_payload, timeout=req_timeout, chat_id=target_chat_id
+                    )
                 except (httpx.TimeoutException, httpx.ConnectError) as e_transient:
                     logger.info(
                         f"[TelegramPush] Transient network pause ({type(e_transient).__name__}) for chat {target_chat_id}; retrying once..."
                     )
                     time.sleep(0.8)
-                    return httpx.post(url, json=req_payload, timeout=req_timeout)
+                    return _telegram_post(
+                        url, json=req_payload, timeout=req_timeout, chat_id=target_chat_id
+                    )
 
             # Stage 1: Attempt standard formatted dispatch
             resp = _post_with_transient_retry(payload, req_timeout=12.0)
@@ -4365,7 +4431,7 @@ def send_push(
                     f"[TelegramPush] Telegram 429 flood control for chat {target_chat_id}; backing off {capped_wait:.1f}s"
                 )
                 time.sleep(capped_wait)
-                resp_rl = httpx.post(url, json=payload, timeout=10)
+                resp_rl = _telegram_post(url, json=payload, timeout=10, chat_id=target_chat_id)
                 if resp_rl.is_success:
                     _record_and_callback(resp_rl.json())
                     return True
@@ -4969,10 +5035,8 @@ def edit_message_text(
 
     def _do_edit():
         try:
-            import httpx
-
             url = f"https://api.telegram.org/bot{token}/editMessageText"
-            resp = httpx.post(url, json=payload, timeout=10)
+            resp = _telegram_post(url, json=payload, timeout=10, chat_id=target_chat_id)
             if resp.is_success:
                 logger.info(
                     f"[TelegramEdit] Successfully updated message {message_id} in chat {target_chat_id}"

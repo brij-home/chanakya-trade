@@ -2359,24 +2359,29 @@ def detect_index_call_setup(
             opens = active_ohlcv[col_o].values
             vols = active_ohlcv[col_v].values
 
-            # 5m ATR(14)
-            tr = [highs[0] - lows[0]]
-            for i in range(1, len(active_ohlcv)):
-                tr.append(
-                    max(
-                        highs[i] - lows[i],
-                        abs(highs[i] - closes[i - 1]),
-                        abs(lows[i] - closes[i - 1]),
-                    )
-                )
-            atr_14 = float(pd.Series(tr).rolling(min(14, len(tr)), min_periods=1).mean().iloc[-1])
+            # 5m ATR(14) & AvgVol(20) via analysis.technical SSOT (zero Python TR loop)
+            import numpy as _np
+            from analysis.technical import atr_array, rolling_mean_array
+
+            atr_arr = atr_array(
+                _np.asarray(highs, dtype=_np.float64),
+                _np.asarray(lows, dtype=_np.float64),
+                _np.asarray(closes, dtype=_np.float64),
+                period=min(14, len(active_ohlcv)),
+                smoothing="sma",
+                min_periods=1,
+            )
+            atr_14 = float(atr_arr[-1])
 
             last_bar_rng = max(0.1, float(highs[-1]) - float(lows[-1]))
             rng_atr_ratio = round(last_bar_rng / max(1.0, atr_14), 2)
 
-            avg_vol_20 = float(
-                pd.Series(vols).rolling(min(20, len(vols)), min_periods=1).mean().iloc[-1]
+            vol_ma_arr = rolling_mean_array(
+                _np.asarray(vols, dtype=_np.float64),
+                window=min(20, len(vols)),
+                min_periods=1,
             )
+            avg_vol_20 = float(vol_ma_arr[-1])
             last_vol = float(vols[-1])
             vol_ratio = round(last_vol / max(1.0, avg_vol_20), 2)
 

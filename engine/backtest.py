@@ -96,16 +96,17 @@ def _fetch_backtest_ohlcv(
                 dataset="ohlcv",
             )
             if lake_df is not None and not lake_df.empty:
-                work = lake_df.copy()
-                work.columns = [str(c).lower() for c in work.columns]
-                if "ts" in work.columns:
-                    idx = pd.to_datetime(work["ts"])
-                    if getattr(idx.dt, "tz", None) is not None:
-                        idx = idx.dt.tz_localize(None)
-                    work.index = idx
-                    work = work.drop(columns=["ts"])
-                work = work[~work.index.duplicated(keep="last")].sort_index()
-                if not work.empty:
+                from market.ohlcv_utils import normalize_ohlcv_df
+
+                work = normalize_ohlcv_df(
+                    lake_df,
+                    min_bars=1,
+                    require_open=False,
+                    sort_index=True,
+                    dedup_index=True,
+                    preserve_extra_cols=True,
+                )
+                if work is not None and not work.empty:
                     return work
         except Exception as e_lake:
             logger.debug(f"[engine.backtest] DuckDB lake query bypassed for {symbol}: {e_lake}")
@@ -128,11 +129,12 @@ def _fetch_backtest_ohlcv(
     df = get_ohlcv(**kwargs)
     if df is None or df.empty:
         return pd.DataFrame()
+    from market.ohlcv_utils import ensure_tz_naive_index
+
     work = df.copy()
     if not isinstance(work.index, pd.DatetimeIndex):
         work.index = pd.to_datetime(work.index)
-    if getattr(work.index, "tz", None) is not None:
-        work.index = work.index.tz_localize(None)
+    work = ensure_tz_naive_index(work)
     if as_of_norm is not None:
         work = work.loc[work.index <= as_of_norm]
     return work

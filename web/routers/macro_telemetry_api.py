@@ -348,8 +348,10 @@ async def skill_fii_flow():
         from market.flow_intel import get_flow_analysis
         from market.sentiment import get_fii_dii_data
 
-        flow = get_flow_analysis()
-        raw = get_fii_dii_data(days=5)
+        flow, raw = await asyncio.gather(
+            asyncio.to_thread(get_flow_analysis),
+            asyncio.to_thread(get_fii_dii_data, days=5),
+        )
 
         recent_days = [
             {

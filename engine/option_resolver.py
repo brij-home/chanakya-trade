@@ -741,16 +741,26 @@ def resolve_option_contract(
 
         try:
             from engine.iv_history_backfill import black76_option_price
+            from market.rule_schedule import monthly_expiry
 
-            eff_dte_fb = float(
-                max(
-                    1,
-                    dte_days
-                    if dte_days is not None
-                    else (max(10, h_spec.min_dte) if not h_spec.is_intraday else 3),
-                )
-            )
-            eff_iv_fb = max(0.08, min(1.5, float(vix_val) / 100.0))
+            if dte_days is not None:
+                eff_dte_fb = float(max(1, dte_days))
+            elif not h_spec.is_intraday:
+                eff_dte_fb = float(max(10, h_spec.min_dte))
+            elif not is_idx:
+                # Single-stock options only have monthly expiries; use calendar DTE to monthly expiry
+                exch_fb = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
+                m_exp = monthly_expiry(ref_ist.year, ref_ist.month, exchange=exch_fb)
+                if m_exp < ref_ist.date():
+                    nxt_m = 1 if ref_ist.month == 12 else ref_ist.month + 1
+                    nxt_y = ref_ist.year + 1 if ref_ist.month == 12 else ref_ist.year
+                    m_exp = monthly_expiry(nxt_y, nxt_m, exchange=exch_fb)
+                eff_dte_fb = float(max(5, (m_exp - ref_ist.date()).days))
+            else:
+                eff_dte_fb = 3.0
+
+            base_iv = float(vix_val) / 100.0
+            eff_iv_fb = max(0.08, min(1.5, base_iv if is_idx else max(0.28, base_iv * 1.8)))
             from config.constants import RISK_FREE_RATE
 
             carry_fb = math.exp(RISK_FREE_RATE * (eff_dte_fb / 365.0))
@@ -761,9 +771,11 @@ def resolve_option_contract(
                 eff_iv_fb,
                 option_type=opt_type,
             )
-            opt_ltp = round(max(min_fb, b76_px), 1)
+            intrinsic_fb = max(0.0, (spot - opt_strike) if is_bull else (opt_strike - spot))
+            opt_ltp = round(max(min_fb, intrinsic_fb + 0.5, b76_px), 1)
         except Exception:
-            opt_ltp = round(max(min_fb, spot * 0.007), 1)
+            intrinsic_fb = max(0.0, (spot - opt_strike) if is_bull else (opt_strike - spot))
+            opt_ltp = round(max(min_fb, intrinsic_fb + 0.5, spot * 0.007), 1)
 
         opt_sym = f"{clean_sym} {format_strike(opt_strike)} {opt_type}"
         is_est = True

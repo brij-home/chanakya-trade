@@ -39,6 +39,7 @@ logger = logging.getLogger("brokers.flattrade")
 log = logger
 
 from config.paths import app_data_path
+from market.single_flight_cache import BoundedTTLCache
 
 TOKEN_FILE = app_data_path("flattrade.json")
 DEFAULT_API_URL = "https://piconnect.flattrade.in/PiConnectAPI/"
@@ -57,9 +58,19 @@ _PRODUCT_MAP = {"CNC": "C", "MIS": "I", "NRML": "M", "CO": "H", "BO": "B"}
 _REV_PRODUCT_MAP = {v: k for k, v in _PRODUCT_MAP.items()}
 _ORDER_TYPE_MAP = {"MARKET": "MKT", "LIMIT": "LMT", "SL": "SL-LMT", "SL-M": "SL-MKT"}
 _IST = ZoneInfo("Asia/Kolkata")
-_FLATTRADE_RESOLVED_CACHE: dict[str, dict[str, str]] = {}
+_FLATTRADE_RESOLVED_CACHE: BoundedTTLCache[str, Any] = BoundedTTLCache(
+    ttl_seconds=None,
+    max_size=4096,
+    name="flattrade_resolved",
+)
 _FLATTRADE_FUT_TSYM_CACHE: dict[tuple[str, str, str], tuple[str, float]] = {}
 _CACHE_LOCK = threading.Lock()
+
+
+def _put_resolved_cache_locked(key: str, value: Any) -> None:
+    _FLATTRADE_RESOLVED_CACHE.set(key, value)
+
+
 _FUT_TSYM_TTL_SEC = 3600.0
 _GLOBAL_FT_AUTH_LOCK = threading.Lock()
 
@@ -228,6 +239,8 @@ class FlattradeAPI(BrokerAPI):
         self._ws_thread: Optional[threading.Thread] = None
         self._ws_stop = threading.Event()
         self._subscriptions: set[str] = set()
+        self._sub_lock = threading.Lock()
+        self._ws_lock = threading.RLock()
 
         self._load_token()
 
@@ -345,6 +358,8 @@ class FlattradeAPI(BrokerAPI):
         ):
             now = time.time()
             with _GLOBAL_FT_AUTH_LOCK:
+                if (self._token and self._token_date == _today_ist()) or self._load_token():
+                    return True
                 rem = _GLOBAL_FT_AUTH_BACKOFF_UNTIL - now
                 if rem > 0:
                     global _GLOBAL_FT_AUTH_LAST_WARN_TS
@@ -533,29 +548,23 @@ class FlattradeAPI(BrokerAPI):
 
     def _post(self, endpoint: str, payload: dict[str, Any], *, authenticated: bool = True) -> Any:
         if authenticated and not self.is_authenticated():
-            # Try headless re-authentication if credentials are present
-            if self._password and self._totp_secret and self._api_key and self._api_secret:
-                try:
-                    self.complete_login()
-                except Exception as e:
-                    raise RuntimeError(
-                        f"Flattrade session expired and auto-login failed: {e}"
-                    ) from e
-            else:
-                raise RuntimeError(
-                    "Flattrade session is missing or expired; please configure credentials in .env"
-                )
+            raise RuntimeError(
+                "Flattrade session is missing or expired and auto-login is unavailable; "
+                "please configure credentials in .env"
+            )
 
         body = dict(payload)
         body.setdefault("uid", self.user_id)
         raw_body = f"jData={json.dumps(body, separators=(',', ':'))}"
+        used_token = ""
         if authenticated:
             if not self._token:
                 if not self._load_token():
                     raise PermissionError(
                         f"[Flattrade] Broker unauthenticated for {endpoint}. Please log in."
                     )
-            raw_body += f"&jKey={self._token}"
+            used_token = self._token
+            raw_body += f"&jKey={used_token}"
 
         # Rate Governor pacing (fail-closed outside explicit ORDER priority to prevent 429 storms)
         gate = None
@@ -633,7 +642,6 @@ class FlattradeAPI(BrokerAPI):
         if str(result.get("stat", "")).lower() not in ("ok", "success"):
             message = result.get("emsg") or result.get("error") or "unknown broker error"
             if "session" in str(message).lower() or "invalid session" in str(message).lower():
-                self._token = ""
                 if (
                     authenticated
                     and self.user_id
@@ -646,7 +654,12 @@ class FlattradeAPI(BrokerAPI):
                         log.info(
                             f"[Flattrade] Session expired during {endpoint}. Auto-reauthenticating and retrying once..."
                         )
-                        self.complete_login()
+                        with _GLOBAL_FT_AUTH_LOCK:
+                            # Only clear/relogin if another thread has not already replaced `used_token`
+                            if not self._token or self._token == used_token:
+                                self._token = ""
+                                if not (self._load_token() and self._token != used_token):
+                                    self.complete_login()
                         body["uid"] = self.user_id
                         retry_raw = (
                             f"jData={json.dumps(body, separators=(',', ':'))}&jKey={self._token}"
@@ -671,14 +684,27 @@ class FlattradeAPI(BrokerAPI):
         return result
 
     @staticmethod
+    def _is_no_data_error(exc: Exception) -> bool:
+        """Noren returns stat=Not_Ok with 'no data' when a book or chart range is empty."""
+        return "no data" in str(exc).lower()
+
+    @staticmethod
     def _rows(result: Any, *keys: str) -> list[dict[str, Any]]:
-        """Normalize Noren's endpoint-dependent list/dict response shapes."""
+        """Normalize Noren's endpoint-dependent list/dict/JSON-string response shapes."""
         if isinstance(result, list):
-            return [
-                row
-                for row in result
-                if isinstance(row, dict) and str(row.get("stat", "Ok")).lower() in ("ok", "success")
-            ]
+            parsed: list[dict[str, Any]] = []
+            for row in result:
+                if isinstance(row, str):
+                    try:
+                        row = json.loads(row)
+                    except ValueError:
+                        continue
+                if isinstance(row, dict) and str(row.get("stat", "Ok")).lower() in (
+                    "ok",
+                    "success",
+                ):
+                    parsed.append(row)
+            return parsed
         if isinstance(result, dict):
             for key in keys:
                 rows = result.get(key)
@@ -719,7 +745,12 @@ class FlattradeAPI(BrokerAPI):
         return Funds(available_cash=available, used_margin=used, total_balance=available + used)
 
     def get_holdings(self) -> list[Holding]:
-        result = self._post("Holdings", {"prd": "C", "actid": self.account_id})
+        try:
+            result = self._post("Holdings", {"prd": "C", "actid": self.account_id})
+        except RuntimeError as exc:
+            if self._is_no_data_error(exc):
+                return []
+            raise
         rows = self._rows(result, "exch_tsym", "values", "holdings")
         holdings: list[Holding] = []
         for row in rows:
@@ -745,7 +776,12 @@ class FlattradeAPI(BrokerAPI):
         return holdings
 
     def get_positions(self) -> list[Position]:
-        result = self._post("PositionBook", {"actid": self.account_id})
+        try:
+            result = self._post("PositionBook", {"actid": self.account_id})
+        except RuntimeError as exc:
+            if self._is_no_data_error(exc):
+                return []
+            raise
         rows = self._rows(result, "values", "position", "positions")
         positions: list[Position] = []
         for row in rows:
@@ -779,24 +815,20 @@ class FlattradeAPI(BrokerAPI):
         exchange, symbol = instrument.split(":", 1) if ":" in instrument else ("NSE", instrument)
         key = f"{exchange.upper()}:{symbol.upper()}"
         with _CACHE_LOCK:
-            if key in _FLATTRADE_RESOLVED_CACHE:
-                cached = _FLATTRADE_RESOLVED_CACHE[key]
+            cached = _FLATTRADE_RESOLVED_CACHE.get(key)
+            if cached is not None:
                 if isinstance(cached, tuple) and len(cached) == 2:
                     neg_ts, neg_val = cached
                     if neg_val is None and (time.time() - neg_ts) < 60.0:
                         raise RuntimeError(
                             f"Flattrade could not resolve instrument {instrument} (cached negative)"
                         )
-                    _FLATTRADE_RESOLVED_CACHE.pop(key, None)
-                elif cached is None:
-                    raise RuntimeError(
-                        f"Flattrade could not resolve instrument {instrument} (cached negative)"
-                    )
+                    _FLATTRADE_RESOLVED_CACHE.invalidate(key)
                 else:
                     return cached
         if key in self._instrument_cache:
             with _CACHE_LOCK:
-                _FLATTRADE_RESOLVED_CACHE[key] = self._instrument_cache[key]
+                _put_resolved_cache_locked(key, self._instrument_cache[key])
             return self._instrument_cache[key]
 
         # 1. Official Index SSOT: Map indices to exact exchange tokens instantly (0ms)
@@ -807,7 +839,7 @@ class FlattradeAPI(BrokerAPI):
         if canonical in _FLATTRADE_INDEX_REGISTRY:
             resolved = dict(_FLATTRADE_INDEX_REGISTRY[canonical])
             with _CACHE_LOCK:
-                _FLATTRADE_RESOLVED_CACHE[key] = resolved
+                _put_resolved_cache_locked(key, resolved)
             self._instrument_cache[key] = resolved
             return resolved
 
@@ -841,7 +873,7 @@ class FlattradeAPI(BrokerAPI):
         values = result.get("values") or []
         if not values:
             with _CACHE_LOCK:
-                _FLATTRADE_RESOLVED_CACHE[key] = (time.time(), None)
+                _put_resolved_cache_locked(key, (time.time(), None))
             raise RuntimeError(f"Flattrade could not resolve instrument {instrument}")
 
         exact = next(
@@ -875,11 +907,11 @@ class FlattradeAPI(BrokerAPI):
         }
         if not resolved["token"]:
             with _CACHE_LOCK:
-                _FLATTRADE_RESOLVED_CACHE[key] = (time.time(), None)
+                _put_resolved_cache_locked(key, (time.time(), None))
             raise RuntimeError(f"Flattrade instrument lookup omitted token for {instrument}")
 
         with _CACHE_LOCK:
-            _FLATTRADE_RESOLVED_CACHE[key] = resolved
+            _put_resolved_cache_locked(key, resolved)
 
         lot_size = _int(exact.get("ls"), 0)
         tick_size = _num(exact.get("ti"), 0.0)
@@ -900,10 +932,11 @@ class FlattradeAPI(BrokerAPI):
                 )
             except Exception:
                 log.warning("Could not persist verified Flattrade contract metadata", exc_info=True)
-        self._instrument_cache[key] = resolved
-        tok = str(resolved["token"])
-        self._token_map[f"{resolved['exch']}|{tok}"] = resolved["tsym"]
-        self._token_map[tok] = resolved["tsym"]
+        with _CACHE_LOCK:
+            self._instrument_cache[key] = resolved
+            tok = str(resolved["token"])
+            self._token_map[f"{resolved['exch']}|{tok}"] = resolved["tsym"]
+            self._token_map[tok] = resolved["tsym"]
         try:
             from market.symbol_facade import get_symbol_facade
 
@@ -917,11 +950,12 @@ class FlattradeAPI(BrokerAPI):
         if not token:
             return None
         tok_str = str(token).strip()
-        if exch:
-            k = f"{exch.upper()}|{tok_str}"
-            if k in self._token_map:
-                return self._token_map[k]
-        return self._token_map.get(tok_str)
+        with _CACHE_LOCK:
+            if exch:
+                k = f"{exch.upper()}|{tok_str}"
+                if k in self._token_map:
+                    return self._token_map[k]
+            return self._token_map.get(tok_str)
 
     def get_quote(self, instruments: list[str] | str) -> dict[str, Quote]:
         if isinstance(instruments, str):
@@ -1059,13 +1093,19 @@ class FlattradeAPI(BrokerAPI):
         from_date=None,
         to_date=None,
     ) -> list[dict]:
-        resolved = self._resolve_instrument(f"{exchange}:{symbol}")
+        target = str(symbol) if ":" in str(symbol) else f"{exchange}:{symbol}"
+        resolved = self._resolve_instrument(target)
         end_date = to_date or datetime.now(_IST)
         start_date = from_date or (end_date - timedelta(days=365))
         if interval.lower() in {"day", "1d", "d"}:
             endpoint = "EODChartData"
+            eod_sym = (
+                resolved["tsym"]
+                if ":" in str(resolved["tsym"])
+                else f"{resolved['exch']}:{resolved['tsym']}"
+            )
             payload = {
-                "sym": resolved["tsym"],
+                "sym": eod_sym,
                 "from": str(int(start_date.timestamp())),
                 "to": str(int(end_date.timestamp())),
             }
@@ -1101,7 +1141,12 @@ class FlattradeAPI(BrokerAPI):
                 "et": str(int(end_date.timestamp())),
                 "intrv": minutes,
             }
-        result = self._post(endpoint, payload)
+        try:
+            result = self._post(endpoint, payload)
+        except RuntimeError as exc:
+            if self._is_no_data_error(exc):
+                return []
+            raise
         rows = self._rows(result, "values", "data")
         candles = []
         for row in rows:
@@ -1363,7 +1408,12 @@ class FlattradeAPI(BrokerAPI):
         return bool(result.get("result") or result.get("norenordno"))
 
     def get_orders(self) -> list[Order]:
-        result = self._post("OrderBook", {"actid": self.account_id})
+        try:
+            result = self._post("OrderBook", {"actid": self.account_id})
+        except RuntimeError as exc:
+            if self._is_no_data_error(exc):
+                return []
+            raise
         rows = self._rows(result, "values", "data")
         orders: list[Order] = []
         for row in rows:
@@ -1445,10 +1495,14 @@ class FlattradeAPI(BrokerAPI):
                     stat = str(msg.get("s", "")).upper()
                     if stat == "OK":
                         log.info("[Flattrade] WebSocket connection acknowledged and authenticated.")
-                        if self._subscriptions:
-                            self._send_subscription_batches(
-                                ws, sorted(self._subscriptions), task="t"
-                            )
+                        sub_lock = getattr(self, "_sub_lock", None)
+                        if sub_lock is not None:
+                            with sub_lock:
+                                subs_snap = sorted(self._subscriptions)
+                        else:
+                            subs_snap = sorted(self._subscriptions)
+                        if subs_snap:
+                            self._send_subscription_batches(ws, subs_snap, task="t")
                     else:
                         log.warning(
                             f"[Flattrade] WebSocket authentication rejected ({msg}). "
@@ -1602,54 +1656,88 @@ class FlattradeAPI(BrokerAPI):
                     if self._ws_stop.wait(timeout=backoff):
                         break
 
-        self._ws_stop.clear()
-        self._ws_thread = threading.Thread(target=_run, daemon=True)
-        self._ws_thread.start()
+        ws_lock = getattr(self, "_ws_lock", None)
+        if ws_lock is not None:
+            with ws_lock:
+                if self._ws_thread and self._ws_thread.is_alive():
+                    return
+                self._ws_stop.clear()
+                self._ws_thread = threading.Thread(target=_run, daemon=True)
+                self._ws_thread.start()
+        else:
+            self._ws_stop.clear()
+            self._ws_thread = threading.Thread(target=_run, daemon=True)
+            self._ws_thread.start()
 
     def subscribe(self, instruments: list[str]) -> None:
         """Subscribe to real-time market data ticks over WebSocket."""
         tokens = []
+        sub_lock = getattr(self, "_sub_lock", None)
         for instrument in instruments:
             try:
                 resolved = self._resolve_instrument(instrument)
                 token = f"{resolved['exch']}|{resolved['token']}"
                 tokens.append(token)
-                self._subscriptions.add(token)
+                if sub_lock is not None:
+                    with sub_lock:
+                        self._subscriptions.add(token)
+                else:
+                    self._subscriptions.add(token)
             except Exception as e_sub:
                 log.debug(f"[Flattrade] Resolve failed for subscription {instrument}: {e_sub}")
-        if self._ws and tokens:
-            self._send_subscription_batches(self._ws, tokens, task="t")
+        ws_obj = self._ws
+        if ws_obj and tokens:
+            self._send_subscription_batches(ws_obj, tokens, task="t")
 
     def unsubscribe(self, instruments: list[str]) -> None:
         """Unsubscribe from real-time market data ticks over WebSocket."""
-        if self._ws:
+        ws_obj = self._ws
+        sub_lock = getattr(self, "_sub_lock", None)
+        if ws_obj:
             tokens = []
             for instrument in instruments:
                 try:
                     resolved = self._resolve_instrument(instrument)
                     token = f"{resolved['exch']}|{resolved['token']}"
                     tokens.append(token)
-                    self._subscriptions.discard(token)
+                    if sub_lock is not None:
+                        with sub_lock:
+                            self._subscriptions.discard(token)
+                    else:
+                        self._subscriptions.discard(token)
                 except Exception as e_unsub:
                     log.debug(
                         f"[Flattrade] Unsubscribe resolution error for {instrument}: {e_unsub}"
                     )
             if tokens:
-                self._send_subscription_batches(self._ws, tokens, task="u")
+                self._send_subscription_batches(ws_obj, tokens, task="u")
 
     def subscribe_websocket(self, instruments: list[str], on_tick: Optional[Any] = None) -> None:
         """Canonical streaming interface matching primary adapters: ensures WS started and subscribes."""
-        if not self._ws_thread or not self._ws_thread.is_alive():
-            if on_tick is not None:
-                self.start_websocket(on_tick)
+        ws_lock = getattr(self, "_ws_lock", None)
+        if ws_lock is not None:
+            with ws_lock:
+                if (not self._ws_thread or not self._ws_thread.is_alive()) and on_tick is not None:
+                    self.start_websocket(on_tick)
+        else:
+            if not self._ws_thread or not self._ws_thread.is_alive():
+                if on_tick is not None:
+                    self.start_websocket(on_tick)
         if instruments:
             self.subscribe(instruments)
 
     def stop_websocket(self) -> None:
         self._ws_stop.set()
-        if self._ws:
+        ws_lock = getattr(self, "_ws_lock", None)
+        if ws_lock is not None:
+            with ws_lock:
+                ws_obj = self._ws
+                self._ws = None
+        else:
+            ws_obj = self._ws
+            self._ws = None
+        if ws_obj:
             try:
-                self._ws.close()
+                ws_obj.close()
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.flattrade] WebSocket close error: {e_suppressed}")
-            self._ws = None

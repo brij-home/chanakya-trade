@@ -173,41 +173,24 @@ class EnsembleSignal:
 
 def _adx(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Series, pd.Series]:
     """
-    Average Directional Index + DI+ / DI- lines.
+    Average Directional Index + DI+ / DI- lines via analysis.dmi_filter SSOT.
 
     Returns: (adx_series, di_plus_series, di_minus_series)
     All normalised to 0-100.
     """
-    high = df["high"]
-    low = df["low"]
-    close = df["close"]
+    from analysis.dmi_filter import compute_dmi_arrays
+    from analysis.technical import extract_hlc_arrays
 
-    # True range
-    tr = pd.concat(
-        [
-            high - low,
-            (high - close.shift()).abs(),
-            (low - close.shift()).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-
-    # Directional movement
-    up_move = high.diff()
-    down_move = -low.diff()
-
-    dm_plus = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
-    dm_minus = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
-
-    # Wilder smoothing (EWM approximation)
-    atr14 = tr.ewm(span=period, min_periods=period, adjust=False).mean()
-    di_plus = 100 * dm_plus.ewm(span=period, min_periods=period, adjust=False).mean() / atr14
-    di_minus = 100 * dm_minus.ewm(span=period, min_periods=period, adjust=False).mean() / atr14
-
-    dx = 100 * (di_plus - di_minus).abs() / (di_plus + di_minus).replace(0, np.nan)
-    adx_series = dx.ewm(span=period, min_periods=period, adjust=False).mean()
-
-    return adx_series, di_plus, di_minus
+    high, low, close = extract_hlc_arrays(df)
+    di_plus, di_minus, adx_arr = compute_dmi_arrays(high, low, close, period=period)
+    if len(adx_arr) == 0:
+        empty = pd.Series(np.nan, index=df.index, dtype=float)
+        return empty, empty.copy(), empty.copy()
+    return (
+        pd.Series(adx_arr, index=df.index, dtype=float),
+        pd.Series(di_plus, index=df.index, dtype=float),
+        pd.Series(di_minus, index=df.index, dtype=float),
+    )
 
 
 def _hurst_exponent(close: pd.Series, min_window: int = 8) -> Optional[float]:

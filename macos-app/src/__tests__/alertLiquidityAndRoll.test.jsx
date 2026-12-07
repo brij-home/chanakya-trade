@@ -28,8 +28,19 @@ describe('AlertCompactRow Horizon, Liquidity, and Strike Roll', () => {
       contract_symbol: 'NIFTY2692425000CE',
     }
 
-    render(<AlertCompactRow alert={alert} onExpand={() => {}} isExpanded={false} />)
-    expect(screen.getByText(/INTRADAY.*15:15/i)).toBeInTheDocument()
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-09-24T10:00:00+05:30'))
+      const { unmount } = render(<AlertCompactRow alert={alert} onExpand={() => {}} isExpanded={false} />)
+      expect(screen.getByText(/INTRADAY.*15:15/i)).toBeInTheDocument()
+      unmount()
+
+      vi.setSystemTime(new Date('2026-12-07T10:00:00+05:30'))
+      render(<AlertCompactRow alert={alert} onExpand={() => {}} isExpanded={false} />)
+      expect(screen.getByText(/INTRADAY.*15:30/i)).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('renders MCX 23:15 cutoff for commodity intraday alerts', () => {

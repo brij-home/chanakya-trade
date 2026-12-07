@@ -41,50 +41,26 @@ from config.constants import IST
 
 
 def _calculate_5m_atr(df: Any, period: int = 14) -> float:
-    """Calculate 5-minute ATR to establish dynamic noise floor."""
-    try:
-        if df is None or len(df) < 1:
-            return 0.0
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
-        high = df[col_h]
-        low = df[col_l]
-        if len(df) == 1:
-            return float(high.iloc[0] - low.iloc[0])
-        close = df[col_c]
-        tr1 = high - low
-        tr2 = (high - close.shift(1)).abs()
-        tr3 = (low - close.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        val = tr.rolling(min(period, len(df)), min_periods=1).mean().iloc[-1]
-        return float(val) if not np.isnan(val) else 0.0
-    except Exception:
-        return 0.0
+    """Calculate 5-minute ATR via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        min_bars=1,
+        min_periods=1,
+        allow_single_bar=True,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
 
 
 def _calculate_vwap(df: pd.DataFrame) -> pd.Series:
-    """Calculates single-session VWAP from intraday bars (resets on latest trading date)."""
-    df_sess = df
-    if hasattr(df.index, "date"):
-        try:
-            dates = df.index.date
-            if len(dates) > 0:
-                latest_date = dates[-1]
-                sub = df[dates == latest_date]
-                if len(sub) >= 1:
-                    df_sess = sub
-        except Exception:
-            df_sess = df
-    col_h = "high" if "high" in df_sess.columns else "High"
-    col_l = "low" if "low" in df_sess.columns else "Low"
-    col_c = "close" if "close" in df_sess.columns else "Close"
-    col_v = "volume" if "volume" in df_sess.columns else "Volume"
-    typical_price = (df_sess[col_h] + df_sess[col_l] + df_sess[col_c]) / 3.0
-    cum_vol = df_sess[col_v].cumsum()
-    cum_vp = (typical_price * df_sess[col_v]).cumsum()
-    sess_vwap = cum_vp / cum_vol.replace(0, np.nan)
-    return sess_vwap.reindex(df.index)
+    """Calculates single-session VWAP from intraday bars via analysis.technical SSOT."""
+    from analysis.technical import session_vwap_series
+
+    return session_vwap_series(df, latest_session_only=True, fallback_to_tp=False)
 
 
 def detect_trend_day_pullback(

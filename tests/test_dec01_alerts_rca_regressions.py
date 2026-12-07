@@ -428,7 +428,7 @@ def test_opening_drive_overextended_stages_primed_symmetrically(monkeypatch):
 
     # Mock a wide-SL Sensex-like option resolution with spread details
     def _mock_resolve_opt(
-        symbol, spot, direction, underlying_sl, underlying_target, prefer_options=True
+        symbol, spot, direction, underlying_sl, underlying_target, prefer_options=True, **kwargs
     ):
         is_bull = direction == "BULLISH"
         return ResolvedOptionPlan(
@@ -549,7 +549,7 @@ def test_opening_drive_wide_spot_sl_forces_spread_only_even_under_standard_vix(m
     monkeypatch.setattr("engine.daily_levels.get_daily_levels", lambda *args, **kwargs: None)
 
     def _wide_risk_opt(
-        symbol, spot, direction, underlying_sl, underlying_target, prefer_options=True
+        symbol, spot, direction, underlying_sl, underlying_target, prefer_options=True, **kwargs
     ):
         # spot ~ 25150, open/sl ~ 25000 -> |Spot - SL| * |0.55| ~ 82.5 pts vs 28% of 200 (56 pts)
         return ResolvedOptionPlan(

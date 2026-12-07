@@ -208,6 +208,92 @@ def is_valid_order_transition(current_status: Any, target_status: Any) -> bool:
     return tgt_rank >= curr_rank
 
 
+_UNSET = object()
+
+
+def _update_order_status_monotonic(
+    order_id: str,
+    target_status: str,
+    *,
+    now_iso: str,
+    broker_order_id: Any = _UNSET,
+    rejection_reason: Any = _UNSET,
+    filled_quantity: Any = _UNSET,
+    average_fill_price: Any = _UNSET,
+    release_reservation: bool = False,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """
+    Monotonically update `orders_ledger` under BEGIN IMMEDIATE + optimistic CAS.
+    Returns (updated, latest_row_dict). Refuses regressions when OrderSocket or
+    recovery sync already progressed the order to a higher or terminal state.
+    """
+    tgt_status = str(target_status or "").upper().strip()
+    with _get_orders_db() as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM orders_ledger WHERE order_id = ? LIMIT 1",
+                (order_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return False, None
+
+            cur_status = str(row["status"] or "").upper().strip()
+            if cur_status != tgt_status and not is_valid_order_transition(cur_status, tgt_status):
+                conn.rollback()
+                return False, dict(row)
+
+            clauses = ["status = ?", "updated_at = ?"]
+            params: list[Any] = [tgt_status, now_iso]
+
+            if broker_order_id is not _UNSET:
+                if broker_order_id is None:
+                    clauses.append("broker_order_id = NULL")
+                else:
+                    clauses.append("broker_order_id = COALESCE(broker_order_id, ?)")
+                    params.append(broker_order_id)
+
+            if rejection_reason is not _UNSET:
+                clauses.append("rejection_reason = ?")
+                params.append(rejection_reason)
+
+            if filled_quantity is not _UNSET and filled_quantity is not None:
+                clauses.append("filled_quantity = MAX(filled_quantity, ?)")
+                params.append(int(filled_quantity))
+
+            if average_fill_price is not _UNSET and average_fill_price is not None:
+                clauses.append("average_fill_price = COALESCE(?, average_fill_price)")
+                params.append(float(average_fill_price))
+
+            sql = f"UPDATE orders_ledger SET {', '.join(clauses)} WHERE order_id = ? AND status = ?"
+            params.extend([order_id, row["status"]])
+            cur = conn.execute(sql, tuple(params))
+            if cur.rowcount != 1:
+                conn.rollback()
+                refreshed = conn.execute(
+                    "SELECT * FROM orders_ledger WHERE order_id = ? LIMIT 1",
+                    (order_id,),
+                ).fetchone()
+                return False, dict(refreshed) if refreshed is not None else None
+
+            if release_reservation:
+                conn.execute(
+                    "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                    (now_iso, order_id),
+                )
+            refreshed = conn.execute(
+                "SELECT * FROM orders_ledger WHERE order_id = ? LIMIT 1",
+                (order_id,),
+            ).fetchone()
+            conn.commit()
+            return True, dict(refreshed) if refreshed is not None else None
+        except Exception:
+            conn.rollback()
+            raise
+
+
 OrderSide = Literal["BUY", "SELL"]
 OrderType = Literal["MARKET", "LIMIT", "SL_LIMIT", "SL_MARKET"]
 ProductType = Literal["CNC", "MIS", "NRML"]
@@ -3146,15 +3232,27 @@ def _execute_order_intent_body(
 
                 norm_status = normalize_order_status(broker_res.status)
                 if norm_status in ("COMPLETE", "OPEN", "SUBMITTED"):
-                    d["status"] = "OPEN" if norm_status in ("OPEN", "SUBMITTED") else "FILLED"
-                    d["broker_order_id"] = broker_res.order_id
-
-                    with _get_orders_db() as conn:
-                        conn.execute(
-                            "UPDATE orders_ledger SET status = ?, broker_order_id = ?, updated_at = ? WHERE order_id = ?",
-                            (d["status"], d["broker_order_id"], now_iso, order_id),
+                    target_status = "OPEN" if norm_status in ("OPEN", "SUBMITTED") else "FILLED"
+                    updated, latest_row = _update_order_status_monotonic(
+                        order_id,
+                        target_status,
+                        now_iso=now_iso,
+                        broker_order_id=broker_res.order_id,
+                    )
+                    if updated or latest_row is None:
+                        d["status"] = target_status
+                        d["broker_order_id"] = (latest_row or {}).get(
+                            "broker_order_id"
+                        ) or broker_res.order_id
+                    else:
+                        d["status"] = latest_row.get("status", target_status)
+                        d["broker_order_id"] = (
+                            latest_row.get("broker_order_id") or broker_res.order_id
                         )
-                        conn.commit()
+                        if latest_row.get("filled_quantity") is not None:
+                            d["filled_quantity"] = latest_row["filled_quantity"]
+                        if latest_row.get("average_fill_price") is not None:
+                            d["average_fill_price"] = latest_row["average_fill_price"]
 
                     # Ingest authentic fills on OPEN, SUBMITTED, FILLED, or PARTIALLY_FILLED
                     if d["status"] in ("FILLED", "PARTIALLY_FILLED", "OPEN", "SUBMITTED"):
@@ -3278,15 +3376,27 @@ def _execute_order_intent_body(
                             )
 
                 elif broker_res.status == "REJECTED":
-                    d["status"] = "REJECTED"
-                    d["rejection_reason"] = broker_res.message or "Rejected by live broker"
-
-                    with _get_orders_db() as conn:
-                        conn.execute(
-                            "UPDATE orders_ledger SET status = ?, rejection_reason = ?, updated_at = ? WHERE order_id = ?",
-                            (d["status"], d["rejection_reason"], now_iso, order_id),
+                    rej_reason = broker_res.message or "Rejected by live broker"
+                    updated, latest_row = _update_order_status_monotonic(
+                        order_id,
+                        "REJECTED",
+                        now_iso=now_iso,
+                        rejection_reason=rej_reason,
+                        release_reservation=True,
+                    )
+                    if (
+                        not updated
+                        and latest_row is not None
+                        and latest_row.get("status") != "REJECTED"
+                    ):
+                        d.update(latest_row)
+                        logger.info(
+                            f"[order_lifecycle] Ignored regressive REJECTED REST ack for {order_id}; "
+                            f"authoritative status is already {d['status']}."
                         )
-                        conn.commit()
+                    else:
+                        d["status"] = "REJECTED"
+                        d["rejection_reason"] = rej_reason
 
                     try:
                         from market.fyers_tbt_manager import FyersTbtManager
@@ -3307,25 +3417,34 @@ def _execute_order_intent_body(
 
                 else:
                     # Ambiguous state -> freeze, but preserve authentic broker order ID if present
-                    d["status"] = "UNKNOWN_FREEZE"
-                    d["broker_order_id"] = str(getattr(broker_res, "order_id", None) or "") or None
-                    d["rejection_reason"] = (
+                    ambig_broker_id = str(getattr(broker_res, "order_id", None) or "") or None
+                    ambig_reason = (
                         f"Ambiguous broker response status: {broker_res.status}. "
                         "Order frozen for manual reconciliation."
                     )
-
-                    with _get_orders_db() as conn:
-                        conn.execute(
-                            "UPDATE orders_ledger SET status = ?, broker_order_id = ?, rejection_reason = ?, updated_at = ? WHERE order_id = ?",
-                            (
-                                d["status"],
-                                d["broker_order_id"],
-                                d["rejection_reason"],
-                                now_iso,
-                                order_id,
-                            ),
+                    updated, latest_row = _update_order_status_monotonic(
+                        order_id,
+                        "UNKNOWN_FREEZE",
+                        now_iso=now_iso,
+                        broker_order_id=ambig_broker_id if ambig_broker_id else _UNSET,
+                        rejection_reason=ambig_reason,
+                    )
+                    if (
+                        not updated
+                        and latest_row is not None
+                        and latest_row.get("status") != "UNKNOWN_FREEZE"
+                    ):
+                        d.update(latest_row)
+                        logger.info(
+                            f"[order_lifecycle] Skipped ambiguous UNKNOWN_FREEZE overwrite for {order_id}; "
+                            f"OrderSocket already updated status to {d['status']}."
                         )
-                        conn.commit()
+                        return _row_to_intent(d)
+                    d["status"] = "UNKNOWN_FREEZE"
+                    d["broker_order_id"] = (latest_row or {}).get(
+                        "broker_order_id"
+                    ) or ambig_broker_id
+                    d["rejection_reason"] = ambig_reason
 
                     record_audit_event(
                         event_type="ORDER_UNKNOWN_FREEZE",
@@ -3443,23 +3562,14 @@ def _execute_order_intent_body(
                             if norm_status != "COMPLETE":
                                 all_complete = False
 
-                            with _get_orders_db() as conn:
-                                conn.execute(
-                                    """
-                                    UPDATE orders_ledger
-                                    SET status = ?, broker_order_id = ?, filled_quantity = ?, average_fill_price = ?, updated_at = ?
-                                    WHERE order_id = ?
-                                    """,
-                                    (
-                                        c_status,
-                                        c_broker_id,
-                                        c_filled,
-                                        c_avg_px if c_avg_px > 0 else None,
-                                        now_iso,
-                                        c_order_id,
-                                    ),
-                                )
-                                conn.commit()
+                            _update_order_status_monotonic(
+                                c_order_id,
+                                c_status,
+                                now_iso=now_iso,
+                                broker_order_id=c_broker_id,
+                                filled_quantity=c_filled,
+                                average_fill_price=c_avg_px if c_avg_px > 0 else None,
+                            )
 
                             _record_order_event(
                                 c_order_id,
@@ -3472,12 +3582,13 @@ def _execute_order_intent_body(
                         elif norm_status == "REJECTED":
                             any_rejected = True
                             rej_msg = b_res.message or "Tranche rejected by live broker"
-                            with _get_orders_db() as conn:
-                                conn.execute(
-                                    "UPDATE orders_ledger SET status = 'REJECTED', rejection_reason = ?, updated_at = ? WHERE order_id = ?",
-                                    (rej_msg, now_iso, c_order_id),
-                                )
-                                conn.commit()
+                            _update_order_status_monotonic(
+                                c_order_id,
+                                "REJECTED",
+                                now_iso=now_iso,
+                                rejection_reason=rej_msg,
+                                release_reservation=True,
+                            )
                             _record_order_event(
                                 c_order_id,
                                 "CHILD_ORDER_REJECTED",
@@ -3494,12 +3605,13 @@ def _execute_order_intent_body(
                             f"Live child order broker call raised {type(tranche_exc).__name__}: {tranche_exc}. "
                             "Child slice status ambiguous; frozen for manual reconciliation."
                         )
-                        with _get_orders_db() as conn:
-                            conn.execute(
-                                "UPDATE orders_ledger SET status = 'UNKNOWN_FREEZE', broker_order_id = NULL, rejection_reason = ?, updated_at = ? WHERE order_id = ?",
-                                (c_reason, now_iso, c_order_id),
-                            )
-                            conn.commit()
+                        _update_order_status_monotonic(
+                            c_order_id,
+                            "UNKNOWN_FREEZE",
+                            now_iso=now_iso,
+                            broker_order_id=None,
+                            rejection_reason=c_reason,
+                        )
                         _record_order_event(
                             c_order_id,
                             "UNKNOWN_FREEZE",
@@ -3521,25 +3633,15 @@ def _execute_order_intent_body(
                         d["average_fill_price"] = (
                             (total_cost / total_filled_qty) if total_filled_qty > 0 else None
                         )
-                        with _get_orders_db() as conn:
-                            conn.execute(
-                                """
-                                UPDATE orders_ledger
-                                SET status = ?, broker_order_id = ?, rejection_reason = ?, filled_quantity = ?,
-                                    average_fill_price = ?, updated_at = ?
-                                WHERE order_id = ?
-                                """,
-                                (
-                                    d["status"],
-                                    d["broker_order_id"],
-                                    d["rejection_reason"],
-                                    d["filled_quantity"],
-                                    d["average_fill_price"],
-                                    now_iso,
-                                    order_id,
-                                ),
-                            )
-                            conn.commit()
+                        _update_order_status_monotonic(
+                            order_id,
+                            d["status"],
+                            now_iso=now_iso,
+                            broker_order_id=d["broker_order_id"],
+                            rejection_reason=d["rejection_reason"],
+                            filled_quantity=d["filled_quantity"],
+                            average_fill_price=d["average_fill_price"],
+                        )
                         record_audit_event(
                             event_type="ORDER_UNKNOWN_FREEZE",
                             mode=mode_info.mode.name,
@@ -3573,25 +3675,15 @@ def _execute_order_intent_body(
                         f"SLICED:{','.join(str(tid) for tid in tranche_order_ids)}"
                     )
 
-                with _get_orders_db() as conn:
-                    conn.execute(
-                        """
-                        UPDATE orders_ledger
-                        SET status = ?, broker_order_id = ?, rejection_reason = ?, filled_quantity = ?,
-                            average_fill_price = ?, updated_at = ?
-                        WHERE order_id = ?
-                        """,
-                        (
-                            d["status"],
-                            d["broker_order_id"],
-                            d.get("rejection_reason"),
-                            d["filled_quantity"],
-                            d["average_fill_price"],
-                            now_iso,
-                            order_id,
-                        ),
-                    )
-                    conn.commit()
+                _update_order_status_monotonic(
+                    order_id,
+                    d["status"],
+                    now_iso=now_iso,
+                    broker_order_id=d["broker_order_id"],
+                    rejection_reason=d.get("rejection_reason"),
+                    filled_quantity=d["filled_quantity"],
+                    average_fill_price=d["average_fill_price"],
+                )
 
                 _record_order_event(
                     order_id,
@@ -3607,20 +3699,34 @@ def _execute_order_intent_body(
                 )
 
         except Exception as live_exc:
-            # Ambiguous or timed-out broker call: MUST NOT fabricate order ID or set OPEN.
-            d["status"] = "UNKNOWN_FREEZE"
-            d["broker_order_id"] = None
-            d["rejection_reason"] = (
+            # Ambiguous or timed-out broker call: MUST NOT fabricate order ID or set OPEN,
+            # and MUST NOT clobber an authoritative OrderSocket advancement past SUBMITTING.
+            freeze_reason = (
                 f"Live broker call raised {type(live_exc).__name__}: {live_exc}. "
                 "Order status ambiguous; frozen for manual reconciliation."
             )
-
-            with _get_orders_db() as conn:
-                conn.execute(
-                    "UPDATE orders_ledger SET status = ?, broker_order_id = ?, rejection_reason = ?, updated_at = ? WHERE order_id = ?",
-                    (d["status"], d["broker_order_id"], d["rejection_reason"], now_iso, order_id),
+            updated, latest_row = _update_order_status_monotonic(
+                order_id,
+                "UNKNOWN_FREEZE",
+                now_iso=now_iso,
+                broker_order_id=None,
+                rejection_reason=freeze_reason,
+            )
+            if (
+                not updated
+                and latest_row is not None
+                and latest_row.get("status") != "UNKNOWN_FREEZE"
+            ):
+                d.update(latest_row)
+                logger.info(
+                    f"[order_lifecycle] Live REST raised {type(live_exc).__name__} for {order_id}, "
+                    f"but ledger already holds authoritative state {d['status']}."
                 )
-                conn.commit()
+                return _row_to_intent(d)
+
+            d["status"] = "UNKNOWN_FREEZE"
+            d["broker_order_id"] = None
+            d["rejection_reason"] = freeze_reason
 
             record_audit_event(
                 event_type="ORDER_UNKNOWN_FREEZE",
@@ -5648,103 +5754,137 @@ def sync_execution_orders() -> dict[str, Any]:
     events_to_record: list[tuple[str, str, int]] = []
     now_sync_iso = datetime.now(timezone.utc).isoformat()
     replayed_broker_ids: list[str] = []
+
+    # Step 1: Resolve missing broker_order_id tags and snapshot known orders, then immediately release DB slot
     with _get_orders_db() as conn:
         conn.row_factory = sqlite3.Row
-        # Reconcile pending tag-matched SUBMITTING / UNKNOWN_FREEZE rows lacking broker_order_id first
-        pending_tag_rows = conn.execute(
-            "SELECT * FROM orders_ledger WHERE broker_order_id IS NULL AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE')"
-        ).fetchall()
-        for p_row in pending_tag_rows:
-            p_oid = str(p_row["order_id"])
-            matched_tag_order = by_tag.get(p_oid) or by_tag.get(_normalize_fyers_tag(p_oid))
-            if not matched_tag_order or not getattr(matched_tag_order, "order_id", None):
-                continue
-            b_oid_matched = str(matched_tag_order.order_id)
-            conn.execute(
-                "UPDATE orders_ledger SET broker_order_id = ?, updated_at = ? WHERE order_id = ?",
-                (b_oid_matched, now_sync_iso, p_oid),
-            )
-            replayed_broker_ids.append(b_oid_matched)
-
-        known_rows = conn.execute(
-            "SELECT * FROM orders_ledger WHERE broker_order_id IS NOT NULL"
-        ).fetchall()
-        known_ids = {str(row["broker_order_id"]) for row in known_rows}
-        parent_ids_to_sync: set[str] = set()
-        for row in known_rows:
-            if row["parent_order_id"]:
-                parent_ids_to_sync.add(str(row["parent_order_id"]))
-            broker_order = by_id.get(str(row["broker_order_id"]))
-            if not broker_order:
-                continue
-            new_status = status_map.get(str(getattr(broker_order, "status", "")).upper())
-            b_filled_qty = int(getattr(broker_order, "filled_quantity", 0) or 0)
-            b_avg_price = float(getattr(broker_order, "average_price", 0.0) or 0.0)
-            now_sync_iso = datetime.now(timezone.utc).isoformat()
-
-            # Ingest executions if fills occurred
-            if new_status in ("FILLED", "PARTIALLY_FILLED") or b_filled_qty > 0:
-                try:
-                    ingest_broker_executions(
-                        order_id=str(row["order_id"]),
-                        broker_order_id=str(row["broker_order_id"]),
-                        live_broker=broker,
-                        broker_res=broker_order,
-                        order_details=dict(row),
-                    )
-                except Exception as e_sync_ingest:
-                    logger.error(
-                        f"[order_lifecycle] sync execution ingestion failed for {row['order_id']}: {e_sync_ingest}"
-                    )
-
-            effective_status = new_status or str(row["status"])
-            if new_status and not is_valid_order_transition(row["status"], effective_status):
-                continue
-            if (new_status and new_status != row["status"]) or (
-                b_filled_qty > int(row["filled_quantity"] or 0)
-            ):
-                cur_sync_cas = conn.execute(
-                    """
-                    UPDATE orders_ledger
-                    SET status = ?, filled_quantity = MAX(filled_quantity, ?), average_fill_price = COALESCE(?, average_fill_price), last_sync_at = ?, updated_at = ?
-                    WHERE order_id = ? AND status = ?
-                    """,
-                    (
-                        effective_status,
-                        b_filled_qty,
-                        b_avg_price if b_avg_price > 0 else None,
-                        now_sync_iso,
-                        now_sync_iso,
-                        row["order_id"],
-                        row["status"],
-                    ),
-                )
-                if cur_sync_cas.rowcount != 1:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            pending_tag_rows = conn.execute(
+                "SELECT * FROM orders_ledger WHERE broker_order_id IS NULL AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE')"
+            ).fetchall()
+            for p_row in pending_tag_rows:
+                p_oid = str(p_row["order_id"])
+                matched_tag_order = by_tag.get(p_oid) or by_tag.get(_normalize_fyers_tag(p_oid))
+                if not matched_tag_order or not getattr(matched_tag_order, "order_id", None):
                     continue
-                if effective_status in ("CANCELLED", "REJECTED", "EXPIRED"):
-                    try:
-                        from market.fyers_tbt_manager import FyersTbtManager
-
-                        sym = str(row["symbol"]) if "symbol" in row.keys() else None
-                        if sym:
-                            FyersTbtManager().unregister_in_flight(sym)
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.order_lifecycle] Non-fatal exception suppressed: {e_suppressed}"
-                        )
-
-                events_to_record.append(
-                    (
-                        str(row["order_id"]),
-                        effective_status,
-                        int(getattr(broker_order, "filled_quantity", 0) or 0),
-                    )
+                b_oid_matched = str(matched_tag_order.order_id)
+                cur_tag_up = conn.execute(
+                    "UPDATE orders_ledger SET broker_order_id = ?, updated_at = ? WHERE order_id = ? AND broker_order_id IS NULL",
+                    (b_oid_matched, now_sync_iso, p_oid),
                 )
-                changed += 1
-        for pid in parent_ids_to_sync:
-            _reconcile_parent_order_in_conn(conn, pid, now_sync_iso)
-        unknown_broker_orders = len(set(by_id).difference(known_ids))
-        conn.commit()
+                if cur_tag_up.rowcount == 1:
+                    replayed_broker_ids.append(b_oid_matched)
+
+            known_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM orders_ledger WHERE broker_order_id IS NOT NULL"
+                ).fetchall()
+            ]
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    known_ids = {str(row["broker_order_id"]) for row in known_rows}
+    parent_ids_to_sync: set[str] = set()
+    pending_status_updates: list[tuple[dict[str, Any], Optional[str], int, float]] = []
+
+    # Step 2: Execute external broker trade lookups & fill ingestion OUTSIDE any checked-out SQLite pool connection
+    for row in known_rows:
+        if row.get("parent_order_id"):
+            parent_ids_to_sync.add(str(row["parent_order_id"]))
+        broker_order = by_id.get(str(row["broker_order_id"]))
+        if not broker_order:
+            continue
+        new_status = status_map.get(str(getattr(broker_order, "status", "")).upper())
+        b_filled_qty = int(getattr(broker_order, "filled_quantity", 0) or 0)
+        b_avg_price = float(getattr(broker_order, "average_price", 0.0) or 0.0)
+
+        if new_status in ("FILLED", "PARTIALLY_FILLED") or b_filled_qty > 0:
+            try:
+                ingest_broker_executions(
+                    order_id=str(row["order_id"]),
+                    broker_order_id=str(row["broker_order_id"]),
+                    live_broker=broker,
+                    broker_res=broker_order,
+                    order_details=row,
+                )
+            except Exception as e_sync_ingest:
+                logger.error(
+                    f"[order_lifecycle] sync execution ingestion failed for {row['order_id']}: {e_sync_ingest}"
+                )
+
+        pending_status_updates.append((row, new_status, b_filled_qty, b_avg_price))
+
+    unreg_symbols: list[str] = []
+    # Step 3: Commit monotonic CAS order status transitions & parent rollups in a brief BEGIN IMMEDIATE tx
+    if pending_status_updates or parent_ids_to_sync:
+        with _get_orders_db() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for row, new_status, b_filled_qty, b_avg_price in pending_status_updates:
+                    cur_row = conn.execute(
+                        "SELECT status, filled_quantity, symbol FROM orders_ledger WHERE order_id = ? LIMIT 1",
+                        (row["order_id"],),
+                    ).fetchone()
+                    if cur_row is None:
+                        continue
+                    cur_status = str(cur_row["status"] or "").upper()
+                    cur_filled = int(cur_row["filled_quantity"] or 0)
+                    effective_status = new_status or cur_status
+                    if new_status and not is_valid_order_transition(cur_status, effective_status):
+                        continue
+                    if (new_status and new_status != cur_status) or (b_filled_qty > cur_filled):
+                        now_up_iso = datetime.now(timezone.utc).isoformat()
+                        cur_sync_cas = conn.execute(
+                            """
+                            UPDATE orders_ledger
+                            SET status = ?, filled_quantity = MAX(filled_quantity, ?), average_fill_price = COALESCE(?, average_fill_price), last_sync_at = ?, updated_at = ?
+                            WHERE order_id = ? AND status = ?
+                            """,
+                            (
+                                effective_status,
+                                b_filled_qty,
+                                b_avg_price if b_avg_price > 0 else None,
+                                now_up_iso,
+                                now_up_iso,
+                                row["order_id"],
+                                cur_row["status"],
+                            ),
+                        )
+                        if cur_sync_cas.rowcount != 1:
+                            continue
+                        if effective_status in ("CANCELLED", "REJECTED", "EXPIRED"):
+                            sym = str(cur_row["symbol"] or "")
+                            if sym:
+                                unreg_symbols.append(sym)
+
+                        events_to_record.append(
+                            (
+                                str(row["order_id"]),
+                                effective_status,
+                                b_filled_qty,
+                            )
+                        )
+                        changed += 1
+                now_parent_iso = datetime.now(timezone.utc).isoformat()
+                for pid in parent_ids_to_sync:
+                    _reconcile_parent_order_in_conn(conn, pid, now_parent_iso)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+    for sym in unreg_symbols:
+        try:
+            from market.fyers_tbt_manager import FyersTbtManager
+
+            FyersTbtManager().unregister_in_flight(sym)
+        except Exception as e_suppressed:
+            logger.debug(f"[engine.order_lifecycle] Non-fatal exception suppressed: {e_suppressed}")
+    unknown_broker_orders = len(set(by_id).difference(known_ids))
     for local_order_id, new_status, filled_quantity in events_to_record:
         _record_order_event(
             local_order_id,

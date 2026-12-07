@@ -124,6 +124,7 @@ class BisectDepthBook:
 
     def __init__(self, max_depth: int = 50, tick_buffer_capacity: int = 1000) -> None:
         self.max_depth = int(max_depth)
+        self._lock = threading.RLock()
         # Bids stored as (-price, price, quantity, orders) so bisect_left sorts highest price first
         self._bids: list[tuple[float, float, int, int]] = []
         # Asks stored as (price, quantity, orders) so bisect_left sorts lowest price first
@@ -142,62 +143,64 @@ class BisectDepthBook:
 
     def update_level(self, side: str, price: float, quantity: int, orders: int = 1) -> None:
         """Update or remove a price level in O(log K) + bounded O(K) where K <= 50."""
-        p = float(price)
-        q = int(quantity)
-        o = int(orders)
-        if p <= 0:
-            return
+        with self._lock:
+            p = float(price)
+            q = int(quantity)
+            o = int(orders)
+            if p <= 0:
+                return
 
-        is_bid = str(side).upper() in ("BUY", "BID", "1")
+            is_bid = str(side).upper() in ("BUY", "BID", "1")
 
-        if is_bid:
-            # Evict crossed ask levels so incremental L1 updates cannot invert best_bid >= best_ask
-            while self._asks and self._asks[0][0] <= p:
-                evicted_ask = self._asks.pop(0)
-                self._total_ask_qty = max(0, self._total_ask_qty - evicted_ask[1])
-            key = -p
-            idx = bisect.bisect_left(self._bids, (key, p, -1, -1))
-            if idx < len(self._bids) and self._bids[idx][1] == p:
-                old_q = self._bids[idx][2]
-                self._total_bid_qty -= old_q
-                if q <= 0:
-                    del self._bids[idx]
-                else:
-                    self._bids[idx] = (key, p, q, o)
+            if is_bid:
+                # Evict crossed ask levels so incremental L1 updates cannot invert best_bid >= best_ask
+                while self._asks and self._asks[0][0] <= p:
+                    evicted_ask = self._asks.pop(0)
+                    self._total_ask_qty = max(0, self._total_ask_qty - evicted_ask[1])
+                key = -p
+                idx = bisect.bisect_left(self._bids, (key, p, -1, -1))
+                if idx < len(self._bids) and self._bids[idx][1] == p:
+                    old_q = self._bids[idx][2]
+                    self._total_bid_qty -= old_q
+                    if q <= 0:
+                        del self._bids[idx]
+                    else:
+                        self._bids[idx] = (key, p, q, o)
+                        self._total_bid_qty += q
+                elif q > 0:
+                    self._bids.insert(idx, (key, p, q, o))
                     self._total_bid_qty += q
-            elif q > 0:
-                self._bids.insert(idx, (key, p, q, o))
-                self._total_bid_qty += q
-                if len(self._bids) > self.max_depth:
-                    evicted = self._bids.pop()
-                    self._total_bid_qty -= evicted[2]
-        else:
-            # Evict crossed bid levels so incremental L1 updates cannot invert best_bid >= best_ask
-            while self._bids and self._bids[0][1] >= p:
-                evicted_bid = self._bids.pop(0)
-                self._total_bid_qty = max(0, self._total_bid_qty - evicted_bid[2])
-            idx = bisect.bisect_left(self._asks, (p, -1, -1))
-            if idx < len(self._asks) and self._asks[idx][0] == p:
-                old_q = self._asks[idx][1]
-                self._total_ask_qty -= old_q
-                if q <= 0:
-                    del self._asks[idx]
-                else:
-                    self._asks[idx] = (p, q, o)
+                    if len(self._bids) > self.max_depth:
+                        evicted = self._bids.pop()
+                        self._total_bid_qty -= evicted[2]
+            else:
+                # Evict crossed bid levels so incremental L1 updates cannot invert best_bid >= best_ask
+                while self._bids and self._bids[0][1] >= p:
+                    evicted_bid = self._bids.pop(0)
+                    self._total_bid_qty = max(0, self._total_bid_qty - evicted_bid[2])
+                idx = bisect.bisect_left(self._asks, (p, -1, -1))
+                if idx < len(self._asks) and self._asks[idx][0] == p:
+                    old_q = self._asks[idx][1]
+                    self._total_ask_qty -= old_q
+                    if q <= 0:
+                        del self._asks[idx]
+                    else:
+                        self._asks[idx] = (p, q, o)
+                        self._total_ask_qty += q
+                elif q > 0:
+                    self._asks.insert(idx, (p, q, o))
                     self._total_ask_qty += q
-            elif q > 0:
-                self._asks.insert(idx, (p, q, o))
-                self._total_ask_qty += q
-                if len(self._asks) > self.max_depth:
-                    evicted = self._asks.pop()
-                    self._total_ask_qty -= evicted[1]
+                    if len(self._asks) > self.max_depth:
+                        evicted = self._asks.pop()
+                        self._total_ask_qty -= evicted[1]
 
     def clear_levels(self) -> None:
         """Clear bid/ask depth levels while preserving accumulated rolling tick buffer."""
-        self._bids.clear()
-        self._asks.clear()
-        self._total_bid_qty = 0
-        self._total_ask_qty = 0
+        with self._lock:
+            self._bids.clear()
+            self._asks.clear()
+            self._total_bid_qty = 0
+            self._total_ask_qty = 0
 
     def batch_update(
         self,
@@ -206,26 +209,27 @@ class BisectDepthBook:
         *,
         timestamp: Optional[float] = None,
     ) -> None:
-        """Batch update depth levels without wiping accumulated rolling tick stats."""
-        prev_top = (
-            (self._bids[0][1], self._bids[0][2], self._asks[0][0], self._asks[0][1])
-            if (self._bids and self._asks)
-            else self._prev_top
-        )
-        self.clear_levels()
-        for b in bids:
-            p = float(b.get("price") or b.get("bp") or 0.0)
-            q = int(b.get("quantity") or b.get("qty") or b.get("bq") or b.get("volume") or 0)
-            o = int(b.get("orders") or b.get("ord") or b.get("bno") or 1)
-            if p > 0 and q > 0:
-                self.update_level("BUY", p, q, o)
-        for a in asks:
-            p = float(a.get("price") or a.get("sp") or 0.0)
-            q = int(a.get("quantity") or a.get("qty") or a.get("sq") or a.get("volume") or 0)
-            o = int(a.get("orders") or a.get("ord") or a.get("sno") or 1)
-            if p > 0 and q > 0:
-                self.update_level("SELL", p, q, o)
-        self._record_ofi_transition(prev_top=prev_top, timestamp=timestamp)
+        """Atomically batch update depth levels without wiping accumulated rolling tick stats."""
+        with self._lock:
+            prev_top = (
+                (self._bids[0][1], self._bids[0][2], self._asks[0][0], self._asks[0][1])
+                if (self._bids and self._asks)
+                else self._prev_top
+            )
+            self.clear_levels()
+            for b in bids:
+                p = float(b.get("price") or b.get("bp") or 0.0)
+                q = int(b.get("quantity") or b.get("qty") or b.get("bq") or b.get("volume") or 0)
+                o = int(b.get("orders") or b.get("ord") or b.get("bno") or 1)
+                if p > 0 and q > 0:
+                    self.update_level("BUY", p, q, o)
+            for a in asks:
+                p = float(a.get("price") or a.get("sp") or 0.0)
+                q = int(a.get("quantity") or a.get("qty") or a.get("sq") or a.get("volume") or 0)
+                o = int(a.get("orders") or a.get("ord") or a.get("sno") or 1)
+                if p > 0 and q > 0:
+                    self.update_level("SELL", p, q, o)
+            self._record_ofi_transition(prev_top=prev_top, timestamp=timestamp)
 
     def _record_ofi_transition(
         self,
@@ -281,149 +285,163 @@ class BisectDepthBook:
 
     def compute_ofi_metrics(self) -> dict[str, Any]:
         """Return normalized multi-tick Cont-Kukanov-Stoikov OFI and Hawkes intensity ratio."""
-        n_obs = len(self._ofi_window)
-        if n_obs == 0:
+        with self._lock:
+            n_obs = len(self._ofi_window)
+            if n_obs == 0:
+                return {
+                    "ofi_raw": 0.0,
+                    "ofi_normalized": 0.0,
+                    "hawkes_buy": 0.0,
+                    "hawkes_sell": 0.0,
+                    "hawkes_imbalance": 0.0,
+                    "sample_count": 0,
+                }
+            # Exponentially decay recent OFI events across the window
+            recent = list(self._ofi_window)[-15:]
+            weights = [0.85 ** (len(recent) - 1 - i) for i in range(len(recent))]
+            ew_ofi = sum(w * v for w, v in zip(weights, recent)) / max(1e-6, sum(weights))
+            depths = sorted(self._top_depth_window)
+            med_depth = depths[len(depths) // 2] if depths else 1.0
+            ofi_norm = max(-1.0, min(1.0, ew_ofi / max(1.0, med_depth)))
+            h_tot = self._hawkes_buy + self._hawkes_sell
+            h_imb = ((self._hawkes_buy - self._hawkes_sell) / h_tot) if h_tot > 1e-9 else 0.0
             return {
-                "ofi_raw": 0.0,
-                "ofi_normalized": 0.0,
-                "hawkes_buy": 0.0,
-                "hawkes_sell": 0.0,
-                "hawkes_imbalance": 0.0,
-                "sample_count": 0,
+                "ofi_raw": round(self._last_ofi_raw, 2),
+                "ofi_normalized": round(ofi_norm, 4),
+                "hawkes_buy": round(self._hawkes_buy, 4),
+                "hawkes_sell": round(self._hawkes_sell, 4),
+                "hawkes_imbalance": round(max(-1.0, min(1.0, h_imb)), 4),
+                "sample_count": n_obs,
             }
-        # Exponentially decay recent OFI events across the window
-        recent = list(self._ofi_window)[-15:]
-        weights = [0.85 ** (len(recent) - 1 - i) for i in range(len(recent))]
-        ew_ofi = sum(w * v for w, v in zip(weights, recent)) / max(1e-6, sum(weights))
-        depths = sorted(self._top_depth_window)
-        med_depth = depths[len(depths) // 2] if depths else 1.0
-        ofi_norm = max(-1.0, min(1.0, ew_ofi / max(1.0, med_depth)))
-        h_tot = self._hawkes_buy + self._hawkes_sell
-        h_imb = ((self._hawkes_buy - self._hawkes_sell) / h_tot) if h_tot > 1e-9 else 0.0
-        return {
-            "ofi_raw": round(self._last_ofi_raw, 2),
-            "ofi_normalized": round(ofi_norm, 4),
-            "hawkes_buy": round(self._hawkes_buy, 4),
-            "hawkes_sell": round(self._hawkes_sell, 4),
-            "hawkes_imbalance": round(max(-1.0, min(1.0, h_imb)), 4),
-            "sample_count": n_obs,
-        }
 
     @property
     def best_bid(self) -> float:
-        return self._bids[0][1] if self._bids else 0.0
+        with self._lock:
+            return self._bids[0][1] if self._bids else 0.0
 
     @property
     def best_ask(self) -> float:
-        return self._asks[0][0] if self._asks else 0.0
+        with self._lock:
+            return self._asks[0][0] if self._asks else 0.0
 
     @property
     def spread(self) -> float:
-        if self._bids and self._asks:
-            return max(0.0, self.best_ask - self.best_bid)
-        return 0.0
+        with self._lock:
+            if self._bids and self._asks:
+                return max(0.0, self._asks[0][0] - self._bids[0][1])
+            return 0.0
 
     @property
     def mid_price(self) -> float:
         """Arithmetic midpoint of best bid and best ask."""
-        if self._bids and self._asks:
-            return (self.best_bid + self.best_ask) / 2.0
-        return self.best_bid or self.best_ask or 0.0
+        with self._lock:
+            if self._bids and self._asks:
+                return (self._bids[0][1] + self._asks[0][0]) / 2.0
+            return self.best_bid or self.best_ask or 0.0
 
     @property
     def micro_price(self) -> float:
         """Volume-weighted micro-price based on top of book."""
-        if not self._bids or not self._asks:
-            return self.best_bid or self.best_ask or 0.0
-        bb = self.best_bid
-        ba = self.best_ask
-        bq = self._bids[0][2]
-        aq = self._asks[0][1]
-        denom = bq + aq
-        if denom <= 0:
-            return (bb + ba) / 2.0
-        return (bb * aq + ba * bq) / denom
+        with self._lock:
+            if not self._bids or not self._asks:
+                return self.best_bid or self.best_ask or 0.0
+            bb = self._bids[0][1]
+            ba = self._asks[0][0]
+            bq = self._bids[0][2]
+            aq = self._asks[0][1]
+            denom = bq + aq
+            if denom <= 0:
+                return (bb + ba) / 2.0
+            return (bb * aq + ba * bq) / denom
 
     @property
     def total_bid_qty(self) -> int:
-        return self._total_bid_qty
+        with self._lock:
+            return self._total_bid_qty
 
     @property
     def total_ask_qty(self) -> int:
-        return self._total_ask_qty
+        with self._lock:
+            return self._total_ask_qty
 
     @property
     def bids(self) -> list[DepthLevel]:
-        return [DepthLevel(price=b[1], quantity=b[2], orders=b[3]) for b in self._bids]
+        with self._lock:
+            return [DepthLevel(price=b[1], quantity=b[2], orders=b[3]) for b in self._bids]
 
     @property
     def asks(self) -> list[DepthLevel]:
-        return [DepthLevel(price=a[0], quantity=a[1], orders=a[2]) for a in self._asks]
+        with self._lock:
+            return [DepthLevel(price=a[0], quantity=a[1], orders=a[2]) for a in self._asks]
 
     def obi(self, n: int = 5) -> float:
         """Calculate Order Book Imbalance across top N levels."""
-        top_bids = self._bids[:n]
-        top_asks = self._asks[:n]
-        b_vol = sum(b[2] for b in top_bids)
-        a_vol = sum(a[1] for a in top_asks)
-        tot = b_vol + a_vol
-        if tot <= 0:
-            return 0.0
-        return round((b_vol - a_vol) / tot, 4)
+        with self._lock:
+            top_bids = self._bids[:n]
+            top_asks = self._asks[:n]
+            b_vol = sum(b[2] for b in top_bids)
+            a_vol = sum(a[1] for a in top_asks)
+            tot = b_vol + a_vol
+            if tot <= 0:
+                return 0.0
+            return round((b_vol - a_vol) / tot, 4)
 
     def multi_layer_obi(self) -> dict[str, float]:
         """Compute multi-layer OBI across L1-5, L6-25, L26-50 plus weighted microprice.
 
         Helps distinguish top-of-book spoofing from deep institutional resting walls on 50-depth TBT.
         """
+        with self._lock:
 
-        def _slice_obi(start: int, end: int) -> float:
-            b_vol = sum(b[2] for b in self._bids[start:end])
-            a_vol = sum(a[1] for a in self._asks[start:end])
-            tot = b_vol + a_vol
-            return round((b_vol - a_vol) / tot, 4) if tot > 0 else 0.0
+            def _slice_obi(start: int, end: int) -> float:
+                b_vol = sum(b[2] for b in self._bids[start:end])
+                a_vol = sum(a[1] for a in self._asks[start:end])
+                tot = b_vol + a_vol
+                return round((b_vol - a_vol) / tot, 4) if tot > 0 else 0.0
 
-        l1_5 = _slice_obi(0, 5)
-        l6_25 = _slice_obi(5, 25)
-        l26_50 = _slice_obi(25, 50)
-        deep_available = len(self._bids) > 5 or len(self._asks) > 5
+            l1_5 = _slice_obi(0, 5)
+            l6_25 = _slice_obi(5, 25)
+            l26_50 = _slice_obi(25, 50)
+            deep_available = len(self._bids) > 5 or len(self._asks) > 5
 
-        # Depth-weighted multi-level microprice across top 5 levels
-        w_sum = 0.0
-        v_sum = 0.0
-        for lvl in range(min(5, len(self._bids), len(self._asks))):
-            decay = 1.0 / (lvl + 1.0)
-            bp, bq = self._bids[lvl][1], self._bids[lvl][2]
-            ap, aq = self._asks[lvl][0], self._asks[lvl][1]
-            if bq + aq > 0:
-                w_sum += decay * (bp * aq + ap * bq)
-                v_sum += decay * (bq + aq)
-        weighted_mp = round(w_sum / v_sum, 4) if v_sum > 0 else self.micro_price
+            # Depth-weighted multi-level microprice across top 5 levels
+            w_sum = 0.0
+            v_sum = 0.0
+            for lvl in range(min(5, len(self._bids), len(self._asks))):
+                decay = 1.0 / (lvl + 1.0)
+                bp, bq = self._bids[lvl][1], self._bids[lvl][2]
+                ap, aq = self._asks[lvl][0], self._asks[lvl][1]
+                if bq + aq > 0:
+                    w_sum += decay * (bp * aq + ap * bq)
+                    v_sum += decay * (bq + aq)
+            weighted_mp = round(w_sum / v_sum, 4) if v_sum > 0 else self.micro_price
 
-        return {
-            "obi_l1_5": l1_5,
-            "obi_l6_25": l6_25,
-            "obi_l26_50": l26_50,
-            "weighted_micro_price": weighted_mp,
-            "deep_wall_skew": round(l6_25 - l1_5, 4) if deep_available else 0.0,
-            "has_50_depth": bool(deep_available),
-        }
+            return {
+                "obi_l1_5": l1_5,
+                "obi_l6_25": l6_25,
+                "obi_l26_50": l26_50,
+                "weighted_micro_price": weighted_mp,
+                "deep_wall_skew": round(l6_25 - l1_5, 4) if deep_available else 0.0,
+                "has_50_depth": bool(deep_available),
+            }
 
     def get_imbalance(self, n: int = 5) -> float:
         """Alias for obi(n) to maintain backward-compatibility with OMS order preview."""
         return self.obi(n=n)
 
     def get_bids(self, n: int = 50) -> list[dict[str, Any]]:
-        return [
-            {"level": i + 1, "price": b[1], "quantity": b[2], "orders": b[3]}
-            for i, b in enumerate(self._bids[:n])
-        ]
+        with self._lock:
+            return [
+                {"level": i + 1, "price": b[1], "quantity": b[2], "orders": b[3]}
+                for i, b in enumerate(self._bids[:n])
+            ]
 
     def get_asks(self, n: int = 50) -> list[dict[str, Any]]:
-        return [
-            {"level": i + 1, "price": a[0], "quantity": a[1], "orders": a[2]}
-            for i, a in enumerate(self._asks[:n])
-        ]
+        with self._lock:
+            return [
+                {"level": i + 1, "price": a[0], "quantity": a[1], "orders": a[2]}
+                for i, a in enumerate(self._asks[:n])
+            ]
 
     def simulate_sweep(self, side: str, quantity: int) -> dict[str, Any]:
         """
@@ -463,8 +481,9 @@ class BisectDepthBook:
             }
 
         is_buy = str(side).upper() in ("BUY", "B", "1")
-        levels = self._asks if is_buy else [(b[0], b[1], b[2], b[3]) for b in self._bids]
-
+        with self._lock:
+            levels = list(self._asks) if is_buy else [(b[0], b[1], b[2], b[3]) for b in self._bids]
+            benchmark_p = self.best_ask if is_buy else self.best_bid
         if not levels:
             return {
                 "requested_qty": target_qty,
@@ -479,7 +498,6 @@ class BisectDepthBook:
                 "price_impact": 0.0,
             }
 
-        benchmark_p = self.best_ask if is_buy else self.best_bid
         remaining = target_qty
         accum_cost = 0.0
         filled = 0

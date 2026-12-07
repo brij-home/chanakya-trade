@@ -52,6 +52,40 @@ export function resolveSidecarBaseUrl(port = null) {
   return 'http://127.0.0.1:8765'
 }
 
+const LONG_ENDPOINT_TIMEOUTS_MS = [
+  ['/skills/funnel', 90000],
+  ['/skills/deep_analyze', 90000],
+  ['/skills/top_conviction', 90000],
+  ['/skills/persona/council', 90000],
+  ['/skills/inflection_scan', 90000],
+  ['/skills/walkforward', 60000],
+  ['/skills/backtest', 60000],
+  ['/skills/chat', 60000],
+  ['/skills/persona/analyze', 60000],
+  ['/skills/debate_snapshot', 60000],
+  ['/skills/morning_brief', 45000],
+  ['/skills/big_move', 45000],
+  ['/skills/strategy', 45000],
+  ['/skills/whatif', 45000],
+  ['/skills/scan', 45000],
+  ['/skills/rrg', 45000],
+  ['/skills/macro', 45000],
+  ['/skills/earnings', 45000],
+  ['/skills/options/defined_risk_spreads', 45000],
+  ['/skills/tax/harvesting', 45000],
+  ['/skills/drift', 45000],
+]
+
+export function resolveDefaultTimeoutMs(endpoint = '') {
+  const path = String(endpoint || '').split('?')[0]
+  for (const [prefix, ms] of LONG_ENDPOINT_TIMEOUTS_MS) {
+    if (path === prefix || path.startsWith(`${prefix}/`)) {
+      return ms
+    }
+  }
+  return 15000
+}
+
 /**
  * Create a combined AbortSignal enforcing `timeoutMs` even when an external
  * `options.signal` is passed (previously bypassed by `if (!localSignal)`).
@@ -147,7 +181,7 @@ export function useAPI() {
       ...(options.headers || {}),
     }
 
-    const timeoutMs = options.timeoutMs || 15000
+    const timeoutMs = options.timeoutMs || resolveDefaultTimeoutMs(endpoint)
     const bounded = createBoundedSignal(options.signal, timeoutMs)
 
     if (useSidecarIpc) {
@@ -235,7 +269,7 @@ export function useAPI() {
 
   const get = useCallback(async (endpoint, options = {}) => {
     if (!base) throw new Error('API not ready')
-    const timeoutMs = options.timeoutMs || 15000
+    const timeoutMs = options.timeoutMs || resolveDefaultTimeoutMs(endpoint)
     const bounded = createBoundedSignal(options.signal, timeoutMs)
 
     if (useSidecarIpc) {

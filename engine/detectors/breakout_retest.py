@@ -48,25 +48,18 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def _compute_atr(df: pd.DataFrame, period: int = 14) -> float:
-    """Computes ATR(14) defensively from OHLCV DataFrame."""
-    if df is None or len(df) < period:
-        return 0.0
-    try:
-        h = df["high"] if "high" in df.columns else df.get("High", df.iloc[:, 1])
-        l = df["low"] if "low" in df.columns else df.get("Low", df.iloc[:, 2])
-        c = df["close"] if "close" in df.columns else df.get("Close", df.iloc[:, 3])
-        tr1 = h - l
-        tr2 = (h - c.shift(1)).abs()
-        tr3 = (l - c.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr_series = tr.rolling(window=period).mean().dropna()
-        if len(atr_series) > 0:
-            val = float(atr_series.iloc[-1])
-            if val > 0:
-                return round(val, 4)
-    except Exception as e_supp:
-        logger.debug(f"[breakout_retest] ATR computation note: {e_supp}")
-    return 0.0
+    """Computes ATR(14) via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        allow_positional=True,
+        round_digits=4,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
 
 
 def _extract_breakout_anchors(

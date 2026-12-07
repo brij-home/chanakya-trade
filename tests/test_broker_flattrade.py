@@ -339,3 +339,61 @@ def test_ws_quotes_flattrade_stream_resolution(monkeypatch):
     assert q.ask == 2521.00
     assert q.vwap == 2515.00
     assert getattr(q, "provider", "") == "flattrade"
+
+
+def test_flattrade_empty_books_return_empty_lists(monkeypatch):
+    """Noren returns stat=Not_Ok 'no data' for empty books; adapters must return [] instead of crashing."""
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+
+    def mock_no_data(endpoint, payload=None):
+        raise RuntimeError(f'Flattrade {endpoint} failed: Error Occurred : 5 "no data"')
+
+    monkeypatch.setattr(broker, "_post", mock_no_data)
+    assert broker.get_positions() == []
+    assert broker.get_orders() == []
+    assert broker.get_holdings() == []
+
+
+def test_flattrade_eod_historical_handles_prefixed_symbol_and_json_string_rows(monkeypatch):
+    """get_historical_data must not double-prefix EXCH:SYM and must parse EODChartData JSON string rows."""
+    from datetime import datetime
+
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+
+    captured = {}
+    monkeypatch.setattr(
+        broker,
+        "_resolve_instrument",
+        lambda sym: (
+            captured.setdefault("resolved_arg", sym)
+            and {"exch": "NSE", "token": "2885", "tsym": "RELIANCE-EQ"}
+        ),
+    )
+
+    def mock_post(endpoint, payload=None):
+        captured["endpoint"] = endpoint
+        captured["payload"] = payload
+        return [
+            '{"time":"04-DEC-2026", "into":"1335.50", "inth":"1346.70", "intl":"1322.60", "intc":"1341.60", "ssboe":"1796342400", "intv":"16641669.00"}',
+            '{"time":"03-DEC-2026", "into":"1320.00", "inth":"1338.00", "intl":"1315.00", "intc":"1335.70", "ssboe":"1796256000", "intv":"12000000.00"}',
+        ]
+
+    monkeypatch.setattr(broker, "_post", mock_post)
+
+    bars = broker.get_historical_data(
+        "NSE:RELIANCE-EQ",
+        interval="day",
+        from_date=datetime(2026, 12, 1),
+        to_date=datetime(2026, 12, 6),
+    )
+    assert captured["resolved_arg"] == "NSE:RELIANCE-EQ"
+    assert captured["endpoint"] == "EODChartData"
+    assert captured["payload"]["sym"] == "NSE:RELIANCE-EQ"
+    assert len(bars) == 2
+    assert bars[0]["date"] == "03-DEC-2026"
+    assert bars[1]["date"] == "04-DEC-2026"
+    assert bars[1]["close"] == 1341.60

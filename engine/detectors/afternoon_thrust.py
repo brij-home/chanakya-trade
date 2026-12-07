@@ -40,28 +40,19 @@ logger = logging.getLogger("chanakya.detectors.afternoon_thrust")
 
 
 def _calculate_5m_atr(df: Any, period: int = 14) -> float:
-    """Calculate 5-minute ATR to establish dynamic Brownian noise floor."""
-    try:
-        if df is None or len(df) < 1:
-            return 0.0
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
-        high = df[col_h]
-        low = df[col_l]
-        if len(df) == 1:
-            return float(high.iloc[0] - low.iloc[0])
-        close = df[col_c]
-        tr1 = high - low
-        tr2 = (high - close.shift(1)).abs()
-        tr3 = (low - close.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr_series = tr.rolling(window=min(len(tr), period), min_periods=1).mean()
-        val = float(atr_series.iloc[-1])
-        return val if val > 0 and not pd.isna(val) else 0.0
-    except Exception as e:
-        logger.debug(f"[AfternoonThrust] ATR calculation exception: {e}")
-        return 0.0
+    """Calculate 5-minute ATR via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        min_bars=1,
+        min_periods=1,
+        allow_single_bar=True,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
 
 
 def detect_afternoon_thrust(
@@ -123,14 +114,16 @@ def detect_afternoon_thrust(
     col_c = "close" if "close" in df_5m.columns else "Close"
     col_v = "volume" if "volume" in df_5m.columns else "Volume"
 
-    # Filter df to today's bars if timestamps available
-    today_str = now_dt.strftime("%Y-%m-%d")
-    df_today = (
-        df_5m[df_5m.index.strftime("%Y-%m-%d") == today_str]
-        if hasattr(df_5m.index, "strftime")
-        else df_5m
+    # Filter df to today's IST bars cleanly via market.ohlcv_utils SSOT
+    from market.ohlcv_utils import isolate_session_bars
+
+    df_today = isolate_session_bars(
+        df_5m,
+        ref_dt=now_dt,
+        tz_convert="Asia/Kolkata",
+        fallback_to_input=True,
     )
-    if len(df_today) == 0:
+    if df_today is None or len(df_today) == 0:
         df_today = df_5m
 
     # Extract intraday session high and low

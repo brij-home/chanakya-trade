@@ -128,19 +128,17 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
     vwap_ref = ctx.vwap if (ctx.vwap and ctx.vwap > 0) else None
     atr_14 = 0.0
     if ctx.candles_5m is not None and len(ctx.candles_5m) >= 5:
-        try:
-            _h = ctx.candles_5m["high" if "high" in ctx.candles_5m.columns else "High"].astype(
-                float
-            )
-            _l = ctx.candles_5m["low" if "low" in ctx.candles_5m.columns else "Low"].astype(float)
-            _c = ctx.candles_5m["close" if "close" in ctx.candles_5m.columns else "Close"].astype(
-                float
-            )
-            _pc = _c.shift(1).fillna(_c)
-            _tr = (_h - _l).combine((_h - _pc).abs(), max).combine((_l - _pc).abs(), max)
-            atr_14 = float(_tr.rolling(min(14, len(_tr)), min_periods=1).mean().iloc[-1])
-        except Exception:
-            atr_14 = 0.0
+        from analysis.technical import compute_atr_value
+
+        atr_val = compute_atr_value(
+            ctx.candles_5m,
+            period=14,
+            smoothing="sma",
+            min_bars=5,
+            min_periods=1,
+            default=0.0,
+        )
+        atr_14 = float(atr_val) if atr_val is not None else 0.0
 
     def _select_unpin_option_levels(cand: Any, is_bull: bool) -> Optional[dict[str, Any]]:
         strike_p = float(

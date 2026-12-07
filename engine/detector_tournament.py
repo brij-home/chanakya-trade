@@ -36,28 +36,18 @@ logger = logging.getLogger("engine.detector_tournament")
 
 
 def _compute_atr14(bars: pd.DataFrame) -> pd.Series:
-    h = bars["high"].astype(float)
-    l = bars["low"].astype(float)
-    c = bars["close"].astype(float)
-    pc = c.shift(1).fillna(c)
-    tr = pd.concat([(h - l).abs(), (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    from analysis.technical import atr_array, extract_hlc_arrays
+
+    h, l, c = extract_hlc_arrays(bars)
     # Strictly causal expanding rolling ATR (never bfill from future bars)
-    return tr.rolling(14, min_periods=1).mean().clip(lower=1e-6)
+    arr = atr_array(h, l, c, period=14, smoothing="sma", min_periods=1)
+    return pd.Series(arr, index=bars.index, dtype=np.float64).clip(lower=1e-6)
 
 
 def _compute_session_vwap(bars: pd.DataFrame) -> pd.Series:
-    tp = (
-        bars["high"].astype(float) + bars["low"].astype(float) + bars["close"].astype(float)
-    ) / 3.0
-    vol = bars["volume"].astype(float).clip(lower=0.0)
-    if isinstance(bars.index, pd.DatetimeIndex):
-        dates = bars.index.date
-        pv_cum = (tp * vol).groupby(dates).cumsum()
-        v_cum = vol.groupby(dates).cumsum().replace(0.0, np.nan)
-    else:
-        pv_cum = (tp * vol).cumsum()
-        v_cum = vol.cumsum().replace(0.0, np.nan)
-    return (pv_cum / v_cum).fillna(tp)
+    from analysis.technical import session_vwap_series
+
+    return session_vwap_series(bars, latest_session_only=False, fallback_to_tp=True)
 
 
 def _compute_tod_rvol_series(bars: pd.DataFrame) -> pd.Series:

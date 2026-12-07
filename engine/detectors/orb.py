@@ -51,6 +51,8 @@ def extract_opening_range(
     df: pd.DataFrame,
     opening_minutes: int = 15,
     ref_dt: Optional[datetime] = None,
+    *,
+    allow_latest_date_fallback: Optional[bool] = None,
 ) -> Optional[tuple[float, float, float, float]]:
     """
     Extracts (orb_high, orb_low, orb_range, orb_mid) from intraday DataFrame
@@ -67,21 +69,24 @@ def extract_opening_range(
     h_col = cols["high"]
     l_col = cols["low"]
 
-    # If df index is DatetimeIndex, filter for the opening session of today
+    # If df index is DatetimeIndex, isolate IST session strictly (never fall through to iloc[:N])
     if isinstance(df.index, pd.DatetimeIndex):
-        dt_idx = df.index
-        if dt_idx.tz is None:
-            dt_idx = dt_idx.tz_localize(IST)
-        else:
-            dt_idx = dt_idx.tz_convert(IST)
+        from market.ohlcv_utils import isolate_session_bars
 
-        today_date = (ref_dt or datetime.now(IST)).date()
-        today_mask = dt_idx.date == today_date
-
-        if not np.any(today_mask):
-            # Fall back to most recent date in dataframe
-            today_date = dt_idx.date[-1]
-            today_mask = dt_idx.date == today_date
+        eff_ref = ref_dt or datetime.now(IST)
+        # Preserve legacy fallback only when caller didn't supply ref_dt explicitly
+        allow_fb = (
+            (ref_dt is None) if allow_latest_date_fallback is None else allow_latest_date_fallback
+        )
+        sess_df = isolate_session_bars(
+            df,
+            ref_dt=eff_ref,
+            tz_convert="Asia/Kolkata",
+            fallback_to_latest_date=allow_fb,
+            fallback_to_input=False,
+        )
+        if sess_df is None or len(sess_df) == 0:
+            return None
 
         # Window: 09:15 to 09:15 + opening_minutes
         end_min = 15 + opening_minutes
@@ -90,16 +95,18 @@ def extract_opening_range(
         start_time = dtime(9, 15)
         end_time = dtime(end_hour, end_rem_min)
 
-        time_mask = (dt_idx.time >= start_time) & (dt_idx.time < end_time) & today_mask
-        sub_df = df.loc[time_mask]
-        if len(sub_df) > 0:
-            orb_high = float(sub_df[h_col].max())
-            orb_low = float(sub_df[l_col].min())
-            orb_range = round(orb_high - orb_low, 2)
-            orb_mid = round((orb_high + orb_low) / 2.0, 2)
-            return orb_high, orb_low, orb_range, orb_mid
+        times = sess_df.index.time
+        time_mask = (times >= start_time) & (times < end_time)
+        sub_df = sess_df.loc[time_mask]
+        if len(sub_df) == 0:
+            return None
+        orb_high = float(sub_df[h_col].max())
+        orb_low = float(sub_df[l_col].min())
+        orb_range = round(orb_high - orb_low, 2)
+        orb_mid = round((orb_high + orb_low) / 2.0, 2)
+        return orb_high, orb_low, orb_range, orb_mid
 
-    # Fallback if unindexed or synthetic/slice: take first row or first few rows
+    # Fallback ONLY for unindexed/synthetic frames without a DatetimeIndex
     if len(df) >= 1:
         take_rows = min(len(df), max(1, opening_minutes // 5))
         sub_df = df.iloc[:take_rows]
@@ -181,7 +188,12 @@ def detect_opening_range_breakout(
     if orb_levels:
         orb_high, orb_low, orb_range, orb_mid = orb_levels
     else:
-        extracted = extract_opening_range(df, opening_minutes=opening_minutes, ref_dt=now_dt)
+        extracted = extract_opening_range(
+            df,
+            opening_minutes=opening_minutes,
+            ref_dt=now_dt,
+            allow_latest_date_fallback=bool(ignore_time_gate and ref_time is None),
+        )
         if not extracted:
             return None
         orb_high, orb_low, orb_range, orb_mid = extracted
@@ -585,22 +597,23 @@ def detect_opening_range_breakout(
     now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
     from engine.alert_identity import generate_alert_id
 
-    # 4.3 Volatility Noise Floor Calculation
+    # 4.3 Volatility Noise Floor Calculation via analysis.technical SSOT
     is_idx_sym = is_index_symbol(symbol)
     atr_val = round(ltp * (0.002 if is_idx_sym else 0.015), 2)
     if df is not None and len(df) >= 2:
-        try:
-            highs = df["high"] if "high" in df.columns else df["High"]
-            lows = df["low"] if "low" in df.columns else df["Low"]
-            closes = df["close"] if "close" in df.columns else df["Close"]
-            tr = np.maximum(
-                highs - lows, np.maximum(abs(highs - closes.shift(1)), abs(lows - closes.shift(1)))
-            )
-            calc_atr = float(tr.rolling(min(14, len(tr)), min_periods=1).mean().iloc[-1])
-            if calc_atr > 0 and not np.isnan(calc_atr):
-                atr_val = round(calc_atr, 2)
-        except Exception as e_suppressed:
-            logger.debug(f"[engine.detectors.orb] Non-fatal exception suppressed: {e_suppressed}")
+        from analysis.technical import compute_atr_value
+
+        calc_atr = compute_atr_value(
+            df,
+            period=14,
+            smoothing="sma",
+            min_bars=2,
+            min_periods=1,
+            round_digits=2,
+            default=None,
+        )
+        if calc_atr is not None and calc_atr > 0:
+            atr_val = float(calc_atr)
 
     # Dynamic price-proportional risk floor to prevent low-priced (< ₹100) stocks from having distorted large stops
     price_tier = resolve_price_tier(ltp)

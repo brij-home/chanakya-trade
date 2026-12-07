@@ -603,18 +603,13 @@ def evaluate_long_term_horizon(
 
 
 def _compute_atr_14(ltp: float, df: Optional[pd.DataFrame]) -> float:
-    """Calculates 14-day ATR with safe fallbacks."""
+    """Calculates 14-day ATR via analysis.technical SSOT with 2.5% fallback."""
     if ltp <= 0:
         return 1.0
-    atr = ltp * 0.025  # default 2.5% ATR
-    if df is not None and len(df) >= 14:
-        highs = df["high"].values
-        lows = df["low"].values
-        closes = df["close"].values
-        tr = np.maximum(highs[-14:] - lows[-14:], np.abs(highs[-14:] - closes[-15:-1]))
-        val = float(np.mean(tr))
-        if val > 0:
-            atr = val
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(df, period=14, smoothing="sma", default=None)
+    atr = float(val) if val is not None and val > 0 else (ltp * 0.025)
     return max(0.1, atr)
 
 

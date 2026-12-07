@@ -14,7 +14,7 @@ Key Capabilities:
 """
 
 from __future__ import annotations
-from market.rule_schedule import derivative_close, expiry_weekday
+from market.rule_schedule import derivative_close, expiry_weekday, mcx_close
 
 
 import json
@@ -292,14 +292,15 @@ def is_market_open(
 
     # MCX Commodity Segment
     if exch == "MCX":
+        mcx_end_t = mcx_close(today)
         if rule:
             if rule.mcx_status == "CLOSED":
                 return False
             if rule.mcx_status == "EVENING_ONLY":
-                # Morning session closed; evening session 17:00 to 23:30 IST
-                return dtime(17, 0) <= current_t <= dtime(23, 30)
-        # Normal MCX schedule: 09:00 to 23:30 IST
-        return dtime(9, 0) <= current_t <= dtime(23, 30)
+                # Morning session closed; evening session 17:00 to seasonal MCX close IST
+                return dtime(17, 0) <= current_t <= mcx_end_t
+        # Normal MCX schedule: 09:00 to seasonal MCX close (23:30 summer / 23:55 winter IST)
+        return dtime(9, 0) <= current_t <= mcx_end_t
 
     # CDS Currency Segment
     if exch in ("CDS", "CURRENCY"):
@@ -470,7 +471,8 @@ def get_market_status(
         if exch in ("CRYPTO", "BINANCE", "DERIBIT"):
             remaining_mins = 1440  # 24h continuous rolling
         elif exch == "MCX":
-            close_min = 23 * 60 + 30
+            mcx_t = mcx_close(today)
+            close_min = mcx_t.hour * 60 + mcx_t.minute
             now_min = now.hour * 60 + now.minute
             remaining_mins = max(0, close_min - now_min)
         elif exch in ("CDS", "CURRENCY"):
