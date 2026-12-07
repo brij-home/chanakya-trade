@@ -209,6 +209,16 @@ def enrich_alert_with_feature_bus(
                         metrics["ofi_imbalance"] = float(ofi_meta["ofi_normalized"])
                         metrics["ofi_source"] = "LIVE_L2_OFI"
                         metrics["hawkes_imbalance"] = float(ofi_meta["hawkes_imbalance"])
+                        for h_key in (
+                            "hawkes_lambda_buy",
+                            "hawkes_lambda_sell",
+                            "hawkes_surge_ratio",
+                            "hawkes_branching_ratio",
+                            "hawkes_ignition",
+                            "hawkes_exhaustion_divergence",
+                        ):
+                            if h_key in ofi_meta:
+                                metrics[h_key] = ofi_meta[h_key]
                 if metrics.get("ofi_imbalance") is None:
                     metrics["ofi_imbalance"] = (
                         metrics["ofi_bar"] if metrics.get("ofi_bar") is not None else obi_val

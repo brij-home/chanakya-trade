@@ -98,6 +98,12 @@ class OrderFlowSnapshot:
     toxicity_regime: str = "MODERATE_TOXICITY"
     multi_layer_obi: Dict[str, Any] = field(default_factory=dict)
     cvd_series: List[Dict[str, Any]] = field(default_factory=list)
+    hawkes_lambda_buy: float = 0.0
+    hawkes_lambda_sell: float = 0.0
+    hawkes_surge_ratio: float = 1.0
+    hawkes_branching_ratio: float = 0.0
+    hawkes_ignition: bool = False
+    hawkes_exhaustion_divergence: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -123,6 +129,12 @@ class OrderFlowSnapshot:
             "toxicity_regime": self.toxicity_regime,
             "multi_layer_obi": self.multi_layer_obi,
             "cvd_series": self.cvd_series,
+            "hawkes_lambda_buy": round(float(self.hawkes_lambda_buy), 4),
+            "hawkes_lambda_sell": round(float(self.hawkes_lambda_sell), 4),
+            "hawkes_surge_ratio": round(float(self.hawkes_surge_ratio), 4),
+            "hawkes_branching_ratio": round(float(self.hawkes_branching_ratio), 4),
+            "hawkes_ignition": bool(self.hawkes_ignition),
+            "hawkes_exhaustion_divergence": bool(self.hawkes_exhaustion_divergence),
         }
 
 
@@ -294,12 +306,15 @@ def analyze_order_flow(
     spread_pct = 0.0
     imbalance = 0.0
     layer_obi: Dict[str, Any] = {}
+    hawkes_metrics: Dict[str, Any] = {}
 
     # 2. Check live streaming BisectDepthBook in RAM first (sub-millisecond streaming depth)
     try:
         from market.order_book import get_depth_book
 
         live_book = get_depth_book(clean_sym)
+        if hasattr(live_book, "compute_ofi_metrics"):
+            hawkes_metrics = live_book.compute_ofi_metrics()
         if live_book.best_bid > 0 and live_book.best_ask > 0:
             market_state = "LIVE"
             total_buy = live_book.total_bid_qty
@@ -550,4 +565,12 @@ def analyze_order_flow(
         recommendation=recommendation,
         multi_layer_obi=layer_obi,
         cvd_series=cvd_series,
+        hawkes_lambda_buy=float(hawkes_metrics.get("hawkes_lambda_buy", 0.0) or 0.0),
+        hawkes_lambda_sell=float(hawkes_metrics.get("hawkes_lambda_sell", 0.0) or 0.0),
+        hawkes_surge_ratio=float(hawkes_metrics.get("hawkes_surge_ratio", 1.0) or 1.0),
+        hawkes_branching_ratio=float(hawkes_metrics.get("hawkes_branching_ratio", 0.0) or 0.0),
+        hawkes_ignition=bool(hawkes_metrics.get("hawkes_ignition", False)),
+        hawkes_exhaustion_divergence=bool(
+            hawkes_metrics.get("hawkes_exhaustion_divergence", False)
+        ),
     )

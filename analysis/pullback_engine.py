@@ -302,6 +302,8 @@ class AntiFomoEntryAssessment:
     timeframe: str = "day"
     no_chase_atr: float = 1.50
     extension_atr: float = 0.0
+    lifecycle_stage: str = "WATCH"
+    stalk_bars: int = 0
 
 
 HORIZON_NO_CHASE_ATR: dict[str, float] = {
@@ -336,6 +338,11 @@ def evaluate_anti_fomo_entry(
     symbol: str = "",
     timeframe: str = "day",
     no_chase_atr: Optional[float] = None,
+    previous_stage: Optional[str] = None,
+    invalidation_sl: Optional[float] = None,
+    stalk_bars: int = 0,
+    max_stalk_bars: int = 6,
+    hawkes_ofi_confirmed: Optional[bool] = None,
 ) -> AntiFomoEntryAssessment:
     """Evaluate price extension against structural anchors (Pivot, 20-EMA, 50-SMA, AVWAP).
 
@@ -548,27 +555,66 @@ def evaluate_anti_fomo_entry(
         else:
             pullback_limit_entry = round(ltp_val * 0.975, 2)
 
-    if is_extended:
+    next_stalk_bars = int(stalk_bars or 0)
+    sl_violated = (
+        invalidation_sl is not None
+        and float(invalidation_sl) > 0
+        and (
+            (is_bearish and ltp_val >= float(invalidation_sl))
+            or ((not is_bearish) and ltp_val <= float(invalidation_sl))
+        )
+    )
+    if sl_violated:
+        extension_status = "INVALIDATED"
+        recommended_entry = round(ltp_val, 2)
+        action_directive = "INVALIDATED_EXIT_STALK"
+        lifecycle_stage = "INVALIDATED"
+    elif is_extended:
         extension_status = "OVEREXTENDED_WAIT"
         recommended_entry = pullback_limit_entry
-        action_directive = "WAIT_FOR_PULLBACK"
-    elif pullback_sig is not None:
+        if previous_stage in ("EXTENDED_NO_CHASE", "PULLBACK_STALKING"):
+            next_stalk_bars += 1
+            if next_stalk_bars >= max(1, int(max_stalk_bars)):
+                lifecycle_stage = "EXPIRED_STALK"
+                action_directive = "STALK_EXPIRED"
+            else:
+                lifecycle_stage = "PULLBACK_STALKING"
+                action_directive = "WAIT_FOR_PULLBACK"
+        else:
+            lifecycle_stage = "EXTENDED_NO_CHASE"
+            action_directive = "WAIT_FOR_PULLBACK"
+    elif pullback_sig is not None or (
+        previous_stage in ("EXTENDED_NO_CHASE", "PULLBACK_STALKING") and hawkes_ofi_confirmed
+    ):
         extension_status = "PULLBACK_RETEST"
+        anchor_retest = (
+            float(pullback_sig.anchor_level)
+            if (pullback_sig is not None and pullback_sig.anchor_level > 0)
+            else pullback_limit_entry
+        )
         recommended_entry = round(
-            min(ltp_val, float(pullback_sig.anchor_level))
-            if pullback_sig.anchor_level > 0
-            else ltp_val,
+            max(ltp_val, anchor_retest) if is_bearish else min(ltp_val, anchor_retest),
             2,
         )
         action_directive = "ENTER_AT_RETEST"
+        lifecycle_stage = (
+            "RETEST_CONFIRMED"
+            if (
+                hawkes_ofi_confirmed is True
+                or (pullback_sig is not None and pullback_sig.is_volume_dryup)
+            )
+            else "PULLBACK_STALKING"
+        )
     elif -6.0 <= dist_pivot_pct < -1.0:
         extension_status = "IN_BASE_CHEAT"
         recommended_entry = round(ltp_val, 2)
         action_directive = "STALK_CHEAT_OR_PIVOT"
+        lifecycle_stage = "ARMED"
     else:
         extension_status = "AT_PIVOT"
         recommended_entry = round(ltp_val, 2)
         action_directive = "ENTER_AT_PIVOT"
+        lifecycle_stage = "TRIGGERED" if previous_stage == "RETEST_CONFIRMED" else "ARMED"
 
     return AntiFomoEntryAssessment(
         extension_status=extension_status,
@@ -590,6 +636,8 @@ def evaluate_anti_fomo_entry(
         timeframe=tf_norm,
         no_chase_atr=cap_atr,
         extension_atr=round(extension_atr, 3),
+        lifecycle_stage=lifecycle_stage,
+        stalk_bars=next_stalk_bars,
     )
 
 

@@ -73,6 +73,16 @@ def collect_readonly_fyers_ops_snapshot() -> dict[str, Any]:
         logger.debug("[OpsBrief] Graduation scorecard note: %s", exc_grad)
         snapshot["graduation"] = {}
 
+    try:
+        from engine.cusum_watchdog import get_cusum_watchdog
+
+        wd = get_cusum_watchdog()
+        wd.ingest_execution_tco_logs(limit=100)
+        snapshot["cusum_drift"] = wd.get_status_report()
+    except Exception as exc_cusum:
+        logger.debug("[OpsBrief] CUSUM watchdog snapshot note: %s", exc_cusum)
+        snapshot["cusum_drift"] = {}
+
     return snapshot
 
 
@@ -87,11 +97,13 @@ def format_premarket_ops_appendix(snapshot: dict[str, Any] | None = None) -> str
     tco_req = int(grad.get("tco_required", 30))
     q_cnt = int(snap.get("queues_observed", 0))
     q_al = len(snap.get("queue_age_alerts") or [])
+    cusum = snap.get("cusum_drift") or {}
+    cusum_st = str(cusum.get("overall_state") or "NORMAL")
     return (
         "\n\n📡 <b>Read-Only FYERS MCP & Ops Telemetry</b>\n"
         f"• Host RAM: <code>{rss} MB RSS</code> ({ram_pct:.1f}% sys)\n"
         f"• Burn-In TCO: <code>{tco_n}/{tco_req}</code> | RED Queues: <code>{q_cnt}</code> ({q_al} alerts)\n"
-        f"• Guardrails: <code>ZERO_FUTURES={'ON' if grad.get('zero_futures_policy_active', True) else 'OFF'}</code>"
+        f"• CUSUM Drift: <code>{cusum_st}</code> ({int(cusum.get('alarmed_count', 0))} alarms) | Guardrails: <code>ZERO_FUTURES={'ON' if grad.get('zero_futures_policy_active', True) else 'OFF'}</code>"
     )
 
 
@@ -100,11 +112,13 @@ def format_eod_ops_appendix(snapshot: dict[str, Any] | None = None) -> str:
     snap = snapshot if snapshot is not None else collect_readonly_fyers_ops_snapshot()
     grad = snap.get("graduation") or {}
     mem = snap.get("memory_pressure") or {}
+    cusum = snap.get("cusum_drift") or {}
     return (
         f"🛡️ <b>Burn-In Forensics (Read-Only Telemetry):</b> "
         f"TCO <code>{int(grad.get('tco_trades', 0))}/{int(grad.get('tco_required', 30))}</code> | "
         f"Avg Slip <code>{float(grad.get('avg_slippage_bps', 0.0)):.1f} bps</code> | "
         f"Avg TCO <code>{float(grad.get('avg_total_tco_bps', 0.0)):.1f} bps</code> | "
         f"RSS <code>{int(round(float(mem.get('process_rss_mb') or mem.get('rss_mb') or 0.0)))} MB</code> | "
+        f"CUSUM <code>{cusum.get('overall_state', 'NORMAL')}</code> | "
         f"Queue Alerts <code>{len(snap.get('queue_age_alerts') or [])}</code>"
     )

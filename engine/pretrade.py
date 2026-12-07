@@ -321,10 +321,16 @@ def _gate_cas_window_transition(
     order_type: str,
     ref_dt: Optional[datetime] = None,
     is_modification: bool = False,
+    *,
+    validity: str = "DAY",
+    is_iceberg: bool = False,
+    disclosed_qty: int = 0,
+    is_cancellation: bool = False,
+    routing_mode: Optional[str] = None,
 ) -> GateResult:
-    """Enforce Phase 2 CAS (2027-02-08+) phase-aware entry & modification controls (15:30-15:45 IST)."""
+    """Enforce Dec 7, 2026 CAS operational parity + Feb 8, 2027 Phase 2 CAS transition controls."""
     try:
-        from datetime import time as dtime
+        from datetime import date as dt_date, time as dtime
         from config.constants import IST_ZONE
         from market.rule_schedule import (
             cas_phase,
@@ -345,6 +351,64 @@ def _gate_cas_window_transition(
             re.search(r"(?:\d+(?:CE|PE)|-?FUT)$", sym_u)
         ):
             return GateResult(gate="cas_transition", passed=True)
+
+        in_cas = is_cas_window(now_ist)
+        phase = cas_phase(now_ist)
+        ot = (order_type or "LIMIT").upper().strip()
+        val_u = (validity or "DAY").upper().strip()
+        route_u = (routing_mode or "").upper().strip()
+        iceberg_req = bool(
+            is_iceberg or int(disclosed_qty or 0) > 0 or route_u == "ICEBERG" or ot == "ICEBERG"
+        )
+
+        # Dec 7, 2026+ live Fyers/NSE CAS operational controls (15:30-15:40 IST)
+        if now_ist.date() >= dt_date(2026, 12, 7) and in_cas:
+            if ot in ("SL", "SL-M", "SLM"):
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=(
+                        f"NSE CAS (15:30–15:40 IST) prohibits {ot} stop-loss orders for {symbol}."
+                    ),
+                    details={"cas_phase": phase, "order_type": ot, "rule": "DEC7_CAS_BLOCK_SL"},
+                )
+            if val_u == "IOC":
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=f"NSE CAS (15:30–15:40 IST) prohibits IOC validity orders for {symbol}.",
+                    details={"cas_phase": phase, "validity": val_u, "rule": "DEC7_CAS_BLOCK_IOC"},
+                )
+            if iceberg_req:
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=f"NSE CAS (15:30–15:40 IST) prohibits Iceberg/disclosed orders for {symbol}.",
+                    details={"cas_phase": phase, "rule": "DEC7_CAS_BLOCK_ICEBERG"},
+                )
+            if (
+                (is_modification or is_cancellation)
+                and dtime(15, 36) <= now_ist.time() < dtime(15, 40)
+                and ot
+                in (
+                    "MARKET",
+                    "MKT",
+                    "SL-M",
+                )
+            ):
+                op = "cancellation" if is_cancellation else "modification"
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=(f"NSE CAS (15:36–15:40 IST) blocks {ot} order {op} for {symbol}."),
+                    details={
+                        "cas_phase": phase,
+                        "is_modification": is_modification,
+                        "is_cancellation": is_cancellation,
+                        "rule": "DEC7_CAS_BLOCK_MARKET_MOD_CANCEL",
+                    },
+                )
+
         if not is_cas_order_transition_active(now_ist.date()):
             return GateResult(gate="cas_transition", passed=True)
 
@@ -1565,6 +1629,11 @@ def validate_pretrade(
     futeq_gross_cr: Optional[float] = None,
     ref_dt: Optional[datetime] = None,
     is_modification: bool = False,
+    is_cancellation: bool = False,
+    validity: str = "DAY",
+    is_iceberg: bool = False,
+    disclosed_qty: int = 0,
+    routing_mode: Optional[str] = None,
     enforce_stage1_lot_cap: bool = False,
 ) -> PreTradeValidationResult:
     """
@@ -1748,6 +1817,11 @@ def validate_pretrade(
             order_type=order_type,
             ref_dt=ref_dt,
             is_modification=is_modification,
+            validity=validity,
+            is_iceberg=is_iceberg,
+            disclosed_qty=disclosed_qty,
+            is_cancellation=is_cancellation,
+            routing_mode=routing_mode,
         )
         gate_results["cas_transition"] = cas_gate
         if cas_gate.details.get("warning"):

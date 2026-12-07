@@ -1840,6 +1840,11 @@ class AlertScrutinyAuditor:
                 metrics.get("prior_day_high"),
                 metrics.get("d_vah"),
                 metrics.get("vah"),
+                metrics.get("nearest_virgin_poc"),
+                metrics.get("virgin_poc"),
+                metrics.get("pd_poc"),
+                metrics.get("camarilla_h4"),
+                metrics.get("vwap"),
             ]
             underlying_candidates = [
                 metrics.get("nearest_support"),
@@ -1855,6 +1860,11 @@ class AlertScrutinyAuditor:
                 metrics.get("prior_day_low"),
                 metrics.get("d_val"),
                 metrics.get("val"),
+                metrics.get("nearest_virgin_poc"),
+                metrics.get("virgin_poc"),
+                metrics.get("pd_poc"),
+                metrics.get("camarilla_l4"),
+                metrics.get("vwap"),
             ]
 
             valid_res = []
@@ -1936,6 +1946,42 @@ class AlertScrutinyAuditor:
                             f"Truncated Obstacle Headroom Veto: Nearest major obstacle at ₹{sup_f:,.1f} provides only {r_obs:.2f}R headroom (< {req_headroom:.2f}R required). Insufficient runway to achieve asymmetric Target 1.",
                             flags,
                         )
+
+            # Unified Net-After-TCO Obstruction Gate (Fyers Prime TCO + live spread deduction)
+            active_barriers = valid_res if is_bull else valid_sup
+            if active_barriers and risk_pts > 0 and not is_intentional_breakout:
+                from engine.level_state_machine import evaluate_unified_obstruction_gate
+
+                obs_gate = evaluate_unified_obstruction_gate(
+                    symbol=clean_sym,
+                    direction=direction,
+                    entry_price=ltp,
+                    stop_loss=sl,
+                    target_price=t1,
+                    explicit_barriers=active_barriers,
+                    spread_pts=float(metrics.get("spread") or 0.0),
+                    lot_size=int(getattr(alert, "lot_size", 0) or 65),
+                    segment="OPTIONS"
+                    if getattr(alert, "contract_symbol", None)
+                    else "EQUITY_INTRADAY",
+                    min_net_rr=1.8,
+                )
+                if obs_gate.get("net_rr_after_tco") is not None:
+                    flags["net_rr_after_tco"] = obs_gate["net_rr_after_tco"]
+                if obs_gate.get("vetoed") and not (
+                    obs_gate.get("headroom_pts") is not None
+                    and float(obs_gate["headroom_pts"]) >= 0.90 * reward_pts
+                ):
+                    flags["obstacle_runway_clear"] = False
+                    flags["veto_reason"] = obs_gate.get("veto_reason")
+                    return (
+                        False,
+                        str(
+                            obs_gate.get("veto_reason")
+                            or "Truncated Net-After-TCO Obstruction Veto"
+                        ),
+                        flags,
+                    )
 
             # 4g. Volume Profile Airspace Clearance (LVN vs HVN Congestion Check)
             # Identifies whether Target 1 enters clean Low Volume Node (LVN) airspace or risks stalling at Volume POC

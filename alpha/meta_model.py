@@ -39,6 +39,7 @@ from engine.meta_labeler import (
     META_FEATURE_NAMES,
     MIN_META_CALIBRATION_TRADES,
     MIN_SIDE_COUNT,
+    compute_conformal_prediction_band,
     extract_meta_feature_vector,
 )
 
@@ -66,6 +67,7 @@ class LGBMPurgedMetaArtifact:
     promoted_sleeves: tuple[str, ...] = ()
     parked_sleeves: tuple[str, ...] = ()
     sleeve_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
+    conformal_q: float = 0.14
     _model: Any = field(default=None, repr=False)
     _calibrator: Any = field(default=None, repr=False)
     _means: Optional[np.ndarray] = field(default=None, repr=False)
@@ -103,6 +105,7 @@ def save_calibration_artifact(
         "promoted_sleeves": list(artifact.promoted_sleeves),
         "parked_sleeves": list(artifact.parked_sleeves),
         "sleeve_summary": dict(artifact.sleeve_summary or {}),
+        "conformal_q": float(getattr(artifact, "conformal_q", 0.14) or 0.14),
         "feature_names": list(artifact.feature_names),
         "trained_at": artifact.trained_at,
         "provenance": artifact.provenance,
@@ -142,6 +145,7 @@ def load_persisted_meta_artifact(
             promoted_sleeves=tuple(str(s).upper() for s in (raw.get("promoted_sleeves") or [])),
             parked_sleeves=tuple(str(s).upper() for s in (raw.get("parked_sleeves") or [])),
             sleeve_summary=dict(raw.get("sleeve_summary") or {}),
+            conformal_q=float(raw.get("conformal_q", 0.14) or 0.14),
             trained_at=str(raw.get("trained_at", "")),
             provenance=str(raw.get("provenance", "PERSISTED_OOS_CALIBRATION")),
         )
@@ -162,6 +166,10 @@ class LGBMScoreResult:
     oos_brier_lgbm: Optional[float]
     beats_baseline: bool
     reason: str
+    conformal_p_lower: Optional[float] = None
+    conformal_p_upper: Optional[float] = None
+    conformal_uncertainty: Optional[float] = None
+    abstain_recommended: bool = False
 
 
 def train_lgbm_purged_meta_model(
@@ -322,12 +330,18 @@ def train_lgbm_purged_meta_model(
     brier_lgbm = float(np.mean((p_lgb_arr - y_arr) ** 2))
     brier_base = float(np.mean((p_base_arr - y_arr) ** 2))
 
-    # Fit Isotonic probability calibration on strictly OOS probabilities
+    # Fit Isotonic probability calibration on strictly OOS probabilities + split conformal quantile
     calibrator = None
+    conformal_q = 0.14
+    p_cal_arr = p_lgb_arr
     if len(np.unique(y_arr)) >= 2 and len(y_arr) >= 10:
         iso = IsotonicRegression(out_of_bounds="clip")
         iso.fit(p_lgb_arr, y_arr)
         calibrator = iso
+        p_cal_arr = np.clip(iso.predict(p_lgb_arr), 0.01, 0.99)
+    if len(y_arr) >= 10:
+        nonconf = np.abs(y_arr - p_cal_arr) * 0.35 + np.abs(p_lgb_arr - p_cal_arr) * 0.65
+        conformal_q = round(float(np.clip(np.quantile(nonconf, 0.80), 0.04, 0.35)), 4)
 
     full_mask = np.isfinite(X)
     full_cnt = full_mask.sum(axis=0)
@@ -362,6 +376,7 @@ def train_lgbm_purged_meta_model(
         oos_brier_lgbm=round(brier_lgbm, 4),
         oos_brier_baseline=round(brier_base, 4),
         beats_baseline=(brier_lgbm <= brier_base),
+        conformal_q=conformal_q,
         trained_at=ref_now,
         provenance=provenance,
         _model=final_clf,
@@ -441,6 +456,42 @@ def score_sleeve_with_lgbm(
     loss_r = max(0.05, abs(float(artifact.avg_loss_r)))
     expected_net_r = (cal_p * win_r) - ((1.0 - cal_p) * loss_r) - cost_r
 
+    band = compute_conformal_prediction_band(
+        cal_p,
+        float(getattr(artifact, "conformal_q", 0.14) or 0.14),
+        features=features,
+        regime=str(features.get("regime") or "GLOBAL"),
+        avg_win_r=win_r,
+        avg_loss_r=loss_r + cost_r,
+        epistemic_spread=abs(raw_p - cal_p),
+        enable_abstain=True,
+    )
+    p_lo = float(band["conformal_p_lower"])
+    p_hi = float(band["conformal_p_upper"])
+    conf_unc = float(band["conformal_uncertainty"])
+    abstain_rec = bool(band["abstain_recommended"])
+
+    if abstain_rec:
+        return LGBMScoreResult(
+            status="CALIBRATED",
+            calibrated_win_probability=round(cal_p, 4),
+            expected_net_r=round(expected_net_r, 4),
+            cost_r=round(cost_r, 4),
+            half_kelly_fraction=0.0,
+            recommended_lots=0,
+            cost_gate_passed=False,
+            oos_brier_lgbm=artifact.oos_brier_lgbm,
+            beats_baseline=artifact.beats_baseline,
+            reason=(
+                f"CONFORMAL_ABSTAIN: uncertainty band [{p_lo:.1%}, {p_hi:.1%}] spans "
+                f"below breakeven ({float(band['breakeven_win_rate']):.1%})."
+            ),
+            conformal_p_lower=p_lo,
+            conformal_p_upper=p_hi,
+            conformal_uncertainty=conf_unc,
+            abstain_recommended=True,
+        )
+
     if expected_net_r <= 0.0 or cal_p < min_calibrated_prob:
         return LGBMScoreResult(
             status="CALIBRATED",
@@ -453,10 +504,15 @@ def score_sleeve_with_lgbm(
             oos_brier_lgbm=artifact.oos_brier_lgbm,
             beats_baseline=artifact.beats_baseline,
             reason=f"Zero-lot cost gate triggered (E[net R]={expected_net_r:.3f}, cost_R={cost_r:.3f}).",
+            conformal_p_lower=p_lo,
+            conformal_p_upper=p_hi,
+            conformal_uncertainty=conf_unc,
+            abstain_recommended=False,
         )
 
     b_payoff = win_r / loss_r
-    kelly = max(0.0, (cal_p - (1.0 - cal_p) / max(b_payoff, 1e-6)))
+    prob_for_kelly = float(0.65 * cal_p + 0.35 * p_lo)
+    kelly = max(0.0, (prob_for_kelly - (1.0 - prob_for_kelly) / max(b_payoff, 1e-6)))
     half_kelly = float(np.clip(0.5 * kelly, 0.0, 0.50))
     lots = max(1, min(int(budget_lots), int(math.ceil(budget_lots * min(1.0, half_kelly * 2.0)))))
     return LGBMScoreResult(
@@ -470,6 +526,10 @@ def score_sleeve_with_lgbm(
         oos_brier_lgbm=artifact.oos_brier_lgbm,
         beats_baseline=artifact.beats_baseline,
         reason="Positive net expectancy after Fyers Prime costs & slippage.",
+        conformal_p_lower=p_lo,
+        conformal_p_upper=p_hi,
+        conformal_uncertainty=conf_unc,
+        abstain_recommended=False,
     )
 
 

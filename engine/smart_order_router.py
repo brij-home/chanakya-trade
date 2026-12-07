@@ -338,6 +338,7 @@ def build_twap_execution_plan(
     segment: str | None = None,
     order_type: str = "LIMIT",
     ref_dt: Optional[datetime] = None,
+    reference_price: Optional[float] = None,
 ) -> SmartExecutionPlan:
     """
     Institutional Time-Weighted Average Price (TWAP) Slicing Engine.
@@ -407,6 +408,15 @@ def build_twap_execution_plan(
         peg_price = round_price_to_tick(min(ltp, b_price + eff_tick), eff_tick)
     else:
         peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
+
+    peg_price, _ = clamp_stock_future_cas_price_band(
+        peg_price,
+        symbol=clean_sym,
+        segment=segment,
+        reference_price=float(reference_price or ltp),
+        tick_size=eff_tick,
+        ref_dt=ref_dt,
+    )
 
     for i in range(resolved_slices):
         slice_lots = lots_per_slice + (1 if i < remainder_lots else 0)
@@ -487,6 +497,7 @@ def build_vwap_pov_execution_plan(
     segment: str | None = None,
     order_type: str = "LIMIT",
     ref_dt: Optional[datetime] = None,
+    reference_price: Optional[float] = None,
 ) -> SmartExecutionPlan:
     """
     Volume-Weighted Average Price & Percentage of Volume (VWAP / POV) Engine.
@@ -560,6 +571,15 @@ def build_vwap_pov_execution_plan(
     else:
         peg_price = round_price_to_tick(max(ltp, a_price - eff_tick), eff_tick)
 
+    peg_price, _ = clamp_stock_future_cas_price_band(
+        peg_price,
+        symbol=clean_sym,
+        segment=segment,
+        reference_price=float(reference_price or ltp),
+        tick_size=eff_tick,
+        ref_dt=ref_dt,
+    )
+
     total_ms = duration_minutes * 60 * 1000
     slice_step_ms = total_ms // max(1, len(allocated_lots))
 
@@ -630,6 +650,7 @@ def build_smart_execution_plan(
     segment: str | None = None,
     order_type: str = "LIMIT",
     ref_dt: Optional[datetime] = None,
+    reference_price: Optional[float] = None,
 ) -> SmartExecutionPlan:
     """
     Builds an optimized institutional execution plan.
@@ -652,6 +673,7 @@ def build_smart_execution_plan(
             segment=segment,
             order_type=order_type,
             ref_dt=ref_dt,
+            reference_price=reference_price,
         )
     elif routing_mode_override == "VWAP_POV":
         return build_vwap_pov_execution_plan(
@@ -669,6 +691,7 @@ def build_smart_execution_plan(
             segment=segment,
             order_type=order_type,
             ref_dt=ref_dt,
+            reference_price=reference_price,
         )
 
     clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
@@ -780,7 +803,15 @@ def build_smart_execution_plan(
             f"to capture half-spread."
         )
 
-    # 2. Build Tranches
+    # 2. Build Tranches (enforce Stock Futures +/-3% CAS price band during 15:30-15:45 IST)
+    peg_price, _ = clamp_stock_future_cas_price_band(
+        peg_price,
+        symbol=clean_sym,
+        segment=segment,
+        reference_price=float(reference_price or ltp),
+        tick_size=eff_tick,
+        ref_dt=ref_dt,
+    )
     tranches: list[ExecutionTranche] = []
     remaining_qty = resolved_qty
     base_delay_ms = 450 if urgency == "NORMAL" else (200 if urgency == "AGGRESSIVE" else 900)
@@ -849,6 +880,56 @@ class LimitChaseResult:
     reason: str = ""
     arrival_price: float = 0.0
     implementation_shortfall_bps: float = 0.0
+    cas_band_clamped: bool = False
+
+
+def is_stock_future_symbol(symbol: str, segment: Optional[str] = None) -> bool:
+    """Return True when symbol/segment represents an exchange Stock Future (non-index FUT)."""
+    from config.constants import FNO_INDEX_ROOTS
+
+    sym_u = str(symbol or "").upper().split(":", 1)[-1].strip()
+    seg_u = str(segment or "").upper().strip()
+    is_fut = seg_u in ("FUT", "FNO_FUT", "STOCK_FUT") or sym_u.endswith("FUT")
+    if not is_fut:
+        return False
+    return not any(sym_u.startswith(root) for root in FNO_INDEX_ROOTS)
+
+
+def clamp_stock_future_cas_price_band(
+    price: float,
+    *,
+    symbol: str,
+    reference_price: float,
+    segment: Optional[str] = None,
+    tick_size: float = 0.05,
+    ref_dt: Optional[datetime] = None,
+    band_pct: float = 0.03,
+) -> tuple[float, bool]:
+    """Clamp Stock Futures limit prices strictly to fixed +/-3% CAS price band during 15:30-15:45 IST (no flexing)."""
+    if reference_price <= 0 or price <= 0 or not is_stock_future_symbol(symbol, segment):
+        return float(price), False
+
+    from datetime import date as dt_date, time as dtime
+
+    from config.constants import IST
+
+    now_ist = ref_dt or datetime.now(IST)
+    if now_ist.tzinfo is None:
+        now_ist = now_ist.replace(tzinfo=IST)
+    else:
+        now_ist = now_ist.astimezone(IST)
+
+    if now_ist.date() < dt_date(2026, 12, 7):
+        return float(price), False
+    if not (dtime(15, 30) <= now_ist.time() <= dtime(15, 45)):
+        return float(price), False
+
+    eff_tick = float(tick_size) if tick_size and tick_size > 0 else 0.05
+    lo = round_price_to_tick(float(reference_price) * (1.0 - float(band_pct)), eff_tick)
+    hi = round_price_to_tick(float(reference_price) * (1.0 + float(band_pct)), eff_tick)
+    raw_px = round_price_to_tick(float(price), eff_tick)
+    clamped = min(hi, max(lo, raw_px))
+    return clamped, bool(abs(clamped - raw_px) > 1e-9)
 
 
 def _compute_is_bps(side: Literal["BUY", "SELL"], arrival_px: float, fill_px: float) -> float:
@@ -878,6 +959,9 @@ def execute_marketable_limit_chase(
     modify_fn: Optional[Callable[[str, float, int], Any]] = None,
     cancel_fn: Optional[Callable[[str], bool]] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    segment: Optional[str] = None,
+    reference_price: Optional[float] = None,
+    ref_dt: Optional[datetime] = None,
 ) -> LimitChaseResult:
     """
     Bounded marketable-limit / limit-chase execution guarding against exchange MPP slippage.
@@ -907,6 +991,7 @@ def execute_marketable_limit_chase(
         return float((p_dec / tick_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick_dec)
 
     slip_frac = max(0.0, float(max_slippage_bps)) / 10_000.0
+    band_ref = float(reference_price or ltp)
     if norm_side == "BUY":
         anchor = float(ask_price) if ask_price and ask_price > 0 else float(ltp)
         init_px = _round_px(min(anchor, float(ltp) + eff_tick))
@@ -915,6 +1000,25 @@ def execute_marketable_limit_chase(
         anchor = float(bid_price) if bid_price and bid_price > 0 else float(ltp)
         init_px = _round_px(max(anchor, float(ltp) - eff_tick))
         mpp_cap = _round_px(min(init_px, max(eff_tick, float(ltp) * (1.0 - slip_frac))))
+
+    # Enforce fixed +/-3% CAS price band (zero dynamic flexing) on Stock Futures 15:30-15:45 IST
+    init_px, c1 = clamp_stock_future_cas_price_band(
+        init_px,
+        symbol=symbol,
+        segment=segment,
+        reference_price=band_ref,
+        tick_size=eff_tick,
+        ref_dt=ref_dt,
+    )
+    mpp_cap, c2 = clamp_stock_future_cas_price_band(
+        mpp_cap,
+        symbol=symbol,
+        segment=segment,
+        reference_price=band_ref,
+        tick_size=eff_tick,
+        ref_dt=ref_dt,
+    )
+    cas_clamped = bool(c1 or c2)
 
     wait_fn = sleep_fn or time.sleep
     curr_px = init_px
@@ -964,6 +1068,7 @@ def execute_marketable_limit_chase(
             reason="Filled on initial marketable limit quote.",
             arrival_price=arrival_px,
             implementation_shortfall_bps=_compute_is_bps(norm_side, arrival_px, eff_fill_px),
+            cas_band_clamped=cas_clamped,
         )
 
     if st in ("REJECTED", "CANCELLED"):
@@ -1022,6 +1127,15 @@ def execute_marketable_limit_chase(
             if norm_side == "BUY"
             else _round_px(max(mpp_cap, curr_px - delta))
         )
+        next_px, step_c = clamp_stock_future_cas_price_band(
+            next_px,
+            symbol=symbol,
+            segment=segment,
+            reference_price=band_ref,
+            tick_size=eff_tick,
+            ref_dt=ref_dt,
+        )
+        cas_clamped = bool(cas_clamped or step_c)
         if (norm_side == "BUY" and next_px <= curr_px) or (
             norm_side == "SELL" and next_px >= curr_px
         ):
@@ -1089,4 +1203,5 @@ def execute_marketable_limit_chase(
         reason="Limit-chase MPP boundary or max_steps reached; unfilled residual cancelled.",
         arrival_price=arrival_px,
         implementation_shortfall_bps=_compute_is_bps(norm_side, arrival_px, avg_fill_px),
+        cas_band_clamped=cas_clamped,
     )

@@ -6676,7 +6676,14 @@ class AutoAlertEngine:
                             if ug.shadow_quarantined:
                                 alert.metrics["shadow_only"] = True
                                 alert.metrics["shadow_quarantine_reason"] = ug.quarantine_reason
-                        if ug.shadow_quarantined or not ug.accepted:
+                        from engine.cusum_watchdog import apply_cusum_to_candidate_alert
+
+                        _cusum_gov = apply_cusum_to_candidate_alert(alert)
+                        if (
+                            ug.shadow_quarantined
+                            or _cusum_gov.get("demoted_to_shadow")
+                            or not ug.accepted
+                        ):
                             try:
                                 from engine.shadow_evaluator import shadow_evaluator
 
@@ -9073,27 +9080,25 @@ class AutoAlertEngine:
                 and not (a.environment == "TEST" or not a.is_live)
             ]
 
-        from market.rule_schedule import intraday_squareoff_cutoff
+        from market.rule_schedule import resolve_sweep_squareoff_cutoff
 
         for alert in candidates:
-            exch = (alert.exchange or "NSE").upper()
-
-            cutoff_reached = False
-
-            if exch == "MCX":
-                cutoff_reached = now_dt.hour > 23 or (now_dt.hour == 23 and now_dt.minute >= 15)
-                cutoff_str = "23:15"
-
-            else:
-                _seg_u = str(getattr(alert, "segment", "") or "").upper()
-                _is_deriv = (
-                    exch in ("NFO", "BFO")
-                    or "FNO" in _seg_u
-                    or bool(getattr(alert, "contract_symbol", None))
-                )
-                _sq_t = intraday_squareoff_cutoff(now_dt.date(), is_derivative=_is_deriv)
-                cutoff_reached = now_dt.time() >= _sq_t
-                cutoff_str = _sq_t.strftime("%H:%M")
+            _plan = getattr(alert, "actionable_plan", None) or {}
+            _prod_u = str(
+                getattr(alert, "product", "")
+                or (_plan.get("product") if isinstance(_plan, dict) else "")
+                or ""
+            )
+            _sq_t = resolve_sweep_squareoff_cutoff(
+                now_dt.date(),
+                symbol=str(getattr(alert, "symbol", "")),
+                exchange=(alert.exchange or "NSE"),
+                segment=str(getattr(alert, "segment", "") or ""),
+                product=_prod_u,
+                contract_symbol=getattr(alert, "contract_symbol", None),
+            )
+            cutoff_reached = now_dt.time() >= _sq_t
+            cutoff_str = _sq_t.strftime("%H:%M")
 
             if cutoff_reached:
                 self._handle_alert_exit(
