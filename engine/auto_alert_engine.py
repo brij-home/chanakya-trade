@@ -1,84 +1,46 @@
 """
-
 engine/auto_alert_engine.py
-
 ───────────────────────────
-
 Real-Time Autonomous Market Alert Engine with Early-Warning Detection.
 
-
-
 Monitors live quotes, options chains, and price structures to deliver
-
 actionable alerts *on or before time* so traders can catch high-asymmetry
-
 movements early rather than chasing extended breakouts.
 
-
-
 Key Early-Warning Detectors:
-
   1. GAMMA_BLAST: Options Expiry Day OI unwinding (negative ΔOI) + Volume/OI
-
      turnover surge (>= 1.8x) + Spot reclaiming intraday VWAP.
-
      Detects both "EARLY_WARNING" (coiling) and "IGNITED" (active breakout).
-
   2. SQUEEZE_BREAKOUT: TTM Squeeze (Bollinger inside Keltner) with price coiled
-
      within 0.4% - 1.2% of VCP pivot / 20-day high with expanding RVOL.
-
   3. CIRCUIT_WARNING: Upper Circuit proximity alert (<1.5% below circuit ceiling)
-
      warning traders before liquidity locks and sellers vanish.
-
   4. SMC_SWEEP: Previous Day High/Low liquidity sweep with immediate wick rejection
-
      and Lower Timeframe CHoCH at institutional Order Blocks.
-
   5. CONFLUENCE_INFLECTION: Top-tier quantitative confluence triggers (Score >= 80).
 
-
-
 Multi-Channel Dispatch:
-
   - Server-Sent Events (SSE) via `web.sse.event_bus` -> React Terminal UI
-
   - In-memory queryable circular buffer
-
   - Desktop notifications & optional Telegram push
-
 """
 
 from __future__ import annotations
-
 
 import atexit
 from collections import defaultdict, deque
 from contextlib import contextmanager
 import logging
-
 import math
-
 import os
-
 import re
-
 import sys
-
 import threading
-
 import time
-
 import uuid
-
 from datetime import datetime, time as dtime
-
 from typing import Any, Optional
-
-
 import numpy as np
-
 
 logger = logging.getLogger("engine.auto_alert_engine")
 
@@ -12992,11 +12954,22 @@ class AutoAlertEngine:
 
         now_ts = time.time()
 
+        _is_test = (
+            os.environ.get("CHANAKYA_TESTING") == "1"
+            or os.environ.get("DEPLOY_MODE") == "test"
+            or ("PYTEST_CURRENT_TEST" in os.environ)
+        )
+        from market.ohlcv_utils import get_fresh_ram_candles, is_intraday_ohlcv_fresh
+
         with self._cached_index_ohlcv_lock:
             if cache_key in self._cached_index_ohlcv:
                 ts, df = self._cached_index_ohlcv[cache_key]
-
-                if (now_ts - ts) < ttl:
+                if (now_ts - ts) < ttl and (
+                    _is_test
+                    or is_intraday_ohlcv_fresh(
+                        df, interval=interval, exchange=exchange, max_age_sec=720.0
+                    )
+                ):
                     return df
 
         _intraday_tf_map = {
@@ -13041,51 +13014,60 @@ class AutoAlertEngine:
                 )
                 df = None
 
-            # If intraday bars are missing or stale during active market hours, blend/fallback to RAM MarketMatrix
+            # If intraday bars are missing or stale during active market hours, blend/fallback to fresh RAM MarketMatrix
+            # and force a live broker REST refresh (_skip_swr=True) if still stale.
             if _norm_tf:
-                need_mm = df is None or len(df) == 0
-                if not need_mm:
-                    try:
-                        from market.calendar import is_market_open
-
-                        if is_market_open(exchange=exchange):
-                            last_ts = df.index[-1]
-                            if hasattr(last_ts, "to_pydatetime"):
-                                last_ts = last_ts.to_pydatetime()
-                            if getattr(last_ts, "tzinfo", None) is not None:
-                                last_ts = last_ts.astimezone(IST).replace(tzinfo=None)
-                            now_loc = datetime.now(IST).replace(tzinfo=None)
-                            if (now_loc - last_ts).total_seconds() > 720.0:
-                                need_mm = True
-                    except Exception as e_mm_age:
-                        logger.debug(
-                            f"[AutoAlertEngine] Freshness check skipped for {sym}: {e_mm_age}"
-                        )
+                need_mm = (df is None or len(df) == 0) or (
+                    not _is_test
+                    and not is_intraday_ohlcv_fresh(
+                        df, interval=interval, exchange=exchange, max_age_sec=720.0
+                    )
+                )
                 if need_mm:
-                    try:
-                        from engine.market_matrix import get_market_matrix
+                    mm_df = get_fresh_ram_candles(
+                        self._clean_sym(sym),
+                        timeframe=_norm_tf,
+                        limit=max(40, days * 75),
+                        exchange=exchange,
+                        max_age_sec=720.0,
+                        fallback_to_warehouse=False,
+                        allow_stale=_is_test,
+                    )
+                    if mm_df is not None and len(mm_df) > 0:
+                        if df is not None and len(df) > 0:
+                            import pandas as _pd
 
-                        mm_df = get_market_matrix().get_candles_df(
-                            self._clean_sym(sym),
-                            timeframe=_norm_tf,
-                            limit=max(40, days * 75),
-                            fallback_to_warehouse=False,
-                        )
-                        if mm_df is not None and len(mm_df) > 0:
-                            if df is not None and len(df) > 0:
-                                import pandas as _pd
+                            df = _pd.concat([df, mm_df])
+                            df = df[~df.index.duplicated(keep="last")].sort_index()
+                        else:
+                            df = mm_df
 
-                                merged = _pd.concat([df, mm_df])
-                                merged = merged[~merged.index.duplicated(keep="last")].sort_index()
-                                df = merged
-                            else:
-                                df = mm_df
-                    except Exception as e_mm:
-                        logger.debug(
-                            f"[AutoAlertEngine] MarketMatrix fallback note for {sym} ({_norm_tf}): {e_mm}"
-                        )
+                if not _is_test and not is_intraday_ohlcv_fresh(
+                    df, interval=interval, exchange=exchange, max_age_sec=720.0
+                ):
+                    fresh_df = get_ohlcv(
+                        sym,
+                        exchange=exchange,
+                        interval=interval,
+                        days=days,
+                        include_live_candle=True,
+                        _skip_swr=True,
+                    )
+                    if (
+                        fresh_df is not None
+                        and len(fresh_df) > 0
+                        and not _is_daily_contaminated(fresh_df)
+                    ):
+                        df = fresh_df
 
-            if df is not None and len(df) > 0 and not _is_daily_contaminated(df):
+            is_final_fresh = (
+                _is_test
+                or not _norm_tf
+                or is_intraday_ohlcv_fresh(
+                    df, interval=interval, exchange=exchange, max_age_sec=720.0
+                )
+            )
+            if df is not None and len(df) > 0 and not _is_daily_contaminated(df) and is_final_fresh:
                 with self._cached_index_ohlcv_lock:
                     self._cached_index_ohlcv[cache_key] = (now_ts, df)
 
@@ -14766,17 +14748,19 @@ class AutoAlertEngine:
         else:
             tf_label, ttl_val = "15m", 90.0
 
-        try:
-            from engine.market_matrix import get_market_matrix
+        from market.ohlcv_utils import get_fresh_ram_candles
 
-            df_intraday = get_market_matrix().get_candles_df(
-                clean_sym, timeframe=tf_label, limit=80
-            )
-            if df_intraday is not None and len(df_intraday) >= min_bars:
-                return df_intraday
-        except Exception as exc_mm_intra:
-            logger.debug(f"[AutoAlertEngine] MarketMatrix {tf_label} fetch skipped: {exc_mm_intra}")
-            df_intraday = None
+        cand_mm = get_fresh_ram_candles(
+            clean_sym,
+            timeframe=tf_label,
+            limit=80,
+            exchange=exchange,
+            max_age_sec=720.0 if tf_label == "5m" else None,
+            min_bars=min_bars,
+            allow_stale=is_test_env,
+        )
+        if cand_mm is not None:
+            return cand_mm
 
         if is_test_env or not self._pool_has_budget(1.0):
             return df_intraday
@@ -16167,21 +16151,20 @@ class AutoAlertEngine:
                 return dict(cached[2])
         out: dict[str, Any] = {}
         try:
-            from engine.market_matrix import get_market_matrix
+            from market.ohlcv_utils import get_fresh_ram_candles
 
-            mm = get_market_matrix()
             for sym in symbols:
                 clean = canonical_alert_symbol(sym).upper()
-                df5 = mm.get_candles_df(
-                    clean, timeframe="5m", limit=60, fallback_to_warehouse=False
+                df5 = get_fresh_ram_candles(
+                    clean, timeframe="5m", limit=60, max_age_sec=720.0, min_bars=4
                 )
-                if df5 is not None and len(df5) >= 4:
+                if df5 is not None:
                     out[f"{clean}:5m"] = df5
                     out[f"NSE:{clean}:5m"] = df5
-                df15 = mm.get_candles_df(
-                    clean, timeframe="15m", limit=45, fallback_to_warehouse=False
+                df15 = get_fresh_ram_candles(
+                    clean, timeframe="15m", limit=45, max_age_sec=1500.0, min_bars=4
                 )
-                if df15 is not None and len(df15) >= 4:
+                if df15 is not None:
                     out[f"{clean}:15m"] = df15
                     out[f"NSE:{clean}:15m"] = df15
         except Exception as e_mm:
@@ -22339,9 +22322,11 @@ class AutoAlertEngine:
         if not clean_sym or ltp <= 0:
             return
 
-        # Inspect active alerts matching symbol or contract_symbol
+        # Inspect active alerts matching symbol or contract_symbol without blocking WsTickDispatcher
 
-        with self._lock:
+        if not self._lock.acquire(timeout=0.005):
+            return
+        try:
             active_alerts = [
                 a
                 for a in self._alerts
@@ -22353,6 +22338,8 @@ class AutoAlertEngine:
                     or self._clean_sym(getattr(a, "contract_symbol", "") or "") == clean_sym
                 )
             ]
+        finally:
+            self._lock.release()
 
         # Sub-second ignition evaluation on incoming tick
 
@@ -22578,8 +22565,6 @@ class AutoAlertEngine:
             if elapsed >= 3.0 and oldest_price > 0:
                 price_delta_pct = abs(ltp - oldest_price) / oldest_price * 100.0
 
-                last_surge = self._domestic_last_surge_eval.get(clean_sym, 0.0)
-
                 from engine.position_sizer import extract_underlying_symbol
 
                 target_underlying = extract_underlying_symbol(clean_sym) or clean_sym
@@ -22611,16 +22596,7 @@ class AutoAlertEngine:
 
                     cooldown_sec = 75.0 if is_index else 90.0
 
-                if price_delta_pct >= threshold_pct and (now_ts - last_surge) >= cooldown_sec:
-                    # Coalesce rapid index-option impulse spikes: _run_index_scanner_loop already
-                    # runs every 10s, so avoid launching duplicate full-index scans back-to-back.
-                    if is_index:
-                        last_idx_fast = float(getattr(self, "_last_index_impulse_ts", 0.0) or 0.0)
-                        if (now_ts - last_idx_fast) < 10.0:
-                            self._domestic_last_surge_eval[clean_sym] = now_ts
-                            return
-                        self._last_index_impulse_ts = now_ts
-
+                if price_delta_pct >= threshold_pct:
                     inflight_lock = getattr(self, "_fast_scan_inflight_lock", None)
                     if inflight_lock is None:
                         inflight_lock = threading.Lock()
@@ -22631,12 +22607,25 @@ class AutoAlertEngine:
                         self._fast_scan_inflight = inflight_set
 
                     with inflight_lock:
+                        last_surge = self._domestic_last_surge_eval.get(clean_sym, 0.0)
+                        if (now_ts - last_surge) < cooldown_sec:
+                            return
+                        # Coalesce rapid index-option impulse spikes: _run_index_scanner_loop already
+                        # runs every 10s, so avoid launching duplicate full-index scans back-to-back.
+                        if is_index:
+                            last_idx_fast = float(
+                                getattr(self, "_last_index_impulse_ts", 0.0) or 0.0
+                            )
+                            if (now_ts - last_idx_fast) < 10.0:
+                                self._domestic_last_surge_eval[clean_sym] = now_ts
+                                return
                         if target_underlying in inflight_set:
                             self._domestic_last_surge_eval[clean_sym] = now_ts
                             return
+                        if is_index:
+                            self._last_index_impulse_ts = now_ts
+                        self._domestic_last_surge_eval[clean_sym] = now_ts
                         inflight_set.add(target_underlying)
-
-                    self._domestic_last_surge_eval[clean_sym] = now_ts
 
                     logger.info(
                         f"[AutoAlertEngine] ⚡ Live Domestic Impulse Spike on {clean_sym} -> Underlying {target_underlying} "
@@ -22691,10 +22680,23 @@ class AutoAlertEngine:
                         f"[auto_alert_engine] Non-fatal exception suppressed: {e_suppressed}"
                     )
                 try:
-                    from engine.market_matrix import get_market_matrix
+                    from market.ohlcv_utils import get_fresh_ram_candles
 
-                    mm_5m = get_market_matrix().get_candles_df(sym, timeframe="5m", limit=80)
+                    _ex_fast = self._resolve_index_exchange(sym)
+                    mm_5m = get_fresh_ram_candles(
+                        sym,
+                        timeframe="5m",
+                        limit=80,
+                        exchange=_ex_fast,
+                        max_age_sec=720.0,
+                        min_bars=5,
+                    )
+                    if mm_5m is None:
+                        mm_5m = self._get_cached_index_ohlcv(
+                            sym, interval="5minute", exchange=_ex_fast
+                        )
                     if mm_5m is not None and not mm_5m.empty:
+                        warm_ohlcv[f"{sym}:5m"] = mm_5m
                         warm_ohlcv[sym] = mm_5m
                 except Exception as e_suppressed:
                     logger.debug(
@@ -22738,11 +22740,13 @@ class AutoAlertEngine:
                 from engine.detectors.options_momentum import detect_options_momentum_breakouts
 
                 now_dt = datetime.now(IST)
+                with self._lock:
+                    recent_alerts_copy = list(self._alerts)
 
                 stock_alerts = detect_options_momentum_breakouts(
                     targets=[sym],
                     watched_indices=getattr(self, "_watched_indices", []),
-                    recent_alerts=self._alerts,
+                    recent_alerts=recent_alerts_copy,
                     now_dt=now_dt,
                 )
 
@@ -23557,13 +23561,19 @@ class AutoAlertEngine:
                         except Exception as e_oc_w:
                             logger.debug(f"[AutoAlertEngine] Index chain warm skipped: {e_oc_w}")
                         try:
-                            from engine.market_matrix import get_market_matrix
+                            from market.ohlcv_utils import get_fresh_ram_candles
 
-                            mm = get_market_matrix()
                             for _isym in index_targets:
                                 _ex = self._resolve_index_exchange(_isym)
-                                _df5 = mm.get_candles_df(_isym, timeframe="5m", limit=80)
-                                if _df5 is None or len(_df5) < 5:
+                                _df5 = get_fresh_ram_candles(
+                                    _isym,
+                                    timeframe="5m",
+                                    limit=80,
+                                    exchange=_ex,
+                                    max_age_sec=720.0,
+                                    min_bars=5,
+                                )
+                                if _df5 is None:
                                     _df5 = self._get_cached_index_ohlcv(
                                         _isym, interval="5minute", exchange=_ex
                                     )

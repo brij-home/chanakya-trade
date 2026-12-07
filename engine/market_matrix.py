@@ -17,6 +17,7 @@ Architectural Guarantees:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -40,8 +41,19 @@ _TIMEFRAME_SECONDS = {
     "15m": 900,
     "30m": 1800,
     "1h": 3600,
-    "60m": 3600,
 }
+
+_TIMEFRAME_ALIASES = {
+    "60m": "1h",
+    "60minute": "1h",
+    "60minutes": "1h",
+}
+
+
+def _normalize_timeframe(timeframe: str) -> str:
+    tf_low = str(timeframe or "1m").strip().lower()
+    return _TIMEFRAME_ALIASES.get(tf_low, tf_low)
+
 
 # Institutional Timeframe Buffer Capacities
 # Underlyings hold full session (09:15-15:30 = 375m) in 1m + bounded multi-timeframe deques.
@@ -75,6 +87,17 @@ def is_option_symbol(symbol: str) -> bool:
     return bool(_OPT_REGEX.search(s))
 
 
+def _is_crypto_tick(raw_symbol: str, clean_symbol: str, provider: str = "") -> bool:
+    """Fast check for 24/7 crypto instruments so midnight UTC/IST rollovers stay isolated."""
+    if "crypto" in str(provider or "").lower():
+        return True
+    raw_u = str(raw_symbol or "").strip().upper()
+    if raw_u.startswith("CRYPTO:"):
+        return True
+    clean_u = str(clean_symbol or "").strip().upper()
+    return clean_u.endswith(("USDT", "USDC", "BUSD"))
+
+
 class LiveCandleWeaver:
     """
     Synthesizes live OHLCV bars in memory from real-time tick streams.
@@ -88,8 +111,9 @@ class LiveCandleWeaver:
         self._completed_bars: dict[tuple[str, str], deque[dict[str, Any]]] = {}
         # Key: (canonical_symbol, timeframe_str) -> dict of current building bar
         self._active_bars: dict[tuple[str, str], dict[str, Any]] = {}
-        # Key: canonical_symbol -> last known day-cumulative volume
+        # Key: canonical_symbol -> last known day-cumulative volume & IST session date
         self._last_day_volume: dict[str, int] = {}
+        self._last_day_volume_date: dict[str, str] = {}
         # Key: canonical_symbol -> per-session running CVD & last tick state for Lee-Ready classification
         self._last_tick_price: dict[str, float] = {}
         self._last_tick_sign: dict[str, float] = {}
@@ -105,6 +129,7 @@ class LiveCandleWeaver:
         best_bid: float = 0.0,
         best_ask: float = 0.0,
         delta_vol_override: Optional[int] = None,
+        tick_date_str: Optional[str] = None,
     ) -> None:
         """
         Process a single tick to update building bars and roll over completed bars.
@@ -117,10 +142,22 @@ class LiveCandleWeaver:
         ts = float(tick_ts if tick_ts and tick_ts > 0 else time.time())
         sym = canonical_alert_symbol(symbol)
         is_opt = is_option_symbol(sym)
+        if not tick_date_str:
+            tick_date_str = (
+                datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
+            )
 
         with self._lock:
             # Calculate delta volume if exchange provides day cumulative volume or explicit trade delta
-            prev_day_vol = self._last_day_volume.get(sym, 0)
+            prev_vol_date = self._last_day_volume_date.get(sym)
+            if prev_vol_date is not None and tick_date_str > prev_vol_date:
+                # Session rolled over: reset cumulative day-volume baseline and running session CVD
+                prev_day_vol = 0
+                self._running_cvd[sym] = 0.0
+            else:
+                prev_day_vol = self._last_day_volume.get(sym, 0)
+            self._last_day_volume_date[sym] = tick_date_str
+
             if delta_vol_override is not None and delta_vol_override > 0:
                 delta_vol = int(delta_vol_override)
                 if day_volume > 0:
@@ -131,7 +168,11 @@ class LiveCandleWeaver:
                     if prev_day_vol > 0 and day_volume >= prev_day_vol:
                         delta_vol = day_volume - prev_day_vol
                     elif prev_day_vol == 0:
-                        delta_vol = 0  # Initial tick, baseline established
+                        delta_vol = (
+                            int(day_volume)
+                            if prev_vol_date is not None and tick_date_str > prev_vol_date
+                            else 0
+                        )
                     self._last_day_volume[sym] = day_volume
 
             # Classify trade tick via Lee-Ready shared helper (zero fabrication on volume == 0)
@@ -256,7 +297,7 @@ class LiveCandleWeaver:
         Optionally falls back to HistoricalWarehouse on cache miss or insufficient bars.
         """
         sym = canonical_alert_symbol(symbol)
-        key = (sym, timeframe.lower())
+        key = (sym, _normalize_timeframe(timeframe))
 
         with self._lock:
             completed = list(self._completed_bars.get(key, []))
@@ -387,7 +428,7 @@ class LiveCandleWeaver:
         if df is None or df.empty:
             return 0
         sym = canonical_alert_symbol(symbol)
-        tf = timeframe.lower()
+        tf = _normalize_timeframe(timeframe)
         key = (sym, tf)
 
         with self._lock:
@@ -432,12 +473,28 @@ class LiveCandleWeaver:
                     count += 1
             return count
 
-    def clear(self) -> None:
+    def clear_symbol(self, symbol: str) -> None:
+        """Evicts in-memory candles and per-session accumulators for a single symbol."""
+        sym = canonical_alert_symbol(symbol)
+        with self._lock:
+            for k in [k for k in self._completed_bars if k[0] == sym]:
+                self._completed_bars.pop(k, None)
+            for k in [k for k in self._active_bars if k[0] == sym]:
+                self._active_bars.pop(k, None)
+            self._last_day_volume.pop(sym, None)
+            self._last_day_volume_date.pop(sym, None)
+            self._last_tick_price.pop(sym, None)
+            self._last_tick_sign.pop(sym, None)
+            self._running_cvd.pop(sym, None)
+
+    def clear(self, *, preserve_volume_dates: bool = False) -> None:
         """Evicts in-memory candles to release RAM."""
         with self._lock:
             self._completed_bars.clear()
             self._active_bars.clear()
             self._last_day_volume.clear()
+            if not preserve_volume_dates:
+                self._last_day_volume_date.clear()
             self._last_tick_price.clear()
             self._last_tick_sign.clear()
             self._running_cvd.clear()
@@ -458,19 +515,39 @@ class MarketMatrix:
         self.candle_weaver = LiveCandleWeaver(max_bars=500)
         self._registered_aliases: dict[str, str] = {}
         self._jit_scout_cooldown: dict[str, float] = {}
+        self._last_global_jit_promote_ts: float = 0.0
         self._current_session_date: Optional[str] = None
+        self._symbol_session_dates: dict[str, str] = {}
 
     def _get_or_create_buffer_locked(self, sym: str) -> RollingTickBuffer:
         if sym not in self._buffers:
             self._buffers[sym] = RollingTickBuffer(capacity=self.buffer_capacity)
         return self._buffers[sym]
 
+    def _reset_tick_snapshot_for_new_session_locked(self, sym: str) -> None:
+        """Clear prior session's intraday high/low/open/ATP/volume without losing symbol metadata."""
+        existing = self._latest_ticks.get(sym)
+        if not existing:
+            return
+        prev_ltp = float(existing.get("ltp", 0.0) or 0.0)
+        existing["prev_close"] = (
+            prev_ltp if prev_ltp > 0 else float(existing.get("prev_close", 0.0) or 0.0)
+        )
+        existing["open"] = 0.0
+        existing["high"] = 0.0
+        existing["low"] = 0.0
+        existing["atp"] = 0.0
+        existing["volume"] = 0
+
     def _reset_daily_session_locked(self) -> None:
         """Internal lock-held reset of daily session state."""
-        self.candle_weaver.clear()
+        self.candle_weaver.clear(preserve_volume_dates=True)
         for buf in self._buffers.values():
             buf.reset_session()
+        for sym in list(self._latest_ticks.keys()):
+            self._reset_tick_snapshot_for_new_session_locked(sym)
         self._jit_scout_cooldown.clear()
+        self._last_global_jit_promote_ts = 0.0
         logger.info("[MarketMatrix] Daily session reset completed at session boundary.")
 
     def reset_daily_session(self) -> None:
@@ -590,28 +667,47 @@ class MarketMatrix:
 
         clean = canonical_alert_symbol(raw_symbol)
 
-        # Check session date rollover to automatically reset session on day boundary
+        # Check session date rollover safely: isolate 24/7 crypto rollovers and drop stale prior-session ticks
         tick_dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST)
         tick_date_str = tick_dt.strftime("%Y-%m-%d")
+        is_crypto = _is_crypto_tick(raw_symbol, clean, provider)
 
+        promote_jit = False
         with self._lock:
-            if self._current_session_date is None:
-                self._current_session_date = tick_date_str
-            elif tick_date_str > self._current_session_date:
-                self._current_session_date = tick_date_str
-                self._reset_daily_session_locked()
+            prev_sym_date = self._symbol_session_dates.get(clean)
+            if not is_crypto:
+                if self._current_session_date is None:
+                    self._current_session_date = tick_date_str
+                elif tick_date_str > self._current_session_date:
+                    self._current_session_date = tick_date_str
+                    self._reset_daily_session_locked()
+                elif tick_date_str < self._current_session_date:
+                    # Stale/backfill packet from prior session: do not pollute today's session VWAP or OHLC
+                    return
+                self._symbol_session_dates[clean] = tick_date_str
+            else:
+                if prev_sym_date is not None and tick_date_str > prev_sym_date:
+                    self.candle_weaver.clear_symbol(clean)
+                    if clean in self._buffers:
+                        self._buffers[clean].reset_session()
+                    self._reset_tick_snapshot_for_new_session_locked(clean)
+                elif prev_sym_date is not None and tick_date_str < prev_sym_date:
+                    return
+                self._symbol_session_dates[clean] = tick_date_str
 
             self._registered_aliases[raw_symbol] = clean
             buf = self._get_or_create_buffer_locked(clean)
             existing = self._latest_ticks.get(clean, {})
+            cand_lows = [x for x in (day_low, ltp, float(existing.get("low", 0.0) or 0.0)) if x > 0]
+            eff_low = min(cand_lows) if cand_lows else ltp
             self._latest_ticks[clean] = {
                 "ltp": ltp,
                 "volume": volume,
                 "timestamp": ts,
                 "atp": atp or existing.get("atp", 0.0),
                 "open": day_open or existing.get("open", 0.0),
-                "high": max(day_high, ltp, existing.get("high", 0.0)),
-                "low": min(day_low, ltp) if (day_low > 0 or existing.get("low", 0.0) > 0) else ltp,
+                "high": max(day_high, ltp, float(existing.get("high", 0.0) or 0.0)),
+                "low": eff_low,
                 "prev_close": prev_close or existing.get("prev_close", 0.0),
                 "bid": bid or existing.get("bid", 0.0),
                 "ask": ask or existing.get("ask", 0.0),
@@ -622,6 +718,19 @@ class MarketMatrix:
                 "raw_symbol": raw_symbol,
                 "provider": provider,
             }
+            if atp > 0 and abs(ltp - atp) / atp <= 0.0025:
+                now_t = time.time()
+                is_test_env = bool(
+                    os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+                )
+                last_global = float(getattr(self, "_last_global_jit_promote_ts", 0.0) or 0.0)
+                global_gap = 0.0 if is_test_env else 8.0
+                if (now_t - self._jit_scout_cooldown.get(clean, 0.0)) >= 60.0 and (
+                    now_t - last_global
+                ) >= global_gap:
+                    self._jit_scout_cooldown[clean] = now_t
+                    self._last_global_jit_promote_ts = now_t
+                    promote_jit = True
 
         # Thread-safe buffer append
         buf.append(price=ltp, volume=volume, timestamp=ts)
@@ -640,21 +749,41 @@ class MarketMatrix:
             best_bid=bid,
             best_ask=ask,
             delta_vol_override=tick_delta_v if tick_delta_v > 0 else None,
+            tick_date_str=tick_date_str,
         )
 
         # Step 1: Automatic JIT TBT Promotion when approaching native ATP/VWAP inflection zone
-        if atp > 0 and abs(ltp - atp) / atp <= 0.0025:
-            now_t = time.time()
-            if (now_t - self._jit_scout_cooldown.get(clean, 0.0)) >= 60.0:
-                self._jit_scout_cooldown[clean] = now_t
+        # Dispatch off-thread in production so contract-master lookup / _slots_lock never stalls WsTickDispatcher.
+        if promote_jit:
+            target_jit_sym = raw_symbol or clean
+            is_test_env = bool(
+                os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+            )
+            if is_test_env:
                 try:
                     from market.fyers_tbt_manager import promote_jit_tbt_scout
 
                     promote_jit_tbt_scout(
-                        raw_symbol or clean, duration_sec=60.0, reason="ATP_TEST_PROXIMITY"
+                        target_jit_sym, duration_sec=60.0, reason="ATP_TEST_PROXIMITY"
                     )
                 except Exception as e_suppressed:
                     logger.debug(f"[MarketMatrix] JIT TBT promotion pass: {e_suppressed}")
+            else:
+
+                def _async_jit_promote(sym: str) -> None:
+                    try:
+                        from market.fyers_tbt_manager import promote_jit_tbt_scout
+
+                        promote_jit_tbt_scout(sym, duration_sec=60.0, reason="ATP_TEST_PROXIMITY")
+                    except Exception as e_suppressed:
+                        logger.debug(f"[MarketMatrix] JIT TBT promotion pass: {e_suppressed}")
+
+                threading.Thread(
+                    target=_async_jit_promote,
+                    args=(target_jit_sym,),
+                    daemon=True,
+                    name="mm-jit-tbt",
+                ).start()
 
     def get_quant_stats(self, symbol: str) -> dict[str, Any]:
         """
@@ -1012,6 +1141,43 @@ class MarketMatrix:
         self.candle_weaver.clear()
         return cnt
 
+    def trim_for_memory_pressure(self, stale_seconds: float = 600.0) -> int:
+        """Evict option contracts and stale symbols while preserving active index/equity bars."""
+        from config.constants import FNO_INDEX_ROOTS
+
+        protected = FNO_INDEX_ROOTS | {"INDIAVIX", "NIFTYNXT50"}
+        now_ts = time.time()
+        to_evict: set[str] = set()
+        with self._lock:
+            all_syms = set(self._buffers.keys()) | set(self._latest_ticks.keys())
+            for sym in all_syms:
+                if sym in protected:
+                    continue
+                if is_option_symbol(sym):
+                    to_evict.add(sym)
+                    continue
+                latest = self._latest_ticks.get(sym)
+                last_ts = float(latest.get("timestamp", 0.0) or 0.0) if latest else 0.0
+                if last_ts <= 0.0 or (now_ts - last_ts) > stale_seconds:
+                    to_evict.add(sym)
+
+            for sym in to_evict:
+                self._buffers.pop(sym, None)
+                self._latest_ticks.pop(sym, None)
+                self._symbol_session_dates.pop(sym, None)
+                self._jit_scout_cooldown.pop(sym, None)
+
+            if to_evict and self._registered_aliases:
+                stale_aliases = [
+                    raw for raw, clean in self._registered_aliases.items() if clean in to_evict
+                ]
+                for raw in stale_aliases:
+                    self._registered_aliases.pop(raw, None)
+
+        for sym in to_evict:
+            self.candle_weaver.clear_symbol(sym)
+        return len(to_evict)
+
 
 # ── Global Singleton ──────────────────────────────────────────
 _global_matrix: Optional[MarketMatrix] = None
@@ -1025,11 +1191,11 @@ def get_market_matrix() -> MarketMatrix:
         with _matrix_lock:
             if _global_matrix is None:
                 _global_matrix = MarketMatrix()
-                # Wire with memory guard if available
+                # Wire with memory guard: prune option/stale symbols without wiping active index bars
                 try:
                     from engine.memory_guard import register_trim_callback
 
-                    register_trim_callback(_global_matrix.clear)
+                    register_trim_callback(_global_matrix.trim_for_memory_pressure)
                 except Exception as e_suppressed:
                     logger.debug(
                         f"[engine.market_matrix] Non-fatal exception suppressed: {e_suppressed}"

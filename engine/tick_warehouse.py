@@ -451,6 +451,9 @@ class TickWarehouse:
             self.flush()
 
     def _ensure_async_flusher_running(self) -> None:
+        t = self._async_flush_thread
+        if t is not None and t.is_alive():
+            return
         with self._async_flush_lock:
             if self._async_flush_thread is not None and self._async_flush_thread.is_alive():
                 return

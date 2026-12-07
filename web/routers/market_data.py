@@ -49,18 +49,20 @@ async def get_order_book_endpoint(symbol: str):
     """Returns real-time Order Book Imbalance (OBI) and depth analytics."""
     from market.order_book import analyze_symbol_order_book
 
-    # Auto-sample user inspected symbol into TBT Scout pool for zero-REST streaming depth (daytime NSE only)
-    try:
-        from market.fyers_tbt_manager import fyers_tbt_manager, is_tbt_eligible_symbol
-        from market.calendar import is_market_open
+    # Auto-sample user inspected symbol into TBT Scout pool asynchronously (never block event loop)
+    def _warm_tbt_sample() -> None:
+        try:
+            from market.fyers_tbt_manager import fyers_tbt_manager, is_tbt_eligible_symbol
+            from market.calendar import is_market_open
 
-        if (is_tbt_eligible_symbol(symbol) or "-EQ" in symbol) and is_market_open("NSE"):
-            fyers_tbt_manager.sample_symbol(symbol, duration_sec=120.0)
-    except Exception as e_tbt:
-        logger.debug(
-            f"[web.routers.market_data] Order book TBT sample notice for {symbol}: {e_tbt}"
-        )
+            if (is_tbt_eligible_symbol(symbol) or "-EQ" in symbol) and is_market_open("NSE"):
+                fyers_tbt_manager.sample_symbol(symbol, duration_sec=120.0, async_sync=True)
+        except Exception as e_tbt:
+            logger.debug(
+                f"[web.routers.market_data] Order book TBT sample notice for {symbol}: {e_tbt}"
+            )
 
+    await asyncio.to_thread(_warm_tbt_sample)
     snapshot = await asyncio.to_thread(analyze_symbol_order_book, symbol, allow_rest_fallback=True)
     return {"status": "ok", "data": snapshot.to_dict()}
 
@@ -73,22 +75,28 @@ async def stream_order_book_endpoint(symbol: str):
     """
     from market.order_book import analyze_symbol_order_book
 
-    # Auto-subscribe / sample to TBT 50-depth (NSE only) and WebSocket L2 on client connect
-    try:
-        from market.fyers_tbt_manager import fyers_tbt_manager
-        from market.calendar import is_market_open
+    # Warm TBT 50-depth and WebSocket L2 subscriptions off the event loop so first SSE frame never stalls
+    def _warm_stream_subscriptions() -> None:
+        try:
+            from market.fyers_tbt_manager import fyers_tbt_manager
+            from market.calendar import is_market_open
 
-        if symbol.startswith("NSE:") and is_market_open("NSE"):
-            fyers_tbt_manager.sample_symbol(symbol, duration_sec=300.0)
-    except Exception as e_tbt:
-        logger.debug(f"[web.routers.market_data] TBT auto-sample notice for {symbol}: {e_tbt}")
+            if symbol.startswith("NSE:") and is_market_open("NSE"):
+                fyers_tbt_manager.sample_symbol(symbol, duration_sec=300.0, async_sync=True)
+        except Exception as e_tbt:
+            logger.debug(f"[web.routers.market_data] TBT auto-sample notice for {symbol}: {e_tbt}")
 
-    try:
-        from market.websocket import ws_manager
+        try:
+            from market.websocket import ws_manager
 
-        ws_manager.subscribe([symbol])
-    except Exception as e_ws:
-        logger.debug(f"[web.routers.market_data] WS L2 auto-sub notice for {symbol}: {e_ws}")
+            if getattr(ws_manager, "connected", False):
+                ws_manager.subscribe([symbol])
+        except Exception as e_ws:
+            logger.debug(f"[web.routers.market_data] WS L2 auto-sub notice for {symbol}: {e_ws}")
+
+    import threading
+
+    threading.Thread(target=_warm_stream_subscriptions, daemon=True, name="ob-stream-warm").start()
 
     async def _book_generator():
         last_hash = None
@@ -1857,7 +1865,7 @@ async def post_fyers_tbt_subscribe_endpoint(req: dict[str, Any]):
     if "symbol" in req and req["symbol"] not in symbols:
         symbols.append(req["symbol"])
 
-    fyers_tbt_manager.subscribe(symbols)
+    await asyncio.to_thread(fyers_tbt_manager.subscribe, symbols)
     return {"status": "ok", "subscribed": symbols}
 
 

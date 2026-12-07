@@ -200,23 +200,44 @@ export default function OpsGraduationTelemetryPanel() {
                 <tr className="border-b border-border text-muted">
                   <th className="py-1 px-2">Queue</th>
                   <th className="py-1 px-2">Depth / Cap</th>
-                  <th className="py-1 px-2">Latest Age (ms)</th>
-                  <th className="py-1 px-2">Max Age (ms)</th>
-                  <th className="py-1 px-2">Samples</th>
+                  <th className="py-1 px-2">Oldest Age (ms)</th>
+                  <th className="py-1 px-2">Warn / Max (ms)</th>
+                  <th className="py-1 px-2">Status / Samples</th>
                 </tr>
               </thead>
               <tbody>
-                {queueEntries.map(([qName, qStats]) => (
-                  <tr key={qName} className="border-b border-border/40">
-                    <td className="py-1 px-2 font-bold text-text">{qName}</td>
-                    <td className="py-1 px-2">
-                      {qStats.latest_depth ?? 0} / {qStats.capacity ?? 0}
-                    </td>
-                    <td className="py-1 px-2">{Number(qStats.latest_age_ms ?? 0).toFixed(1)}</td>
-                    <td className="py-1 px-2">{Number(qStats.max_age_ms ?? 0).toFixed(1)}</td>
-                    <td className="py-1 px-2">{qStats.samples ?? 0}</td>
-                  </tr>
-                ))}
+                {queueEntries.map(([qName, qStats]) => {
+                  const depth = qStats.depth ?? qStats.latest_depth ?? 0
+                  const cap = qStats.capacity ?? 0
+                  const ageMs = Number(qStats.oldest_age_ms ?? qStats.latest_age_ms ?? 0)
+                  const warnOrMax =
+                    qStats.warn_age_ms != null
+                      ? `Warn ${Number(qStats.warn_age_ms).toFixed(0)}`
+                      : Number(qStats.max_age_ms ?? 0).toFixed(1)
+                  const isBreach = Boolean(qStats.queue_age_breach)
+                  const statusOrSamples =
+                    qStats.queue_age_breach !== undefined
+                      ? isBreach
+                        ? 'BREACH'
+                        : 'OK'
+                      : (qStats.samples ?? 0)
+                  return (
+                    <tr key={qName} className="border-b border-border/40">
+                      <td className="py-1 px-2 font-bold text-text">{qName}</td>
+                      <td className="py-1 px-2">
+                        {depth} / {cap}
+                        {qStats.utilization_pct != null ? ` (${Number(qStats.utilization_pct).toFixed(1)}%)` : ''}
+                      </td>
+                      <td className={`py-1 px-2 ${isBreach ? 'text-rose font-bold' : ''}`}>
+                        {ageMs.toFixed(1)}
+                      </td>
+                      <td className="py-1 px-2">{warnOrMax}</td>
+                      <td className={`py-1 px-2 ${isBreach ? 'text-rose font-bold' : 'text-emerald'}`}>
+                        {statusOrSamples}
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>

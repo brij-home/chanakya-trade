@@ -73,7 +73,7 @@ export default function LiveRadarView({ onOpenOrderTicket }) {
       try {
         const res = await fetch(
           `${getBaseUrl(port)}/api/fyers/screeners/focus?top_n=150&force_refresh=${force ? 'true' : 'false'}`,
-          { signal: AbortSignal.timeout(8000) }
+          { signal: AbortSignal.timeout(25000) }
         )
         if (res.ok) {
           const json = await res.json()

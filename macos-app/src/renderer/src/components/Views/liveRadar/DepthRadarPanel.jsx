@@ -22,6 +22,7 @@ export default function DepthRadarPanel({
 
   const [radarItems, setRadarItems] = useState([])
   const [radarLoading, setRadarLoading] = useState(false)
+  const [radarError, setRadarError] = useState(null)
   const [radarSegment, setRadarSegment] = useState('ALL')
   const [radarSort, setRadarSort] = useState('OBI_DESC')
   const [radarSearch, setRadarSearch] = useState(initialSymbol || '')
@@ -75,18 +76,30 @@ export default function DepthRadarPanel({
         radarSegment === 'ALERTS'
           ? radarSegment
           : 'ALL'
+      const timeoutSignal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? { signal: AbortSignal.timeout(12000) }
+          : {}
       const res = await fetch(
         `${getBaseUrl(port)}/api/market/depth-radar?segment=${backendSeg}&limit=80&allow_rest=false`,
-        { signal: AbortSignal.timeout(9000) }
+        timeoutSignal
       )
       if (res.ok) {
         const json = await res.json()
         const items = json.data || []
         setRadarItems(items)
+        setRadarError(null)
         setSelectedRadarSymbol((prev) => prev || (items.length > 0 ? items[0].symbol : null))
+      } else {
+        setRadarError(`HTTP ${res.status} loading depth radar`)
       }
-    } catch (_) {
-      // Degraded silently; table keeps latest snapshot
+    } catch (err) {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError'
+      setRadarError(
+        isTimeout
+          ? 'Depth radar request timed out (>12s)'
+          : err?.message || 'Unable to reach depth radar feed'
+      )
     } finally {
       setRadarLoading(false)
     }
@@ -340,9 +353,22 @@ export default function DepthRadarPanel({
                 {filteredRadarItems.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="py-12 text-center text-muted italic">
-                      {radarLoading
-                        ? 'Scanning universe order books…'
-                        : 'No matching symbols found for selected filter.'}
+                      {radarLoading ? (
+                        'Scanning universe order books…'
+                      ) : radarError ? (
+                        <div className="inline-flex flex-col items-center gap-2 not-italic">
+                          <span className="text-amber-300 font-semibold">⚠️ {radarError}</span>
+                          <button
+                            type="button"
+                            onClick={fetchDepthRadar}
+                            className="px-3 py-1 rounded-md text-xs font-bold bg-elevated hover:bg-highlight border border-border text-text cursor-pointer"
+                          >
+                            🔄 Retry Depth Radar
+                          </button>
+                        </div>
+                      ) : (
+                        'No matching symbols found for selected filter.'
+                      )}
                     </td>
                   </tr>
                 ) : (

@@ -2367,11 +2367,46 @@ def _run_legacy_or_mock_funnel(
     return snap
 
 
+def _spawn_bg_screener_refresh(
+    cache_key: str,
+    *,
+    include_eod: bool,
+    strict_fno: bool,
+) -> None:
+    """Trigger a single coalesced background refresh for `cache_key` without blocking callers."""
+    with _CACHE_LOCK:
+        should_spawn = cache_key not in _BG_REFRESH_KEYS
+        if should_spawn:
+            _BG_REFRESH_KEYS.add(cache_key)
+    if not should_spawn:
+        return
+
+    def _bg_screener_refresh() -> None:
+        try:
+            get_fyers_screener_focus_snapshot(
+                force_refresh=True,
+                include_eod=include_eod,
+                strict_fno=strict_fno,
+            )
+        except Exception as exc_bg:
+            logger.debug("[FyersScreenerFunnel] Background SWR refresh failed: %s", exc_bg)
+        finally:
+            with _CACHE_LOCK:
+                _BG_REFRESH_KEYS.discard(cache_key)
+
+    threading.Thread(
+        target=_bg_screener_refresh,
+        daemon=True,
+        name=f"SWR-Screener-{cache_key[:16]}",
+    ).start()
+
+
 def get_fyers_screener_focus_snapshot(
     *,
     force_refresh: bool = False,
     include_eod: bool = True,
     strict_fno: bool = True,
+    non_blocking: bool = False,
 ) -> ScreenerFocusSnapshot:
     """Return cached mission-partitioned Fyers Screener v3 Focus Snapshot."""
     policy = get_discovery_policy()
@@ -2429,33 +2464,26 @@ def get_fyers_screener_focus_snapshot(
             hard_ttl = max(eff_ttl * 2.5, 900.0)
             stale_swr = _stale_cached(max_stale_sec=hard_ttl)
             if stale_swr is not None:
-                with _CACHE_LOCK:
-                    should_spawn = cache_key not in _BG_REFRESH_KEYS
-                    if should_spawn:
-                        _BG_REFRESH_KEYS.add(cache_key)
-                if should_spawn:
-
-                    def _bg_screener_refresh() -> None:
-                        try:
-                            get_fyers_screener_focus_snapshot(
-                                force_refresh=True,
-                                include_eod=include_eod,
-                                strict_fno=strict_fno,
-                            )
-                        except Exception as exc_bg:
-                            logger.debug(
-                                "[FyersScreenerFunnel] Background SWR refresh failed: %s", exc_bg
-                            )
-                        finally:
-                            with _CACHE_LOCK:
-                                _BG_REFRESH_KEYS.discard(cache_key)
-
-                    threading.Thread(
-                        target=_bg_screener_refresh,
-                        daemon=True,
-                        name=f"SWR-Screener-{cache_key[:16]}",
-                    ).start()
+                _spawn_bg_screener_refresh(
+                    cache_key, include_eod=include_eod, strict_fno=strict_fno
+                )
                 return stale_swr
+            if non_blocking:
+                _spawn_bg_screener_refresh(
+                    cache_key, include_eod=include_eod, strict_fno=strict_fno
+                )
+                return ScreenerFocusSnapshot(
+                    provenance="WARMING",
+                    discovery_profile=policy.profile,
+                )
+        elif non_blocking:
+            stale_any = _stale_cached(max_stale_sec=3600.0)
+            if stale_any is not None:
+                return stale_any
+            return ScreenerFocusSnapshot(
+                provenance="UNAVAILABLE",
+                discovery_profile=policy.profile,
+            )
         # Respect tripped SCREENERS circuit breaker or heavy DATA pressure: serve stale cache cleanly
         try:
             from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
@@ -2529,12 +2557,14 @@ def get_fyers_focus_targets(
     candidate_pool: Optional[Sequence[str]] = None,
     force_refresh: bool = False,
     strict_fno: bool = True,
+    non_blocking: bool = False,
 ) -> list[str]:
     """Return a clean underlying symbol list for a specific mission bucket."""
     snap = get_fyers_screener_focus_snapshot(
         force_refresh=force_refresh,
         include_eod=(bucket in ("coiling_near_pivot", "eod_swing_candidates", "intraday_movers")),
         strict_fno=strict_fno,
+        non_blocking=non_blocking,
     )
     bucket_items = getattr(snap, bucket, None)
     if bucket in ("intraday_movers", "liquid_leaders"):
@@ -2579,6 +2609,7 @@ def merge_screener_priority(
     *,
     top_screener_n: int = 25,
     bucket: str = "intraday_movers",
+    non_blocking: bool = False,
 ) -> list[str]:
     """Reorder F&O symbols putting live Fyers screener leaders for `bucket` first cleanly."""
     clean_input: list[str] = []
@@ -2608,6 +2639,7 @@ def merge_screener_priority(
         bucket,
         top_n=top_screener_n,
         candidate_pool=list(seen_input),
+        non_blocking=non_blocking,
     )
     if not leaders:
         return clean_input

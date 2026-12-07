@@ -27,6 +27,7 @@ from typing import Any, Optional
 logger = logging.getLogger("market.fyers_sdk_hardening")
 
 _HARDEN_LOCK = threading.Lock()
+_REQUESTS_PATCH_LOCK = threading.Lock()
 _HARDENED = False
 
 _TBT_URL_LOCK = threading.Lock()
@@ -255,44 +256,45 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         import requests as _req
 
         req_mod = getattr(data_ws, "requests", _req)
-        orig_post = getattr(req_mod, "post", None)
-        orig_get = getattr(req_mod, "get", None)
-        patched_http = False
-        try:
-            if (
-                req_mod is not None
-                and callable(orig_post)
-                and not getattr(orig_post, "_chanakya_timed", False)
-            ):
+        with _REQUESTS_PATCH_LOCK:
+            orig_post = getattr(req_mod, "post", None)
+            orig_get = getattr(req_mod, "get", None)
+            patched_post = False
+            patched_get = False
+            try:
+                if (
+                    req_mod is not None
+                    and callable(orig_post)
+                    and not getattr(orig_post, "_chanakya_timed", False)
+                ):
 
-                def _timed_post(*p_args: Any, **p_kwargs: Any) -> Any:
-                    p_kwargs.setdefault("timeout", 6.0)
-                    return orig_post(*p_args, **p_kwargs)
+                    def _timed_post(*p_args: Any, **p_kwargs: Any) -> Any:
+                        p_kwargs.setdefault("timeout", 6.0)
+                        return orig_post(*p_args, **p_kwargs)
 
-                _timed_post._chanakya_timed = True  # type: ignore[attr-defined]
-                setattr(req_mod, "post", _timed_post)
-                patched_http = True
+                    _timed_post._chanakya_timed = True  # type: ignore[attr-defined]
+                    setattr(req_mod, "post", _timed_post)
+                    patched_post = True
 
-            if (
-                req_mod is not None
-                and callable(orig_get)
-                and not getattr(orig_get, "_chanakya_timed", False)
-            ):
+                if (
+                    req_mod is not None
+                    and callable(orig_get)
+                    and not getattr(orig_get, "_chanakya_timed", False)
+                ):
 
-                def _timed_get(*g_args: Any, **g_kwargs: Any) -> Any:
-                    g_kwargs.setdefault("timeout", 6.0)
-                    return orig_get(*g_args, **g_kwargs)
+                    def _timed_get(*g_args: Any, **g_kwargs: Any) -> Any:
+                        g_kwargs.setdefault("timeout", 6.0)
+                        return orig_get(*g_args, **g_kwargs)
 
-                _timed_get._chanakya_timed = True  # type: ignore[attr-defined]
-                setattr(req_mod, "get", _timed_get)
-                patched_http = True
+                    _timed_get._chanakya_timed = True  # type: ignore[attr-defined]
+                    setattr(req_mod, "get", _timed_get)
+                    patched_get = True
 
-            fb_res = orig_fn(self, fallback_syms)
-        finally:
-            if patched_http:
-                if callable(orig_post):
+                fb_res = orig_fn(self, fallback_syms)
+            finally:
+                if patched_post and callable(orig_post):
                     setattr(req_mod, "post", orig_post)
-                if callable(orig_get):
+                if patched_get and callable(orig_get):
                     setattr(req_mod, "get", orig_get)
 
         if not isinstance(fb_res, tuple) or len(fb_res) < 4:
@@ -378,18 +380,119 @@ def _patch_tbt_url_lookup(tbt_ws: Any) -> None:
 
 
 def _patch_tbt_ws_sdk(tbt_ws: Any) -> None:
-    """Fix FyersTbtSocket singleton collision, close_connection() crash, and server pong tracking."""
+    """Fix FyersTbtSocket singleton collision, shared DataStore, uninterruptible ping, on_open double-sub, and close_connection()."""
     cls = getattr(tbt_ws, "FyersTbtSocket", None)
     if cls is None or getattr(cls, "_chanakya_tbt_hardened", False):
         return
 
-    # RCA Fix: fyers_apiv3's FyersTbtSocket.__new__ enforces a module-wide singleton (`cls._instance`),
+    # RCA Fix 1: fyers_apiv3's FyersTbtSocket.__new__ enforces a module-wide singleton (`cls._instance`),
     # causing our 3 concurrent TbtWorkers (5 symbols each) to share and overwrite the same socket,
     # subscription table, and onDepthUpdate callback. Allocate an independent instance per worker.
     def _isolated_tbt_new(sub_cls: Any, *args: Any, **kwargs: Any) -> Any:
         return object.__new__(sub_cls)
 
     setattr(cls, "__new__", _isolated_tbt_new)
+
+    # RCA Fix 2: Isolate DataStore.depth per socket instance (SDK declares depth={} on the class body)
+    # and attach per-socket send lock + interruptible ping stop event.
+    orig_tbt_init = getattr(cls, "__init__", None)
+    if callable(orig_tbt_init):
+
+        @functools.wraps(orig_tbt_init)
+        def _hardened_tbt_init(self: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_tbt_init(self, *args, **kwargs)
+            ds = getattr(self, "_datastore", None)
+            if ds is not None:
+                ds.depth = {}
+            self._chanakya_send_lock = threading.Lock()
+            self._chanakya_ping_stop = threading.Event()
+            return res
+
+        cls.__init__ = _hardened_tbt_init
+
+    # RCA Fix 3: Guard all socket .send() paths (subscribe/unsubscribe/switchChannel/__ping) with a per-socket lock.
+    for _send_method_name in ("subscribe", "unsubscribe", "switchChannel"):
+        _orig_sm = getattr(cls, _send_method_name, None)
+        if callable(_orig_sm):
+
+            def _make_locked_send(orig_fn: Any) -> Any:
+                @functools.wraps(orig_fn)
+                def _locked_send(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    lk = getattr(self, "_chanakya_send_lock", None)
+                    if lk is None:
+                        return orig_fn(self, *args, **kwargs)
+                    with lk:
+                        return orig_fn(self, *args, **kwargs)
+
+                return _locked_send
+
+            setattr(cls, _send_method_name, _make_locked_send(_orig_sm))
+
+    # RCA Fix 4: Make FyersTbtSocket.__ping() interruptible via Event.wait(10.0) so teardown completes in <50ms
+    # instead of stalling ping_thread.join(timeout=1.5) past FyersWsArbiter's 2.0s close timeout.
+    orig_ping_name = "_FyersTbtSocket__ping"
+    if callable(getattr(cls, orig_ping_name, None)):
+
+        def _interruptible_ping(self: Any) -> None:
+            stop_ev = getattr(self, "_chanakya_ping_stop", None)
+            if stop_ev is None:
+                stop_ev = threading.Event()
+                self._chanakya_ping_stop = stop_ev
+            stop_ev.clear()
+            while not stop_ev.is_set():
+                ws_obj = getattr(self, "_FyersTbtSocket__ws_object", None)
+                sock = getattr(ws_obj, "sock", None) if ws_obj is not None else None
+                if ws_obj is None or sock is None or not getattr(sock, "connected", False):
+                    break
+                try:
+                    lk = getattr(self, "_chanakya_send_lock", None)
+                    if lk is not None:
+                        with lk:
+                            ws_obj.send("ping")
+                    else:
+                        ws_obj.send("ping")
+                except Exception as exc_ping:
+                    logger.debug(
+                        "[FyersSdkHardening] TBT ping skipped during teardown: %s", exc_ping
+                    )
+                    break
+                if stop_ev.wait(timeout=10.0):
+                    break
+
+        setattr(cls, orig_ping_name, _interruptible_ping)
+
+    # RCA Fix 5: Avoid duplicate subscribe/switchChannel frames (and empty switchChannel(set(), set()))
+    # right after self.onopen() inside on_open().
+    orig_on_open = getattr(cls, "on_open", None)
+    if callable(orig_on_open):
+
+        def _dedup_on_open(self: Any) -> None:
+            try:
+                user_cb = getattr(self, "onopen", None)
+                subs = getattr(self, "_subsinfo", None)
+                before_chans = set(subs.getChannelInfo()) if subs is not None else set()
+                if user_cb:
+                    user_cb()
+                if subs is None:
+                    return
+                open_chans = set(subs.getChannelInfo())
+                # If user_cb newly activated channels during this open, user_cb already sent switchChannel/subscribe.
+                # Only replay pre-existing channels if user_cb did not modify/activate them itself.
+                replay_chans = open_chans.intersection(before_chans) if user_cb else open_chans
+                if replay_chans:
+                    self.switchChannel(replay_chans, set())
+                    for channel in replay_chans:
+                        self.subscribe(
+                            subs.getSymbolsInfo(channel),
+                            channel,
+                            subs.getModeInfo(channel),
+                        )
+            except Exception as exc_open:
+                on_err_fn = getattr(self, "On_error", None)
+                if callable(on_err_fn):
+                    on_err_fn(exc_open)
+
+        cls.on_open = _dedup_on_open
 
     orig_on_msg_name = "_FyersTbtSocket__on_message"
     orig_on_msg = getattr(cls, orig_on_msg_name, None)
@@ -411,6 +514,9 @@ def _patch_tbt_ws_sdk(tbt_ws: Any) -> None:
         setattr(cls, orig_on_msg_name, _hardened_on_message)
 
     def _safe_close_connection(self: Any) -> None:
+        stop_ev = getattr(self, "_chanakya_ping_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
         ws_obj = getattr(self, "_FyersTbtSocket__ws_object", None)
         setattr(self, "restart_flag", False)
         setattr(self, "_FyersTbtSocket__ws_run", None)
@@ -420,11 +526,13 @@ def _patch_tbt_ws_sdk(tbt_ws: Any) -> None:
                 ws_obj.close()
             except Exception as exc:
                 logger.debug("[FyersSdkHardening] TBT ws_obj close skipped: %s", exc)
-        for attr in ("running_thread", "t", "ping_thread"):
+        deadline = time.monotonic() + 0.9
+        for attr in ("ping_thread", "running_thread", "t"):
             th = getattr(self, attr, None)
             if th is not None and hasattr(th, "is_alive") and th.is_alive():
+                rem = max(0.05, deadline - time.monotonic())
                 try:
-                    th.join(timeout=1.5)
+                    th.join(timeout=min(0.45, rem))
                 except Exception as e_suppressed:
                     logger.debug(
                         f"[fyers_sdk_hardening] Non-fatal exception suppressed: {e_suppressed}"

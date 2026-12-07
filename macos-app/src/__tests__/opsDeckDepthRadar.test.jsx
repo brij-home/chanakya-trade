@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
 import LiveRadarView from '../renderer/src/components/Views/LiveRadarView'
+import DepthLadderWidget from '../renderer/src/components/Widgets/DepthLadderWidget'
 import { useChatStore } from '../renderer/src/store/chatStore'
 import { deriveSentinelIntel } from '../renderer/src/utils/sentinelIntel'
 
@@ -495,5 +496,58 @@ describe('LiveRadarView — Screener v3, L2 Depth Radar & Honest Regime Integrat
       expect(screen.getByText('5L: -0.37')).toBeInTheDocument()
       expect(screen.queryByText(/BALANCED AUCTION/i)).not.toBeInTheDocument()
     })
+  })
+
+  it('surfaces explicit retry error state in DepthRadarPanel when depth-radar times out or fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        const urlStr = String(url)
+        if (urlStr.includes('/api/market/depth-radar')) {
+          return Promise.reject(new DOMException('signal timed out', 'TimeoutError'))
+        }
+        return Promise.resolve({ ok: true, json: async () => mockFocusData })
+      })
+    )
+
+    render(<LiveRadarView />)
+    fireEvent.click(screen.getByTestId('live-tab-depth'))
+
+    await waitFor(() => {
+      expect(screen.getByText(/Depth radar request timed out/i)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Retry Depth Radar/i })).toBeInTheDocument()
+    })
+  })
+
+  it('DepthLadderWidget preserves BSE prefix and renders honest empty-book state', async () => {
+    const requestedUrls = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        requestedUrls.push(String(url))
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            data: {
+              symbol: 'BSE:SENSEX26DECFUT',
+              ltp: 84430.0,
+              spread: 0.0,
+              bids: [],
+              asks: [],
+              provenance: 'LIVE_STREAM_L1',
+            },
+          }),
+        })
+      })
+    )
+
+    render(<DepthLadderWidget symbol="BSE:SENSEX26DECFUT" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('BSE:SENSEX26DECFUT')).toBeInTheDocument()
+      expect(screen.getByText(/No L2 depth levels available yet/i)).toBeInTheDocument()
+    })
+    expect(requestedUrls.some((u) => u.includes('BSE%3ASENSEX26DECFUT'))).toBe(true)
   })
 })

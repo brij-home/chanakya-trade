@@ -356,3 +356,52 @@ def test_patch_a_hot_path_tco_queue_spread_margin_and_baseline(tmp_path, monkeyp
     finally:
         ol.close_orders_db()
         obs.clear_metrics()
+
+
+def test_storage_state_db_imports_without_duckdb_and_scorecard_picks_loaded_fyers_broker(
+    tmp_path, monkeypatch
+):
+    """
+    Regression test:
+    1. Importing storage.state_db must NOT eagerly import duckdb via storage/__init__.py.
+    2. evaluate_live_graduation_scorecard() forwards loaded Fyers broker to run_sebi_live_preflight
+       so Daily 2FA Session Readiness reports PASS when Fyers has a fresh session.
+    """
+    import importlib
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_lazy_duck"))
+    ol.close_orders_db()
+
+    # Block duckdb and re-import storage + storage.state_db
+    for mod in list(sys.modules):
+        if mod == "storage" or mod.startswith("storage."):
+            sys.modules.pop(mod, None)
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+    state_db = importlib.import_module("storage.state_db")
+    assert hasattr(state_db, "query_recent_reconciliation_logs")
+    assert hasattr(state_db, "summarize_execution_tco")
+
+    fake_fyers = SimpleNamespace(_access_token="tok_valid", _token_ts=time.time())
+    from brokers import session as broker_session
+
+    orig_brokers = dict(getattr(broker_session, "_brokers", {}))
+    try:
+        broker_session._brokers["fyers"] = fake_fyers
+        card = evaluate_live_graduation_scorecard(
+            account_id="ACC-2FA",
+            verify_live_sebi_preflight=True,
+        )
+        by_id = {c.check_id: c for c in card.checks}
+        sebi_checks = {
+            item["name"]: item
+            for item in by_id["sebi_algo_static_ip_2fa_preflight"].details["checks"]
+        }
+        assert sebi_checks["Daily 2FA Session Readiness"]["passed"] is True
+        assert sebi_checks["Daily 2FA Session Readiness"]["status"] == "PASS"
+    finally:
+        broker_session._brokers.clear()
+        broker_session._brokers.update(orig_brokers)
+        ol.close_orders_db()

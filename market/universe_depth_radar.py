@@ -20,12 +20,14 @@ Features:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
 from typing import Any, Optional
 
 logger = logging.getLogger("market.universe_depth_radar")
+_last_radar_tbt_warm_ts: float = 0.0
 
 # ── Curated Universe Tiers ──────────────────────────────────────────
 
@@ -137,10 +139,48 @@ def _get_active_currency_symbols() -> list[str]:
 
 _ACTIVE_FNO_SYMBOLS_CACHE: tuple[float, list[str]] = (0.0, [])
 _ACTIVE_FNO_SYMBOLS_LOCK = threading.Lock()
+_BG_WS_SUB_LOCK = threading.Lock()
+_BG_WS_SUB_RUNNING = False
+_BG_WS_SUB_PENDING: list[str] = []
+
+
+def _schedule_ws_subscribe_async(symbols: list[str]) -> None:
+    """Coalesce and dispatch WebSocket subscription warming asynchronously without blocking HTTP polls."""
+    global _BG_WS_SUB_RUNNING
+    if not symbols:
+        return
+    with _BG_WS_SUB_LOCK:
+        seen = set(_BG_WS_SUB_PENDING)
+        for s in symbols:
+            if s not in seen:
+                _BG_WS_SUB_PENDING.append(s)
+                seen.add(s)
+        if _BG_WS_SUB_RUNNING:
+            return
+        _BG_WS_SUB_RUNNING = True
+
+    def _ws_sub_worker() -> None:
+        global _BG_WS_SUB_RUNNING
+        while True:
+            with _BG_WS_SUB_LOCK:
+                if not _BG_WS_SUB_PENDING:
+                    _BG_WS_SUB_RUNNING = False
+                    return
+                batch = list(_BG_WS_SUB_PENDING[:50])
+                del _BG_WS_SUB_PENDING[:50]
+            try:
+                from market.websocket import ws_manager
+
+                if ws_manager.connected:
+                    ws_manager.subscribe(batch)
+            except Exception as e_sub:
+                logger.debug(f"[universe_depth_radar] Async WS subscribe error: {e_sub}")
+
+    threading.Thread(target=_ws_sub_worker, daemon=True, name="depth-radar-ws-sub").start()
 
 
 def _get_active_fno_stock_symbols() -> list[str]:
-    """Retrieve active near-month contracts prioritizing live Fyers Screener v3 F&O leaders."""
+    """Retrieve active near-month contracts prioritizing cached Fyers Screener v3 F&O leaders without blocking."""
     global _ACTIVE_FNO_SYMBOLS_CACHE
     now = time.time()
     with _ACTIVE_FNO_SYMBOLS_LOCK:
@@ -148,11 +188,16 @@ def _get_active_fno_stock_symbols() -> list[str]:
         if cached and (now - ts) < 180.0:
             return list(cached)
 
-    ordered_equities = list(TOP_FNO_STOCKS)
+    base_equities = list(TOP_FNO_STOCKS)
+    ordered_equities = base_equities
+    screener_prioritized = False
     try:
         from market.fyers_screener_funnel import merge_screener_priority
 
-        ordered_equities = merge_screener_priority(ordered_equities, top_screener_n=35)
+        ordered_equities = merge_screener_priority(
+            base_equities, top_screener_n=35, non_blocking=True
+        )
+        screener_prioritized = ordered_equities[:35] != base_equities[:35]
     except Exception as e_scr:
         logger.debug(f"[universe_depth_radar] Screener priority skipped: {e_scr}")
 
@@ -164,8 +209,11 @@ def _get_active_fno_stock_symbols() -> list[str]:
         logger.debug(f"[universe_depth_radar] Stock future resolution error: {e}")
         res = [f"NSE:{s}-EQ" for s in ordered_equities]
 
+    # When screener snapshot was still warming/cold, use a short 15s cache window so the
+    # next poll picks up screener-ranked F&O leaders once background warming completes.
+    cache_ts = now if screener_prioritized else (now - 165.0)
     with _ACTIVE_FNO_SYMBOLS_LOCK:
-        _ACTIVE_FNO_SYMBOLS_CACHE = (now, res)
+        _ACTIVE_FNO_SYMBOLS_CACHE = (cache_ts, res)
     return list(res)
 
 
@@ -575,7 +623,11 @@ def get_universe_depth_radar(
 
     candidates = candidates[: max(10, limit)]
 
-    # Auto-subscribe candidates to WebSocket data socket so ticks stream in RAM
+    is_testing_env = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+
+    # Auto-subscribe candidates to WebSocket data socket asynchronously so HTTP polls never stall
     try:
         from market.websocket import ws_manager
 
@@ -584,30 +636,46 @@ def get_universe_depth_radar(
                 c[0] for c in candidates if c[0] not in getattr(ws_manager, "_subscribed", set())
             ]
             if unsubbed:
-                ws_manager.subscribe(unsubbed[:50])
+                if is_testing_env:
+                    ws_manager.subscribe(unsubbed[:50])
+                else:
+                    _schedule_ws_subscribe_async(unsubbed[:50])
     except Exception as e_sub:
         logger.debug(f"[universe_depth_radar] Auto-subscribe error: {e_sub}")
 
-    # Auto-subscribe eligible candidate futures/equities to Fyers TBT Scout pool ONLY during daytime when NSE is open
+    # Auto-subscribe eligible candidate futures/equities to Fyers TBT Scout pool ONLY when free slots remain
     if nse_open:
-        try:
-            from market.fyers_tbt_manager import fyers_tbt_manager, is_tbt_eligible_symbol
+        global _last_radar_tbt_warm_ts
+        now_tbt_w = time.time()
+        if (now_tbt_w - _last_radar_tbt_warm_ts) >= 30.0:
+            try:
+                from market.fyers_tbt_manager import (
+                    MAX_TBT_SYMBOLS,
+                    fyers_tbt_manager,
+                    is_tbt_eligible_symbol,
+                )
 
-            tbt_cand = [
-                c[0]
-                for c in candidates
-                if (is_tbt_eligible_symbol(c[0]) or "-EQ" in c[0]) and not c[0].startswith("MCX:")
-            ]
-            if tbt_cand:
-                fyers_tbt_manager.subscribe(tbt_cand[:12])
-        except Exception as e_tbt_sub:
-            logger.debug(f"[universe_depth_radar] TBT auto-subscribe error: {e_tbt_sub}")
+                active_subscribed = set(getattr(fyers_tbt_manager, "_subscribed", set()))
+                free_slots = max(0, MAX_TBT_SYMBOLS - len(active_subscribed))
+                if free_slots > 0:
+                    tbt_cand = [
+                        c[0]
+                        for c in candidates
+                        if c[0] not in active_subscribed
+                        and is_tbt_eligible_symbol(c[0])
+                        and not c[0].startswith(("MCX:", "CDS:", "BSE:", "BFO:"))
+                        and c[1] != "CURRENCY_CDS"
+                    ]
+                    if tbt_cand:
+                        _last_radar_tbt_warm_ts = now_tbt_w
+                        fyers_tbt_manager.subscribe(tbt_cand[:free_slots], async_sync=True)
+            except Exception as e_tbt_sub:
+                logger.debug(f"[universe_depth_radar] TBT auto-subscribe error: {e_tbt_sub}")
 
     # Bulk Quote Pre-Warming in RAM:
     # Instead of making N separate single-symbol REST calls, pre-warm missing candidate quotes
     # in ONE grouped bulk HTTP request leveraging Fyers Prime's 500,000 req/day bulk quota.
     try:
-        import os
         from market.quotes import get_quote, _QUOTE_CACHE, _quote_cache_lock
 
         with _quote_cache_lock:

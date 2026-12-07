@@ -29,10 +29,10 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $ScriptDir
 $LogDir = Join-Path $RootDir ".logs"
-$PythonExe = if (Test-Path "C:\Users\brije\AppData\Local\Programs\Python\Python313\python.exe") {
-    "C:\Users\brije\AppData\Local\Programs\Python\Python313\python.exe"
-} elseif (Test-Path (Join-Path $RootDir ".venv\Scripts\python.exe")) {
+$PythonExe = if (Test-Path (Join-Path $RootDir ".venv\Scripts\python.exe")) {
     Join-Path $RootDir ".venv\Scripts\python.exe"
+} elseif (Test-Path "C:\Users\brije\AppData\Local\Programs\Python\Python313\python.exe") {
+    "C:\Users\brije\AppData\Local\Programs\Python\Python313\python.exe"
 } else {
     "python.exe"
 }

@@ -281,9 +281,15 @@ def evaluate_live_graduation_scorecard(
     sebi_details: dict[str, Any] = {}
     if verify_live_sebi_preflight:
         try:
+            from brokers import session as _broker_session
             from market.compliance import run_sebi_live_preflight
 
-            res_list = run_sebi_live_preflight(trading_mode="EXECUTE")
+            active_broker = None
+            loaded_brokers = getattr(_broker_session, "_brokers", None) or {}
+            cand = loaded_brokers.get("fyers")
+            if cand is not None and getattr(cand, "_access_token", None):
+                active_broker = cand
+            res_list = run_sebi_live_preflight(trading_mode="EXECUTE", broker=active_broker)
             sebi_ok = all(bool(r.passed) for r in res_list)
             sebi_details = {
                 "checks": [r.to_dict() for r in res_list],
