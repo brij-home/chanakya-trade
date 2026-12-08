@@ -1701,8 +1701,26 @@ def get_ohlc(instrument: str) -> dict:
     Returns:
         Dict with keys: open, high, low, close, last_price, volume
     """
-    quotes = get_quote([instrument])
-    q = quotes.get(instrument)
+    clean = str(instrument or "").split(":", 1)[-1].strip()
+    cands = [instrument]
+    if clean:
+        for pref_sym in (
+            clean,
+            f"NFO:{clean}",
+            f"NSE:{clean}",
+            f"BFO:{clean}",
+            f"BSE:{clean}",
+            f"MCX:{clean}",
+        ):
+            if pref_sym not in cands:
+                cands.append(pref_sym)
+    quotes = get_quote(cands)
+    q = None
+    if isinstance(quotes, dict):
+        for cand in cands:
+            q = quotes.get(cand)
+            if q:
+                break
     if not q:
         return {
             "open": 0,

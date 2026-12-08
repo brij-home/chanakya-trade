@@ -889,11 +889,9 @@ def detect_intraday_mover_sparks(
                 or (os.environ.get("DEPLOY_MODE") == "test")
                 or ("PYTEST_CURRENT_TEST" in os.environ)
             )
-            df_5m = (
-                (ohlcv_map.get(f"{clean_sym}:5m") or ohlcv_map.get(f"{clean_sym}:5minute"))
-                if ohlcv_map
-                else None
-            )
+            from market.ohlcv_utils import pick_ohlcv_from_map
+
+            df_5m = pick_ohlcv_from_map(ohlcv_map, f"{clean_sym}:5m", f"{clean_sym}:5minute")
             if (df_5m is None or len(df_5m) < 6) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix
@@ -919,11 +917,7 @@ def detect_intraday_mover_sparks(
                             f"[IntradaySpark] MarketMatrix 5m seed skipped for {clean_sym}: {e_seed5}"
                         )
 
-            df_15m = (
-                (ohlcv_map.get(f"{clean_sym}:15m") or ohlcv_map.get(f"{clean_sym}:15minute"))
-                if ohlcv_map
-                else None
-            )
+            df_15m = pick_ohlcv_from_map(ohlcv_map, f"{clean_sym}:15m", f"{clean_sym}:15minute")
             if (df_15m is None or len(df_15m) < 10) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix

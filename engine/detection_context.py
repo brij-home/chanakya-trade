@@ -1147,9 +1147,9 @@ def resolve_detector_daily_and_chain(
     days: int = 60,
 ) -> tuple[Optional[pd.DataFrame], Any]:
     """Shared cycle helper resolving daily bars (for causal RV20/PD levels) and cached option chain."""
-    df_daily = None
-    if isinstance(ohlcv_map, dict):
-        df_daily = ohlcv_map.get(f"{sym}:day") or ohlcv_map.get(f"{clean_sym}:day")
+    from market.ohlcv_utils import pick_ohlcv_from_map
+
+    df_daily = pick_ohlcv_from_map(ohlcv_map, f"{sym}:day", f"{clean_sym}:day")
     if df_daily is None and ohlcv_map is None and is_idx:
         try:
             from market.history import get_ohlcv

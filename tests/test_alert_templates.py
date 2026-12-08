@@ -1468,6 +1468,110 @@ def test_alert_evaluator_rejects_dirty_phantom_tick():
     assert res_dirty.should_trail is False
 
 
+def test_alert_evaluator_refreshes_stale_day_high_from_live_quote_and_l2_book(monkeypatch):
+    """Stale creation-time alert.metrics['high'] must refresh from live exchange OHLC / L2 depth before rejecting runners."""
+    from types import SimpleNamespace
+    import engine.alert_evaluator as ae
+    from engine.alert_evaluator import evaluate_alert_targets_and_trailing
+
+    monkeypatch.delenv("CHANAKYA_TESTING", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("DEPLOY_MODE", raising=False)
+
+    alert = AutoAlert(
+        alert_id="aa-ather-live-runner-20261208",
+        alert_type="OPTIONS_BREAKOUT",
+        stage="T2_ACHIEVED",
+        symbol="ATHERENERG",
+        exchange="NSE",
+        direction="BULLISH",
+        headline="ATHERENERG 2000 CE Breakout",
+        summary="Live runner test",
+        ltp=108.30,
+        trigger_level=79.40,
+        target_level=101.00,
+        stop_loss=68.00,
+        strike=2000.0,
+        option_type="CE",
+        contract_symbol="ATHERENERG26DEC2000CE",
+        option_premium=108.30,
+        target_status="T2_ACHIEVED",
+        achieved_milestones=["T0_5_ACHIEVED", "T1_ACHIEVED", "T2_ACHIEVED"],
+        metrics={"high": 110.0, "low": 78.0},
+        actionable_plan={
+            "action": "BUY",
+            "recommended_entry": "₹79.40",
+            "stop_loss": "₹68.00",
+            "target_1": "₹101.00",
+            "target_2": "₹108.30",
+        },
+        is_live=True,
+        environment="LIVE",
+    )
+
+    # Case 1: Live get_ohlc reports higher exchange day_high=114.25 -> must accept 113.35 & update alert.metrics['high']
+    monkeypatch.setattr("market.quotes.get_quote", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        "market.quotes.get_ohlc",
+        lambda sym: {"open": 80.0, "high": 114.25, "low": 78.0, "close": 113.35, "volume": 50000},
+    )
+    res_live = evaluate_alert_targets_and_trailing(alert, current_ltp=113.35)
+    assert res_live is not None
+    assert alert.metrics["high"] == 114.25
+    assert round(res_live.pnl_pct, 1) == round(((113.35 - 79.40) / 79.40) * 100, 1)
+
+    # Case 2: Stale provider OHLC (110.0) while L2 depth book confirms live ask=113.50/bid=113.20 -> must corroborate
+    alert.metrics["high"] = 110.0
+    monkeypatch.setattr(
+        "market.quotes.get_ohlc",
+        lambda sym: {"open": 80.0, "high": 110.0, "low": 78.0, "close": 110.0, "volume": 50000},
+    )
+    monkeypatch.setattr(
+        "market.order_book.get_depth_book",
+        lambda sym: SimpleNamespace(best_bid=113.20, best_ask=113.50),
+    )
+    res_l2 = evaluate_alert_targets_and_trailing(alert, current_ltp=113.35)
+    assert res_l2 is not None
+    assert alert.metrics["high"] == 113.35
+
+    # Case 3: Genuine rogue tick 155.0 with OHLC=110.0 and L2 book ~110.0 -> clamped to 110.0, rate-limited warn
+    alert.metrics["high"] = 110.0
+    monkeypatch.setattr(
+        "market.order_book.get_depth_book",
+        lambda sym: SimpleNamespace(best_bid=109.8, best_ask=110.2),
+    )
+    ae._PHANTOM_WARN_LAST.clear()
+    res_rogue = evaluate_alert_targets_and_trailing(alert, current_ltp=155.0)
+    assert res_rogue is not None
+    assert round(res_rogue.pnl_pct, 1) == round(((110.0 - 79.40) / 79.40) * 100, 1)
+    assert ae._should_log_phantom_warning(alert.alert_id, "HIGH") is False
+
+
+def test_pick_ohlcv_from_map_avoids_dataframe_truthiness_error():
+    """resolve_detector_daily_and_chain and pick_ohlcv_from_map must never evaluate DataFrame.__bool__."""
+    import pandas as pd
+    from engine.detection_context import resolve_detector_daily_and_chain
+    from market.ohlcv_utils import pick_ohlcv_from_map
+
+    df = pd.DataFrame(
+        {"open": [100.0], "high": [102.0], "low": [99.0], "close": [101.0], "volume": [1000.0]}
+    )
+    out = pick_ohlcv_from_map(
+        {"ATHERENERG:5m": df, "ATHERENERG:5minute": df}, "ATHERENERG:5m", "ATHERENERG:5minute"
+    )
+    assert out is df
+    d_df, chain = resolve_detector_daily_and_chain(
+        "ATHERENERG",
+        "ATHERENERG",
+        "NSE",
+        is_idx=False,
+        ohlcv_map={"ATHERENERG:day": df},
+        chains_map={},
+    )
+    assert d_df is df
+    assert chain is None
+
+
 def test_render_asymmetric_alert_bearish_and_neutral():
     """Verify render_asymmetric_alert correctly formats BEARISH (Turtle Soup) and NEUTRAL (Iron Condor) alerts."""
     # 1. Bearish Turtle Soup Short Setup

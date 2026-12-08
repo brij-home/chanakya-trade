@@ -375,9 +375,9 @@ def detect_options_momentum_breakouts(
 
         try:
             # ── Spot-First Pre-Filter Funnel (compute 5m/VWAP/RVOL BEFORE cold REST option-chain calls) ──
-            df_5m = None
-            if ohlcv_map:
-                df_5m = ohlcv_map.get(f"{clean_sym}:5m") or ohlcv_map.get(f"{clean_sym}:5minute")
+            from market.ohlcv_utils import pick_ohlcv_from_map
+
+            df_5m = pick_ohlcv_from_map(ohlcv_map, f"{clean_sym}:5m", f"{clean_sym}:5minute")
             if (df_5m is None or len(df_5m) < 6) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix
@@ -1019,12 +1019,11 @@ def detect_options_momentum_breakouts(
 
                 mtf_15m_trend = "NEUTRAL"
                 try:
-                    df_15m = None
-                    df_15m = None
-                    if ohlcv_map:
-                        df_15m = ohlcv_map.get(f"{clean_sym}:15m") or ohlcv_map.get(
-                            f"{clean_sym}:15minute"
-                        )
+                    from market.ohlcv_utils import pick_ohlcv_from_map
+
+                    df_15m = pick_ohlcv_from_map(
+                        ohlcv_map, f"{clean_sym}:15m", f"{clean_sym}:15minute"
+                    )
                     if (df_15m is None or len(df_15m) < 15) and not is_test_env:
                         try:
                             from engine.market_matrix import get_market_matrix

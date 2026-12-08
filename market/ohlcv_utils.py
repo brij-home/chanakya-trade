@@ -68,6 +68,17 @@ def intraday_interval_seconds(interval: str) -> int:
     return _INTRADAY_INTERVAL_SECONDS.get(key, 300)
 
 
+def pick_ohlcv_from_map(ohlcv_map: Optional[dict], *keys: str) -> Optional[pd.DataFrame]:
+    """Return the first non-None DataFrame value from `ohlcv_map` without boolean evaluation of DataFrames."""
+    if not isinstance(ohlcv_map, dict):
+        return None
+    for k in keys:
+        val = ohlcv_map.get(k)
+        if val is not None:
+            return val
+    return None
+
+
 def is_intraday_ohlcv_fresh(
     df: Optional[pd.DataFrame],
     *,

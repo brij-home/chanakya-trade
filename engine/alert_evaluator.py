@@ -7,6 +7,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
@@ -1169,10 +1171,176 @@ def _resolve_cost_aware_breakeven_stop(
     return fallback_be
 
 
+_PHANTOM_WARN_LOCK = threading.Lock()
+_PHANTOM_WARN_LAST: dict[tuple[str, str], float] = {}
+
+
+def _should_log_phantom_warning(
+    alert_id: str, side_key: str, *, cooldown_sec: float = 60.0
+) -> bool:
+    """Rate-limit repeated identical phantom-tick warnings per alert and direction."""
+    now_m = time.monotonic()
+    k = (str(alert_id or ""), str(side_key or ""))
+    with _PHANTOM_WARN_LOCK:
+        last = _PHANTOM_WARN_LAST.get(k)
+        if last is not None and (now_m - last) < cooldown_sec:
+            return False
+        if len(_PHANTOM_WARN_LAST) >= 256:
+            oldest_k = min(_PHANTOM_WARN_LAST, key=_PHANTOM_WARN_LAST.get)  # type: ignore[arg-type]
+            _PHANTOM_WARN_LAST.pop(oldest_k, None)
+        _PHANTOM_WARN_LAST[k] = now_m
+        return True
+
+
+def _resolve_live_exchange_hl(
+    alert: Any,
+    lookup_sym: str,
+    day_high: float,
+    day_low: float,
+    current_ltp: float,
+    *,
+    is_bullish: bool,
+    is_coherent: bool,
+    is_testing_env: bool,
+) -> tuple[float, float]:
+    """Refresh stale creation-time alert high/low from live quotes & L2 book before rejecting ticks."""
+    clean_s = lookup_sym.split(":", 1)[-1].strip()
+    exch_sym_cands = [lookup_sym]
+    if clean_s:
+        for pref in (
+            clean_s,
+            f"NFO:{clean_s}",
+            f"NSE:{clean_s}",
+            f"BFO:{clean_s}",
+            f"BSE:{clean_s}",
+        ):
+            if pref not in exch_sym_cands:
+                exch_sym_cands.append(pref)
+
+    # 1. Zero-latency WS/cache quote high/low refresh
+    try:
+        from market.quotes import get_quote
+
+        ws_q = get_quote(exch_sym_cands, ws_only=True) or {}
+        if isinstance(ws_q, dict):
+            for c in exch_sym_cands:
+                q_obj = ws_q.get(c)
+                if q_obj is not None:
+                    qh = float(getattr(q_obj, "high", 0.0) or 0.0)
+                    ql = float(getattr(q_obj, "low", 0.0) or 0.0)
+                    if qh > day_high:
+                        day_high = qh
+                    if ql > 0 and (day_low <= 0 or ql < day_low):
+                        day_low = ql
+                    break
+    except Exception as exc_ws_hl:
+        logger.debug(f"[AlertEvaluator] WS OHLC refresh skipped for {lookup_sym}: {exc_ws_hl}")
+
+    needs_bull_check = bool(
+        is_bullish and day_high > 0 and is_coherent and current_ltp > day_high * 1.02
+    )
+    needs_bear_check = bool(
+        (not is_bullish) and day_low > 0 and is_coherent and current_ltp < day_low * 0.98
+    )
+
+    # 2. Fresh OHLC lookup when threshold exceeded or missing in live runtime (fixes stale alert.metrics['high'])
+    if (
+        needs_bull_check or needs_bear_check or day_high <= 0 or day_low <= 0
+    ) and not is_testing_env:
+        try:
+            from market.quotes import get_ohlc
+
+            ohlc = get_ohlc(lookup_sym)
+            if isinstance(ohlc, dict):
+                lh = float(ohlc.get("high") or 0.0)
+                ll = float(ohlc.get("low") or 0.0)
+                if lh > day_high:
+                    day_high = lh
+                if ll > 0 and (day_low <= 0 or ll < day_low):
+                    day_low = ll
+        except Exception as exc_ohlc:
+            logger.debug(
+                f"[AlertEvaluator] Live get_ohlc fallback skipped for {lookup_sym}: {exc_ohlc}"
+            )
+
+    # 3. Fast-tick lag corroborate via live L2 order book before flagging phantom tick
+    if not is_testing_env and is_coherent:
+        still_above = bool(is_bullish and day_high > 0 and current_ltp > day_high * 1.02)
+        still_below = bool((not is_bullish) and day_low > 0 and current_ltp < day_low * 0.98)
+        if still_above or still_below:
+            best_bid = 0.0
+            best_ask = 0.0
+            try:
+                from market.order_book import get_depth_book
+
+                for c in exch_sym_cands:
+                    db = get_depth_book(c)
+                    if db and (getattr(db, "best_bid", 0.0) or getattr(db, "best_ask", 0.0)):
+                        best_bid = float(getattr(db, "best_bid", 0.0) or 0.0)
+                        best_ask = float(getattr(db, "best_ask", 0.0) or 0.0)
+                        break
+            except Exception as exc_db:
+                logger.debug(
+                    f"[AlertEvaluator] Depth book sanity lookup skipped for {lookup_sym}: {exc_db}"
+                )
+            if best_bid <= 0 and best_ask <= 0:
+                try:
+                    from market.fyers_tbt_manager import fyers_tbt_manager
+
+                    d_tbt = fyers_tbt_manager.get_depth(lookup_sym)
+                    if isinstance(d_tbt, dict):
+                        bids = d_tbt.get("bids") or []
+                        asks = d_tbt.get("asks") or []
+                        if bids:
+                            best_bid = float(bids[0].get("price", 0.0) or 0.0)
+                        if asks:
+                            best_ask = float(asks[0].get("price", 0.0) or 0.0)
+                except Exception as exc_tbt:
+                    logger.debug(
+                        f"[AlertEvaluator] TBT depth sanity skipped for {lookup_sym}: {exc_tbt}"
+                    )
+
+            ref_lo = best_bid if best_bid > 0 else best_ask
+            ref_hi = best_ask if best_ask > 0 else best_bid
+            if ref_lo > 0 and ref_hi > 0 and (ref_lo * 0.975 <= current_ltp <= ref_hi * 1.025):
+                if still_above:
+                    day_high = max(day_high, float(current_ltp))
+                if still_below:
+                    day_low = (
+                        min(day_low, float(current_ltp)) if day_low > 0 else float(current_ltp)
+                    )
+
+    # Sync validated exchange extremes back to alert metadata so subsequent ticks stay fast & accurate
+    metrics_ref = getattr(alert, "metrics", None)
+    if isinstance(metrics_ref, dict):
+        if day_high > float(metrics_ref.get("high") or 0.0):
+            metrics_ref["high"] = day_high
+        if day_low > 0 and (
+            float(metrics_ref.get("low") or 0.0) <= 0
+            or day_low < float(metrics_ref.get("low") or 0.0)
+        ):
+            metrics_ref["low"] = day_low
+    if hasattr(alert, "high") and day_high > float(getattr(alert, "high", 0.0) or 0.0):
+        try:
+            alert.high = day_high
+        except Exception as exc_sh:
+            logger.debug(f"[AlertEvaluator] alert.high update skipped: {exc_sh}")
+    if hasattr(alert, "low") and day_low > 0:
+        try:
+            cur_al = float(getattr(alert, "low", 0.0) or 0.0)
+            if cur_al <= 0 or day_low < cur_al:
+                alert.low = day_low
+        except Exception as exc_sl:
+            logger.debug(f"[AlertEvaluator] alert.low update skipped: {exc_sl}")
+    return day_high, day_low
+
+
 def evaluate_alert_targets_and_trailing(
     alert: Any,
     current_ltp: Optional[float] = None,
     current_volume_ratio: Optional[float] = None,
+    exchange_day_high: Optional[float] = None,
+    exchange_day_low: Optional[float] = None,
 ) -> Optional[TargetTrailingEvaluation]:
     """
     Evaluates an active AutoAlert against current market price to determine:
@@ -1214,7 +1382,12 @@ def evaluate_alert_targets_and_trailing(
     exch = getattr(alert, "exchange", "NSE") or "NSE"
 
     if is_option and c_sym:
-        lookup_sym = c_sym if ":" in c_sym else f"{exch}:{c_sym}"
+        opt_exch = (
+            "BFO"
+            if str(exch).upper() in ("BSE", "BFO")
+            else ("NFO" if str(exch).upper() in ("NSE", "NFO") else exch)
+        )
+        lookup_sym = c_sym if ":" in c_sym else f"{opt_exch}:{c_sym}"
     else:
         lookup_sym = f"{exch}:{raw_sym}" if (raw_sym and ":" not in raw_sym) else raw_sym
 
@@ -1893,42 +2066,52 @@ def evaluate_alert_targets_and_trailing(
             is_t0_5_hit = bool(t0_5_level and current_ltp <= t0_5_level and t0_5_level > t1_level)
 
     # Exchange High/Low & Dirty Tick Sanity Filter:
-    # Discard unverified phantom spikes where current_ltp violates the day's exchange high/low.
-    # Primarily guards option contracts against broker token cross-pollution or unverified feed spikes.
-    day_high = float(
+    # Discard unverified phantom spikes where current_ltp violates verified live exchange high/low.
+    # Refreshes stale creation-time alert.high/low against live quote & L2 depth before rejecting genuine runners.
+    alert_day_high = float(
         getattr(alert, "high", 0.0) or (getattr(alert, "metrics", {}) or {}).get("high", 0.0) or 0.0
     )
-    day_low = float(
+    alert_day_low = float(
         getattr(alert, "low", 0.0) or (getattr(alert, "metrics", {}) or {}).get("low", 0.0) or 0.0
+    )
+    day_high = max(alert_day_high, float(exchange_day_high or 0.0))
+    ex_low_in = float(exchange_day_low or 0.0)
+    day_low = (
+        min(v for v in (alert_day_low, ex_low_in) if v > 0)
+        if (alert_day_low > 0 or ex_low_in > 0)
+        else 0.0
     )
 
     if is_t1_hit or is_t2_hit or is_final_hit:
         try:
-            if (
-                is_option
-                and (day_high <= 0 or day_low <= 0)
-                and not os.environ.get("CHANAKYA_TESTING")
-            ):
-                lookup_sym = getattr(alert, "contract_symbol", None) or (
-                    f"{alert.exchange}:{alert.symbol}"
-                    if ":" not in getattr(alert, "symbol", "")
-                    else getattr(alert, "symbol", "")
-                )
-                from market.quotes import get_ohlc
-
-                ohlc = get_ohlc(lookup_sym)
-                if ohlc and isinstance(ohlc, dict):
-                    day_high = day_high or float(ohlc.get("high") or 0.0)
-                    day_low = day_low or float(ohlc.get("low") or 0.0)
-
+            is_testing_env = (
+                (os.environ.get("CHANAKYA_TESTING") == "1")
+                or (os.environ.get("DEPLOY_MODE") == "test")
+                or ("PYTEST_CURRENT_TEST" in os.environ)
+                or (getattr(alert, "environment", "LIVE") == "TEST")
+                or (not getattr(alert, "is_live", True))
+            )
+            is_coherent = (entry <= 0) or (0.4 * entry <= (day_high or entry) <= 2.5 * entry)
+            day_high, day_low = _resolve_live_exchange_hl(
+                alert,
+                lookup_sym,
+                day_high,
+                day_low,
+                float(current_ltp),
+                is_bullish=is_bullish,
+                is_coherent=is_coherent,
+                is_testing_env=is_testing_env,
+            )
             is_coherent = (entry <= 0) or (0.4 * entry <= day_high <= 2.5 * entry)
+            aid_s = str(getattr(alert, "alert_id", "") or getattr(alert, "symbol", ""))
 
             if is_bullish and day_high > 0 and is_coherent:
                 if current_ltp > day_high * 1.02:
-                    logger.warning(
-                        f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
-                        f"current_ltp={current_ltp} exceeds exchange day_high={day_high} by >2%."
-                    )
+                    if _should_log_phantom_warning(aid_s, "HIGH"):
+                        logger.warning(
+                            f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
+                            f"current_ltp={current_ltp} exceeds exchange day_high={day_high} by >2%."
+                        )
                     current_ltp = day_high
                     pnl_pts = current_ltp - entry
                     pnl_pct = (pnl_pts / entry) * 100 if entry > 0 else 0.0
@@ -1941,10 +2124,11 @@ def evaluate_alert_targets_and_trailing(
                     is_final_hit = current_ltp >= target_final
             elif not is_bullish and day_low > 0 and is_coherent:
                 if current_ltp < day_low * 0.98:
-                    logger.warning(
-                        f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
-                        f"current_ltp={current_ltp} below exchange day_low={day_low} by >2%."
-                    )
+                    if _should_log_phantom_warning(aid_s, "LOW"):
+                        logger.warning(
+                            f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
+                            f"current_ltp={current_ltp} below exchange day_low={day_low} by >2%."
+                        )
                     current_ltp = day_low
                     pnl_pts = entry - current_ltp
                     pnl_pct = (pnl_pts / entry) * 100 if entry > 0 else 0.0
