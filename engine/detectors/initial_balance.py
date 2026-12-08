@@ -183,6 +183,306 @@ def _compute_amt_value_context(
     return ctx
 
 
+def _evaluate_s2_pm_pullback_credit(
+    *,
+    clean_sym: str,
+    spot: float,
+    df_5m: pd.DataFrame,
+    ib_data: Any,
+    chain: Optional[list[Any]],
+    df_daily: Optional[pd.DataFrame],
+    now_dt: datetime,
+    ignore_time_gate: bool,
+    slot: str,
+) -> Optional[AutoAlert]:
+    """
+    Verified Blind-OOS / All-Cohort Sleeve S2 (`S2_PM_PB_CR`):
+      - Liquid large-cap index (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `SENSEX`; excludes `MIDCPNIFTY`).
+      - Window `11:45–14:15 IST`, strictly `DTE in {0, 2, 3, 4}` (excludes `DTE=1` & zero-theta `DTE=5`).
+      - `VRP > 0` (`IV_ATM > RV20`).
+      - Pullback bar touching 5m EMA20 aligned with VWAP & outside 60m Initial Balance ->
+        `BULL_PUT_SPREAD` / `BEAR_CALL_SPREAD` (`0.30d` short / `0.8%` wing, `min credit/width >= 0.16`,
+        `60%` TP / `0.90x` SL).
+    """
+    if clean_sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"):
+        return None
+    curr_t = now_dt.time()
+    if not ignore_time_gate and not (
+        datetime.strptime("11:45", "%H:%M").time()
+        <= curr_t
+        <= datetime.strptime("14:15", "%H:%M").time()
+    ):
+        return None
+    if ib_data is None or getattr(ib_data, "ib_range_pts", 0.0) <= 0:
+        return None
+
+    df_today = isolate_session_bars(
+        df_5m,
+        ref_dt=now_dt,
+        tz_convert="Asia/Kolkata",
+        fallback_to_input=False,
+    )
+    if df_today is None or len(df_today) < 13:
+        return None
+
+    # Resolve DTE cleanly and enforce strictly DTE in {0, 2, 3, 4}
+    dte_val: Optional[int] = None
+    exp_date_str: Optional[str] = None
+    ivs: list[float] = []
+    if chain:
+        for c in chain:
+            c_iv = c.get("iv") if isinstance(c, dict) else getattr(c, "iv", None)
+            if c_iv is not None and float(c_iv) > 0:
+                ivs.append(float(c_iv))
+        exp0 = (
+            chain[0].get("expiry")
+            if isinstance(chain[0], dict)
+            else getattr(chain[0], "expiry", None)
+        )
+        if exp0:
+            from engine.alert_expiry import _parse_expiry_date
+
+            ed = _parse_expiry_date(exp0)
+            if ed is not None:
+                dte_val = max(0, (ed - now_dt.date()).days)
+                exp_date_str = ed.isoformat()
+    if dte_val is None:
+        try:
+            from market.calendar import get_nearest_weekly_expiry
+
+            ed = get_nearest_weekly_expiry(
+                clean_sym, ref_date=now_dt.date(), ref_time=now_dt.time()
+            )
+            if ed is not None:
+                dte_val = max(0, (ed - now_dt.date()).days)
+                exp_date_str = ed.isoformat()
+        except Exception:
+            dte_val = None
+    if dte_val not in (0, 2, 3, 4):
+        return None
+
+    # Strictly causal VRP > 0 check using prior daily bars vs ATM IV / VIX
+    eff_iv: Optional[float] = float(sorted(ivs)[len(ivs) // 2]) if ivs else None
+    if eff_iv is None:
+        try:
+            from market.indices import get_vix
+
+            v = get_vix()
+            if v is not None and float(v) > 0:
+                eff_iv = float(v)
+        except Exception:
+            eff_iv = None
+    rv20: Optional[float] = None
+    if df_daily is not None and len(df_daily) >= 22:
+        try:
+            from alpha.vrp import compute_realized_vol_20d
+            from market.ohlcv_utils import ensure_tz_naive_index
+
+            daily_clean = ensure_tz_naive_index(df_daily, tz_convert="Asia/Kolkata")
+            df_prior = daily_clean.loc[pd.to_datetime(daily_clean.index).date < now_dt.date()]
+            if len(df_prior) >= 21:
+                rv20 = compute_realized_vol_20d(df_prior)
+        except Exception:
+            rv20 = None
+    if eff_iv is None or rv20 is None or eff_iv <= float(rv20):
+        return None
+
+    col_o = "open" if "open" in df_today.columns else "Open"
+    col_h = "high" if "high" in df_today.columns else "High"
+    col_l = "low" if "low" in df_today.columns else "Low"
+    col_c = "close" if "close" in df_today.columns else "Close"
+    col_v = (
+        "volume"
+        if "volume" in df_today.columns
+        else ("Volume" if "Volume" in df_today.columns else None)
+    )
+
+    closes = df_today[col_c].astype(float).to_numpy()
+    opens = df_today[col_o].astype(float).to_numpy()
+    highs = df_today[col_h].astype(float).to_numpy()
+    lows = df_today[col_l].astype(float).to_numpy()
+    if len(closes) < 6:
+        return None
+    vols = (
+        df_today[col_v].astype(float).clip(lower=1.0).to_numpy() if col_v else [1.0] * len(closes)
+    )
+    ema20 = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
+    ema_cur = float(ema20[-1])
+    ema_prev3 = float(ema20[-4] if len(ema20) >= 4 else ema20[0])
+
+    import numpy as np
+
+    c_np = closes
+    v_np = np.asarray(vols, dtype=float)
+    vwap_cur = float(np.sum(c_np * v_np) / max(1.0, float(np.sum(v_np))))
+    o_cur, h_cur, l_cur, c_cur = (
+        float(opens[-1]),
+        float(highs[-1]),
+        float(lows[-1]),
+        float(spot or closes[-1]),
+    )
+
+    is_bull = bool(
+        c_cur > ema_cur > vwap_cur
+        and c_cur > float(ib_data.ib_high)
+        and l_cur <= ema_cur
+        and c_cur > o_cur
+        and ema_cur > ema_prev3
+    )
+    is_bear = bool(
+        c_cur < ema_cur < vwap_cur
+        and c_cur < float(ib_data.ib_low)
+        and h_cur >= ema_cur
+        and c_cur < o_cur
+        and ema_cur < ema_prev3
+    )
+    if not is_bull and not is_bear:
+        return None
+
+    direction = "BULLISH" if is_bull else "BEARISH"
+    opt_type = "PE" if is_bull else "CE"
+    strat_name = "BULL_PUT_SPREAD" if is_bull else "BEAR_CALL_SPREAD"
+
+    from engine.position_sizer import get_lot_size
+    from engine.defined_risk_spreads import build_defined_risk_spread
+
+    lot_sz = max(1, int(get_lot_size(clean_sym) or 1))
+    num_lots = 3
+    spread = build_defined_risk_spread(
+        underlying=clean_sym,
+        spot_price=c_cur,
+        strategy=strat_name,
+        iv=max(0.10, min(0.45, eff_iv / 100.0)),
+        dte=int(dte_val),
+        lot_size=lot_sz,
+        num_lots=num_lots,
+        expiry_date=exp_date_str,
+        short_delta=0.30,
+        wing_pct=0.008,
+        chain_contracts=chain if chain else None,
+    )
+    if len(spread.legs) < 2 or spread.net_debit_or_credit >= 0:
+        return None
+    eff_qty = max(1, lot_sz * num_lots)
+    credit_tot = abs(float(spread.net_debit_or_credit))
+    credit_per_unit = credit_tot / eff_qty
+    width = abs(float(spread.legs[0].strike) - float(spread.legs[1].strike))
+    if (
+        credit_per_unit < 7.0
+        or width <= credit_per_unit + 10.0
+        or (credit_per_unit / max(1.0, width)) < 0.16
+    ):
+        return None
+
+    sl_credit_mult = 0.90
+    tp_credit_frac = 0.60
+    sl_prem = round(credit_per_unit * (1.0 + sl_credit_mult), 2)
+    tp_prem = round(credit_per_unit * (1.0 - tp_credit_frac), 2)
+    spot_sl = (
+        round(min(vwap_cur, ema_cur * 0.997, c_cur * 0.996), 2)
+        if is_bull
+        else round(max(vwap_cur, ema_cur * 1.003, c_cur * 1.004), 2)
+    )
+    spot_t1 = round(
+        c_cur + (abs(c_cur - float(ib_data.ib_midpoint)) * (1.5 if is_bull else -1.5)), 2
+    )
+    no_chase_spot = round(c_cur + (abs(c_cur - ema_cur) * (0.35 if is_bull else -0.35)), 2)
+    short_leg = next((l for l in spread.legs if l.side == "SELL"), spread.legs[0])
+
+    spread_dict = spread.to_dict()
+    spread_dict["tp_credit_frac"] = tp_credit_frac
+    spread_dict["sl_credit_mult"] = sl_credit_mult
+    spread_dict["golden_goose_sleeve"] = "S2_PM_PB_CR"
+
+    vrp_val = round(eff_iv - float(rv20), 2)
+    headline = (
+        f"🛡 [S2 PM PULLBACK CREDIT] {clean_sym} {strat_name} @ {short_leg.strike:.0f} {opt_type} "
+        f"(Credit ₹{credit_tot:,.0f})"
+    )
+    summary = (
+        f"Verified S2_PM_PB_CR ({num_lots}L, DTE={dte_val}, VRP=+{vrp_val:.1f}pts): Spot holding "
+        f"{'above' if is_bull else 'below'} 5m EMA20 (₹{ema_cur:,.1f}) & VWAP (₹{vwap_cur:,.1f}) after IB breakout. "
+        f"Collects ₹{credit_per_unit:.1f}/unit; TP 60% credit / SL 0.90x credit."
+    )
+    is_test_env = (
+        (os.environ.get("CHANAKYA_TESTING") == "1")
+        or (os.environ.get("DEPLOY_MODE") == "test")
+        or ("PYTEST_CURRENT_TEST" in os.environ)
+    )
+    alert = AutoAlert(
+        alert_id=generate_alert_id(
+            clean_sym,
+            "INITIAL_BALANCE_BREAKOUT",
+            variant=f"pm_pb_cr_{direction.lower()[:4]}_{slot}",
+        ),
+        alert_type="INITIAL_BALANCE_BREAKOUT",
+        stage="IGNITED",
+        symbol=clean_sym,
+        exchange="BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO",
+        direction=direction,
+        derivative_type="SPREAD",
+        preferred_vehicle="DEFINED_RISK_SPREAD",
+        headline=headline,
+        summary=summary,
+        ltp=c_cur,
+        trigger_level=c_cur,
+        target_level=spot_t1,
+        stop_loss=spot_sl,
+        no_chase_boundary=no_chase_spot,
+        strike=float(short_leg.strike),
+        option_type=opt_type,
+        contract_symbol=short_leg.symbol,
+        expiry_date=exp_date_str,
+        expiry_type=classify_expiry_type(exp_date_str, clean_sym) if exp_date_str else "WEEKLY",
+        segment="FNO_INDEX",
+        lot_size=eff_qty,
+        option_premium=round(credit_per_unit, 2),
+        underlying_spot=c_cur,
+        confidence=85,
+        created_at=now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+        is_live=not is_test_env,
+        environment="TEST" if is_test_env else "LIVE",
+        actionable_plan={
+            "action": f"EXECUTE_{strat_name}",
+            "preferred_vehicle": "DEFINED_RISK_SPREAD",
+            "strategy": strat_name,
+            "golden_goose_sleeve": "S2_PM_PB_CR",
+            "hedged_spread": spread_dict,
+            "entry_price": round(credit_per_unit, 2),
+            "stop_loss": sl_prem,
+            "target_1": tp_prem,
+            "tp_credit_frac": tp_credit_frac,
+            "sl_credit_mult": sl_credit_mult,
+            "spot_stop_loss": spot_sl,
+            "spot_target_1": spot_t1,
+            "no_chase_boundary": no_chase_spot,
+            "risk_reward": f"1:{spread.risk_reward_ratio:.2f}",
+        },
+        metrics={
+            "strategy": strat_name,
+            "golden_goose_sleeve": "S2_PM_PB_CR",
+            "calibration_tier": "GOLDEN_GOOSE_VERIFIED",
+            "conviction_tier": "APEX_CONFLUENCE",
+            "dte": int(dte_val),
+            "iv_atm": round(eff_iv, 2),
+            "rv20": round(float(rv20), 2),
+            "vrp": vrp_val,
+            "ema20": round(ema_cur, 2),
+            "vwap": round(vwap_cur, 2),
+            "ib_high": ib_data.ib_high,
+            "ib_low": ib_data.ib_low,
+            "ib_range_pct": ib_data.ib_range_pct,
+            "net_credit": round(credit_tot, 2),
+            "tp_credit_frac": tp_credit_frac,
+            "sl_credit_mult": sl_credit_mult,
+            "lot_size": eff_qty,
+            "hedged_spread": spread_dict,
+        },
+    )
+    alert.hedged_spread = spread_dict
+    return alert
+
+
 def detect_initial_balance_setups(
     symbol: str,
     spot: float,
@@ -247,6 +547,21 @@ def detect_initial_balance_setups(
     alerts: list[AutoAlert] = []
     slot = get_session_phase_slot(now_dt)
 
+    # Verified PM Pullback Credit Vertical (`S2_PM_PB_CR`, 11:45–14:15 IST, DTE in {0,2,3,4}, VRP > 0)
+    s2_alert = _evaluate_s2_pm_pullback_credit(
+        clean_sym=clean_sym,
+        spot=spot,
+        df_5m=df_5m,
+        ib_data=ib_data,
+        chain=chain,
+        df_daily=df_daily,
+        now_dt=now_dt,
+        ignore_time_gate=ignore_time_gate,
+        slot=slot,
+    )
+    if s2_alert is not None:
+        alerts.append(s2_alert)
+
     # ── 1. Swing Failure Pattern (SFP) Reversals ───────────────────────
     if ib_data.extension_status == "IBH_SWING_FAILURE":
         # Bearish SFP Fade: Target 1 at IB Midpoint, Target 2 at IB Low
@@ -299,7 +614,7 @@ def detect_initial_balance_setups(
             logger.debug(
                 f"[InitialBalance] Boundary fades vetoed on {clean_sym} due to TREND_DAY archetype"
             )
-            return []
+            return alerts
 
         col_c = "close" if "close" in df_5m.columns else "Close"
         col_h = "high" if "high" in df_5m.columns else "High"
@@ -335,7 +650,7 @@ def detect_initial_balance_setups(
                 logger.debug(
                     f"[InitialBalance] Counter-trend fade high suppressed on {clean_sym}: surging above VWAP"
                 )
-                return []
+                return alerts
 
             direction = "BEARISH"
             opt_type = "PE"
@@ -385,7 +700,7 @@ def detect_initial_balance_setups(
                         logger.debug(
                             f"[InitialBalance] {clean_sym} bearish IB breakdown already extended past targets ({spot:.2f} <= {target_1:.2f}); skipping."
                         )
-                        return []
+                        return alerts
                     target_1, target_2 = adv_bear
                     reward_pts = spot - target_1
                     rr_ratio = round(reward_pts / risk_pts, 2)
@@ -401,7 +716,7 @@ def detect_initial_balance_setups(
                     logger.debug(
                         f"[InitialBalance] Counter-trend bounce suppressed on {clean_sym}: dumping below VWAP"
                     )
-                    return []
+                    return alerts
             else:
                 direction = "BULLISH"
                 opt_type = "CE"
@@ -428,7 +743,7 @@ def detect_initial_balance_setups(
                 variant = f"ib_bounce_low_{slot}"
         else:
             # Interior balance chop: no statistical location edge in the center of the range
-            return []
+            return alerts
 
     # ── 3. Confirmed Directional Range Expansion ──────────────────────
     elif ib_data.extension_status in (
@@ -439,7 +754,7 @@ def detect_initial_balance_setups(
             logger.debug(
                 f"[InitialBalance] Range expansion on {clean_sym} vetoed by Governor: {calib.rationale}"
             )
-            return []
+            return alerts
 
         if ib_data.extension_status == "IBH_EXPANSION":
             direction = "BULLISH"
@@ -460,7 +775,7 @@ def detect_initial_balance_setups(
                 logger.debug(
                     f"[InitialBalance] {clean_sym} IBH_EXPANSION already beyond targets ({spot:.2f} >= {target_1:.2f}); skipping inverted breakout."
                 )
-                return []
+                return alerts
             target_1, target_2 = adv_bull
             reward_pts = target_1 - spot
             rr_ratio = round(reward_pts / risk_pts, 2)
@@ -501,7 +816,7 @@ def detect_initial_balance_setups(
                 logger.debug(
                     f"[InitialBalance] {clean_sym} IBL_EXPANSION already beyond targets ({spot:.2f} <= {target_1:.2f}); skipping inverted breakout."
                 )
-                return []
+                return alerts
             target_1, target_2 = adv_bear
             reward_pts = spot - target_1
             rr_ratio = round(reward_pts / risk_pts, 2)
@@ -524,7 +839,7 @@ def detect_initial_balance_setups(
             )
             variant = f"trend_bear_{slot}"
     else:
-        return []
+        return alerts
 
     # Strike selection & options pricing if chain available
     strike = spot
@@ -620,7 +935,7 @@ def detect_initial_balance_setups(
         logger.debug(
             f"[InitialBalance] Suppressing {clean_sym} {atype}: non-monotonic target ({target_1:.2f} vs spot {spot:.2f})."
         )
-        return []
+        return alerts
 
     alert_id = generate_alert_id(
         clean_sym,

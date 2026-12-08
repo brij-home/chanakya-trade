@@ -314,6 +314,74 @@ def _select_debit_spread_short_wing(
     return best_sell, best_sell_prem
 
 
+def _pick_strike_by_delta_or_bs(
+    chain_cache: list[Any],
+    spot: float,
+    dte: int,
+    iv: float,
+    option_type: Literal["CE", "PE"],
+    target_abs_delta: float,
+    step: float,
+    *,
+    expiry_date: Optional[str] = None,
+    min_strike: Optional[float] = None,
+    max_strike: Optional[float] = None,
+) -> float:
+    """Resolve option strike matching target |delta| from live chain or Black-Scholes grid."""
+    opt_u = option_type.upper()
+    exp_prefix = str(expiry_date)[:10] if expiry_date else None
+    chain_cands: list[tuple[float, float]] = []
+    for c in chain_cache:
+        c_ot = str(
+            c.get("option_type", "") if isinstance(c, dict) else getattr(c, "option_type", "") or ""
+        ).upper()
+        if c_ot != opt_u:
+            continue
+        k = float(
+            (c.get("strike", 0.0) if isinstance(c, dict) else getattr(c, "strike", 0.0)) or 0.0
+        )
+        px = float(
+            (c.get("last_price", 0.0) if isinstance(c, dict) else getattr(c, "last_price", 0.0))
+            or 0.0
+        )
+        if k <= 0 or px <= 0.5:
+            continue
+        if min_strike is not None and k <= min_strike:
+            continue
+        if max_strike is not None and k >= max_strike:
+            continue
+        c_exp = str(
+            (c.get("expiry", "") if isinstance(c, dict) else getattr(c, "expiry", "")) or ""
+        )[:10]
+        if exp_prefix and c_exp not in ("", exp_prefix):
+            continue
+        raw_d = c.get("delta", None) if isinstance(c, dict) else getattr(c, "delta", None)
+        d_val = (
+            abs(float(raw_d))
+            if raw_d is not None and float(raw_d) != 0.0
+            else abs(float(bs_delta(spot, k, max(1, dte), max(iv, 0.10), opt_u) or 0.0))
+        )
+        chain_cands.append((abs(d_val - target_abs_delta), k))
+    if chain_cands:
+        return float(min(chain_cands, key=lambda x: x[0])[1])
+
+    atm = round(spot / step) * step
+    bs_cands: list[tuple[float, float]] = []
+    for offset in range(-18, 19):
+        k = atm + (offset * step)
+        if k <= 0:
+            continue
+        if min_strike is not None and k <= min_strike:
+            continue
+        if max_strike is not None and k >= max_strike:
+            continue
+        d_val = abs(float(bs_delta(spot, k, max(1, dte), max(iv, 0.10), opt_u) or 0.0))
+        bs_cands.append((abs(d_val - target_abs_delta), k))
+    if bs_cands:
+        return float(min(bs_cands, key=lambda x: x[0])[1])
+    return atm
+
+
 def build_defined_risk_spread(
     underlying: str,
     spot_price: float,
@@ -328,6 +396,11 @@ def build_defined_risk_spread(
     short_strike: Optional[float] = None,
     short_premium: Optional[float] = None,
     direction: Optional[str] = None,
+    short_delta: Optional[float] = None,
+    long_delta: Optional[float] = None,
+    wing_delta: Optional[float] = None,
+    wing_pct: Optional[float] = None,
+    chain_contracts: Optional[list[Any]] = None,
 ) -> DefinedRiskSpread:
     """
     Construct a defined-risk hedged options spread with mathematical payout constraints.
@@ -367,7 +440,7 @@ def build_defined_risk_spread(
 
     atm_strike = round(spot / step) * step
 
-    chain_cache = _fetch_chain_safe(sym)
+    chain_cache = list(chain_contracts) if chain_contracts is not None else _fetch_chain_safe(sym)
 
     def _resolve_leg_quote(
         strike_val: float,
@@ -421,7 +494,14 @@ def build_defined_risk_spread(
 
     if strategy == "BULL_CALL_SPREAD":
         sentiment = "BULLISH"
-        buy_strike = primary_strike if primary_strike and primary_strike > 0 else atm_strike
+        if primary_strike and primary_strike > 0:
+            buy_strike = primary_strike
+        elif long_delta is not None:
+            buy_strike = _pick_strike_by_delta_or_bs(
+                chain_cache, spot, dte, iv, "CE", float(long_delta), step, expiry_date=expiry_date
+            )
+        else:
+            buy_strike = atm_strike
         buy_prem, buy_quoted, buy_sym, buy_exp = _resolve_leg_quote(
             buy_strike, "CE", "BUY", dte, explicit_prem=primary_premium
         )
@@ -433,6 +513,20 @@ def build_defined_risk_spread(
             else iv
         )
 
+        eff_short_strike = short_strike
+        if (eff_short_strike is None or eff_short_strike <= buy_strike) and short_delta is not None:
+            eff_short_strike = _pick_strike_by_delta_or_bs(
+                chain_cache,
+                spot,
+                dte,
+                eff_iv,
+                "CE",
+                float(short_delta),
+                step,
+                expiry_date=expiry_date,
+                min_strike=buy_strike,
+            )
+
         sell_strike, sell_prem = _select_debit_spread_short_wing(
             sym,
             spot,
@@ -442,7 +536,7 @@ def build_defined_risk_spread(
             buy_strike,
             buy_prem,
             step,
-            short_strike=short_strike,
+            short_strike=eff_short_strike,
             short_premium=short_premium,
             expiry_date=expiry_date,
         )
@@ -482,7 +576,14 @@ def build_defined_risk_spread(
 
     elif strategy == "BEAR_PUT_SPREAD":
         sentiment = "BEARISH"
-        buy_strike = primary_strike if primary_strike and primary_strike > 0 else atm_strike
+        if primary_strike and primary_strike > 0:
+            buy_strike = primary_strike
+        elif long_delta is not None:
+            buy_strike = _pick_strike_by_delta_or_bs(
+                chain_cache, spot, dte, iv, "PE", float(long_delta), step, expiry_date=expiry_date
+            )
+        else:
+            buy_strike = atm_strike
         buy_prem, buy_quoted, buy_sym, buy_exp = _resolve_leg_quote(
             buy_strike, "PE", "BUY", dte, explicit_prem=primary_premium
         )
@@ -493,6 +594,21 @@ def build_defined_risk_spread(
             if primary_premium and primary_premium > 0
             else iv
         )
+        eff_short_strike_pe = short_strike
+        if (
+            eff_short_strike_pe is None or eff_short_strike_pe >= buy_strike
+        ) and short_delta is not None:
+            eff_short_strike_pe = _pick_strike_by_delta_or_bs(
+                chain_cache,
+                spot,
+                dte,
+                eff_iv,
+                "PE",
+                float(short_delta),
+                step,
+                expiry_date=expiry_date,
+                max_strike=buy_strike,
+            )
         sell_strike, sell_prem = _select_debit_spread_short_wing(
             sym,
             spot,
@@ -502,7 +618,7 @@ def build_defined_risk_spread(
             buy_strike,
             buy_prem,
             step,
-            short_strike=short_strike,
+            short_strike=eff_short_strike_pe,
             short_premium=short_premium,
             expiry_date=expiry_date,
         )
@@ -545,12 +661,23 @@ def build_defined_risk_spread(
 
     elif strategy == "BULL_PUT_SPREAD":
         sentiment = "BULLISH"
-        sell_strike = short_strike if short_strike and short_strike > 0 else atm_strike - step
-        buy_strike = (
-            primary_strike
-            if primary_strike and 0 < primary_strike < sell_strike
-            else sell_strike - (2 * step)
-        )
+        if short_strike and short_strike > 0:
+            sell_strike = short_strike
+        elif short_delta is not None:
+            sell_strike = _pick_strike_by_delta_or_bs(
+                chain_cache, spot, dte, iv, "PE", float(short_delta), step, expiry_date=expiry_date
+            )
+        else:
+            sell_strike = atm_strike - step
+
+        if primary_strike and 0 < primary_strike < sell_strike:
+            buy_strike = primary_strike
+        elif wing_pct is not None and float(wing_pct) > 0:
+            buy_strike = max(step, round((sell_strike - spot * float(wing_pct)) / step) * step)
+            if buy_strike >= sell_strike:
+                buy_strike = sell_strike - step
+        else:
+            buy_strike = sell_strike - (2 * step)
 
         sell_prem, sell_q, sell_sym, sell_exp = _resolve_leg_quote(
             sell_strike, "PE", "SELL", dte, explicit_prem=short_premium
@@ -582,10 +709,46 @@ def build_defined_risk_spread(
 
     elif strategy == "IRON_CONDOR":
         sentiment = "RANGE_BOUND"
-        put_sell = atm_strike - (2 * step)
-        put_buy = atm_strike - (4 * step)
-        call_sell = atm_strike + (2 * step)
-        call_buy = atm_strike + (4 * step)
+        if short_delta is not None:
+            put_sell = _pick_strike_by_delta_or_bs(
+                chain_cache, spot, dte, iv, "PE", float(short_delta), step, expiry_date=expiry_date
+            )
+            call_sell = _pick_strike_by_delta_or_bs(
+                chain_cache, spot, dte, iv, "CE", float(short_delta), step, expiry_date=expiry_date
+            )
+        else:
+            put_sell = atm_strike - (2 * step)
+            call_sell = atm_strike + (2 * step)
+        if wing_delta is not None:
+            put_buy = _pick_strike_by_delta_or_bs(
+                chain_cache,
+                spot,
+                dte,
+                iv,
+                "PE",
+                float(wing_delta),
+                step,
+                expiry_date=expiry_date,
+                max_strike=put_sell,
+            )
+            call_buy = _pick_strike_by_delta_or_bs(
+                chain_cache,
+                spot,
+                dte,
+                iv,
+                "CE",
+                float(wing_delta),
+                step,
+                expiry_date=expiry_date,
+                min_strike=call_sell,
+            )
+        else:
+            put_buy = put_sell - (2 * step)
+            call_buy = call_sell + (2 * step)
+        if put_buy >= put_sell:
+            put_buy = max(step, put_sell - (2 * step))
+        if call_buy <= call_sell:
+            call_buy = call_sell + (2 * step)
 
         p_sell_prem, ps_q, ps_sym, ps_exp = _resolve_leg_quote(put_sell, "PE", "SELL", dte)
         p_buy_prem, pb_q, pb_sym, pb_exp = _resolve_leg_quote(put_buy, "PE", "BUY", dte)
@@ -608,7 +771,7 @@ def build_defined_risk_spread(
 
         net_credit_per_unit = (p_sell_prem - p_buy_prem) + (c_sell_prem - c_buy_prem)
         net_flow = -(net_credit_per_unit * total_qty)
-        wing_width = 2 * step
+        wing_width = max(put_sell - put_buy, call_buy - call_sell)
 
         max_profit = max(0.0, net_credit_per_unit * total_qty)
         max_loss = max(0.0, (wing_width - max(0.0, net_credit_per_unit)) * total_qty)
@@ -619,8 +782,36 @@ def build_defined_risk_spread(
 
     elif strategy == "IRON_FLY":
         sentiment = "RANGE_BOUND"
-        put_buy = atm_strike - (2 * step)
-        call_buy = atm_strike + (2 * step)
+        if wing_delta is not None:
+            put_buy = _pick_strike_by_delta_or_bs(
+                chain_cache,
+                spot,
+                dte,
+                iv,
+                "PE",
+                float(wing_delta),
+                step,
+                expiry_date=expiry_date,
+                max_strike=atm_strike,
+            )
+            call_buy = _pick_strike_by_delta_or_bs(
+                chain_cache,
+                spot,
+                dte,
+                iv,
+                "CE",
+                float(wing_delta),
+                step,
+                expiry_date=expiry_date,
+                min_strike=atm_strike,
+            )
+        else:
+            put_buy = atm_strike - (2 * step)
+            call_buy = atm_strike + (2 * step)
+        if put_buy >= atm_strike:
+            put_buy = max(step, atm_strike - (2 * step))
+        if call_buy <= atm_strike:
+            call_buy = atm_strike + (2 * step)
 
         p_sell_prem, ps_q, ps_sym, ps_exp = _resolve_leg_quote(atm_strike, "PE", "SELL", dte)
         c_sell_prem, cs_q, cs_sym, cs_exp = _resolve_leg_quote(atm_strike, "CE", "SELL", dte)
@@ -643,7 +834,7 @@ def build_defined_risk_spread(
 
         net_credit_per_unit = (p_sell_prem + c_sell_prem) - (p_buy_prem + c_buy_prem)
         net_flow = -(net_credit_per_unit * total_qty)
-        wing_width = 2 * step
+        wing_width = max(atm_strike - put_buy, call_buy - atm_strike)
 
         max_profit = max(0.0, net_credit_per_unit * total_qty)
         max_loss = max(0.0, (wing_width - max(0.0, net_credit_per_unit)) * total_qty)
@@ -771,12 +962,23 @@ def build_defined_risk_spread(
 
     else:  # BEAR_CALL_SPREAD
         sentiment = "BEARISH"
-        sell_strike = short_strike if short_strike and short_strike > 0 else atm_strike + step
-        buy_strike = (
-            primary_strike
-            if primary_strike and primary_strike > sell_strike
-            else sell_strike + (2 * step)
-        )
+        if short_strike and short_strike > 0:
+            sell_strike = short_strike
+        elif short_delta is not None:
+            sell_strike = _pick_strike_by_delta_or_bs(
+                chain_cache, spot, dte, iv, "CE", float(short_delta), step, expiry_date=expiry_date
+            )
+        else:
+            sell_strike = atm_strike + step
+
+        if primary_strike and primary_strike > sell_strike:
+            buy_strike = primary_strike
+        elif wing_pct is not None and float(wing_pct) > 0:
+            buy_strike = round((sell_strike + spot * float(wing_pct)) / step) * step
+            if buy_strike <= sell_strike:
+                buy_strike = sell_strike + step
+        else:
+            buy_strike = sell_strike + (2 * step)
 
         sell_prem, sell_q, sell_sym, sell_exp = _resolve_leg_quote(
             sell_strike, "CE", "SELL", dte, explicit_prem=short_premium

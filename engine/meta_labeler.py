@@ -414,12 +414,24 @@ def _compute_aci_volatility_multiplier(
     aci_ratio = st.target_alpha / max(0.04, cur_alpha)
 
     vol_ratio = 1.0
-    for vk in ("rv_20", "vix", "india_vix", "iv_atm"):
+    for vk in ("rv_20", "rv20", "vix", "india_vix", "iv_atm"):
         raw_v = features.get(vk)
         if raw_v is not None and not isinstance(raw_v, bool):
             try:
                 v_f = float(raw_v)
                 if math.isfinite(v_f) and v_f > 0:
+                    # 0DTE annualized option IV inflates near expiry close; when falling back to iv_atm
+                    # on DTE==0 with finite VRP, recover underlying realized vol proxy cleanly.
+                    if vk == "iv_atm":
+                        raw_dte = features.get("dte")
+                        raw_vrp = features.get("vrp")
+                        if (
+                            raw_dte is not None
+                            and raw_vrp is not None
+                            and float(raw_dte) == 0.0
+                            and math.isfinite(float(raw_vrp))
+                        ):
+                            v_f = max(8.0, min(v_f, v_f - float(raw_vrp)))
                     # Only scale UP above baseline (16%) on vol spikes to prevent premature shrinking
                     vol_ratio = max(1.0, min(1.85, (v_f / 16.0) ** 0.5))
                     break

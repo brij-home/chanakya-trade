@@ -68,6 +68,7 @@ class LGBMPurgedMetaArtifact:
     parked_sleeves: tuple[str, ...] = ()
     sleeve_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
     conformal_q: float = 0.14
+    outcomes_already_net_of_cost: bool = False
     _model: Any = field(default=None, repr=False)
     _calibrator: Any = field(default=None, repr=False)
     _means: Optional[np.ndarray] = field(default=None, repr=False)
@@ -106,6 +107,9 @@ def save_calibration_artifact(
         "parked_sleeves": list(artifact.parked_sleeves),
         "sleeve_summary": dict(artifact.sleeve_summary or {}),
         "conformal_q": float(getattr(artifact, "conformal_q", 0.14) or 0.14),
+        "outcomes_already_net_of_cost": bool(
+            getattr(artifact, "outcomes_already_net_of_cost", False)
+        ),
         "feature_names": list(artifact.feature_names),
         "trained_at": artifact.trained_at,
         "provenance": artifact.provenance,
@@ -146,6 +150,7 @@ def load_persisted_meta_artifact(
             parked_sleeves=tuple(str(s).upper() for s in (raw.get("parked_sleeves") or [])),
             sleeve_summary=dict(raw.get("sleeve_summary") or {}),
             conformal_q=float(raw.get("conformal_q", 0.14) or 0.14),
+            outcomes_already_net_of_cost=bool(raw.get("outcomes_already_net_of_cost", False)),
             trained_at=str(raw.get("trained_at", "")),
             provenance=str(raw.get("provenance", "PERSISTED_OOS_CALIBRATION")),
         )
@@ -172,6 +177,30 @@ class LGBMScoreResult:
     abstain_recommended: bool = False
 
 
+def _build_meta_lgbm_classifier(
+    n_rows: int,
+    runtime_profile: RuntimeProfile,
+) -> lgb.LGBMClassifier:
+    """Build regularized monotone-friendly GBDT meta-classifier sized cleanly for F&O cohorts."""
+    return lgb.LGBMClassifier(
+        n_estimators=55,
+        max_depth=1,
+        num_leaves=2,
+        learning_rate=0.07,
+        subsample=0.85,
+        subsample_freq=1,
+        colsample_bytree=1.0,
+        min_child_samples=max(6, int(n_rows) // 10),
+        min_split_gain=0.35,
+        reg_lambda=2.5,
+        reg_alpha=0.25,
+        random_state=42,
+        n_jobs=runtime_profile.lgbm_n_jobs,
+        device_type=runtime_profile.lgbm_device_type,
+        verbosity=-1,
+    )
+
+
 def train_lgbm_purged_meta_model(
     records: Sequence[dict[str, Any]],
     *,
@@ -182,6 +211,7 @@ def train_lgbm_purged_meta_model(
     now_dt: Optional[datetime] = None,
     provenance: str = "RESEARCH_ONLY_LGBM_PURGED_WF",
     runtime_mode: Literal["LIVE", "RESEARCH"] = "RESEARCH",
+    outcomes_already_net_of_cost: bool = False,
 ) -> LGBMPurgedMetaArtifact:
     """Train purged walk-forward LightGBM meta-labeler + Isotonic probability calibration."""
     ref_now = (now_dt or datetime.now(IST)).isoformat()
@@ -280,20 +310,7 @@ def train_lgbm_purged_meta_model(
         X_tr = np.where(tr_mask, X_tr_raw, tr_means)
         X_te = np.where(np.isfinite(X[test_idx]), X[test_idx], tr_means)
 
-        clf = lgb.LGBMClassifier(
-            n_estimators=55,
-            max_depth=3,
-            num_leaves=7,
-            learning_rate=0.05,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            min_child_samples=max(4, len(train_idx) // 12),
-            reg_lambda=2.0,
-            random_state=42,
-            n_jobs=runtime_profile.lgbm_n_jobs,
-            device_type=runtime_profile.lgbm_device_type,
-            verbosity=-1,
-        )
+        clf = _build_meta_lgbm_classifier(len(train_idx), runtime_profile)
         clf.fit(X_tr, y_tr)
         p_lgb = clf.predict_proba(X_te)[:, 1]
 
@@ -338,10 +355,23 @@ def train_lgbm_purged_meta_model(
         iso = IsotonicRegression(out_of_bounds="clip")
         iso.fit(p_lgb_arr, y_arr)
         calibrator = iso
-        p_cal_arr = np.clip(iso.predict(p_lgb_arr), 0.01, 0.99)
+        p_iso_arr = np.clip(iso.predict(p_lgb_arr), 0.01, 0.99)
+        # Anchor OOS calibration consistently with inference-time probability (0.60*iso + 0.40*raw)
+        p_cal_arr = 0.60 * p_iso_arr + 0.40 * p_lgb_arr
     if len(y_arr) >= 10:
-        nonconf = np.abs(y_arr - p_cal_arr) * 0.35 + np.abs(p_lgb_arr - p_cal_arr) * 0.65
-        conformal_q = round(float(np.clip(np.quantile(nonconf, 0.80), 0.04, 0.35)), 4)
+        n_oos = len(y_arr)
+        n_bins = max(3, min(6, n_oos // 15))
+        order = np.argsort(p_cal_arr)
+        bin_errs = np.zeros(n_oos, dtype=np.float64)
+        for chunk in np.array_split(order, n_bins):
+            if len(chunk) == 0:
+                continue
+            p_m = float(np.mean(p_cal_arr[chunk]))
+            y_m = float(np.mean(y_arr[chunk]))
+            se = float(np.sqrt(max(0.01, p_m * (1.0 - p_m)) / max(1, len(chunk))))
+            ep = np.abs(p_lgb_arr[chunk] - p_cal_arr[chunk])
+            bin_errs[chunk] = np.sqrt((y_m - p_m) ** 2 + se**2 + (0.50 * ep) ** 2)
+        conformal_q = round(float(np.clip(np.quantile(bin_errs, 0.80), 0.06, 0.28)), 4)
 
     full_mask = np.isfinite(X)
     full_cnt = full_mask.sum(axis=0)
@@ -349,20 +379,7 @@ def train_lgbm_purged_meta_model(
         full_cnt > 0, np.where(full_mask, X, 0.0).sum(axis=0) / np.maximum(full_cnt, 1), 0.0
     )
     X_full = np.where(full_mask, X, full_means)
-    final_clf = lgb.LGBMClassifier(
-        n_estimators=55,
-        max_depth=3,
-        num_leaves=7,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        min_child_samples=max(4, n // 12),
-        reg_lambda=2.0,
-        random_state=42,
-        n_jobs=runtime_profile.lgbm_n_jobs,
-        device_type=runtime_profile.lgbm_device_type,
-        verbosity=-1,
-    )
+    final_clf = _build_meta_lgbm_classifier(n, runtime_profile)
     final_clf.fit(X_full, y)
 
     return LGBMPurgedMetaArtifact(
@@ -377,6 +394,7 @@ def train_lgbm_purged_meta_model(
         oos_brier_baseline=round(brier_base, 4),
         beats_baseline=(brier_lgbm <= brier_base),
         conformal_q=conformal_q,
+        outcomes_already_net_of_cost=bool(outcomes_already_net_of_cost),
         trained_at=ref_now,
         provenance=provenance,
         _model=final_clf,
@@ -396,6 +414,7 @@ def score_sleeve_with_lgbm(
     segment: str = "FNO_OPTIONS",
     slippage_bps: float = 8.0,
     min_calibrated_prob: float = 0.48,
+    outcomes_already_net_of_cost: Optional[bool] = None,
 ) -> LGBMScoreResult:
     """Score candidate with calibrated LightGBM probability and strict 0-lot Fyers Prime cost gate."""
     if (
@@ -425,7 +444,9 @@ def score_sleeve_with_lgbm(
         vec = np.where(np.isfinite(vec), vec, artifact._means)
     raw_p = float(artifact._model.predict_proba(vec.reshape(1, -1))[0, 1])
     if artifact._calibrator is not None:
-        cal_p = float(artifact._calibrator.predict([raw_p])[0])
+        iso_p = float(artifact._calibrator.predict([raw_p])[0])
+        # Anchor isotonic step-curve smoothly toward regularized tree output to prevent boundary collapse
+        cal_p = float(0.60 * iso_p + 0.40 * raw_p)
     else:
         cal_p = raw_p
     cal_p = float(np.clip(cal_p, 0.01, 0.99))
@@ -454,7 +475,16 @@ def score_sleeve_with_lgbm(
 
     win_r = max(0.01, float(artifact.avg_win_r))
     loss_r = max(0.05, abs(float(artifact.avg_loss_r)))
-    expected_net_r = (cal_p * win_r) - ((1.0 - cal_p) * loss_r) - cost_r
+    already_net = (
+        bool(getattr(artifact, "outcomes_already_net_of_cost", False))
+        if outcomes_already_net_of_cost is None
+        else bool(outcomes_already_net_of_cost)
+    )
+    eff_cost_drag = 0.0 if already_net else cost_r
+    expected_net_r = (cal_p * win_r) - ((1.0 - cal_p) * loss_r) - eff_cost_drag
+    # Fail closed even on net-trained artifacts if live execution friction dwarfs risk budget
+    if already_net and cost_r >= 0.35:
+        expected_net_r = min(expected_net_r, -0.01)
 
     band = compute_conformal_prediction_band(
         cal_p,
@@ -462,7 +492,7 @@ def score_sleeve_with_lgbm(
         features=features,
         regime=str(features.get("regime") or "GLOBAL"),
         avg_win_r=win_r,
-        avg_loss_r=loss_r + cost_r,
+        avg_loss_r=loss_r + eff_cost_drag,
         epistemic_spread=abs(raw_p - cal_p),
         enable_abstain=True,
     )

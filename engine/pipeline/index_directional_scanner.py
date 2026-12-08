@@ -370,7 +370,7 @@ def scan_index_directional_setups(
                 from market.ohlcv_utils import is_intraday_ohlcv_fresh
 
                 if not is_intraday_ohlcv_fresh(
-                    df_5m, interval="5minute", exchange=exch, max_age_sec=720.0
+                    df_5m, interval="5minute", exchange=exch, max_age_sec=720.0, ref_dt=ref_dt
                 ):
                     df_5m = None
             if df_5m is None:

@@ -6041,14 +6041,21 @@ class AutoAlertEngine:
                 from engine.thematic_peer_sympathy import thematic_sympathy_engine
 
                 thematic_sympathy_engine.record_leader_alert(to_dispatch)
-
             except Exception as e_symp:
                 logger.debug(f"[AutoAlertEngine] Sympathy leader registration error: {e_symp}")
 
             self._dispatch(to_dispatch)
             try:
-                from engine.paper_shadow_executor import maybe_execute_shadow_paper_entry
+                from engine.paper_shadow_executor import (
+                    collect_spread_leg_symbols,
+                    maybe_execute_shadow_paper_entry,
+                )
 
+                spread_legs = collect_spread_leg_symbols(to_dispatch)
+                if spread_legs:
+                    self._auto_subscribe_stream(
+                        list(dict.fromkeys([to_dispatch.symbol] + spread_legs))
+                    )
                 maybe_execute_shadow_paper_entry(to_dispatch)
             except Exception as exc_pse:
                 logger.debug(f"[AutoAlertEngine] Shadow paper entry skipped: {exc_pse}")
@@ -7177,42 +7184,35 @@ class AutoAlertEngine:
                         logger.error(
                             f"[AutoAlertEngine] Failed to stage alert in outbox: {e_stage}"
                         )
-
                         alert.publication_status = "FAILED_STAGING"
-
                         if hasattr(alert, "record_audit"):
                             alert.record_audit(
                                 "OUTBOX_STAGING_FAILED",
                                 f"Outbox staging failed: {e_stage}",
                                 actor="AUTO_ALERT_ENGINE",
                             )
-
                         if alert in self._alerts:
                             self._alerts.remove(alert)
-
                         to_dispatch = None
-
                         return False
 
                 try:
                     self._save(sync=True)
-
                 except TypeError:
                     self._save()
-
                 to_dispatch = alert
 
         # Multi-channel notification outside lock
 
         if to_dispatch:
-            # Auto-subscribe active alert symbol and option contract to real-time tick & 50-depth stream
+            # Auto-subscribe active alert symbol, option contract, and all spread legs
+            from engine.paper_shadow_executor import collect_spread_leg_symbols
 
             to_sub = [to_dispatch.symbol]
-
             if getattr(to_dispatch, "contract_symbol", None):
                 to_sub.append(to_dispatch.contract_symbol)
-
-            self._auto_subscribe_stream(to_sub)
+            to_sub.extend(collect_spread_leg_symbols(to_dispatch))
+            self._auto_subscribe_stream(list(dict.fromkeys(to_sub)))
 
             try:
                 from engine.thematic_peer_sympathy import thematic_sympathy_engine
@@ -16559,6 +16559,7 @@ class AutoAlertEngine:
         self,
         quotes_map: Optional[dict[str, Any]] = None,
         ohlcv_map: Optional[dict[str, Any]] = None,
+        chains_map: Optional[dict[str, Any]] = None,
     ) -> list[AutoAlert]:
         """
 
@@ -16590,17 +16591,16 @@ class AutoAlertEngine:
         )
 
         def _evaluate_sym(sym: str) -> list[AutoAlert]:
-
             try:
-                exch = self.resolve_symbol_exchange(sym)
-                ltp = 0.0
+                from engine.detection_context import resolve_detector_daily_and_chain
 
+                exch = self.resolve_symbol_exchange(sym)
+                clean_ib = self._clean_sym(sym)
+                ltp = 0.0
                 if quotes_map:
                     q = quotes_map.get(f"{exch}:{sym}") or quotes_map.get(sym)
-
                     if q and hasattr(q, "last_price") and q.last_price > 0:
                         ltp = float(q.last_price)
-
                 df = self._get_cycle_ohlcv(
                     sym,
                     exch,
@@ -16610,24 +16610,26 @@ class AutoAlertEngine:
                     min_bars=6,
                     is_test_env=is_test_env,
                 )
-
                 if df is None or len(df) < 6:
                     return []
-
                 if ltp <= 0:
                     ltp = float(df["close"].iloc[-1])
-
-                return detect_initial_balance_setups(
-                    symbol=sym,
-                    spot=ltp,
-                    df_5m=df,
+                is_idx = clean_ib in base_indices
+                df_daily_ib, chain_ib = resolve_detector_daily_and_chain(
+                    sym,
+                    clean_ib,
+                    exch,
+                    is_idx=is_idx,
+                    ohlcv_map=ohlcv_map,
+                    chains_map=chains_map,
                 )
-
+                return detect_initial_balance_setups(
+                    symbol=sym, spot=ltp, df_5m=df, chain=chain_ib, df_daily=df_daily_ib
+                )
             except Exception as e:
                 logger.warning(
                     f"[AutoAlertEngine] scan_initial_balance_setups error for {sym}: {e}"
                 )
-
                 return []
 
         ib_batches = self._map_nonblocking(
@@ -16933,46 +16935,43 @@ class AutoAlertEngine:
                 if (df_15m is None or len(df_15m) < 10) and ohlcv_map is not None:
                     return []
 
+                from engine.detection_context import resolve_detector_daily_and_chain
+
+                df_5m = self._pick_df(ohlcv_map, f"{sym}:5m", f"{clean}:5m")
+                if (df_5m is None or len(df_5m) < 12) and ohlcv_map is None and is_idx:
+                    try:
+                        df_5m = self._get_shared_intraday_df(
+                            clean, exch, interval="5m", days=3, min_bars=12, is_test_env=False
+                        )
+                    except Exception:
+                        df_5m = None
+                df_daily, chain = resolve_detector_daily_and_chain(
+                    sym, clean, exch, is_idx=is_idx, ohlcv_map=ohlcv_map, chains_map=chains_map
+                )
                 fallback_close = (
                     float(df_15m["close"].iloc[-1])
                     if df_15m is not None and len(df_15m) > 0
                     else 0.0
                 )
-
                 ltp = self.resolve_quote_ltp(
                     sym, quotes_map=quotes_map, fallback_close=fallback_close
                 )
-
                 if ltp <= 0:
-                    logger.debug(
-                        f"[AutoAlertEngine] Defined risk neutral skipped for {sym}: unresolvable LTP."
-                    )
                     return []
-
                 prev_close = None
-
                 if quotes_map:
                     q = quotes_map.get(f"{exch}:{sym}") or quotes_map.get(sym)
                     if q:
                         prev_close = getattr(q, "prev_close", None)
-
-                chain = (chains_map or {}).get(sym) or (chains_map or {}).get(clean)
-
-                if not chain and chains_map is None:
-                    try:
-                        from market.oc_manager import get_oc_manager
-
-                        chain = get_oc_manager().get_cached_chain(sym)
-                    except Exception:
-                        chain = None
-
                 ctx = build_detection_context(
                     symbol=f"{exch}:{sym}",
                     exchange=exch,
                     segment="FNO_INDEX" if is_idx else "FNO_STOCK",
                     ltp=ltp,
                     prev_close=prev_close,
+                    candles_5m=df_5m,
                     candles_15m=df_15m,
+                    candles_daily=df_daily,
                     option_chain=chain,
                     vix=live_vix,
                 )
@@ -19462,7 +19461,7 @@ class AutoAlertEngine:
         from market.rule_schedule import intraday_entry_cutoff
 
         _aft_cutoff = intraday_entry_cutoff(now_ist.date(), is_derivative=True)
-        if not is_test_env and (curr_t < dtime(13, 0) or curr_t > _aft_cutoff):
+        if not is_test_env and (curr_t < dtime(12, 35) or curr_t > _aft_cutoff):
             return []
 
         from market.history import get_ohlcv
@@ -21717,7 +21716,7 @@ class AutoAlertEngine:
                 (
                     "initial_balance",
                     lambda: self.scan_initial_balance_setups(
-                        quotes_map=quotes_map, ohlcv_map=ohlcv_map
+                        quotes_map=quotes_map, ohlcv_map=ohlcv_map, chains_map=chains_map
                     ),
                 )
             )
@@ -21804,11 +21803,14 @@ class AutoAlertEngine:
                 )
             )
 
-        # Defined-risk neutral (range-bound Iron Condor) runs every 180s to prevent 30s-cycle clutter
+        # Defined-risk neutral runs every 60s during 10:15-10:40 0DTE window, 150-240s otherwise
         now_dt_sched = datetime.now(IST)
         curr_t_sched = now_dt_sched.time()
+        is_trinity_0dte_am = dtime(10, 15) <= curr_t_sched <= dtime(10, 40)
         is_midday_compression = dtime(11, 45) <= curr_t_sched <= dtime(13, 15)
-        neutral_cadence = 150.0 if is_midday_compression else 240.0
+        neutral_cadence = (
+            60.0 if is_trinity_0dte_am else (150.0 if is_midday_compression else 240.0)
+        )
 
         if self._should_run_detector("defined_risk_neutral", neutral_cadence):
             tasks.append(
@@ -21976,9 +21978,11 @@ class AutoAlertEngine:
             if curr_t < dtime(9, 30) or curr_t >= dtime(11, 30):
                 tasks = [t for t in tasks if t[0] != "orb"]
 
-            # 3. Afternoon Thrusts & 0-DTE Gamma Unpin: only valid post-12:45 IST
+            # 3. Afternoon Thrusts (`S1_0DTE_BO_EMA` opens at 12:35) & 0-DTE Gamma Unpin (post-12:45)
+            if curr_t < dtime(12, 35):
+                tasks = [t for t in tasks if t[0] != "afternoon_thrusts"]
             if curr_t < dtime(12, 45):
-                tasks = [t for t in tasks if t[0] not in ("afternoon_thrusts", "0dte_gamma_unpin")]
+                tasks = [t for t in tasks if t[0] != "0dte_gamma_unpin"]
 
             # 4. Midday Compression / Theta Chop Window (11:30 - 13:15 IST):
             # Suppress aggressive naked opening breakout detectors (68% false-breakout trap rate).

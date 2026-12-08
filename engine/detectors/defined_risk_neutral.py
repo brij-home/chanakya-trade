@@ -21,6 +21,8 @@ import logging
 from datetime import datetime
 from typing import Any, Optional
 
+import pandas as pd
+
 
 from config.constants import IST
 from engine.alert_identity import generate_alert_id, canonical_alert_symbol
@@ -32,8 +34,291 @@ from analysis.dmi_filter import compute_adx
 logger = logging.getLogger(__name__)
 
 
+def _extract_contract_attr(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _compute_trinity_0dte_neutral_context(
+    *,
+    ctx: Any,
+    symbol: str,
+    ltp: float,
+    vix: float,
+    chain_contracts: list[Any],
+    dte_val: int,
+    now_dt: datetime,
+    ignore_time_gate: bool,
+) -> Optional[AutoAlert]:
+    """
+    Evaluate verified 0DTE morning theta trinity (`S3_0DTE_GEX_FLY` & `S4_0DTE_CONDOR_COMB`):
+      - Active strictly on `DTE == 0` between `10:15` and `10:35 IST` (after 60m Initial Balance).
+      - Priority 1 (`S3_0DTE_GEX_FLY`, all 5 indices): `Net GEX > 0`, `IB inside [PDL, PDH]`,
+        `IB width <= 0.85%`, `VRP > 0` -> ATM Iron Butterfly (`0.12d` wings, SL 30% / TP 38%).
+      - Priority 2 (`S4_0DTE_CONDOR_COMB`, NSE indices only): `S3` inactive & `VRP > 0`
+        -> Iron Condor (`0.20d` short / `0.06d` wing, SL 45% / TP 60%).
+    """
+    if not getattr(ctx, "is_index", False) or dte_val != 0:
+        return None
+    curr_t = now_dt.time()
+    if not ignore_time_gate and not (
+        datetime.strptime("10:15", "%H:%M").time()
+        <= curr_t
+        <= datetime.strptime("10:35", "%H:%M").time()
+    ):
+        return None
+
+    candles_5m = getattr(ctx, "candles_5m", None)
+    candles_daily = getattr(ctx, "candles_daily", None)
+    if candles_5m is None or len(candles_5m) < 12:
+        return None
+
+    from market.ohlcv_utils import ensure_tz_naive_index, isolate_session_bars
+    from engine.daily_levels import calculate_initial_balance, get_daily_levels
+    from alpha.vrp import compute_realized_vol_20d
+
+    df_today = isolate_session_bars(
+        candles_5m, ref_dt=now_dt, tz_convert="Asia/Kolkata", fallback_to_input=False
+    )
+    if df_today is None or len(df_today) < 12:
+        return None
+
+    ib = calculate_initial_balance(
+        df_5m=df_today,
+        session_date=str(now_dt.date()),
+        current_spot=ltp,
+    )
+    if ib.extension_status == "UNAVAILABLE" or ib.ib_range_pts <= 0:
+        return None
+
+    # Resolve prior day [PDL, PDH] & RV20 strictly causally (prior sessions only)
+    pdh, pdl = 0.0, 0.0
+    rv20: Optional[float] = None
+    if candles_daily is not None and len(candles_daily) >= 2:
+        try:
+            daily_clean = ensure_tz_naive_index(candles_daily, tz_convert="Asia/Kolkata")
+            prior_mask = pd.to_datetime(daily_clean.index).date < now_dt.date()
+            df_prior = daily_clean.loc[prior_mask]
+            if len(df_prior) >= 1:
+                col_h = "high" if "high" in df_prior.columns else "High"
+                col_l = "low" if "low" in df_prior.columns else "Low"
+                pdh = float(df_prior[col_h].iloc[-1] or 0.0)
+                pdl = float(df_prior[col_l].iloc[-1] or 0.0)
+            if len(df_prior) >= 21:
+                rv20 = compute_realized_vol_20d(df_prior)
+        except Exception as exc_daily:
+            logger.debug(
+                "[DefinedRiskNeutral] Daily prior resolution skipped for %s: %s", symbol, exc_daily
+            )
+
+    if pdh <= 0 or pdl <= 0:
+        dl = get_daily_levels(symbol, session_date=str(now_dt.date()))
+        if dl is not None:
+            pdh = float(getattr(dl, "pdh", 0.0) or 0.0)
+            pdl = float(getattr(dl, "pdl", 0.0) or 0.0)
+
+    # Compute Net GEX & median ATM IV from option chain cleanly
+    ivs: list[float] = []
+    net_gex = 0.0
+    has_gex = False
+    for c in chain_contracts:
+        iv_c = _extract_contract_attr(c, "iv")
+        if iv_c is not None and float(iv_c) > 0:
+            ivs.append(float(iv_c))
+        gam = _extract_contract_attr(c, "gamma")
+        oi = _extract_contract_attr(c, "oi")
+        ot = str(_extract_contract_attr(c, "option_type", "") or "").upper()
+        if (
+            gam is not None
+            and oi is not None
+            and float(gam) > 0
+            and float(oi) > 0
+            and ot in ("CE", "PE")
+        ):
+            has_gex = True
+            signed = 1.0 if ot == "CE" else -1.0
+            net_gex += signed * 0.5 * float(gam) * (ltp**2) * float(oi) / 1e7
+
+    if not has_gex:
+        try:
+            from analysis.gex import get_gex_analysis
+
+            gex_res = get_gex_analysis(symbol)
+            if isinstance(gex_res, dict) and gex_res.get("status") == "ok":
+                has_gex = True
+                net_gex = float(gex_res.get("net_gex", gex_res.get("total_net_gex", 0.0)) or 0.0)
+        except Exception as exc_gex:
+            logger.debug(
+                "[DefinedRiskNeutral] GEX fallback lookup skipped for %s: %s", symbol, exc_gex
+            )
+
+    eff_atm_iv = float(sorted(ivs)[len(ivs) // 2]) if ivs else float(vix)
+    vrp_pos = bool(rv20 is not None and eff_atm_iv > float(rv20))
+    if rv20 is None:
+        # Fail closed cleanly unless explicit VRP override supplied on context
+        vrp_override = (getattr(ctx, "extra_metrics", None) or {}).get("vrp")
+        vrp_pos = bool(vrp_override is not None and float(vrp_override) > 0.0)
+    if not vrp_pos:
+        logger.debug(
+            "[DefinedRiskNeutral] 0DTE Trinity skipped %s: VRP <= 0 (iv=%.2f, rv20=%s)",
+            symbol,
+            eff_atm_iv,
+            rv20,
+        )
+        return None
+
+    ib_inside_pd = bool(pdh > 0 and pdl > 0 and ib.ib_high <= pdh and ib.ib_low >= pdl)
+    is_s3_fly = bool(has_gex and net_gex >= 0.0 and ib_inside_pd and ib.ib_range_pct <= 0.85)
+    is_nse_index = symbol in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
+    if not is_s3_fly and not is_nse_index:
+        # Blind OOS showed far-OTM SENSEX Iron Condor (S4) lacks net edge vs BFO spreads; allow S3 GEX Fly only on SENSEX.
+        return None
+
+    lot_size = get_fno_lot_size(symbol)
+    iv_dec = max(0.10, min(0.45, eff_atm_iv / 100.0))
+    sleeve_name = "S3_0DTE_GEX_FLY" if is_s3_fly else "S4_0DTE_CONDOR_COMB"
+    strat_choice = "IRON_FLY" if is_s3_fly else "IRON_CONDOR"
+    num_lots = 2 if is_s3_fly else 3
+    spread = build_defined_risk_spread(
+        underlying=symbol,
+        spot_price=ltp,
+        strategy=strat_choice,
+        iv=iv_dec,
+        dte=0,
+        lot_size=lot_size,
+        num_lots=num_lots,
+        short_delta=None if is_s3_fly else 0.20,
+        wing_delta=0.12 if is_s3_fly else 0.06,
+        chain_contracts=chain_contracts if chain_contracts else None,
+    )
+    if not spread.legs or spread.max_profit <= 0 or spread.max_loss <= 0:
+        return None
+
+    eff_qty = max(1, lot_size * num_lots)
+    net_credit_tot = abs(float(spread.net_debit_or_credit))
+    net_credit_pts = net_credit_tot / eff_qty
+    tp_frac = 0.38 if is_s3_fly else 0.60
+    sl_frac = 0.30 if is_s3_fly else 0.45
+    lower_be = spread.breakeven_points[0] if spread.breakeven_points else (ltp - net_credit_pts)
+    upper_be = (
+        spread.breakeven_points[1] if len(spread.breakeven_points) > 1 else (ltp + net_credit_pts)
+    )
+
+    put_legs = [l for l in spread.legs if l.option_type == "PE"]
+    call_legs = [l for l in spread.legs if l.option_type == "CE"]
+    short_put = next((l for l in put_legs if l.side == "SELL"), None)
+    long_put = next((l for l in put_legs if l.side == "BUY"), None)
+    short_call = next((l for l in call_legs if l.side == "SELL"), None)
+    long_call = next((l for l in call_legs if l.side == "BUY"), None)
+    if not (short_put and long_put and short_call and long_call):
+        return None
+
+    spread_dict = spread.to_dict()
+    spread_dict["spread_name"] = (
+        "0DTE Positive-GEX Iron Fly" if is_s3_fly else "0DTE Post-IB Iron Condor"
+    )
+    spread_dict["short_put_strike"] = short_put.strike
+    spread_dict["long_put_strike"] = long_put.strike
+    spread_dict["short_call_strike"] = short_call.strike
+    spread_dict["long_call_strike"] = long_call.strike
+    spread_dict["tp_credit_frac"] = tp_frac
+    spread_dict["sl_credit_frac"] = sl_frac
+    spread_dict["golden_goose_sleeve"] = sleeve_name
+
+    now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
+    vrp_pts = round(eff_atm_iv - float(rv20), 2) if rv20 is not None else None
+    tag_icon = "🦋" if is_s3_fly else "🛡"
+    headline = (
+        f"{tag_icon} {sleeve_name}: {symbol} @ ₹{ltp:,.1f} | "
+        f"{'ATM Fly' if is_s3_fly else 'Condor'} [₹{short_put.strike:,.0f}–₹{short_call.strike:,.0f}] "
+        f"(Credit ₹{net_credit_tot:,.0f})"
+    )
+    summary = (
+        f"Verified 0DTE Trinity {sleeve_name} ({num_lots}L): IB {ib.ib_range_pct:.2f}% "
+        f"{'inside PD & Positive GEX' if is_s3_fly else 'NSE Post-IB Range'}, VRP {vrp_pts or '+'} pts. "
+        f"Collects ₹{net_credit_tot:,.0f} ({net_credit_pts:.1f} pts/unit); TP {int(tp_frac * 100)}% / SL {int(sl_frac * 100)}% credit."
+    )
+
+    alert = AutoAlert(
+        alert_id=generate_alert_id(
+            symbol, "DEFINED_RISK_NEUTRAL", variant="fly" if is_s3_fly else "condor"
+        ),
+        alert_type="DEFINED_RISK_NEUTRAL",
+        stage="ACTIONABLE",
+        symbol=symbol,
+        exchange=ctx.exchange,
+        segment="FNO_INDEX",
+        direction="NEUTRAL",
+        derivative_type="SPREAD",
+        preferred_vehicle="DEFINED_RISK_SPREAD",
+        time_horizon="INTRADAY",
+        headline=headline,
+        summary=summary,
+        ltp=ltp,
+        underlying_spot=ltp,
+        trigger_level=ltp,
+        target_level=round(upper_be, 2),
+        stop_loss=round(lower_be, 2),
+        lot_size=eff_qty,
+        metrics={
+            "strategy": strat_choice,
+            "golden_goose_sleeve": sleeve_name,
+            "calibration_tier": "GOLDEN_GOOSE_VERIFIED",
+            "conviction_tier": "APEX_CONFLUENCE",
+            "dte": 0,
+            "vix": round(vix, 2),
+            "iv_atm": round(eff_atm_iv, 2),
+            "rv20": round(float(rv20), 2) if rv20 is not None else None,
+            "vrp": vrp_pts,
+            "net_gex_positive": bool(net_gex >= 0.0) if has_gex else None,
+            "ib_range_pct": round(ib.ib_range_pct, 3),
+            "ib_inside_pd": ib_inside_pd,
+            "lot_size": eff_qty,
+            "short_put_strike": short_put.strike,
+            "long_put_strike": long_put.strike,
+            "short_call_strike": short_call.strike,
+            "long_call_strike": long_call.strike,
+            "net_credit": round(net_credit_tot, 2),
+            "max_profit": round(spread.max_profit, 2),
+            "max_loss": round(spread.max_loss, 2),
+            "risk_reward_ratio": round(spread.risk_reward_ratio, 2),
+            "tp_credit_frac": tp_frac,
+            "sl_credit_frac": sl_frac,
+            "breakeven_lower": round(lower_be, 2),
+            "breakeven_upper": round(upper_be, 2),
+            "hedged_spread": spread_dict,
+        },
+        actionable_plan={
+            "action": f"EXECUTE_{strat_choice}",
+            "preferred_vehicle": "DEFINED_RISK_SPREAD",
+            "golden_goose_sleeve": sleeve_name,
+            "hedged_spread": spread_dict,
+            "structure": (
+                f"BUY {long_put.strike:.0f} PE | SELL {short_put.strike:.0f} PE | "
+                f"SELL {short_call.strike:.0f} CE | BUY {long_call.strike:.0f} CE"
+            ),
+            "entry_price": round(net_credit_pts, 2),
+            "stop_loss": round(net_credit_pts * (1.0 + sl_frac), 2),
+            "target_1": round(net_credit_pts * (1.0 - tp_frac), 2),
+            "tp_credit_frac": tp_frac,
+            "sl_credit_frac": sl_frac,
+            "breakevens": f"₹{lower_be:,.1f} – ₹{upper_be:,.1f}",
+            "no_chase_boundary": round(upper_be, 2),
+        },
+        no_chase_boundary=round(upper_be, 2),
+        confidence=86 if is_s3_fly else 84,
+        created_at=now_iso,
+    )
+    alert.hedged_spread = spread_dict
+    return alert
+
+
 def detect_defined_risk_neutral(
     ctx: Any,  # DetectionContext duck-typed to avoid circular imports
+    *,
+    ref_time: Optional[datetime] = None,
+    ignore_time_gate: bool = False,
 ) -> Optional[AutoAlert]:
     """
     Evaluates DetectionContext for range-bound / neutral option income opportunities.
@@ -55,6 +340,63 @@ def detect_defined_risk_neutral(
     vix = float(ctx.vix)
     if vix > 22.0:
         return None
+
+    now_dt = ref_time or getattr(ctx, "timestamp", None) or datetime.now(IST)
+    if hasattr(now_dt, "tzinfo") and now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=IST)
+
+    raw_chain = ctx.option_chain
+    chain_contracts_fast = (
+        raw_chain.contracts
+        if hasattr(raw_chain, "contracts")
+        else (raw_chain if isinstance(raw_chain, list) else [])
+    )
+    dte_0dte = None
+    try:
+        if chain_contracts_fast:
+            exp0 = getattr(chain_contracts_fast[0], "expiry", None) or (
+                chain_contracts_fast[0].get("expiry")
+                if isinstance(chain_contracts_fast[0], dict)
+                else None
+            )
+            if exp0:
+                from engine.alert_expiry import _parse_expiry_date
+
+                ed0 = _parse_expiry_date(exp0)
+                if ed0:
+                    dte_0dte = max(0, (ed0 - now_dt.date()).days)
+        if (
+            dte_0dte is None
+            and getattr(ctx, "is_index", False)
+            and getattr(ctx, "candles_5m", None) is not None
+        ):
+            from market.calendar import get_nearest_weekly_expiry
+
+            n_exp0 = get_nearest_weekly_expiry(
+                symbol, ref_date=now_dt.date(), ref_time=now_dt.time()
+            )
+            if n_exp0:
+                dte_0dte = max(0, (n_exp0 - now_dt.date()).days)
+    except Exception:
+        dte_0dte = None
+
+    if (
+        dte_0dte == 0
+        and getattr(ctx, "is_index", False)
+        and getattr(ctx, "candles_5m", None) is not None
+    ):
+        trinity_alert = _compute_trinity_0dte_neutral_context(
+            ctx=ctx,
+            symbol=symbol,
+            ltp=ltp,
+            vix=vix,
+            chain_contracts=chain_contracts_fast,
+            dte_val=0,
+            now_dt=now_dt,
+            ignore_time_gate=ignore_time_gate,
+        )
+        if trinity_alert is not None:
+            return trinity_alert
 
     # Check non-trending regime indicators:
     # 1. ADX on intraday or daily candles

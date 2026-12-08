@@ -55,6 +55,245 @@ def _calculate_5m_atr(df: Any, period: int = 14) -> float:
     return float(val) if val is not None else 0.0
 
 
+def _try_s1_0dte_afternoon_breakout(
+    *,
+    clean_sym: str,
+    df_today: pd.DataFrame,
+    ltp: float,
+    vwap: Optional[float],
+    now_dt: datetime,
+    ignore_time_gate: bool,
+    stock_lot_size: int,
+) -> Optional[AutoAlert]:
+    """
+    Verified Blind-OOS Sleeve S1 (`S1_0DTE_BO_EMA`):
+      - 0DTE index expiry strictly between `12:35` and `13:55 IST`.
+      - Spot breaks out of the `09:15–12:30 IST` morning session range with VWAP alignment
+        and rising/falling 5m EMA20 (`ema20[-1]` vs `ema20[-4]`).
+      - Builds `BULL_CALL_SPREAD` / `BEAR_PUT_SPREAD` (`0.60d` Long / `0.25d` Short, 2 lots),
+        anchored to `5m EMA20` spot trail exit (`SPOT_TRAIL`), `-40%` spread SL, `+120%` TP.
+    """
+    curr_t = now_dt.time()
+    if not ignore_time_gate and not (dtime(12, 35) <= curr_t <= dtime(13, 55)):
+        return None
+    if df_today is None or len(df_today) < 6:
+        return None
+
+    col_h = "high" if "high" in df_today.columns else "High"
+    col_l = "low" if "low" in df_today.columns else "Low"
+    col_c = "close" if "close" in df_today.columns else "Close"
+    col_v = (
+        "volume"
+        if "volume" in df_today.columns
+        else ("Volume" if "Volume" in df_today.columns else None)
+    )
+
+    if not hasattr(df_today.index, "time"):
+        return None
+    times = df_today.index.time
+    df_am = df_today[times <= dtime(12, 30)]
+    if len(df_am) < 3:
+        return None
+
+    noon_hi = float(df_am[col_h].max())
+    noon_lo = float(df_am[col_l].min())
+    closes = df_today[col_c].astype(float).to_numpy()
+    ema20_arr = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
+    ema_cur = float(ema20_arr[-1])
+    ema_ref = float(ema20_arr[-4] if len(ema20_arr) >= 4 else ema20_arr[0])
+
+    eff_vwap = float(vwap) if (vwap is not None and float(vwap) > 0) else 0.0
+    if eff_vwap <= 0 and col_v and df_today[col_v].sum() > 0:
+        vols = df_today[col_v].astype(float).to_numpy()
+        eff_vwap = float(np.sum(closes * vols) / max(1.0, float(np.sum(vols))))
+    if eff_vwap <= 0:
+        eff_vwap = float(np.mean(closes))
+
+    prev_close = float(closes[-2]) if len(closes) >= 2 else ltp
+    is_bull = bool(
+        ltp > noon_hi and prev_close <= noon_hi * 1.0015 and ltp > eff_vwap and ema_cur > ema_ref
+    )
+    is_bear = bool(
+        ltp < noon_lo and prev_close >= noon_lo * 0.9985 and ltp < eff_vwap and ema_cur < ema_ref
+    )
+    if not is_bull and not is_bear:
+        return None
+
+    direction = "BULLISH" if is_bull else "BEARISH"
+    opt_type = "CE" if is_bull else "PE"
+    sl_spot = round(ema_cur, 2)
+    risk_spot = max(ltp * 0.0015, abs(ltp - sl_spot))
+    t1_spot = round(ltp + (2.0 * risk_spot if is_bull else -2.0 * risk_spot), 2)
+    t2_spot = round(ltp + (4.0 * risk_spot if is_bull else -4.0 * risk_spot), 2)
+    t3_spot = round(ltp + (6.0 * risk_spot if is_bull else -6.0 * risk_spot), 2)
+    no_chase_spot = round(ltp + (0.35 * risk_spot if is_bull else -0.35 * risk_spot), 2)
+
+    from engine.position_sizer import get_lot_size
+    from engine.option_resolver import resolve_option_contract
+    from engine.defined_risk_spreads import build_defined_risk_spread
+
+    lot_sz = max(1, int(stock_lot_size or get_lot_size(clean_sym) or 1))
+    resolved_opt = resolve_option_contract(
+        symbol=clean_sym,
+        spot=ltp,
+        direction=direction,
+        underlying_sl=sl_spot,
+        underlying_target=t1_spot,
+        prefer_options=True,
+        strike_tier="ATM",
+    )
+    has_opt = (
+        resolved_opt is not None and float(getattr(resolved_opt, "entry_premium", 0.0) or 0.0) > 0
+    )
+    resolved_exp = getattr(resolved_opt, "expiry", None) if has_opt else str(now_dt.date())
+    iv_dec = 0.16
+    if has_opt and getattr(resolved_opt, "vix_value", None):
+        iv_dec = max(0.10, min(0.45, float(resolved_opt.vix_value) / 100.0))
+
+    strat_name = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
+    spread = build_defined_risk_spread(
+        underlying=clean_sym,
+        spot_price=ltp,
+        strategy=strat_name,
+        iv=iv_dec,
+        dte=0,
+        lot_size=lot_sz,
+        num_lots=2,
+        expiry_date=resolved_exp,
+        long_delta=0.60,
+        short_delta=0.25,
+    )
+    if not spread.legs:
+        return None
+    spread_dict = spread.to_dict()
+    eff_qty = max(1, lot_sz * 2)
+    debit_per_unit = max(1.0, abs(float(spread.net_debit_or_credit)) / eff_qty)
+    sl_prem = round(debit_per_unit * 0.60, 2)  # -40% spread SL
+    t1_prem = round(
+        min(
+            debit_per_unit * 2.20,
+            max(debit_per_unit * 1.4, (spread.max_profit / eff_qty) * 0.85 + debit_per_unit),
+        ),
+        2,
+    )
+    opt_ltp = float(resolved_opt.entry_premium) if has_opt else debit_per_unit
+    opt_sym = getattr(resolved_opt, "contract_symbol", None) or (
+        spread.legs[0].symbol if spread.legs else clean_sym
+    )
+    opt_strike = float(getattr(resolved_opt, "strike", 0.0) or spread.legs[0].strike)
+
+    spread_dict["sl_debit_frac"] = 0.40
+    spread_dict["tp_debit_mult"] = 1.20
+    spread_dict["spot_trail_ema20"] = sl_spot
+    spread_dict["golden_goose_sleeve"] = "S1_0DTE_BO_EMA"
+
+    phase_slot = get_session_phase_slot(now_dt)
+    is_test = (os.environ.get("CHANAKYA_TESTING") == "1") or ("PYTEST_CURRENT_TEST" in os.environ)
+    env_str = "TEST" if is_test else "LIVE"
+    headline = f"⚡ [S1 0DTE BREAKOUT] {clean_sym} PM Range Break Debit Vertical (LTP ₹{ltp:,.1f})"
+    summary = (
+        f"Verified Blind-OOS S1_0DTE_BO_EMA ({strat_name}, 2L): Spot broke 09:15–12:30 range "
+        f"({'above ₹' + f'{noon_hi:,.1f}' if is_bull else 'below ₹' + f'{noon_lo:,.1f}'}) aligned with VWAP (₹{eff_vwap:,.1f}) & rising 5m EMA20. "
+        f"Debit ~₹{debit_per_unit:.1f}/unit | Exit if 5m Spot closes across EMA20 (₹{sl_spot:,.1f}) or -40% SL / +120% TP."
+    )
+    act_plan: dict[str, Any] = {
+        "action": f"BUY {opt_type}",
+        "contract": opt_sym,
+        "instrument": opt_sym,
+        "instrument_type": "OPTION",
+        "preferred_vehicle": "SPREAD_ONLY",
+        "strategy_type": strat_name,
+        "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+        "hedged_spread": spread_dict,
+        "recommended_entry": f"₹{debit_per_unit:,.2f}",
+        "stop_loss": f"₹{sl_prem:,.2f}",
+        "target": f"₹{t1_prem:,.2f}",
+        "target_1": f"₹{t1_prem:,.2f}",
+        "target_2": f"₹{round(debit_per_unit * 2.20, 2):,.2f}",
+        "no_chase_boundary": f"₹{no_chase_spot:,.1f}",
+        "spot_invalidation_anchor": f"₹{sl_spot:,.1f}",
+        "underlying_sl": f"₹{sl_spot:,.1f}",
+        "underlying_spot": f"₹{ltp:,.1f}",
+        "underlying_target_2": f"₹{t2_spot:,.1f}",
+        "underlying_runner": f"₹{t3_spot:,.1f}",
+        "sl_debit_frac": 0.40,
+        "tp_debit_mult": 1.20,
+        "option_type": opt_type,
+        "strike": opt_strike,
+        "option_plan": {
+            "contract_symbol": opt_sym,
+            "strike": opt_strike,
+            "option_type": opt_type,
+            "entry_premium": opt_ltp,
+            "sl_premium": sl_prem,
+            "t1_premium": t1_prem,
+            "lot_size": eff_qty,
+            "expiry": resolved_exp,
+            "expiry_date": resolved_exp,
+        },
+    }
+    alert = AutoAlert(
+        alert_id=generate_alert_id(
+            clean_sym, "AFTERNOON_THRUST", variant=f"{direction.lower()[:4]}-{phase_slot}"
+        ),
+        alert_type="AFTERNOON_THRUST",
+        stage="IGNITED",
+        symbol=clean_sym,
+        exchange="BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO",
+        direction=direction,
+        derivative_type="SPREAD",
+        preferred_vehicle="SPREAD_ONLY",
+        headline=headline,
+        summary=summary,
+        ltp=debit_per_unit,
+        trigger_level=debit_per_unit,
+        target_level=t1_prem,
+        stop_loss=sl_prem,
+        no_chase_boundary=no_chase_spot,
+        spot_no_chase_boundary=no_chase_spot,
+        strike=opt_strike,
+        option_type=opt_type,
+        contract_symbol=opt_sym,
+        expiry_date=resolved_exp,
+        lot_size=eff_qty,
+        underlying_spot=ltp,
+        option_premium=debit_per_unit,
+        market_status="OPEN",
+        is_live=True,
+        environment=env_str,
+        confidence=86,
+        segment="FNO_INDEX",
+        actionable_plan=act_plan,
+        metrics={
+            "setup": "AFTERNOON_THRUST",
+            "strategy": strat_name,
+            "strategy_type": strat_name,
+            "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+            "calibration_tier": "GOLDEN_GOOSE_VERIFIED",
+            "conviction_tier": "APEX_CONFLUENCE",
+            "dte": 0,
+            "signals": [
+                "AFTERNOON_THRUST",
+                "S1_0DTE_BO_EMA",
+                "VWAP_BREAKOUT" if is_bull else "VWAP_BREAKDOWN",
+            ],
+            "spot_invalidation_anchor": sl_spot,
+            "spot_trail_ema20": sl_spot,
+            "underlying_sl": sl_spot,
+            "underlying_spot": ltp,
+            "vwap": eff_vwap,
+            "noon_high": noon_hi,
+            "noon_low": noon_lo,
+            "sl_debit_frac": 0.40,
+            "tp_debit_mult": 1.20,
+            "lot_size": eff_qty,
+            "hedged_spread": spread_dict,
+        },
+    )
+    alert.hedged_spread = spread_dict
+    return alert
+
+
 def detect_afternoon_thrust(
     symbol: str,
     df_5m: pd.DataFrame,
@@ -99,13 +338,28 @@ def detect_afternoon_thrust(
         "ITC",
     )
 
+    is_0dte = False
+    if is_index:
+        try:
+            from market.calendar import get_nearest_weekly_expiry
+
+            n_exp = get_nearest_weekly_expiry(
+                clean_sym, ref_date=now_dt.date(), ref_time=now_dt.time()
+            )
+            is_0dte = bool(n_exp is not None and n_exp == now_dt.date())
+        except Exception:
+            is_0dte = False
+
     curr_t = now_dt.time()
     if not ignore_time_gate:
         from market.rule_schedule import intraday_entry_cutoff
 
         _at_cutoff = intraday_entry_cutoff(now_dt.date(), is_derivative=True)
-        # Afternoon thrust active from 13:15 IST (post midday-lull) to canonical derivative entry cutoff
-        if curr_t < dtime(13, 15) or curr_t > _at_cutoff:
+        if is_index and is_0dte:
+            # S1_0DTE_BO_EMA validated strictly on 12:35 - 13:55 IST (capped before 14:00 late chop)
+            if curr_t < dtime(12, 35) or curr_t > min(_at_cutoff, dtime(13, 55)):
+                return None
+        elif curr_t < dtime(13, 15) or curr_t > _at_cutoff:
             return None
 
     col_o = "open" if "open" in df_5m.columns else "Open"
@@ -125,6 +379,25 @@ def detect_afternoon_thrust(
     )
     if df_today is None or len(df_today) == 0:
         df_today = df_5m
+
+    # Verified Blind-OOS Sleeve S1 (`S1_0DTE_BO_EMA`): prioritizes defined-risk 0DTE range breakout
+    # with 5m EMA20 invalidation before generic afternoon thrust fallback.
+    if is_index and is_0dte and not ignore_time_gate:
+        from engine.position_sizer import get_lot_size
+
+        s1_alert = _try_s1_0dte_afternoon_breakout(
+            clean_sym=clean_sym,
+            df_today=df_today,
+            ltp=ltp,
+            vwap=vwap,
+            now_dt=now_dt,
+            ignore_time_gate=ignore_time_gate,
+            stock_lot_size=get_lot_size(clean_sym),
+        )
+        if s1_alert is not None:
+            return s1_alert
+        if curr_t < dtime(13, 15):
+            return None
 
     # Extract intraday session high and low
     hist_high = float(df_today[col_h].max()) if len(df_today) > 0 else ltp

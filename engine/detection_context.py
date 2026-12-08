@@ -1134,3 +1134,35 @@ def register_default_detectors() -> None:
 
 # Auto-populate default institutional detectors into registry
 register_default_detectors()
+
+
+def resolve_detector_daily_and_chain(
+    sym: str,
+    clean_sym: str,
+    exch: str,
+    *,
+    is_idx: bool,
+    ohlcv_map: Optional[dict[str, Any]] = None,
+    chains_map: Optional[dict[str, Any]] = None,
+    days: int = 60,
+) -> tuple[Optional[pd.DataFrame], Any]:
+    """Shared cycle helper resolving daily bars (for causal RV20/PD levels) and cached option chain."""
+    df_daily = None
+    if isinstance(ohlcv_map, dict):
+        df_daily = ohlcv_map.get(f"{sym}:day") or ohlcv_map.get(f"{clean_sym}:day")
+    if df_daily is None and ohlcv_map is None and is_idx:
+        try:
+            from market.history import get_ohlcv
+
+            df_daily = get_ohlcv(clean_sym, exchange=exch, interval="day", days=days)
+        except Exception:
+            df_daily = None
+    chain = (chains_map or {}).get(sym) or (chains_map or {}).get(clean_sym)
+    if not chain and chains_map is None:
+        try:
+            from market.oc_manager import get_oc_manager
+
+            chain = get_oc_manager().get_cached_chain(sym)
+        except Exception:
+            chain = None
+    return df_daily, chain
