@@ -22,6 +22,8 @@ import ipaddress
 import logging
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime
 from typing import Any, Callable, Optional
@@ -38,6 +40,9 @@ DEFAULT_STATIC_IP_ENDPOINTS: tuple[str, ...] = (
 _ALGO_SUFFIX_LIVE = "-200"
 _ALGO_SUFFIX_LEGACY = "-100"
 _FYERS_DAILY_TOKEN_RESET_IST = dtime(6, 30)
+_PUBLIC_IP_CACHE_LOCK = threading.Lock()
+_PUBLIC_IP_CACHE: dict[Optional[str], tuple[float, str]] = {}
+_PUBLIC_IP_TTL_SEC: float = 60.0
 
 
 @dataclass
@@ -149,6 +154,13 @@ def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None)
     eff_proxy = (
         proxy_url if proxy_url is not None else os.environ.get("FYERS_ORDER_PROXY_URL", "")
     ).strip() or None
+    is_test = "PYTEST_CURRENT_TEST" in os.environ
+    if not is_test:
+        now_m = time.monotonic()
+        with _PUBLIC_IP_CACHE_LOCK:
+            cached_ip = _PUBLIC_IP_CACHE.get(eff_proxy)
+            if cached_ip is not None and (now_m - cached_ip[0]) < _PUBLIC_IP_TTL_SEC:
+                return cached_ip[1]
     client_kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
     if eff_proxy:
         # Enforce explicit proxy routing without ambient env fallback to verify split-tunnel egress.
@@ -164,7 +176,11 @@ def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None)
                 cand = resp.text.strip()
                 addr = ipaddress.ip_address(cand)
                 if isinstance(addr, ipaddress.IPv4Address):
-                    return str(addr)
+                    ip_str = str(addr)
+                    if not is_test:
+                        with _PUBLIC_IP_CACHE_LOCK:
+                            _PUBLIC_IP_CACHE[eff_proxy] = (time.monotonic(), ip_str)
+                    return ip_str
         except Exception as exc:
             last_err = exc
             continue

@@ -75,6 +75,7 @@ _BASELINE_LAST_FLUSH: float = 0.0
 _BASELINE_LOCK = threading.RLock()
 _CHAIN_ARCHIVE_TS: dict[str, float] = {}
 _CHAIN_ARCHIVE_LOCK = threading.Lock()
+_CHAIN_ARCHIVE_EXEC = None
 
 
 def _baseline_oi_cache_path(today_str: str):
@@ -214,6 +215,73 @@ def _archive_live_chain_snapshot(
         )
     except Exception as e_arch:
         logger.debug(f"[market.options] Chain snapshot archive note for {clean_sym}: {e_arch}")
+
+
+def _schedule_chain_snapshot_archive(
+    clean_sym: str,
+    chain: list[OptionsContract],
+    *,
+    provider: str = "broker",
+    min_interval_sec: float = 60.0,
+) -> None:
+    """Offload TickWarehouse parquet archival/compaction off the get_options_chain hot path."""
+    if not chain:
+        return
+    if _is_test_runner():
+        _archive_live_chain_snapshot(
+            clean_sym, chain, provider=provider, min_interval_sec=min_interval_sec
+        )
+        return
+    now_ts = time.time()
+    with _CHAIN_ARCHIVE_LOCK:
+        if (now_ts - _CHAIN_ARCHIVE_TS.get(clean_sym, 0.0)) < min_interval_sec:
+            return
+        global _CHAIN_ARCHIVE_EXEC
+        if _CHAIN_ARCHIVE_EXEC is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _CHAIN_ARCHIVE_EXEC = ThreadPoolExecutor(max_workers=2, thread_name_prefix="OC-Archive")
+        exec_pool = _CHAIN_ARCHIVE_EXEC
+    try:
+        snapshot_copy = list(chain)
+        exec_pool.submit(
+            _archive_live_chain_snapshot,
+            clean_sym,
+            snapshot_copy,
+            provider=provider,
+            min_interval_sec=min_interval_sec,
+        )
+    except Exception as e_sched:
+        logger.debug(
+            f"[market.options] Async chain archive submit skipped for {clean_sym}: {e_sched}"
+        )
+
+
+def is_chain_cached_fresh(underlying: str, expiry: Optional[str] = None) -> bool:
+    """Return True if a non-empty options chain is already fresh within soft TTL in RAM."""
+    try:
+        from market.instruments import resolve_corporate_alias
+
+        clean_sym = resolve_corporate_alias(
+            underlying.upper()
+            .replace("MCX:", "")
+            .replace("CDS:", "")
+            .replace("NFO:", "")
+            .replace("NSE:", "")
+            .replace("BSE:", "")
+            .strip()
+        )
+    except Exception:
+        clean_sym = underlying.upper().strip()
+    cache_key = f"{clean_sym}:{expiry or 'nearest'}"
+    now = time.time()
+    with _CHAIN_CACHE_LOCK:
+        entry = _CHAIN_CACHE.get(cache_key)
+        if not entry or not entry[1]:
+            return False
+        cached_at, cached_chain = entry
+        ttl = get_chain_cache_ttl(is_broker=True, is_empty=False, symbol=clean_sym)
+        return (now - cached_at) < ttl
 
 
 def _store_in_chain_cache(cache_key: str, chain: list[OptionsContract]) -> None:
@@ -459,6 +527,8 @@ def enrich_options_chain_deltas(
     chain: list[OptionsContract],
     underlying: str,
     expiry: Optional[str] = None,
+    *,
+    allow_nse_scrape: bool = True,
 ) -> list[OptionsContract]:
     """
     Enriches option contracts with real-time Open Interest changes (ΔOI) and %ΔOI.
@@ -489,19 +559,38 @@ def enrich_options_chain_deltas(
             _load_baseline_oi_locked(today_str)
 
     # 1. If broker returned 0 oi_change for all strikes, cross-enrich from NSE public API scraper
+    # Skip BSE indices (NSE has no BSE contracts) and tight scanner deadlines.
     needs_enrichment = all(getattr(c, "oi_change", 0) == 0 for c in chain)
+    _dl_skip_nse = False
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
 
-    if needs_enrichment and clean_und not in (
-        "GOLD",
-        "GOLDM",
-        "SILVER",
-        "SILVERM",
-        "CRUDEOIL",
-        "CRUDEOILM",
-        "NATURALGAS",
-        "COPPER",
-        "ZINC",
-        "ALUMINIUM",
+        _dl = get_thread_rate_deadline()
+        if _dl is not None and (_dl - time.monotonic()) < 4.0:
+            _dl_skip_nse = True
+    except Exception:
+        _dl_skip_nse = False
+
+    if (
+        allow_nse_scrape
+        and needs_enrichment
+        and not _dl_skip_nse
+        and clean_und
+        not in (
+            "SENSEX",
+            "BANKEX",
+            "SENSEX50",
+            "GOLD",
+            "GOLDM",
+            "SILVER",
+            "SILVERM",
+            "CRUDEOIL",
+            "CRUDEOILM",
+            "NATURALGAS",
+            "COPPER",
+            "ZINC",
+            "ALUMINIUM",
+        )
     ):
         try:
             from market.nse_scraper import nse_get_options_chain
@@ -871,7 +960,7 @@ def get_options_chain(
         _rate_dl_now = None
 
     if not is_leader and not is_reentrant_follower:
-        wait_cap = 20.0
+        wait_cap = 8.0
         if _rate_dl_now is not None:
             rem_wait = _rate_dl_now - time.monotonic() - 0.5
             if rem_wait <= 0.1:
@@ -886,7 +975,49 @@ def get_options_chain(
         return []
 
     chain_result: list[OptionsContract] = []
+    _budget_shed = False
+    _inner_dl_active = False
+    _op_deadline = _rate_dl_now if _rate_dl_now is not None else (time.monotonic() + 8.5)
     try:
+
+        def _serve_swr_if_available() -> Optional[list[OptionsContract]]:
+            if is_commodity:
+                return None
+            prior_snap: Optional[tuple[float, list[OptionsContract]]] = None
+            with _CHAIN_CACHE_LOCK:
+                prior = _CHAIN_CACHE.get(cache_key) or (
+                    _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
+                )
+                if (
+                    prior
+                    and prior[1]
+                    and len(prior[1]) > 0
+                    and (now - float(prior[0] or 0.0)) <= 1800.0
+                ):
+                    prior_snap = (prior[0], _clone_options_chain(prior[1]))
+            if prior_snap is not None:
+                cached_at, cloned_chain = prior_snap
+                _overlay_live_quotes_on_chain(cloned_chain)
+                record_source("options", "broker_swr_cached")
+                logger.info(
+                    f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
+                    f"({len(cloned_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
+                )
+                return cloned_chain
+            return None
+
+        if (
+            _rate_dl_now is not None
+            and not _is_test_runner()
+            and (_rate_dl_now - time.monotonic()) <= 0.35
+        ):
+            swr_pre = _serve_swr_if_available()
+            if swr_pre is not None:
+                chain_result = swr_pre
+                return swr_pre
+            _budget_shed = True
+            return []
+
         # If DATA_CHAIN circuit breaker is currently OPEN, skip Tier 1 broker attempt
         broker_available = True
         fyers_congestion_tier = "GREEN"
@@ -908,8 +1039,19 @@ def get_options_chain(
         except Exception as e_cg:
             logger.debug(f"[market.options] Congestion check skipped: {e_cg}")
 
+        # Bound unbudgeted live option-chain calls inside an 8.5s wall budget without masking SLOs
+        if _rate_dl_now is None and not _is_test_runner():
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_chain_dl
+
+                _set_chain_dl(_op_deadline)
+                _inner_dl_active = True
+            except Exception as e_dl_set:
+                logger.debug(f"[market.options] Internal chain deadline skipped: {e_dl_set}")
+
         # Tier 0.9: Active Congestion Read-Offload to healthy Standby Broker (e.g. Flattrade)
         # Only triggers under ORANGE/RED Fyers congestion (never when Fyers is GREEN) and keeps strict single-provider provenance.
+        tried_secondary_keys: set[str] = set()
         if (
             broker_available
             and not is_commodity
@@ -923,18 +1065,27 @@ def get_options_chain(
                 for sec_key, sec_broker in get_standby_data_brokers().items():
                     if not is_standby_healthy_for_offload(sec_key):
                         continue
+                    tried_secondary_keys.add(sec_key)
                     if hasattr(sec_broker, "get_options_chain"):
-                        sec_chain = sec_broker.get_options_chain(underlying, expiry)
+                        try:
+                            sec_chain = sec_broker.get_options_chain(underlying, expiry)
+                        except Exception as exc_sec_one:
+                            logger.debug(
+                                f"[market.options] Congestion offload ({sec_key}) failed for {underlying}: {exc_sec_one}"
+                            )
+                            continue
                         if sec_chain and any(
                             float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in sec_chain
                         ):
                             _canonicalize_secondary_chain(sec_chain, clean_sym)
                             record_source("options", sec_key)
-                            sec_chain = enrich_options_chain_deltas(sec_chain, underlying, expiry)
+                            sec_chain = enrich_options_chain_deltas(
+                                sec_chain, underlying, expiry, allow_nse_scrape=False
+                            )
                             _store_in_chain_cache(cache_key, sec_chain)
                             if not is_index:
                                 _store_in_chain_cache(f"{clean_sym}:nearest", sec_chain)
-                            _archive_live_chain_snapshot(clean_sym, sec_chain, provider=sec_key)
+                            _schedule_chain_snapshot_archive(clean_sym, sec_chain, provider=sec_key)
                             logger.info(
                                 f"[market.options] Read-offloaded options chain for {underlying} to healthy standby ({sec_key}) under Fyers {fyers_congestion_tier}."
                             )
@@ -949,7 +1100,8 @@ def get_options_chain(
         primary_chain_failed = not broker_available
         if broker_available:
             try:
-                _b_oc_fn = get_data_broker().get_options_chain
+                primary_brk = get_data_broker()
+                _b_oc_fn = primary_brk.get_options_chain
                 if (
                     int(strikecount) != 20
                     and "strikecount" in inspect.signature(_b_oc_fn).parameters
@@ -959,18 +1111,41 @@ def get_options_chain(
                     chain = _b_oc_fn(underlying, expiry)
                 record_source("options", "broker")
                 if chain and any(float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in chain):
-                    chain = enrich_options_chain_deltas(chain, underlying, expiry)
+                    chain = enrich_options_chain_deltas(
+                        chain, underlying, expiry, allow_nse_scrape=False
+                    )
                     _store_in_chain_cache(cache_key, chain)
                     if not is_commodity and not is_index:
                         _store_in_chain_cache(f"{clean_sym}:nearest", chain)
-                    _archive_live_chain_snapshot(clean_sym, chain, provider="broker")
+                    _schedule_chain_snapshot_archive(clean_sym, chain, provider="broker")
                     chain_result = chain
                     return chain
+                fail_map = getattr(primary_brk, "_last_oc_failure_by_sym", None)
+                if isinstance(fail_map, dict):
+                    now_m_fail = time.monotonic()
+                    if any(
+                        (now_m_fail - float(ts_v or 0.0)) <= 8.0
+                        for k_v, ts_v in fail_map.items()
+                        if clean_sym in str(k_v).upper() or not clean_sym
+                    ):
+                        primary_chain_failed = True
             except Exception as e:
                 primary_chain_failed = True
                 warn_fallback(
                     "options", str(e), "commodity_black76" if is_commodity else "secondary_broker"
                 )
+        if (
+            not chain_result
+            and _rate_dl_now is not None
+            and not _is_test_runner()
+            and (_rate_dl_now - time.monotonic()) <= 0.5
+        ):
+            swr_post = _serve_swr_if_available()
+            if swr_post is not None:
+                chain_result = swr_post
+                return swr_post
+            _budget_shed = True
+            return []
 
         # Tier 1b: Automatic Secondary Broker Failover (e.g. Flattrade) ONLY when primary
         # failed, tripped, or is disconnected — never stampede Flattrade on healthy Fyers misses.
@@ -990,8 +1165,14 @@ def get_options_chain(
                 pri_key = get_data_broker_key() or "broker"
                 all_connected = get_all_brokers()
                 for sec_key, sec_broker in all_connected.items():
-                    if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
+                    if (
+                        sec_key == pri_key
+                        or sec_key in tried_secondary_keys
+                        or getattr(sec_broker, "_is_mock", False)
+                    ):
                         continue
+                    if not _is_test_runner() and (_op_deadline - time.monotonic()) < 0.8:
+                        break
                     if sec_key == "flattrade":
                         try:
                             from contextlib import nullcontext
@@ -1016,7 +1197,7 @@ def get_options_chain(
                                 _canonicalize_secondary_chain(sec_chain, clean_sym)
                                 record_source("options", sec_key)
                                 sec_chain = enrich_options_chain_deltas(
-                                    sec_chain, underlying, expiry
+                                    sec_chain, underlying, expiry, allow_nse_scrape=False
                                 )
                                 _store_in_chain_cache(cache_key, sec_chain)
                                 if not is_index:
@@ -1074,37 +1255,28 @@ def get_options_chain(
             chain_result = []
             return []
 
-        # Inside a bounded scanner pool thread, prefer warm SWR cache over uncached NSE web scraping
-        def _serve_swr_if_available() -> Optional[list[OptionsContract]]:
-            if is_commodity:
-                return None
-            prior_snap: Optional[tuple[float, list[OptionsContract]]] = None
-            with _CHAIN_CACHE_LOCK:
-                prior = _CHAIN_CACHE.get(cache_key) or (
-                    _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
-                )
-                if prior and prior[1] and len(prior[1]) > 0:
-                    prior_snap = (prior[0], _clone_options_chain(prior[1]))
-            if prior_snap is not None:
-                cached_at, cloned_chain = prior_snap
-                _overlay_live_quotes_on_chain(cloned_chain)
-                record_source("options", "broker_swr_cached")
-                logger.info(
-                    f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
-                    f"({len(cloned_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
-                )
-                return cloned_chain
-            return None
+        # Prefer fresh-enough Stale-While-Revalidate cache (overlaid with live WS quotes)
+        # before slow public web scraping when broker feeds are rate-limited/unavailable.
+        swr_chain = _serve_swr_if_available()
+        if swr_chain is not None:
+            chain_result = swr_chain
+            return swr_chain
 
-        if _rate_dl_now is not None and not _is_test_runner():
-            swr_fast = _serve_swr_if_available()
-            if swr_fast is not None:
-                chain_result = swr_fast
-                return swr_fast
-            if (_rate_dl_now - time.monotonic()) < 4.0:
-                return []
+        # Inside a bounded scanner pool thread with depleted budget, shed slow NSE web scraping
+        if (
+            _rate_dl_now is not None
+            and not _is_test_runner()
+            and (_rate_dl_now - time.monotonic()) < 4.0
+        ):
+            _budget_shed = True
+            return []
 
-        # Tier 3: NSE public scraper for equities and indices (skip in test envs unless explicitly mocked)
+        # Tier 3: NSE public scraper for NSE equities/indices only (BSE SENSEX/BANKEX have no NSE contracts)
+        is_bse_underlying = clean_sym in (
+            "SENSEX",
+            "BANKEX",
+            "SENSEX50",
+        ) or underlying.upper().startswith("BSE:")
         is_test_env = (
             os.environ.get("CHANAKYA_TESTING") == "1"
             or os.environ.get("DEPLOY_MODE") == "test"
@@ -1115,23 +1287,17 @@ def get_options_chain(
             or hasattr(nse_get_options_chain, "mock")
             or hasattr(nse_get_options_chain, "assert_called")
         )
-        if not (is_test_env and not is_mocked):
+        if not is_bse_underlying and not (is_test_env and not is_mocked):
             chain = nse_get_options_chain(underlying, expiry)
             if chain:
                 _canonicalize_secondary_chain(chain, clean_sym)
-                chain = enrich_options_chain_deltas(chain, underlying, expiry)
+                chain = enrich_options_chain_deltas(
+                    chain, underlying, expiry, allow_nse_scrape=False
+                )
                 record_source("options", "nse_scraper")
                 _store_in_chain_cache(cache_key, chain)
                 chain_result = chain
                 return chain
-
-        # Tier 3.5: Stale-While-Revalidate (SWR) from unified in-memory cache
-        # If live broker request was throttled by rate gate, timed out, or returned empty,
-        # fallback to the existing valid cached chain in RAM overlayed with live quotes.
-        swr_chain = _serve_swr_if_available()
-        if swr_chain is not None:
-            chain_result = swr_chain
-            return swr_chain
 
         # Tier 4: Synthetic chain ONLY in explicit Mock/Demo mode (never during LIVE/PAPER trading with real brokers)
 
@@ -1193,6 +1359,13 @@ def get_options_chain(
         chain_result = []
         return []
     finally:
+        if _inner_dl_active:
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_chain_dl
+
+                _set_chain_dl(_rate_dl_now)
+            except Exception as e_dl_rst:
+                logger.debug(f"[market.options] Chain deadline restore skipped: {e_dl_rst}")
         if is_leader:
             box[0] = chain_result
             with _IN_FLIGHT_CHAIN_LOCK:
@@ -1210,16 +1383,17 @@ def get_options_chain(
                 is_live = is_market_open(venue)
                 is_success = bool(chain_result) or not is_live
 
-                get_registry().record_metric(
-                    journey_id="options_chain",
-                    latency_ms=(time.monotonic() - t0) * 1000.0,
-                    success=is_success,
-                    metadata={
-                        "symbol": clean_sym,
-                        "count": len(chain_result),
-                        "off_market": not is_live,
-                    },
-                )
+                if not (_budget_shed and not chain_result):
+                    get_registry().record_metric(
+                        journey_id="options_chain",
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        success=is_success,
+                        metadata={
+                            "symbol": clean_sym,
+                            "count": len(chain_result),
+                            "off_market": not is_live,
+                        },
+                    )
             except Exception as e_suppressed:
                 logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 

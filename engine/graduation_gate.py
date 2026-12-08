@@ -19,9 +19,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import json
 import logging
 import math
 import os
+import sys
+from types import SimpleNamespace
 from typing import Any, Optional
 
 logger = logging.getLogger("engine.graduation_gate")
@@ -226,9 +229,34 @@ def evaluate_live_graduation_scorecard(
     eff_meta = meta_artifact
     if eff_meta is None:
         try:
-            from alpha.meta_model import load_persisted_meta_artifact
+            alpha_mm = sys.modules.get("alpha.meta_model")
+            if alpha_mm is not None:
+                eff_meta = alpha_mm.load_persisted_meta_artifact()
+            else:
+                from config.paths import app_data_path
 
-            eff_meta = load_persisted_meta_artifact()
+                calib_path = app_data_path("calibration", "alpha_oos_calibration.json")
+                if calib_path.exists():
+                    raw = json.loads(calib_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        eff_meta = SimpleNamespace(
+                            status=str(raw.get("status", "UNCALIBRATED")).upper(),
+                            beats_baseline=bool(raw.get("beats_baseline", False)),
+                            oos_folds_evaluated=int(
+                                raw.get("oos_folds_evaluated", raw.get("fold_count", 0))
+                            ),
+                            sample_count=int(raw.get("sample_count", 0)),
+                            oos_brier_lgbm=raw.get("oos_brier_lgbm", raw.get("brier_score", 1.0)),
+                            oos_brier_baseline=raw.get(
+                                "oos_brier_baseline", raw.get("baseline_brier", 1.0)
+                            ),
+                            profit_factor_after_tco=raw.get("profit_factor_after_tco"),
+                            max_drawdown_pct=raw.get("max_drawdown_pct"),
+                            sharpe=raw.get("sharpe"),
+                            promoted_sleeves=tuple(
+                                str(s).upper() for s in (raw.get("promoted_sleeves") or [])
+                            ),
+                        )
         except Exception as exc_meta:
             logger.debug("[graduation_gate] Persisted meta artifact lookup skipped: %s", exc_meta)
 

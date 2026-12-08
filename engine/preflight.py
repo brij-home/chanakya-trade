@@ -16,11 +16,15 @@ logger = logging.getLogger("engine.preflight")
 import os
 import socket
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal
+from typing import Any, Dict, List, Literal, Optional
 
 _last_db_integrity_check: tuple[float, list[str]] = (0.0, [])
+_preflight_cache_lock = threading.Lock()
+_last_preflight_cache: Optional[tuple[float, "PreflightReport"]] = None
+_PREFLIGHT_CACHE_TTL_SECONDS: float = 120.0
 
 
 @dataclass
@@ -76,8 +80,38 @@ def is_port_available(port: int, host: str = "127.0.0.1") -> bool:
             return False
 
 
-def run_preflight(verbose: bool = True, force_db_check: bool = False) -> PreflightReport:
+def run_preflight(
+    verbose: bool = True,
+    force_db_check: bool = False,
+    stale_ok: bool = False,
+) -> PreflightReport:
     """Run all system preflight checks and return a structured report."""
+    global _last_preflight_cache
+    if stale_ok and not force_db_check:
+        now_pf = time.time()
+        with _preflight_cache_lock:
+            cached = _last_preflight_cache
+        if cached is not None:
+            cached_ts, cached_rep = cached
+            if (now_pf - cached_ts) < _PREFLIGHT_CACHE_TTL_SECONDS:
+                return cached_rep
+
+            # Serve stale report non-blockingly and refresh in background once.
+            def _bg_refresh_pf() -> None:
+                try:
+                    run_preflight(verbose=False, force_db_check=False, stale_ok=False)
+                except Exception as exc_pf:
+                    logger.debug(
+                        "[engine.preflight] Background preflight refresh skipped: %s", exc_pf
+                    )
+
+            threading.Thread(
+                target=_bg_refresh_pf,
+                daemon=True,
+                name="preflight-bg-refresh",
+            ).start()
+            return cached_rep
+
     checks: List[PreflightCheckResult] = []
     healthy = True
 
@@ -200,7 +234,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
     try:
         from engine.memory_guard import get_memory_status
 
-        mem = get_memory_status()
+        mem = get_memory_status(stale_ok=stale_ok)
         if mem.pressure_level == "CRITICAL":
             checks.append(
                 PreflightCheckResult(
@@ -232,7 +266,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
     try:
         from engine.maintenance import get_storage_breakdown
 
-        sb = get_storage_breakdown()
+        sb = get_storage_breakdown(stale_ok=stale_ok)
         if sb.free_ssd_gb < 5.0:
             checks.append(
                 PreflightCheckResult(
@@ -602,5 +636,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
         checks=checks,
         masked_env=masked_env,
     )
+    with _preflight_cache_lock:
+        _last_preflight_cache = (time.time(), report)
 
     return report

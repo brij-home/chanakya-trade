@@ -652,6 +652,7 @@ def get_memory_pressure_snapshot(
     *,
     mode: RuntimeMode = "LIVE",
     data_root: Path | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Collect current process RSS MB, host RAM %, and dynamic RuntimeProfile budgets."""
     profile = RuntimeProfile.detect(mode=mode, data_root=data_root)
@@ -659,7 +660,7 @@ def get_memory_pressure_snapshot(
     try:
         from engine.memory_guard import get_memory_status
 
-        st = get_memory_status(force=True)
+        st = get_memory_status(force=force, stale_ok=not force)
         sys_pct = round(float(st.used_ram_pct), 2)
         rss_mb = round(float(st.process_rss_mb), 2)
         pressure_level, high_warn = classify_memory_pressure(sys_pct, rss_mb, profile)

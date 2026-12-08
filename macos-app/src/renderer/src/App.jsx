@@ -341,6 +341,17 @@ export default function App() {
     enabled: !!(port || port === 0) && setupPhase === 'ready',
   })
 
+  // Real-time Auto-Alert stream reconnect catch-up
+  const alertStreamConnectedOnceRef = useRef(false)
+  const handleAlertStreamOpen = useCallback(() => {
+    if (alertStreamConnectedOnceRef.current) {
+      // Catch up on any alerts, invalidations, or purges missed during SSE disconnect
+      useNotificationStore.getState().fetchAlerts(undefined, false)
+      window.dispatchEvent(new CustomEvent('auto-alerts-sync', { detail: { reason: 'sse_reconnect' } }))
+    }
+    alertStreamConnectedOnceRef.current = true
+  }, [])
+
   // ── Real-Time Auto-Alert Stream (Gamma Blasts, Squeezes, Circuits, Targets, Invalidation) ─────────
   const recentAlertsRef = useRef(new Map())
   const lastToastTimeRef = useRef(0)
@@ -353,6 +364,12 @@ export default function App() {
     const evtType = String(rawPayload.type || rawPayload.event_type || '').toLowerCase()
     if (evtType === 'regime_shift') {
       window.dispatchEvent(new CustomEvent('market-regime-shift', { detail: rawPayload }))
+      return
+    }
+
+    if (rawPayload.type === 'auto_alerts_sync') {
+      useNotificationStore.getState().fetchAlerts(undefined, false)
+      window.dispatchEvent(new CustomEvent('auto-alerts-sync', { detail: rawPayload }))
       return
     }
 
@@ -392,6 +409,12 @@ export default function App() {
 
     // Always record into persistent notification store (glanceable feed & history)
     useNotificationStore.getState().addNotification(payload)
+
+    // Keep Bell unread count at 0 if user is actively inspecting Alerts Manager
+    if (activeView === 'alerts') {
+      const aid = payload.id || payload.alert_id || payload.alert?.alert_id || payload.data?.alert_id
+      if (aid) useNotificationStore.getState().markAsRead(aid)
+    }
 
     // Notify Alerts Manager and other active screens that an alert arrived
     window.dispatchEvent(new CustomEvent('new-market-alert', { detail: payload }))
@@ -478,6 +501,7 @@ export default function App() {
 
   useSSEStream(alertStreamUrl, {
     onMessage: handleAlertMessage,
+    onOpen: handleAlertStreamOpen,
     enabled: !!(port || port === 0) && setupPhase === 'ready',
   })
 

@@ -221,3 +221,48 @@ def test_execution_gate_dispatches_via_auto_alert_engine(ohlcv_df, monkeypatch):
         rep = evaluate_execution_gate("JSWSTEEL", df=ohlcv_df, notify_telegram=True)
         if rep.execution_status in ("READY", "STALK"):
             assert mock_ingest.called is True
+
+
+def test_get_alerts_orders_newest_first_before_limit_truncation(test_engine):
+    """Verify get_alerts returns newest alerts first regardless of insertion/WAL merge order."""
+    older = AutoAlert(
+        alert_id="aa-gamma-blast-sensex-20261204",
+        symbol="SENSEX",
+        exchange="BSE",
+        alert_type="GAMMA_BLAST",
+        stage="STALK",
+        direction="BULLISH",
+        headline="Older SENSEX",
+        summary="Older setup",
+        ltp=80000.0,
+        trigger_level=80000.0,
+        target_level=80500.0,
+        stop_loss=79600.0,
+        confidence=85,
+        created_at="2026-12-04 09:30:00 IST",
+    )
+    newest = AutoAlert(
+        alert_id="aa-gamma-blast-nifty-20261208",
+        symbol="NIFTY",
+        exchange="NSE",
+        alert_type="GAMMA_BLAST",
+        stage="IGNITED",
+        direction="BULLISH",
+        headline="Newest NIFTY",
+        summary="Newest setup",
+        ltp=24500.0,
+        trigger_level=24500.0,
+        target_level=24700.0,
+        stop_loss=24400.0,
+        confidence=90,
+        created_at="2026-12-08 13:15:00 IST",
+    )
+    # Deliberately place older alert at index 0 and newest at tail
+    test_engine._alerts = [older, newest]
+
+    top_one = test_engine.get_alerts(limit=1, view_mode="ALL")
+    assert len(top_one) == 1
+    assert top_one[0].alert_id == newest.alert_id
+
+    all_ordered = test_engine.get_alerts(limit=10, view_mode="ALL")
+    assert [a.alert_id for a in all_ordered] == [newest.alert_id, older.alert_id]

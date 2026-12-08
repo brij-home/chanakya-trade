@@ -54,6 +54,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 try:
@@ -90,16 +91,15 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Stre
 
 from web.auth import auth_router, init_db as init_auth_db, get_session, user_count
 
-# Load .env + keychain at server startup
+# Load .env + keychain at server startup (skipped under test isolation)
 from dotenv import load_dotenv
-
-load_dotenv(Path(__file__).parent.parent / ".env")
 from config.credentials import load_all as _load_keychain
 from config.paths import app_data_path
 
-load_dotenv(app_data_path(".env"), override=False)
-
-_load_keychain()
+if os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os.environ:
+    load_dotenv(Path(__file__).parent.parent / ".env")
+    load_dotenv(app_data_path(".env"), override=False)
+    _load_keychain()
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -197,6 +197,16 @@ async def _background_cache_warmer():
                 trim_memory_if_needed()
             except Exception as e_suppressed:
                 logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+            # 6. Pre-warm preflight report & Phase 6 graduation module imports so OpsDeck polls never pay cold latency
+            if force_boot:
+                try:
+                    from engine.graduation_gate import evaluate_live_graduation_scorecard
+                    from engine.preflight import run_preflight
+
+                    run_preflight(verbose=False, stale_ok=False)
+                    evaluate_live_graduation_scorecard(min_shadow_trades=30)
+                except Exception as e_warm_ops:
+                    logger.debug(f"[web.api] Ops pre-warm skipped: {e_warm_ops}")
         except Exception as e_suppressed:
             logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -1692,6 +1702,11 @@ async def get_slo_report(journey_id: str = None):
 # ── System Diagnostics & Storage Maintenance ─────────────────────────────────
 
 
+_DIAG_CACHE_LOCK = threading.Lock()
+_TELEMETRY_RED_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_GRADUATION_CACHE: dict[tuple[Optional[str], int], tuple[float, dict[str, Any]]] = {}
+
+
 @app.get("/api/diagnostics", tags=["Observability"])
 async def get_system_diagnostics():
     """
@@ -1704,13 +1719,12 @@ async def get_system_diagnostics():
     from engine.maintenance import get_storage_breakdown
     from engine.telemetry import get_telemetry_summary
 
-    preflight_rep = await asyncio.to_thread(run_preflight, verbose=False)
-    mem_status = get_memory_status()
-    storage_bd = await asyncio.to_thread(get_storage_breakdown)
-    telem_summary = get_telemetry_summary()
-
-    return JSONResponse(
-        {
+    def _gather_diagnostics() -> dict[str, Any]:
+        preflight_rep = run_preflight(verbose=False, stale_ok=True)
+        mem_status = get_memory_status(stale_ok=True)
+        storage_bd = get_storage_breakdown(stale_ok=True)
+        telem_summary = get_telemetry_summary()
+        return {
             "status": "HEALTHY" if preflight_rep.healthy else "DEGRADED",
             "mode": preflight_rep.mode,
             "memory": mem_status.to_dict(),
@@ -1718,7 +1732,8 @@ async def get_system_diagnostics():
             "telemetry": telem_summary,
             "preflight": preflight_rep.to_dict(),
         }
-    )
+
+    return JSONResponse(await asyncio.to_thread(_gather_diagnostics))
 
 
 from concurrent.futures import ThreadPoolExecutor as _HealthHubPool
@@ -1734,12 +1749,29 @@ async def get_system_graduation_scorecard(
     """Read-only Phase 6 Paper-to-Live Graduation Readiness Scorecard."""
     from engine.graduation_gate import evaluate_live_graduation_scorecard
 
+    eff_acct = account_id.strip() if account_id and account_id.strip() else None
+    eff_min = int(min_shadow_trades)
+    cache_key = (eff_acct, eff_min)
+    is_test = "PYTEST_CURRENT_TEST" in os.environ
+    if not is_test:
+        now_m = time.monotonic()
+        with _DIAG_CACHE_LOCK:
+            hit = _GRADUATION_CACHE.get(cache_key)
+            if hit is not None and (now_m - hit[0]) < 5.0:
+                return hit[1]
+
     res = await asyncio.to_thread(
         evaluate_live_graduation_scorecard,
-        account_id=account_id.strip() if account_id and account_id.strip() else None,
-        min_shadow_trades=int(min_shadow_trades),
+        account_id=eff_acct,
+        min_shadow_trades=eff_min,
     )
-    return res.to_dict()
+    payload = res.to_dict()
+    if not is_test:
+        with _DIAG_CACHE_LOCK:
+            _GRADUATION_CACHE[cache_key] = (time.monotonic(), payload)
+            if len(_GRADUATION_CACHE) > 32:
+                _GRADUATION_CACHE.clear()
+    return payload
 
 
 @app.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
@@ -1748,6 +1780,16 @@ async def get_system_telemetry_red(window_seconds: float = 900.0):
     from config.runtime_profile import RuntimeProfile, get_memory_pressure_snapshot
     from engine.cusum_watchdog import get_cusum_watchdog
     from engine.observability import get_registry
+
+    win_sec = float(window_seconds)
+    cache_key = int(round(win_sec))
+    is_test = "PYTEST_CURRENT_TEST" in os.environ
+    if not is_test:
+        now_m = time.monotonic()
+        with _DIAG_CACHE_LOCK:
+            hit = _TELEMETRY_RED_CACHE.get(cache_key)
+            if hit is not None and (now_m - hit[0]) < 2.0:
+                return hit[1]
 
     def _collect_red() -> dict[str, Any]:
         obs = get_registry()
@@ -1758,17 +1800,23 @@ async def get_system_telemetry_red(window_seconds: float = 900.0):
                 process_rss_mb=mem_snap.get("process_rss_mb")
             )
         cusum_wd = get_cusum_watchdog()
-        cusum_wd.ingest_execution_tco_logs(limit=100)
+        cusum_wd.ingest_execution_tco_logs(limit=100, min_interval_sec=0.0 if is_test else 15.0)
         return {
-            "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
-            "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
+            "red": obs.get_red_metrics_report(window_seconds=win_sec),
+            "slos": obs.get_slo_report(window_seconds=win_sec),
             "readiness": obs.get_readiness(),
             "memory_pressure": mem_snap,
             "runtime_profile": rp_summary,
             "cusum_drift": cusum_wd.get_status_report(),
         }
 
-    return await asyncio.to_thread(_collect_red)
+    payload = await asyncio.to_thread(_collect_red)
+    if not is_test:
+        with _DIAG_CACHE_LOCK:
+            _TELEMETRY_RED_CACHE[cache_key] = (time.monotonic(), payload)
+            if len(_TELEMETRY_RED_CACHE) > 16:
+                _TELEMETRY_RED_CACHE.clear()
+    return payload
 
 
 @app.get("/api/system/health-hub", tags=["Observability", "Operations"])

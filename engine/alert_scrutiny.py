@@ -3176,10 +3176,17 @@ class AlertScrutinyAuditor:
                     try:
                         rvol_f = float(rvol)
                         is_pullback_attr = getattr(alert, "is_pullback_or_absorption", False)
-                        is_pullback = is_pullback_attr is True or (
-                            isinstance(is_pullback_attr, bool) and is_pullback_attr
+                        is_climax_adapted = bool(
+                            isinstance(metrics_dict, dict)
+                            and metrics_dict.get("climax_adapted_to_pullback")
                         )
-                        if not is_pullback:
+                        if is_climax_adapted:
+                            is_pullback = False
+                        elif is_pullback_attr is True or (
+                            isinstance(is_pullback_attr, bool) and is_pullback_attr
+                        ):
+                            is_pullback = True
+                        else:
                             try:
                                 from engine.alert_model import is_pullback_or_absorption_setup
 

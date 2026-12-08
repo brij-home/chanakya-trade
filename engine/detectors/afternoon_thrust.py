@@ -28,7 +28,7 @@ from typing import Any, Optional
 import pandas as pd
 import numpy as np
 
-from config.constants import FNO_INDEX_ROOTS, IST
+from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS, IST
 from engine.alert_identity import (
     generate_alert_id,
     canonical_alert_symbol,
@@ -91,7 +91,9 @@ def _try_s1_0dte_afternoon_breakout(
     if not hasattr(df_today.index, "time"):
         return None
     times = df_today.index.time
-    df_am = df_today[times <= dtime(12, 30)]
+    df_am = df_today[(times >= dtime(9, 15)) & (times <= dtime(12, 30))]
+    if df_am.empty:
+        df_am = df_today[times <= dtime(12, 30)]
     if len(df_am) < 3:
         return None
 
@@ -104,10 +106,13 @@ def _try_s1_0dte_afternoon_breakout(
 
     eff_vwap = float(vwap) if (vwap is not None and float(vwap) > 0) else 0.0
     if eff_vwap <= 0 and col_v and df_today[col_v].sum() > 0:
+        highs = df_today[col_h].astype(float).to_numpy()
+        lows = df_today[col_l].astype(float).to_numpy()
         vols = df_today[col_v].astype(float).to_numpy()
-        eff_vwap = float(np.sum(closes * vols) / max(1.0, float(np.sum(vols))))
+        tp_arr = (highs + lows + closes) / 3.0
+        eff_vwap = float(np.sum(tp_arr * vols) / max(1.0, float(np.sum(vols))))
     if eff_vwap <= 0:
-        eff_vwap = float(np.mean(closes))
+        return None
 
     prev_close = float(closes[-2]) if len(closes) >= 2 else ltp
     is_bull = bool(
@@ -130,8 +135,17 @@ def _try_s1_0dte_afternoon_breakout(
 
     from engine.position_sizer import get_lot_size
     from engine.option_resolver import resolve_option_contract
-    from engine.defined_risk_spreads import build_defined_risk_spread
+    from engine.defined_risk_spreads import (
+        _fetch_chain_safe,
+        build_defined_risk_spread,
+        verify_spread_l2_quotes,
+    )
 
+    is_test = (
+        (os.environ.get("CHANAKYA_TESTING") == "1")
+        or (os.environ.get("DEPLOY_MODE") == "test")
+        or ("PYTEST_CURRENT_TEST" in os.environ)
+    )
     lot_sz = max(1, int(stock_lot_size or get_lot_size(clean_sym) or 1))
     resolved_opt = resolve_option_contract(
         symbol=clean_sym,
@@ -146,9 +160,23 @@ def _try_s1_0dte_afternoon_breakout(
         resolved_opt is not None and float(getattr(resolved_opt, "entry_premium", 0.0) or 0.0) > 0
     )
     resolved_exp = getattr(resolved_opt, "expiry", None) if has_opt else str(now_dt.date())
-    iv_dec = 0.16
-    if has_opt and getattr(resolved_opt, "vix_value", None):
-        iv_dec = max(0.10, min(0.45, float(resolved_opt.vix_value) / 100.0))
+    raw_vix = getattr(resolved_opt, "vix_value", None) if has_opt else None
+    if raw_vix is None:
+        try:
+            from market.indices import get_vix
+
+            raw_vix = get_vix()
+        except Exception as exc_vix:
+            logger.debug("[AfternoonThrust] VIX lookup skipped for %s: %s", clean_sym, exc_vix)
+            raw_vix = None
+    chain_list = _fetch_chain_safe(clean_sym)
+    if (raw_vix is None or float(raw_vix) <= 0) and not is_test and not chain_list:
+        return None
+    iv_dec = (
+        max(0.10, min(0.45, float(raw_vix) / 100.0))
+        if (raw_vix is not None and float(raw_vix) > 0)
+        else 0.16
+    )
 
     strat_name = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
     spread = build_defined_risk_spread(
@@ -162,9 +190,16 @@ def _try_s1_0dte_afternoon_breakout(
         expiry_date=resolved_exp,
         long_delta=0.60,
         short_delta=0.25,
+        chain_contracts=chain_list,
     )
     if not spread.legs:
         return None
+    if not is_test:
+        if spread.pricing_provenance != "LIVE_CHAIN":
+            return None
+        quotes_ok, _ = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
+        if not quotes_ok:
+            return None
     spread_dict = spread.to_dict()
     eff_qty = max(1, lot_sz * 2)
     debit_per_unit = max(1.0, abs(float(spread.net_debit_or_credit)) / eff_qty)
@@ -185,10 +220,10 @@ def _try_s1_0dte_afternoon_breakout(
     spread_dict["sl_debit_frac"] = 0.40
     spread_dict["tp_debit_mult"] = 1.20
     spread_dict["spot_trail_ema20"] = sl_spot
+    spread_dict["spot_trail_bars"] = 3
     spread_dict["golden_goose_sleeve"] = "S1_0DTE_BO_EMA"
 
     phase_slot = get_session_phase_slot(now_dt)
-    is_test = (os.environ.get("CHANAKYA_TESTING") == "1") or ("PYTEST_CURRENT_TEST" in os.environ)
     env_str = "TEST" if is_test else "LIVE"
     headline = f"⚡ [S1 0DTE BREAKOUT] {clean_sym} PM Range Break Debit Vertical (LTP ₹{ltp:,.1f})"
     summary = (
@@ -239,7 +274,7 @@ def _try_s1_0dte_afternoon_breakout(
         alert_type="AFTERNOON_THRUST",
         stage="IGNITED",
         symbol=clean_sym,
-        exchange="BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO",
+        exchange="BFO" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NFO",
         direction=direction,
         derivative_type="SPREAD",
         preferred_vehicle="SPREAD_ONLY",
@@ -279,6 +314,7 @@ def _try_s1_0dte_afternoon_breakout(
             ],
             "spot_invalidation_anchor": sl_spot,
             "spot_trail_ema20": sl_spot,
+            "spot_trail_bars": 3,
             "underlying_sl": sl_spot,
             "underlying_spot": ltp,
             "vwap": eff_vwap,

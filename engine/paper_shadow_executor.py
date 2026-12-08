@@ -26,7 +26,7 @@ from pathlib import Path
 import threading
 from typing import Any, Optional
 
-from config.constants import IST
+from config.constants import BSE_INDEX_OPTION_ROOTS, IST
 from config.paths import app_data_path
 
 logger = logging.getLogger("engine.paper_shadow_executor")
@@ -77,30 +77,59 @@ def collect_spread_leg_symbols(alert: Any) -> list[str]:
     return out
 
 
-def _resolve_live_ema20(symbol: str, *, exchange: str = "NSE") -> float:
-    """Compute causal 5m EMA20 from RAM MarketMatrix candles for live spread trailing."""
+def _resolve_live_ema20_bars(
+    symbol: str,
+    *,
+    exchange: str = "NSE",
+    after_iso: Optional[str] = None,
+) -> Optional[list[tuple[float, float]]]:
+    """Compute causal `(close, 5m_ema20)` series from RAM MarketMatrix candles for live trailing."""
     try:
         from market.ohlcv_utils import get_fresh_ram_candles, isolate_session_bars
 
         base_exch = (
             "BSE"
-            if "SENSEX" in str(symbol).upper() or "BANKEX" in str(symbol).upper()
+            if any(root in str(symbol).upper() for root in BSE_INDEX_OPTION_ROOTS)
             else ("NSE" if exchange in ("NFO", "NSE", "") else exchange)
         )
         df = get_fresh_ram_candles(
             symbol, timeframe="5m", limit=40, exchange=base_exch, allow_stale=True, min_bars=20
         )
         if df is None or getattr(df, "empty", True):
-            return 0.0
+            return None
         sess_df = isolate_session_bars(df, fallback_to_latest_date=True)
         work = sess_df if (sess_df is not None and len(sess_df) >= 20) else df
         if len(work) < 20 or "close" not in work.columns:
-            return 0.0
-        ema_val = float(work["close"].astype(float).ewm(span=20, adjust=False).mean().iloc[-1])
-        return ema_val if ema_val > 0 else 0.0
+            return None
+        closes = work["close"].astype(float)
+        ema20 = closes.ewm(span=20, adjust=False).mean()
+        if after_iso:
+            import pandas as pd
+
+            if isinstance(work.index, pd.DatetimeIndex):
+                try:
+                    entry_dt = datetime.fromisoformat(str(after_iso))
+                    if entry_dt.tzinfo is not None:
+                        entry_dt = entry_dt.astimezone(IST).replace(tzinfo=None)
+                    entry_bar = pd.Timestamp(
+                        entry_dt.replace(minute=(entry_dt.minute // 5) * 5, second=0, microsecond=0)
+                    )
+                    mask = work.index >= entry_bar
+                    closes = closes.loc[mask]
+                    ema20 = ema20.loc[mask]
+                except Exception as exc_ts:
+                    logger.debug("[PaperShadowExecutor] Entry bar filter skipped: %s", exc_ts)
+        pairs = [(float(c), float(e)) for c, e in zip(closes.tolist(), ema20.tolist()) if e > 0]
+        return pairs if pairs else None
     except Exception as exc_ema:
         logger.debug("[PaperShadowExecutor] Live EMA20 lookup skipped for %s: %s", symbol, exc_ema)
-        return 0.0
+        return None
+
+
+def _resolve_live_ema20(symbol: str, *, exchange: str = "NSE") -> float:
+    """Compute causal 5m EMA20 from RAM MarketMatrix candles for live spread trailing."""
+    bars = _resolve_live_ema20_bars(symbol, exchange=exchange)
+    return bars[-1][1] if bars else 0.0
 
 
 @dataclass
@@ -126,6 +155,8 @@ class ShadowPaperPosition:
     golden_goose_sleeve: str = ""
     spot_trail_anchor: float = 0.0
     spot_trail_direction: str = ""
+    spot_trail_bars: int = 1
+    spot_trail_breach_count: int = 0
 
 
 class PaperShadowExecutor:
@@ -355,24 +386,12 @@ class PaperShadowExecutor:
         )
 
         # Walk L2 book levels when available for realistic sweep impact
-        levels = asks if side == "BUY" else bids
-        rem = max(1, int(quantity))
-        notional = 0.0
-        filled_qty = 0
-        for lvl in levels:
-            px = float(lvl.get("price", 0.0) or 0.0)
-            sz = int(lvl.get("qty", lvl.get("quantity", 0)) or 0)
-            if px <= 0 or sz <= 0:
-                continue
-            take = min(rem, sz)
-            notional += px * take
-            filled_qty += take
-            rem -= take
-            if rem <= 0:
-                break
+        from engine.defined_risk_spreads import walk_l2_book_price
 
-        if filled_qty > 0 and rem == 0:
-            fill = notional / filled_qty
+        levels = asks if side == "BUY" else bids
+        sweep_fill = walk_l2_book_price(levels, quantity)
+        if sweep_fill > 0:
+            fill = sweep_fill
         elif side == "BUY":
             fill = best_ask if best_ask > 0 else (ltp if ltp > 0 else arrival)
         else:
@@ -517,7 +536,10 @@ class PaperShadowExecutor:
             else int(getattr(alert, "lot_size", 1) or spread_d.get("lot_size") or 1),
         )
         exch = str(getattr(alert, "exchange", "NFO") or "NFO").upper().strip()
-        if exch in ("NSE", ""):
+        raw_sym = str(getattr(alert, "symbol", "") or "").strip().upper()
+        if exch == "BSE" or raw_sym in BSE_INDEX_OPTION_ROOTS:
+            exch = "BFO"
+        elif exch in ("NSE", ""):
             exch = "NFO"
         acct = self._resolve_account_id()
         sleeve = str(
@@ -531,7 +553,6 @@ class PaperShadowExecutor:
         sim_legs: list[dict[str, Any]] = []
         signed_arrival = 0.0
         signed_fill = 0.0
-        raw_sym = str(getattr(alert, "symbol", "") or "").strip().upper()
         provenance = str(spread_d.get("pricing_provenance") or "").upper()
         for leg in legs:
             leg_sym = str(leg.get("symbol") or "").strip()
@@ -619,6 +640,9 @@ class PaperShadowExecutor:
             spread_d.get("spot_trail_ema20") or metrics.get("spot_trail_ema20") or 0.0
         )
         spot_dir = str(getattr(alert, "direction", "") or "").upper() if spot_anchor > 0 else ""
+        spot_trail_bars = max(
+            1, int(spread_d.get("spot_trail_bars") or metrics.get("spot_trail_bars") or 1)
+        )
 
         pos = ShadowPaperPosition(
             alert_id=aid,
@@ -641,6 +665,7 @@ class PaperShadowExecutor:
             golden_goose_sleeve=sleeve,
             spot_trail_anchor=spot_anchor,
             spot_trail_direction=spot_dir,
+            spot_trail_bars=spot_trail_bars,
         )
         with self._lock:
             self._open_positions[aid] = pos
@@ -743,7 +768,15 @@ class PaperShadowExecutor:
                     exit_reason = "T1_TARGET_HIT"
 
         if exit_reason is None and pos.spot_trail_anchor > 0 and pos.spot_trail_direction:
-            live_ema20 = _resolve_live_ema20(pos.symbol, exchange=pos.exchange)
+            req_bars = max(1, int(getattr(pos, "spot_trail_bars", 1) or 1))
+            ema_bars = _resolve_live_ema20_bars(
+                pos.symbol, exchange=pos.exchange, after_iso=pos.entered_at
+            )
+            live_ema20 = (
+                ema_bars[-1][1]
+                if ema_bars
+                else _resolve_live_ema20(pos.symbol, exchange=pos.exchange)
+            )
             if live_ema20 > 0:
                 ratcheted = (
                     max(pos.spot_trail_anchor, round(live_ema20, 4))
@@ -756,22 +789,46 @@ class PaperShadowExecutor:
                         if pos.alert_id in self._open_positions:
                             self._open_positions[pos.alert_id].spot_trail_anchor = ratcheted
                             self._persist()
-            spot_now = 0.0
-            if isinstance(quotes_map, dict):
-                q_s = (
-                    quotes_map.get(pos.symbol)
-                    or quotes_map.get(f"NSE:{pos.symbol}")
-                    or quotes_map.get(f"BSE:{pos.symbol}")
-                )
-                if q_s is not None:
-                    spot_now = float(
-                        getattr(q_s, "last_price", 0.0) or getattr(q_s, "ltp", 0.0) or 0.0
+
+            if req_bars >= 3 and ema_bars is not None and len(ema_bars) >= req_bars:
+                tail = ema_bars[-req_bars:]
+                if pos.spot_trail_direction == "BULLISH" and all(c < e for c, e in tail):
+                    exit_reason = "SPOT_TRAIL"
+                elif pos.spot_trail_direction == "BEARISH" and all(c > e for c, e in tail):
+                    exit_reason = "SPOT_TRAIL"
+            else:
+                spot_now = 0.0
+                if isinstance(quotes_map, dict):
+                    q_s = (
+                        quotes_map.get(pos.symbol)
+                        or quotes_map.get(f"NSE:{pos.symbol}")
+                        or quotes_map.get(f"BSE:{pos.symbol}")
                     )
-            if spot_now > 0:
-                if pos.spot_trail_direction == "BULLISH" and spot_now < pos.spot_trail_anchor:
-                    exit_reason = "SPOT_TRAIL"
-                elif pos.spot_trail_direction == "BEARISH" and spot_now > pos.spot_trail_anchor:
-                    exit_reason = "SPOT_TRAIL"
+                    if q_s is not None:
+                        spot_now = float(
+                            getattr(q_s, "last_price", 0.0) or getattr(q_s, "ltp", 0.0) or 0.0
+                        )
+                if spot_now > 0:
+                    breached = (
+                        pos.spot_trail_direction == "BULLISH" and spot_now < pos.spot_trail_anchor
+                    ) or (
+                        pos.spot_trail_direction == "BEARISH" and spot_now > pos.spot_trail_anchor
+                    )
+                    if req_bars <= 1:
+                        if breached:
+                            exit_reason = "SPOT_TRAIL"
+                    else:
+                        new_cnt = (pos.spot_trail_breach_count + 1) if breached else 0
+                        if new_cnt != pos.spot_trail_breach_count:
+                            pos.spot_trail_breach_count = new_cnt
+                            with self._lock:
+                                if pos.alert_id in self._open_positions:
+                                    self._open_positions[
+                                        pos.alert_id
+                                    ].spot_trail_breach_count = new_cnt
+                                    self._persist()
+                        if new_cnt >= req_bars:
+                            exit_reason = "SPOT_TRAIL"
 
         if exit_reason is None:
             return None

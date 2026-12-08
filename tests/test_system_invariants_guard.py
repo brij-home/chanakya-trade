@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import re
 
 from fastapi.testclient import TestClient
 
@@ -84,6 +85,26 @@ PROTECTED_MODULES: tuple[str, ...] = (
 )
 
 
+_AST_CACHE: dict[Path, ast.Module] = {}
+
+
+_BARE_PASS_CANDIDATE_RE = re.compile(r"(?:^\s*pass\b|except[^:\n]*:\s*pass\b)", re.MULTILINE)
+_TOP_LEVEL_IST_ASSIGN_RE = re.compile(r"^IST\b[^\n]*=", re.MULTILINE)
+_INDICATOR_CANDIDATE_RE = re.compile(
+    r"def\s+(?:_?(?:calc|compute)_(?:atr|rsi|adx|choppiness|squeeze)|compute_adx|_?wilder_smooth|compute_session_vwap)\b"
+    r"|trs\.|tr_list\.|true_range",
+    re.IGNORECASE,
+)
+
+
+def _get_ast(path: Path, src: str, filename: str | None = None) -> ast.Module:
+    tree = _AST_CACHE.get(path)
+    if tree is None:
+        tree = ast.parse(src, filename=filename or str(path))
+        _AST_CACHE[path] = tree
+    return tree
+
+
 def _iter_py_files(dirs: tuple[str, ...]) -> list[Path]:
     files: list[Path] = []
     for dirname in dirs:
@@ -103,7 +124,10 @@ def test_protected_modules_have_no_bare_except_pass() -> None:
     for rel in PROTECTED_MODULES:
         path = REPO_ROOT / rel
         assert path.exists(), f"Protected module missing: {rel}"
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        src = path.read_text(encoding="utf-8")
+        if "except" not in src or not _BARE_PASS_CANDIDATE_RE.search(src):
+            continue
+        tree = _get_ast(path, src)
         for node in ast.walk(tree):
             if isinstance(node, ast.ExceptHandler) and _is_bare_pass_handler(node):
                 violations.append(f"{rel}:{node.lineno}")
@@ -115,7 +139,9 @@ def test_no_duplicate_ist_definitions() -> None:
     offset_violations: list[str] = []
     for path in _iter_py_files(CORE_DIRS):
         src = path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(path))
+        if not _TOP_LEVEL_IST_ASSIGN_RE.search(src):
+            continue
+        tree = _get_ast(path, src)
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "IST" for t in node.targets
@@ -132,7 +158,10 @@ def test_no_duplicate_ist_definitions() -> None:
     protected_redefs: list[str] = []
     for rel in PROTECTED_MODULES:
         path = REPO_ROOT / rel
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        src = path.read_text(encoding="utf-8")
+        if not _TOP_LEVEL_IST_ASSIGN_RE.search(src):
+            continue
+        tree = _get_ast(path, src)
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "IST" for t in node.targets
@@ -321,7 +350,9 @@ def test_tests_never_use_naive_datetime_now_with_ist_label() -> None:
     tests_dir = REPO_ROOT / "tests"
     for tf in sorted(tests_dir.glob("test_*.py")):
         src = tf.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(tf))
+        if "strftime" not in src or "IST" not in src or ".now(" not in src:
+            continue
+        tree = _get_ast(tf, src)
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
@@ -397,7 +428,9 @@ def test_optional_broker_sdk_imports_are_guarded_in_tests() -> None:
 
     for tf in sorted((REPO_ROOT / "tests").glob("test_*.py")):
         src = tf.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(tf))
+        if not any(sdk in src for sdk in optional_sdks):
+            continue
+        tree = _get_ast(tf, src)
         _ImportGuardVisitor(tf.relative_to(REPO_ROOT).as_posix()).visit(tree)
 
     assert not violations, (
@@ -786,8 +819,10 @@ def test_indicator_ohlcv_cache_and_session_isolation_ssot_invariants() -> None:
 
         if rel in ("analysis/technical.py", "analysis/dmi_filter.py"):
             continue
+        if not _INDICATOR_CANDIDATE_RE.search(src):
+            continue
 
-        tree = ast.parse(src, filename=rel)
+        tree = _get_ast(path, src, filename=rel)
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and banned_indicator_fn_re.match(node.name):
                 key = (rel, node.name)

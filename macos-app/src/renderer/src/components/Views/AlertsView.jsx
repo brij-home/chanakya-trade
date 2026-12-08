@@ -52,6 +52,7 @@ import {
   resolveAlertLifecycle,
   resolveHorizonAndETA,
   formatAlertTriggerTime,
+  parseAlertTimestampMs,
 } from './alerts'
 import DepthLadderWidget from '../Widgets/DepthLadderWidget'
 
@@ -81,7 +82,7 @@ function normalizeToSet(val) {
  * Strictly avoids duplicates by alert_id.
  */
 
-function mergeAlertsInPlace(prevAlerts = [], freshAlerts = []) {
+function mergeAlertsInPlace(prevAlerts = [], freshAlerts = [], { reconcileMissing = false } = {}) {
   const sanitize = (list) =>
     (list || []).filter((a) => {
       if (!a || typeof a !== 'object') return false
@@ -114,6 +115,7 @@ function mergeAlertsInPlace(prevAlerts = [], freshAlerts = []) {
   let hasChanges = safePrev.length !== prevAlerts.length
   const updatedExisting = []
   const seenIds = new Set()
+  const nowMs = Date.now()
 
   // 1. Update existing items in-place preserving their exact position & identity
   for (const oldItem of safePrev) {
@@ -126,6 +128,16 @@ function mergeAlertsInPlace(prevAlerts = [], freshAlerts = []) {
 
     const freshItem = freshMap.get(id)
     if (!freshItem) {
+      if (reconcileMissing) {
+        // Authoritative FULL backend snapshot: keep only < 90s in-flight SSE arrivals
+        const recvMs = Number.isFinite(oldItem._receivedAtMs)
+          ? oldItem._receivedAtMs
+          : parseAlertTimestampMs(oldItem.created_at || oldItem.timestamp)
+        if (recvMs == null || (nowMs - recvMs) >= 90_000) {
+          hasChanges = true
+          continue
+        }
+      }
       const horizon = String(oldItem.time_horizon || oldItem.timeHorizon || '').toUpperCase()
       const isExplicitIntraday = horizon === 'INTRADAY' || (oldItem.alert_type && (oldItem.alert_type.toUpperCase().includes('INTRADAY') || oldItem.alert_type.toUpperCase().includes('ORB') || oldItem.alert_type.toUpperCase().includes('SCALP')))
       const isSwingOrPositional =
@@ -141,19 +153,22 @@ function mergeAlertsInPlace(prevAlerts = [], freshAlerts = []) {
 
       if (isExplicitIntraday && !isSwingOrPositional && (oldItem.created_at || oldItem.timestamp)) {
         try {
-          const clean = String(oldItem.created_at || oldItem.timestamp).replace(' IST', '').trim()
-          const createdDate = new Date(clean)
-          if (!isNaN(createdDate.getTime()) && createdDate.toDateString() !== new Date().toDateString()) {
-            hasChanges = true
-            updatedExisting.push({
-              ...oldItem,
-              is_invalidated: true,
-              is_archived: true,
-              is_active: false,
-              stage: 'EXPIRED',
-              invalidation_reason: oldItem.invalidation_reason || `Intraday session expired (${oldItem.session_close_ist || 'session close'} cutoff reached). Trade closed.`
-            })
-            continue
+          const tsMs = parseAlertTimestampMs(oldItem.created_at || oldItem.timestamp)
+          if (tsMs != null) {
+            const todayIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+            const createdIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(tsMs))
+            if (createdIST !== todayIST) {
+              hasChanges = true
+              updatedExisting.push({
+                ...oldItem,
+                is_invalidated: true,
+                is_archived: true,
+                is_active: false,
+                stage: 'EXPIRED',
+                invalidation_reason: oldItem.invalidation_reason || `Intraday session expired (${oldItem.session_close_ist || 'session close'} cutoff reached). Trade closed.`
+              })
+              continue
+            }
           }
         } catch (_) {}
       }
@@ -162,19 +177,35 @@ function mergeAlertsInPlace(prevAlerts = [], freshAlerts = []) {
       continue
     }
 
-    // Check if key fields changed
+    // Check if key fields changed (covers lifecycle, pricing, provenance, trailing, milestones)
     const isModified =
       oldItem.stage !== freshItem.stage ||
       oldItem.is_invalidated !== freshItem.is_invalidated ||
       oldItem.is_archived !== freshItem.is_archived ||
       oldItem.is_active !== freshItem.is_active ||
       oldItem.is_expired !== freshItem.is_expired ||
+      oldItem.environment !== freshItem.environment ||
+      oldItem.is_live !== freshItem.is_live ||
+      oldItem.segment !== freshItem.segment ||
       oldItem.time_horizon !== freshItem.time_horizon ||
       oldItem.target_status !== freshItem.target_status ||
+      oldItem.should_trail !== freshItem.should_trail ||
       oldItem.trailing_stop !== freshItem.trailing_stop ||
+      oldItem.trailing_decision !== freshItem.trailing_decision ||
       oldItem.ltp !== freshItem.ltp ||
+      oldItem.option_premium !== freshItem.option_premium ||
+      oldItem.underlying_spot !== freshItem.underlying_spot ||
+      oldItem.contract_symbol !== freshItem.contract_symbol ||
+      oldItem.telegram_dispatched !== freshItem.telegram_dispatched ||
+      oldItem.telegram_suppression_reason !== freshItem.telegram_suppression_reason ||
+      oldItem.r_multiple !== freshItem.r_multiple ||
+      oldItem.pnl_pct !== freshItem.pnl_pct ||
+      oldItem.updated_at !== freshItem.updated_at ||
+      oldItem.invalidation_reason !== freshItem.invalidation_reason ||
+      oldItem.archived_at !== freshItem.archived_at ||
       oldItem.summary !== freshItem.summary ||
       oldItem.headline !== freshItem.headline ||
+      (oldItem.achieved_milestones || []).length !== (freshItem.achieved_milestones || []).length ||
       Boolean(oldItem.metrics?.post_mortem) !== Boolean(freshItem.metrics?.post_mortem) ||
       JSON.stringify(oldItem.metrics?.scrutiny) !== JSON.stringify(freshItem.metrics?.scrutiny)
 
@@ -2047,7 +2078,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
         hasInitializedAlertsRef.current = true
       }
 
-      setAutoAlerts((prev) => mergeAlertsInPlace(prev, fresh))
+      setAutoAlerts((prev) => mergeAlertsInPlace(prev, fresh, { reconcileMissing: mode === 'ALL' }))
     } catch (_) {
       // Fallback empty
     } finally {
@@ -2065,11 +2096,28 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     return () => clearTimeout(_autoViewDebounceRef.current)
   }, [autoViewMode, loadAutoAlerts])
 
-  // Sync store notifications into local autoAlerts so SSE-driven store updates
-  // are reflected in the view without a separate poll.
+  // Sync store notifications into local autoAlerts so SSE-driven & 30s polled store updates
+  // are reflected in the view without a separate polling loop.
   const storeNotifications = useNotificationStore((s) => s.notifications)
+  const storeLastSyncedAt = useNotificationStore((s) => s.lastSyncedAt)
+  const storeServerCounts = useNotificationStore((s) => s.serverCounts)
+  const prevStoreSyncRef = useRef(storeLastSyncedAt)
+
   useEffect(() => {
-    if (!storeNotifications || storeNotifications.length === 0) return
+    if (storeServerCounts) {
+      setServerCounts(storeServerCounts)
+    }
+  }, [storeServerCounts])
+
+  useEffect(() => {
+    const isAuthoritativeSync = Boolean(storeLastSyncedAt && prevStoreSyncRef.current !== storeLastSyncedAt)
+    prevStoreSyncRef.current = storeLastSyncedAt
+    if (!storeNotifications || storeNotifications.length === 0) {
+      if (isAuthoritativeSync) {
+        setAutoAlerts([])
+      }
+      return
+    }
     const autoFromStore = storeNotifications.filter(
       (n) => {
         if (!n || !n.alert_type) return false
@@ -2078,10 +2126,12 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
         return Boolean(sym && sym !== 'UNKNOWN' && sym !== '—')
       }
     )
-    if (autoFromStore.length > 0) {
-      setAutoAlerts((prev) => mergeAlertsInPlace(prev, autoFromStore))
+    if (autoFromStore.length > 0 || isAuthoritativeSync) {
+      setAutoAlerts((prev) =>
+        mergeAlertsInPlace(prev, autoFromStore, { reconcileMissing: isAuthoritativeSync })
+      )
     }
-  }, [storeNotifications])
+  }, [storeNotifications, storeLastSyncedAt])
 
   useEffect(() => {
     loadAlerts(true)
@@ -2147,9 +2197,13 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       )
     }
 
+    const handleSyncEvent = () => {
+      loadAutoAlerts(false)
+    }
     window.addEventListener('new-market-alert', handleLiveAlert)
     window.addEventListener('auto-alert-archived', handleAlertArchived)
     window.addEventListener('auto-alerts-bulk-archived', handleBulkArchived)
+    window.addEventListener('auto-alerts-sync', handleSyncEvent)
 
     // Clear event dispatched from SSE auto_alerts_cleared broadcast
     const handleClearEvent = (e) => {
@@ -2175,6 +2229,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       window.removeEventListener('auto-alerts-cleared', handleClearEvent)
       window.removeEventListener('auto-alert-archived', handleAlertArchived)
       window.removeEventListener('auto-alerts-bulk-archived', handleBulkArchived)
+      window.removeEventListener('auto-alerts-sync', handleSyncEvent)
       clearInterval(syncTimer)
     }
   }, [loadAlerts, loadAutoAlerts, chimeEnabled])
@@ -2782,16 +2837,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
   const checkIsAlertActive = isAlertActive
 
   // Safe helper to parse alert timestamp to epoch ms (handles ISO, IST strings, and nulls)
-  const parseAlertTimestamp = (raw) => {
-    if (!raw) return null
-    try {
-      const clean = String(raw).replace(' IST', '').trim().replace(' ', 'T')
-      const t = new Date(clean).getTime()
-      return isNaN(t) ? null : t
-    } catch (_) {
-      return null
-    }
-  }
+  const parseAlertTimestamp = (raw) => parseAlertTimestampMs(raw)
 
   // Helper to determine if an alert was triggered in today's Indian Market calendar session
   const isTodayAlert = useCallback((a) => {
@@ -3094,17 +3140,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     })
 
     // Helper to safely parse alert timestamp to epoch ms for deterministic ordering
-    const getAlertEpoch = (a) => {
-      const raw = a.created_at || a.timestamp || ''
-      if (!raw) return 0
-      try {
-        const clean = raw.replace(' IST', '').trim()
-        const ts = Date.parse(clean)
-        return isNaN(ts) ? 0 : ts
-      } catch (_) {
-        return 0
-      }
-    }
+    const getAlertEpoch = (a) => parseAlertTimestampMs(a.created_at || a.timestamp) || 0
 
     // 8. Multi-Sort (Default: Newest first; user selectable multi-tier sort)
     results = [...results].sort((a, b) => {

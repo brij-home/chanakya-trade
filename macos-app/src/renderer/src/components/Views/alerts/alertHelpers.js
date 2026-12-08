@@ -97,22 +97,20 @@ export function resolveAlertProvenance(alert) {
 }
 
 /**
- * Canonical Single Source of Truth (SSOT) Trigger Time Formatter.
- * Accurately converts UTC ISO strings (e.g. 2026-11-03T06:43:16.608Z),
- * naive timestamps, or explicit IST strings into Asia/Kolkata (IST) display
- * without naive regex hour-slicing corruption.
+ * Canonical Single Source of Truth (SSOT) IST-aware timestamp parser.
+ * Parses 'YYYY-MM-DD HH:MM:SS IST', naive IST strings, and ISO timestamps into epoch ms.
  */
-export function formatAlertTriggerTime(triggerTimeStr) {
+export function parseAlertTimestampMs(triggerTimeStr) {
   if (!triggerTimeStr) return null
   try {
     const raw = String(triggerTimeStr).trim()
     let date = null
 
-    if (raw.endsWith('IST')) {
+    if (/IST$/i.test(raw)) {
       const clean = raw.replace(/\s*IST$/i, '').trim()
       const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?/)
       if (m) {
-        const [_, y, mo, d, hh, mm, ss] = m
+        const [, y, mo, d, hh, mm, ss] = m
         const utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh) - 5, Number(mm) - 30, Number(ss || 0))
         date = new Date(utcMs)
       } else {
@@ -123,13 +121,33 @@ export function formatAlertTriggerTime(triggerTimeStr) {
     } else {
       const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?/)
       if (m) {
-        const [_, y, mo, d, hh, mm, ss] = m
+        const [, y, mo, d, hh, mm, ss] = m
         const utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh) - 5, Number(mm) - 30, Number(ss || 0))
         date = new Date(utcMs)
       } else {
         date = new Date(raw)
       }
     }
+
+    if (!date || isNaN(date.getTime())) return null
+    return date.getTime()
+  } catch (_) {
+    return null
+  }
+}
+
+/**
+ * Canonical Single Source of Truth (SSOT) Trigger Time Formatter.
+ * Accurately converts UTC ISO strings (e.g. 2026-11-03T06:43:16.608Z),
+ * naive timestamps, or explicit IST strings into Asia/Kolkata (IST) display
+ * without naive regex hour-slicing corruption.
+ */
+export function formatAlertTriggerTime(triggerTimeStr) {
+  if (!triggerTimeStr) return null
+  try {
+    const raw = String(triggerTimeStr).trim()
+    const tsMs = parseAlertTimestampMs(raw)
+    const date = tsMs != null ? new Date(tsMs) : null
 
     if (!date || isNaN(date.getTime())) {
       return { display: raw, full: raw, elapsed: '', timeOnly: raw, isToday: false, raw }

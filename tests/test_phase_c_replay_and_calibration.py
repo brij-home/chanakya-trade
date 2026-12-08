@@ -147,6 +147,7 @@ def _seed_64_expiries_lake(base_dir: Path) -> DuckDBMarketLake:
     return lake
 
 
+@pytest.mark.slow
 def test_accelerated_replay_60_expiries_and_mode_replay_tco_isolation(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "phase_c_data"))
     ol.close_orders_db()

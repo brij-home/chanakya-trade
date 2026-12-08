@@ -171,7 +171,25 @@ def calculate_index_velocity(
     spot = spot or 1000.0
     change_pct = change_pct or 0.0
 
-    # Fetch 5m OHLCV if not provided
+    # Resolve 5m OHLCV from RAM MarketMatrix first, falling back to market.history
+    if ohlcv_5m is None:
+        try:
+            from market.ohlcv_utils import get_fresh_ram_candles
+
+            exch = _resolve_exchange(clean_sym)
+            ram_df = get_fresh_ram_candles(
+                clean_sym,
+                timeframe="5m",
+                limit=60,
+                exchange=exch,
+                max_age_sec=720.0,
+                min_bars=4,
+            )
+            if ram_df is not None and len(ram_df) >= 4:
+                ohlcv_5m = ram_df
+        except Exception as e_ram:
+            logger.debug(f"[IndexVelocity] RAM 5m lookup skipped for {clean_sym}: {e_ram}")
+
     if ohlcv_5m is None:
         try:
             from market.history import get_ohlcv
@@ -311,6 +329,9 @@ def calculate_index_velocity(
 def rank_indices_by_velocity(
     indices: Optional[list[str]] = None,
     force_refresh: bool = False,
+    *,
+    quotes_map: Optional[dict[str, Any]] = None,
+    ohlcv_map: Optional[dict[str, Any]] = None,
 ) -> list[IndexVelocityMetric]:
     """
     Ranks all watched indices from highest velocity (Leader) to lowest (Chop).
@@ -321,7 +342,58 @@ def rank_indices_by_velocity(
 
     for sym in targets:
         try:
-            m = calculate_index_velocity(sym, force_refresh=force_refresh)
+            clean = sym.replace("NSE:", "").replace("BSE:", "").strip().upper()
+            exch = _resolve_exchange(clean)
+            q_pre = None
+            if quotes_map:
+                q_pre = (
+                    quotes_map.get(f"{exch}:{clean}")
+                    or quotes_map.get(clean)
+                    or quotes_map.get(sym)
+                )
+            df_pre = None
+            if ohlcv_map:
+                for _ok in (f"{clean}:5m", f"{exch}:{clean}:5m", clean):
+                    _cand = ohlcv_map.get(_ok)
+                    if _cand is not None and not getattr(_cand, "empty", False):
+                        df_pre = _cand
+                        break
+            kw: dict[str, Any] = {"force_refresh": force_refresh}
+            if df_pre is not None:
+                kw["ohlcv_5m"] = df_pre
+            if q_pre is not None:
+                is_q_dict = isinstance(q_pre, dict)
+                s_val = float(
+                    (
+                        q_pre.get("last_price") or q_pre.get("ltp")
+                        if is_q_dict
+                        else (getattr(q_pre, "last_price", 0.0) or getattr(q_pre, "ltp", 0.0))
+                    )
+                    or 0.0
+                )
+                if s_val > 0:
+                    kw["spot"] = s_val
+                    kw["change_pct"] = float(
+                        (
+                            q_pre.get("change_pct")
+                            if is_q_dict
+                            else getattr(q_pre, "change_pct", 0.0)
+                        )
+                        or 0.0
+                    )
+                    kw["day_high"] = (
+                        float(
+                            (q_pre.get("high") if is_q_dict else getattr(q_pre, "high", 0.0)) or 0.0
+                        )
+                        or None
+                    )
+                    kw["day_low"] = (
+                        float(
+                            (q_pre.get("low") if is_q_dict else getattr(q_pre, "low", 0.0)) or 0.0
+                        )
+                        or None
+                    )
+            m = calculate_index_velocity(sym, **kw)
             metrics.append(m)
         except Exception as e:
             logger.debug(f"[IndexVelocity] Error ranking {sym}: {e}")
@@ -339,11 +411,16 @@ def rank_indices_by_velocity(
     return metrics
 
 
-def get_prioritized_index_symbols(indices: Optional[list[str]] = None) -> list[str]:
+def get_prioritized_index_symbols(
+    indices: Optional[list[str]] = None,
+    *,
+    quotes_map: Optional[dict[str, Any]] = None,
+    ohlcv_map: Optional[dict[str, Any]] = None,
+) -> list[str]:
     """
     Returns index symbols sorted by Velocity: fastest moving index first!
     """
-    ranked = rank_indices_by_velocity(indices)
+    ranked = rank_indices_by_velocity(indices, quotes_map=quotes_map, ohlcv_map=ohlcv_map)
     return [m.symbol for m in ranked]
 
 

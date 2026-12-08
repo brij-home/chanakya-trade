@@ -1488,6 +1488,9 @@ class FyersTbtManager:
         )  # seconds
         self._reconnect_count: int = 0
         self._consecutive_silence_reconnects: int = 0
+        self._global_429_until: float = 0.0
+        self._global_429_strikes: int = 0
+        self._last_connect_attempt_at: float = 0.0
 
         # Institutional Wall Durability & Spoof History Tracker
         self._wall_history: dict[str, dict[str, Any]] = {}
@@ -1509,6 +1512,9 @@ class FyersTbtManager:
         self._last_slots_status_ts = 0.0
         self._last_slots_status_cache = {}
         self._last_passive_jit_at = 0.0
+        self._global_429_until = 0.0
+        self._global_429_strikes = 0
+        self._last_connect_attempt_at = 0.0
         with self._slots_lock:
             self._in_flight.clear()
             self._core_grid.clear()
@@ -1521,7 +1527,7 @@ class FyersTbtManager:
             self._evicted_cooldowns.clear()
             self._slot_allocated_at.clear()
             self._wall_history.clear()
-            self._subscribed.clear()
+            self._subscribed = set()
             self._channel_symbols = {"1": set()}
             self._current_session = "AUTO"
             self._workers.clear()
@@ -1710,8 +1716,9 @@ class FyersTbtManager:
                             not w.connected
                             and w.status in ("DISCONNECTED", "DEGRADED_429")
                             and now_g >= w.degraded_until
+                            and self._connect_worker_staggered(w, now=now_g)
                         ):
-                            w.connect()
+                            break
 
                 # 3. In-flight position cleanup
                 if self._in_flight:
@@ -1862,18 +1869,25 @@ class FyersTbtManager:
                 if active_session != "OFF_MARKET":
                     now_w = time.time()
                     entitled = self._eval_multi_socket_entitled()
+                    try:
+                        from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+                        _allowed_w5 = get_fyers_ws_arbiter().allowed_tbt_workers()
+                    except Exception:
+                        _allowed_w5 = 3
                     for w in self._workers:
-                        if not entitled and w.worker_id > 0:
+                        if (not entitled and w.worker_id > 0) or (w.worker_id >= _allowed_w5):
                             continue
                         if (
                             not w.connected
                             and now_w >= w.degraded_until
                             and w.status in ("DISCONNECTED", "DEGRADED_429")
+                            and self._connect_worker_staggered(w, now=now_w)
                         ):
                             logger.debug(
                                 f"[TbtManager] Pool sentinel reconnecting worker {w.worker_id} (status={w.status})"
                             )
-                            w.connect()
+                            break
 
             except Exception as e:
                 logger.debug(f"[TbtManager] Guardian loop pass error: {e}")
@@ -1882,10 +1896,45 @@ class FyersTbtManager:
             self._stop_event.wait(timeout=15.0)
         logger.info("[TbtManager] Autonomous session & strike guardian stopped")
 
+    def _connect_worker_staggered(
+        self,
+        worker: TbtSocketWorker,
+        *,
+        now: Optional[float] = None,
+        min_stagger_sec: float = 6.0,
+    ) -> bool:
+        """Attempt a worker connect only when global 429 cooldown and inter-worker stagger permit."""
+        now_ts = time.time() if now is None else float(now)
+        if now_ts < getattr(self, "_global_429_until", 0.0):
+            return False
+        if now_ts < float(getattr(worker, "degraded_until", 0.0) or 0.0):
+            return False
+        if worker.worker_id > 0 and self._workers and self._workers[0].status == "DEGRADED_429":
+            return False
+        if (now_ts - getattr(self, "_last_connect_attempt_at", 0.0)) < float(min_stagger_sec):
+            return False
+        self._last_connect_attempt_at = now_ts
+        worker.connect()
+        return True
+
     def force_reconnect(self) -> None:
         """Forcefully cycles the WebSocket workers to self-heal from silent socket death / packet freezing."""
         logger.warning("[TbtManager] Executing forced multi-socket pool reconnect sequence...")
         self._reconnect_count += 1
+        prev_strikes = max(
+            (int(getattr(w, "_consecutive_429", 0) or 0) for w in self._workers),
+            default=int(getattr(self, "_global_429_strikes", 0) or 0),
+        )
+        prev_deg_until = max(
+            (float(getattr(w, "degraded_until", 0.0) or 0.0) for w in self._workers),
+            default=float(getattr(self, "_global_429_until", 0.0) or 0.0),
+        )
+        self._global_429_strikes = max(
+            int(getattr(self, "_global_429_strikes", 0) or 0), prev_strikes
+        )
+        self._global_429_until = max(
+            float(getattr(self, "_global_429_until", 0.0) or 0.0), prev_deg_until
+        )
         for w in self._workers:
             try:
                 w.close()
@@ -1913,6 +1962,8 @@ class FyersTbtManager:
         # Ensure 3 workers exist with staggered initial readiness so guardian loops never bypass 6s/13s stagger
         if not self._workers:
             now_init_w = time.time()
+            base_deg_until = max(now_init_w, float(getattr(self, "_global_429_until", 0.0) or 0.0))
+            base_strikes = int(getattr(self, "_global_429_strikes", 0) or 0)
             for wid in range(3):
                 worker = TbtSocketWorker(
                     worker_id=wid,
@@ -1921,7 +1972,10 @@ class FyersTbtManager:
                     on_status=self._handle_worker_status,
                     on_heartbeat=lambda: setattr(self, "_last_heartbeat_at", time.time()),
                 )
-                worker.degraded_until = now_init_w + (wid * 6.0)
+                worker._consecutive_429 = base_strikes
+                worker.degraded_until = base_deg_until + (wid * 6.0)
+                if base_deg_until > now_init_w:
+                    worker.status = "DEGRADED_429"
                 self._workers.append(worker)
 
         session = get_market_session()
@@ -1932,9 +1986,12 @@ class FyersTbtManager:
             )
             return
 
-        # Worker 0 connects immediately
-        self._workers[0].connect()
-        self._ws = getattr(self._workers[0], "ws", None)
+        # Worker 0 connects only when global 429 cooldown permits
+        now_c0 = time.time()
+        if now_c0 >= float(getattr(self, "_global_429_until", 0.0) or 0.0):
+            self._last_connect_attempt_at = now_c0
+            self._workers[0].connect()
+            self._ws = getattr(self._workers[0], "ws", None)
 
         # Helper thread to connect workers 1 and 2 with staggered delay
         def _staggered_worker_connect():
@@ -1984,6 +2041,21 @@ class FyersTbtManager:
                 else:
                     self.sync_subscriptions()
             elif status in ("DEGRADED_429", "DISCONNECTED"):
+                if status == "DEGRADED_429":
+                    w_ref = (
+                        self._workers[worker_id]
+                        if (self._workers and worker_id < len(self._workers))
+                        else None
+                    )
+                    w_deg = float(getattr(w_ref, "degraded_until", 0.0) or 0.0) if w_ref else 0.0
+                    w_strikes = int(getattr(w_ref, "_consecutive_429", 1) or 1) if w_ref else 1
+                    self._global_429_strikes = max(
+                        int(getattr(self, "_global_429_strikes", 0) or 0), w_strikes
+                    )
+                    self._global_429_until = max(
+                        float(getattr(self, "_global_429_until", 0.0) or 0.0),
+                        time.time() + 30.0 if worker_id > 0 else w_deg,
+                    )
                 if status == "DEGRADED_429" and worker_id > 0 and self._workers:
                     # Do NOT permanently disable multi-socket on a single transient 429!
                     # Only if consecutive 429s persist (>= 5) do we place secondary workers on temporary probation
@@ -3802,11 +3874,15 @@ class FyersTbtManager:
 
         if self._multi_socket_entitled and self._workers:
             for w in self._workers:
-                if not w.connected and (
-                    w.status == "DISCONNECTED"
-                    or (w.status == "DEGRADED_429" and now >= w.degraded_until)
+                if (
+                    not w.connected
+                    and (
+                        w.status == "DISCONNECTED"
+                        or (w.status == "DEGRADED_429" and now >= w.degraded_until)
+                    )
+                    and self._connect_worker_staggered(w, now=now)
                 ):
-                    w.connect()
+                    break
 
         cleansed = self.cleanse_stale_scouts(ttl_sec=30.0)
         revolved = self.revolve_atm_strikes(force=True)

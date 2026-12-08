@@ -271,7 +271,18 @@ def detect_turtle_soup_sweep(
     try:
         from engine.market_dynamics_governor import get_market_dynamics_governor
 
-        as_of = datetime.combine(sess_date, datetime.now(IST).time()).replace(tzinfo=IST)
+        now_ist = datetime.now(IST)
+        ref_time = now_ist.time()
+        if (
+            df is not None
+            and len(df.index) > 0
+            and hasattr(df.index[-1], "time")
+            and data_date is not None
+            and data_date != now_ist.date()
+            and (df.index[-1].hour != 0 or df.index[-1].minute != 0)
+        ):
+            ref_time = df.index[-1].time()
+        as_of = datetime.combine(sess_date, ref_time).replace(tzinfo=IST)
         calib = get_market_dynamics_governor().get_calibration(
             clean_sym,
             strategy="TURTLE_SOUP",

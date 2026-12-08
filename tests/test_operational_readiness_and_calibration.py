@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from config.constants import IST
 
@@ -36,6 +37,7 @@ def test_meta_model_sparse_all_nan_columns_no_runtime_warning():
     assert model.status == "CALIBRATED"
 
 
+@pytest.mark.slow
 def test_calibration_runner_replay_trains_meta_model_and_backfills_iv(monkeypatch, tmp_path: Path):
     from engine.calibration_runner import CalibrationRunner
     from engine.iv_surface import load_historical_30d_ivs

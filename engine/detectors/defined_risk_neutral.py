@@ -24,7 +24,7 @@ from typing import Any, Optional
 import pandas as pd
 
 
-from config.constants import IST
+from config.constants import IST, NSE_INDEX_OPTION_ROOTS
 from engine.alert_identity import generate_alert_id, canonical_alert_symbol
 from engine.alert_model import AutoAlert
 from engine.defined_risk_spreads import build_defined_risk_spread
@@ -125,7 +125,8 @@ def _compute_trinity_0dte_neutral_context(
     for c in chain_contracts:
         iv_c = _extract_contract_attr(c, "iv")
         if iv_c is not None and float(iv_c) > 0:
-            ivs.append(float(iv_c))
+            raw_iv = float(iv_c)
+            ivs.append(raw_iv * 100.0 if raw_iv < 1.5 else raw_iv)
         gam = _extract_contract_attr(c, "gamma")
         oi = _extract_contract_attr(c, "oi")
         ot = str(_extract_contract_attr(c, "option_type", "") or "").upper()
@@ -169,8 +170,8 @@ def _compute_trinity_0dte_neutral_context(
         return None
 
     ib_inside_pd = bool(pdh > 0 and pdl > 0 and ib.ib_high <= pdh and ib.ib_low >= pdl)
-    is_s3_fly = bool(has_gex and net_gex >= 0.0 and ib_inside_pd and ib.ib_range_pct <= 0.85)
-    is_nse_index = symbol in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
+    is_s3_fly = bool(has_gex and net_gex > 0.0 and ib_inside_pd and ib.ib_range_pct <= 0.85)
+    is_nse_index = symbol in NSE_INDEX_OPTION_ROOTS
     if not is_s3_fly and not is_nse_index:
         # Blind OOS showed far-OTM SENSEX Iron Condor (S4) lacks net edge vs BFO spreads; allow S3 GEX Fly only on SENSEX.
         return None
@@ -193,6 +194,15 @@ def _compute_trinity_0dte_neutral_context(
         chain_contracts=chain_contracts if chain_contracts else None,
     )
     if not spread.legs or spread.max_profit <= 0 or spread.max_loss <= 0:
+        return None
+    if spread.pricing_provenance != "LIVE_CHAIN" or not spread.buy_wings_l2_clean:
+        logger.debug(
+            "[DefinedRiskNeutral] %s skipped %s: BUY wings lack clean L2/chain quotes (%s, buy_wings_l2_clean=%s).",
+            sleeve_name,
+            symbol,
+            spread.pricing_provenance,
+            spread.buy_wings_l2_clean,
+        )
         return None
 
     eff_qty = max(1, lot_size * num_lots)
@@ -271,7 +281,7 @@ def _compute_trinity_0dte_neutral_context(
             "iv_atm": round(eff_atm_iv, 2),
             "rv20": round(float(rv20), 2) if rv20 is not None else None,
             "vrp": vrp_pts,
-            "net_gex_positive": bool(net_gex >= 0.0) if has_gex else None,
+            "net_gex_positive": bool(net_gex > 0.0) if has_gex else None,
             "ib_range_pct": round(ib.ib_range_pct, 3),
             "ib_inside_pd": ib_inside_pd,
             "lot_size": eff_qty,
@@ -377,7 +387,8 @@ def detect_defined_risk_neutral(
             )
             if n_exp0:
                 dte_0dte = max(0, (n_exp0 - now_dt.date()).days)
-    except Exception:
+    except Exception as exc_dte0:
+        logger.debug("[DefinedRiskNeutral] 0DTE resolution skipped for %s: %s", symbol, exc_dte0)
         dte_0dte = None
 
     if (
@@ -397,6 +408,13 @@ def detect_defined_risk_neutral(
         )
         if trinity_alert is not None:
             return trinity_alert
+        in_trinity_win = ignore_time_gate or (
+            datetime.strptime("10:15", "%H:%M").time()
+            <= now_dt.time()
+            <= datetime.strptime("10:35", "%H:%M").time()
+        )
+        if in_trinity_win:
+            return None
 
     # Check non-trending regime indicators:
     # 1. ADX on intraday or daily candles
@@ -577,15 +595,13 @@ def detect_defined_risk_neutral(
     spot_vwap = 0.0
     if candles is not None and len(candles) >= 2:
         try:
-            c_df = candles
-            if hasattr(candles.index, "date"):
-                today_d = datetime.now(IST).date()
-                sub = candles[candles.index.date == today_d]
-                if len(sub) >= 2:
-                    c_df = sub
-                else:
-                    last_d = candles.index.date[-1]
-                    c_df = candles[candles.index.date == last_d]
+            from market.ohlcv_utils import isolate_session_bars
+
+            c_df = isolate_session_bars(
+                candles, ref_dt=now_dt, tz_convert="Asia/Kolkata", fallback_to_latest_date=True
+            )
+            if c_df is None or len(c_df) < 2:
+                c_df = candles
             vols = c_df["volume"].values if "volume" in c_df.columns else c_df["Volume"].values
             highs = c_df["high"].values if "high" in c_df.columns else c_df["High"].values
             lows = c_df["low"].values if "low" in c_df.columns else c_df["Low"].values
@@ -594,7 +610,8 @@ def detect_defined_risk_neutral(
             if tot_v > 0:
                 tp_arr = (highs + lows + closes) / 3.0
                 spot_vwap = round(float((tp_arr * vols).sum() / tot_v), 2)
-        except Exception:
+        except Exception as exc_vwap:
+            logger.debug("[DefinedRiskNeutral] Spot VWAP calc skipped for %s: %s", symbol, exc_vwap)
             spot_vwap = 0.0
 
     # Require at least 2 confirming range-bound signals (or index in low VIX <= 16.5 with narrow range)
@@ -621,13 +638,15 @@ def detect_defined_risk_neutral(
 
                 exp_d = _parse_expiry_date(exp_str)
                 if exp_d:
-                    dte_val = max(0, (exp_d - datetime.now(IST).date()).days)
+                    dte_val = max(0, (exp_d - now_dt.date()).days)
         if dte_val == 7:
             from market.calendar import get_nearest_weekly_expiry
 
-            n_exp = get_nearest_weekly_expiry(symbol)
+            n_exp = get_nearest_weekly_expiry(
+                symbol, ref_date=now_dt.date(), ref_time=now_dt.time()
+            )
             if n_exp:
-                dte_val = max(0, (n_exp - datetime.now(IST).date()).days)
+                dte_val = max(0, (n_exp - now_dt.date()).days)
     except Exception as e_dte:
         logger.debug(f"[DefinedRiskNeutral] Error resolving dynamic DTE for {symbol}: {e_dte}")
         dte_val = 7

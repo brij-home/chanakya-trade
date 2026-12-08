@@ -3000,6 +3000,9 @@ class FyersAPI(BrokerAPI):
                         f"DEPTH_CHAIN optionchain ({underlying})",
                         default_level=logging.INFO,
                     )
+                    if not isinstance(getattr(self, "_last_oc_failure_by_sym", None), dict):
+                        self._last_oc_failure_by_sym = {}
+                    self._last_oc_failure_by_sym[fyers_sym] = time.monotonic()
                     return []
             _oc_inflight = _begin_fyers_inflight(FyersCallCategory.DEPTH_CHAIN)
             _oc_t0 = time.perf_counter()
@@ -3021,7 +3024,8 @@ class FyersAPI(BrokerAPI):
                 if self._handle_auth_failure(failed_ts=req_token_ts):
                     fyers = self._get_fyers()
                     if fyers and _fyers_rate_limiter.acquire(
-                        category=FyersCallCategory.DEPTH_CHAIN
+                        category=FyersCallCategory.DEPTH_CHAIN,
+                        timeout=2.5,
                     ):
                         data = fyers.optionchain(params)
 
@@ -3034,6 +3038,9 @@ class FyersAPI(BrokerAPI):
                 _record_fyers_failure_if_applicable(
                     data, err_msg=err_msg, default_status_code=0, plane=CircuitPlane.DATA_CHAIN
                 )
+                if not isinstance(getattr(self, "_last_oc_failure_by_sym", None), dict):
+                    self._last_oc_failure_by_sym = {}
+                self._last_oc_failure_by_sym[fyers_sym] = time.monotonic()
                 return []
             get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_CHAIN)
             payload = data.get("data", {})
@@ -3308,7 +3315,7 @@ class FyersAPI(BrokerAPI):
             return []
 
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
+            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN, timeout=3.5):
                 _log_rate_gate_denied(f"expiries ({fyers_sym})", default_level=logging.INFO)
                 return []
             data = _record_sdk_outcome(
@@ -3368,7 +3375,7 @@ class FyersAPI(BrokerAPI):
         if not fyers:
             return None
         try:
-            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN):
+            if not _fyers_rate_limiter.acquire(category=FyersCallCategory.DEPTH_CHAIN, timeout=3.5):
                 return None
             data = _record_sdk_outcome(
                 fyers.optionchain({"symbol": fyers_symbol, "strikecount": 1}),

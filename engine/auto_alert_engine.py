@@ -337,6 +337,8 @@ class AutoAlertEngine:
 
         self._alerts: list[AutoAlert] = []
 
+        self._exiting_alert_ids: set[str] = set()
+
         self._cooldowns: dict[str, float] = {}  # signature -> timestamp
 
         self._cooldown_ttl = 600.0  # 10 minutes anti-spam per signature (reduced from 900s to enable PM re-evaluation)
@@ -4335,11 +4337,19 @@ class AutoAlertEngine:
                             )
 
                             try:
+                                from engine.alert_preferences import classify_alert_segment
                                 from web.sse import event_bus
 
+                                upgrade_payload = existing_same_thesis.to_dict()
+                                upgrade_payload.setdefault(
+                                    "segment", classify_alert_segment(existing_same_thesis)
+                                )
+                                upgrade_payload["timestamp"] = datetime.now(IST).strftime(
+                                    "%Y-%m-%d %H:%M:%S IST"
+                                )
                                 event_bus.publish_sync(
                                     "alert",
-                                    existing_same_thesis.to_dict(),
+                                    upgrade_payload,
                                 )
 
                             except Exception as _e_sse:
@@ -7787,16 +7797,44 @@ class AutoAlertEngine:
             "EXPIRED",
         }
         with self._lock:
-            if not getattr(alert, "is_active", True) and (
+            exiting_ids = getattr(self, "_exiting_alert_ids", None)
+            if exiting_ids is None:
+                exiting_ids = set()
+                self._exiting_alert_ids = exiting_ids
+            claim_key = str(getattr(alert, "alert_id", "") or id(alert))
+            already_terminal = not getattr(alert, "is_active", True) and (
                 getattr(alert, "is_archived", False)
                 or str(getattr(alert, "stage", "") or "").upper() in terminal_exit_stages
-            ):
+            )
+            if already_terminal or claim_key in exiting_ids:
                 logger.debug(
-                    "[AutoAlertEngine] Skipping duplicate terminal exit for already archived alert %s (%s)",
+                    "[AutoAlertEngine] Skipping duplicate terminal exit for already archived/in-flight alert %s (%s)",
                     getattr(alert, "alert_id", "unknown"),
                     getattr(alert, "stage", ""),
                 )
                 return bool(getattr(alert, "is_invalidated", False))
+            exiting_ids.add(claim_key)
+
+        try:
+            return self._execute_alert_exit_body(
+                alert,
+                reason,
+                current_ltp=current_ltp,
+                now_iso=now_iso,
+                loop_context=loop_context,
+            )
+        finally:
+            with self._lock:
+                exiting_ids.discard(claim_key)
+
+    def _execute_alert_exit_body(
+        self,
+        alert: AutoAlert,
+        reason: str,
+        current_ltp: Optional[float] = None,
+        now_iso: Optional[str] = None,
+        loop_context: str = "Batch",
+    ) -> bool:
 
         has_hit_t1_plus = bool(
             any(
@@ -8843,7 +8881,10 @@ class AutoAlertEngine:
         )
 
         with self._lock:
-            self._alerts.append(inv_alert)
+            self._alerts.insert(0, inv_alert)
+
+            if len(self._alerts) > self._max_buffer:
+                self._alerts.pop()
 
             self._save()
 
@@ -12552,7 +12593,10 @@ class AutoAlertEngine:
         )
 
         with self._lock:
-            self._alerts.append(alert)
+            self._alerts.insert(0, alert)
+
+            if len(self._alerts) > self._max_buffer:
+                self._alerts.pop()
 
             self._save()
 
@@ -13359,6 +13403,7 @@ class AutoAlertEngine:
         quotes_map: Optional[dict[str, Any]] = None,
         stagger_rotate: bool = True,
         cycle_index: Optional[int] = None,
+        ohlcv_map: Optional[dict[str, Any]] = None,
     ) -> list[str]:
         """Returns targets prioritized dynamically by Real-Time Velocity Score & Expiry."""
 
@@ -13421,7 +13466,9 @@ class AutoAlertEngine:
             try:
                 from engine.index_velocity import get_prioritized_index_symbols
 
-                targets = get_prioritized_index_symbols(watched_idx)
+                targets = get_prioritized_index_symbols(
+                    watched_idx, quotes_map=quotes_map, ohlcv_map=ohlcv_map
+                )
 
             except Exception:
                 targets = list(watched_idx)
@@ -21035,48 +21082,39 @@ class AutoAlertEngine:
         if quotes_map is None:
             quotes_map = self._get_cycle_quotes(unpin_syms)
 
+        tls_unpin = getattr(self, "_pool_tls", None)
+        dl_unpin = getattr(tls_unpin, "deadline", None) if tls_unpin is not None else None
         for sym in unpin_syms:
+            if dl_unpin is not None and time.monotonic() >= (dl_unpin - 1.0):
+                break
             try:
                 exch = "BSE" if sym == "SENSEX" else "NSE"
-
                 lookup_sym = f"{exch}:{sym}" if ":" not in sym else sym
-
                 q_obj = (quotes_map.get(lookup_sym) or quotes_map.get(sym)) if quotes_map else None
-
                 if q_obj is None:
                     raw_q = get_quote(lookup_sym)
-
                     q_obj = (
                         raw_q.get(lookup_sym) or raw_q.get(sym)
                         if isinstance(raw_q, dict)
                         else raw_q
                     )
-
                 spot = self._extract_quote_val(q_obj, "last_price", "ltp")
-
                 if spot <= 0:
                     continue
-
                 vwap_val = self._extract_quote_val(q_obj, "vwap", "average_price")
-
                 clean_sym = canonical_alert_symbol(sym)
-
                 chain = (
                     (chains_map.get(sym) or chains_map.get(clean_sym))
                     if chains_map is not None
                     else None
                 )
-
                 if chain is None:
                     chain = get_options_chain(sym)
-
                     if chains_map is not None and chain:
                         chains_map[sym] = chain
                         chains_map[clean_sym] = chain
-
                 if not chain:
                     continue
-
                 ctx = DetectionContext(
                     symbol=f"{exch}:{sym}",
                     canonical_symbol=sym,
@@ -21211,7 +21249,12 @@ class AutoAlertEngine:
                 logger.debug(f"[AutoAlertEngine] Dynamic equity prioritization skipped: {e_sort}")
 
         # Step 1.8: In-Memory Universe Velocity Rotator (Frontier 4):
-        active_cycle_targets = self._get_prioritized_targets(max_targets=35)
+        try:
+            active_cycle_targets = self._get_prioritized_targets(
+                max_targets=35, quotes_map=quotes_map, ohlcv_map=ohlcv_map
+            )
+        except TypeError:
+            active_cycle_targets = self._get_prioritized_targets(max_targets=35)
         _stage_timings["targets"] = round(time.perf_counter() - _t_stage, 2)
         _t_stage = time.perf_counter()
 
@@ -21274,7 +21317,7 @@ class AutoAlertEngine:
                     watched_indices=tuple(_idx_w_set),
                     max_equity_chains=10,
                     max_workers=4,
-                    wall_budget_sec=5.5,
+                    wall_budget_sec=8.0,
                 )
             except Exception as _ce_tgt:
                 logger.debug(f"[AutoAlertEngine] Bounded tgt_chains warm skipped: {_ce_tgt}")
@@ -24103,6 +24146,16 @@ class AutoAlertEngine:
                 seen_ids.add(aid)
 
             res.append(a)
+
+        from engine.storage.alert_repository import alert_recency_epoch
+
+        res.sort(
+            key=lambda a: (
+                alert_recency_epoch(a),
+                float(getattr(a, "_recorded_epoch", 0.0) or 0.0),
+            ),
+            reverse=True,
+        )
 
         if view_mode.upper() == "ACTIVE":
             res = [a for a in res if a.is_active]

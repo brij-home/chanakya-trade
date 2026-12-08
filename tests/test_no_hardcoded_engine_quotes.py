@@ -13,7 +13,11 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 import pytest
+
+_PRICE_CTOR_RE = re.compile(r"\b(?:DetectionContext|build_detection_context|AutoAlert)\s*\(")
+_PRICE_KW_RE = re.compile(r"\b(?:ltp|trigger_level|entry_price)\s*=")
 
 
 def test_zero_hardcoded_prices_in_engine_ast():
@@ -35,6 +39,8 @@ def test_zero_hardcoded_prices_in_engine_ast():
 
         try:
             source = py_file.read_text(encoding="utf-8")
+            if not _PRICE_CTOR_RE.search(source) or not _PRICE_KW_RE.search(source):
+                continue
             tree = ast.parse(source, filename=str(py_file))
         except Exception as exc:
             pytest.fail(f"Failed to parse AST for {py_file}: {exc}")

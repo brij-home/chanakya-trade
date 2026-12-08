@@ -110,7 +110,12 @@ class ShoonyaAPI(BrokerAPI):
         self._account_id = ""
         self._user_profile: Optional[UserProfile] = None
         self._instrument_cache: dict[str, dict[str, str]] = {}
-        self._client = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0))
+        from market.http_pool import get_cached_ssl_context
+
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            verify=get_cached_ssl_context(),
+        )
         self._ws = None
         self._ws_thread: Optional[threading.Thread] = None
         self._ws_stop = threading.Event()

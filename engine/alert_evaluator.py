@@ -1232,7 +1232,8 @@ def _resolve_live_exchange_hl(
                         day_high = qh
                     if ql > 0 and (day_low <= 0 or ql < day_low):
                         day_low = ql
-                    break
+                    if qh > 0 or ql > 0:
+                        break
     except Exception as exc_ws_hl:
         logger.debug(f"[AlertEvaluator] WS OHLC refresh skipped for {lookup_sym}: {exc_ws_hl}")
 
@@ -2104,13 +2105,22 @@ def evaluate_alert_targets_and_trailing(
             )
             is_coherent = (entry <= 0) or (0.4 * entry <= day_high <= 2.5 * entry)
             aid_s = str(getattr(alert, "alert_id", "") or getattr(alert, "symbol", ""))
+            is_opt_contract = bool(
+                getattr(alert, "option_type", None)
+                or getattr(alert, "strike", None)
+                or str(getattr(alert, "derivative_type", "") or "").upper()
+                in ("CE", "PE", "OPTION")
+            )
+            tol_up = 1.10 if is_opt_contract else 1.02
+            tol_dn = 0.90 if is_opt_contract else 0.98
+            tol_label = "10%" if is_opt_contract else "2%"
 
             if is_bullish and day_high > 0 and is_coherent:
-                if current_ltp > day_high * 1.02:
+                if current_ltp > day_high * tol_up:
                     if _should_log_phantom_warning(aid_s, "HIGH"):
                         logger.warning(
                             f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
-                            f"current_ltp={current_ltp} exceeds exchange day_high={day_high} by >2%."
+                            f"current_ltp={current_ltp} exceeds exchange day_high={day_high} by >{tol_label}."
                         )
                     current_ltp = day_high
                     pnl_pts = current_ltp - entry
@@ -2123,11 +2133,11 @@ def evaluate_alert_targets_and_trailing(
                     is_t2_hit = bool(t2_level and current_ltp >= t2_level and t2_level > t1_level)
                     is_final_hit = current_ltp >= target_final
             elif not is_bullish and day_low > 0 and is_coherent:
-                if current_ltp < day_low * 0.98:
+                if current_ltp < day_low * tol_dn:
                     if _should_log_phantom_warning(aid_s, "LOW"):
                         logger.warning(
                             f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
-                            f"current_ltp={current_ltp} below exchange day_low={day_low} by >2%."
+                            f"current_ltp={current_ltp} below exchange day_low={day_low} by >{tol_label}."
                         )
                     current_ltp = day_low
                     pnl_pts = entry - current_ltp

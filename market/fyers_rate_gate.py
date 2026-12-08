@@ -1341,7 +1341,7 @@ class UnifiedFyersRateGate:
             elif category == FyersCallCategory.HISTORICAL:
                 timeout = 30.0
             elif category == FyersCallCategory.DEPTH_CHAIN:
-                timeout = 25.0
+                timeout = 4.5
             else:
                 timeout = 8.0
 

@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -222,6 +223,7 @@ class CusumWatchdog:
         self._configs: dict[tuple[str, str], CusumStreamConfig] = {}
         self._states: dict[tuple[str, str], CusumStreamState] = {}
         self._ingested_tco_ids: set[str] = set()
+        self._last_tco_ingest_mono: float = 0.0
         if auto_persist and persist_path is not None:
             self._load()
 
@@ -319,6 +321,7 @@ class CusumWatchdog:
         as_of: Optional[datetime] = None,
         record_id: Optional[str] = None,
         epsilon: float = 1e-6,
+        _persist: bool = True,
     ) -> CusumStreamState:
         """Advance tabular two-sided CUSUM with one causal observation."""
         x_val = float(value)
@@ -390,7 +393,8 @@ class CusumWatchdog:
             else:
                 st.state = "NORMAL"
 
-            self._maybe_persist()
+            if _persist:
+                self._maybe_persist()
             return st
 
     def step_cooldown(
@@ -435,8 +439,18 @@ class CusumWatchdog:
             self._maybe_persist()
             return st
 
-    def ingest_execution_tco_logs(self, *, limit: int = 200) -> int:
+    def ingest_execution_tco_logs(self, *, limit: int = 200, min_interval_sec: float = 0.0) -> int:
         """Ingest slippage drag (bps) from persisted execution_tco_logs into CUSUM stream."""
+        if min_interval_sec > 0.0:
+            now_mono = time.monotonic()
+            with self._lock:
+                if (
+                    self._last_tco_ingest_mono > 0.0
+                    and (now_mono - self._last_tco_ingest_mono) < min_interval_sec
+                ):
+                    return 0
+                self._last_tco_ingest_mono = now_mono
+
         try:
             from engine.order_lifecycle import summarize_execution_tco
 
@@ -464,10 +478,25 @@ class CusumWatchdog:
             else:
                 slip_bps = float(row.get("total_tco_bps") or 0.0)
             det = str(row.get("symbol") or "GLOBAL").upper().strip()
-            self.update("GLOBAL", STREAM_EXECUTION_SLIPPAGE_DRAG, slip_bps, record_id=rec_id)
+            self.update(
+                "GLOBAL",
+                STREAM_EXECUTION_SLIPPAGE_DRAG,
+                slip_bps,
+                record_id=rec_id,
+                _persist=False,
+            )
             if det and det != "GLOBAL":
-                self.update(det, STREAM_EXECUTION_SLIPPAGE_DRAG, slip_bps, record_id=rec_id)
+                self.update(
+                    det,
+                    STREAM_EXECUTION_SLIPPAGE_DRAG,
+                    slip_bps,
+                    record_id=rec_id,
+                    _persist=False,
+                )
             ingested += 1
+        if ingested > 0:
+            with self._lock:
+                self._maybe_persist()
         return ingested
 
     def get_detector_governance(

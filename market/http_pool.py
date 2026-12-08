@@ -10,20 +10,35 @@ cookie-persisting session management for NSE endpoints, and deterministic teardo
 from __future__ import annotations
 
 import logging
+import ssl
 import threading
 import time
 from typing import Optional
 
+import certifi
 import httpx
 
 logger = logging.getLogger("chanakya.http_pool")
 
+_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SSL_CONTEXT_LOCK = threading.Lock()
 _SHARED_CLIENT: Optional[httpx.Client] = None
 _NSE_CLIENT: Optional[httpx.Client] = None
 _BINANCE_CLIENT: Optional[httpx.Client] = None
 _CLIENT_LOCK = threading.Lock()
 _NSE_LAST_INIT: float = 0.0
 _NSE_COOKIE_TTL = 300.0  # 5 minutes cookie freshness
+
+
+def get_cached_ssl_context() -> ssl.SSLContext:
+    """Return a shared TLS SSLContext so httpx clients avoid reloading OS/CA stores per instance."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+    return _SSL_CONTEXT
+
 
 _DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -54,6 +69,7 @@ def get_shared_client() -> httpx.Client:
                     headers=_DEFAULT_HEADERS,
                     follow_redirects=True,
                     timeout=httpx.Timeout(10.0, connect=5.0),
+                    verify=get_cached_ssl_context(),
                     limits=httpx.Limits(
                         max_keepalive_connections=20,
                         max_connections=50,
@@ -80,6 +96,7 @@ def get_nse_client() -> httpx.Client:
                     headers=_NSE_HEADERS,
                     follow_redirects=True,
                     timeout=httpx.Timeout(10.0, connect=5.0),
+                    verify=get_cached_ssl_context(),
                     limits=httpx.Limits(
                         max_keepalive_connections=10,
                         max_connections=25,
@@ -129,6 +146,7 @@ def get_binance_client() -> httpx.Client:
                 _BINANCE_CLIENT = httpx.Client(
                     follow_redirects=True,
                     timeout=httpx.Timeout(8.0, connect=4.0),
+                    verify=get_cached_ssl_context(),
                     limits=httpx.Limits(
                         max_keepalive_connections=8,
                         max_connections=16,

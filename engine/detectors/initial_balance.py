@@ -183,6 +183,17 @@ def _compute_amt_value_context(
     return ctx
 
 
+_S2_PM_PB_INDICES = FNO_INDEX_ROOTS - frozenset({"MIDCPNIFTY", "BANKEX"})
+
+
+def _is_test_env() -> bool:
+    return (
+        (os.environ.get("CHANAKYA_TESTING") == "1")
+        or (os.environ.get("DEPLOY_MODE") == "test")
+        or ("PYTEST_CURRENT_TEST" in os.environ)
+    )
+
+
 def _evaluate_s2_pm_pullback_credit(
     *,
     clean_sym: str,
@@ -201,10 +212,10 @@ def _evaluate_s2_pm_pullback_credit(
       - Window `11:45–14:15 IST`, strictly `DTE in {0, 2, 3, 4}` (excludes `DTE=1` & zero-theta `DTE=5`).
       - `VRP > 0` (`IV_ATM > RV20`).
       - Pullback bar touching 5m EMA20 aligned with VWAP & outside 60m Initial Balance ->
-        `BULL_PUT_SPREAD` / `BEAR_CALL_SPREAD` (`0.30d` short / `0.8%` wing, `min credit/width >= 0.16`,
+        `BULL_PUT_SPREAD` / `BEAR_CALL_SPREAD` (`0.22d` short / `0.08d` wing, `min credit/width >= 0.16`,
         `60%` TP / `0.90x` SL).
     """
-    if clean_sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"):
+    if clean_sym not in _S2_PM_PB_INDICES:
         return None
     curr_t = now_dt.time()
     if not ignore_time_gate and not (
@@ -226,18 +237,24 @@ def _evaluate_s2_pm_pullback_credit(
         return None
 
     # Resolve DTE cleanly and enforce strictly DTE in {0, 2, 3, 4}
+    from engine.detection_context import coerce_chain_records
+
+    chain_list = coerce_chain_records(chain)
+    if chain is not None and not chain_list:
+        return None
     dte_val: Optional[int] = None
     exp_date_str: Optional[str] = None
     ivs: list[float] = []
-    if chain:
-        for c in chain:
+    if chain_list:
+        for c in chain_list:
             c_iv = c.get("iv") if isinstance(c, dict) else getattr(c, "iv", None)
             if c_iv is not None and float(c_iv) > 0:
-                ivs.append(float(c_iv))
+                raw_iv = float(c_iv)
+                ivs.append(raw_iv * 100.0 if raw_iv < 1.5 else raw_iv)
         exp0 = (
-            chain[0].get("expiry")
-            if isinstance(chain[0], dict)
-            else getattr(chain[0], "expiry", None)
+            chain_list[0].get("expiry")
+            if isinstance(chain_list[0], dict)
+            else getattr(chain_list[0], "expiry", None)
         )
         if exp0:
             from engine.alert_expiry import _parse_expiry_date
@@ -256,7 +273,8 @@ def _evaluate_s2_pm_pullback_credit(
             if ed is not None:
                 dte_val = max(0, (ed - now_dt.date()).days)
                 exp_date_str = ed.isoformat()
-        except Exception:
+        except Exception as exc_dte:
+            logger.debug("[InitialBalance] S2 DTE lookup skipped for %s: %s", clean_sym, exc_dte)
             dte_val = None
     if dte_val not in (0, 2, 3, 4):
         return None
@@ -270,7 +288,8 @@ def _evaluate_s2_pm_pullback_credit(
             v = get_vix()
             if v is not None and float(v) > 0:
                 eff_iv = float(v)
-        except Exception:
+        except Exception as exc_vix:
+            logger.debug("[InitialBalance] S2 VIX fallback skipped for %s: %s", clean_sym, exc_vix)
             eff_iv = None
     rv20: Optional[float] = None
     if df_daily is not None and len(df_daily) >= 22:
@@ -282,7 +301,8 @@ def _evaluate_s2_pm_pullback_credit(
             df_prior = daily_clean.loc[pd.to_datetime(daily_clean.index).date < now_dt.date()]
             if len(df_prior) >= 21:
                 rv20 = compute_realized_vol_20d(df_prior)
-        except Exception:
+        except Exception as exc_rv:
+            logger.debug("[InitialBalance] S2 RV20 calc skipped for %s: %s", clean_sym, exc_rv)
             rv20 = None
     if eff_iv is None or rv20 is None or eff_iv <= float(rv20):
         return None
@@ -312,9 +332,9 @@ def _evaluate_s2_pm_pullback_credit(
 
     import numpy as np
 
-    c_np = closes
+    tp_np = (highs + lows + closes) / 3.0
     v_np = np.asarray(vols, dtype=float)
-    vwap_cur = float(np.sum(c_np * v_np) / max(1.0, float(np.sum(v_np))))
+    vwap_cur = float(np.sum(tp_np * v_np) / max(1.0, float(np.sum(v_np))))
     o_cur, h_cur, l_cur, c_cur = (
         float(opens[-1]),
         float(highs[-1]),
@@ -344,7 +364,7 @@ def _evaluate_s2_pm_pullback_credit(
     strat_name = "BULL_PUT_SPREAD" if is_bull else "BEAR_CALL_SPREAD"
 
     from engine.position_sizer import get_lot_size
-    from engine.defined_risk_spreads import build_defined_risk_spread
+    from engine.defined_risk_spreads import build_defined_risk_spread, verify_spread_l2_quotes
 
     lot_sz = max(1, int(get_lot_size(clean_sym) or 1))
     num_lots = 3
@@ -357,11 +377,16 @@ def _evaluate_s2_pm_pullback_credit(
         lot_size=lot_sz,
         num_lots=num_lots,
         expiry_date=exp_date_str,
-        short_delta=0.30,
-        wing_pct=0.008,
-        chain_contracts=chain if chain else None,
+        short_delta=0.22,
+        wing_delta=0.08,
+        chain_contracts=chain_list if chain_list else None,
     )
     if len(spread.legs) < 2 or spread.net_debit_or_credit >= 0:
+        return None
+    if spread.pricing_provenance != "LIVE_CHAIN" or spread.quoted_legs_count < 2:
+        return None
+    quotes_clean, _ = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
+    if not quotes_clean:
         return None
     eff_qty = max(1, lot_sz * num_lots)
     credit_tot = abs(float(spread.net_debit_or_credit))
@@ -404,11 +429,7 @@ def _evaluate_s2_pm_pullback_credit(
         f"{'above' if is_bull else 'below'} 5m EMA20 (₹{ema_cur:,.1f}) & VWAP (₹{vwap_cur:,.1f}) after IB breakout. "
         f"Collects ₹{credit_per_unit:.1f}/unit; TP 60% credit / SL 0.90x credit."
     )
-    is_test_env = (
-        (os.environ.get("CHANAKYA_TESTING") == "1")
-        or (os.environ.get("DEPLOY_MODE") == "test")
-        or ("PYTEST_CURRENT_TEST" in os.environ)
-    )
+    is_test_env = _is_test_env()
     alert = AutoAlert(
         alert_id=generate_alert_id(
             clean_sym,
@@ -510,12 +531,7 @@ def detect_initial_balance_setups(
     if hasattr(now_dt, "tzinfo") and now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=IST)
 
-    is_test_env = (
-        (os.environ.get("CHANAKYA_TESTING") == "1")
-        or (os.environ.get("DEPLOY_MODE") == "test")
-        or ("PYTEST_CURRENT_TEST" in os.environ)
-        or ignore_time_gate
-    )
+    is_test_env = _is_test_env() or ignore_time_gate
 
     # Time gate: IB completes at 10:15 IST
     if not is_test_env and now_dt.time() < datetime.strptime("10:15", "%H:%M").time():
@@ -850,16 +866,28 @@ def detect_initial_balance_setups(
     opt_lot = 1
     exp_date = None
 
-    if chain:
-        matching = [c for c in chain if getattr(c, "option_type", "") == opt_type]
+    from engine.detection_context import coerce_chain_records
+
+    chain_records = coerce_chain_records(chain)
+    if chain_records:
+
+        def _c_get(c: Any, field: str, default: Any = None) -> Any:
+            return c.get(field, default) if isinstance(c, dict) else getattr(c, field, default)
+
+        matching = [
+            c for c in chain_records if str(_c_get(c, "option_type", "") or "").upper() == opt_type
+        ]
         if matching:
             # Pick ATM strike
-            matching.sort(key=lambda c: abs(float(getattr(c, "strike", 0.0) or 0.0) - spot))
+            matching.sort(key=lambda c: abs(float(_c_get(c, "strike", 0.0) or 0.0) - spot))
             best = matching[0]
-            strike = float(getattr(best, "strike", 0.0) or spot)
-            opt_prem = float(getattr(best, "last_price", 0.0) or 0.0)
-            contract_sym = getattr(best, "symbol", f"{clean_sym}{format_strike(strike)}{opt_type}")
-            exp_date = getattr(best, "expiry", None)
+            strike = float(_c_get(best, "strike", 0.0) or spot)
+            opt_prem = float(_c_get(best, "last_price", 0.0) or 0.0)
+            contract_sym = (
+                _c_get(best, "symbol", f"{clean_sym}{format_strike(strike)}{opt_type}")
+                or f"{clean_sym}{format_strike(strike)}{opt_type}"
+            )
+            exp_date = _c_get(best, "expiry", None)
             from engine.position_sizer import get_lot_size
 
             opt_lot = get_lot_size(clean_sym)

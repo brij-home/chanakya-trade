@@ -608,7 +608,7 @@ def register_default_detectors() -> None:
             return detect_single_crypto_symbol(
                 symbol=ctx.canonical_symbol,
                 ltp=ctx.ltp,
-                ohlcv_15m=ctx.candles_15m or ctx.candles_5m,
+                ohlcv_15m=(ctx.candles_15m if ctx.candles_15m is not None else ctx.candles_5m),
             )
         return None
 
@@ -1136,6 +1136,42 @@ def register_default_detectors() -> None:
 register_default_detectors()
 
 
+def is_chain_non_empty(chain: Any) -> bool:
+    """Return True if an option chain (list, dict, or DataFrame Proxy) has at least one row."""
+    if chain is None:
+        return False
+    if isinstance(chain, pd.DataFrame):
+        return not chain.empty
+    try:
+        return len(chain) > 0
+    except TypeError:
+        return bool(chain)
+
+
+def pick_chain_from_map(chains_map: Optional[dict[str, Any]], *keys: str) -> Any:
+    """Return the first non-empty option chain entry from `chains_map` without DataFrame.__bool__."""
+    if not isinstance(chains_map, dict):
+        return None
+    for k in keys:
+        val = chains_map.get(k)
+        if is_chain_non_empty(val):
+            return val
+    return None
+
+
+def coerce_chain_records(chain: Any) -> list[Any]:
+    """Normalize list/tuple/DataFrame option chain inputs into a safe Python list."""
+    if chain is None:
+        return []
+    if isinstance(chain, pd.DataFrame):
+        return [] if chain.empty else chain.to_dict("records")
+    if isinstance(chain, list):
+        return chain
+    if isinstance(chain, tuple):
+        return list(chain)
+    return list(chain) if is_chain_non_empty(chain) else []
+
+
 def resolve_detector_daily_and_chain(
     sym: str,
     clean_sym: str,
@@ -1157,8 +1193,8 @@ def resolve_detector_daily_and_chain(
             df_daily = get_ohlcv(clean_sym, exchange=exch, interval="day", days=days)
         except Exception:
             df_daily = None
-    chain = (chains_map or {}).get(sym) or (chains_map or {}).get(clean_sym)
-    if not chain and chains_map is None:
+    chain = pick_chain_from_map(chains_map, sym, clean_sym)
+    if not is_chain_non_empty(chain) and chains_map is None:
         try:
             from market.oc_manager import get_oc_manager
 

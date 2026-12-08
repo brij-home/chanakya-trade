@@ -2047,6 +2047,22 @@ def skill_auto_alerts_cleanup(
         reaped = auto_alert_engine.reap_expired_alerts()
         purged = auto_alert_engine.cleanup_archived_records(max_age_days=max_age_days)
         surviving = auto_alert_engine.get_alerts(limit=500)
+        if reaped > 0 or purged > 0:
+            try:
+                from web.sse import event_bus
+
+                event_bus.publish_sync(
+                    "alert",
+                    {
+                        "type": "auto_alerts_sync",
+                        "reason": "cleanup",
+                        "reaped": reaped,
+                        "purged": purged,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            except Exception as e_suppressed:
+                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
         return {
             "status": "ok",
             "data": {
@@ -2073,6 +2089,22 @@ def skill_auto_alerts_cleanup_expired(req: Optional[dict] = None):
         else:
             reaped = auto_alert_engine.reap_expired_alerts()
         pruned = auto_alert_engine.cleanup_archived_records(max_age_days=3)
+        if reaped > 0 or pruned > 0:
+            try:
+                from web.sse import event_bus
+
+                event_bus.publish_sync(
+                    "alert",
+                    {
+                        "type": "auto_alerts_sync",
+                        "reason": "cleanup_expired",
+                        "reaped": reaped,
+                        "pruned": pruned,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            except Exception as e_suppressed:
+                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
         return {
             "status": "ok",
             "data": {
@@ -2093,6 +2125,21 @@ def skill_auto_alerts_purge_expired():
         from engine.auto_alert_engine import auto_alert_engine
 
         purged = auto_alert_engine.purge_expired_alerts()
+        if purged > 0:
+            try:
+                from web.sse import event_bus
+
+                event_bus.publish_sync(
+                    "alert",
+                    {
+                        "type": "auto_alerts_sync",
+                        "reason": "purge_expired",
+                        "purged": purged,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            except Exception as e_suppressed:
+                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
         return {
             "status": "ok",
             "data": {

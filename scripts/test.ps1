@@ -31,6 +31,13 @@ $args += @(
 if (-not $All -and -not $Network) { $args += @("-m", "not network and not slow") }
 elseif (-not $Network) { $args += @("-m", "not network") }
 if ($Slow) { $args += @("-m", "slow and not network") }
+$hasExplicitWorkers = $PytestArgs -and ($PytestArgs -contains "-n" -or ($PytestArgs | Where-Object { $_ -match "^-n\d+|^--numprocesses" }))
+$isFullTarget = ($TestPath.Count -eq 1 -and ($TestPath[0] -eq "tests" -or $TestPath[0] -eq "tests/" -or $TestPath[0] -eq "tests\"))
+if ($isFullTarget -and -not $hasExplicitWorkers) {
+    $cpuCount = [Environment]::ProcessorCount
+    $workers = [Math]::Max(2, [Math]::Min(8, $cpuCount - 2))
+    $args += @("-n", "$workers", "--dist", "loadscope")
+}
 if ($PytestArgs) { $args += $PytestArgs }
 
 Push-Location $RootDir

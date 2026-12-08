@@ -467,8 +467,16 @@ def warm_cycle_target_chains(
     """Concurrently pre-warm missing option chains within a strict wall-clock budget."""
     if not active_targets:
         return
+    use_default_fetcher = fetch_chain_fn is None
     if fetch_chain_fn is None:
         from market.options import get_options_chain as fetch_chain_fn
+
+    is_cached_fn = None
+    if use_default_fetcher:
+        try:
+            from market.options import is_chain_cached_fresh as is_cached_fn
+        except Exception:
+            is_cached_fn = None
 
     idx_set = {canonical_alert_symbol(s).upper() for s in watched_indices}
     to_warm: list[tuple[str, str]] = []
@@ -481,6 +489,17 @@ def warm_cycle_target_chains(
         seen_clean.add(c_tgt)
         if c_tgt in chains_map or tgt in chains_map:
             continue
+        if is_cached_fn is not None and is_cached_fn(c_tgt):
+            try:
+                cached_ch = fetch_chain_fn(c_tgt)
+                if cached_ch:
+                    chains_map[c_tgt] = cached_ch
+                    chains_map[tgt] = cached_ch
+                    continue
+            except Exception as exc_hit:
+                logger.debug(
+                    f"[UniverseScheduler] Cached chain hydration skipped for {tgt}: {exc_hit}"
+                )
         is_idx = c_tgt in idx_set
         if not is_idx:
             if eq_budget >= max_equity_chains:

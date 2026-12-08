@@ -1,5 +1,5 @@
 ﻿import { create } from 'zustand'
-import { isTestOrSimAlert, isAlertActive, INDEX_LOT_SIZES } from '../components/Views/alerts/alertHelpers'
+import { isTestOrSimAlert, isAlertActive, INDEX_LOT_SIZES, parseAlertTimestampMs } from '../components/Views/alerts/alertHelpers'
 import { getBaseUrl, useChatStore } from './chatStore'
 import { createVisibilityInterval } from '../utils/visibilityPoll'
 
@@ -43,9 +43,10 @@ function loadStoredNotifications() {
 
       if (timeStr) {
         try {
-          const d = new Date(String(timeStr).replace(' IST', '').trim())
-          if (!isNaN(d.getTime())) {
-            const ageDays = (now.getTime() - d.getTime()) / 86_400_000
+          const tsMs = parseAlertTimestampMs(timeStr)
+          if (tsMs != null) {
+            const d = new Date(tsMs)
+            const ageDays = (now.getTime() - tsMs) / 86_400_000
             if (isCrypto) {
               if (ageDays >= 1) {
                 return {
@@ -250,6 +251,7 @@ export function normalizeNotification(rawPayload) {
     (isIntradayType ? 'INTRADAY' : (tradePlan?.timeframe?.toUpperCase().includes('SWING') ? 'SWING_MID' : 'INTRADAY'))
 
   return {
+    ...payload,
     id,
     alert_id: id,
     symbol: cleanSym,
@@ -260,7 +262,7 @@ export function normalizeNotification(rawPayload) {
     option_type: optType,
     direction: payload.direction || (payload.headline?.includes('BULL') ? 'BULLISH' : 'BEARISH'),
     alert_type: payload.alert_type || 'ALERT',
-    stage: payload.stage || (isInvalidated ? 'INVALIDATED' : isTarget ? 'TARGET_ACHIEVED' : isTrail ? 'TRAILING_UPDATE' : 'ACTIVE'),
+    stage: payload.stage || (isInvalidated ? 'INVALIDATED' : isTarget ? 'TARGET_ACHIEVED' : isTrail ? 'TRAILING_UPDATE' : payload.is_archived ? 'EXPIRED' : 'ACTIVE'),
     time_horizon: timeHorizon,
     timeHorizon: timeHorizon,
     is_active: payload.is_active !== undefined ? Boolean(payload.is_active) : isAlertActive(payload),
@@ -275,7 +277,7 @@ export function normalizeNotification(rawPayload) {
     achieved_milestones: payload.achieved_milestones || [],
     is_target: isTarget,
     is_trail: isTrail,
-    is_test: isTest,
+    is_test: Boolean(payload.is_test || isTest),
     spot: spotNum,
     premium: premiumNum,
     ltp: ltpNum,
@@ -308,6 +310,7 @@ export function normalizeNotification(rawPayload) {
     rawPayload: payload,
     created_at: payload.created_at || rawTime,
     timestamp: rawTime,
+    _receivedAtMs: rawPayload._receivedAtMs ?? payload._receivedAtMs ?? Date.now(),
     read: false,
   }
 }
@@ -322,6 +325,7 @@ export const useNotificationStore = create((set, get) => ({
 
   isLoading: false,
   lastSyncedAt: null,
+  serverCounts: null,
   setIsLoading: (isLoading) => set({ isLoading }),
 
   setDropdownOpen: (isOpen) => set({ isDropdownOpen: isOpen }),
@@ -329,7 +333,7 @@ export const useNotificationStore = create((set, get) => ({
 
   setSelectedNotification: (notif) => set({ selectedNotification: notif }),
 
-  syncRecentAlerts: (rawList) => {
+  syncRecentAlerts: (rawList, counts = null) => {
     if (!Array.isArray(rawList)) return
     const normalized = rawList
       .map((item) => normalizeNotification(item))
@@ -352,23 +356,23 @@ export const useNotificationStore = create((set, get) => ({
       }
 
       // Preserve only recently received in-flight SSE alerts (< 90s) not yet captured in backend snapshot
-      const now = new Date()
+      const nowMs = Date.now()
       for (const rem of existingMap.values()) {
-        const timeStr = rem.created_at || rem.timestamp
-        if (timeStr) {
-          try {
-            const d = new Date(String(timeStr).replace(' IST', '').trim())
-            if (!isNaN(d.getTime()) && (now.getTime() - d.getTime()) < 90_000) {
-              merged.push(rem)
-            }
-          } catch (_) {}
+        const tsMs = Number.isFinite(rem._receivedAtMs)
+          ? rem._receivedAtMs
+          : parseAlertTimestampMs(rem.created_at || rem.timestamp)
+        if (tsMs != null) {
+          const ageMs = nowMs - tsMs
+          if (ageMs >= -5_000 && ageMs < 90_000) {
+            merged.push(rem)
+          }
         }
       }
 
-      // Sort newest-first based on timestamp / created_at
+      // Sort newest-first based on IST-aware parsed timestamp / created_at
       merged.sort((a, b) => {
-        const timeA = new Date(String(a.timestamp || a.created_at || '').replace(' IST', '')).getTime() || 0
-        const timeB = new Date(String(b.timestamp || b.created_at || '').replace(' IST', '')).getTime() || 0
+        const timeA = parseAlertTimestampMs(a.created_at || a.timestamp) || 0
+        const timeB = parseAlertTimestampMs(b.created_at || b.timestamp) || 0
         return timeB - timeA
       })
 
@@ -377,6 +381,7 @@ export const useNotificationStore = create((set, get) => ({
       return {
         notifications: next,
         unreadCount: next.filter((n) => !n.read).length,
+        serverCounts: counts || s.serverCounts,
         lastSyncedAt: new Date().toISOString(),
         isLoading: false,
       }
@@ -428,7 +433,12 @@ export const useNotificationStore = create((set, get) => ({
       let next
       if (existingIdx >= 0) {
         next = [...s.notifications]
-        next[existingIdx] = { ...next[existingIdx], ...item, read: false }
+        const prev = next[existingIdx]
+        const lifecycleChanged =
+          prev.stage !== item.stage ||
+          Boolean(prev.is_invalidated) !== Boolean(item.is_invalidated) ||
+          (prev.target_status || 'PENDING') !== (item.target_status || 'PENDING')
+        next[existingIdx] = { ...prev, ...item, read: lifecycleChanged ? false : prev.read }
       } else {
         next = [item, ...s.notifications].slice(0, MAX_NOTIFICATIONS)
       }
@@ -505,10 +515,16 @@ export const useNotificationStore = create((set, get) => ({
     if (state.isLoading) return // skip if a fetch is already in-flight
     if (isManual) set({ isLoading: true })
     try {
-      let list = []
+      let list = null
+      let counts = null
       try {
         const res = await fn('/skills/alerts/auto/list', { view_mode: 'ALL', limit: 300 })
-        list = res?.data ?? res ?? []
+        if (res && typeof res === 'object' && 'data' in res && Array.isArray(res.data)) {
+          list = res.data
+          counts = res.counts || null
+        } else if (Array.isArray(res)) {
+          list = res
+        }
       } catch (_callErr) {
         // Vite browser dev fallback — sidecar IPC unavailable
         try {
@@ -523,7 +539,12 @@ export const useNotificationStore = create((set, get) => ({
             })
             if (directRes.ok) {
               const data = await directRes.json()
-              list = data?.data ?? data ?? []
+              if (data && typeof data === 'object' && 'data' in data && Array.isArray(data.data)) {
+                list = data.data
+                counts = data.counts || null
+              } else if (Array.isArray(data)) {
+                list = data
+              }
             }
           } finally {
             clearTimeout(timer)
@@ -532,8 +553,8 @@ export const useNotificationStore = create((set, get) => ({
           // Backend offline or reloading; fallback gracefully without logging uncaught error
         }
       }
-      if (Array.isArray(list) && list.length > 0) {
-        useNotificationStore.getState().syncRecentAlerts(list)
+      if (Array.isArray(list)) {
+        useNotificationStore.getState().syncRecentAlerts(list, counts)
       }
     } catch (err) {
       console.error('[notificationStore] fetchAlerts error:', err)

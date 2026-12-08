@@ -25,6 +25,7 @@ logger = logging.getLogger("scripts.shift_left_check")
 
 import argparse
 import ast
+import json
 import os
 import re
 import shutil
@@ -346,6 +347,58 @@ def get_changed_files() -> tuple[list[str], str]:
     return changed_files, "last_commit"
 
 
+_REVERSE_INDEX_MEM_CACHE: dict[
+    Path, tuple[tuple[tuple[str, int, int], ...], dict[str, set[str]]]
+] = {}
+
+
+def _extract_test_file_refs(tf: Path) -> set[str]:
+    """Parse a single test file AST and extract imported/patched top-level package refs."""
+    src = tf.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(tf))
+    referenced_mods: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                referenced_mods.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            referenced_mods.add(node.module)
+            for alias in node.names:
+                if alias.name != "*":
+                    referenced_mods.add(f"{node.module}.{alias.name}")
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value.startswith(_TOP_LEVEL_PACKAGE_PREFIXES)
+        ):
+            parts = node.value.split(".")
+            if len(parts) >= 2:
+                referenced_mods.add(".".join(parts[:2]))
+                if len(parts) >= 3:
+                    referenced_mods.add(".".join(parts[:3]))
+    return referenced_mods
+
+
+def _resolve_rev_index_cache_path(base_dir: Path) -> Path | None:
+    if base_dir.resolve() != (ROOT_DIR / "tests").resolve():
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        gd = Path(res.stdout.strip())
+        if not gd.is_absolute():
+            gd = (ROOT_DIR / gd).resolve()
+        return gd / "shift_left_rev_index.json"
+    except Exception:
+        return None
+
+
 def build_test_reverse_import_index(tests_dir: Path | None = None) -> dict[str, set[str]]:
     """Build dotted-module -> set[relative test path] index via AST imports and patch strings."""
     base_dir = tests_dir or (ROOT_DIR / "tests")
@@ -353,43 +406,73 @@ def build_test_reverse_import_index(tests_dir: Path | None = None) -> dict[str, 
     if not base_dir.exists():
         return rev_index
 
-    for tf in sorted(base_dir.glob("test_*.py")):
+    test_files = sorted(base_dir.glob("test_*.py"))
+    sig: list[tuple[str, int, int]] = []
+    file_stats: dict[str, tuple[Path, int, int]] = {}
+    for tf in test_files:
         try:
-            src = tf.read_text(encoding="utf-8")
-            tree = ast.parse(src, filename=str(tf))
-        except Exception as e_ast:
-            logger.debug(f"[shift_left_check] AST parse skipped for {tf.name}: {e_ast}")
-            continue
+            st = tf.stat()
+            sig.append((tf.name, st.st_mtime_ns, st.st_size))
+            file_stats[tf.name] = (tf, st.st_mtime_ns, st.st_size)
+        except OSError as e_stat:
+            logger.debug(f"[shift_left_check] Stat skipped for {tf.name}: {e_stat}")
 
+    resolved_base = base_dir.resolve()
+    sig_tuple = tuple(sig)
+    mem_entry = _REVERSE_INDEX_MEM_CACHE.get(resolved_base)
+    if mem_entry is not None and mem_entry[0] == sig_tuple:
+        return {k: set(v) for k, v in mem_entry[1].items()}
+
+    cache_path = _resolve_rev_index_cache_path(base_dir)
+    disk_entries: dict[str, dict[str, object]] = {}
+    disk_dirty = False
+    if cache_path is not None and cache_path.exists():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                disk_entries = raw
+        except Exception as e_disk:
+            logger.debug(f"[shift_left_check] Ignoring unreadable rev-index cache: {e_disk}")
+
+    new_disk_entries: dict[str, dict[str, object]] = {}
+    for name, (tf, mtime_ns, size) in file_stats.items():
         try:
             rel_test = tf.relative_to(ROOT_DIR).as_posix()
         except ValueError:
-            rel_test = f"tests/{tf.name}"
+            rel_test = f"tests/{name}"
 
-        referenced_mods: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    referenced_mods.add(alias.name)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                referenced_mods.add(node.module)
-                for alias in node.names:
-                    if alias.name != "*":
-                        referenced_mods.add(f"{node.module}.{alias.name}")
-            elif (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and node.value.startswith(_TOP_LEVEL_PACKAGE_PREFIXES)
-            ):
-                parts = node.value.split(".")
-                if len(parts) >= 2:
-                    referenced_mods.add(".".join(parts[:2]))
-                    if len(parts) >= 3:
-                        referenced_mods.add(".".join(parts[:3]))
+        cached_file = disk_entries.get(name)
+        if (
+            isinstance(cached_file, dict)
+            and cached_file.get("mtime_ns") == mtime_ns
+            and cached_file.get("size") == size
+            and isinstance(cached_file.get("mods"), list)
+        ):
+            referenced_mods = set(cached_file["mods"])
+            new_disk_entries[name] = cached_file
+        else:
+            try:
+                referenced_mods = _extract_test_file_refs(tf)
+            except Exception as e_ast:
+                logger.debug(f"[shift_left_check] AST parse skipped for {tf.name}: {e_ast}")
+                continue
+            disk_dirty = True
+            new_disk_entries[name] = {
+                "mtime_ns": mtime_ns,
+                "size": size,
+                "mods": sorted(referenced_mods),
+            }
 
         for mod in referenced_mods:
             rev_index.setdefault(mod, set()).add(rel_test)
 
+    if cache_path is not None and (disk_dirty or len(new_disk_entries) != len(disk_entries)):
+        try:
+            cache_path.write_text(json.dumps(new_disk_entries), encoding="utf-8")
+        except Exception as e_save:
+            logger.debug(f"[shift_left_check] Rev-index cache write skipped: {e_save}")
+
+    _REVERSE_INDEX_MEM_CACHE[resolved_base] = (sig_tuple, {k: set(v) for k, v in rev_index.items()})
     return rev_index
 
 
@@ -855,7 +938,7 @@ def main() -> int:
                 "-n",
                 str(worker_count),
                 "--dist",
-                "worksteal",
+                "loadscope",
                 "--maxfail=15",
                 "-q",
                 "--tb=line",
@@ -902,7 +985,7 @@ def main() -> int:
                 "-n",
                 str(worker_count),
                 "--dist",
-                "worksteal",
+                "loadscope",
                 "--maxfail=15",
                 "-q",
                 "--tb=line",
@@ -928,7 +1011,7 @@ def main() -> int:
                 "-n",
                 str(worker_count),
                 "--dist",
-                "worksteal",
+                "loadscope",
                 "--maxfail=15",
                 "-q",
                 "--tb=short",

@@ -34,12 +34,13 @@ from typing import Optional
 
 from market.instruments import format_strike
 
-try:
-    import dotenv
+if os.environ.get("CHANAKYA_TESTING") != "1":
+    try:
+        import dotenv
 
-    dotenv.load_dotenv()
-except ImportError as e_suppressed:
-    logger.debug(f"[brokers.mstock] Non-fatal exception suppressed: {e_suppressed}")
+        dotenv.load_dotenv()
+    except ImportError as e_suppressed:
+        logger.debug(f"[brokers.mstock] Non-fatal exception suppressed: {e_suppressed}")
 
 import httpx
 
@@ -197,7 +198,9 @@ class MStockAPI(BrokerAPI):
         self._token_expiry: float = 0.0
         self._user_profile: Optional[UserProfile] = None
         self._scrip_token_cache: dict[str, str] = {}
-        self._client = httpx.Client(timeout=10.0)
+        from market.http_pool import get_cached_ssl_context
+
+        self._client = httpx.Client(timeout=10.0, verify=get_cached_ssl_context())
 
         # Restore saved token session if valid
         self._load_token()

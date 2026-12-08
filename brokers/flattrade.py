@@ -234,7 +234,12 @@ class FlattradeAPI(BrokerAPI):
             if tok:
                 self._token_map[f"{exch}|{tok}"] = tsym
                 self._token_map[str(tok)] = tsym
-        self._client = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0))
+        from market.http_pool import get_cached_ssl_context
+
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            verify=get_cached_ssl_context(),
+        )
         self._ws = None
         self._ws_thread: Optional[threading.Thread] = None
         self._ws_stop = threading.Event()
@@ -596,9 +601,11 @@ class FlattradeAPI(BrokerAPI):
             elif category == FlattradeCallCategory.URGENT_QUOTE:
                 gate_timeout = 8.0
             elif category == FlattradeCallCategory.HISTORICAL:
-                gate_timeout = 30.0
+                gate_timeout = 20.0
+            elif category == FlattradeCallCategory.DEPTH:
+                gate_timeout = 8.0
             else:
-                gate_timeout = 25.0
+                gate_timeout = 12.0
             acquired = gate.acquire(category=category, timeout=gate_timeout)
         except Exception as e_gate:
             log.debug(f"[Flattrade] Rate gate bypass notice: {e_gate}")
@@ -1216,9 +1223,10 @@ class FlattradeAPI(BrokerAPI):
                 else:
                     fut_vals = [v for v in vals if str(v.get("tsym", "")).endswith("F")]
                     fut_tsym = fut_vals[0].get("tsym") if fut_vals else clean_sym
-                if fut_tsym and fut_tsym != clean_sym:
-                    with _CACHE_LOCK:
-                        _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
+                if not fut_tsym:
+                    fut_tsym = clean_sym
+                with _CACHE_LOCK:
+                    _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
 
@@ -1307,24 +1315,66 @@ class FlattradeAPI(BrokerAPI):
             and not (_num(r.get("lp")) > 0 and _int(r.get("oi")) > 0)
         ]
         quote_candidates.sort(key=lambda r: abs(_num(r.get("strprc")) - atm_strike))
-        # Cap at 16 ATM strikes (8 CE + 8 PE) with <=2 workers to prevent Noren 10 req/s queue starvation
+        # Cap at 16 ATM strikes (8 CE + 8 PE) with <=2 workers and strict 6s wall budget
         tokens_to_fetch = [r.get("token") for r in quote_candidates[:16] if r.get("token")]
         strike_quotes: dict[str, dict[str, Any]] = {}
         if tokens_to_fetch:
-            from concurrent.futures import ThreadPoolExecutor
+            import concurrent.futures
+
+            quote_budget = 6.0
+            try:
+                from market.fyers_rate_gate import get_thread_rate_deadline
+
+                tls_dl = get_thread_rate_deadline()
+                if tls_dl is not None:
+                    quote_budget = max(
+                        0.25, min(quote_budget, float(tls_dl) - time.monotonic() - 0.5)
+                    )
+            except Exception as exc_dl:
+                log.debug(f"[Flattrade] Strike-quote deadline check skipped: {exc_dl}")
+
+            quote_deadline = time.monotonic() + quote_budget
 
             def _fetch_quote(tk: str) -> tuple[str, dict[str, Any]]:
+                if time.monotonic() >= quote_deadline:
+                    return tk, {}
+                prev_dl = None
+                set_dl = None
+                try:
+                    from market.fyers_rate_gate import set_thread_rate_deadline as _set_dl
+
+                    set_dl = _set_dl
+                    prev_dl = _set_dl(quote_deadline)
+                except Exception:
+                    set_dl = None
                 try:
                     res = self._post("GetQuotes", {"exch": exch, "token": tk})
                     return tk, res if isinstance(res, dict) else {}
                 except Exception as exc:
                     log.debug(f"[Flattrade] Option strike quote skipped for token {tk}: {exc}")
                     return tk, {}
+                finally:
+                    if set_dl is not None:
+                        set_dl(prev_dl)
 
             workers = min(2, len(tokens_to_fetch))
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                for tk, q_data in executor.map(_fetch_quote, tokens_to_fetch):
-                    strike_quotes[tk] = q_data
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="Flattrade-OCQ"
+            )
+            futs = [executor.submit(_fetch_quote, tk) for tk in tokens_to_fetch]
+            try:
+                for fut in concurrent.futures.as_completed(futs, timeout=quote_budget):
+                    try:
+                        tk, q_data = fut.result()
+                        strike_quotes[tk] = q_data
+                    except Exception as exc_q:
+                        log.debug(f"[Flattrade] Strike quote worker note: {exc_q}")
+            except concurrent.futures.TimeoutError:
+                for fut in futs:
+                    if not fut.done():
+                        fut.cancel()
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         contracts: list[OptionsContract] = []
         for row in rows:
@@ -1652,6 +1702,14 @@ class FlattradeAPI(BrokerAPI):
                         time.monotonic(),
                         bool(ws_attempt_state["gateway_err"]),
                     )
+                    if bool(ws_attempt_state["gateway_err"]):
+                        try:
+                            from market.calendar import is_market_open
+
+                            if not (is_market_open("NSE") or is_market_open("MCX")):
+                                backoff = max(backoff, 120.0)
+                        except Exception as exc_cal:
+                            log.debug(f"[Flattrade] WS off-market check skipped: {exc_cal}")
                     log.debug(f"[Flattrade] WebSocket reconnect backoff waiting {backoff:.1f}s")
                     if self._ws_stop.wait(timeout=backoff):
                         break
