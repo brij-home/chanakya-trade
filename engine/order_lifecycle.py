@@ -875,23 +875,14 @@ def query_recent_reconciliation_logs(limit: int = 20) -> list[dict[str, Any]]:
 def _infer_tco_sleeve_group(symbol: str, routing_mode: str, explicit: Optional[str]) -> str:
     if explicit and str(explicit).strip():
         return str(explicit).upper().strip()
+    from config.constants import FNO_INDEX_ROOTS, GG4_INDEX_SLEEVES
+
     rm_u = str(routing_mode or "").upper()
-    if any(
-        tok in rm_u
-        for tok in (
-            "S1_0DTE_BO_EMA",
-            "S2_PM_PB_CR",
-            "S3_0DTE_GEX_FLY",
-            "S4_0DTE_CONDOR_COMB",
-        )
-    ):
+    if any(tok in rm_u for tok in GG4_INDEX_SLEEVES):
         return "GG4_INDEX"
     if "L2_SHADOW" in rm_u:
         sym_u = str(symbol or "").upper()
-        if any(
-            root in sym_u
-            for root in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY", "BANKEX")
-        ):
+        if any(root in sym_u for root in FNO_INDEX_ROOTS):
             return "GG4_INDEX"
         return "NON_GG4_STOCK"
     return "GG4_INDEX"

@@ -1870,7 +1870,10 @@ class EODReportGenerator:
                 for row in rows:
                     try:
                         _append_matched(_decode_payload(row), allow_updated_fallback=False)
-                    except Exception:
+                    except Exception as exc_row:
+                        logger.debug(
+                            "[EODReportGenerator] Skipping malformed ledger alert row: %s", exc_row
+                        )
                         continue
                 if matched:
                     self._last_ssot_source = "chanakya_ledger.db"

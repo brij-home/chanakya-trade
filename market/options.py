@@ -1057,7 +1057,8 @@ def get_options_chain(
             from market.fyers_circuit_breaker import CircuitPlane, is_fyers_prime_healthy
 
             _prime_healthy_chain = is_fyers_prime_healthy(CircuitPlane.DATA_CHAIN)
-        except Exception:
+        except Exception as exc_ph:
+            logger.debug("[Options] Fyers Prime health check skipped: %s", exc_ph)
             _prime_healthy_chain = False
         if (
             broker_available

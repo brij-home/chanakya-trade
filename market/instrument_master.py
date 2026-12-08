@@ -285,6 +285,28 @@ def query_master_contracts(
     return [dict(r) for r in fetched]
 
 
+def _row_to_master_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a SQLite master_contracts row into a SymbolMaster-compatible dict."""
+    rec: dict[str, Any] = {
+        "symTicker": row["symbol"],
+        "underSym": row["under_sym"],
+        "exSymbol": row["under_sym"],
+        "optType": row["opt_type"],
+        "strikePrice": float(row["strike_price"]),
+        "expiryDate": int(row["expiry_epoch"]),
+        "minLotSize": int(row["lot_size"]),
+        "tickSize": float(row["tick_size"]),
+        "fyToken": row["fy_token"],
+        "exSymName": row["ex_sym_name"],
+        "_from_sqlite_index": True,
+    }
+    if row["trade_status"] is not None:
+        rec["tradeStatus"] = int(row["trade_status"])
+    if row["qty_freeze"] is not None:
+        rec["qtyFreeze"] = int(row["qty_freeze"])
+    return rec
+
+
 def get_master_records_for_underlying(
     master_name: str,
     underlying: str,
@@ -320,28 +342,9 @@ def get_master_records_for_underlying(
         sym = str(row["symbol"] or "")
         if not sym:
             continue
-        ts_val = row["trade_status"]
-        if require_trade_status and ts_val is None:
+        if require_trade_status and row["trade_status"] is None:
             return None
-        qf_val = row["qty_freeze"]
-        rec_out: dict[str, Any] = {
-            "symTicker": sym,
-            "underSym": row["under_sym"],
-            "exSymbol": row["under_sym"],
-            "optType": row["opt_type"],
-            "strikePrice": float(row["strike_price"]),
-            "expiryDate": int(row["expiry_epoch"]),
-            "minLotSize": int(row["lot_size"]),
-            "tickSize": float(row["tick_size"]),
-            "fyToken": row["fy_token"],
-            "exSymName": row["ex_sym_name"],
-            "_from_sqlite_index": True,
-        }
-        if ts_val is not None:
-            rec_out["tradeStatus"] = int(ts_val)
-        if qf_val is not None:
-            rec_out["qtyFreeze"] = int(qf_val)
-        out[sym] = rec_out
+        out[sym] = _row_to_master_dict(row)
     return out or None
 
 
@@ -395,21 +398,4 @@ def get_master_contract_by_symbol(
         return None
     if fresh_date_prefix and not str(row["updated_at"] or "").startswith(fresh_date_prefix):
         return None
-    rec: dict[str, Any] = {
-        "symTicker": row["symbol"],
-        "underSym": row["under_sym"],
-        "exSymbol": row["under_sym"],
-        "optType": row["opt_type"],
-        "strikePrice": float(row["strike_price"]),
-        "expiryDate": int(row["expiry_epoch"]),
-        "minLotSize": int(row["lot_size"]),
-        "tickSize": float(row["tick_size"]),
-        "fyToken": row["fy_token"],
-        "exSymName": row["ex_sym_name"],
-        "_from_sqlite_index": True,
-    }
-    if row["trade_status"] is not None:
-        rec["tradeStatus"] = int(row["trade_status"])
-    if row["qty_freeze"] is not None:
-        rec["qtyFreeze"] = int(row["qty_freeze"])
-    return rec
+    return _row_to_master_dict(row)

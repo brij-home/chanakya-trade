@@ -26,18 +26,22 @@ from pathlib import Path
 import threading
 from typing import Any, Optional
 
-from config.constants import BSE_INDEX_OPTION_ROOTS, IST
+from config.constants import BSE_INDEX_OPTION_ROOTS, GG4_INDEX_SLEEVES, IST
 from config.paths import app_data_path
 
 logger = logging.getLogger("engine.paper_shadow_executor")
 
 
-DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST: tuple[str, ...] = (
-    "S1_0DTE_BO_EMA",
-    "S2_PM_PB_CR",
-    "S3_0DTE_GEX_FLY",
-    "S4_0DTE_CONDOR_COMB",
-)
+DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST: tuple[str, ...] = GG4_INDEX_SLEEVES
+
+
+def _classify_sleeve_group(sleeve: Any) -> str:
+    """Classify an alert or position sleeve into 'GG4_INDEX' or 'NON_GG4_STOCK'."""
+    return (
+        "GG4_INDEX"
+        if str(sleeve or "").upper().strip() in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
+        else "NON_GG4_STOCK"
+    )
 
 
 def get_paper_shadow_sleeve_allowlist() -> tuple[str, ...]:
@@ -537,7 +541,7 @@ class PaperShadowExecutor:
 
         acct = self._resolve_account_id()
         sleeve_u = _resolve_alert_sleeve(alert)
-        sg = "GG4_INDEX" if sleeve_u in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST else "NON_GG4_STOCK"
+        sg = _classify_sleeve_group(sleeve_u)
         tco_row = record_execution_tco(
             order_id=f"SHADOW-ENTRY-{aid}",
             symbol=trade_sym,
@@ -706,11 +710,7 @@ class PaperShadowExecutor:
 
         from engine.order_lifecycle import record_execution_tco
 
-        sg = (
-            "GG4_INDEX"
-            if sleeve.upper() in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
-            else "NON_GG4_STOCK"
-        )
+        sg = _classify_sleeve_group(sleeve)
         tco_rows: list[dict[str, Any]] = []
         for idx_l, sl_item in enumerate(sim_legs, start=1):
             tco_rows.append(
@@ -981,11 +981,7 @@ class PaperShadowExecutor:
 
         from engine.order_lifecycle import record_execution_tco
 
-        sg = (
-            "GG4_INDEX"
-            if str(pos.golden_goose_sleeve or "").upper() in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
-            else "NON_GG4_STOCK"
-        )
+        sg = _classify_sleeve_group(pos.golden_goose_sleeve)
         tco_exits: list[dict[str, Any]] = []
         for idx_l, ex_leg in enumerate(exit_legs, start=1):
             tco_exits.append(
@@ -1190,12 +1186,7 @@ class PaperShadowExecutor:
 
             from engine.order_lifecycle import record_execution_tco
 
-            sg = (
-                "GG4_INDEX"
-                if str(pos.golden_goose_sleeve or "").upper()
-                in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
-                else "NON_GG4_STOCK"
-            )
+            sg = _classify_sleeve_group(pos.golden_goose_sleeve)
             tco_row = record_execution_tco(
                 order_id=f"SHADOW-EXIT-{pos.alert_id}",
                 symbol=pos.trade_symbol,

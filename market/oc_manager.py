@@ -15,21 +15,27 @@ import threading
 import time
 from typing import Any, Optional
 
+from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS, INDEX_GG4_DESK_ROOTS
+
 logger = logging.getLogger("chanakya.market.oc_manager")
 
-_DEFAULT_INDEX_SUBSCRIPTIONS = frozenset(
-    {
-        "NIFTY",
-        "BANKNIFTY",
-        "FINNIFTY",
-        "MIDCPNIFTY",
-        "SENSEX",
-        "BANKEX",
-    }
-)
+_DEFAULT_INDEX_SUBSCRIPTIONS = FNO_INDEX_ROOTS
+
+_PRIMARY_WEEKLY_INDICES = frozenset(INDEX_GG4_DESK_ROOTS)
+
+_OCM_EXCHANGE_PREFIXES: tuple[str, ...] = ("MCX:", "CDS:", "NFO:", "BFO:", "BSE:", "NSE:")
 
 
-_PRIMARY_WEEKLY_INDICES = frozenset({"NIFTY", "SENSEX", "BANKNIFTY"})
+def _clean_ocm_symbol(symbol: str) -> str:
+    """Normalize an underlying symbol by stripping exchange prefixes and '-INDEX'."""
+    sym_u = str(symbol or "").upper().strip()
+    for pfx in _OCM_EXCHANGE_PREFIXES:
+        if sym_u.startswith(pfx):
+            sym_u = sym_u[len(pfx) :]
+            break
+    if sym_u.endswith("-INDEX"):
+        sym_u = sym_u[:-6]
+    return sym_u.strip()
 
 
 class OptionsChainManager:
@@ -63,16 +69,7 @@ class OptionsChainManager:
 
     def subscribe(self, underlying: str, *, allow_out_of_scope: bool = False) -> None:
         """Subscribe an underlying symbol (index, commodity, or F&O stock) for background chain refreshes."""
-        clean = (
-            underlying.upper()
-            .replace("MCX:", "")
-            .replace("CDS:", "")
-            .replace("NFO:", "")
-            .replace("BSE:", "")
-            .replace("NSE:", "")
-            .replace("-INDEX", "")
-            .strip()
-        )
+        clean = _clean_ocm_symbol(underlying)
         if not clean:
             return
         if clean not in _DEFAULT_INDEX_SUBSCRIPTIONS and not allow_out_of_scope:
@@ -105,9 +102,7 @@ class OptionsChainManager:
 
     def unsubscribe(self, underlying: str) -> None:
         """Unsubscribe an underlying symbol (indices are permanently protected)."""
-        clean = (
-            underlying.upper().replace("NSE:", "").replace("BSE:", "").replace("-INDEX", "").strip()
-        )
+        clean = _clean_ocm_symbol(underlying)
         if clean in _DEFAULT_INDEX_SUBSCRIPTIONS:
             return
         with self._lock:
@@ -154,17 +149,7 @@ class OptionsChainManager:
         )
         from market.instruments import resolve_corporate_alias
 
-        clean_sym = (
-            underlying.upper()
-            .replace("MCX:", "")
-            .replace("CDS:", "")
-            .replace("NFO:", "")
-            .replace("NSE:", "")
-            .replace("BSE:", "")
-            .replace("-INDEX", "")
-            .strip()
-        )
-        clean_sym = resolve_corporate_alias(clean_sym)
+        clean_sym = resolve_corporate_alias(_clean_ocm_symbol(underlying))
         cache_key = f"{clean_sym}:{expiry or 'nearest'}"
         now = time.time()
         with _CHAIN_CACHE_LOCK:
@@ -214,14 +199,8 @@ class OptionsChainManager:
                 try:
                     from market.quotes import get_ltp
 
-                    clean = (
-                        symbol.upper()
-                        .replace("NSE:", "")
-                        .replace("BSE:", "")
-                        .replace("-INDEX", "")
-                        .strip()
-                    )
-                    exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+                    clean = _clean_ocm_symbol(symbol)
+                    exch = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
                     spot_now = float(get_ltp(f"{exch}:{clean}") or get_ltp(clean) or 0.0)
                     if spot_now > 0:
                         self._last_spot_at_refresh[clean] = spot_now
@@ -244,10 +223,8 @@ class OptionsChainManager:
             )
             from market.quotes import get_ltp
 
-            clean = (
-                symbol.upper().replace("NSE:", "").replace("BSE:", "").replace("-INDEX", "").strip()
-            )
-            exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+            clean = _clean_ocm_symbol(symbol)
+            exch = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
             spot = float(get_ltp(f"{exch}:{clean}") or 0.0)
             if spot <= 0:
                 return
@@ -291,14 +268,7 @@ class OptionsChainManager:
             MCX_COMMODITY_SYMBOLS = frozenset()
 
         for sym in symbols:
-            clean = (
-                sym.upper()
-                .replace("MCX:", "")
-                .replace("NSE:", "")
-                .replace("BSE:", "")
-                .replace("-INDEX", "")
-                .strip()
-            )
+            clean = _clean_ocm_symbol(sym)
             if clean in _DEFAULT_INDEX_SUBSCRIPTIONS:
                 indices.append(sym)
             elif clean in MCX_COMMODITY_SYMBOLS or sym.upper().startswith("MCX:"):
@@ -335,7 +305,6 @@ class OptionsChainManager:
                         self._subscribed.discard(s)
                     symbols_to_refresh = self._prioritize_refresh_symbols(list(self._subscribed))
                 try:
-                    from config.constants import INDEX_GG4_DESK_ROOTS
                     from config.discovery_policy import get_discovery_policy
 
                     if get_discovery_policy().index_gg4_desk:
@@ -343,12 +312,7 @@ class OptionsChainManager:
                             s
                             for s in symbols_to_refresh
                             if (
-                                s.upper()
-                                .replace("NSE:", "")
-                                .replace("BSE:", "")
-                                .replace("-INDEX", "")
-                                .strip()
-                                in INDEX_GG4_DESK_ROOTS
+                                _clean_ocm_symbol(s) in INDEX_GG4_DESK_ROOTS
                                 or s not in _DEFAULT_INDEX_SUBSCRIPTIONS
                             )
                         ]
@@ -359,13 +323,7 @@ class OptionsChainManager:
                     if not self._running:
                         break
 
-                    clean_sym = (
-                        sym.upper()
-                        .replace("MCX:", "")
-                        .replace("NSE:", "")
-                        .replace("BSE:", "")
-                        .strip()
-                    )
+                    clean_sym = _clean_ocm_symbol(sym)
                     is_commodity = clean_sym in MCX_COMMODITY_SYMBOLS or sym.upper().startswith(
                         "MCX:"
                     )
@@ -383,7 +341,8 @@ class OptionsChainManager:
                         cadence_mult = float(
                             gate_diag.get("recommended_cadence_multiplier", 1.0) or 1.0
                         )
-                    except Exception:
+                    except Exception as exc_rg:
+                        logger.debug(f"[OCM] Rate gate diagnostics unavailable: {exc_rg}")
                         strikes_data = 0
                         minute_shield = False
                         cadence_mult = 1.0

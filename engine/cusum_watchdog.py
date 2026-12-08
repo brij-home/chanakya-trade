@@ -35,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from config.constants import IST
+from config.constants import GG4_INDEX_SLEEVES, IST
 
 logger = logging.getLogger("engine.cusum_watchdog")
 
@@ -51,15 +51,7 @@ CANONICAL_CUSUM_STREAMS: tuple[str, ...] = (
     STREAM_HIT_RATE_REGIME_MISMATCH,
 )
 
-GG4_SLEEVE_SET: frozenset[str] = frozenset(
-    {
-        "S1_0DTE_BO_EMA",
-        "S2_PM_PB_CR",
-        "S3_0DTE_GEX_FLY",
-        "S4_0DTE_CONDOR_COMB",
-        "GG4_INDEX",
-    }
-)
+GG4_SLEEVE_SET: frozenset[str] = frozenset(GG4_INDEX_SLEEVES) | {"GG4_INDEX"}
 _INDEX_ROOT_TOKENS: tuple[str, ...] = (
     "MIDCPNIFTY",
     "BANKNIFTY",

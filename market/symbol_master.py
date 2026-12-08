@@ -963,43 +963,19 @@ def resolve_active_future(
         return f"{target_exch}:{clean}{exp_d.strftime('%y%b').upper()}FUT"
 
     master = "BSE_FO" if target_exch == "BSE" else "NSE_FO"
-    is_test_runner = bool(
-        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
-    )
-    if not is_test_runner and master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
-        try:
-            from market.instrument_master import get_master_records_for_underlying
-
-            today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-            sub = get_master_records_for_underlying(master, clean, fresh_date_prefix=today_utc)
-            if sub:
-                now_ts = int(dt.datetime.now(IST).timestamp())
-                cands_sql = [
-                    (int(v.get("expiryDate") or 0), str(v.get("symTicker") or ""))
-                    for v in sub.values()
-                    if v.get("optType") in ("XX", "", None)
-                    and str(v.get("symTicker", "")).endswith("FUT")
-                    and int(v.get("expiryDate") or 0) >= now_ts - 86400
-                ]
-                if cands_sql:
-                    cands_sql.sort(key=lambda x: x[0])
-                    return cands_sql[0][1]
-        except Exception as exc_sql_fut:
-            logger.debug("[market.symbol_master] SQLite future fast-path fallback: %s", exc_sql_fut)
+    now_ts = int(dt.datetime.now(IST).timestamp())
+    sub = _try_sqlite_underlying_records(master, clean)
+    if sub:
+        sql_hit = _nearest_active_future(sub.values(), now_ts)
+        if sql_hit:
+            return sql_hit
 
     try:
         m = load_master(master, offline_fallback=True)
-        now_ts = int(dt.datetime.now(IST).timestamp())
         by_under = _get_underlying_rows_index(master, m)
-        cands = []
-        for v in by_under.get(clean, ()):
-            if v.get("optType") in ("XX", "", None) and str(v.get("symTicker", "")).endswith("FUT"):
-                exp = int(v.get("expiryDate", 0))
-                if exp >= now_ts - 86400:
-                    cands.append((exp, v.get("symTicker", "")))
-        if cands:
-            cands.sort(key=lambda x: x[0])
-            return cands[0][1]
+        mem_hit = _nearest_active_future(by_under.get(clean, ()), now_ts)
+        if mem_hit:
+            return mem_hit
     except Exception as e:
         logger.warning(
             f"[market.symbol_master] Exception resolving active future for '{symbol}': {e}"
@@ -1035,6 +1011,62 @@ def resolve_active_future(
     return f"{target_exch}:{clean}{exp_d.strftime('%y%b').upper()}FUT"
 
 
+def _try_sqlite_underlying_records(
+    master_name: str,
+    underlying: str,
+    *,
+    require_trade_status: bool = False,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Query fresh SQLite master subset when master JSON is not already resident in RAM."""
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if is_test_runner or master_name in _IN_MEMORY_CACHE or not _is_fresh(_cache_path(master_name)):
+        return None
+    try:
+        from market.instrument_master import get_master_records_for_underlying
+
+        today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        return get_master_records_for_underlying(
+            master_name,
+            underlying,
+            fresh_date_prefix=today_utc,
+            require_trade_status=require_trade_status,
+        )
+    except Exception as exc_sql:
+        logger.debug(
+            "[market.symbol_master] SQLite subset fallback %s/%s: %s",
+            master_name,
+            underlying,
+            exc_sql,
+        )
+        return None
+
+
+def _nearest_active_future(rows: Any, now_ts: int) -> str:
+    cands = [
+        (int(v.get("expiryDate") or 0), str(v.get("symTicker") or ""))
+        for v in rows
+        if v.get("optType") in ("XX", "", None)
+        and str(v.get("symTicker") or "").endswith("FUT")
+        and int(v.get("expiryDate") or 0) >= now_ts - 86400
+    ]
+    if not cands:
+        return ""
+    cands.sort(key=lambda x: x[0])
+    return cands[0][1]
+
+
+def _extract_active_expiries(rows: Any, now_ts: int) -> list[dt.date]:
+    return sorted(
+        {
+            dt.datetime.fromtimestamp(int(v["expiryDate"]), dt.timezone.utc).date()
+            for v in rows
+            if v.get("expiryDate") and int(v["expiryDate"]) >= now_ts - 86400
+        }
+    )
+
+
 def get_active_expiries(underlying: str, exch: Optional[str] = None) -> list[dt.date]:
     """Return all active, upcoming contract expiry dates directly from official exchange masters."""
     s = str(underlying or "").strip().upper()
@@ -1064,38 +1096,17 @@ def get_active_expiries(underlying: str, exch: Optional[str] = None) -> list[dt.
 
     target_exch = exch or ("BSE" if clean in ("SENSEX", "BANKEX") else "NSE")
     master = "BSE_FO" if target_exch == "BSE" else "NSE_FO"
-    is_test_runner = bool(
-        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
-    )
-    if not is_test_runner and master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
-        try:
-            from market.instrument_master import get_master_records_for_underlying
-
-            today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-            sub = get_master_records_for_underlying(master, clean, fresh_date_prefix=today_utc)
-            if sub:
-                now_ts = int(dt.datetime.now(IST).timestamp())
-                exps_sql = set()
-                for v in sub.values():
-                    ep = v.get("expiryDate")
-                    if ep and int(ep) >= now_ts - 86400:
-                        exps_sql.add(dt.datetime.fromtimestamp(int(ep), dt.timezone.utc).date())
-                if exps_sql:
-                    return sorted(list(exps_sql))
-        except Exception as exc_sql_exp:
-            logger.debug("[market.symbol_master] SQLite expiry fast-path fallback: %s", exc_sql_exp)
+    now_ts = int(dt.datetime.now(IST).timestamp())
+    sub = _try_sqlite_underlying_records(master, clean)
+    if sub:
+        exps_sql = _extract_active_expiries(sub.values(), now_ts)
+        if exps_sql:
+            return exps_sql
 
     try:
         m = load_master(master, offline_fallback=True)
-        now_ts = int(dt.datetime.now(IST).timestamp())
         by_under = _get_underlying_rows_index(master, m)
-        exps = set()
-        for v in by_under.get(clean, ()):
-            ep = v.get("expiryDate")
-            if ep and int(ep) >= now_ts - 86400:
-                d = dt.datetime.fromtimestamp(int(ep), dt.timezone.utc).date()
-                exps.add(d)
-        return sorted(list(exps))
+        return _extract_active_expiries(by_under.get(clean, ()), now_ts)
     except Exception as e:
         logger.debug(f"[market.symbol_master] get_active_expiries failed: {e}")
         return []

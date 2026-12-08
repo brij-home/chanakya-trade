@@ -89,6 +89,12 @@ SESSION_FOCUS_MODE: str = "FNO_ONLY"
 PAPER_BURN_IN_FOCUS_MODE: str = "INDEX_GG4_DESK"
 
 #: Core domestic derivative index universe under `INDEX_GG4_DESK` (zero 214-stock F&O churn).
+GG4_INDEX_SLEEVES: tuple[str, ...] = (
+    "S1_0DTE_BO_EMA",
+    "S2_PM_PB_CR",
+    "S3_0DTE_GEX_FLY",
+    "S4_0DTE_CONDOR_COMB",
+)
 INDEX_GG4_DESK_ROOTS: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX")
 INDEX_GG4_DESK_CONTEXT_ROOTS: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX", "INDIAVIX")
 INDEX_GG4_DESK_WS_SYMBOLS: tuple[str, ...] = (

@@ -861,7 +861,8 @@ def is_fyers_prime_healthy(
             key = get_data_broker_key()
         if str(key or "").lower() != "fyers":
             return False
-    except Exception:
+    except Exception as exc_bk:
+        logger.debug("[FyersCB] Broker key check skipped: %s", exc_bk)
         return False
     if os.environ.get("FYERS_PLAN", "PRIME").strip().upper() != "PRIME":
         return False

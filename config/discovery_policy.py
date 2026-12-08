@@ -8,6 +8,7 @@ from typing import Callable, Union
 
 from config.constants import (
     INDEX_GG4_DESK_CONTEXT_ROOTS,
+    INDEX_GG4_DESK_WS_SYMBOLS,
     PAPER_BURN_IN_FOCUS_MODE,
     SESSION_FOCUS_MODE,
 )
@@ -16,6 +17,9 @@ logger = logging.getLogger(__name__)
 _PROFILES = frozenset({"FNO_ONLY", "FNO_PRIORITY", "BALANCED", "INDEX_GG4_DESK"})
 _FNO_DESKS = frozenset({"FNO", "FNO_INDEX", "FNO_STOCK"})
 _INDEX_GG4_DESKS = frozenset({"FNO", "FNO_INDEX", "EXISTING_EXPOSURE"})
+_INDEX_GG4_DESK_CONTEXT_TICKERS: tuple[str, ...] = tuple(
+    sym.partition(":")[2] for sym in INDEX_GG4_DESK_WS_SYMBOLS if ":" in sym
+)
 
 
 @dataclass(frozen=True)
@@ -180,15 +184,7 @@ def allows_context_symbol(symbol: str) -> bool:
     if not ticker or venue not in {"NSE", "BSE", "NFO", "BFO"}:
         return False
     if policy.index_gg4_desk:
-        if any(
-            root in ticker
-            for root in (
-                "NIFTY50-INDEX",
-                "NIFTYBANK-INDEX",
-                "SENSEX-INDEX",
-                "INDIAVIX-INDEX",
-            )
-        ):
+        if any(root in ticker for root in _INDEX_GG4_DESK_CONTEXT_TICKERS):
             return True
         if ticker.endswith(("CE", "PE", "FUT")):
             from market.instruments import parse_derivative_contract
