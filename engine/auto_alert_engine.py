@@ -21353,7 +21353,12 @@ class AutoAlertEngine:
                 ]
                 _warm_syms = list(
                     dict.fromkeys(
-                        ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"]
+                        list(
+                            resolve_desk_index_roots(
+                                _cycle_policy,
+                                ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"),
+                            )
+                        )
                         + self._rank_candidates_by_velocity(
                             _eq_watched,
                             quotes_map=quotes_map,
@@ -21393,10 +21398,8 @@ class AutoAlertEngine:
                 shadow_syms = list(
                     dict.fromkeys(
                         list(
-                            getattr(
-                                self,
-                                "_watched_indices",
-                                ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"),
+                            resolve_desk_index_roots(
+                                _cycle_policy, getattr(self, "_watched_indices", None)
                             )
                         )
                         + list(active_cycle_targets[:20] if active_cycle_targets else [])

@@ -278,3 +278,47 @@ def test_index_screener_desk_scope_constituents_and_screener_cap(monkeypatch):
             assert root in targets
         assert "FINNIFTY" not in targets
         assert elapsed < 5.0
+
+
+def test_gamma_unpin_skips_sub4_rupee_illiquid_strikes_and_picks_nearest_liquid():
+    """0DTE_GAMMA_UNPIN_SQUEEZE skips Rs 0.15 deep-OTM strikes so SL never exceeds premium."""
+    from datetime import datetime
+    from config.constants import IST
+    from engine.detection_context import DetectionContext
+    from engine.detectors.gamma_unpin_squeezer import detect_0dte_gamma_unpin
+
+    # Ascending strikes where deepest OTM PE (25000PE @ 0.15) comes first in chain
+    chain = [
+        {"option_type": "PE", "strike": 25000.0, "ltp": 0.15, "oi": 500000, "delta": -0.01},
+        {"option_type": "PE", "strike": 25850.0, "ltp": 48.0, "oi": 800000, "delta": -0.35},
+        {"option_type": "CE", "strike": 25950.0, "ltp": 52.0, "oi": 900000, "delta": 0.40},
+        {"option_type": "CE", "strike": 26500.0, "ltp": 0.10, "oi": 600000, "delta": 0.01},
+    ]
+    ctx = DetectionContext(
+        symbol="NSE:NIFTY",
+        canonical_symbol="NIFTY",
+        exchange="NSE",
+        segment="FNO_INDEX",
+        ltp=25880.0,
+        vwap=25950.0,
+        option_chain=chain,
+        timestamp=datetime(2026, 12, 8, 14, 15, tzinfo=IST),
+        environment="TEST",
+        extra_metrics={"depth_50": {"obi_50": -0.25, "micro_price_skew_bps": -0.35}},
+    )
+    with patch(
+        "market.options.compute_chain_gex",
+        return_value={
+            "gex_flip_strike": 25950.0,
+            "net_gex": -1000.0,
+            "gamma_regime": "NEGATIVE_GAMMA_ACCELERATION",
+        },
+    ):
+        alerts = detect_0dte_gamma_unpin(ctx)
+        assert len(alerts) == 1
+        a = alerts[0]
+        assert a.strike == 25850.0
+        assert a.option_premium == 48.0
+        assert a.stop_loss < a.option_premium
+        valid, reason = a.validate_data_integrity()
+        assert valid is True, reason
