@@ -1410,27 +1410,19 @@ def get_quote(
                             from market.fyers_circuit_breaker import (
                                 CircuitPlane,
                                 get_fyers_circuit_breaker,
+                                is_fyers_prime_healthy,
                             )
 
-                            cb = get_fyers_circuit_breaker()
-                            cb_closed = not cb.is_tripped(CircuitPlane.DATA_QUOTES)
-                            fyers_fresh = get_registry().get_provider_freshness("fyers")
-                            err_cnt = (
-                                int(getattr(fyers_fresh, "error_count", 0) or 0)
-                                if fyers_fresh
-                                else 0
+                            fyers_healthy_for_scanner = is_fyers_prime_healthy(
+                                CircuitPlane.DATA_QUOTES,
+                                cb=get_fyers_circuit_breaker(),
+                                obs_registry=get_registry(),
+                                data_broker_key=provider,
                             )
-                            req_cnt = (
-                                int(getattr(fyers_fresh, "total_requests", 0) or 0)
-                                if fyers_fresh
-                                else 0
-                            )
-                            err_rate = (err_cnt / req_cnt) if req_cnt > 0 else 0.0
-                            fyers_healthy_for_scanner = cb_closed and err_rate == 0.0
                         except Exception as exc_fh:
                             logger.debug(f"[Quotes] Fyers health check note: {exc_fh}")
 
-                    if rem_leaders and not (is_scanner_call and fyers_healthy_for_scanner):
+                    if rem_leaders and not fyers_healthy_for_scanner:
                         try:
                             from contextlib import nullcontext
                             from brokers.session import get_all_brokers

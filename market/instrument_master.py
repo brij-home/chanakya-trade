@@ -88,10 +88,17 @@ def _init_db() -> None:
                 fy_token TEXT NOT NULL,
                 ex_sym_name TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
+                trade_status INTEGER,
+                qty_freeze INTEGER,
                 PRIMARY KEY (master, symbol)
             )
             """
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(master_contracts)").fetchall()}
+        if "trade_status" not in cols:
+            conn.execute("ALTER TABLE master_contracts ADD COLUMN trade_status INTEGER")
+        if "qty_freeze" not in cols:
+            conn.execute("ALTER TABLE master_contracts ADD COLUMN qty_freeze INTEGER")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_master_under_exp "
             "ON master_contracts(master, under_sym, expiry_epoch, opt_type)"
@@ -193,19 +200,39 @@ def upsert_master_contracts(master_name: str, records: dict[str, Any]) -> int:
             tick_sz = 0.05
         tok = str(rec.get("fyToken") or "")
         ex_name = str(rec.get("exSymName") or rec.get("symDetails") or "")
+        t_status = 1 if rec.get("tradeStatus") in (1, "1") else 0
+        try:
+            q_frz_f = float(rec.get("qtyFreeze"))
+            q_frz: Optional[int] = int(q_frz_f) if q_frz_f.is_integer() and q_frz_f > 0 else 0
+        except (TypeError, ValueError):
+            q_frz = 0
         rows.append(
-            (m_key, sym_t, under, opt_t, stk, exp_ep, lot_sz, tick_sz, tok, ex_name, now_iso)
+            (
+                m_key,
+                sym_t,
+                under,
+                opt_t,
+                stk,
+                exp_ep,
+                lot_sz,
+                tick_sz,
+                tok,
+                ex_name,
+                now_iso,
+                t_status,
+                q_frz,
+            )
         )
     if not rows:
         return 0
-    with _get_db() as conn:
+    with _get_pool().transaction() as conn:
         conn.execute("DELETE FROM master_contracts WHERE master = ?", (m_key,))
         conn.executemany(
             """
             INSERT INTO master_contracts(
                 master, symbol, under_sym, opt_type, strike_price,
-                expiry_epoch, lot_size, tick_size, fy_token, ex_sym_name, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expiry_epoch, lot_size, tick_size, fy_token, ex_sym_name, updated_at, trade_status, qty_freeze
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(master, symbol) DO UPDATE SET
                 under_sym = excluded.under_sym,
                 opt_type = excluded.opt_type,
@@ -215,11 +242,12 @@ def upsert_master_contracts(master_name: str, records: dict[str, Any]) -> int:
                 tick_size = excluded.tick_size,
                 fy_token = excluded.fy_token,
                 ex_sym_name = excluded.ex_sym_name,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                trade_status = excluded.trade_status,
+                qty_freeze = excluded.qty_freeze
             """,
             rows,
         )
-        conn.commit()
     return len(rows)
 
 
@@ -257,6 +285,90 @@ def query_master_contracts(
     return [dict(r) for r in fetched]
 
 
+def get_master_records_for_underlying(
+    master_name: str,
+    underlying: str,
+    *,
+    fresh_date_prefix: Optional[str] = None,
+    require_trade_status: bool = False,
+    limit: int = 12000,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Return master-dict-compatible rows from SQLite for one underlying without loading 87MB JSON."""
+    if not master_name or not underlying:
+        return None
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    u_key = str(underlying).upper().strip()
+    sql = (
+        "SELECT symbol, under_sym, opt_type, strike_price, expiry_epoch, "
+        "lot_size, tick_size, fy_token, ex_sym_name, updated_at, trade_status, qty_freeze "
+        "FROM master_contracts WHERE master = ? AND under_sym = ? "
+    )
+    params: list[Any] = [m_key, u_key]
+    if fresh_date_prefix:
+        sql += "AND updated_at LIKE ? "
+        params.append(f"{fresh_date_prefix}%")
+    sql += "ORDER BY expiry_epoch ASC, strike_price ASC LIMIT ?"
+    params.append(max(1, int(limit)))
+    with _get_db() as conn:
+        conn.row_factory = sqlite3.Row
+        fetched = conn.execute(sql, params).fetchall()
+    if not fetched:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for row in fetched:
+        sym = str(row["symbol"] or "")
+        if not sym:
+            continue
+        ts_val = row["trade_status"]
+        if require_trade_status and ts_val is None:
+            return None
+        qf_val = row["qty_freeze"]
+        rec_out: dict[str, Any] = {
+            "symTicker": sym,
+            "underSym": row["under_sym"],
+            "exSymbol": row["under_sym"],
+            "optType": row["opt_type"],
+            "strikePrice": float(row["strike_price"]),
+            "expiryDate": int(row["expiry_epoch"]),
+            "minLotSize": int(row["lot_size"]),
+            "tickSize": float(row["tick_size"]),
+            "fyToken": row["fy_token"],
+            "exSymName": row["ex_sym_name"],
+            "_from_sqlite_index": True,
+        }
+        if ts_val is not None:
+            rec_out["tradeStatus"] = int(ts_val)
+        if qf_val is not None:
+            rec_out["qtyFreeze"] = int(qf_val)
+        out[sym] = rec_out
+    return out or None
+
+
+def has_fresh_master(
+    master_name: str,
+    *,
+    fresh_date_prefix: Optional[str] = None,
+    require_qty_freeze: bool = False,
+) -> bool:
+    """Return True when SQLite master_contracts already holds rows for master (optionally from today)."""
+    if not master_name:
+        return False
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    sql = "SELECT 1 FROM master_contracts WHERE master = ? "
+    params: list[Any] = [m_key]
+    if fresh_date_prefix:
+        sql += "AND updated_at LIKE ? "
+        params.append(f"{fresh_date_prefix}%")
+    if require_qty_freeze:
+        sql += "AND qty_freeze IS NOT NULL "
+    sql += "LIMIT 1"
+    with _get_db() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return row is not None
+
+
 def get_master_contract_by_symbol(
     master_name: str,
     symbol_candidates: list[str] | tuple[str, ...],
@@ -272,7 +384,7 @@ def get_master_contract_by_symbol(
     placeholders = ",".join("?" for _ in cands)
     sql = (
         "SELECT symbol, under_sym, opt_type, strike_price, expiry_epoch, "
-        "lot_size, tick_size, fy_token, ex_sym_name, updated_at "
+        "lot_size, tick_size, fy_token, ex_sym_name, updated_at, trade_status, qty_freeze "
         f"FROM master_contracts WHERE master = ? AND symbol IN ({placeholders}) "
         "LIMIT 1"
     )
@@ -283,7 +395,7 @@ def get_master_contract_by_symbol(
         return None
     if fresh_date_prefix and not str(row["updated_at"] or "").startswith(fresh_date_prefix):
         return None
-    return {
+    rec: dict[str, Any] = {
         "symTicker": row["symbol"],
         "underSym": row["under_sym"],
         "exSymbol": row["under_sym"],
@@ -296,3 +408,8 @@ def get_master_contract_by_symbol(
         "exSymName": row["ex_sym_name"],
         "_from_sqlite_index": True,
     }
+    if row["trade_status"] is not None:
+        rec["tradeStatus"] = int(row["trade_status"])
+    if row["qty_freeze"] is not None:
+        rec["qtyFreeze"] = int(row["qty_freeze"])
+    return rec

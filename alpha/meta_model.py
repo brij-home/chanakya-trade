@@ -69,6 +69,8 @@ class LGBMPurgedMetaArtifact:
     sleeve_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
     oos_brier_constant: Optional[float] = None
     brier_skill_score: Optional[float] = None
+    brier_skill_score_causal: Optional[float] = None
+    expected_calibration_error: Optional[float] = None
     sleeve_calibration: dict[str, dict[str, Any]] = field(default_factory=dict)
     conformal_q: float = 0.14
     outcomes_already_net_of_cost: bool = False
@@ -111,6 +113,8 @@ def save_calibration_artifact(
         "sleeve_summary": dict(artifact.sleeve_summary or {}),
         "oos_brier_constant": artifact.oos_brier_constant,
         "brier_skill_score": artifact.brier_skill_score,
+        "brier_skill_score_causal": artifact.brier_skill_score_causal,
+        "expected_calibration_error": artifact.expected_calibration_error,
         "sleeve_calibration": dict(artifact.sleeve_calibration or {}),
         "conformal_q": float(getattr(artifact, "conformal_q", 0.14) or 0.14),
         "outcomes_already_net_of_cost": bool(
@@ -157,6 +161,8 @@ def load_persisted_meta_artifact(
             sleeve_summary=dict(raw.get("sleeve_summary") or {}),
             oos_brier_constant=raw.get("oos_brier_constant"),
             brier_skill_score=raw.get("brier_skill_score"),
+            brier_skill_score_causal=raw.get("brier_skill_score_causal"),
+            expected_calibration_error=raw.get("expected_calibration_error"),
             sleeve_calibration=dict(raw.get("sleeve_calibration") or {}),
             conformal_q=float(raw.get("conformal_q", 0.14) or 0.14),
             outcomes_already_net_of_cost=bool(raw.get("outcomes_already_net_of_cost", False)),
@@ -188,6 +194,23 @@ class LGBMScoreResult:
 
 _PROB_CLIP_LO = 0.05
 _PROB_CLIP_HI = 0.95
+
+
+def _compute_ece(p_cal: np.ndarray, y_true: np.ndarray, n_bins: int = 10) -> float:
+    """Compute Expected Calibration Error (ECE) over equal-mass predicted probability quantile bins."""
+    n_obs = len(y_true)
+    if n_obs == 0:
+        return 0.0
+    eff_bins = max(1, min(int(n_bins), n_obs if n_obs < 10 else max(2, n_obs // 3)))
+    order = np.argsort(p_cal, kind="mergesort")
+    ece = 0.0
+    for chunk in np.array_split(order, eff_bins):
+        if len(chunk) == 0:
+            continue
+        ece += (len(chunk) / float(n_obs)) * abs(
+            float(np.mean(p_cal[chunk])) - float(np.mean(y_true[chunk]))
+        )
+    return float(ece)
 
 
 def _clip_prob(p: Any) -> Any:
@@ -345,13 +368,22 @@ def _compute_sleeve_priors(
     sleeves_vec: Sequence[str],
     p_glob: float,
     prior_strength: float,
+    *,
+    halflife_trades: float = 25.0,
+    ewma_weight: float = 0.50,
 ) -> dict[str, float]:
+    """Compute Beta-Binomial sleeve priors blending expanding mean and EWMA recency."""
     priors: dict[str, float] = {}
+    decay = 0.5 ** (1.0 / max(5.0, float(halflife_trades)))
+    lam = min(1.0, max(0.0, float(ewma_weight)))
     for s in sorted(set(sleeves_vec)):
         ms = np.array([sv == s for sv in sleeves_vec])
-        n_s = int(ms.sum())
-        w_s = float(y_vec[ms].sum())
-        priors[s] = float(_clip_prob((w_s + prior_strength * p_glob) / (n_s + prior_strength)))
+        ys = y_vec[ms]
+        n_s = len(ys)
+        p_full = (float(ys.sum()) + prior_strength * p_glob) / (n_s + prior_strength)
+        ws = np.array([decay ** (n_s - 1 - k) for k in range(n_s)], dtype=np.float64)
+        p_ewma = ((ws * ys).sum() + prior_strength * p_glob) / (ws.sum() + prior_strength)
+        priors[s] = float(_clip_prob((1.0 - lam) * p_full + lam * p_ewma))
     return priors
 
 
@@ -361,7 +393,7 @@ def _fit_fold_calibrated_bundle(
     sleeves_tr: Sequence[str],
     runtime_profile: RuntimeProfile,
     *,
-    prior_strength: float = 15.0,
+    prior_strength: float = 30.0,
 ) -> dict[str, Any]:
     """Fit per-sleeve priors, stratified ensemble, and inner-OOF regularized logit-shrinkage weights."""
     p_glob = float(_clip_prob(np.mean(y_tr)))
@@ -400,11 +432,17 @@ def _fit_fold_calibrated_bundle(
     )
 
     def _fit_shrinkage(
-        zl: np.ndarray, zg: np.ndarray, zp: np.ndarray, yt: np.ndarray
+        zl: np.ndarray,
+        zg: np.ndarray,
+        zp: np.ndarray,
+        yt: np.ndarray,
+        *,
+        min_gain: float = 6e-3,
     ) -> tuple[float, float]:
         best_w = (0.0, 0.0)
         best_b = float(np.mean((_clip_prob(_logit_to_prob(zp)) - yt) ** 2))
         base_b = best_b
+        thirds = np.array_split(np.arange(len(yt)), 3) if len(yt) >= 30 else []
         for wl in (0.0, 0.20, 0.40, 0.65, 0.90, 1.15):
             for wg in (0.0, 0.20, 0.40, 0.65, 0.90):
                 if wl == 0.0 and wg == 0.0:
@@ -413,7 +451,18 @@ def _fit_fold_calibrated_bundle(
                     continue
                 pt = _clip_prob(_logit_to_prob(zp + wl * (zl - zp) + wg * (zg - zp)))
                 bt = float(np.mean((pt - yt) ** 2))
-                if bt < min(best_b - 5e-4, base_b - 6e-3):
+                if bt < min(best_b - 5e-4, base_b - min_gain):
+                    if thirds:
+                        p0 = _clip_prob(_logit_to_prob(zp))
+                        wins_blk = sum(
+                            1
+                            for idx_blk in thirds
+                            if len(idx_blk) >= 5
+                            and float(np.mean((pt[idx_blk] - yt[idx_blk]) ** 2))
+                            < float(np.mean((p0[idx_blk] - yt[idx_blk]) ** 2))
+                        )
+                        if wins_blk < 2:
+                            continue
                     best_b, best_w = bt, (wl, wg)
         return best_w
 
@@ -441,16 +490,20 @@ def _fit_fold_calibrated_bundle(
                     global_platt = platt_try
         for s in sorted(set(sleeves_tr)):
             ms = np.array([sv == s for sv in sleeves_tr])
-            if s != "GLOBAL" and int(ms.sum()) >= 45 and len(np.unique(y_tr[ms])) >= 2:
+            n_s = int(ms.sum())
+            if s != "GLOBAL" and n_s >= 65 and len(np.unique(y_tr[ms])) >= 2:
+                # Require stricter inner-CV margin on modest sleeve sample sizes to prevent negative-BSS drag
+                req_gain = 1.2e-2 if n_s < 100 else 6e-3
                 swl, swg = _fit_shrinkage(
                     zl_oof[ms],
                     zg_oof[ms],
                     zp_oof[ms],
                     y_tr[ms],
+                    min_gain=req_gain,
                 )
                 sleeve_weights[s] = (swl, swg)
             else:
-                sleeve_weights[s] = global_weights
+                sleeve_weights[s] = global_weights if s == "GLOBAL" else (0.0, 0.0)
 
     return {
         "kind": "stratified_platt_shrinkage_v1",
@@ -473,14 +526,17 @@ def _predict_bundle(
     s_ws = bundle["sleeve_weights"]
     p_cal = np.copy(pp_te)
     for i, s in enumerate(sleeves_q):
-        wl, wg = s_ws.get(s, (g_wl, g_wg))
+        wl, wg = s_ws.get(s, (g_wl, g_wg) if s == "GLOBAL" else (0.0, 0.0))
+        if (wl + wg) <= 0.0:
+            p_cal[i] = float(_clip_prob(pp_te[i]))
+            continue
         zp = float(_prob_to_logit(pp_te[i]))
         z = (
             zp
             + wl * (float(_prob_to_logit(pl_te[i])) - zp)
             + wg * (float(_prob_to_logit(pg_te[i])) - zp)
         )
-        if g_platt is not None and (wl + wg) > 0.0:
+        if g_platt is not None and s == "GLOBAL":
             p_pl = float(g_platt.predict_proba(np.array([[z]], dtype=np.float64))[0, 1])
             p_cal[i] = float(_clip_prob(0.75 * p_pl + 0.25 * float(_logit_to_prob(z))))
         else:
@@ -646,6 +702,7 @@ def train_lgbm_purged_meta_model(
     brier_baseline = min(brier_log, brier_const_causal)
     bss_causal = (1.0 - brier_lgbm / brier_const_causal) if brier_const_causal > 1e-9 else 0.0
     bss_oos = (1.0 - brier_lgbm / brier_const_oos) if brier_const_oos > 1e-9 else 0.0
+    ece_oos = _compute_ece(p_cal_arr, y_arr, n_bins=10)
 
     sleeve_calibration: dict[str, dict[str, Any]] = {}
     for sv in sorted(set(oos_sleeves)):
@@ -671,7 +728,7 @@ def train_lgbm_purged_meta_model(
 
     logger.info(
         "[alpha.meta_model] OOS Calibration (%s, n_oos=%d): brier=%.4f, log=%.4f, const_causal=%.4f, "
-        "const_oos=%.4f, BSS_causal=%+.4f, BSS_oos=%+.4f",
+        "const_oos=%.4f, BSS_causal=%+.4f, BSS_oos=%+.4f, ECE=%.4f",
         provenance,
         len(y_arr),
         brier_lgbm,
@@ -680,6 +737,7 @@ def train_lgbm_purged_meta_model(
         brier_const_oos,
         bss_causal,
         bss_oos,
+        ece_oos,
     )
 
     conformal_q = 0.14
@@ -712,9 +770,11 @@ def train_lgbm_purged_meta_model(
         oos_folds_evaluated=folds_eval,
         oos_brier_lgbm=round(brier_lgbm, 4),
         oos_brier_baseline=round(brier_baseline, 4),
-        beats_baseline=(brier_lgbm <= brier_log and brier_lgbm < brier_const_causal),
+        beats_baseline=(brier_lgbm <= brier_log and brier_lgbm <= brier_const_causal),
         oos_brier_constant=round(brier_const_oos, 4),
         brier_skill_score=round(bss_oos, 4),
+        brier_skill_score_causal=round(bss_causal, 4),
+        expected_calibration_error=round(ece_oos, 4),
         sleeve_calibration=sleeve_calibration,
         conformal_q=conformal_q,
         outcomes_already_net_of_cost=bool(outcomes_already_net_of_cost),

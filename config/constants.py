@@ -85,6 +85,37 @@ BANKEX_LOT_SIZE: int = 30
 #: 'BALANCED': Standard multi-asset operation across all segments.
 SESSION_FOCUS_MODE: str = "FNO_ONLY"
 
+#: Default focus profile during live PAPER burn-in and Stage-1 Live execution.
+PAPER_BURN_IN_FOCUS_MODE: str = "INDEX_GG4_DESK"
+
+#: Core domestic derivative index universe under `INDEX_GG4_DESK` (zero 214-stock F&O churn).
+INDEX_GG4_DESK_ROOTS: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX")
+INDEX_GG4_DESK_CONTEXT_ROOTS: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX", "INDIAVIX")
+INDEX_GG4_DESK_WS_SYMBOLS: tuple[str, ...] = (
+    "NSE:NIFTY50-INDEX",
+    "NSE:NIFTYBANK-INDEX",
+    "BSE:SENSEX-INDEX",
+    "NSE:INDIAVIX-INDEX",
+)
+INDEX_GG4_DESK_DETECTORS: frozenset[str] = frozenset(
+    {
+        "index_micro_scalp",
+        "mtf_ote_stoch_scalp",
+        "0dte_gamma_unpin",
+        "smt_sweeps",
+        "index_calls",
+        "index_puts",
+        "opening_drives",
+        "index_contagion",
+        "afternoon_thrusts",
+        "order_book_thrusts",
+        "initial_balance",
+        "defined_risk_neutral",
+        "index_positional",
+        "order_flow_divergence",
+    }
+)
+
 # ── Alert & Analysis TTLs ─────────────────────────────────────────────────────
 
 #: Default analysis cache TTL in seconds (15 minutes)

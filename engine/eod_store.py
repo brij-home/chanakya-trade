@@ -46,7 +46,7 @@ _store_lock = threading.Lock()
 _local_connections: dict[int, sqlite3.Connection] = {}
 
 # ── L1 In-Memory Process Caches ──────────────────────────────────────
-_L1_MAX_ITEMS = max(128, int(os.environ.get("CHANAKYA_EOD_L1_MAX_ITEMS", "600")))
+_L1_MAX_ITEMS = max(64, int(os.environ.get("CHANAKYA_EOD_L1_MAX_ITEMS", "256")))
 _L1_TTL_SECONDS = 3600.0  # 1 hour
 _l1_ohlcv_cache: dict[str, tuple[float, pd.DataFrame]] = {}
 _l1_fundamentals_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -80,7 +80,7 @@ def _get_connection() -> sqlite3.Connection:
             db_path,
             timeout_sec=30.0,
             check_same_thread=False,
-            page_cache_kb=64000,
+            page_cache_kb=8000,
         )
         _local_connections[tid] = conn
     return conn

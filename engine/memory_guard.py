@@ -32,6 +32,8 @@ _MEM_STATUS_TTL_SEC = 30.0
 _mem_status_cache: tuple[float, Optional["MemoryStatus"]] = (0.0, None)
 _cached_proc = None
 _has_psutil: Optional[bool] = None
+_last_hygiene_trim_ts = 0.0
+_hygiene_lock = threading.Lock()
 
 
 @dataclass
@@ -271,14 +273,54 @@ def get_memory_status(force: bool = False, stale_ok: bool = False) -> MemoryStat
         _mem_status_refresh_lock.release()
 
 
+def _soft_hygiene_rss_ceiling_mb() -> float:
+    """Return bounded RSS ceiling for proactive idle cache trimming on multi-10GB machines."""
+    env_override = os.environ.get("CHANAKYA_MEM_BUDGET_MB", "").strip()
+    if env_override:
+        try:
+            return max(512.0, float(env_override) * 0.85)
+        except ValueError as exc_env:
+            logger.debug(
+                "[engine.memory_guard] Invalid CHANAKYA_MEM_BUDGET_MB %r: %s", env_override, exc_env
+            )
+    try:
+        from config.discovery_policy import get_discovery_policy
+
+        if get_discovery_policy().index_gg4_desk:
+            return 1350.0
+    except Exception as exc_pol:
+        logger.debug("[engine.memory_guard] Discovery policy check skipped: %s", exc_pol)
+    return 2000.0
+
+
 def trim_memory_if_needed(force: bool = False) -> dict:
     """
-    Check memory pressure and invoke registered trim callbacks if under pressure.
+    Check memory pressure and invoke registered trim callbacks under pressure or soft hygiene limits.
     Returns audit details of actions taken.
     """
+    global _last_hygiene_trim_ts
     status = get_memory_status(force=force)
     evicted_total = 0
-    triggered = force or status.pressure_level in ("MODERATE", "CRITICAL")
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    soft_ceiling_mb = _soft_hygiene_rss_ceiling_mb()
+    now_mono = time.monotonic()
+    with _hygiene_lock:
+        hygiene_interval_due = (
+            not is_test_runner
+            and status.process_rss_mb >= 750.0
+            and (_last_hygiene_trim_ts <= 0.0 or (now_mono - _last_hygiene_trim_ts) >= 180.0)
+        )
+        soft_rss_exceeded = not is_test_runner and status.process_rss_mb >= soft_ceiling_mb
+        triggered = (
+            force
+            or status.pressure_level in ("MODERATE", "CRITICAL")
+            or soft_rss_exceeded
+            or hygiene_interval_due
+        )
+        if triggered:
+            _last_hygiene_trim_ts = now_mono
 
     if triggered:
         with _callbacks_lock:

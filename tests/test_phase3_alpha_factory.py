@@ -290,8 +290,46 @@ def test_phase3_stratified_brier_never_degrades_worse_than_constant_floor():
     assert art_sig.oos_brier_constant is not None
     assert art_sig.oos_brier_lgbm < art_sig.oos_brier_constant
     assert art_sig.brier_skill_score is not None and art_sig.brier_skill_score > 0.0
+    assert art_sig.brier_skill_score_causal is not None and art_sig.brier_skill_score_causal >= 0.0
+    assert (
+        art_sig.expected_calibration_error is not None
+        and 0.0 <= art_sig.expected_calibration_error <= 0.12
+    )
     assert art_sig.beats_baseline is True
     assert set(art_sig.sleeve_calibration.keys()) == set(sleeve_names)
+
+    # Larger calibrated cohort (n=1200) achieves tight 10-bin ECE <= 0.05 and non-negative causal BSS even with a noisy 4th sleeve
+    rng_big = np.random.default_rng(888)
+    ts_big = pd.date_range("2024-01-01 09:30", periods=1200, freq="1D")
+    records_big = []
+    sleeves_4 = sleeve_names + ["S4_0DTE_CONDOR_COMB"]
+    rates_4 = {**sleeve_rates, "S4_0DTE_CONDOR_COMB": 0.58}
+    for i in range(1200):
+        slv = sleeves_4[i % 4]
+        rvol = float(rng_big.uniform(0.5, 2.5))
+        vrp = float(rng_big.uniform(-2.0, 6.0))
+        if slv == "S4_0DTE_CONDOR_COMB":
+            p = rates_4[slv]  # Pure base-rate noise sleeve must not drag causal BSS negative
+        else:
+            p = float(np.clip(rates_4[slv] + 0.09 * (rvol - 1.5) + 0.025 * vrp, 0.15, 0.90))
+        is_win = rng_big.random() < p
+        records_big.append(
+            {
+                "timestamp": ts_big[i].isoformat(),
+                "sleeve": slv,
+                "features": {"tod_rvol": rvol, "vrp": vrp, "spread_bps": 7.0},
+                "net_r": 1.4 if is_win else -1.0,
+            }
+        )
+    art_big = train_lgbm_purged_meta_model(
+        records_big, n_splits=5, purge_bars=5, embargo_bars=5, outcomes_already_net_of_cost=True
+    )
+    assert art_big.status == "CALIBRATED"
+    assert art_big.brier_skill_score_causal is not None and art_big.brier_skill_score_causal >= 0.0
+    assert (
+        art_big.expected_calibration_error is not None
+        and art_big.expected_calibration_error <= 0.05
+    )
 
     # Inference probabilities stay strictly within regularized [0.05, 0.95] clip
     s1_res = score_sleeve_with_lgbm(

@@ -1052,10 +1052,18 @@ def get_options_chain(
         # Tier 0.9: Active Congestion Read-Offload to healthy Standby Broker (e.g. Flattrade)
         # Only triggers under ORANGE/RED Fyers congestion (never when Fyers is GREEN) and keeps strict single-provider provenance.
         tried_secondary_keys: set[str] = set()
+        _prime_healthy_chain = False
+        try:
+            from market.fyers_circuit_breaker import CircuitPlane, is_fyers_prime_healthy
+
+            _prime_healthy_chain = is_fyers_prime_healthy(CircuitPlane.DATA_CHAIN)
+        except Exception:
+            _prime_healthy_chain = False
         if (
             broker_available
             and not is_commodity
             and not _is_test_runner()
+            and not _prime_healthy_chain
             and fyers_congestion_tier in ("ORANGE", "RED")
         ):
             try:
@@ -1150,7 +1158,7 @@ def get_options_chain(
         # Tier 1b: Automatic Secondary Broker Failover (e.g. Flattrade) ONLY when primary
         # failed, tripped, or is disconnected — never stampede Flattrade on healthy Fyers misses.
         allow_secondary_chain = primary_chain_failed
-        if not allow_secondary_chain:
+        if not allow_secondary_chain and not _prime_healthy_chain:
             try:
                 from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
 

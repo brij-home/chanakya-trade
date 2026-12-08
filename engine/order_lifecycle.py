@@ -607,7 +607,7 @@ def _migrate_orders_v2(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_tco_mode_column(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure `execution_tco_logs.mode` exists on legacy SQLite DBs."""
+    """Idempotently ensure `execution_tco_logs.mode` and `sleeve_group` exist on legacy SQLite DBs."""
     cols = {
         str(r[1]).lower() for r in conn.execute("PRAGMA table_info(execution_tco_logs)").fetchall()
     }
@@ -615,8 +615,15 @@ def _ensure_tco_mode_column(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE execution_tco_logs ADD COLUMN mode TEXT NOT NULL DEFAULT 'SHADOW'"
         )
+    if cols and "sleeve_group" not in cols:
+        conn.execute(
+            "ALTER TABLE execution_tco_logs ADD COLUMN sleeve_group TEXT NOT NULL DEFAULT 'GG4_INDEX'"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tco_mode_acct_time ON execution_tco_logs(mode, account_id, recorded_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tco_sleeve_group_mode ON execution_tco_logs(sleeve_group, mode, account_id, recorded_at)"
     )
 
 
@@ -644,6 +651,7 @@ def _migrate_orders_v3(conn: sqlite3.Connection) -> None:
             broker_plan TEXT NOT NULL DEFAULT 'PRIME',
             routing_mode TEXT NOT NULL DEFAULT 'DIRECT_LIMIT',
             mode TEXT NOT NULL DEFAULT 'SHADOW',
+            sleeve_group TEXT NOT NULL DEFAULT 'GG4_INDEX',
             recorded_at TEXT NOT NULL
         )
         """
@@ -864,6 +872,31 @@ def query_recent_reconciliation_logs(limit: int = 20) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _infer_tco_sleeve_group(symbol: str, routing_mode: str, explicit: Optional[str]) -> str:
+    if explicit and str(explicit).strip():
+        return str(explicit).upper().strip()
+    rm_u = str(routing_mode or "").upper()
+    if any(
+        tok in rm_u
+        for tok in (
+            "S1_0DTE_BO_EMA",
+            "S2_PM_PB_CR",
+            "S3_0DTE_GEX_FLY",
+            "S4_0DTE_CONDOR_COMB",
+        )
+    ):
+        return "GG4_INDEX"
+    if "L2_SHADOW" in rm_u:
+        sym_u = str(symbol or "").upper()
+        if any(
+            root in sym_u
+            for root in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY", "BANKEX")
+        ):
+            return "GG4_INDEX"
+        return "NON_GG4_STOCK"
+    return "GG4_INDEX"
+
+
 def record_execution_tco(
     *,
     order_id: str,
@@ -879,6 +912,7 @@ def record_execution_tco(
     broker_plan: str = "PRIME",
     routing_mode: str = "DIRECT_LIMIT",
     mode: str = "SHADOW",
+    sleeve_group: Optional[str] = None,
     recorded_at: Optional[str] = None,
 ) -> dict[str, Any]:
     """
@@ -936,6 +970,8 @@ def record_execution_tco(
     tco_id = f"TCO-{uuid.uuid4().hex[:16].upper()}"
     now_iso = recorded_at or datetime.now(timezone.utc).isoformat()
     mode_u = str(mode or "SHADOW").upper().strip() or "SHADOW"
+    rm_u = str(routing_mode or "DIRECT_LIMIT").upper().strip()
+    sg_u = _infer_tco_sleeve_group(str(symbol), rm_u, sleeve_group)
     with _get_orders_db() as conn:
         conn.execute(
             """
@@ -943,8 +979,8 @@ def record_execution_tco(
                 tco_id, order_id, account_id, symbol, exchange, segment, side,
                 quantity, arrival_price, fill_price, slippage_bps, slippage_inr,
                 brokerage_inr, statutory_charges_inr, total_tco_inr, total_tco_bps,
-                broker_plan, routing_mode, mode, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                broker_plan, routing_mode, mode, sleeve_group, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tco_id,
@@ -964,8 +1000,9 @@ def record_execution_tco(
                 total_tco_inr,
                 total_tco_bps,
                 str(chg.broker_plan),
-                str(routing_mode or "DIRECT_LIMIT").upper().strip(),
+                rm_u,
                 mode_u,
+                sg_u,
                 now_iso,
             ),
         )
@@ -988,8 +1025,9 @@ def record_execution_tco(
         "total_tco_inr": total_tco_inr,
         "total_tco_bps": total_tco_bps,
         "broker_plan": str(chg.broker_plan),
-        "routing_mode": str(routing_mode or "DIRECT_LIMIT").upper().strip(),
+        "routing_mode": rm_u,
         "mode": mode_u,
+        "sleeve_group": sg_u,
         "recorded_at": now_iso,
     }
 
@@ -1000,9 +1038,11 @@ def summarize_execution_tco(
     symbol: Optional[str] = None,
     mode: Optional[str] = None,
     exclude_modes: tuple[str, ...] = ("REPLAY",),
+    sleeve_groups: Optional[tuple[str, ...]] = None,
+    exclude_sleeve_groups: tuple[str, ...] = ("LEGACY_NON_GG4",),
     limit: int = 100,
 ) -> dict[str, Any]:
-    """Aggregate recorded execution slippage and Fyers Prime charge attribution (excluding offline REPLAY by default)."""
+    """Aggregate recorded execution slippage and Fyers Prime charge attribution (excluding offline REPLAY and legacy archived rows by default)."""
     _init_orders_db()
     clauses: list[str] = []
     params: list[Any] = []
@@ -1021,6 +1061,18 @@ def summarize_execution_tco(
             placeholders = ", ".join("?" for _ in excl)
             clauses.append(f"UPPER(COALESCE(mode, 'SHADOW')) NOT IN ({placeholders})")
             params.extend(excl)
+    if sleeve_groups:
+        inc_sg = [str(s).upper().strip() for s in sleeve_groups if str(s).strip()]
+        if inc_sg:
+            placeholders = ", ".join("?" for _ in inc_sg)
+            clauses.append(f"UPPER(COALESCE(sleeve_group, 'GG4_INDEX')) IN ({placeholders})")
+            params.extend(inc_sg)
+    elif exclude_sleeve_groups:
+        excl_sg = [str(s).upper().strip() for s in exclude_sleeve_groups if str(s).strip()]
+        if excl_sg:
+            placeholders = ", ".join("?" for _ in excl_sg)
+            clauses.append(f"UPPER(COALESCE(sleeve_group, 'GG4_INDEX')) NOT IN ({placeholders})")
+            params.extend(excl_sg)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, int(limit)))
     with _get_orders_db() as conn:

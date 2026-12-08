@@ -293,15 +293,21 @@ def get_active_index_options_grid(
     num_strikes_per_side: int = 5, ref_time: Optional[datetime] = None
 ) -> list[str]:
     """Return actual listed CE/PE pairs around fresh prices, including active expiries."""
-    from config.constants import IST
+    from config.constants import INDEX_GG4_DESK_ROOTS, IST
+    from config.discovery_policy import get_discovery_policy
     from engine.option_resolver import INDEX_SYMBOLS
     from market.contract_selection import get_subscription_option_grid
 
     now = ref_time or datetime.now(IST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)
+    roots = (
+        INDEX_GG4_DESK_ROOTS
+        if get_discovery_policy().index_gg4_desk
+        else tuple(sorted(INDEX_SYMBOLS))
+    )
     grid: list[str] = []
-    for underlying in sorted(INDEX_SYMBOLS):
+    for underlying in roots:
         grid.extend(
             get_subscription_option_grid(
                 underlying,
@@ -670,13 +676,22 @@ class WsSubscriptionManager:
                             or is_contract_expired(sym)
                             or not is_valid_ws_symbol(sym)
                             or (not is_exp_tagged and not is_deriv)
+                            or (
+                                get_discovery_policy().index_gg4_desk
+                                and not is_exp_tagged
+                                and not allows_context_symbol(sym)
+                            )
                         ):
                             sanitized_needed = True
                             self._core_symbols.discard(raw_sym)
                             self._core_symbols.discard(sym)
                         else:
                             self._core_symbols.add(sym)
-                    else:
+                    elif (
+                        not get_discovery_policy().index_gg4_desk
+                        or allows_context_symbol(sym)
+                        or self._purposes.get(str(sym or "").upper().strip()) == "EXPOSURE"
+                    ):
                         self._core_symbols.add(sym)
 
                 # Prune orphan purpose tags no longer present in core/dynamic

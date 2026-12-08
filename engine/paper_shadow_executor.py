@@ -32,6 +32,51 @@ from config.paths import app_data_path
 logger = logging.getLogger("engine.paper_shadow_executor")
 
 
+DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST: tuple[str, ...] = (
+    "S1_0DTE_BO_EMA",
+    "S2_PM_PB_CR",
+    "S3_0DTE_GEX_FLY",
+    "S4_0DTE_CONDOR_COMB",
+)
+
+
+def get_paper_shadow_sleeve_allowlist() -> tuple[str, ...]:
+    """Return allowed Golden Goose sleeves for automated PaperShadowExecutor simulation."""
+    raw = os.environ.get("PAPER_SHADOW_SLEEVE_ALLOWLIST", "").strip()
+    if raw:
+        items = tuple(s.strip().upper() for s in raw.split(",") if s.strip())
+        if items:
+            return items
+    return DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
+
+
+def is_non_gg4_paper_shadow_allowed() -> bool:
+    """Explicit opt-in flag (`PAPER_SHADOW_ALLOW_NON_GG4=1`) for non-GG4 shadow testing (default False)."""
+    return os.environ.get("PAPER_SHADOW_ALLOW_NON_GG4", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _resolve_alert_sleeve(alert: Any) -> str:
+    plan = getattr(alert, "actionable_plan", None) or {}
+    metrics = getattr(alert, "metrics", None) or {}
+    spread_d = plan.get("hedged_spread") or metrics.get("hedged_spread")
+    spread_slv = spread_d.get("golden_goose_sleeve") if isinstance(spread_d, dict) else None
+    return (
+        str(
+            metrics.get("golden_goose_sleeve")
+            or plan.get("golden_goose_sleeve")
+            or spread_slv
+            or ""
+        )
+        .upper()
+        .strip()
+    )
+
+
 def is_auto_paper_shadow_enabled() -> bool:
     """Return True only when opt-in `AUTO_PAPER_SHADOW_EXECUTE=1` is set and mode is not LIVE."""
     if os.environ.get("AUTO_PAPER_SHADOW_EXECUTE", "").strip() != "1":
@@ -261,6 +306,11 @@ class PaperShadowExecutor:
         if metrics.get("shadow_only"):
             return False
 
+        if not is_non_gg4_paper_shadow_allowed():
+            sleeve_u = _resolve_alert_sleeve(alert)
+            if sleeve_u not in get_paper_shadow_sleeve_allowlist():
+                return False
+
         conf = float(getattr(alert, "confidence", 0) or 0)
         tier = str(
             metrics.get("conviction_tier") or getattr(alert, "conviction_tier", "") or ""
@@ -486,6 +536,8 @@ class PaperShadowExecutor:
         from engine.order_lifecycle import record_execution_tco
 
         acct = self._resolve_account_id()
+        sleeve_u = _resolve_alert_sleeve(alert)
+        sg = "GG4_INDEX" if sleeve_u in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST else "NON_GG4_STOCK"
         tco_row = record_execution_tco(
             order_id=f"SHADOW-ENTRY-{aid}",
             symbol=trade_sym,
@@ -498,8 +550,9 @@ class PaperShadowExecutor:
             exchange=exch,
             broker="FYERS",
             broker_plan="PRIME",
-            routing_mode="L2_SHADOW_SIM",
+            routing_mode=f"L2_SHADOW_SIM:{sleeve_u}" if sleeve_u else "L2_SHADOW_SIM",
             mode="PAPER",
+            sleeve_group=sg,
         )
 
         sl = float(getattr(alert, "stop_loss", 0.0) or 0.0)
@@ -521,6 +574,7 @@ class PaperShadowExecutor:
             account_id=acct,
             entered_at=datetime.now(IST).isoformat(),
             is_option_sell=is_opt_sell,
+            golden_goose_sleeve=sleeve_u,
         )
         with self._lock:
             self._open_positions[aid] = pos
@@ -652,6 +706,11 @@ class PaperShadowExecutor:
 
         from engine.order_lifecycle import record_execution_tco
 
+        sg = (
+            "GG4_INDEX"
+            if sleeve.upper() in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
+            else "NON_GG4_STOCK"
+        )
         tco_rows: list[dict[str, Any]] = []
         for idx_l, sl_item in enumerate(sim_legs, start=1):
             tco_rows.append(
@@ -669,6 +728,7 @@ class PaperShadowExecutor:
                     broker_plan="PRIME",
                     routing_mode=f"L2_SHADOW_SPREAD:{sleeve or 'SPREAD'}",
                     mode="PAPER",
+                    sleeve_group=sg,
                 )
             )
 
@@ -921,6 +981,11 @@ class PaperShadowExecutor:
 
         from engine.order_lifecycle import record_execution_tco
 
+        sg = (
+            "GG4_INDEX"
+            if str(pos.golden_goose_sleeve or "").upper() in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
+            else "NON_GG4_STOCK"
+        )
         tco_exits: list[dict[str, Any]] = []
         for idx_l, ex_leg in enumerate(exit_legs, start=1):
             tco_exits.append(
@@ -938,6 +1003,7 @@ class PaperShadowExecutor:
                     broker_plan="PRIME",
                     routing_mode=f"L2_SHADOW_SPREAD_EXIT:{exit_reason}",
                     mode="PAPER",
+                    sleeve_group=sg,
                 )
             )
         with self._lock:
@@ -1124,6 +1190,12 @@ class PaperShadowExecutor:
 
             from engine.order_lifecycle import record_execution_tco
 
+            sg = (
+                "GG4_INDEX"
+                if str(pos.golden_goose_sleeve or "").upper()
+                in DEFAULT_PAPER_SHADOW_SLEEVE_ALLOWLIST
+                else "NON_GG4_STOCK"
+            )
             tco_row = record_execution_tco(
                 order_id=f"SHADOW-EXIT-{pos.alert_id}",
                 symbol=pos.trade_symbol,
@@ -1138,6 +1210,7 @@ class PaperShadowExecutor:
                 broker_plan="PRIME",
                 routing_mode=f"L2_SHADOW_EXIT:{exit_reason}",
                 mode="PAPER",
+                sleeve_group=sg,
             )
             with self._lock:
                 self._open_positions.pop(pos.alert_id, None)

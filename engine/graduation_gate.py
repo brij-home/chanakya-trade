@@ -187,6 +187,7 @@ def evaluate_live_graduation_scorecard(
 
         tco = summarize_execution_tco(
             account_id=account_id.strip() if account_id else None,
+            sleeve_groups=("GG4_INDEX",),
             limit=max(100, int(min_shadow_trades)),
         )
         n_trades = int(tco.get("trade_count", 0))
@@ -250,6 +251,8 @@ def evaluate_live_graduation_scorecard(
                             oos_brier_baseline=raw.get(
                                 "oos_brier_baseline", raw.get("baseline_brier", 1.0)
                             ),
+                            brier_skill_score_causal=raw.get("brier_skill_score_causal"),
+                            expected_calibration_error=raw.get("expected_calibration_error"),
                             profit_factor_after_tco=raw.get("profit_factor_after_tco"),
                             max_drawdown_pct=raw.get("max_drawdown_pct"),
                             sharpe=raw.get("sharpe"),
@@ -272,20 +275,34 @@ def evaluate_live_graduation_scorecard(
         pf_tco = getattr(eff_meta, "profit_factor_after_tco", None)
         mdd_pct = getattr(eff_meta, "max_drawdown_pct", None)
         sharpe_val = getattr(eff_meta, "sharpe", None)
+        bss_causal = getattr(eff_meta, "brier_skill_score_causal", None)
+        ece_val = getattr(eff_meta, "expected_calibration_error", None)
         brier_val = float(brier) if isinstance(brier, (int, float)) else None
         base_brier_val = float(base_brier) if isinstance(base_brier, (int, float)) else None
         pf_val = float(pf_tco) if isinstance(pf_tco, (int, float)) else None
+        bss_causal_val = float(bss_causal) if isinstance(bss_causal, (int, float)) else None
+        ece_float = float(ece_val) if isinstance(ece_val, (int, float)) else None
         brier_ok = (
             brier_val is not None
             and base_brier_val is not None
             and math.isfinite(brier_val)
             and math.isfinite(base_brier_val)
-            and brier_val < 0.24
-            and brier_val < base_brier_val
+            and brier_val <= base_brier_val
         )
+        bss_ok = (
+            bss_causal_val is not None and math.isfinite(bss_causal_val) and bss_causal_val >= 0.0
+        )
+        ece_ok = ece_float is not None and math.isfinite(ece_float) and 0.0 <= ece_float <= 0.05
         pf_ok = pf_val is not None and math.isfinite(pf_val) and pf_val >= 1.35
         meta_ok = (
-            st == "CALIBRATED" and beats and samples >= 250 and folds >= 4 and brier_ok and pf_ok
+            st == "CALIBRATED"
+            and beats
+            and samples >= 250
+            and folds >= 4
+            and brier_ok
+            and bss_ok
+            and ece_ok
+            and pf_ok
         )
         meta_details = {
             "evaluated": True,
@@ -296,7 +313,12 @@ def evaluate_live_graduation_scorecard(
             "sample_count": samples,
             "brier_score": brier,
             "baseline_brier": base_brier,
+            "brier_skill_score_causal": bss_causal_val,
+            "required_bss_causal_min": 0.0,
+            "expected_calibration_error": ece_float,
+            "max_expected_calibration_error": 0.05,
             "profit_factor_after_tco": pf_tco,
+            "required_profit_factor": 1.35,
             "max_drawdown_pct": mdd_pct,
             "sharpe": sharpe_val,
             "promoted_sleeves": list(getattr(eff_meta, "promoted_sleeves", ()) or ()),
@@ -304,7 +326,8 @@ def evaluate_live_graduation_scorecard(
         if not meta_ok:
             blockers.append(
                 f"Alpha meta-model not futures-qualified (status={st}, samples={samples}/250, "
-                f"folds={folds}/4, brier={brier_val}, base_brier={base_brier_val}, pf_tco={pf_val})"
+                f"folds={folds}/4, brier={brier_val}, base_brier={base_brier_val}, "
+                f"bss_causal={bss_causal_val}, ece={ece_float}, pf_tco={pf_val})"
             )
     elif require_meta_calibration:
         blockers.append("Alpha meta-model artifact missing while calibration required")
@@ -317,7 +340,7 @@ def evaluate_live_graduation_scorecard(
             required_for_futures=True,
             summary=(
                 "Purged OOS LightGBM meta-model: >=250 samples, >=4 folds, "
-                "Brier <0.24 & <baseline, PF after TCO >=1.35"
+                "BSS_causal>=0.0 & <=baseline, ECE<=0.05, PF after TCO>=1.35"
             ),
             details=meta_details,
         )

@@ -16,6 +16,7 @@ State Transitions:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone, timedelta
@@ -842,3 +843,53 @@ fyers_circuit_breaker = FyersCircuitBreaker()
 
 def get_fyers_circuit_breaker() -> FyersCircuitBreaker:
     return fyers_circuit_breaker
+
+
+def is_fyers_prime_healthy(
+    plane: Optional[CircuitPlane | str] = None,
+    *,
+    cb: Optional[FyersCircuitBreaker] = None,
+    obs_registry: Any = None,
+    data_broker_key: Optional[str] = None,
+) -> bool:
+    """Return True when Fyers Prime is active, circuit plane is CLOSED, and error_rate == 0."""
+    try:
+        key = data_broker_key
+        if key is None:
+            from brokers.session import get_data_broker_key
+
+            key = get_data_broker_key()
+        if str(key or "").lower() != "fyers":
+            return False
+    except Exception:
+        return False
+    if os.environ.get("FYERS_PLAN", "PRIME").strip().upper() != "PRIME":
+        return False
+    eff_cb = cb if cb is not None else fyers_circuit_breaker
+    if eff_cb.is_tripped(plane):
+        return False
+    try:
+        reg = obs_registry
+        if reg is None:
+            from engine.observability import get_registry
+
+            reg = get_registry()
+
+        health_fn = getattr(reg, "get_provider_health", None)
+        health_payload = health_fn() if callable(health_fn) else None
+        f_rec = (
+            (health_payload.get("providers") or {}).get("fyers")
+            if isinstance(health_payload, dict)
+            else None
+        )
+        if isinstance(f_rec, dict):
+            if int(f_rec.get("error_count", 0) or 0) > 0:
+                return False
+        else:
+            fresh_fn = getattr(reg, "get_provider_freshness", None)
+            fresh = fresh_fn("fyers") if callable(fresh_fn) else None
+            if fresh is not None and int(getattr(fresh, "error_count", 0) or 0) > 0:
+                return False
+    except Exception as exc_obs:
+        logger.debug("[FyersCB] Observability freshness check skipped: %s", exc_obs)
+    return True

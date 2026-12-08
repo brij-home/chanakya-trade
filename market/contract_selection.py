@@ -5,9 +5,10 @@ Subscription eligibility does not establish contract liquidity or execution safe
 """
 
 from dataclasses import dataclass
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 import logging
 import math
+import os
 import threading
 from typing import Any, Mapping
 
@@ -178,6 +179,22 @@ _UNDERLYING_BUCKET_CACHE: dict[int, dict[str, list[tuple[str, Any]]]] = {}
 _UNDERLYING_BUCKET_LOCK = threading.Lock()
 
 
+def clear_contract_selection_cache() -> int:
+    """Release cached raw master row buckets so evicted SymbolMaster dicts can be GC'd."""
+    with _UNDERLYING_BUCKET_LOCK:
+        count = len(_UNDERLYING_BUCKET_CACHE)
+        _UNDERLYING_BUCKET_CACHE.clear()
+        return count
+
+
+try:
+    from engine.memory_guard import register_trim_callback as _register_cs_trim
+
+    _register_cs_trim(clear_contract_selection_cache)
+except Exception as _exc_cs_trim:
+    logger.debug("[ContractSelection] Trim callback registration skipped: %s", _exc_cs_trim)
+
+
 def _get_underlying_records_index(records: Mapping[str, Any]) -> dict[str, list[tuple[str, Any]]]:
     rec_id = id(records)
     with _UNDERLYING_BUCKET_LOCK:
@@ -192,7 +209,7 @@ def _get_underlying_records_index(records: Mapping[str, Any]) -> dict[str, list[
             idx.setdefault(clean, []).append((key, row))
 
     with _UNDERLYING_BUCKET_LOCK:
-        if len(_UNDERLYING_BUCKET_CACHE) > 8:
+        if len(_UNDERLYING_BUCKET_CACHE) >= 3:
             _UNDERLYING_BUCKET_CACHE.clear()
         _UNDERLYING_BUCKET_CACHE[rec_id] = idx
     return idx
@@ -204,8 +221,16 @@ def contracts_from_master(
     """Read exact rows, excluding malformed, suspended, mismatched or expired contracts."""
     clean = canonical_symbol(underlying)
     if isinstance(records, dict):
-        rec_idx = _get_underlying_records_index(records)
-        target_items = rec_idx.get(clean, [])
+        # Single-underlying SQLite subsets (<10k rows) are fast to scan directly without pinning in RAM
+        if len(records) < 10000:
+            target_items = [
+                (k, v)
+                for k, v in records.items()
+                if canonical_symbol(str(v.get("underSym") or v.get("exSymbol") or "")) == clean
+            ]
+        else:
+            rec_idx = _get_underlying_records_index(records)
+            target_items = rec_idx.get(clean, [])
     else:
         target_items = [
             (k, v)
@@ -488,7 +513,7 @@ def validate_options_snapshot_provenance(
 def get_listed_contracts(
     underlying: str, *, exchange: str | None = None, as_of: datetime | None = None
 ) -> list[ListedContract]:
-    from market.symbol_master import load_master
+    from market.symbol_master import _IN_MEMORY_CACHE, _cache_path, _is_fresh, load_master
     from market.indices import INDEX_INSTRUMENTS
 
     clean = canonical_symbol(underlying)
@@ -497,8 +522,32 @@ def get_listed_contracts(
     venue = {"NFO": "NSE", "BFO": "BSE"}.get(venue.upper(), venue.upper())
     if venue not in {"NSE", "BSE"}:
         return []
+    master_name = f"{venue}_FO"
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if (
+        not is_test_runner
+        and master_name not in _IN_MEMORY_CACHE
+        and _is_fresh(_cache_path(master_name))
+    ):
+        try:
+            from market.instrument_master import get_master_records_for_underlying
+
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            sub_records = get_master_records_for_underlying(
+                master_name, clean, fresh_date_prefix=today_utc, require_trade_status=True
+            )
+            if sub_records:
+                return contracts_from_master(
+                    sub_records, clean, exchange=venue, as_of=as_of or datetime.now(IST)
+                )
+        except Exception as exc_sql:
+            logger.debug(
+                "[ContractSelection] SQLite subset fallback %s/%s: %s", venue, clean, exc_sql
+            )
     try:
-        records = load_master(f"{venue}_FO", offline_fallback=False)
+        records = load_master(master_name, offline_fallback=False)
         return contracts_from_master(
             records, clean, exchange=venue, as_of=as_of or datetime.now(IST)
         )

@@ -205,6 +205,8 @@ def test_purged_oos_artifact_persistence_and_graduation_wiring(tmp_path: Path, m
             oos_folds_evaluated=4,
             oos_brier_lgbm=0.172,
             oos_brier_baseline=0.235,
+            brier_skill_score_causal=0.26,
+            expected_calibration_error=0.025,
             beats_baseline=True,
             profit_factor_after_tco=1.92,
             max_drawdown_pct=3.4,

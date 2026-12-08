@@ -44,7 +44,14 @@ import numpy as np
 
 logger = logging.getLogger("engine.auto_alert_engine")
 
-from config.constants import FNO_INDEX_ROOTS, IST, MULTI_SESSION_HORIZONS
+from config.constants import (
+    FNO_INDEX_ROOTS,
+    INDEX_GG4_DESK_CONTEXT_ROOTS,
+    INDEX_GG4_DESK_DETECTORS,
+    INDEX_GG4_DESK_ROOTS,
+    IST,
+    MULTI_SESSION_HORIZONS,
+)
 
 _UI_SECTOR_CAP = 5
 _MULTIBAGGER_INTERVAL = 2700.0  # seconds (45 mins) during active equity sessions (09:15-15:30 IST)
@@ -13408,35 +13415,35 @@ class AutoAlertEngine:
         """Returns targets prioritized dynamically by Real-Time Velocity Score & Expiry."""
 
         now_m = time.monotonic()
-
         from engine.alert_preferences import alert_preferences
 
+        policy_cur = get_discovery_policy()
         if quotes_map is None:
             try:
-                quotes_map = self._get_cycle_quotes()
+                quotes_map = (
+                    self._get_cycle_quotes(list(INDEX_GG4_DESK_CONTEXT_ROOTS))
+                    if policy_cur.index_gg4_desk
+                    else self._get_cycle_quotes()
+                )
             except Exception:
                 quotes_map = None
-
+        if policy_cur.index_gg4_desk:
+            gg4_idx = [
+                s for s in INDEX_GG4_DESK_ROOTS if alert_preferences.is_segment_allowed("FNO_INDEX")
+            ]
+            return gg4_idx[:max_targets] if max_targets else gg4_idx
         index_allowed = alert_preferences.is_segment_allowed("FNO_INDEX")
-
         lock = getattr(self, "_prioritized_targets_lock", None)
-
         if lock is None:
             lock = threading.RLock()
-
             self._prioritized_targets_lock = lock
-
         cached_targets = None
         cached_surge_set = None
-
         with lock:
             cache = getattr(self, "_prioritized_targets_cache", None)
             surge_set_cache = getattr(self, "_prioritized_surge_set_cache", set())
-
             ts = getattr(self, "_prioritized_targets_ts", 0.0)
-
             ttl = getattr(self, "_prioritized_targets_ttl", 30.0)
-
             if (
                 cache
                 and getattr(self, "_prioritized_targets_index_allowed", None) == index_allowed
@@ -13444,7 +13451,6 @@ class AutoAlertEngine:
             ):
                 cached_targets = list(cache)
                 cached_surge_set = set(surge_set_cache)
-
         if cached_targets is not None:
             return self._slice_and_rotate_targets(
                 targets=cached_targets,
@@ -13453,42 +13459,30 @@ class AutoAlertEngine:
                 stagger_rotate=stagger_rotate,
                 cycle_index=cycle_index,
             )
-
         targets: list[str] = []
-
         if index_allowed:
             watched_idx = getattr(
                 self,
                 "_watched_indices",
                 ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"],
             )
-
             try:
                 from engine.index_velocity import get_prioritized_index_symbols
 
                 targets = get_prioritized_index_symbols(
                     watched_idx, quotes_map=quotes_map, ohlcv_map=ohlcv_map
                 )
-
             except Exception:
                 targets = list(watched_idx)
-
             now_ist = datetime.now(IST)
-
-            # SEBI Regulatory Mandate: Only NIFTY (Thursday=3) and SENSEX (Friday=4) have weekly expiries.
-
-            # MIDCPNIFTY, BANKNIFTY, and FINNIFTY are strictly monthly expiries.
-
             from engine.alert_model import INDEX_WEEKLY_EXPIRY_WEEKDAY
 
             today_expiry = next(
                 (idx for idx, wd in INDEX_WEEKLY_EXPIRY_WEEKDAY.items() if wd == now_ist.weekday()),
                 None,
             )
-
             if today_expiry and today_expiry in targets and targets[0] != today_expiry:
                 targets.remove(today_expiry)
-
                 targets.insert(0, today_expiry)
 
         # Prioritize active momentum equities and opening drive heavyweights
@@ -16272,6 +16266,10 @@ class AutoAlertEngine:
         max_pool_depth: int = 40,
     ) -> list[str]:
         """Select staggered targets from Screener Focus leaders instead of full 220+ universe."""
+        if get_discovery_policy().index_gg4_desk:
+            return [s for s in base_indices if s in INDEX_GG4_DESK_ROOTS] or list(
+                INDEX_GG4_DESK_ROOTS
+            )
         focused = self._get_focused_equity_universe(
             quotes_map=quotes_map,
             bucket=bucket,
@@ -21161,8 +21159,14 @@ class AutoAlertEngine:
         _stage_timings: dict[str, float] = {}
         _t_stage = _cycle_t0
 
+        _cycle_policy = get_discovery_policy()
+        _is_gg4_desk = _cycle_policy.index_gg4_desk
         # Step 1: Pre-fetch cycle quotes map (< 300ms) for watched universe
-        quotes_map = self._get_cycle_quotes()
+        quotes_map = (
+            self._get_cycle_quotes(list(INDEX_GG4_DESK_CONTEXT_ROOTS))
+            if _is_gg4_desk
+            else self._get_cycle_quotes()
+        )
         _stage_timings["quotes"] = round(time.perf_counter() - _t_stage, 2)
         _t_stage = time.perf_counter()
         chains_map: dict[str, Any] = {}
@@ -21172,10 +21176,14 @@ class AutoAlertEngine:
         try:
             from market.options import get_options_chain
 
-            _idx_to_warm = getattr(
-                self,
-                "_watched_indices",
-                ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
+            _idx_to_warm = (
+                INDEX_GG4_DESK_ROOTS
+                if _is_gg4_desk
+                else getattr(
+                    self,
+                    "_watched_indices",
+                    ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
+                )
             )
             for _c_sym in _idx_to_warm:
                 try:
@@ -21199,7 +21207,7 @@ class AutoAlertEngine:
         _t_stage = time.perf_counter()
 
         # Step 1.3: Single-Pass Shared OHLCV + FeatureBus Snapshot for Top F&O Equities
-        if not is_test:
+        if not is_test and not _is_gg4_desk:
             try:
                 _eq_pool = list(self.watched_equities)
                 _ram_frames = self._get_ram_5m_ohlcv_map(_eq_pool)
@@ -21235,7 +21243,11 @@ class AutoAlertEngine:
         _t_stage = time.perf_counter()
 
         # Step 1.5: Dynamic Top Mover Prioritization via bounded pipeline scheduler:
-        if quotes_map and not getattr(self, "_override_watched_equities", False):
+        if (
+            quotes_map
+            and not _is_gg4_desk
+            and not getattr(self, "_override_watched_equities", False)
+        ):
             try:
                 from engine.pipeline.universe_scheduler import prioritize_equities_by_velocity
 
@@ -21315,7 +21327,7 @@ class AutoAlertEngine:
                     _chain_candidates,
                     chains_map=chains_map,
                     watched_indices=tuple(_idx_w_set),
-                    max_equity_chains=10,
+                    max_equity_chains=0 if _is_gg4_desk else 10,
                     max_workers=4,
                     wall_budget_sec=8.0,
                 )
@@ -21344,7 +21356,7 @@ class AutoAlertEngine:
                 if _s_name not in self._detector_last_run:
                     self._detector_last_run[_s_name] = _now_stagger - _s_off
 
-            if not getattr(self, "_intraday_prewarm_started", False):
+            if not getattr(self, "_intraday_prewarm_started", False) and not _is_gg4_desk:
                 self._intraday_prewarm_started = True
                 _eq_watched = list(getattr(self, "watched_equities", []) or [])
                 _neutral_seeds = [
@@ -21860,13 +21872,11 @@ class AutoAlertEngine:
                 )
             )
 
-        session_focus = get_discovery_policy().profile
-
-        if self._should_run_detector("precursor", 120.0):
-            # Prioritize top liquid targets during active session to preserve 18s SLA
-
+        session_focus = _cycle_policy.profile
+        if _is_gg4_desk:
+            tasks = [t for t in tasks if t[0] in INDEX_GG4_DESK_DETECTORS]
+        if not _is_gg4_desk and self._should_run_detector("precursor", 120.0):
             active_targets = active_cycle_targets if not is_test else None
-
             tasks.append(
                 (
                     "precursor",
@@ -21878,14 +21888,8 @@ class AutoAlertEngine:
                     ),
                 )
             )
-
-        # Operational Focus Gate: Under FNO_PRIORITY, bypass cash-only distracting detectors
-
-        # during active market hours to preserve broker API rate limits & eliminate UI clutter:
-
         if session_focus == "FNO_PRIORITY" and not is_test:
             cash_distracting_detectors = {"circuits", "incubation_triggers", "pairs_arbitrage"}
-
             tasks = [t for t in tasks if t[0] not in cash_distracting_detectors]
 
         now_ist = datetime.now(IST)

@@ -51,6 +51,45 @@ CANONICAL_CUSUM_STREAMS: tuple[str, ...] = (
     STREAM_HIT_RATE_REGIME_MISMATCH,
 )
 
+GG4_SLEEVE_SET: frozenset[str] = frozenset(
+    {
+        "S1_0DTE_BO_EMA",
+        "S2_PM_PB_CR",
+        "S3_0DTE_GEX_FLY",
+        "S4_0DTE_CONDOR_COMB",
+        "GG4_INDEX",
+    }
+)
+_INDEX_ROOT_TOKENS: tuple[str, ...] = (
+    "MIDCPNIFTY",
+    "BANKNIFTY",
+    "FINNIFTY",
+    "NIFTY",
+    "SENSEX",
+    "BANKEX",
+    "INDIAVIX",
+)
+
+
+def classify_cusum_asset_group(
+    symbol: str = "", *, sleeve: str = "", routing_mode: str = "", sleeve_group: str = ""
+) -> str:
+    """Partition drift/slippage telemetry strictly between `GG4_INDEX` and `NON_GG4_STOCK`."""
+    sg_u = str(sleeve_group or "").upper().strip()
+    if sg_u in ("LEGACY_NON_GG4", "GG4_INDEX", "NON_GG4_STOCK"):
+        return sg_u
+    slv_u = str(sleeve or "").upper().strip()
+    rm_u = str(routing_mode or "").upper().strip()
+    if slv_u in GG4_SLEEVE_SET or any(
+        g in rm_u for g in ("S1_0DTE", "S2_PM_PB_CR", "S3_0DTE", "S4_0DTE")
+    ):
+        return "GG4_INDEX"
+    sym_u = str(symbol or "").upper().strip()
+    if any(tok in sym_u for tok in _INDEX_ROOT_TOKENS) or "-INDEX" in sym_u:
+        return "GG4_INDEX"
+    return "NON_GG4_STOCK"
+
+
 VALID_CUSUM_STATES: tuple[str, ...] = (
     "NORMAL",
     "WARNING",
@@ -452,9 +491,17 @@ class CusumWatchdog:
                 self._last_tco_ingest_mono = now_mono
 
         try:
+            import inspect
             from engine.order_lifecycle import summarize_execution_tco
 
-            summary = summarize_execution_tco(limit=limit)
+            # Fetch all live/shadow rows cleanly while remaining compatible with mocked lambdas
+            if "exclude_sleeve_groups" in inspect.signature(summarize_execution_tco).parameters:
+                summary = summarize_execution_tco(
+                    limit=limit,
+                    exclude_sleeve_groups=("LEGACY_NON_GG4",),
+                )
+            else:
+                summary = summarize_execution_tco(limit=limit)
             records = list(summary.get("records") or [])
         except Exception as exc_tco:
             logger.debug("[CusumWatchdog] execution_tco_logs ingestion skipped: %s", exc_tco)
@@ -469,6 +516,14 @@ class CusumWatchdog:
                 self._ingested_tco_ids.add(rec_id)
                 if len(self._ingested_tco_ids) > 2000:
                     self._ingested_tco_ids = set(list(self._ingested_tco_ids)[-1000:])
+            det = str(row.get("symbol") or "GLOBAL").upper().strip()
+            grp = classify_cusum_asset_group(
+                det,
+                routing_mode=str(row.get("routing_mode") or ""),
+                sleeve_group=str(row.get("sleeve_group") or ""),
+            )
+            if grp == "LEGACY_NON_GG4":
+                continue
             arrival = float(row.get("arrival_price") or 0.0)
             qty = int(row.get("quantity") or 0)
             notional = arrival * qty
@@ -477,15 +532,16 @@ class CusumWatchdog:
                 slip_bps = max(0.0, (slip_inr / notional) * 10_000.0)
             else:
                 slip_bps = float(row.get("total_tco_bps") or 0.0)
-            det = str(row.get("symbol") or "GLOBAL").upper().strip()
+            # Route slippage strictly to asset-class stream (GG4_INDEX vs NON_GG4_STOCK) + symbol,
+            # preventing illiquid stock-option slippage from triggering GLOBAL halts on GG4.
             self.update(
-                "GLOBAL",
+                grp,
                 STREAM_EXECUTION_SLIPPAGE_DRAG,
                 slip_bps,
                 record_id=rec_id,
                 _persist=False,
             )
-            if det and det != "GLOBAL":
+            if det and det not in ("GLOBAL", grp):
                 self.update(
                     det,
                     STREAM_EXECUTION_SLIPPAGE_DRAG,
@@ -500,12 +556,15 @@ class CusumWatchdog:
         return ingested
 
     def get_detector_governance(
-        self, detector: str, *, sleeve: Optional[str] = None
+        self, detector: str, *, sleeve: Optional[str] = None, symbol: Optional[str] = None
     ) -> dict[str, Any]:
-        """Return effective CUSUM state, weight multiplier, and shadow-demotion mandate."""
-        candidates = [self._norm_detector(detector), "GLOBAL"]
-        if sleeve:
-            candidates.insert(1, self._norm_detector(sleeve))
+        """Return effective CUSUM state, weight multiplier, and shadow-demotion mandate (partitioned by sleeve/asset group)."""
+        det_u = self._norm_detector(detector)
+        slv_u = self._norm_detector(sleeve) if sleeve else ""
+        grp = classify_cusum_asset_group(str(symbol or det_u), sleeve=slv_u)
+        candidates = [det_u, grp, "GLOBAL"]
+        if slv_u:
+            candidates.insert(1, slv_u)
 
         rank = {"NORMAL": 0, "WARNING": 1, "COOLDOWN": 2, "ALARM_THROTTLED": 3}
         worst_state = "NORMAL"
@@ -569,6 +628,20 @@ class CusumWatchdog:
                 "streams": states_list,
                 "canonical_streams": list(CANONICAL_CUSUM_STREAMS),
             }
+
+    def reset_stream(self, detector: str, stream: Optional[str] = None) -> int:
+        """Reset a single detector/stream (or all streams for a detector) cleanly."""
+        det_u = self._norm_detector(detector)
+        st_l = self._norm_stream(stream) if stream else None
+        removed = 0
+        with self._lock:
+            keys = [k for k in self._states if k[0] == det_u and (st_l is None or k[1] == st_l)]
+            for k in keys:
+                self._states.pop(k, None)
+                removed += 1
+            if removed:
+                self._maybe_persist()
+        return removed
 
     def reset(self) -> None:
         with self._lock:
@@ -694,8 +767,16 @@ def apply_cusum_to_candidate_alert(
     wd = watchdog or get_cusum_watchdog()
     det = str(getattr(alert, "alert_type", "") or getattr(alert, "detector", "") or "GLOBAL")
     metrics = getattr(alert, "metrics", None)
-    sleeve = metrics.get("sleeve") if isinstance(metrics, dict) else None
-    gov = wd.get_detector_governance(det, sleeve=sleeve)
+    sleeve = (
+        metrics.get("golden_goose_sleeve") or metrics.get("sleeve")
+        if isinstance(metrics, dict)
+        else None
+    )
+    gov = wd.get_detector_governance(
+        det,
+        sleeve=sleeve,
+        symbol=str(getattr(alert, "symbol", "") or ""),
+    )
 
     if not isinstance(alert.metrics, dict):
         alert.metrics = {}

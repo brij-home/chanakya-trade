@@ -183,6 +183,9 @@ class EODReport:
     # ── Shadow Gate Attribution (Suppressed Candidate Efficacy) ─────────────
     shadow_gate_ablation: dict[str, dict[str, Any]] = field(default_factory=dict)
     shadow_recommendations: list[dict[str, Any]] = field(default_factory=list)
+    # ── Execution TCO & Ledger SSOT Provenance ───────────────────────────
+    alerts_ssot_source: str = "chanakya_ledger.db"
+    execution_tco_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -247,6 +250,22 @@ class EODReport:
                 f"| **Profit Factor** | **{self.telegram_profit_factor:.2f}** | **{self.profit_factor:.2f}** | Gross Profit / Gross Loss ratio |",
             ]
         )
+
+        if (
+            self.execution_tco_summary
+            and int(self.execution_tco_summary.get("total_live_paper_legs", 0)) > 0
+        ):
+            tco_s = self.execution_tco_summary
+            gg4 = tco_s.get("gg4_index", {})
+            leg = tco_s.get("legacy_non_gg4", {})
+            lines.extend(
+                [
+                    "",
+                    "### ⚖️ Execution TCO Ledger (`orders.db` SSOT)",
+                    f"- **GG4 Index Legs (`PAPER`/`LIVE`):** {gg4.get('trade_count', 0)} | Avg Slippage: {gg4.get('avg_slippage_bps', 0.0):.2f} bps | Avg TCO: {gg4.get('avg_total_tco_bps', 0.0):.2f} bps | Total TCO: ₹{gg4.get('total_tco_inr', 0.0):,.2f}",
+                    f"- **Legacy / Non-GG4 Legs (`PAPER`/`LIVE`):** {leg.get('trade_count', 0)} | Avg Slippage: {leg.get('avg_slippage_bps', 0.0):.2f} bps | Avg TCO: {leg.get('avg_total_tco_bps', 0.0):.2f} bps | Total TCO: ₹{leg.get('total_tco_inr', 0.0):,.2f}",
+                ]
+            )
 
         if self.ai_cio_synthesis:
             lines.extend(
@@ -1798,36 +1817,176 @@ class EODReportGenerator:
     """
 
     def __init__(self, data_file: Optional[Path] = None) -> None:
+        self._explicit_data_file = data_file is not None
         if data_file:
-            self.alerts_file = data_file
+            self.alerts_file = Path(data_file)
         else:
             self.alerts_file = app_data_path("auto_alerts.json")
+        self._last_ssot_source = (
+            "auto_alerts.json" if self._explicit_data_file else "chanakya_ledger.db"
+        )
 
     def _load_alerts(self, target_date: str) -> list[dict[str, Any]]:
-        """Load and filter alerts for target_date (YYYY-MM-DD)."""
+        """Load and filter alerts for target_date (YYYY-MM-DD) from chanakya_ledger.db SSOT first."""
+        compact_date = target_date.replace("-", "")
+        matched: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        def _append_matched(alert: Any, *, allow_updated_fallback: bool = True) -> None:
+            if not isinstance(alert, dict):
+                return
+            created = str(
+                alert.get("created_at")
+                or alert.get("triggered_at")
+                or (alert.get("updated_at") if allow_updated_fallback else "")
+                or ""
+            )
+            aid = str(alert.get("alert_id") or "")
+            id_matches_date = aid.endswith(f"-{compact_date}")
+            if id_matches_date or target_date in created or created.startswith(target_date):
+                if aid and aid in seen_ids:
+                    return
+                if aid:
+                    seen_ids.add(aid)
+                matched.append(alert)
+
+        ledger_path = app_data_path("chanakya_ledger.db")
+        if not self._explicit_data_file and ledger_path.exists():
+            try:
+                from contextlib import closing
+                from engine.db_pool import open_sqlite_connection
+                from engine.sqlite_store import _decode_payload
+
+                with closing(open_sqlite_connection(str(ledger_path), timeout_sec=10.0)) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT payload_json, payload_z
+                        FROM alerts
+                        WHERE session_date = ? OR created_at LIKE ?
+                        ORDER BY rowid ASC
+                        """,
+                        (compact_date, f"{target_date}%"),
+                    ).fetchall()
+                for row in rows:
+                    try:
+                        _append_matched(_decode_payload(row), allow_updated_fallback=False)
+                    except Exception:
+                        continue
+                if matched:
+                    self._last_ssot_source = "chanakya_ledger.db"
+                    return matched
+            except Exception as e_db:
+                logger.warning(f"[EODReportGenerator] SQLite ledger query error: {e_db}")
+
         if not self.alerts_file.exists():
             return []
         try:
             data = json.loads(self.alerts_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data = data.get("alerts", [])
             if not isinstance(data, list):
                 return []
         except Exception as e:
             logger.warning(f"[EODReportGenerator] Failed to read alerts file: {e}")
             return []
 
-        matched = []
         for alert in data:
-            if not isinstance(alert, dict):
-                continue
-            created = (
-                alert.get("created_at")
-                or alert.get("triggered_at")
-                or alert.get("updated_at")
-                or ""
-            )
-            if target_date in created or created.startswith(target_date):
-                matched.append(alert)
+            _append_matched(alert, allow_updated_fallback=True)
+        if matched:
+            self._last_ssot_source = str(self.alerts_file.name)
         return matched
+
+    def _load_execution_tco_summary(self, target_date: str) -> dict[str, Any]:
+        """Summarize authoritative execution_tco_logs from orders.db for target_date (IST)."""
+        orders_db = app_data_path("orders.db")
+        empty_bucket = {
+            "trade_count": 0,
+            "avg_slippage_bps": 0.0,
+            "avg_total_tco_bps": 0.0,
+            "total_tco_inr": 0.0,
+        }
+        summary: dict[str, Any] = {
+            "date": target_date,
+            "source": "orders.db:execution_tco_logs",
+            "total_live_paper_legs": 0,
+            "gg4_index": dict(empty_bucket),
+            "legacy_non_gg4": dict(empty_bucket),
+            "modes": {},
+        }
+        if not orders_db.exists():
+            return summary
+        try:
+            from contextlib import closing
+            from engine.db_pool import open_sqlite_connection
+
+            with closing(open_sqlite_connection(str(orders_db), timeout_sec=10.0)) as conn:
+                cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(execution_tco_logs)").fetchall()
+                }
+                if not cols:
+                    return summary
+                group_col = (
+                    "sleeve_group" if "sleeve_group" in cols else "'GG4_INDEX' AS sleeve_group"
+                )
+                mode_col = "mode" if "mode" in cols else "'PAPER' AS mode"
+                rows = conn.execute(
+                    f"""
+                    SELECT {group_col}, {mode_col}, slippage_bps, total_tco_bps, total_tco_inr, recorded_at
+                    FROM execution_tco_logs
+                    """
+                ).fetchall()
+
+            buckets: dict[str, list[tuple[float, float, float]]] = {
+                "GG4_INDEX": [],
+                "LEGACY_NON_GG4": [],
+            }
+            mode_counts: dict[str, int] = {}
+            for r in rows:
+                mode_val = str(r["mode"] or "PAPER").upper().strip()
+                if mode_val == "REPLAY":
+                    continue
+                rec_at = str(r["recorded_at"] or "").strip()
+                if not rec_at:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(rec_at.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=IST)
+                    if dt.astimezone(IST).date().isoformat() != target_date:
+                        continue
+                except ValueError:
+                    if not rec_at.startswith(target_date):
+                        continue
+                grp = str(r["sleeve_group"] or "GG4_INDEX").upper().strip()
+                target_bucket = (
+                    "LEGACY_NON_GG4" if grp in ("LEGACY_NON_GG4", "NON_GG4_STOCK") else "GG4_INDEX"
+                )
+                buckets[target_bucket].append(
+                    (
+                        float(r["slippage_bps"] or 0.0),
+                        float(r["total_tco_bps"] or 0.0),
+                        float(r["total_tco_inr"] or 0.0),
+                    )
+                )
+                mode_counts[mode_val] = mode_counts.get(mode_val, 0) + 1
+
+            for bkey, out_key in (("GG4_INDEX", "gg4_index"), ("LEGACY_NON_GG4", "legacy_non_gg4")):
+                vals = buckets[bkey]
+                n_v = len(vals)
+                if n_v > 0:
+                    summary[out_key] = {
+                        "trade_count": n_v,
+                        "avg_slippage_bps": round(sum(v[0] for v in vals) / n_v, 2),
+                        "avg_total_tco_bps": round(sum(v[1] for v in vals) / n_v, 2),
+                        "total_tco_inr": round(sum(v[2] for v in vals), 2),
+                    }
+            summary["total_live_paper_legs"] = sum(mode_counts.values())
+            summary["modes"] = mode_counts
+        except Exception as e_tco:
+            logger.warning(
+                f"[EODReportGenerator] orders.db execution_tco_logs query error: {e_tco}"
+            )
+        return summary
 
     def _get_market_context(self) -> dict[str, Any]:
         """Fetch market snapshot and FII/DII flow intel with verified provenance."""
@@ -2009,6 +2168,7 @@ class EODReportGenerator:
                 logger.debug(f"[EODReportGenerator] Pre-report EOD sweep note: {e_swp}")
 
         alerts = self._load_alerts(date_str)
+        execution_tco_summary = self._load_execution_tco_summary(date_str)
         mkt = self._get_market_context()
 
         # Outcome counters - Full Terminal Universe
@@ -3419,6 +3579,8 @@ class EODReportGenerator:
             ui_profit_factor=round(ui_profit_factor, 2),
             shadow_gate_ablation=shadow_ablation,
             shadow_recommendations=shadow_recs,
+            alerts_ssot_source=self._last_ssot_source,
+            execution_tco_summary=execution_tco_summary,
         )
 
     def export_to_excel(self, report: EODReport, path: Optional[Path] = None) -> Path:

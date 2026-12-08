@@ -6,11 +6,16 @@ import logging
 import os
 from typing import Callable, Union
 
-from config.constants import SESSION_FOCUS_MODE
+from config.constants import (
+    INDEX_GG4_DESK_CONTEXT_ROOTS,
+    PAPER_BURN_IN_FOCUS_MODE,
+    SESSION_FOCUS_MODE,
+)
 
 logger = logging.getLogger(__name__)
-_PROFILES = frozenset({"FNO_ONLY", "FNO_PRIORITY", "BALANCED"})
+_PROFILES = frozenset({"FNO_ONLY", "FNO_PRIORITY", "BALANCED", "INDEX_GG4_DESK"})
 _FNO_DESKS = frozenset({"FNO", "FNO_INDEX", "FNO_STOCK"})
+_INDEX_GG4_DESKS = frozenset({"FNO", "FNO_INDEX", "EXISTING_EXPOSURE"})
 
 
 @dataclass(frozen=True)
@@ -18,19 +23,35 @@ class DiscoveryPolicy:
     profile: str
 
     @property
+    def index_gg4_desk(self) -> bool:
+        return self.profile == "INDEX_GG4_DESK"
+
+    @property
     def fno_only(self) -> bool:
-        return self.profile == "FNO_ONLY"
+        return self.profile in ("FNO_ONLY", "INDEX_GG4_DESK")
 
     def allows(self, desk: str) -> bool:
         # Legacy PRIORITY retains its existing session behavior. Strict scope
         # is enforced even in tests, after hours and on explicit scan calls.
-        return not self.fno_only or desk.upper() in _FNO_DESKS
+        d_u = desk.upper()
+        if self.index_gg4_desk:
+            return d_u in _INDEX_GG4_DESKS
+        return not self.fno_only or d_u in _FNO_DESKS
 
     def to_dict(self) -> dict:
+        if self.index_gg4_desk:
+            segs = ["FNO_INDEX"]
+            prio = ["EXISTING_EXPOSURE", "FNO_INDEX"]
+        elif self.fno_only:
+            segs = sorted(_FNO_DESKS - {"FNO"})
+            prio = ["EXISTING_EXPOSURE", "FNO_INDEX", "FNO_STOCK", "CONTEXT", "RESEARCH"]
+        else:
+            segs = ["ALL"]
+            prio = ["EXISTING_EXPOSURE", "FNO_INDEX", "FNO_STOCK", "CONTEXT", "RESEARCH"]
         return {
             "profile": self.profile,
-            "discovery_segments": sorted(_FNO_DESKS - {"FNO"}) if self.fno_only else ["ALL"],
-            "priority": ["EXISTING_EXPOSURE", "FNO_INDEX", "FNO_STOCK", "CONTEXT", "RESEARCH"],
+            "discovery_segments": segs,
+            "priority": prio,
             "existing_exposure_monitoring": "UNRESTRICTED_BY_FOCUS",
         }
 
@@ -78,13 +99,29 @@ def _persist_profile(prof: str) -> None:
         logger.debug(f"[discovery_policy] Could not persist discovery profile: {e_write}")
 
 
+def _is_testing_env() -> bool:
+    return bool(
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    )
+
+
 def get_discovery_policy() -> DiscoveryPolicy:
     env_prof = os.environ.get("SESSION_FOCUS_MODE")
     if env_prof:
         profile = env_prof.strip().upper()
     else:
         persisted = _get_persisted_profile()
-        profile = persisted.strip().upper() if persisted else SESSION_FOCUS_MODE.strip().upper()
+        if persisted:
+            profile = persisted.strip().upper()
+        elif not _is_testing_env() and (
+            os.environ.get("TRADING_MODE", "").strip().upper() in ("PAPER", "SIMULATE")
+            or os.environ.get("STAGE1_LIVE_ENABLED", "").strip() == "1"
+        ):
+            profile = PAPER_BURN_IN_FOCUS_MODE
+        else:
+            profile = SESSION_FOCUS_MODE.strip().upper()
     if profile not in _PROFILES:
         raise ValueError(f"Unknown SESSION_FOCUS_MODE: {profile!r}; expected {sorted(_PROFILES)}")
     return DiscoveryPolicy(profile)
@@ -135,12 +172,32 @@ def allows_context_symbol(symbol: str) -> bool:
     This applies to background discovery context only, never explicit risk
     subscriptions for existing exposure.
     """
-    if not get_discovery_policy().fno_only:
+    policy = get_discovery_policy()
+    if not policy.fno_only:
         return True
     raw = str(symbol).strip().upper()
     venue, _, ticker = raw.partition(":")
     if not ticker or venue not in {"NSE", "BSE", "NFO", "BFO"}:
         return False
+    if policy.index_gg4_desk:
+        if any(
+            root in ticker
+            for root in (
+                "NIFTY50-INDEX",
+                "NIFTYBANK-INDEX",
+                "SENSEX-INDEX",
+                "INDIAVIX-INDEX",
+            )
+        ):
+            return True
+        if ticker.endswith(("CE", "PE", "FUT")):
+            from market.instruments import parse_derivative_contract
+
+            parsed = parse_derivative_contract(raw)
+            return bool(parsed and parsed.underlying in INDEX_GG4_DESK_CONTEXT_ROOTS)
+        return any(ticker.startswith(r) for r in INDEX_GG4_DESK_CONTEXT_ROOTS) and ticker.endswith(
+            "-INDEX"
+        )
     if ticker.endswith("-INDEX"):
         return True
     from market.instruments import (

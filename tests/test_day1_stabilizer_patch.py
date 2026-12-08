@@ -32,6 +32,7 @@ def test_paper_shadow_executor_l2_entry_exit_and_live_mode_block(tmp_path, monke
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "pse_data"))
     monkeypatch.setenv("TRADING_MODE", "SIMULATE")
     monkeypatch.setenv("AUTO_PAPER_SHADOW_EXECUTE", "1")
+    monkeypatch.setenv("PAPER_SHADOW_ALLOW_NON_GG4", "1")
     ol.close_orders_db()
     exe = PaperShadowExecutor(state_path=tmp_path / "pse_state.json")
     try:

@@ -334,6 +334,26 @@ class OptionsChainManager:
                         self._dynamic_equity_ts.pop(s, None)
                         self._subscribed.discard(s)
                     symbols_to_refresh = self._prioritize_refresh_symbols(list(self._subscribed))
+                try:
+                    from config.constants import INDEX_GG4_DESK_ROOTS
+                    from config.discovery_policy import get_discovery_policy
+
+                    if get_discovery_policy().index_gg4_desk:
+                        symbols_to_refresh = [
+                            s
+                            for s in symbols_to_refresh
+                            if (
+                                s.upper()
+                                .replace("NSE:", "")
+                                .replace("BSE:", "")
+                                .replace("-INDEX", "")
+                                .strip()
+                                in INDEX_GG4_DESK_ROOTS
+                                or s not in _DEFAULT_INDEX_SUBSCRIPTIONS
+                            )
+                        ]
+                except Exception as exc_ocm_scope:
+                    logger.debug(f"[OCM] INDEX_GG4_DESK scope check skipped: {exc_ocm_scope}")
 
                 for sym in symbols_to_refresh:
                     if not self._running:

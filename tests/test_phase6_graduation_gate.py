@@ -96,6 +96,8 @@ def test_graduation_scorecard_passes_options_and_futures_with_verified_evidence(
             oos_folds_evaluated=4,
             oos_brier_lgbm=0.18,
             oos_brier_baseline=0.24,
+            brier_skill_score_causal=0.25,
+            expected_calibration_error=0.025,
             profit_factor_after_tco=1.45,
             beats_baseline=True,
             trained_at=datetime.now(timezone.utc).isoformat(),
@@ -482,21 +484,30 @@ def test_alpha_purged_oos_validation_tightened_thresholds(tmp_path, monkeypatch)
         cases = [
             {"sample_count": 249},
             {"oos_folds_evaluated": 3},
-            {"oos_brier_lgbm": 0.24},
-            {"oos_brier_lgbm": 0.23, "oos_brier_baseline": 0.22},
+            {
+                "oos_brier_lgbm": 0.25,
+                "oos_brier_baseline": 0.24,
+                "brier_skill_score_causal": -0.02,
+            },
+            {"brier_skill_score_causal": -0.005},
+            {"expected_calibration_error": 0.055},
+            {"expected_calibration_error": None},
             {"profit_factor_after_tco": 1.34},
+            {"beats_baseline": False},
         ]
         for overrides in cases:
             kw = {
                 "status": "CALIBRATED",
                 "sample_count": 260,
-                "win_count": 160,
-                "loss_count": 100,
+                "win_count": 152,
+                "loss_count": 108,
                 "avg_win_r": 1.8,
                 "avg_loss_r": -0.9,
                 "oos_folds_evaluated": 4,
-                "oos_brier_lgbm": 0.21,
-                "oos_brier_baseline": 0.24,
+                "oos_brier_lgbm": 0.241,
+                "oos_brier_baseline": 0.244,
+                "brier_skill_score_causal": 0.012,
+                "expected_calibration_error": 0.025,
                 "profit_factor_after_tco": 1.40,
                 "beats_baseline": True,
                 "trained_at": datetime.now(timezone.utc).isoformat(),
@@ -514,17 +525,19 @@ def test_alpha_purged_oos_validation_tightened_thresholds(tmp_path, monkeypatch)
                 "alpha_purged_oos_validation"
             ].passed is False, f"Expected failure for {overrides}"
 
-        # Passing artifact meeting every tightened criterion
+        # Passing artifact with asymmetric payoff (58% WR -> ~0.244 constant floor)
         strong = LGBMPurgedMetaArtifact(
             status="CALIBRATED",
             sample_count=250,
-            win_count=155,
-            loss_count=95,
+            win_count=145,
+            loss_count=105,
             avg_win_r=1.8,
             avg_loss_r=-0.9,
             oos_folds_evaluated=4,
-            oos_brier_lgbm=0.22,
-            oos_brier_baseline=0.24,
+            oos_brier_lgbm=0.241,
+            oos_brier_baseline=0.244,
+            brier_skill_score_causal=0.012,
+            expected_calibration_error=0.025,
             profit_factor_after_tco=1.35,
             beats_baseline=True,
             trained_at=datetime.now(timezone.utc).isoformat(),
@@ -539,6 +552,27 @@ def test_alpha_purged_oos_validation_tightened_thresholds(tmp_path, monkeypatch)
             )
         assert c_pass.can_unlock_futures is True
         assert {c.check_id: c for c in c_pass.checks}["alpha_purged_oos_validation"].passed is True
+
+        # Cold fallback (when alpha.meta_model is absent from sys.modules) must still load bss_causal & ece
+        import sys
+        from alpha.meta_model import save_calibration_artifact
+
+        save_calibration_artifact(strong)
+        saved_mod = sys.modules.pop("alpha.meta_model", None)
+        try:
+            with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+                c_cold = evaluate_live_graduation_scorecard(
+                    account_id="ACC-STRICT",
+                    min_shadow_trades=5,
+                    verify_live_sebi_preflight=True,
+                )
+            chk = {c.check_id: c for c in c_cold.checks}["alpha_purged_oos_validation"]
+            assert chk.passed is True
+            assert abs(float(chk.details["brier_skill_score_causal"]) - 0.012) < 1e-6
+            assert abs(float(chk.details["expected_calibration_error"]) - 0.025) < 1e-6
+        finally:
+            if saved_mod is not None:
+                sys.modules["alpha.meta_model"] = saved_mod
     finally:
         ol.close_orders_db()
         obs.clear_metrics()

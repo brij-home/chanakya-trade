@@ -76,7 +76,33 @@ def _schedule_sqlite_master_index(master_name: str, data: dict[str, Any]) -> Non
         try:
             from market.instrument_master import upsert_master_contracts
 
-            upsert_master_contracts(master_name, data)
+            n_upserted = upsert_master_contracts(master_name, data)
+            if n_upserted > 0 and master_name in ("NSE_FO", "BSE_FO", "NSE_CM", "BSE_CM"):
+                try:
+                    from config.discovery_policy import get_discovery_policy
+                    from engine.memory_guard import _get_process_rss_mb
+
+                    if get_discovery_policy().index_gg4_desk or _get_process_rss_mb() > 900.0:
+                        with _MASTER_LOCKS.get(master_name, _MASTER_LOCKS["NSE_FO"]):
+                            if _IN_MEMORY_CACHE.get(master_name) is data:
+                                _IN_MEMORY_CACHE.pop(master_name, None)
+                                globals().get("_UNDERLYING_STRIKES_INDEX", {}).pop(
+                                    master_name, None
+                                )
+                                _UNDERLYING_ROWS_INDEX.pop(master_name, None)
+                        try:
+                            from market.contract_selection import clear_contract_selection_cache
+
+                            clear_contract_selection_cache()
+                        except Exception as exc_cs:
+                            logger.debug("[SymbolMaster] CS cache clear skipped: %s", exc_cs)
+                        import gc as _gc
+
+                        _gc.collect()
+                except Exception as exc_evict:
+                    logger.debug(
+                        "[SymbolMaster] Post-index trim skipped for %s: %s", master_name, exc_evict
+                    )
         except Exception as exc_idx:
             logger.debug(
                 "[SymbolMaster] SQLite index sync skipped for %s: %s", master_name, exc_idx
@@ -299,9 +325,10 @@ def get_symbol_info(symbol: str, *, require_fresh: bool = False) -> Optional[dic
     is_test_runner = bool(
         os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
     )
+    sqlite_authoritative_absent: set[str] = set()
     if not require_fresh and not is_test_runner:
         try:
-            from market.instrument_master import get_master_contract_by_symbol
+            from market.instrument_master import get_master_contract_by_symbol, has_fresh_master
 
             today_utc_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
             key_cands = [s, master_qualified]
@@ -316,10 +343,14 @@ def get_symbol_info(symbol: str, *, require_fresh: bool = False) -> Optional[dic
                     )
                     if rec is not None:
                         return rec
+                    if has_fresh_master(master, fresh_date_prefix=today_utc_prefix):
+                        sqlite_authoritative_absent.add(master)
         except Exception as exc_sql:
             logger.debug("[market.symbol_master] SQLite index lookup fallback: %s", exc_sql)
 
     for master in candidates:
+        if master in sqlite_authoritative_absent:
+            continue
         try:
             data = load_master(master, offline_fallback=not require_fresh)
             is_test_runner = bool(
@@ -420,11 +451,51 @@ def get_quantity_freeze_info(symbol: str, *, segment: str | None = None) -> dict
 
     # A stale offline snapshot can be useful for research, but it is not valid
     # authority for an order-size or execution plan.
-    records = load_master(master, offline_fallback=False)
-    if master in _DEGRADED_MASTERS:
-        raise RuntimeError(f"{master} is using a degraded snapshot; quantity freeze unavailable")
-
     aliases = {raw, body, f"{exchange}:{body}"}
+    records: dict[str, Any] | None = None
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_runner and master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
+        try:
+            from market.instrument_master import (
+                get_master_contract_by_symbol,
+                get_master_records_for_underlying,
+                has_fresh_master,
+            )
+
+            today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            if has_fresh_master(master, fresh_date_prefix=today_utc, require_qty_freeze=True):
+                rec_exact = get_master_contract_by_symbol(
+                    master, list(aliases), fresh_date_prefix=today_utc
+                )
+                if rec_exact is not None:
+                    records = {str(rec_exact.get("symTicker") or raw): rec_exact}
+                elif contract_like:
+                    raise RuntimeError(f"Contract {raw} is absent from the current {master} master")
+                else:
+                    records = (
+                        get_master_records_for_underlying(
+                            master,
+                            clean_underlying,
+                            fresh_date_prefix=today_utc,
+                            require_trade_status=True,
+                        )
+                        or {}
+                    )
+        except RuntimeError:
+            raise
+        except Exception as exc_sql_frz:
+            logger.debug("[market.symbol_master] SQLite freeze fast-path fallback: %s", exc_sql_frz)
+            records = None
+
+    if records is None:
+        records = load_master(master, offline_fallback=False)
+        if master in _DEGRADED_MASTERS:
+            raise RuntimeError(
+                f"{master} is using a degraded snapshot; quantity freeze unavailable"
+            )
+
     exact_rows = [
         row
         for key, row in records.items()
@@ -892,6 +963,29 @@ def resolve_active_future(
         return f"{target_exch}:{clean}{exp_d.strftime('%y%b').upper()}FUT"
 
     master = "BSE_FO" if target_exch == "BSE" else "NSE_FO"
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_runner and master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
+        try:
+            from market.instrument_master import get_master_records_for_underlying
+
+            today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            sub = get_master_records_for_underlying(master, clean, fresh_date_prefix=today_utc)
+            if sub:
+                now_ts = int(dt.datetime.now(IST).timestamp())
+                cands_sql = [
+                    (int(v.get("expiryDate") or 0), str(v.get("symTicker") or ""))
+                    for v in sub.values()
+                    if v.get("optType") in ("XX", "", None)
+                    and str(v.get("symTicker", "")).endswith("FUT")
+                    and int(v.get("expiryDate") or 0) >= now_ts - 86400
+                ]
+                if cands_sql:
+                    cands_sql.sort(key=lambda x: x[0])
+                    return cands_sql[0][1]
+        except Exception as exc_sql_fut:
+            logger.debug("[market.symbol_master] SQLite future fast-path fallback: %s", exc_sql_fut)
 
     try:
         m = load_master(master, offline_fallback=True)
@@ -970,6 +1064,26 @@ def get_active_expiries(underlying: str, exch: Optional[str] = None) -> list[dt.
 
     target_exch = exch or ("BSE" if clean in ("SENSEX", "BANKEX") else "NSE")
     master = "BSE_FO" if target_exch == "BSE" else "NSE_FO"
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_runner and master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
+        try:
+            from market.instrument_master import get_master_records_for_underlying
+
+            today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            sub = get_master_records_for_underlying(master, clean, fresh_date_prefix=today_utc)
+            if sub:
+                now_ts = int(dt.datetime.now(IST).timestamp())
+                exps_sql = set()
+                for v in sub.values():
+                    ep = v.get("expiryDate")
+                    if ep and int(ep) >= now_ts - 86400:
+                        exps_sql.add(dt.datetime.fromtimestamp(int(ep), dt.timezone.utc).date())
+                if exps_sql:
+                    return sorted(list(exps_sql))
+        except Exception as exc_sql_exp:
+            logger.debug("[market.symbol_master] SQLite expiry fast-path fallback: %s", exc_sql_exp)
 
     try:
         m = load_master(master, offline_fallback=True)
@@ -1029,15 +1143,9 @@ _symbol_master_instance: Optional[SymbolMaster] = None
 
 
 def trim_symbol_master_cache() -> int:
-    """Evict symbol master dicts from RAM while preserving disk freshness markers.
-
-    Tier 1: evict cold secondary masters first.
-    Tier 2: if cold masters are already cleared and memory pressure persists, evict
-    large primary masters (NSE_FO / NSE_CM) so ~400-600 MB of Python dicts can be freed.
-    """
+    """Evict symbol master dicts and derivative row indexes from RAM while preserving disk freshness markers."""
     evicted = 0
-    cold_masters = ("NSE_COM", "NSE_CD", "BSE_CM", "BSE_FO", "MCX_COM")
-    for name in cold_masters:
+    for name in MASTERS:
         lock = _MASTER_LOCKS.get(name)
         if lock is None:
             continue
@@ -1048,18 +1156,15 @@ def trim_symbol_master_cache() -> int:
             strike_idx = globals().get("_UNDERLYING_STRIKES_INDEX")
             if isinstance(strike_idx, dict):
                 strike_idx.pop(name, None)
-    if evicted == 0:
-        for name in ("NSE_FO", "NSE_CM"):
-            lock = _MASTER_LOCKS.get(name)
-            if lock is None:
-                continue
-            with lock:
-                if name in _IN_MEMORY_CACHE:
-                    _IN_MEMORY_CACHE.pop(name, None)
-                    evicted += 1
-                strike_idx = globals().get("_UNDERLYING_STRIKES_INDEX")
-                if isinstance(strike_idx, dict):
-                    strike_idx.pop(name, None)
+            if name in _UNDERLYING_ROWS_INDEX:
+                _UNDERLYING_ROWS_INDEX.pop(name, None)
+                evicted += 1
+    try:
+        from market.contract_selection import clear_contract_selection_cache
+
+        evicted += int(clear_contract_selection_cache() or 0)
+    except Exception as exc_cs:
+        logger.debug("[market.symbol_master] Contract selection cache clear skipped: %s", exc_cs)
     return evicted
 
 
