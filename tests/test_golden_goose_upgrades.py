@@ -773,3 +773,420 @@ def test_resolve_live_ema20_bars_ignores_pre_entry_bars_and_s1_fails_closed_with
             )
             is None
         )
+
+
+def test_phase_h_illiquid_wing_lt_4_and_12pct_l2_spread_guard(monkeypatch):
+    from engine.defined_risk_spreads import SpreadLeg, verify_spread_l2_quotes
+    from engine.pretrade import validate_spread_pretrade
+
+    monkeypatch.setenv("TRADING_MODE", "SIMULATE")
+
+    bad_wing_spread = SimpleNamespace(
+        legs=[
+            SpreadLeg(
+                symbol="NFO:NIFTY26D0825000CE",
+                option_type="CE",
+                strike=25000.0,
+                side="SELL",
+                premium=110.0,
+                lot_size=75,
+                quantity=75,
+            ),
+            SpreadLeg(
+                symbol="NFO:NIFTY26D0825300CE",
+                option_type="CE",
+                strike=25300.0,
+                side="BUY",
+                premium=3.5,
+                lot_size=75,
+                quantity=75,
+            ),
+        ]
+    )
+    bad_chain = [
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D0825000CE",
+            strike=25000.0,
+            option_type="CE",
+            last_price=110.0,
+            best_bid=109.5,
+            best_ask=110.5,
+        ),
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D0825300CE",
+            strike=25300.0,
+            option_type="CE",
+            last_price=3.5,
+            best_bid=3.4,
+            best_ask=3.6,
+        ),
+    ]
+    ok_bad, reason_bad = verify_spread_l2_quotes(bad_wing_spread, bad_chain)
+    assert ok_bad is False and "ILLIQUID_WING_LT_4" in reason_bad
+
+    # Wide spread (> max(2.0, 12% of mid)) must also be rejected
+    wide_chain = [
+        bad_chain[0],
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D0825300CE",
+            strike=25300.0,
+            option_type="CE",
+            last_price=10.0,
+            best_bid=9.0,
+            best_ask=11.5,  # width 2.5 > max(2.0, 1.23)
+        ),
+    ]
+    wide_wing_spread = SimpleNamespace(
+        legs=[
+            SpreadLeg(
+                symbol="NFO:NIFTY26D0825000CE",
+                option_type="CE",
+                strike=25000.0,
+                side="SELL",
+                premium=110.0,
+                lot_size=75,
+                quantity=75,
+            ),
+            SpreadLeg(
+                symbol="NFO:NIFTY26D0825300CE",
+                option_type="CE",
+                strike=25300.0,
+                side="BUY",
+                premium=10.0,
+                lot_size=75,
+                quantity=75,
+            ),
+        ]
+    )
+    ok_w, _ = verify_spread_l2_quotes(wide_wing_spread, wide_chain)
+    assert ok_w is False
+
+    # Valid wing >= ₹4.0 and spread <= max(₹2.0, 12% of mid) passes
+    good_wing_spread = SimpleNamespace(
+        legs=[
+            SpreadLeg(
+                symbol="NFO:NIFTY26D0825000CE",
+                option_type="CE",
+                strike=25000.0,
+                side="SELL",
+                premium=110.0,
+                lot_size=75,
+                quantity=75,
+            ),
+            SpreadLeg(
+                symbol="NFO:NIFTY26D0825300CE",
+                option_type="CE",
+                strike=25300.0,
+                side="BUY",
+                premium=4.5,
+                lot_size=75,
+                quantity=75,
+            ),
+        ]
+    )
+    good_chain = [
+        bad_chain[0],
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D0825300CE",
+            strike=25300.0,
+            option_type="CE",
+            last_price=4.5,
+            best_bid=4.3,
+            best_ask=4.7,  # width 0.4 <= 2.0
+        ),
+    ]
+    ok_g, reason_g = verify_spread_l2_quotes(good_wing_spread, good_chain)
+    assert ok_g is True and reason_g == "OK"
+
+    # Pre-trade guard rejects < ₹4.0 wings and > max(₹2.0, 12% mid) L2 spreads
+    pt_bad = validate_spread_pretrade(
+        legs=[
+            SimpleNamespace(
+                symbol="NFO:NIFTY26D0825000CE",
+                option_type="CE",
+                strike=25000.0,
+                side="SELL",
+                quantity=75,
+                price=110.0,
+                best_bid=109.5,
+                best_ask=110.5,
+            ),
+            SimpleNamespace(
+                symbol="NFO:NIFTY26D0825300CE",
+                option_type="CE",
+                strike=25300.0,
+                side="BUY",
+                quantity=75,
+                price=3.5,
+                best_bid=3.4,
+                best_ask=3.6,
+            ),
+        ],
+        underlying_spot=25000.0,
+    )
+    assert pt_bad.passed is False and pt_bad.gate == "spread_wing_liquidity"
+    pt_wide = validate_spread_pretrade(
+        legs=[
+            SimpleNamespace(
+                symbol="NFO:NIFTY26D0825000CE",
+                option_type="CE",
+                strike=25000.0,
+                side="SELL",
+                quantity=75,
+                price=110.0,
+                best_bid=109.5,
+                best_ask=110.5,
+            ),
+            SimpleNamespace(
+                symbol="NFO:NIFTY26D0825300CE",
+                option_type="CE",
+                strike=25300.0,
+                side="BUY",
+                quantity=75,
+                price=10.0,
+                best_bid=9.0,
+                best_ask=11.5,
+            ),
+        ],
+        underlying_spot=25000.0,
+    )
+    assert pt_wide.passed is False and pt_wide.gate == "spread_wing_liquidity"
+
+
+def test_phase_h_buy_wings_first_short_legs_first_and_1455_squareoff(tmp_path, monkeypatch):
+    from engine.risk_limits import RiskLimits
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "pse_order"))
+    monkeypatch.setenv("RISK_DB_PATH", str(tmp_path / "risk.db"))
+    monkeypatch.setenv("TRADING_MODE", "SIMULATE")
+    monkeypatch.setenv("AUTO_PAPER_SHADOW_EXECUTE", "1")
+    ol.close_orders_db()
+    rl = RiskLimits()
+    exe = PaperShadowExecutor(state_path=tmp_path / "pse_order_state.json", risk_limits_override=rl)
+    try:
+        # Deliberately pass SELL legs before BUY legs to test BUY-wings-first enforcement
+        s3_spread = {
+            "strategy_name": "IRON_FLY",
+            "lot_size": 75,
+            "flow_type": "NET_CREDIT",
+            "sl_credit_frac": 0.30,
+            "tp_credit_frac": 0.38,
+            "golden_goose_sleeve": "S3_0DTE_GEX_FLY",
+            "pricing_provenance": "LIVE_CHAIN",
+            "legs": [
+                {
+                    "symbol": "NFO:NIFTY26D0825000CE",
+                    "side": "SELL",
+                    "quantity": 75,
+                    "premium": 110.0,
+                },
+                {"symbol": "NFO:NIFTY26D0825300CE", "side": "BUY", "quantity": 75, "premium": 20.0},
+            ],
+        }
+        s3_alert = SimpleNamespace(
+            alert_id="aa-gex-fly-nifty-phaseh",
+            symbol="NIFTY",
+            exchange="NFO",
+            direction="NEUTRAL",
+            stage="IGNITED",
+            is_invalidated=False,
+            is_expired=False,
+            environment="LIVE",
+            is_live=True,
+            confidence=85,
+            lot_size=75,
+            underlying_spot=25000.0,
+            metrics={"golden_goose_sleeve": "S3_0DTE_GEX_FLY", "hedged_spread": s3_spread},
+            actionable_plan={"hedged_spread": s3_spread},
+        )
+        quotes = {
+            "NFO:NIFTY26D0825000CE": SimpleNamespace(last_price=110.0, bid=109.5, ask=110.5),
+            "NFO:NIFTY26D0825300CE": SimpleNamespace(last_price=20.0, bid=19.8, ask=20.2),
+        }
+        with patch.object(exe, "_resolve_account_id", return_value="FAK96230"):
+            res_entry = exe.maybe_execute_entry(s3_alert, quotes_map=quotes)
+        assert res_entry is not None
+        assert [lg["side"] for lg in res_entry["legs"]] == ["BUY", "SELL"]
+        assert res_entry["legs"][0]["symbol"] == "NFO:NIFTY26D0825300CE"
+
+        # Verify S3 exits at 14:55 IST (gamma pin-risk cutoff) with SHORT-legs-first unwind
+        exits_1454 = exe.manage_open_positions(
+            alerts_by_id={s3_alert.alert_id: s3_alert},
+            quotes_map=quotes,
+            now_dt=datetime(2026, 12, 8, 14, 54, tzinfo=IST),
+        )
+        assert exits_1454 == []
+
+        exits_1455 = exe.manage_open_positions(
+            alerts_by_id={s3_alert.alert_id: s3_alert},
+            quotes_map=quotes,
+            now_dt=datetime(2026, 12, 8, 14, 55, tzinfo=IST),
+        )
+        assert len(exits_1455) == 1
+        assert exits_1455[0]["reason"] == "INTRADAY_SQUAREOFF"
+        # Short leg (25000CE) is bought to close FIRST, long wing (25300CE) sold SECOND
+        assert [lg["side"] for lg in exits_1455[0]["legs"]] == ["BUY", "SELL"]
+        assert exits_1455[0]["legs"][0]["symbol"] == "NFO:NIFTY26D0825000CE"
+    finally:
+        ol.close_orders_db()
+
+
+def test_phase_h_s1_gamma_defense_hook_and_gg4_session_budget(tmp_path, monkeypatch):
+    from engine.risk_limits import RiskLimits
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "pse_gg4"))
+    monkeypatch.setenv("RISK_DB_PATH", str(tmp_path / "risk_gg4.db"))
+    monkeypatch.setenv("TRADING_MODE", "SIMULATE")
+    monkeypatch.setenv("AUTO_PAPER_SHADOW_EXECUTE", "1")
+    monkeypatch.setenv("GG4_MAX_DAILY_LOSS", "5000")
+    ol.close_orders_db()
+    rl = RiskLimits()
+    exe = PaperShadowExecutor(state_path=tmp_path / "pse_gg4_state.json", risk_limits_override=rl)
+    try:
+        s3_spread = {
+            "strategy_name": "IRON_FLY",
+            "lot_size": 75,
+            "flow_type": "NET_CREDIT",
+            "sl_credit_frac": 0.30,
+            "tp_credit_frac": 0.38,
+            "golden_goose_sleeve": "S3_0DTE_GEX_FLY",
+            "pricing_provenance": "LIVE_CHAIN",
+            "legs": [
+                {"symbol": "NFO:NIFTY26D0825300CE", "side": "BUY", "quantity": 75, "premium": 20.0},
+                {
+                    "symbol": "NFO:NIFTY26D0825000CE",
+                    "side": "SELL",
+                    "quantity": 75,
+                    "premium": 110.0,
+                },
+            ],
+        }
+        s3_alert = SimpleNamespace(
+            alert_id="aa-s3-nifty-defense",
+            symbol="NIFTY",
+            exchange="NFO",
+            direction="NEUTRAL",
+            stage="IGNITED",
+            is_invalidated=False,
+            is_expired=False,
+            environment="LIVE",
+            is_live=True,
+            confidence=85,
+            lot_size=75,
+            underlying_spot=25000.0,
+            metrics={"golden_goose_sleeve": "S3_0DTE_GEX_FLY", "hedged_spread": s3_spread},
+            actionable_plan={"hedged_spread": s3_spread},
+        )
+        s1_spread = {
+            "strategy_name": "BULL_CALL_SPREAD",
+            "lot_size": 75,
+            "flow_type": "NET_DEBIT",
+            "sl_debit_frac": 0.40,
+            "tp_debit_mult": 1.20,
+            "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+            "pricing_provenance": "LIVE_CHAIN",
+            "legs": [
+                {"symbol": "NFO:NIFTY26D0825050CE", "side": "BUY", "quantity": 75, "premium": 95.0},
+                {
+                    "symbol": "NFO:NIFTY26D0825200CE",
+                    "side": "SELL",
+                    "quantity": 75,
+                    "premium": 35.0,
+                },
+            ],
+        }
+        s1_alert = SimpleNamespace(
+            alert_id="aa-s1-nifty-defense-1",
+            symbol="NIFTY",
+            exchange="NFO",
+            direction="BULLISH",
+            stage="IGNITED",
+            is_invalidated=False,
+            is_expired=False,
+            environment="LIVE",
+            is_live=True,
+            confidence=88,
+            lot_size=75,
+            underlying_spot=25080.0,
+            metrics={"golden_goose_sleeve": "S1_0DTE_BO_EMA", "hedged_spread": s1_spread},
+            actionable_plan={"hedged_spread": s1_spread},
+        )
+        quotes = {
+            "NFO:NIFTY26D0825000CE": SimpleNamespace(last_price=110.0, bid=109.5, ask=110.5),
+            "NFO:NIFTY26D0825300CE": SimpleNamespace(last_price=20.0, bid=19.8, ask=20.2),
+            "NFO:NIFTY26D0825050CE": SimpleNamespace(last_price=95.0, bid=94.5, ask=95.5),
+            "NFO:NIFTY26D0825200CE": SimpleNamespace(last_price=35.0, bid=34.5, ask=35.5),
+        }
+
+        with patch.object(exe, "_resolve_account_id", return_value="FAK96230"):
+            # Default OFF: S1 entry leaves S3 stop_loss untouched
+            monkeypatch.setenv("GG4_S1_TIGHTENS_SHORT_VOL", "false")
+            assert exe.maybe_execute_entry(s3_alert, quotes_map=quotes) is not None
+            orig_sl = exe._open_positions[s3_alert.alert_id].stop_loss
+            assert orig_sl > exe._open_positions[s3_alert.alert_id].entry_price
+
+            # S1 entry when OFF keeps orig_sl
+            assert exe.maybe_execute_entry(s1_alert, quotes_map=quotes) is not None
+            assert exe._open_positions[s3_alert.alert_id].stop_loss == orig_sl
+
+            # Duplicate S1 entry on same underlying NIFTY is blocked by session budget (cap=1)
+            s1_dup = SimpleNamespace(**{**s1_alert.__dict__, "alert_id": "aa-s1-nifty-dup"})
+            assert exe.maybe_execute_entry(s1_dup, quotes_map=quotes) is None
+
+            # Enable GG4_S1_TIGHTENS_SHORT_VOL=true and trigger S1 on a second S3 -> tightens to breakeven
+            exe._open_positions.pop(s1_alert.alert_id, None)
+            s1_alert_2 = SimpleNamespace(
+                **{**s1_alert.__dict__, "alert_id": "aa-s1-nifty-defense-2"}
+            )
+            monkeypatch.setenv("GG4_S1_TIGHTENS_SHORT_VOL", "true")
+            assert exe.maybe_execute_entry(s1_alert_2, quotes_map=quotes) is not None
+            s3_pos = exe._open_positions[s3_alert.alert_id]
+            assert s3_pos.stop_loss == s3_pos.entry_price
+
+            # Exit S1 at SL and verify RiskLimits still blocks re-entry for (S1_0DTE_BO_EMA, NIFTY, today)
+            quotes_sl = dict(quotes)
+            quotes_sl["NFO:NIFTY26D0825050CE"] = SimpleNamespace(
+                last_price=50.0, bid=49.5, ask=50.5
+            )
+            quotes_sl["NFO:NIFTY26D0825200CE"] = SimpleNamespace(
+                last_price=30.0, bid=29.5, ask=30.5
+            )
+            exits = exe.manage_open_positions(
+                alerts_by_id={s1_alert_2.alert_id: s1_alert_2, s3_alert.alert_id: s3_alert},
+                quotes_map=quotes_sl,
+                now_dt=datetime(2026, 12, 8, 13, 30, tzinfo=IST),
+            )
+            assert any(e["reason"] == "SL_HIT" for e in exits)
+            today_iso = datetime.now(IST).date().isoformat()
+            ok_reentry, reason_reentry = rl.check_gg4_session_budget(
+                sleeve="S1_0DTE_BO_EMA",
+                underlying="NIFTY",
+                session_date=today_iso,
+                account_id="FAK96230",
+                mode="PAPER",
+            )
+            assert ok_reentry is False and "GG4_SESSION_BUDGET_CAP" in reason_reentry
+
+            # Portfolio daily loss lock blocks ALL GG4 sleeves once combined loss <= -GG4_MAX_DAILY_LOSS
+            rl.record_trade(
+                symbol="NIFTY26D0825000PE",
+                action="SELL",
+                quantity=75,
+                price=10.0,
+                pnl=-6000.0,
+                account_id="FAK96230",
+                mode="PAPER",
+                sleeve="S2_PM_PB_CR",
+                underlying="NIFTY",
+                session_date=today_iso,
+            )
+            ok_loss_lock, reason_loss = rl.check_gg4_session_budget(
+                sleeve="S4_0DTE_CONDOR_COMB",
+                underlying="BANKNIFTY",
+                session_date=today_iso,
+                account_id="FAK96230",
+                mode="PAPER",
+            )
+            assert ok_loss_lock is False and "GG4_PORTFOLIO_DAILY_LOSS_LOCK" in reason_loss
+    finally:
+        ol.close_orders_db()

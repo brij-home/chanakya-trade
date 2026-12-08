@@ -18,7 +18,7 @@ Safety Contracts:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, time as dt_time
 import json
 import logging
 import os
@@ -37,6 +37,16 @@ def is_auto_paper_shadow_enabled() -> bool:
     if os.environ.get("AUTO_PAPER_SHADOW_EXECUTE", "").strip() != "1":
         return False
     return not _is_live_mode_blocked()
+
+
+def is_gg4_s1_tightens_short_vol_enabled() -> bool:
+    """Return True when S1 0DTE breakout tightens open S3/S4 short-vol stops to breakeven."""
+    return os.environ.get("GG4_S1_TIGHTENS_SHORT_VOL", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _is_live_mode_blocked() -> bool:
@@ -162,12 +172,22 @@ class ShadowPaperPosition:
 class PaperShadowExecutor:
     """Manages opt-in PAPER-mode L2 shadow entries, SL/target exits, and TCO logging."""
 
-    def __init__(self, state_path: Optional[Path] = None) -> None:
+    def __init__(
+        self, state_path: Optional[Path] = None, risk_limits_override: Optional[Any] = None
+    ) -> None:
         self._lock = threading.RLock()
         self._state_path = state_path
+        self._risk_limits_override = risk_limits_override
         self._open_positions: dict[str, ShadowPaperPosition] = {}
         self._processed_alert_ids: set[str] = set()
         self._loaded = False
+
+    def _get_risk_limits(self) -> Any:
+        if self._risk_limits_override is not None:
+            return self._risk_limits_override
+        from engine.risk_limits import risk_limits
+
+        return risk_limits
 
     def _resolve_state_path(self) -> Path:
         if self._state_path is not None:
@@ -549,12 +569,51 @@ class PaperShadowExecutor:
             or spread_d.get("strategy_name")
             or ""
         )
+        rl = self._get_risk_limits()
+        und_root = rl._extract_underlying_root(raw_sym)
+        if sleeve:
+            sess_d = datetime.now(IST).date().isoformat()
+            with self._lock:
+                for op in self._open_positions.values():
+                    if (
+                        str(op.golden_goose_sleeve or "").upper() == sleeve.upper()
+                        and rl._extract_underlying_root(op.symbol) == und_root
+                        and str(op.entered_at or "")[:10] == sess_d
+                    ):
+                        logger.info(
+                            "[PaperShadowExecutor] Blocked concurrent %s duplicate on %s (%s)",
+                            sleeve,
+                            und_root,
+                            sess_d,
+                        )
+                        return None
+            if sleeve.upper() in getattr(rl, "GG4_SLEEVES", ()):
+                ok_gg4, gg4_reason = rl.check_gg4_session_budget(
+                    sleeve=sleeve,
+                    underlying=und_root,
+                    session_date=sess_d,
+                    account_id=acct,
+                    mode="PAPER",
+                )
+                if not ok_gg4:
+                    logger.info(
+                        "[PaperShadowExecutor] GG4 session budget blocked %s on %s: %s",
+                        sleeve,
+                        und_root,
+                        gg4_reason,
+                    )
+                    return None
 
+        # Enforce BUY-wings-first entry ordering so protective hedges always precede short legs
+        ordered_legs = sorted(
+            legs,
+            key=lambda l: 0 if str(l.get("side", "BUY")).upper() == "BUY" else 1,
+        )
         sim_legs: list[dict[str, Any]] = []
         signed_arrival = 0.0
         signed_fill = 0.0
         provenance = str(spread_d.get("pricing_provenance") or "").upper()
-        for leg in legs:
+        for leg in ordered_legs:
             leg_sym = str(leg.get("symbol") or "").strip()
             leg_side = "BUY" if str(leg.get("side", "BUY")).upper() == "BUY" else "SELL"
             leg_qty = max(1, int(leg.get("quantity") or base_qty))
@@ -670,6 +729,23 @@ class PaperShadowExecutor:
         with self._lock:
             self._open_positions[aid] = pos
             self._processed_alert_ids.add(aid)
+            if sleeve.upper() == "S1_0DTE_BO_EMA" and is_gg4_s1_tightens_short_vol_enabled():
+                for op in self._open_positions.values():
+                    if (
+                        str(op.golden_goose_sleeve or "").upper()
+                        in ("S3_0DTE_GEX_FLY", "S4_0DTE_CONDOR_COMB")
+                        and rl._extract_underlying_root(op.symbol) == und_root
+                        and op.flow_type == "NET_CREDIT"
+                        and op.entry_price > 0
+                        and (op.stop_loss <= 0 or op.stop_loss > op.entry_price)
+                    ):
+                        op.stop_loss = op.entry_price
+                        logger.info(
+                            "[PaperShadowExecutor] GG4 S1 gamma defense tightened %s (%s) SL to breakeven=%.2f",
+                            op.golden_goose_sleeve,
+                            op.alert_id,
+                            op.stop_loss,
+                        )
             self._persist()
         logger.info(
             "[PaperShadowExecutor] PAPER spread entry (%s, %d legs, sleeve=%s) mark=%.2f SL=%.2f TP=%.2f",
@@ -700,9 +776,14 @@ class PaperShadowExecutor:
         legs = list(pos.spread_legs or [])
         if not legs:
             return None
+        # Enforce SHORT-legs-first unwind ordering (BUY-to-close short legs before SELL-to-close long wings)
+        ordered_exit_source = sorted(
+            legs,
+            key=lambda l: 0 if str(l.get("side", "BUY")).upper() == "SELL" else 1,
+        )
         exit_legs: list[dict[str, Any]] = []
         signed_close_debit = 0.0  # NET_CREDIT close cost (>0) or NET_DEBIT close value (-signed)
-        for leg in legs:
+        for leg in ordered_exit_source:
             exit_side = "SELL" if str(leg["side"]).upper() == "BUY" else "BUY"
             # Do NOT fall back to frozen entry fill on exits — skip until live quote arrives
             sim = self._simulate_l2_fill(
@@ -750,6 +831,11 @@ class PaperShadowExecutor:
                 from market.rule_schedule import intraday_squareoff_cutoff
 
                 sq_cutoff = intraday_squareoff_cutoff(cur_dt.date(), is_derivative=True)
+                if str(pos.golden_goose_sleeve or "").upper() in (
+                    "S3_0DTE_GEX_FLY",
+                    "S4_0DTE_CONDOR_COMB",
+                ):
+                    sq_cutoff = min(sq_cutoff, dt_time(14, 55))
                 if cur_dt.time() >= sq_cutoff:
                     exit_reason = "INTRADAY_SQUAREOFF"
             except Exception as exc_sq:
@@ -857,6 +943,28 @@ class PaperShadowExecutor:
         with self._lock:
             self._open_positions.pop(pos.alert_id, None)
             self._persist()
+        if pos.golden_goose_sleeve:
+            try:
+                rl = self._get_risk_limits()
+                realized_pnl = (
+                    (pos.entry_price - cur_mark) * pos.quantity
+                    if pos.flow_type == "NET_CREDIT"
+                    else (cur_mark - pos.entry_price) * pos.quantity
+                )
+                rl.record_trade(
+                    symbol=pos.trade_symbol or pos.symbol,
+                    action=pos.side,
+                    quantity=pos.quantity,
+                    price=cur_mark,
+                    pnl=float(realized_pnl),
+                    account_id=pos.account_id,
+                    mode="PAPER",
+                    sleeve=pos.golden_goose_sleeve,
+                    underlying=pos.symbol,
+                    session_date=cur_dt.date().isoformat(),
+                )
+            except Exception as exc_rl:
+                logger.debug("[PaperShadowExecutor] RiskLimits record_trade skipped: %s", exc_rl)
         logger.info(
             "[PaperShadowExecutor] PAPER spread exit (%s, sleeve=%s) mark=%.2f",
             exit_reason,

@@ -204,6 +204,23 @@ def _compute_trinity_0dte_neutral_context(
             spread.buy_wings_l2_clean,
         )
         return None
+    from engine.defined_risk_spreads import verify_spread_l2_quotes
+
+    all_clean, clean_reason = verify_spread_l2_quotes(
+        spread,
+        chain_contracts,
+        legs_filter="ALL",
+        max_spread_pct=0.12,
+        min_leg_premium=4.0,
+    )
+    if not all_clean:
+        logger.debug(
+            "[DefinedRiskNeutral] %s rejected %s: %s",
+            sleeve_name,
+            symbol,
+            clean_reason,
+        )
+        return None
 
     eff_qty = max(1, lot_size * num_lots)
     net_credit_tot = abs(float(spread.net_debit_or_credit))
@@ -295,6 +312,7 @@ def _compute_trinity_0dte_neutral_context(
             "risk_reward_ratio": round(spread.risk_reward_ratio, 2),
             "tp_credit_frac": tp_frac,
             "sl_credit_frac": sl_frac,
+            "squareoff_time": "14:55",
             "breakeven_lower": round(lower_be, 2),
             "breakeven_upper": round(upper_be, 2),
             "hedged_spread": spread_dict,
@@ -313,6 +331,7 @@ def _compute_trinity_0dte_neutral_context(
             "target_1": round(net_credit_pts * (1.0 - tp_frac), 2),
             "tp_credit_frac": tp_frac,
             "sl_credit_frac": sl_frac,
+            "squareoff_time": "14:55",
             "breakevens": f"₹{lower_be:,.1f} – ₹{upper_be:,.1f}",
             "no_chase_boundary": round(upper_be, 2),
         },

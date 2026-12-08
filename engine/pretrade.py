@@ -2000,9 +2000,12 @@ def validate_spread_pretrade(
     is_expiry_day: Optional[bool] = None,
     is_calendar_spread: bool = False,
     buffer_pct: float = 0.05,
+    min_leg_premium: float = 4.0,
+    max_spread_pct: float = 0.12,
 ) -> GateResult:
     """
-    Evaluate multi-leg F&O spread margin with defined-risk hedge relief and SEBI 2% Expiry ELM.
+    Evaluate multi-leg F&O spread margin with defined-risk hedge relief, SEBI 2% Expiry ELM,
+    and wing liquidity / L2 bid-ask spread-width protection.
 
     Accepts `OptionSpreadLeg` or any duck-typed leg object (`symbol`, `side`, `option_type`,
     `strike`, `quantity`, `price`/`premium`/`limit_price`, optional `expiry`).
@@ -2028,14 +2031,52 @@ def validate_spread_pretrade(
             px = getattr(lg, "limit_price", None)
         if px is None:
             px = getattr(lg, "premium", 0.0)
+        px_f = float(px or 0.0)
+        lsym = str(getattr(lg, "symbol", "") or "")
+        if min_leg_premium > 0 and 0.0 < px_f < min_leg_premium:
+            return GateResult(
+                gate="spread_wing_liquidity",
+                passed=False,
+                reason=(
+                    f"Illiquid Wing Guard: Spread leg {lsym} premium ₹{px_f:.2f} < "
+                    f"minimum ₹{min_leg_premium:.2f}; rejected to prevent phantom wing fills."
+                ),
+                details={"symbol": lsym, "premium": px_f, "min_leg_premium": min_leg_premium},
+            )
+        b_raw = getattr(lg, "best_bid", None) or getattr(lg, "bid", None)
+        a_raw = getattr(lg, "best_ask", None) or getattr(lg, "ask", None)
+        if (b_raw is None or a_raw is None) and lsym:
+            try:
+                from market.order_book import get_depth_book
+
+                bk = get_depth_book(lsym) or get_depth_book(lsym.split(":")[-1])
+                if bk and bk.best_bid > 0 and bk.best_ask >= bk.best_bid:
+                    b_raw, a_raw = bk.best_bid, bk.best_ask
+            except Exception as exc_bk:
+                logger.debug("[pretrade] Spread leg depth lookup skipped for %s: %s", lsym, exc_bk)
+        if b_raw is not None and a_raw is not None:
+            bf, af = float(b_raw or 0.0), float(a_raw or 0.0)
+            if bf > 0 and af >= bf:
+                mid_f = (bf + af) / 2.0
+                spread_f = af - bf
+                if spread_f > max(2.0, max_spread_pct * mid_f):
+                    return GateResult(
+                        gate="spread_wing_liquidity",
+                        passed=False,
+                        reason=(
+                            f"Spread-Width Pretrade Guard: {lsym} L2 bid-ask spread ₹{spread_f:.2f} "
+                            f"exceeds max(₹2.00, {max_spread_pct * 100:.0f}% of mid ₹{mid_f:.2f})."
+                        ),
+                        details={"symbol": lsym, "bid": bf, "ask": af, "spread": spread_f},
+                    )
         norm_legs.append(
             OptionSpreadLeg(
-                symbol=str(getattr(lg, "symbol", "")),
+                symbol=lsym,
                 side=str(getattr(lg, "side", "BUY")).upper(),  # type: ignore[arg-type]
                 option_type=str(getattr(lg, "option_type", "CE")).upper(),
                 strike=float(getattr(lg, "strike", 0.0) or 0.0),
                 quantity=int(getattr(lg, "quantity", 0) or 0),
-                price=float(px or 0.0),
+                price=px_f,
                 expiry=str(getattr(lg, "expiry", "") or ""),
             )
         )

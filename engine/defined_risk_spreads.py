@@ -227,14 +227,16 @@ def _is_clean_l2_book(
     ask: float,
     ltp: float = 0.0,
     *,
-    max_spread_pct: float = 0.15,
+    max_spread_pct: float = 0.12,
+    max_abs_floor: float = 2.0,
 ) -> bool:
-    """Validate non-zero, non-crossed L2 bid/ask spread within institutional tolerance."""
+    """Validate non-zero, non-crossed L2 bid/ask spread within `max(₹2.0, 12% of mid)`."""
     if bid <= 0 or ask < bid:
         return False
     spread_abs = ask - bid
-    ref = max(0.05, ltp if ltp > 0 else ((bid + ask) / 2.0))
-    return (spread_abs / ref) <= max_spread_pct or spread_abs <= 1.50
+    mid = (bid + ask) / 2.0
+    ref = mid if mid > 0 else max(0.05, ltp)
+    return spread_abs <= max(max_abs_floor, max_spread_pct * ref)
 
 
 def _extract_contract_price(
@@ -243,7 +245,7 @@ def _extract_contract_price(
     *,
     quantity: int = 1,
     require_clean_l2: bool = False,
-    max_spread_pct: float = 0.15,
+    max_spread_pct: float = 0.12,
 ) -> float:
     ltp = float(_c_attr(contract, "last_price", 0.0) or 0.0)
     bid = float(_c_attr(contract, "best_bid", 0.0) or _c_attr(contract, "bid", 0.0) or 0.0)
@@ -304,19 +306,21 @@ def _is_leg_l2_clean(
     leg: SpreadLeg,
     chain_contracts: list[Any],
     *,
-    max_spread_pct: float = 0.15,
+    max_spread_pct: float = 0.12,
+    min_leg_premium: float = 4.0,
 ) -> tuple[bool, str]:
-    """Check whether a single SpreadLeg has a real option contract and clean L2/bid-ask quotes."""
+    """Check whether a SpreadLeg meets `>= ₹4.0` wing liquidity and `<= max(₹2.0, 12% mid)` L2 spread."""
     lsym = str(leg.symbol or "").strip()
     if not lsym or not lsym.upper().endswith(("CE", "PE")):
         return False, f"SYNTHETIC_LEG:{leg.strike}{leg.option_type}"
-    if float(leg.premium or 0.0) <= 0:
+    prem_val = float(leg.premium or 0.0)
+    if prem_val <= 0:
         return False, f"ZERO_PREMIUM:{lsym}"
+    if min_leg_premium > 0 and prem_val < min_leg_premium:
+        return False, f"ILLIQUID_WING_LT_{min_leg_premium:.0f}:{lsym}"
     tbt_bid, tbt_ask, _ = _get_tbt_l2_book(lsym, side=leg.side, quantity=leg.quantity)
     if tbt_bid > 0 or tbt_ask > 0:
-        if not _is_clean_l2_book(
-            tbt_bid, tbt_ask, float(leg.premium), max_spread_pct=max_spread_pct
-        ):
+        if not _is_clean_l2_book(tbt_bid, tbt_ask, prem_val, max_spread_pct=max_spread_pct):
             return False, f"WIDE_TBT_L2_SPREAD:{lsym}"
         return True, "OK"
     match = (
@@ -333,7 +337,7 @@ def _is_leg_l2_clean(
         return False, f"UNQUOTED_CHAIN_LEG:{lsym}"
     bid = float(_c_attr(match, "best_bid", 0.0) or _c_attr(match, "bid", 0.0) or 0.0)
     ask = float(_c_attr(match, "best_ask", 0.0) or _c_attr(match, "ask", 0.0) or 0.0)
-    ltp = float(_c_attr(match, "last_price", 0.0) or leg.premium or 0.0)
+    ltp = float(_c_attr(match, "last_price", 0.0) or prem_val or 0.0)
     if not _is_clean_l2_book(bid, ask, ltp, max_spread_pct=max_spread_pct):
         return False, f"UNCLEAN_BID_ASK:{lsym}"
     return True, "OK"
@@ -344,9 +348,10 @@ def verify_spread_l2_quotes(
     chain_contracts: Optional[list[Any]] = None,
     *,
     legs_filter: str = "ALL",
-    max_spread_pct: float = 0.15,
+    max_spread_pct: float = 0.12,
+    min_leg_premium: float = 4.0,
 ) -> tuple[bool, str]:
-    """Verify targeted spread legs have live option contracts and clean L2/bid-ask quotes."""
+    """Verify targeted spread legs have live option contracts, `>= ₹4.0` premium, and clean L2 quotes."""
     if not spread.legs:
         return False, "EMPTY_SPREAD"
     chain = list(chain_contracts) if chain_contracts is not None else []
@@ -355,7 +360,12 @@ def verify_spread_l2_quotes(
     if not target_legs:
         return False, "NO_MATCHING_LEGS"
     for leg in target_legs:
-        ok, reason = _is_leg_l2_clean(leg, chain, max_spread_pct=max_spread_pct)
+        ok, reason = _is_leg_l2_clean(
+            leg,
+            chain,
+            max_spread_pct=max_spread_pct,
+            min_leg_premium=min_leg_premium,
+        )
         if not ok:
             return False, reason
     return True, "OK"

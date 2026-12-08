@@ -250,3 +250,85 @@ def test_phase3_lgbm_purged_meta_model_and_sleeve_coordinator():
     assert synth["futures_allowed"] is False
     assert synth["vrp_sleeve"]["vehicle"] == "NFO:OPT"
     assert synth["regime"]["status"] == "CALIBRATED"
+
+
+def test_phase3_stratified_brier_never_degrades_worse_than_constant_floor():
+    """Stratified sleeve calibration must beat constant base-rate floor on heterogeneous sleeves."""
+    from alpha.meta_model import score_sleeve_with_lgbm, train_lgbm_purged_meta_model
+
+    rng = np.random.default_rng(777)
+    base_ts = pd.date_range("2026-01-01 09:30", periods=360, freq="1D")
+    sleeve_rates = {
+        "S1_0DTE_BO_EMA": 0.45,
+        "S2_PM_PB_CR": 0.66,
+        "S3_0DTE_GEX_FLY": 0.61,
+    }
+    sleeve_names = list(sleeve_rates.keys())
+
+    # Case 1: Heterogeneous sleeves + mild informative features
+    records_sig = []
+    for i in range(360):
+        slv = sleeve_names[i % 3]
+        rvol = float(rng.uniform(0.5, 2.5))
+        vrp = float(rng.uniform(-2.0, 6.0))
+        p = float(np.clip(sleeve_rates[slv] + 0.08 * (rvol - 1.5) + 0.02 * vrp, 0.15, 0.90))
+        is_win = rng.random() < p
+        records_sig.append(
+            {
+                "timestamp": base_ts[i].isoformat(),
+                "sleeve": slv,
+                "features": {"tod_rvol": rvol, "vrp": vrp, "spread_bps": 7.0},
+                "net_r": 1.4 if is_win else -1.0,
+            }
+        )
+
+    art_sig = train_lgbm_purged_meta_model(
+        records_sig, n_splits=5, purge_bars=5, embargo_bars=5, outcomes_already_net_of_cost=True
+    )
+    assert art_sig.status == "CALIBRATED"
+    assert art_sig.oos_folds_evaluated == 5
+    assert art_sig.oos_brier_constant is not None
+    assert art_sig.oos_brier_lgbm < art_sig.oos_brier_constant
+    assert art_sig.brier_skill_score is not None and art_sig.brier_skill_score > 0.0
+    assert art_sig.beats_baseline is True
+    assert set(art_sig.sleeve_calibration.keys()) == set(sleeve_names)
+
+    # Inference probabilities stay strictly within regularized [0.05, 0.95] clip
+    s1_res = score_sleeve_with_lgbm(
+        {"sleeve": "S1_0DTE_BO_EMA", "tod_rvol": 0.5, "vrp": -2.0}, artifact=art_sig
+    )
+    s2_res = score_sleeve_with_lgbm(
+        {"sleeve": "S2_PM_PB_CR", "tod_rvol": 2.5, "vrp": 6.0}, artifact=art_sig
+    )
+    assert s1_res.calibrated_win_probability is not None
+    assert s2_res.calibrated_win_probability is not None
+    assert 0.05 <= s1_res.calibrated_win_probability <= 0.95
+    assert 0.05 <= s2_res.calibrated_win_probability <= 0.95
+    assert s2_res.calibrated_win_probability > s1_res.calibrated_win_probability
+
+    # Case 2: Heterogeneous sleeves with pure noise features must NOT blow up Brier > constant floor
+    rng_noise = np.random.default_rng(999)
+    base_ts_noise = pd.date_range("2025-01-01 09:30", periods=540, freq="1D")
+    records_noise = []
+    for i in range(540):
+        slv = sleeve_names[i % 3]
+        is_win = rng_noise.random() < sleeve_rates[slv]
+        records_noise.append(
+            {
+                "timestamp": base_ts_noise[i].isoformat(),
+                "sleeve": slv,
+                "features": {
+                    "tod_rvol": float(rng_noise.normal(1.2, 0.5)),
+                    "vrp": float(rng_noise.normal(2.0, 1.5)),
+                    "constituent_lead_impulse": float(rng_noise.normal(0.0, 1.0)),
+                    "spread_bps": float(rng_noise.uniform(5.0, 15.0)),
+                },
+                "net_r": 1.3 if is_win else -1.0,
+            }
+        )
+    art_noise = train_lgbm_purged_meta_model(
+        records_noise, n_splits=5, purge_bars=5, embargo_bars=5, outcomes_already_net_of_cost=True
+    )
+    assert art_noise.status == "CALIBRATED"
+    assert art_noise.oos_brier_constant is not None
+    assert art_noise.oos_brier_lgbm <= art_noise.oos_brier_constant
