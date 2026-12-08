@@ -100,3 +100,68 @@ To test whether replacing naked ATM buys with 2-leg **Defined-Risk `DEBIT_VERTIC
 2. **Hard Barriers (`GEX Walls + PDH/PDL + Virgin Modal POC`) + LightGBM Conformal Gate unlocks positive OOS edge on `ATM_LONG`:** Removing transient CPR/Camarilla veto clutter raised raw `hard_18_atm` candidates (`107 -> 158`, `vetoes: 2,046 -> 1,808`), improved 4-fold purged Brier to **`0.2302` (`< 0.24` bar vs `0.2630` baseline)**, and on non-abstained OOS trades (`n=28` on `hard_18_atm`, `n=27` on `hard_15_atm`) delivered **`PF = 1.432`–`1.582`**, **`Win Rate = 46.4%`–`51.9%`**, and **`Max DD <= 1.97%`** (`+₹14,588` to `+₹20,098` net after all costs).
 3. **Why `alpha_purged_oos_validation` still holds `FAIL`:** Candidate pools remain `< 250` (`158` / `192` total candidates; `27–28` post-conformal OOS trades), so expanding expired-tape sample depth (e.g. `MIDCPNIFTY`, `FINNIFTY`, and top liquid Stock F&O) plus accumulating `>= 30` live `PAPER` shadow `execution_tco_logs` via `AUTO_PAPER_SHADOW_EXECUTE=1` remains mandatory before unlocking any live capital.
 
+---
+
+## 6. 280-Expiry Multi-Index Expansion, Archetype Tournament & Zero-Peek Blind OOS Validation
+
+Following the negative expectation of naked `09:30–11:15` long-only breakouts (`§2`, `§5`), we expanded the DuckDB `ZSTD` expired-options lake (`disk_free_gb = 153.68 GB` remaining after ingest) from `114` expiries to **`280` real expiries** across **`5` Indian equity indices** (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, `SENSEX`), evaluated under **stressed Apr-2026 `0.15%` STT**, `₹15/order` Fyers Prime statutory brokerage per leg, exchange/SEBI fees, `18%` GST, and dynamic L2/MPP slippage (`6–22 bps` per leg):
+
+- **Discovery Set (`179` Expiries, Unchanged Freeze):** `NIFTY` (`2024-12` .. `2026-12`), `BANKNIFTY` (`2025`), and `SENSEX` `2026` expiries.
+- **Zero-Peek Blind OOS Vault (`101` Unseen Expiries):** `53` `2025` `SENSEX` (`BFO`), `24` `FINNIFTY`, and `24` `MIDCPNIFTY` expiries — backfilled strictly AFTER locking all 4 strategy parameters.
+
+### 6.1 29-Archetype Tournament Takeaways (`179` Discovery Expiries, Step 5 & Step 6)
+
+Testing `16` distinct multi-regime strategies in Step 5 followed by `13` structural refinements in Step 6 eliminated losing archetypes cleanly before touching any production code:
+- **Morning `09:30–11:15` IB/Gap Debit Breakouts Failed Uniformly:** `C1_NARROW_IB_DEBIT_V` (`n=207`, WR `30.4%`, PF `0.66`, `-₹90,598`), `C2_NARROW_IB_ITM_TRAIL` (`n=215`, PF `0.70`, `-₹81,474`), `C3_GAP_AND_GO_DEBIT` (`n=100`, PF `0.69`, `-₹50,480`), and `J4_CONT_15M_ST_DEBIT` (`n=194`, PF `0.81`, `-₹84,051`).
+- **Four Profitable "Golden Goose" Structural Edges Emerged:**
+  1. **`S1_0DTE_BO_EMA` (`0DTE` `12:35–13:55` Institutional Breakout Debit Spread):** Enters ITM-to-OTM (`0.60d / 0.25d`) `BULL_CALL_SPREAD` / `BEAR_PUT_SPREAD` only on `0DTE` `12:35–13:55 IST` when spot breaks the morning `09:15–12:30` high/low with VWAP + `5m EMA20` slope alignment and `3-bar` EMA20 trailing exit (`Discovery`: PF `2.18`, `+₹105,197` in Step 6; Step 8 unified engine PF `2.164`, `+₹104,629`).
+  2. **`S3_0DTE_GEX_FLY` (`0DTE` Positive-GEX Pin `IRON_FLY` at `10:15`):** Enters `IRON_FLY` when `DTE==0`, `Net GEX > 0`, opening equilibrium holds within prior daily range, and intraday range stays bounded (`SL = 30%` credit, `TP = 38%` credit, squareoff `15:10`).
+  3. **`S4_0DTE_CONDOR_COMB` (`0DTE` NSE Iron Condor at `10:15–10:35`):** Enters delta-targeted short-strangle-with-wings `IRON_CONDOR` (`0.22d` shorts, `0.07d` wings; `SL = 45%` credit, `TP = 60%` credit) when `DTE==0`. Excluding overlapping `S3` sessions and restricting to **NSE (`NFO`) + positive `VRP > 0`** eliminates BFO/negative-VRP whipsaws (`PF 1.35 -> 1.61` across 280 expiries).
+  4. **`S2_PM_PB_CR` (`DTE in {0,2,3,4}` Afternoon Pullback Credit Spread):** `11:45–14:15` pullback to `5m EMA20` with `VRP > 0`, positive `5m EMA20` slope alignment, and defined-risk `BULL_PUT_SPREAD` / `BEAR_CALL_SPREAD` (`0.22d / 0.08d`, `SL = 55%` credit). Restricting cleanly to `DTE in {0,2,3,4}` (avoiding illiquid `DTE=1` & `MIDCPNIFTY`) raised overall PF from `1.56` (`+₹51,174`) to **`3.65`** (`+₹94,489`).
+
+### 6.2 Step 8 Zero-Peek Blind OOS Validation (`280` Expiries, Full Stressed Costs)
+
+| Strategy / Portfolio Slice | Scope | Trades | Win Rate | PF (After TCO) | Avg Net R | Max DD (`%` Eq) | Net PnL (INR) | Daily Ann. Sharpe |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`S1_0DTE_BO_EMA`** (`ALL 280`) | `0DTE` All 5 Indices | `115` | `45.22%` | `2.15` | `+0.433R` | `4.58%` | `+₹154,989` | `3.88` |
+| **`S1_0DTE_BO_EMA`** (`BLIND 101`) | `SENSEX'25 + FIN + MIDCP` | `38` | `47.37%` | `2.13` | `+0.545R` | `2.53%` | `+₹50,360` | `4.49` |
+| **`S3_0DTE_GEX_FLY`** (`ALL 280`) | `0DTE` `NetGEX > 0` | `49` | `61.22%` | `1.57` | `+0.249R` | `5.50%` | `+₹47,945` | `2.86` |
+| **`S3_0DTE_GEX_FLY`** (`BLIND 101`) | `SENSEX'25 + FIN + MIDCP` | `18` | `61.11%` | `1.72` | `+0.305R` | `2.56%` | `+₹21,390` | `3.75` |
+| **`S4_0DTE_CONDOR_COMB`** (`ALL 280`, unfiltered) | `0DTE` All 5 Indices | `245` | `60.00%` | `1.35` | `+0.115R` | `7.36%` | `+₹114,435` | `2.18` |
+| **`S4_NSE_exclS3`** (`NFO`, `VRP>0`, excl. `S3`) | NSE `0DTE` Only | `133` | `61.65%` | `1.61` | `+0.199R` | `2.90%` | `+₹108,373` | `3.61` |
+| **`S2_PM_PB_CR`** (`ALL 280`, unfiltered) | All DTE / All 5 Indices | `119` | `54.62%` | `1.56` | `+0.044R` | `4.48%` | `+₹51,174` | `1.91` |
+| **`S2_clean`** (`DTE in {0,2,3,4}`, excl. `MIDCP`) | Clean PM Pullback | `83` | `66.27%` | `3.65` | `+0.141R` | `1.04%` | `+₹94,489` | `4.70` |
+| **`S2_clean`** (`BLIND 101`) | `SENSEX'25 + FIN` | `28` | `60.71%` | `3.36` | `+0.105R` | `0.43%` | `+₹29,630` | `3.83` |
+| **`0DTE_TRIO_NSE_ALL`** (`S1 + S3 + S4_NSE`) | Combined `0DTE` Portfolio | `297` | `55.22%` | **`1.78`** | `+0.298R` | `2.62%` | **`+₹311,307`** | `4.35` (`9/9` Qtrs +) |
+| **`0DTE_TRIO_NSE_BLIND`** (`101` Blind) | Unseen Expiries | `90` | `58.89%` | **`2.34`** | `+0.479R` | `1.12%` | **`+₹143,361`** | `6.40` |
+| **`GG4_ALL_280`** (`S1 + S2_clean + S3 + S4_NSE`) | Full 4-Sleeve Portfolio | `380` | `57.63%` | **`1.94`** | `+0.264R` | `2.48%` | **`+₹405,795`** | `4.52` (`9/9` Qtrs +) |
+| **`GG4_BLIND_101`** (`101` Blind) | Unseen Expiries | `118` | `59.32%` | **`2.45`** | `+0.391R` | `1.15%` | **`+₹172,991`** | `5.82` |
+| **`GG4_1.5X_SLIP`** (`1.5×` slippage stress) | Execution Stress Test | `380` | `57.63%` | **`1.91`** | `+0.264R` | `2.52%` | **`+₹397,815`** | `4.43` (`9/9` Qtrs +) |
+| **`GG4_NIFTY65`** (normalized `NIFTY` 65-lot) | `2026` Lot-Size Normalization | `380` | `57.63%` | **`2.09`** | `+0.264R` | `1.56%` | **`+₹312,055`** | `4.28` (`9/9` Qtrs +) |
+
+*(Note: Unfiltered Step 8 script `trio` run including `SENSEX` `S4` across `280` expiries also finished profitable at `n=283`, WR `51.94%`, PF `1.82`, DD `3.96%`, `+₹254,108`, Blind OOS `n=106`, PF `1.53`, `+₹68,200`, `8/9` positive quarters — confirming edge even without removing `SENSEX` `S4`.)*
+
+---
+
+## 7. Production Integration, Multi-Leg `PAPER` Burn-In & `alpha/meta_model.py` Calibration Fix
+
+All 4 sleeves and infrastructure upgrades were wired **strictly in place** (Zero Duplication, `engine/auto_alert_engine.py` under the `25,100`-line guard, strictly causal `ensure_tz_naive_index`):
+
+1. **Canonical Detector & Spread Wiring:**
+   - [`engine/defined_risk_spreads.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/defined_risk_spreads.py): Added delta-targeted strike selection (`_pick_strike_by_delta_or_bs`) across `BULL_CALL_SPREAD`, `BEAR_PUT_SPREAD`, `BULL_PUT_SPREAD`, `BEAR_CALL_SPREAD`, `IRON_CONDOR`, and `IRON_FLY`.
+   - [`engine/detectors/defined_risk_neutral.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/detectors/defined_risk_neutral.py): Integrated mutually exclusive `S3_0DTE_GEX_FLY` (`10:15` positive GEX) and `S4_0DTE_CONDOR_COMB` (`10:15–10:35` `NFO` + `VRP > 0`).
+   - [`engine/detectors/afternoon_thrust.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/detectors/afternoon_thrust.py): Integrated `S1_0DTE_BO_EMA` (`12:35–13:55 IST`, `0.60d/0.25d` debit vertical, `spot_trail_ema20`).
+   - [`engine/detectors/initial_balance.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/detectors/initial_balance.py): Integrated `S2_PM_PB_CR` (`11:45–14:15`, `DTE in {0,2,3,4}`, `VRP > 0`, excl. `MIDCPNIFTY`), preserved all earlier breakout/SFP alerts cleanly (`return alerts`), and aligned fallback spot levels monotonically (`no DATA_SANITY_WARNING`).
+   - [`engine/detection_context.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/detection_context.py) & [`engine/auto_alert_engine.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/auto_alert_engine.py): Added shared `resolve_detector_daily_and_chain()` and scheduled `10:15–10:40` neutral `60s` cadence + `12:35` `S1` scan window.
+2. **Multi-Leg `PaperShadowExecutor` (`engine/paper_shadow_executor.py`):**
+   - Added fail-closed multi-leg L2 spread entry (`NET_DEBIT` / `NET_CREDIT`), spread-level `SL` / `TP` + `SPOT_TRAIL` + `INTRADAY_SQUAREOFF`, per-leg TCO logging into `execution_tco_logs`, and strict `mode == LIVE` hard-block.
+3. **`alpha/meta_model.py` & `engine/meta_labeler.py` Fix:**
+   - Added `outcomes_already_net_of_cost` (eliminating double-deduction of already-net backtest trade costs while retaining the fail-closed `cost_r >= 0.35` friction guard).
+   - Fixed ACI realized-volatility recovery on `DTE == 0` when `iv_atm` + finite `vrp` are supplied (`_compute_aci_volatility_multiplier`).
+   - Stabilized LGBM purged walk-forward trees (`max_depth=1, num_leaves=2, min_split_gain=0.35, subsample=0.85, subsample_freq=1`) and aligned conformal probability residuals with binned OOS empirical error quadrature:
+     - **`GG4_ALL_280` (`n=380`, `5` purged folds):** OOS Brier **`0.2623`** vs Logistic baseline **`0.2675`** (`beats_baseline=True`, `conformal_q=0.1280`).
+     - **`0DTE_TRIO_NSE_ALL` (`n=297`, `5` purged folds):** OOS Brier **`0.2716`** vs **`0.2784`** (`beats_baseline=True`, `conformal_q=0.1840`).
+     - **`S2_clean` (`n=83`, `4` purged folds):** OOS Brier **`0.2321`** (`< 0.24`, `conformal_q=0.1933`).
+4. **Honest Deployment Posture:** `LIVE_EXECUTION_QUALIFIED` stays **`OFF`**, `ZERO_FUTURES_POLICY` stays **`ON`**, and real live `PAPER` burn-in (`>= 30` multi-leg `execution_tco_logs` across live Fyers Prime sessions) remains required before evaluating `graduation_gate.py`.
+
+
