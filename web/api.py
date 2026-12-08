@@ -1675,7 +1675,7 @@ async def set_mode(payload: dict[str, Any]):
 
 @app.post("/api/discovery-policy", tags=["System"])
 async def api_set_discovery_policy(payload: dict[str, Any]):
-    """Set discovery policy profile (FNO_ONLY, FNO_PRIORITY, BALANCED)."""
+    """Set discovery policy profile (INDEX_GG4_DESK, INDEX_SCREENER_DESK, FNO_ONLY, FNO_PRIORITY, BALANCED)."""
     from config.discovery_policy import set_discovery_policy
 
     profile = str(payload.get("profile") or payload.get("focus_mode") or "").strip().upper()

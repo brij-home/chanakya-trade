@@ -100,10 +100,16 @@ CORE_BASE_SYMBOLS: list[str] = [
 
 # Dynamically populate liquid taxonomy equities, official F&O universe, and benchmarks
 try:
+    from config.constants import (
+        INDEX_GG4_DESK_WS_SYMBOLS,
+        INDEX_SCREENER_DESK_WS_SYMBOLS,
+        INDEX_SCREENER_SCREENER_CAP,
+    )
     from config.market_universes import FNO_EQUITY_SYMBOLS, FNO_INDEX_SYMBOLS
     from config.discovery_policy import (
         allows_context_symbol as _allows_ctx,
         get_discovery_policy as _get_dp,
+        get_screener_desk_equities as _get_scr_eq,
     )
     from analysis.universe import SECTOR_TAXONOMY
     from market.instruments import resolve_corporate_alias
@@ -114,46 +120,58 @@ try:
 
     _init_policy = _get_dp()
 
-    # 1. Authoritative F&O Single-Stock Equities & Benchmarks
-    for _s in sorted(FNO_EQUITY_SYMBOLS):
-        _clean = resolve_corporate_alias(_s)
-        _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
-        if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
-            if not _init_policy.fno_only or _allows_ctx(_eq_sym):
-                CORE_BASE_SYMBOLS.append(_eq_sym)
-
-    for _idx in sorted(FNO_INDEX_SYMBOLS):
-        _mapped = INDEX_INSTRUMENTS.get(_idx)
-        if _mapped and _mapped not in CORE_BASE_SYMBOLS:
-            if not _init_policy.fno_only or _allows_ctx(_mapped):
-                CORE_BASE_SYMBOLS.append(_mapped)
-
-    # 2. Sectoral Taxonomies & Broad Index (seeded only in BALANCED full-market mode;
-    # FNO_PRIORITY and FNO_ONLY keep CORE_BASE_SYMBOLS focused on F&O/Indices and admit cash symbols dynamically on demand)
-    if _init_policy.profile == "BALANCED":
-        for _sec_info in SECTOR_TAXONOMY.values():
-            for _s in _sec_info.get("symbols", []):
-                _clean = resolve_corporate_alias(_s)
-                _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
-                if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
+    if _init_policy.index_gg4_desk:
+        CORE_BASE_SYMBOLS[:] = list(INDEX_GG4_DESK_WS_SYMBOLS)
+    elif _init_policy.index_screener_desk:
+        _scr_base: list[str] = list(INDEX_SCREENER_DESK_WS_SYMBOLS)
+        for _s in _get_scr_eq(
+            cap=INDEX_SCREENER_SCREENER_CAP, include_constituents=True, non_blocking=True
+        ):
+            _eq_sym = resolve_fyers_equity_symbol(resolve_corporate_alias(_s), exch="NSE")
+            if _eq_sym and _eq_sym not in _scr_base:
+                _scr_base.append(_eq_sym)
+        CORE_BASE_SYMBOLS[:] = _scr_base
+    else:
+        # 1. Authoritative F&O Single-Stock Equities & Benchmarks
+        for _s in sorted(FNO_EQUITY_SYMBOLS):
+            _clean = resolve_corporate_alias(_s)
+            _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
+            if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
+                if not _init_policy.fno_only or _allows_ctx(_eq_sym):
                     CORE_BASE_SYMBOLS.append(_eq_sym)
 
-        _tot_path = Path("data/universes/nifty_total_market.json")
-        if _tot_path.exists():
-            with open(_tot_path, "r", encoding="utf-8") as _f_tot:
-                _tot_data = json.load(_f_tot)
-            for _item in _tot_data:
-                _raw_sym = _item.get("symbol", "").strip().upper()
-                if _raw_sym:
-                    _clean = resolve_corporate_alias(_raw_sym)
+        for _idx in sorted(FNO_INDEX_SYMBOLS):
+            _mapped = INDEX_INSTRUMENTS.get(_idx)
+            if _mapped and _mapped not in CORE_BASE_SYMBOLS:
+                if not _init_policy.fno_only or _allows_ctx(_mapped):
+                    CORE_BASE_SYMBOLS.append(_mapped)
+
+        # 2. Sectoral Taxonomies & Broad Index (seeded only in BALANCED full-market mode;
+        # FNO_PRIORITY and FNO_ONLY keep CORE_BASE_SYMBOLS focused on F&O/Indices and admit cash symbols dynamically on demand)
+        if _init_policy.profile == "BALANCED":
+            for _sec_info in SECTOR_TAXONOMY.values():
+                for _s in _sec_info.get("symbols", []):
+                    _clean = resolve_corporate_alias(_s)
                     _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
                     if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
                         CORE_BASE_SYMBOLS.append(_eq_sym)
 
-    if _init_policy.fno_only:
-        _filtered_core = [s for s in CORE_BASE_SYMBOLS if _allows_ctx(s)]
-        if len(_filtered_core) >= 40:
-            CORE_BASE_SYMBOLS[:] = _filtered_core
+            _tot_path = Path("data/universes/nifty_total_market.json")
+            if _tot_path.exists():
+                with open(_tot_path, "r", encoding="utf-8") as _f_tot:
+                    _tot_data = json.load(_f_tot)
+                for _item in _tot_data:
+                    _raw_sym = _item.get("symbol", "").strip().upper()
+                    if _raw_sym:
+                        _clean = resolve_corporate_alias(_raw_sym)
+                        _eq_sym = resolve_fyers_equity_symbol(_clean, exch="NSE")
+                        if _eq_sym and _eq_sym not in CORE_BASE_SYMBOLS:
+                            CORE_BASE_SYMBOLS.append(_eq_sym)
+
+        if _init_policy.fno_only:
+            _filtered_core = [s for s in CORE_BASE_SYMBOLS if _allows_ctx(s)]
+            if len(_filtered_core) >= 40:
+                CORE_BASE_SYMBOLS[:] = _filtered_core
 except Exception as e:
     logger.warning(f"Could not load universe into CORE_BASE_SYMBOLS: {e}")
 
@@ -293,7 +311,7 @@ def get_active_index_options_grid(
     num_strikes_per_side: int = 5, ref_time: Optional[datetime] = None
 ) -> list[str]:
     """Return actual listed CE/PE pairs around fresh prices, including active expiries."""
-    from config.constants import INDEX_GG4_DESK_ROOTS, IST
+    from config.constants import INDEX_GG4_DESK_ROOTS, INDEX_SCREENER_DESK_ROOTS, IST
     from config.discovery_policy import get_discovery_policy
     from engine.option_resolver import INDEX_SYMBOLS
     from market.contract_selection import get_subscription_option_grid
@@ -301,11 +319,13 @@ def get_active_index_options_grid(
     now = ref_time or datetime.now(IST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)
-    roots = (
-        INDEX_GG4_DESK_ROOTS
-        if get_discovery_policy().index_gg4_desk
-        else tuple(sorted(INDEX_SYMBOLS))
-    )
+    _idx_pol = get_discovery_policy()
+    if _idx_pol.index_gg4_desk:
+        roots = INDEX_GG4_DESK_ROOTS
+    elif _idx_pol.index_screener_desk:
+        roots = INDEX_SCREENER_DESK_ROOTS
+    else:
+        roots = tuple(sorted(INDEX_SYMBOLS))
     grid: list[str] = []
     for underlying in roots:
         grid.extend(
@@ -342,8 +362,11 @@ def get_active_stock_options_grid(
         now = now.replace(tzinfo=IST)
 
     if stocks is None:
+        from config.constants import INDEX_SCREENER_SCREENER_CAP
+        from config.discovery_policy import get_screener_desk_equities
         from market.universe_depth_radar import LIQUID_FNO_LEADERS, TOP_FNO_STOCKS
 
+        _pol_stk = get_discovery_policy()
         plan = os.environ.get("FYERS_PLAN", "PRIME").upper()
         try:
             from market.fyers_rate_gate import get_fyers_rate_gate
@@ -360,31 +383,38 @@ def get_active_stock_options_grid(
         if stocks is None and plan == "STANDARD":
             return []
 
-        limit = 30 if plan == "PRIME" else 15
-        screener_seeds: list[str] = []
-        try:
-            from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
+        if _pol_stk.index_screener_desk:
+            target_stocks = get_screener_desk_equities(
+                cap=INDEX_SCREENER_SCREENER_CAP,
+                include_constituents=False,
+                non_blocking=True,
+            )[:INDEX_SCREENER_SCREENER_CAP]
+        else:
+            limit = 30 if plan == "PRIME" else 15
+            screener_seeds: list[str] = []
+            try:
+                from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
 
-            snap = get_fyers_screener_focus_snapshot(include_eod=False)
-            if snap.provenance != "UNAVAILABLE":
-                screener_seeds = list(
-                    dict.fromkeys(
-                        (snap.options_hot_underlyings or [])[:12]
-                        + (snap.derivatives_oi_leaders or [])[:10]
-                        + (snap.liquid_leaders or [])[:12]
+                snap = get_fyers_screener_focus_snapshot(include_eod=False)
+                if snap.provenance != "UNAVAILABLE":
+                    screener_seeds = list(
+                        dict.fromkeys(
+                            (snap.options_hot_underlyings or [])[:12]
+                            + (snap.derivatives_oi_leaders or [])[:10]
+                            + (snap.liquid_leaders or [])[:12]
+                        )
                     )
-                )
-        except Exception as exc_opt_scr:
-            logger.debug(f"[WsSubManager] Screener option-grid seeds skipped: {exc_opt_scr}")
+            except Exception as exc_opt_scr:
+                logger.debug(f"[WsSubManager] Screener option-grid seeds skipped: {exc_opt_scr}")
 
-        merged = list(
-            dict.fromkeys(
-                screener_seeds
-                + LIQUID_FNO_LEADERS[:10]
-                + (TOP_FNO_STOCKS if not screener_seeds else [])
+            merged = list(
+                dict.fromkeys(
+                    screener_seeds
+                    + LIQUID_FNO_LEADERS[:10]
+                    + (TOP_FNO_STOCKS if not screener_seeds else [])
+                )
             )
-        )
-        target_stocks = merged[:limit]
+            target_stocks = merged[:limit]
     else:
         target_stocks = stocks
 
@@ -647,11 +677,15 @@ class WsSubscriptionManager:
                         sanitized_needed = True
                         continue
                     is_exp_tagged = self._purposes.get(str(sym or "").upper().strip()) == "EXPOSURE"
+                    _disk_pol = get_discovery_policy()
                     if (
                         not in_test
                         and not is_exp_tagged
                         and not str(sym).endswith(("CE", "PE", "FUT"))
-                        and not allows_context_symbol(sym)
+                        and (
+                            not allows_context_symbol(sym)
+                            or (_disk_pol.index_screener_desk and sym not in CORE_BASE_SYMBOLS)
+                        )
                     ):
                         sanitized_needed = True
                         continue
@@ -662,6 +696,7 @@ class WsSubscriptionManager:
 
                 # Cleanse expired & legacy non-core cash bloat from loaded core (retain active CORE_BASE_SYMBOLS,
                 # derivatives, or explicitly tagged EXPOSURE items)
+                _disk_pol = get_discovery_policy()
                 for raw_sym in loaded_core:
                     sym = _to_ws_symbol(raw_sym)
                     if sym != raw_sym:
@@ -677,7 +712,7 @@ class WsSubscriptionManager:
                             or not is_valid_ws_symbol(sym)
                             or (not is_exp_tagged and not is_deriv)
                             or (
-                                get_discovery_policy().index_gg4_desk
+                                (_disk_pol.index_gg4_desk or _disk_pol.index_screener_desk)
                                 and not is_exp_tagged
                                 and not allows_context_symbol(sym)
                             )
@@ -688,7 +723,7 @@ class WsSubscriptionManager:
                         else:
                             self._core_symbols.add(sym)
                     elif (
-                        not get_discovery_policy().index_gg4_desk
+                        not _disk_pol.index_gg4_desk
                         or allows_context_symbol(sym)
                         or self._purposes.get(str(sym or "").upper().strip()) == "EXPOSURE"
                     ):

@@ -15,7 +15,12 @@ import threading
 import time
 from typing import Any, Optional
 
-from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS, INDEX_GG4_DESK_ROOTS
+from config.constants import (
+    BSE_INDEX_OPTION_ROOTS,
+    FNO_INDEX_ROOTS,
+    INDEX_GG4_DESK_ROOTS,
+    INDEX_SCREENER_DESK_ROOTS,
+)
 
 logger = logging.getLogger("chanakya.market.oc_manager")
 
@@ -307,12 +312,18 @@ class OptionsChainManager:
                 try:
                     from config.discovery_policy import get_discovery_policy
 
-                    if get_discovery_policy().index_gg4_desk:
+                    _ocm_pol = get_discovery_policy()
+                    if _ocm_pol.index_gg4_desk or _ocm_pol.index_screener_desk:
+                        allowed_idx = (
+                            INDEX_SCREENER_DESK_ROOTS
+                            if _ocm_pol.index_screener_desk
+                            else INDEX_GG4_DESK_ROOTS
+                        )
                         symbols_to_refresh = [
                             s
                             for s in symbols_to_refresh
                             if (
-                                _clean_ocm_symbol(s) in INDEX_GG4_DESK_ROOTS
+                                _clean_ocm_symbol(s) in allowed_idx
                                 or s not in _DEFAULT_INDEX_SUBSCRIPTIONS
                             )
                         ]

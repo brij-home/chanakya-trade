@@ -286,7 +286,8 @@ def _soft_hygiene_rss_ceiling_mb() -> float:
     try:
         from config.discovery_policy import get_discovery_policy
 
-        if get_discovery_policy().index_gg4_desk:
+        _pol_mg = get_discovery_policy()
+        if _pol_mg.index_gg4_desk or _pol_mg.index_screener_desk:
             return 1350.0
     except Exception as exc_pol:
         logger.debug("[engine.memory_guard] Discovery policy check skipped: %s", exc_pol)

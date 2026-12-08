@@ -122,6 +122,39 @@ INDEX_GG4_DESK_DETECTORS: frozenset[str] = frozenset(
     }
 )
 
+#: Option B focus desk: 4 indices (NIFTY, BANKNIFTY, SENSEX, MIDCPNIFTY) + index constituents + top Fyers Screener F&O stocks.
+INDEX_SCREENER_DESK_ROOTS: tuple[str, ...] = ("NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY")
+INDEX_SCREENER_DESK_CONTEXT_ROOTS: tuple[str, ...] = (
+    "NIFTY",
+    "BANKNIFTY",
+    "SENSEX",
+    "MIDCPNIFTY",
+    "INDIAVIX",
+)
+INDEX_SCREENER_DESK_WS_SYMBOLS: tuple[str, ...] = (
+    "NSE:NIFTY50-INDEX",
+    "NSE:NIFTYBANK-INDEX",
+    "BSE:SENSEX-INDEX",
+    "NSE:MIDCPNIFTY-INDEX",
+    "NSE:INDIAVIX-INDEX",
+)
+INDEX_SCREENER_SCREENER_CAP: int = 20
+INDEX_SCREENER_DESK_DETECTORS: frozenset[str] = INDEX_GG4_DESK_DETECTORS | frozenset(
+    {
+        "squeeze",
+        "sparks",
+        "orb",
+        "options_momentum",
+        "gamma_blasts",
+        "trend_pullback",
+        "breakout_retest",
+        "institutional_reversal",
+        "smc_ob_retest",
+        "predator_sweeps",
+        "turtle_soup",
+    }
+)
+
 # ── Alert & Analysis TTLs ─────────────────────────────────────────────────────
 
 #: Default analysis cache TTL in seconds (15 minutes)

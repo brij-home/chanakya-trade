@@ -46,9 +46,10 @@ logger = logging.getLogger("engine.auto_alert_engine")
 
 from config.constants import (
     FNO_INDEX_ROOTS,
-    INDEX_GG4_DESK_CONTEXT_ROOTS,
     INDEX_GG4_DESK_DETECTORS,
     INDEX_GG4_DESK_ROOTS,
+    INDEX_SCREENER_DESK_DETECTORS,
+    INDEX_SCREENER_SCREENER_CAP,
     IST,
     MULTI_SESSION_HORIZONS,
 )
@@ -56,7 +57,13 @@ from config.constants import (
 _UI_SECTOR_CAP = 5
 _MULTIBAGGER_INTERVAL = 2700.0  # seconds (45 mins) during active equity sessions (09:15-15:30 IST)
 
-from config.discovery_policy import discovery_desk, get_discovery_policy
+from config.discovery_policy import (
+    discovery_desk,
+    get_discovery_policy,
+    get_screener_desk_equities,
+    resolve_desk_index_roots,
+    resolve_desk_quote_symbols,
+)
 
 
 def _shutdown_executor_nonblocking(executor: Any) -> None:
@@ -410,6 +417,7 @@ class AutoAlertEngine:
         self._prioritized_targets_ts: float = 0.0
         self._prioritized_targets_ttl: float = 30.0
         self._prioritized_targets_index_allowed: Optional[bool] = None
+        self._prioritized_targets_profile: Optional[str] = None
 
         self._save_worker_thread: Optional[threading.Thread] = None
 
@@ -524,33 +532,20 @@ class AutoAlertEngine:
         self._cycle_quotes_ts: float = 0.0
 
         self._synthetic_quote_symbols: set[str] = set()
-
         self._cycle_quotes_lock = threading.Lock()
-
         self._cycle_quotes_ttl = 60.0  # 60s cycle cache
-
         self._prioritized_targets_cache: list[str] = []
-
         self._prioritized_targets_ts: float = 0.0
-
         self._prioritized_targets_lock = threading.RLock()
-
         self._prioritized_targets_ttl: float = 30.0  # 30s cache for target ranking
-
         self._prioritized_targets_index_allowed: Optional[bool] = None
-
+        self._prioritized_targets_profile: Optional[str] = None
         self._directional_quarantine: dict[str, tuple[float, str]] = {}
-
         self._directional_failure_history: dict[tuple[str, str], list[float]] = {}
-
         self._session_closing_warned_date: Optional[str] = None
-
         self._session_closing_warned_mcx_date: Optional[str] = None
-
         self._eod_session_reviewed_date: Optional[str] = None
-
         self._index_put_scan_counts: dict[str, int] = defaultdict(int)
-
         self._index_put_scan_date: Optional[str] = None
 
         self._winner_cooldowns: dict[tuple[str, str], float] = {}
@@ -1090,38 +1085,31 @@ class AutoAlertEngine:
 
         if getattr(self, "_override_watched_equities", False):
             return list(getattr(self, "_watched_equities", []))
-
         symbols_internal = list(getattr(self, "_watched_equities", []))
-
         default_equities = list(getattr(self, "_default_watched_equities", []))
-
         if symbols_internal and set(symbols_internal) != set(default_equities):
             return symbols_internal
-
         if hasattr(self, "_prioritized_equities") and self._prioritized_equities:
             return list(self._prioritized_equities)
-
+        if get_discovery_policy().index_screener_desk:
+            return get_screener_desk_equities(
+                cap=INDEX_SCREENER_SCREENER_CAP,
+                include_constituents=True,
+                non_blocking=True,
+            )
         symbols = list(symbols_internal)
-
         try:
             from analysis.universe import THEMATIC_PRESETS
 
             # 1. Complete liquid NSE F&O Universe (single-stock equities, excluding indices)
-
             index_exclusions = _INDEX_SYMS_SET | {"NIFTYNXT50", "NIFTYFPI"}
-
             fno_all = THEMATIC_PRESETS.get("fno_universe", {}).get("symbols", [])
-
             watched_idx = getattr(self, "_watched_indices", [])
-
             for s in fno_all:
                 if s not in symbols and s not in watched_idx and s not in index_exclusions:
                     symbols.append(s)
-
             most_liquid = THEMATIC_PRESETS.get("most_liquid_today", {}).get("symbols", [])
-
             vol_surges = THEMATIC_PRESETS.get("volume_surges_rvol", {}).get("symbols", [])
-
             for s in most_liquid + vol_surges:
                 if (
                     s not in symbols
@@ -13420,10 +13408,11 @@ class AutoAlertEngine:
         policy_cur = get_discovery_policy()
         if quotes_map is None:
             try:
+                _q_syms = resolve_desk_quote_symbols(
+                    policy_cur, self.watched_equities if policy_cur.index_screener_desk else None
+                )
                 quotes_map = (
-                    self._get_cycle_quotes(list(INDEX_GG4_DESK_CONTEXT_ROOTS))
-                    if policy_cur.index_gg4_desk
-                    else self._get_cycle_quotes()
+                    self._get_cycle_quotes(_q_syms) if _q_syms else self._get_cycle_quotes()
                 )
             except Exception:
                 quotes_map = None
@@ -13447,6 +13436,7 @@ class AutoAlertEngine:
             if (
                 cache
                 and getattr(self, "_prioritized_targets_index_allowed", None) == index_allowed
+                and getattr(self, "_prioritized_targets_profile", None) == policy_cur.profile
                 and (now_m - ts < ttl)
             ):
                 cached_targets = list(cache)
@@ -13461,10 +13451,8 @@ class AutoAlertEngine:
             )
         targets: list[str] = []
         if index_allowed:
-            watched_idx = getattr(
-                self,
-                "_watched_indices",
-                ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"],
+            watched_idx = list(
+                resolve_desk_index_roots(policy_cur, getattr(self, "_watched_indices", None))
             )
             try:
                 from engine.index_velocity import get_prioritized_index_symbols
@@ -13751,6 +13739,7 @@ class AutoAlertEngine:
             self._prioritized_targets_ts = now_m
 
             self._prioritized_targets_index_allowed = index_allowed
+            self._prioritized_targets_profile = policy_cur.profile
 
         return self._slice_and_rotate_targets(
             targets=targets,
@@ -19082,7 +19071,9 @@ class AutoAlertEngine:
         try:
             from engine.index_contagion import index_contagion_engine
 
-            for idx in ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY"):
+            for idx in resolve_desk_index_roots(
+                get_discovery_policy(), ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY")
+            ):
                 try:
                     res = index_contagion_engine.evaluate_index(idx, quotes_map=quotes_map)
 
@@ -21161,11 +21152,13 @@ class AutoAlertEngine:
 
         _cycle_policy = get_discovery_policy()
         _is_gg4_desk = _cycle_policy.index_gg4_desk
+        _is_screener_desk = _cycle_policy.index_screener_desk
         # Step 1: Pre-fetch cycle quotes map (< 300ms) for watched universe
+        _cycle_q_syms = resolve_desk_quote_symbols(
+            _cycle_policy, self.watched_equities if _is_screener_desk else None
+        )
         quotes_map = (
-            self._get_cycle_quotes(list(INDEX_GG4_DESK_CONTEXT_ROOTS))
-            if _is_gg4_desk
-            else self._get_cycle_quotes()
+            self._get_cycle_quotes(_cycle_q_syms) if _cycle_q_syms else self._get_cycle_quotes()
         )
         _stage_timings["quotes"] = round(time.perf_counter() - _t_stage, 2)
         _t_stage = time.perf_counter()
@@ -21176,14 +21169,8 @@ class AutoAlertEngine:
         try:
             from market.options import get_options_chain
 
-            _idx_to_warm = (
-                INDEX_GG4_DESK_ROOTS
-                if _is_gg4_desk
-                else getattr(
-                    self,
-                    "_watched_indices",
-                    ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
-                )
+            _idx_to_warm = resolve_desk_index_roots(
+                _cycle_policy, getattr(self, "_watched_indices", None)
             )
             for _c_sym in _idx_to_warm:
                 try:
@@ -21327,7 +21314,7 @@ class AutoAlertEngine:
                     _chain_candidates,
                     chains_map=chains_map,
                     watched_indices=tuple(_idx_w_set),
-                    max_equity_chains=0 if _is_gg4_desk else 10,
+                    max_equity_chains=0 if _is_gg4_desk else (8 if _is_screener_desk else 10),
                     max_workers=4,
                     wall_budget_sec=8.0,
                 )
@@ -21875,7 +21862,13 @@ class AutoAlertEngine:
         session_focus = _cycle_policy.profile
         if _is_gg4_desk:
             tasks = [t for t in tasks if t[0] in INDEX_GG4_DESK_DETECTORS]
-        if not _is_gg4_desk and self._should_run_detector("precursor", 120.0):
+        elif _is_screener_desk:
+            tasks = [t for t in tasks if t[0] in INDEX_SCREENER_DESK_DETECTORS]
+        if (
+            not _is_gg4_desk
+            and not _is_screener_desk
+            and self._should_run_detector("precursor", 120.0)
+        ):
             active_targets = active_cycle_targets if not is_test else None
             tasks.append(
                 (

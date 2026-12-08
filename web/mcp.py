@@ -47,7 +47,7 @@ RESOURCES_REGISTRY: list[dict[str, Any]] = [
     {
         "uri": "chanakya://system/mode",
         "name": "System Operating Mode & Discovery Policy",
-        "description": "Authoritative trading mode (DEMO/PAPER/LIVE) and active discovery policy profile (FNO_ONLY/FNO_PRIORITY/BALANCED).",
+        "description": "Authoritative trading mode (DEMO/PAPER/LIVE) and active discovery policy profile (INDEX_GG4_DESK/INDEX_SCREENER_DESK/FNO_ONLY/FNO_PRIORITY/BALANCED).",
         "mimeType": "application/json",
     },
     {

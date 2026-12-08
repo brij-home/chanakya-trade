@@ -227,3 +227,54 @@ def test_index_gg4_desk_skips_214_stock_universe_and_scans_under_5s(monkeypatch)
     elapsed = time.perf_counter() - t0
     assert selected == ["NIFTY", "BANKNIFTY", "SENSEX"]
     assert elapsed < 5.0
+
+
+def test_index_screener_desk_scope_constituents_and_screener_cap(monkeypatch):
+    """Option B (INDEX_SCREENER_DESK) restricts scope to 4 indices + constituents + capped Fyers screener F&O movers."""
+    from types import SimpleNamespace
+    from config.constants import INDEX_SCREENER_DESK_ROOTS, INDEX_SCREENER_SCREENER_CAP
+    from config.discovery_policy import get_screener_desk_equities
+    from engine.auto_alert_engine import AutoAlertEngine
+
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_SCREENER_DESK")
+    policy = get_discovery_policy()
+    assert policy.index_screener_desk is True
+    assert policy.fno_only is True
+    assert policy.allows("FNO_INDEX") is True
+    assert policy.allows("FNO_STOCK") is True
+    assert policy.allows("CASH") is False
+    assert policy.allows("COMMODITY") is False
+    assert allows_context_symbol("NSE:MIDCPNIFTY-INDEX") is True
+    assert allows_context_symbol("NSE:HDFCBANK-EQ") is True
+    assert allows_context_symbol("MCX:CRUDEOIL") is False
+
+    fake_snap = SimpleNamespace(
+        provenance="LIVE",
+        intraday_movers=["TATAMOTORS", "SBIN", "PERSISTENT", "DIXON"],
+        derivatives_oi_leaders=["HDFCBANK", "ICICIBANK"],
+        options_hot_underlyings=["INFY"],
+        liquid_leaders=["RELIANCE", "TCS"],
+        coiling_near_pivot=["BAJFINANCE"],
+    )
+    with patch(
+        "market.fyers_screener_funnel.get_fyers_screener_focus_snapshot",
+        return_value=fake_snap,
+    ):
+        eq_list = get_screener_desk_equities(
+            cap=INDEX_SCREENER_SCREENER_CAP, include_constituents=True, non_blocking=True
+        )
+        assert "SBIN" in eq_list
+        assert "HDFCBANK" in eq_list
+        assert "PERSISTENT" in eq_list
+        # Strictly bounded far below the 214-stock F&O universe
+        assert len(eq_list) <= 50
+
+        eng = AutoAlertEngine.__new__(AutoAlertEngine)
+        assert set(eng.watched_equities) == set(eq_list)
+        t0 = time.perf_counter()
+        targets = eng._get_prioritized_targets()
+        elapsed = time.perf_counter() - t0
+        for root in INDEX_SCREENER_DESK_ROOTS:
+            assert root in targets
+        assert "FINNIFTY" not in targets
+        assert elapsed < 5.0

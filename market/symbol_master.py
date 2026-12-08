@@ -82,7 +82,12 @@ def _schedule_sqlite_master_index(master_name: str, data: dict[str, Any]) -> Non
                     from config.discovery_policy import get_discovery_policy
                     from engine.memory_guard import _get_process_rss_mb
 
-                    if get_discovery_policy().index_gg4_desk or _get_process_rss_mb() > 900.0:
+                    _pol_sm = get_discovery_policy()
+                    if (
+                        _pol_sm.index_gg4_desk
+                        or _pol_sm.index_screener_desk
+                        or _get_process_rss_mb() > 900.0
+                    ):
                         with _MASTER_LOCKS.get(master_name, _MASTER_LOCKS["NSE_FO"]):
                             if _IN_MEMORY_CACHE.get(master_name) is data:
                                 _IN_MEMORY_CACHE.pop(master_name, None)
