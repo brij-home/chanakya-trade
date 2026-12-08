@@ -284,6 +284,7 @@ def synthesize_fno_desk_edge(
         scr_snap = get_fyers_screener_focus_snapshot(
             include_eod=include_eod_screener,
             strict_fno=policy.fno_only,
+            non_blocking=True,
         )
     except Exception as exc:
         logger.debug("[FnoEdge] Screener focus fetch skipped: %s", exc)

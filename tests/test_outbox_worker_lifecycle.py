@@ -415,7 +415,13 @@ def test_telegram_outbox_dispatch_renders_dict_to_string(clean_outbox_env):
 
     string_received: list = []
 
-    with _mock.patch("bot.telegram_bot.get_telegram_bot") as mock_get_bot:
+    with (
+        _mock.patch("bot.telegram_bot.get_telegram_bot") as mock_get_bot,
+        _mock.patch(
+            "market.instruments.get_market_session_state",
+            return_value=_mock.MagicMock(is_open=False),
+        ),
+    ):
         mock_bot = _mock.MagicMock()
 
         def _capture_send_push(msg, **kwargs):
@@ -607,7 +613,13 @@ def test_outbox_gate_suppression_and_chat_id_routing(clean_outbox_env):
 
     captured_chats = []
 
-    with _mock.patch("bot.telegram_bot.get_telegram_bot") as mock_get_bot:
+    with (
+        _mock.patch("bot.telegram_bot.get_telegram_bot") as mock_get_bot,
+        _mock.patch(
+            "market.instruments.get_market_session_state",
+            return_value=_mock.MagicMock(is_open=False),
+        ),
+    ):
         mock_bot = _mock.MagicMock()
 
         def _capture_send_push(msg, chat_id=None, **kwargs):

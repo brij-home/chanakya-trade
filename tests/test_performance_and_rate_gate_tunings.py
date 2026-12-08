@@ -151,3 +151,206 @@ class TestMarketMatrixIntradayResolution:
         assert len(res) == 3
         assert list(res.columns) == ["open", "high", "low", "close", "volume"]
         mock_broker.get_historical_data.assert_not_called()
+
+
+class TestScanPipelineStallPrevention:
+    """Holistic regression tests preventing 298s scan stalls and 19-detector timeouts."""
+
+    def test_precompute_cycle_features_scopes_to_active_targets_only(self):
+        import numpy as np
+        from engine.pipeline.universe_scheduler import precompute_cycle_features
+
+        dates = pd.date_range("2026-12-08 09:15", periods=20, freq="5min")
+        df = pd.DataFrame(
+            {
+                "open": np.linspace(100, 102, 20),
+                "high": np.linspace(101, 103, 20),
+                "low": np.linspace(99, 101, 20),
+                "close": np.linspace(100.5, 102.5, 20),
+                "volume": np.full(20, 1000.0),
+            },
+            index=dates,
+        )
+        ohlcv_map = {f"SYM{i}:5m": df for i in range(120)}
+        called_syms: list[str] = []
+
+        def _fake_compute(sym, frame, *, use_cache=True):
+            called_syms.append(sym)
+            return {"status": "AVAILABLE", "symbol": sym}
+
+        res = precompute_cycle_features(
+            ohlcv_map,
+            active_symbols=["NSE:SYM0", "SYM3", "SYM99"],
+            compute_fn=_fake_compute,
+        )
+        assert called_syms == ["SYM0", "SYM3", "SYM99"]
+        assert set(res.keys()) == {"SYM0", "SYM3", "SYM99"}
+
+    def test_compute_causal_bar_microstructure_numpy_parity(self):
+        import numpy as np
+        from engine.feature_bus import compute_causal_bar_microstructure
+
+        rng = np.random.default_rng(12)
+        n = 80
+        close = 500.0 + np.cumsum(rng.normal(0.0, 1.2, n))
+        high = close + np.abs(rng.normal(0.8, 0.3, n)) + 0.1
+        low = close - np.abs(rng.normal(0.8, 0.3, n)) - 0.1
+        df = pd.DataFrame(
+            {
+                "open": close - 0.2,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": rng.integers(500, 5000, n).astype(float),
+            },
+            index=pd.date_range("2026-12-08 09:15", periods=n, freq="5min"),
+        )
+        out = compute_causal_bar_microstructure(df)
+
+        # Reference pandas checks for exact parity
+        s_close = df["close"]
+        s_high = df["high"]
+        s_low = df["low"]
+        er_ref = (
+            (
+                (s_close - s_close.shift(12)).abs()
+                / s_close.diff().abs().rolling(12, min_periods=1).sum().clip(lower=1e-6)
+            )
+            .clip(0.0, 1.0)
+            .fillna(0.4)
+            .to_numpy()
+        )
+        rv_ref = (
+            np.log(s_close / s_close.shift(1).clip(lower=1e-6))
+            .rolling(20, min_periods=5)
+            .std()
+            .mul(np.sqrt(75.0 * 252.0) * 100.0)
+            .fillna(15.0)
+            .to_numpy()
+        )
+        hl_ref = (s_high - s_low).clip(lower=1e-6)
+        clv_ref = ((2.0 * s_close - s_high - s_low) / hl_ref).clip(-1.0, 1.0).fillna(0.0)
+        ofi_ref = clv_ref.rolling(3, min_periods=1).mean().to_numpy()
+        vpin_ref = clv_ref.abs().rolling(10, min_periods=1).mean().to_numpy()
+
+        assert np.allclose(out["er_12"], er_ref, atol=1e-9)
+        assert np.allclose(out["rv_20"], rv_ref, atol=1e-8)
+        assert np.allclose(out["ofi_bar"], ofi_ref, atol=1e-9)
+        assert np.allclose(out["vpin_bar"], vpin_ref, atol=1e-9)
+
+    def test_sector_rotation_non_blocking_skips_cold_fetch(self, monkeypatch):
+        from analysis import sector_rotation
+
+        monkeypatch.setattr(sector_rotation, "_RRG_STALE_CACHE", (0.0, []))
+        monkeypatch.setattr(sector_rotation, "_RRG_BG_INFLIGHT", True)
+        monkeypatch.setattr("engine.analysis_cache.analysis_cache.get_macro", lambda *a, **k: None)
+
+        def _fail_history(*a, **k):
+            raise AssertionError("get_ohlcv must not run synchronously when non_blocking=True")
+
+        monkeypatch.setattr("market.history.get_ohlcv", _fail_history)
+        res = sector_rotation.get_directional_sector_constituents(non_blocking=True)
+        assert res == {"BULLISH": set(), "BEARISH": set()}
+
+    def test_warm_cycle_target_chains_honors_wall_budget(self):
+        from engine.pipeline.universe_scheduler import warm_cycle_target_chains
+
+        def _slow_chain(sym):
+            if sym == "NIFTY":
+                return [MagicMock(symbol="NIFTYCE")]
+            time.sleep(1.5)
+            return [MagicMock(symbol=f"{sym}CE")]
+
+        chains_map: dict[str, list] = {}
+        t0 = time.perf_counter()
+        warm_cycle_target_chains(
+            ["NIFTY", "SBIN", "INFY", "TCS", "LT"],
+            chains_map=chains_map,
+            fetch_chain_fn=_slow_chain,
+            watched_indices=("NIFTY",),
+            wall_budget_sec=0.5,
+        )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 1.2
+        assert "NIFTY" in chains_map
+
+    def test_warm_armed_radar_daily_levels_uses_local_eod_without_rest(self, monkeypatch):
+        import numpy as np
+        from engine.daily_levels import daily_levels_store
+        from engine.pipeline.universe_scheduler import (
+            background_task_runner,
+            warm_armed_radar_daily_levels,
+        )
+
+        s_date = daily_levels_store._get_today_session_date()
+        with daily_levels_store._lock:
+            daily_levels_store._memory_cache.pop(f"{s_date}:RELIANCE", None)
+        monkeypatch.setattr(daily_levels_store, "load_from_disk", lambda *a, **k: 0)
+        monkeypatch.setattr(background_task_runner, "submit", lambda *a, **k: False)
+        monkeypatch.setattr(
+            "market.history.get_ohlcv",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("No REST history in armed warm")),
+        )
+        monkeypatch.setattr(
+            "market.quotes.get_quote",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("No REST quote in armed warm")),
+        )
+
+        df_day = pd.DataFrame(
+            {
+                "open": np.array([1290.0, 1300.0]),
+                "high": np.array([1315.0, 1320.0]),
+                "low": np.array([1285.0, 1295.0]),
+                "close": np.array([1305.0, 1310.0]),
+                "volume": np.array([100000.0, 110000.0]),
+            },
+            index=pd.date_range("2026-12-06", periods=2, freq="B"),
+        )
+        res = warm_armed_radar_daily_levels(
+            ["RELIANCE"],
+            quotes_map={"NSE:RELIANCE": MagicMock(last_price=1312.0, ltp=1312.0, close=1305.0)},
+            ohlcv_map={"RELIANCE:day": df_day},
+            wall_budget_sec=1.5,
+        )
+        assert "RELIANCE" in res
+        assert res["RELIANCE"].pdh == 1315.0 or res["RELIANCE"].pdh == 1320.0
+
+    def test_alert_scrutiny_fast_llm_timeout_cooldown(self, monkeypatch):
+        from engine.alert_scrutiny import AlertScrutinyAuditor
+        from engine.llm_deadline import reset_label_cooldown
+
+        reset_label_cooldown("alert-scrutiny")
+        auditor = AlertScrutinyAuditor()
+        auditor._fast_provider = MagicMock()
+        call_count = 0
+
+        def _timeout_deadline(*a, **k):
+            nonlocal call_count
+            call_count += 1
+            raise TimeoutError("LLM call exceeded 7.500s deadline (alert-scrutiny)")
+
+        monkeypatch.setattr("engine.llm_deadline.run_with_deadline", _timeout_deadline)
+        dummy_alert = MagicMock(
+            alert_id="aa-test-nifty-20261208",
+            symbol="NIFTY",
+            alert_type="MTF_OTE_STOCH_SCALP",
+            direction="BULLISH",
+            ltp=24500.0,
+            trigger_level=24495.0,
+            stop_loss=24470.0,
+            target_level=24570.0,
+            no_chase_boundary=24510.0,
+            metrics={},
+        )
+        assert (
+            auditor._execute_fast_llm_scrutiny(dummy_alert, {}, timeout=0.1, min_score=70) is None
+        )
+        assert (
+            auditor._execute_fast_llm_scrutiny(dummy_alert, {}, timeout=0.1, min_score=70) is None
+        )
+        # 3rd call must short-circuit immediately without invoking run_with_deadline again
+        assert (
+            auditor._execute_fast_llm_scrutiny(dummy_alert, {}, timeout=0.1, min_score=70) is None
+        )
+        assert call_count == 2
+        reset_label_cooldown("alert-scrutiny")

@@ -217,6 +217,7 @@ class DailyLevelsStore:
     def __init__(self, persist_dir: Optional[Path] = None):
         self._lock = threading.RLock()
         self._memory_cache: dict[str, DailyLevels] = {}  # key: f"{session_date}:{canonical_symbol}"
+        self._disk_loaded_sigs: dict[str, tuple[float, Optional[tuple[str, int]]]] = {}
         if persist_dir:
             self._persist_dir = Path(persist_dir)
         elif os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
@@ -1020,6 +1021,8 @@ class DailyLevelsStore:
                                 f"[DailyLevels] Sidecar cleanup note for {side_f.name}: {exc_side}"
                             )
                 logger.debug(f"[DailyLevels] Persisted {len(payload)} levels to {file_path}")
+                if hasattr(self, "_disk_loaded_sigs"):
+                    self._disk_loaded_sigs.pop(s_date, None)
             except Exception as e:
                 logger.error(f"[DailyLevels] Failed saving levels to {file_path}: {e}")
 
@@ -1027,6 +1030,23 @@ class DailyLevelsStore:
         """Loads levels from daily JSON file (or newest sidecar) into L1 in-memory cache."""
         s_date = session_date or self._get_today_session_date()
         file_path = self._get_file_path(s_date)
+
+        # Avoid re-globbing and re-parsing unchanged daily JSON across 20+ per-cycle lookups
+        loaded_sigs = getattr(self, "_disk_loaded_sigs", None)
+        if loaded_sigs is not None:
+            with self._lock:
+                sig_entry = loaded_sigs.get(s_date)
+                if sig_entry is not None:
+                    checked_at, prev_sig = sig_entry
+                    if prev_sig is None:
+                        if (time.monotonic() - checked_at) < 5.0 and not file_path.exists():
+                            return 0
+                    elif Path(prev_sig[0]).exists():
+                        try:
+                            if Path(prev_sig[0]).stat().st_mtime_ns == prev_sig[1]:
+                                return 0
+                        except OSError as exc_stat:
+                            logger.debug(f"[DailyLevels] Signature stat skipped: {exc_stat}")
 
         target_path = file_path if file_path.exists() else None
         sidecars = list(file_path.parent.glob(f"{file_path.stem}.side.*.json"))
@@ -1046,18 +1066,27 @@ class DailyLevelsStore:
             if legacy_repo_path.exists():
                 target_path = legacy_repo_path
             else:
+                if loaded_sigs is not None:
+                    with self._lock:
+                        loaded_sigs[s_date] = (time.monotonic(), None)
                 return 0
 
         try:
             with open(target_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             loaded_count = 0
+            try:
+                sig_mtime = target_path.stat().st_mtime_ns
+            except OSError:
+                sig_mtime = 0
             with self._lock:
                 for clean_sym, d in data.items():
                     dl = DailyLevels.from_dict(d)
                     cache_key = f"{s_date}:{clean_sym}"
                     self._store_in_memory_cache(cache_key, dl)
                     loaded_count += 1
+                if loaded_sigs is not None:
+                    loaded_sigs[s_date] = (time.monotonic(), (str(target_path), sig_mtime))
             logger.info(
                 f"[DailyLevels] Loaded {loaded_count} levels for {s_date} from {target_path.name}"
             )

@@ -6096,6 +6096,8 @@ class AlertScrutinyAuditor:
         ):
             return None
 
+        from engine.llm_deadline import run_with_deadline_cooled
+
         prompt = self._build_scrutiny_prompt(alert)
 
         def _call() -> str:
@@ -6128,9 +6130,7 @@ class AlertScrutinyAuditor:
             return str(resp or "").strip()
 
         try:
-            from engine.llm_deadline import run_with_deadline
-
-            raw_text = run_with_deadline(_call, timeout=timeout, label="alert-scrutiny")
+            raw_text = run_with_deadline_cooled(_call, timeout=timeout, label="alert-scrutiny")
         except Exception as e:
             logger.warning(
                 "[AlertScrutinyAuditor] Fast-LLM unavailable after %.2fs: %s", timeout, e

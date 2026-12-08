@@ -2502,10 +2502,10 @@ class AsymmetricOpportunityRadar:
                     )
 
                     coils = get_fyers_focus_targets(
-                        "coiling_near_pivot", top_n=25, candidate_pool=universe
+                        "coiling_near_pivot", top_n=25, candidate_pool=universe, non_blocking=True
                     )
                     reordered = merge_screener_priority(
-                        universe, top_screener_n=35, bucket="intraday_movers"
+                        universe, top_screener_n=35, bucket="intraday_movers", non_blocking=True
                     )
                     universe = list(dict.fromkeys(coils + reordered))[:65]
                 except Exception as e_scr_as:

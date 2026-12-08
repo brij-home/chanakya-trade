@@ -862,8 +862,22 @@ def get_options_chain(
             is_leader = True
             t0 = time.monotonic()
 
+    _rate_dl_now: Optional[float] = None
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
+
+        _rate_dl_now = get_thread_rate_deadline()
+    except Exception:
+        _rate_dl_now = None
+
     if not is_leader and not is_reentrant_follower:
-        evt.wait(timeout=20.0)
+        wait_cap = 20.0
+        if _rate_dl_now is not None:
+            rem_wait = _rate_dl_now - time.monotonic() - 0.5
+            if rem_wait <= 0.1:
+                return []
+            wait_cap = min(wait_cap, rem_wait)
+        evt.wait(timeout=wait_cap)
         with _CHAIN_CACHE_LOCK:
             if cache_key in _CHAIN_CACHE:
                 return _clone_options_chain(_CHAIN_CACHE[cache_key][1])
@@ -1060,6 +1074,36 @@ def get_options_chain(
             chain_result = []
             return []
 
+        # Inside a bounded scanner pool thread, prefer warm SWR cache over uncached NSE web scraping
+        def _serve_swr_if_available() -> Optional[list[OptionsContract]]:
+            if is_commodity:
+                return None
+            prior_snap: Optional[tuple[float, list[OptionsContract]]] = None
+            with _CHAIN_CACHE_LOCK:
+                prior = _CHAIN_CACHE.get(cache_key) or (
+                    _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
+                )
+                if prior and prior[1] and len(prior[1]) > 0:
+                    prior_snap = (prior[0], _clone_options_chain(prior[1]))
+            if prior_snap is not None:
+                cached_at, cloned_chain = prior_snap
+                _overlay_live_quotes_on_chain(cloned_chain)
+                record_source("options", "broker_swr_cached")
+                logger.info(
+                    f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
+                    f"({len(cloned_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
+                )
+                return cloned_chain
+            return None
+
+        if _rate_dl_now is not None and not _is_test_runner():
+            swr_fast = _serve_swr_if_available()
+            if swr_fast is not None:
+                chain_result = swr_fast
+                return swr_fast
+            if (_rate_dl_now - time.monotonic()) < 4.0:
+                return []
+
         # Tier 3: NSE public scraper for equities and indices (skip in test envs unless explicitly mocked)
         is_test_env = (
             os.environ.get("CHANAKYA_TESTING") == "1"
@@ -1084,24 +1128,10 @@ def get_options_chain(
         # Tier 3.5: Stale-While-Revalidate (SWR) from unified in-memory cache
         # If live broker request was throttled by rate gate, timed out, or returned empty,
         # fallback to the existing valid cached chain in RAM overlayed with live quotes.
-        if not is_commodity:
-            prior_snap: Optional[tuple[float, list[OptionsContract]]] = None
-            with _CHAIN_CACHE_LOCK:
-                prior = _CHAIN_CACHE.get(cache_key) or (
-                    _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
-                )
-                if prior and prior[1] and len(prior[1]) > 0:
-                    prior_snap = (prior[0], _clone_options_chain(prior[1]))
-            if prior_snap is not None:
-                cached_at, cloned_chain = prior_snap
-                _overlay_live_quotes_on_chain(cloned_chain)
-                record_source("options", "broker_swr_cached")
-                logger.info(
-                    f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
-                    f"({len(cloned_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
-                )
-                chain_result = cloned_chain
-                return cloned_chain
+        swr_chain = _serve_swr_if_available()
+        if swr_chain is not None:
+            chain_result = swr_chain
+            return swr_chain
 
         # Tier 4: Synthetic chain ONLY in explicit Mock/Demo mode (never during LIVE/PAPER trading with real brokers)
 

@@ -136,53 +136,84 @@ def compute_causal_bar_microstructure(
             "atr_pct": empty,
         }
     from analysis.dmi_filter import compute_dmi_arrays
-    from analysis.technical import atr_array
+    from analysis.technical import atr_array, ema_array, rolling_std_array
 
-    high = norm["high"]
-    low = norm["low"]
-    close = norm["close"]
-    h_arr = high.to_numpy(dtype=np.float64)
-    l_arr = low.to_numpy(dtype=np.float64)
-    c_arr = close.to_numpy(dtype=np.float64)
+    h_arr = norm["high"].to_numpy(dtype=np.float64, copy=False)
+    l_arr = norm["low"].to_numpy(dtype=np.float64, copy=False)
+    c_arr = norm["close"].to_numpy(dtype=np.float64, copy=False)
+    n_bars = len(c_arr)
+
     if atr_series is None:
         atr_arr = np.maximum(
-            1e-6, atr_array(h_arr, l_arr, c_arr, period=14, smoothing="sma", min_periods=1)
+            1e-6,
+            np.nan_to_num(
+                atr_array(h_arr, l_arr, c_arr, period=14, smoothing="sma", min_periods=1),
+                nan=1e-6,
+            ),
         )
-        atr_s = pd.Series(atr_arr, index=df_bars.index, dtype=float)
     else:
-        atr_s = atr_series.clip(lower=1e-6)
-
-    ema60_s = close.ewm(span=60, adjust=False).mean()
-    ema150_s = close.ewm(span=150, adjust=False).mean()
-    htf_diff = ((ema60_s - ema150_s) / atr_s).fillna(0.0).to_numpy(dtype=float)
-
-    er12 = (
-        (
-            (close - close.shift(12)).abs()
-            / close.diff().abs().rolling(12, min_periods=1).sum().clip(lower=1e-6)
+        atr_arr = np.maximum(
+            1e-6, np.nan_to_num(atr_series.to_numpy(dtype=np.float64, copy=False), nan=1e-6)
         )
-        .clip(0.0, 1.0)
-        .fillna(0.4)
-        .to_numpy(dtype=float)
-    )
+
+    ema60 = ema_array(c_arr, 60, adjust=False)
+    ema150 = ema_array(c_arr, 150, adjust=False)
+    htf_diff = np.nan_to_num((ema60 - ema150) / atr_arr, nan=0.0)
+
+    er12 = np.full(n_bars, 0.4, dtype=np.float64)
+    if n_bars > 12:
+        abs_diffs = np.zeros(n_bars, dtype=np.float64)
+        abs_diffs[1:] = np.nan_to_num(np.abs(c_arr[1:] - c_arr[:-1]), nan=0.0)
+        cs_diffs = np.empty(n_bars + 1, dtype=np.float64)
+        cs_diffs[0] = 0.0
+        np.cumsum(abs_diffs, out=cs_diffs[1:])
+        denom = np.maximum(1e-6, cs_diffs[13:] - cs_diffs[1:-12])
+        val_er = np.clip(np.abs(c_arr[12:] - c_arr[:-12]) / denom, 0.0, 1.0)
+        er12[12:] = np.where(np.isfinite(val_er), val_er, 0.4)
 
     _, _, dmi_adx = compute_dmi_arrays(h_arr, l_arr, c_arr, period=14, min_bars=1, fill_na=True)
     adx14 = np.where(np.isfinite(dmi_adx), dmi_adx, 20.0)
 
-    rv20 = (
-        np.log(close / close.shift(1).clip(lower=1e-6))
-        .rolling(20, min_periods=5)
-        .std()
-        .mul(np.sqrt(75.0 * 252.0) * 100.0)
-        .fillna(15.0)
-        .to_numpy(dtype=float)
-    )
+    rv20 = np.full(n_bars, 15.0, dtype=np.float64)
+    if n_bars > 5:
+        scale_rv = np.sqrt(75.0 * 252.0) * 100.0
+        prev_c = np.maximum(1e-6, c_arr[:-1])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lr = np.where(c_arr[1:] > 0.0, np.log(c_arr[1:] / prev_c), np.nan)
+        if np.all(np.isfinite(lr)):
+            for idx_i in range(5, min(20, n_bars)):
+                rv20[idx_i] = float(np.std(lr[:idx_i], ddof=1) * scale_rv)
+            if n_bars >= 21:
+                std20 = rolling_std_array(lr, 20, ddof=1)
+                rv20[20:] = np.where(np.isfinite(std20[19:]), std20[19:] * scale_rv, 15.0)
+        else:
+            lr_full = np.empty(n_bars, dtype=np.float64)
+            lr_full[0] = np.nan
+            lr_full[1:] = lr
+            rv20 = (
+                pd.Series(lr_full)
+                .rolling(20, min_periods=5)
+                .std()
+                .mul(scale_rv)
+                .fillna(15.0)
+                .to_numpy(dtype=np.float64)
+            )
 
-    hl_rng = (high - low).clip(lower=1e-6)
-    clv_s = ((2.0 * close - high - low) / hl_rng).clip(-1.0, 1.0).fillna(0.0)
-    ofi_bar = clv_s.rolling(3, min_periods=1).mean().to_numpy(dtype=float)
-    vpin_bar = clv_s.abs().rolling(10, min_periods=1).mean().to_numpy(dtype=float)
-    atr_pct = ((atr_s / close.clip(lower=1e-6)) * 100.0).fillna(0.2).to_numpy(dtype=float)
+    hl_rng = np.maximum(1e-6, h_arr - l_arr)
+    clv = np.nan_to_num(np.clip((2.0 * c_arr - h_arr - l_arr) / hl_rng, -1.0, 1.0), nan=0.0)
+    idx_rng = np.arange(n_bars)
+
+    def _rolling_mean_min1(arr: np.ndarray, window: int) -> np.ndarray:
+        cs = np.empty(n_bars + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(arr, out=cs[1:])
+        starts = np.maximum(0, idx_rng - window + 1)
+        counts = np.minimum(idx_rng + 1, window)
+        return (cs[idx_rng + 1] - cs[starts]) / counts
+
+    ofi_bar = _rolling_mean_min1(clv, 3)
+    vpin_bar = _rolling_mean_min1(np.abs(clv), 10)
+    atr_pct = np.nan_to_num((atr_arr / np.maximum(1e-6, c_arr)) * 100.0, nan=0.2)
 
     return {
         "htf_ema_diff_atr": htf_diff,

@@ -13180,9 +13180,21 @@ class AutoAlertEngine:
             and "PYTEST_CURRENT_TEST" not in os.environ
         ):
             try:
+                import inspect as _insp_scr
                 from market.fyers_screener_funnel import get_fyers_screener_focus_snapshot
 
-                snap = get_fyers_screener_focus_snapshot(include_eod=False)
+                _scr_kw: dict[str, Any] = {"include_eod": False}
+                try:
+                    if (
+                        "non_blocking"
+                        in _insp_scr.signature(get_fyers_screener_focus_snapshot).parameters
+                    ):
+                        _scr_kw["non_blocking"] = True
+                except (TypeError, ValueError) as exc_sig:
+                    logger.debug(
+                        f"[AutoAlertEngine] Screener snapshot signature check skipped: {exc_sig}"
+                    )
+                snap = get_fyers_screener_focus_snapshot(**_scr_kw)
                 focus_clean = set(
                     (snap.intraday_movers or [])[:35]
                     + (snap.derivatives_oi_leaders or [])[:15]
@@ -13463,139 +13475,120 @@ class AutoAlertEngine:
 
             other_equities: list[str] = []
 
+            _qc_snap: dict[str, Any] = {}
             with _quote_cache_lock:
-                for s in self.watched_equities:
-                    clean = (
-                        s.replace(".NS", "").replace("NSE:", "").replace("BSE:", "").strip().upper()
+                for _qk in list(self.watched_equities):
+                    _qclean = (
+                        _qk.replace(".NS", "")
+                        .replace("NSE:", "")
+                        .replace("BSE:", "")
+                        .strip()
+                        .upper()
                     )
+                    for _k in (_qclean, f"NSE:{_qclean}", f"BSE:{_qclean}", f"{_qclean}.NS", _qk):
+                        if _k in _QUOTE_CACHE and _k not in _qc_snap:
+                            _qc_snap[_k] = _QUOTE_CACHE[_k][1]
 
-                    cached_q = None
+            for s in self.watched_equities:
+                clean = s.replace(".NS", "").replace("NSE:", "").replace("BSE:", "").strip().upper()
+                cached_q = None
+                for key in (clean, f"NSE:{clean}", f"BSE:{clean}", f"{clean}.NS", s):
+                    if quotes_map and key in quotes_map:
+                        cached_q = quotes_map[key]
+                        break
+                    if self._cycle_quotes_cache and key in self._cycle_quotes_cache:
+                        cached_q = self._cycle_quotes_cache[key]
+                        break
+                    if key in _qc_snap:
+                        cached_q = _qc_snap[key]
+                        break
 
-                    for key in (clean, f"NSE:{clean}", f"BSE:{clean}", f"{clean}.NS", s):
-                        if quotes_map and key in quotes_map:
-                            cached_q = quotes_map[key]
-
-                            break
-
-                        if self._cycle_quotes_cache and key in self._cycle_quotes_cache:
-                            cached_q = self._cycle_quotes_cache[key]
-
-                            break
-
-                        if key in _QUOTE_CACHE:
-                            _, cached_q = _QUOTE_CACHE[key]
-
-                            break
-
-                    chg = abs(getattr(cached_q, "change_pct", 0.0) or 0.0) if cached_q else 0.0
-
-                    open_p = float(getattr(cached_q, "open", 0.0) or 0.0) if cached_q else 0.0
-
-                    ltp_p = (
-                        float(
-                            getattr(cached_q, "last_price", 0.0)
-                            or getattr(cached_q, "ltp", 0.0)
-                            or 0.0
+                chg = abs(getattr(cached_q, "change_pct", 0.0) or 0.0) if cached_q else 0.0
+                open_p = float(getattr(cached_q, "open", 0.0) or 0.0) if cached_q else 0.0
+                ltp_p = (
+                    float(
+                        getattr(cached_q, "last_price", 0.0) or getattr(cached_q, "ltp", 0.0) or 0.0
+                    )
+                    if cached_q
+                    else 0.0
+                )
+                intraday_chg = (
+                    (abs(ltp_p - open_p) / open_p * 100.0) if (open_p > 0 and ltp_p > 0) else 0.0
+                )
+                effective_move = max(chg, intraday_chg)
+                q_vol = float(getattr(cached_q, "volume", 0.0) or 0.0) if cached_q else 0.0
+                rvol_val = (
+                    float(
+                        getattr(cached_q, "rvol", 0.0) or getattr(cached_q, "bar_rvol", 0.0) or 0.0
+                    )
+                    if cached_q
+                    else 0.0
+                )
+                if q_vol > 0:
+                    try:
+                        from engine.detectors.intraday_spark import (
+                            _AVG_VOL_SESSION_CACHE,
+                            _avg_vol_lock,
                         )
-                        if cached_q
-                        else 0.0
-                    )
 
-                    intraday_chg = (
-                        (abs(ltp_p - open_p) / open_p * 100.0)
-                        if (open_p > 0 and ltp_p > 0)
-                        else 0.0
-                    )
-
-                    effective_move = max(chg, intraday_chg)
-                    q_vol = float(getattr(cached_q, "volume", 0.0) or 0.0) if cached_q else 0.0
-                    rvol_val = (
-                        float(
-                            getattr(cached_q, "rvol", 0.0)
-                            or getattr(cached_q, "bar_rvol", 0.0)
-                            or 0.0
+                        with _avg_vol_lock:
+                            _cached_av = _AVG_VOL_SESSION_CACHE.get(clean)
+                        if _cached_av and _cached_av[1] > 0:
+                            rvol_val = compute_time_of_day_rvol(
+                                q_vol,
+                                _cached_av[1],
+                                ref_dt=now_ist if "now_ist" in locals() else None,
+                            )
+                    except Exception as e_rvol_cache:
+                        logger.debug(
+                            f"[AutoAlertEngine] Session avg-vol RVOL fallback for {clean}: {e_rvol_cache}"
                         )
-                        if cached_q
-                        else 0.0
+
+                if effective_move >= 3.0 or rvol_val >= 2.2:
+                    surge_set.add(s)
+                    surge_set.add(clean)
+
+                orb_break_boost = False
+                if is_orb_session and ltp_p > 0:
+                    orb_cached = (
+                        self._cached_orb_levels.get(f"NSE:{clean}")
+                        or self._cached_orb_levels.get(f"BSE:{clean}")
+                        or self._cached_orb_levels.get(clean)
                     )
-                    if q_vol > 0:
-                        try:
-                            from engine.detectors.intraday_spark import (
-                                _AVG_VOL_SESSION_CACHE,
-                                _avg_vol_lock,
-                            )
-
-                            with _avg_vol_lock:
-                                _cached_av = _AVG_VOL_SESSION_CACHE.get(clean)
-                            if _cached_av and _cached_av[1] > 0:
-                                rvol_val = compute_time_of_day_rvol(
-                                    q_vol,
-                                    _cached_av[1],
-                                    ref_dt=now_ist if "now_ist" in locals() else None,
-                                )
-                        except Exception as e_rvol_cache:
-                            logger.debug(
-                                f"[AutoAlertEngine] Session avg-vol RVOL fallback for {clean}: {e_rvol_cache}"
-                            )
-
-                    if effective_move >= 3.0 or rvol_val >= 2.2:
-                        surge_set.add(s)
-                        surge_set.add(clean)
-
-                    # Zero-OHLCV ORB / Coil Breakout Promotion:
-                    # Quiet-open F&O coils making fresh post-09:30 breaks past cached ORB boundaries
-                    # must enter surge_set immediately instead of waiting behind 214-symbol rotation.
-                    orb_break_boost = False
-                    if is_orb_session and ltp_p > 0:
-                        orb_cached = (
-                            self._cached_orb_levels.get(f"NSE:{clean}")
-                            or self._cached_orb_levels.get(f"BSE:{clean}")
-                            or self._cached_orb_levels.get(clean)
-                        )
-                        if orb_cached and orb_cached[0] == today_slug:
-                            _, orh_c, orl_c, _, _ = orb_cached
-                            is_fresh_bull_orb = (
-                                orh_c > 0 and 0.0 < ((ltp_p - orh_c) / orh_c) <= 0.012
-                            )
-                            is_fresh_bear_orb = (
-                                orl_c > 0 and 0.0 < ((orl_c - ltp_p) / orl_c) <= 0.012
-                            )
-                            if is_fresh_bull_orb or is_fresh_bear_orb:
-                                orb_break_boost = True
-                                surge_set.add(s)
-                                surge_set.add(clean)
-                        else:
-                            high_p = (
-                                float(getattr(cached_q, "high", 0.0) or 0.0) if cached_q else 0.0
-                            )
-                            low_p = float(getattr(cached_q, "low", 0.0) or 0.0) if cached_q else 0.0
-                            at_day_extreme = (high_p > 0 and ltp_p >= high_p * 0.997) or (
-                                low_p > 0 and ltp_p <= low_p * 1.003
-                            )
-                            if at_day_extreme and effective_move >= 1.25:
-                                orb_break_boost = True
-
-                    is_hw = clean in core_heavyweights
-
-                    # Heavyweights at market open dictate structure; qualify with >= 0.20% move,
-                    # general equities >= 0.80% opening / 1.20% mid-session OR early RVOL breakout (>= 1.75x with >= 0.40% move).
-                    threshold = (
-                        0.20
-                        if (is_opening_session and is_hw)
-                        else (0.80 if is_opening_session else 1.20)
-                    )
-                    early_rvol_breakout = (rvol_val >= 1.75 and effective_move >= 0.40) or (
-                        is_hw and effective_move >= 0.30 and rvol_val >= 1.35
-                    )
-
-                    if effective_move >= threshold or early_rvol_breakout or orb_break_boost:
-                        prio_score = effective_move * (1.35 if rvol_val >= 1.75 else 1.0)
-                        if orb_break_boost:
-                            prio_score = max(prio_score, effective_move) * 1.30
-                        active_movers.append((prio_score, s))
-
+                    if orb_cached and orb_cached[0] == today_slug:
+                        _, orh_c, orl_c, _, _ = orb_cached
+                        is_fresh_bull_orb = orh_c > 0 and 0.0 < ((ltp_p - orh_c) / orh_c) <= 0.012
+                        is_fresh_bear_orb = orl_c > 0 and 0.0 < ((orl_c - ltp_p) / orl_c) <= 0.012
+                        if is_fresh_bull_orb or is_fresh_bear_orb:
+                            orb_break_boost = True
+                            surge_set.add(s)
+                            surge_set.add(clean)
                     else:
-                        other_equities.append(s)
+                        high_p = float(getattr(cached_q, "high", 0.0) or 0.0) if cached_q else 0.0
+                        low_p = float(getattr(cached_q, "low", 0.0) or 0.0) if cached_q else 0.0
+                        at_day_extreme = (high_p > 0 and ltp_p >= high_p * 0.997) or (
+                            low_p > 0 and ltp_p <= low_p * 1.003
+                        )
+                        if at_day_extreme and effective_move >= 1.25:
+                            orb_break_boost = True
+
+                is_hw = clean in core_heavyweights
+                threshold = (
+                    0.20
+                    if (is_opening_session and is_hw)
+                    else (0.80 if is_opening_session else 1.20)
+                )
+                early_rvol_breakout = (rvol_val >= 1.75 and effective_move >= 0.40) or (
+                    is_hw and effective_move >= 0.30 and rvol_val >= 1.35
+                )
+
+                if effective_move >= threshold or early_rvol_breakout or orb_break_boost:
+                    prio_score = effective_move * (1.35 if rvol_val >= 1.75 else 1.0)
+                    if orb_break_boost:
+                        prio_score = max(prio_score, effective_move) * 1.30
+                    active_movers.append((prio_score, s))
+                else:
+                    other_equities.append(s)
 
             active_movers.sort(key=lambda x: x[0], reverse=True)
 
@@ -13603,10 +13596,22 @@ class AutoAlertEngine:
             # Promote equities whose parent sectors are actively rotating in daily RRG OR surging >=1.0% intraday
             sector_boosted: list[str] = []
             try:
+                import inspect as _insp_rrg
                 from analysis.sector_rotation import get_directional_sector_constituents
                 from analysis.universe import get_stock_sector
 
-                dir_constituents = get_directional_sector_constituents()
+                _rrg_kw: dict[str, Any] = {}
+                try:
+                    if (
+                        "non_blocking"
+                        in _insp_rrg.signature(get_directional_sector_constituents).parameters
+                    ):
+                        _rrg_kw["non_blocking"] = True
+                except (TypeError, ValueError) as exc_sig:
+                    logger.debug(
+                        f"[AutoAlertEngine] RRG constituents signature check skipped: {exc_sig}"
+                    )
+                dir_constituents = get_directional_sector_constituents(**_rrg_kw)
                 rotating_syms = dir_constituents.get("BULLISH", set()) | dir_constituents.get(
                     "BEARISH", set()
                 )
@@ -15389,6 +15394,8 @@ class AutoAlertEngine:
         )
 
         def _eval_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym)
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -15516,6 +15523,8 @@ class AutoAlertEngine:
         )
 
         def _eval_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym)
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -15606,6 +15615,8 @@ class AutoAlertEngine:
         )
 
         def _eval_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym)
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -15696,6 +15707,8 @@ class AutoAlertEngine:
         )
 
         def _eval_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym)
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -15789,6 +15802,8 @@ class AutoAlertEngine:
         )
 
         def _eval_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym)
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -15885,6 +15900,8 @@ class AutoAlertEngine:
         strict_fno = get_discovery_policy().fno_only
 
         def _eval_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym)
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -21179,41 +21196,16 @@ class AutoAlertEngine:
         _stage_timings["eq_ohlcv"] = round(time.perf_counter() - _t_stage, 2)
         _t_stage = time.perf_counter()
 
-        # Step 1.3b: Pre-compute Shared FeatureBus vectors once per symbol for CycleContext reuse
-        features_map: dict[str, Any] = {}
-        try:
-            from engine.feature_bus import compute_shared_features
-
-            for _fk, _fdf in list(ohlcv_map.items()):
-                if (
-                    isinstance(_fk, str)
-                    and _fk.endswith(":5m")
-                    and _fdf is not None
-                    and len(_fdf) >= 15
-                ):
-                    _fc = canonical_alert_symbol(_fk[:-3]).upper()
-                    if _fc not in features_map:
-                        _fv = compute_shared_features(_fc, _fdf, use_cache=True)
-                        if isinstance(_fv, dict) and _fv.get("status") == "AVAILABLE":
-                            features_map[_fc] = _fv
-        except Exception as _e_fb:
-            logger.debug(f"[AutoAlertEngine] Cycle FeatureBus warmup skipped: {_e_fb}")
-        self._last_cycle_features_map = features_map
-        self._last_cycle_ohlcv_map = ohlcv_map
-        _stage_timings["features"] = round(time.perf_counter() - _t_stage, 2)
-        _t_stage = time.perf_counter()
-
         # Step 1.5: Dynamic Top Mover Prioritization via bounded pipeline scheduler:
         if quotes_map and not getattr(self, "_override_watched_equities", False):
             try:
                 from engine.pipeline.universe_scheduler import prioritize_equities_by_velocity
 
-                eq_watched_list = list(self.watched_equities)
                 self._prioritized_equities = prioritize_equities_by_velocity(
-                    eq_watched_list,
+                    list(self.watched_equities),
                     quotes_map,
                     rotate_tbt=True,
-                    ohlcv_map=self._get_ram_5m_ohlcv_map(eq_watched_list),
+                    ohlcv_map=ohlcv_map,
                 )
             except Exception as e_sort:
                 logger.debug(f"[AutoAlertEngine] Dynamic equity prioritization skipped: {e_sort}")
@@ -21223,53 +21215,69 @@ class AutoAlertEngine:
         _stage_timings["targets"] = round(time.perf_counter() - _t_stage, 2)
         _t_stage = time.perf_counter()
 
-        # Step 1.9: Pre-populate chains_map ONLY for active top movers (capped at 10 equities)
+        # Step 1.8b: Pre-compute Shared FeatureBus vectors ONLY for prioritized cycle symbols
+        features_map: dict[str, Any] = {}
+        try:
+            from engine.feature_bus import compute_shared_features
+            from engine.pipeline.universe_scheduler import precompute_cycle_features
+
+            _feat_syms = list(
+                getattr(
+                    self,
+                    "_watched_indices",
+                    ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
+                )
+            ) + list(active_cycle_targets or ())
+            features_map = precompute_cycle_features(
+                ohlcv_map,
+                active_symbols=_feat_syms,
+                compute_fn=compute_shared_features,
+            )
+        except Exception as _e_fb:
+            logger.debug(f"[AutoAlertEngine] Cycle FeatureBus warmup skipped: {_e_fb}")
+        self._last_cycle_features_map = features_map
+        self._last_cycle_ohlcv_map = ohlcv_map
+        _stage_timings["features"] = round(time.perf_counter() - _t_stage, 2)
+        _t_stage = time.perf_counter()
+
+        # Step 1.9: Bounded concurrent chains_map pre-warm ONLY for active moving targets
         if active_cycle_targets:
-            _warm_chain_budget = 0
-            for _tgt in active_cycle_targets:
-                _c_tgt = (
-                    _tgt.upper()
-                    .replace("NSE:", "")
-                    .replace("BSE:", "")
-                    .replace("NFO:", "")
-                    .replace("-INDEX", "")
-                    .strip()
-                )
-                if _c_tgt in chains_map or _tgt in chains_map:
-                    continue
-                _is_idx_w = _c_tgt in (
-                    "NIFTY",
-                    "BANKNIFTY",
-                    "FINNIFTY",
-                    "MIDCPNIFTY",
-                    "SENSEX",
-                    "BANKEX",
-                )
-                if not _is_idx_w:
-                    if _warm_chain_budget >= 10:
-                        continue
-                    _q_w = (
-                        quotes_map.get(f"NSE:{_c_tgt}")
-                        or quotes_map.get(_c_tgt)
-                        or quotes_map.get(_tgt)
-                        if quotes_map
-                        else None
+            try:
+                from engine.pipeline.universe_scheduler import warm_cycle_target_chains
+
+                _idx_w_set = {
+                    canonical_alert_symbol(s).upper()
+                    for s in getattr(
+                        self,
+                        "_watched_indices",
+                        ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
                     )
-                    if _q_w is not None:
-                        _chg_w = abs(float(getattr(_q_w, "change_pct", 0.0) or 0.0))
-                        if _chg_w < 0.35:
+                }
+                _chain_candidates: list[str] = []
+                for _tgt in active_cycle_targets:
+                    _c_tgt = canonical_alert_symbol(_tgt).upper()
+                    if _c_tgt not in _idx_w_set and quotes_map:
+                        _q_w = (
+                            quotes_map.get(f"NSE:{_c_tgt}")
+                            or quotes_map.get(_c_tgt)
+                            or quotes_map.get(_tgt)
+                        )
+                        if (
+                            _q_w is not None
+                            and abs(float(getattr(_q_w, "change_pct", 0.0) or 0.0)) < 0.35
+                        ):
                             continue
-                try:
-                    _ch = get_options_chain(_c_tgt)
-                    if _ch:
-                        chains_map[_c_tgt] = _ch
-                        chains_map[_tgt] = _ch
-                    if not _is_idx_w:
-                        _warm_chain_budget += 1
-                except Exception as _ce_tgt:
-                    logger.debug(
-                        f"[AutoAlertEngine] Target chain pre-warm skipped for {_tgt}: {_ce_tgt}"
-                    )
+                    _chain_candidates.append(_tgt)
+                warm_cycle_target_chains(
+                    _chain_candidates,
+                    chains_map=chains_map,
+                    watched_indices=tuple(_idx_w_set),
+                    max_equity_chains=10,
+                    max_workers=4,
+                    wall_budget_sec=5.5,
+                )
+            except Exception as _ce_tgt:
+                logger.debug(f"[AutoAlertEngine] Bounded tgt_chains warm skipped: {_ce_tgt}")
         _stage_timings["tgt_chains"] = round(time.perf_counter() - _t_stage, 2)
         _t_stage = time.perf_counter()
 
@@ -21373,14 +21381,20 @@ class AutoAlertEngine:
                             ohlcv_map.setdefault(f"{c_sym}:5m", df_cached)
                 if shadow_ohlcv:
                     from types import SimpleNamespace
-                    from engine.daily_levels import calculate_intraday_cvd, get_daily_levels
+                    from engine.daily_levels import calculate_intraday_cvd
                     from engine.feature_bus import compute_shared_features
+                    from engine.pipeline.universe_scheduler import warm_armed_radar_daily_levels
                     from market.fyers_tbt_manager import (
                         fyers_tbt_manager,
                         resolve_tradable_tbt_symbol,
                     )
 
-                    arm_daily_levels: dict[str, Any] = {}
+                    arm_daily_levels = warm_armed_radar_daily_levels(
+                        list(shadow_ohlcv.keys()),
+                        quotes_map=quotes_map,
+                        ohlcv_map=ohlcv_map,
+                        wall_budget_sec=2.5,
+                    )
                     arm_cvd: dict[str, Any] = {}
                     arm_depth: dict[str, dict[str, Any]] = {}
                     arm_internals: dict[str, Any] = {}
@@ -21398,14 +21412,6 @@ class AutoAlertEngine:
                                 logger.debug(
                                     f"[AutoAlertEngine] Armed feature fill skipped for {c_sym}: {_e_fva}"
                                 )
-                        try:
-                            dl_s = get_daily_levels(c_sym)
-                            if dl_s is not None:
-                                arm_daily_levels[c_sym] = dl_s
-                        except Exception as e_dl_a:
-                            logger.debug(
-                                f"[AutoAlertEngine] Armed levels lookup skipped for {c_sym}: {e_dl_a}"
-                            )
                         try:
                             if df_5 is not None and len(df_5) >= 5:
                                 _, cvd_slp, cvd_div = calculate_intraday_cvd(df_5)
@@ -21457,85 +21463,21 @@ class AutoAlertEngine:
                         features_map=features_map,
                         promote_tbt=True,
                     )
-                    now_arm = datetime.now(IST)
-                    for st in armed_states:
-                        if st.stage not in ("ARMED", "TRIGGERED"):
-                            continue
-                        if not st.stop_loss or not st.target_1 or st.spot <= 0:
-                            continue
-                        seg_arm = "FNO_INDEX" if st.asset_class == "INDEX" else "FNO_STOCK"
-                        exch_arm = "BFO" if st.symbol in ("SENSEX", "BANKEX") else "NFO"
-                        dir_slug = "bull" if st.direction == "BULLISH" else "bear"
-                        anc_slug = re.sub(r"[^a-z0-9]+", "-", st.anchor_name.lower()).strip("-")
-                        aid_arm = generate_alert_id(
-                            st.symbol,
-                            "LEVEL_ARMED_TRIGGER",
-                            session_date=now_arm.date(),
-                            variant=f"{anc_slug}-{dir_slug}",
-                        )
-                        arm_alert = AutoAlert(
-                            alert_id=aid_arm,
-                            alert_type="LEVEL_ARMED_TRIGGER",
-                            stage="IGNITED" if st.stage == "TRIGGERED" else "PRIMED",
-                            symbol=st.symbol,
-                            exchange=exch_arm,
-                            segment=seg_arm,
-                            direction=st.direction,
-                            headline=(
-                                f"{st.symbol} {'TRIGGERED' if st.stage == 'TRIGGERED' else 'ARMED Pre-Breakout'} "
-                                f"@ {st.anchor_name} ₹{st.anchor_price:,.1f}"
-                            ),
-                            summary=(
-                                f"Causal {st.direction} level setup near {st.anchor_name} "
-                                f"(dist={st.distance_atr:.2f} ATR). {', '.join(st.confirmation_reasons[:3])}"
-                            ),
-                            ltp=float(st.spot),
-                            underlying_spot=float(st.spot),
-                            trigger_level=float(st.anchor_price),
-                            stop_loss=float(st.stop_loss),
-                            initial_stop_loss=float(st.stop_loss),
-                            structural_spot_sl=float(st.stop_loss),
-                            target_level=float(st.target_1),
-                            no_chase_boundary=float(st.no_chase_boundary)
-                            if st.no_chase_boundary is not None
-                            else None,
-                            confidence=84 if st.stage == "TRIGGERED" else 76,
-                            created_at=now_arm.strftime("%Y-%m-%d %H:%M:%S IST"),
-                            triggered_at=now_arm.strftime("%Y-%m-%d %H:%M:%S IST")
-                            if st.stage == "TRIGGERED"
-                            else None,
-                            is_live=True,
-                            environment="LIVE",
-                            metrics={
-                                "anchor_name": st.anchor_name,
-                                "anchor_price": st.anchor_price,
-                                "distance_atr": st.distance_atr,
-                                "extension_atr": st.extension_atr,
-                                "lead_time_sec": st.lead_time_sec,
-                                "tbt_scout_promoted": st.tbt_scout_promoted,
-                                "signals": list(st.confirmation_reasons),
-                            },
-                        )
-                        try:
-                            from engine.signal_enrichment import enrich_alert_with_feature_bus
+                    from engine.pipeline.universe_scheduler import record_armed_radar_alerts
 
-                            enrich_alert_with_feature_bus(
-                                arm_alert,
-                                df_5m=shadow_ohlcv.get(st.symbol),
-                                quotes_map=quotes_map,
-                            )
-                        except Exception as e_fb_arm:
-                            logger.debug(
-                                f"[AutoAlertEngine] Armed radar FeatureBus enrichment note: {e_fb_arm}"
-                            )
-                        try:
-                            self._enrich_fno_contract_if_applicable(arm_alert)
-                        except Exception as e_fno_arm:
-                            logger.debug(
-                                f"[AutoAlertEngine] Armed radar F&O enrichment note: {e_fno_arm}"
-                            )
-                        if self.record_alert(arm_alert):
-                            pre_armed_results.append(arm_alert)
+                    pre_armed_results.extend(
+                        record_armed_radar_alerts(
+                            armed_states,
+                            shadow_ohlcv=shadow_ohlcv,
+                            quotes_map=quotes_map,
+                            generate_alert_id_fn=generate_alert_id,
+                            alert_cls=AutoAlert,
+                            enrich_fno_fn=self._enrich_fno_contract_if_applicable,
+                            record_alert_fn=self.record_alert,
+                            pool_tls=getattr(self, "_pool_tls", None),
+                            budget_sec=10.0,
+                        )
+                    )
             except Exception as e_arm:
                 logger.debug(f"[AutoAlertEngine] Pre-trigger armed radar pass note: {e_arm}")
 
