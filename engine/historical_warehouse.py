@@ -32,12 +32,14 @@ from datetime import datetime, timedelta
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Optional
 
 import pandas as pd
 
+from config.constants import IST
 from config.paths import app_data_path
 from engine.file_lock import file_lock
 
@@ -702,14 +704,35 @@ class HistoricalWarehouse:
                         if isinstance(exps, list)
                         else (exps.get("data", []) if isinstance(exps, dict) else [])
                     )
-                    for exp_item in exp_list[:2]:
-                        exp_str = str(
+                    parsed_exps: list[str] = []
+                    today_iso = datetime.now(IST).strftime("%Y-%m-%d")
+                    for exp_item in exp_list:
+                        exp_s = str(
                             exp_item.get("date") or exp_item.get("expiry") or exp_item
                             if isinstance(exp_item, dict)
                             else exp_item
+                        ).strip()[:10]
+                        if len(exp_s) == 10 and exp_s <= today_iso and exp_s not in parsed_exps:
+                            parsed_exps.append(exp_s)
+                    # Sort most-recent expiries first so pre-market archive never stalls on stale chains
+                    recent_exps = sorted(parsed_exps, reverse=True)[:2]
+
+                    und_spot_anchor = 0.0
+                    try:
+                        df_spot = self.load_bars(und, interval="5minute")
+                        if df_spot is not None and not getattr(df_spot, "empty", True):
+                            und_spot_anchor = float(df_spot["close"].iloc[-1])
+                    except Exception as exc_anchor:
+                        logger.debug(
+                            "[HistoricalWarehouse] Spot anchor load skipped (%s): %s",
+                            und,
+                            exc_anchor,
                         )
-                        if not exp_str:
-                            continue
+                        und_spot_anchor = 0.0
+
+                    for exp_str in recent_exps:
+                        if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
+                            break
                         exp_checked += 1
                         if callable(getattr(broker, "get_expired_fno_contracts", None)):
                             contracts_res = broker.get_expired_fno_contracts(und, exp_str)
@@ -720,7 +743,7 @@ class HistoricalWarehouse:
                                 if raw_c is None and isinstance(contracts_res.get("data"), dict):
                                     raw_c = contracts_res["data"].get("contracts")
                                 if isinstance(raw_c, dict):
-                                    contracts = list(raw_c.get("options") or []) + list(
+                                    contracts = list(raw_c.get("options") or []) or list(
                                         raw_c.get("futures") or []
                                     )
                                 elif isinstance(raw_c, list):
@@ -736,23 +759,55 @@ class HistoricalWarehouse:
                             try:
                                 _exp_dt = datetime.strptime(exp_str[:10], "%Y-%m-%d")
                                 _exp_to = min(datetime.now(), _exp_dt + timedelta(hours=16))
-                                _exp_from = _exp_dt - timedelta(days=14)
+                                _exp_from = _exp_dt - timedelta(days=5)
                             except ValueError:
                                 _exp_from, _exp_to = None, None
-                            for c in contracts[:2]:
+
+                            # Select near-ATM CE & PE pair around spot anchor (or median chain strike)
+                            # instead of unsorted deep tail strikes (e.g. 66500CE) that time out.
+                            opt_cands: list[tuple[float, str, str]] = []
+                            fallback_syms: list[str] = []
+                            for c in contracts:
                                 c_sym = str(
                                     c.get("symbol") or c.get("fySymbol") or c
                                     if isinstance(c, dict)
                                     else c
-                                )
+                                ).strip()
                                 if not c_sym:
                                     continue
+                                m_opt = re.search(r"(\d+(?:\.\d+)?)(CE|PE)$", c_sym.upper())
+                                if m_opt:
+                                    opt_cands.append((float(m_opt.group(1)), m_opt.group(2), c_sym))
+                                else:
+                                    fallback_syms.append(c_sym)
+
+                            selected_syms: list[str] = []
+                            if opt_cands:
+                                strikes_sorted = sorted({k for k, _, _ in opt_cands})
+                                anchor_k = (
+                                    und_spot_anchor
+                                    if und_spot_anchor > 0
+                                    else strikes_sorted[len(strikes_sorted) // 2]
+                                )
+                                for side_t in ("CE", "PE"):
+                                    side_pool = [
+                                        (abs(k - anchor_k), sym)
+                                        for k, tp, sym in opt_cands
+                                        if tp == side_t
+                                    ]
+                                    if side_pool:
+                                        side_pool.sort(key=lambda item: item[0])
+                                        selected_syms.append(side_pool[0][1])
+                            if not selected_syms:
+                                selected_syms = fallback_syms[:2]
+
+                            for c_sym in selected_syms:
                                 h_res = broker.get_expired_fno_history(
                                     c_sym,
                                     exchange="BFO"
                                     if und.upper() in ("SENSEX", "BANKEX")
                                     else "NFO",
-                                    interval="1minute",
+                                    interval="5minute",
                                     from_date=_exp_from,
                                     to_date=_exp_to,
                                 )
@@ -767,7 +822,7 @@ class HistoricalWarehouse:
                                     df_exp = pd.DataFrame(h_rows)
                                     exp_bars += self.save_bars(
                                         c_sym,
-                                        interval="1minute",
+                                        interval="5minute",
                                         df=df_exp,
                                         provider="fyers_expired",
                                     )
@@ -781,7 +836,7 @@ class HistoricalWarehouse:
                                             if und.upper() in ("SENSEX", "BANKEX")
                                             else "NFO",
                                             instrument="FUT" if "FUT" in c_sym.upper() else "OPT",
-                                            interval="1m",
+                                            interval="5m",
                                             provider="fyers_expired",
                                             dataset="fno_history",
                                         )
