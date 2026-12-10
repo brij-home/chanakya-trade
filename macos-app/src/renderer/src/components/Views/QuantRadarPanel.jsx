@@ -294,8 +294,17 @@ export default function QuantRadarPanel({ onOpenLiveRadar = null }) {
           <span className="text-xs font-mono font-bold uppercase tracking-wider text-text">
             Causal Armed Radar ({radarItems.length})
           </span>
-          <div className="flex gap-1">
-            {['ALL', 'WATCH', 'ARMED', 'TRIGGERED', 'VETOED'].map((st) => (
+          <div className="flex gap-1 flex-wrap">
+            {[
+              'ALL',
+              'WATCH',
+              'ARMED',
+              'PULLBACK_STALKING',
+              'RETEST_CONFIRMED',
+              'TRIGGERED',
+              'VETOED',
+              'SESSION_CLOSED',
+            ].map((st) => (
               <button
                 key={st}
                 type="button"
@@ -325,45 +334,70 @@ export default function QuantRadarPanel({ onOpenLiveRadar = null }) {
                   <th className="py-1 px-2">Dir</th>
                   <th className="py-1 px-2">Anchor</th>
                   <th className="py-1 px-2">Dist ATR</th>
+                  <th className="py-1 px-2">SL / T1 / Cap</th>
+                  <th className="py-1 px-2">Updated</th>
                   <th className="py-1 px-2">TBT Scout</th>
                 </tr>
               </thead>
               <tbody>
-                {radarItems.slice(0, 20).map((it) => (
-                  <tr key={`${it.symbol}-${it.anchor_name}`} className="border-b border-border/40">
-                    <td className="py-1 px-2 font-bold text-text">{it.symbol}</td>
-                    <td className="py-1 px-2">
-                      <StatusChip
-                        label={it.stage}
-                        tone={
-                          it.stage === 'TRIGGERED'
-                            ? 'profit'
-                            : it.stage === 'ARMED'
-                            ? 'gold'
-                            : it.stage === 'VETOED'
-                            ? 'loss'
-                            : 'muted'
-                        }
-                      />
-                    </td>
-                    <td
-                      className="py-1 px-2"
-                      style={{
-                        color:
-                          it.direction === 'BULLISH'
-                            ? 'var(--color-profit)'
-                            : 'var(--color-loss)',
-                      }}
-                    >
-                      {it.direction}
-                    </td>
-                    <td className="py-1 px-2 text-muted">
-                      {it.anchor_name} ({it.anchor_price})
-                    </td>
-                    <td className="py-1 px-2">{it.distance_atr}</td>
-                    <td className="py-1 px-2">{it.tbt_scout_promoted ? 'ACTIVE' : 'NO'}</td>
-                  </tr>
-                ))}
+                {radarItems.slice(0, 50).map((it) => {
+                  const tbtStatus =
+                    it.tbt_scout_status ||
+                    (it.tbt_scout_active ? 'LIVE_L3' : it.tbt_scout_promoted ? 'ACTIVE' : 'NONE')
+                  const tbtTone =
+                    tbtStatus === 'LIVE_L3' || tbtStatus === 'ACTIVE'
+                      ? 'profit'
+                      : tbtStatus === 'QUEUED'
+                      ? 'gold'
+                      : 'muted'
+                  return (
+                    <tr key={`${it.symbol}-${it.anchor_name}`} className="border-b border-border/40">
+                      <td className="py-1 px-2 font-bold text-text">{it.symbol}</td>
+                      <td className="py-1 px-2">
+                        <StatusChip
+                          label={it.stage}
+                          tone={
+                            it.stage === 'TRIGGERED' || it.stage === 'RETEST_CONFIRMED'
+                              ? 'profit'
+                              : it.stage === 'ARMED' || it.stage === 'PULLBACK_STALKING'
+                              ? 'gold'
+                              : it.stage === 'VETOED'
+                              ? 'loss'
+                              : 'muted'
+                          }
+                        />
+                      </td>
+                      <td
+                        className="py-1 px-2"
+                        style={{
+                          color:
+                            it.direction === 'BULLISH'
+                              ? 'var(--color-profit)'
+                              : 'var(--color-loss)',
+                        }}
+                      >
+                        {it.direction}
+                      </td>
+                      <td className="py-1 px-2 text-muted">
+                        {it.anchor_name} ({it.anchor_price})
+                      </td>
+                      <td className="py-1 px-2">{it.distance_atr}</td>
+                      <td className="py-1 px-2 text-[11px] text-muted">
+                        {it.stop_loss != null && it.target_1 != null
+                          ? `${it.stop_loss} / ${it.target_1}${
+                              it.no_chase_boundary != null ? ` (≤${it.no_chase_boundary})` : ''
+                            }`
+                          : '—'}
+                      </td>
+                      <td className="py-1 px-2 text-[10px] text-muted">
+                        {it.updated_at ? String(it.updated_at).replace(/^\d{4}-\d{2}-\d{2}\s*/, '') : '—'}
+                      </td>
+                      <td className="py-1 px-2">
+                        <StatusChip label={tbtStatus} tone={tbtTone} />
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>

@@ -150,6 +150,7 @@ export default function LiveRadarView({ onOpenOrderTicket }) {
 
   const isEvening =
     tbtStatus.session_state === 'STANDBY_EOD' ||
+    tbtStatus.session_state === 'STANDBY_PREMARKET' ||
     ['COMMODITY_CDS', 'OFF_MARKET'].includes(tbtStatus.current_session)
 
   const discoveryPolicy =

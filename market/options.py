@@ -692,17 +692,25 @@ def enrich_options_chain_deltas(
             logger.debug(f"[market.options] Dynamic Greeks enrichment exception: {e_greeks}")
 
     # 4. Canonical Lot Size Verification (SSOT):
-    # Ensure all option contracts carry the authoritative SEBI contract lot size
+    # Ensure all option contracts carry the authoritative SEBI contract lot size (single batch lookup)
     try:
-        from market.symbol_master import get_lot_size as _master_lot
+        from market.symbol_master import get_lot_sizes_batch as _batch_lots
         from market.instruments import get_fno_lot_size as _inst_lot
 
+        lot_by_sym = _batch_lots(
+            [getattr(c, "symbol", "") for c in chain if getattr(c, "symbol", "")]
+        )
+        und_lot_cache: dict[tuple[str, str], int] = {}
         for c in chain:
             sym = getattr(c, "symbol", "")
             und = getattr(c, "underlying", "") or clean_und
-            canon_lot = _master_lot(sym)
+            exp = str(getattr(c, "expiry", "") or "")
+            canon_lot = int(lot_by_sym.get(sym, 0) or 0)
             if canon_lot <= 1:
-                canon_lot = _inst_lot(und)
+                uk = (und, exp)
+                if uk not in und_lot_cache:
+                    und_lot_cache[uk] = int(_inst_lot(und, expiry_date=exp or None) or 0)
+                canon_lot = und_lot_cache[uk]
             if canon_lot > 0:
                 c.lot_size = canon_lot
     except Exception as e_lot:
@@ -884,11 +892,13 @@ def get_options_chain(
                             with _IN_FLIGHT_CHAIN_LOCK:
                                 _BG_CHAIN_REFRESH_KEYS.discard(cache_key)
 
-                    threading.Thread(
-                        target=_bg_refresh_chain,
-                        daemon=True,
-                        name=f"SWR-OC-{clean_sym[:12]}",
-                    ).start()
+                    pool = globals().get("_SWR_OC_POOL")
+                    if pool is None:
+                        from concurrent.futures import ThreadPoolExecutor as _TPE
+
+                        pool = _TPE(max_workers=2, thread_name_prefix="SWR-OC")
+                        globals()["_SWR_OC_POOL"] = pool
+                    pool.submit(_bg_refresh_chain)
                 return hit_chain
             _overlay_live_quotes_on_chain(hit_chain)
             return hit_chain
@@ -977,7 +987,11 @@ def get_options_chain(
     chain_result: list[OptionsContract] = []
     _budget_shed = False
     _inner_dl_active = False
-    _op_deadline = _rate_dl_now if _rate_dl_now is not None else (time.monotonic() + 8.5)
+    _op_deadline = (
+        min(_rate_dl_now, time.monotonic() + 10.0)
+        if _rate_dl_now is not None
+        else (time.monotonic() + 8.5)
+    )
     try:
 
         def _serve_swr_if_available() -> Optional[list[OptionsContract]]:
@@ -1271,11 +1285,12 @@ def get_options_chain(
             chain_result = swr_chain
             return swr_chain
 
-        # Inside a bounded scanner pool thread with depleted budget, shed slow NSE web scraping
-        if (
-            _rate_dl_now is not None
-            and not _is_test_runner()
-            and (_rate_dl_now - time.monotonic()) < 4.0
+        # Inside a bounded scanner pool thread or when primary Fyers Prime is healthy,
+        # shed slow NSE public web scraping (up to 60-180s under Cloudflare/throttle)
+        # to prevent scan-pool convoy stalls and options_chain SLO breaches.
+        if not _is_test_runner() and (
+            (_op_deadline - time.monotonic()) < 5.0
+            or (_prime_healthy_chain and not primary_chain_failed)
         ):
             _budget_shed = True
             return []

@@ -454,9 +454,13 @@ class WebSocketManager:
 
             # Coalesce multiple stacked depth updates for the same symbol while keeping latest snapshot
             latest_by_sym: dict[str, tuple[Any, Any, Any]] = {}
-            for _ts_enq, payload in batch:
-                clean_sym, b_raw, a_raw, tick = payload
-                latest_by_sym[clean_sym] = (b_raw, a_raw, tick)
+            for item in batch:
+                try:
+                    _ts_enq, payload = item
+                    clean_sym, b_raw, a_raw, tick = payload
+                    latest_by_sym[clean_sym] = (b_raw, a_raw, tick)
+                except Exception as exc_unpack:
+                    logger.debug("[market.websocket] Malformed depth item skipped: %s", exc_unpack)
 
             for clean_sym, (b_raw, a_raw, tick) in latest_by_sym.items():
                 self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
@@ -464,28 +468,89 @@ class WebSocketManager:
             if self._depth_queue.empty():
                 self._depth_head_ts = None
             else:
-                self._depth_head_ts = batch[-1][0]
+                try:
+                    with self._depth_queue.mutex:
+                        q_head = self._depth_queue.queue[0] if self._depth_queue.queue else None
+                    if (
+                        isinstance(q_head, tuple)
+                        and len(q_head) == 2
+                        and isinstance(q_head[0], float)
+                    ):
+                        self._depth_head_ts = q_head[0]
+                    else:
+                        self._depth_head_ts = batch[-1][0]
+                except Exception as exc_head:
+                    logger.debug("[market.websocket] Queue head inspect skipped: %s", exc_head)
+                    self._depth_head_ts = batch[-1][0]
             self.emit_queue_telemetry(force=False)
 
-    def _check_connection_health(self) -> bool:
-        """Evaluates connection health. Returns False and initiates reconnect if connection is a zombie."""
-        if not self._connected or not self._access_token:
+    def _is_any_market_or_preopen_active(self) -> bool:
+        """Returns True if any Indian exchange is open or in pre-open warm window (08:55+ IST)."""
+        try:
+            from market.calendar import is_market_open, is_trading_day, IST
+            from datetime import datetime, time as dt_time
+
+            if is_market_open("NSE") or is_market_open("MCX") or is_market_open("BSE"):
+                return True
+            now_ist = datetime.now(IST)
+            if is_trading_day(now_ist.date()) and dt_time(8, 55) <= now_ist.time() < dt_time(9, 15):
+                return True
+            return False
+        except Exception:
             return True
 
-        with self._lock:
-            sub_count = len(self._subscribed)
-        if sub_count == 0:
-            return True
-
-        # Check if any subscribed exchange market is open
+    def _has_active_streaming_for_subscriptions(self, subscribed_snapshot: set[str]) -> bool:
+        """Return True iff at least one subscribed Fyers exchange is currently in live trading hours."""
+        if not subscribed_snapshot:
+            return False
         try:
             from market.calendar import is_market_open
 
-            mkt_open = is_market_open("NSE") or is_market_open("MCX") or is_market_open("BSE")
-        except Exception:
-            mkt_open = True
+            exchanges_seen: set[str] = set()
+            for sym in subscribed_snapshot:
+                upper = str(sym or "").upper()
+                if upper.startswith(("CRYPTO:", "BINANCE:", "DERIBIT:")):
+                    continue
+                if upper.startswith("MCX:"):
+                    exchanges_seen.add("MCX")
+                elif upper.startswith(("CDS:", "BCD:")):
+                    exchanges_seen.add("CDS")
+                elif upper.startswith(("BSE:", "BFO:")):
+                    exchanges_seen.add("BSE")
+                else:
+                    exchanges_seen.add("NSE")
 
-        if not mkt_open:
+            if not exchanges_seen:
+                return False
+            return any(is_market_open(exch) for exch in exchanges_seen)
+        except Exception:
+            return True
+
+    def _check_connection_health(self) -> bool:
+        """Evaluates connection health. Returns False and initiates reconnect if disconnected or zombie."""
+        if not (self._running or self._connected) or not self._access_token:
+            return True
+
+        mkt_open = self._is_any_market_or_preopen_active()
+
+        if not self._connected:
+            if mkt_open and not self._is_reconnecting:
+                logger.info(
+                    "[WebSocket] Disconnected during active/pre-open market session. Triggering watchdog reconnect."
+                )
+                self._schedule_proactive_reconnect(delay_sec=1.0)
+                return False
+            return True
+
+        with self._lock:
+            sub_snapshot = set(self._subscribed)
+        sub_count = len(sub_snapshot)
+        if sub_count == 0:
+            return True
+
+        # Do not run packet-silence zombie checks during pre-open (08:55-09:15 IST) or when none
+        # of the subscribed exchanges (e.g. NSE/BSE during evening MCX hours) are streaming ticks.
+        if not self._has_active_streaming_for_subscriptions(sub_snapshot):
             return True
 
         now = time.time()
@@ -850,29 +915,42 @@ class WebSocketManager:
         #     submitting an invalid one (the latter is caught by the broker, the former is silent data loss).
         verified_ws_symbols = []
         dropped_invalids = []
+        _probe_cache: dict[str, bool] = {}
+        try:
+            from market.symbol_master import (
+                _EXCHANGE_MASTERS,
+                get_symbol_info,
+                is_master_snapshot_available,
+            )
+        except Exception:
+            _EXCHANGE_MASTERS = {}
+            get_symbol_info = None  # type: ignore[assignment]
+            is_master_snapshot_available = None  # type: ignore[assignment]
+
         for s in ws_symbols:
             # Bypass check for test mock symbols in unit tests
             if s.startswith(("NSE:EXTRA_", "NSE:PERSIST_")):
                 verified_ws_symbols.append(s)
                 continue
             try:
-                from market.symbol_master import get_symbol_info, load_master
+                if not callable(get_symbol_info) or not callable(is_master_snapshot_available):
+                    verified_ws_symbols.append(s)
+                    continue
 
-                # Probe whether the relevant master file is actually available (not stale/offline).
-                # If load_master itself raises, we are in DEGRADED mode — pass through.
                 exch_prefix = s.split(":", 1)[0].upper() if ":" in s else "NSE"
-                from market.symbol_master import _EXCHANGE_MASTERS
-
                 _probe_master = _EXCHANGE_MASTERS.get(exch_prefix, ("NSE_CM",))[0]
-                try:
-                    load_master(_probe_master)  # raises RuntimeError when truly unavailable
-                    master_available = True
-                except Exception as _e_probe:
-                    master_available = False
-                    logger.warning(
-                        f"[WebSocket] Symbol master DEGRADED for '{s}' (master='{_probe_master}'): {_e_probe}."
-                        " Passing through to broker — Fyers SDK will reject genuine invalids via -300."
-                    )
+                if _probe_master not in _probe_cache:
+                    try:
+                        _probe_cache[_probe_master] = bool(
+                            is_master_snapshot_available(_probe_master)
+                        )
+                    except Exception as _e_probe:
+                        _probe_cache[_probe_master] = False
+                        logger.warning(
+                            f"[WebSocket] Symbol master DEGRADED for '{s}' (master='{_probe_master}'): {_e_probe}."
+                            " Passing through to broker — Fyers SDK will reject genuine invalids via -300."
+                        )
+                master_available = _probe_cache[_probe_master]
 
                 if master_available:
                     info = get_symbol_info(s)
@@ -1368,12 +1446,7 @@ class WebSocketManager:
 
             # Adaptive delay: back off to 60.0s during off-market hours to avoid thread/socket storms
             if delay_sec is None:
-                try:
-                    from market.calendar import is_market_open
-
-                    market_open = is_market_open("NSE")
-                except Exception:
-                    market_open = True
+                market_open = self._is_any_market_or_preopen_active()
                 effective_delay = 3.0 if market_open else 60.0
             else:
                 effective_delay = delay_sec
@@ -1387,18 +1460,11 @@ class WebSocketManager:
                     time.sleep(effective_delay)
                     if getattr(self, "_running", False) and not getattr(self, "_connected", False):
                         # Re-check market status before attempting connection
-                        try:
-                            from market.calendar import is_market_open
-
-                            if not is_market_open("NSE"):
-                                logger.info(
-                                    "[WebSocket] Off-market session detected ('NSE' closed). Pausing proactive reconnect."
-                                )
-                                return
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[WebSocket] Reconnect market status non-fatal: {e_suppressed}"
+                        if not self._is_any_market_or_preopen_active():
+                            logger.info(
+                                "[WebSocket] Off-market session detected. Pausing proactive reconnect."
                             )
+                            return
 
                         logger.info("[WebSocket] Executing proactive reconnect...")
                         self._connect()
@@ -1834,10 +1900,23 @@ class WebSocketManager:
                             try:
                                 _ = self._depth_queue.get_nowait()
                                 enq_m = time.monotonic()
-                                self._depth_head_ts = enq_m
                                 self._depth_queue.put_nowait(
                                     (enq_m, (clean_sym, b_raw, a_raw, tick))
                                 )
+                                with self._depth_queue.mutex:
+                                    q_head = (
+                                        self._depth_queue.queue[0]
+                                        if self._depth_queue.queue
+                                        else None
+                                    )
+                                if (
+                                    isinstance(q_head, tuple)
+                                    and len(q_head) == 2
+                                    and isinstance(q_head[0], float)
+                                ):
+                                    self._depth_head_ts = q_head[0]
+                                else:
+                                    self._depth_head_ts = enq_m
                             except Exception as exc:
                                 logger.debug(
                                     "[market.websocket] Depth queue drop/re-enqueue skipped: %s",

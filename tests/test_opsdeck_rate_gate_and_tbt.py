@@ -530,3 +530,42 @@ def test_tbt_staleness_calculation_uses_local_received_at():
     # Must use received_at (approx 1.0s), NOT timestamp (60s)
     assert slot["last_packet_age_seconds"] <= 2.5
     assert slot["is_stale"] is False
+
+
+def test_tbt_premarket_standby_and_commodity_cds_no_connect(monkeypatch):
+    """
+    RCA Verification:
+    1. Trading-day morning pre-market (<09:15 IST) must report STANDBY_PREMARKET, not STANDBY_EOD.
+    2. _connect() must stay in standby during COMMODITY_CDS (Fyers TBT streams NSE/NFO only).
+    """
+    from datetime import datetime
+    from unittest.mock import patch
+    from config.constants import IST
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    mgr._current_session = "OFF_MARKET"
+
+    class _FakeMorningDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 10, 8, 55, 0, tzinfo=IST)
+
+    with (
+        patch("datetime.datetime", _FakeMorningDt),
+        patch("market.calendar.is_trading_holiday", return_value=False),
+    ):
+        status = mgr.get_active_slots_status()
+    assert status["session_state"] == "STANDBY_PREMARKET"
+    assert "09:15 IST" in status["session_note"]
+
+    with (
+        patch.object(mgr, "_get_auth_token", return_value="MOCK:AUTH_TOKEN"),
+        patch("market.fyers_tbt_manager.get_market_session", return_value="COMMODITY_CDS"),
+        patch("market.fyers_tbt_manager._is_fyers_sdk_available", return_value=True),
+    ):
+        mgr._workers = []
+        mgr._connect()
+        assert len(mgr._workers) == 3
+        assert all(not w.connected for w in mgr._workers)

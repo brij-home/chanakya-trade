@@ -44,6 +44,15 @@ _TIMEFRAME_SECONDS = {
 }
 
 _TIMEFRAME_ALIASES = {
+    "1minute": "1m",
+    "1minutes": "1m",
+    "3minute": "3m",
+    "3minutes": "3m",
+    "5minute": "5m",
+    "5minutes": "5m",
+    "15minute": "15m",
+    "15minutes": "15m",
+    "30minute": "30m",
     "60m": "1h",
     "60minute": "1h",
     "60minutes": "1h",
@@ -118,6 +127,13 @@ class LiveCandleWeaver:
         self._last_tick_price: dict[str, float] = {}
         self._last_tick_sign: dict[str, float] = {}
         self._running_cvd: dict[str, float] = {}
+
+    def get_completed_bar_count(self, symbol: str, timeframe: str) -> int:
+        """Return count of completed bars for (symbol, timeframe) safely under LiveCandleWeaver lock."""
+        sym = canonical_alert_symbol(symbol)
+        norm_tf = _normalize_timeframe(timeframe)
+        with self._lock:
+            return len(self._completed_bars.get((sym, norm_tf), ()))
 
     def on_tick(
         self,
@@ -431,45 +447,102 @@ class LiveCandleWeaver:
         tf = _normalize_timeframe(timeframe)
         key = (sym, tf)
 
+        # Build candle dicts completely outside self._lock so streaming WsTickDispatcher is never blocked
+        cols = set(df.columns)
+        idx_vals = list(df.index)
+        opens = (
+            df["open"].fillna(0.0).astype(float).tolist()
+            if "open" in cols
+            else [0.0] * len(idx_vals)
+        )
+        highs = (
+            df["high"].fillna(0.0).astype(float).tolist()
+            if "high" in cols
+            else [0.0] * len(idx_vals)
+        )
+        lows = (
+            df["low"].fillna(0.0).astype(float).tolist() if "low" in cols else [0.0] * len(idx_vals)
+        )
+        closes = (
+            df["close"].fillna(0.0).astype(float).tolist()
+            if "close" in cols
+            else [0.0] * len(idx_vals)
+        )
+        vols = (
+            df["volume"].fillna(0.0).astype(float).tolist()
+            if "volume" in cols
+            else [0.0] * len(idx_vals)
+        )
+        trades_l = (
+            df["trades"].fillna(0).astype(int).tolist() if "trades" in cols else [0] * len(idx_vals)
+        )
+        bvs = (
+            df["buy_volume"].fillna(0.0).astype(float).tolist()
+            if "buy_volume" in cols
+            else [0.0] * len(idx_vals)
+        )
+        svs = (
+            df["sell_volume"].fillna(0.0).astype(float).tolist()
+            if "sell_volume" in cols
+            else [0.0] * len(idx_vals)
+        )
+        deltas = (
+            df["delta"].fillna(0.0).astype(float).tolist()
+            if "delta" in cols
+            else [0.0] * len(idx_vals)
+        )
+        cvds = (
+            df["cvd"].fillna(0.0).astype(float).tolist() if "cvd" in cols else [0.0] * len(idx_vals)
+        )
+        provs = (
+            df["delta_provenance"].tolist()
+            if "delta_provenance" in cols
+            else [None] * len(idx_vals)
+        )
+
+        prepared: list[dict[str, Any]] = []
+        for idx, o, h, l, c, v, tr, bv, sv, d, cvd, prov in zip(
+            idx_vals, opens, highs, lows, closes, vols, trades_l, bvs, svs, deltas, cvds, provs
+        ):
+            ts = idx if isinstance(idx, (datetime, pd.Timestamp)) else pd.to_datetime(idx)
+            if hasattr(ts, "tzinfo") and ts.tzinfo is not None:
+                ts = ts.tz_convert(IST).tz_localize(None)
+            has_pre_delta = d != 0.0 or bv != 0.0 or sv != 0.0
+            prepared.append(
+                {
+                    "timestamp": ts,
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": v,
+                    "trades": tr,
+                    "buy_volume": bv,
+                    "sell_volume": sv,
+                    "delta": d,
+                    "cvd_open": cvd,
+                    "cvd_high": cvd,
+                    "cvd_low": cvd,
+                    "cvd_close": cvd,
+                    "delta_provenance": str(
+                        prov or ("REAL_TICK_CVD" if has_pre_delta else "OHLCV_ONLY")
+                    ),
+                }
+            )
+
         with self._lock:
             if key not in self._completed_bars:
                 cap = TIMEFRAME_CAPACITIES.get(tf, self.max_bars)
                 self._completed_bars[key] = deque(maxlen=cap)
 
+            dq = self._completed_bars[key]
             count = 0
-            for idx, row in df.iterrows():
-                ts = idx if isinstance(idx, (datetime, pd.Timestamp)) else pd.to_datetime(idx)
-                if hasattr(ts, "tzinfo") and ts.tzinfo is not None:
-                    ts = ts.tz_convert(IST).tz_localize(None)
-
-                raw_bv = float(row.get("buy_volume", 0.0) or 0.0)
-                raw_sv = float(row.get("sell_volume", 0.0) or 0.0)
-                raw_d = float(row.get("delta", 0.0) or 0.0)
-                raw_cvd = float(row.get("cvd", 0.0) or 0.0)
-                has_pre_delta = raw_d != 0.0 or raw_bv != 0.0 or raw_sv != 0.0
-                c_dict = {
-                    "timestamp": ts,
-                    "open": float(row.get("open", 0.0) or 0.0),
-                    "high": float(row.get("high", 0.0) or 0.0),
-                    "low": float(row.get("low", 0.0) or 0.0),
-                    "close": float(row.get("close", 0.0) or 0.0),
-                    "volume": float(row.get("volume", 0.0) or 0.0),
-                    "trades": int(row.get("trades", 0) or 0),
-                    "buy_volume": raw_bv,
-                    "sell_volume": raw_sv,
-                    "delta": raw_d,
-                    "cvd_open": raw_cvd,
-                    "cvd_high": raw_cvd,
-                    "cvd_low": raw_cvd,
-                    "cvd_close": raw_cvd,
-                    "delta_provenance": str(
-                        row.get("delta_provenance")
-                        or ("REAL_TICK_CVD" if has_pre_delta else "OHLCV_ONLY")
-                    ),
-                }
-                # Append if strictly newer than last completed bar
-                if not self._completed_bars[key] or self._completed_bars[key][-1]["timestamp"] < ts:
-                    self._completed_bars[key].append(c_dict)
+            last_ts = dq[-1]["timestamp"] if dq else None
+            for c_dict in prepared:
+                ts = c_dict["timestamp"]
+                if last_ts is None or last_ts < ts:
+                    dq.append(c_dict)
+                    last_ts = ts
                     count += 1
             return count
 
@@ -516,9 +589,9 @@ class MarketMatrix:
         else:
             raw_cap = os.environ.get("CHANAKYA_MATRIX_MAX_SYMBOLS", "").strip()
             try:
-                self.max_non_protected_symbols = max(50, int(raw_cap)) if raw_cap else 600
+                self.max_non_protected_symbols = max(50, int(raw_cap)) if raw_cap else 850
             except ValueError:
-                self.max_non_protected_symbols = 600
+                self.max_non_protected_symbols = 850
         self._lock = threading.RLock()
         self._buffers: dict[str, RollingTickBuffer] = {}
         self._latest_ticks: dict[str, dict[str, Any]] = {}
@@ -548,6 +621,9 @@ class MarketMatrix:
         existing["low"] = 0.0
         existing["atp"] = 0.0
         existing["volume"] = 0
+        prev_oi = int(existing.get("oi", 0) or 0)
+        if prev_oi > 0:
+            existing["open_oi"] = prev_oi
 
     def _reset_daily_session_locked(self) -> None:
         """Internal lock-held reset of daily session state."""
@@ -710,6 +786,9 @@ class MarketMatrix:
             existing = self._latest_ticks.get(clean, {})
             cand_lows = [x for x in (day_low, ltp, float(existing.get("low", 0.0) or 0.0)) if x > 0]
             eff_low = min(cand_lows) if cand_lows else ltp
+            prev_open_oi = int(existing.get("open_oi", 0) or 0)
+            if prev_open_oi <= 0 and oi > 0:
+                prev_open_oi = oi
             self._latest_ticks[clean] = {
                 "ltp": ltp,
                 "volume": volume,
@@ -724,6 +803,7 @@ class MarketMatrix:
                 "bid_qty": bid_qty or existing.get("bid_qty", 0),
                 "ask_qty": ask_qty or existing.get("ask_qty", 0),
                 "oi": oi or existing.get("oi", 0),
+                "open_oi": prev_open_oi,
                 "symbol": clean,
                 "raw_symbol": raw_symbol,
                 "provider": provider,
@@ -806,11 +886,43 @@ class MarketMatrix:
 
         atp_val = float(latest.get("atp", 0.0) or 0.0)
         ltp_val = float(latest.get("ltp", 0.0) or 0.0)
+        day_open = float(latest.get("open", 0.0) or 0.0)
+        day_high = float(latest.get("high", 0.0) or 0.0)
+        day_low = float(latest.get("low", 0.0) or 0.0)
+        prev_close = float(latest.get("prev_close", 0.0) or 0.0)
         bid_val = float(latest.get("bid", 0.0) or 0.0)
         ask_val = float(latest.get("ask", 0.0) or 0.0)
         bid_q = int(latest.get("bid_qty", 0) or 0)
         ask_q = int(latest.get("ask_qty", 0) or 0)
         oi_val = int(latest.get("oi", 0) or 0)
+        open_oi_val = int(latest.get("open_oi", 0) or 0)
+        day_chg_pct: Optional[float] = (
+            round(((ltp_val - prev_close) / prev_close) * 100.0, 3)
+            if (ltp_val > 0 and prev_close > 0)
+            else None
+        )
+        oi_chg_pct: Optional[float] = (
+            round(((oi_val - open_oi_val) / open_oi_val) * 100.0, 2)
+            if (oi_val > 0 and open_oi_val > 0)
+            else None
+        )
+
+        # Compute bar-over-bar 5m volume velocity when >= 6 completed bars exist in RAM (no synthetic fallback)
+        bar_vol_ratio: Optional[float] = None
+        try:
+            bars_5m = self.candle_weaver.get_candles(
+                clean, timeframe="5m", limit=22, include_active=False
+            )
+            if len(bars_5m) >= 6:
+                last_bvol = float(bars_5m[-1].get("volume", 0) or 0.0)
+                prior_vols = [float(b.get("volume", 0) or 0.0) for b in bars_5m[:-1]]
+                pos_prior = [v for v in prior_vols if v > 0.0]
+                if last_bvol > 0.0 and len(pos_prior) >= 3:
+                    avg_prior = sum(pos_prior) / len(pos_prior)
+                    if avg_prior > 0.0:
+                        bar_vol_ratio = round(last_bvol / avg_prior, 3)
+        except Exception as exc_bv:
+            logger.debug("[MarketMatrix] 5m bar_vol_ratio calc skipped for %s: %s", clean, exc_bv)
 
         spread_pts = round(max(0.0, ask_val - bid_val), 4) if (bid_val > 0 and ask_val > 0) else 0.0
         spread_pct = round((spread_pts / ltp_val) * 100.0, 3) if ltp_val > 0 else 0.0
@@ -819,9 +931,15 @@ class MarketMatrix:
         if not buf:
             return {
                 "symbol": clean,
+                "raw_symbol": str(latest.get("raw_symbol", "")),
                 "count": 0,
                 "last_price": ltp_val,
                 "ltp": ltp_val,
+                "day_open": day_open,
+                "day_high": day_high,
+                "day_low": day_low,
+                "prev_close": prev_close,
+                "day_chg_pct": day_chg_pct,
                 "volume": int(latest.get("volume", 0) or 0),
                 "timestamp": float(latest.get("timestamp", 0.0) or 0.0),
                 "provider": str(latest.get("provider", "stream")),
@@ -839,6 +957,7 @@ class MarketMatrix:
                 "min": 0.0,
                 "max": 0.0,
                 "total_volume": int(latest.get("volume", 0) or 0),
+                "bar_vol_ratio": bar_vol_ratio,
                 "bid": bid_val,
                 "ask": ask_val,
                 "bid_qty": bid_q,
@@ -846,13 +965,21 @@ class MarketMatrix:
                 "spread_pts": spread_pts,
                 "spread_pct": spread_pct,
                 "oi": oi_val,
+                "open_oi": open_oi_val,
+                "oi_chg_pct": oi_chg_pct,
                 "ofi": ofi,
             }
 
         stats = buf.get_snapshot()
         stats["symbol"] = clean
+        stats["raw_symbol"] = str(latest.get("raw_symbol", ""))
         stats["atp"] = atp_val
         stats["ltp"] = ltp_val
+        stats["day_open"] = day_open
+        stats["day_high"] = day_high
+        stats["day_low"] = day_low
+        stats["prev_close"] = prev_close
+        stats["day_chg_pct"] = day_chg_pct
         stats["volume"] = int(latest.get("volume", 0) or stats.get("total_volume", 0) or 0)
         stats["timestamp"] = float(latest.get("timestamp", 0.0) or 0.0)
         stats["provider"] = str(latest.get("provider", "stream"))
@@ -869,6 +996,7 @@ class MarketMatrix:
             if stats["last_price"] >= atp_val > 0
             else ("BELOW_ATP" if atp_val > 0 else "UNKNOWN")
         )
+        stats["bar_vol_ratio"] = bar_vol_ratio
         stats["bid"] = bid_val
         stats["ask"] = ask_val
         stats["bid_qty"] = bid_q
@@ -876,6 +1004,8 @@ class MarketMatrix:
         stats["spread_pts"] = spread_pts
         stats["spread_pct"] = spread_pct
         stats["oi"] = oi_val
+        stats["open_oi"] = open_oi_val
+        stats["oi_chg_pct"] = oi_chg_pct
         stats["ofi"] = ofi
 
         # If exchange provides explicit ATP, incorporate when tick buffer volume is nascent
@@ -1022,14 +1152,57 @@ class MarketMatrix:
             min_bars=min_bars,
         )
 
+    @staticmethod
+    def _resample_for_warmup(df: pd.DataFrame, target_tf: str) -> Optional[pd.DataFrame]:
+        """Deterministically resample a lower-timeframe DataFrame into higher intraday bars."""
+        rule_map = {"3m": "3min", "5m": "5min", "15m": "15min"}
+        rule = rule_map.get(target_tf)
+        if not rule or df is None or df.empty:
+            return None
+        work = df.copy()
+        if not isinstance(work.index, pd.DatetimeIndex):
+            ts_col = (
+                "timestamp"
+                if "timestamp" in work.columns
+                else ("date" if "date" in work.columns else None)
+            )
+            if ts_col is None:
+                return None
+            work.index = pd.to_datetime(work[ts_col], errors="coerce")
+        if work.index.tz is not None:
+            work.index = work.index.tz_convert(IST).tz_localize(None)
+        agg: dict[str, str] = {"open": "first", "high": "max", "low": "min", "close": "last"}
+        if "volume" in work.columns:
+            agg["volume"] = "sum"
+        if not all(col in work.columns for col in ("open", "high", "low", "close")):
+            return None
+        resampled = work.resample(rule).agg(agg).dropna(subset=["open", "high", "low", "close"])
+        return resampled if not resampled.empty else None
+
     def seed_historical_candles(
         self,
         symbol: str,
         timeframe: str,
         df: pd.DataFrame,
     ) -> int:
-        """Warm-starts in-memory candle weaver from historical DataFrame to eliminate mid-session REST roundtrips."""
-        return self.candle_weaver.seed_candles(symbol, timeframe, df)
+        """Warm-starts in-memory candle weaver from historical DataFrame and cascades higher TFs."""
+        added = self.candle_weaver.seed_candles(symbol, timeframe, df)
+        norm_tf = _normalize_timeframe(timeframe)
+        cascade_targets: tuple[str, ...] = ()
+        if norm_tf == "1m":
+            cascade_targets = ("3m", "5m", "15m")
+        elif norm_tf == "5m":
+            cascade_targets = ("15m",)
+        if cascade_targets and df is not None and not df.empty:
+            sym = canonical_alert_symbol(symbol)
+            for target_tf in cascade_targets:
+                existing_len = self.candle_weaver.get_completed_bar_count(sym, target_tf)
+                if existing_len >= 15:
+                    continue
+                resampled = self._resample_for_warmup(df, target_tf)
+                if resampled is not None and not resampled.empty:
+                    self.candle_weaver.seed_candles(symbol, target_tf, resampled)
+        return added
 
     def get_intraday_breadth(self, universe: Optional[list[str]] = None) -> dict[str, Any]:
         """
@@ -1120,26 +1293,154 @@ class MarketMatrix:
         }
 
     def get_top_velocity_symbols(self, top_n: int = 20) -> list[str]:
-        """Rank symbols streaming live in RAM by intraday absolute move % * relative volume burst."""
+        """Rank symbols streaming live in RAM symmetrically by intraday move % & bar volume velocity."""
         scored: list[tuple[float, str]] = []
         with self._lock:
-            syms = list(self._buffers.keys())
+            syms = list(set(self._buffers.keys()) | set(self._latest_ticks.keys()))
         for sym in syms:
             try:
+                if is_option_symbol(sym):
+                    continue
                 stats = self.get_quant_stats(sym)
                 ltp = float(stats.get("ltp") or 0.0)
                 if ltp <= 0:
                     continue
                 prev_c = float(stats.get("prev_close") or stats.get("day_open") or 0.0)
+                if prev_c <= 0:
+                    try:
+                        from engine.daily_levels import daily_levels_store
+
+                        dl = daily_levels_store.get_levels(sym, compute_if_missing=False)
+                        prev_c = float(getattr(dl, "pdc", 0.0) or 0.0) if dl else 0.0
+                    except Exception:
+                        prev_c = 0.0
                 chg_pct = abs((ltp - prev_c) / prev_c * 100.0) if prev_c > 0 else 0.0
-                rvol = float(stats.get("rvol") or 1.0)
-                score = chg_pct * max(0.5, min(5.0, rvol))
+                atp_dist = abs(float(stats.get("atp_distance_pct") or 0.0))
+                eff_move = max(chg_pct, atp_dist)
+                raw_rvol = stats.get("bar_vol_ratio")
+                vol_mult = max(0.5, min(5.0, float(raw_rvol))) if raw_rvol is not None else 1.0
+                score = eff_move * vol_mult
                 if score > 0:
                     scored.append((score, sym))
-            except Exception:
+            except Exception as exc_vel:
+                logger.debug("[MarketMatrix] Velocity rank skipped for %s: %s", sym, exc_vel)
                 continue
         scored.sort(key=lambda item: item[0], reverse=True)
         return [s for _, s in scored[: max(1, int(top_n))]]
+
+    def get_all_latest_ticks_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return a shallow thread-safe copy of latest tick snapshots keyed by canonical symbol."""
+        with self._lock:
+            return {k: dict(v) for k, v in self._latest_ticks.items()}
+
+    def seed_quote_baselines(
+        self,
+        quotes_map: dict[str, Any],
+        *,
+        max_ws_age_to_preserve: float = 10.0,
+    ) -> int:
+        """Seed prev_close, open, high, low, atp, and OI baselines from batch REST (e.g. quotes_v2).
+
+        Never overwrites a fresher live WebSocket tick's LTP/timestamp, and never erases
+        an existing positive prev_close or open_oi baseline with zero.
+        """
+        if not quotes_map:
+            return 0
+        now_ts = time.time()
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        seeded = 0
+        with self._lock:
+            for raw_sym, q in quotes_map.items():
+                if q is None:
+                    continue
+                is_d = isinstance(q, dict)
+                ltp = float(
+                    (
+                        (q.get("last_price") or q.get("ltp"))
+                        if is_d
+                        else (getattr(q, "last_price", 0.0) or getattr(q, "ltp", 0.0))
+                    )
+                    or 0.0
+                )
+                if ltp <= 0:
+                    continue
+                clean = canonical_alert_symbol(str(raw_sym)).upper()
+                if not clean:
+                    continue
+                prev_close = float(
+                    (
+                        (q.get("prev_close") or q.get("close"))
+                        if is_d
+                        else (getattr(q, "prev_close", 0.0) or getattr(q, "close", 0.0))
+                    )
+                    or 0.0
+                )
+                day_open = float((q.get("open") if is_d else getattr(q, "open", 0.0)) or 0.0)
+                day_high = float((q.get("high") if is_d else getattr(q, "high", 0.0)) or 0.0)
+                day_low = float((q.get("low") if is_d else getattr(q, "low", 0.0)) or 0.0)
+                atp = float(
+                    (
+                        (q.get("vwap") or q.get("atp"))
+                        if is_d
+                        else (getattr(q, "vwap", 0.0) or getattr(q, "atp", 0.0))
+                    )
+                    or 0.0
+                )
+                vol = int((q.get("volume") if is_d else getattr(q, "volume", 0)) or 0)
+                oi = int((q.get("oi") if is_d else getattr(q, "oi", 0)) or 0)
+                bid = float((q.get("bid") if is_d else getattr(q, "bid", 0.0)) or 0.0)
+                ask = float((q.get("ask") if is_d else getattr(q, "ask", 0.0)) or 0.0)
+
+                existing = self._latest_ticks.get(clean, {})
+                ex_ts = float(existing.get("timestamp", 0.0) or 0.0)
+                ex_prov = str(existing.get("provider", "") or "")
+                has_fresh_ws = (
+                    ex_ts > 0.0
+                    and (now_ts - ex_ts) <= max_ws_age_to_preserve
+                    and "rest" not in ex_prov.lower()
+                )
+                ex_open_oi = int(existing.get("open_oi", 0) or 0)
+                if ex_open_oi <= 0 and oi > 0:
+                    ex_open_oi = oi
+
+                if has_fresh_ws and float(existing.get("ltp", 0.0) or 0.0) > 0:
+                    # Preserve fresh WS tick's LTP/BBO/timestamp; only backfill missing baselines
+                    if prev_close > 0 and float(existing.get("prev_close", 0.0) or 0.0) <= 0:
+                        existing["prev_close"] = prev_close
+                    if day_open > 0 and float(existing.get("open", 0.0) or 0.0) <= 0:
+                        existing["open"] = day_open
+                    if atp > 0 and float(existing.get("atp", 0.0) or 0.0) <= 0:
+                        existing["atp"] = atp
+                    if oi > 0 and int(existing.get("oi", 0) or 0) <= 0:
+                        existing["oi"] = oi
+                    if ex_open_oi > 0 and int(existing.get("open_oi", 0) or 0) <= 0:
+                        existing["open_oi"] = ex_open_oi
+                else:
+                    cand_lows = [
+                        x for x in (day_low, ltp, float(existing.get("low", 0.0) or 0.0)) if x > 0
+                    ]
+                    self._latest_ticks[clean] = {
+                        "ltp": ltp,
+                        "volume": vol or int(existing.get("volume", 0) or 0),
+                        "timestamp": ex_ts if ex_ts > 0 else now_ts,
+                        "atp": atp or float(existing.get("atp", 0.0) or 0.0),
+                        "open": day_open or float(existing.get("open", 0.0) or 0.0),
+                        "high": max(day_high, ltp, float(existing.get("high", 0.0) or 0.0)),
+                        "low": min(cand_lows) if cand_lows else ltp,
+                        "prev_close": prev_close or float(existing.get("prev_close", 0.0) or 0.0),
+                        "bid": bid or float(existing.get("bid", 0.0) or 0.0),
+                        "ask": ask or float(existing.get("ask", 0.0) or 0.0),
+                        "bid_qty": int(existing.get("bid_qty", 0) or 0),
+                        "ask_qty": int(existing.get("ask_qty", 0) or 0),
+                        "oi": oi or int(existing.get("oi", 0) or 0),
+                        "open_oi": ex_open_oi,
+                        "symbol": clean,
+                        "raw_symbol": str(existing.get("raw_symbol") or raw_sym),
+                        "provider": existing.get("provider") or "rest_quotes_v2",
+                    }
+                    self._symbol_session_dates.setdefault(clean, today_str)
+                seeded += 1
+        return seeded
 
     def clear(self) -> int:
         """Evicts buffers to free RAM under memory pressure."""
@@ -1163,7 +1464,7 @@ class MarketMatrix:
         sym_cap = (
             max(1, int(max_non_protected_symbols))
             if max_non_protected_symbols is not None
-            else getattr(self, "max_non_protected_symbols", 600)
+            else getattr(self, "max_non_protected_symbols", 850)
         )
         now_ts = time.time()
         to_evict: set[str] = set()

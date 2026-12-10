@@ -1,0 +1,72 @@
+# Antigravity IDE / Agent Context Exclusions
+# Prevents background workspace indexing and sweeps from scanning heavy, generated, or sensitive paths.
+
+# Python environments & caches
+.venv/
+.venv.*/
+venv/
+env/
+ENV/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.pytest_trading_platform/
+.pytest_trading_platform*/
+.ruff_cache/
+
+# Node / Electron build artifacts & dependencies
+node_modules/
+**/node_modules/
+macos-app/node_modules/
+macos-app/build/
+macos-app/out/
+macos-app/dist/
+dist/
+build/
+out/
+.vite/
+docs/node_modules/
+package-lock.json
+
+# Market data, databases, logs, and scratch artifacts
+data/
+storage/
+.logs/
+logs/
+tmp_report/
+scratch/
+0/
+1/
+*.db
+*.sqlite
+*.sqlite3
+*.parquet
+*.csv
+*.log
+*.dmp
+*.tmp
+*.temp
+
+# Generated binaries & documents
+docs/*.pdf
+docs/*.docx
+*.png
+*.jpg
+*.jpeg
+*.zip
+*.mp4
+
+# Secrets & broker tokens
+.env
+*.env
+*.key
+*.pem
+*.secret
+*.credentials
+*.creds
+*.token
+*_token.json
+credentials.json
+*_credentials.json

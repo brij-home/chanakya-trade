@@ -40,6 +40,7 @@ PROTECTED_MODULES: tuple[str, ...] = (
     "engine/fno_edge_synthesis.py",
     "engine/event_risk_shield.py",
     "engine/feature_bus.py",
+    "engine/streaming_screener.py",
     "engine/skill_loader.py",
     "engine/operational_readiness.py",
     "engine/data_sync_scheduler.py",
@@ -300,6 +301,9 @@ def test_governance_docs_stay_aligned_with_safety_contracts() -> None:
     assert "no_chase_boundary" in agents_md
     assert "CAS_FROZEN" in agents_md
     assert "autoSubmit: true" not in agents_md
+    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 24000, (
+        "AGENTS.md exceeds Antigravity 24,000-byte per-file rule cap and would truncate"
+    )
 
     assert "autoSubmit: true" not in inst_md
     assert "immediately dispatch orders" not in inst_md

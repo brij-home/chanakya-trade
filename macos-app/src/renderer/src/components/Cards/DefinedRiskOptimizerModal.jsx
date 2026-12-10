@@ -8,12 +8,21 @@ import { useAPI } from '../../hooks/useAPI'
  * Bull Call Spread, Bear Put Spread, Bull Put Credit Spread, Bear Call Credit Spread,
  * Iron Condor, and Iron Butterfly.
  */
+function normalizeOptimizerRegime(r) {
+  const u = String(r || 'NEUTRAL').toUpperCase()
+  if (u.includes('BULL')) return 'BULLISH'
+  if (u.includes('BEAR')) return 'BEARISH'
+  if (u.includes('PIN') || u.includes('RANGE')) return 'RANGEBOUND'
+  if (u.includes('VOLATIL') || u.includes('EXPAN')) return 'VOLATILE'
+  return 'NEUTRAL'
+}
+
 export default function DefinedRiskOptimizerModal({
   isOpen,
   onClose,
   underlying = 'NIFTY',
   spot = 0,
-  lotSize = 25,
+  lotSize = 65,
   regime = 'NEUTRAL',
   onStageSpread,
   onSimulateStrategy,
@@ -22,7 +31,13 @@ export default function DefinedRiskOptimizerModal({
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
-  const [selectedRegime, setSelectedRegime] = useState(regime || 'NEUTRAL')
+  const [selectedRegime, setSelectedRegime] = useState(() => normalizeOptimizerRegime(regime))
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedRegime(normalizeOptimizerRegime(regime))
+    }
+  }, [isOpen, regime])
 
   useEffect(() => {
     if (!isOpen) return
@@ -35,7 +50,7 @@ export default function DefinedRiskOptimizerModal({
         const res = await call('/api/options/optimize_spreads', {
           underlying,
           spot: Number(spot) || 0,
-          lot_size: Number(lotSize) || 25,
+          lot_size: Number(lotSize) || 65,
           regime: selectedRegime,
         })
         if (isMounted) {
@@ -279,13 +294,19 @@ export default function DefinedRiskOptimizerModal({
                       <button
                         type="button"
                         onClick={() => {
-                          if (onStageSpread) {
+                          if (onStageSpread && strat.legs?.length > 0) {
+                            const primary = strat.legs[0]
+                            const legStrike = primary?.strike
+                            const legType = primary?.option_type || 'CE'
                             onStageSpread({
-                              symbol: underlying,
-                              action: strat.legs[0]?.action || 'BUY',
-                              strike: strat.legs[0]?.strike,
-                              optionType: strat.legs[0]?.option_type,
-                              qty: lotSize,
+                              symbol: `${underlying} ${legStrike} ${legType}`,
+                              underlying,
+                              action: primary?.action || 'BUY',
+                              strike: legStrike,
+                              optionType: legType,
+                              price: primary?.premium,
+                              lotSize: Number(lotSize) || 65,
+                              qty: Number(primary?.quantity || lotSize || 65),
                               strategyName: strat.name,
                               legs: strat.legs,
                             })

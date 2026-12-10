@@ -79,13 +79,20 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
         if not (start_t <= curr_time <= end_t):
             return []
 
-    # 3. Retrieve Option Chain
+    # 3. Retrieve Option Chain (OCM RAM -> deadline-guarded REST fallback)
     chain = ctx.option_chain
     if not chain:
         try:
+            from engine.detection_context import resolve_cycle_option_chain
             from market.options import get_options_chain
 
-            chain = get_options_chain(ctx.symbol)
+            chain = resolve_cycle_option_chain(
+                ctx.symbol,
+                get_options_chain_fn=get_options_chain,
+                is_idx=canonical_sym
+                in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
+                allow_rest_on_miss=True,
+            )
         except Exception as e_ch:
             logger.debug(f"[gamma_unpin_squeezer] Chain lookup error: {e_ch}")
             chain = []

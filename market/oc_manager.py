@@ -285,7 +285,9 @@ class OptionsChainManager:
             try:
                 from market.fyers_screener_funnel import merge_screener_priority
 
-                equities = merge_screener_priority(equities, top_screener_n=len(equities))
+                equities = merge_screener_priority(
+                    equities, top_screener_n=len(equities), non_blocking=True
+                )
             except Exception as exc_scr:
                 logger.debug(f"[OCM] Screener prioritization skipped: {exc_scr}")
 

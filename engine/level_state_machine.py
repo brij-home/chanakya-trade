@@ -65,6 +65,7 @@ _VALID_STAGES = (
     "VETOED",
     "EXPIRED_STALK",
     "INVALIDATED",
+    "SESSION_CLOSED",
 )
 
 
@@ -101,6 +102,8 @@ class LevelStageState:
     triggered_at: Optional[str] = None
     lead_time_sec: Optional[float] = None
     tbt_scout_promoted: bool = False
+    tbt_scout_active: bool = False
+    tbt_scout_status: str = "NONE"  # LIVE_L3 | QUEUED | STANDBY_EOD | NONE
     confirmation_reasons: list[str] = field(default_factory=list)
     veto_reasons: list[str] = field(default_factory=list)
     evidence_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -653,12 +656,25 @@ def evaluate_symbol_stage(
         elif direction == "BEARISH" and ema20_slope_atr >= 0.15 and norm_roc >= 0.80:
             vetoes.append("COUNTER_SLOPE_FAKEOUT")
 
-    prev_stage = previous_state.stage if previous_state else None
-    prev_stalk_bars = int(getattr(previous_state, "stalk_bars", 0) or 0) if previous_state else 0
-    prev_sl = (
-        float(previous_state.stop_loss)
-        if previous_state and previous_state.stop_loss is not None
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    low_liquidity_partial_session = bool(
+        not is_test_runner
+        and not is_idx
+        and 0 < sess_bars < 5
+        and float(feats.get("tod_rvol") or feats.get("vol_ratio") or 0.0) <= 0.0
+    )
+
+    prev_stage = (
+        previous_state.stage
+        if (previous_state and previous_state.anchor_name == best_lvl.name)
         else None
+    )
+    prev_stalk_bars = (
+        int(getattr(previous_state, "stalk_bars", 0) or 0)
+        if (previous_state and previous_state.anchor_name == best_lvl.name)
+        else 0
     )
     stalk_bars_next = prev_stalk_bars
     pullback_band = (
@@ -674,13 +690,21 @@ def evaluate_symbol_stage(
     )
 
     # Structural invalidation check while active/stalking (fail-closed against tracked setup direction/stop)
+    raw_prev_stage = (
+        str(getattr(previous_state, "stage", "") or "").upper() if previous_state else ""
+    )
+    raw_prev_sl = (
+        float(previous_state.stop_loss)
+        if (previous_state and getattr(previous_state, "stop_loss", None) is not None)
+        else None
+    )
     prev_dir = str(getattr(previous_state, "direction", direction) or direction).upper()
     structurally_invalidated = bool(
-        prev_stage in ("ARMED", "EXTENDED_NO_CHASE", "PULLBACK_STALKING", "RETEST_CONFIRMED")
-        and prev_sl is not None
+        raw_prev_stage in ("ARMED", "EXTENDED_NO_CHASE", "PULLBACK_STALKING", "RETEST_CONFIRMED")
+        and raw_prev_sl is not None
         and (
-            (prev_dir == "BULLISH" and spot <= prev_sl)
-            or (prev_dir == "BEARISH" and spot >= prev_sl)
+            (prev_dir == "BULLISH" and spot <= raw_prev_sl)
+            or (prev_dir == "BEARISH" and spot >= raw_prev_sl)
         )
     )
 
@@ -872,15 +896,25 @@ def evaluate_symbol_stage(
         else:
             stage = "PULLBACK_STALKING"
     elif abs_dist_atr <= 0.35 or (coiling and abs_dist_atr <= 0.55):
-        stage = "ARMED"
+        if low_liquidity_partial_session:
+            stage = "WATCH"
+            confirmations.append("LOW_LIQUIDITY_PARTIAL_SESSION_HOLD")
+        else:
+            stage = "ARMED"
     elif abs_dist_atr <= 0.90:
         stage = "WATCH"
     else:
         return None
 
-    tbt_promoted = bool(previous_state.tbt_scout_promoted) if previous_state else False
+    tbt_promoted = bool(
+        previous_state.tbt_scout_promoted
+        if (previous_state and previous_state.anchor_name == best_lvl.name)
+        else False
+    )
+    tbt_active = False
+    tbt_status = "QUEUED" if tbt_promoted else "NONE"
     if stage == "ARMED" and promote_tbt and not tbt_promoted:
-        if os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os.environ:
+        if not is_test_runner:
             try:
                 from market.fyers_tbt_manager import (
                     promote_jit_tbt_scout,
@@ -891,6 +925,7 @@ def evaluate_symbol_stage(
                 tbt_promoted = bool(
                     promote_jit_tbt_scout(target_tbt, duration_sec=180.0, reason="LEVEL_ARMED")
                 )
+                tbt_status = "QUEUED" if tbt_promoted else "NONE"
             except Exception as e_tbt:
                 logger.debug(f"[LevelStateMachine] TBT promotion note for {clean}: {e_tbt}")
 
@@ -943,6 +978,8 @@ def evaluate_symbol_stage(
         triggered_at=triggered_at,
         lead_time_sec=lead_sec,
         tbt_scout_promoted=tbt_promoted,
+        tbt_scout_active=tbt_active,
+        tbt_scout_status=tbt_status,
         confirmation_reasons=confirmations,
         veto_reasons=vetoes,
         stalk_bars=stalk_bars_next,
@@ -1063,6 +1100,10 @@ class ArmedRadarStore:
                 continue
 
             with self._lock:
+                # Consolidate to one coherent active anchor per symbol so opposite directions never clash.
+                for old_key in [k for k in self._states if k[0] == clean]:
+                    if old_key != (clean, st.anchor_name):
+                        self._states.pop(old_key, None)
                 key = (st.symbol, st.anchor_name)
                 if len(self._states) >= self._max_entries and key not in self._states:
                     oldest_key = next(iter(self._states))
@@ -1074,12 +1115,121 @@ class ArmedRadarStore:
     def snapshot(self, stage_filter: Optional[str] = None) -> list[dict[str, Any]]:
         with self._lock:
             vals = list(self._states.values())
+
+        is_test_runner = bool(
+            os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+        )
+        tbt_subscribed: set[str] = set()
+        tbt_session_state = "EQUITY_NFO"
+        nfo_closed_eod = False
+        now_ist = datetime.now(IST)
+        if not is_test_runner:
+            try:
+                from market.calendar import is_trading_day
+                from market.rule_schedule import derivative_close
+
+                nfo_close_t = derivative_close("NFO", ref_date=now_ist.date())
+                nfo_closed_eod = (not is_trading_day(now_ist.date())) or (
+                    now_ist.time() > nfo_close_t
+                )
+            except Exception as exc_sched:
+                logger.debug("[LevelStateMachine] Session close check skipped: %s", exc_sched)
+            try:
+                from market.fyers_tbt_manager import FyersTbtManager, resolve_tradable_tbt_symbol
+
+                tbt_stat = FyersTbtManager().get_active_slots_status()
+                tbt_session_state = str(tbt_stat.get("session_state") or "EQUITY_NFO")
+                if tbt_session_state == "STREAMING_LIVE" and not nfo_closed_eod:
+                    tbt_subscribed = {str(s).upper() for s in (tbt_stat.get("subscribed") or [])}
+            except Exception as exc_tbt_stat:
+                resolve_tradable_tbt_symbol = None  # type: ignore[assignment]
+                logger.debug("[LevelStateMachine] TBT snapshot lookup skipped: %s", exc_tbt_stat)
+        else:
+            resolve_tradable_tbt_symbol = None  # type: ignore[assignment]
+
+        enriched: list[dict[str, Any]] = []
+        # Ensure at most one entry per symbol (highest priority stage, smallest distance)
+        stage_rank = {
+            "TRIGGERED": 0,
+            "RETEST_CONFIRMED": 1,
+            "PULLBACK_STALKING": 2,
+            "ARMED": 3,
+            "EXTENDED_NO_CHASE": 4,
+            "WATCH": 5,
+            "VETOED": 6,
+            "EXPIRED_STALK": 7,
+            "INVALIDATED": 8,
+            "SESSION_CLOSED": 9,
+        }
+        dedup_by_sym: dict[str, LevelStageState] = {}
+        for v in vals:
+            cur_best = dedup_by_sym.get(v.symbol)
+            if cur_best is None or (
+                stage_rank.get(v.stage, 9),
+                v.distance_atr,
+            ) < (
+                stage_rank.get(cur_best.stage, 9),
+                cur_best.distance_atr,
+            ):
+                dedup_by_sym[v.symbol] = v
+
+        for v in dedup_by_sym.values():
+            d = v.to_dict()
+            if not is_test_runner:
+                if nfo_closed_eod and d["stage"] in (
+                    "WATCH",
+                    "ARMED",
+                    "PULLBACK_STALKING",
+                    "RETEST_CONFIRMED",
+                    "EXTENDED_NO_CHASE",
+                ):
+                    d["stage"] = "SESSION_CLOSED"
+                is_live_slot = False
+                if tbt_subscribed:
+                    sym_u = str(v.symbol or "").upper()
+                    tbt_cand = ""
+                    if callable(resolve_tradable_tbt_symbol):
+                        try:
+                            tbt_cand = str(resolve_tradable_tbt_symbol(sym_u) or "").upper()
+                        except Exception:
+                            tbt_cand = ""
+                    is_live_slot = bool(
+                        sym_u in tbt_subscribed
+                        or f"NSE:{sym_u}" in tbt_subscribed
+                        or (tbt_cand and tbt_cand in tbt_subscribed)
+                    )
+                if nfo_closed_eod or tbt_session_state in ("STANDBY_EOD", "DISCONNECTED"):
+                    d["tbt_scout_active"] = False
+                    d["tbt_scout_status"] = "STANDBY_EOD" if nfo_closed_eod else "OFFLINE"
+                    d["tbt_scout_promoted"] = False
+                elif is_live_slot:
+                    d["tbt_scout_active"] = True
+                    d["tbt_scout_status"] = "LIVE_L3"
+                    d["tbt_scout_promoted"] = True
+                elif d.get("tbt_scout_promoted"):
+                    d["tbt_scout_active"] = False
+                    d["tbt_scout_status"] = "QUEUED"
+                    d["tbt_scout_promoted"] = False
+                else:
+                    d["tbt_scout_active"] = False
+                    d["tbt_scout_status"] = "NONE"
+            else:
+                d["tbt_scout_active"] = bool(d.get("tbt_scout_promoted", False))
+                d["tbt_scout_status"] = "LIVE_L3" if d["tbt_scout_active"] else "NONE"
+            enriched.append(d)
+
         if stage_filter:
             want = stage_filter.upper().strip()
-            vals = [v for v in vals if v.stage == want]
-        order = {"TRIGGERED": 0, "ARMED": 1, "WATCH": 2, "VETOED": 3, "EXPIRED_STALK": 4}
-        vals.sort(key=lambda v: (order.get(v.stage, 9), v.distance_atr))
-        return [v.to_dict() for v in vals]
+            enriched = [v for v in enriched if v.get("stage") == want]
+
+        enriched.sort(
+            key=lambda d: (
+                stage_rank.get(str(d.get("stage") or ""), 9),
+                0 if d.get("asset_class") == "INDEX" else 1,
+                float(d.get("distance_atr") or 999.0),
+            )
+        )
+        return enriched
 
 
 armed_radar = ArmedRadarStore()

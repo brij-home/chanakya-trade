@@ -586,3 +586,74 @@ def test_ws_dispatch_worker_burst_coalescing_preserves_delta_volume_and_clears_h
     assert sum(dv for _, _, dv in delivered) == 600
     # Burst coalescing reduced 300 queued frames significantly
     assert len(delivered) < 300
+
+
+def test_ws_watchdog_reconnects_when_disconnected_during_active_or_preopen_market():
+    """
+    If a pre-market disconnect paused reconnect while off-market, _check_connection_health()
+    must schedule a reconnect once any market or pre-open window becomes active.
+    """
+    from market.websocket import WebSocketManager
+
+    mgr = WebSocketManager()
+    mgr._running = True
+    mgr._access_token = "APP:TOKEN"
+    mgr._connected = False
+    mgr._is_reconnecting = False
+
+    with (
+        patch.object(mgr, "_is_any_market_or_preopen_active", return_value=True),
+        patch.object(mgr, "_schedule_proactive_reconnect") as mock_sched,
+    ):
+        healthy = mgr._check_connection_health()
+        assert healthy is False
+        mock_sched.assert_called_once_with(delay_sec=1.0)
+
+    # Off-market: should remain paused without scheduling reconnect
+    with (
+        patch.object(mgr, "_is_any_market_or_preopen_active", return_value=False),
+        patch.object(mgr, "_schedule_proactive_reconnect") as mock_sched,
+    ):
+        healthy = mgr._check_connection_health()
+        assert healthy is True
+        mock_sched.assert_not_called()
+
+
+def test_ws_watchdog_skips_zombie_check_during_preopen_when_subscribed_exchange_closed():
+    """
+    RCA Verification: During 08:55-09:15 IST pre-open (or evening MCX with NSE-only subs),
+    a connected socket with 0 packets must NOT be killed every 15s as a false zombie.
+    """
+    from market.websocket import WebSocketManager
+
+    mgr = WebSocketManager()
+    mgr._running = True
+    mgr._access_token = "APP:TOKEN"
+    mgr._connected = True
+    mgr._is_reconnecting = False
+    mgr._last_packet_at = time.time() - 45.0
+    mgr._subscribed = {"NSE:NIFTY50-INDEX", "NFO:NIFTY26DECFUT", "BSE:SENSEX-INDEX"}
+
+    def _fake_market_open(exch="NSE", **_kw):
+        # Simulate 09:02 IST: MCX open, NSE/BSE not yet streaming continuous ticks
+        return exch == "MCX"
+
+    with (
+        patch("market.calendar.is_market_open", side_effect=_fake_market_open),
+        patch.object(mgr, "_is_any_market_or_preopen_active", return_value=True),
+        patch.object(mgr, "_schedule_proactive_reconnect") as mock_sched,
+    ):
+        healthy = mgr._check_connection_health()
+        assert healthy is True
+        assert mgr._connected is True
+        mock_sched.assert_not_called()
+
+    # Once NSE continuous market opens, 45s silence DOES trigger zombie reconnect
+    with (
+        patch("market.calendar.is_market_open", return_value=True),
+        patch.object(mgr, "_is_any_market_or_preopen_active", return_value=True),
+        patch.object(mgr, "_schedule_proactive_reconnect") as mock_sched,
+    ):
+        healthy = mgr._check_connection_health()
+        assert healthy is False
+        mock_sched.assert_called_once_with(delay_sec=1.0)

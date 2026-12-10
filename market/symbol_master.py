@@ -63,55 +63,65 @@ _DEGRADED_MASTERS: set[str] = set()
 _MASTER_CACHE_PATHS: dict[str, Path] = {}
 _UNDERLYING_ROWS_INDEX: dict[str, tuple[int, dict[str, list[dict[str, Any]]]]] = {}
 _MASTER_LOCKS = {name: threading.RLock() for name in MASTERS}
+_SQLITE_INDEX_IN_FLIGHT: set[str] = set()
+_SQLITE_INDEX_GUARD = threading.Lock()
+_SYMBOL_INFO_FAST_CACHE: dict[str, tuple[str, Optional[dict[str, Any]]]] = {}
+_SYMBOL_INFO_FAST_LOCK = threading.Lock()
 
 
-def _schedule_sqlite_master_index(master_name: str, data: dict[str, Any]) -> None:
-    """Persist loaded exchange master rows into SQLite index cleanly in background."""
+def _maybe_evict_loaded_master_dict(master_name: str, data: dict[str, Any]) -> None:
+    """Release heavy JSON master dict from RAM once indexed in SQLite to prevent RSS churn."""
+    try:
+        from config.discovery_policy import get_discovery_policy
+        from engine.memory_guard import _get_process_rss_mb
+
+        _pol_sm = get_discovery_policy()
+        if _pol_sm.index_gg4_desk or _pol_sm.index_screener_desk or _get_process_rss_mb() > 1400.0:
+            with _MASTER_LOCKS.get(master_name, _MASTER_LOCKS["NSE_FO"]):
+                if _IN_MEMORY_CACHE.get(master_name) is data:
+                    _IN_MEMORY_CACHE.pop(master_name, None)
+                    globals().get("_UNDERLYING_STRIKES_INDEX", {}).pop(master_name, None)
+                    _UNDERLYING_ROWS_INDEX.pop(master_name, None)
+    except Exception as exc_evict:
+        logger.debug("[SymbolMaster] Post-index trim skipped for %s: %s", master_name, exc_evict)
+
+
+def _schedule_sqlite_master_index(
+    master_name: str, data: dict[str, Any], *, force_reindex: bool = False
+) -> None:
+    """Persist loaded exchange master rows into SQLite index once per fresh snapshot."""
     if os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
         return
     if not isinstance(data, dict) or not data:
         return
 
+    with _SQLITE_INDEX_GUARD:
+        if master_name in _SQLITE_INDEX_IN_FLIGHT:
+            return
+        _SQLITE_INDEX_IN_FLIGHT.add(master_name)
+
     def _index_job() -> None:
         try:
-            from market.instrument_master import upsert_master_contracts
+            from market.instrument_master import has_fresh_master, upsert_master_contracts
+
+            today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            if not force_reindex and has_fresh_master(
+                master_name, fresh_date_prefix=today_utc, require_qty_freeze=True
+            ):
+                if master_name in ("NSE_FO", "BSE_FO", "NSE_CM", "BSE_CM"):
+                    _maybe_evict_loaded_master_dict(master_name, data)
+                return
 
             n_upserted = upsert_master_contracts(master_name, data)
             if n_upserted > 0 and master_name in ("NSE_FO", "BSE_FO", "NSE_CM", "BSE_CM"):
-                try:
-                    from config.discovery_policy import get_discovery_policy
-                    from engine.memory_guard import _get_process_rss_mb
-
-                    _pol_sm = get_discovery_policy()
-                    if (
-                        _pol_sm.index_gg4_desk
-                        or _pol_sm.index_screener_desk
-                        or _get_process_rss_mb() > 900.0
-                    ):
-                        with _MASTER_LOCKS.get(master_name, _MASTER_LOCKS["NSE_FO"]):
-                            if _IN_MEMORY_CACHE.get(master_name) is data:
-                                _IN_MEMORY_CACHE.pop(master_name, None)
-                                globals().get("_UNDERLYING_STRIKES_INDEX", {}).pop(
-                                    master_name, None
-                                )
-                                _UNDERLYING_ROWS_INDEX.pop(master_name, None)
-                        try:
-                            from market.contract_selection import clear_contract_selection_cache
-
-                            clear_contract_selection_cache()
-                        except Exception as exc_cs:
-                            logger.debug("[SymbolMaster] CS cache clear skipped: %s", exc_cs)
-                        import gc as _gc
-
-                        _gc.collect()
-                except Exception as exc_evict:
-                    logger.debug(
-                        "[SymbolMaster] Post-index trim skipped for %s: %s", master_name, exc_evict
-                    )
+                _maybe_evict_loaded_master_dict(master_name, data)
         except Exception as exc_idx:
             logger.debug(
                 "[SymbolMaster] SQLite index sync skipped for %s: %s", master_name, exc_idx
             )
+        finally:
+            with _SQLITE_INDEX_GUARD:
+                _SQLITE_INDEX_IN_FLIGHT.discard(master_name)
 
     threading.Thread(target=_index_job, daemon=True, name=f"SymMasterIdx-{master_name}").start()
 
@@ -134,6 +144,39 @@ def _get_underlying_rows_index(
                 by_under.setdefault(u, []).append(row)
         _UNDERLYING_ROWS_INDEX[master] = (data_id, by_under)
         return by_under
+
+
+def is_master_snapshot_available(master: str) -> bool:
+    """Verify master availability via memory or fresh SQLite/disk without forcing 80MB JSON parse."""
+    name = str(master or "").upper().strip()
+    if name not in MASTERS:
+        raise ValueError(f"Unknown master {name!r}")
+    if getattr(load_master, "__module__", "") != __name__:
+        load_master(name)
+        return True
+    if name in _IN_MEMORY_CACHE and _MASTER_CHECKED_ON.get(name) == dt.datetime.now(IST).date():
+        return True
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    path = _cache_path(name)
+    if _is_fresh(path):
+        if not is_test_runner:
+            try:
+                from market.instrument_master import has_fresh_master
+
+                today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+                if has_fresh_master(name, fresh_date_prefix=today_utc):
+                    return True
+            except Exception as exc_sql:
+                logger.debug("[SymbolMaster] Fast freshness SQLite probe skipped: %s", exc_sql)
+        return True
+    if path.exists():
+        # Freshness window elapsed or offline: refresh once (or fall back offline via load_master)
+        load_master(name)
+        return True
+    load_master(name)
+    return True
 
 
 def _cache_path(master: str) -> Path:
@@ -222,7 +265,9 @@ def _load_master_snapshot(
             _DEGRADED_MASTERS.discard(master_upper)
             globals().get("_UNDERLYING_STRIKES_INDEX", {}).pop(master_upper, None)
             _UNDERLYING_ROWS_INDEX.pop(master_upper, None)
-            _schedule_sqlite_master_index(master_upper, data)
+            with _SYMBOL_INFO_FAST_LOCK:
+                _SYMBOL_INFO_FAST_CACHE.clear()
+            _schedule_sqlite_master_index(master_upper, data, force_reindex=True)
             return data
         except Exception as e:
             if offline_fallback and path.exists():
@@ -250,7 +295,7 @@ def _load_master_snapshot(
     _MASTER_CHECKED_ON[master_upper] = dt.datetime.now(IST).date()
     _DEGRADED_MASTERS.discard(master_upper)
     _UNDERLYING_ROWS_INDEX.pop(master_upper, None)
-    _schedule_sqlite_master_index(master_upper, data)
+    _schedule_sqlite_master_index(master_upper, data, force_reindex=False)
     return data
 
 
@@ -323,30 +368,62 @@ def get_symbol_info(symbol: str, *, require_fresh: bool = False) -> Optional[dic
     # The bare symbol name without any exchange prefix (used for prefix-free lookups)
     bare = s.split(":", 1)[1] if ":" in s else s
     candidates = _EXCHANGE_MASTERS.get(exch, ("NSE_CM", "NSE_FO"))
-    master_exchange = {"NFO": "NSE", "BFO": "BSE"}.get(exch, exch)
-    master_qualified = f"{master_exchange}:{bare}"
-
-    # Fast indexed SQLite lookup when master JSON isn't already in RAM (avoids 87 MB NSE_FO.json parse)
     is_test_runner = bool(
         os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
     )
+    try:
+        from market.instrument_master import is_derivative_query
+
+        if is_derivative_query(s):
+            if exch in ("NSE", "NFO"):
+                candidates = ("NSE_FO", "NSE_COM")
+            elif exch in ("BSE", "BFO"):
+                candidates = ("BSE_FO",)
+    except Exception as exc_deriv:
+        logger.debug(
+            "[market.symbol_master] Derivative master routing skipped for %s: %s", s, exc_deriv
+        )
+
+    master_exchange = {"NFO": "NSE", "BFO": "BSE"}.get(exch, exch)
+    master_qualified = f"{master_exchange}:{bare}"
+
+    today_utc_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    if not require_fresh and not is_test_runner:
+        with _SYMBOL_INFO_FAST_LOCK:
+            cached_fast = _SYMBOL_INFO_FAST_CACHE.get(s)
+            if cached_fast is not None and cached_fast[0] == today_utc_prefix:
+                return cached_fast[1]
+
+    # Fast indexed SQLite lookup (avoids parsing or locking 80+ MB JSON even if resident/loading)
     sqlite_authoritative_absent: set[str] = set()
     if not require_fresh and not is_test_runner:
         try:
             from market.instrument_master import get_master_contract_by_symbol, has_fresh_master
 
-            today_utc_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
             key_cands = [s, master_qualified]
             if bare != s:
                 key_cands.append(bare)
             else:
                 key_cands.append(f"{exch}:{s}")
             for master in candidates:
-                if master not in _IN_MEMORY_CACHE and _is_fresh(_cache_path(master)):
+                ram_data = _IN_MEMORY_CACHE.get(master)
+                if isinstance(ram_data, dict):
+                    ram_hit = (
+                        ram_data.get(s)
+                        or ram_data.get(master_qualified)
+                        or (ram_data.get(bare) if bare != s else ram_data.get(f"{exch}:{s}"))
+                    )
+                    if ram_hit is not None:
+                        return ram_hit
+                if _is_fresh(_cache_path(master)):
                     rec = get_master_contract_by_symbol(
                         master, key_cands, fresh_date_prefix=today_utc_prefix
                     )
                     if rec is not None:
+                        with _SYMBOL_INFO_FAST_LOCK:
+                            if len(_SYMBOL_INFO_FAST_CACHE) >= 8192:
+                                _SYMBOL_INFO_FAST_CACHE.clear()
+                            _SYMBOL_INFO_FAST_CACHE[s] = (today_utc_prefix, rec)
                         return rec
                     if has_fresh_master(master, fresh_date_prefix=today_utc_prefix):
                         sqlite_authoritative_absent.add(master)
@@ -624,6 +701,68 @@ def get_lot_size(symbol: str, fallback: int = 1) -> int:
     return fallback
 
 
+def get_lot_sizes_batch(
+    symbols: list[str] | tuple[str, ...],
+    fallback_lot: int = 1,
+) -> dict[str, int]:
+    """Batch-resolve minimum lot sizes across contracts without 80x sequential lookups."""
+    clean_syms = list(dict.fromkeys(str(s).strip() for s in symbols if s and str(s).strip()))
+    if not clean_syms:
+        return {}
+    out: dict[str, int] = {}
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_runner:
+        today_utc_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        unresolved: list[str] = []
+        with _SYMBOL_INFO_FAST_LOCK:
+            for s in clean_syms:
+                cached = _SYMBOL_INFO_FAST_CACHE.get(s)
+                if cached is not None and cached[0] == today_utc_prefix and cached[1]:
+                    lot = int(cached[1].get("minLotSize", 0) or 0)
+                    if lot > 0:
+                        out[s] = lot
+                        continue
+                unresolved.append(s)
+        if unresolved:
+            by_master: dict[str, list[str]] = {}
+            for s in unresolved:
+                exch = s.split(":", 1)[0].upper() if ":" in s else "NSE"
+                m_key = {"BSE": "BSE_FO", "BFO": "BSE_FO", "MCX": "MCX_COM"}.get(exch, "NSE_FO")
+                by_master.setdefault(m_key, []).append(s)
+            try:
+                from market.instrument_master import get_master_lot_sizes_batch, has_fresh_master
+
+                fresh_masters: set[str] = set()
+                for m_key, m_syms in by_master.items():
+                    if _is_fresh(_cache_path(m_key)):
+                        out.update(
+                            get_master_lot_sizes_batch(
+                                m_key, m_syms, fresh_date_prefix=today_utc_prefix
+                            )
+                        )
+                        if has_fresh_master(m_key, fresh_date_prefix=today_utc_prefix):
+                            fresh_masters.add(m_key)
+                # Avoid falling back into sequential load_master() JSON parsing for contracts absent from fresh SQLite
+                for s in clean_syms:
+                    if s not in out:
+                        exch = s.split(":", 1)[0].upper() if ":" in s else "NSE"
+                        m_key = {"BSE": "BSE_FO", "BFO": "BSE_FO", "MCX": "MCX_COM"}.get(
+                            exch, "NSE_FO"
+                        )
+                        if m_key in fresh_masters:
+                            out[s] = int(fallback_lot or 1)
+            except Exception as exc_batch:
+                logger.debug("[market.symbol_master] Batch lot SQLite skipped: %s", exc_batch)
+    for s in clean_syms:
+        if s not in out:
+            lot = get_lot_size(s, fallback=fallback_lot)
+            if lot > 0:
+                out[s] = lot
+    return out
+
+
 def get_tick_size(symbol: str, fallback: float = 0.05) -> float:
     """Return authoritative minimum tick size for symbol."""
     info = get_symbol_info(symbol)
@@ -722,11 +861,32 @@ def get_strike_step(symbol: str, spot: float = 0.0, expiry: Optional[str] = None
         _STRIKE_STEP_CACHE[cache_key] = res
         return res
 
-    # Tier 1: Inverted index empirical lookup in official exchange masters
+    # Tier 1: Query SQLite strikes first to avoid 80 MB JSON reload, then inverted RAM index fallback
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    today_utc_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     for master in ("NSE_FO", "MCX_COM", "NSE_CD", "BSE_FO"):
         try:
-            idx = _get_underlying_strikes_index(master)
-            strikes_set = idx.get(clean)
+            strikes_set = None
+            if (
+                not is_test_runner
+                and master not in _IN_MEMORY_CACHE
+                and _is_fresh(_cache_path(master))
+            ):
+                try:
+                    from market.instrument_master import get_master_strikes_for_underlying
+
+                    sql_strikes = get_master_strikes_for_underlying(
+                        master, clean, fresh_date_prefix=today_utc_str
+                    )
+                    if sql_strikes:
+                        strikes_set = sql_strikes
+                except Exception as exc_sql_stk:
+                    logger.debug("[SymbolMaster] SQLite strike fast-path skipped: %s", exc_sql_stk)
+            if strikes_set is None:
+                idx = _get_underlying_strikes_index(master)
+                strikes_set = idx.get(clean)
             if not strikes_set or len(strikes_set) < 2:
                 continue
 

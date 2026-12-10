@@ -464,10 +464,11 @@ def calculate_trade_plan(
             effective_atr = 0.20 * atr
             min_stop_mult = 1.00
             max_stop_mult = 3.00
-            # Target ceilings scale dynamically with remaining session volatility diffusion
-            max_t1_atr = 0.25 * atr * session_decay_factor
-            max_t2_atr = 0.45 * atr * session_decay_factor
-            max_t3_atr = 0.70 * atr * session_decay_factor
+            # Target ceilings scale dynamically with remaining session volatility diffusion;
+            # T1 ceiling allows at least 0.50x Daily ATR so wide structural stops don't force <1:1 T1 R:R
+            max_t1_atr = 0.50 * atr * session_decay_factor
+            max_t2_atr = 0.90 * atr * session_decay_factor
+            max_t3_atr = 1.40 * atr * session_decay_factor
         elif is_mcx:
             effective_atr = 0.25 * atr
             min_stop_mult = 0.20
@@ -1029,8 +1030,9 @@ def calculate_trade_plan(
     # During high-velocity blast, path efficiency is higher (~0.85). In standard moves, ~0.70.
     path_efficiency = 0.85 if has_active_blast else 0.70
 
-    # Velocity per 5-minute bar: calibrated with diurnal curve and path efficiency
-    velocity_mult = (1.75 if has_active_blast else 1.25) * diurnal_mult * path_efficiency
+    # Velocity per 5-minute bar: net directional displacement (~0.45x bar range normal, ~0.75x blast)
+    # calibrated with diurnal curve and path efficiency
+    velocity_mult = (0.75 if has_active_blast else 0.45) * diurnal_mult * path_efficiency
     velocity_per_bar = max(0.5, atr_5m * velocity_mult)
 
     expected_bars_t1 = max(1, math.ceil(t1_distance_pts / velocity_per_bar))

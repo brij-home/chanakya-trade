@@ -431,6 +431,23 @@ def patch_fyers_websocket_daemon_threads() -> None:
                 f"[FyersSocketPatch] WebSocketApp heartbeat patch suppressed: {e_ws_patch}"
             )
 
+        # 8. Guard FyersDataSocket.__process_message_queue against None stop-event on disconnect
+        if data_ws and hasattr(data_ws.FyersDataSocket, "_FyersDataSocket__process_message_queue"):
+            _orig_proc_q = data_ws.FyersDataSocket._FyersDataSocket__process_message_queue
+
+            def _safe_proc_q(self) -> None:
+                try:
+                    ev = getattr(self, "message_thread_stop_event", None)
+                    if ev is None:
+                        return
+                    _orig_proc_q(self)
+                except AttributeError:
+                    if getattr(self, "message_thread_stop_event", None) is None:
+                        return
+                    raise
+
+            data_ws.FyersDataSocket._FyersDataSocket__process_message_queue = _safe_proc_q
+
         _PATCHED = True
         logger.debug(
             "[FyersSocketPatch] Patched fyers_apiv3 WebSocket SDK threads to daemon=True, fixed TbtSocket onopen, and added 403 halt."

@@ -6,7 +6,13 @@ Structured prompt templates for trading agents, councils, personas, and output c
 
 from __future__ import annotations
 
-from agent.prompts.base_prompt import _IST, _market_status, build_system_prompt
+from agent.prompts.base_prompt import (
+    _IST,
+    _market_status,
+    build_runtime_context_block,
+    build_static_system_prompt,
+    build_system_prompt,
+)
 from agent.prompts.channel_hints import (
     _DEFAULT_CHANNEL,
     CHANNEL_FORMATS,
@@ -41,6 +47,8 @@ __all__ = [
     "_IST",
     "_market_status",
     "build_system_prompt",
+    "build_static_system_prompt",
+    "build_runtime_context_block",
     "MORNING_BRIEF_PROMPT",
     "ANALYZE_STOCK_PROMPT",
     "STRATEGY_PROMPT",

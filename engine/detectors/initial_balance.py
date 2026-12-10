@@ -224,7 +224,28 @@ def _evaluate_s2_pm_pullback_credit(
         <= datetime.strptime("14:15", "%H:%M").time()
     ):
         return None
+
+    from engine.gg4_trace import record_gg4_decision_trace
+    from market.calendar import get_trading_dte
+
+    exch_cal = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
+    dte_val: Optional[int] = None
+    vrp_trace: Optional[float] = None
+
+    def _trace_s2(reason: str, *, direction_hint: str = "NEUTRAL") -> None:
+        record_gg4_decision_trace(
+            sleeve="S2_PM_PB_CR",
+            underlying=clean_sym,
+            dte_trading=dte_val,
+            vrp=vrp_trace,
+            skip_reason=reason,
+            direction=direction_hint,
+            spot=spot,
+            now_dt=now_dt,
+        )
+
     if ib_data is None or getattr(ib_data, "ib_range_pts", 0.0) <= 0:
+        _trace_s2("IB_UNAVAILABLE")
         return None
 
     df_today = isolate_session_bars(
@@ -234,15 +255,16 @@ def _evaluate_s2_pm_pullback_credit(
         fallback_to_input=False,
     )
     if df_today is None or len(df_today) < 13:
+        _trace_s2("INSUFFICIENT_5M_BARS")
         return None
 
-    # Resolve DTE cleanly and enforce strictly DTE in {0, 2, 3, 4}
+    # Resolve trading DTE cleanly via market.calendar and enforce strictly DTE in {0, 2, 3, 4}
     from engine.detection_context import coerce_chain_records
 
     chain_list = coerce_chain_records(chain)
     if chain is not None and not chain_list:
+        _trace_s2("EMPTY_OPTION_CHAIN")
         return None
-    dte_val: Optional[int] = None
     exp_date_str: Optional[str] = None
     ivs: list[float] = []
     if chain_list:
@@ -261,7 +283,7 @@ def _evaluate_s2_pm_pullback_credit(
 
             ed = _parse_expiry_date(exp0)
             if ed is not None:
-                dte_val = max(0, (ed - now_dt.date()).days)
+                dte_val = get_trading_dte(now_dt.date(), ed, exchange=exch_cal)
                 exp_date_str = ed.isoformat()
     if dte_val is None:
         try:
@@ -271,12 +293,13 @@ def _evaluate_s2_pm_pullback_credit(
                 clean_sym, ref_date=now_dt.date(), ref_time=now_dt.time()
             )
             if ed is not None:
-                dte_val = max(0, (ed - now_dt.date()).days)
+                dte_val = get_trading_dte(now_dt.date(), ed, exchange=exch_cal)
                 exp_date_str = ed.isoformat()
         except Exception as exc_dte:
             logger.debug("[InitialBalance] S2 DTE lookup skipped for %s: %s", clean_sym, exc_dte)
             dte_val = None
     if dte_val not in (0, 2, 3, 4):
+        _trace_s2(f"TRADING_DTE_EXCLUDED:{dte_val}")
         return None
 
     # Strictly causal VRP > 0 check using prior daily bars vs ATM IV / VIX
@@ -304,7 +327,14 @@ def _evaluate_s2_pm_pullback_credit(
         except Exception as exc_rv:
             logger.debug("[InitialBalance] S2 RV20 calc skipped for %s: %s", clean_sym, exc_rv)
             rv20 = None
+    if eff_iv is not None and rv20 is not None:
+        vrp_trace = round(eff_iv - float(rv20), 4)
     if eff_iv is None or rv20 is None or eff_iv <= float(rv20):
+        _trace_s2(
+            f"VRP_NON_POSITIVE:{vrp_trace:.2f}"
+            if vrp_trace is not None
+            else f"VRP_UNAVAILABLE:iv={eff_iv},rv20={rv20}"
+        )
         return None
 
     col_o = "open" if "open" in df_today.columns else "Open"
@@ -322,6 +352,7 @@ def _evaluate_s2_pm_pullback_credit(
     highs = df_today[col_h].astype(float).to_numpy()
     lows = df_today[col_l].astype(float).to_numpy()
     if len(closes) < 6:
+        _trace_s2("INSUFFICIENT_5M_BARS")
         return None
     vols = (
         df_today[col_v].astype(float).clip(lower=1.0).to_numpy() if col_v else [1.0] * len(closes)
@@ -357,6 +388,7 @@ def _evaluate_s2_pm_pullback_credit(
         and ema_cur < ema_prev3
     )
     if not is_bull and not is_bear:
+        _trace_s2("NO_EMA20_PULLBACK_OUTSIDE_IB")
         return None
 
     direction = "BULLISH" if is_bull else "BEARISH"
@@ -382,11 +414,14 @@ def _evaluate_s2_pm_pullback_credit(
         chain_contracts=chain_list if chain_list else None,
     )
     if len(spread.legs) < 2 or spread.net_debit_or_credit >= 0:
+        _trace_s2("SPREAD_NOT_CREDIT", direction_hint=direction)
         return None
     if spread.pricing_provenance != "LIVE_CHAIN" or spread.quoted_legs_count < 2:
+        _trace_s2(f"SPREAD_NOT_LIVE_CHAIN:{spread.pricing_provenance}", direction_hint=direction)
         return None
-    quotes_clean, _ = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
+    quotes_clean, l2_reason = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
     if not quotes_clean:
+        _trace_s2(f"L2_QUOTES_UNCLEAN:{l2_reason}", direction_hint=direction)
         return None
     eff_qty = max(1, lot_sz * num_lots)
     credit_tot = abs(float(spread.net_debit_or_credit))
@@ -397,6 +432,7 @@ def _evaluate_s2_pm_pullback_credit(
         or width <= credit_per_unit + 10.0
         or (credit_per_unit / max(1.0, width)) < 0.16
     ):
+        _trace_s2("CREDIT_OR_WIDTH_BELOW_MIN", direction_hint=direction)
         return None
 
     sl_credit_mult = 0.90

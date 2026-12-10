@@ -69,9 +69,31 @@ def _compute_trinity_0dte_neutral_context(
     ):
         return None
 
+    from engine.gg4_trace import record_gg4_decision_trace
+
+    def _trace_trinity(
+        sleeve_label: str,
+        reason: str,
+        *,
+        vrp_val: Optional[float] = None,
+        gex_val: Optional[float] = None,
+    ) -> None:
+        record_gg4_decision_trace(
+            sleeve=sleeve_label,
+            underlying=symbol,
+            dte_trading=0,
+            vrp=vrp_val,
+            net_gex=gex_val,
+            skip_reason=reason,
+            direction="NEUTRAL",
+            spot=ltp,
+            now_dt=now_dt,
+        )
+
     candles_5m = getattr(ctx, "candles_5m", None)
     candles_daily = getattr(ctx, "candles_daily", None)
     if candles_5m is None or len(candles_5m) < 12:
+        _trace_trinity("S3_0DTE_GEX_FLY", "IB_5M_BARS_UNAVAILABLE")
         return None
 
     from market.ohlcv_utils import ensure_tz_naive_index, isolate_session_bars
@@ -82,6 +104,7 @@ def _compute_trinity_0dte_neutral_context(
         candles_5m, ref_dt=now_dt, tz_convert="Asia/Kolkata", fallback_to_input=False
     )
     if df_today is None or len(df_today) < 12:
+        _trace_trinity("S3_0DTE_GEX_FLY", "IB_SESSION_BARS_UNAVAILABLE")
         return None
 
     ib = calculate_initial_balance(
@@ -90,6 +113,7 @@ def _compute_trinity_0dte_neutral_context(
         current_spot=ltp,
     )
     if ib.extension_status == "UNAVAILABLE" or ib.ib_range_pts <= 0:
+        _trace_trinity("S3_0DTE_GEX_FLY", "IB_UNAVAILABLE")
         return None
 
     # Resolve prior day [PDL, PDH] & RV20 strictly causally (prior sessions only)
@@ -155,17 +179,26 @@ def _compute_trinity_0dte_neutral_context(
             )
 
     eff_atm_iv = float(sorted(ivs)[len(ivs) // 2]) if ivs else float(vix)
+    vrp_val_tr: Optional[float] = round(eff_atm_iv - float(rv20), 4) if rv20 is not None else None
     vrp_pos = bool(rv20 is not None and eff_atm_iv > float(rv20))
     if rv20 is None:
         # Fail closed cleanly unless explicit VRP override supplied on context
         vrp_override = (getattr(ctx, "extra_metrics", None) or {}).get("vrp")
         vrp_pos = bool(vrp_override is not None and float(vrp_override) > 0.0)
+        if vrp_override is not None:
+            vrp_val_tr = float(vrp_override)
     if not vrp_pos:
         logger.debug(
             "[DefinedRiskNeutral] 0DTE Trinity skipped %s: VRP <= 0 (iv=%.2f, rv20=%s)",
             symbol,
             eff_atm_iv,
             rv20,
+        )
+        _trace_trinity(
+            "S3_0DTE_GEX_FLY",
+            f"VRP_NON_POSITIVE:{vrp_val_tr:.2f}" if vrp_val_tr is not None else "VRP_UNAVAILABLE",
+            vrp_val=vrp_val_tr,
+            gex_val=net_gex if has_gex else None,
         )
         return None
 
@@ -174,6 +207,12 @@ def _compute_trinity_0dte_neutral_context(
     is_nse_index = symbol in NSE_INDEX_OPTION_ROOTS
     if not is_s3_fly and not is_nse_index:
         # Blind OOS showed far-OTM SENSEX Iron Condor (S4) lacks net edge vs BFO spreads; allow S3 GEX Fly only on SENSEX.
+        _trace_trinity(
+            "S3_0DTE_GEX_FLY",
+            f"S3_INACTIVE_S4_DISABLED_BFO:ib_inside_pd={ib_inside_pd},ib_pct={ib.ib_range_pct:.2f},net_gex={net_gex:.2f}",
+            vrp_val=vrp_val_tr,
+            gex_val=net_gex if has_gex else None,
+        )
         return None
 
     lot_size = get_fno_lot_size(symbol)
@@ -194,6 +233,12 @@ def _compute_trinity_0dte_neutral_context(
         chain_contracts=chain_contracts if chain_contracts else None,
     )
     if not spread.legs or spread.max_profit <= 0 or spread.max_loss <= 0:
+        _trace_trinity(
+            sleeve_name,
+            "SPREAD_BUILD_FAILED",
+            vrp_val=vrp_val_tr,
+            gex_val=net_gex if has_gex else None,
+        )
         return None
     if spread.pricing_provenance != "LIVE_CHAIN" or not spread.buy_wings_l2_clean:
         logger.debug(
@@ -202,6 +247,12 @@ def _compute_trinity_0dte_neutral_context(
             symbol,
             spread.pricing_provenance,
             spread.buy_wings_l2_clean,
+        )
+        _trace_trinity(
+            sleeve_name,
+            f"BUY_WINGS_L2_UNCLEAN:{spread.pricing_provenance}",
+            vrp_val=vrp_val_tr,
+            gex_val=net_gex if has_gex else None,
         )
         return None
     from engine.defined_risk_spreads import verify_spread_l2_quotes
@@ -219,6 +270,12 @@ def _compute_trinity_0dte_neutral_context(
             sleeve_name,
             symbol,
             clean_reason,
+        )
+        _trace_trinity(
+            sleeve_name,
+            f"L2_QUOTES_UNCLEAN:{clean_reason}",
+            vrp_val=vrp_val_tr,
+            gex_val=net_gex if has_gex else None,
         )
         return None
 

@@ -277,4 +277,47 @@ describe('QuantRadarPanel UI Tests', () => {
       expect(screen.getByText(/1\.18x \(PROMOTED_CORE\)/)).toBeInTheDocument()
     })
   })
+
+  it('renders honest STANDBY_EOD TBT status and SESSION_CLOSED stage with SL/T1 levels', async () => {
+    global.fetch = vi.fn().mockImplementation((url) => {
+      const s = String(url)
+      if (s.includes('/skills/quant/armed-radar')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              status: 'ok',
+              data: {
+                items: [
+                  {
+                    symbol: 'NIFTY',
+                    stage: 'SESSION_CLOSED',
+                    direction: 'BULLISH',
+                    anchor_name: 'PDH',
+                    anchor_price: 25800,
+                    distance_atr: 0.1,
+                    stop_loss: 25740,
+                    target_1: 25930,
+                    no_chase_boundary: 25820,
+                    updated_at: '2026-12-10 15:35:00 IST',
+                    tbt_scout_promoted: false,
+                    tbt_scout_active: false,
+                    tbt_scout_status: 'STANDBY_EOD',
+                  },
+                ],
+              },
+            }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ status: 'ok', data: {} }) })
+    })
+
+    render(<QuantRadarPanel />)
+
+    await waitFor(() => {
+      expect(screen.getAllByText('SESSION_CLOSED').length).toBeGreaterThanOrEqual(2)
+      expect(screen.getByText('STANDBY_EOD')).toBeInTheDocument()
+      expect(screen.getByText(/25740 \/ 25930/)).toBeInTheDocument()
+    })
+  })
 })

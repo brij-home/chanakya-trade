@@ -288,10 +288,14 @@ def _soft_hygiene_rss_ceiling_mb() -> float:
 
         _pol_mg = get_discovery_policy()
         if _pol_mg.index_gg4_desk or _pol_mg.index_screener_desk:
-            return 1350.0
+            total_mb, _, _ = _get_system_ram_mb()
+            # Keep desk hygiene proportional to host RAM so 16-24 GB machines do not thrash live caches.
+            if total_mb >= 16384.0:
+                return min(2800.0, max(2000.0, total_mb * 0.10))
+            return 1650.0
     except Exception as exc_pol:
         logger.debug("[engine.memory_guard] Discovery policy check skipped: %s", exc_pol)
-    return 2000.0
+    return 2400.0
 
 
 def trim_memory_if_needed(force: bool = False) -> dict:
@@ -308,17 +312,17 @@ def trim_memory_if_needed(force: bool = False) -> dict:
     soft_ceiling_mb = _soft_hygiene_rss_ceiling_mb()
     now_mono = time.monotonic()
     with _hygiene_lock:
+        elapsed = (now_mono - _last_hygiene_trim_ts) if _last_hygiene_trim_ts > 0.0 else 9999.0
         hygiene_interval_due = (
-            not is_test_runner
-            and status.process_rss_mb >= 750.0
-            and (_last_hygiene_trim_ts <= 0.0 or (now_mono - _last_hygiene_trim_ts) >= 180.0)
+            not is_test_runner and status.process_rss_mb >= 750.0 and elapsed >= 180.0
         )
-        soft_rss_exceeded = not is_test_runner and status.process_rss_mb >= soft_ceiling_mb
+        soft_rss_exceeded = (
+            not is_test_runner and status.process_rss_mb >= soft_ceiling_mb and elapsed >= 120.0
+        )
+        moderate_due = status.pressure_level == "MODERATE" and elapsed >= 180.0
+        critical_due = status.pressure_level == "CRITICAL" and (is_test_runner or elapsed >= 45.0)
         triggered = (
-            force
-            or status.pressure_level in ("MODERATE", "CRITICAL")
-            or soft_rss_exceeded
-            or hygiene_interval_due
+            force or critical_due or moderate_due or soft_rss_exceeded or hygiene_interval_due
         )
         if triggered:
             _last_hygiene_trim_ts = now_mono

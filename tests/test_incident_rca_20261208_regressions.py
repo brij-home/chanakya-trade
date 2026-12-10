@@ -195,6 +195,7 @@ class TestInitialBalanceDataFrameSafety:
             df_5m=df_5m,
             chain=chain,
             df_daily=df_daily,
+            ref_time=idx[-1].to_pydatetime(),
         )
         assert len(alerts) == 1
         assert alerts[0].contract_symbol == "NFO:DATAPATTNS26DEC2400CE"

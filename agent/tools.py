@@ -2511,7 +2511,7 @@ def build_registry() -> ToolRegistry:
         snap = get_fyers_screener_focus_snapshot(force_refresh=force_refresh, include_eod=True)
         selected = get_fyers_focus_targets(bucket, top_n=max(1, min(50, int(top_n))))
         details = [snap.candidates[s].to_dict() for s in selected if s in snap.candidates]
-        return {
+        out = {
             "provenance": snap.provenance,
             "as_of": snap.as_of,
             "bucket": bucket,
@@ -2521,6 +2521,23 @@ def build_registry() -> ToolRegistry:
             "bullish_count": snap.bullish_count,
             "bearish_count": snap.bearish_count,
         }
+        try:
+            from engine.streaming_screener import get_streaming_screener
+
+            ss_snap = get_streaming_screener().evaluate(top_n=max(1, min(50, int(top_n))))
+            if ss_snap.provenance != "UNAVAILABLE":
+                out["streaming_screener"] = ss_snap.to_dict(top_n=max(1, min(50, int(top_n))))
+                out["local_screener_latency_ms"] = round(float(ss_snap.latency_ms), 2)
+                out["streamed_spots_count"] = int(ss_snap.streamed_spots_count)
+                out["streamed_futures_count"] = int(ss_snap.streamed_futures_count)
+                out["anomaly_scout_age_sec"] = ss_snap.anomaly_scout_age_sec
+                out["ban_filtered_count"] = max(
+                    int(getattr(snap, "ban_filtered_count", 0) or 0),
+                    int(ss_snap.ban_filtered_count),
+                )
+        except Exception as exc_ss_mcp:
+            logger.debug("[AgentTools] StreamingScreener focus attachment skipped: %s", exc_ss_mcp)
+        return out
 
     reg.register(
         name="get_fyers_focus_shortlist",

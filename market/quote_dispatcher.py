@@ -175,9 +175,14 @@ class QuoteDispatcher:
                 for s, q in stream_res.items():
                     if q and getattr(q, "last_price", 0.0) > 0:
                         combined[s] = q
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[market.quote_dispatcher] Non-fatal exception suppressed: {e_suppressed}"
+        except Exception as e_stream:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.quote_dispatcher",
+                e_stream,
+                action_taken="Stream quote lookup fallback to REST",
+                reason_prefix="ws_quotes",
             )
 
         unresolved = [

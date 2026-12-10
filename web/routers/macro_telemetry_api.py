@@ -391,8 +391,11 @@ async def skill_telemetry_summary():
     """Return institutional telemetry summary with failure patterns & self-learning recommendations."""
     try:
         from engine.telemetry import get_telemetry_summary
+        from agent.token_efficiency import get_cache_telemetry_summary
 
-        return _ok(get_telemetry_summary())
+        summary = dict(get_telemetry_summary())
+        summary["llm_cache"] = get_cache_telemetry_summary()
+        return _ok(summary)
     except Exception as e:
         raise _err(str(e))
 

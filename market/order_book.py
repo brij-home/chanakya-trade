@@ -38,6 +38,39 @@ from market.instruments import canonical_symbol
 
 _DEPTH_BOOKS: dict[str, BisectDepthBook] = {}
 _DEPTH_LOCK = threading.Lock()
+_INDEX_FUT_PROXY_CACHE: dict[str, tuple[float, str]] = {}
+_BSE_PROXY_INDEX_ROOTS = frozenset({"SENSEX", "BANKEX", "BSESN"})
+_NSE_PROXY_INDEX_ROOTS = frozenset({"NIFTY", "BANKNIFTY", "MIDCPNIFTY", "FINNIFTY"})
+
+
+def _resolve_index_fut_proxy_unlocked(canonical: str) -> str:
+    """Resolve an index's near-month future outside _DEPTH_LOCK so streaming workers never stall."""
+    now_m = time.monotonic()
+    cached = _INDEX_FUT_PROXY_CACHE.get(canonical)
+    if cached is not None:
+        ttl = 60.0 if cached[1] else 5.0
+        if (now_m - cached[0]) < ttl:
+            return cached[1]
+    fut_name = ""
+    if canonical in ("SENSEX", "BANKEX", "BSESN"):
+        try:
+            from engine.index_flow_proxy import resolve_front_month_index_future
+
+            fut_name = str(resolve_front_month_index_future(canonical) or "")
+        except Exception as e_fut_bse:
+            logger.debug(f"[market.order_book] BSE/BFO fallback fut book suppressed: {e_fut_bse}")
+    elif canonical in _NSE_PROXY_INDEX_ROOTS or canonical.endswith("INDEX"):
+        try:
+            from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
+
+            fut_name = str(resolve_tradable_tbt_symbol(canonical) or "")
+        except Exception as e_fut_sample:
+            logger.debug(f"[market.order_book] Fallback fut book suppressed: {e_fut_sample}")
+    fut_clean = canonical_symbol(fut_name) if fut_name else ""
+    if fut_clean == canonical:
+        fut_clean = ""
+    _INDEX_FUT_PROXY_CACHE[canonical] = (now_m, fut_clean)
+    return fut_clean
 
 
 def get_depth_book(symbol: str, max_depth: int = 50) -> BisectDepthBook:
@@ -52,50 +85,30 @@ def get_depth_book(symbol: str, max_depth: int = 50) -> BisectDepthBook:
             book_inst.symbol = canonical
             _DEPTH_BOOKS[canonical] = book_inst
         book = _DEPTH_BOOKS[canonical]
-        # Benchmark Spot Indices (-INDEX) do not have limit order books on any exchange.
-        # If the spot index book is empty, transparently link to its active near-month Futures book.
-        if book.total_bid_qty == 0 and book.total_ask_qty == 0:
-            if canonical in ("SENSEX", "BANKEX", "BSESN"):
-                # Fyers 50-depth TBT supports NSE/NFO only; BSE/BFO indices resolve 5-level L2 futures book.
-                try:
-                    from engine.index_flow_proxy import resolve_front_month_index_future
-
-                    fut_name = resolve_front_month_index_future(canonical)
-                    fut_clean = canonical_symbol(str(fut_name)) if fut_name else ""
-                    if fut_clean and fut_clean != canonical and fut_clean in _DEPTH_BOOKS:
-                        fut_book = _DEPTH_BOOKS[fut_clean]
-                        if fut_book.total_bid_qty > 0 or fut_book.total_ask_qty > 0:
-                            return fut_book
-                except Exception as e_fut_bse:
-                    logger.debug(
-                        f"[market.order_book] BSE/BFO fallback fut book suppressed: {e_fut_bse}"
-                    )
-            elif canonical in (
-                "NIFTY",
-                "BANKNIFTY",
-                "MIDCPNIFTY",
-                "FINNIFTY",
-            ) or canonical.endswith("INDEX"):
-                try:
-                    from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
-
-                    fut_name = resolve_tradable_tbt_symbol(canonical)
-                    fut_clean = canonical_symbol(str(fut_name))
-                    if fut_clean and fut_clean != canonical and fut_clean in _DEPTH_BOOKS:
-                        fut_book = _DEPTH_BOOKS[fut_clean]
-                        if fut_book.total_bid_qty > 0 or fut_book.total_ask_qty > 0:
-                            return fut_book
-                except Exception as e_fut_sample:
-                    logger.debug(
-                        f"[market.order_book] Fallback fut book suppressed: {e_fut_sample}"
-                    )
-        return book
+        needs_proxy = book.total_bid_qty == 0 and book.total_ask_qty == 0
+    # Benchmark Spot Indices (-INDEX) lack exchange order books; link to near-month futures
+    # outside _DEPTH_LOCK so contract-master/SQLite lookups never freeze WS/TBT threads.
+    if needs_proxy and (
+        canonical in _BSE_PROXY_INDEX_ROOTS
+        or canonical in _NSE_PROXY_INDEX_ROOTS
+        or canonical.endswith("INDEX")
+    ):
+        fut_clean = _resolve_index_fut_proxy_unlocked(canonical)
+        if fut_clean:
+            with _DEPTH_LOCK:
+                fut_book = _DEPTH_BOOKS.get(fut_clean)
+                if fut_book is not None and (
+                    fut_book.total_bid_qty > 0 or fut_book.total_ask_qty > 0
+                ):
+                    return fut_book
+    return book
 
 
 def clear_depth_books() -> None:
     """Clear all registered in-memory depth books (primarily for test isolation)."""
     with _DEPTH_LOCK:
         _DEPTH_BOOKS.clear()
+        _INDEX_FUT_PROXY_CACHE.clear()
 
 
 @dataclass

@@ -28,6 +28,7 @@ from engine.db_pool import (
 from engine.order_lifecycle import (
     ORDER_SCHEMA_VERSION,
     establish_reconciliation_baseline,
+    get_execution_tco_breakdown,
     mark_order_carried_to_cas,
     query_recent_daily_mtm_snapshots,
     query_recent_reconciliation_logs,
@@ -51,6 +52,7 @@ __all__ = [
     "configure_sqlite_connection",
     "detect_shadow_data_roots",
     "establish_reconciliation_baseline",
+    "get_execution_tco_breakdown",
     "get_sqlite_pool",
     "managed_sqlite_connection",
     "mark_order_carried_to_cas",

@@ -33,6 +33,13 @@ _WATCHDOG_CACHE_LOCK = threading.Lock()
 _LAST_WATCHDOG_REPORT: tuple[float, dict[str, Any]] = (0.0, {})
 
 
+def reset_watchdog_state() -> None:
+    """Clear cached watchdog report/divergence veto state (safe for test isolation & resets)."""
+    global _LAST_WATCHDOG_REPORT
+    with _WATCHDOG_CACHE_LOCK:
+        _LAST_WATCHDOG_REPORT = (0.0, {})
+
+
 def _extract_quote_price_and_meta(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {
@@ -220,34 +227,81 @@ def check_feed_watchdog(
     return result
 
 
-def is_standby_healthy_for_offload(
+def has_recent_divergence_veto(
     broker_key: str = "flattrade",
     *,
     divergence_veto_ttl_sec: float = 180.0,
 ) -> bool:
-    """Return True if standby broker is authenticated, unthrottled, and has no recent divergence veto."""
+    """Return True if a recent feed-watchdog check flagged cross-feed divergence on `broker_key`."""
+    sec_norm = str(broker_key or "").strip().lower()
+    if not sec_norm:
+        return False
+    with _WATCHDOG_CACHE_LOCK:
+        ts, report = _LAST_WATCHDOG_REPORT
+    if report and (time.monotonic() - ts) <= divergence_veto_ttl_sec:
+        return (
+            report.get("standby_provider") == sec_norm
+            and report.get("status") == "DIVERGENCE_WARNING"
+        )
+    return False
+
+
+def is_standby_healthy_for_offload(
+    broker_key: str = "flattrade",
+    *,
+    divergence_veto_ttl_sec: float = 180.0,
+    min_deadline_budget_sec: float = 4.0,
+) -> bool:
+    """Return True if standby broker is authenticated, has >=4s deadline headroom,
+    is unthrottled, and has no recent cross-feed divergence veto.
+    """
     sec_norm = str(broker_key or "").strip().lower()
     if not sec_norm or sec_norm == "mock":
         return False
+
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
+
+        dl = get_thread_rate_deadline()
+        if (
+            dl is not None
+            and dl > 0
+            and (float(dl) - time.monotonic()) < float(min_deadline_budget_sec)
+        ):
+            return False
+    except ImportError:
+        raise
+    except Exception as exc_dl:
+        logger.debug("[FeedWatchdog] Thread deadline check skipped: %s", exc_dl)
+
     try:
         from brokers.session import get_standby_data_brokers
 
         standbys = get_standby_data_brokers()
         if sec_norm not in standbys:
             return False
+    except ImportError:
+        raise
     except Exception as exc_sb:
         logger.debug("[FeedWatchdog] Standby lookup skipped: %s", exc_sb)
         return False
 
     # Veto offloading if a recent cross-feed divergence check flagged > threshold bps
-    with _WATCHDOG_CACHE_LOCK:
-        ts, report = _LAST_WATCHDOG_REPORT
-    if report and (time.monotonic() - ts) <= divergence_veto_ttl_sec:
-        if (
-            report.get("standby_provider") == sec_norm
-            and report.get("status") == "DIVERGENCE_WARNING"
-        ):
-            return False
+    if has_recent_divergence_veto(sec_norm, divergence_veto_ttl_sec=divergence_veto_ttl_sec):
+        return False
+
+    sec_broker = standbys.get(sec_norm)
+    if sec_broker is not None:
+        auth_fn = getattr(sec_broker, "is_authenticated", None)
+        if callable(auth_fn):
+            try:
+                if not auth_fn():
+                    return False
+            except Exception as exc_auth:
+                logger.warning(
+                    "[FeedWatchdog] Standby auth probe failed for %s: %s", sec_norm, exc_auth
+                )
+                return False
 
     if sec_norm == "flattrade":
         try:
@@ -256,7 +310,6 @@ def is_standby_healthy_for_offload(
             from config.constants import IST
             from market.flattrade_rate_gate import get_flattrade_rate_gate
 
-            sec_broker = standbys.get(sec_norm)
             if (
                 sec_broker is not None
                 and datetime.now(IST).time() >= dtime(15, 30)
@@ -269,6 +322,8 @@ def is_standby_healthy_for_offload(
             with getattr(rg, "_lock", None) or nullcontext():
                 if len(getattr(rg, "_waiters", ())) >= 2:
                     return False
+        except ImportError:
+            raise
         except Exception as exc_ft:
             logger.debug("[FeedWatchdog] Flattrade rate gate check skipped: %s", exc_ft)
     return True

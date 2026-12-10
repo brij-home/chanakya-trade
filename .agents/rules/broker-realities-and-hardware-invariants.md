@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Apply when working on broker integrations, Fyers Prime limits/TBT/OrderSocket, Flattrade failover, rate gates, or market feeds."
+---
+
 # Broker Realities, Data Stream Invariants & Zero-Hallucination Contracts
 
 > **CRITICAL INVARIANT**: Real capital is at stake. Trading decisions, alert generation, stop losses, and market breadth must NEVER be predicated on unverified broker capabilities, aspirational docstrings, or imaginary APIs.

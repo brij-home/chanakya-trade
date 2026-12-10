@@ -240,7 +240,21 @@ async def skill_gex_snapshot(
 
         from market.instruments import get_fno_lot_size
 
-        lot_sz = 1 if clean_sym in ("BTC", "ETH", "SOL") else get_fno_lot_size(clean_sym)
+        parsed_exp_date = None
+        for _exp_fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%Y%m%d"):
+            try:
+                parsed_exp_date = datetime.strptime(
+                    str(active_expiry or "").strip(), _exp_fmt
+                ).date()
+                break
+            except Exception:
+                continue
+
+        lot_sz = (
+            1
+            if clean_sym in ("BTC", "ETH", "SOL")
+            else get_fno_lot_size(clean_sym, expiry_date=parsed_exp_date)
+        )
 
         # Venue-specific check if no contracts exist
         if not contracts:
@@ -273,6 +287,8 @@ async def skill_gex_snapshot(
                         if is_bse
                         else f"Live option chain for {clean_sym} is currently unavailable outside market hours or contract refresh window. Spot price and candlestick chart are live."
                     ),
+                    "lot_size": lot_sz,
+                    "dte_days": None,
                     "pcr": None,
                     "pcr_sentiment": "UNAVAILABLE",
                     "max_pain": None,
@@ -372,9 +388,9 @@ async def skill_gex_snapshot(
             c_oi = ce.oi if ce else 0
             p_oi = pe.oi if pe else 0
 
-            # GEX in Crores (Rs.  10M)
-            call_gex = 0.5 * gamma * (spot**2) * c_oi * lot_sz / 1e7
-            put_gex = -0.5 * gamma * (spot**2) * p_oi * lot_sz / 1e7
+            # GEX in Crores (Rs. 10M) per 1% spot move; OI is already share-denominated
+            call_gex = 0.01 * gamma * (spot**2) * c_oi / 1e7
+            put_gex = -0.01 * gamma * (spot**2) * p_oi / 1e7
             net_gex = call_gex + put_gex
 
             gex_profile.append(
@@ -699,7 +715,18 @@ async def skill_gex_snapshot(
             ce_imb = (ce_buy_q / max(1, ce_sell_q)) if ce_sell_q > 0 else 1.0
             ce_sym = getattr(ce, "symbol", "") or ""
             ce_delta = getattr(ce, "delta", None)
+            ce_gamma = getattr(ce, "gamma", None)
             ce_theta = getattr(ce, "theta", None)
+            ce_vega = getattr(ce, "vega", None)
+            ce_ref_px = ce_lp if ce_lp > 0 else (ce_ask or ce_bid or 0.0)
+            ce_turnover_cr = (
+                round((ce_vol * ce_ref_px) / 1e7, 2) if (ce_vol > 0 and ce_ref_px > 0) else 0.0
+            )
+            ce_spread_pct = (
+                round(((ce_ask - ce_bid) / ce_ask) * 100.0, 2)
+                if (ce_bid and ce_ask and ce_ask > ce_bid > 0)
+                else 0.0
+            )
 
             pe_vol = getattr(pe, "volume", 0) or 0
             pe_oi = getattr(pe, "oi", 0) or 0
@@ -711,7 +738,18 @@ async def skill_gex_snapshot(
             pe_imb = (pe_buy_q / max(1, pe_sell_q)) if pe_sell_q > 0 else 1.0
             pe_sym = getattr(pe, "symbol", "") or ""
             pe_delta = getattr(pe, "delta", None)
+            pe_gamma = getattr(pe, "gamma", None)
             pe_theta = getattr(pe, "theta", None)
+            pe_vega = getattr(pe, "vega", None)
+            pe_ref_px = pe_lp if pe_lp > 0 else (pe_ask or pe_bid or 0.0)
+            pe_turnover_cr = (
+                round((pe_vol * pe_ref_px) / 1e7, 2) if (pe_vol > 0 and pe_ref_px > 0) else 0.0
+            )
+            pe_spread_pct = (
+                round(((pe_ask - pe_bid) / pe_ask) * 100.0, 2)
+                if (pe_bid and pe_ask and pe_ask > pe_bid > 0)
+                else 0.0
+            )
 
             call_gex = 0.0
             put_gex = 0.0
@@ -743,7 +781,11 @@ async def skill_gex_snapshot(
                     else (round(ce_bid, 2) if ce_bid else 0.0),
                     "calls_symbol": ce_sym,
                     "calls_delta": round(ce_delta, 3) if ce_delta is not None else None,
+                    "calls_gamma": round(ce_gamma, 4) if ce_gamma is not None else None,
                     "calls_theta": round(ce_theta, 2) if ce_theta is not None else None,
+                    "calls_vega": round(ce_vega, 2) if ce_vega is not None else None,
+                    "calls_turnover_cr": ce_turnover_cr,
+                    "calls_spread_pct": ce_spread_pct,
                     "calls_bid": round(ce_bid, 2) if ce_bid else 0.0,
                     "calls_ask": round(ce_ask, 2) if ce_ask else 0.0,
                     "calls_bid_qty": getattr(ce, "bid_qty", 0),
@@ -759,7 +801,11 @@ async def skill_gex_snapshot(
                     "puts_ltp": round(pe_lp, 2) if pe_lp else (round(pe_bid, 2) if pe_bid else 0.0),
                     "puts_symbol": pe_sym,
                     "puts_delta": round(pe_delta, 3) if pe_delta is not None else None,
+                    "puts_gamma": round(pe_gamma, 4) if pe_gamma is not None else None,
                     "puts_theta": round(pe_theta, 2) if pe_theta is not None else None,
+                    "puts_vega": round(pe_vega, 2) if pe_vega is not None else None,
+                    "puts_turnover_cr": pe_turnover_cr,
+                    "puts_spread_pct": pe_spread_pct,
                     "puts_bid": round(pe_bid, 2) if pe_bid else 0.0,
                     "puts_ask": round(pe_ask, 2) if pe_ask else 0.0,
                     "puts_bid_qty": getattr(pe, "bid_qty", 0),
@@ -794,10 +840,22 @@ async def skill_gex_snapshot(
         )
 
         zero_gamma = atm_strike
+        flip_candidates: list[float] = []
         for i in range(len(gex_profile) - 1):
-            if gex_profile[i]["net_gex"] <= 0 and gex_profile[i + 1]["net_gex"] > 0:
-                zero_gamma = gex_profile[i]["strike"]
-                break
+            g0 = gex_profile[i]["net_gex"]
+            g1 = gex_profile[i + 1]["net_gex"]
+            if (g0 <= 0 and g1 > 0) or (g0 >= 0 and g1 < 0):
+                s0 = gex_profile[i]["strike"]
+                s1 = gex_profile[i + 1]["strike"]
+                denom = abs(g0) + abs(g1)
+                interp = s0 + (abs(g0) / denom) * (s1 - s0) if denom > 0 else s0
+                flip_candidates.append(round(interp, 1))
+        if flip_candidates:
+            zero_gamma = (
+                min(flip_candidates, key=lambda fk: abs(fk - spot))
+                if spot > 0
+                else flip_candidates[0]
+            )
 
         pain_by_strike = {}
         for test_k in strikes:
@@ -871,9 +929,14 @@ async def skill_gex_snapshot(
 
             _total_net_gex = sum(g.get("net_gex", 0) for g in gex_profile)
             _max_abs_gex = max((abs(g.get("net_gex", 0)) for g in gex_profile), default=1) or 1
-            if _total_net_gex < 0:
+            _spot_below_flip = bool(spot > 0 and zero_gamma and spot < zero_gamma)
+            if _spot_below_flip or _total_net_gex < 0:
                 _gex_pct = abs(_total_net_gex) / _max_abs_gex * 100
-                _gex_posture = "EXTREME_NEGATIVE" if _gex_pct > 80 else "NEGATIVE"
+                _gex_posture = (
+                    "EXTREME_NEGATIVE"
+                    if (_gex_pct > 80 or (_spot_below_flip and _total_net_gex < 0))
+                    else "NEGATIVE"
+                )
             else:
                 _gex_pct = _total_net_gex / _max_abs_gex * 100
                 _gex_posture = "EXTREME_POSITIVE" if _gex_pct > 80 else "POSITIVE"
@@ -909,6 +972,7 @@ async def skill_gex_snapshot(
                                 blast_score=tb["score"] if tb else None,
                                 vol_oi_ratio=tb.get("vol_oi_ratio") if tb else None,
                                 imbalance_ratio=tb.get("imbalance_ratio") if tb else None,
+                                blast_option_type=tb.get("option_type") if tb else None,
                                 iv_skew=skew if skew else [],
                                 max_pain=float(mp) if mp else None,
                                 data_state=dstate,
@@ -938,6 +1002,33 @@ async def skill_gex_snapshot(
             except Exception:
                 conviction_data = None
 
+        _total_call_gex_cr = round(sum(g.get("call_gex", 0.0) for g in gex_profile), 1)
+        _total_put_gex_cr = round(sum(g.get("put_gex", 0.0) for g in gex_profile), 1)
+        _total_net_gex_cr = round(_total_call_gex_cr + _total_put_gex_cr, 1)
+        _atm_row_legs = strike_map.get(atm_strike) or {}
+        _atm_ce_leg = _atm_row_legs.get("CE")
+        _atm_pe_leg = _atm_row_legs.get("PE")
+        _atm_ce_px = (
+            float(
+                getattr(_atm_ce_leg, "last_price", 0.0) or getattr(_atm_ce_leg, "ask", 0.0) or 0.0
+            )
+            if _atm_ce_leg
+            else 0.0
+        )
+        _atm_pe_px = (
+            float(
+                getattr(_atm_pe_leg, "last_price", 0.0) or getattr(_atm_pe_leg, "ask", 0.0) or 0.0
+            )
+            if _atm_pe_leg
+            else 0.0
+        )
+        _atm_straddle = (
+            round(_atm_ce_px + _atm_pe_px, 2) if (_atm_ce_px > 0 and _atm_pe_px > 0) else None
+        )
+        _atm_straddle_pct = (
+            round((_atm_straddle / spot) * 100.0, 2) if (_atm_straddle and spot > 0) else None
+        )
+
         return _ok(
             {
                 "underlying": clean_sym,
@@ -946,6 +1037,8 @@ async def skill_gex_snapshot(
                 else ("BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"),
                 "expiry": active_expiry,
                 "expiries": expiries[:8] if expiries else [],
+                "lot_size": lot_sz,
+                "dte_days": dte_days,
                 "spot_price": round(spot, 2),
                 "spot_change": f"{chg_sign}{round(chg_val, 2)}",
                 "spot_change_pct": f"{chg_sign}{round(chg_pct, 2)}%",
@@ -979,6 +1072,11 @@ async def skill_gex_snapshot(
                 "zero_gamma": zero_gamma,
                 "call_wall": call_wall_strike,
                 "put_support": put_wall_strike,
+                "total_call_gex_cr": _total_call_gex_cr,
+                "total_put_gex_cr": _total_put_gex_cr,
+                "total_net_gex_cr": _total_net_gex_cr,
+                "atm_straddle": _atm_straddle,
+                "atm_straddle_pct": _atm_straddle_pct,
                 "gex_profile": gex_profile,
                 "delta_hedge": delta_hedge,
                 "iv_skew": iv_skew,
@@ -1000,6 +1098,7 @@ class ConvictionScoreRequest(BaseModel):
     blast_score: Optional[int] = None
     vol_oi_ratio: Optional[float] = None
     imbalance_ratio: Optional[float] = None
+    blast_option_type: Optional[str] = None
     iv_skew: Optional[list] = None
     max_pain: Optional[float] = None
     data_state: Optional[str] = None
@@ -1017,6 +1116,7 @@ async def skill_conviction_score(
     blast_score: Optional[float] = None,
     vol_oi_ratio: Optional[float] = None,
     imbalance_ratio: Optional[float] = None,
+    blast_option_type: Optional[str] = None,
     iv_skew: Optional[float] = None,
     max_pain: Optional[float] = None,
     data_state: Optional[str] = None,
@@ -1039,6 +1139,7 @@ async def skill_conviction_score(
             if imbalance_ratio is not None
             else (req.imbalance_ratio if req else None)
         )
+        eff_blast_opt = blast_option_type or (req.blast_option_type if req else None)
         eff_skew = iv_skew if iv_skew is not None else (req.iv_skew if req else None)
         eff_mp = max_pain if max_pain is not None else (req.max_pain if req else None)
         eff_ds = data_state or (req.data_state if req else None)
@@ -1064,6 +1165,7 @@ async def skill_conviction_score(
             blast_score=eff_blast,
             vol_oi_ratio=eff_vor,
             imbalance_ratio=eff_imb,
+            blast_option_type=eff_blast_opt,
             iv_skew=eff_skew,
             max_pain=eff_mp,
             data_state=eff_ds,

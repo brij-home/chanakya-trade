@@ -136,7 +136,7 @@ def test_get_ohlcv_coalesces_concurrent_live_requests(monkeypatch):
     import time as _t
     import market.history as mh
 
-    mh._df_memory_cache.clear()
+    mh.clear_df_memory_cache()
     calls = 0
 
     class _SlowBroker:
@@ -144,7 +144,8 @@ def test_get_ohlcv_coalesces_concurrent_live_requests(monkeypatch):
 
         def get_historical_data(self, **kwargs):
             nonlocal calls
-            calls += 1
+            if "RELIANCE_SF_TEST" in str(kwargs.get("symbol", "")):
+                calls += 1
             _t.sleep(0.08)
             return [
                 {

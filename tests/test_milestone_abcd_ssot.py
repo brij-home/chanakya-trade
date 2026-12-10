@@ -272,11 +272,14 @@ def test_detectors_reuse_cycle_ohlcv_and_quotes_map():
 
 def test_scan_equity_nfo_now_stages_armed_radar_before_tasks():
     from engine.auto_alert_engine import AutoAlertEngine
+    from engine.pipeline.universe_scheduler import run_armed_radar_pretrigger_pass
 
     src = inspect.getsource(AutoAlertEngine.scan_equity_nfo_now)
-    pos_armed = src.index("armed_radar.evaluate_universe(")
-    pos_executor = src.index("concurrent.futures.ThreadPoolExecutor(")
+    pos_armed = src.index("run_armed_radar_pretrigger_pass(")
+    pos_executor = src.index("_get_persistent_engine_pool(")
     assert pos_armed < pos_executor, "Pre-trigger armed_radar must run BEFORE detector pool launch"
+    helper_src = inspect.getsource(run_armed_radar_pretrigger_pass)
+    assert "armed_radar.evaluate_universe(" in helper_src
 
 
 def test_horizon_aware_anti_fomo_routes_extended_entries_to_pullback():

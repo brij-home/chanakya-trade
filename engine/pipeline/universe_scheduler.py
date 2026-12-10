@@ -12,15 +12,17 @@ import inspect
 import logging
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
+
+from config.constants import IST
+from config.discovery_policy import allows_context_symbol, get_discovery_policy
+from engine.alert_identity import canonical_alert_symbol
 
 _SCREENER_BONUS_CACHE_LOCK = threading.Lock()
 _SCREENER_BONUS_CACHE: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
 _EARLY_MOVER_CACHE_LOCK = threading.Lock()
 _EARLY_MOVER_CACHE: dict[tuple[str, int, int, int], tuple[float, list[str]]] = {}
-
-from config.discovery_policy import allows_context_symbol, get_discovery_policy
-from engine.alert_identity import canonical_alert_symbol
 
 logger = logging.getLogger("engine.pipeline.universe_scheduler")
 
@@ -203,6 +205,43 @@ def _screener_bonus_map(
     return bonus
 
 
+def _streaming_screener_bonus_map(
+    filtered: Sequence[str],
+    *,
+    bucket: str = "intraday_movers",
+    top_n: int = 30,
+    max_bonus: float = 5.5,
+) -> dict[str, float]:
+    """Build symbol -> rank bonus map from the local vectorized StreamingScreener (<20 ms)."""
+    bonus: dict[str, float] = {}
+    try:
+        from engine.streaming_screener import get_streaming_screener
+
+        snap = get_streaming_screener().evaluate(top_n=max(10, int(top_n)))
+        if snap.provenance == "UNAVAILABLE":
+            return bonus
+        pool_set = {canonical_alert_symbol(s).upper() for s in filtered if s}
+        if bucket == "coiling_near_pivot":
+            leaders = list(snap.coil_stalkers)
+        elif bucket == "derivatives_oi_leaders":
+            leaders = list(snap.futures_oi_leaders)
+        else:
+            leaders = list(
+                dict.fromkeys(
+                    list(snap.breakout_ignition)
+                    + list(snap.futures_oi_leaders)
+                    + list(snap.reversal_sweeps)
+                    + list(snap.ranked_targets)
+                )
+            )
+        ranked = [s for s in leaders if not pool_set or s in pool_set][: max(6, int(top_n))]
+        for idx, sym in enumerate(ranked):
+            bonus[sym] = max(0.6, max_bonus - idx * 0.16)
+    except Exception as exc_ss:
+        logger.debug("[UniverseScheduler] StreamingScreener bonus skipped: %s", exc_ss)
+    return bonus
+
+
 def identify_early_fno_movers(
     equities: Sequence[str],
     quotes_map: Optional[dict[str, Any]],
@@ -219,9 +258,12 @@ def identify_early_fno_movers(
         try:
             from market.fyers_screener_funnel import merge_screener_priority
 
-            return merge_screener_priority(filtered, top_screener_n=min(30, top_n), bucket=bucket)[
-                : max(1, int(top_n))
-            ]
+            return merge_screener_priority(
+                filtered,
+                top_screener_n=min(30, top_n),
+                bucket=bucket,
+                non_blocking=True,
+            )[: max(1, int(top_n))]
         except Exception:
             return filtered[: max(1, int(top_n))]
 
@@ -235,6 +277,12 @@ def identify_early_fno_movers(
     screener_rank_bonus = _screener_bonus_map(
         filtered, bucket=bucket, top_n=min(30, max(6, int(top_n)))
     )
+    stream_bonus = _streaming_screener_bonus_map(
+        filtered, bucket=bucket, top_n=min(30, max(6, int(top_n)))
+    )
+    for k_sb, v_sb in stream_bonus.items():
+        if v_sb > screener_rank_bonus.get(k_sb, 0.0):
+            screener_rank_bonus[k_sb] = v_sb
 
     active_movers: list[tuple[float, str]] = []
     quiet_pool: list[tuple[float, str]] = []
@@ -288,6 +336,12 @@ def identify_coiling_fno_candidates(
     coil_bonus = _screener_bonus_map(
         filtered, bucket="coiling_near_pivot", top_n=min(30, top_n), max_bonus=2.5
     )
+    stream_coil_bonus = _streaming_screener_bonus_map(
+        filtered, bucket="coiling_near_pivot", top_n=min(30, top_n), max_bonus=3.0
+    )
+    for k_cb, v_cb in stream_coil_bonus.items():
+        if v_cb > coil_bonus.get(k_cb, 0.0):
+            coil_bonus[k_cb] = v_cb
     if not quotes_map:
         if coil_bonus:
             return sorted(
@@ -346,6 +400,10 @@ def prioritize_equities_by_velocity(
     """Sort watched equities strictly honoring config.discovery_policy, Fyers Screener v3 & velocity rank."""
     filtered = _filter_policy_equities(equities)
     screener_bonus = _screener_bonus_map(filtered, bucket="intraday_movers", top_n=35)
+    stream_bonus = _streaming_screener_bonus_map(filtered, bucket="intraday_movers", top_n=35)
+    for k_sb, v_sb in stream_bonus.items():
+        if v_sb > screener_bonus.get(k_sb, 0.0):
+            screener_bonus[k_sb] = v_sb
 
     scored = sorted(
         filtered,
@@ -454,6 +512,51 @@ def precompute_cycle_features(
     return features_map
 
 
+def resolve_active_scan_indices(
+    watched_indices: Optional[Sequence[str]] = None,
+    *,
+    default_roots: Sequence[str] = DEFAULT_WATCHED_INDICES,
+) -> list[str]:
+    """Return active index scan roots obeying the discovery policy SSOT (`resolve_desk_index_roots`)."""
+    from config.discovery_policy import get_discovery_policy, resolve_desk_index_roots
+
+    policy = get_discovery_policy()
+    policy_roots = list(
+        resolve_desk_index_roots(policy, fallback=tuple(default_roots or DEFAULT_WATCHED_INDICES))
+    )
+    if not watched_indices:
+        return policy_roots
+    watched_set = {canonical_alert_symbol(s).upper() for s in watched_indices if s}
+    if not watched_set:
+        return policy_roots
+    filtered = [r for r in policy_roots if canonical_alert_symbol(r).upper() in watched_set]
+    return filtered or policy_roots
+
+
+def resolve_cycle_shared_equity_targets(
+    active_cycle_targets: Optional[Sequence[str]],
+    *,
+    exclude: Sequence[str] = (),
+    max_targets: int = 10,
+) -> Optional[list[str]]:
+    """Normalize shared cycle equity targets so all detectors reuse warmed cycle chains/OHLCV."""
+    if not active_cycle_targets:
+        return None
+    excluded = {canonical_alert_symbol(s).upper() for s in (exclude or ()) if s}
+    out: list[str] = []
+    seen: set[str] = set()
+    cap = max(1, int(max_targets or 10))
+    for sym in active_cycle_targets:
+        clean = canonical_alert_symbol(sym).upper()
+        if not clean or clean in seen or clean in excluded:
+            continue
+        seen.add(clean)
+        out.append(clean)
+        if len(out) >= cap:
+            break
+    return out or None
+
+
 def warm_cycle_target_chains(
     active_targets: Sequence[str],
     *,
@@ -461,7 +564,7 @@ def warm_cycle_target_chains(
     fetch_chain_fn: Optional[Callable[[str], Any]] = None,
     watched_indices: Sequence[str] = DEFAULT_WATCHED_INDICES,
     max_equity_chains: int = 10,
-    max_workers: int = 4,
+    max_workers: int = 3,
     wall_budget_sec: float = 5.5,
 ) -> None:
     """Concurrently pre-warm missing option chains within a strict wall-clock budget."""
@@ -482,13 +585,41 @@ def warm_cycle_target_chains(
     to_warm: list[tuple[str, str]] = []
     eq_budget = 0
     seen_clean: set[str] = set()
+    _ocm_inst = None
+    if fetch_chain_fn is None:
+        try:
+            from market.oc_manager import get_oc_manager
+
+            _ocm_inst = get_oc_manager()
+        except Exception as _ocm_init_exc:
+            logger.debug(
+                f"[UniverseScheduler] OCM unavailable during cycle warmup: {_ocm_init_exc}"
+            )
+    _idx_warm_set = {canonical_alert_symbol(w).upper() for w in (watched_indices or ()) if w}
+    max_workers = max(1, min(int(max_workers or 3), 3))
+
     for tgt in active_targets:
         c_tgt = canonical_alert_symbol(tgt).upper()
         if not c_tgt or c_tgt in seen_clean:
             continue
         seen_clean.add(c_tgt)
+        if _ocm_inst is not None and c_tgt not in _idx_warm_set:
+            try:
+                _ocm_inst.subscribe(c_tgt)
+            except Exception as _sub_exc:
+                logger.debug(f"[UniverseScheduler] OCM subscribe skipped for {c_tgt}: {_sub_exc}")
         if c_tgt in chains_map or tgt in chains_map:
             continue
+        if _ocm_inst is not None:
+            try:
+                _ocm_cached = _ocm_inst.get_cached_chain(c_tgt)
+                if _ocm_cached:
+                    chains_map[c_tgt] = _ocm_cached
+                    continue
+            except Exception as _ocm_get_exc:
+                logger.debug(
+                    f"[UniverseScheduler] OCM cache read skipped for {c_tgt}: {_ocm_get_exc}"
+                )
         if is_cached_fn is not None and is_cached_fn(c_tgt):
             try:
                 cached_ch = fetch_chain_fn(c_tgt)
@@ -678,17 +809,36 @@ def record_armed_radar_alerts(
     record_alert_fn: Callable[[Any], bool],
     pool_tls: Any = None,
     budget_sec: float = 10.0,
+    enable_seconds_confirmation: bool = True,
+    seconds_verify_fn: Optional[Callable[[str, str], dict[str, Any]]] = None,
+    max_seconds_checks: int = 5,
 ) -> list[Any]:
     """Build, enrich, and record armed/triggered radar alerts within a strict budget."""
+    import os
     import re
-    from datetime import datetime
-    from config.constants import IST_ZONE as IST
+    from config.constants import IST_ZONE as _IST_ARM
 
     recorded: list[Any] = []
     if not armed_states:
         return recorded
 
-    now_arm = datetime.now(IST)
+    sec_checker = seconds_verify_fn
+    if sec_checker is None and enable_seconds_confirmation:
+        in_test_arm = bool(
+            os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+        )
+        if not in_test_arm:
+            try:
+                from engine.streaming_screener import verify_finalist_seconds_acceptance
+
+                sec_checker = verify_finalist_seconds_acceptance
+            except Exception as exc_sec_imp:
+                logger.debug(
+                    "[UniverseScheduler] 15S confirmation hook unavailable: %s", exc_sec_imp
+                )
+    sec_checks_done = 0
+
+    now_arm = datetime.now(_IST_ARM)
     deadline = time.monotonic() + max(1.0, float(budget_sec))
     prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
     prev_rate_dl = None
@@ -704,17 +854,58 @@ def record_armed_radar_alerts(
         pool_tls.deadline = deadline
 
     try:
-        for st in armed_states:
+        # Prioritize TRIGGERED setups before ARMED setups so the strict wall budget serves highest urgency first
+        ordered_states = sorted(
+            [st for st in armed_states if st.stage in ("TRIGGERED", "ARMED")],
+            key=lambda s: (
+                0 if s.stage == "TRIGGERED" else 1,
+                float(getattr(s, "distance_atr", 9.9) or 9.9),
+            ),
+        )
+        eff_max_sec_checks = min(2, max(1, int(max_seconds_checks)))
+        for st in ordered_states:
             if time.monotonic() >= (deadline - 0.5):
                 logger.debug(
                     "[UniverseScheduler] Armed radar recording budget (%.1fs) reached; deferring remaining.",
                     budget_sec,
                 )
                 break
-            if st.stage not in ("ARMED", "TRIGGERED"):
-                continue
             if not st.stop_loss or not st.target_1 or st.spot <= 0:
                 continue
+
+            eff_stage = "IGNITED" if st.stage == "TRIGGERED" else "PRIMED"
+            eff_conf = 84 if st.stage == "TRIGGERED" else 76
+            eff_triggered_at = (
+                now_arm.strftime("%Y-%m-%d %H:%M:%S IST") if st.stage == "TRIGGERED" else None
+            )
+            eff_signals = list(st.confirmation_reasons)
+            sec_meta: Optional[dict[str, Any]] = None
+
+            if (
+                st.stage == "TRIGGERED"
+                and enable_seconds_confirmation
+                and sec_checker is not None
+                and sec_checks_done < eff_max_sec_checks
+                and time.monotonic() < (deadline - 3.0)
+            ):
+                sec_checks_done += 1
+                try:
+                    sec_meta = sec_checker(st.symbol, st.direction)
+                    if isinstance(sec_meta, dict) and sec_meta.get("status") == "AVAILABLE":
+                        if sec_meta.get("accepted") is True:
+                            eff_signals.append("15S_CONFIRMED")
+                        elif sec_meta.get("accepted") is False:
+                            eff_stage = "PRIMED"
+                            eff_conf = max(65, eff_conf - 8)
+                            eff_triggered_at = None
+                            eff_signals.append("15S_ACCEPTANCE_PENDING")
+                except Exception as exc_sec:
+                    logger.debug(
+                        "[UniverseScheduler] 15S confirmation skipped for %s: %s",
+                        st.symbol,
+                        exc_sec,
+                    )
+
             seg_arm = "FNO_INDEX" if st.asset_class == "INDEX" else "FNO_STOCK"
             exch_arm = "BFO" if st.symbol in ("SENSEX", "BANKEX") else "NFO"
             dir_slug = "bull" if st.direction == "BULLISH" else "bear"
@@ -725,16 +916,28 @@ def record_armed_radar_alerts(
                 session_date=now_arm.date(),
                 variant=f"{anc_slug}-{dir_slug}",
             )
+            arm_metrics: dict[str, Any] = {
+                "anchor_name": st.anchor_name,
+                "anchor_price": st.anchor_price,
+                "distance_atr": st.distance_atr,
+                "extension_atr": st.extension_atr,
+                "lead_time_sec": st.lead_time_sec,
+                "tbt_scout_promoted": st.tbt_scout_promoted,
+                "signals": eff_signals,
+            }
+            if sec_meta is not None:
+                arm_metrics["seconds_15s_acceptance"] = sec_meta
+
             arm_alert = alert_cls(
                 alert_id=aid_arm,
                 alert_type="LEVEL_ARMED_TRIGGER",
-                stage="IGNITED" if st.stage == "TRIGGERED" else "PRIMED",
+                stage=eff_stage,
                 symbol=st.symbol,
                 exchange=exch_arm,
                 segment=seg_arm,
                 direction=st.direction,
                 headline=(
-                    f"{st.symbol} {'TRIGGERED' if st.stage == 'TRIGGERED' else 'ARMED Pre-Breakout'} "
+                    f"{st.symbol} {'TRIGGERED' if eff_stage == 'IGNITED' else 'ARMED Pre-Breakout'} "
                     f"@ {st.anchor_name} ₹{st.anchor_price:,.1f}"
                 ),
                 summary=(
@@ -751,23 +954,19 @@ def record_armed_radar_alerts(
                 no_chase_boundary=float(st.no_chase_boundary)
                 if st.no_chase_boundary is not None
                 else None,
-                confidence=84 if st.stage == "TRIGGERED" else 76,
+                confidence=eff_conf,
                 created_at=now_arm.strftime("%Y-%m-%d %H:%M:%S IST"),
-                triggered_at=now_arm.strftime("%Y-%m-%d %H:%M:%S IST")
-                if st.stage == "TRIGGERED"
-                else None,
+                triggered_at=eff_triggered_at,
                 is_live=True,
                 environment="LIVE",
-                metrics={
-                    "anchor_name": st.anchor_name,
-                    "anchor_price": st.anchor_price,
-                    "distance_atr": st.distance_atr,
-                    "extension_atr": st.extension_atr,
-                    "lead_time_sec": st.lead_time_sec,
-                    "tbt_scout_promoted": st.tbt_scout_promoted,
-                    "signals": list(st.confirmation_reasons),
-                },
+                metrics=arm_metrics,
             )
+            if record_alert_fn and time.monotonic() >= (deadline - 0.5):
+                logger.debug(
+                    "[UniverseScheduler] Armed radar budget elapsed before recording %s.",
+                    st.symbol,
+                )
+                break
             try:
                 from engine.signal_enrichment import enrich_alert_with_feature_bus
 
@@ -780,10 +979,22 @@ def record_armed_radar_alerts(
                 logger.debug(
                     f"[UniverseScheduler] Armed radar FeatureBus enrichment note: {e_fb_arm}"
                 )
+            if time.monotonic() >= (deadline - 1.5):
+                logger.debug(
+                    "[UniverseScheduler] Armed radar budget low before F&O enrichment for %s; deferring remaining.",
+                    st.symbol,
+                )
+                break
             try:
                 enrich_fno_fn(arm_alert)
             except Exception as e_fno_arm:
                 logger.debug(f"[UniverseScheduler] Armed radar F&O enrichment note: {e_fno_arm}")
+            if time.monotonic() >= (deadline - 0.4):
+                logger.debug(
+                    "[UniverseScheduler] Armed radar budget exhausted after enrichment for %s; deferring.",
+                    st.symbol,
+                )
+                break
             if record_alert_fn(arm_alert):
                 recorded.append(arm_alert)
     finally:
@@ -793,3 +1004,218 @@ def record_armed_radar_alerts(
             set_rate_dl(prev_rate_dl)
 
     return recorded
+
+
+def pick_today_expiry_index(
+    targets: Sequence[str],
+    now_ist: Optional[datetime] = None,
+) -> Optional[str]:
+    """Identify which watched index expires today via canonical listed contracts or schedule."""
+    ref_dt = now_ist or datetime.now(IST)
+    today_d = ref_dt.date()
+    try:
+        from market.contract_selection import get_listed_contracts
+
+        for idx in targets:
+            try:
+                listed = get_listed_contracts(idx, as_of=ref_dt)
+                if any(getattr(c, "expiry", None) == today_d for c in listed):
+                    return str(idx)
+            except Exception as exc_lc:
+                logger.debug(f"[UniverseScheduler] Listed expiry probe skipped for {idx}: {exc_lc}")
+    except Exception as exc_imp:
+        logger.debug(f"[UniverseScheduler] Contract expiry lookup skipped: {exc_imp}")
+    try:
+        from engine.alert_expiry import is_expiry_day
+
+        return next(
+            (str(idx) for idx in targets if is_expiry_day(idx, ref_date=today_d)),
+            None,
+        )
+    except Exception as exc_ed:
+        logger.debug(f"[UniverseScheduler] Effective-dated expiry check skipped: {exc_ed}")
+    return None
+
+
+def warm_index_cycle_context(
+    index_roots: Sequence[str],
+    *,
+    chains_map: dict[str, Any],
+    ohlcv_map: dict[str, Any],
+    resolve_exchange_fn: Callable[[str], str],
+    get_index_ohlcv_fn: Callable[..., Any],
+    wall_budget_sec: float = 5.5,
+) -> None:
+    """Warm index chains (OCM RAM first, bounded concurrent REST for misses) and 5m OHLCV."""
+    from market.oc_manager import get_oc_manager
+    from market.options import get_options_chain
+
+    oc_mgr = get_oc_manager()
+    missing_chains: list[str] = []
+    for c_sym in index_roots:
+        try:
+            cached_ch = oc_mgr.get_cached_chain(c_sym)
+            if cached_ch:
+                chains_map[c_sym] = cached_ch
+            else:
+                missing_chains.append(c_sym)
+        except Exception as ce:
+            logger.debug(f"[UniverseScheduler] Index chain lookup failed for {c_sym}: {ce}")
+            missing_chains.append(c_sym)
+        try:
+            exch = resolve_exchange_fn(c_sym)
+            df_5m = get_index_ohlcv_fn(c_sym, interval="5minute", exchange=exch, days=2)
+            if df_5m is not None:
+                ohlcv_map[f"{c_sym}:5m"] = df_5m
+        except Exception as oe:
+            logger.debug(f"[UniverseScheduler] Index OHLCV warm failed for {c_sym}: {oe}")
+    if missing_chains:
+        warm_cycle_target_chains(
+            missing_chains,
+            chains_map=chains_map,
+            fetch_chain_fn=get_options_chain,
+            watched_indices=index_roots,
+            max_equity_chains=0,
+            max_workers=min(4, len(missing_chains)),
+            wall_budget_sec=wall_budget_sec,
+        )
+
+
+def run_armed_radar_pretrigger_pass(
+    *,
+    shadow_syms: Sequence[str],
+    ohlcv_map: dict[str, Any],
+    features_map: dict[str, Any],
+    quotes_map: Optional[dict[str, Any]],
+    get_shared_intraday_df_fn: Callable[..., Any],
+    generate_alert_id_fn: Callable[..., str],
+    alert_cls: Any,
+    enrich_fno_fn: Callable[[Any], Any],
+    record_alert_fn: Callable[[Any], bool],
+    pool_tls: Any = None,
+    budget_sec: float = 12.0,
+) -> list[Any]:
+    """Run Step 1.95 Armed-Level Pre-Trigger Radar within an explicit wall-clock deadline."""
+    from types import SimpleNamespace
+    from engine.daily_levels import calculate_intraday_cvd
+    from engine.feature_bus import compute_shared_features
+    from engine.level_state_machine import armed_radar
+    from market.fyers_rate_gate import set_thread_rate_deadline as _arm_set_dl
+    from market.fyers_tbt_manager import fyers_tbt_manager, resolve_tradable_tbt_symbol
+
+    prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+    prev_rate_dl = None
+    armed_deadline = time.monotonic() + max(2.0, float(budget_sec))
+    try:
+        prev_rate_dl = _arm_set_dl(armed_deadline)
+        if pool_tls is not None:
+            pool_tls.deadline = armed_deadline
+
+        shadow_ohlcv: dict[str, Any] = {}
+        for s_key, s_df in ohlcv_map.items():
+            if isinstance(s_key, str) and s_key.endswith(":5m"):
+                shadow_ohlcv[s_key[:-3]] = s_df
+
+        rest_hydrations = 0
+        for s_sym in shadow_syms:
+            c_sym = canonical_alert_symbol(s_sym).upper()
+            if c_sym not in shadow_ohlcv:
+                if time.monotonic() >= (armed_deadline - 4.0) or rest_hydrations >= 8:
+                    break
+                rest_hydrations += 1
+                ex_sym = "BSE" if c_sym in ("SENSEX", "BANKEX") else "NSE"
+                df_cached = get_shared_intraday_df_fn(
+                    c_sym,
+                    ex_sym,
+                    interval="5m",
+                    days=2,
+                    min_bars=12,
+                    is_test_env=False,
+                )
+                if df_cached is not None and not df_cached.empty:
+                    shadow_ohlcv[c_sym] = df_cached
+                    ohlcv_map.setdefault(f"{c_sym}:5m", df_cached)
+
+        if not shadow_ohlcv or time.monotonic() >= (armed_deadline - 1.0):
+            return []
+
+        arm_daily_levels = warm_armed_radar_daily_levels(
+            list(shadow_ohlcv.keys()),
+            quotes_map=quotes_map,
+            ohlcv_map=ohlcv_map,
+            wall_budget_sec=2.0,
+        )
+        arm_cvd: dict[str, Any] = {}
+        arm_depth: dict[str, dict[str, Any]] = {}
+        arm_internals: dict[str, Any] = {}
+
+        for c_sym, df_5 in shadow_ohlcv.items():
+            if c_sym not in features_map and df_5 is not None and len(df_5) >= 15:
+                try:
+                    _fv_arm = compute_shared_features(c_sym, df_5, use_cache=True)
+                    if isinstance(_fv_arm, dict) and _fv_arm.get("status") == "AVAILABLE":
+                        features_map[c_sym] = _fv_arm
+                except Exception as exc_fa:
+                    logger.debug(
+                        "[UniverseScheduler] Armed feature fill skipped for %s: %s", c_sym, exc_fa
+                    )
+            try:
+                if df_5 is not None and len(df_5) >= 5:
+                    _, cvd_slp, cvd_div = calculate_intraday_cvd(df_5)
+                    arm_cvd[c_sym] = SimpleNamespace(
+                        sample_count=len(df_5),
+                        cvd_divergence=cvd_div,
+                        cvd_bias=(
+                            "BULLISH" if cvd_slp > 0 else ("BEARISH" if cvd_slp < 0 else "NEUTRAL")
+                        ),
+                    )
+            except Exception as exc_cvd:
+                logger.debug("[UniverseScheduler] Armed CVD skipped for %s: %s", c_sym, exc_cvd)
+            try:
+                tbt_k = resolve_tradable_tbt_symbol(c_sym) or c_sym
+                dp = fyers_tbt_manager.get_50_depth(tbt_k)
+                if isinstance(dp, dict) and dp.get("status") == "LIVE":
+                    arm_depth[c_sym] = dp
+            except Exception as exc_dp:
+                logger.debug(
+                    "[UniverseScheduler] Armed TBT depth skipped for %s: %s", c_sym, exc_dp
+                )
+
+        try:
+            from engine.market_internals import compute_index_internals
+
+            for idx_i in ("NIFTY", "BANKNIFTY", "SENSEX"):
+                if idx_i in shadow_ohlcv:
+                    rep_i = compute_index_internals(idx_i, ws_only=True)
+                    if rep_i is not None and getattr(rep_i, "status", None) == "AVAILABLE":
+                        arm_internals[idx_i] = rep_i
+        except Exception as exc_mi:
+            logger.debug("[UniverseScheduler] Armed market internals skipped: %s", exc_mi)
+
+        armed_states = armed_radar.evaluate_universe(
+            shadow_syms,
+            ohlcv_5m_map=shadow_ohlcv,
+            daily_levels_map=arm_daily_levels,
+            internals_map=arm_internals,
+            quotes_map=quotes_map,
+            cvd_map=arm_cvd,
+            depth_map=arm_depth,
+            features_map=features_map,
+            promote_tbt=True,
+        )
+        rem_arm_budget = max(2.0, min(6.0, armed_deadline - time.monotonic()))
+        return record_armed_radar_alerts(
+            armed_states,
+            shadow_ohlcv=shadow_ohlcv,
+            quotes_map=quotes_map,
+            generate_alert_id_fn=generate_alert_id_fn,
+            alert_cls=alert_cls,
+            enrich_fno_fn=enrich_fno_fn,
+            record_alert_fn=record_alert_fn,
+            pool_tls=pool_tls,
+            budget_sec=rem_arm_budget,
+        )
+    finally:
+        if pool_tls is not None:
+            pool_tls.deadline = prev_dl
+        _arm_set_dl(prev_rate_dl)

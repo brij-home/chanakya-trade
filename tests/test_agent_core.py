@@ -534,3 +534,214 @@ class TestOpenAIContextFailover:
             res = p.chat(messages=[{"role": "user", "content": "analyze"}], stream=False)
             assert res == "fallback success"
             assert p.is_pool_available() is True
+
+
+class TestPromptCacheEfficiency:
+    """Verify static-first prompt ordering and Anthropic ephemeral cache breakpoints."""
+
+    def test_base_system_prompt_prefix_is_invariant_across_runtime_changes(self, monkeypatch):
+        from agent.prompts import (
+            build_runtime_context_block,
+            build_static_system_prompt,
+            build_system_prompt,
+        )
+
+        monkeypatch.setenv("TOTAL_CAPITAL", "200000")
+        monkeypatch.setenv("DEFAULT_RISK_PCT", "2")
+        monkeypatch.setenv("TRADING_MODE", "PAPER")
+        p1 = build_system_prompt()
+
+        monkeypatch.setenv("TOTAL_CAPITAL", "500000")
+        monkeypatch.setenv("DEFAULT_RISK_PCT", "1")
+        monkeypatch.setenv("TRADING_MODE", "LIVE")
+        p2 = build_system_prompt()
+
+        static_prefix = build_static_system_prompt()
+        assert p1.startswith(static_prefix)
+        assert p2.startswith(static_prefix)
+        assert "## Runtime Session Context" in p1
+        assert p1.index("## Format for Trade Recommendations") < p1.index(
+            "## Runtime Session Context"
+        )
+        assert build_runtime_context_block() in p2
+
+    def test_anthropic_cached_payload_marks_system_and_last_tool_without_mutation(self):
+        from agent.core import AnthropicProvider
+
+        raw_tools = [
+            {"name": "t1", "description": "one", "input_schema": {}},
+            {"name": "t2", "description": "two", "input_schema": {}},
+        ]
+        cached_sys, cached_tools = AnthropicProvider._build_anthropic_cached_payload(
+            "Static instructions", raw_tools
+        )
+
+        assert cached_sys == [
+            {"type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"}}
+        ]
+        assert cached_tools is not None
+        assert "cache_control" not in cached_tools[0]
+        assert cached_tools[-1]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in raw_tools[-1]
+
+    def test_observation_masking_preserves_recent_and_does_not_mutate(self):
+        from agent.token_efficiency import mask_stale_tool_observations
+
+        large_payload_1 = "X" * 600
+        large_payload_2 = "Y" * 600
+        large_payload_3 = "Z" * 600
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "go"},
+            {"role": "tool", "tool_call_id": "1", "content": large_payload_1},
+            {"role": "tool", "tool_call_id": "2", "content": large_payload_2},
+            {"role": "tool", "tool_call_id": "3", "content": large_payload_3},
+        ]
+        masked = mask_stale_tool_observations(msgs, keep_recent_turns=2, max_chars=400)
+        assert "[masked prior tool output: 600 chars omitted" in masked[2]["content"]
+        assert masked[3]["content"] == large_payload_2
+        assert masked[4]["content"] == large_payload_3
+        # Original input remains untouched
+        assert msgs[2]["content"] == large_payload_1
+
+    def test_anthropic_observation_masking_and_cache_telemetry(self):
+        from types import SimpleNamespace
+        from agent.token_efficiency import (
+            get_cache_telemetry_summary,
+            mask_stale_tool_observations,
+            record_prompt_cache_telemetry,
+            reset_all,
+        )
+
+        reset_all()
+        anth_msgs = [
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "A" * 500}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "B" * 500}],
+            },
+        ]
+        masked = mask_stale_tool_observations(anth_msgs, keep_recent_turns=1, max_chars=200)
+        assert "[masked prior tool output: 500 chars omitted]" in masked[0]["content"][0]["content"]
+        assert masked[1]["content"][0]["content"] == "B" * 500
+
+        fake_gem = SimpleNamespace(
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=5000,
+                cached_content_token_count=4200,
+                candidates_token_count=300,
+                thoughts_token_count=150,
+            )
+        )
+        stats = record_prompt_cache_telemetry("gemini", "gemini-4-hydrogen", fake_gem)
+        assert stats["cached_tokens"] == 4200
+        assert stats["thought_tokens"] == 150
+        summary = get_cache_telemetry_summary()
+        assert summary["gemini:gemini-4-hydrogen"]["calls"] == 1
+        reset_all()
+        assert get_cache_telemetry_summary() == {}
+
+    def test_council_templates_put_static_instructions_before_symbol(self):
+        from agent.prompts import BULL_RESEARCHER_PROMPT, SYNTHESIS_PROMPT
+
+        p_infy = BULL_RESEARCHER_PROMPT.format(
+            symbol="INFY", exchange="NSE", analyst_data="shared-data"
+        )
+        p_tcs = BULL_RESEARCHER_PROMPT.format(
+            symbol="TCS", exchange="NSE", analyst_data="shared-data"
+        )
+        marker = "## Target Security"
+        assert p_infy.split(marker, 1)[0] == p_tcs.split(marker, 1)[0]
+        assert SYNTHESIS_PROMPT.index("## Exact Output Format") < SYNTHESIS_PROMPT.index(
+            "## Target Security"
+        )
+
+    def test_openai_and_anthropic_streaming_capture_cache_telemetry(self, monkeypatch):
+        from types import SimpleNamespace
+        from agent.core import AnthropicProvider, OpenAIProvider
+        from agent.token_efficiency import get_cache_telemetry_summary, reset_all
+        from agent.tools import ToolRegistry
+
+        reset_all()
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        mock_oai_sdk = MagicMock()
+        mock_oai_client = MagicMock()
+        mock_oai_sdk.OpenAI.return_value = mock_oai_client
+
+        chunk_delta = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=SimpleNamespace(content="Hello", tool_calls=None),
+                )
+            ],
+            usage=None,
+        )
+        chunk_usage = SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(
+                prompt_tokens=2000,
+                completion_tokens=50,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=1600),
+            ),
+        )
+        mock_oai_client.chat.completions.create.return_value = [chunk_delta, chunk_usage]
+
+        with patch.dict("sys.modules", {"openai": mock_oai_sdk}):
+            oai = OpenAIProvider("gpt-4o", ToolRegistry(), "sys")
+            text, tcs = oai._stream_round([{"role": "user", "content": "hi"}], tools=None)
+            assert text == "Hello"
+            assert tcs == []
+            call_kw = mock_oai_client.chat.completions.create.call_args.kwargs
+            assert call_kw.get("stream_options") == {"include_usage": True}
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        mock_ant_sdk = MagicMock()
+        mock_ant_client = MagicMock()
+        mock_ant_sdk.Anthropic.return_value = mock_ant_client
+        stream_ctx = MagicMock()
+        stream_ctx.__enter__.return_value = stream_ctx
+        stream_ctx.__exit__.return_value = False
+        stream_ctx.__iter__.return_value = iter(
+            [
+                SimpleNamespace(
+                    type="content_block_delta",
+                    delta=SimpleNamespace(text="Hi"),
+                )
+            ]
+        )
+        stream_ctx.get_final_message.return_value = SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=300,
+                cache_read_input_tokens=2400,
+                cache_creation_input_tokens=0,
+                output_tokens=40,
+            )
+        )
+        mock_ant_client.messages.stream.return_value = stream_ctx
+
+        with patch.dict("sys.modules", {"anthropic": mock_ant_sdk}):
+            ant = AnthropicProvider("claude-sonnet-4-7", ToolRegistry(), "sys")
+            text, tcs = ant._stream_round([{"role": "user", "content": "hi"}], tools=None)
+            assert text == "Hi"
+            assert tcs == []
+
+        summary = get_cache_telemetry_summary()
+        assert summary["openai:gpt-4o"]["cached_tokens"] == 1600
+        assert summary["anthropic:claude-sonnet-4-7"]["cached_tokens"] == 2400
+        reset_all()
+
+    def test_check_token_efficiency_report_structure(self):
+        from scripts.check_token_efficiency import collect_report
+
+        report = collect_report()
+        ws = report["antigravity_workspace"]
+        llm = report["chanakya_llm_stack"]
+        assert ws["agents_md_truncated"] is False
+        assert ws["antigravityignore_present"] is True
+        assert ws["hooks_present"] is True
+        assert llm["static_prefix_pct"] > 80.0
+        assert llm["core_tools_est_tokens"] < llm["all_tools_est_tokens"]

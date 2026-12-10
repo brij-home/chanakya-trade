@@ -607,6 +607,17 @@ def get_trading_days_elapsed(
     return trading_days
 
 
+def get_trading_dte(
+    ref_date: date,
+    expiry_date: date,
+    exchange: str = "NSE",
+) -> int:
+    """Count remaining official exchange trading days strictly after ref_date up to expiry_date."""
+    if expiry_date <= ref_date:
+        return 0
+    return get_trading_days_elapsed(ref_date + timedelta(days=1), expiry_date, exchange=exchange)
+
+
 def is_trading_day(target_date: date, exchange: str = "NSE") -> bool:
     """
     Returns True if target_date is an official exchange trading day.

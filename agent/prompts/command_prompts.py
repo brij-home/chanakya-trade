@@ -24,26 +24,24 @@ Output format (keep it tight — this is a terminal):
 """
 
 ANALYZE_STOCK_PROMPT = """
-Perform a complete analysis of {symbol}. Use tools in this sequence:
-1. get_quote ["NSE:{symbol}"] — current price
-2. get_stock_news "{symbol}" — recent news
-3. fundamental_analyse "{symbol}" — business quality
-4. technical_analyse "{symbol}" — price action & indicators
-5. get_options_chain "{symbol}" — sentiment from options
+Perform a complete stock analysis using tools in this sequence:
+1. get_quote ["NSE:<symbol>"] — current price
+2. get_stock_news "<symbol>" — recent news
+3. fundamental_analyse "<symbol>" — business quality
+4. technical_analyse "<symbol>" — price action & indicators
+5. get_options_chain "<symbol>" — sentiment from options
 
 Then:
 - Give a BULLISH / BEARISH / NEUTRAL verdict with score
 - Suggest the best trading strategy for this stock right now
 - State entry, stop-loss, target, position size
 - List the top 2 risks
+
+Target symbol: {symbol}
 """
 
 STRATEGY_PROMPT = """
-The user wants to trade {symbol} with a {view} view.
-Capital available: ₹{capital}. Risk tolerance: {risk_pct}% per trade.
-DTE (days to expiry): {dte}.
-
-Evaluate and rank these strategies:
+Evaluate and rank these strategies for the target setup below:
 1. Buy stock (delivery)
 2. Buy call option (CE)
 3. Buy put option (PE)
@@ -59,6 +57,13 @@ For each relevant strategy:
 - State when this strategy works best
 
 Recommend the TOP strategy for the user's profile and explain why.
+
+## Target & User Profile
+- Symbol: {symbol}
+- View: {view}
+- Capital available: ₹{capital}
+- Risk tolerance: {risk_pct}% per trade
+- DTE (days to expiry): {dte}
 """
 
 # ── Strategy Builder Prompts ─────────────────────────────────

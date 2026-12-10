@@ -253,6 +253,12 @@ class TestBlastSignal:
         with_imb = _score_blast_signal_quality(75, None, 3.0)
         assert with_imb.score > base.score
 
+    def test_put_blast_is_bearish(self):
+        f = _score_blast_signal_quality(95, 38.5, 1.0, option_type="PE")
+        assert f.score == 10
+        assert f.signal == "BEARISH"
+        assert "PE" in f.detail
+
 
 # ── Veto System ───────────────────────────────────────────────────────────────
 

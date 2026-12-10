@@ -90,11 +90,13 @@ class ConvictionScore:
     trade_plan: Optional[Any] = None
     as_of: str = ""
     directional_score: Optional[int] = None
+    directional_bias: str = "NEUTRAL"
 
     def as_dict(self) -> dict:
         return {
             "total_score": self.total_score,
             "directional_score": self.directional_score,
+            "directional_bias": self.directional_bias,
             "verdict": self.verdict,
             "verdict_color": self.verdict_color,
             "summary": self.summary,
@@ -1036,11 +1038,11 @@ def _score_event_calendar() -> FactorScore:
 
         if not high_impact and not medium_impact:
             score = 9
-            signal = "BULLISH"
+            signal = "NEUTRAL"
             detail = "Clear 36h window — no scheduled high-impact events"
         elif not high_impact and len(medium_impact) <= 2:
             score = 7
-            signal = "BULLISH"
+            signal = "NEUTRAL"
             detail = f"Low-risk window: {len(medium_impact)} medium-impact events only"
         elif len(high_impact) == 1:
             score = 4
@@ -1078,10 +1080,12 @@ def _score_blast_signal_quality(
     blast_score: Optional[int] = None,
     vol_oi_ratio: Optional[float] = None,
     imbalance_ratio: Optional[float] = None,
+    option_type: Optional[str] = None,
 ) -> FactorScore:
     """
     Factor 12: Institutional Real-Time Order Flow Blast Quality.
     This is the ONLY real-time intraday factor — all others are EOD/daily.
+    Directionally tags CE blasts as BULLISH and PE blasts as BEARISH.
     """
     if blast_score is None and vol_oi_ratio is None:
         return FactorScore(
@@ -1093,6 +1097,8 @@ def _score_blast_signal_quality(
             axis="TIMING",
         )
 
+    opt_dir = str(option_type or "").strip().upper()
+    is_put_blast = opt_dir == "PE"
     score = 5
     details = []
 
@@ -1122,7 +1128,11 @@ def _score_blast_signal_quality(
         score = min(10, score + 1)
         details.append(f"Queue imbalance {imbalance_ratio:.1f}x — buyer aggression confirmed")
 
-    signal = "BULLISH" if score >= 7 else "BEARISH" if score <= 3 else "NEUTRAL"
+    if is_put_blast:
+        details.append("Put (PE) surge — bearish hedging/breakdown flow")
+        signal = "BEARISH" if score >= 7 else "NEUTRAL"
+    else:
+        signal = "BULLISH" if score >= 7 else "BEARISH" if score <= 3 else "NEUTRAL"
     return FactorScore(
         factor_id="blast_signal",
         label="Real-Time Blast Signal Quality",
@@ -1190,6 +1200,7 @@ def get_conviction_score(
     iv_skew: Optional[list] = None,
     max_pain: Optional[float] = None,
     data_state: Optional[str] = None,
+    blast_option_type: Optional[str] = None,
 ) -> ConvictionScore:
     """
     Compute the 12-Factor Orthogonal Conviction Score.
@@ -1210,7 +1221,7 @@ def get_conviction_score(
     is_testing = bool(os.environ.get("CHANAKYA_TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
 
     # ── Check 45s TTL Cache (Institutional factors are macro/daily/hourly) ───
-    cache_key = f"{underlying.strip().upper()}_{round(spot, 1)}_{round(pcr, 2) if pcr else 0}_{gex_posture}_{round(vix, 1) if vix else 0}_{blast_score}_{data_state}"
+    cache_key = f"{underlying.strip().upper()}_{round(spot, 1)}_{round(pcr, 2) if pcr else 0}_{gex_posture}_{round(vix, 1) if vix else 0}_{blast_score}_{blast_option_type}_{data_state}"
     clean_sym_key = underlying.strip().upper()
 
     now = time.time()
@@ -1254,7 +1265,7 @@ def get_conviction_score(
         # AXIS 5: TIMING
         _score_sector_rotation(underlying),
         _score_event_calendar(),
-        _score_blast_signal_quality(blast_score, vol_oi_ratio, imbalance_ratio),
+        _score_blast_signal_quality(blast_score, vol_oi_ratio, imbalance_ratio, blast_option_type),
     ]
 
     # ── Aggregate ─────────────────────────────────────────────────────────────
@@ -1303,10 +1314,28 @@ def get_conviction_score(
 
     # ── Data-Driven Trade Plan (Empirical Invalidation, Targets, R:R & ETA) ───
     trade_plan = None
+    _blast_opt_dir = str(blast_option_type or "").strip().upper()
+    if bullish > bearish:
+        plan_direction = "BUY"
+        dir_bias = "BULLISH"
+    elif bearish > bullish:
+        plan_direction = "SELL"
+        dir_bias = "BEARISH"
+    else:
+        # Tied directional count: break tie with options positioning (Put blast / sub-0.85 PCR)
+        if _blast_opt_dir == "PE" or (pcr is not None and pcr <= 0.85):
+            plan_direction = "SELL"
+            dir_bias = "CONFLICTED_BEARISH"
+        elif _blast_opt_dir == "CE" or (pcr is not None and pcr >= 1.05):
+            plan_direction = "BUY"
+            dir_bias = "CONFLICTED_BULLISH"
+        else:
+            plan_direction = "BUY"
+            dir_bias = "CONFLICTED"
+
     try:
         from engine.trade_plan import calculate_trade_plan
 
-        plan_direction = "BUY" if (bullish >= bearish) else "SELL"
         has_blast = blast_score is not None and blast_score >= 80
         trade_plan = calculate_trade_plan(
             symbol=underlying,
@@ -1332,6 +1361,7 @@ def get_conviction_score(
         trade_plan=trade_plan,
         as_of=datetime.now().strftime("%H:%M:%S IST"),
         directional_score=dir_normalized,
+        directional_bias=dir_bias,
     )
 
     if not is_testing:

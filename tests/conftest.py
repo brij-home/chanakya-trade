@@ -607,6 +607,20 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
                 clear_trade_plan_cache()
             except Exception:
                 pass
+        if "market.history" in sys.modules:
+            try:
+                from market.history import clear_df_memory_cache
+
+                clear_df_memory_cache()
+            except Exception:
+                pass
+        if "market.feed_watchdog" in sys.modules:
+            try:
+                from market.feed_watchdog import reset_watchdog_state
+
+                reset_watchdog_state()
+            except Exception:
+                pass
         if "engine.thematic_peer_sympathy" in sys.modules:
             try:
                 from engine.thematic_peer_sympathy import thematic_sympathy_engine
@@ -626,6 +640,13 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
                 from engine.risk_limits import risk_limits
 
                 risk_limits.reset_all()
+            except Exception:
+                pass
+        if "agent.token_efficiency" in sys.modules:
+            try:
+                from agent.token_efficiency import reset_all as reset_token_efficiency
+
+                reset_token_efficiency()
             except Exception:
                 pass
         if "engine.market_dynamics_governor" in sys.modules:

@@ -488,3 +488,64 @@ async def test_order_book_endpoint_uses_async_tbt_sampling(monkeypatch):
     res = await get_order_book_endpoint("NSE:RELIANCE26DECFUT")
     assert res["status"] == "ok"
     assert calls == [("NSE:RELIANCE26DECFUT", 120.0, True)]
+
+
+def test_build_l2_decision_intel_neutralizes_eod_settlement_books():
+    """Closed EOD_SETTLEMENT books must emit neutral frozen-book info instead of live trade calls."""
+    eod = _build_l2_decision_intel(
+        symbol="NSE:NIFTY26DECFUT",
+        ltp=25823.5,
+        obi=0.45,
+        spread_bps=0.0,
+        micro_skew_bps=-3.3,
+        has_resting_wall=True,
+        wall_side="BID",
+        wall_price=25810.0,
+        wall_ratio=13.0,
+        iceberg_detected=False,
+        iceberg_side=None,
+        is_market_open=False,
+        provenance="EOD_SETTLEMENT",
+        bid_notional_cr=31.72,
+        ask_notional_cr=27.70,
+    )
+    assert eod["bias"] == "NEUTRAL"
+    assert "EOD SETTLEMENT" in eod["badge"]
+    assert "MARKET CLOSED" in eod["decision"]
+
+
+def test_sensex_resolves_bse_future_in_depth_radar(monkeypatch):
+    """INDICES depth radar resolves SENSEX to its near-month BSE future rather than bare spot."""
+    from market import order_book as ob
+
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol",
+        lambda sym: "" if sym == "SENSEX" else f"NSE:{sym}26DECFUT",
+    )
+    monkeypatch.setattr(
+        "engine.index_flow_proxy.resolve_front_month_index_future",
+        lambda sym: "BSE:SENSEX26DECFUT" if sym == "SENSEX" else "",
+    )
+    monkeypatch.setattr(
+        ob,
+        "analyze_symbol_order_book",
+        lambda sym, allow_rest_fallback=False: ob.OrderBookSnapshot(
+            symbol=sym,
+            ltp=84300.0,
+            spread=5.0,
+            spread_pct=0.01,
+            total_bid_qty=100,
+            total_ask_qty=100,
+            obi_5=0.0,
+            obi_weighted=0.0,
+            bias="BALANCED",
+            bids=[{"price": 84297.0, "quantity": 100, "orders": 1}],
+            asks=[{"price": 84302.0, "quantity": 100, "orders": 1}],
+            provenance="LIVE_STREAM_L2",
+        ),
+    )
+    rows = get_universe_depth_radar(segment="INDICES", limit=10)
+    syms = [r["symbol"] for r in rows]
+    assert "BSE:SENSEX26DECFUT" in syms
+    assert "SENSEX" not in syms
+    assert all("depth_tier" in r for r in rows)

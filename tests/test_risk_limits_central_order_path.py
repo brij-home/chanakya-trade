@@ -10,11 +10,12 @@ Regression tests for RISK-01, RISK-02, RISK-04, RISK-13 and TASK P2-A/P2-B:
 
 import pytest
 from engine.order_lifecycle import (
+    close_orders_db,
     preview_order_intent,
     confirm_order_intent,
     execute_order_intent,
 )
-from engine.risk_limits import risk_limits
+import engine.risk_limits as _rl_mod
 
 
 @pytest.fixture(autouse=True)
@@ -22,10 +23,13 @@ def clean_risk_db(tmp_path, monkeypatch):
     db_file = tmp_path / "risk_test.db"
     monkeypatch.setenv("RISK_DB_PATH", str(db_file))
     orders_db = tmp_path / "orders_test.db"
+    close_orders_db()
     monkeypatch.setattr("engine.order_lifecycle._get_db_path", lambda: orders_db)
-    risk_limits._db = db_file
-    risk_limits._init_db()
-    risk_limits.reset_all()
+    monkeypatch.setattr(_rl_mod.risk_limits, "_db", db_file)
+    _rl_mod.risk_limits._init_db()
+    _rl_mod.risk_limits.reset_all()
+    yield
+    close_orders_db()
 
 
 def test_giant_notional_order_rejected_at_preview(monkeypatch):
@@ -56,7 +60,7 @@ def test_daily_loss_cap_blocks_execution(monkeypatch):
     confirm_order_intent(order.order_id, preview_hash=order.preview_hash)
 
     # 2. Record 15k loss in daily_trades, breaching the 10k daily loss cap
-    risk_limits.record_trade("INFY", "BUY", 10, 1500.0, pnl=-15000.0)
+    _rl_mod.risk_limits.record_trade("INFY", "BUY", 10, 1500.0, pnl=-15000.0)
 
     # 3. Attempt execution -> must be blocked with PermissionError
     with pytest.raises(PermissionError, match="violates risk limits"):
@@ -79,9 +83,9 @@ def test_consecutive_losses_tilt_lockout_blocks_execution(monkeypatch):
     confirm_order_intent(order.order_id, preview_hash=order.preview_hash)
 
     # 2. Record 3 consecutive losses
-    risk_limits.record_trade("TCS", "BUY", 1, 3500.0, pnl=-100.0)
-    risk_limits.record_trade("TCS", "BUY", 1, 3500.0, pnl=-150.0)
-    risk_limits.record_trade("TCS", "BUY", 1, 3500.0, pnl=-200.0)
+    _rl_mod.risk_limits.record_trade("TCS", "BUY", 1, 3500.0, pnl=-100.0)
+    _rl_mod.risk_limits.record_trade("TCS", "BUY", 1, 3500.0, pnl=-150.0)
+    _rl_mod.risk_limits.record_trade("TCS", "BUY", 1, 3500.0, pnl=-200.0)
 
     # 3. Attempt execution -> must be blocked by tilt lockout
     with pytest.raises(PermissionError, match="Tilt & revenge trading alert"):
@@ -93,9 +97,9 @@ def test_remaining_loss_room_sign_is_positive(monkeypatch):
     monkeypatch.setenv("MAX_DAILY_LOSS", "20000.0")
 
     # Record 5k loss
-    risk_limits.record_trade("SBIN", "BUY", 10, 600.0, pnl=-5000.0)
+    _rl_mod.risk_limits.record_trade("SBIN", "BUY", 10, 600.0, pnl=-5000.0)
 
-    status = risk_limits.get_status()
+    status = _rl_mod.risk_limits.get_status()
     assert status["daily_loss"] == -5000.0
     # Room remaining must be +15000, NOT negative -15000
     assert status["remaining_loss_room"] == 15000.0

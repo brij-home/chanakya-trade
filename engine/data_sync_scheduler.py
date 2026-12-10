@@ -671,6 +671,16 @@ class DataSyncScheduler:
                     logger.debug(
                         f"[DataSync] Pre-market levels verified on disk/RAM ({cached_count} symbols for {today_str})."
                     )
+            else:
+                from engine.daily_levels import get_daily_levels_store
+
+                store = get_daily_levels_store()
+                cached_count = len(store.get_all_for_today(today_str))
+                if cached_count < 10:
+                    logger.warning(
+                        f"[DataSync] DailyLevels store under-populated ({cached_count} < 10 for {today_str}); re-priming F&O universe..."
+                    )
+                    await asyncio.to_thread(self.sync_premarket_levels)
 
         # Check 1: Post-Market EOD sync (Runs between 16:00 and 19:00 IST on trading days)
         if 16 <= now_ist.hour < 19:

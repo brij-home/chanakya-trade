@@ -801,12 +801,42 @@ def _log_rate_gate_denied(operation: str, *, default_level: int = logging.WARNIN
 
 
 class _FyersApiProbeNoiseFilter(logging.Filter):
-    """Suppress expected SDK error logs during a thread-local quotes_v2 WAF probe."""
+    """Suppress expected SDK error logs during v2 probes or retryable attempt-1 buffering."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if getattr(_FYERS_SDK_TLS, "suppress_v2_probe_error", False):
             return False
+        deferred = getattr(_FYERS_SDK_TLS, "deferred_sdk_records", None)
+        if isinstance(deferred, list):
+            deferred.append(record)
+            return False
         return True
+
+
+def _resolve_fyers_rest_timeout(url: str) -> tuple[float, float]:
+    """Return explicit (connect, read) HTTP timeouts tuned per Fyers REST endpoint."""
+    norm_url = str(url or "").lower()
+    # Fyers expired F&O endpoint computes/hydrates historical OI & Greeks server-side
+    # and frequently exceeds 8s on cold monthly option contracts.
+    if "/history/fno/expired/" in norm_url:
+        return (3.05, 25.0)
+    if "/history" in norm_url:
+        return (3.05, 18.0)
+    return (3.05, 8.0)
+
+
+def _replay_sdk_log_records(records: list[logging.LogRecord]) -> None:
+    """Emit buffered FyersAPI SDK log records unchanged when a call fails non-transiently."""
+    if not records:
+        return
+    sdk_logger = logging.getLogger("FyersAPI")
+    prev_deferred = getattr(_FYERS_SDK_TLS, "deferred_sdk_records", None)
+    _FYERS_SDK_TLS.deferred_sdk_records = None
+    try:
+        for rec in records:
+            sdk_logger.handle(rec)
+    finally:
+        _FYERS_SDK_TLS.deferred_sdk_records = prev_deferred
 
 
 def _attach_safe_json_hook(session: Any) -> None:
@@ -938,7 +968,10 @@ def _patch_fyers_rest_service(fyers_obj: Any, *, proxy_url: Optional[str] = None
 
             def _timed_request(*args: Any, **kwargs: Any) -> Any:
                 if kwargs.get("timeout") is None:
-                    kwargs["timeout"] = (3.05, 8.0)
+                    target_url = kwargs.get("url")
+                    if not target_url and len(args) > 1:
+                        target_url = args[1]
+                    kwargs["timeout"] = _resolve_fyers_rest_timeout(str(target_url or ""))
                 return orig_request(*args, **kwargs)
 
             _timed_request._chanakya_timed = True  # type: ignore[attr-defined]
@@ -980,6 +1013,75 @@ def _get_sdk():
         return fyersModel
     except ImportError:
         raise RuntimeError("fyers-apiv3 not installed. Run:\n  pip install fyers-apiv3")
+
+
+def _is_fyers_transport_error_resp(data: Any) -> bool:
+    """True when FyersServiceSync returned its -99/'Bad request' catch-all on socket reset or timeout."""
+    if not isinstance(data, dict):
+        return False
+    return (
+        data.get("s") != "ok"
+        and data.get("code") == -99
+        and str(data.get("message", "")).strip().lower() == "bad request"
+    )
+
+
+def _call_sdk_read_with_transient_retry(call_fn: Any, *, delay_sec: float = 0.25) -> Any:
+    """
+    Execute an idempotent Fyers SDK read call with a single retry on transient transport errors.
+
+    SDK error logs raised on attempt 1 are buffered briefly:
+    - If attempt 1 fails with a non-transport error (e.g. HTTP 400/401/500), buffered
+      logs are replayed verbatim (zero error suppression).
+    - If attempt 1 suffers a transient timeout/reset and attempt 2 recovers, the transient
+      attempt-1 error is logged at DEBUG so ops telemetry is not spammed by recovered blips.
+    - If attempt 2 also fails, attempt 2 logs directly (and attempt-1 logs are replayed if
+      attempt 2 raised without logging).
+    """
+    sdk_logger = logging.getLogger("FyersAPI")
+    if not any(isinstance(f, _FyersApiProbeNoiseFilter) for f in sdk_logger.filters):
+        sdk_logger.addFilter(_FyersApiProbeNoiseFilter())
+
+    prev_deferred = getattr(_FYERS_SDK_TLS, "deferred_sdk_records", None)
+    deferred: list[logging.LogRecord] = []
+    _FYERS_SDK_TLS.deferred_sdk_records = deferred
+    try:
+        res = call_fn()
+    except (ConnectionError, TimeoutError, OSError) as first_exc:
+        _FYERS_SDK_TLS.deferred_sdk_records = prev_deferred
+        time.sleep(delay_sec)
+        try:
+            retry_res = call_fn()
+        except Exception:
+            _replay_sdk_log_records(deferred)
+            raise
+        if _is_fyers_transport_error_resp(retry_res):
+            _replay_sdk_log_records(deferred)
+        else:
+            logger.debug("[FyersAPI] Recovered transient SDK exception on retry: %s", first_exc)
+        return retry_res
+    except Exception:
+        _FYERS_SDK_TLS.deferred_sdk_records = prev_deferred
+        _replay_sdk_log_records(deferred)
+        raise
+
+    _FYERS_SDK_TLS.deferred_sdk_records = prev_deferred
+    if _is_fyers_transport_error_resp(res):
+        time.sleep(delay_sec)
+        try:
+            retry_res = call_fn()
+        except Exception:
+            _replay_sdk_log_records(deferred)
+            raise
+        if not _is_fyers_transport_error_resp(retry_res):
+            logger.debug(
+                "[FyersAPI] Recovered transient SDK transport error (-99) on retry (%d deferred log(s)).",
+                len(deferred),
+            )
+        return retry_res
+
+    _replay_sdk_log_records(deferred)
+    return res
 
 
 def _is_fyers_auth_error(data: Any) -> bool:
@@ -1488,14 +1590,23 @@ class FyersAPI(BrokerAPI):
 
             if dt_token < latest_reset:
                 return True
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.fyers] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_tok:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "brokers.fyers",
+                e_tok,
+                action_taken="Token expiry boundary check fallback",
+                reason_prefix="is_token_expired",
+            )
         return False
 
     def _notify_sockets_token_updated(self, token: str) -> None:
         """Instantly propagate renewed token to background streaming sockets."""
         if not token or not self._app_id:
             return
+        from engine.telemetry import record_throttled_incident
+
         try:
             from market.fyers_sdk_hardening import (
                 install_fyers_sdk_hardening,
@@ -1505,20 +1616,35 @@ class FyersAPI(BrokerAPI):
             install_fyers_sdk_hardening()
             invalidate_tbt_url_cache()
         except Exception as exc:
-            logger.debug("[brokers.fyers] TBT URL cache invalidation skipped: %s", exc)
+            record_throttled_incident(
+                "brokers.fyers",
+                exc,
+                action_taken="TBT URL cache invalidation skipped on token refresh",
+                reason_prefix="notify_tbt_cache",
+            )
         try:
             from market.fyers_tbt_manager import fyers_tbt_manager
 
             fyers_tbt_manager.update_token(access_token=token, app_id=self._app_id)
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.fyers] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as exc:
+            record_throttled_incident(
+                "brokers.fyers",
+                exc,
+                action_taken="TBT socket token refresh failed",
+                reason_prefix="notify_tbt_manager",
+            )
 
         try:
             from market.websocket import ws_manager
 
             ws_manager.update_token(access_token=token, app_id=self._app_id)
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.fyers] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as exc:
+            record_throttled_incident(
+                "brokers.fyers",
+                exc,
+                action_taken="Data WS token refresh failed",
+                reason_prefix="notify_ws_manager",
+            )
 
         try:
             from market.fyers_order_stream import fyers_order_stream
@@ -1532,14 +1658,19 @@ class FyersAPI(BrokerAPI):
                 ):
                     fyers_order_stream.stop()
                 get_fyers_ws_arbiter().release_slot("ORDER")
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.fyers] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as exc:
+            record_throttled_incident(
+                "brokers.fyers",
+                exc,
+                action_taken="OrderSocket token sync failed",
+                reason_prefix="notify_order_stream",
+            )
 
         # Instantly clear any circuit breaker trip caused by previous token expiry
         try:
             get_fyers_circuit_breaker().record_auth_success()
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.fyers] Error recording auth success: {e_suppressed}")
+        except Exception as exc:
+            logger.debug(f"[brokers.fyers] Error recording auth success: {exc}")
 
     def _load_token(self) -> None:
         try:
@@ -1561,8 +1692,15 @@ class FyersAPI(BrokerAPI):
                     self._token_ts = 0.0
                     self._profile = None
                     self._fyers = None
-        except Exception as e_suppressed:
-            logger.debug(f"[brokers.fyers] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_load:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "brokers.fyers",
+                e_load,
+                action_taken="Fyers saved token load failed",
+                reason_prefix="load_token",
+            )
 
     def _save_token(self, token: str) -> None:
         from brokers.base import save_secure_token
@@ -3009,7 +3147,7 @@ class FyersAPI(BrokerAPI):
             req_token_ts = getattr(self, "_token_ts", 0.0)
             data = None
             try:
-                data = fyers.optionchain(params)
+                data = _call_sdk_read_with_transient_retry(lambda: fyers.optionchain(params))
             finally:
                 _end_fyers_inflight(
                     FyersCallCategory.DEPTH_CHAIN,
@@ -3150,7 +3288,27 @@ class FyersAPI(BrokerAPI):
                 except (ValueError, TypeError):
                     return None
 
-            for item in payload.get("optionsChain", []):
+            raw_oc_items = payload.get("optionsChain", []) or []
+            _missing_lot_syms = [
+                str(it.get("symbol") or "").strip()
+                for it in raw_oc_items
+                if it.get("strike_price") not in (None, -1)
+                and str(it.get("option_type", "")).upper() in ("CE", "PE")
+                and int(it.get("lotSize", 0) or 0) <= 1
+                and it.get("symbol")
+            ]
+            _batch_lot_map: dict[str, int] = {}
+            if _missing_lot_syms:
+                try:
+                    from market.symbol_master import get_lot_sizes_batch
+
+                    _batch_lot_map = get_lot_sizes_batch(_missing_lot_syms)
+                except Exception as exc_lot_batch:
+                    logger.debug(f"[fyers] Batch option lot lookup skipped: {exc_lot_batch}")
+                    _batch_lot_map = {}
+            _und_fallback_lot = 0
+
+            for item in raw_oc_items:
                 stk = item.get("strike_price")
                 if stk is None or stk == -1:
                     continue  # Spot underlying header row
@@ -3193,7 +3351,18 @@ class FyersAPI(BrokerAPI):
                     lot_size=(
                         int(item.get("lotSize", 0) or 0)
                         if int(item.get("lotSize", 0) or 0) > 1
-                        else (_get_fyers_contract_lot_size(contract_sym, underlying))
+                        else (
+                            _batch_lot_map[contract_sym]
+                            if _batch_lot_map.get(contract_sym, 0) > 1
+                            else (
+                                _und_fallback_lot
+                                or (
+                                    _und_fallback_lot := _get_fyers_contract_lot_size(
+                                        contract_sym, underlying
+                                    )
+                                )
+                            )
+                        )
                     ),
                     exchange=(
                         "MCX"
@@ -3248,7 +3417,16 @@ class FyersAPI(BrokerAPI):
         """Tier-0 zero-REST expiry lookup from official NSE_FO / BSE_FO symbol master CSVs."""
         try:
             from datetime import timezone as _tz
-            from market.symbol_master import get_active_expiries, load_master
+            import datetime as _dt_mod
+            from market.instrument_master import get_master_expiries_and_epochs
+            from market.symbol_master import (
+                _IN_MEMORY_CACHE as _SM_MEM_CACHE,
+                _cache_path as _sm_cache_path,
+                _get_underlying_rows_index,
+                _is_fresh as _sm_is_fresh,
+                get_active_expiries,
+                load_master,
+            )
             from market.instruments import resolve_corporate_alias
 
             s = str(underlying or "").strip().upper()
@@ -3270,16 +3448,32 @@ class FyersAPI(BrokerAPI):
             clean = resolve_corporate_alias(alias_map.get(clean, clean))
             target_exch = exch or ("BSE" if clean in ("SENSEX", "BANKEX") else "NSE")
             master_name = "BSE_FO" if target_exch == "BSE" else "NSE_FO"
+            now_ts = int(time.time())
+            is_test_runner = bool(
+                os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+            )
+            if (
+                not is_test_runner
+                and master_name not in _SM_MEM_CACHE
+                and _sm_is_fresh(_sm_cache_path(master_name))
+            ):
+                today_utc = _dt_mod.datetime.now(_tz.utc).strftime("%Y-%m-%d")
+                sql_dates, sql_epochs = get_master_expiries_and_epochs(
+                    master_name,
+                    clean,
+                    min_expiry_epoch=now_ts - 86400,
+                    fresh_date_prefix=today_utc,
+                )
+                if sql_dates and sql_epochs:
+                    return sql_dates, sql_epochs
             active_dates = get_active_expiries(underlying, exch=target_exch)
             if not active_dates:
                 return [], {}
             date_strs = [d.isoformat() for d in active_dates]
             epoch_map: dict[str, str] = {}
             master_data = load_master(master_name, offline_fallback=True)
-            now_ts = int(time.time())
-            for row in master_data.values():
-                if (row.get("underSym") or row.get("exSymbol")) != clean:
-                    continue
+            rows_iter = _get_underlying_rows_index(master_name, master_data).get(clean, ())
+            for row in rows_iter:
                 ep = row.get("expiryDate")
                 if ep and int(ep) >= now_ts - 86400:
                     iso = datetime.fromtimestamp(int(ep), _tz.utc).date().isoformat()
@@ -3575,13 +3769,15 @@ class FyersAPI(BrokerAPI):
         if not _fyers_rate_limiter.acquire(category=FyersCallCategory.HISTORICAL):
             return []
         try:
-            exp_res = fyers.expiry_dates(
-                {
-                    "symbol": fyers_sym,
-                    "date_format": 1,
-                    "range_from": range_from_d.strftime("%Y-%m-%d"),
-                    "range_to": range_to_d.strftime("%Y-%m-%d"),
-                }
+            exp_res = _call_sdk_read_with_transient_retry(
+                lambda: fyers.expiry_dates(
+                    {
+                        "symbol": fyers_sym,
+                        "date_format": 1,
+                        "range_from": range_from_d.strftime("%Y-%m-%d"),
+                        "range_to": range_to_d.strftime("%Y-%m-%d"),
+                    }
+                )
             )
             if not isinstance(exp_res, dict) or exp_res.get("s") != "ok":
                 _record_fyers_failure_if_applicable(
@@ -4815,6 +5011,12 @@ class FyersAPI(BrokerAPI):
         shapes, unavailable history, and provider failures produce no fabricated rows.
         """
         try:
+            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
+                logger.warning(
+                    "[FyersAPI] DATA_HISTORICAL circuit open; skipping expired F&O fetch for %s",
+                    symbol,
+                )
+                return []
             fyers = self._get_fyers()
             if not fyers or not hasattr(fyers, "fno_historical_data"):
                 logger.warning("[FyersAPI] Expired F&O endpoint unavailable for %s", symbol)
@@ -4904,7 +5106,10 @@ class FyersAPI(BrokerAPI):
                     "include_oi": int(include_oi),
                     "include_greeks": int(request_greeks),
                 }
-                response = fyers.fno_historical_data(payload)
+                response = _call_sdk_read_with_transient_retry(
+                    lambda: fyers.fno_historical_data(payload),
+                    delay_sec=0.5,
+                )
                 if not isinstance(response, dict):
                     logger.warning(
                         "[FyersAPI] Invalid expired F&O response for %s (%s)",
@@ -4924,12 +5129,12 @@ class FyersAPI(BrokerAPI):
                         fyers_symbol,
                         error_message,
                     )
-                    if _is_fyers_auth_error(response) or error_code in (-360, 429):
-                        get_fyers_circuit_breaker().record_failure(
-                            status_code=error_code,
-                            error_message=error_message,
-                            plane=CircuitPlane.DATA_HISTORICAL,
-                        )
+                    _record_fyers_failure_if_applicable(
+                        response,
+                        err_msg=error_message,
+                        default_status_code=error_code if isinstance(error_code, int) else -1,
+                        plane=CircuitPlane.DATA_HISTORICAL,
+                    )
                     break
 
                 get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_HISTORICAL)
@@ -5553,8 +5758,10 @@ class FyersAPI(BrokerAPI):
             }
         fyers_sym = _to_fyers_symbol(symbol)
         try:
-            res = fyers.history_underlying_symbols(
-                {"symbol": fyers_sym, "expiry_date": str(expiry_date)}
+            res = _call_sdk_read_with_transient_retry(
+                lambda: fyers.history_underlying_symbols(
+                    {"symbol": fyers_sym, "expiry_date": str(expiry_date)}
+                )
             )
             if isinstance(res, dict) and res.get("s") == "ok":
                 get_fyers_circuit_breaker().record_success(CircuitPlane.DATA_HISTORICAL)

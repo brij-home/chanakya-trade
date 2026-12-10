@@ -493,6 +493,58 @@ def record_exception(
     }
 
 
+PROGRAMMING_ERROR_TYPES = (ImportError, AttributeError, NameError, TypeError, SyntaxError)
+_THROTTLED_INCIDENT_TIMES: dict[str, float] = {}
+
+
+def record_throttled_incident(
+    component: str,
+    exc: BaseException,
+    *,
+    action_taken: str = "Operational fallback triggered",
+    reason_prefix: str = "",
+    dedup_key: Optional[str] = None,
+    cooldown_sec: float = 120.0,
+    reraise_programming: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Surface programming errors as P1/re-raise and emit deduplicated P2 telemetry for operational fallbacks."""
+    if isinstance(exc, PROGRAMMING_ERROR_TYPES):
+        res = record_exception(
+            component=component,
+            error=exc,
+            action_taken=f"{action_taken} [PROGRAMMING_BUG]",
+            context={"reason_prefix": reason_prefix} if reason_prefix else None,
+            severity="ERROR",
+        )
+        if reraise_programming:
+            raise exc
+        return res
+
+    key = dedup_key or f"{component}:{type(exc).__name__}:{reason_prefix[:60]}"
+    now_m = time.monotonic()
+    with _lock:
+        last_m = _THROTTLED_INCIDENT_TIMES.get(key, 0.0)
+        if (now_m - last_m) < float(cooldown_sec):
+            return None
+        if len(_THROTTLED_INCIDENT_TIMES) > 512:
+            oldest_key = min(_THROTTLED_INCIDENT_TIMES, key=lambda k: _THROTTLED_INCIDENT_TIMES[k])
+            _THROTTLED_INCIDENT_TIMES.pop(oldest_key, None)
+        _THROTTLED_INCIDENT_TIMES[key] = now_m
+
+    reason = (
+        f"{reason_prefix + ': ' if reason_prefix else ''}{type(exc).__name__}: {str(exc)[:180]}"
+    )
+    record_event(
+        event_type=EVENT_EXCEPTION,
+        component=component,
+        action_taken=action_taken,
+        reason=reason,
+        severity="WARNING",
+        priority="P2",
+    )
+    return {"dedup_key": key, "reason": reason}
+
+
 def get_error_incidents(limit: int = 50) -> list[dict[str, Any]]:
     """Return recent error and exception incidents formatted for review and fixing."""
     with _lock:

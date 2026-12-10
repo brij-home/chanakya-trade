@@ -328,6 +328,27 @@ export default function DepthRadarPanel({
         </div>
       </div>
 
+      {/* EOD Frozen Book Notice when all visible books belong to closed exchanges */}
+      {filteredRadarItems.length > 0 &&
+        filteredRadarItems.every(
+          (x) => x.is_market_open === false || x.provenance === 'EOD_SETTLEMENT'
+        ) && (
+          <div className="px-3 py-1.5 rounded-lg border border-amber/30 bg-amber/10 flex items-center justify-between gap-2 text-[11px] font-mono text-amber-200 flex-shrink-0">
+            <span>
+              🕰️ Showing EOD closing settlement snapshots (exchange closed — spreads & resting walls are non-tradable).
+            </span>
+            {isEvening && radarSegment !== 'COMMODITIES' && (
+              <button
+                type="button"
+                onClick={() => setRadarSegment('COMMODITIES')}
+                className="px-2 py-0.5 rounded border border-amber/40 bg-amber/20 hover:bg-amber/30 text-amber-100 font-bold cursor-pointer whitespace-nowrap"
+              >
+                Switch to MCX Live →
+              </button>
+            )}
+          </div>
+        )}
+
       {/* Master-Detail Split Workspace (Fills Remaining Viewport Height Cleanly) */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3">
         <div
@@ -374,12 +395,15 @@ export default function DepthRadarPanel({
                 ) : (
                   filteredRadarItems.map((item, idx) => {
                     const isSelected = selectedRadarSymbol === item.symbol
+                    const isEodClosed =
+                      item.is_market_open === false || item.provenance === 'EOD_SETTLEMENT'
                     const obi = Number(item.obi || 0)
                     const obiPct = Number(item.obi_pct ?? obi * 100)
                     const intel = item.decision_intel || {}
-                    const isBull = intel.bias === 'BULLISH'
-                    const isBear = intel.bias === 'BEARISH'
-                    const isCaution = intel.bias === 'CAUTION' || intel.bias === 'CAUTION_BEAR'
+                    const isBull = !isEodClosed && intel.bias === 'BULLISH'
+                    const isBear = !isEodClosed && intel.bias === 'BEARISH'
+                    const isCaution =
+                      !isEodClosed && (intel.bias === 'CAUTION' || intel.bias === 'CAUTION_BEAR')
                     const isTight = item.spread_bps != null && item.spread_status === 'TIGHT'
                     const isWide = item.spread_status === 'WIDE'
 
@@ -399,14 +423,14 @@ export default function DepthRadarPanel({
                         }}
                         className={`transition-colors cursor-pointer group ${
                           isSelected ? 'bg-elevated border-l-2 border-l-gold' : 'hover:bg-elevated/60'
-                        }`}
+                        } ${isEodClosed ? 'opacity-75' : ''}`}
                       >
                         <td className="py-2 px-3">
                           <div className="flex items-center gap-1.5">
                             <span className="font-bold text-text group-hover:text-gold transition-colors">
                               {item.symbol}
                             </span>
-                            {item.has_resting_wall && (
+                            {item.has_resting_wall && !isEodClosed && (
                               <span
                                 className="text-[10px] px-1 py-px rounded font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40"
                                 title={`Resting Wall: ${item.wall_ratio || 1.0}x average depth`}
@@ -415,24 +439,32 @@ export default function DepthRadarPanel({
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-muted flex items-center gap-1 mt-0.5">
+                          <div className="text-[10px] text-muted flex items-center gap-1 mt-0.5 flex-wrap">
                             <span className="px-1 py-px rounded border border-border bg-surface text-muted text-[9px] font-bold">
                               {item.segment === 'COMMODITY_MCX'
                                 ? '🛢️ MCX'
                                 : item.segment === 'CURRENCY_CDS'
                                   ? '💱 CDS'
-                                  : item.segment === 'INDEX_FNO' || item.segment === 'INDEX_FUT'
+                                  : item.segment === 'INDEX_FNO' || item.segment === 'INDEX_FUT' || item.segment === 'INDEX_CORE'
                                     ? '🏛️ INDEX'
                                     : item.segment === 'STOCK_FNO'
                                       ? '⚡ F&O'
                                       : item.segment || 'EQUITY'}
                             </span>
-                            {item.is_market_open === false && (
+                            {item.depth_tier && (
+                              <span className="text-[9px] px-1 rounded bg-surface text-muted border border-border font-mono">
+                                {item.depth_tier === 'L3_50' ? 'L3-50' : 'L2-5'}
+                              </span>
+                            )}
+                            {isEodClosed && (
                               <span className="text-[9px] px-1 rounded bg-muted/20 text-muted border border-muted/30">
                                 EOD
                               </span>
                             )}
                             <span>{item.provenance || 'L2'}</span>
+                            {item.updated_at && (
+                              <span className="text-[9px] text-muted/80">• {item.updated_at}</span>
+                            )}
                           </div>
                         </td>
 

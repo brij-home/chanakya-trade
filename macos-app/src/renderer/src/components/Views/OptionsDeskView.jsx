@@ -8,6 +8,52 @@ import ConvictionScoreCard from '../Cards/ConvictionScoreCard'
 import { getSymbolExchange, resolveInstrument } from '../../data/universeData'
 import Tooltip, { HelpHint } from '../UI/Tooltip'
 
+// Canonical NSE/BSE index contract lot sizes (SSOT mirror of market.instruments.STANDARD_LOT_SIZES)
+const CANONICAL_INDEX_LOTS = {
+  NIFTY: 65,
+  NIFTY50: 65,
+  BANKNIFTY: 30,
+  FINNIFTY: 60,
+  MIDCPNIFTY: 120,
+  SENSEX: 20,
+  BANKEX: 30,
+}
+
+function getCanonicalLotSize(underlying, serverLotSize = null) {
+  if (serverLotSize && Number(serverLotSize) > 0) return Number(serverLotSize)
+  const clean = String(underlying || '').toUpperCase().replace(/^(NSE:|BSE:|NFO:|BFO:|MCX:)/, '').trim()
+  const inst = resolveInstrument(clean)
+  if (inst?.lotSize && Number(inst.lotSize) > 0) return Number(inst.lotSize)
+  return CANONICAL_INDEX_LOTS[clean] || 1
+}
+
+function estimateBreakevenWinProb(spot, beLow, beHigh, ivPct, dteDays, mode = 'ABOVE') {
+  const S = Number(spot)
+  const sigma = Math.max(0.05, (Number(ivPct) || 14) / 100)
+  const T = Math.max(1 / 365, (Number(dteDays) || 4) / 365)
+  const r = 0.065
+  const sqrtT = Math.sqrt(T)
+  if (!S || S <= 0) return null
+  const probAbove = (K) => {
+    if (!K || K <= 0) return null
+    const d2 = (Math.log(S / K) + (r - 0.5 * sigma * sigma) * T) / (sigma * sqrtT)
+    return normalCDF(d2)
+  }
+  let p = null
+  if (mode === 'ABOVE') {
+    p = probAbove(beLow)
+  } else if (mode === 'BELOW') {
+    const pa = probAbove(beLow)
+    p = pa != null ? 1 - pa : null
+  } else if (mode === 'BETWEEN') {
+    const pLow = probAbove(beLow)
+    const pHigh = probAbove(beHigh)
+    if (pLow != null && pHigh != null) p = Math.max(0, pLow - pHigh)
+  }
+  if (p == null || Number.isNaN(p)) return null
+  return Math.max(5, Math.min(95, Math.round(p * 100)))
+}
+
 // Cumulative standard normal distribution for Greeks
 function normalCDF(x) {
   const t = 1 / (1 + 0.2316419 * Math.abs(x))
@@ -174,7 +220,7 @@ function BlastActionPopover({
         <button
           onClick={() => {
             const rawPrice = Number(blastData.ask || blastData.bid || blastData.premium || 0)
-            const resolvedLotSize = resolveInstrument(underlying)?.lotSize || (underlying === 'BANKNIFTY' ? 30 : underlying === 'SENSEX' ? 20 : 65)
+            const resolvedLotSize = getCanonicalLotSize(underlying, blastData.lot_size)
             const cleanSym = String(blastData.contract || `${underlying} ${blastData.strike} ${blastData.option_type}`).replace(/\s+/g, ' ').trim()
             onOpenOrderTicket &&
               onOpenOrderTicket({
@@ -241,6 +287,7 @@ export default function OptionsDeskView({
   const [lastUpdated, setLastUpdated] = useState(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isPayoffModalOpen, setIsPayoffModalOpen] = useState(false)
+  const [simulatorOverride, setSimulatorOverride] = useState(null)
   const [isSpreadsOptimizerOpen, setIsSpreadsOptimizerOpen] = useState(false)
   const [activeBlastPopover, setActiveBlastPopover] = useState(null)
 
@@ -423,7 +470,7 @@ export default function OptionsDeskView({
     const cleanUnderlying = String(underlying || '').trim().replace(/\s+/g, ' ')
     const cleanStrike = String(strike || '').trim()
     const cleanSymbol = `${cleanUnderlying} ${cleanStrike} ${type}`.replace(/\s+/g, ' ').trim()
-    const resolvedLotSize = resolveInstrument(underlying)?.lotSize || (underlying === 'BANKNIFTY' ? 30 : underlying === 'SENSEX' ? 20 : 65)
+    const resolvedLotSize = getCanonicalLotSize(underlying, data?.lot_size ?? deltaHedge?.lot_size)
 
     const validPrice = Number(price) > 0 ? Number(price) : 100.0
     const isBuy = action === 'BUY'
@@ -434,13 +481,16 @@ export default function OptionsDeskView({
     if (blastData?.stop_loss && Number(blastData.stop_loss) > 0) {
       computedSL = Number(blastData.stop_loss)
     } else {
-      computedSL = isBuy ? Number((validPrice * 0.75).toFixed(2)) : Number((validPrice * 1.30).toFixed(2))
+      computedSL = isBuy ? Number((validPrice * 0.75).toFixed(2)) : Number((validPrice * 1.25).toFixed(2))
     }
 
     if (blastData?.target_1 && Number(blastData.target_1) > 0) {
       computedTarget = Number(blastData.target_1)
     } else {
-      computedTarget = isBuy ? Number((validPrice * 1.35).toFixed(2)) : Number((validPrice * 0.50).toFixed(2))
+      const unitRisk = Math.max(1.0, Math.abs(validPrice - computedSL))
+      computedTarget = isBuy
+        ? Number((validPrice + unitRisk * 3.0).toFixed(2))
+        : Number(Math.max(0.05, validPrice - unitRisk * 3.0).toFixed(2))
     }
 
     onOpenOrderTicket({
@@ -479,7 +529,9 @@ export default function OptionsDeskView({
   const isIndex = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX'].includes(underlying)
   const isStockOption = !isIndex
 
+  const canonicalLotSize = getCanonicalLotSize(underlying, data?.lot_size ?? deltaHedge?.lot_size)
   const dteDays = useMemo(() => {
+    if (data?.dte_days != null && Number(data.dte_days) > 0) return Number(data.dte_days)
     if (!selectedExpiry) return null
     try {
       const exp = new Date(selectedExpiry).getTime()
@@ -544,8 +596,52 @@ export default function OptionsDeskView({
   // Dynamic IV Curve SVG Points calculation derived from live skew or option chain
   const ivValues = (ivSkew || []).map((p) => p.iv).filter((v) => typeof v === 'number' && !isNaN(v))
   const atmChainIV = parseFloat(String(optionsChain[atmIdx]?.calls_iv || optionsChain[atmIdx]?.puts_iv || 0).replace(/[^0-9.-]/g, '')) || 0
-  const minIV = ivValues.length > 0 ? Math.min(...ivValues) : (atmChainIV > 0 ? atmChainIV : 0)
-  const maxIV = ivValues.length > 0 ? Math.max(...ivValues) : (atmChainIV > 0 ? atmChainIV : 0)
+  const atmCallIV = parseFloat(String(optionsChain[atmIdx]?.calls_iv || 0).replace(/[^0-9.-]/g, '')) || 0
+  const atmPutIV = parseFloat(String(optionsChain[atmIdx]?.puts_iv || 0).replace(/[^0-9.-]/g, '')) || 0
+  const atmTrueIV = (atmCallIV > 0 && atmPutIV > 0) ? (atmCallIV + atmPutIV) / 2 : (atmChainIV > 0 ? atmChainIV : 0)
+  const minIV = ivValues.length > 0 ? Math.min(...ivValues) : (atmTrueIV > 0 ? atmTrueIV : 0)
+  const maxIV = ivValues.length > 0 ? Math.max(...ivValues) : (atmTrueIV > 0 ? atmTrueIV : 0)
+  const atmIVDisplay = atmTrueIV > 0 ? atmTrueIV : minIV
+  const atmStraddle = useMemo(() => {
+    if (data?.atm_straddle != null && Number(data.atm_straddle) > 0 && spot > 0) {
+      const price = Number(data.atm_straddle)
+      return {
+        price,
+        pct: data?.atm_straddle_pct != null ? Number(data.atm_straddle_pct) : Number(((price / spot) * 100).toFixed(2)),
+      }
+    }
+    const row = atmIdx >= 0 ? optionsChain[atmIdx] : null
+    if (!row || spot <= 0) return null
+    const cePx = Number(row.calls_ltp || row.calls_ask || row.calls_bid || 0)
+    const pePx = Number(row.puts_ltp || row.puts_ask || row.puts_bid || 0)
+    if (cePx > 0 && pePx > 0) {
+      const price = Number((cePx + pePx).toFixed(2))
+      return { price, pct: Number(((price / spot) * 100).toFixed(2)) }
+    }
+    return null
+  }, [data?.atm_straddle, data?.atm_straddle_pct, atmIdx, optionsChain, spot])
+  const sessionPhaseBadge = useMemo(() => {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        hour: 'numeric',
+        minute: 'numeric',
+        hour12: false,
+      }).formatToParts(new Date())
+      const h = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10)
+      const m = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10)
+      const mins = h * 60 + m
+      if (isMarketOpen && isTodayExpiry && mins >= 900 && mins < 930) {
+        return { label: 'EXPIRY VWAP (15:00–15:30)', tone: 'amber' }
+      }
+      if (mins >= 930 && mins < 940) {
+        return { label: 'CAS AUCTION (15:30–15:40)', tone: 'sky' }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }, [isMarketOpen, isTodayExpiry])
   const ivRange = Math.max(1, maxIV - minIV)
 
   const svgPoints = ivValues.length > 1 && ivRange > 0
@@ -617,7 +713,7 @@ export default function OptionsDeskView({
     }
   }
 
-  // When filter or underlying changes, land on the page containing the ATM strike
+  // When filter, underlying, or initial chain load settles, land on the page containing the ATM strike
   useEffect(() => {
     if (atmIdx >= 0 && sortedChain.length > 0 && !isPageSizeAll) {
       const atmSortedIdx = sortedChain.findIndex(
@@ -628,7 +724,7 @@ export default function OptionsDeskView({
         setChainPage(atmPage)
       }
     }
-  }, [underlying, strikeFilter, chainPageSize])
+  }, [underlying, strikeFilter, chainPageSize, optionsChain.length, atmTargetStrike])
 
   // Key structural walls derived from open interest distribution
   const callWallStrike = optionsChain.length > 0
@@ -715,9 +811,9 @@ export default function OptionsDeskView({
     const pcrNum = pcr !== '—' ? parseFloat(pcr) : 1.0
     const isPcrBullish = pcrNum >= 1.05
     const isPcrBearish = pcrNum <= 0.85
-    const atmIVNum = minIV || 14
-    const expected1DMove = Math.round(spot * (atmIVNum / 100) / Math.sqrt(365))
-    const expected1DMovePct = (atmIVNum / Math.sqrt(365)).toFixed(2)
+    const atmIVNum = atmIVDisplay > 0 ? atmIVDisplay : 14
+    const expected1DMove = Math.round(spot * (atmIVNum / 100) / Math.sqrt(252))
+    const expected1DMovePct = (atmIVNum / Math.sqrt(252)).toFixed(2)
 
     // Step size for strikes
     const step = (underlying === 'NIFTY' || underlying === 'FINNIFTY') ? 50 : (underlying === 'BANKNIFTY' || underlying === 'SENSEX') ? 100 : (spot > 1000 ? 20 : 10)
@@ -741,6 +837,10 @@ export default function OptionsDeskView({
       : (atmCallPrice != null ? Number(atmCallPrice.toFixed(1)) : null)
     const bcsMaxProfit = bcsDebit != null ? Number(((step * 2) - bcsDebit).toFixed(1)) : null
 
+    const bcsWinProb = bcsDebit != null
+      ? estimateBreakevenWinProb(spot, atmStrike + bcsDebit, null, atmIVNum, dteDays, 'ABOVE')
+      : null
+
     let verdict = {
       strategyName: 'BULL CALL SPREAD',
       type: 'DIRECTIONAL_BULL',
@@ -756,7 +856,7 @@ export default function OptionsDeskView({
       maxLoss: bcsDebit != null ? bcsDebit : '—',
       riskReward: (bcsMaxProfit != null && bcsDebit != null && bcsDebit > 0) ? `1 : ${(bcsMaxProfit / bcsDebit).toFixed(1)}` : '1 : 2.5',
       breakeven: bcsDebit != null ? `${(atmStrike + bcsDebit).toFixed(1)}` : '—',
-      winProb: 68,
+      winProb: bcsWinProb ?? 50,
     }
 
     if (isPosGamma && isNearMaxPain && pcrNum >= 0.95 && pcrNum <= 1.25) {
@@ -768,6 +868,9 @@ export default function OptionsDeskView({
         ? Number(((otmCallShort - otmCallLong) + (otmPutShort - otmPutLong)).toFixed(1))
         : null
       const icMaxLoss = icCredit != null ? Number(((step * 2) - icCredit).toFixed(1)) : null
+      const icWinProb = icCredit != null
+        ? estimateBreakevenWinProb(spot, atmStrike - (step * 2) - icCredit, atmStrike + (step * 2) + icCredit, atmIVNum, dteDays, 'BETWEEN')
+        : null
 
       verdict = {
         strategyName: 'IRON CONDOR / RANGE PIN',
@@ -786,11 +889,14 @@ export default function OptionsDeskView({
         maxLoss: icMaxLoss != null ? icMaxLoss : '—',
         riskReward: (icMaxLoss != null && icCredit != null && icCredit > 0) ? `1 : ${(icMaxLoss / icCredit).toFixed(1)}` : '1 : 3.4',
         breakeven: icCredit != null ? `${(atmStrike - (step * 2) - icCredit).toFixed(1)} – ${(atmStrike + (step * 2) + icCredit).toFixed(1)}` : '—',
-        winProb: 76,
+        winProb: icWinProb ?? 65,
       }
     } else if (!isPosGamma && (spot > (callWallStrike || atmStrike + 100) || isPcrBullish)) {
       const atmCallLtp = getOptionPrice(atmStrike, 'CE')
       const longCallPrem = atmCallLtp != null ? Number(atmCallLtp.toFixed(1)) : null
+      const lcWinProb = longCallPrem != null
+        ? estimateBreakevenWinProb(spot, atmStrike + longCallPrem, null, atmIVNum, dteDays, 'ABOVE')
+        : null
 
       verdict = {
         strategyName: 'LONG GAMMA SURGE / BREAKOUT',
@@ -806,7 +912,7 @@ export default function OptionsDeskView({
         maxLoss: longCallPrem != null ? longCallPrem : '—',
         riskReward: 'Asymmetric (1 : 4+)',
         breakeven: longCallPrem != null ? `${(atmStrike + longCallPrem).toFixed(1)}` : '—',
-        winProb: 62,
+        winProb: lcWinProb ?? 42,
       }
     } else if (isPcrBearish || (!isPosGamma && spot < (putWallStrike || atmStrike - 100))) {
       const atmPutPrice = getOptionPrice(atmStrike, 'PE')
@@ -815,6 +921,9 @@ export default function OptionsDeskView({
         ? Number((atmPutPrice - otmPutPrice).toFixed(1))
         : (atmPutPrice != null ? Number(atmPutPrice.toFixed(1)) : null)
       const bpsMaxProfit = bpsDebit != null ? Number(((step * 2) - bpsDebit).toFixed(1)) : null
+      const bpsWinProb = bpsDebit != null
+        ? estimateBreakevenWinProb(spot, atmStrike - bpsDebit, null, atmIVNum, dteDays, 'BELOW')
+        : null
 
       verdict = {
         strategyName: 'BEAR PUT SPREAD',
@@ -831,13 +940,16 @@ export default function OptionsDeskView({
         maxLoss: bpsDebit != null ? bpsDebit : '—',
         riskReward: (bpsMaxProfit != null && bpsDebit != null && bpsDebit > 0) ? `1 : ${(bpsMaxProfit / bpsDebit).toFixed(1)}` : '1 : 2.5',
         breakeven: bpsDebit != null ? `${(atmStrike - bpsDebit).toFixed(1)}` : '—',
-        winProb: 69,
+        winProb: bpsWinProb ?? 45,
       }
     } else if (atmIVNum <= 13.0 && isPosGamma) {
       const straddleCall = getOptionPrice(atmStrike, 'CE')
       const straddlePut = getOptionPrice(atmStrike, 'PE')
       const straddlePrem = (straddleCall != null && straddlePut != null)
         ? Number((straddleCall + straddlePut).toFixed(1))
+        : null
+      const ssWinProb = straddlePrem != null
+        ? estimateBreakevenWinProb(spot, atmStrike - straddlePrem, atmStrike + straddlePrem, atmIVNum, dteDays, 'BETWEEN')
         : null
 
       verdict = {
@@ -855,7 +967,7 @@ export default function OptionsDeskView({
         maxLoss: 'Defined by Stop-Loss (30% premium)',
         riskReward: '1 : 1.5',
         breakeven: straddlePrem != null ? `${(atmStrike - straddlePrem).toFixed(1)} – ${(atmStrike + straddlePrem).toFixed(1)}` : '—',
-        winProb: 74,
+        winProb: ssWinProb ?? 60,
       }
     }
 
@@ -870,7 +982,7 @@ export default function OptionsDeskView({
       atmStrike,
       step,
     }
-  }, [spot, maxPain, callWallStrike, putWallStrike, pcr, minIV, data?.zero_gamma, underlying, dataState, optionsChain, brokerNote])
+  }, [spot, maxPain, callWallStrike, putWallStrike, pcr, atmIVDisplay, dteDays, data?.zero_gamma, underlying, dataState, optionsChain, brokerNote])
 
   return (
     <div className="flex-1 overflow-y-auto p-2 sm:p-3 bg-surface text-text space-y-2 font-ui">
@@ -882,7 +994,7 @@ export default function OptionsDeskView({
             <div className="flex items-center gap-1">
               <span className="text-muted text-[11px] font-bold">Underlying:</span>
               <div className="flex items-center gap-0.5 bg-elevated rounded-lg p-0.5 border border-border/70 flex-wrap">
-                {['NIFTY', 'BANKNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'HDFCBANK', 'BTC', 'ETH'].map((inst) => (
+                {['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'HDFCBANK', 'SBIN'].map((inst) => (
                   <button
                     key={inst}
                     onClick={() => handleSelectSymbol(inst)}
@@ -896,7 +1008,7 @@ export default function OptionsDeskView({
                   </button>
                 ))}
 
-                {!['NIFTY', 'BANKNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'HDFCBANK', 'BTC', 'ETH'].includes(underlying) && (
+                {!['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'HDFCBANK', 'SBIN'].includes(underlying) && (
                   <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber text-black shadow-xs">
                     {underlying}
                   </span>
@@ -960,6 +1072,20 @@ export default function OptionsDeskView({
                   </option>
                 ))}
               </select>
+              {dteDays != null && (
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                  dteDays <= 1
+                    ? 'bg-rose-500/15 border-rose-500/30 text-rose-400'
+                    : 'bg-surface border-border/70 text-muted'
+                }`} title="Days to Expiry">
+                  {dteDays} DTE
+                </span>
+              )}
+              {sessionPhaseBadge && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold border bg-amber/15 border-amber/30 text-amber">
+                  {sessionPhaseBadge.label}
+                </span>
+              )}
             </div>
           </div>
 
@@ -1014,7 +1140,10 @@ export default function OptionsDeskView({
             </button>
 
             <button
-              onClick={() => setIsPayoffModalOpen(true)}
+              onClick={() => {
+                setSimulatorOverride(null)
+                setIsPayoffModalOpen(true)
+              }}
               className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber to-amber-light hover:brightness-110 text-black text-xs font-bold transition-all shadow-xs cursor-pointer"
             >
               <span>🎯</span> Strategy Payoff
@@ -1096,11 +1225,21 @@ export default function OptionsDeskView({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-xs font-bold uppercase tracking-wider text-text font-mono">
-                  REAL-TIME OPTIONS DECISION MATRIX ({underlying})
+                  {isMarketOpen ? `REAL-TIME OPTIONS DECISION MATRIX (${underlying})` : `EOD OPTIONS DECISION MATRIX (${underlying})`}
                 </h2>
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold font-mono bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  LIVE QUANT ENGINE
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold font-mono flex items-center gap-1 border ${
+                  isMarketOpen
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                    : 'bg-sky-500/15 border-sky-500/30 text-sky-400'
+                }`}>
+                  {isMarketOpen ? (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      LIVE QUANT ENGINE
+                    </>
+                  ) : (
+                    <>🌙 EOD SETTLED ENGINE</>
+                  )}
                 </span>
               </div>
               <p className="text-[10px] text-muted font-ui">
@@ -1259,14 +1398,21 @@ export default function OptionsDeskView({
                 <span>5. 1D EXPECTED MOVE</span>
                 <HelpHint metricKey="iv_smile" size="xs" />
               </div>
-              <span className="text-emerald-600 dark:text-emerald-400 font-bold">ATM IV {minIV.toFixed(1)}%</span>
+              <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                ATM IV {atmIVDisplay > 0 ? `${atmIVDisplay.toFixed(1)}%` : '—'}
+              </span>
             </div>
-            <div className="text-xs font-bold text-text">
-              ±{decisionMatrix.expected1DMove} pts (±{decisionMatrix.expected1DMovePct}%)
+            <div className="text-xs font-bold text-text flex items-center justify-between gap-1">
+              <span>±{decisionMatrix.expected1DMove} pts (±{decisionMatrix.expected1DMovePct}%)</span>
+              {atmStraddle && (
+                <span className="text-[10.5px] font-mono text-indigo-400" title="ATM Straddle price (market-implied expiry move)">
+                  Strad: ₹{atmStraddle.price.toFixed(0)} (±{atmStraddle.pct}%)
+                </span>
+              )}
             </div>
             <div className="text-[11px] text-muted flex justify-between pt-0.5">
               <span>Skew: {dynamicSkew ? dynamicSkew.label : 'Balanced'}</span>
-              <span className="text-amber font-semibold">{dynamicSkew?.sentiment || (minIV > 18 ? 'High IV Risk' : 'Normal Decay')}</span>
+              <span className="text-amber font-semibold">{dynamicSkew?.sentiment || (atmIVDisplay > 18 ? 'High IV Risk' : 'Normal Decay')}</span>
             </div>
           </div>
         </div>
@@ -1296,13 +1442,22 @@ export default function OptionsDeskView({
               {decisionMatrix.legs && decisionMatrix.legs.length > 0 ? (
                 <button
                   onClick={() => {
+                    if (decisionMatrix.legs.length > 1) {
+                      setIsSpreadsOptimizerOpen(true)
+                      return
+                    }
                     const primaryLeg = decisionMatrix.legs[0]
                     if (onOpenOrderTicket && primaryLeg) {
+                      const strikeRow = optionsChain.find((r) => Math.abs(Number(r.strike) - Number(primaryLeg.strike)) < (decisionMatrix.step * 0.5))
+                      const legAsk = primaryLeg.type === 'CE' ? strikeRow?.calls_ask : strikeRow?.puts_ask
                       onOpenOrderTicket({
                         symbol: `${underlying} ${primaryLeg.strike} ${primaryLeg.type}`,
                         exchange: resolvedExchange === 'BSE' ? 'BFO' : 'NFO',
-                        price: primaryLeg.type === 'CE' ? optionsChain[atmIdx]?.calls_ask : optionsChain[atmIdx]?.puts_ask,
+                        price: primaryLeg.price || legAsk,
                         side: primaryLeg.action,
+                        lotSize: canonicalLotSize,
+                        qty: canonicalLotSize,
+                        expiry: selectedExpiry || data?.expiry || undefined,
                         segment: 'OPTIONS',
                       })
                     } else {
@@ -1310,9 +1465,9 @@ export default function OptionsDeskView({
                     }
                   }}
                   className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-amber to-amber-light hover:brightness-110 text-black font-bold font-mono text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
-                  title="Stage multi-leg strategy order"
+                  title={decisionMatrix.legs.length > 1 ? `Inspect & stage ${decisionMatrix.legs.length}-leg spread` : 'Stage single-leg option order'}
                 >
-                  <span>⚡</span> Stage 1-Click Order
+                  <span>⚡</span> {decisionMatrix.legs.length > 1 ? `Stage Spread (${decisionMatrix.legs.length} Legs)` : 'Stage 1-Click Order'}
                 </button>
               ) : (
                 <button
@@ -1324,7 +1479,10 @@ export default function OptionsDeskView({
               )}
 
               <button
-                onClick={() => setIsPayoffModalOpen(true)}
+                onClick={() => {
+                  setSimulatorOverride(null)
+                  setIsPayoffModalOpen(true)
+                }}
                 className="px-3 py-1.5 rounded-lg bg-surface hover:bg-elevated border border-border/70 hover:border-amber/40 text-text font-bold font-mono text-xs transition-all cursor-pointer flex items-center gap-1.5"
                 title="Open interactive payoff curve simulator"
               >
@@ -1375,15 +1533,23 @@ export default function OptionsDeskView({
 
             <div className="md:col-span-6 flex flex-wrap items-center justify-start md:justify-end gap-3 text-[11px]">
               <div>
-                <span className="text-muted text-[11px] block">Max Profit</span>
+                <span className="text-muted text-[11px] block">Max Profit {canonicalLotSize > 1 ? `(1L = ${canonicalLotSize})` : ''}</span>
                 <span className="text-emerald-400 font-bold font-mono">
-                  {typeof decisionMatrix.maxProfit === 'number' ? `₹${decisionMatrix.maxProfit.toLocaleString('en-IN')}` : decisionMatrix.maxProfit}
+                  {typeof decisionMatrix.maxProfit === 'number'
+                    ? (canonicalLotSize > 1
+                      ? `₹${Math.round(decisionMatrix.maxProfit * canonicalLotSize).toLocaleString('en-IN')} (${decisionMatrix.maxProfit} pts)`
+                      : `₹${decisionMatrix.maxProfit.toLocaleString('en-IN')}`)
+                    : decisionMatrix.maxProfit}
                 </span>
               </div>
               <div>
-                <span className="text-muted text-[11px] block">Max Loss</span>
+                <span className="text-muted text-[11px] block">Max Loss {canonicalLotSize > 1 ? `(1L = ${canonicalLotSize})` : ''}</span>
                 <span className="text-rose-400 font-bold font-mono">
-                  {typeof decisionMatrix.maxLoss === 'number' ? `₹${decisionMatrix.maxLoss.toLocaleString('en-IN')}` : decisionMatrix.maxLoss}
+                  {typeof decisionMatrix.maxLoss === 'number'
+                    ? (canonicalLotSize > 1
+                      ? `₹${Math.round(decisionMatrix.maxLoss * canonicalLotSize).toLocaleString('en-IN')} (${decisionMatrix.maxLoss} pts)`
+                      : `₹${decisionMatrix.maxLoss.toLocaleString('en-IN')}`)
+                    : decisionMatrix.maxLoss}
                 </span>
               </div>
               <div>
@@ -1395,7 +1561,7 @@ export default function OptionsDeskView({
                 <span className="text-text font-bold font-mono">{decisionMatrix.breakeven}</span>
               </div>
               <div>
-                <span className="text-muted text-[11px] block">Est. Win Prob</span>
+                <span className="text-muted text-[11px] block">BS Win Prob</span>
                 <span className="text-amber font-bold font-mono">{decisionMatrix.winProb}%</span>
               </div>
             </div>
@@ -1411,6 +1577,7 @@ export default function OptionsDeskView({
               pcr={pcr !== '—' ? parseFloat(pcr) || null : null}
               blastRadar={blastRadar}
               convictionScore={convictionScore}
+              matrixBias={decisionMatrix.bias}
             />
           </div>
         )}
@@ -1434,8 +1601,11 @@ export default function OptionsDeskView({
           <div className="bg-surface/80 p-2 rounded-lg border border-border/60 flex items-center justify-between">
             <div>
               <span className="text-[11px] text-muted block">Current Gamma Regime</span>
-              <span className="text-[11px] font-bold text-emerald-400 font-mono flex items-center gap-1">
-                <span>🟢</span> {decisionMatrix.isPosGamma ? 'POSITIVE GAMMA (PINNING)' : 'NEGATIVE GAMMA (EXPANSION)'}
+              <span className={`text-[11px] font-bold font-mono flex items-center gap-1 ${
+                decisionMatrix.isPosGamma ? 'text-emerald-400' : 'text-rose-400'
+              }`}>
+                <span>{decisionMatrix.isPosGamma ? '🟢' : '🔴'}</span>{' '}
+                {decisionMatrix.isPosGamma ? 'POSITIVE GAMMA (PINNING)' : 'NEGATIVE GAMMA (EXPANSION)'}
               </span>
             </div>
             <div className="text-right">
@@ -1471,13 +1641,61 @@ export default function OptionsDeskView({
             </div>
           </div>
 
+          {/* Strike-by-Strike Net GEX Histogram (ATM ±5 strikes) */}
+          {gexProfile.length > 0 && (() => {
+            const center = spot > 0
+              ? gexProfile.reduce((best, g, idx) => (Math.abs(g.strike - spot) < Math.abs(gexProfile[best].strike - spot) ? idx : best), 0)
+              : Math.floor(gexProfile.length / 2)
+            const windowSlice = gexProfile.slice(Math.max(0, center - 4), Math.min(gexProfile.length, center + 5))
+            const maxAbs = Math.max(...windowSlice.map((g) => Math.abs(g.net_gex || 0)), 1)
+            const netTot = data?.total_net_gex_cr != null
+              ? Number(data.total_net_gex_cr)
+              : Number(gexProfile.reduce((acc, g) => acc + (g.net_gex || 0), 0).toFixed(1))
+
+            return (
+              <div className="bg-surface/70 border border-border/50 rounded-lg p-2 space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-muted uppercase font-bold">Net GEX Profile (ATM ±4)</span>
+                  <span className={`font-bold ${netTot >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    Net: {netTot >= 0 ? '+' : ''}₹{netTot.toLocaleString('en-IN')} Cr
+                  </span>
+                </div>
+                <div className="space-y-0.5">
+                  {windowSlice.map((g) => {
+                    const val = Number(g.net_gex || 0)
+                    const wPct = Math.min(100, Math.round((Math.abs(val) / maxAbs) * 100))
+                    const isSpotRow = spot > 0 && Math.abs(g.strike - spot) <= (decisionMatrix.step * 0.5)
+                    return (
+                      <div key={g.strike} className="grid grid-cols-12 items-center gap-1 text-[9.5px] font-mono">
+                        <span className={`col-span-3 ${isSpotRow ? 'text-amber font-black' : 'text-muted'}`}>
+                          {g.strike}
+                        </span>
+                        <div className="col-span-6 h-1.5 bg-border/30 rounded overflow-hidden flex items-center">
+                          <div
+                            className={`h-full rounded ${val >= 0 ? 'bg-emerald-500/80' : 'bg-rose-500/80'}`}
+                            style={{ width: `${wPct}%` }}
+                          />
+                        </div>
+                        <span className={`col-span-3 text-right ${val >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {val >= 0 ? '+' : ''}{val.toFixed(0)}Cr
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })()}
+
           {/* Actionable Trader Takeaway */}
           <p className="text-[10px] text-muted font-ui leading-relaxed bg-surface/50 p-1.5 rounded-lg border border-border/40">
             💡 <strong className="text-text">Trading Insight:</strong> {
               optionsChain.length > 0 && putWallStrike && callWallStrike
-                ? `Dealers are ${decisionMatrix.isPosGamma ? 'long gamma' : 'short gamma'}; price expected to oscillate between ₹${Number(putWallStrike).toLocaleString('en-IN')} (Put Wall) and ₹${Number(callWallStrike).toLocaleString('en-IN')} (Call Wall).`
+                ? (decisionMatrix.isPosGamma
+                    ? `Dealers are long gamma (selling rallies, buying dips); price tends to mean-revert / pin between ₹${Number(putWallStrike).toLocaleString('en-IN')} (Put Wall) and ₹${Number(callWallStrike).toLocaleString('en-IN')} (Call Wall).`
+                    : `Dealers are short gamma (buying rallies, selling drops); volatility expansion & breakout risk is elevated away from Flip ${data?.zero_gamma ? `₹${Number(data.zero_gamma).toLocaleString('en-IN')}` : 'level'} (walls: ₹${Number(putWallStrike).toLocaleString('en-IN')} – ₹${Number(callWallStrike).toLocaleString('en-IN')}).`)
                 : dataState === 'BROKER_REQUIRED'
-                ? `Live SENSEX spot is active at ₹${Number(spot).toLocaleString('en-IN')}. Connect broker to compute dealer gamma walls and zero flip level.`
+                ? `Live ${underlying} spot is active at ₹${Number(spot).toLocaleString('en-IN')}. Connect broker to compute dealer gamma walls and zero flip level.`
                 : 'Awaiting real-time option chain data to compute dealer pinning walls.'
             }
           </p>
@@ -1485,7 +1703,8 @@ export default function OptionsDeskView({
 
         {/* Card 2: Delta Neutral Hedging Recommendation (4 Cols) */}
         {(() => {
-          const resolvedLotSize = resolveInstrument(underlying)?.lotSize || (underlying === 'BANKNIFTY' ? 15 : underlying === 'SENSEX' ? 10 : 25)
+          const resolvedLotSize = canonicalLotSize
+          const isLivePortfolioDelta = deltaHedge?.provenance === 'LIVE_PORTFOLIO_GREEKS'
           const rawDelta = deltaHedge?.net_delta != null ? Number(deltaHedge.net_delta) : 0
           const scaledDelta = Number((rawDelta * deskPosScale).toFixed(2))
           const hasActiveDelta = Math.abs(scaledDelta) >= 0.05
@@ -1497,14 +1716,29 @@ export default function OptionsDeskView({
           const hedgeLots = Math.max(1, Math.round(Math.abs(scaledDelta)))
           const hedgeQty = hedgeLots * resolvedLotSize
           const lossPer1Pct = Math.abs(Math.round(scaledDelta * resolvedLotSize * (spot || 0) * 0.01))
-          const estMargin = Math.round(hedgeQty * (spot || 0) * 0.02)
+          const hedgeStrikeRow = atmStrike
+            ? optionsChain.find((r) => Math.abs(Number(r.strike) - Number(atmStrike)) < (strikeStep * 0.5))
+            : null
+          const hedgeAskPrem = hedgeStrikeRow
+            ? Number((hedgeOptType === 'PE' ? (hedgeStrikeRow.puts_ask || hedgeStrikeRow.puts_ltp) : (hedgeStrikeRow.calls_ask || hedgeStrikeRow.calls_ltp)) || 0)
+            : 0
+          const estOptionCost = hedgeAskPrem > 0 ? Math.round(hedgeQty * hedgeAskPrem) : null
 
           return (
             <div className="lg:col-span-4 bg-panel border border-border/80 rounded-xl p-3 shadow-xs space-y-2">
-              <div className="flex items-center justify-between border-b border-border/50 pb-1.5">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-muted flex items-center gap-1">
-                  <span>⚡</span> DELTA HEDGING &amp; RISK
-                </span>
+              <div className="flex items-center justify-between border-b border-border/50 pb-1.5 flex-wrap gap-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-muted flex items-center gap-1">
+                    <span>⚡</span> DELTA HEDGING &amp; RISK
+                  </span>
+                  <span className={`text-[9.5px] font-mono font-bold px-1.5 py-0.2 rounded border ${
+                    isLivePortfolioDelta
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                      : 'bg-sky-500/10 border-sky-500/30 text-sky-400'
+                  }`} title={isLivePortfolioDelta ? 'Live portfolio net delta' : 'Simulated 1-lot ATM benchmark (no active position detected)'}>
+                    {isLivePortfolioDelta ? 'LIVE BOOK' : 'SIMULATED 1L'}
+                  </span>
+                </div>
                 <div className="flex items-center gap-1">
                   {[
                     { label: '1L', val: 1 },
@@ -1600,8 +1834,10 @@ export default function OptionsDeskView({
                     <span className="font-bold text-text">{deltaHedge?.net_gamma ?? '0.00'} Γ</span>
                   </div>
                   <div className="bg-surface/80 p-1.5 px-2 rounded-lg border border-border/60">
-                    <span className="text-[10px] text-muted block">Est. Margin</span>
-                    <span className="font-bold text-text">₹{hasActiveDelta ? estMargin.toLocaleString('en-IN') : 0}</span>
+                    <span className="text-[10px] text-muted block">Est. Option Premium</span>
+                    <span className="font-bold text-text">
+                      {!hasActiveDelta ? '₹0' : estOptionCost != null ? `₹${estOptionCost.toLocaleString('en-IN')}` : '—'}
+                    </span>
                   </div>
                 </div>
 
@@ -1613,9 +1849,12 @@ export default function OptionsDeskView({
                           onOpenOrderTicket({
                             symbol: hedgeContract,
                             exchange: resolvedExchange === 'BSE' ? 'BFO' : 'NFO',
-                            price: undefined,
+                            price: hedgeAskPrem > 0 ? hedgeAskPrem : undefined,
+                            lotSize: resolvedLotSize,
+                            qty: hedgeQty,
                             quantity: hedgeQty,
                             side: hedgeAction,
+                            expiry: selectedExpiry || data?.expiry || undefined,
                             segment: 'OPTIONS',
                           })
                         } else {
@@ -1691,7 +1930,7 @@ export default function OptionsDeskView({
               {/* ATM Circle Point */}
               <circle cx="120" cy="68" r="3" fill="#f59e0b" className="animate-pulse" />
               <text x="124" y="78" fill="#f59e0b" fontSize="7" fontFamily="monospace" fontWeight="bold">
-                ATM ({minIV > 0 ? `${minIV.toFixed(1)}%` : '—'})
+                ATM ({atmIVDisplay > 0 ? `${atmIVDisplay.toFixed(1)}%` : '—'})
               </text>
             </svg>
           </div>
@@ -1700,18 +1939,32 @@ export default function OptionsDeskView({
             <span className="flex items-center gap-1 text-amber">
               <span className="w-1.5 h-1 bg-amber rounded-full inline-block" /> Put IV ({dynamicSkew ? `${dynamicSkew.putIV}%` : (ivSkew[0]?.iv != null ? `${ivSkew[0].iv}%` : '—')})
             </span>
-            <span className="text-cyan-700 dark:text-cyan-400 font-bold">ATM ({minIV > 0 ? `${minIV.toFixed(1)}%` : '—'})</span>
+            <span className="text-cyan-700 dark:text-cyan-400 font-bold">ATM ({atmIVDisplay > 0 ? `${atmIVDisplay.toFixed(1)}%` : '—'})</span>
             <span className="flex items-center gap-1 text-cyan-700 dark:text-cyan-400">
               <span className="w-1.5 h-1 bg-cyan-500 rounded-full inline-block" /> Call IV ({dynamicSkew ? `${dynamicSkew.callIV}%` : (ivSkew[ivSkew.length - 1]?.iv != null ? `${ivSkew[ivSkew.length - 1].iv}%` : '—')})
             </span>
           </div>
 
-          {/* 1-Click Skew Strategy Action Chip */}
+          {/* Skew-Aware Strategy Action Chip */}
           <button
-            onClick={() => sendDraft(`Build a high-probability Bull Put spread for ${underlying} to exploit elevated put skew`)}
+            onClick={() => {
+              if (dynamicSkew && dynamicSkew.diff >= 2.0) {
+                sendDraft(`Build a high-probability Bull Put spread for ${underlying} to exploit elevated put skew (+${dynamicSkew.diff.toFixed(1)}%)`)
+              } else if (dynamicSkew && dynamicSkew.diff <= -2.0) {
+                sendDraft(`Build a defined-risk Bear Call spread for ${underlying} to exploit elevated call skew (+${Math.abs(dynamicSkew.diff).toFixed(1)}%)`)
+              } else {
+                setIsSpreadsOptimizerOpen(true)
+              }
+            }}
             className="w-full py-1 px-2 rounded-lg bg-surface hover:bg-amber/10 border border-border/70 hover:border-amber/40 text-[10px] font-mono font-bold text-amber transition-all cursor-pointer flex items-center justify-center gap-1"
           >
-            <span>🎯</span> Harvest Put Skew (Bull Put Spread)
+            {dynamicSkew && dynamicSkew.diff >= 2.0 ? (
+              <><span>🎯</span> Harvest Put Skew (+{dynamicSkew.diff.toFixed(1)}% • Bull Put Spread)</>
+            ) : dynamicSkew && dynamicSkew.diff <= -2.0 ? (
+              <><span>🎯</span> Harvest Call Skew (+{Math.abs(dynamicSkew.diff).toFixed(1)}% • Bear Call Spread)</>
+            ) : (
+              <><span>⚖️</span> Balanced Skew ({dynamicSkew ? `${dynamicSkew.diff >= 0 ? '+' : ''}${dynamicSkew.diff.toFixed(1)}%` : 'Flat'}) • Optimize Spreads</>
+            )}
           </button>
         </div>
       </div>
@@ -1727,7 +1980,9 @@ export default function OptionsDeskView({
                 ORDER FLOW BLAST RADAR ({blastRadar.length} Active Surges)
               </span>
               <span className="px-1.5 py-0.2 rounded text-[10px] font-bold font-mono bg-amber/20 text-amber border border-amber/40">
-                &gt; 1.6× Buyer Queue Imbalance
+                {blastRadar.some((p) => Number(p.imbalance_ratio || 0) >= 1.6)
+                  ? '> 1.6× Buyer Queue Imbalance'
+                  : 'Vol/OI Surge & OI Unwind'}
               </span>
             </div>
             <span className="text-[11px] font-mono text-muted hidden sm:inline">
@@ -1775,7 +2030,9 @@ export default function OptionsDeskView({
                   </span>
 
                   <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.2 rounded">
-                    ⚡ {pick.imbalance || `${pick.imbalance_ratio}x ${pick.side === 'SELL' ? 'Sellers' : 'Buyers'}`}
+                    ⚡ {pick.imbalance || (Number(pick.imbalance_ratio || 0) >= 1.2
+                      ? `${pick.imbalance_ratio}x ${pick.side === 'SELL' ? 'Sellers' : 'Buyers'}`
+                      : (pick.vol_oi_ratio ? `${pick.vol_oi_ratio}x Vol/OI` : 'OI Unwind'))}
                   </span>
 
                   <span className="text-[10px] text-muted">
@@ -2180,8 +2437,22 @@ export default function OptionsDeskView({
                         profit_rule: `Book 50% at T1 (₹${(row.puts_bid * 1.35).toFixed(2)}), trail SL to Cost for T2.`,
                       } : null)
 
-                      const callGreeks = calculateGreeks(spot, row.strike, row.calls_iv, true)
-                      const putGreeks = calculateGreeks(spot, row.strike, row.puts_iv, false)
+                      const bsCallGreeks = calculateGreeks(spot, row.strike, row.calls_iv, true, dteDays || 4)
+                      const bsPutGreeks = calculateGreeks(spot, row.strike, row.puts_iv, false, dteDays || 4)
+                      const callGreeks = {
+                        callDelta: row.calls_delta != null ? Number(row.calls_delta).toFixed(2) : bsCallGreeks.callDelta,
+                        gamma: row.calls_gamma != null ? (Number(row.calls_gamma) * 100).toFixed(3) : bsCallGreeks.gamma,
+                        callTheta: row.calls_theta != null ? Number(row.calls_theta).toFixed(1) : bsCallGreeks.callTheta,
+                        vega: row.calls_vega != null ? Number(row.calls_vega).toFixed(2) : bsCallGreeks.vega,
+                      }
+                      const putGreeks = {
+                        putDelta: row.puts_delta != null ? Number(row.puts_delta).toFixed(2) : bsPutGreeks.putDelta,
+                        gamma: row.puts_gamma != null ? (Number(row.puts_gamma) * 100).toFixed(3) : bsPutGreeks.gamma,
+                        putTheta: row.puts_theta != null ? Number(row.puts_theta).toFixed(1) : bsPutGreeks.putTheta,
+                        vega: row.puts_vega != null ? Number(row.puts_vega).toFixed(2) : bsPutGreeks.vega,
+                      }
+                      const callWideSpread = Number(row.calls_spread_pct || 0) > 2.0
+                      const putWideSpread = Number(row.puts_spread_pct || 0) > 2.0
 
                       return (
                         <tr
@@ -2297,8 +2568,10 @@ export default function OptionsDeskView({
                                       blastData: resolvedCallBlastData,
                                     })
                                   }
-                                  className="px-1.5 py-0.5 rounded bg-surface hover:bg-rose-500 hover:text-white border border-border/60 text-text font-bold text-xs transition-all cursor-pointer w-full text-center"
-                                  title="Click to stage SELL Call Order"
+                                  className={`px-1.5 py-0.5 rounded bg-surface hover:bg-rose-500 hover:text-white border font-bold text-xs transition-all cursor-pointer w-full text-center ${
+                                    callWideSpread ? 'border-amber/60 text-amber' : 'border-border/60 text-text'
+                                  }`}
+                                  title={`Click to stage SELL Call Order${row.calls_turnover_cr ? ` • Turnover: ₹${row.calls_turnover_cr} Cr` : ''}${callWideSpread ? ` • Wide spread (${row.calls_spread_pct}%)` : ''}`}
                                 >
                                   ₹{row.calls_ask}
                                 </button>
@@ -2490,8 +2763,10 @@ export default function OptionsDeskView({
                                       blastData: resolvedPutBlastData,
                                     })
                                   }
-                                  className="px-1.5 py-0.5 rounded bg-surface hover:bg-rose-500 hover:text-white border border-border/60 text-text font-bold text-xs transition-all cursor-pointer w-full text-center"
-                                  title="Click to stage SELL Put Order"
+                                  className={`px-1.5 py-0.5 rounded bg-surface hover:bg-rose-500 hover:text-white border font-bold text-xs transition-all cursor-pointer w-full text-center ${
+                                    putWideSpread ? 'border-amber/60 text-amber' : 'border-border/60 text-text'
+                                  }`}
+                                  title={`Click to stage SELL Put Order${row.puts_turnover_cr ? ` • Turnover: ₹${row.puts_turnover_cr} Cr` : ''}${putWideSpread ? ` • Wide spread (${row.puts_spread_pct}%)` : ''}`}
                                 >
                                   ₹{row.puts_ask}
                                 </button>
@@ -2692,15 +2967,15 @@ export default function OptionsDeskView({
             <PayoffSimulatorCard
               initialSymbol={underlying}
               initialSpot={spot}
-              initialLegs={decisionMatrix.legs?.map((l) => ({
+              initialLegs={(simulatorOverride?.legs || decisionMatrix.legs)?.map((l) => ({
                 action: l.action,
-                type: l.type,
+                type: l.type || l.option_type,
                 strike: l.strike,
-                premium: l.price || (l.type === 'CE' ? optionsChain[atmIdx]?.calls_ask : optionsChain[atmIdx]?.puts_ask) || 50,
-                lots: 1,
-                lot_size: resolveInstrument(underlying)?.lotSize || 25,
+                premium: l.premium || l.price || ((l.type || l.option_type) === 'CE' ? optionsChain[atmIdx]?.calls_ask : optionsChain[atmIdx]?.puts_ask) || 50,
+                lots: l.lots || 1,
+                lot_size: l.lot_size || canonicalLotSize,
               }))}
-              initialPreset={decisionMatrix.strategyName}
+              initialPreset={simulatorOverride?.preset || decisionMatrix.strategyName}
             />
           </div>
         </div>
@@ -2712,21 +2987,29 @@ export default function OptionsDeskView({
         onClose={() => setIsSpreadsOptimizerOpen(false)}
         underlying={underlying}
         spot={spot}
-        lotSize={resolveInstrument(underlying)?.lotSize || 25}
+        lotSize={canonicalLotSize}
         regime={decisionMatrix.bias || 'NEUTRAL'}
         onStageSpread={(spreadSetup) => {
           if (onOpenOrderTicket) {
             onOpenOrderTicket({
               symbol: spreadSetup.symbol,
+              exchange: resolvedExchange === 'BSE' ? 'BFO' : 'NFO',
               action: spreadSetup.action,
+              side: spreadSetup.action,
               strike: spreadSetup.strike,
               optionType: spreadSetup.optionType,
-              qty: spreadSetup.qty,
+              price: spreadSetup.price,
+              lotSize: spreadSetup.lotSize || canonicalLotSize,
+              qty: spreadSetup.qty || canonicalLotSize,
+              expiry: selectedExpiry || data?.expiry || undefined,
               strategyName: spreadSetup.strategyName,
+              legs: spreadSetup.legs,
+              segment: 'OPTIONS',
             })
           }
         }}
-        onSimulateStrategy={() => {
+        onSimulateStrategy={(legs, stratName) => {
+          setSimulatorOverride(legs?.length ? { legs, preset: stratName } : null)
           setIsSpreadsOptimizerOpen(false)
           setIsPayoffModalOpen(true)
         }}

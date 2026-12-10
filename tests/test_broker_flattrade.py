@@ -397,3 +397,60 @@ def test_flattrade_eod_historical_handles_prefixed_symbol_and_json_string_rows(m
     assert bars[0]["date"] == "03-DEC-2026"
     assert bars[1]["date"] == "04-DEC-2026"
     assert bars[1]["close"] == 1341.60
+
+
+def test_flattrade_rejects_pre_cutoff_same_day_token(tmp_path, monkeypatch):
+    """
+    RCA Verification: A same-day cached token issued before 06:30 IST daily reset
+    must be rejected once local IST time passes 06:30 IST so headless TOTP refreshes
+    before WebSocket handshake.
+    """
+    from datetime import datetime, timezone
+
+    token_file = tmp_path / "flattrade.json"
+    monkeypatch.setattr(flattrade, "TOKEN_FILE", token_file)
+
+    # 2026-12-10 09:00 IST (03:30 UTC) vs token updated_at 01:00 IST (2026-12-09T19:30:00+00:00)
+    pre_cutoff_utc = datetime(2026, 12, 9, 19, 30, 0, tzinfo=timezone.utc)
+    post_cutoff_utc = datetime(2026, 12, 10, 2, 0, 0, tzinfo=timezone.utc)  # 07:30 IST
+    now_ist = datetime(2026, 12, 10, 9, 0, 0, tzinfo=flattrade._IST)
+
+    class _FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now_ist if tz is not None else now_ist.replace(tzinfo=None)
+
+    monkeypatch.setattr(flattrade, "datetime", _FakeDT)
+    monkeypatch.setattr(flattrade, "_today_ist", lambda: "2026-12-10")
+
+    token_file.write_text(
+        json.dumps(
+            {
+                "token": "stale_pre_cutoff",
+                "token_date": "2026-12-10",
+                "user_id": "FT100",
+                "account_id": "FT100",
+                "updated_at": pre_cutoff_utc.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    assert broker._load_token() is False
+    assert broker.is_authenticated(headless_retry=False) is False
+
+    # Post-06:30 IST token is accepted cleanly
+    token_file.write_text(
+        json.dumps(
+            {
+                "token": "fresh_post_cutoff",
+                "token_date": "2026-12-10",
+                "user_id": "FT100",
+                "account_id": "FT100",
+                "updated_at": post_cutoff_utc.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert broker._load_token() is True
+    assert broker.is_authenticated(headless_retry=False) is True

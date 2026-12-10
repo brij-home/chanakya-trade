@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Apply when working on RVOL/CVD/VWAP/ADR/CPR metrics, options Greeks/VPIN/OBI, lot sizes, or quantitative detectors."
+---
+
 # Quantitative Metric Hierarchy & Anti-Oversimplification Invariants
 
 > **CRITICAL INVARIANT**: Never collapse nuanced multi-dimensional quantitative market metrics into crude, primitive scalar checks (e.g. blindly checking `if rvol > 1.5:`). Real trading capital depends on exact mathematical definitions, localized timeframe context, and contract-level liquidity.

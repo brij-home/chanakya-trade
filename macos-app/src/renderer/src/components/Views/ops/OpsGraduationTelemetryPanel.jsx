@@ -123,6 +123,19 @@ export default function OpsGraduationTelemetryPanel() {
             Slippage {Number(tcoDetails.avg_slippage_bps ?? 0).toFixed(1)} bps • TCO{' '}
             {Number(tcoDetails.avg_total_tco_bps ?? 0).toFixed(1)} bps
           </div>
+          <div
+            data-testid="grad-tco-scope"
+            className="text-[10px] text-muted/90 tabular-nums truncate"
+            title="Live burn-in strictly tracks GG4_INDEX (S1-S4) PAPER/SHADOW fills; REPLAY and LEGACY_NON_GG4 rows are excluded from graduation."
+          >
+            {tcoDetails.sleeve_scope || 'GG4_INDEX'} PAPER • Shadow{' '}
+            {tcoDetails.auto_paper_shadow_enabled ? 'ON' : 'OFF'} • Open{' '}
+            {Number(tcoDetails.open_shadow_positions ?? 0)} • Excl:{' '}
+            {Number(tcoDetails.replay_gg4_trade_count ?? 0)} Replay /{' '}
+            {Number(tcoDetails.legacy_non_gg4_trade_count ?? 0) +
+              Number(tcoDetails.non_gg4_paper_trade_count ?? 0)}{' '}
+            Non-GG4
+          </div>
         </div>
 
         <div className="p-2.5 rounded-xl border border-border bg-elevated space-y-1">

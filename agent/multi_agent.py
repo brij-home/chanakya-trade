@@ -2842,26 +2842,19 @@ class MultiAgentAnalyzer:
                 f"## Neutral Synthesis\n{risk_debate.neutral_view}"
             )
 
-        # Inject user hints into synthesis prompt (#113) — prepend for priority
+        # Inject user hints at the tail (#113) to preserve static prompt prefix caching
         _hint = getattr(self, "_user_hint_text", "")
-        _hint_prefix = ""
         _hint_suffix = ""
         if _hint:
-            _hint_prefix = (
-                f"IMPORTANT USER REQUEST: The user specifically asked you to "
-                f'"{_hint}". Your analysis MUST prominently address this. '
-                f"Dedicate a specific section to this topic.\n\n"
-            )
             _hint_suffix = (
                 f"\n\n## USER CONTEXT — PRIORITIZE THIS\n"
-                f"Reminder: the user asked you to: {_hint}\n"
-                f"You MUST include a dedicated section addressing this request "
-                f"in your synthesis. Do not bury it — make it prominent."
+                f'IMPORTANT USER REQUEST: The user specifically asked you to "{_hint}".\n'
+                f"You MUST include a dedicated, prominent section addressing this request "
+                f"in your synthesis. Do not bury it."
             )
 
         synthesis_prompt = (
-            _hint_prefix
-            + SYNTHESIS_PROMPT.format(
+            SYNTHESIS_PROMPT.format(
                 symbol=symbol,
                 exchange=exchange,
                 analyst_data=analyst_context,

@@ -183,13 +183,19 @@ def evaluate_live_graduation_scorecard(
     tco_ok = False
     tco_details: dict[str, Any] = {}
     try:
-        from storage.state_db import summarize_execution_tco
+        from config.discovery_policy import get_discovery_policy
+        from engine.paper_shadow_executor import paper_shadow_executor
+        from storage.state_db import get_execution_tco_breakdown, summarize_execution_tco
 
+        acct_filter = account_id.strip() if account_id else None
         tco = summarize_execution_tco(
-            account_id=account_id.strip() if account_id else None,
+            account_id=acct_filter,
             sleeve_groups=("GG4_INDEX",),
             limit=max(100, int(min_shadow_trades)),
         )
+        tco_breakdown = get_execution_tco_breakdown(account_id=acct_filter)
+        shadow_stat = paper_shadow_executor.get_status_summary()
+        focus_prof = get_discovery_policy().profile
         n_trades = int(tco.get("trade_count", 0))
         avg_slip = float(tco.get("avg_slippage_bps", 0.0))
         avg_tco = float(tco.get("avg_total_tco_bps", 0.0))
@@ -205,6 +211,14 @@ def evaluate_live_graduation_scorecard(
             "max_avg_slippage_bps": float(max_avg_slippage_bps),
             "avg_total_tco_bps": avg_tco,
             "max_avg_tco_bps": float(max_avg_tco_bps),
+            "sleeve_scope": "GG4_INDEX",
+            "auto_paper_shadow_enabled": bool(shadow_stat.get("enabled", False)),
+            "allow_non_gg4_shadow": bool(shadow_stat.get("allow_non_gg4", False)),
+            "open_shadow_positions": int(shadow_stat.get("open_positions_count", 0)),
+            "focus_profile": focus_prof,
+            "replay_gg4_trade_count": int(tco_breakdown.get("gg4_replay", 0)),
+            "legacy_non_gg4_trade_count": int(tco_breakdown.get("legacy_non_gg4", 0)),
+            "non_gg4_paper_trade_count": int(tco_breakdown.get("non_gg4_live_paper", 0)),
         }
         if not tco_ok:
             blockers.append(

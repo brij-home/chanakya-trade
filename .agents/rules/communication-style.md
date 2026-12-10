@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: "Concise, zero-LaTeX, high-scannability formatting and supported Mermaid diagram rules."
+---
+
 # Human-Readable, Crisp & Decisive Communication Standard
 
 This rule governs all agent communication, terminal outputs, UI tooltips, card commentary, and explanations.

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, date
 import logging
 import math
+import os
 from typing import Any, Mapping
 
 from config.constants import IST
@@ -522,6 +523,24 @@ def get_listed_contracts(
         return contracts_from_master(
             sub_records, clean, exchange=venue, as_of=as_of or datetime.now(IST)
         )
+    # If SQLite already holds a complete fresh daily master, an empty subset means clean genuinely
+    # has zero listed contracts — do not parse the 80+ MB JSON file only to return [].
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_runner:
+        try:
+            from datetime import timezone as _tz
+            from market.instrument_master import has_fresh_master
+            from market.symbol_master import _cache_path, _is_fresh
+
+            today_utc = datetime.now(_tz.utc).strftime("%Y-%m-%d")
+            if _is_fresh(_cache_path(master_name)) and has_fresh_master(
+                master_name, fresh_date_prefix=today_utc, require_qty_freeze=True
+            ):
+                return []
+        except Exception as exc_sql_chk:
+            logger.debug("[ContractSelection] SQLite completeness probe skipped: %s", exc_sql_chk)
     try:
         records = load_master(master_name, offline_fallback=False)
         return contracts_from_master(

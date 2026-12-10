@@ -221,6 +221,7 @@ class FlattradeAPI(BrokerAPI):
         self.token_file = token_file or TOKEN_FILE
         self._token = ""
         self._token_date = ""
+        self._token_updated_at: Optional[datetime] = None
         self._account_id = ""
         self._user_profile: Optional[UserProfile] = None
         self._instrument_cache: dict[str, dict[str, str]] = {}
@@ -255,6 +256,21 @@ class FlattradeAPI(BrokerAPI):
 
     # ── Session persistence ──────────────────────────────────────────────
 
+    @staticmethod
+    def _is_past_daily_cutoff(updated_at_dt: Optional[datetime]) -> bool:
+        """Return True if a same-day token was issued prior to today's 06:30 IST session reset."""
+        if updated_at_dt is None:
+            return False
+        now_ist = datetime.now(_IST)
+        tok_ist = (
+            updated_at_dt.astimezone(_IST)
+            if updated_at_dt.tzinfo is not None
+            else updated_at_dt.replace(tzinfo=_IST)
+        )
+        today_reset = now_ist.replace(hour=6, minute=30, second=0, microsecond=0)
+        latest_reset = today_reset if now_ist >= today_reset else today_reset - timedelta(days=1)
+        return tok_ist < latest_reset
+
     def _load_token(self) -> bool:
         try:
             if not self.token_file.exists():
@@ -262,8 +278,24 @@ class FlattradeAPI(BrokerAPI):
             data = json.loads(self.token_file.read_text(encoding="utf-8"))
             token_date = data.get("token_date", "")
             if data.get("token") and token_date == _today_ist():
+                parsed_updated_at: Optional[datetime] = None
+                raw_upd = data.get("updated_at")
+                if isinstance(raw_upd, str) and raw_upd.strip():
+                    try:
+                        parsed_updated_at = datetime.fromisoformat(raw_upd.replace("Z", "+00:00"))
+                    except ValueError:
+                        parsed_updated_at = None
+                if self._is_past_daily_cutoff(parsed_updated_at):
+                    log.info(
+                        "[Flattrade] Cached token pre-dates 06:30 IST daily reset; requiring fresh session."
+                    )
+                    self._token = ""
+                    self._token_date = ""
+                    self._token_updated_at = None
+                    return False
                 self._token = data["token"]
                 self._token_date = token_date
+                self._token_updated_at = parsed_updated_at
                 self.user_id = data.get("user_id", self.user_id)
                 self._account_id = data.get("account_id", self.user_id)
                 self._user_profile = UserProfile(
@@ -281,8 +313,10 @@ class FlattradeAPI(BrokerAPI):
         self, token: str, user_id: str, account_id: str = "", name: str = "", email: str = ""
     ) -> None:
         self.token_file.parent.mkdir(parents=True, exist_ok=True)
+        now_utc = datetime.now(timezone.utc)
         self._token = token
         self._token_date = _today_ist()
+        self._token_updated_at = now_utc
         self.user_id = user_id
         self._account_id = account_id or user_id
         self._user_profile = UserProfile(
@@ -301,7 +335,7 @@ class FlattradeAPI(BrokerAPI):
                     "account_id": self._account_id,
                     "name": self._user_profile.name,
                     "email": self._user_profile.email,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "updated_at": now_utc.isoformat(),
                 },
                 indent=2,
             ),
@@ -345,7 +379,11 @@ class FlattradeAPI(BrokerAPI):
             ).strip()
 
     def is_authenticated(self, headless_retry: bool = True) -> bool:
-        if self._token and self._token_date == _today_ist():
+        if (
+            self._token
+            and self._token_date == _today_ist()
+            and not self._is_past_daily_cutoff(getattr(self, "_token_updated_at", None))
+        ):
             return True
         # Try reloading token file from disk if date changed or external login occurred
         if self._load_token():
@@ -533,6 +571,7 @@ class FlattradeAPI(BrokerAPI):
                 logger.debug(f"[brokers.flattrade] Non-fatal logout error: {e_suppressed}")
         self._token = ""
         self._token_date = ""
+        self._token_updated_at: Optional[datetime] = None
         self._account_id = ""
         self._user_profile = None
         try:

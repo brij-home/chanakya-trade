@@ -250,11 +250,36 @@ def _build_l2_decision_intel(
     iceberg_detected: bool,
     iceberg_side: Optional[str],
     tbt_depth: Optional[dict[str, Any]] = None,
+    *,
+    is_market_open: bool = True,
+    provenance: str = "LIVE_STREAM_L2",
+    bid_notional_cr: Optional[float] = None,
+    ask_notional_cr: Optional[float] = None,
 ) -> dict[str, Any]:
     """
     Translates raw L2 metrics correlated with L3 TBT order flow into structured,
     actionable institutional intelligence without false signal contradictions.
     """
+    if not is_market_open or str(provenance or "").upper() == "EOD_SETTLEMENT":
+        depth_summary = (
+            f"Bid ₹{bid_notional_cr:.2f}Cr / Ask ₹{ask_notional_cr:.2f}Cr"
+            if (bid_notional_cr is not None and ask_notional_cr is not None)
+            else f"OBI {obi * 100:+.1f}%"
+        )
+        return {
+            "bias": "NEUTRAL",
+            "badge": "🕰️ EOD SETTLEMENT SNAPSHOT",
+            "tag": "MARKET CLOSED",
+            "headline": f"Frozen Closing Book ({depth_summary})",
+            "meaning": (
+                f"Session closed ({provenance}). Closing-auction resting orders show OBI {obi * 100:+.1f}% "
+                f"and spread {spread_bps:.1f} bps; bids/asks reflect end-of-day settlement rather than live flow."
+            ),
+            "decision": (
+                "MARKET CLOSED: Wait for next live session open before acting on order book depth or resting walls."
+            ),
+        }
+
     # 0. L3 Order Flow Precedence (Catches Spoofing & Liquidity Rugpulls)
     if isinstance(tbt_depth, dict) and tbt_depth.get("status") != "UNAVAILABLE":
         spoof_msg = tbt_depth.get("spoof_trap_warning")
@@ -554,9 +579,12 @@ def get_universe_depth_radar(
         # In evening, include daytime equities/indices for ALL or when specifically selected
         if norm_seg in ("ALL", "INDICES"):
             from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
+            from engine.index_flow_proxy import resolve_front_month_index_future
 
             for sym in CORE_INDICES:
-                fut_sym = resolve_tradable_tbt_symbol(sym) or sym
+                fut_sym = (
+                    resolve_tradable_tbt_symbol(sym) or resolve_front_month_index_future(sym) or sym
+                )
                 if not any(c[0] == fut_sym for c in candidates):
                     candidates.append((fut_sym, "INDEX_FUT"))
 
@@ -569,9 +597,12 @@ def get_universe_depth_radar(
         # ── Daytime Session (09:15 - 15:30 IST): Full Indian Market Universe ───────────────
         if norm_seg in ("ALL", "INDICES"):
             from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
+            from engine.index_flow_proxy import resolve_front_month_index_future
 
             for sym in CORE_INDICES:
-                fut_sym = resolve_tradable_tbt_symbol(sym) or sym
+                fut_sym = (
+                    resolve_tradable_tbt_symbol(sym) or resolve_front_month_index_future(sym) or sym
+                )
                 candidates.append((fut_sym, "INDEX_FUT"))
 
         if norm_seg in ("ALL", "STOCK_FNO", "STOCKS"):
@@ -799,7 +830,20 @@ def get_universe_depth_radar(
             except Exception as e_tbt_lookup:
                 logger.debug(f"[universe_depth_radar] TBT lookup notice for {sym}: {e_tbt_lookup}")
 
-            # Decision intel correlated with L3 TBT order flow
+            is_open = (
+                nse_open
+                if seg_tag in ("INDEX_FUT", "STOCK_FNO", "INDEX_CORE", "ACTIVE_TBT")
+                else mcx_open
+            )
+            provenance_val = getattr(snap, "provenance", "BROKER_L2")
+            if not is_open:
+                provenance_val = "EOD_SETTLEMENT"
+
+            depth_tier = (
+                "L3_50" if (tbt_depth is not None or len(bids) > 5 or len(asks) > 5) else "L2_5"
+            )
+
+            # Decision intel correlated with L3 TBT order flow (respecting session closed state)
             decision_intel = _build_l2_decision_intel(
                 symbol=sym,
                 ltp=ltp,
@@ -813,6 +857,10 @@ def get_universe_depth_radar(
                 iceberg_detected=iceberg_detected,
                 iceberg_side=iceberg_side,
                 tbt_depth=tbt_depth,
+                is_market_open=is_open,
+                provenance=provenance_val,
+                bid_notional_cr=bid_notional_cr,
+                ask_notional_cr=ask_notional_cr,
             )
 
             # Top 5 bids & asks formatted for DepthLadderWidget compatibility
@@ -833,19 +881,11 @@ def get_universe_depth_radar(
                 for a in asks[:5]
             ]
 
-            is_open = (
-                nse_open
-                if seg_tag in ("INDEX_FUT", "STOCK_FNO", "INDEX_CORE", "ACTIVE_TBT")
-                else mcx_open
-            )
-            provenance_val = getattr(snap, "provenance", "BROKER_L2")
-            if not is_open:
-                provenance_val = "EOD_SETTLEMENT"
-
             return {
                 "symbol": sym,
                 "segment": seg_tag,
                 "is_market_open": is_open,
+                "depth_tier": depth_tier,
                 "ltp": ltp,
                 "spread": round(spread, 2),
                 "spread_bps": spread_bps,

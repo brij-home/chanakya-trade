@@ -51,7 +51,10 @@ export function MarketDynamicsPill() {
   if (!dyn) return null
 
   const phase = dyn.current_phase || 'OFF_MARKET'
-  const vix = dyn.india_vix || 14.0
+  const vix =
+    typeof dyn.india_vix === 'number' && Number.isFinite(dyn.india_vix) && dyn.india_vix > 0
+      ? dyn.india_vix
+      : null
 
   const phaseLabels = {
     OPENING_AUCTION_DISCOVERY: '🌅 DISCOVERY',
@@ -83,12 +86,12 @@ export function MarketDynamicsPill() {
         borderColor: 'var(--color-border)',
         color: phaseColor,
       }}
-      title={`Market Dynamics: ${phase} | VIX: ${vix.toFixed(1)}${cpr ? ` | CPR: ${cpr}` : ''}${indicators?.atr_daily ? ` | ATR: ${indicators.atr_daily.toFixed(1)}` : ''}${basis != null ? ` | Fut Basis: ${basis > 0 ? '+' : ''}${basis.toFixed(1)} pts` : ''} (Click to open OpsDeck Dynamics matrix)`}
+      title={`Market Dynamics: ${phase} | VIX: ${vix != null ? vix.toFixed(1) : 'UNAVAILABLE'}${cpr ? ` | CPR: ${cpr}` : ''}${indicators?.atr_daily ? ` | ATR: ${indicators.atr_daily.toFixed(1)}` : ''}${basis != null ? ` | Fut Basis: ${basis > 0 ? '+' : ''}${basis.toFixed(1)} pts` : ''} (Click to open OpsDeck Dynamics matrix)`}
     >
       <span className="w-1.5 h-1.5 rounded-full" style={{ background: phaseColor }} />
       <span>{phaseLabels[phase] || phase}</span>
       <span className="text-muted">|</span>
-      <span className="text-text font-bold">VIX {vix.toFixed(1)}</span>
+      <span className="text-text font-bold">VIX {vix != null ? vix.toFixed(1) : '—'}</span>
       {cpr && (
         <>
           <span className="text-muted">|</span>

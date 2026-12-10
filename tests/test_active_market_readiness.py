@@ -207,6 +207,7 @@ def test_skill_gex_snapshot_enrichment_keys(monkeypatch):
     assert isinstance(res, dict)
     data = res.get("data", {})
     assert data.get("underlying") == "NIFTY"
+    assert data.get("lot_size") == 65
     assert (data.get("delta_hedge") or {}).get("lot_size") == 65
     rows = data.get("options_chain", [])
     assert len(rows) > 0
@@ -217,3 +218,13 @@ def test_skill_gex_snapshot_enrichment_keys(monkeypatch):
     assert sample.get("puts_symbol") == "NSE:NIFTY26N1725150PE"
     assert sample.get("calls_delta") == 0.5
     assert sample.get("puts_delta") == -0.5
+
+    # Verify GEX in Crores per 1% move is NOT inflated by lot_sz or 0.5x
+    gex_prof = data.get("gex_profile", [])
+    assert len(gex_prof) == 1
+    assert abs(gex_prof[0]["call_gex"]) < 100.0
+    assert abs(gex_prof[0]["put_gex"]) < 100.0
+    assert data.get("atm_straddle") == 274.35
+    assert data.get("total_net_gex_cr") is not None
+    assert sample.get("calls_turnover_cr") is not None
+    assert sample.get("calls_spread_pct") is not None

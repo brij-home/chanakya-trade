@@ -953,7 +953,8 @@ class TickWarehouse:
                     extra = [c for c in tbl.column_names if c not in schema_names]
                     if extra:
                         tbl = tbl.drop(extra)
-                    tbl = tbl.cast(schema)
+                    if not tbl.schema.equals(schema):
+                        tbl = tbl.cast(schema)
                 return tbl
 
             if merged_path is not None:

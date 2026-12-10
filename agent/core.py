@@ -83,6 +83,11 @@ from rich.console import Console
 from dotenv import load_dotenv
 
 from agent.prompts import build_system_prompt
+from agent.token_efficiency import (
+    mask_stale_tool_observations,
+    record_prompt_cache_telemetry,
+    resolve_scoped_tools,
+)
 from agent.tools import build_registry, ToolRegistry
 from config.credentials import get_credential, load_all, _is_placeholder
 
@@ -472,7 +477,8 @@ class AnthropicProvider(LLMProvider):
         **kwargs,
     ) -> str:
         local = list(messages)
-        tools = self.registry.anthropic_schema(include=tool_names) if enable_tools else None
+        scoped_tools = resolve_scoped_tools(enable_tools, tool_names)
+        tools = self.registry.anthropic_schema(include=scoped_tools) if enable_tools else None
         final = ""
         effective_max_tokens = max_tokens or kwargs.get("max_tokens")
 
@@ -517,15 +523,36 @@ class AnthropicProvider(LLMProvider):
 
     # ── Private ───────────────────────────────────────────────
 
+    @staticmethod
+    def _build_anthropic_cached_payload(
+        system_prompt: str, tools: list[dict] | None
+    ) -> tuple[str | list[dict], list[dict] | None]:
+        """Attach Anthropic ephemeral cache_control breakpoints to static system & tools prefix."""
+        cached_system: str | list[dict] = (
+            [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+            if system_prompt
+            else system_prompt
+        )
+        if not tools:
+            return cached_system, tools
+        cached_tools = [dict(t) for t in tools]
+        cached_tools[-1]["cache_control"] = {"type": "ephemeral"}
+        return cached_system, cached_tools
+
     def _call_round(self, messages, tools, max_tokens: int | None = None):
+        cached_system, cached_tools = self._build_anthropic_cached_payload(
+            self.system_prompt, tools
+        )
+        trimmed_messages = mask_stale_tool_observations(messages)
         r = _retry_api_call(
             self._client.messages.create,
             model=self.model,
             max_tokens=max_tokens or 4096,
-            system=self.system_prompt,
-            tools=tools,
-            messages=messages,
+            system=cached_system,
+            tools=cached_tools,
+            messages=trimmed_messages,
         )
+        record_prompt_cache_telemetry("anthropic", self.model, r)
         text, tcs = "", []
         for blk in r.content:
             if blk.type == "text":
@@ -540,13 +567,17 @@ class AnthropicProvider(LLMProvider):
         cur_tool: dict = {}
         cur_json = ""
         in_tool = False
+        cached_system, cached_tools = self._build_anthropic_cached_payload(
+            self.system_prompt, tools
+        )
+        trimmed_messages = mask_stale_tool_observations(messages)
 
         with self._client.messages.stream(
             model=self.model,
             max_tokens=max_tokens or 4096,
-            system=self.system_prompt,
-            tools=tools,
-            messages=messages,
+            system=cached_system,
+            tools=cached_tools,
+            messages=trimmed_messages,
         ) as s:
             for ev in s:
                 et = ev.type
@@ -576,6 +607,13 @@ class AnthropicProvider(LLMProvider):
                     cur_tool = {}
                     cur_json = ""
                     in_tool = False
+
+            get_final = getattr(s, "get_final_message", None)
+            if callable(get_final):
+                try:
+                    record_prompt_cache_telemetry("anthropic", self.model, get_final())
+                except Exception as e_tel:
+                    logger.debug(f"[AgentCore] Anthropic stream telemetry skipped: {e_tel}")
 
         if text:
             console.print()
@@ -765,11 +803,13 @@ class OpenAIProvider(LLMProvider):
             oai = [{"role": "system", "content": self.system_prompt}] + list(messages)
 
         # Token-safe tool scoping:
-        # If running against Groq Cloud (7,000 ITPM ceiling) and no specific tool set requested,
-        # prune to high-utility core market tools instead of dumping all 79 tools (~9,150 tokens)
-        active_tools = tool_names
-        if enable_tools and active_tools is None and "groq.com" in (self._base_url or "").lower():
-            active_tools = GROQ_CORE_TOOLS
+        # Prune Groq Cloud (7k TPM) and optional LLM_SCOPE_CORE_TOOLS=1 runs to core tools
+        active_tools = resolve_scoped_tools(
+            enable_tools,
+            tool_names,
+            base_url=self._base_url or "",
+            core_tools=GROQ_CORE_TOOLS,
+        )
 
         tools = self.registry.openai_schema(include=active_tools) if enable_tools else None
         final = ""
@@ -946,9 +986,10 @@ class OpenAIProvider(LLMProvider):
                 client_idx, client = self._get_active_client()
                 try:
                     eff_tokens = self._effective_max_tokens(current_model, max_tokens)
+                    trimmed_messages = mask_stale_tool_observations(messages)
                     kwargs = {
                         "model": current_model,
-                        "messages": messages,
+                        "messages": trimmed_messages,
                         "tools": tools if tools else None,
                         "timeout": req_timeout,
                     }
@@ -958,6 +999,7 @@ class OpenAIProvider(LLMProvider):
                         kwargs["extra_body"] = extra_body
                     self._pace_request()
                     r = client.chat.completions.create(**kwargs)
+                    record_prompt_cache_telemetry("openai", current_model, r)
                     choice = r.choices[0]
                     if getattr(choice, "finish_reason", None) == "length":
                         logger.warning(
@@ -1170,13 +1212,26 @@ class OpenAIProvider(LLMProvider):
                 client_idx, client = self._get_active_client()
                 try:
                     eff_tokens = self._effective_max_tokens(current_model, max_tokens)
+                    trimmed_messages = mask_stale_tool_observations(messages)
                     kwargs = {
                         "model": current_model,
-                        "messages": messages,
+                        "messages": trimmed_messages,
                         "tools": tools if tools else None,
                         "stream": True,
                         "timeout": req_timeout,
                     }
+                    base_lower = (self._base_url or "").lower()
+                    if not base_lower or any(
+                        host in base_lower
+                        for host in (
+                            "api.openai.com",
+                            "api.groq.com",
+                            "openrouter.ai",
+                            "api.deepseek.com",
+                            "integrate.api.nvidia.com",
+                        )
+                    ):
+                        kwargs["stream_options"] = {"include_usage": True}
                     if eff_tokens is not None:
                         kwargs["max_tokens"] = eff_tokens
                     if extra_body:
@@ -1186,7 +1241,10 @@ class OpenAIProvider(LLMProvider):
                     text = ""
                     tc_acc: dict[int, dict] = {}
                     finish_reason = None
+                    usage_holder = None
                     for chunk_item in stream:
+                        if getattr(chunk_item, "usage", None) is not None:
+                            usage_holder = chunk_item
                         if not chunk_item.choices:
                             continue
                         fr = getattr(chunk_item.choices[0], "finish_reason", None)
@@ -1230,6 +1288,8 @@ class OpenAIProvider(LLMProvider):
                             f"Reasoning/output token exhaustion on streaming {current_model} (empty content at finish_reason=length)"
                         )
                         break
+                    if usage_holder is not None:
+                        record_prompt_cache_telemetry("openai", current_model, usage_holder)
                     return text, tcs
                 except Exception as e:
                     err_str = str(e).lower()
@@ -2680,7 +2740,8 @@ class GeminiProvider(LLMProvider):
         effective_max_tokens = max_tokens or kwargs.get("max_tokens")
 
         # Build chat config with tools (optionally filtered) and system instruction
-        active_tools = self._build_gemini_tools(include=tool_names) if enable_tools else []
+        scoped_gemini_tools = resolve_scoped_tools(enable_tools, tool_names)
+        active_tools = self._build_gemini_tools(include=scoped_gemini_tools) if enable_tools else []
         custom_system = kwargs.get("system_prompt")
         if not custom_system and messages:
             sys_msgs = [m.get("content") for m in messages if m.get("role") == "system"]
@@ -2699,6 +2760,11 @@ class GeminiProvider(LLMProvider):
             kwargs["thinking_budget"]
             if kwargs.get("thinking_budget") is not None
             else os.environ.get("GEMINI_THINKING_BUDGET")
+        )
+        thinking_level = (
+            kwargs["thinking_level"]
+            if kwargs.get("thinking_level") is not None
+            else os.environ.get("GEMINI_THINKING_LEVEL")
         )
         if kwargs.get("response_mime_type"):
             config_kwargs["response_mime_type"] = kwargs.get("response_mime_type")
@@ -2735,9 +2801,9 @@ class GeminiProvider(LLMProvider):
 
         def _build_model_config(model_name: str):
             per_model_kwargs = dict(config_kwargs)
-            if thinking_budget is not None and hasattr(types, "ThinkingConfig"):
+            if hasattr(types, "ThinkingConfig") and "lite" not in str(model_name or "").lower():
                 # Apply per candidate model so a lite fallback never disables thinking on primary models
-                if "lite" not in str(model_name or "").lower():
+                if thinking_budget is not None:
                     try:
                         per_model_kwargs["thinking_config"] = types.ThinkingConfig(
                             thinking_budget=int(thinking_budget)
@@ -2745,6 +2811,15 @@ class GeminiProvider(LLMProvider):
                     except Exception as e_tb:
                         logger.debug(
                             f"[AgentCore] Failed setting thinking_budget={thinking_budget}: {e_tb}"
+                        )
+                elif thinking_level:
+                    try:
+                        per_model_kwargs["thinking_config"] = types.ThinkingConfig(
+                            thinking_level=str(thinking_level).lower()
+                        )
+                    except Exception as e_tl:
+                        logger.debug(
+                            f"[AgentCore] Failed setting thinking_level={thinking_level}: {e_tl}"
                         )
             return types.GenerateContentConfig(**per_model_kwargs)
 
@@ -2775,6 +2850,7 @@ class GeminiProvider(LLMProvider):
             try:
                 self._pace_request()
                 response = _retry_api_call(chat_session.send_message, current_input)
+                record_prompt_cache_telemetry("gemini", active_model, response)
             except Exception as e:
                 err_str = str(e).lower()
                 is_auth_error = any(

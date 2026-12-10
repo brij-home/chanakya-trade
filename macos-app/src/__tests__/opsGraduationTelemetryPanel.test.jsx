@@ -32,6 +32,12 @@ describe('Phase D OpsDeck Graduation & RED Telemetry Panel', () => {
                     required_trades: 30,
                     avg_slippage_bps: 7.5,
                     avg_total_tco_bps: 18.2,
+                    sleeve_scope: 'GG4_INDEX',
+                    auto_paper_shadow_enabled: true,
+                    open_shadow_positions: 2,
+                    replay_gg4_trade_count: 1519,
+                    legacy_non_gg4_trade_count: 60,
+                    non_gg4_paper_trade_count: 0,
                   },
                 },
                 {
@@ -93,6 +99,9 @@ describe('Phase D OpsDeck Graduation & RED Telemetry Panel', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('grad-tco-progress')).toHaveTextContent('14 / 30')
+      expect(screen.getByTestId('grad-tco-scope')).toHaveTextContent(
+        'GG4_INDEX PAPER • Shadow ON • Open 2 • Excl: 1519 Replay / 60 Non-GG4'
+      )
       expect(screen.getByTestId('telemetry-ram-status')).toHaveTextContent('NOMINAL')
       expect(screen.getByTestId('grad-static-ip-badge')).toHaveTextContent('PENDING_STATIC_IP')
       expect(screen.getByText('market_event_bus')).toBeInTheDocument()

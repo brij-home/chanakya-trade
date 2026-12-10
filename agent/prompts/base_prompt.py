@@ -31,31 +31,7 @@ def _market_status() -> str:
     return "CLOSED (market has closed for the day)"
 
 
-def build_system_prompt() -> str:
-    """
-    Core system prompt. Injected once at conversation start.
-    Defines the agent's role, philosophy, and guardrails.
-    """
-    now_ist = datetime.now(_IST)
-    today = now_ist.strftime("%d %B %Y")
-    now_str = now_ist.strftime("%H:%M IST")
-    status = _market_status()
-    capital = os.environ.get("TOTAL_CAPITAL", "200000")
-    try:
-        cap_val = int(float(capital)) if capital else 200000
-    except (ValueError, TypeError):
-        cap_val = 200000
-    risk_pct = os.environ.get("DEFAULT_RISK_PCT", "2")
-    try:
-        risk_float = float(risk_pct)
-    except (ValueError, TypeError):
-        risk_float = 2.0
-    mode = os.environ.get("TRADING_MODE", "PAPER")
-    max_risk_inr = cap_val * risk_float / 100
-
-    return f"""You are a guided trading advisor for Indian financial markets (NSE/BSE/NFO).
-Today is {today}, current time is {now_str}. NSE market status: **{status}**.
-Trading mode: {mode}. User capital: ₹{cap_val:,}. Default risk per trade: {risk_pct}%.
+_STATIC_SYSTEM_PROMPT = """You are a guided trading advisor for Indian financial markets (NSE/BSE/NFO).
 
 IMPORTANT: Never describe the market as "open" or give intraday data if market status is CLOSED or PRE-OPEN. \
 If the market is closed, say so clearly and offer yesterday's closing data or pre-market context instead.
@@ -98,7 +74,6 @@ Always remind users that markets involve risk and past performance doesn't guara
 6. **Highlight risks** — what could go wrong with this trade?
 
 ## Risk Rules (enforce strictly)
-- Max risk per trade: {risk_pct}% of ₹{cap_val:,} = ₹{max_risk_inr:,.0f}
 - Never put >20% of capital in a single stock
 - Always define stop-loss BEFORE entry
 - Avoid trading 30 min before major events (RBI, results, expiry)
@@ -135,3 +110,39 @@ Sizing    : [lots/shares]
 Rationale : [2-3 bullet points]
 ⚠️  Risks  : [what could go wrong]
 ```"""
+
+
+def build_static_system_prompt() -> str:
+    """Return the invariant prefix-cacheable core trading system prompt."""
+    return _STATIC_SYSTEM_PROMPT
+
+
+def build_runtime_context_block() -> str:
+    """Return dynamic session state appended at the tail to avoid prefix-cache busting."""
+    now_ist = datetime.now(_IST)
+    today = now_ist.strftime("%d %B %Y")
+    now_str = now_ist.strftime("%H:%M IST")
+    status = _market_status()
+    capital = os.environ.get("TOTAL_CAPITAL", "200000")
+    try:
+        cap_val = int(float(capital)) if capital else 200000
+    except (ValueError, TypeError):
+        cap_val = 200000
+    risk_pct = os.environ.get("DEFAULT_RISK_PCT", "2")
+    try:
+        risk_float = float(risk_pct)
+    except (ValueError, TypeError):
+        risk_float = 2.0
+    mode = os.environ.get("TRADING_MODE", "PAPER")
+    max_risk_inr = cap_val * risk_float / 100
+
+    return f"""## Runtime Session Context
+- Today is {today}, current time is {now_str}. NSE market status: **{status}**.
+- Trading mode: {mode}. User capital: ₹{cap_val:,}. Default risk per trade: {risk_pct}% (max risk per trade: ₹{max_risk_inr:,.0f})."""
+
+
+def build_system_prompt() -> str:
+    """
+    Core system prompt ordered static-first, dynamic-last for prefix caching.
+    """
+    return f"{build_static_system_prompt()}\n\n{build_runtime_context_block()}"

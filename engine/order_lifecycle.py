@@ -1104,6 +1104,49 @@ def summarize_execution_tco(
     }
 
 
+def get_execution_tco_breakdown(*, account_id: Optional[str] = None) -> dict[str, int]:
+    """Return non-mutating row counts across GG4 live PAPER, REPLAY, and legacy/non-GG4 TCO logs."""
+    _init_orders_db()
+    params: list[Any] = []
+    where_sql = ""
+    if account_id and str(account_id).strip():
+        where_sql = "WHERE account_id = ?"
+        params.append(str(account_id).strip())
+    counts = {
+        "gg4_live_paper": 0,
+        "gg4_replay": 0,
+        "legacy_non_gg4": 0,
+        "non_gg4_live_paper": 0,
+        "total_rows": 0,
+    }
+    with _get_orders_db() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT
+                UPPER(COALESCE(mode, 'SHADOW')) AS mode_u,
+                UPPER(COALESCE(sleeve_group, 'GG4_INDEX')) AS sg_u,
+                COUNT(*) AS cnt
+            FROM execution_tco_logs
+            {where_sql}
+            GROUP BY mode_u, sg_u
+            """,
+            tuple(params),
+        ).fetchall()
+    for mode_u, sg_u, cnt in rows:
+        n_rows = int(cnt or 0)
+        counts["total_rows"] += n_rows
+        if sg_u == "LEGACY_NON_GG4":
+            counts["legacy_non_gg4"] += n_rows
+        elif sg_u == "GG4_INDEX":
+            if mode_u == "REPLAY":
+                counts["gg4_replay"] += n_rows
+            else:
+                counts["gg4_live_paper"] += n_rows
+        elif mode_u != "REPLAY":
+            counts["non_gg4_live_paper"] += n_rows
+    return counts
+
+
 def _record_order_event(
     order_id: str,
     event_type: str,

@@ -416,11 +416,18 @@ class DailyLevelsStore:
                     or ("PYTEST_CURRENT_TEST" in os.environ)
                 )
                 if not is_test_env and (bar_age_days > 5 or bar_age_days < 0):
-                    logger.warning(
-                        f"[DailyLevels] Stale historical daily bar for {clean}: "
-                        f"bar date {bar_dt_str} is {bar_age_days} days old relative to session {s_date}. "
-                        f"Rejecting stale OHLCV (Rule 11 Data Provenance)."
-                    )
+                    if preloaded_df is not None:
+                        logger.info(
+                            f"[DailyLevels] Preloaded daily bar for {clean} is stale "
+                            f"(bar date {bar_dt_str}, {bar_age_days}d old relative to {s_date}); "
+                            "attempting fresh OHLCV recovery."
+                        )
+                    else:
+                        logger.warning(
+                            f"[DailyLevels] Stale historical daily bar for {clean}: "
+                            f"bar date {bar_dt_str} is {bar_age_days} days old relative to session {s_date}. "
+                            f"Rejecting stale OHLCV (Rule 11 Data Provenance)."
+                        )
                     df_day = None
                 else:
                     pdh = float(df_hist[col_h].iloc[-1])
@@ -472,29 +479,62 @@ class DailyLevelsStore:
                         col_c = "close" if "close" in fresh_df.columns else "Close"
                         col_o = "open" if "open" in fresh_df.columns else "Open"
 
-                        last_dt = fresh_df.index[-1]
+                        try:
+                            _f_idx_dates = [
+                                (
+                                    idx_v.date()
+                                    if hasattr(idx_v, "date")
+                                    else datetime.strptime(str(idx_v)[:10], "%Y-%m-%d").date()
+                                )
+                                for idx_v in fresh_df.index
+                            ]
+                            _f_hist_mask = [d_v < s_dt for d_v in _f_idx_dates]
+                            fresh_hist = (
+                                fresh_df.loc[_f_hist_mask] if any(_f_hist_mask) else fresh_df
+                            )
+                        except Exception:
+                            fresh_hist = fresh_df
+
+                        last_dt = fresh_hist.index[-1]
                         last_dt_str = (
                             last_dt.strftime("%Y-%m-%d")
                             if hasattr(last_dt, "strftime")
                             else str(last_dt)[:10]
                         )
-                        b_idx = -2 if last_dt_str == s_date else -1
-                        f_pdc = float(fresh_df[col_c].iloc[b_idx])
-                        if ltp <= 0 or abs(ltp - f_pdc) / ltp <= max_allowed_div:
-                            pdh = float(fresh_df[col_h].iloc[b_idx])
-                            pdl = float(fresh_df[col_l].iloc[b_idx])
-                            pdc = f_pdc
-                            pdo = float(fresh_df[col_o].iloc[b_idx])
-                            df_day = fresh_df
-                            if len(fresh_df) >= 15:
-                                tr1 = fresh_df[col_h] - fresh_df[col_l]
-                                tr2 = (fresh_df[col_h] - fresh_df[col_c].shift()).abs()
-                                tr3 = (fresh_df[col_l] - fresh_df[col_c].shift()).abs()
-                                tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-                                atr_14 = float(tr.rolling(14).mean().iloc[-1])
-                            logger.info(
-                                f"[DailyLevels] Successfully recovered levels for {clean} via direct OHLCV fallback (pdc={pdc})"
+                        try:
+                            fresh_age = (
+                                s_dt - datetime.strptime(last_dt_str, "%Y-%m-%d").date()
+                            ).days
+                        except Exception:
+                            fresh_age = 999
+                        is_test_fb = (
+                            os.environ.get("CHANAKYA_TESTING") == "1"
+                            or os.environ.get("DEPLOY_MODE") == "test"
+                            or ("PYTEST_CURRENT_TEST" in os.environ)
+                        )
+                        if not is_test_fb and (fresh_age > 5 or fresh_age < 0):
+                            logger.warning(
+                                f"[DailyLevels] Stale historical daily bar for {clean}: "
+                                f"fallback bar date {last_dt_str} is {fresh_age} days old relative to session {s_date}. "
+                                f"Rejecting stale OHLCV (Rule 11 Data Provenance)."
                             )
+                        else:
+                            f_pdc = float(fresh_hist[col_c].iloc[-1])
+                            if ltp <= 0 or abs(ltp - f_pdc) / ltp <= max_allowed_div:
+                                pdh = float(fresh_hist[col_h].iloc[-1])
+                                pdl = float(fresh_hist[col_l].iloc[-1])
+                                pdc = f_pdc
+                                pdo = float(fresh_hist[col_o].iloc[-1])
+                                df_day = fresh_hist
+                                if len(fresh_hist) >= 15:
+                                    tr1 = fresh_hist[col_h] - fresh_hist[col_l]
+                                    tr2 = (fresh_hist[col_h] - fresh_hist[col_c].shift()).abs()
+                                    tr3 = (fresh_hist[col_l] - fresh_hist[col_c].shift()).abs()
+                                    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+                                    atr_14 = float(tr.rolling(14).mean().iloc[-1])
+                                logger.info(
+                                    f"[DailyLevels] Successfully recovered levels for {clean} via direct OHLCV fallback (pdc={pdc})"
+                                )
                 except Exception as e_fb:
                     logger.debug(f"[DailyLevels] Direct OHLCV fallback notice for {clean}: {e_fb}")
 
@@ -986,6 +1026,26 @@ class DailyLevelsStore:
             if not payload:
                 return
 
+            # Merge with any existing persisted entries on disk so bounded/memory-guard
+            # cache evictions never overwrite or wipe previously primed symbols.
+            disk_source = file_path if file_path.exists() else None
+            sidecars = list(file_path.parent.glob(f"{file_path.stem}.side.*.json"))
+            if sidecars:
+                newest_side = max(sidecars, key=lambda p: p.stat().st_mtime)
+                if not disk_source or newest_side.stat().st_mtime > disk_source.stat().st_mtime:
+                    disk_source = newest_side
+            if disk_source and disk_source.exists():
+                try:
+                    existing_disk = json.loads(disk_source.read_text(encoding="utf-8"))
+                    if isinstance(existing_disk, dict) and existing_disk:
+                        merged = dict(existing_disk)
+                        merged.update(payload)
+                        payload = merged
+                except Exception as exc_merge:
+                    logger.debug(
+                        f"[DailyLevels] Disk merge skipped for {disk_source.name}: {exc_merge}"
+                    )
+
             try:
                 from engine.storage.atomic_json import atomic_write_json
 
@@ -1112,10 +1172,12 @@ class DailyLevelsStore:
         return self.get_levels(symbol, session_date=session_date)
 
     def clear_memory_cache(self) -> int:
-        """Evict all cached DailyLevels from RAM and return count removed."""
+        """Evicts all cached DailyLevels from RAM and resets disk-load signatures."""
         with self._lock:
             cnt = len(self._memory_cache)
             self._memory_cache.clear()
+            if hasattr(self, "_disk_loaded_sigs") and isinstance(self._disk_loaded_sigs, dict):
+                self._disk_loaded_sigs.clear()
             return cnt
 
 

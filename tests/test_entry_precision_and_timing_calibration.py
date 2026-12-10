@@ -841,7 +841,14 @@ def test_fyers_screener_funnel_queries_ow001_fw001_and_cached_context():
         return {"s": "ok", "data": {"body": []}}
 
     brk.get_screener_standard.side_effect = _std
-    with patch("brokers.session.get_data_broker", return_value=brk):
+    with (
+        patch("brokers.session.get_data_broker", return_value=brk),
+        patch("market.fyers_screener_funnel.datetime") as mock_dt,
+    ):
+        from config.constants import IST
+
+        mock_dt.now.return_value = datetime(2026, 12, 10, 11, 0, tzinfo=IST)
+        mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
         snap = get_fyers_screener_focus_snapshot(force_refresh=True, include_eod=False)
 
     assert ("fut_long_build_up", "fw001") in calls

@@ -55,13 +55,13 @@ def get_paper_shadow_sleeve_allowlist() -> tuple[str, ...]:
 
 
 def is_non_gg4_paper_shadow_allowed() -> bool:
-    """Explicit opt-in flag (`PAPER_SHADOW_ALLOW_NON_GG4=1`) for non-GG4 shadow testing (default False)."""
-    return os.environ.get("PAPER_SHADOW_ALLOW_NON_GG4", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    """Non-GG4 automated shadow execution is unconditionally disabled; only allowlisted GG4 sleeves execute."""
+    return False
+
+
+def is_sleeve_allowlisted(alert: Any) -> bool:
+    """Return True iff the alert resolves to a sleeve in PAPER_SHADOW_SLEEVE_ALLOWLIST."""
+    return _resolve_alert_sleeve(alert) in get_paper_shadow_sleeve_allowlist()
 
 
 def _resolve_alert_sleeve(alert: Any) -> str:
@@ -310,10 +310,8 @@ class PaperShadowExecutor:
         if metrics.get("shadow_only"):
             return False
 
-        if not is_non_gg4_paper_shadow_allowed():
-            sleeve_u = _resolve_alert_sleeve(alert)
-            if sleeve_u not in get_paper_shadow_sleeve_allowlist():
-                return False
+        if not is_sleeve_allowlisted(alert):
+            return False
 
         conf = float(getattr(alert, "confidence", 0) or 0)
         tier = str(
@@ -484,6 +482,8 @@ class PaperShadowExecutor:
         """Execute a simulated PAPER L2 entry for an approved high-conviction alert."""
         if not is_auto_paper_shadow_enabled():
             return None
+        if not is_sleeve_allowlisted(alert):
+            return None
 
         aid = str(getattr(alert, "alert_id", "") or "").strip()
         if not aid or not self._is_eligible_alert(alert):
@@ -627,6 +627,8 @@ class PaperShadowExecutor:
             or spread_d.get("strategy_name")
             or ""
         )
+        if sleeve.upper().strip() not in get_paper_shadow_sleeve_allowlist():
+            return None
         rl = self._get_risk_limits()
         und_root = rl._extract_underlying_root(raw_sym)
         if sleeve:
@@ -1217,6 +1219,20 @@ class PaperShadowExecutor:
             )
 
         return closed_records
+
+    def get_status_summary(self) -> dict[str, Any]:
+        """Return read-only operational state of PaperShadowExecutor for graduation telemetry."""
+        with self._lock:
+            self._ensure_loaded()
+            open_cnt = len(self._open_positions)
+            proc_cnt = len(self._processed_alert_ids)
+        return {
+            "enabled": is_auto_paper_shadow_enabled(),
+            "allow_non_gg4": is_non_gg4_paper_shadow_allowed(),
+            "sleeve_allowlist": list(get_paper_shadow_sleeve_allowlist()),
+            "open_positions_count": open_cnt,
+            "processed_alerts_count": proc_cnt,
+        }
 
 
 paper_shadow_executor = PaperShadowExecutor()

@@ -831,3 +831,15 @@ class TestSessionHistory:
         history = _load_history(history_file=hist_file)
         assert any(m["content"] == "Buy RELIANCE?" for m in history)
         assert any(m["content"] == "Analysis complete." for m in history)
+
+    def test_harness_prompt_keeps_static_prefix_before_runtime_context(self):
+        with patch.dict(os.environ, {"TRADING_MODE": "PAPER", "HARNESS_MODE": "prompt"}):
+            p1 = _build_harness_system_prompt("Trader A")
+        with patch.dict(os.environ, {"TRADING_MODE": "LIVE", "HARNESS_MODE": "prompt"}):
+            p2 = _build_harness_system_prompt("Trader B")
+
+        marker = "## Runtime Session Context"
+        assert marker in p1
+        assert marker in p2
+        assert p1.split(marker, 1)[0] == p2.split(marker, 1)[0]
+        assert p1.index(marker) < p1.index("## Trader Context")

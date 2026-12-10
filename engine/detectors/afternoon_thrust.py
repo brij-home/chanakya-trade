@@ -76,7 +76,22 @@ def _try_s1_0dte_afternoon_breakout(
     curr_t = now_dt.time()
     if not ignore_time_gate and not (dtime(12, 35) <= curr_t <= dtime(13, 55)):
         return None
+
+    from engine.gg4_trace import record_gg4_decision_trace
+
+    def _trace_s1(reason: str, *, direction_hint: str = "NEUTRAL") -> None:
+        record_gg4_decision_trace(
+            sleeve="S1_0DTE_BO_EMA",
+            underlying=clean_sym,
+            dte_trading=0,
+            skip_reason=reason,
+            direction=direction_hint,
+            spot=ltp,
+            now_dt=now_dt,
+        )
+
     if df_today is None or len(df_today) < 6:
+        _trace_s1("AM_RANGE_UNAVAILABLE")
         return None
 
     col_h = "high" if "high" in df_today.columns else "High"
@@ -89,12 +104,14 @@ def _try_s1_0dte_afternoon_breakout(
     )
 
     if not hasattr(df_today.index, "time"):
+        _trace_s1("AM_RANGE_UNAVAILABLE")
         return None
     times = df_today.index.time
     df_am = df_today[(times >= dtime(9, 15)) & (times <= dtime(12, 30))]
     if df_am.empty:
         df_am = df_today[times <= dtime(12, 30)]
     if len(df_am) < 3:
+        _trace_s1("AM_RANGE_UNAVAILABLE")
         return None
 
     noon_hi = float(df_am[col_h].max())
@@ -112,6 +129,15 @@ def _try_s1_0dte_afternoon_breakout(
         tp_arr = (highs + lows + closes) / 3.0
         eff_vwap = float(np.sum(tp_arr * vols) / max(1.0, float(np.sum(vols))))
     if eff_vwap <= 0:
+        try:
+            from market.quotes import get_computed_vwap
+
+            exch_vw = "BSE" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NSE"
+            eff_vwap = float(get_computed_vwap(clean_sym, exchange=exch_vw) or 0.0)
+        except Exception as exc_vw:
+            logger.debug("[AfternoonThrust] VWAP lookup skipped for %s: %s", clean_sym, exc_vw)
+    if eff_vwap <= 0:
+        _trace_s1("VWAP_UNAVAILABLE")
         return None
 
     prev_close = float(closes[-2]) if len(closes) >= 2 else ltp
@@ -122,6 +148,7 @@ def _try_s1_0dte_afternoon_breakout(
         ltp < noon_lo and prev_close >= noon_lo * 0.9985 and ltp < eff_vwap and ema_cur < ema_ref
     )
     if not is_bull and not is_bear:
+        _trace_s1("NO_BREAKOUT_OR_EMA_SLOPE")
         return None
 
     direction = "BULLISH" if is_bull else "BEARISH"
@@ -159,7 +186,9 @@ def _try_s1_0dte_afternoon_breakout(
     has_opt = (
         resolved_opt is not None and float(getattr(resolved_opt, "entry_premium", 0.0) or 0.0) > 0
     )
-    resolved_exp = getattr(resolved_opt, "expiry", None) if has_opt else str(now_dt.date())
+    resolved_exp = (getattr(resolved_opt, "expiry", None) if has_opt else None) or str(
+        now_dt.date()
+    )
     raw_vix = getattr(resolved_opt, "vix_value", None) if has_opt else None
     if raw_vix is None:
         try:
@@ -171,6 +200,7 @@ def _try_s1_0dte_afternoon_breakout(
             raw_vix = None
     chain_list = _fetch_chain_safe(clean_sym)
     if (raw_vix is None or float(raw_vix) <= 0) and not is_test and not chain_list:
+        _trace_s1("VIX_AND_CHAIN_UNAVAILABLE", direction_hint=direction)
         return None
     iv_dec = (
         max(0.10, min(0.45, float(raw_vix) / 100.0))
@@ -193,25 +223,58 @@ def _try_s1_0dte_afternoon_breakout(
         chain_contracts=chain_list,
     )
     if not spread.legs:
+        _trace_s1("SPREAD_BUILD_FAILED", direction_hint=direction)
         return None
     if not is_test:
         if spread.pricing_provenance != "LIVE_CHAIN":
+            _trace_s1(
+                f"SPREAD_NOT_LIVE_CHAIN:{spread.pricing_provenance}", direction_hint=direction
+            )
             return None
-        quotes_ok, _ = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
+        quotes_ok, l2_reason = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
         if not quotes_ok:
+            _trace_s1(f"L2_QUOTES_UNCLEAN:{l2_reason}", direction_hint=direction)
             return None
     spread_dict = spread.to_dict()
     eff_qty = max(1, lot_sz * 2)
-    debit_per_unit = max(1.0, abs(float(spread.net_debit_or_credit)) / eff_qty)
+    debit_per_unit = round(max(1.0, abs(float(spread.net_debit_or_credit)) / eff_qty), 2)
+    strike_width = (
+        abs(float(spread.legs[0].strike) - float(spread.legs[1].strike))
+        if len(spread.legs) >= 2
+        else 0.0
+    )
+    max_spread_width = round(
+        strike_width
+        if strike_width > 0
+        else debit_per_unit + max(0.0, float(spread.max_profit) / eff_qty),
+        2,
+    )
+    headroom = round(max(0.0, max_spread_width - debit_per_unit), 2)
+    if headroom <= 0.02:
+        _trace_s1("SPREAD_ZERO_HEADROOM", direction_hint=direction)
+        return None
+
     sl_prem = round(debit_per_unit * 0.60, 2)  # -40% spread SL
-    t1_prem = round(
+    t2_raw = min(max_spread_width, min(debit_per_unit * 2.20, debit_per_unit + headroom * 0.90))
+    t2_prem = round(
         min(
-            debit_per_unit * 2.20,
-            max(debit_per_unit * 1.4, (spread.max_profit / eff_qty) * 0.85 + debit_per_unit),
+            max_spread_width,
+            max(t2_raw, debit_per_unit + min(headroom, max(0.02, headroom * 0.80))),
         ),
         2,
     )
-    opt_ltp = float(resolved_opt.entry_premium) if has_opt else debit_per_unit
+    t1_raw = min(
+        debit_per_unit * 1.80,
+        max(debit_per_unit * 1.45, debit_per_unit + headroom * 0.55),
+    )
+    if t1_raw >= (t2_prem - 0.01):
+        t1_prem = round(debit_per_unit + (t2_prem - debit_per_unit) * 0.55, 2)
+    else:
+        t1_prem = round(t1_raw, 2)
+    if t1_prem <= debit_per_unit or t2_prem <= t1_prem:
+        span = max(0.02, t2_prem - debit_per_unit)
+        t1_prem = round(debit_per_unit + span * 0.55, 2)
+        t2_prem = round(min(max_spread_width, debit_per_unit + span * 0.95), 2)
     opt_sym = getattr(resolved_opt, "contract_symbol", None) or (
         spread.legs[0].symbol if spread.legs else clean_sym
     )
@@ -244,7 +307,7 @@ def _try_s1_0dte_afternoon_breakout(
         "stop_loss": f"₹{sl_prem:,.2f}",
         "target": f"₹{t1_prem:,.2f}",
         "target_1": f"₹{t1_prem:,.2f}",
-        "target_2": f"₹{round(debit_per_unit * 2.20, 2):,.2f}",
+        "target_2": f"₹{t2_prem:,.2f}",
         "no_chase_boundary": f"₹{no_chase_spot:,.1f}",
         "spot_invalidation_anchor": f"₹{sl_spot:,.1f}",
         "underlying_sl": f"₹{sl_spot:,.1f}",
@@ -259,9 +322,10 @@ def _try_s1_0dte_afternoon_breakout(
             "contract_symbol": opt_sym,
             "strike": opt_strike,
             "option_type": opt_type,
-            "entry_premium": opt_ltp,
+            "entry_premium": debit_per_unit,
             "sl_premium": sl_prem,
             "t1_premium": t1_prem,
+            "t2_premium": t2_prem,
             "lot_size": eff_qty,
             "expiry": resolved_exp,
             "expiry_date": resolved_exp,
@@ -322,6 +386,8 @@ def _try_s1_0dte_afternoon_breakout(
             "noon_low": noon_lo,
             "sl_debit_frac": 0.40,
             "tp_debit_mult": 1.20,
+            "target_1": t1_prem,
+            "target_2": t2_prem,
             "lot_size": eff_qty,
             "hedged_spread": spread_dict,
         },
@@ -417,11 +483,11 @@ def detect_afternoon_thrust(
         df_today = df_5m
 
     # Verified Blind-OOS Sleeve S1 (`S1_0DTE_BO_EMA`): prioritizes defined-risk 0DTE range breakout
-    # with 5m EMA20 invalidation before generic afternoon thrust fallback.
+    # with 5m EMA20 invalidation and never falls through to generic AFTERNOON_THRUST on 0DTE index spot.
     if is_index and is_0dte and not ignore_time_gate:
         from engine.position_sizer import get_lot_size
 
-        s1_alert = _try_s1_0dte_afternoon_breakout(
+        return _try_s1_0dte_afternoon_breakout(
             clean_sym=clean_sym,
             df_today=df_today,
             ltp=ltp,
@@ -430,10 +496,6 @@ def detect_afternoon_thrust(
             ignore_time_gate=ignore_time_gate,
             stock_lot_size=get_lot_size(clean_sym),
         )
-        if s1_alert is not None:
-            return s1_alert
-        if curr_t < dtime(13, 15):
-            return None
 
     # Extract intraday session high and low
     hist_high = float(df_today[col_h].max()) if len(df_today) > 0 else ltp

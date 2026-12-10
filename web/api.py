@@ -1345,6 +1345,13 @@ async def telemetry_health():
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
     mode_info = get_trading_mode()
+    llm_cache = {}
+    try:
+        from agent.token_efficiency import get_cache_telemetry_summary
+
+        llm_cache = get_cache_telemetry_summary()
+    except Exception as e_suppressed:
+        logger.debug(f"[web.api] LLM cache telemetry skipped: {e_suppressed}")
 
     return JSONResponse(
         {
@@ -1369,6 +1376,7 @@ async def telemetry_health():
                 "is_live_allowed": mode_info.is_execute,
                 "description": mode_info.description,
             },
+            "llm_cache": llm_cache,
         }
     )
 

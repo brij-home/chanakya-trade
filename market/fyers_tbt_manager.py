@@ -404,8 +404,21 @@ def _is_non_tbt_asset_class(symbol: str) -> bool:
     return False
 
 
+_TBT_SEG_WHITELIST_CACHE: dict[str, bool] = {}
+_TBT_SEG_WHITELIST_LOCK = threading.Lock()
+
+
 def _is_whitelisted_tbt_master_segment(symbol: str) -> bool:
     """Verify loaded exchange master classifies symbol strictly in NSE CM (1010) or NSE FO (1011)."""
+    sym_key = str(symbol or "").strip().upper()
+    is_test_env = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if sym_key and not is_test_env:
+        with _TBT_SEG_WHITELIST_LOCK:
+            cached = _TBT_SEG_WHITELIST_CACHE.get(sym_key)
+            if cached is not None:
+                return cached
     try:
         from market.symbol_master import get_symbol_info
 
@@ -414,22 +427,30 @@ def _is_whitelisted_tbt_master_segment(symbol: str) -> bool:
         return True
     if not info or not isinstance(info, dict):
         return True
+    res = True
     fy_tok = str(info.get("fyToken") or "").strip()
     if (
         len(fy_tok) >= 10
         and fy_tok[:2] in ("10", "11", "12")
         and not fy_tok.startswith(TBT_ALLOWED_FY_TOKEN_PREFIXES)
     ):
-        return False
-    seg = info.get("segment")
-    if seg is not None:
-        seg_u = str(seg).upper().strip()
-        if seg_u in ("12", "13", "CD", "CDS", "CURRENCY", "NSE_CD", "COMMODITY", "MCX", "BSE"):
-            return False
-    exch = info.get("exchange")
-    if exch is not None and str(exch).upper().strip() not in ("10", "NSE", "NFO"):
-        return False
-    return True
+        res = False
+    else:
+        seg = info.get("segment")
+        if seg is not None:
+            seg_u = str(seg).upper().strip()
+            if seg_u in ("12", "13", "CD", "CDS", "CURRENCY", "NSE_CD", "COMMODITY", "MCX", "BSE"):
+                res = False
+        if res:
+            exch = info.get("exchange")
+            if exch is not None and str(exch).upper().strip() not in ("10", "NSE", "NFO"):
+                res = False
+    if sym_key and not is_test_env:
+        with _TBT_SEG_WHITELIST_LOCK:
+            if len(_TBT_SEG_WHITELIST_CACHE) >= 2048:
+                _TBT_SEG_WHITELIST_CACHE.clear()
+            _TBT_SEG_WHITELIST_CACHE[sym_key] = res
+    return res
 
 
 def resolve_tradable_tbt_symbol(symbol: str) -> str:
@@ -1696,10 +1717,11 @@ class FyersTbtManager:
                         "[TbtManager] Multi-socket 429 suppression probation expired. Re-enabling multi-socket entitlement."
                     )
 
-                # 2d. Reconnect quiescent/disconnected workers if past backoff (active market only)
+                # 2d. Reconnect quiescent/disconnected workers if past backoff (NSE/NFO equity-derivatives session only;
+                # Fyers TBT strictly streams NSE CM/NFO, never MCX commodities or off-market hours)
                 active_session = get_market_session()
                 if (
-                    active_session != "OFF_MARKET"
+                    active_session == "EQUITY_NFO"
                     and self._eval_multi_socket_entitled()
                     and self._workers
                 ):
@@ -1979,10 +2001,10 @@ class FyersTbtManager:
                 self._workers.append(worker)
 
         session = get_market_session()
-        if session == "OFF_MARKET":
+        if session != "EQUITY_NFO":
             logger.info(
-                "[TbtManager] Market session is OFF_MARKET. Worker pool initialized in standby mode; "
-                "live socket connection will engage at market open (09:15 IST)."
+                f"[TbtManager] Market session is {session} (Fyers TBT streams NSE/NFO only). "
+                "Worker pool initialized in standby mode; live socket connection will engage at market open (09:15 IST)."
             )
             return
 
@@ -2857,12 +2879,6 @@ class FyersTbtManager:
                 # Reset ATM strike cache and primary focus for fresh morning index open
                 self._last_atm_strikes.clear()
                 self._primary_focus_index = None
-                try:
-                    from market.ws_subscription_manager import get_ws_subscription_manager
-
-                    get_ws_subscription_manager().seed_active_derivatives()
-                except Exception as e_seed:
-                    logger.debug(f"[TbtManager] Morning seed derivatives notice: {e_seed}")
 
             elif session_name == "COMMODITY_CDS":
                 # Evening Handover (15:30 IST): Flush closed daytime equity/NFO scouts & in-flight positions
@@ -2875,14 +2891,27 @@ class FyersTbtManager:
                     logger.info(
                         f"[TbtManager] Evicted {evicted_count} closed daytime equity/NFO slots for evening commodity session"
                     )
-                try:
-                    from market.ws_subscription_manager import get_ws_subscription_manager
 
-                    get_ws_subscription_manager().cleanse_closed_session_derivatives()
-                except Exception as e_cleanse:
-                    logger.debug(f"[TbtManager] L1 closed session cleanse notice: {e_cleanse}")
-
+        # Refresh TBT's own 15-slot grid immediately, then run DataSocket L1 seeding/cleanse outside _slots_lock
         self.refresh_grid(session=session_name)
+        if session_name == "EQUITY_NFO":
+            try:
+                from market.ws_subscription_manager import get_ws_subscription_manager
+
+                threading.Thread(
+                    target=get_ws_subscription_manager().seed_active_derivatives,
+                    daemon=True,
+                    name="tbt-seed-derivatives",
+                ).start()
+            except Exception as e_seed:
+                logger.debug(f"[TbtManager] Morning seed derivatives notice: {e_seed}")
+        elif session_name == "COMMODITY_CDS":
+            try:
+                from market.ws_subscription_manager import get_ws_subscription_manager
+
+                get_ws_subscription_manager().cleanse_closed_session_derivatives()
+            except Exception as e_cleanse:
+                logger.debug(f"[TbtManager] L1 closed session cleanse notice: {e_cleanse}")
 
     def register_in_flight(self, symbol: str) -> None:
         """
@@ -3221,6 +3250,9 @@ class FyersTbtManager:
         desired_set = set(desired_list)
         depth_targets: list[str] = []
 
+        worker_sync_plan: list[Any] = []
+        connected_workers_snap: list[Any] = []
+        in_flight_snap: list[str] = []
         with self._slots_lock:
             self._last_slots_status_ts = 0.0
             # Update slot allocation timestamps
@@ -3241,28 +3273,15 @@ class FyersTbtManager:
                 disconnected_workers = [w for w in self._workers if not w.connected]
 
                 if connected_workers:
-                    # Dynamically prioritize slots onto healthy connected workers
                     for w in disconnected_workers:
                         w.desired = []
-
-                    # Dynamically prioritize top slots onto connected workers:
-                    # Each connected worker gets at most MAX_SYMBOLS_PER_WORKER (5),
-                    # strictly respecting the physical Fyers WebSocket server limit.
                     for idx, worker in enumerate(connected_workers):
                         start_idx = idx * MAX_SYMBOLS_PER_WORKER
                         end_idx = start_idx + MAX_SYMBOLS_PER_WORKER
-                        worker_chunk = desired_list[start_idx:end_idx]
-                        worker.desired = worker_chunk
-                        worker.sync()
-
-                    self._subscribed = set().union(*(w.subscribed for w in connected_workers))
-                    uncovered_exposures = [s for s in self._in_flight if s not in self._subscribed]
-                    radar_depth_candidates = [
-                        s
-                        for s in desired_list
-                        if s not in self._subscribed and s not in uncovered_exposures
-                    ]
-                    depth_targets = (uncovered_exposures + radar_depth_candidates)[:40]
+                        worker.desired = desired_list[start_idx:end_idx]
+                        worker_sync_plan.append(worker)
+                    connected_workers_snap = list(connected_workers)
+                    in_flight_snap = list(self._in_flight)
                 else:
                     # All workers disconnected or initializing: stage chunks statically
                     for idx, chunk in enumerate(chunks):
@@ -3271,6 +3290,22 @@ class FyersTbtManager:
                     self._subscribed = desired_set
             else:
                 self._subscribed = desired_set
+
+        # Never hold _slots_lock across network worker.sync() or ws_manager subscribe operations
+        if worker_sync_plan:
+            for worker in worker_sync_plan:
+                try:
+                    worker.sync()
+                except Exception as exc_wsync:
+                    logger.debug(f"[TbtManager] worker.sync note: {exc_wsync}")
+            synced_subs = set().union(*(w.subscribed for w in connected_workers_snap))
+            with self._slots_lock:
+                self._subscribed = synced_subs
+            uncovered_exposures = [s for s in in_flight_snap if s not in synced_subs]
+            radar_depth_candidates = [
+                s for s in desired_list if s not in synced_subs and s not in uncovered_exposures
+            ]
+            depth_targets = (uncovered_exposures + radar_depth_candidates)[:40]
 
         # Never hold _slots_lock across ws_manager._sub_lock / socket subscribe operations
         if depth_targets:
@@ -3470,8 +3505,10 @@ class FyersTbtManager:
 
                 movers = list(
                     dict.fromkeys(
-                        get_fyers_screener_fno_movers(top_n=4)
-                        + get_fyers_focus_targets("derivatives_oi_leaders", top_n=4)
+                        get_fyers_screener_fno_movers(top_n=4, non_blocking=True)
+                        + get_fyers_focus_targets(
+                            "derivatives_oi_leaders", top_n=4, non_blocking=True
+                        )
                     )
                 )
             except Exception as exc:
@@ -4178,8 +4215,26 @@ class FyersTbtManager:
         _deriv_close_t = _deriv_close(_now_ist.date(), expiring_index=False)
         _exp_idx_close_t = _deriv_close(_now_ist.date(), expiring_index=True)
 
+        is_premarket_standby = False
+        if (
+            current_session == "OFF_MARKET"
+            and _now_ist.weekday() < 5
+            and _now_ist.time() < dtime(9, 15)
+        ):
+            try:
+                from market.calendar import is_trading_holiday
+
+                is_premarket_standby = not is_trading_holiday(_now_ist.date(), "NSE")
+            except Exception:
+                is_premarket_standby = True
+
         is_standby_eod = current_session in ("COMMODITY_CDS", "OFF_MARKET")
-        if is_standby_eod:
+        if is_premarket_standby:
+            session_state = "STANDBY_PREMARKET"
+            session_note = (
+                "Pre-market standby. NSE/NFO L3 50-Depth TBT engages automatically at 09:15 IST."
+            )
+        elif is_standby_eod:
             session_state = "STANDBY_EOD"
             session_note = (
                 f"NSE Cash closed at {_cash_close_t.strftime('%H:%M')} IST "

@@ -32,7 +32,6 @@ def test_paper_shadow_executor_l2_entry_exit_and_live_mode_block(tmp_path, monke
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "pse_data"))
     monkeypatch.setenv("TRADING_MODE", "SIMULATE")
     monkeypatch.setenv("AUTO_PAPER_SHADOW_EXECUTE", "1")
-    monkeypatch.setenv("PAPER_SHADOW_ALLOW_NON_GG4", "1")
     ol.close_orders_db()
     exe = PaperShadowExecutor(state_path=tmp_path / "pse_state.json")
     try:
@@ -57,9 +56,14 @@ def test_paper_shadow_executor_l2_entry_exit_and_live_mode_block(tmp_path, monke
             lot_size=65,
             strike=25000.0,
             option_type="CE",
-            metrics={"conviction_tier": "APEX_CONFLUENCE", "lot_size": 65},
+            metrics={
+                "conviction_tier": "APEX_CONFLUENCE",
+                "lot_size": 65,
+                "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+            },
             actionable_plan={
-                "option_plan": {"contract_symbol": "NSE:NIFTY26DEC25000CE", "lot_size": 65}
+                "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+                "option_plan": {"contract_symbol": "NSE:NIFTY26DEC25000CE", "lot_size": 65},
             },
         )
 

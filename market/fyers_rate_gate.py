@@ -1244,22 +1244,29 @@ class UnifiedFyersRateGate:
         Acquire permission to dispatch a Fyers API request.
         Blocks until capacity is available under independent DATA/TX sliding windows with AIMD recovery.
         """
-        if _ENABLE_CALLER_TRACKING:
-            import traceback
+        if _ENABLE_CALLER_TRACKING or category in _MACRO_DATA_CATEGORIES:
+            import sys
 
             try:
-                frames = traceback.extract_stack(limit=12)[:-1]
-                relevant = [
-                    f"{Path(fr.filename).name}:{fr.lineno} ({fr.name})"
-                    for fr in frames
-                    if "fyers_rate_gate" not in fr.filename and "threading" not in fr.filename
-                ]
+                frame = sys._getframe(1)
+                relevant: list[str] = []
+                depth = 0
+                while frame is not None and depth < 14 and len(relevant) < 3:
+                    code = frame.f_code
+                    fname = code.co_filename
+                    if "fyers_rate_gate" not in fname and "threading" not in fname:
+                        relevant.append(
+                            f"{os.path.basename(fname)}:{frame.f_lineno} ({code.co_name})"
+                        )
+                    frame = frame.f_back
+                    depth += 1
                 if relevant:
-                    c_key = " <- ".join(reversed(relevant[-3:]))
+                    c_key = f"{category.name}:{' <- '.join(relevant)}"
                     with self._lock:
-                        self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
-            except Exception as e_suppressed:
-                logger.debug(f"[market.fyers_rate_gate] Caller tracking error: {e_suppressed}")
+                        if c_key in self._caller_counts or len(self._caller_counts) < 500:
+                            self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
+            except Exception as e_ct:
+                logger.debug(f"[market.fyers_rate_gate] Caller tracking skipped: {e_ct}")
 
         # Cooperate with scanner worker-pool monotonic deadlines so timed-out threads exit immediately
         if category not in (FyersCallCategory.ORDER, FyersCallCategory.URGENT_QUOTE):

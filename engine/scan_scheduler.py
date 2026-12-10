@@ -14,9 +14,122 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
+from config.constants import IST
+
 logger = logging.getLogger(__name__)
+
+
+def is_midnight_placeholder_timestamp(ts_val: Any) -> bool:
+    """Return True when an ISO timestamp represents a midnight date-only placeholder (00:00:00 UTC or IST)."""
+    if not ts_val or not isinstance(ts_val, str):
+        return False
+    try:
+        parsed = datetime.fromisoformat(ts_val.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=IST)
+        dt_utc = parsed.astimezone(timezone.utc)
+        dt_ist = parsed.astimezone(IST)
+        return (dt_utc.hour == 0 and dt_utc.minute == 0 and dt_utc.second == 0) or (
+            dt_ist.hour == 0 and dt_ist.minute == 0 and dt_ist.second == 0
+        )
+    except Exception:
+        return False
+
+
+def select_fresh_quote_timestamp(quote: Any) -> Any:
+    """Select genuine quote timestamp, ignoring broker midnight date-only placeholders when receipt exists."""
+    if not isinstance(quote, dict):
+        return None
+    exch_ts = quote.get("exchange_timestamp")
+    if exch_ts and not is_midnight_placeholder_timestamp(exch_ts):
+        return exch_ts
+    return (
+        quote.get("timestamp")
+        or quote.get("last_trade_time")
+        or quote.get("received_at")
+        or exch_ts
+        or None
+    )
+
+
+def retire_executor_if_stalled(
+    container: Any,
+    attr_name: str,
+    pending_futures: Sequence[Any],
+    *,
+    lock: Optional[threading.Lock] = None,
+) -> bool:
+    """Detach and non-blockingly shut down a ThreadPoolExecutor when stalled futures remain pending."""
+    if not pending_futures:
+        return False
+    for fut in pending_futures:
+        try:
+            fut.cancel()
+        except Exception as exc_cancel:
+            logger.debug("[scan_scheduler] Pending future cancel note: %s", exc_cancel)
+    old_pool = None
+    if lock is not None:
+        with lock:
+            old_pool = getattr(container, attr_name, None)
+            setattr(container, attr_name, None)
+    else:
+        old_pool = getattr(container, attr_name, None)
+        setattr(container, attr_name, None)
+    if old_pool is not None:
+        try:
+            old_pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            old_pool.shutdown(wait=False)
+        except Exception as exc_sd:
+            logger.debug("[scan_scheduler] Retired pool shutdown note: %s", exc_sd)
+        return True
+    return False
+
+
+def cancel_and_retire_pending_futures(
+    futures: Sequence[Any] | Any,
+    *,
+    shutdown_fn: Any = None,
+    retire_if_running: int = 2,
+) -> int:
+    """Cancel unfinished futures and retire saturated persistent scan pools when tasks hang."""
+    import concurrent.futures as _cf
+
+    still_running = 0
+    for fut in futures:
+        try:
+            if hasattr(fut, "done") and not fut.done() and hasattr(fut, "cancel"):
+                if not fut.cancel():
+                    still_running += 1
+        except Exception as exc:
+            logger.debug("[scan_scheduler] Failed cancelling future: %s", exc)
+    if still_running >= retire_if_running:
+        pools = getattr(_cf, "_persistent_scan_pools", None)
+        p_lock = getattr(_cf, "_persistent_scan_pools_lock", None)
+        if isinstance(pools, dict):
+            detached: list[Any] = []
+            if p_lock is not None:
+                with p_lock:
+                    for pk, (ex_obj, _) in list(pools.items()):
+                        wq = getattr(ex_obj, "_work_queue", None)
+                        th = getattr(ex_obj, "_threads", None)
+                        if (wq is not None and wq.qsize() > 0) or (th is not None and len(th) >= 2):
+                            pools.pop(pk, None)
+                            detached.append(ex_obj)
+            for ex_obj in detached:
+                try:
+                    if callable(shutdown_fn):
+                        shutdown_fn(ex_obj)
+                    else:
+                        ex_obj.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex_obj.shutdown(wait=False)
+                except Exception as exc_sh:
+                    logger.debug("[scan_scheduler] Pool retire skipped: %s", exc_sh)
+    return still_running
 
 
 def is_test_runner_env() -> bool:

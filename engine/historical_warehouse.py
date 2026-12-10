@@ -802,6 +802,29 @@ class HistoricalWarehouse:
                                 selected_syms = fallback_syms[:2]
 
                             for c_sym in selected_syms:
+                                if _exp_from is not None and exp_str[:10] < today_iso:
+                                    try:
+                                        existing_exp = self.load_bars(c_sym, interval="5minute")
+                                        # Only skip when at least 10 5m bars exist through expiry (partial fragments still backfill).
+                                        if (
+                                            existing_exp is not None
+                                            and len(existing_exp) >= 10
+                                            and existing_exp.index.max().date()
+                                            >= (_exp_dt.date() - timedelta(days=1))
+                                        ):
+                                            logger.debug(
+                                                "[HistoricalWarehouse] Skipping already-archived expired contract %s (expiry=%s, bars=%d)",
+                                                c_sym,
+                                                exp_str,
+                                                len(existing_exp),
+                                            )
+                                            continue
+                                    except Exception as exc_chk:
+                                        logger.debug(
+                                            "[HistoricalWarehouse] Archive check skipped (%s): %s",
+                                            c_sym,
+                                            exc_chk,
+                                        )
                                 h_res = broker.get_expired_fno_history(
                                     c_sym,
                                     exchange="BFO"

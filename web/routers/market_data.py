@@ -1070,6 +1070,24 @@ async def get_fyers_screener_focus_endpoint(
         include_eod=True,
     )
     payload = snap.to_dict(top_candidates=max(5, min(200, int(top_n))), bucket=bucket)
+    try:
+        from engine.streaming_screener import get_streaming_screener
+
+        stream_snap = await asyncio.to_thread(
+            lambda: get_streaming_screener().evaluate(top_n=max(5, min(200, int(top_n))))
+        )
+        if isinstance(payload, dict) and stream_snap is not None:
+            payload["streaming_screener"] = stream_snap.to_dict(top_n=max(5, min(200, int(top_n))))
+            payload["local_screener_latency_ms"] = round(float(stream_snap.latency_ms), 2)
+            payload["streamed_spots_count"] = int(stream_snap.streamed_spots_count)
+            payload["streamed_futures_count"] = int(stream_snap.streamed_futures_count)
+            payload["anomaly_scout_age_sec"] = stream_snap.anomaly_scout_age_sec
+            payload["ban_filtered_count"] = max(
+                int(payload.get("ban_filtered_count", 0) or 0),
+                int(stream_snap.ban_filtered_count),
+            )
+    except Exception as exc_ss_ep:
+        logger.debug("[MarketDataAPI] StreamingScreener telemetry skipped: %s", exc_ss_ep)
     return {
         "status": "ok" if snap.provenance != "UNAVAILABLE" else "unavailable",
         "data": payload,

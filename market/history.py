@@ -85,6 +85,7 @@ def clear_df_memory_cache() -> int:
         for _, evt_obj, _ in list(_IN_FLIGHT_HISTORY_EVENTS.values()):
             evt_obj.set()
         _IN_FLIGHT_HISTORY_EVENTS.clear()
+        _RECENT_FLIGHT_RAW.clear()
     return count
 
 
@@ -366,8 +367,15 @@ def get_ohlcv(
                             _df_memory_cache.popitem(last=False)
                         _df_memory_cache[cache_key] = (now_ts, res_df.copy())
                     return res_df
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_cache:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_cache,
+                action_taken="SQLite history cache read fallback",
+                reason_prefix=f"analysis_cache_read:{symbol}",
+            )
 
     # Tier 1.6: High-Performance Local Parquet Warehouse (Intraday & Daily)
     if not as_of:
@@ -605,8 +613,15 @@ def get_ohlcv(
                     logger.debug(
                         f"[market.history] Tier 2 analysis_cache daily bars stale ({last_row_date} < {latest_completed_session}), refreshing"
                     )
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_cache:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_cache,
+                action_taken="SQLite history cache read fallback",
+                reason_prefix=f"analysis_cache_read:{symbol}",
+            )
 
     provider_name = "cache"
     snapshot_id: Optional[str] = None
@@ -628,8 +643,15 @@ def get_ohlcv(
                 raw = snapshot["rows"]
                 provider_name = snapshot["provider"]
                 snapshot_id = snapshot["snapshot_id"]
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_eod:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_eod,
+                action_taken="EOD snapshot replay fallback",
+                reason_prefix=f"eod_snapshot_read:{symbol}",
+            )
 
     # Tier 2.8: 24x7 Crypto Provider (Binance REST & Stream)
     from config.market_universes import CRYPTO_BASE_ASSETS, CRYPTO_SYMBOLS
@@ -661,8 +683,15 @@ def get_ohlcv(
                         }
                     )
                 provider_name = "binance"
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_crypto:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_crypto,
+                action_taken="Crypto klines stream read fallback",
+                reason_prefix=f"crypto_klines:{symbol}",
+            )
 
     # Tier 2.85: TickWarehouse Seconds Bars (5s/10s/15s/30s/45s) from live recorded ticks
     _sec_intervals = {"5s": 5, "10s": 10, "15s": 15, "30s": 30, "45s": 45}
@@ -848,8 +877,8 @@ def get_ohlcv(
                 broker = get_data_broker()
                 pri_key = get_data_broker_key() or "broker"
                 req_broker_from = wh_delta_from if wh_delta_from is not None else from_date
-                # Phase 4 Read Federation: under ORANGE/RED Fyers congestion on eligible historical ranges
-                # (non-seconds, <= 90 days), proactively offload read to healthy standby broker first.
+                # Proactive standby offload ONLY on Fyers RED congestion (never YELLOW/ORANGE)
+                # when standby has no divergence veto and caller has >=4s deadline headroom.
                 offloaded_to_standby = False
                 if (
                     not _is_test_runner()
@@ -866,7 +895,7 @@ def get_ohlcv(
                         cg_tier = str(
                             get_fyers_rate_gate().get_diagnostics().get("congestion_tier", "GREEN")
                         ).upper()
-                        if cg_tier in ("ORANGE", "RED"):
+                        if cg_tier == "RED":
                             for sec_key, sec_broker in get_standby_data_brokers().items():
                                 if not is_standby_healthy_for_offload(sec_key):
                                     continue
@@ -889,9 +918,11 @@ def get_ohlcv(
                                             f"[market.history] Read-offloaded {symbol} ({kite_interval}) to healthy standby ({sec_key}) under Fyers {cg_tier}."
                                         )
                                         break
+                    except (ImportError, AttributeError, NameError, TypeError):
+                        raise
                     except Exception as exc_off_h:
-                        logger.debug(
-                            f"[market.history] Congestion read-offload skipped for {symbol}: {exc_off_h}"
+                        logger.warning(
+                            f"[market.history] Congestion read-offload failed for {symbol}: {exc_off_h}"
                         )
 
                 # Only use broker for real data — skip if it's the mock broker or already offloaded
@@ -926,13 +957,29 @@ def get_ohlcv(
                         _dl = get_thread_rate_deadline()
                         if _dl is not None and (float(_dl) - time.monotonic()) < 6.0:
                             _skip_sec_hist = True
-                    except Exception as e_suppressed:
-                        logger.debug(f"[history] Non-fatal exception suppressed: {e_suppressed}")
+                    except (ImportError, AttributeError, NameError, TypeError):
+                        raise
+                    except Exception as e_dl:
+                        logger.debug(f"[market.history] Thread deadline lookup failed: {e_dl}")
 
                     all_connected = {} if _skip_sec_hist else get_all_brokers()
                     for sec_key, sec_broker in all_connected.items():
                         if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
                             continue
+                        try:
+                            from market.feed_watchdog import has_recent_divergence_veto
+
+                            if has_recent_divergence_veto(sec_key):
+                                logger.warning(
+                                    "[market.history] Skipping %s failover for %s due to active feed divergence veto.",
+                                    sec_key,
+                                    symbol,
+                                )
+                                continue
+                        except (ImportError, AttributeError, NameError, TypeError):
+                            raise
+                        except Exception as e_div:
+                            logger.debug(f"[market.history] Divergence veto check error: {e_div}")
                         if sec_key == "flattrade":
                             try:
                                 from market.flattrade_rate_gate import get_flattrade_rate_gate
@@ -947,9 +994,11 @@ def get_ohlcv(
                                         symbol,
                                     )
                                     continue
-                            except Exception as e_suppressed:
+                            except (ImportError, AttributeError, NameError, TypeError):
+                                raise
+                            except Exception as e_rg:
                                 logger.debug(
-                                    f"[history] Non-fatal exception suppressed: {e_suppressed}"
+                                    f"[market.history] Flattrade rate gate check error: {e_rg}"
                                 )
                         if hasattr(sec_broker, "get_historical_data"):
                             try:
@@ -978,8 +1027,15 @@ def get_ohlcv(
                     # Mock broker: use yfinance
                     raw = _yfinance_fallback(symbol, exchange, kite_interval, from_date, to_date)
                     provider_name = "yfinance"
-            except Exception as e_suppressed:
-                logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+            except Exception as e_flight:
+                from engine.telemetry import record_throttled_incident
+
+                record_throttled_incident(
+                    "market.history",
+                    e_flight,
+                    action_taken="In-flight broker history fetch failed",
+                    reason_prefix=f"history_fetch:{symbol}:{kite_interval}",
+                )
             finally:
                 if box is not None and evt is not None:
                     box[0] = raw
@@ -1026,8 +1082,15 @@ def get_ohlcv(
             from engine.analysis_cache import cache_set
 
             cache_set(f"ohlcv_{cache_key}", raw, namespace="history", ttl_minutes=15)
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_cache_set:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_cache_set,
+                action_taken="SQLite history cache write skipped",
+                reason_prefix=f"analysis_cache_write:{symbol}",
+            )
 
         # Persist an immutable local EOD snapshot for later reproducible runs.
         try:
@@ -1048,8 +1111,15 @@ def get_ohlcv(
                 if provider_name in {"yfinance", "disk_cache"}
                 else "VERIFIED",
             )
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_eod_save:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_eod_save,
+                action_taken="Immutable EOD snapshot persistence failed",
+                reason_prefix=f"eod_snapshot_save:{symbol}",
+            )
 
     if not raw:
         # Tier 4.5: Mathematical Resampling from Daily Bars for Weekly / Monthly Intervals
@@ -1221,8 +1291,15 @@ def get_ohlcv(
             from engine.eod_store import save_ohlcv_batch
 
             save_ohlcv_batch({clean_sym: df.copy()})
-        except Exception as e_suppressed:
-            logger.debug(f"[market.history] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_store_save:
+            from engine.telemetry import record_throttled_incident
+
+            record_throttled_incident(
+                "market.history",
+                e_store_save,
+                action_taken="Local SQLite EOD batch save failed",
+                reason_prefix=f"eod_store_save:{symbol}",
+            )
 
     # Save into local Parquet Warehouse (both intraday and daily) with normalized IST timestamps
     if not df.empty and len(df) >= 5 and not as_of and not is_partial_provider_data:

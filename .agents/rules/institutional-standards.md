@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Apply when modifying backend/frontend code, APIs, UI aesthetics, memory caches, execution safety, or tests."
+---
+
 # Institutional Engineering, Data Quality & UI Aesthetics Standard
 
 > **MANDATORY INVARIANT**: This rule governs all development, architectural decisions, analytical logic, data pipelines, and UI implementations across ChanakyaTrade. Real money and real financial risk depend on this system.

@@ -1157,7 +1157,7 @@ def test_phase_h_s1_gamma_defense_hook_and_gg4_session_budget(tmp_path, monkeypa
                 now_dt=datetime(2026, 12, 8, 13, 30, tzinfo=IST),
             )
             assert any(e["reason"] == "SL_HIT" for e in exits)
-            today_iso = datetime.now(IST).date().isoformat()
+            today_iso = "2026-12-08"
             ok_reentry, reason_reentry = rl.check_gg4_session_budget(
                 sleeve="S1_0DTE_BO_EMA",
                 underlying="NIFTY",

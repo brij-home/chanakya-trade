@@ -976,23 +976,64 @@ class AutoAlert:
                         f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
                     )
             if self.lot_size is None:
-                try:
-                    from engine.position_sizer import get_lot_size
-
-                    # An underlying is not an exact derivative contract. Never
-                    # authorize an executable lot from its research fallback map.
-                    ls = get_lot_size(self.contract_symbol) if self.contract_symbol else 0
-                    if ls and ls > 1:
-                        self.lot_size = ls
-                        if (
-                            isinstance(self.actionable_plan, dict)
-                            and int(self.actionable_plan.get("lot_size") or 0) <= 1
-                        ):
-                            self.actionable_plan["lot_size"] = ls
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
+                _terminal_stages = {
+                    "EXPIRED",
+                    "COMPLETED",
+                    "INVALIDATED",
+                    "ARCHIVED",
+                    "STOPPED_OUT",
+                    "RUNNER_EXIT",
+                    "TIME_STOP_EXIT",
+                    "SESSION_CLOSE_EXIT",
+                    "TARGET_HIT",
+                    "CANCELLED",
+                }
+                _terminal_target_statuses = {
+                    "ARCHIVED",
+                    "INVALIDATED",
+                    "EXPIRED",
+                    "CLOSED",
+                    "CANCELLED",
+                    "TARGET_ACHIEVED",
+                    "STOPPED_OUT",
+                    "SESSION_CLOSE",
+                    "SETUP_DISQUALIFIED",
+                }
+                _is_terminal_alert = (
+                    (str(self.stage or "").upper() in _terminal_stages)
+                    or (
+                        str(getattr(self, "target_status", "") or "").upper()
+                        in _terminal_target_statuses
                     )
+                    or bool(getattr(self, "is_expired", False))
+                    or bool(getattr(self, "is_invalidated", False))
+                )
+                if _is_terminal_alert:
+                    _spread_lot = (
+                        (self.actionable_plan.get("hedged_spread") or {}).get("lot_size")
+                        if isinstance(self.actionable_plan, dict)
+                        else None
+                    )
+                    if _spread_lot and int(_spread_lot) > 1:
+                        self.lot_size = int(_spread_lot)
+                else:
+                    try:
+                        from engine.position_sizer import get_lot_size
+
+                        # An underlying is not an exact derivative contract. Never
+                        # authorize an executable lot from its research fallback map.
+                        ls = get_lot_size(self.contract_symbol) if self.contract_symbol else 0
+                        if ls and ls > 1:
+                            self.lot_size = ls
+                            if (
+                                isinstance(self.actionable_plan, dict)
+                                and int(self.actionable_plan.get("lot_size") or 0) <= 1
+                            ):
+                                self.actionable_plan["lot_size"] = ls
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
+                        )
 
         # Standardize Smart Limit-with-Protection (LWP) on option tickets (Zero Slippage Drag)
         if self.actionable_plan and isinstance(self.actionable_plan, dict):
