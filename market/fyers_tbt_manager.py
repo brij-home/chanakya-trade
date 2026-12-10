@@ -3348,6 +3348,17 @@ class FyersTbtManager:
 
         threading.Thread(target=_bg_worker, daemon=True, name="tbt-async-sync").start()
 
+    def _is_nse_closed_for_scout(self) -> bool:
+        """Return True when NSE/NFO markets are closed (COMMODITY_CDS / OFF_MARKET) outside test env."""
+        if os.environ.get("CHANAKYA_TESTING"):
+            return False
+        sess = str(getattr(self, "_current_session", "EQUITY_NFO") or "").upper()
+        if sess in ("COMMODITY_CDS", "OFF_MARKET"):
+            return True
+        if sess == "AUTO":
+            return get_market_session() in ("COMMODITY_CDS", "OFF_MARKET")
+        return False
+
     def subscribe(self, symbols: list[str], *, async_sync: bool = False) -> None:
         """
         Register symbols dynamically under the 15-slot governor.
@@ -3372,12 +3383,11 @@ class FyersTbtManager:
                     continue
 
                 # In evening/off-market sessions, NSE markets are closed: reject closed daytime equities/options from TBT slots
-                if self._current_session in ("COMMODITY_CDS", "OFF_MARKET"):
-                    if not os.environ.get("CHANAKYA_TESTING"):
-                        logger.debug(
-                            f"[TbtManager] NSE closed in session {self._current_session}. Skipping {tradable} from active TBT streaming slots."
-                        )
-                        continue
+                if self._is_nse_closed_for_scout():
+                    logger.debug(
+                        f"[TbtManager] NSE closed in session {self._current_session}. Skipping {tradable} from active TBT streaming slots."
+                    )
+                    continue
 
                 # If a cash equity of an F&O stock is subscribed, upgrade to active Stock Future for 50-depth TBT
                 if tradable.endswith("-EQ") or tradable.endswith(":EQ"):
@@ -3470,6 +3480,11 @@ class FyersTbtManager:
                 f"Routing to L2 WebSocket."
             )
             return False
+        if self._is_nse_closed_for_scout():
+            logger.debug(
+                f"[TbtManager] NSE closed in session {self._current_session}. Skipping scout sample for {tradable}."
+            )
+            return False
         with self._slots_lock:
             self._evicted_cooldowns.pop(tradable, None)
             self._evicted_cooldowns.pop(symbol, None)
@@ -3537,6 +3552,11 @@ class FyersTbtManager:
         if not tradable:
             return False
         if not is_tbt_eligible_symbol(tradable):
+            return False
+        if str(reason or "").upper() != "IN_FLIGHT" and self._is_nse_closed_for_scout():
+            logger.debug(
+                f"[TbtManager] NSE closed in session {self._current_session}. Skipping JIT scout promotion for {tradable}."
+            )
             return False
 
         if tradable.endswith(("CE", "PE")) and str(reason or "").upper() != "IN_FLIGHT":

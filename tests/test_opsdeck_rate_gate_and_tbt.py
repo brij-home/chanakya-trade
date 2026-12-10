@@ -569,3 +569,22 @@ def test_tbt_premarket_standby_and_commodity_cds_no_connect(monkeypatch):
         mgr._connect()
         assert len(mgr._workers) == 3
         assert all(not w.connected for w in mgr._workers)
+
+
+def test_tbt_sample_and_jit_scout_reject_closed_commodity_session(monkeypatch):
+    """sample_symbol() and promote_jit_scout() must not admit daytime NFO scouts during COMMODITY_CDS/OFF_MARKET."""
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    mgr._current_session = "COMMODITY_CDS"
+    monkeypatch.delenv("CHANAKYA_TESTING", raising=False)
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol",
+        lambda s: "NSE:BANKNIFTY26DECFUT",
+    )
+    monkeypatch.setattr("market.fyers_tbt_manager.is_tbt_eligible_symbol", lambda s: True)
+
+    assert mgr.sample_symbol("BANKNIFTY") is False
+    assert mgr.promote_jit_scout("BANKNIFTY", reason="PRE_INFLECTION") is False
+    assert mgr._scout == {}
