@@ -648,3 +648,166 @@ def test_flattrade_resolve_fyers_futures_and_options(monkeypatch):
 
     opt_bfo = broker._resolve_instrument("BSE:SENSEX26D1785000PE")
     assert opt_bfo == {"exch": "BFO", "token": "825214", "tsym": "SENSEX26D1785000PE"}
+
+
+def test_flattrade_options_chain_explicit_expiry_anchors_exact_expiry_and_rejects_mismatch(
+    monkeypatch,
+):
+    """Explicit expiry option chains must bind to the exact expiry anchor and drop mismatched rows."""
+    from brokers.flattrade import _CACHE_LOCK, _FLATTRADE_FUT_TSYM_CACHE
+
+    with _CACHE_LOCK:
+        _FLATTRADE_FUT_TSYM_CACHE.clear()
+
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+    monkeypatch.setattr("market.websocket.ws_manager.get_tick", lambda sym: {"ltp": 25750.0})
+
+    captured_payloads = []
+
+    def _mock_post_oc(endpoint, payload=None):
+        captured_payloads.append((endpoint, dict(payload or {})))
+        stext = str((payload or {}).get("stext") or "").upper()
+        if endpoint == "SearchScrip":
+            if "15DEC26" in stext or "25750 CE" in stext:
+                return {
+                    "stat": "Ok",
+                    "values": [
+                        {
+                            "exch": "NFO",
+                            "token": "52800",
+                            "tsym": "NIFTY15DEC26C25750",
+                            "optt": "CE",
+                            "symname": "NIFTY",
+                            "exd": "15-DEC-2026",
+                        }
+                    ],
+                }
+            return {"stat": "Ok", "values": []}
+        if endpoint == "GetOptionChain":
+            return {
+                "stat": "Ok",
+                "values": [
+                    {
+                        "token": "52800",
+                        "tsym": "NIFTY15DEC26C25750",
+                        "optt": "CE",
+                        "strprc": "25750",
+                        "ls": "65",
+                        "lp": "195.0",
+                        "oi": "120000",
+                        "v": "50000",
+                    },
+                    {
+                        "token": "64067",
+                        "tsym": "NIFTY29DEC26C25750",
+                        "optt": "CE",
+                        "strprc": "25750",
+                        "ls": "65",
+                        "lp": "360.0",
+                        "oi": "220000",
+                        "v": "90000",
+                    },
+                ],
+            }
+        return {"stat": "Ok", "values": []}
+
+    monkeypatch.setattr(broker, "_post", _mock_post_oc)
+    chain = broker.get_options_chain("NIFTY", expiry="2026-12-15")
+    oc_calls = [p for ep, p in captured_payloads if ep == "GetOptionChain"]
+    assert len(oc_calls) == 1
+    assert oc_calls[0]["tsym"] == "NIFTY15DEC26C25750"
+    assert oc_calls[0]["exd"] == "15-DEC-2026"
+    assert len(chain) == 1
+    assert chain[0].symbol == "NIFTY15DEC26C25750"
+    assert chain[0].expiry == "2026-12-15"
+
+
+def test_flattrade_ws_canonical_symbol_and_tradebook_parity(monkeypatch):
+    """WS reverse mapping must preserve canonical symbol and get_trade_history/get_orders must stay normalized."""
+    from market.streaming import normalize_flattrade_tick
+
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+    with flattrade._CACHE_LOCK:
+        flattrade._FLATTRADE_RESOLVED_CACHE.clear()
+
+    def _mock_post(endpoint, payload=None):
+        if endpoint == "SearchScrip":
+            return {
+                "stat": "Ok",
+                "values": [
+                    {
+                        "exch": "NFO",
+                        "token": "58875",
+                        "tsym": "NIFTY29DEC26F",
+                        "optt": "XX",
+                        "instname": "FUTIDX",
+                        "symname": "NIFTY",
+                        "exd": "29-DEC-2026",
+                    }
+                ],
+            }
+        if endpoint == "OrderBook":
+            return [
+                {
+                    "stat": "Ok",
+                    "norenordno": "2612110001",
+                    "tsym": "NIFTY29DEC26F",
+                    "exch": "NFO",
+                    "trantype": "B",
+                    "qty": "65",
+                    "prctyp": "SL-LMT",
+                    "prd": "M",
+                    "status": "TRIGGER PENDING",
+                    "prc": "25700",
+                    "fillshares": "0",
+                }
+            ]
+        if endpoint == "TradeBook":
+            return [
+                {
+                    "stat": "Ok",
+                    "norenordno": "2612110002",
+                    "flid": "TRD999",
+                    "tsym": "NIFTY29DEC26F",
+                    "exch": "NFO",
+                    "trantype": "B",
+                    "flqty": "65",
+                    "flprc": "25710.5",
+                    "prd": "M",
+                    "fltm": "11-12-2026 09:20:01",
+                }
+            ]
+        return {"stat": "Ok"}
+
+    monkeypatch.setattr(broker, "_post", _mock_post)
+    resolved = broker._resolve_instrument("NSE:NIFTY26DECFUT")
+    assert resolved["tsym"] == "NIFTY29DEC26F"
+    assert broker.get_symbol_for_token("58875", "NFO") == "NIFTY29DEC26F"
+    assert broker.get_canonical_symbol_for_token("58875", "NFO") == "NSE:NIFTY26DECFUT"
+
+    ev = normalize_flattrade_tick(
+        {
+            "e": "NFO",
+            "tk": "58875",
+            "ts": broker.get_symbol_for_token("58875", "NFO"),
+            "canonical_symbol": broker.get_canonical_symbol_for_token("58875", "NFO"),
+            "lp": "25720.0",
+        }
+    )
+    assert ev is not None
+    assert ev.provider_symbol == "NIFTY29DEC26F"
+    assert ev.canonical_instrument_id == "NSE:NIFTY26DECFUT"
+
+    orders = broker.get_orders()
+    assert len(orders) == 1
+    assert orders[0].status == "TRIGGER_PENDING"
+
+    trades = broker.get_trade_history()
+    assert len(trades) == 1
+    assert trades[0]["trade_id"] == "TRD999"
+    assert trades[0]["quantity"] == 65
+    assert trades[0]["price"] == 25710.5

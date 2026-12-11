@@ -719,6 +719,35 @@ def enrich_options_chain_deltas(
     return chain
 
 
+def _parse_secondary_expiry_date(raw_exp: str) -> Any:
+    """Parse common secondary/scraper expiry formats into a date object or None."""
+    from datetime import datetime as _dt
+
+    clean = str(raw_exp or "").strip()
+    if not clean:
+        return None
+    exp_candidates = [clean]
+    if len(clean) >= 10 and (clean[4] == "-" or clean[2] in "-/"):
+        exp_candidates.append(clean[:10])
+    for cand in exp_candidates:
+        for fmt in (
+            "%Y-%m-%d",
+            "%d-%b-%Y",
+            "%d-%b-%y",
+            "%d-%m-%Y",
+            "%d/%m/%Y",
+            "%Y/%m/%d",
+            "%Y%m%d",
+            "%d%b%Y",
+            "%d%b%y",
+        ):
+            try:
+                return _dt.strptime(cand, fmt).date()
+            except ValueError:
+                continue
+    return None
+
+
 def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str) -> None:
     """Map secondary/scraper contract symbols (e.g. Flattrade Noren or NSE scraper) to canonical exchange-master tickers."""
     if not chain:
@@ -729,6 +758,25 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
 
         listed = get_listed_contracts(underlying)
         if not listed:
+            # Cold-boot / Fyers-master-offline fallback: synthesize canonical ticker via Fyers SSOT formatter
+            from brokers.fyers import format_fyers_option_symbol
+            from market.instruments import get_fno_lot_size
+
+            for c in chain:
+                exp_d = _parse_secondary_expiry_date(str(getattr(c, "expiry", "") or ""))
+                stk = round(float(getattr(c, "strike", 0.0) or 0.0), 4)
+                opt_t = str(getattr(c, "option_type", "") or "").upper()
+                if exp_d is None or stk <= 0 or opt_t not in ("CE", "PE"):
+                    continue
+                try:
+                    c.symbol = format_fyers_option_symbol(underlying, exp_d, stk, opt_t)
+                    c.expiry = exp_d.isoformat()
+                    if int(getattr(c, "lot_size", 0) or 0) <= 1:
+                        lot = get_fno_lot_size(underlying, expiry_date=exp_d)
+                        if lot > 0:
+                            c.lot_size = lot
+                except (ValueError, TypeError):
+                    continue
             return
         lookup: dict[tuple[Any, float, str], Any] = {}
         by_strike_type: dict[tuple[float, str], list[Any]] = {}
@@ -746,32 +794,7 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
         today_d = _dt.now().date()
 
         for c in chain:
-            raw_exp = str(getattr(c, "expiry", "") or "").strip()
-            exp_candidates = [raw_exp]
-            if len(raw_exp) >= 10 and (raw_exp[4] == "-" or raw_exp[2] in "-/"):
-                exp_candidates.append(raw_exp[:10])
-            exp_d = None
-            for cand in exp_candidates:
-                if not cand:
-                    continue
-                for fmt in (
-                    "%Y-%m-%d",
-                    "%d-%b-%Y",
-                    "%d-%b-%y",
-                    "%d-%m-%Y",
-                    "%d/%m/%Y",
-                    "%Y/%m/%d",
-                    "%Y%m%d",
-                    "%d%b%Y",
-                    "%d%b%y",
-                ):
-                    try:
-                        exp_d = _dt.strptime(cand, fmt).date()
-                        break
-                    except ValueError:
-                        continue
-                if exp_d is not None:
-                    break
+            exp_d = _parse_secondary_expiry_date(str(getattr(c, "expiry", "") or ""))
             stk = round(float(getattr(c, "strike", 0.0) or 0.0), 4)
             opt_t = str(getattr(c, "option_type", "") or "").upper()
             lc = lookup.get((exp_d, stk, opt_t)) if exp_d is not None else None

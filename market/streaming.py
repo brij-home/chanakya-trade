@@ -57,8 +57,14 @@ def normalize_noren_tick(
     if not provider_symbol:
         return None
     atp = _float_or_none(raw.get("ap") or raw.get("atp") or raw.get("vwap"))
+    canonical_override = str(raw.get("canonical_symbol") or "").strip()
+    canonical_id = (
+        canonical_override
+        if (canonical_override and ":" in canonical_override)
+        else f"{exchange}:{provider_symbol}"
+    )
     return MarketDataEvent(
-        canonical_instrument_id=f"{exchange}:{provider_symbol}",
+        canonical_instrument_id=canonical_id,
         provider=provider,
         provider_symbol=provider_symbol,
         source="STREAM",

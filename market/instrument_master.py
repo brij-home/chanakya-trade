@@ -78,7 +78,7 @@ def _init_db() -> None:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS verified_contracts (
-                    lookup_symbol TEXT PRIMARY KEY,
+                    lookup_symbol TEXT NOT NULL,
                     provider TEXT NOT NULL,
                     provider_symbol TEXT NOT NULL,
                     provider_token TEXT NOT NULL,
@@ -87,9 +87,47 @@ def _init_db() -> None:
                     lot_size INTEGER NOT NULL,
                     tick_size REAL NOT NULL,
                     expiry_date TEXT,
-                    verified_at TEXT NOT NULL
+                    verified_at TEXT NOT NULL,
+                    PRIMARY KEY (lookup_symbol, provider)
                 )
                 """
+            )
+            vc_cols = conn.execute("PRAGMA table_info(verified_contracts)").fetchall()
+            provider_pk = next((int(r[5] or 0) for r in vc_cols if r[1] == "provider"), 0)
+            if vc_cols and provider_pk == 0:
+                conn.execute(
+                    """
+                    CREATE TABLE verified_contracts_migrated (
+                        lookup_symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        provider_symbol TEXT NOT NULL,
+                        provider_token TEXT NOT NULL,
+                        exchange TEXT NOT NULL,
+                        segment TEXT NOT NULL,
+                        lot_size INTEGER NOT NULL,
+                        tick_size REAL NOT NULL,
+                        expiry_date TEXT,
+                        verified_at TEXT NOT NULL,
+                        PRIMARY KEY (lookup_symbol, provider)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO verified_contracts_migrated (
+                        lookup_symbol, provider, provider_symbol, provider_token,
+                        exchange, segment, lot_size, tick_size, expiry_date, verified_at
+                    )
+                    SELECT lookup_symbol, provider, provider_symbol, provider_token,
+                           exchange, segment, lot_size, tick_size, expiry_date, verified_at
+                    FROM verified_contracts
+                    """
+                )
+                conn.execute("DROP TABLE verified_contracts")
+                conn.execute("ALTER TABLE verified_contracts_migrated RENAME TO verified_contracts")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_verified_lookup_provider "
+                "ON verified_contracts(lookup_symbol, provider)"
             )
             conn.execute(
                 """
@@ -152,8 +190,8 @@ def upsert_verified_contract(
                 lookup_symbol, provider, provider_symbol, provider_token, exchange,
                 segment, lot_size, tick_size, expiry_date, verified_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(lookup_symbol) DO UPDATE SET
-                provider=excluded.provider, provider_symbol=excluded.provider_symbol,
+            ON CONFLICT(lookup_symbol, provider) DO UPDATE SET
+                provider_symbol=excluded.provider_symbol,
                 provider_token=excluded.provider_token, exchange=excluded.exchange,
                 segment=excluded.segment, lot_size=excluded.lot_size,
                 tick_size=excluded.tick_size, expiry_date=excluded.expiry_date,
@@ -175,14 +213,42 @@ def upsert_verified_contract(
         conn.commit()
 
 
-def get_verified_contract(symbol: str) -> Optional[dict[str, Any]]:
-    """Return recently persisted contract metadata; never synthesize an F&O lot."""
+def get_verified_contract(
+    symbol: str, *, provider: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """Return recently persisted contract metadata scoped by provider; never synthesize an F&O lot."""
     _init_db()
+    sym_u = (symbol or "").upper()
     with _get_db() as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM verified_contracts WHERE lookup_symbol = ?", ((symbol or "").upper(),)
-        ).fetchone()
+        if provider:
+            row = conn.execute(
+                "SELECT * FROM verified_contracts WHERE lookup_symbol = ? AND provider = ? LIMIT 1",
+                (sym_u, str(provider).strip().lower()),
+            ).fetchone()
+        else:
+            preferred = ""
+            try:
+                from brokers.session import get_execution_broker_key
+
+                preferred = str(get_execution_broker_key() or "").strip().lower()
+            except Exception:
+                preferred = ""
+            if preferred:
+                row = conn.execute(
+                    """
+                    SELECT * FROM verified_contracts
+                    WHERE lookup_symbol = ?
+                    ORDER BY CASE WHEN provider = ? THEN 0 ELSE 1 END, verified_at DESC
+                    LIMIT 1
+                    """,
+                    (sym_u, preferred),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM verified_contracts WHERE lookup_symbol = ? ORDER BY verified_at DESC LIMIT 1",
+                    (sym_u,),
+                ).fetchone()
     return dict(row) if row else None
 
 

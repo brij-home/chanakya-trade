@@ -1192,3 +1192,43 @@ def test_headless_auth_429_does_not_burn_data_strikes_and_uses_long_backoff(monk
     finally:
         bf._reset_auth_backoff()
         cb.reset()
+
+
+def test_secondary_chain_canonicalization_synthesizes_when_master_empty(monkeypatch):
+    """When Fyers contract master is empty, Flattrade option rows still map to canonical Fyers symbols."""
+    from brokers.base import OptionsContract
+    from market.options import _canonicalize_secondary_chain
+
+    monkeypatch.setattr("market.contract_selection.get_listed_contracts", lambda underlying: [])
+    nifty_c = OptionsContract(
+        symbol="NIFTY15DEC26C25750",
+        underlying="NIFTY",
+        expiry="2026-12-15",
+        strike=25750.0,
+        option_type="CE",
+        last_price=195.0,
+        oi=120000,
+        oi_change=0,
+        volume=50000,
+        lot_size=65,
+        exchange="NFO",
+    )
+    sensex_p = OptionsContract(
+        symbol="SENSEX26D1783900PE",
+        underlying="SENSEX",
+        expiry="17-DEC-2026",
+        strike=83900.0,
+        option_type="PE",
+        last_price=210.0,
+        oi=85000,
+        oi_change=0,
+        volume=40000,
+        lot_size=20,
+        exchange="BFO",
+    )
+    _canonicalize_secondary_chain([nifty_c], "NIFTY")
+    _canonicalize_secondary_chain([sensex_p], "SENSEX")
+    assert nifty_c.symbol == "NSE:NIFTY26D1525750CE"
+    assert nifty_c.expiry == "2026-12-15"
+    assert sensex_p.symbol == "BSE:SENSEX26D1783900PE"
+    assert sensex_p.expiry == "2026-12-17"

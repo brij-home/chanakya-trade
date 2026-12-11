@@ -44,15 +44,47 @@ from market.single_flight_cache import BoundedTTLCache
 
 
 def _parse_flattrade_exd(raw_exd: Any) -> Any:
-    """Parse Flattrade expiry strings like '29-DEC-2026' into a date object, or None."""
+    """Parse Flattrade/ISO expiry strings like '29-DEC-2026' or '2026-12-15' into a date object, or None."""
     txt = str(raw_exd or "").strip().upper()
     if not txt:
         return None
-    for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d"):
+    for fmt in ("%d-%b-%Y", "%d-%b-%y", "%d-%B-%Y", "%Y-%m-%d", "%d%b%y", "%d%b%Y"):
         try:
             return datetime.strptime(txt, fmt).date()
         except ValueError:
             continue
+    return None
+
+
+_FLATTRADE_EMBEDDED_EXD_RE = re.compile(r"(\d{2}[A-Z]{3}\d{2})")
+
+
+def _extract_flattrade_option_expiry(row: dict[str, Any]) -> Any:
+    """Extract actual expiry date from a Flattrade GetOptionChain/SearchScrip row without trusting caller input."""
+    exd_d = _parse_flattrade_exd(row.get("exd"))
+    if exd_d is not None:
+        return exd_d
+    tsym = str(row.get("tsym") or "").upper().strip()
+    exch = str(row.get("exch") or "NSE").upper().strip()
+    if tsym:
+        m = _FLATTRADE_EMBEDDED_EXD_RE.search(tsym)
+        if m:
+            parsed_d = _parse_flattrade_exd(m.group(1))
+            if parsed_d is not None:
+                return parsed_d
+        try:
+            from market.instruments import parse_derivative_contract
+
+            parsed = parse_derivative_contract(f"{exch}:{tsym}")
+            if parsed and getattr(parsed, "expiry_date", None) is not None:
+                return parsed.expiry_date
+        except Exception as exc_pd:
+            log.debug(f"[Flattrade] Derivative expiry parse skipped for {tsym}: {exc_pd}")
+    dname = str(row.get("dname") or row.get("cname") or "").upper()
+    if dname:
+        m_dn = _FLATTRADE_EMBEDDED_EXD_RE.search(dname.replace(" ", ""))
+        if m_dn:
+            return _parse_flattrade_exd(m_dn.group(1))
     return None
 
 
@@ -364,15 +396,20 @@ class FlattradeAPI(BrokerAPI):
         self._user_profile: Optional[UserProfile] = None
         self._instrument_cache: dict[str, dict[str, str]] = {}
         self._token_map: dict[str, str] = {}
-        from market.symbol_facade import _FLATTRADE_INDEX_REGISTRY
+        self._canonical_token_map: dict[str, str] = {}
+        from market.symbol_facade import _FLATTRADE_INDEX_REGISTRY, _FYERS_INDEX_REGISTRY
 
         for sym, item in _FLATTRADE_INDEX_REGISTRY.items():
             tok = item.get("token")
             exch = item.get("exch", "NSE")
             tsym = item.get("tsym") or sym
             if tok:
-                self._token_map[f"{exch}|{tok}"] = tsym
-                self._token_map[str(tok)] = tsym
+                exch_tok = f"{exch}|{tok}"
+                self._token_map[exch_tok] = tsym
+                self._token_map.setdefault(str(tok), tsym)
+                if sym in _FYERS_INDEX_REGISTRY:
+                    self._canonical_token_map[exch_tok] = _FYERS_INDEX_REGISTRY[sym]
+                    self._canonical_token_map.setdefault(str(tok), _FYERS_INDEX_REGISTRY[sym])
         from market.http_pool import get_cached_ssl_context
 
         self._client = httpx.Client(
@@ -1174,14 +1211,32 @@ class FlattradeAPI(BrokerAPI):
             except Exception:
                 log.warning("Could not persist verified Flattrade contract metadata", exc_info=True)
         with _CACHE_LOCK:
-            self._instrument_cache[key] = resolved
+            inst_cache = getattr(self, "_instrument_cache", None)
+            if inst_cache is None:
+                inst_cache = {}
+                self._instrument_cache = inst_cache
+            inst_cache[key] = resolved
             tok = str(resolved["token"])
-            self._token_map[f"{resolved['exch']}|{tok}"] = resolved["tsym"]
-            self._token_map[tok] = resolved["tsym"]
+            exch_res = resolved["exch"]
+            exch_tok = f"{exch_res}|{tok}"
+            tok_map = getattr(self, "_token_map", None)
+            if tok_map is None:
+                tok_map = {}
+                self._token_map = tok_map
+            tok_map[exch_tok] = resolved["tsym"]
+            tok_map.setdefault(tok, resolved["tsym"])
+            try:
+                canon_ws = facade.to_fyers(instrument) if deriv is None else key
+            except Exception:
+                canon_ws = key
+            canon_map = getattr(self, "_canonical_token_map", None)
+            if canon_map is None:
+                canon_map = {}
+                self._canonical_token_map = canon_map
+            canon_map[exch_tok] = canon_ws
+            canon_map.setdefault(tok, canon_ws)
         try:
-            from market.symbol_facade import get_symbol_facade
-
-            get_symbol_facade().register_token_symbol(tok, resolved["tsym"], resolved["exch"])
+            facade.register_token_symbol(tok, resolved["tsym"], exch_res, provider="flattrade")
         except Exception as e_reg:
             log.debug(f"[Flattrade] Token registration failed for {tok}: {e_reg}")
         return resolved
@@ -1192,11 +1247,27 @@ class FlattradeAPI(BrokerAPI):
             return None
         tok_str = str(token).strip()
         with _CACHE_LOCK:
+            tok_map = getattr(self, "_token_map", None) or {}
             if exch:
                 k = f"{exch.upper()}|{tok_str}"
-                if k in self._token_map:
-                    return self._token_map[k]
-            return self._token_map.get(tok_str)
+                if k in tok_map:
+                    return tok_map[k]
+            return tok_map.get(tok_str)
+
+    def get_canonical_symbol_for_token(
+        self, token: str, exch: Optional[str] = None
+    ) -> Optional[str]:
+        """Reverse token resolution returning canonical Fyers-format key for normalized streaming."""
+        if not token:
+            return None
+        tok_str = str(token).strip()
+        with _CACHE_LOCK:
+            canon_map = getattr(self, "_canonical_token_map", None) or {}
+            if exch:
+                k = f"{exch.upper()}|{tok_str}"
+                if k in canon_map:
+                    return canon_map[k]
+            return canon_map.get(tok_str)
 
     def get_quote(self, instruments: list[str] | str) -> dict[str, Quote]:
         if isinstance(instruments, str):
@@ -1405,6 +1476,118 @@ class FlattradeAPI(BrokerAPI):
             )
         return list(reversed(candles))
 
+    def _resolve_option_chain_spot(
+        self,
+        clean_sym: str,
+        exch: str,
+        prefix: str,
+        *,
+        fut_tsym: str = "",
+        is_commodity: bool = False,
+        is_currency: bool = False,
+        is_bse: bool = False,
+    ) -> float:
+        """Resolve spot price for ATM anchor selection using WS RAM cache, broker quote, or LTP cache."""
+        spot_price = 0.0
+        quote_candidates = [f"{prefix}{clean_sym}"]
+        if is_currency or is_commodity:
+            if fut_tsym and fut_tsym != clean_sym:
+                quote_candidates.append(f"{exch}:{fut_tsym}")
+        elif not is_bse:
+            if clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+                idx_alias = {
+                    "NIFTY": "NSE:NIFTY50-INDEX",
+                    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+                }.get(clean_sym, f"NSE:{clean_sym}-INDEX")
+                quote_candidates.insert(0, idx_alias)
+            else:
+                quote_candidates.insert(0, f"NSE:{clean_sym}-EQ")
+                if fut_tsym and fut_tsym != clean_sym:
+                    quote_candidates.append(f"NFO:{fut_tsym}")
+
+        unique_spot_syms = list(dict.fromkeys(quote_candidates))
+        try:
+            from market.websocket import ws_manager
+
+            for q_sym in unique_spot_syms:
+                tick = ws_manager.get_tick(q_sym)
+                if tick and float(tick.get("ltp") or 0.0) > 0:
+                    return float(tick["ltp"])
+        except Exception as e_ws_spot:
+            log.debug(f"[Flattrade] WS spot cache lookup skipped for {clean_sym}: {e_ws_spot}")
+
+        for q_sym in unique_spot_syms:
+            try:
+                spot_q = self.get_quote([q_sym])
+                q_obj = spot_q.get(q_sym) if spot_q else None
+                if q_obj and getattr(q_obj, "last_price", 0.0) > 0:
+                    return float(q_obj.last_price)
+            except Exception as e_spot:
+                log.debug(f"[Flattrade] Spot quote lookup failed for {q_sym}: {e_spot}")
+
+        try:
+            from market.quotes import get_ltp
+
+            cached_ltp = get_ltp(
+                f"NSE:{clean_sym}-EQ"
+                if not (is_commodity or is_currency or is_bse)
+                else f"{prefix}{clean_sym}"
+            )
+            if cached_ltp and float(cached_ltp) > 0:
+                spot_price = float(cached_ltp)
+        except Exception as e_cached_ltp:
+            log.debug(f"[Flattrade] Cached LTP lookup skipped for {clean_sym}: {e_cached_ltp}")
+        return spot_price
+
+    def _resolve_option_chain_anchor_for_expiry(
+        self, clean_sym: str, exch: str, target_exp_d: Any, spot_price: float
+    ) -> str:
+        """Resolve exact-expiry Noren option/future tsym anchor so GetOptionChain never returns a mismatched expiry."""
+        cache_k = (exch, clean_sym, target_exp_d.isoformat())
+        now_mono = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _FLATTRADE_FUT_TSYM_CACHE.get(cache_k)
+        if cached and (now_mono - cached[1]) < _FUT_TSYM_TTL_SEC:
+            return cached[0]
+
+        anchor_tsym = ""
+        if spot_price > 0 and exch in ("NFO", "BFO"):
+            try:
+                from brokers.fyers import format_fyers_option_symbol
+                from market.symbol_master import get_strike_step
+
+                step = max(1.0, float(get_strike_step(clean_sym, spot=spot_price) or 50.0))
+                atm_rounded = int(round(spot_price / step) * step)
+                fyers_anchor = format_fyers_option_symbol(
+                    clean_sym, target_exp_d, atm_rounded, "CE"
+                )
+                anchor_tsym = self._resolve_instrument(fyers_anchor).get("tsym", "")
+            except Exception as exc_anc:
+                log.debug(
+                    f"[Flattrade] Fyers-format anchor lookup skipped for {clean_sym}: {exc_anc}"
+                )
+
+        if not anchor_tsym:
+            date_compact = target_exp_d.strftime("%d%b%y").upper()
+            date_spaced = target_exp_d.strftime("%d %b").upper()
+            for q_text in (f"{clean_sym} {date_compact}", f"{clean_sym} {date_spaced}", clean_sym):
+                try:
+                    res = self._post("SearchScrip", {"exch": exch, "stext": q_text})
+                    for row in res.get("values") or []:
+                        if _extract_flattrade_option_expiry(row) == target_exp_d:
+                            anchor_tsym = str(row.get("tsym") or "")
+                            if anchor_tsym:
+                                break
+                    if anchor_tsym:
+                        break
+                except Exception as exc_ss:
+                    log.debug(f"[Flattrade] Anchor SearchScrip skipped for {q_text}: {exc_ss}")
+
+        if anchor_tsym:
+            with _CACHE_LOCK:
+                _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (anchor_tsym, now_mono)
+        return anchor_tsym
+
     def get_options_chain(
         self, underlying: str, expiry: Optional[str] = None
     ) -> list[OptionsContract]:
@@ -1435,95 +1618,74 @@ class FlattradeAPI(BrokerAPI):
 
         exch = "MCX" if is_commodity else ("CDS" if is_currency else ("BFO" if is_bse else "NFO"))
         prefix = f"{exch}:" if is_commodity or is_currency else ("BSE:" if is_bse else "NSE:")
-
-        # 1. Resolve front future to anchor Option Chain query in Noren (cached 3600s per session)
-        import re
+        target_exp_d = _parse_flattrade_exd(expiry)
 
         fut_tsym = clean_sym
-        cache_k = (exch, clean_sym, _today_ist())
-        now_mono = time.monotonic()
-        with _CACHE_LOCK:
-            cached_fut = _FLATTRADE_FUT_TSYM_CACHE.get(cache_k)
-        if cached_fut and (now_mono - cached_fut[1]) < _FUT_TSYM_TTL_SEC:
-            fut_tsym = cached_fut[0]
-        else:
-            try:
-                search_res = self._post("SearchScrip", {"exch": exch, "stext": clean_sym})
-                vals = search_res.get("values", [])
-                pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(\d{{2}})?F$")
-                matching_futures = [v for v in vals if pat.match(v.get("tsym", ""))]
-                if matching_futures:
-                    fut_tsym = matching_futures[0].get("tsym")
-                else:
-                    fut_vals = [v for v in vals if str(v.get("tsym", "")).endswith("F")]
-                    fut_tsym = fut_vals[0].get("tsym") if fut_vals else clean_sym
-                if not fut_tsym:
-                    fut_tsym = clean_sym
-                with _CACHE_LOCK:
-                    _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
-            except Exception as e_suppressed:
-                logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
-
-        # 2. Get spot price: check in-RAM WebSocket cache BEFORE issuing REST GetQuotes
         spot_price = 0.0
-        quote_candidates = [f"{prefix}{clean_sym}"]
-        if is_currency or is_commodity:
-            if fut_tsym and fut_tsym != clean_sym:
-                quote_candidates.append(f"{exch}:{fut_tsym}")
-        elif not is_bse:
-            if clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
-                idx_alias = {
-                    "NIFTY": "NSE:NIFTY50-INDEX",
-                    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
-                }.get(clean_sym, f"NSE:{clean_sym}-INDEX")
-                quote_candidates.insert(0, idx_alias)
-            else:
-                quote_candidates.insert(0, f"NSE:{clean_sym}-EQ")
-                if fut_tsym and fut_tsym != clean_sym:
-                    quote_candidates.append(f"NFO:{fut_tsym}")
-
-        unique_spot_syms = list(dict.fromkeys(quote_candidates))
-        try:
-            from market.websocket import ws_manager
-
-            for q_sym in unique_spot_syms:
-                tick = ws_manager.get_tick(q_sym)
-                if tick and float(tick.get("ltp") or 0.0) > 0:
-                    spot_price = float(tick["ltp"])
-                    break
-        except Exception as e_ws_spot:
-            log.debug(f"[Flattrade] WS spot cache lookup skipped for {clean_sym}: {e_ws_spot}")
-
-        if spot_price <= 0:
-            for q_sym in unique_spot_syms:
-                try:
-                    spot_q = self.get_quote([q_sym])
-                    q_obj = spot_q.get(q_sym) if spot_q else None
-                    if q_obj and getattr(q_obj, "last_price", 0.0) > 0:
-                        spot_price = float(q_obj.last_price)
-                        break
-                except Exception as e_spot:
-                    log.debug(f"[Flattrade] Spot quote lookup failed for {q_sym}: {e_spot}")
-
-        if spot_price <= 0:
-            try:
-                from market.quotes import get_ltp
-
-                cached_ltp = get_ltp(
-                    f"NSE:{clean_sym}-EQ"
-                    if not (is_commodity or is_currency or is_bse)
-                    else f"{prefix}{clean_sym}"
-                )
-                if cached_ltp and float(cached_ltp) > 0:
-                    spot_price = float(cached_ltp)
-            except Exception as e_cached_ltp:
-                log.debug(f"[Flattrade] Cached LTP lookup skipped for {clean_sym}: {e_cached_ltp}")
-
-        if spot_price <= 0:
-            log.info(
-                f"[Flattrade] Skipping option chain for {clean_sym}: live spot quote unavailable."
+        if target_exp_d is not None:
+            # Explicit expiry requested: resolve spot first, then bind GetOptionChain tsym strictly to that expiry
+            spot_price = self._resolve_option_chain_spot(
+                clean_sym,
+                exch,
+                prefix,
+                is_commodity=is_commodity,
+                is_currency=is_currency,
+                is_bse=is_bse,
             )
-            return []
+            if spot_price <= 0:
+                log.info(
+                    f"[Flattrade] Skipping option chain for {clean_sym}: live spot quote unavailable."
+                )
+                return []
+            anchor_tsym = self._resolve_option_chain_anchor_for_expiry(
+                clean_sym, exch, target_exp_d, spot_price
+            )
+            if not anchor_tsym:
+                log.info(
+                    f"[Flattrade] Skipping option chain for {clean_sym} ({target_exp_d.isoformat()}): exact expiry anchor unavailable."
+                )
+                return []
+            fut_tsym = anchor_tsym
+        else:
+            # Nearest/default chain: resolve front future anchor in one cached SearchScrip call
+            cache_k = (exch, clean_sym, _today_ist())
+            now_mono = time.monotonic()
+            with _CACHE_LOCK:
+                cached_fut = _FLATTRADE_FUT_TSYM_CACHE.get(cache_k)
+            if cached_fut and (now_mono - cached_fut[1]) < _FUT_TSYM_TTL_SEC:
+                fut_tsym = cached_fut[0]
+            else:
+                try:
+                    search_res = self._post("SearchScrip", {"exch": exch, "stext": clean_sym})
+                    vals = search_res.get("values", [])
+                    pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(\d{{2}})?F$")
+                    matching_futures = [v for v in vals if pat.match(v.get("tsym", ""))]
+                    if matching_futures:
+                        fut_tsym = matching_futures[0].get("tsym")
+                    else:
+                        fut_vals = [v for v in vals if str(v.get("tsym", "")).endswith("F")]
+                        fut_tsym = fut_vals[0].get("tsym") if fut_vals else clean_sym
+                    if not fut_tsym:
+                        fut_tsym = clean_sym
+                    with _CACHE_LOCK:
+                        _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
+                except Exception as e_suppressed:
+                    logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
+
+            spot_price = self._resolve_option_chain_spot(
+                clean_sym,
+                exch,
+                prefix,
+                fut_tsym=fut_tsym,
+                is_commodity=is_commodity,
+                is_currency=is_currency,
+                is_bse=is_bse,
+            )
+            if spot_price <= 0:
+                log.info(
+                    f"[Flattrade] Skipping option chain for {clean_sym}: live spot quote unavailable."
+                )
+                return []
 
         atm_strike = int(round(spot_price))
 
@@ -1533,7 +1695,9 @@ class FlattradeAPI(BrokerAPI):
             "strprc": str(atm_strike),
             "cnt": "25",
         }
-        if expiry:
+        if target_exp_d is not None:
+            payload["exd"] = target_exp_d.strftime("%d-%b-%Y").upper()
+        elif expiry:
             payload["exd"] = expiry
         result = self._post("GetOptionChain", payload)
         rows = self._rows(result, "values")
@@ -1617,6 +1781,23 @@ class FlattradeAPI(BrokerAPI):
             opt = str(row.get("optt") or "").upper()
             if opt not in {"CE", "PE"}:
                 continue
+            actual_exp_d = _extract_flattrade_option_expiry(row)
+            if (
+                target_exp_d is not None
+                and actual_exp_d is not None
+                and actual_exp_d != target_exp_d
+            ):
+                # Never relabel a mismatched expiry contract with the caller's requested expiry
+                continue
+            row_expiry_str = (
+                actual_exp_d.isoformat()
+                if actual_exp_d is not None
+                else (
+                    target_exp_d.isoformat()
+                    if target_exp_d is not None
+                    else str(row.get("exd") or expiry or "")
+                )
+            )
             tk = str(row.get("token") or "")
             q_info = strike_quotes.get(tk, {})
 
@@ -1624,7 +1805,7 @@ class FlattradeAPI(BrokerAPI):
                 OptionsContract(
                     symbol=str(row.get("tsym") or ""),
                     underlying=clean_sym,
-                    expiry=str(row.get("exd") or expiry or ""),
+                    expiry=row_expiry_str,
                     strike=_num(row.get("strprc")),
                     option_type=opt,
                     last_price=_num(q_info.get("lp", row.get("lp"))),
@@ -1711,6 +1892,12 @@ class FlattradeAPI(BrokerAPI):
                 "REJECT": "REJECTED",
                 "CANCELLED": "CANCELLED",
                 "CANCELED": "CANCELLED",
+                "TRIGGER_PENDING": "TRIGGER_PENDING",
+                "TRIGGER PENDING": "TRIGGER_PENDING",
+                "PARTIALLY FILLED": "PARTIAL",
+                "PARTIAL": "PARTIAL",
+                "PENDING": "OPEN",
+                "OPEN": "OPEN",
             }
             orders.append(
                 Order(
@@ -1730,6 +1917,35 @@ class FlattradeAPI(BrokerAPI):
                 )
             )
         return orders
+
+    def get_trade_history(self) -> list[dict[str, Any]]:
+        """Retrieve executed fill records from Flattrade TradeBook for reconciliation parity."""
+        try:
+            result = self._post("TradeBook", {"actid": self.account_id})
+        except RuntimeError as exc:
+            if self._is_no_data_error(exc):
+                return []
+            raise
+        rows = self._rows(result, "values", "data")
+        trades: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            trades.append(
+                {
+                    "order_id": str(row.get("norenordno") or ""),
+                    "trade_id": str(row.get("flid") or row.get("exchordid") or ""),
+                    "symbol": str(row.get("tsym") or ""),
+                    "exchange": str(row.get("exch") or ""),
+                    "transaction_type": "BUY" if str(row.get("trantype")) == "B" else "SELL",
+                    "quantity": _int(row.get("flqty") or row.get("qty")),
+                    "price": _num(row.get("flprc") or row.get("prc")),
+                    "product": str(row.get("prd") or ""),
+                    "filled_at": str(row.get("fltm") or row.get("norentm") or ""),
+                    "provider": "flattrade",
+                }
+            )
+        return trades
 
     # ── WebSocket Streaming ──────────────────────────────────────────────
 
@@ -1805,12 +2021,17 @@ class FlattradeAPI(BrokerAPI):
                 elif (
                     msg_type in {"tk", "tf", "df", "dk"} or "lp" in msg or "ltp" in msg
                 ) and tick_handler:
-                    if "ts" not in msg and "tk" in msg:
-                        sym = self.get_symbol_for_token(
-                            str(msg["tk"]), msg.get("e") or msg.get("exch")
-                        )
-                        if sym:
-                            msg["ts"] = sym
+                    if "tk" in msg:
+                        tk_s = str(msg["tk"])
+                        ex_s = msg.get("e") or msg.get("exch")
+                        if "ts" not in msg:
+                            sym = self.get_symbol_for_token(tk_s, ex_s)
+                            if sym:
+                                msg["ts"] = sym
+                        if "canonical_symbol" not in msg:
+                            canon_sym = self.get_canonical_symbol_for_token(tk_s, ex_s)
+                            if canon_sym:
+                                msg["canonical_symbol"] = canon_sym
                     tick_handler(msg)
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.flattrade] WebSocket message error: {e_suppressed}")
