@@ -15117,11 +15117,11 @@ class AutoAlertEngine:
             # Record highest-conviction setups first within a strict post-pool budget
             # so downstream F&O/regime/scrutiny checks cannot breach the outer scan SLA.
             candidates.sort(key=lambda a: float(getattr(a, "confidence", 0) or 0), reverse=True)
-            record_deadline = time.monotonic() + max(5.0, effective_timeout * 0.75)
+            record_deadline = time.monotonic() + max(4.0, min(10.0, effective_timeout * 0.75))
             if outer_deadline is not None:
-                record_deadline = min(record_deadline, outer_deadline - 7.0)
+                record_deadline = min(record_deadline, outer_deadline - 10.0)
             for idx_cand, alert in enumerate(candidates):
-                if outer_deadline is not None and time.monotonic() >= (outer_deadline - 7.5):
+                if outer_deadline is not None and time.monotonic() >= (outer_deadline - 10.0):
                     logger.debug(
                         f"[AutoAlertEngine] {label} outer scan budget guard reached before {idx_cand}/{len(candidates)} candidates"
                     )
@@ -15924,7 +15924,7 @@ class AutoAlertEngine:
                     for s in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX")
                     if s in getattr(self, "_watched_indices", ())
                 )
-            if fno_stock_allowed:
+            if fno_stock_allowed and not get_discovery_policy().index_gg4_desk:
                 eq_cands = self._get_focused_equity_universe(
                     quotes_map, bucket="intraday_movers", cap=12
                 )
@@ -17992,9 +17992,10 @@ class AutoAlertEngine:
             live_vix = None
         poi_meta = _read_participant_oi_bias()
         now_dt = datetime.now(IST)
-        found: list[AutoAlert] = []
 
-        for sym in scan_syms:
+        def _eval_pos_sym(sym: str) -> list[AutoAlert]:
+            if not self._pool_has_budget(1.0):
+                return []
             try:
                 clean = canonical_alert_symbol(sym).upper()
                 exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
@@ -18007,7 +18008,7 @@ class AutoAlertEngine:
                 if (df_daily is None or len(df_daily) < 25) and not use_local_cache:
                     df_daily = get_ohlcv(clean, exchange=exch, interval="day", days=90)
                 if df_daily is None or len(df_daily) < 25:
-                    continue
+                    return []
 
                 df_1h = None
                 try:
@@ -18033,11 +18034,18 @@ class AutoAlertEngine:
                     as_of_dt=now_dt,
                     participant_oi=poi_meta,
                 )
-                if alert is not None and self.record_alert(alert):
-                    found.append(alert)
+                return [alert] if alert is not None else []
             except Exception as exc_pos:
                 logger.debug(f"[AutoAlertEngine] Index positional scan error ({sym}): {exc_pos}")
-        return found
+                return []
+
+        return self._run_nonblocking_symbol_pool(
+            scan_syms,
+            _eval_pos_sym,
+            timeout_sec=10.0,
+            label="Index Positional",
+            max_workers=4,
+        )
 
     @discovery_desk("FNO_STOCK")
     def scan_fno_stock_swing_setups(
@@ -20834,31 +20842,28 @@ class AutoAlertEngine:
                     day_low=day_low_val if day_low_val > 0 else None,
                     ref_time=now_dt,
                 )
-                local_alerts.extend(alerts)
+                return [a for a in alerts if self._is_candidate_fresh(a, max_age_sec=45.0)]
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] Index micro scalp scan error for {sym}: {e}")
             return local_alerts
 
         if index_syms:
-            for alerts_sub in self._map_nonblocking(
-                index_syms,
-                _eval_index_micro,
-                max_workers=5,
-                timeout_sec=10.0,
-                label="Index Micro Scalp",
-            ):
-                for a in alerts_sub or []:
-                    if not self._is_candidate_fresh(a, max_age_sec=45.0):
-                        continue
-                    if self.record_alert(a):
-                        found.append(a)
-                        logger.info(
-                            f"[AutoAlertEngine] ⚡ Index Micro Scalp Breakout fired: {a.headline} "
-                            f"LTP={a.ltp} SL={a.stop_loss} T1={a.target_level}"
-                        )
+            found.extend(
+                self._run_nonblocking_symbol_pool(
+                    index_syms,
+                    _eval_index_micro,
+                    timeout_sec=10.0,
+                    label="Index Micro Scalp",
+                    max_workers=5,
+                )
+            )
 
         # Catalyst F&O Fast-Tier Micro Scalps (09:16 - 09:25 IST opening tape)
-        is_opening_scalp_window = (now_dt.hour == 9 and 16 <= now_dt.minute <= 25) or is_test_runner
+        from config.discovery_policy import get_discovery_policy as _get_micro_pol
+
+        is_opening_scalp_window = (
+            (now_dt.hour == 9 and 16 <= now_dt.minute <= 25) and not _get_micro_pol().index_gg4_desk
+        ) or is_test_runner
         if is_opening_scalp_window:
             from engine.detectors.index_micro_scalp import detect_fno_micro_scalp
             from engine.position_sizer import get_lot_size

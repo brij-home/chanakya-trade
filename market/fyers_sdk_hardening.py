@@ -62,21 +62,37 @@ class _O1MessageDeque(collections.deque):
         return item
 
 
-def _load_sdk_exch_seg_dict() -> dict[str, str]:
-    merged = dict(_DEFAULT_EXCH_SEG_DICT)
+def _read_sdk_map_json() -> dict[str, Any]:
     try:
         import fyers_apiv3.FyersWebsocket as _fw
 
         map_path = pathlib.Path(_fw.__file__).parent / "map.json"
         if map_path.exists():
             raw = json.loads(map_path.read_text(encoding="utf-8"))
-            exch_map = raw.get("exch_seg_dict")
-            if isinstance(exch_map, dict):
-                for k, v in exch_map.items():
-                    if k and v:
-                        merged[str(k)] = str(v)
+            if isinstance(raw, dict):
+                return raw
     except Exception as exc:
-        logger.debug("[FyersSdkHardening] Could not load map.json exch_seg_dict: %s", exc)
+        logger.debug("[FyersSdkHardening] Could not load map.json HSM tables: %s", exc)
+    return {}
+
+
+def _load_sdk_exch_seg_dict() -> dict[str, str]:
+    merged = dict(_DEFAULT_EXCH_SEG_DICT)
+    exch_map = _read_sdk_map_json().get("exch_seg_dict")
+    if isinstance(exch_map, dict):
+        for k, v in exch_map.items():
+            if k and v:
+                merged[str(k)] = str(v)
+    return merged
+
+
+def _load_sdk_index_dict() -> dict[str, str]:
+    merged: dict[str, str] = {}
+    idx_map = _read_sdk_map_json().get("index_dict")
+    if isinstance(idx_map, dict):
+        for k, v in idx_map.items():
+            if k and v:
+                merged[str(k)] = str(v)
     return merged
 
 
@@ -190,6 +206,7 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         return
 
     exch_seg_dict = _load_sdk_exch_seg_dict()
+    index_dict = _load_sdk_index_dict()
 
     @functools.wraps(orig_fn)
     def _hardened_symbol_to_hsmtoken(
@@ -209,20 +226,34 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         except Exception:
             get_symbol_info = None  # type: ignore[assignment]
 
-        if callable(get_symbol_info):
+        if callable(get_symbol_info) or index_dict:
             prefix = "dp" if is_depth else "sf"
             for raw_sym in sym_list:
                 sym = str(raw_sym or "").strip()
                 if not sym:
                     continue
-                if "-INDEX" in sym:
+                if sym.endswith("-INDEX"):
                     if is_depth:
                         idx_dp_flag = True
+                        continue
+                    try:
+                        info = get_symbol_info(sym) if callable(get_symbol_info) else None
+                    except Exception:
+                        info = None
+                    fy_tok = str((info or {}).get("fyToken") or "").strip()
+                    seg = exch_seg_dict.get(fy_tok[:4], "") if len(fy_tok) >= 4 else ""
+                    if not seg and sym in index_dict:
+                        seg = "bse_cm" if sym.startswith("BSE:") else "nse_cm"
+                    exch_tok = index_dict.get(sym, "")
+                    if not exch_tok and info and ":" in sym:
+                        exch_tok = sym.split(":", 1)[1].rsplit("-", 1)[0]
+                    if seg and exch_tok:
+                        local_map[f"if|{seg}|{exch_tok}"] = sym
                     else:
                         fallback_syms.append(sym)
                     continue
                 try:
-                    info = get_symbol_info(sym)
+                    info = get_symbol_info(sym) if callable(get_symbol_info) else None
                 except Exception:
                     info = None
                 fy_tok = str((info or {}).get("fyToken") or "").strip()
@@ -241,7 +272,7 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         try:
             from market.fyers_rate_gate import FyersCallCategory, get_fyers_rate_gate
 
-            if not get_fyers_rate_gate().acquire(FyersCallCategory.SCANNER_QUOTE, timeout=3.0):
+            if not get_fyers_rate_gate().acquire(FyersCallCategory.URGENT_QUOTE, timeout=3.0):
                 logger.debug("[fyers_sdk_hardening] Rate gate denied symbol_to_hsmtoken lookup")
                 return (
                     local_map,

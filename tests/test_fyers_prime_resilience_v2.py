@@ -178,6 +178,30 @@ def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch):
     assert idx_dp is False
     assert err == ""
 
+    # -INDEX spots resolve locally (if|...) without acquiring rate gate (immune to Strike-2 SCANNER_QUOTE shedding)
+    def _idx_info(sym):
+        if sym == "BSE:SENSEX-INDEX":
+            return {"fyToken": "12100000001"}
+        return {"fyToken": "101000000026000"}
+
+    with (
+        patch("market.symbol_master.get_symbol_info", side_effect=_idx_info),
+        patch(
+            "market.fyers_rate_gate.get_fyers_rate_gate",
+            side_effect=AssertionError("rate gate must not be called for local -INDEX"),
+        ),
+    ):
+        idx_map, idx_wrong, idx_dp2, idx_err = sc.symbol_to_hsmtoken(
+            ["NSE:NIFTY50-INDEX", "BSE:SENSEX-INDEX"]
+        )
+    assert idx_map == {
+        "if|nse_cm|Nifty 50": "NSE:NIFTY50-INDEX",
+        "if|bse_cm|SENSEX": "BSE:SENSEX-INDEX",
+    }
+    assert idx_wrong == []
+    assert idx_dp2 is False
+    assert idx_err == ""
+
 
 def test_depth_book_preserves_tick_buffer_across_batch_update():
     from market.order_book import BisectDepthBook
