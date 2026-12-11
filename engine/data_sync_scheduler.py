@@ -178,6 +178,7 @@ class DataSyncScheduler:
         Ensures sub-millisecond retrieval (<0.01ms) the millisecond the 09:15 opening bell rings.
         """
         from analysis.universe import THEMATIC_PRESETS
+        from config.discovery_policy import get_discovery_policy
         from engine.daily_levels import get_daily_levels_store
         from market.calendar import is_trading_day
 
@@ -189,13 +190,18 @@ class DataSyncScheduler:
             if not is_trading_day(now_ist.date(), exchange="NSE"):
                 return {"status": "SKIPPED", "reason": f"{today_str} is not an NSE trading day"}
 
+        policy = get_discovery_policy()
+        indices = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"]
+        fno_list = (
+            THEMATIC_PRESETS.get("fno_universe", {}).get("symbols", [])
+            if (not policy.index_gg4_desk and policy.allows("FNO_STOCK"))
+            else []
+        )
+        all_targets = indices + [s for s in fno_list if s not in indices]
         logger.info(
-            f"[DataSync] Starting pre-market DailyLevels priming across Indices & F&O Universe for session {target_session}..."
+            f"[DataSync] Starting pre-market DailyLevels priming ({len(all_targets)} instruments, profile={policy.profile}) for session {target_session}..."
         )
         store = get_daily_levels_store()
-        fno_list = THEMATIC_PRESETS.get("fno_universe", {}).get("symbols", [])
-        indices = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"]
-        all_targets = indices + [s for s in fno_list if s not in indices]
 
         primed = store.prime_universe(symbols=all_targets, session_date=target_session)
         self._last_premarket_sync_date = target_session

@@ -1152,3 +1152,43 @@ def test_get_screener_standard_retries_once_on_360_and_recovers(monkeypatch):
     assert res["s"] == "ok"
     assert len(calls) == 2
     assert not cb.is_tripped(CircuitPlane.SCREENERS)
+
+
+def test_headless_auth_429_does_not_burn_data_strikes_and_uses_long_backoff(monkeypatch):
+    """Auth OTP 429 must apply >=300s backoff and never consume Fyers REST DATA 429 strikes."""
+    import brokers.fyers as bf
+    from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+    from market.fyers_rate_gate import get_fyers_rate_gate
+
+    cb = get_fyers_circuit_breaker()
+    cb.reset()
+    rg = get_fyers_rate_gate()
+    strikes_before = rg.get_diagnostics()["daily_429_strikes_data"]
+    bf._reset_auth_backoff()
+
+    api = bf.FyersAPI.__new__(bf.FyersAPI)
+    api._fy_id = "FY1234"
+    api._totp_secret = "JBSWY3DPEHPK3PXP"
+    api._pin = "1234"
+    api._access_token = ""
+    api._token_ts = 0.0
+    api._profile = None
+    api._fyers = None
+    monkeypatch.setattr(api, "_load_token", lambda: False)
+    monkeypatch.setattr(
+        api,
+        "_auto_login_totp",
+        lambda: (_ for _ in ()).throw(RuntimeError("Fyers auto-login step 1 failed (HTTP 429)")),
+    )
+
+    try:
+        try:
+            api.complete_login()
+        except RuntimeError:
+            pass
+        assert bf._get_auth_backoff_remaining() >= 295.0
+        assert rg.get_diagnostics()["daily_429_strikes_data"] == strikes_before
+        assert cb.is_tripped()
+    finally:
+        bf._reset_auth_backoff()
+        cb.reset()

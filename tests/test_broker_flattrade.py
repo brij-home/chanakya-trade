@@ -454,3 +454,70 @@ def test_flattrade_rejects_pre_cutoff_same_day_token(tmp_path, monkeypatch):
     )
     assert broker._load_token() is True
     assert broker.is_authenticated(headless_retry=False) is True
+
+
+def test_flattrade_resolve_instrument_rejects_ambiguous_emultimq_and_uses_alias(monkeypatch):
+    """SearchScrip substring fallback must never bind EMULTIMQ-EQ to LTIM and must resolve corporate alias LTM."""
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+    with flattrade._CACHE_LOCK:
+        flattrade._FLATTRADE_RESOLVED_CACHE.clear()
+
+    def _mock_post_alias(endpoint, payload=None):
+        stext = str((payload or {}).get("stext") or "").upper()
+        if stext == "LTIM":
+            return {
+                "stat": "Ok",
+                "values": [
+                    {"exch": "NSE", "token": "25996", "tsym": "EMULTIMQ-EQ", "symname": "EMULTIMQ"}
+                ],
+            }
+        if stext == "LTM":
+            return {
+                "stat": "Ok",
+                "values": [{"exch": "NSE", "token": "17818", "tsym": "LTM-EQ", "symname": "LTM"}],
+            }
+        return {"stat": "Ok", "values": [{"exch": "NSE", "token": "99999", "tsym": "OTHER-EQ"}]}
+
+    monkeypatch.setattr(broker, "_post", _mock_post_alias)
+    resolved = broker._resolve_instrument("NSE:LTIM")
+    assert resolved["tsym"] == "LTM-EQ"
+    assert resolved["token"] == "17818"
+
+    # Unrelated ambiguous candidate must fail closed rather than picking values[0]
+    with flattrade._CACHE_LOCK:
+        flattrade._FLATTRADE_RESOLVED_CACHE.clear()
+    with pytest.raises(RuntimeError, match="could not resolve exact instrument"):
+        broker._resolve_instrument("NSE:NO_SUCH_SYM")
+
+
+def test_flattrade_ws_stays_idle_without_subscriptions(monkeypatch):
+    """When no tick subscriptions exist and no order callback is set, Flattrade WS must not spin-connect."""
+    monkeypatch.delenv("CHANAKYA_TESTING", raising=False)
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+    monkeypatch.setattr(broker, "is_authenticated", lambda: True)
+
+    created_urls = []
+
+    class _FakeWebSocketApp:
+        def __init__(self, url, **kwargs):
+            created_urls.append(url)
+
+        def run_forever(self, **kwargs):
+            return None
+
+    import sys
+    from types import SimpleNamespace
+
+    fake_ws_mod = SimpleNamespace(WebSocketApp=_FakeWebSocketApp)
+    monkeypatch.setitem(sys.modules, "websocket", fake_ws_mod)
+
+    broker.start_websocket(on_tick=lambda msg: None)
+    import time
+
+    time.sleep(0.15)
+    broker.stop_websocket()
+    assert created_urls == []

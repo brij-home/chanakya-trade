@@ -23136,40 +23136,35 @@ class AutoAlertEngine:
 
         # Seed streaming subscriptions for core liquid indices, commodities, and all loaded active/early alerts
 
-        seed_symbols = set(
-            [
-                "NSE:NIFTY50-INDEX",
-                "NSE:NIFTYBANK-INDEX",
-                "NSE:FINNIFTY-INDEX",
-                "NSE:MIDCPNIFTY-INDEX",
-                "BSE:SENSEX-INDEX",
-                "NSE:INDIAVIX-INDEX",
-                "MCX:CRUDEOIL",
-                "MCX:NATURALGAS",
-                "MCX:GOLD",
-                "MCX:SILVER",
-            ]
-        )
+        from config.discovery_policy import get_discovery_policy
 
-        # Proactively subscribe entire F&O Universe (222 stocks) into 5,000 symbol WebSocket
+        start_policy = get_discovery_policy()
+        seed_symbols = {
+            "NSE:NIFTY50-INDEX",
+            "NSE:NIFTYBANK-INDEX",
+            "NSE:FINNIFTY-INDEX",
+            "NSE:MIDCPNIFTY-INDEX",
+            "BSE:SENSEX-INDEX",
+            "NSE:INDIAVIX-INDEX",
+        }
+        if start_policy.allows("COMMODITY"):
+            seed_symbols.update({"MCX:CRUDEOIL", "MCX:NATURALGAS", "MCX:GOLD", "MCX:SILVER"})
 
-        try:
-            from analysis.universe import THEMATIC_PRESETS
+        # Seed F&O equity underlyings only when focus policy admits stock discovery
+        if not start_policy.index_gg4_desk and start_policy.allows("FNO_STOCK"):
+            try:
+                from analysis.universe import THEMATIC_PRESETS
 
-            fno_list = THEMATIC_PRESETS.get("fno_universe", {}).get("symbols", [])
-
-            for s in fno_list:
-                clean_s = str(s).strip().upper()
-
-                if clean_s:
-                    seed_symbols.add(f"NSE:{clean_s}")
-
-            logger.info(
-                f"[AutoAlertEngine] Proactively seeded {len(fno_list)} F&O underlying stocks into real-time WebSocket pool"
-            )
-
-        except Exception as e_fno_ws:
-            logger.debug(f"[AutoAlertEngine] F&O WebSocket seeding notice: {e_fno_ws}")
+                fno_list = THEMATIC_PRESETS.get("fno_universe", {}).get("symbols", [])
+                for s in fno_list:
+                    clean_s = str(s).strip().upper()
+                    if clean_s:
+                        seed_symbols.add(f"NSE:{clean_s}")
+                logger.info(
+                    f"[AutoAlertEngine] Proactively seeded {len(fno_list)} F&O underlying stocks into real-time WebSocket pool"
+                )
+            except Exception as e_fno_ws:
+                logger.debug(f"[AutoAlertEngine] F&O WebSocket seeding notice: {e_fno_ws}")
 
         with self._lock:
             for a in self._alerts:

@@ -244,6 +244,7 @@ class FlattradeAPI(BrokerAPI):
         self._ws = None
         self._ws_thread: Optional[threading.Thread] = None
         self._ws_stop = threading.Event()
+        self._ws_wake = threading.Event()
         self._subscriptions: set[str] = set()
         self._sub_lock = threading.Lock()
         self._ws_lock = threading.RLock()
@@ -922,29 +923,56 @@ class FlattradeAPI(BrokerAPI):
                 _put_resolved_cache_locked(key, (time.time(), None))
             raise RuntimeError(f"Flattrade could not resolve instrument {instrument}")
 
-        exact = next(
-            (
-                v
-                for v in values
-                if str(v.get("tsym", "")).upper()
-                in {
-                    symbol.upper(),
-                    f"{symbol.upper()}-EQ",
-                    canonical.upper(),
-                    f"{canonical.upper()}-EQ",
-                }
-            ),
-            None,
-        )
+        def _find_exact_match(rows: list[dict[str, Any]], *names: str) -> Optional[dict[str, Any]]:
+            valid_targets: set[str] = set()
+            valid_base: set[str] = set()
+            for nm in names:
+                u = str(nm or "").upper().strip()
+                if not u:
+                    continue
+                b = u[:-3] if u.endswith("-EQ") else u
+                valid_base.add(b)
+                valid_targets.update({u, b, f"{b}-EQ"})
+            for v in rows:
+                tsym_u = str(v.get("tsym", "")).upper().strip()
+                sym_u = str(v.get("symname", "")).upper().strip()
+                cname_u = str(v.get("cname", "")).upper().strip()
+                if tsym_u in valid_targets or sym_u in valid_base or cname_u in valid_base:
+                    return v
+            return None
+
+        exact = _find_exact_match(values, symbol, canonical)
         if exact is None:
-            exact = next(
-                (
-                    v
-                    for v in values
-                    if str(v.get("cname", "")).upper() == canonical.upper()
-                    or str(v.get("symname", "")).upper() == canonical.upper()
-                ),
-                values[0],
+            _ft_aliases = {
+                "LTIM": "LTM",
+                "LTI": "LTM",
+                "MINDTREE": "LTM",
+                "CADILAHC": "ZYDUSLIFE",
+                "MOTHERSUMI": "MOTHERSON",
+                "SRTRANSFIN": "SHRIRAMFIN",
+                "ADANITRANS": "ADANIENSOL",
+                "IDFC": "IDFCFIRSTB",
+                "MCDOWELL-N": "UNITDSPR",
+            }
+            sym_base = symbol.upper().removesuffix("-EQ").strip()
+            alias_sym = _ft_aliases.get(sym_base) or (canonical if canonical != sym_base else None)
+            if alias_sym and alias_sym != sym_base:
+                try:
+                    alias_res = self._post(
+                        "SearchScrip",
+                        {"exch": req_exch, "stext": alias_sym.upper()},
+                    )
+                    exact = _find_exact_match(
+                        alias_res.get("values") or [], alias_sym, symbol, canonical
+                    )
+                except Exception as exc_al:
+                    log.debug(f"[Flattrade] Alias SearchScrip failed for {alias_sym}: {exc_al}")
+        if exact is None:
+            with _CACHE_LOCK:
+                _put_resolved_cache_locked(key, (time.time(), None))
+            raise RuntimeError(
+                f"Flattrade could not resolve exact instrument {instrument} "
+                f"(rejected ambiguous candidates: {[str(v.get('tsym', '')) for v in values[:3]]})"
             )
         resolved = {
             "exch": str(exact.get("exch") or exchange.upper()),
@@ -1692,7 +1720,24 @@ class FlattradeAPI(BrokerAPI):
 
         def _run():
             backoff = 3.0
+            wake_evt = getattr(self, "_ws_wake", None)
             while not self._ws_stop.is_set():
+                # Avoid opening/closing idle PiConnect WS sessions every 3s (code=1000 churn)
+                # when no tick subscriptions are registered and no order stream handler is active.
+                sub_lock = getattr(self, "_sub_lock", None)
+                if sub_lock is not None:
+                    with sub_lock:
+                        has_subs = bool(self._subscriptions)
+                else:
+                    has_subs = bool(self._subscriptions)
+                if not has_subs and on_order is None and os.environ.get("CHANAKYA_TESTING") != "1":
+                    if wake_evt is not None:
+                        wake_evt.clear()
+                        wake_evt.wait(timeout=30.0)
+                    elif self._ws_stop.wait(timeout=15.0):
+                        break
+                    continue
+
                 if not self.is_authenticated():
                     self._ensure_credentials()
                     has_headless = bool(
@@ -1785,6 +1830,10 @@ class FlattradeAPI(BrokerAPI):
         ws_obj = self._ws
         if ws_obj and tokens:
             self._send_subscription_batches(ws_obj, tokens, task="t")
+        if tokens:
+            wake_evt = getattr(self, "_ws_wake", None)
+            if wake_evt is not None:
+                wake_evt.set()
 
     def unsubscribe(self, instruments: list[str]) -> None:
         """Unsubscribe from real-time market data ticks over WebSocket."""
@@ -1825,6 +1874,9 @@ class FlattradeAPI(BrokerAPI):
 
     def stop_websocket(self) -> None:
         self._ws_stop.set()
+        wake_evt = getattr(self, "_ws_wake", None)
+        if wake_evt is not None:
+            wake_evt.set()
         ws_lock = getattr(self, "_ws_lock", None)
         if ws_lock is not None:
             with ws_lock:

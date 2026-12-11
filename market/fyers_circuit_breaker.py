@@ -378,6 +378,7 @@ class FyersCircuitBreaker:
         retry_after_sec: Optional[float] = None,
         plane: Optional[CircuitPlane | str] = None,
         micro_burst: bool = False,
+        count_rate_gate_strike: bool = True,
     ) -> None:
         """
         Record failed Fyers call.
@@ -412,7 +413,7 @@ class FyersCircuitBreaker:
 
             # Shared rate/cooldown computation
             bounded_retry = (
-                max(1.0, min(float(retry_after_sec), 300.0))
+                max(1.0, min(float(retry_after_sec), 1200.0))
                 if retry_after_sec is not None and float(retry_after_sec) > 0
                 else 0.0
             )
@@ -511,6 +512,7 @@ class FyersCircuitBreaker:
                             "rate_limited",
                             {
                                 "cooldown_sec": gate_cooldown,
+                                "count_strike": bool(count_rate_gate_strike),
                                 "bucket": "TX" if target == CircuitPlane.EXECUTION else "DATA",
                             },
                         )

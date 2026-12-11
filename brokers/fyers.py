@@ -2024,8 +2024,11 @@ class FyersAPI(BrokerAPI):
                     _GLOBAL_AUTH_LAST_ERROR = str(e)
                     is_429 = _is_fyers_rate_limit_error(None, str(e))
                     if is_429:
-                        backoff_duration = max(
-                            60.0, 30.0 * (2 ** min(_GLOBAL_AUTH_FAILURE_COUNT, 3))
+                        # Headless auth (send_login_otp) uses a strict OTP cooldown; back off
+                        # 5m -> 10m -> 20m and never burn REST DATA 429 daily quota strikes.
+                        backoff_duration = min(
+                            300.0 * (2 ** min(max(0, _GLOBAL_AUTH_FAILURE_COUNT - 1), 2)),
+                            1200.0,
                         )
                         _GLOBAL_AUTH_BACKOFF_UNTIL = time.time() + backoff_duration
                         try:
@@ -2033,6 +2036,8 @@ class FyersAPI(BrokerAPI):
                                 status_code=429 if "429" in str(e) else -360,
                                 error_message=f"Fyers Headless Auth Throttled: {e}",
                                 is_429=True,
+                                retry_after_sec=backoff_duration,
+                                count_rate_gate_strike=False,
                             )
                         except Exception as e_cb:
                             logger.debug(f"[brokers.fyers] Error tripping circuit breaker: {e_cb}")
