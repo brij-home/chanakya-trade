@@ -821,6 +821,30 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
         )
 
 
+def _should_defer_bg_swr_refresh(clean_sym: str) -> bool:
+    """
+    Skip redundant _bg_refresh_chain submissions when Fyers data bucket is RED
+    or OptionsChainManager already owns periodic refresh for clean_sym.
+    """
+    try:
+        from market.fyers_rate_gate import get_fyers_rate_gate
+
+        rg_status = get_fyers_rate_gate().get_status()
+        if str(rg_status.get("congestion_tier", "")).upper() == "RED":
+            return True
+    except Exception as e_rg:
+        logger.debug(f"[Options] Rate-gate probe for SWR skipped: {e_rg}")
+    try:
+        from market.oc_manager import get_oc_manager
+
+        ocm = get_oc_manager()
+        if bool(getattr(ocm, "_running", False)) and clean_sym in ocm.subscribed_symbols:
+            return True
+    except Exception as e_ocm:
+        logger.debug(f"[Options] OCM ownership probe for SWR skipped: {e_ocm}")
+    return False
+
+
 def get_options_chain(
     underlying: str,
     expiry: Optional[str] = None,
@@ -893,35 +917,36 @@ def get_options_chain(
         if hit_chain is not None:
             if hit_swr:
                 _overlay_live_quotes_on_chain(hit_chain, refresh_greeks=True)
-                with _IN_FLIGHT_CHAIN_LOCK:
-                    spawn_bg = cache_key not in _BG_CHAIN_REFRESH_KEYS
+                if not _should_defer_bg_swr_refresh(clean_sym):
+                    with _IN_FLIGHT_CHAIN_LOCK:
+                        spawn_bg = cache_key not in _BG_CHAIN_REFRESH_KEYS
+                        if spawn_bg:
+                            _BG_CHAIN_REFRESH_KEYS.add(cache_key)
                     if spawn_bg:
-                        _BG_CHAIN_REFRESH_KEYS.add(cache_key)
-                if spawn_bg:
 
-                    def _bg_refresh_chain() -> None:
-                        try:
-                            get_options_chain(
-                                underlying,
-                                expiry,
-                                bypass_cache=True,
-                                strikecount=strikecount,
-                            )
-                        except Exception as exc_bg:
-                            logger.debug(
-                                f"[Options] Background SWR chain refresh failed for {clean_sym}: {exc_bg}"
-                            )
-                        finally:
-                            with _IN_FLIGHT_CHAIN_LOCK:
-                                _BG_CHAIN_REFRESH_KEYS.discard(cache_key)
+                        def _bg_refresh_chain() -> None:
+                            try:
+                                get_options_chain(
+                                    underlying,
+                                    expiry,
+                                    bypass_cache=True,
+                                    strikecount=strikecount,
+                                )
+                            except Exception as exc_bg:
+                                logger.debug(
+                                    f"[Options] Background SWR chain refresh failed for {clean_sym}: {exc_bg}"
+                                )
+                            finally:
+                                with _IN_FLIGHT_CHAIN_LOCK:
+                                    _BG_CHAIN_REFRESH_KEYS.discard(cache_key)
 
-                    pool = globals().get("_SWR_OC_POOL")
-                    if pool is None:
-                        from concurrent.futures import ThreadPoolExecutor as _TPE
+                        pool = globals().get("_SWR_OC_POOL")
+                        if pool is None:
+                            from concurrent.futures import ThreadPoolExecutor as _TPE
 
-                        pool = _TPE(max_workers=2, thread_name_prefix="SWR-OC")
-                        globals()["_SWR_OC_POOL"] = pool
-                    pool.submit(_bg_refresh_chain)
+                            pool = _TPE(max_workers=2, thread_name_prefix="SWR-OC")
+                            globals()["_SWR_OC_POOL"] = pool
+                        pool.submit(_bg_refresh_chain)
                 return hit_chain
             _overlay_live_quotes_on_chain(hit_chain)
             return hit_chain

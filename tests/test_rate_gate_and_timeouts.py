@@ -292,7 +292,7 @@ def test_websocket_keepalive_tolerates_burst_pong_latency() -> None:
     flat_txt = (root / "brokers" / "flattrade.py").read_text(encoding="utf-8")
     assert 'kwargs["ping_interval"] = 45' in patch_txt
     assert 'kwargs["ping_timeout"] = 20' in patch_txt
-    assert "ping_interval=30, ping_timeout=25" in flat_txt
+    assert "ping_interval=60, ping_timeout=45" in flat_txt
     assert isinstance(Future(), Future)
 
 

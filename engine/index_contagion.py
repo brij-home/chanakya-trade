@@ -133,7 +133,31 @@ class IndexContagionEngine:
             ]
             if missing:
                 try:
-                    fetched = get_quote(missing)
+                    use_ws_only = False
+                    try:
+                        from market.websocket import ws_manager as _ws_mgr
+
+                        use_ws_only = bool(getattr(_ws_mgr, "connected", False))
+                    except Exception as e_ws:
+                        logger.debug(
+                            f"[IndexContagion] WS status probe skipped for missing quotes: {e_ws}"
+                        )
+                        use_ws_only = False
+                    if not use_ws_only:
+                        try:
+                            from market.fyers_rate_gate import get_fyers_rate_gate
+
+                            rg_stat = get_fyers_rate_gate().get_status()
+                            use_ws_only = str(rg_stat.get("congestion_tier", "")).upper() == "RED"
+                        except Exception as e_rg:
+                            logger.debug(f"[IndexContagion] Rate-gate status probe skipped: {e_rg}")
+                    try:
+                        fetched = (
+                            get_quote(missing, ws_only=True) if use_ws_only else get_quote(missing)
+                        )
+                    except TypeError:
+                        # Support test stubs monkeypatching get_quote(syms) without ws_only kwarg.
+                        fetched = get_quote(missing)
                     if fetched:
                         quotes_map = {**quotes_map, **fetched}
                 except Exception as e:

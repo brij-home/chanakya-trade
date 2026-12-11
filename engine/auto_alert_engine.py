@@ -14790,7 +14790,7 @@ class AutoAlertEngine:
             with cache_lock:
                 entry = cache_map.get(cache_key)
                 if entry is not None and (now_m - entry[0]) < ttl:
-                    return entry[1]
+                    return entry[1] if entry[1] is not None else df_intraday
 
         # Per-(symbol, interval) single-flight lock prevents N detectors slamming REST in parallel
         inflight_map = getattr(self, "_shared_intraday_inflight", None)
@@ -14812,13 +14812,20 @@ class AutoAlertEngine:
                 from market.history import get_ohlcv
 
                 fetched = get_ohlcv(clean_sym, exchange=exchange, interval=interval, days=days)
-                if cache_map is not None and cache_lock is not None and fetched is not None:
+                is_empty_miss = fetched is None or (
+                    hasattr(fetched, "empty") and bool(fetched.empty)
+                )
+                if cache_map is not None and cache_lock is not None:
+                    now_store = time.monotonic()
+                    # Short 15s negative miss memo prevents Fyers->Flattrade->yfinance retry storms under congestion.
+                    store_ts = now_store - max(0.0, ttl - 15.0) if is_empty_miss else now_store
+                    store_val = None if is_empty_miss else fetched
                     with cache_lock:
                         if len(cache_map) >= 256:
                             oldest = min(cache_map.items(), key=lambda kv: kv[1][0])[0]
                             cache_map.pop(oldest, None)
-                        cache_map[cache_key] = (time.monotonic(), fetched)
-                return fetched
+                        cache_map[cache_key] = (store_ts, store_val)
+                return fetched if not is_empty_miss else df_intraday
             except Exception:
                 return df_intraday
 
@@ -14839,7 +14846,7 @@ class AutoAlertEngine:
                 with cache_lock:
                     entry = cache_map.get(cache_key)
                     if entry is not None and (time.monotonic() - entry[0]) < ttl:
-                        return entry[1]
+                        return entry[1] if entry[1] is not None else df_intraday
             return _fetch()
         finally:
             sym_lock.release()
@@ -15094,29 +15101,16 @@ class AutoAlertEngine:
             if not is_persistent:
                 _shutdown_executor_nonblocking(executor)
 
-        found: list[AutoAlert] = []
-        if candidates:
-            # Record highest-conviction setups first within a strict post-pool budget
-            # so downstream F&O/regime/scrutiny checks cannot breach the outer scan SLA.
-            candidates.sort(key=lambda a: float(getattr(a, "confidence", 0) or 0), reverse=True)
-            record_deadline = time.monotonic() + max(4.0, min(10.0, effective_timeout * 0.75))
-            if outer_deadline is not None:
-                record_deadline = min(record_deadline, outer_deadline - 10.0)
-            for idx_cand, alert in enumerate(candidates):
-                if outer_deadline is not None and time.monotonic() >= (outer_deadline - 10.0):
-                    logger.debug(
-                        f"[AutoAlertEngine] {label} outer scan budget guard reached before {idx_cand}/{len(candidates)} candidates"
-                    )
-                    break
-                if idx_cand > 0 and time.monotonic() >= record_deadline:
-                    logger.debug(
-                        f"[AutoAlertEngine] {label} recording budget reached after {idx_cand}/{len(candidates)} candidates"
-                    )
-                    break
-                if self.record_alert(alert):
-                    found.append(alert)
+        if not candidates:
+            return []
+        from engine.pipeline.record_stages import record_candidates_with_budget
 
-        return found
+        return record_candidates_with_budget(
+            self,
+            candidates,
+            effective_timeout=effective_timeout,
+            label=label,
+        )
 
     def _map_nonblocking(
         self,
@@ -16710,15 +16704,14 @@ class AutoAlertEngine:
                 if res:
                     found.extend(res)
 
-        # Ingest alerts
+        from engine.pipeline.record_stages import record_candidates_with_budget
 
-        ingested = []
-
-        for a in found:
-            if a and self.record_alert(a):
-                ingested.append(a)
-
-        return ingested
+        return record_candidates_with_budget(
+            self,
+            [a for a in found if a],
+            effective_timeout=10.0,
+            label="Initial balance",
+        )
 
     def scan_turtle_soup_sweeps(
         self,
@@ -20917,6 +20910,7 @@ class AutoAlertEngine:
                     return []
 
             if top_catalysts:
+                fno_candidates: list[AutoAlert] = []
                 for fno_alerts in self._map_nonblocking(
                     top_catalysts,
                     _eval_fno_micro,
@@ -20924,13 +20918,23 @@ class AutoAlertEngine:
                     timeout_sec=8.0,
                     label="F&O Micro Scalp",
                 ):
-                    for a in fno_alerts or []:
-                        if self.record_alert(a):
-                            found.append(a)
-                            logger.info(
+                    if fno_alerts:
+                        fno_candidates.extend(fno_alerts)
+                if fno_candidates:
+                    from engine.pipeline.record_stages import record_candidates_with_budget
+
+                    found.extend(
+                        record_candidates_with_budget(
+                            self,
+                            fno_candidates,
+                            effective_timeout=8.0,
+                            label="F&O Micro Scalp",
+                            on_recorded=lambda a: logger.info(
                                 f"[AutoAlertEngine] ⚡ F&O Catalyst Micro Scalp fired: {a.headline} "
                                 f"LTP={a.ltp} SL={a.stop_loss} T1={a.target_level}"
-                            )
+                            ),
+                        )
+                    )
 
         return found
 
@@ -21067,6 +21071,7 @@ class AutoAlertEngine:
             return local_alerts
 
         if index_syms:
+            smt_candidates: list[AutoAlert] = []
             for alerts_sub in self._map_nonblocking(
                 index_syms,
                 _eval_index_smt,
@@ -21074,14 +21079,23 @@ class AutoAlertEngine:
                 timeout_sec=10.0,
                 label="SMT Sweep",
             ):
-                for a in alerts_sub or []:
-                    if self.record_alert(a):
-                        found.append(a)
+                if alerts_sub:
+                    smt_candidates.extend(alerts_sub)
+            if smt_candidates:
+                from engine.pipeline.record_stages import record_candidates_with_budget
 
-                        logger.info(
+                found.extend(
+                    record_candidates_with_budget(
+                        self,
+                        smt_candidates,
+                        effective_timeout=10.0,
+                        label="SMT Sweep",
+                        on_recorded=lambda a: logger.info(
                             f"[AutoAlertEngine] 🎯 SMT Liquidity Sweep fired: {a.headline} "
                             f"LTP={a.ltp} SL={a.stop_loss} T1={a.target_level}"
-                        )
+                        ),
+                    )
+                )
 
         return found
 

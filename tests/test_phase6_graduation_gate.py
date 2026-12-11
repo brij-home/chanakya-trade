@@ -20,12 +20,14 @@ from web.mcp import MCPServer
 
 
 def test_graduation_scorecard_fails_closed_without_evidence(tmp_path, monkeypatch):
+    from engine.observability import ObservabilityRegistry
+
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_empty"))
     monkeypatch.delenv("LIVE_EXECUTION_QUALIFIED", raising=False)
     monkeypatch.delenv("ALLOW_LIVE_TRADING", raising=False)
     ol.close_orders_db()
-    obs = get_registry()
-    obs.clear_metrics()
+    clean_obs = ObservabilityRegistry()
+    monkeypatch.setattr("engine.observability.get_registry", lambda: clean_obs)
     try:
         card = evaluate_live_graduation_scorecard(
             account_id="ACC-EMPTY",
@@ -45,7 +47,6 @@ def test_graduation_scorecard_fails_closed_without_evidence(tmp_path, monkeypatc
         assert os.environ.get("LIVE_EXECUTION_QUALIFIED") is None
     finally:
         ol.close_orders_db()
-        obs.clear_metrics()
 
 
 def test_graduation_scorecard_passes_options_and_futures_with_verified_evidence(

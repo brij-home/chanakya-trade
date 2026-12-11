@@ -1713,6 +1713,7 @@ async def get_slo_report(journey_id: str = None):
 _DIAG_CACHE_LOCK = threading.Lock()
 _TELEMETRY_RED_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
 _GRADUATION_CACHE: dict[tuple[Optional[str], int], tuple[float, dict[str, Any]]] = {}
+_HEALTH_HUB_CACHE: dict[tuple[bool, int, str, str], tuple[float, bytes]] = {}
 
 
 @app.get("/api/diagnostics", tags=["Observability"])
@@ -1848,8 +1849,7 @@ async def get_system_health_hub(
     from market.fyers_circuit_breaker import get_fyers_circuit_breaker
     from market.ws_subscription_manager import get_ws_subscription_manager
     from engine.telemetry import (
-        get_incident_counts,
-        get_prioritized_incidents,
+        get_health_incidents_snapshot,
         get_telemetry_summary,
     )
     from engine.observability import get_registry
@@ -1859,9 +1859,30 @@ async def get_system_health_hub(
     from market.fyers_rate_gate import get_fyers_rate_gate
     from market.fyers_tbt_manager import fyers_tbt_manager
     from engine.code_provenance import get_code_provenance
+    from starlette.responses import Response
 
     import functools
     import time
+
+    is_test = "PYTEST_CURRENT_TEST" in os.environ
+    hh_cache_key = (
+        bool(since_boot),
+        int(limit),
+        (priority or "").strip().upper(),
+        (component or "").strip().lower(),
+    )
+    if not is_test:
+        now_m = time.monotonic()
+        with _DIAG_CACHE_LOCK:
+            hit = _HEALTH_HUB_CACHE.get(hh_cache_key)
+            if hit is not None and (now_m - hit[0]) < 2.0:
+                cached_bytes = hit[1]
+                return Response(
+                    content=cached_bytes,
+                    media_type="application/json",
+                    status_code=200,
+                    headers={"content-length": str(len(cached_bytes))},
+                )
 
     _t_hh = time.time()
     logger.info("[HealthHub] Starting health-hub data aggregation")
@@ -1940,30 +1961,17 @@ async def get_system_health_hub(
     code_prov_dict = code_prov.to_dict()
     since_ts = code_prov.boot_timestamp if since_boot else None
 
-    incident_counts, active_counts, incidents = await asyncio.gather(
-        loop.run_in_executor(
-            _HEALTH_HUB_EXECUTOR,
-            _timed_run,
-            "incident_counts",
-            functools.partial(get_incident_counts, since_timestamp=since_ts),
-        ),
-        loop.run_in_executor(
-            _HEALTH_HUB_EXECUTOR,
-            _timed_run,
-            "active_counts",
-            functools.partial(get_incident_counts, window_minutes=15, since_timestamp=since_ts),
-        ),
-        loop.run_in_executor(
-            _HEALTH_HUB_EXECUTOR,
-            _timed_run,
-            "incidents",
-            functools.partial(
-                get_prioritized_incidents,
-                limit=limit,
-                priority=priority,
-                component=component,
-                since_timestamp=since_ts,
-            ),
+    incident_counts, active_counts, incidents = await loop.run_in_executor(
+        _HEALTH_HUB_EXECUTOR,
+        _timed_run,
+        "incidents_snapshot",
+        functools.partial(
+            get_health_incidents_snapshot,
+            limit=limit,
+            priority=priority,
+            component=component,
+            since_timestamp=since_ts,
+            active_window_minutes=15,
         ),
     )
     _hh_elapsed = time.time() - _t_hh
@@ -2208,8 +2216,6 @@ async def get_system_health_hub(
     else:
         overall_status = "HEALTHY"
 
-    from starlette.responses import Response
-
     _primary_data_key = get_data_broker_key()
     _exec_brk_key = get_execution_broker_key()
     _fyers_cb_state = cb_diag.get("state", "CLOSED")
@@ -2267,9 +2273,15 @@ async def get_system_health_hub(
         "code_provenance": code_prov_dict,
         "as_of": datetime.now(timezone.utc).isoformat(),
     }
+    _hh_elapsed = time.time() - _t_hh
     body_bytes = json.dumps(payload, default=str).encode("utf-8")
+    if not is_test:
+        with _DIAG_CACHE_LOCK:
+            _HEALTH_HUB_CACHE[hh_cache_key] = (time.monotonic(), body_bytes)
+            if len(_HEALTH_HUB_CACHE) > 24:
+                _HEALTH_HUB_CACHE.clear()
     logger.info(
-        f"[HealthHub] Completed and serialized {len(body_bytes)} bytes in {time.time() - _t_hh:.3f}s"
+        f"[HealthHub] Completed and serialized {len(body_bytes)} bytes in {_hh_elapsed:.3f}s"
     )
     return Response(
         content=body_bytes,

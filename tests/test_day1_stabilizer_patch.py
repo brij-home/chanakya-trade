@@ -422,3 +422,173 @@ def test_armed_radar_respects_exhausted_deadline(monkeypatch):
     )
     assert res2 == []
     assert eval_called == []
+
+
+def test_index_contagion_uses_ws_only_when_connected_and_quotes_map_partial(monkeypatch):
+    from engine.index_contagion import index_contagion_engine
+    from market.quotes import Quote
+    from market.websocket import ws_manager
+
+    monkeypatch.setattr(type(ws_manager), "connected", property(lambda _self: True))
+    calls: list[tuple[list[str], bool]] = []
+
+    def _fake_get_quote(syms, **kwargs):
+        calls.append((list(syms), bool(kwargs.get("ws_only", False))))
+        return {}
+
+    monkeypatch.setattr("market.quotes.get_quote", _fake_get_quote)
+    res = index_contagion_engine.evaluate_index(
+        "NIFTY",
+        quotes_map={"NSE:NIFTY": Quote(symbol="NIFTY", last_price=24500.0, change_pct=0.2)},
+    )
+    assert res is not None and res.alert is None
+    assert calls, "expected get_quote probe for missing constituents"
+    assert calls[0][1] is True
+
+
+def test_record_candidates_with_budget_prioritizes_confidence_and_caps_deadline(monkeypatch):
+    import engine.pipeline.record_stages as rs
+
+    recorded: list[str] = []
+    t_vals = iter([100.0, 111.0])
+    monkeypatch.setattr("time.monotonic", lambda: next(t_vals, 111.0))
+
+    class _FakeOwner:
+        _pool_tls = SimpleNamespace(deadline=None)
+
+        def record_alert(self, alert):
+            recorded.append(alert.id)
+            return True
+
+    cands = [
+        SimpleNamespace(id="low", confidence=65),
+        SimpleNamespace(id="high", confidence=92),
+        SimpleNamespace(id="mid", confidence=78),
+    ]
+    out = rs.record_candidates_with_budget(_FakeOwner(), cands, effective_timeout=8.0, label="IB")
+    assert [a.id for a in out] == ["high"]
+    assert recorded == ["high"]
+
+
+def test_resolve_cycle_scrutiny_timeout_skips_slots_during_llm_cooldown(monkeypatch):
+    import threading
+    import time as _t
+    from engine.pipeline.record_stages import resolve_cycle_scrutiny_timeout
+
+    monkeypatch.setattr(
+        "engine.llm_deadline.is_label_in_cooldown", lambda lbl: lbl == "alert-scrutiny"
+    )
+    owner = SimpleNamespace(
+        _pool_tls=SimpleNamespace(deadline=_t.monotonic() + 25.0),
+        _cycle_llm_scrutiny_budget=[2],
+        _cycle_llm_scrutiny_lock=threading.Lock(),
+    )
+    setup = SimpleNamespace(alert_type="INDEX_CALL_SETUP", confidence=88)
+    assert resolve_cycle_scrutiny_timeout(owner, setup) == (0.0, False)
+    assert owner._cycle_llm_scrutiny_budget == [2]
+
+
+def test_shared_intraday_df_memos_empty_misses_briefly(monkeypatch):
+    import threading
+    from engine.auto_alert_engine import AutoAlertEngine
+
+    eng = AutoAlertEngine.__new__(AutoAlertEngine)
+    eng._shared_intraday_cache = {}
+    eng._shared_intraday_cache_lock = threading.Lock()
+    eng._shared_intraday_inflight = {}
+    eng._shared_intraday_inflight_lock = threading.Lock()
+    eng._pool_tls = SimpleNamespace(deadline=None)
+    eng._pool_has_budget = lambda *_a, **_kw: True
+
+    monkeypatch.setattr("market.ohlcv_utils.get_fresh_ram_candles", lambda *a, **kw: None)
+    fetch_calls = []
+
+    def _fake_get_ohlcv(*args, **kwargs):
+        fetch_calls.append(args)
+        return None
+
+    monkeypatch.setattr("market.history.get_ohlcv", _fake_get_ohlcv)
+    r1 = eng._get_shared_intraday_df("NIFTY", "NSE", "5m", days=5, is_test_env=False)
+    r2 = eng._get_shared_intraday_df("NIFTY", "NSE", "5m", days=5, is_test_env=False)
+    assert r1 is None and r2 is None
+    assert len(fetch_calls) == 1
+
+
+def test_options_defer_bg_swr_refresh_on_red_or_ocm_ownership(monkeypatch):
+    from market.options import _should_defer_bg_swr_refresh
+
+    class _FakeRG:
+        def __init__(self, tier: str):
+            self._tier = tier
+
+        def get_status(self):
+            return {"congestion_tier": self._tier}
+
+    class _FakeOCM:
+        def __init__(self, running: bool, subs: set[str]):
+            self._running = running
+            self.subscribed_symbols = subs
+
+    monkeypatch.setattr("market.fyers_rate_gate.get_fyers_rate_gate", lambda: _FakeRG("RED"))
+    monkeypatch.setattr("market.oc_manager.get_oc_manager", lambda: _FakeOCM(False, set()))
+    assert _should_defer_bg_swr_refresh("NIFTY") is True
+
+    monkeypatch.setattr("market.fyers_rate_gate.get_fyers_rate_gate", lambda: _FakeRG("GREEN"))
+    monkeypatch.setattr("market.oc_manager.get_oc_manager", lambda: _FakeOCM(True, {"NIFTY"}))
+    assert _should_defer_bg_swr_refresh("NIFTY") is True
+    assert _should_defer_bg_swr_refresh("MIDCPNIFTY") is False
+
+
+def test_get_health_incidents_snapshot_matches_counts_and_prioritized_incidents():
+    from datetime import datetime, timedelta, timezone
+    from engine import telemetry
+
+    with telemetry._lock:
+        saved = list(telemetry._events_buffer)
+        telemetry._events_buffer.clear()
+        now = datetime.now(timezone.utc)
+        old_ts = (now - timedelta(minutes=30)).isoformat()
+        recent_ts = now.isoformat()
+        telemetry._events_buffer.extend(
+            [
+                telemetry.TelemetryEvent(
+                    timestamp=old_ts,
+                    event_type="INCIDENT",
+                    component="FyersDataSocket",
+                    action_taken="LOGGED",
+                    severity="WARNING",
+                    reason="Old timeout",
+                ),
+                telemetry.TelemetryEvent(
+                    timestamp=recent_ts,
+                    event_type="INCIDENT",
+                    component="AutoAlertEngine",
+                    action_taken="LOGGED",
+                    severity="ERROR",
+                    reason="Recent stall",
+                ),
+                telemetry.TelemetryEvent(
+                    timestamp=recent_ts,
+                    event_type="INCIDENT",
+                    component="FyersDataSocket",
+                    action_taken="LOGGED",
+                    severity="INFO",
+                    reason="Info ping",
+                ),
+            ]
+        )
+    try:
+        total, active, incidents = telemetry.get_health_incidents_snapshot(
+            limit=10, component="FyersDataSocket", active_window_minutes=15
+        )
+        assert total == telemetry.get_incident_counts()
+        assert active == telemetry.get_incident_counts(window_minutes=15)
+        assert incidents == telemetry.get_prioritized_incidents(
+            limit=10, component="FyersDataSocket"
+        )
+        assert len(incidents) == 2
+        assert incidents[0]["reason"] == "Info ping"
+    finally:
+        with telemetry._lock:
+            telemetry._events_buffer.clear()
+            telemetry._events_buffer.extend(saved)
