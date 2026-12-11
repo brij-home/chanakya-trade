@@ -521,3 +521,130 @@ def test_flattrade_ws_stays_idle_without_subscriptions(monkeypatch):
     time.sleep(0.15)
     broker.stop_websocket()
     assert created_urls == []
+
+
+def test_flattrade_post_escapes_ampersand_for_m_and_m(monkeypatch):
+    """_post must JSON-escape '&' in jData (e.g. M&M) so form encoding does not split parameters."""
+    import json
+
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok123"
+    broker._token_date = flattrade._today_ist()
+    monkeypatch.setattr(broker, "is_authenticated", lambda: True)
+
+    captured: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"stat": "Ok", "values": [{"exch": "NSE", "token": "2031", "tsym": "M&M-EQ"}]}
+
+    def _mock_client_post(url, content="", headers=None):
+        captured.append(content)
+        return _FakeResp()
+
+    monkeypatch.setattr(broker._client, "post", _mock_client_post)
+    res = broker._post("SearchScrip", {"exch": "NSE", "stext": "M&M"})
+    assert res["stat"] == "Ok"
+    assert len(captured) == 1
+    body = captured[0]
+    assert body.count("&") == 1
+    jdata_part, jkey_part = body.split("&", 1)
+    assert jkey_part == "jKey=tok123"
+    assert jdata_part.startswith("jData=")
+    assert "\\u0026" in jdata_part
+    assert json.loads(jdata_part[len("jData=") :])["stext"] == "M&M"
+
+
+def test_flattrade_resolve_fyers_futures_and_options(monkeypatch):
+    """Fyers futures (YYMONFUT) and weekly options (YYMDD) must resolve exact NFO/BFO Flattrade tokens."""
+    broker = FlattradeAPI(user_id="FT100", api_key="AK", api_secret="AS")
+    broker._token = "tok"
+    broker._token_date = flattrade._today_ist()
+    with flattrade._CACHE_LOCK:
+        flattrade._FLATTRADE_RESOLVED_CACHE.clear()
+
+    def _mock_post_deriv(endpoint, payload=None):
+        exch = str((payload or {}).get("exch") or "")
+        stext = str((payload or {}).get("stext") or "").upper()
+        if exch == "NFO" and stext == "NIFTY DEC FUT":
+            return {
+                "stat": "Ok",
+                "values": [
+                    {
+                        "exch": "NFO",
+                        "token": "58877",
+                        "tsym": "NIFTYNXT5029DEC26F",
+                        "optt": "XX",
+                        "instname": "FUTIDX",
+                        "symname": "NIFTYNXT50",
+                        "exd": "29-DEC-2026",
+                    },
+                    {
+                        "exch": "NFO",
+                        "token": "58875",
+                        "tsym": "NIFTY29DEC26F",
+                        "optt": "XX",
+                        "instname": "FUTIDX",
+                        "symname": "NIFTY",
+                        "exd": "29-DEC-2026",
+                    },
+                ],
+            }
+        if exch == "NFO" and stext == "NIFTY 25600 CE":
+            return {
+                "stat": "Ok",
+                "values": [
+                    {
+                        "exch": "NFO",
+                        "token": "52788",
+                        "tsym": "NIFTY15DEC26C25600",
+                        "dname": "NIFTY 15DEC26 25600 CE ",
+                        "optt": "CE",
+                        "instname": "OPTIDX",
+                        "symname": "NIFTY",
+                        "exd": "15-DEC-2026",
+                    },
+                    {
+                        "exch": "NFO",
+                        "token": "58620",
+                        "tsym": "NIFTY22DEC26C25600",
+                        "dname": "NIFTY 22DEC26 25600 CE ",
+                        "optt": "CE",
+                        "instname": "OPTIDX",
+                        "symname": "NIFTY",
+                        "exd": "22-DEC-2026",
+                    },
+                ],
+            }
+        if exch == "BFO" and stext == "SENSEX 85000 PE":
+            return {
+                "stat": "Ok",
+                "values": [
+                    {
+                        "exch": "BFO",
+                        "token": "825214",
+                        "tsym": "SENSEX26D1785000PE",
+                        "dname": "SENSEX 17 DEC 85000 PE",
+                        "optt": "PE",
+                        "instname": "OPTIDX",
+                        "symname": "BSXOPT",
+                        "exd": "17-DEC-2026",
+                    }
+                ],
+            }
+        return {"stat": "Ok", "values": []}
+
+    monkeypatch.setattr(broker, "_post", _mock_post_deriv)
+    fut = broker._resolve_instrument("NSE:NIFTY26DECFUT")
+    assert fut == {"exch": "NFO", "token": "58875", "tsym": "NIFTY29DEC26F"}
+
+    opt_nfo = broker._resolve_instrument("NSE:NIFTY26D1525600CE")
+    assert opt_nfo == {"exch": "NFO", "token": "52788", "tsym": "NIFTY15DEC26C25600"}
+
+    opt_bfo = broker._resolve_instrument("BSE:SENSEX26D1785000PE")
+    assert opt_bfo == {"exch": "BFO", "token": "825214", "tsym": "SENSEX26D1785000PE"}

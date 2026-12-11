@@ -549,6 +549,10 @@ def get_universe_depth_radar(
 
     norm_seg = (segment or "ALL").upper().strip()
 
+    from config.discovery_policy import allows_context_symbol, get_discovery_policy
+
+    policy = get_discovery_policy()
+
     try:
         from market.calendar import is_market_open
 
@@ -595,7 +599,7 @@ def get_universe_depth_radar(
 
     else:
         # ── Daytime Session (09:15 - 15:30 IST): Full Indian Market Universe ───────────────
-        if norm_seg in ("ALL", "INDICES"):
+        if norm_seg in ("ALL", "FNO", "INDICES"):
             from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
             from engine.index_flow_proxy import resolve_front_month_index_future
 
@@ -605,7 +609,9 @@ def get_universe_depth_radar(
                 )
                 candidates.append((fut_sym, "INDEX_FUT"))
 
-        if norm_seg in ("ALL", "STOCK_FNO", "STOCKS"):
+        if norm_seg in ("STOCK_FNO", "STOCKS") or (
+            norm_seg == "ALL" and (not policy.index_gg4_desk or bool(query))
+        ):
             for sym in _get_active_fno_stock_symbols():
                 candidates.append((sym, "STOCK_FNO"))
 
@@ -696,6 +702,7 @@ def get_universe_depth_radar(
                         and is_tbt_eligible_symbol(c[0])
                         and not c[0].startswith(("MCX:", "CDS:", "BSE:", "BFO:"))
                         and c[1] != "CURRENCY_CDS"
+                        and (not policy.index_gg4_desk or allows_context_symbol(c[0]))
                     ]
                     if tbt_cand:
                         _last_radar_tbt_warm_ts = now_tbt_w

@@ -588,3 +588,36 @@ def test_tbt_sample_and_jit_scout_reject_closed_commodity_session(monkeypatch):
     assert mgr.sample_symbol("BANKNIFTY") is False
     assert mgr.promote_jit_scout("BANKNIFTY", reason="PRE_INFLECTION") is False
     assert mgr._scout == {}
+
+
+def test_tbt_index_gg4_desk_blocks_equity_scouts_but_preserves_in_flight(monkeypatch):
+    """Under INDEX_GG4_DESK, equities must never occupy TBT scout slots while IN_FLIGHT exposure stays covered."""
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_GG4_DESK")
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    mgr._current_session = "EQUITY_NFO"
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol",
+        lambda s: f"NSE:{s}-EQ" if ":" not in s and not s.endswith(("CE", "PE", "FUT")) else s,
+    )
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.is_tbt_eligible_symbol", lambda s: s.startswith("NSE:")
+    )
+    monkeypatch.setattr("market.fyers_tbt_manager.resolve_stock_future", lambda s: "")
+
+    mgr.subscribe(["NSE:GRASIM-EQ", "NSE:NIFTY26D1525600CE"])
+    assert "NSE:GRASIM-EQ" not in mgr._scout
+    assert "NSE:NIFTY26D1525600CE" in mgr._scout
+
+    assert mgr.sample_symbol("NSE:SBIN-EQ") is False
+    assert mgr.promote_jit_scout("NSE:ADANIENT-EQ", reason="TOP_FNO_MOVER") is False
+    assert mgr.sample_symbol("NSE:NIFTY26D1525600CE") is True
+
+    # Existing live exposure registered in _in_flight must still remain covered
+    mgr._in_flight.append("NSE:GRASIM-EQ")
+    desired = mgr.compute_desired_subscriptions()
+    assert "NSE:GRASIM-EQ" in desired
+    assert "NSE:NIFTY26D1525600CE" in desired
+    assert "NSE:SBIN-EQ" not in desired

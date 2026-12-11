@@ -503,6 +503,15 @@ def resolve_tradable_tbt_symbol(symbol: str) -> str:
     return fyers_sym
 
 
+def _is_allowed_tbt_scout_by_policy(symbol: str) -> bool:
+    """Under INDEX_GG4_DESK, admit only index benchmarks/derivatives into discovery TBT slots."""
+    from config.discovery_policy import allows_context_symbol, get_discovery_policy
+
+    if not get_discovery_policy().index_gg4_desk:
+        return True
+    return allows_context_symbol(symbol)
+
+
 def is_tbt_eligible_symbol(symbol: str) -> bool:
     """
     Strict whitelist/blacklist gate for Fyers Versova 50-Depth TBT streaming.
@@ -3204,6 +3213,7 @@ class FyersTbtManager:
                     and s not in desired
                     and s not in self._evicted_cooldowns
                     and is_tbt_eligible_symbol(s)
+                    and (s in self._in_flight or _is_allowed_tbt_scout_by_policy(s))
                 ]
                 chosen_scouts = _select_multi_index_balanced_scouts(
                     eligible_scout,
@@ -3217,12 +3227,14 @@ class FyersTbtManager:
             # These are 100% PREEMPTIBLE: any in-flight order, core grid update, or JIT alert scout
             # will immediately claim slots ahead of these background sector scouts.
             remaining_for_sector = MAX_TBT_SYMBOLS - len(desired)
+            from config.discovery_policy import get_discovery_policy as _get_tbt_policy
+
             fill_sector = (
                 getattr(self, "_opportunistic_sector_leaders_enabled", True)
                 if fill_sector_leaders is None
                 else fill_sector_leaders
             )
-            if remaining_for_sector > 0 and fill_sector:
+            if remaining_for_sector > 0 and fill_sector and not _get_tbt_policy().index_gg4_desk:
                 sector_candidates = self._get_cached_sector_scouts()
                 for s in sector_candidates:
                     if len(desired) >= MAX_TBT_SYMBOLS:
@@ -3395,6 +3407,14 @@ class FyersTbtManager:
                     if stock_fut and is_tbt_eligible_symbol(stock_fut):
                         tradable = stock_fut
 
+                if tradable not in self._in_flight and not _is_allowed_tbt_scout_by_policy(
+                    tradable
+                ):
+                    logger.debug(
+                        f"[TbtManager] Focus policy INDEX_GG4_DESK blocked non-index discovery subscription for {tradable}."
+                    )
+                    continue
+
                 # Intent-driven subscription clears eviction cooldown
                 self._evicted_cooldowns.pop(tradable, None)
                 self._evicted_cooldowns.pop(s, None)
@@ -3485,6 +3505,11 @@ class FyersTbtManager:
                 f"[TbtManager] NSE closed in session {self._current_session}. Skipping scout sample for {tradable}."
             )
             return False
+        if tradable not in self._in_flight and not _is_allowed_tbt_scout_by_policy(tradable):
+            logger.debug(
+                f"[TbtManager] Focus policy INDEX_GG4_DESK blocked scout sample for {tradable}."
+            )
+            return False
         with self._slots_lock:
             self._evicted_cooldowns.pop(tradable, None)
             self._evicted_cooldowns.pop(symbol, None)
@@ -3512,6 +3537,10 @@ class FyersTbtManager:
         """
         movers = list(top_fno_movers or [])
         if not movers:
+            from config.discovery_policy import get_discovery_policy
+
+            if get_discovery_policy().index_gg4_desk:
+                return list(self._subscribed)
             try:
                 from market.fyers_screener_funnel import (
                     get_fyers_focus_targets,
@@ -3584,6 +3613,16 @@ class FyersTbtManager:
                     f"[TbtManager] Upgraded cash equity {tradable} to active Stock Future {stock_fut} for JIT TBT"
                 )
                 tradable = stock_fut
+
+        if (
+            str(reason or "").upper() != "IN_FLIGHT"
+            and tradable not in self._in_flight
+            and not _is_allowed_tbt_scout_by_policy(tradable)
+        ):
+            logger.debug(
+                f"[TbtManager] Focus policy INDEX_GG4_DESK rejected JIT scout promotion for {tradable} (Reason: {reason})."
+            )
+            return False
 
         need_async_sync = False
         with self._slots_lock:
