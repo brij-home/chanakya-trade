@@ -1053,3 +1053,44 @@ def evaluate_post_stop_and_quarantine_gates(
                     return False, is_idx_target
 
     return True, is_idx_target
+
+
+_FAST_SCALP_ALERT_TYPES: tuple[str, ...] = (
+    "INDEX_MICRO_SCALP",
+    "MTF_OTE_STOCH_SCALP",
+    "PREDATOR_SWEEP",
+    "LIQUIDITY_INVERSION",
+    "OPENING_DRIVE_IGNITION",
+)
+
+
+def resolve_cycle_scrutiny_timeout(engine_owner: Any, alert: Any) -> tuple[float, bool]:
+    """
+    Bound synchronous Tier-2 Fast-LLM scrutiny strictly to cycle finalists.
+    Fast scalps, low-budget tails, and post-budget candidates evaluate Tier-1 deterministic
+    vetoes synchronously (timeout=0.0) and enrich AI commentary asynchronously.
+    """
+    import time as _t_mod
+
+    atype = str(getattr(alert, "alert_type", "") or "")
+    is_fast_scalp = atype in _FAST_SCALP_ALERT_TYPES
+    base_timeout = 2.5 if is_fast_scalp else 7.5
+    outer_dl = getattr(getattr(engine_owner, "_pool_tls", None), "deadline", None)
+    if outer_dl is None:
+        return base_timeout, False
+
+    rem_outer = float(outer_dl) - _t_mod.monotonic()
+    if is_fast_scalp:
+        return 0.0, True
+    if rem_outer < 4.5 or float(getattr(alert, "confidence", 0) or 0) < 70.0:
+        return 0.0, True
+
+    cycle_budget = getattr(engine_owner, "_cycle_llm_scrutiny_budget", None)
+    cycle_lock = getattr(engine_owner, "_cycle_llm_scrutiny_lock", None)
+    if isinstance(cycle_budget, list) and cycle_lock is not None:
+        with cycle_lock:
+            if cycle_budget[0] > 0:
+                cycle_budget[0] -= 1
+                return min(base_timeout, max(1.5, rem_outer - 2.0)), False
+        return 0.0, True
+    return min(base_timeout, max(1.5, rem_outer - 1.5)), False

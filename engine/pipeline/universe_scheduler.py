@@ -1192,6 +1192,9 @@ def run_armed_radar_pretrigger_pass(
         except Exception as exc_mi:
             logger.debug("[UniverseScheduler] Armed market internals skipped: %s", exc_mi)
 
+        if (armed_deadline - time.monotonic()) <= 0.5:
+            return []
+
         armed_states = armed_radar.evaluate_universe(
             shadow_syms,
             ohlcv_5m_map=shadow_ohlcv,
@@ -1203,7 +1206,9 @@ def run_armed_radar_pretrigger_pass(
             features_map=features_map,
             promote_tbt=True,
         )
-        rem_arm_budget = max(2.0, min(6.0, armed_deadline - time.monotonic()))
+        rem_arm_budget = armed_deadline - time.monotonic()
+        if rem_arm_budget <= 0.5:
+            return []
         return record_armed_radar_alerts(
             armed_states,
             shadow_ohlcv=shadow_ohlcv,
@@ -1213,7 +1218,7 @@ def run_armed_radar_pretrigger_pass(
             enrich_fno_fn=enrich_fno_fn,
             record_alert_fn=record_alert_fn,
             pool_tls=pool_tls,
-            budget_sec=rem_arm_budget,
+            budget_sec=min(6.0, rem_arm_budget),
         )
     finally:
         if pool_tls is not None:

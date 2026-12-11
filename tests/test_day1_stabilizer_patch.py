@@ -330,3 +330,95 @@ def test_auto_alert_engine_logs_stage_breakdown_over_25s(caplog):
                 eng.scan_equity_nfo_now()
 
     assert any("Slow scan cycle" in r.message and "stages=" in r.message for r in caplog.records)
+
+
+def test_cycle_scrutiny_timeout_routes_fast_scalps_and_finalists():
+    import threading
+    import time as _t
+    from engine.pipeline.record_stages import resolve_cycle_scrutiny_timeout
+
+    owner = SimpleNamespace(
+        _pool_tls=SimpleNamespace(deadline=None),
+        _cycle_llm_scrutiny_budget=[2],
+        _cycle_llm_scrutiny_lock=threading.Lock(),
+    )
+    scalp = SimpleNamespace(alert_type="INDEX_MICRO_SCALP", confidence=85)
+    setup = SimpleNamespace(alert_type="INDEX_CALL_SETUP", confidence=82)
+    low_conf = SimpleNamespace(alert_type="INDEX_CALL_SETUP", confidence=62)
+
+    # Outside scan cycle: preserves default synchronous scrutiny budget
+    assert resolve_cycle_scrutiny_timeout(owner, scalp) == (2.5, False)
+    assert resolve_cycle_scrutiny_timeout(owner, setup) == (7.5, False)
+
+    # Inside scan cycle: fast scalps and low-confidence candidates stay non-blocking (0.0 + async)
+    owner._pool_tls.deadline = _t.monotonic() + 25.0
+    assert resolve_cycle_scrutiny_timeout(owner, scalp) == (0.0, True)
+    assert resolve_cycle_scrutiny_timeout(owner, low_conf) == (0.0, True)
+
+    # First two qualified finalists consume the 2-slot cycle sync LLM budget; 3rd routes async
+    t1, async1 = resolve_cycle_scrutiny_timeout(owner, setup)
+    t2, async2 = resolve_cycle_scrutiny_timeout(owner, setup)
+    t3, async3 = resolve_cycle_scrutiny_timeout(owner, setup)
+    assert t1 > 0.0 and async1 is False
+    assert t2 > 0.0 and async2 is False
+    assert (t3, async3) == (0.0, True)
+
+
+def test_armed_radar_respects_exhausted_deadline(monkeypatch):
+    import pandas as pd
+    from engine.level_state_machine import armed_radar
+    from engine.pipeline.universe_scheduler import run_armed_radar_pretrigger_pass
+
+    df = pd.DataFrame(
+        {
+            "open": [100.0] * 20,
+            "high": [101.0] * 20,
+            "low": [99.0] * 20,
+            "close": [100.5] * 20,
+            "volume": [1000] * 20,
+        }
+    )
+    monkeypatch.setattr(
+        "engine.pipeline.universe_scheduler.warm_armed_radar_daily_levels",
+        lambda *a, **kw: {},
+    )
+    eval_called = []
+    monkeypatch.setattr(
+        armed_radar,
+        "evaluate_universe",
+        lambda *a, **kw: eval_called.append(1) or [],
+    )
+    res = run_armed_radar_pretrigger_pass(
+        shadow_syms=["NIFTY"],
+        ohlcv_map={"NIFTY:5m": df},
+        features_map={"NIFTY": {"status": "AVAILABLE"}},
+        quotes_map={},
+        get_shared_intraday_df_fn=lambda *a, **kw: df,
+        generate_alert_id_fn=lambda *a, **kw: "aa-1",
+        alert_cls=object,
+        enrich_fno_fn=lambda a: a,
+        record_alert_fn=lambda a: True,
+        budget_sec=0.1,  # clamped to min 2.0 -> make monotonic fast-forward expire it
+    )
+    assert res == [] or eval_called == [1]
+
+    # Force exhausted deadline right before evaluate_universe
+    t_vals = iter([100.0, 100.0, 111.8])
+    monkeypatch.setattr(
+        "engine.pipeline.universe_scheduler.time.monotonic", lambda: next(t_vals, 112.0)
+    )
+    eval_called.clear()
+    res2 = run_armed_radar_pretrigger_pass(
+        shadow_syms=["NIFTY"],
+        ohlcv_map={"NIFTY:5m": df},
+        features_map={"NIFTY": {"status": "AVAILABLE"}},
+        quotes_map={},
+        get_shared_intraday_df_fn=lambda *a, **kw: df,
+        generate_alert_id_fn=lambda *a, **kw: "aa-2",
+        alert_cls=object,
+        enrich_fno_fn=lambda a: a,
+        record_alert_fn=lambda a: True,
+        budget_sec=12.0,
+    )
+    assert res2 == []
+    assert eval_called == []

@@ -6425,40 +6425,22 @@ class AutoAlertEngine:
 
                 if is_gated:
                     from engine.alert_scrutiny import alert_scrutiny_auditor
+                    from engine.pipeline.record_stages import resolve_cycle_scrutiny_timeout
 
-                    _fast_scalp_types = (
-                        "INDEX_MICRO_SCALP",
-                        "MTF_OTE_STOCH_SCALP",
-                        "PREDATOR_SWEEP",
-                        "LIQUIDITY_INVERSION",
-                        "OPENING_DRIVE_IGNITION",
-                    )
-                    _scrutiny_timeout = 2.5 if alert.alert_type in _fast_scalp_types else 7.5
-                    _outer_dl = getattr(getattr(self, "_pool_tls", None), "deadline", None)
-                    if _outer_dl is not None:
-                        _rem_outer = _outer_dl - time.monotonic()
-                        if _rem_outer < 2.5:
-                            logger.debug(
-                                f"[AutoAlertEngine] Bounding scrutiny to quantitative Tier-1+fallback for {alert.symbol}: outer scan budget low ({_rem_outer:.1f}s)"
-                            )
-                            _scrutiny_timeout = 0.0
-                        else:
-                            _scrutiny_timeout = min(_scrutiny_timeout, max(1.5, _rem_outer - 1.5))
+                    _scrutiny_timeout, _needs_async_ai = resolve_cycle_scrutiny_timeout(self, alert)
                     scrutiny = alert_scrutiny_auditor.scrutinize_alert(
                         alert, timeout=_scrutiny_timeout
                     )
-
                     if scrutiny.status == "REJECTED" or scrutiny.score < 70:
                         logger.info(
                             f"[AutoAlertEngine] Tier-2 AI Scrutiny Rejection for {alert.symbol}: {scrutiny.trap_risk_warning or scrutiny.rejection_reason}"
                         )
-
                         return False
-
                     if not isinstance(alert.metrics, dict):
                         alert.metrics = {}
-
                     alert.metrics["scrutiny"] = scrutiny.to_dict()
+                    if _needs_async_ai and getattr(scrutiny, "auditor_model", "") != "FAST_LLM":
+                        self._async_enrich_scrutiny(alert)
 
                     try:
                         from engine.detector_circuit_breaker import detector_circuit_breaker
@@ -22072,6 +22054,9 @@ class AutoAlertEngine:
         # Allow all ~26 active detectors to launch concurrently at t=0s using a persistent pool
         # so timed-out cycles never leak 28 new threads per cycle.
         pool_workers = min(28, max(16, len(tasks)))
+        if getattr(self, "_cycle_llm_scrutiny_lock", None) is None:
+            self._cycle_llm_scrutiny_lock = threading.Lock()
+        self._cycle_llm_scrutiny_budget = [2]
         executor, is_persistent = _get_persistent_engine_pool(
             self,
             "equity_nfo_main_pool",
@@ -22101,6 +22086,7 @@ class AutoAlertEngine:
                     f"Proceeding safely with {len(results)} alerts from completed detectors."
                 )
         finally:
+            self._cycle_llm_scrutiny_budget = None
             if not is_persistent:
                 # NON-BLOCKING SHUTDOWN: cancels queued tasks and never freezes the main thread on exit
                 _shutdown_executor_nonblocking(executor)
