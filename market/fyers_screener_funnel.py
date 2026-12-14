@@ -209,6 +209,11 @@ def clear_screener_funnel_cache() -> None:
         _CONFIG_CATALOG_CACHE = ("", {})
 
 
+def reset_all() -> None:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    clear_screener_funnel_cache()
+
+
 def _safe_float(val: Any, default: float = 0.0) -> float:
     if val is None or val == "":
         return default

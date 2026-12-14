@@ -264,14 +264,13 @@ class PaperShadowExecutor:
     def _persist(self) -> None:
         path = self._resolve_state_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from engine.storage.atomic_json import atomic_write_json
+
             payload = {
                 "open_positions": {k: asdict(v) for k, v in self._open_positions.items()},
                 "processed_alert_ids": sorted(self._processed_alert_ids)[-1000:],
             }
-            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-            os.replace(tmp, path)
+            atomic_write_json(path, payload, compact=True, sort_keys=True, default=None)
         except Exception as exc:
             logger.debug("[PaperShadowExecutor] State persist skipped: %s", exc)
 

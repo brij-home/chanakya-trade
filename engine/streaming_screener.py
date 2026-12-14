@@ -997,7 +997,9 @@ def archive_screener_snapshot(
         table = pa.Table.from_pylist(rows)
         tmp_path = out_path.with_suffix(".tmp")
         pq.write_table(table, tmp_path, compression="snappy")
-        os.replace(tmp_path, out_path)
+        from engine.storage.atomic_json import _replace_with_windows_retry
+
+        _replace_with_windows_retry(tmp_path, out_path)
         if retain_days > 0:
             cutoff_tag = (now_d - timedelta(days=int(retain_days))).strftime("%Y%m%d")
             for p_dir in root_dir.glob("date=*"):

@@ -23,6 +23,19 @@ import threading
 from collections import defaultdict, deque
 from typing import Any, AsyncGenerator, Optional
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _dumps_compact(data: dict) -> str:
+    """Serialize SSE payload once using orjson when available, else compact stdlib JSON."""
+    if _orjson is not None:
+        return _orjson.dumps(data, default=str).decode("utf-8")
+    return json.dumps(data, default=str, separators=(",", ":"))
+
+
 logger = logging.getLogger("web.sse")
 
 
@@ -69,10 +82,12 @@ class SSEEventBus:
     def _record_and_snapshot(
         self, channel: str, data: dict
     ) -> tuple[int, dict[str, Any], list[asyncio.Queue]]:
+        frame = f"data: {_dumps_compact(data)}\n\n"
         with self._lock:
             self._seq += 1
             seq = self._seq
-            envelope = {"_sse_seq": seq, "payload": data}
+            wire_frame = f"id: {seq}\n{frame}"
+            envelope = {"_sse_seq": seq, "payload": data, "_sse_frame": wire_frame}
             self._replay[channel].append((seq, data))
             queues = list(self._channels.get(channel, []))
         return seq, envelope, queues
@@ -140,7 +155,9 @@ class SSEEventBus:
             while True:
                 try:
                     item = await asyncio.wait_for(q.get(), timeout=self.HEARTBEAT_INTERVAL)
-                    if isinstance(item, dict) and "_sse_seq" in item and "payload" in item:
+                    if isinstance(item, dict) and "_sse_frame" in item:
+                        yield item["_sse_frame"]
+                    elif isinstance(item, dict) and "_sse_seq" in item and "payload" in item:
                         yield f"id: {item['_sse_seq']}\ndata: {json.dumps(item['payload'], default=str)}\n\n"
                     else:
                         yield f"data: {json.dumps(item, default=str)}\n\n"

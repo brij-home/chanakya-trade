@@ -36,11 +36,9 @@ def _db_path() -> Path:
 
 def init_db() -> None:
     """Create the users table if it doesn't exist."""
-    from engine.db_pool import open_sqlite_connection
+    from engine.db_pool import get_sqlite_pool
 
-    db_path = _db_path()
-    conn = open_sqlite_connection(db_path, timeout_sec=30.0, check_same_thread=False)
-    try:
+    with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).transaction() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -65,9 +63,6 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -80,12 +75,11 @@ def user_count() -> int:
     """Return the total number of registered users."""
     if not _db_path().exists():
         return 0
-    conn = _get_conn()
-    try:
+    from engine.db_pool import get_sqlite_pool
+
+    with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).acquire() as conn:
         row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
         return row[0] if row else 0
-    finally:
-        conn.close()
 
 
 # ── User CRUD & Password Security ───────────────────────────────
@@ -156,18 +150,17 @@ def create_user(email: str, password: str) -> dict:
     password_hash = _hash_password(password)
     now = datetime.now(timezone.utc).isoformat()
 
-    conn = _get_conn()
+    from engine.db_pool import get_sqlite_pool
+
     try:
-        cursor = conn.execute(
-            "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
-            (email, password_hash, now),
-        )
-        conn.commit()
-        return {"id": cursor.lastrowid, "email": email, "created_at": now}
+        with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).transaction() as conn:
+            cursor = conn.execute(
+                "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+                (email, password_hash, now),
+            )
+            return {"id": cursor.lastrowid, "email": email, "created_at": now}
     except sqlite3.IntegrityError:
         raise ValueError("An account with this email already exists")
-    finally:
-        conn.close()
 
 
 def create_initial_user(email: str, password: str) -> dict:
@@ -179,9 +172,9 @@ def create_initial_user(email: str, password: str) -> dict:
         raise ValueError("Password must be at least 8 characters")
 
     now = datetime.now(timezone.utc).isoformat()
-    conn = _get_conn()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    from engine.db_pool import get_sqlite_pool
+
+    with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).transaction() as conn:
         if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0:
             raise PermissionError(
                 "Initial setup is already complete. Sign in with an existing account."
@@ -190,13 +183,7 @@ def create_initial_user(email: str, password: str) -> dict:
             "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
             (email, _hash_password(password), now),
         )
-        conn.commit()
         return {"id": cursor.lastrowid, "email": email, "created_at": now}
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def verify_user(email: str, password: str) -> dict | None:
@@ -205,35 +192,35 @@ def verify_user(email: str, password: str) -> dict | None:
     Returns user dict {id, email, created_at} or None.
     """
     email = email.strip().lower()
-    conn = _get_conn()
-    try:
+    from engine.db_pool import get_sqlite_pool
+
+    pool = get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0)
+    with pool.acquire() as conn:
         row = conn.execute(
             "SELECT id, email, password_hash, created_at FROM users WHERE email = ?",
             (email,),
         ).fetchone()
-        if not row:
-            return None
+    if not row:
+        return None
 
-        stored_hash = row["password_hash"]
-        is_valid, needs_upgrade = _verify_password(stored_hash, password)
-        if not is_valid:
-            return None
+    stored_hash = row["password_hash"]
+    is_valid, needs_upgrade = _verify_password(stored_hash, password)
+    if not is_valid:
+        return None
 
-        # Transparent lazy upgrade from legacy SHA-256 to PBKDF2
-        if needs_upgrade:
-            try:
-                new_hash = _hash_password(password)
+    # Transparent lazy upgrade from legacy SHA-256 to PBKDF2
+    if needs_upgrade:
+        try:
+            new_hash = _hash_password(password)
+            with pool.transaction() as conn:
                 conn.execute(
                     "UPDATE users SET password_hash = ? WHERE id = ?",
                     (new_hash, row["id"]),
                 )
-                conn.commit()
-            except Exception as e_suppressed:
-                logger.debug(f"[web.auth] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_suppressed:
+            logger.debug(f"[web.auth] Non-fatal exception suppressed: {e_suppressed}")
 
-        return {"id": row["id"], "email": row["email"], "created_at": row["created_at"]}
-    finally:
-        conn.close()
+    return {"id": row["id"], "email": row["email"], "created_at": row["created_at"]}
 
 
 # ── Login Rate Limiting (Throttling) ────────────────────────────
@@ -330,9 +317,10 @@ def create_session(user_id: int, email: str, ttl_seconds: int = SESSION_TTL_SECO
     }
 
     # Persist to SQLite with per-user session cap (prevents cross-user eviction)
+    from engine.db_pool import get_sqlite_pool
+
     try:
-        conn = _get_conn()
-        try:
+        with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).transaction() as conn:
             # Enforce max 5 sessions per user: delete excess oldest sessions for this user
             conn.execute(
                 """
@@ -352,9 +340,6 @@ def create_session(user_id: int, email: str, ttl_seconds: int = SESSION_TTL_SECO
                     session_data["expires_at"],
                 ),
             )
-            conn.commit()
-        finally:
-            conn.close()
     except Exception as e_sql:
         logger.debug(f"[web.auth] SQLite session persistence non-fatal: {e_sql}")
 
@@ -364,12 +349,13 @@ def create_session(user_id: int, email: str, ttl_seconds: int = SESSION_TTL_SECO
 
 def get_session(session_id: str) -> dict | None:
     """Return active session dict or None if expired/not found."""
+    from engine.db_pool import get_sqlite_pool
+
     session = _sessions.get(session_id)
     if not session:
         # Check SQLite persistent store
         try:
-            conn = _get_conn()
-            try:
+            with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).acquire() as conn:
                 row = conn.execute(
                     "SELECT user_id, email, created_at, expires_at FROM sessions WHERE session_id = ?",
                     (session_id,),
@@ -381,8 +367,6 @@ def get_session(session_id: str) -> dict | None:
                         "created_at": row["created_at"],
                         "expires_at": row["expires_at"],
                     }
-            finally:
-                conn.close()
         except Exception as e_sql:
             logger.debug(f"[web.auth] SQLite session lookup non-fatal: {e_sql}")
 
@@ -406,14 +390,12 @@ def get_session(session_id: str) -> dict | None:
 
 def delete_session(session_id: str) -> None:
     """Remove a session from cache and SQLite."""
+    from engine.db_pool import get_sqlite_pool
+
     _sessions.pop(session_id, None)
     try:
-        conn = _get_conn()
-        try:
+        with get_sqlite_pool(_db_path(), max_conns=4, timeout=30.0).transaction() as conn:
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            conn.commit()
-        finally:
-            conn.close()
     except Exception as e_del:
         logger.debug(f"[web.auth] SQLite session delete non-fatal: {e_del}")
 

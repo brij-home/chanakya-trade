@@ -92,6 +92,7 @@ def retire_executor_if_stalled(
 def cancel_and_retire_pending_futures(
     futures: Sequence[Any] | Any,
     *,
+    owner: Any = None,
     shutdown_fn: Any = None,
     retire_if_running: int = 2,
 ) -> int:
@@ -107,8 +108,16 @@ def cancel_and_retire_pending_futures(
         except Exception as exc:
             logger.debug("[scan_scheduler] Failed cancelling future: %s", exc)
     if still_running >= retire_if_running:
-        pools = getattr(_cf, "_persistent_scan_pools", None)
-        p_lock = getattr(_cf, "_persistent_scan_pools_lock", None)
+        pools = None
+        p_lock = None
+        for target_obj in (owner, _cf):
+            if target_obj is None:
+                continue
+            cand = getattr(target_obj, "_persistent_scan_pools", None)
+            if isinstance(cand, dict):
+                pools = cand
+                p_lock = getattr(target_obj, "_persistent_scan_pools_lock", None)
+                break
         if isinstance(pools, dict):
             detached: list[Any] = []
             if p_lock is not None:
@@ -119,6 +128,13 @@ def cancel_and_retire_pending_futures(
                         if (wq is not None and wq.qsize() > 0) or (th is not None and len(th) >= 2):
                             pools.pop(pk, None)
                             detached.append(ex_obj)
+            else:
+                for pk, (ex_obj, _) in list(pools.items()):
+                    wq = getattr(ex_obj, "_work_queue", None)
+                    th = getattr(ex_obj, "_threads", None)
+                    if (wq is not None and wq.qsize() > 0) or (th is not None and len(th) >= 2):
+                        pools.pop(pk, None)
+                        detached.append(ex_obj)
             for ex_obj in detached:
                 try:
                     if callable(shutdown_fn):

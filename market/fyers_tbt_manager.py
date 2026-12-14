@@ -453,6 +453,17 @@ def _is_whitelisted_tbt_master_segment(symbol: str) -> bool:
     return res
 
 
+from market.single_flight_cache import BoundedTTLCache
+
+_tbt_resolve_ttl_cache: BoundedTTLCache[str, str] = BoundedTTLCache(
+    ttl_seconds=60.0,
+    max_size=1024,
+    name="fyers_tbt_resolve",
+)
+_TBT_RESOLVE_LOCK = _tbt_resolve_ttl_cache.lock
+_TBT_RESOLVE_CACHE = _tbt_resolve_ttl_cache._store
+
+
 def resolve_tradable_tbt_symbol(symbol: str) -> str:
     """
     Ensure symbol has an order book before sending to Fyers TBT WebSocket.
@@ -480,6 +491,17 @@ def resolve_tradable_tbt_symbol(symbol: str) -> str:
     ):
         return ""
 
+    _use_res_cache = not (
+        os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("CHANAKYA_TESTING") == "1"
+    )
+    if _use_res_cache:
+        _hit_sym = _tbt_resolve_ttl_cache.get(clean_up)
+        if _hit_sym is not None:
+            if _hit_sym and is_tbt_blacklisted(_hit_sym):
+                _tbt_resolve_ttl_cache.invalidate(clean_up)
+            else:
+                return _hit_sym
+
     from brokers.fyers import _to_fyers_symbol
     from market.ws_subscription_manager import is_valid_ws_symbol
 
@@ -500,6 +522,8 @@ def resolve_tradable_tbt_symbol(symbol: str) -> str:
     if not is_valid_ws_symbol(fyers_sym):
         return ""
 
+    if _use_res_cache:
+        _tbt_resolve_ttl_cache.set(clean_up, fyers_sym)
     return fyers_sym
 
 
@@ -2223,8 +2247,7 @@ class FyersTbtManager:
                 b_list = parsed.get("bids", [])
                 a_list = parsed.get("asks", [])
                 if b_list or a_list:
-                    get_depth_book(symbol, max_depth=50).batch_update(b_list, a_list)
-                    get_depth_book(clean_sym, max_depth=50).batch_update(b_list, a_list)
+                    get_depth_book(clean_sym or symbol, max_depth=50).batch_update(b_list, a_list)
                     # Throttled archival of live 50-depth top-of-book & microstate to TickWarehouse
                     if (
                         os.environ.get("CHANAKYA_TESTING") != "1"
@@ -4903,3 +4926,13 @@ def get_exchange_depth_capability(symbol: str) -> dict[str, Any]:
         "feed_mode": "TBT_50_LEVEL",
         "reason": "Supported NSE/NFO 50-level TBT order book.",
     }
+
+
+def reset_all() -> None:
+    """Uniform SSOT reset hook clearing TBT manager singleton slots & resolve caches."""
+    inst = getattr(FyersTbtManager, "_instance", None)
+    if inst is not None and hasattr(inst, "reset_for_testing"):
+        inst.reset_for_testing()
+    _tbt_resolve_ttl_cache.clear()
+    with _TBT_SEG_WHITELIST_LOCK:
+        _TBT_SEG_WHITELIST_CACHE.clear()

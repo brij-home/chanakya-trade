@@ -25,12 +25,11 @@ Safety invariants:
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -648,64 +647,19 @@ class CusumWatchdog:
         target = self._persist_path
         if target is None:
             return
-        try:
-            from engine.storage.atomic_json import atomic_write_json
+        from engine.cusum_store import persist_cusum_snapshot
 
-            payload = {
-                "configs": {
-                    f"{det}::{st}": asdict(cfg) for (det, st), cfg in self._configs.items()
-                },
-                "states": {
-                    f"{det}::{st}": {
-                        "detector": st_obj.detector,
-                        "stream": st_obj.stream,
-                        "mu_0": st_obj.mu_0,
-                        "sigma_0": st_obj.sigma_0,
-                        "k": st_obj.k,
-                        "h": st_obj.h,
-                        "warn_ratio": st_obj.warn_ratio,
-                        "min_warmup": st_obj.min_warmup,
-                        "tail": st_obj.tail,
-                        "cooldown_ticks": st_obj.cooldown_ticks,
-                        "s_pos": st_obj.s_pos,
-                        "s_neg": st_obj.s_neg,
-                        "sample_count": st_obj.sample_count,
-                        "last_z": st_obj.last_z,
-                        "last_value": st_obj.last_value,
-                        "state": st_obj.state,
-                        "cooldown_remaining": st_obj.cooldown_remaining,
-                        "alarm_count": st_obj.alarm_count,
-                        "last_alarm_at": st_obj.last_alarm_at,
-                        "updated_at": st_obj.updated_at,
-                        "seen_record_ids": st_obj.seen_record_ids[-100:],
-                    }
-                    for (det, st), st_obj in self._states.items()
-                },
-            }
-            atomic_write_json(target, payload, indent=2)
-        except Exception as exc_save:
-            logger.debug("[CusumWatchdog] Persist skipped: %s", exc_save)
+        persist_cusum_snapshot(target, self._configs, self._states)
 
     def _load(self) -> None:
         target = self._persist_path
-        if target is None or not target.exists():
+        if target is None:
             return
-        try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return
-            for key_str, cfg_raw in (raw.get("configs") or {}).items():
-                if "::" not in key_str or not isinstance(cfg_raw, dict):
-                    continue
-                det_u, st_l = key_str.split("::", 1)
-                self._configs[(det_u, st_l)] = CusumStreamConfig(**cfg_raw)
-            for key_str, st_raw in (raw.get("states") or {}).items():
-                if "::" not in key_str or not isinstance(st_raw, dict):
-                    continue
-                det_u, st_l = key_str.split("::", 1)
-                self._states[(det_u, st_l)] = CusumStreamState(**st_raw)
-        except Exception as exc_load:
-            logger.debug("[CusumWatchdog] Load skipped (%s): %s", target, exc_load)
+        from engine.cusum_store import load_cusum_snapshot
+
+        self._configs, self._states = load_cusum_snapshot(
+            target, CusumStreamConfig, CusumStreamState
+        )
 
 
 _DEFAULT_WATCHDOG_LOCK = threading.Lock()
@@ -713,11 +667,13 @@ _DEFAULT_WATCHDOG: Optional[CusumWatchdog] = None
 
 
 def get_cusum_watchdog() -> CusumWatchdog:
-    """Return process singleton CUSUM watchdog."""
+    """Return process singleton CUSUM watchdog (backed by SQLite WAL + JSON persistence)."""
     global _DEFAULT_WATCHDOG
     with _DEFAULT_WATCHDOG_LOCK:
         if _DEFAULT_WATCHDOG is None:
-            _DEFAULT_WATCHDOG = CusumWatchdog(persist_path=None, auto_persist=False)
+            _DEFAULT_WATCHDOG = CusumWatchdog(
+                persist_path=_default_watchdog_path(), auto_persist=True
+            )
         return _DEFAULT_WATCHDOG
 
 

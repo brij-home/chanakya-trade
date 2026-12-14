@@ -282,11 +282,19 @@ def _reset_auth_backoff() -> None:
     _GLOBAL_FT_AUTH_LAST_WARN_TS = 0.0
 
 
+def _get_ft_auth_backoff_remaining() -> float:
+    return max(0.0, _GLOBAL_FT_AUTH_BACKOFF_UNTIL - time.time())
+
+
 def _record_ft_auth_failure(err_str: str) -> None:
     global _GLOBAL_FT_AUTH_BACKOFF_UNTIL, _GLOBAL_FT_AUTH_LAST_ERROR
     _GLOBAL_FT_AUTH_LAST_ERROR = err_str
     upper = err_str.upper()
-    cooldown = 300.0 if ("INVALID_IP" in upper or "INVALID_SESSION" in upper) else 60.0
+    is_slow_or_block = any(
+        tok in upper
+        for tok in ("INVALID_IP", "INVALID_SESSION", "TIMED OUT", "TIMEOUT", "CONNECTION")
+    )
+    cooldown = 300.0 if is_slow_or_block else 60.0
     _GLOBAL_FT_AUTH_BACKOFF_UNTIL = time.time() + cooldown
 
 
@@ -423,8 +431,23 @@ class FlattradeAPI(BrokerAPI):
         self._subscriptions: set[str] = set()
         self._sub_lock = threading.Lock()
         self._ws_lock = threading.RLock()
+        self._rest_executor = None
+        self._ocq_sem = threading.Semaphore(2)
 
         self._load_token()
+
+    def _get_rest_executor(self):
+        """Return shared bounded I/O executor (SSOT)."""
+        from engine.shared_executors import get_io_executor
+
+        return get_io_executor()
+
+    def _get_ocq_sem(self):
+        sem = getattr(self, "_ocq_sem", None)
+        if sem is None:
+            sem = threading.Semaphore(2)
+            self._ocq_sem = sem
+        return sem
 
     @property
     def account_id(self) -> str:
@@ -650,9 +673,16 @@ class FlattradeAPI(BrokerAPI):
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         }
 
+        _orig_httpx_post = getattr(httpx.post, "__qualname__", "") == "post"
+        _auth_post = (
+            self._client.post
+            if (_orig_httpx_post and type(httpx.post).__name__ == "function")
+            else httpx.post
+        )
+
         # Step 1: Request Session ID (SID)
         try:
-            r_sid = httpx.post(f"{AUTH_API_BASE}/auth/session", headers=auth_headers, timeout=10.0)
+            r_sid = _auth_post(f"{AUTH_API_BASE}/auth/session", headers=auth_headers, timeout=15.0)
             r_sid.raise_for_status()
             sid = r_sid.text.strip()
         except Exception as e:
@@ -675,8 +705,8 @@ class FlattradeAPI(BrokerAPI):
         }
 
         try:
-            r_auth = httpx.post(
-                f"{AUTH_API_BASE}/ftauth", json=auth_payload, headers=auth_headers, timeout=12.0
+            r_auth = _auth_post(
+                f"{AUTH_API_BASE}/ftauth", json=auth_payload, headers=auth_headers, timeout=25.0
             )
             r_auth.raise_for_status()
             auth_data = r_auth.json()
@@ -706,11 +736,11 @@ class FlattradeAPI(BrokerAPI):
         }
 
         try:
-            r_token = httpx.post(
+            r_token = _auth_post(
                 f"{AUTH_API_BASE}/trade/apitoken",
                 json=token_payload,
                 headers=auth_headers,
-                timeout=12.0,
+                timeout=25.0,
             )
             r_token.raise_for_status()
             token_data = r_token.json()
@@ -1316,16 +1346,15 @@ class FlattradeAPI(BrokerAPI):
                 quotes[inst] = q
             return quotes
 
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import as_completed
 
-        # Cap concurrent threads to 4 for 8 req/s Pi Connect ceiling to prevent 16-way waiter storms.
-        max_workers = min(4, len(instruments))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(_fetch_single, inst): inst for inst in instruments}
-            for fut in as_completed(futures):
-                inst, q = fut.result()
-                if q:
-                    quotes[inst] = q
+        # Cap concurrent submissions to 4 (broker pool) to respect Pi Connect 8 req/s ceiling.
+        executor = self._get_rest_executor()
+        futures = {executor.submit(_fetch_single, inst): inst for inst in instruments}
+        for fut in as_completed(futures):
+            inst, q = fut.result()
+            if q:
+                quotes[inst] = q
         return quotes
 
     def get_market_depth(self, symbol: str) -> dict[str, Any]:
@@ -1755,11 +1784,14 @@ class FlattradeAPI(BrokerAPI):
                     if set_dl is not None:
                         set_dl(prev_dl)
 
-            workers = min(2, len(tokens_to_fetch))
-            executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="Flattrade-OCQ"
-            )
-            futs = [executor.submit(_fetch_quote, tk) for tk in tokens_to_fetch]
+            sem = self._get_ocq_sem()
+
+            def _fetch_quote_throttled(tk: str):
+                with sem:
+                    return _fetch_quote(tk)
+
+            executor = self._get_rest_executor()
+            futs = [executor.submit(_fetch_quote_throttled, tk) for tk in tokens_to_fetch]
             try:
                 for fut in concurrent.futures.as_completed(futs, timeout=quote_budget):
                     try:
@@ -1771,8 +1803,6 @@ class FlattradeAPI(BrokerAPI):
                 for fut in futs:
                     if not fut.done():
                         fut.cancel()
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
 
         contracts: list[OptionsContract] = []
         for row in rows:
@@ -1854,10 +1884,12 @@ class FlattradeAPI(BrokerAPI):
         price: Optional[float] = None,
         trigger_price: Optional[float] = None,
         order_type: Optional[str] = None,
+        qty: Optional[int] = None,
     ) -> OrderResponse:
         payload: dict[str, Any] = {"norenordno": order_id}
-        if quantity is not None:
-            payload["qty"] = str(quantity)
+        eff_qty = quantity if quantity is not None else qty
+        if eff_qty is not None:
+            payload["qty"] = str(eff_qty)
         if price is not None:
             payload["prc"] = str(price)
         if trigger_price is not None:
@@ -1917,6 +1949,53 @@ class FlattradeAPI(BrokerAPI):
                 )
             )
         return orders
+
+    def get_order_status(self, order_id: str) -> Optional[Order]:
+        """Query Flattrade SingleOrdHist (falling back to OrderBook) for canonical Order status."""
+        target = str(order_id or "").strip()
+        if not target:
+            return None
+        status_map = {
+            "COMPLETE": "COMPLETE",
+            "FILLED": "COMPLETE",
+            "REJECTED": "REJECTED",
+            "REJECT": "REJECTED",
+            "CANCELLED": "CANCELLED",
+            "CANCELED": "CANCELLED",
+            "TRIGGER_PENDING": "TRIGGER_PENDING",
+            "TRIGGER PENDING": "TRIGGER_PENDING",
+            "PARTIALLY FILLED": "PARTIAL",
+            "PARTIAL": "PARTIAL",
+            "PENDING": "OPEN",
+            "OPEN": "OPEN",
+        }
+        try:
+            result = self._post("SingleOrdHist", {"norenordno": target})
+            rows = self._rows(result, "values", "data")
+            if rows and isinstance(rows[0], dict):
+                row = rows[0]
+                raw_st = str(row.get("status") or "").upper()
+                return Order(
+                    order_id=str(row.get("norenordno") or target),
+                    symbol=str(row.get("tsym") or ""),
+                    exchange=str(row.get("exch") or ""),
+                    transaction_type="BUY" if str(row.get("trantype")) == "B" else "SELL",
+                    quantity=_int(row.get("qty")),
+                    order_type=str(row.get("prctyp") or ""),
+                    product=str(row.get("prd") or ""),
+                    status=status_map.get(raw_st, raw_st or "UNKNOWN"),
+                    price=_num(row.get("prc")) or None,
+                    average_price=_num(row.get("avgprc")) or None,
+                    filled_quantity=_int(row.get("fillshares")),
+                    placed_at=str(row.get("norentm") or row.get("ordenttm") or "") or None,
+                    tag=row.get("remarks"),
+                )
+        except Exception as exc_soh:
+            log.debug(f"[Flattrade] SingleOrdHist fallback to OrderBook for {target}: {exc_soh}")
+        for ord_obj in self.get_orders():
+            if str(getattr(ord_obj, "order_id", "") or "").strip() == target:
+                return ord_obj
+        return None
 
     def get_trade_history(self) -> list[dict[str, Any]]:
         """Retrieve executed fill records from Flattrade TradeBook for reconciliation parity."""
@@ -2162,7 +2241,7 @@ class FlattradeAPI(BrokerAPI):
                         on_error=_on_error,
                         on_close=_on_close,
                     )
-                    self._ws.run_forever(ping_interval=60, ping_timeout=45)
+                    self._ws.run_forever()
                 except Exception as e_ws:
                     logger.debug(f"[Flattrade] WebSocket loop notice: {e_ws}")
                 finally:

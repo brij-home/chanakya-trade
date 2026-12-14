@@ -439,9 +439,11 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                             bar_elapsed_sec = max(60.0, diff_sec)
                 except Exception:
                     bar_elapsed_sec = 900.0
+            from engine.feature_store import ema_last
+
             cur_vol_proj = cur_vol * (900.0 / bar_elapsed_sec)
             rvol = round(cur_vol_proj / max(v20, 1.0), 2)
-            ema20 = float(df["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            ema20 = ema_last(df["close"].to_numpy(dtype=float), span=20)
 
             # Institutional Order Flow & CVD Divergence Check
             from engine.detectors.order_flow import compute_order_flow_cvd_divergence
@@ -992,10 +994,12 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                                 bar_elapsed_sec = max(60.0, diff_sec)
                     except Exception:
                         bar_elapsed_sec = 900.0
+                from engine.feature_store import ema_last
+
                 cur_v_proj = cur_v * (900.0 / bar_elapsed_sec)
                 rvol = round(cur_v_proj / max(1.0, avg_v), 2) if avg_v > 0 else 1.0
 
-            ema20 = float(df["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            ema20 = ema_last(df["close"].to_numpy(dtype=float), span=20)
             is_breakout_long = (
                 (ltp >= prior_high * 0.999 or cur_close >= prior_high)
                 and ltp > ema20
@@ -1145,8 +1149,10 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                 # Trend momentum sanity: Do not short into a runaway bull breakout or catch a free-falling liquidation knife
                 trend_ok = True
                 if df is not None and len(df) >= 20:
+                    from engine.feature_store import ema_last
+
                     c_rsi = compute_crypto_rsi(df)
-                    c_ema20 = float(df["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                    c_ema20 = ema_last(df["close"].to_numpy(dtype=float), span=20)
                     if not is_bullish and ltp > c_ema20 and c_rsi >= 72.0:
                         trend_ok = False  # Strong bull impulse; do not fade with Max Pain short
                     elif is_bullish and ltp < c_ema20 and c_rsi <= 28.0:

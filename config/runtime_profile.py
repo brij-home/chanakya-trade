@@ -543,9 +543,9 @@ def set_new_entries_paused(
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     target = _entry_pause_state_file()
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, target)
+    from engine.storage.atomic_json import atomic_write_json
+
+    atomic_write_json(target, payload, compact=True, sort_keys=True, default=None)
     return payload
 
 

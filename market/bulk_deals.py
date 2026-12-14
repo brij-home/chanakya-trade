@@ -323,8 +323,12 @@ def _bulk_via_csv() -> list[Deal]:
     try:
         import pandas as pd
 
+        from market.http_pool import get_shared_client
+
         url = "https://archives.nseindia.com/content/equities/bulk.csv"
-        r = httpx.get(url, headers={"User-Agent": _NSE_HEADERS["User-Agent"]}, timeout=10)
+        r = get_shared_client().get(
+            url, headers={"User-Agent": _NSE_HEADERS["User-Agent"]}, timeout=10
+        )
         if r.status_code != 200:
             return []
         df = pd.read_csv(io.StringIO(r.text))

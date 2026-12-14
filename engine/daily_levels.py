@@ -238,6 +238,11 @@ class DailyLevelsStore:
         today_str = self._get_today_session_date()
         self.load_from_disk(today_str)
 
+    @property
+    def lock(self) -> threading.RLock:
+        """Public lock accessor for cache registry observers."""
+        return self._lock
+
     def _store_in_memory_cache(self, cache_key: str, dl: DailyLevels) -> None:
         """Store DailyLevels in memory cache with bounded capacity."""
         if len(self._memory_cache) >= 500:
@@ -1185,6 +1190,20 @@ class DailyLevelsStore:
 daily_levels_store = DailyLevelsStore()
 DailyLevelsEngine = DailyLevelsStore  # Class alias for detector compatibility
 
+try:
+    from market.single_flight_cache import ObservableCacheAdapter as _ObservableCacheAdapter
+
+    _DAILY_LEVELS_CACHE_ADAPTER = _ObservableCacheAdapter(
+        name="daily_levels",
+        kind="DailyLevelsStore",
+        lock=daily_levels_store.lock,
+        store_getter=lambda: daily_levels_store._memory_cache,
+        max_size=2048,
+        purge_fn=daily_levels_store.purge_stale_sessions,
+    )
+except Exception as _dl_obs_err:
+    logger.debug(f"[engine.daily_levels] Cache registry adapter skipped: {_dl_obs_err}")
+
 
 def get_daily_levels(symbol: str, session_date: Optional[str] = None) -> Optional[DailyLevels]:
     """Public helper to get daily levels with L1 in-memory caching and L2 persistence."""
@@ -1873,6 +1892,11 @@ def get_daily_levels_store() -> DailyLevelsStore:
 def clear_daily_levels_cache() -> int:
     """Evicts all cached DailyLevels from RAM. Used by memory_guard."""
     return get_daily_levels_store().clear_memory_cache()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_daily_levels_cache()
 
 
 try:

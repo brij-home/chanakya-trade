@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { getBaseUrl, useChatStore } from '../../store/chatStore'
+import { createVisibilityInterval } from '../../utils/visibilityPoll'
 
 /**
  * DepthLadderWidget — Institutional DOM (Depth of Market) Ladder Widget
@@ -106,7 +107,7 @@ export default function DepthLadderWidget({
 
     // 1. Attempt sub-100ms real-time SSE stream with polling fallback
     let eventSource = null
-    let pollInterval = null
+    let stopPoll = null
     const baseUrl = getBaseUrl(sidecarPort)
 
     if (typeof EventSource !== 'undefined' && cleanSymbol) {
@@ -133,15 +134,15 @@ export default function DepthLadderWidget({
             eventSource.close()
             eventSource = null
           }
-          if (!pollInterval && isMountedRef.current) {
-            pollInterval = setInterval(fetchDepth, refreshIntervalMs)
+          if (!stopPoll && isMountedRef.current) {
+            stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
           }
         }
       } catch (_) {
-        pollInterval = setInterval(fetchDepth, refreshIntervalMs)
+        stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
       }
     } else {
-      pollInterval = setInterval(fetchDepth, refreshIntervalMs)
+      stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
     }
 
     return () => {
@@ -151,7 +152,7 @@ export default function DepthLadderWidget({
         abortControllerRef.current = null
       }
       if (eventSource) eventSource.close()
-      if (pollInterval) clearInterval(pollInterval)
+      if (stopPoll) stopPoll()
     }
   }, [cleanSymbol, sidecarPort, fetchDepth, refreshIntervalMs])
 

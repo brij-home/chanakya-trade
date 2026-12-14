@@ -43,6 +43,71 @@ ANALYSIS_CORE_TOOLS: set[str] = {
     "list_alerts",
 }
 
+OPTIONS_DESK_TOOLS: set[str] = {
+    "get_quote",
+    "get_options_chain",
+    "get_pcr",
+    "get_max_pain",
+    "get_gex_analysis",
+    "get_vix",
+    "get_iv_surface_snapshot",
+    "build_defined_risk_spread",
+    "analyze_order_book",
+    "get_fii_dii_data",
+    "get_daily_reference_levels",
+    "analyze_multi_bar_cvd",
+    "get_fno_desk_edge_brief",
+    "list_alerts",
+}
+
+SCANNER_FLOW_TOOLS: set[str] = {
+    "get_quote",
+    "get_market_snapshot",
+    "get_fyers_focus_shortlist",
+    "get_fii_dii_data",
+    "get_daily_reference_levels",
+    "analyze_market_structure",
+    "analyze_mtf_three_candle",
+    "technical_analyse",
+    "get_market_news",
+    "list_alerts",
+    "get_event_risk_shield",
+}
+
+EXECUTION_OMS_TOOLS: set[str] = {
+    "get_quote",
+    "get_funds",
+    "get_positions",
+    "get_holdings",
+    "get_orders",
+    "get_fyers_smart_orders",
+    "get_deployment_qualification",
+    "build_defined_risk_spread",
+    "analyze_order_book",
+    "get_event_risk_shield",
+    "list_alerts",
+}
+
+RESEARCH_BACKTEST_TOOLS: set[str] = {
+    "get_quote",
+    "technical_analyse",
+    "fundamental_analyse",
+    "get_iv_surface_snapshot",
+    "get_gex_analysis",
+    "get_fii_dii_data",
+    "web_search",
+    "get_market_news",
+    "get_event_risk_shield",
+}
+
+DOMAIN_TOOL_SCOPES: dict[str, set[str]] = {
+    "analysis": ANALYSIS_CORE_TOOLS,
+    "options": OPTIONS_DESK_TOOLS,
+    "scanner": SCANNER_FLOW_TOOLS,
+    "execution": EXECUTION_OMS_TOOLS,
+    "research": RESEARCH_BACKTEST_TOOLS,
+}
+
 _TELEMETRY_LOCK = threading.Lock()
 _CACHE_STATS: dict[str, dict[str, int]] = {}
 
@@ -126,13 +191,18 @@ def resolve_scoped_tools(
     requested_tools: list[str] | set[str] | None,
     *,
     base_url: str = "",
+    domain: str | None = None,
     core_tools: set[str] | None = None,
 ) -> list[str] | set[str] | None:
-    """Resolve effective tool whitelist for rate-limited or scoped runs."""
+    """Resolve effective tool whitelist (<= 25 domain-scoped tools) for rate-limited or scoped runs."""
     if not enable_tools:
         return None
     if requested_tools is not None:
         return requested_tools
+    if domain:
+        scope = DOMAIN_TOOL_SCOPES.get(str(domain).lower().strip())
+        if scope:
+            return set(scope)
     core = core_tools or ANALYSIS_CORE_TOOLS
     if "groq.com" in (base_url or "").lower():
         return core

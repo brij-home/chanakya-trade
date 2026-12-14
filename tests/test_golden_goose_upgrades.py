@@ -1190,3 +1190,126 @@ def test_phase_h_s1_gamma_defense_hook_and_gg4_session_budget(tmp_path, monkeypa
             assert ok_loss_lock is False and "GG4_PORTFOLIO_DAILY_LOSS_LOCK" in reason_loss
     finally:
         ol.close_orders_db()
+
+
+def test_alpha_vrp_imports_without_lightgbm_and_warm_index_context_populates_15m_and_day():
+    import subprocess
+    import sys
+    from unittest.mock import MagicMock
+
+    # 1. Verify alpha.vrp imports cleanly even when lightgbm is blocked/absent
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['lightgbm'] = None; "
+            "from alpha.vrp import compute_realized_vol_20d; "
+            "assert callable(compute_realized_vol_20d)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 2. Verify warm_index_cycle_context populates :5m, :15m (resampled), and :day (EOD cache)
+    from engine.pipeline.universe_scheduler import warm_index_cycle_context
+
+    idx_5m = pd.date_range("2026-12-10 09:15", periods=36, freq="5min", tz=IST)
+    df_5m = pd.DataFrame(
+        {
+            "open": np.linspace(25000.0, 25100.0, 36),
+            "high": np.linspace(25010.0, 25110.0, 36),
+            "low": np.linspace(24990.0, 25090.0, 36),
+            "close": np.linspace(25005.0, 25105.0, 36),
+            "volume": [1000.0] * 36,
+        },
+        index=idx_5m,
+    )
+    df_daily = _make_daily_prior("2026-12-10", close_px=25000.0)
+    chains_map: dict = {}
+    ohlcv_map: dict = {}
+    mock_ocm = MagicMock()
+    mock_ocm.get_cached_chain.return_value = [{"symbol": "NFO:NIFTY26DEC25000CE"}]
+    with (
+        patch("market.oc_manager.get_oc_manager", return_value=mock_ocm),
+        patch("engine.eod_store.get_cached_ohlcv_batch", return_value={"NIFTY": df_daily}),
+    ):
+        warm_index_cycle_context(
+            ["NIFTY"],
+            chains_map=chains_map,
+            ohlcv_map=ohlcv_map,
+            resolve_exchange_fn=lambda _: "NSE",
+            get_index_ohlcv_fn=lambda *a, **kw: df_5m,
+        )
+    assert "NIFTY:5m" in ohlcv_map
+    assert "NIFTY:15m" in ohlcv_map and len(ohlcv_map["NIFTY:15m"]) >= 10
+    assert "NIFTY:day" in ohlcv_map and ohlcv_map["NIFTY:day"] is df_daily
+
+    # 3. Verify resolve_detector_daily_and_chain resolves index daily bars from EOD cache even when ohlcv_map != None
+    from engine.detection_context import resolve_detector_daily_and_chain
+
+    with (
+        patch("market.oc_manager.get_oc_manager", return_value=mock_ocm),
+        patch("engine.eod_store.get_cached_ohlcv_batch", return_value={"NIFTY": df_daily}),
+    ):
+        resolved_d, _ = resolve_detector_daily_and_chain(
+            "NIFTY", "NIFTY", "NSE", is_idx=True, ohlcv_map={}, chains_map={}
+        )
+    assert resolved_d is df_daily
+
+
+def test_s1_0dte_bo_ema_passes_tier1_sanity_without_rvol_veto():
+    from engine.alert_model import AutoAlert
+    from engine.alert_scrutiny import alert_scrutiny_auditor
+
+    s1 = AutoAlert(
+        alert_id="aa-afternoon-thrust-nifty-bull-1300-20261211",
+        alert_type="AFTERNOON_THRUST",
+        stage="IGNITED",
+        symbol="NIFTY",
+        exchange="NFO",
+        direction="BULLISH",
+        derivative_type="SPREAD",
+        preferred_vehicle="SPREAD_ONLY",
+        headline="test",
+        summary="test",
+        ltp=100.0,
+        trigger_level=100.0,
+        target_level=160.0,
+        stop_loss=60.0,
+        no_chase_boundary=25750.0,
+        strike=25700.0,
+        option_type="CE",
+        contract_symbol="NSE:NIFTY26DEC25700CE",
+        expiry_date="2026-12-15",
+        lot_size=130,
+        underlying_spot=25700.0,
+        option_premium=100.0,
+        is_live=True,
+        environment="LIVE",
+        confidence=86,
+        segment="FNO_INDEX",
+        actionable_plan={
+            "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+            "preferred_vehicle": "SPREAD_ONLY",
+            "hedged_spread": {
+                "legs": [
+                    {"symbol": "A", "side": "BUY", "quantity": 130, "premium": 100.0},
+                    {"symbol": "B", "side": "SELL", "quantity": 130, "premium": 40.0},
+                ]
+            },
+        },
+        metrics={
+            "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+            "calibration_tier": "GOLDEN_GOOSE_VERIFIED",
+            "dte": 0,
+            "signals": ["AFTERNOON_THRUST", "S1_0DTE_BO_EMA", "VWAP_BREAKOUT"],
+            "vwap": 25650.0,
+            "underlying_spot": 25700.0,
+            "target_1": 160.0,
+            "target_2": 200.0,
+        },
+    )
+    ok, reason, _ = alert_scrutiny_auditor.verify_tier1_sanity(s1)
+    assert ok is True, reason

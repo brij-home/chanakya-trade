@@ -99,6 +99,7 @@ def test_orb_stabilization_suppresses_early_morning_whipsaw(tmp_path, monkeypatc
     )
 
     # Enforce session time gates while maintaining pytest environment isolation
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "BALANCED")
     monkeypatch.setenv("ENFORCE_SESSION_TIME_GATES", "1")
 
     sparks = eng.scan_intraday_mover_sparks()
@@ -135,6 +136,7 @@ def test_orb_stabilization_requires_institutional_volume_0930_to_0945(tmp_path, 
     monkeypatch.setattr("engine.detectors.intraday_spark.datetime", mock_dt_cls)
     monkeypatch.setattr("engine.alerts._is_market_hours", lambda *args, **kwargs: True)
     # Enforce session time gates while maintaining pytest environment isolation
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "BALANCED")
     monkeypatch.setenv("ENFORCE_SESSION_TIME_GATES", "1")
 
     # 1. Weak volume (RVOL ~ 1.2x) -> Suppressed
@@ -157,8 +159,23 @@ def test_orb_stabilization_requires_institutional_volume_0930_to_0945(tmp_path, 
         },
         index=pd.date_range("2026-08-01", periods=25, freq="D"),
     )
+    df_5m = pd.DataFrame(
+        {
+            "open": [3950.0] * 25,
+            "high": [3954.0] * 25,
+            "low": [3928.0] * 25,
+            "close": [3930.0] * 25,
+            "volume": [12000] * 25,
+        },
+        index=pd.date_range("2026-09-16 09:15", periods=25, freq="5min"),
+    )
     monkeypatch.setattr("market.quotes.get_quote", lambda *args, **kwargs: quotes_weak)
-    monkeypatch.setattr("market.history.get_ohlcv", lambda *args, **kwargs: df_hist)
+    monkeypatch.setattr(
+        "market.history.get_ohlcv",
+        lambda *args, **kwargs: (
+            df_5m if "m" in str(kwargs.get("interval", "")).lower() else df_hist
+        ),
+    )
     monkeypatch.setattr("engine.auto_alert_engine.compute_time_of_day_rvol", lambda *a, **kw: 1.2)
 
     sparks = eng.scan_intraday_mover_sparks()

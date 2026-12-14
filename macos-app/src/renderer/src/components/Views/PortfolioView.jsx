@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
 import UnavailableState from '../Common/UnavailableState'
+import { createVisibilityInterval } from '../../utils/visibilityPoll'
 
 const money = (value) => `₹${Number(value || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
 
@@ -97,12 +98,11 @@ export default function PortfolioView({ onOpenOrderTicket }) {
     loadPortfolio()
   }, [loadPortfolio])
 
-  // Auto-refresh every 30 seconds to prevent stale positions/P&L
+  // Auto-refresh every 30 seconds (pauses cleanly when hidden)
   useEffect(() => {
-    const t = setInterval(() => {
+    return createVisibilityInterval(() => {
       loadPortfolio()
-    }, 30_000)
-    return () => clearInterval(t)
+    }, 30_000, { immediateOnVisible: true })
   }, [loadPortfolio])
 
   const handleSwitchSource = (newSource) => {

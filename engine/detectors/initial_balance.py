@@ -303,7 +303,11 @@ def _evaluate_s2_pm_pullback_credit(
         return None
 
     # Strictly causal VRP > 0 check using prior daily bars vs ATM IV / VIX
-    eff_iv: Optional[float] = float(sorted(ivs)[len(ivs) // 2]) if ivs else None
+    from alpha.vrp import extract_atm_iv
+
+    eff_iv: Optional[float] = extract_atm_iv(chain_list, spot, expiry_date=exp_date_str)
+    if eff_iv is None and ivs:
+        eff_iv = float(sorted(ivs)[len(ivs) // 2])
     if eff_iv is None:
         try:
             from market.indices import get_vix
@@ -357,7 +361,9 @@ def _evaluate_s2_pm_pullback_credit(
     vols = (
         df_today[col_v].astype(float).clip(lower=1.0).to_numpy() if col_v else [1.0] * len(closes)
     )
-    ema20 = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
+    from engine.feature_store import ema_values
+
+    ema20 = ema_values(closes, span=20)
     ema_cur = float(ema20[-1])
     ema_prev3 = float(ema20[-4] if len(ema20) >= 4 else ema20[0])
 

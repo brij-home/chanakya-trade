@@ -64,14 +64,15 @@ def _seed_live_open_order(tmp_path, monkeypatch, order_id: str = "LIVE-MODTEST00
         conn.execute(
             """
             INSERT INTO orders_ledger (
-                order_id, idempotency_key, symbol, exchange, segment, side,
+                order_id, idempotency_key, preview_hash, symbol, exchange, segment, side,
                 quantity, price, order_type, product, status, mode,
                 broker_order_id, account_id, charges_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_id,
                 f"idemp-{order_id}",
+                f"hash-{order_id}",
                 "NIFTY26DEC24500CE",
                 "NFO",
                 "OPT",

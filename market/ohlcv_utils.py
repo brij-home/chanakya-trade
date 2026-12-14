@@ -183,6 +183,36 @@ def ensure_tz_naive_index(
     return df
 
 
+def ensure_tz_naive_ts(
+    ts: object,
+    *,
+    tz_convert: Optional[str] = None,
+) -> Optional[pd.Timestamp]:
+    """Coerce a timestamp-like scalar to a timezone-naive pd.Timestamp."""
+    if ts is None:
+        return None
+    out = pd.Timestamp(ts)
+    if getattr(out, "tz", None) is not None:
+        if tz_convert:
+            out = out.tz_convert(tz_convert)
+        out = out.tz_localize(None)
+    return out
+
+
+def ensure_tz_naive_series(
+    series: pd.Series,
+    *,
+    tz_convert: Optional[str] = None,
+) -> pd.Series:
+    """Coerce a datetime Series/DatetimeIndex series to timezone-naive."""
+    dt_s = pd.to_datetime(series)
+    if getattr(dt_s.dt, "tz", None) is not None:
+        if tz_convert:
+            dt_s = dt_s.dt.tz_convert(tz_convert)
+        return dt_s.dt.tz_localize(None)
+    return dt_s
+
+
 def isolate_session_bars(
     df: Optional[pd.DataFrame],
     *,
@@ -311,3 +341,36 @@ def normalize_ohlcv_df(
     if sort_index:
         out = out.sort_index()
     return out
+
+
+def resample_5m_to_15m(
+    df_5m: Optional[pd.DataFrame],
+    *,
+    min_bars: int = 6,
+) -> Optional[pd.DataFrame]:
+    """Resample a DatetimeIndex 5m OHLCV frame into 15m bars without duplicate caller boilerplate."""
+    if (
+        df_5m is None
+        or getattr(df_5m, "empty", True)
+        or not isinstance(df_5m.index, pd.DatetimeIndex)
+    ):
+        return None
+    agg_cols: dict[str, str] = {}
+    close_col: Optional[str] = None
+    for c_name in df_5m.columns:
+        cl = str(c_name).lower()
+        if cl == "open":
+            agg_cols[c_name] = "first"
+        elif cl == "high":
+            agg_cols[c_name] = "max"
+        elif cl == "low":
+            agg_cols[c_name] = "min"
+        elif cl == "close":
+            agg_cols[c_name] = "last"
+            close_col = c_name
+        elif cl == "volume":
+            agg_cols[c_name] = "sum"
+    if close_col is None:
+        return None
+    out = df_5m.resample("15min").agg(agg_cols).dropna(subset=[close_col])
+    return out if len(out) >= min_bars else None

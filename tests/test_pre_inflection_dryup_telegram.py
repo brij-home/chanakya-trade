@@ -86,7 +86,7 @@ def test_telegram_apex_gate_allows_high_conviction_dryup():
 def test_format_telegram_alert_pre_inflection_dryup_header():
     """Verify render_auto_alert renders institutional header for PRE_INFLECTION_DRYUP."""
     alert = _make_dryup_alert()
-    text = render_auto_alert(alert)
+    text = render_auto_alert(alert, in_market=True)
     assert "PRE-INFLECTION DRY-UP (ANTI-FOMO)" in text
     assert "TRENT" in text
 

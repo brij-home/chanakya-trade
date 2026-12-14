@@ -31,6 +31,22 @@ _INDEX_GG4_DESK_CONTEXT_TICKERS: tuple[str, ...] = tuple(
 _INDEX_SCREENER_DESK_CONTEXT_TICKERS: tuple[str, ...] = tuple(
     sym.partition(":")[2] for sym in INDEX_SCREENER_DESK_WS_SYMBOLS if ":" in sym
 )
+_CANONICAL_INDEX_ALIASES: dict[str, str] = {
+    "NIFTY": "NIFTY",
+    "NIFTY50": "NIFTY",
+    "NIFTY 50": "NIFTY",
+    "BANKNIFTY": "BANKNIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTYBANK": "BANKNIFTY",
+    "SENSEX": "SENSEX",
+    "INDIAVIX": "INDIAVIX",
+    "INDIA VIX": "INDIAVIX",
+    "MIDCPNIFTY": "MIDCPNIFTY",
+    "NIFTY MID SELECT": "MIDCPNIFTY",
+    "NIFTY MIDCAP 100": "MIDCPNIFTY",
+    "FINNIFTY": "FINNIFTY",
+    "NIFTY FIN SERVICE": "FINNIFTY",
+}
 
 
 @lru_cache(maxsize=1)
@@ -322,6 +338,8 @@ def allows_context_symbol(symbol: str) -> bool:
         )
         if any(root in ticker for root in tickers):
             return True
+        if ticker in _CANONICAL_INDEX_ALIASES:
+            return _CANONICAL_INDEX_ALIASES[ticker] in ctx_roots
         if ticker.endswith(("CE", "PE", "FUT")):
             from market.instruments import is_derivative_eligible, parse_derivative_contract
 

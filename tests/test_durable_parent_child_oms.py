@@ -14,7 +14,7 @@ Comprehensive verification of Phase 2 Durable Parent-Child Order Tracking & Reco
 from __future__ import annotations
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
 from brokers.base import Quote, Funds, OrderResponse
@@ -202,36 +202,14 @@ def test_live_sliced_qualification_gate(monkeypatch):
     assert parent_unqual is not None
     assert parent_unqual.status == "CONFIRMED"
 
-    # 2. Qualified -> Executes durable slicing
+    # 2. Qualified -> Still blocked pending durable child-order tracking & recovery (SAFETY_CONTRACTS.md)
     monkeypatch.setenv("LIVE_EXECUTION_QUALIFIED", "1")
-    mock_broker = MagicMock()
-    mock_broker.account_id = "TEST_LIVE_ACC"
-    mock_broker.get_funds.return_value = Funds(
-        available_cash=500_000.0, used_margin=0.0, total_balance=500_000.0
-    )
-    mock_broker.place_order.side_effect = [
-        MagicMock(
-            status="COMPLETE", order_id="BROKER-TR-1", filled_quantity=10, average_price=3500.0
-        ),
-        MagicMock(
-            status="COMPLETE", order_id="BROKER-TR-2", filled_quantity=10, average_price=3500.0
-        ),
-    ]
-    monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_broker)
-    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "mockbroker")
+    with pytest.raises(PermissionError, match="Live freeze-limit sliced orders are disabled"):
+        execute_order_intent(intent.order_id)
 
-    executed = execute_order_intent(intent.order_id)
-    assert executed.status == "FILLED"
-    assert executed.filled_quantity == 20
-    assert executed.average_fill_price == 3500.0
-    assert executed.broker_order_id == "SLICED:BROKER-TR-1,BROKER-TR-2"
-
-    children = get_child_orders(intent.order_id)
-    assert len(children) == 2
-    assert children[0].status == "FILLED"
-    assert children[0].broker_order_id == "BROKER-TR-1"
-    assert children[1].status == "FILLED"
-    assert children[1].broker_order_id == "BROKER-TR-2"
+    parent_still_confirmed = get_order_intent(intent.order_id)
+    assert parent_still_confirmed is not None
+    assert parent_still_confirmed.status == "CONFIRMED"
 
 
 def test_live_sliced_tranche_network_exception_freezes_child_and_parent(monkeypatch):
@@ -264,8 +242,19 @@ def test_live_sliced_tranche_network_exception_freezes_child_and_parent(monkeypa
         ),
         ConnectionResetError("Socket reset by peer during tranche 2"),
     ]
+    import engine.oms_core.exec_guards as _eg
+
+    _orig_val = _eg._validate_pre_execution_invariants
+
+    def _val_allow_test_slice(order_id, d, *, allow_override=False):
+        with patch(
+            "engine.smart_order_router.slice_quantity_by_freeze_limit", lambda *a, **kw: [20]
+        ):
+            return _orig_val(order_id, d, allow_override=allow_override)
+
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_broker)
     monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "mockbroker")
+    monkeypatch.setattr(_eg, "_validate_pre_execution_invariants", _val_allow_test_slice)
 
     executed = execute_order_intent(intent.order_id)
     assert executed.status == "UNKNOWN_FREEZE"
@@ -311,8 +300,19 @@ def test_recovery_worker_reconciles_stuck_child_and_rolls_up_parent(monkeypatch)
         ),
         TimeoutError("Broker gateway timeout"),
     ]
+    import engine.oms_core.exec_guards as _eg2
+
+    _orig_val2 = _eg2._validate_pre_execution_invariants
+
+    def _val_allow_test_slice2(order_id, d, *, allow_override=False):
+        with patch(
+            "engine.smart_order_router.slice_quantity_by_freeze_limit", lambda *a, **kw: [20]
+        ):
+            return _orig_val2(order_id, d, allow_override=allow_override)
+
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_broker)
     monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "mockbroker")
+    monkeypatch.setattr(_eg2, "_validate_pre_execution_invariants", _val_allow_test_slice2)
 
     execute_order_intent(intent.order_id)
 

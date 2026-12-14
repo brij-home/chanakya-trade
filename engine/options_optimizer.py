@@ -470,7 +470,11 @@ def optimize_listed_option_contract(
     """
     from datetime import datetime
     from config.constants import IST
-    from engine.iv_surface import build_iv_surface_from_warehouse, extract_surface_inputs_from_chain
+    from engine.iv_surface import (
+        build_iv_surface_from_warehouse,
+        extract_surface_inputs_from_chain,
+        get_cached_iv_surface,
+    )
     from market.contract_selection import get_listed_contracts
 
     clean_sym = canonical_symbol(symbol).upper()
@@ -531,12 +535,19 @@ def optimize_listed_option_contract(
             chain_lookup[(exp, round(st, 2), ot)] = payload
             chain_lookup[("", round(st, 2), ot)] = payload
 
-    # Resolve authentic IV & VRP
+    # Resolve authentic IV & VRP (RAM-first via OCM/SQLite for live dates; historical warehouse only on past replay)
     surf = iv_snapshot
     if surf is None:
         try:
-            surf = build_iv_surface_from_warehouse(clean_sym, now_dt=ref_dt, persist=False)
-        except Exception:
+            today_ist = datetime.now(IST).date()
+            if ref_dt.date() >= today_ist:
+                surf = get_cached_iv_surface(clean_sym, non_blocking=True, persist=False)
+            else:
+                surf = build_iv_surface_from_warehouse(clean_sym, now_dt=ref_dt, persist=False)
+        except Exception as exc_iv_opt:
+            logger.debug(
+                f"[options_optimizer] IV surface lookup skipped for {clean_sym}: {exc_iv_opt}"
+            )
             surf = None
 
     chain_inputs = (

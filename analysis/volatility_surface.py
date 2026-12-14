@@ -245,8 +245,8 @@ class VolatilitySkewReport:
     call_25d_iv: float
     risk_reversal_skew: float  # Put IV - Call IV
     butterfly_curvature: float  # (Put IV + Call IV) / 2 - ATM IV
-    realized_vol_20d: float
-    volatility_risk_premium: float  # ATM IV - RV 20d
+    realized_vol_20d: Optional[float]
+    volatility_risk_premium: Optional[float]  # ATM IV - RV 20d (None if RV unavailable)
     skew_regime: str  # PUT_SKEW_CRASH_FEAR, CALL_SKEW_SHORT_SQUEEZE, BALANCED_SMILE
     trading_edge: str  # GAMMA_BUYING, THETA_HARVESTING, SPREAD_ARBITRAGE, NEUTRAL
     actionable_directive: str
@@ -296,11 +296,13 @@ def compute_25delta_skew_and_vrp(
         closest_put = min(strikes, key=lambda s: abs(s - target_put_strike))
         closest_call = min(strikes, key=lambda s: abs(s - target_call_strike))
 
-        # Extract IVs
+        # Extract IVs (fail closed to None if ATM or wing IVs are missing; never invent multipliers)
         atm_ivs = [
             c.iv for c in chain if c.strike == closest_atm and getattr(c, "iv", None) and c.iv > 0
         ]
-        atm_iv = float(np.mean(atm_ivs)) if atm_ivs else 15.0
+        if not atm_ivs:
+            return None
+        atm_iv = float(np.mean(atm_ivs))
 
         put_ivs = [
             c.iv
@@ -310,8 +312,6 @@ def compute_25delta_skew_and_vrp(
             and getattr(c, "iv", None)
             and c.iv > 0
         ]
-        put_iv = float(put_ivs[0]) if put_ivs else (atm_iv * 1.08)
-
         call_ivs = [
             c.iv
             for c in chain
@@ -320,9 +320,13 @@ def compute_25delta_skew_and_vrp(
             and getattr(c, "iv", None)
             and c.iv > 0
         ]
-        call_iv = float(call_ivs[0]) if call_ivs else (atm_iv * 0.96)
+        if not put_ivs or not call_ivs:
+            return None
+        put_iv = float(put_ivs[0])
+        call_iv = float(call_ivs[0])
 
-        # Realized volatility
+        # Realized volatility (None when history unavailable — never substitute synthetic 13.5)
+        rv_20: Optional[float] = None
         if realized_vol_20d is None or realized_vol_20d <= 0:
             try:
                 from market.history import get_ohlcv
@@ -330,17 +334,19 @@ def compute_25delta_skew_and_vrp(
                 df_hist = get_ohlcv(clean_sym, interval="day", days=30)
                 if df_hist is not None and len(df_hist) >= 20:
                     rets = np.log(df_hist["close"] / df_hist["close"].shift(1)).dropna()
-                    rv_20 = float(rets.iloc[-20:].std() * np.sqrt(252) * 100.0)
-                else:
-                    rv_20 = 13.5
-            except Exception:
-                rv_20 = 13.5
+                    if len(rets) >= 20:
+                        rv_20 = float(rets.iloc[-20:].std() * np.sqrt(252) * 100.0)
+            except Exception as exc_rv:
+                logger.debug(
+                    f"[VolatilitySurface] 20d RV calculation skipped for {clean_sym}: {exc_rv}"
+                )
+                rv_20 = None
         else:
-            rv_20 = realized_vol_20d
+            rv_20 = float(realized_vol_20d)
 
         risk_reversal = round(put_iv - call_iv, 2)
         butterfly = round(((put_iv + call_iv) / 2.0) - atm_iv, 2)
-        vrp = round(atm_iv - rv_20, 2)
+        vrp: Optional[float] = round(atm_iv - rv_20, 2) if rv_20 is not None else None
 
         # Skew Regime & Directives
         if risk_reversal >= 3.5:
@@ -360,7 +366,10 @@ def compute_25delta_skew_and_vrp(
             directive = "Normal volatility smile. Standard symmetric delta-neutral or directional setups apply."
 
         # Trading Edge
-        if vrp >= 4.0:
+        if vrp is None:
+            edge = "NEUTRAL"
+            directive += " 20d Realized Volatility unavailable; VRP evaluation omitted."
+        elif vrp >= 4.0:
             edge = "THETA_HARVESTING"
             directive += f" High Vol Risk Premium (+{vrp:.1f} pts) favors selling credit spreads / iron condors."
         elif vrp <= -2.5:
@@ -381,7 +390,7 @@ def compute_25delta_skew_and_vrp(
             call_25d_iv=round(call_iv, 2),
             risk_reversal_skew=risk_reversal,
             butterfly_curvature=butterfly,
-            realized_vol_20d=round(rv_20, 2),
+            realized_vol_20d=round(rv_20, 2) if rv_20 is not None else None,
             volatility_risk_premium=vrp,
             skew_regime=regime,
             trading_edge=edge,

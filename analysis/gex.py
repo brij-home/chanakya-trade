@@ -26,7 +26,7 @@ import logging
 logger = logging.getLogger("analysis.gex")
 
 
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from rich.console import Console
@@ -34,17 +34,22 @@ from rich.panel import Panel
 
 console = Console()
 
-from config.constants import RISK_FREE_RATE  # 6.5% RBI repo rate benchmark SSOT
+from config.constants import (
+    FNO_INDEX_ROOTS,
+    IST,
+    RISK_FREE_RATE,
+)  # 6.5% RBI repo rate benchmark SSOT
 from market.option_pricing_kernel import black_scholes_greeks_raw
+from market.rule_schedule import derivative_close
 
 
 def _bs_gamma(
-    spot: float, strike: float, dte_days: int, iv_pct: float, rate: float = RISK_FREE_RATE
+    spot: float, strike: float, dte_days: float, iv_pct: float, rate: float = RISK_FREE_RATE
 ) -> float:
-    """Analytical Black-Scholes gamma delegating to canonical pricing kernel."""
+    """Analytical Black-Scholes gamma delegating to canonical pricing kernel (supports fractional 0DTE)."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     return black_scholes_greeks_raw(
         spot, strike, t_years, sigma, rate=rate, option_type="CE", min_t=1e-5, min_sigma=0.05
@@ -52,12 +57,12 @@ def _bs_gamma(
 
 
 def _bs_vanna(
-    spot: float, strike: float, dte_days: int, iv_pct: float, rate: float = RISK_FREE_RATE
+    spot: float, strike: float, dte_days: float, iv_pct: float, rate: float = RISK_FREE_RATE
 ) -> float:
     """Analytical Black-Scholes Vanna (dDelta/dVol) delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     # Kernel returns vanna per +1% IV move; scale back by 100 for dDelta/dSigma unit convention
     return (
@@ -71,15 +76,15 @@ def _bs_vanna(
 def _bs_charm(
     spot: float,
     strike: float,
-    dte_days: int,
+    dte_days: float,
     iv_pct: float,
     is_call: bool,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """Analytical Black-Scholes Charm delegating to canonical pricing kernel."""
+    """Analytical Black-Scholes Charm (daily dDelta/dt) delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     return black_scholes_greeks_raw(
         spot,
@@ -96,7 +101,7 @@ def _bs_charm(
 def _bs_delta(
     spot: float,
     strike: float,
-    dte_days: int,
+    dte_days: float,
     iv_pct: float,
     is_call: bool,
     rate: float = RISK_FREE_RATE,
@@ -104,7 +109,7 @@ def _bs_delta(
     """Analytical Black-Scholes Delta delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     return black_scholes_greeks_raw(
         spot,
@@ -195,6 +200,20 @@ def compute_vex_at_strike(
     # Puts: dealer short puts has +vanna exposure
     vex_cr = ((-vanna if is_call else vanna) * spot * oi * lot_size * 0.01) / 1e7
     return round(vex_cr, 2)
+
+
+def compute_cex_at_strike(
+    oi: int,
+    charm_daily: float,
+    spot: float,
+    lot_size: int,
+    is_call: bool,
+) -> float:
+    """Compute Rupee Charm Exposure (CEX) in Crores of daily dealer delta bleed."""
+    if oi <= 0 or abs(charm_daily) <= 0 or spot <= 0 or lot_size <= 0:
+        return 0.0
+    cex_cr = ((-charm_daily if is_call else charm_daily) * spot * oi * lot_size) / 1e7
+    return round(cex_cr, 2)
 
 
 def find_gex_flip(gex_by_strike: List[Tuple[float, float]]) -> Optional[float]:
@@ -298,14 +317,17 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
         # 4. Resolve official contract lot size
         lot_size = STANDARD_LOT_SIZES.get(clean, getattr(chain[0], "lot_size", 25) or 25)
 
-        # 5. Determine Days to Expiry (DTE)
+        # 5. Determine continuous fractional Days to Expiry (DTE) anchored to settlement close
         first_exp = getattr(chain[0], "expiry", None) if chain else None
         first_exp = first_exp or expiry or ""
-        dte_days = 4  # Default near-week
+        dte_days: float = 4.0  # Default near-week
         if first_exp:
             try:
                 exp_date = datetime.strptime(str(first_exp)[:10], "%Y-%m-%d").date()
-                dte_days = max(1, (exp_date - date.today()).days)
+                now_ist = datetime.now(IST)
+                close_t = derivative_close(exp_date, expiring_index=(clean in FNO_INDEX_ROOTS))
+                exp_dt = datetime.combine(exp_date, close_t, tzinfo=IST)
+                dte_days = max(0.05, (exp_dt - now_ist).total_seconds() / 86400.0)
             except Exception as e_suppressed:
                 logger.debug(f"[analysis.gex] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -459,6 +481,18 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
             )
             net_vex = round(call_vex + put_vex, 2)
 
+            call_cex = (
+                compute_cex_at_strike(row["ce_oi"], call_charm, spot, lot_size, is_call=True)
+                if row["ce_iv"]
+                else 0.0
+            )
+            put_cex = (
+                compute_cex_at_strike(row["pe_oi"], put_charm, spot, lot_size, is_call=False)
+                if row["pe_iv"]
+                else 0.0
+            )
+            net_cex = round(call_cex + put_cex, 2)
+
             dist_pct = round(((k - spot) / spot) * 100.0, 2)
 
             gex_strip.append(
@@ -482,6 +516,9 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
                     "call_vex_cr": call_vex,
                     "put_vex_cr": put_vex,
                     "net_vex_cr": net_vex,
+                    "call_cex_cr": call_cex,
+                    "put_cex_cr": put_cex,
+                    "net_cex_cr": net_cex,
                     "avg_iv": round(avg_iv, 1) if avg_iv is not None else None,
                 }
             )
@@ -510,6 +547,15 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
         total_call_vex = round(sum(s["call_vex_cr"] for s in gex_strip), 2)
         total_put_vex = round(sum(s["put_vex_cr"] for s in gex_strip), 2)
         total_net_vex = round(total_call_vex + total_put_vex, 2)
+
+        total_call_cex = round(sum(s["call_cex_cr"] for s in gex_strip), 2)
+        total_put_cex = round(sum(s["put_cex_cr"] for s in gex_strip), 2)
+        total_net_cex = round(total_call_cex + total_put_cex, 2)
+        charm_bias = (
+            "CHARM_BUY_UNWIND"
+            if total_net_cex > 5.0
+            else ("CHARM_SELL_UNWIND" if total_net_cex < -5.0 else "BALANCED")
+        )
 
         vanna_bias = (
             "EXPANSIVE_SQUEEZE"
@@ -560,9 +606,10 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
             "spot": round(spot, 2),
             "lot_size": lot_size,
             "expiry": first_exp,
-            "dte_days": dte_days,
+            "dte_days": round(float(dte_days), 3),
             "regime": regime,
             "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
+            "gex_sign_convention": "DEALER_LONG_CALL_SHORT_PUT_STANDARD",
             "skipped_null_greek_strikes": skipped_null_greek_strikes,
             "total_net_gex_cr": total_net_gex,
             "total_call_gex_cr": total_call_gex,
@@ -576,6 +623,10 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
             "total_call_vex_cr": total_call_vex,
             "total_put_vex_cr": total_put_vex,
             "vanna_bias": vanna_bias,
+            "total_net_cex_cr": total_net_cex,
+            "total_call_cex_cr": total_call_cex,
+            "total_put_cex_cr": total_put_cex,
+            "charm_bias": charm_bias,
             "zero_gamma_level": zero_gamma,
             "gamma_flip": zero_gamma,
             "call_wall": call_wall,

@@ -341,6 +341,7 @@ class UnifiedFyersRateGate:
         self._daily_429_strikes: int = 0
         self._daily_429_strikes_data: int = 0
         self._daily_429_strikes_tx: int = 0
+        self._strike_events: list[dict[str, Any]] = []
         self._minute_shield_active_data: bool = False
         self._minute_shield_active_tx: bool = False
         self._aimd_scale_data: float = 1.0
@@ -444,6 +445,7 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._aimd_scale_data = 1.0
@@ -460,6 +462,7 @@ class UnifiedFyersRateGate:
         retry_after_ms: Optional[float] = None,
         count_strike: bool = True,
         bucket: str = "DATA",
+        source_reason: str = "",
     ) -> None:
         """Apply reactive AIMD backoff + full-minute reset cooldown + 3-strike pre-block shield.
 
@@ -493,6 +496,20 @@ class UnifiedFyersRateGate:
                     self._daily_429_strikes_tx += 1
                 else:
                     self._daily_429_strikes_data += 1
+                self._strike_events.append(
+                    {
+                        "timestamp": datetime.now(IST).isoformat(),
+                        "bucket": bucket_norm,
+                        "reason": str(source_reason or "API_429")[:120],
+                        "minute_load": (
+                            len(self._sliding_window_tx)
+                            if bucket_norm == "TX"
+                            else len(self._sliding_window)
+                        ),
+                    }
+                )
+                if len(self._strike_events) > 20:
+                    self._strike_events = self._strike_events[-20:]
                 self._quota_dirty = True
 
             if bucket_norm == "TX":
@@ -555,6 +572,7 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._cooldown_until = 0.0
@@ -617,6 +635,12 @@ class UnifiedFyersRateGate:
                     self._daily_429_strikes = int(data.get("daily_429_strikes", 0) or 0)
                     self._daily_429_strikes_data = int(data.get("daily_429_strikes_data", 0) or 0)
                     self._daily_429_strikes_tx = int(data.get("daily_429_strikes_tx", 0) or 0)
+                    raw_events = data.get("strike_events")
+                    self._strike_events = (
+                        [e for e in raw_events if isinstance(e, dict)][-20:]
+                        if isinstance(raw_events, list)
+                        else []
+                    )
                     self._minute_shield_active_data = bool(
                         data.get("minute_shield_active_data", False)
                         or self._daily_429_strikes_data >= 3
@@ -656,6 +680,7 @@ class UnifiedFyersRateGate:
                     self._daily_429_strikes = 0
                     self._daily_429_strikes_data = 0
                     self._daily_429_strikes_tx = 0
+                    self._strike_events.clear()
                     self._minute_shield_active_data = False
                     self._minute_shield_active_tx = False
                     self._daily_by_category = {c: 0 for c in FyersCallCategory}
@@ -668,6 +693,7 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._daily_by_category = {c: 0 for c in FyersCallCategory}
@@ -683,6 +709,7 @@ class UnifiedFyersRateGate:
             "daily_429_strikes": self._daily_429_strikes,
             "daily_429_strikes_data": self._daily_429_strikes_data,
             "daily_429_strikes_tx": self._daily_429_strikes_tx,
+            "strike_events": list(self._strike_events[-20:]),
             "minute_shield_active_data": self._minute_shield_active_data,
             "minute_shield_active_tx": self._minute_shield_active_tx,
             "by_category": {c.name: int(cnt) for c, cnt in self._daily_by_category.items()},
@@ -743,6 +770,7 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._aimd_scale_data = 1.0
@@ -1239,12 +1267,13 @@ class UnifiedFyersRateGate:
         timeout: Optional[float] = None,
         *,
         action_priority: Optional[OrderActionPriority] = None,
+        caller: Optional[str] = None,
     ) -> bool:
         """
         Acquire permission to dispatch a Fyers API request.
         Blocks until capacity is available under independent DATA/TX sliding windows with AIMD recovery.
         """
-        if _ENABLE_CALLER_TRACKING or category in _MACRO_DATA_CATEGORIES:
+        if _ENABLE_CALLER_TRACKING:
             import sys
 
             try:
@@ -1267,6 +1296,11 @@ class UnifiedFyersRateGate:
                             self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
             except Exception as e_ct:
                 logger.debug(f"[market.fyers_rate_gate] Caller tracking skipped: {e_ct}")
+        else:
+            c_key = f"{category.name}:{caller or 'direct'}"
+            with self._lock:
+                if c_key in self._caller_counts or len(self._caller_counts) < 500:
+                    self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
 
         # Cooperate with scanner worker-pool monotonic deadlines so timed-out threads exit immediately
         if category not in (FyersCallCategory.ORDER, FyersCallCategory.URGENT_QUOTE):
@@ -1530,6 +1564,7 @@ class UnifiedFyersRateGate:
                 "daily_429_strikes": self._daily_429_strikes,
                 "daily_429_strikes_data": self._daily_429_strikes_data,
                 "daily_429_strikes_tx": self._daily_429_strikes_tx,
+                "strike_events": list(self._strike_events[-10:]),
                 "minute_shield_active": minute_shield_active,
                 "rest_of_day_block_risk": block_risk,
                 "aimd_scale_data": round(self._aimd_scale_data, 2),

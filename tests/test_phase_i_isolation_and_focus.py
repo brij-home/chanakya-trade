@@ -322,3 +322,35 @@ def test_gamma_unpin_skips_sub4_rupee_illiquid_strikes_and_picks_nearest_liquid(
         assert a.stop_loss < a.option_premium
         valid, reason = a.validate_data_integrity()
         assert valid is True, reason
+
+
+def test_ribbon_tickers_allowed_under_index_gg4_and_screener_desk(monkeypatch):
+    """Canonical index benchmarks in RIBBON_SPEC survive INDEX_GG4_DESK & INDEX_SCREENER_DESK."""
+    from types import SimpleNamespace
+    from market.ticker_stream import compute_ribbon_tickers
+
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_GG4_DESK")
+    assert allows_context_symbol("NSE:NIFTY 50") is True
+    assert allows_context_symbol("NSE:NIFTY BANK") is True
+    assert allows_context_symbol("BSE:SENSEX") is True
+    assert allows_context_symbol("NSE:INDIA VIX") is True
+    assert allows_context_symbol("NSE:NIFTY MID SELECT") is False
+    assert allows_context_symbol("NSE:SBIN-EQ") is False
+    assert allows_context_symbol("MCX:CRUDEOIL") is False
+
+    requested = []
+    monkeypatch.setattr(
+        "market.quotes.get_quote",
+        lambda syms: (
+            requested.extend(syms)
+            or {s: SimpleNamespace(last_price=25000.0, change=100.0, change_pct=0.4) for s in syms}
+        ),
+    )
+    gg4_tickers = compute_ribbon_tickers()
+    assert [t["symbol"] for t in gg4_tickers] == ["NIFTY", "BANKNIFTY", "SENSEX", "INDIA VIX"]
+    assert all(t["ltp"] == 25000.0 for t in gg4_tickers)
+
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_SCREENER_DESK")
+    assert allows_context_symbol("NSE:NIFTY MID SELECT") is True
+    scr_tickers = compute_ribbon_tickers()
+    assert "MIDCPNIFTY" in [t["symbol"] for t in scr_tickers]

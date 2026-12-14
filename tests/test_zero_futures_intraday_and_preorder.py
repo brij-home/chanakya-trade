@@ -223,7 +223,7 @@ def test_stage_primed_generates_broker_sl_limit_preorder():
         },
     )
 
-    rendered = render_auto_alert(alert)
+    rendered = render_auto_alert(alert, in_market=True)
 
     # 1. Header must display STAGE PRIMED
     assert "ADVANCE CALL" in rendered

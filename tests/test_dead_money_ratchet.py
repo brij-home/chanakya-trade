@@ -129,3 +129,38 @@ def test_dead_money_ratchet_does_not_fire_prematurely():
 
     if eval_res is not None:
         assert eval_res.new_milestone != "DEAD_MONEY_BREAKEVEN"
+
+
+def test_dead_money_ratchet_uses_triggered_at_not_primed_original_call_time():
+    """PRIMED watch created 56m ago and promoted to IGNITED 1m ago must NOT trigger DEAD_MONEY_BREAKEVEN."""
+    now_dt = datetime.now(IST)
+    primed_str = (now_dt - timedelta(minutes=56)).strftime("%Y-%m-%d %H:%M:%S IST")
+    ignited_str = (now_dt - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S IST")
+
+    alert = AutoAlert(
+        alert_id="aa-index-put-setup-banknifty-pe-64600-0915-20261214",
+        alert_type="INDEX_PUT_SETUP",
+        symbol="BANKNIFTY",
+        exchange="NFO",
+        direction="BEARISH",
+        stage="IGNITED",
+        headline="BANKNIFTY 64600 PE Ignited",
+        summary="Put breakdown",
+        ltp=974.5,
+        trigger_level=973.3,
+        stop_loss=751.8,
+        target_level=1231.8,
+        strike=64600.0,
+        option_type="PE",
+        contract_symbol="NSE:BANKNIFTY26DEC64600PE",
+        option_premium=973.3,
+        underlying_spot=64252.7,
+        created_at=primed_str,
+        original_call_time=primed_str,
+        triggered_at=ignited_str,
+        actionable_plan={"target_1": 1231.8, "stop_loss": "₹751.80"},
+    )
+
+    eval_res = evaluate_alert_targets_and_trailing(alert, current_ltp=995.0)
+    if eval_res is not None:
+        assert eval_res.new_milestone != "DEAD_MONEY_BREAKEVEN"

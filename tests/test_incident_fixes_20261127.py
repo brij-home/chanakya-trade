@@ -140,10 +140,14 @@ def test_get_memory_status_stale_ok_nonblocking_when_refresh_locked():
 
 
 def test_win_proactor_handler_presence_in_web_api_source():
-    """Verify web/api.py installs Windows Proactor exception handler for _call_connection_lost."""
+    """Verify web lifespan installs Windows Proactor exception handler for _call_connection_lost."""
     import pathlib
 
-    src = pathlib.Path("web/api.py").read_text(encoding="utf-8")
+    src = (
+        pathlib.Path("web/api.py").read_text(encoding="utf-8")
+        + "\n"
+        + pathlib.Path("web/background_tasks.py").read_text(encoding="utf-8")
+    )
     assert "_win_proactor_exception_handler" in src
     assert "_ProactorBasePipeTransport._call_connection_lost" in src
     assert sys.platform  # keeps sys import used

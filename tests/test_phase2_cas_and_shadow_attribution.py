@@ -198,6 +198,7 @@ def test_memory_guard_trim_tolerates_none_callback(monkeypatch):
     from engine import memory_guard
 
     monkeypatch.setattr(memory_guard, "_trim_callbacks", [lambda: None, lambda: 4])
+    monkeypatch.setattr("market.single_flight_cache.trim_registered_caches", lambda **_kw: 0)
     res = memory_guard.trim_memory_if_needed(force=True)
     assert res["triggered"] is True
     assert res["items_evicted"] == 4
@@ -459,6 +460,7 @@ def test_events_nse_403_falls_back_to_bse_and_applies_negative_backoff(
 
     monkeypatch.setattr(events, "get_nse_client", lambda: _MockNse403Client())
     monkeypatch.setattr(httpx, "Client", _MockBseClient)
+    monkeypatch.setattr("market.http_pool.get_shared_client", lambda: _MockBseClient())
 
     caplog.set_level(logging.WARNING, logger="market.single_flight_cache")
     ev_list = events.get_earnings_calendar(symbols=["RELIANCE"], days=7)
@@ -490,6 +492,7 @@ def test_events_nse_403_falls_back_to_bse_and_applies_negative_backoff(
             raise RuntimeError("BSE offline")
 
     monkeypatch.setattr(httpx, "Client", _MockFailBseClient)
+    monkeypatch.setattr("market.http_pool.get_shared_client", lambda: _MockFailBseClient())
     events.get_earnings_calendar(days=7)
     events.get_earnings_calendar(days=7)
     assert fail_calls == 1

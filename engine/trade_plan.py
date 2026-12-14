@@ -38,9 +38,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import threading
-import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -51,6 +48,7 @@ logger = logging.getLogger("chanakya.trade_plan")
 from config.constants import IST_ZONE as IST
 from engine.dynamic_risk import resolve_price_tier
 from market.instruments import format_strike
+from market.single_flight_cache import BoundedTTLCache
 
 
 @dataclass
@@ -217,18 +215,20 @@ def compute_market_session_eta(
         return f"~{eta_minutes} mins ({days_rolled + 1} sessions / ~{arr_time.strftime('%b %d %H:%M')} IST)"
 
 
-_TRADE_PLAN_CACHE: OrderedDict[str, tuple[float, TradePlan]] = OrderedDict()
-_TRADE_PLAN_LOCK = threading.Lock()
 _TRADE_PLAN_TTL = 180.0  # 3 minutes cache for historical structural plan
 _TRADE_PLAN_MAX_SIZE = 256
+_trade_plan_ttl_cache: BoundedTTLCache[str, TradePlan] = BoundedTTLCache(
+    ttl_seconds=_TRADE_PLAN_TTL,
+    max_size=_TRADE_PLAN_MAX_SIZE,
+    name="trade_plan",
+)
+_TRADE_PLAN_CACHE = _trade_plan_ttl_cache._store
+_TRADE_PLAN_LOCK = _trade_plan_ttl_cache.lock
 
 
 def clear_trade_plan_cache() -> int:
     """Evict all cached trade plans from RAM. Hermetic test isolation."""
-    with _TRADE_PLAN_LOCK:
-        cnt = len(_TRADE_PLAN_CACHE)
-        _TRADE_PLAN_CACHE.clear()
-        return cnt
+    return _trade_plan_ttl_cache.clear()
 
 
 try:
@@ -267,25 +267,19 @@ def calculate_trade_plan(
         cache_key = (
             f"{clean_sym}:{canonical_dir}:{round(spot, 0)}:{timeframe}:{has_active_blast}:{ref_key}"
         )
-        now_ts = time.time()
-        with _TRADE_PLAN_LOCK:
-            entry = _TRADE_PLAN_CACHE.get(cache_key)
-            if entry is not None:
-                ts, cached_plan = entry
-                if now_ts - ts < _TRADE_PLAN_TTL:
-                    _TRADE_PLAN_CACHE.move_to_end(cache_key)
-                    return cached_plan
-                _TRADE_PLAN_CACHE.pop(cache_key, None)
+        cached_plan = _trade_plan_ttl_cache.get(cache_key)
+        if cached_plan is not None:
+            return cached_plan
 
     # ── 1. Resolve Live Spot Price ────────────────────────────────────────────
     ltp = spot
     if ltp <= 0:
         try:
-            from market.quotes import get_live_quote
+            from market.quotes import get_ltp
 
-            q = get_live_quote(clean_sym)
-            if q and getattr(q, "ltp", None) and q.ltp > 0:
-                ltp = float(q.ltp)
+            fetched_ltp = get_ltp(clean_sym)
+            if fetched_ltp and float(fetched_ltp) > 0:
+                ltp = float(fetched_ltp)
         except Exception as e_suppressed:
             logger.debug(f"[engine.trade_plan] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -294,9 +288,9 @@ def calculate_trade_plan(
     has_custom_df = df is not None
     try:
         if df is None or len(df) < 5:
-            from market.history import get_ohlcv
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            df = get_ohlcv(clean_sym, days=30, interval="day")
+            df = get_ohlcv_cached_first(clean_sym, exchange=exchange, interval="day", days=30)
         if df is not None and len(df) >= 5:
             # 14-period ATR
             high = df["High"] if "High" in df.columns else df["high"]
@@ -372,9 +366,9 @@ def calculate_trade_plan(
                 clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
                 or df is None
             ):
-                from market.options import get_options_chain
+                from engine.market_data_bus import get_chain_cached_first
 
-                chain = get_options_chain(clean_sym)
+                chain = get_chain_cached_first(clean_sym)
             if chain:
                 from market.options import get_max_pain
 
@@ -1400,17 +1394,7 @@ def calculate_trade_plan(
         cache_key = (
             f"{clean_sym}:{canonical_dir}:{round(ltp, 0)}:{timeframe}:{has_active_blast}:{ref_key}"
         )
-        now_ts = time.time()
-        cutoff = now_ts - _TRADE_PLAN_TTL
-        with _TRADE_PLAN_LOCK:
-            _TRADE_PLAN_CACHE[cache_key] = (now_ts, res)
-            _TRADE_PLAN_CACHE.move_to_end(cache_key)
-            if len(_TRADE_PLAN_CACHE) > _TRADE_PLAN_MAX_SIZE:
-                for k in list(_TRADE_PLAN_CACHE.keys()):
-                    if _TRADE_PLAN_CACHE[k][0] < cutoff:
-                        _TRADE_PLAN_CACHE.pop(k, None)
-                while len(_TRADE_PLAN_CACHE) > _TRADE_PLAN_MAX_SIZE:
-                    _TRADE_PLAN_CACHE.popitem(last=False)
+        _trade_plan_ttl_cache.set(cache_key, res)
 
     return res
 

@@ -16,52 +16,66 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Generator, Optional
 
 from config.paths import app_data_path
-from engine.db_pool import open_sqlite_connection
+from engine.db_pool import get_sqlite_pool
 
 logger = logging.getLogger("engine.stage1_live_guard")
 
 STAGE1_REQUIRED_CLEAN_SESSIONS = 10
+_STAGE1_INIT_LOCK = threading.Lock()
+_STAGE1_INIT_PATHS: set[str] = set()
 
 
 def _stage1_db_path() -> Path:
     return app_data_path("stage1_rollout.db")
 
 
+@contextmanager
+def _stage1_tx() -> Generator[Any, None, None]:
+    db_path = _init_stage1_db()
+    with get_sqlite_pool(db_path, max_conns=4, timeout=15.0).transaction() as conn:
+        yield conn
+
+
 def _init_stage1_db() -> Path:
     db_path = _stage1_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = open_sqlite_connection(db_path, timeout_sec=15.0)
-    try:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS stage1_live_sessions (
-                session_date TEXT PRIMARY KEY,
-                account_id TEXT NOT NULL DEFAULT '',
-                sleeve_id TEXT NOT NULL DEFAULT '',
-                max_lots_used INTEGER NOT NULL DEFAULT 1,
-                slippage_diff_bps REAL NOT NULL DEFAULT 0.0,
-                charges_diff_inr REAL NOT NULL DEFAULT 0.0,
-                contract_note_trades INTEGER NOT NULL DEFAULT 0,
-                tco_logged_trades INTEGER NOT NULL DEFAULT 0,
-                is_clean INTEGER NOT NULL DEFAULT 0,
-                verdict TEXT NOT NULL DEFAULT 'PENDING',
-                recorded_at TEXT NOT NULL,
-                details_json TEXT NOT NULL DEFAULT '{}'
+    resolved = str(db_path.resolve())
+    if resolved in _STAGE1_INIT_PATHS:
+        return db_path
+    with _STAGE1_INIT_LOCK:
+        if resolved in _STAGE1_INIT_PATHS:
+            return db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with get_sqlite_pool(db_path, max_conns=4, timeout=15.0).transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS stage1_live_sessions (
+                    session_date TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL DEFAULT '',
+                    sleeve_id TEXT NOT NULL DEFAULT '',
+                    max_lots_used INTEGER NOT NULL DEFAULT 1,
+                    slippage_diff_bps REAL NOT NULL DEFAULT 0.0,
+                    charges_diff_inr REAL NOT NULL DEFAULT 0.0,
+                    contract_note_trades INTEGER NOT NULL DEFAULT 0,
+                    tco_logged_trades INTEGER NOT NULL DEFAULT 0,
+                    is_clean INTEGER NOT NULL DEFAULT 0,
+                    verdict TEXT NOT NULL DEFAULT 'PENDING',
+                    recorded_at TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_stage1_acct_date ON stage1_live_sessions(account_id, session_date)"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_stage1_acct_date ON stage1_live_sessions(account_id, session_date)"
+            )
+        _STAGE1_INIT_PATHS.add(resolved)
     return db_path
 
 
@@ -84,8 +98,7 @@ def record_stage1_live_session(
     now_iso = datetime.now(timezone.utc).isoformat()
     sess_str = str(session_date).strip()[:10]
     det_json = json.dumps(details or {}, sort_keys=True, default=str)
-    conn = open_sqlite_connection(db_path, timeout_sec=15.0)
-    try:
+    with get_sqlite_pool(db_path, max_conns=4, timeout=15.0).transaction() as conn:
         conn.execute(
             """
             INSERT INTO stage1_live_sessions (
@@ -121,17 +134,13 @@ def record_stage1_live_session(
                 det_json,
             ),
         )
-        conn.commit()
-    finally:
-        conn.close()
     return get_stage1_rollout_status(account_id=account_id)
 
 
 def get_stage1_rollout_status(*, account_id: Optional[str] = None) -> dict[str, Any]:
     """Return consecutive clean Stage-1 live sessions count and active lot/sleeve limits."""
     db_path = _init_stage1_db()
-    conn = open_sqlite_connection(db_path, timeout_sec=15.0)
-    try:
+    with get_sqlite_pool(db_path, max_conns=4, timeout=15.0).acquire() as conn:
         if account_id and account_id.strip():
             rows = conn.execute(
                 "SELECT * FROM stage1_live_sessions WHERE account_id = ? ORDER BY session_date DESC LIMIT 30",
@@ -141,8 +150,6 @@ def get_stage1_rollout_status(*, account_id: Optional[str] = None) -> dict[str, 
             rows = conn.execute(
                 "SELECT * FROM stage1_live_sessions ORDER BY session_date DESC LIMIT 30"
             ).fetchall()
-    finally:
-        conn.close()
 
     records = [dict(r) for r in rows]
     consecutive_clean = 0

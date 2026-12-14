@@ -390,15 +390,41 @@ def get_sqlite_pool(
     *,
     max_conns: int = 4,
     timeout: float = 30.0,
+    page_cache_kb: int = 32000,
+    mmap_size: int = 134217728,
+    synchronous: str = "NORMAL",
+    foreign_keys: Optional[bool] = True,
+    incremental_vacuum: bool = True,
 ) -> SQLiteConnectionPool:
     """Return a shared, thread-safe bounded SQLiteConnectionPool keyed by resolved path."""
     resolved = str(Path(db_path).resolve())
     with _POOL_REGISTRY_LOCK:
         pool = _SHARED_POOLS.get(resolved)
         if pool is None or pool._closed:
-            pool = SQLiteConnectionPool(resolved, max_conns=max_conns, timeout=timeout)
+            pool = SQLiteConnectionPool(
+                resolved,
+                max_conns=max_conns,
+                timeout=timeout,
+                page_cache_kb=page_cache_kb,
+                mmap_size=mmap_size,
+                synchronous=synchronous,
+                foreign_keys=foreign_keys,
+                incremental_vacuum=incremental_vacuum,
+            )
             _SHARED_POOLS[resolved] = pool
         return pool
+
+
+def close_sqlite_pool(db_path: Union[str, os.PathLike[str]]) -> None:
+    """Close and evict a specific shared SQLiteConnectionPool by path."""
+    resolved = str(Path(db_path).resolve())
+    with _POOL_REGISTRY_LOCK:
+        pool = _SHARED_POOLS.pop(resolved, None)
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception as exc:
+                logger.debug(f"[engine.db_pool] Error closing pool {resolved}: {exc}")
 
 
 def close_all_sqlite_pools() -> None:

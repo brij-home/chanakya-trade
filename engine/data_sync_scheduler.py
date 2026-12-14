@@ -457,6 +457,17 @@ class DataSyncScheduler:
 
         with self._lock:
             self._last_matrix_warmup_date = today_str
+        rehydrate_res: dict[str, Any] = {}
+        try:
+            from engine.session_rehydrator import ensure_session_rehydrated
+
+            rehydrate_res = ensure_session_rehydrated(
+                now_dt=now_ist,
+                allow_rest_gap_fill=True,
+                force=force,
+            )
+        except Exception as _rehyd_err:
+            logger.debug(f"[DataSync] Session rehydration note: {_rehyd_err}")
         logger.info(
             f"[DataSync] Pre-open Parquet -> MarketMatrix warmup: {seeded_symbols} symbols, "
             f"{seeded_bars} {tf_key} bars loaded (0 REST calls)."
@@ -467,6 +478,7 @@ class DataSyncScheduler:
             "interval": tf_key,
             "seeded_symbols": seeded_symbols,
             "seeded_bars": seeded_bars,
+            "rehydration": rehydrate_res,
         }
 
     def sync_daily_event_calendar(self, force: bool = False) -> Dict[str, Any]:
@@ -663,13 +675,16 @@ class DataSyncScheduler:
             if self._last_events_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_event_calendar)
             if self._last_premarket_sync_date != today_str:
+                from config.discovery_policy import get_discovery_policy
                 from engine.daily_levels import get_daily_levels_store
 
+                _dl_policy = get_discovery_policy()
+                _premarket_min = 4 if _dl_policy.index_gg4_desk else 200
                 store = get_daily_levels_store()
                 cached_count = len(store.get_all_for_today(today_str))
-                if cached_count < 200:
+                if cached_count < _premarket_min:
                     logger.info(
-                        f"[DataSync] Session level check: {cached_count} levels cached; priming full F&O universe for {today_str}..."
+                        f"[DataSync] Session level check: {cached_count} levels cached; priming universe (profile={_dl_policy.profile}) for {today_str}..."
                     )
                     await asyncio.to_thread(self.sync_premarket_levels)
                 else:
@@ -678,13 +693,16 @@ class DataSyncScheduler:
                         f"[DataSync] Pre-market levels verified on disk/RAM ({cached_count} symbols for {today_str})."
                     )
             else:
+                from config.discovery_policy import get_discovery_policy
                 from engine.daily_levels import get_daily_levels_store
 
+                _dl_policy = get_discovery_policy()
+                _integrity_min = 4 if _dl_policy.index_gg4_desk else 10
                 store = get_daily_levels_store()
                 cached_count = len(store.get_all_for_today(today_str))
-                if cached_count < 10:
+                if cached_count < _integrity_min:
                     logger.warning(
-                        f"[DataSync] DailyLevels store under-populated ({cached_count} < 10 for {today_str}); re-priming F&O universe..."
+                        f"[DataSync] DailyLevels store under-populated ({cached_count} < {_integrity_min} for {today_str}); re-priming universe..."
                     )
                     await asyncio.to_thread(self.sync_premarket_levels)
 

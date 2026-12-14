@@ -64,13 +64,14 @@ def detect_strat_scalp_setups(
         if is_test:
             return []
         try:
-            from market.history import get_ohlcv
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            df = get_ohlcv(
+            df = get_ohlcv_cached_first(
                 clean_sym,
                 exchange=exchange,
                 interval=timeframe,
                 days=3 if is_intraday else 30,
+                min_bars=min_bars,
             )
         except Exception as e_hist:
             logger.debug(f"[strat_scalper] OHLCV fetch failed for {clean_sym}: {e_hist}")

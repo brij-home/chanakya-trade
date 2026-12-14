@@ -127,7 +127,10 @@ def evaluate_dispersion_sleeve(
             rationale="Insufficient overlapping constituent return bars.",
         )
 
-    rvs = mat.std(ddof=1) * np.sqrt(252.0) * 100.0
+    from alpha.regime_hmm import infer_annualization_factor
+
+    ann_factor = infer_annualization_factor(mat.index)
+    rvs = mat.std(ddof=1) * np.sqrt(ann_factor) * 100.0
     avg_rv = float(rvs.mean())
     corr_m = mat.corr().to_numpy(dtype=np.float64)
     k = corr_m.shape[0]

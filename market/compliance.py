@@ -22,8 +22,6 @@ import ipaddress
 import logging
 import os
 import re
-import threading
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime
 from typing import Any, Callable, Optional
@@ -40,9 +38,16 @@ DEFAULT_STATIC_IP_ENDPOINTS: tuple[str, ...] = (
 _ALGO_SUFFIX_LIVE = "-200"
 _ALGO_SUFFIX_LEGACY = "-100"
 _FYERS_DAILY_TOKEN_RESET_IST = dtime(6, 30)
-_PUBLIC_IP_CACHE_LOCK = threading.Lock()
-_PUBLIC_IP_CACHE: dict[Optional[str], tuple[float, str]] = {}
+from market.single_flight_cache import BoundedTTLCache
+
 _PUBLIC_IP_TTL_SEC: float = 60.0
+_public_ip_ttl_cache: BoundedTTLCache[Optional[str], str] = BoundedTTLCache(
+    ttl_seconds=_PUBLIC_IP_TTL_SEC,
+    max_size=16,
+    name="compliance_public_ip",
+)
+_PUBLIC_IP_CACHE_LOCK = _public_ip_ttl_cache.lock
+_PUBLIC_IP_CACHE = _public_ip_ttl_cache._store
 
 
 @dataclass
@@ -156,11 +161,9 @@ def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None)
     ).strip() or None
     is_test = "PYTEST_CURRENT_TEST" in os.environ
     if not is_test:
-        now_m = time.monotonic()
-        with _PUBLIC_IP_CACHE_LOCK:
-            cached_ip = _PUBLIC_IP_CACHE.get(eff_proxy)
-            if cached_ip is not None and (now_m - cached_ip[0]) < _PUBLIC_IP_TTL_SEC:
-                return cached_ip[1]
+        cached_ip = _public_ip_ttl_cache.get(eff_proxy)
+        if cached_ip is not None:
+            return cached_ip
     client_kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
     if eff_proxy:
         # Enforce explicit proxy routing without ambient env fallback to verify split-tunnel egress.
@@ -178,8 +181,7 @@ def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None)
                 if isinstance(addr, ipaddress.IPv4Address):
                     ip_str = str(addr)
                     if not is_test:
-                        with _PUBLIC_IP_CACHE_LOCK:
-                            _PUBLIC_IP_CACHE[eff_proxy] = (time.monotonic(), ip_str)
+                        _public_ip_ttl_cache.set(eff_proxy, ip_str)
                     return ip_str
         except Exception as exc:
             last_err = exc

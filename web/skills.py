@@ -53,13 +53,7 @@ import concurrent.futures
 
 logger = logging.getLogger("chanakya.web.skills")
 
-# Dedicated bounded thread pool for quote batch fetches to prevent starving general API endpoints
-_quotes_batch_executor = concurrent.futures.ThreadPoolExecutor(
-    max_workers=3, thread_name_prefix="QuotesBatchWorker"
-)
-_alerts_serializer_pool = concurrent.futures.ThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="AlertsSerializer"
-)
+from engine.shared_executors import get_io_executor
 
 # Fix Windows charmap / cp1252 codec errors for unicode console prints
 if sys.platform == "win32":
@@ -107,15 +101,21 @@ class _LRUSessionStore:
         self._lock = _threading.Lock()
         self.maxsize = maxsize
         self.ttl = ttl
+        self.name = "chat_sessions"
+        self._hits = 0
+        self._misses = 0
 
     def get(self, key: str) -> object | None:
         with self._lock:
             if key not in self._store:
+                self._misses += 1
                 return None
             session, ts = self._store[key]
             if _time_mod.time() - ts > self.ttl:
                 del self._store[key]
+                self._misses += 1
                 return None
+            self._hits += 1
             self._store.move_to_end(key)  # mark recently used
             return session
 
@@ -164,9 +164,31 @@ class _LRUSessionStore:
             self._evict_expired_unsafe()
             return len(self._store)
 
-    def clear(self) -> None:
+    def clear(self) -> int:
         with self._lock:
+            cnt = len(self._store)
             self._store.clear()
+            return cnt
+
+    def purge_expired(self) -> int:
+        """Evict all TTL-expired sessions under lock and return count removed."""
+        with self._lock:
+            before = len(self._store)
+            self._evict_expired_unsafe()
+            return before - len(self._store)
+
+    def stats(self) -> dict[str, object]:
+        """Return SSOT cache observability metrics compatible with get_all_cache_stats()."""
+        with self._lock:
+            return {
+                "name": self.name,
+                "kind": "LRUSessionStore",
+                "size": len(self._store),
+                "max_size": self.maxsize,
+                "hits": self._hits,
+                "swr_hits": 0,
+                "misses": self._misses,
+            }
 
     def _evict_expired_unsafe(self) -> None:
         """Evict all TTL-expired sessions. Must be called while holding self._lock."""
@@ -179,6 +201,18 @@ class _LRUSessionStore:
 _chat_sessions: _LRUSessionStore = _LRUSessionStore(
     maxsize=_CHAT_SESSION_MAX, ttl=_CHAT_SESSION_TTL
 )
+try:
+    from market.single_flight_cache import register_cache_instance
+
+    register_cache_instance(_chat_sessions)
+except Exception as _sc_err:
+    logger.debug(f"[web.skills] Chat session cache registration suppressed: {_sc_err}")
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(_chat_sessions.clear)
+except Exception as _mg_err:
+    logger.debug(f"[web.skills] memory_guard registration suppressed: {_mg_err}")
 
 # ── Active stream tracking (#113 mid-stream context injection) ──
 # Keyed by stream_id → MultiAgentAnalyzer instance.
@@ -303,7 +337,7 @@ async def skill_quotes_batch(req: BatchQuotesRequest):
             instruments = instruments[:60]
 
         loop = asyncio.get_running_loop()
-        quotes_dict = await loop.run_in_executor(_quotes_batch_executor, get_quote, instruments)
+        quotes_dict = await loop.run_in_executor(get_io_executor(), get_quote, instruments)
         out = {}
         for k, q in quotes_dict.items():
             if q and getattr(q, "last_price", 0) > 0:
@@ -1174,12 +1208,12 @@ async def skill_analyze(req: AnalyzeRequest):
         try:
             from market.quotes import get_quote
 
-            q = get_quote([f"{exch}:{sym}"])
+            q = await asyncio.to_thread(get_quote, [f"{exch}:{sym}"])
             if q:
                 spot = list(q.values())[0].last_price
             if exch == "NSE" and (not spot or spot <= 0):
                 # Cross-exchange fallback: if no quote on NSE, try BSE
-                q_bse = get_quote([f"BSE:{sym}"])
+                q_bse = await asyncio.to_thread(get_quote, [f"BSE:{sym}"])
                 if q_bse and list(q_bse.values())[0].last_price > 0:
                     exch = "BSE"
                     spot = list(q_bse.values())[0].last_price
@@ -1865,16 +1899,19 @@ async def skill_auto_alerts_list(req: Optional[AutoAlertsListRequest] = None):
         counts = auto_alert_engine.get_counts()
 
         # Serialize off-event-loop and return direct Response to bypass FastAPI's slow jsonable_encoder recursion
+        try:
+            import orjson as _orjson
+        except ImportError:
+            _orjson = None  # type: ignore[assignment]
+
         def _encode_payload(alts, cnts):
-            return json.dumps(
-                {"status": "ok", "data": [a.to_dict() for a in alts], "counts": cnts},
-                default=str,
-            ).encode("utf-8")
+            payload = {"status": "ok", "data": [a.to_dict() for a in alts], "counts": cnts}
+            if _orjson is not None:
+                return _orjson.dumps(payload, default=str)
+            return json.dumps(payload, default=str).encode("utf-8")
 
         loop = asyncio.get_running_loop()
-        raw_bytes = await loop.run_in_executor(
-            _alerts_serializer_pool, _encode_payload, alerts, counts
-        )
+        raw_bytes = await loop.run_in_executor(get_io_executor(), _encode_payload, alerts, counts)
         return Response(content=raw_bytes, media_type="application/json")
     except Exception as e:
         raise _err(str(e))
@@ -5195,7 +5232,9 @@ async def skill_trending(req: Optional[TrendingSkillRequest] = None):
         refresh = req.refresh if req else False
 
         if not refresh:
-            cached = cache_get("dynamic_trending_tickers", namespace="market", max_age_seconds=300)
+            cached = await asyncio.to_thread(
+                cache_get, "dynamic_trending_tickers", namespace="market", max_age_seconds=300
+            )
             if cached and isinstance(cached, list) and len(cached) > 0:
                 return _ok({"items": cached[:limit]})
 
@@ -5270,7 +5309,7 @@ async def skill_trending(req: Optional[TrendingSkillRequest] = None):
         instruments = [c["inst"] for c in candidates_meta]
         quotes = {}
         try:
-            quotes = get_quote(instruments)
+            quotes = await asyncio.to_thread(get_quote, instruments)
         except Exception as e_suppressed:
             logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -5292,7 +5331,9 @@ async def skill_trending(req: Optional[TrendingSkillRequest] = None):
             )
 
         if items:
-            cache_set("dynamic_trending_tickers", items, namespace="market", ttl_minutes=5)
+            await asyncio.to_thread(
+                cache_set, "dynamic_trending_tickers", items, namespace="market", ttl_minutes=5
+            )
 
         return _ok({"items": items[:limit]})
     except Exception as e:
@@ -5780,29 +5821,27 @@ def _compute_dashboard_snapshot_sync(req: Optional[DashboardSnapshotRequest] = N
                 except Exception:
                     return None
 
-            import concurrent.futures
+            executor = get_io_executor()
+            fut_fund = executor.submit(_fetch_fund)
+            fut_forensic = executor.submit(_fetch_forensic)
+            fut_mb = executor.submit(_fetch_mb)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-                fut_fund = executor.submit(_fetch_fund)
-                fut_forensic = executor.submit(_fetch_forensic)
-                fut_mb = executor.submit(_fetch_mb)
-
-                done, _ = concurrent.futures.wait([fut_fund, fut_forensic, fut_mb], timeout=2.0)
-                if fut_fund in done:
-                    try:
-                        fund_snap = fut_fund.result()
-                    except Exception as e_suppressed:
-                        logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-                if fut_forensic in done:
-                    try:
-                        forensic_rep = fut_forensic.result()
-                    except Exception as e_suppressed:
-                        logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-                if fut_mb in done:
-                    try:
-                        mb_rep = fut_mb.result()
-                    except Exception as e_suppressed:
-                        logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+            done, _ = concurrent.futures.wait([fut_fund, fut_forensic, fut_mb], timeout=2.0)
+            if fut_fund in done:
+                try:
+                    fund_snap = fut_fund.result()
+                except Exception as e_suppressed:
+                    logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+            if fut_forensic in done:
+                try:
+                    forensic_rep = fut_forensic.result()
+                except Exception as e_suppressed:
+                    logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+            if fut_mb in done:
+                try:
+                    mb_rep = fut_mb.result()
+                except Exception as e_suppressed:
+                    logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 
         # Technical setups require valid LTP. If df/ms_report/vp_report are not computed, synthesize sound fallback quant metrics
         if cur_ltp <= 0:
@@ -7204,10 +7243,8 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
                 404,
             )
 
-        # Run quantitative evaluations in parallel without blocking shutdown(wait=True)
-        # if any upstream thread stalls past its budget.
+        # Run quantitative evaluations on shared bounded I/O executor without blocking if upstream stalls.
         import time as _time
-        from concurrent.futures import ThreadPoolExecutor
         from analysis.multibagger import scan_multibagger_opportunity
         from market.sentiment import get_fii_dii_data
 
@@ -7217,52 +7254,47 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
         mb = None
         flows = None
 
-        executor = ThreadPoolExecutor(max_workers=5)
-        try:
-            deadline = _time.monotonic() + 5.5
-            fut_ms = executor.submit(analyze_market_structure, sym, exchange=exch)
-            fut_vp = executor.submit(analyze_volume_profile, sym, exchange=exch)
-            fut_fa = None if is_index else executor.submit(audit_forensics, sym)
-            fut_mb = (
-                None
-                if is_index
-                else executor.submit(scan_multibagger_opportunity, sym, exchange=exch)
-            )
-            fut_flows = executor.submit(get_fii_dii_data, days=1)
+        executor = get_io_executor()
+        deadline = _time.monotonic() + 5.5
+        fut_ms = executor.submit(analyze_market_structure, sym, exchange=exch)
+        fut_vp = executor.submit(analyze_volume_profile, sym, exchange=exch)
+        fut_fa = None if is_index else executor.submit(audit_forensics, sym)
+        fut_mb = (
+            None if is_index else executor.submit(scan_multibagger_opportunity, sym, exchange=exch)
+        )
+        fut_flows = executor.submit(get_fii_dii_data, days=1)
 
-            def _wait(fut, cap=4.5):
-                if fut is None:
-                    return None
-                rem = max(0.05, min(cap, deadline - _time.monotonic()))
-                return fut.result(timeout=rem)
+        def _wait(fut, cap=4.5):
+            if fut is None:
+                return None
+            rem = max(0.05, min(cap, deadline - _time.monotonic()))
+            return fut.result(timeout=rem)
 
-            for attr_name, fut, cap in (
-                ("ms", fut_ms, 4.5),
-                ("vp", fut_vp, 4.5),
-                ("fa", fut_fa, 4.0),
-                ("mb", fut_mb, 4.0),
-                ("flows", fut_flows, 3.0),
-            ):
-                if fut is None:
-                    continue
-                try:
-                    res = _wait(fut, cap)
-                    if attr_name == "ms":
-                        ms = res
-                    elif attr_name == "vp":
-                        vp = res
-                    elif attr_name == "fa":
-                        fa = res
-                    elif attr_name == "mb":
-                        mb = res
-                    elif attr_name == "flows" and res:
-                        flows = res[0]
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[web.skills] Non-fatal {attr_name} timeout/error suppressed: {e_suppressed}"
-                    )
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+        for attr_name, fut, cap in (
+            ("ms", fut_ms, 4.5),
+            ("vp", fut_vp, 4.5),
+            ("fa", fut_fa, 4.0),
+            ("mb", fut_mb, 4.0),
+            ("flows", fut_flows, 3.0),
+        ):
+            if fut is None:
+                continue
+            try:
+                res = _wait(fut, cap)
+                if attr_name == "ms":
+                    ms = res
+                elif attr_name == "vp":
+                    vp = res
+                elif attr_name == "fa":
+                    fa = res
+                elif attr_name == "mb":
+                    mb = res
+                elif attr_name == "flows" and res:
+                    flows = res[0]
+            except Exception as e_suppressed:
+                logger.debug(
+                    f"[web.skills] Non-fatal {attr_name} timeout/error suppressed: {e_suppressed}"
+                )
 
         # Compute dynamic conviction score
         base_score = 65

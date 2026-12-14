@@ -713,24 +713,56 @@ def evaluate_institutional_quality_gate(
         )
 
     # ── 6c. Check 5c: High DTE / Monthly Contract Vehicle Risk ────────────────
+    _qg_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
+    _qg_atype = str(getattr(alert, "alert_type", "") or "").upper()
+    _is_scalp_setup = _qg_horizon == "SCALP" or "MICRO_SCALP" in _qg_atype
     dte = (getattr(alert, "metrics", {}) or {}).get("dte")
+    if dte is None:
+        dte = getattr(alert, "dte", None)
+    if dte is None and exp_date_str:
+        try:
+            from datetime import date as _qg_date
+
+            dte = max(0, (_qg_date.fromisoformat(str(exp_date_str)[:10]) - now_dt.date()).days)
+        except Exception:
+            dte = None
     prem_val = (
         getattr(alert, "option_premium", None)
         or (getattr(alert, "metrics", {}) or {}).get("option_premium")
         or getattr(alert, "ltp", 0.0)
     )
+    spot_ref_qg = float(
+        getattr(alert, "underlying_spot", None)
+        or (getattr(alert, "metrics", {}) or {}).get("spot")
+        or (getattr(alert, "actionable_plan", {}) or {}).get("underlying_spot")
+        or 0.0
+    )
+    has_weekly_expiries = clean_sym in ("NIFTY", "SENSEX")
     is_index = any(
         k in clean_sym for k in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
     )
-    if is_index and bool(alert.strike or alert.option_type or alert.contract_symbol):
-        if dte is not None and dte >= 8:
+    # Fast scalps (15-45m) hold for minutes: 8-30 DTE options actually have LOWER intraday theta
+    # bleed than 0-2 DTE weeklies, while debit spreads slash scalp net-delta convexity.
+    if (
+        is_index
+        and not _is_scalp_setup
+        and bool(alert.strike or alert.option_type or alert.contract_symbol)
+    ):
+        if dte is not None and dte >= 8 and (is_swing_or_positional or has_weekly_expiries):
             notes.append(
                 f"Monthly/Multi-Week Expiry ({dte} DTE >= 8): Naked long options carry severe theta decay; defined-risk spread mandated."
             )
-        elif prem_val and prem_val >= 450.0:
-            notes.append(
-                f"High Outlay Premium (₹{prem_val:,.1f} >= ₹450): Elevated capital at risk; defined-risk spread mandated."
+        elif prem_val:
+            prem_f = float(prem_val)
+            is_high_outlay = (
+                (prem_f >= 450.0 and (prem_f / spot_ref_qg) >= 0.020)
+                if spot_ref_qg > 0
+                else prem_f >= (900.0 if clean_sym in ("BANKNIFTY", "SENSEX", "BANKEX") else 450.0)
             )
+            if is_high_outlay:
+                notes.append(
+                    f"High Outlay Premium (₹{prem_f:,.1f}): Elevated capital at risk; defined-risk spread mandated."
+                )
 
     # ── 6d. Check 5d: Low-Liquidity Chop & Volume Drift Floor (Crypto & Commodity) ──
     rvol_metric = (getattr(alert, "metrics", {}) or {}).get("rvol") or (
@@ -822,9 +854,6 @@ def evaluate_institutional_quality_gate(
     # 2. Multi-Timeframe Structural Caution & Scalp Veto:
     # 1m micro-scalps cannot be rescued into multi-minute vertical debit spreads when MTSCM flags
     # DEFENSIVE_VETO with active headwinds (e.g. STAGNANT_HIGH POC / wrong side of VWAP).
-    _qg_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
-    _qg_atype = str(getattr(alert, "alert_type", "") or "").upper()
-    _is_scalp_setup = _qg_horizon == "SCALP" or "MICRO_SCALP" in _qg_atype
     if mtscm_res and mtscm_res.tier == "DEFENSIVE_VETO" and _is_scalp_setup and mtscm_res.headwinds:
         return VetoVerdict(
             is_vetoed=True,

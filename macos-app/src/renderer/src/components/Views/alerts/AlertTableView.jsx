@@ -1,4 +1,5 @@
-import React, { memo, useState, useMemo } from 'react'
+import React, { memo, useState, useMemo, useRef } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useLiveSpot } from './LiveSpotsContext'
 import { getAlertStyle, AUTO_TYPE_STYLE, formatExpiryDetails, resolveAlertLifecycle, isTestOrSimAlert } from './alertHelpers'
 
@@ -437,6 +438,7 @@ export const AlertTableView = memo(function AlertTableView({
 }) {
   const [sortField, setSortField] = useState('TIME')
   const [sortAsc, setSortAsc] = useState(false)
+  const tableScrollRef = useRef(null)
 
   // Unify alerts input (handles both raw alerts array and { alert, history } array)
   const alertList = useMemo(() => {
@@ -495,6 +497,15 @@ export const AlertTableView = memo(function AlertTableView({
     })
   }, [alertList, sortField, sortAsc])
 
+  const shouldVirtualize = sortedAlerts.length > 40
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? sortedAlerts.length : 0,
+    getScrollElement: () => tableScrollRef.current,
+    estimateSize: () => 74,
+    overscan: 8,
+    initialRect: { width: 1200, height: 640 },
+  })
+
   if (!alertList || alertList.length === 0) {
     return null
   }
@@ -504,8 +515,18 @@ export const AlertTableView = memo(function AlertTableView({
     return sortAsc ? '↑' : '↓'
   }
 
+  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
+  const paddingTop = shouldVirtualize && virtualItems.length > 0 ? virtualItems[0].start : 0
+  const paddingBottom =
+    shouldVirtualize && virtualItems.length > 0
+      ? Math.max(0, rowVirtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end)
+      : 0
+
   return (
-    <div className="w-full overflow-x-auto rounded-xl border border-border/50 bg-panel shadow-md">
+    <div
+      ref={tableScrollRef}
+      className={`w-full overflow-x-auto rounded-xl border border-border/50 bg-panel shadow-md ${shouldVirtualize ? 'max-h-[72vh] overflow-y-auto' : ''}`}
+    >
       <table className="w-full border-collapse text-left">
         <thead>
           <tr className="bg-surface/90 border-b border-border text-[11px] font-black uppercase text-muted tracking-wider">
@@ -551,7 +572,12 @@ export const AlertTableView = memo(function AlertTableView({
           </tr>
         </thead>
         <tbody>
-          {sortedAlerts.map((alt) => {
+          {paddingTop > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={8} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
+            </tr>
+          )}
+          {(shouldVirtualize ? virtualItems.map((vi) => sortedAlerts[vi.index]) : sortedAlerts).map((alt) => {
             const key = alt.alert_id || alt.id || alt.symbol
             const isSelected = selectedAlertId === key
 
@@ -568,6 +594,11 @@ export const AlertTableView = memo(function AlertTableView({
               />
             )
           })}
+          {paddingBottom > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={8} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

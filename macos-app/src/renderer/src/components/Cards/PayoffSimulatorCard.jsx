@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useAPI } from '../../hooks/useAPI'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useSymbolTicker } from '../../hooks/useRealtimeMarket'
 import { formatINR, formatINRFull } from '../../utils/formatINR'
 import { resolveInstrument } from '../../data/universeData'
 
@@ -60,7 +60,6 @@ export default function PayoffSimulatorCard({
   initialPreset = null,
 }) {
   const { call } = useAPI()
-  const { getTicker } = useRealtimeMarket()
   const [symbol, setSymbol] = useState(initialSymbol)
   const [serverLotSize, setServerLotSize] = useState(null)
   const resolvedLotSize = Number(initialLegs?.[0]?.lot_size || resolveInstrument(symbol)?.lotSize || serverLotSize || 1)
@@ -80,7 +79,7 @@ export default function PayoffSimulatorCard({
       cancelled = true
     }
   }, [symbol])
-  const liveTick = getTicker(symbol)
+  const liveTick = useSymbolTicker(symbol)
   const liveSpot = liveTick?.ltp != null && liveTick.ltp > 0 ? Number(liveTick.ltp) : (liveTick?.price != null && liveTick.price > 0 ? Number(liveTick.price) : null)
   const resolvedSpot = Number(initialSpot || liveSpot || 0)
 

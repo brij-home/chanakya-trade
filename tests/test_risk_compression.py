@@ -383,3 +383,39 @@ def test_auto_alert_engine_drc_lifecycle_integration():
     assert u_alert.trailing_stop == 93.0
     assert u_alert.actionable_plan["invalidation_stop"] == 93.0
     assert u_alert.actionable_plan["option_plan"]["sl_premium"] == 93.0
+
+
+def test_gamma_blast_spot_invalidation_never_leaks_into_option_trailing_stop():
+    """Option alerts with spot SL inside actionable_plan.trade_plan.invalidation_stop must NEVER leak spot SL into option trailing_stop."""
+    alert = AutoAlert(
+        alert_id="aa-gamma-blast-nifty-pe-25900-0915-20261214",
+        alert_type="GAMMA_BLAST",
+        stage="IGNITED",
+        symbol="NIFTY",
+        exchange="NFO",
+        direction="BEARISH",
+        headline="NIFTY 25900 PE",
+        summary="Gamma Blast",
+        ltp=104.95,
+        trigger_level=103.3,
+        target_level=149.47,
+        stop_loss=78.15,
+        initial_stop_loss=78.15,
+        strike=25900.0,
+        option_type="PE",
+        contract_symbol="NSE:NIFTY26DEC25900PE",
+        option_premium=104.95,
+        underlying_spot=25885.0,
+        actionable_plan={
+            "action": "BUY PE",
+            "target_0_5": "₹104.83",
+            "stop_loss": "₹78.15",
+            "trade_plan": {"invalidation_stop": 25952.82},
+        },
+    )
+
+    res = evaluate_alert_targets_and_trailing(alert, current_ltp=104.95)
+    assert res is not None
+    assert res.new_milestone == "T0_5_ACHIEVED"
+    assert res.recommended_stop < 200.0
+    assert res.recommended_stop >= 78.15

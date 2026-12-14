@@ -20,6 +20,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import numpy as np
+
 
 @dataclass(slots=True)
 class TickEntry:
@@ -39,10 +41,10 @@ class RollingTickBuffer:
         self.capacity = int(capacity)
         self._lock = threading.RLock()
 
-        # Circular buffer arrays
-        self._prices: list[float] = [0.0] * self.capacity
-        self._volumes: list[int] = [0] * self.capacity
-        self._timestamps: list[float] = [0.0] * self.capacity
+        # Circular buffer arrays (zero-object contiguous NumPy buffers)
+        self._prices: np.ndarray = np.zeros(self.capacity, dtype=np.float64)
+        self._volumes: np.ndarray = np.zeros(self.capacity, dtype=np.int64)
+        self._timestamps: np.ndarray = np.zeros(self.capacity, dtype=np.float64)
 
         self._head = 0  # Write pointer
         self._count = 0  # Current number of items stored
@@ -78,10 +80,10 @@ class RollingTickBuffer:
             return
         active_prices = self._prices[:n] if n < self.capacity else self._prices
         active_volumes = self._volumes[:n] if n < self.capacity else self._volumes
-        self._sum_p = math.fsum(active_prices)
-        self._sum_p2 = math.fsum(p * p for p in active_prices)
-        self._sum_pv = math.fsum(p * v for p, v in zip(active_prices, active_volumes))
-        self._sum_v = sum(active_volumes)
+        self._sum_p = float(math.fsum(active_prices))
+        self._sum_p2 = float(math.fsum(active_prices * active_prices))
+        self._sum_pv = float(math.fsum(active_prices * active_volumes))
+        self._sum_v = int(np.sum(active_volumes))
 
     def _append_locked(self, p: float, v: int, ts: float) -> None:
         """Inner O(1) tick append routine executed under self._lock."""
@@ -101,8 +103,8 @@ class RollingTickBuffer:
             self._count += 1
         else:
             # Buffer is full -> evict oldest entry at current head
-            old_p = self._prices[idx]
-            old_v = self._volumes[idx]
+            old_p = float(self._prices[idx])
+            old_v = int(self._volumes[idx])
 
             self._sum_pv += (p * v) - (old_p * old_v)
             self._sum_v += v - old_v
@@ -190,7 +192,7 @@ class RollingTickBuffer:
             if self._count == 0:
                 return 0.0
             last_idx = (self._head - 1) % self.capacity
-            return self._prices[last_idx]
+            return float(self._prices[last_idx])
 
     @property
     def vwap(self) -> float:
@@ -296,14 +298,14 @@ class RollingTickBuffer:
 
             return {
                 "count": cnt,
-                "last_price": self._prices[last_idx],
+                "last_price": float(self._prices[last_idx]),
                 "vwap": round(vwap, 4),
                 "session_vwap": round(sess_vwap, 4),
                 "mean": round(mean, 4),
                 "std": round(math.sqrt(var), 4),
-                "min": min_p,
-                "max": max_p,
-                "total_volume": self._sum_v,
+                "min": float(min_p),
+                "max": float(max_p),
+                "total_volume": int(self._sum_v),
             }
 
     stats = get_snapshot
@@ -314,9 +316,10 @@ class RollingTickBuffer:
             if self._count == 0:
                 return 0.0
             q_clamped = max(0.0, min(1.0, float(q)))
-            sorted_p = sorted(self._prices[: self._count])
-            idx = int(q_clamped * (len(sorted_p) - 1))
-            return sorted_p[idx]
+            # Keep exact order-statistic semantics (int(q * (n - 1))) with O(n) selection
+            active = self._prices[: self._count]
+            k = int(q_clamped * (len(active) - 1))
+            return float(np.partition(active, k)[k])
 
     @property
     def median(self) -> float:
@@ -331,9 +334,9 @@ class RollingTickBuffer:
             if self._count < self.capacity:
                 return [
                     {
-                        "price": self._prices[i],
-                        "volume": self._volumes[i],
-                        "timestamp": self._timestamps[i],
+                        "price": float(self._prices[i]),
+                        "volume": int(self._volumes[i]),
+                        "timestamp": float(self._timestamps[i]),
                     }
                     for i in range(self._count)
                 ]
@@ -342,9 +345,9 @@ class RollingTickBuffer:
                 idx = (self._head + i) % self.capacity
                 records.append(
                     {
-                        "price": self._prices[idx],
-                        "volume": self._volumes[idx],
-                        "timestamp": self._timestamps[idx],
+                        "price": float(self._prices[idx]),
+                        "volume": int(self._volumes[idx]),
+                        "timestamp": float(self._timestamps[idx]),
                     }
                 )
             return records

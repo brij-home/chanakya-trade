@@ -2085,31 +2085,31 @@ def validate_spread_pretrade(
     if eff_exp is None:
         today_ist = datetime.now(IST_ZONE).date()
         eff_exp = False
-        try:
-            from market.rule_schedule import is_expiry_weekday
+        from market.rule_schedule import is_expiring_index_contract, monthly_expiry
 
-            for nl in norm_legs:
-                if nl.expiry:
-                    try:
-                        if datetime.fromisoformat(nl.expiry[:10]).date() == today_ist:
-                            eff_exp = True
-                            break
-                    except ValueError as exc_dt:
-                        logger.debug(
-                            "[pretrade] Skipping malformed spread leg expiry %r: %s",
-                            nl.expiry,
-                            exc_dt,
-                        )
-            if not eff_exp and all(not nl.expiry for nl in norm_legs):
-                exch_hint = (
-                    "BFO"
-                    if norm_legs[0].symbol.upper().startswith(("SENSEX", "BANKEX", "BFO:"))
-                    else "NSE"
-                )
-                eff_exp = bool(is_expiry_weekday(today_ist, exch_hint))
-        except Exception as exc_exp:
-            logger.debug("[pretrade] Spread expiry-day detection fallback: %s", exc_exp)
-            eff_exp = False
+        has_explicit_expiry = False
+        for nl in norm_legs:
+            if nl.expiry:
+                has_explicit_expiry = True
+                try:
+                    if datetime.fromisoformat(nl.expiry[:10]).date() == today_ist:
+                        eff_exp = True
+                        break
+                except ValueError as exc_dt:
+                    logger.warning(
+                        "[pretrade] Invalid spread leg expiry %r during ELM check: %s",
+                        nl.expiry,
+                        exc_dt,
+                    )
+        if not eff_exp and not has_explicit_expiry and norm_legs:
+            first_sym = norm_legs[0].symbol.upper()
+            exch_hint = (
+                "BFO" if first_sym.startswith(("SENSEX", "BANKEX", "BFO:", "BSE:")) else "NSE"
+            )
+            eff_exp = bool(
+                is_expiring_index_contract(first_sym, today_ist)
+                or today_ist == monthly_expiry(today_ist.year, today_ist.month, exchange=exch_hint)
+            )
 
     spread_req = calculate_spread_margin(
         norm_legs,

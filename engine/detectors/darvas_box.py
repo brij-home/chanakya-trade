@@ -70,14 +70,15 @@ def detect_darvas_box_setups(
 
     if (df is None or len(df) < 15) and not is_test:
         try:
-            from market.history import get_ohlcv
+            from engine.market_data_bus import get_ohlcv_cached_first
 
             is_intra = timeframe in ("5m", "15m", "1h", "intraday")
-            df = get_ohlcv(
+            df = get_ohlcv_cached_first(
                 clean_sym,
                 exchange=exchange,
                 interval=timeframe,
                 days=7 if is_intra else 120,
+                min_bars=15,
             )
         except Exception as e_hist:
             logger.debug(f"[darvas_box] OHLCV fetch failed for {clean_sym}: {e_hist}")

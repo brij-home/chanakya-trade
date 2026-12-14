@@ -64,6 +64,7 @@ def _try_s1_0dte_afternoon_breakout(
     now_dt: datetime,
     ignore_time_gate: bool,
     stock_lot_size: int,
+    rvol: Optional[float] = None,
 ) -> Optional[AutoAlert]:
     """
     Verified Blind-OOS Sleeve S1 (`S1_0DTE_BO_EMA`):
@@ -117,7 +118,9 @@ def _try_s1_0dte_afternoon_breakout(
     noon_hi = float(df_am[col_h].max())
     noon_lo = float(df_am[col_l].min())
     closes = df_today[col_c].astype(float).to_numpy()
-    ema20_arr = pd.Series(closes).ewm(span=20, adjust=False).mean().to_numpy()
+    from engine.feature_store import ema_values
+
+    ema20_arr = ema_values(closes, span=20)
     ema_cur = float(ema20_arr[-1])
     ema_ref = float(ema20_arr[-4] if len(ema20_arr) >= 4 else ema20_arr[0])
 
@@ -294,6 +297,21 @@ def _try_s1_0dte_afternoon_breakout(
         f"({'above ₹' + f'{noon_hi:,.1f}' if is_bull else 'below ₹' + f'{noon_lo:,.1f}'}) aligned with VWAP (₹{eff_vwap:,.1f}) & rising 5m EMA20. "
         f"Debit ~₹{debit_per_unit:.1f}/unit | Exit if 5m Spot closes across EMA20 (₹{sl_spot:,.1f}) or -40% SL / +120% TP."
     )
+    eff_rvol = float(rvol) if (rvol is not None and float(rvol) > 0) else 0.0
+    if eff_rvol <= 0 and col_v and len(df_today) >= 4:
+        try:
+            v_arr = df_today[col_v].astype(float).to_numpy()
+            cur_v = float(v_arr[-1])
+            base_v = v_arr[:-1]
+            if cur_v <= 0 and float(v_arr[-2]) > 0:
+                cur_v = float(v_arr[-2])
+                base_v = v_arr[:-2]
+            pos_base = [float(x) for x in base_v if float(x) > 0]
+            if pos_base and cur_v > 0:
+                eff_rvol = round(cur_v / float(np.mean(pos_base)), 2)
+        except Exception:
+            eff_rvol = 0.0
+
     act_plan: dict[str, Any] = {
         "action": f"BUY {opt_type}",
         "contract": opt_sym,
@@ -390,6 +408,7 @@ def _try_s1_0dte_afternoon_breakout(
             "target_2": t2_prem,
             "lot_size": eff_qty,
             "hedged_spread": spread_dict,
+            **({"rvol": round(eff_rvol, 2)} if eff_rvol > 0 else {}),
         },
     )
     alert.hedged_spread = spread_dict
@@ -495,6 +514,7 @@ def detect_afternoon_thrust(
             now_dt=now_dt,
             ignore_time_gate=ignore_time_gate,
             stock_lot_size=get_lot_size(clean_sym),
+            rvol=rvol,
         )
 
     # Extract intraday session high and low
@@ -959,6 +979,21 @@ def detect_afternoon_thrust(
     exec_trig = getattr(resolved_opt, "execution_trigger", None) if has_opt else None
     conf_rule = getattr(resolved_opt, "confirmation_rule", None) if has_opt else None
     exec_notes = getattr(resolved_opt, "execution_notes", None) if has_opt else None
+
+    eff_rvol = float(rvol) if (rvol is not None and float(rvol) > 0) else 0.0
+    if eff_rvol <= 0 and col_v and len(df_today) >= 4:
+        try:
+            v_arr = df_today[col_v].astype(float).to_numpy()
+            cur_v = float(v_arr[-1])
+            base_v = v_arr[:-1]
+            if cur_v <= 0 and float(v_arr[-2]) > 0:
+                cur_v = float(v_arr[-2])
+                base_v = v_arr[:-2]
+            pos_base = [float(x) for x in base_v if float(x) > 0]
+            if pos_base and cur_v > 0:
+                eff_rvol = round(cur_v / float(np.mean(pos_base)), 2)
+        except Exception:
+            eff_rvol = 0.0
 
     act_plan: dict[str, Any] = {
         "action": action_str,

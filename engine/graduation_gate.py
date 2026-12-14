@@ -219,6 +219,11 @@ def evaluate_live_graduation_scorecard(
             "replay_gg4_trade_count": int(tco_breakdown.get("gg4_replay", 0)),
             "legacy_non_gg4_trade_count": int(tco_breakdown.get("legacy_non_gg4", 0)),
             "non_gg4_paper_trade_count": int(tco_breakdown.get("non_gg4_live_paper", 0)),
+            "gg4_replay_verified": int(tco_breakdown.get("gg4_replay", 0)) > 0,
+            "cadence_note": (
+                "GG4_INDEX live shadow counts S1/S3/S4 on 0DTE days (Tue NIFTY / Thu SENSEX) "
+                "and S2 on DTE in {0,2,3,4} with VRP > 0; non-0DTE negative-VRP sessions stand down cleanly."
+            ),
         }
         if not tco_ok:
             blockers.append(

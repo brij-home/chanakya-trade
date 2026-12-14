@@ -71,6 +71,7 @@ class OptionsChainManager:
         self._thread: Optional[threading.Thread] = None
         self._last_refresh_ts: dict[str, float] = {}
         self._last_spot_at_refresh: dict[str, float] = {}
+        self._chain_metrics: dict[str, dict[str, Any]] = {}
 
     def subscribe(self, underlying: str, *, allow_out_of_scope: bool = False) -> None:
         """Subscribe an underlying symbol (index, commodity, or F&O stock) for background chain refreshes."""
@@ -114,6 +115,211 @@ class OptionsChainManager:
             self._subscribed.discard(clean)
         logger.debug(f"[OCM] Unsubscribed {clean} from options chain refresh manager")
 
+    @staticmethod
+    def _get_cached_ws_spot(clean_sym: str) -> float:
+        """Read latest underlying LTP directly from streaming/RAM quote caches (0 REST calls)."""
+        try:
+            from market.quotes import get_quote
+
+            exch = "BSE" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NSE"
+            cands = [
+                f"{exch}:{clean_sym}",
+                f"{exch}:{clean_sym}-INDEX",
+                f"{exch}:{clean_sym}-EQ",
+                clean_sym,
+            ]
+            q_map = get_quote(cands, ws_only=True, auto_subscribe=False) or {}
+            for sk in cands:
+                q_obj = q_map.get(sk)
+                if q_obj is not None:
+                    lp = float(getattr(q_obj, "last_price", 0.0) or 0.0)
+                    if lp > 0:
+                        return lp
+        except Exception as exc_spot:
+            logger.debug(f"[OCM] WS spot read skipped for {clean_sym}: {exc_spot}")
+        return 0.0
+
+    def _compute_and_store_chain_metrics(
+        self,
+        clean_sym: str,
+        chain: list[Any],
+        *,
+        spot: float = 0.0,
+    ) -> dict[str, Any]:
+        """Compute O(1)-readable max_pain, pcr_oi, OI walls, and ATM IV whenever chain updates."""
+        if not chain:
+            return {}
+        try:
+            lookup: dict[float, dict[str, int]] = {}
+            total_ce_oi = 0
+            total_pe_oi = 0
+            best_call_wall = (0, 0.0)
+            best_put_wall = (0, 0.0)
+            for c in chain:
+                is_d = isinstance(c, dict)
+                stk = float((c.get("strike") if is_d else getattr(c, "strike", 0.0)) or 0.0)
+                oi_v = int((c.get("oi") if is_d else getattr(c, "oi", 0)) or 0)
+                ot = str(
+                    (c.get("option_type") if is_d else getattr(c, "option_type", "")) or ""
+                ).upper()
+                if ot == "CE":
+                    total_ce_oi += oi_v
+                    if stk > 0 and oi_v > best_call_wall[0]:
+                        best_call_wall = (oi_v, stk)
+                elif ot == "PE":
+                    total_pe_oi += oi_v
+                    if stk > 0 and oi_v > best_put_wall[0]:
+                        best_put_wall = (oi_v, stk)
+                if stk > 0 and ot in ("CE", "PE"):
+                    bucket = lookup.setdefault(stk, {"CE": 0, "PE": 0})
+                    bucket[ot] += oi_v
+
+            max_pain: Optional[float] = None
+            strikes = sorted(lookup.keys())
+            if strikes:
+                best_pain: Optional[tuple[float, float]] = None
+                for ts_k in strikes:
+                    tot = 0.0
+                    for s_k, ois in lookup.items():
+                        if ts_k < s_k and ois["CE"] > 0:
+                            tot += (s_k - ts_k) * ois["CE"]
+                        if ts_k > s_k and ois["PE"] > 0:
+                            tot += (ts_k - s_k) * ois["PE"]
+                    if best_pain is None or tot < best_pain[0]:
+                        best_pain = (tot, ts_k)
+                if best_pain is not None:
+                    max_pain = best_pain[1]
+
+            pcr_oi: Optional[float] = None
+            if total_ce_oi > 0:
+                pcr_oi = round(total_pe_oi / total_ce_oi, 3)
+            elif total_pe_oi > 0:
+                pcr_oi = 999.0
+
+            atm_iv: Optional[float] = None
+            if spot > 0:
+                try:
+                    from alpha.vrp import extract_atm_iv
+
+                    atm_iv = extract_atm_iv(chain, spot)
+                except Exception:
+                    atm_iv = None
+
+            metrics = {
+                "symbol": clean_sym,
+                "max_pain": max_pain,
+                "pcr_oi": pcr_oi,
+                "call_wall": best_call_wall[1] if best_call_wall[0] > 0 else None,
+                "put_wall": best_put_wall[1] if best_put_wall[0] > 0 else None,
+                "total_ce_oi": total_ce_oi,
+                "total_pe_oi": total_pe_oi,
+                "atm_iv": atm_iv,
+                "computed_at": time.time(),
+            }
+            with self._lock:
+                self._chain_metrics[clean_sym] = metrics
+            return metrics
+        except Exception as exc_m:
+            logger.debug(f"[OCM] Chain metrics precompute skipped for {clean_sym}: {exc_m}")
+            return {}
+
+    def get_cached_metrics(
+        self, underlying: str, *, max_age_sec: float = 600.0
+    ) -> Optional[dict[str, Any]]:
+        """Return pre-computed chain metrics (max_pain, pcr_oi, walls, atm_iv) in O(1)."""
+        from market.instruments import resolve_corporate_alias
+
+        clean = resolve_corporate_alias(_clean_ocm_symbol(underlying))
+        with self._lock:
+            entry = self._chain_metrics.get(clean)
+            if entry and (time.time() - float(entry.get("computed_at") or 0.0)) < max_age_sec:
+                return dict(entry)
+        return None
+
+    def warm_from_warehouse(
+        self,
+        symbols: Optional[list[str]] = None,
+        *,
+        max_age_sec: float = 600.0,
+    ) -> int:
+        """Seed _CHAIN_CACHE on boot from latest today TickWarehouse Parquet snapshot (0 REST calls)."""
+        warmed = 0
+        try:
+            from datetime import datetime
+            from config.constants import IST
+            from brokers.base import OptionsContract
+            from engine.tick_warehouse import get_tick_warehouse
+            from market.instruments import get_fno_lot_size
+            from market.options import (
+                _CHAIN_CACHE,
+                _CHAIN_CACHE_LOCK,
+                _overlay_live_quotes_on_chain,
+            )
+
+            now_dt = datetime.now(IST)
+            today_yyyymmdd = now_dt.strftime("%Y%m%d")
+            now_epoch = time.time()
+            wh = get_tick_warehouse()
+            targets = list(symbols) if symbols else list(_PRIMARY_WEEKLY_INDICES)
+
+            for raw_sym in targets:
+                clean = _clean_ocm_symbol(raw_sym)
+                if not clean:
+                    continue
+                cache_key = f"{clean}:nearest"
+                with _CHAIN_CACHE_LOCK:
+                    existing = _CHAIN_CACHE.get(cache_key)
+                    if existing and existing[1] and (now_epoch - existing[0]) < max_age_sec:
+                        continue
+                df_snap = wh.query_option_chain_snapshots(clean, date_str=today_yyyymmdd)
+                if df_snap is None or df_snap.empty:
+                    continue
+                latest_ms = int(df_snap["timestamp"].max())
+                snap_sec = latest_ms / 1000.0
+                if (now_epoch - snap_sec) > max_age_sec:
+                    continue
+                sub = df_snap[df_snap["timestamp"] == latest_ms]
+                lot_sz = get_fno_lot_size(clean)
+                contracts: list[OptionsContract] = []
+                snap_spot = 0.0
+                for row in sub.to_dict("records"):
+                    if snap_spot <= 0 and float(row.get("spot") or 0.0) > 0:
+                        snap_spot = float(row["spot"])
+                    contracts.append(
+                        OptionsContract(
+                            symbol=str(row.get("symbol") or ""),
+                            underlying=clean,
+                            expiry=str(row.get("expiry") or ""),
+                            strike=float(row.get("strike") or 0.0),
+                            option_type=str(row.get("option_type") or "").upper(),
+                            last_price=float(row.get("ltp") or 0.0),
+                            oi=int(row.get("oi") or 0),
+                            oi_change=int(row.get("oi_change") or 0),
+                            volume=int(row.get("volume") or 0),
+                            iv=float(row["iv"]) if row.get("iv") is not None else None,
+                            delta=float(row["delta"]) if row.get("delta") is not None else None,
+                            gamma=float(row["gamma"]) if row.get("gamma") is not None else None,
+                            theta=float(row["theta"]) if row.get("theta") is not None else None,
+                            vega=float(row["vega"]) if row.get("vega") is not None else None,
+                            bid=float(row["bid"]) if row.get("bid") is not None else None,
+                            ask=float(row["ask"]) if row.get("ask") is not None else None,
+                            lot_size=lot_sz,
+                        )
+                    )
+                if not contracts:
+                    continue
+                _overlay_live_quotes_on_chain(contracts, refresh_greeks=True)
+                with _CHAIN_CACHE_LOCK:
+                    _CHAIN_CACHE[cache_key] = (snap_sec, contracts)
+                self._last_refresh_ts[clean] = snap_sec
+                if snap_spot > 0:
+                    self._last_spot_at_refresh[clean] = snap_spot
+                self._compute_and_store_chain_metrics(clean, contracts, spot=snap_spot)
+                warmed += 1
+        except Exception as exc_w:
+            logger.debug(f"[OCM] Warehouse warmup skipped: {exc_w}")
+        return warmed
+
     @property
     def subscribed_symbols(self) -> set[str]:
         with self._lock:
@@ -149,14 +355,16 @@ class OptionsChainManager:
         from market.options import (
             _CHAIN_CACHE,
             _CHAIN_CACHE_LOCK,
-            get_chain_cache_ttl,
+            _clone_options_chain,
             _overlay_live_quotes_on_chain,
+            get_chain_cache_ttl,
         )
         from market.instruments import resolve_corporate_alias
 
         clean_sym = resolve_corporate_alias(_clean_ocm_symbol(underlying))
         cache_key = f"{clean_sym}:{expiry or 'nearest'}"
         now = time.time()
+        snap_chain: Optional[list[Any]] = None
         with _CHAIN_CACHE_LOCK:
             prior = _CHAIN_CACHE.get(cache_key) or _CHAIN_CACHE.get(f"{clean_sym}:nearest")
             if prior and prior[1]:
@@ -165,8 +373,10 @@ class OptionsChainManager:
                     is_broker=True, is_empty=not bool(cached_chain), symbol=clean_sym
                 )
                 if (now - cached_at) < max(ttl, max_age_sec):
-                    _overlay_live_quotes_on_chain(cached_chain)
-                    return cached_chain
+                    snap_chain = _clone_options_chain(cached_chain)
+        if snap_chain is not None:
+            _overlay_live_quotes_on_chain(snap_chain)
+            return snap_chain
         return []
 
     def refresh_symbol(
@@ -200,17 +410,22 @@ class OptionsChainManager:
                 chain = get_options_chain(symbol, bypass_cache=bypass_cache)
             self._last_refresh_ts[symbol] = time.time()
             if chain:
+                clean = _clean_ocm_symbol(symbol)
                 self._record_chain_iv_observation(symbol, chain)
-                try:
-                    from market.quotes import get_ltp
+                spot_now = self._get_cached_ws_spot(clean)
+                if spot_now <= 0:
+                    try:
+                        from market.quotes import get_ltp
 
-                    clean = _clean_ocm_symbol(symbol)
-                    exch = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
-                    spot_now = float(get_ltp(f"{exch}:{clean}") or get_ltp(clean) or 0.0)
-                    if spot_now > 0:
-                        self._last_spot_at_refresh[clean] = spot_now
-                except Exception as exc_spot:
-                    logger.debug(f"[OCM] Spot snapshot capture skipped for {symbol}: {exc_spot}")
+                        exch = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
+                        spot_now = float(get_ltp(f"{exch}:{clean}") or get_ltp(clean) or 0.0)
+                    except Exception as exc_spot:
+                        logger.debug(
+                            f"[OCM] Spot snapshot capture skipped for {symbol}: {exc_spot}"
+                        )
+                if spot_now > 0:
+                    self._last_spot_at_refresh[clean] = spot_now
+                self._compute_and_store_chain_metrics(clean, chain, spot=spot_now)
             return bool(chain)
         except Exception as exc:
             logger.debug(f"[OCM] Options chain refresh error for {symbol}: {exc}")
@@ -294,7 +509,8 @@ class OptionsChainManager:
         return sorted(indices) + equities + others
 
     def _refresh_worker(self) -> None:
-        """Sequential background loop refreshing all subscribed underlyings with rate-pacing."""
+        """Sequential background loop refreshing all subscribed underlyings with adaptive rate-pacing."""
+        self.warm_from_warehouse()
         while self._running:
             try:
                 from market.calendar import is_market_open
@@ -390,61 +606,73 @@ class OptionsChainManager:
 
                     now = time.time()
                     elapsed = now - last_ts
-                    if elapsed >= interval:
-                        # Demand & Spot-Drift Suppression: during live market, if chain was already warmed
-                        # and underlying spot moved < 0.15% within 3x interval ceiling, overlay WS quotes +
-                        # recompute vectorized Greeks in-RAM instead of spending a REST optionchain call.
+                    # Breakout acceleration: if live WS spot moved >= 0.20% after 20s, refresh early
+                    breakout_trigger = False
+                    spot_now_chk = (
+                        self._get_cached_ws_spot(clean_sym)
+                        if (market_open and last_ts > 0.0 and not is_commodity)
+                        else 0.0
+                    )
+                    last_spot_ref = self._last_spot_at_refresh.get(clean_sym, 0.0)
+                    if (
+                        spot_now_chk > 0.0
+                        and last_spot_ref > 0.0
+                        and elapsed >= 20.0
+                        and strikes_data == 0
+                        and not minute_shield
+                    ):
+                        move_pct = abs(spot_now_chk - last_spot_ref) / last_spot_ref * 100.0
+                        if move_pct >= 0.20:
+                            breakout_trigger = True
+
+                    if breakout_trigger or elapsed >= interval:
+                        # Demand & Spot-Drift Suppression: during live market, if spot moved < 0.15%
+                        # within stretched ceiling (90s index / 240s equity), overlay WS quotes +
+                        # recompute Greeks/metrics in RAM instead of spending a REST optionchain call.
                         skip_for_low_drift = False
-                        if market_open and last_ts > 0.0 and not is_commodity:
-                            hard_ceiling = max(interval, 60.0 if is_index_bench else 180.0)
-                            last_spot = self._last_spot_at_refresh.get(clean_sym, 0.0)
-                            if last_spot > 0.0 and elapsed < hard_ceiling:
+                        if (
+                            not breakout_trigger
+                            and market_open
+                            and last_ts > 0.0
+                            and not is_commodity
+                        ):
+                            hard_ceiling = max(interval, 90.0 if is_index_bench else 240.0)
+                            if (
+                                spot_now_chk > 0.0
+                                and last_spot_ref > 0.0
+                                and elapsed < hard_ceiling
+                            ):
                                 try:
-                                    from market.quotes import _QUOTE_CACHE, _quote_cache_lock
+                                    drift_pct = (
+                                        abs(spot_now_chk - last_spot_ref) / last_spot_ref * 100.0
+                                    )
+                                    if drift_pct < 0.15:
+                                        from market.options import (
+                                            _CHAIN_CACHE,
+                                            _CHAIN_CACHE_LOCK,
+                                            _overlay_live_quotes_on_chain,
+                                        )
 
-                                    exch = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
-                                    spot_now = 0.0
-                                    with _quote_cache_lock:
-                                        for sk in (
-                                            f"{exch}:{clean_sym}",
-                                            f"{exch}:{clean_sym}-INDEX",
-                                            f"{exch}:{clean_sym}-EQ",
-                                            clean_sym,
-                                        ):
-                                            rec_q = _QUOTE_CACHE.get(sk)
-                                            if rec_q:
-                                                lp = float(
-                                                    getattr(rec_q[1], "last_price", 0.0) or 0.0
-                                                )
-                                                if lp > 0:
-                                                    spot_now = lp
-                                                    break
-                                    if spot_now > 0.0:
-                                        drift_pct = abs(spot_now - last_spot) / last_spot * 100.0
-                                        if drift_pct < 0.15:
-                                            from market.options import (
-                                                _CHAIN_CACHE,
-                                                _CHAIN_CACHE_LOCK,
-                                                _overlay_live_quotes_on_chain,
+                                        cached_c = None
+                                        with _CHAIN_CACHE_LOCK:
+                                            p = _CHAIN_CACHE.get(f"{clean_sym}:nearest")
+                                            if p and p[1]:
+                                                cached_c = p[1]
+                                        if cached_c:
+                                            _overlay_live_quotes_on_chain(
+                                                cached_c, refresh_greeks=True
                                             )
-
-                                            cached_c = None
-                                            with _CHAIN_CACHE_LOCK:
-                                                p = _CHAIN_CACHE.get(f"{clean_sym}:nearest")
-                                                if p and p[1]:
-                                                    cached_c = p[1]
-                                            if cached_c:
-                                                _overlay_live_quotes_on_chain(
-                                                    cached_c, refresh_greeks=True
-                                                )
-                                                skip_for_low_drift = True
+                                            self._compute_and_store_chain_metrics(
+                                                clean_sym, cached_c, spot=spot_now_chk
+                                            )
+                                            skip_for_low_drift = True
                                 except Exception as exc_drift:
                                     logger.debug(
                                         f"[OCM] Spot drift check skipped for {clean_sym}: {exc_drift}"
                                     )
                         if not skip_for_low_drift:
                             eff_sc = 20 if clean_sym in _PRIMARY_WEEKLY_INDICES else 12
-                            self.refresh_symbol(sym, strikecount=eff_sc)
+                            self.refresh_symbol(sym, bypass_cache=True, strikecount=eff_sc)
                             # Micro-pacing between consecutive options chains (0.5s)
                             time.sleep(0.5)
 

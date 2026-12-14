@@ -274,7 +274,11 @@ def test_scan_equity_nfo_now_stages_armed_radar_before_tasks():
     from engine.auto_alert_engine import AutoAlertEngine
     from engine.pipeline.universe_scheduler import run_armed_radar_pretrigger_pass
 
-    src = inspect.getsource(AutoAlertEngine.scan_equity_nfo_now)
+    src = (
+        inspect.getsource(AutoAlertEngine._scan_equity_nfo_prepare)
+        + "\n"
+        + inspect.getsource(AutoAlertEngine._scan_equity_nfo_execute)
+    )
     pos_armed = src.index("run_armed_radar_pretrigger_pass(")
     pos_executor = src.index("_get_persistent_engine_pool(")
     assert pos_armed < pos_executor, "Pre-trigger armed_radar must run BEFORE detector pool launch"

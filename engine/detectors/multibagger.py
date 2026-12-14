@@ -323,17 +323,17 @@ def detect_multibagger_breakouts(
             if al:
                 alerts.append(al)
     else:
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(8, len(target_symbols))
-        ) as executor:
-            futures = [executor.submit(_eval_single, s) for s in target_symbols]
-            for fut in concurrent.futures.as_completed(futures):
-                try:
-                    al = fut.result()
-                    if al:
-                        alerts.append(al)
-                except Exception as ex:
-                    logger.debug(f"[MultibaggerDetector] Future error: {ex}")
+        from engine.shared_executors import get_scan_executor
+
+        executor = get_scan_executor()
+        futures = [executor.submit(_eval_single, s) for s in target_symbols]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                al = fut.result()
+                if al:
+                    alerts.append(al)
+            except Exception as ex:
+                logger.debug(f"[MultibaggerDetector] Future error: {ex}")
 
     # Sort descending by multibagger conviction score
     alerts.sort(key=lambda a: a.confidence, reverse=True)

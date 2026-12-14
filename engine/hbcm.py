@@ -226,27 +226,14 @@ def evaluate_hbcm(
         quotes_map = mock_quotes
     elif not is_testing:
         try:
-            from market.quotes import _QUOTE_CACHE, _quote_cache_lock, get_quote
+            from market.quotes import get_quote
 
-            # Try reading fast from in-memory cache first
-            needed_symbols = []
-            with _quote_cache_lock:
-                for s in symbols:
-                    for k in (f"NSE:{s}", s, f"{s}.NS"):
-                        if k in _QUOTE_CACHE:
-                            quotes_map[s] = _QUOTE_CACHE[k][1]
-                            break
-                    if s not in quotes_map:
-                        needed_symbols.append(f"NSE:{s}")
-
-            # If any missing from cache, fetch quote
-            if needed_symbols:
-                live_q = get_quote(needed_symbols)
-                for s in symbols:
-                    for k in (f"NSE:{s}", s):
-                        if k in live_q and live_q[k]:
-                            quotes_map[s] = live_q[k]
-                            break
+            live_q = get_quote([f"NSE:{s}" for s in symbols])
+            for s in symbols:
+                for k in (f"NSE:{s}", s, f"{s}.NS"):
+                    if k in live_q and live_q[k]:
+                        quotes_map[s] = live_q[k]
+                        break
         except Exception as e_q:
             logger.debug(f"[HBCM] Quotes fetch warning: {e_q}")
 

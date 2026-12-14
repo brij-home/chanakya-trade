@@ -178,7 +178,11 @@ def _compute_trinity_0dte_neutral_context(
                 "[DefinedRiskNeutral] GEX fallback lookup skipped for %s: %s", symbol, exc_gex
             )
 
-    eff_atm_iv = float(sorted(ivs)[len(ivs) // 2]) if ivs else float(vix)
+    from alpha.vrp import extract_atm_iv
+
+    eff_atm_iv = extract_atm_iv(chain_contracts, ltp, fallback_iv=float(vix))
+    if eff_atm_iv is None:
+        eff_atm_iv = float(sorted(ivs)[len(ivs) // 2]) if ivs else float(vix)
     vrp_val_tr: Optional[float] = round(eff_atm_iv - float(rv20), 4) if rv20 is not None else None
     vrp_pos = bool(rv20 is not None and eff_atm_iv > float(rv20))
     if rv20 is None:

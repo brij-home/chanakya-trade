@@ -228,35 +228,19 @@ def bootstrap_market_matrix_for_symbol(symbol: str, min_bars: int = 15) -> bool:
         # Determine exchange
         exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
 
-        # Fetch historical 5m bars from primary broker
-        from market.history import get_ohlcv
+        # Fetch 5m bars via cache-first MarketDataBus and seed full OHLCV into MarketMatrix
+        from engine.market_data_bus import get_ohlcv_cached_first
 
-        df_5m = get_ohlcv(sym, exchange=exch, interval="5m", days=2)
+        df_5m = get_ohlcv_cached_first(sym, exchange=exch, interval="5m", days=2, min_bars=min_bars)
         if df_5m is None or df_5m.empty:
             logger.debug(
-                f"[IndicatorSnapshot] Bootstrap skipped for {sym}: no 5m history from broker"
+                f"[IndicatorSnapshot] Bootstrap skipped for {sym}: no 5m history available"
             )
             return False
 
-        # Feed bars into MarketMatrix candle weaver using historical timestamps
-        import time as _time
-
-        bars_fed = 0
-        for dt_idx, row in df_5m.iterrows():
-            try:
-                ltp = float(row.get("close", 0.0) or 0.0)
-                vol = float(row.get("volume", 0.0) or 0.0)
-                if ltp <= 0:
-                    continue
-                # Convert datetime index to epoch seconds for tick_ts
-                if hasattr(dt_idx, "timestamp"):
-                    tick_ts = dt_idx.timestamp()
-                else:
-                    tick_ts = _time.time()
-                mm.candle_weaver.on_tick(symbol=sym, ltp=ltp, day_volume=int(vol), tick_ts=tick_ts)
-                bars_fed += 1
-            except Exception as e_feed:
-                logger.debug(f"[IndicatorSnapshot] Bootstrap feed error for {sym}: {e_feed}")
+        bars_fed = mm.seed_historical_candles(sym, "5m", df_5m, merge=True)
+        if bars_fed == 0:
+            bars_fed = len(df_5m)
 
         with _BOOTSTRAP_LOCK:
             _BOOTSTRAP_DONE.add(sym)
@@ -534,12 +518,12 @@ def get_indicator_snapshot(
     }
     if sym in _fno_eligible:
         try:
-            from market.options import get_options_chain
+            from engine.market_data_bus import get_chain_cached_first
 
             spot_price = snap.cmp.value or 0.0
             if spot_price <= 0 and snap.pdc.value and snap.pdc.value > 0:
                 spot_price = snap.pdc.value
-            chain = get_options_chain(sym)
+            chain = get_chain_cached_first(sym, allow_rest_fallback=True)
             calls = [c for c in chain if getattr(c, "option_type", "") == "CE"] if chain else []
             if calls:
                 # Find ATM strike (nearest to spot)

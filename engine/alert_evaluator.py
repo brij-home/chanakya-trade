@@ -1624,41 +1624,86 @@ def evaluate_alert_targets_and_trailing(
     # Reference stop loss
     stop = None
     plan = getattr(alert, "actionable_plan", None)
-    # Check canonical trade_plan invalidation_stop first
-    if plan and isinstance(plan, dict):
-        tp = plan.get("trade_plan")
-        if isinstance(tp, dict) and tp.get("invalidation_stop"):
+    _opt_spot_ref = float(getattr(alert, "underlying_spot", 0.0) or 0.0)
+    _opt_strike_ref = getattr(alert, "strike", None)
+
+    def _is_coherent_stop(val: Optional[float]) -> bool:
+        if not val or val <= 0:
+            return False
+        if not is_option:
+            return True
+        if _opt_strike_ref and abs(val - float(_opt_strike_ref)) < 1e-6:
+            return False
+        if _opt_spot_ref > 0 and (
+            abs(val - _opt_spot_ref) / _opt_spot_ref < 0.20 or val >= _opt_spot_ref * 0.35
+        ):
+            return False
+        if not is_option_sell and entry and entry > 0 and val >= entry * 2.5:
+            return False
+        return True
+
+    if is_option:
+        # For options, check option-native SL fields BEFORE trade_plan.invalidation_stop (which can hold spot SL)
+        for _cand_raw in (
+            getattr(alert, "initial_stop_loss", None),
+            (plan.get("option_plan") or {}).get("sl_premium")
+            if isinstance(plan, dict) and isinstance(plan.get("option_plan"), dict)
+            else None,
+            getattr(alert, "stop_loss", None),
+            plan.get("stop_loss") if isinstance(plan, dict) else None,
+            plan.get("invalidation_stop") if isinstance(plan, dict) else None,
+            (plan.get("trade_plan") or {}).get("invalidation_stop")
+            if isinstance(plan, dict) and isinstance(plan.get("trade_plan"), dict)
+            else None,
+        ):
+            if _cand_raw is None:
+                continue
             try:
-                stop = float(tp["invalidation_stop"])
+                if isinstance(_cand_raw, str):
+                    _m_c = re.search(r"[\d,]+(?:\.\d+)?", _cand_raw)
+                    _cand_f = float(_m_c.group(0).replace(",", "")) if _m_c else 0.0
+                else:
+                    _cand_f = float(_cand_raw)
             except (ValueError, TypeError):
-                stop = None
-    if not stop and getattr(alert, "initial_stop_loss", None) and alert.initial_stop_loss > 0:
-        stop = float(alert.initial_stop_loss)
-    if not stop and getattr(alert, "stop_loss", None) and alert.stop_loss > 0:
-        stop = float(alert.stop_loss)
-    if (
-        not stop
-        and not is_option
-        and plan
-        and (
-            plan.get("instrument_type") == "OPTION"
-            or plan.get("preferred_vehicle") == "DEFINED_RISK_OPTION"
-        )
-    ):
-        fut_ref = plan.get("futures_reference")
-        if fut_ref and isinstance(fut_ref, dict) and fut_ref.get("stop_loss"):
-            stop = float(fut_ref["stop_loss"])
-        elif alert.stop_loss and alert.stop_loss > 0:
-            stop = alert.stop_loss
-    elif not stop and plan and plan.get("stop_loss"):
-        m_sl = re.search(r"[\d,]+(?:\.\d+)?", str(plan["stop_loss"]))
-        if m_sl:
-            try:
-                stop = float(m_sl.group(0).replace(",", ""))
-            except ValueError as e_suppressed:
-                logger.debug(
-                    f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
-                )
+                continue
+            if _is_coherent_stop(_cand_f):
+                stop = _cand_f
+                break
+    else:
+        # Check canonical trade_plan invalidation_stop first for equity/futures
+        if plan and isinstance(plan, dict):
+            tp = plan.get("trade_plan")
+            if isinstance(tp, dict) and tp.get("invalidation_stop"):
+                try:
+                    stop = float(tp["invalidation_stop"])
+                except (ValueError, TypeError):
+                    stop = None
+        if not stop and getattr(alert, "initial_stop_loss", None) and alert.initial_stop_loss > 0:
+            stop = float(alert.initial_stop_loss)
+        if not stop and getattr(alert, "stop_loss", None) and alert.stop_loss > 0:
+            stop = float(alert.stop_loss)
+        if (
+            not stop
+            and plan
+            and (
+                plan.get("instrument_type") == "OPTION"
+                or plan.get("preferred_vehicle") == "DEFINED_RISK_OPTION"
+            )
+        ):
+            fut_ref = plan.get("futures_reference")
+            if fut_ref and isinstance(fut_ref, dict) and fut_ref.get("stop_loss"):
+                stop = float(fut_ref["stop_loss"])
+            elif alert.stop_loss and alert.stop_loss > 0:
+                stop = alert.stop_loss
+        elif not stop and plan and plan.get("stop_loss"):
+            m_sl = re.search(r"[\d,]+(?:\.\d+)?", str(plan["stop_loss"]))
+            if m_sl:
+                try:
+                    stop = float(m_sl.group(0).replace(",", ""))
+                except ValueError as e_suppressed:
+                    logger.debug(
+                        f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                    )
     if not stop:
         stop = round(entry * 0.98 if is_bullish else entry * 1.02, 2)
 
@@ -2427,11 +2472,25 @@ def evaluate_alert_targets_and_trailing(
         )
 
     # 5. Trailing Stop Ratchet Higher (Dynamic Trail)
+    # Never ratchet dynamically while underwater or before +1.15R (options) / +0.80R (equity/fut) or T1/BE lock
+    _min_trail_r = 1.15 if (is_option and is_bullish) else 0.80
+    _has_trail_milestone = any(
+        m in achieved
+        for m in (
+            "T0_5_ACHIEVED",
+            "T1_ACHIEVED",
+            "T2_ACHIEVED",
+            "TARGET_ACHIEVED",
+            "BREAKEVEN_LOCKED",
+        )
+    )
     if (
         getattr(alert, "should_trail", False)
         and getattr(alert, "trailing_stop", None)
         and alert.trailing_stop > 0
         and getattr(alert, "stage", "") != "COMPLETED"
+        and pnl_pts > 0
+        and (r_multiple >= _min_trail_r or _has_trail_milestone)
     ):
         # Dynamic ATR Trailing Buffer: scale buffer by 1.5x ATR if available to prevent noise whipsaws
         atr_val = (
@@ -2466,7 +2525,14 @@ def evaluate_alert_targets_and_trailing(
                 lookup_sym, is_bullish, current_ltp=current_ltp, current_stop=higher_trail
             )
             if iceberg_stop and iceberg_stop > higher_trail:
-                higher_trail = iceberg_stop
+                if is_option and current_ltp > 0:
+                    # Keep at least 2% option breathing room unless guaranteed profit floor sits higher
+                    max_opt_iceberg = max(guaranteed_floor, round(current_ltp * 0.980, 2))
+                    iceberg_stop = min(iceberg_stop, max_opt_iceberg)
+                if iceberg_stop > higher_trail:
+                    higher_trail = iceberg_stop
+                else:
+                    iceberg_note = None
 
             min_dist = 0.5 if is_option else 2.0
             if (
@@ -2654,7 +2720,10 @@ def evaluate_alert_targets_and_trailing(
     if post_sweep_sl and "TRAIL_POST_SWEEP" not in achieved:
         cur_trail = getattr(alert, "trailing_stop", None) or stop
         ps_sl = float(post_sweep_sl)
-        if (is_bullish and ps_sl > cur_trail) or (not is_bullish and ps_sl < cur_trail):
+        if _is_coherent_stop(ps_sl) and (
+            (is_bullish and ps_sl > cur_trail and ps_sl < current_ltp)
+            or (not is_bullish and ps_sl < cur_trail and ps_sl > current_ltp)
+        ):
             risk_saved = abs(ps_sl - stop)
             risk_reduction = (risk_saved / initial_risk) * 100.0 if initial_risk > 0 else 40.0
             rationale = (
@@ -2687,7 +2756,7 @@ def evaluate_alert_targets_and_trailing(
         and r_multiple < 0.35
         and pnl_pct < 6.0
     ):
-        created_str = getattr(alert, "created_at", "")
+        created_str = getattr(alert, "triggered_at", None) or getattr(alert, "created_at", "")
         if created_str:
             clean_ts = created_str.replace(" IST", "").strip()[:19]
             for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
@@ -3107,8 +3176,8 @@ def evaluate_alert_targets_and_trailing(
             or ("PYTEST_CURRENT_TEST" in os.environ)
         )
         created_str = (
-            getattr(alert, "original_call_time", None)
-            or getattr(alert, "triggered_at", None)
+            getattr(alert, "triggered_at", None)
+            or getattr(alert, "original_call_time", None)
             or getattr(alert, "created_at", "")
         )
         if created_str:
@@ -3129,8 +3198,12 @@ def evaluate_alert_targets_and_trailing(
                     if elapsed_s >= min_dead_money_s:
                         be_stop = round(entry * 1.002 if is_bullish else entry * 0.998, 2)
                         cur_trail = getattr(alert, "trailing_stop", None) or stop
-                        if (is_bullish and be_stop > cur_trail) or (
-                            not is_bullish and be_stop < cur_trail
+                        has_room_to_be = (
+                            (be_stop < current_ltp) if is_bullish else (be_stop > current_ltp)
+                        )
+                        if has_room_to_be and (
+                            (is_bullish and be_stop > cur_trail)
+                            or (not is_bullish and be_stop < cur_trail)
                         ):
                             locked_pts = abs(be_stop - entry)
                             curr_sym = (

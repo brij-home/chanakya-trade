@@ -36,11 +36,14 @@ def _db_path() -> Path:
 
 def _get_pool() -> SQLiteConnectionPool:
     global _POOL
-    if _POOL is None or _POOL._closed:
-        with _POOL_LOCK:
-            if _POOL is None or _POOL._closed:
-                _POOL = SQLiteConnectionPool(str(_db_path()), max_conns=16)
-    return _POOL
+    from engine.db_pool import close_sqlite_pool, get_sqlite_pool
+
+    current_path = str(_db_path().resolve())
+    with _POOL_LOCK:
+        if _POOL is not None and _POOL.db_path != current_path and not _POOL._closed:
+            close_sqlite_pool(_POOL.db_path)
+        _POOL = get_sqlite_pool(current_path, max_conns=16)
+        return _POOL
 
 
 @contextmanager
@@ -52,11 +55,13 @@ def _get_db() -> Generator[sqlite3.Connection, None, None]:
 def close_db() -> None:
     """Close all pooled connections for instrument master."""
     global _POOL, _DB_INITIALIZED_PATH
+    from engine.db_pool import close_sqlite_pool
+
     with _INIT_LOCK:
         _DB_INITIALIZED_PATH = None
     with _POOL_LOCK:
         if _POOL is not None:
-            _POOL.close()
+            close_sqlite_pool(_POOL.db_path)
             _POOL = None
 
 

@@ -258,11 +258,13 @@ class TestGetBulkDeals:
         mock_session_fn.return_value = session
         session.get.return_value = _mock_response(403)
 
-        # Mock the CSV fallback (httpx.get direct call)
+        # Mock the CSV fallback (both shared pool and httpx.get compat)
         mock_httpx.Client = MagicMock  # for _nse_session
         mock_httpx.get.return_value = _mock_response(200, text=CSV_CONTENT)
-
-        deals = get_bulk_deals(days=5)
+        with patch(
+            "market.http_pool.get_shared_client", return_value=MagicMock(get=mock_httpx.get)
+        ):
+            deals = get_bulk_deals(days=5)
 
         assert len(deals) == 2
         assert deals[0].symbol == "WIPRO"

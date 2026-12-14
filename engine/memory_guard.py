@@ -198,9 +198,13 @@ def get_memory_budget_mb(total_ram_mb: float) -> tuple[float, float, float, floa
     return target_budget, moderate_rss, critical_rss, min_avail_mb
 
 
+_STATIC_PROFILE_LOCK = threading.Lock()
+_STATIC_PROFILE_CACHE: Optional[tuple[float, float, float]] = None
+
+
 def get_memory_status(force: bool = False, stale_ok: bool = False) -> MemoryStatus:
     """Evaluate current host and process memory metrics dynamically (cached 15s, single-flight)."""
-    global _mem_status_cache
+    global _mem_status_cache, _STATIC_PROFILE_CACHE
     now = time.monotonic()
     effective_ttl = 90.0 if stale_ok else _MEM_STATUS_TTL_SEC
     if not force:
@@ -231,10 +235,36 @@ def get_memory_status(force: bool = False, stale_ok: bool = False) -> MemoryStat
         try:
             from config.runtime_profile import RuntimeProfile, classify_memory_pressure
 
-            prof = RuntimeProfile.detect()
-            level, _ = classify_memory_pressure(used_pct, rss_mb, prof)
-            eff_warn_pct = prof.ram_warn_pct
-            eff_crit_rss = float(prof.process_rss_warn_mb)
+            is_test = bool(
+                os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("CHANAKYA_TESTING") == "1"
+            )
+            prof = None
+            if not is_test:
+                with _STATIC_PROFILE_LOCK:
+                    if (
+                        _STATIC_PROFILE_CACHE is not None
+                        and (time.monotonic() - _STATIC_PROFILE_CACHE[0]) < 600.0
+                    ):
+                        eff_warn_pct, eff_crit_rss = (
+                            _STATIC_PROFILE_CACHE[1],
+                            _STATIC_PROFILE_CACHE[2],
+                        )
+                        prof = False  # Sentinel for cached bounds
+            if prof is None:
+                prof_obj = RuntimeProfile.detect()
+                level, _ = classify_memory_pressure(used_pct, rss_mb, prof_obj)
+                eff_warn_pct = prof_obj.ram_warn_pct
+                eff_crit_rss = float(prof_obj.process_rss_warn_mb)
+                if not is_test:
+                    with _STATIC_PROFILE_LOCK:
+                        _STATIC_PROFILE_CACHE = (time.monotonic(), eff_warn_pct, eff_crit_rss)
+            elif prof is False:
+                if used_pct > eff_warn_pct or rss_mb > eff_crit_rss:
+                    level = "CRITICAL"
+                elif used_pct >= (eff_warn_pct * 0.90) or rss_mb >= moderate_rss:
+                    level = "MODERATE"
+                else:
+                    level = "NORMAL"
         except Exception:
             eff_warn_pct = 85.0
             eff_crit_rss = critical_rss
@@ -338,6 +368,17 @@ def trim_memory_if_needed(force: bool = False) -> dict:
                     evicted_total += int(res)
             except Exception as e:
                 logger.warning(f"Error in memory trim callback: {e}")
+
+        # Trim registered SingleFlightCache / BoundedTTLCache instances proportionally to pressure
+        try:
+            from market.single_flight_cache import trim_registered_caches
+
+            evicted_total += trim_registered_caches(
+                expired_only=(status.pressure_level == "NORMAL"),
+                keep_fraction=0.25 if status.pressure_level == "CRITICAL" else 0.5,
+            )
+        except Exception as exc_reg_trim:
+            logger.debug(f"Registry cache trim skipped: {exc_reg_trim}")
 
         # Explicit garbage collection pass + native PyArrow arena release
         gc.collect()

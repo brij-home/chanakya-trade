@@ -268,7 +268,7 @@ except Exception:
     DEFAULT_SYMBOLS = []
 
 
-@dataclass
+@dataclass(slots=True)
 class Tick:
     """A single price tick from WebSocket."""
 
@@ -307,12 +307,27 @@ class Tick:
         return max(0.0, time.time() - check_ts)
 
 
+_MAX_TICKS_CACHE = 4096
+_MAX_DEPTH5_CACHE = 2048
+
+
 class WebSocketManager:
     """
     Manages the Fyers WebSocket connection for real-time market data.
 
     Singleton — one connection per session, shared across all modules.
     """
+
+    def _cap_caches_locked(self) -> None:
+        """Evict oldest keys if tick or depth caches exceed hard caps (caller holds self._lock)."""
+        if len(self._ticks) > _MAX_TICKS_CACHE:
+            overflow = len(self._ticks) - _MAX_TICKS_CACHE
+            for k in list(self._ticks.keys())[:overflow]:
+                self._ticks.pop(k, None)
+        if len(self._depth_5_cache) > _MAX_DEPTH5_CACHE:
+            overflow = len(self._depth_5_cache) - _MAX_DEPTH5_CACHE
+            for k in list(self._depth_5_cache.keys())[:overflow]:
+                self._depth_5_cache.pop(k, None)
 
     def __init__(self, lite_mode: bool = False) -> None:
         self._ws = None
@@ -1284,6 +1299,7 @@ class WebSocketManager:
             return
         with self._lock:
             self._ticks.update(ticks_by_key)
+            self._cap_caches_locked()
 
     def purge_symbols(self, symbols: list[str]) -> int:
         """Remove specified symbols and their canonical aliases from tick cache."""
@@ -1874,6 +1890,7 @@ class WebSocketManager:
                     elif symbol == "NSE:INDIAVIX-INDEX":
                         for a in ("NSE:INDIA VIX", "INDIA VIX", "NSE:INDIAVIX", "INDIAVIX", "VIX"):
                             self._ticks[a] = tick
+                    self._cap_caches_locked()
 
                 # Offload BisectDepthBook sorting onto dedicated WsDepthWorker when running
                 clean_sym = symbol.split(":", 1)[1] if ":" in symbol else symbol
@@ -1952,6 +1969,7 @@ class WebSocketManager:
                         self._depth_5_cache[symbol] = depth_snap
                         if ":" in symbol:
                             self._depth_5_cache[symbol.split(":", 1)[1]] = depth_snap
+                        self._cap_caches_locked()
 
                 # Publish typed TickEvent / DepthEvent non-blocking to MarketEventBus
                 try:
@@ -2061,7 +2079,44 @@ class WebSocketManager:
         except Exception as exc:
             logger.debug(f"[market.websocket] Queue telemetry emission skipped: {exc}")
 
+    def clear_caches(self) -> None:
+        """Thread-safely clear tick and depth caches for deterministic test isolation."""
+        with self._lock:
+            self._ticks.clear()
+            self._depth_5_cache.clear()
+
+    def trim_excess_caches(self, max_age_seconds: float = 14400.0) -> int:
+        """Trim stale ticks and cap depth snapshots under memory pressure."""
+        removed = self.cleanse_stale_ticks(max_age_seconds=max_age_seconds)
+        with self._lock:
+            cap = _MAX_DEPTH5_CACHE // 2
+            if len(self._depth_5_cache) > cap:
+                excess = len(self._depth_5_cache) - cap
+                for k in list(self._depth_5_cache.keys())[:excess]:
+                    self._depth_5_cache.pop(k, None)
+                    removed += 1
+        return removed
+
 
 # ── Singleton ────────────────────────────────────────────────
 
 ws_manager = WebSocketManager()
+
+
+def reset_all() -> None:
+    """Clear in-memory WebSocket tick and depth caches for deterministic test isolation."""
+    if hasattr(ws_manager, "clear_caches"):
+        ws_manager.clear_caches()
+
+
+def _trim_ws_caches() -> int:
+    """Trim stale WebSocket tick (>4h) and excess depth snapshots under memory pressure."""
+    return ws_manager.trim_excess_caches(max_age_seconds=14400.0)
+
+
+try:
+    from engine.memory_guard import register_trim_callback as _register_ws_trim
+
+    _register_ws_trim(_trim_ws_caches)
+except Exception as exc:
+    logger.debug("WebSocketManager memory_guard registration skipped: %s", exc)

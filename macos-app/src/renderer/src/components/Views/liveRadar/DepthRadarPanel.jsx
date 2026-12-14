@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useChatStore, getBaseUrl } from '../../../store/chatStore'
 import DepthLadderWidget from '../../Widgets/DepthLadderWidget'
 import SentinelPortalCard from '../../Common/SentinelPortalCard'
 import { createVisibilityInterval } from '../../../utils/visibilityPoll'
 import { extractUnderlyingRoot } from '../../../utils/sentinelIntel'
+import { fetchJsonWithEtag } from '../../../utils/etagFetch'
 
 /**
  * DepthRadarPanel — Institutional L2 5-Depth Market Radar & DOM Inspector.
@@ -29,6 +30,7 @@ export default function DepthRadarPanel({
   const [selectedRadarSymbol, setSelectedRadarSymbol] = useState(initialSymbol || null)
   const [radarAutoRefresh, setRadarAutoRefresh] = useState(true)
   const [hoveredSentinel, setHoveredSentinel] = useState(null)
+  const lastAppliedUrlRef = useRef(null)
 
   const [radarInspectorOpen, setRadarInspectorOpen] = useState(() => {
     if (initialInspectorOpen !== null) return Boolean(initialInspectorOpen)
@@ -80,16 +82,16 @@ export default function DepthRadarPanel({
         typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? { signal: AbortSignal.timeout(12000) }
           : {}
-      const res = await fetch(
-        `${getBaseUrl(port)}/api/market/depth-radar?segment=${backendSeg}&limit=80&allow_rest=false`,
-        timeoutSignal
-      )
+      const url = `${getBaseUrl(port)}/api/market/depth-radar?segment=${backendSeg}&limit=80&allow_rest=false`
+      const res = await fetchJsonWithEtag(url, timeoutSignal)
       if (res.ok) {
-        const json = await res.json()
-        const items = json.data || []
-        setRadarItems(items)
+        if (!res.notModified || lastAppliedUrlRef.current !== url) {
+          lastAppliedUrlRef.current = url
+          const items = res.data?.data || []
+          setRadarItems(items)
+          setSelectedRadarSymbol((prev) => prev || (items.length > 0 ? items[0].symbol : null))
+        }
         setRadarError(null)
-        setSelectedRadarSymbol((prev) => prev || (items.length > 0 ? items[0].symbol : null))
       } else {
         setRadarError(`HTTP ${res.status} loading depth radar`)
       }

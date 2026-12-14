@@ -30,9 +30,17 @@ _HARDEN_LOCK = threading.Lock()
 _REQUESTS_PATCH_LOCK = threading.Lock()
 _HARDENED = False
 
-_TBT_URL_LOCK = threading.Lock()
-_TBT_URL_CACHE: dict[str, tuple[str, float]] = {}
+import market.http_pool as _http_pool
+from market.single_flight_cache import BoundedTTLCache
+
 _TBT_URL_TTL_SECONDS = 300.0
+_tbt_url_ttl_cache: BoundedTTLCache[str, str] = BoundedTTLCache(
+    ttl_seconds=_TBT_URL_TTL_SECONDS,
+    max_size=32,
+    name="fyers_tbt_url",
+)
+_TBT_URL_LOCK = _tbt_url_ttl_cache.lock
+_TBT_URL_CACHE = _tbt_url_ttl_cache._store
 _TBT_FALLBACK_URL = "wss://rtsocket-api.fyers.in/versova"
 
 _DEFAULT_EXCH_SEG_DICT: dict[str, str] = {
@@ -98,11 +106,10 @@ def _load_sdk_index_dict() -> dict[str, str]:
 
 def invalidate_tbt_url_cache(access_token: Optional[str] = None) -> None:
     """Clear cached TBT WebSocket bootstrap URL(s)."""
-    with _TBT_URL_LOCK:
-        if access_token is None:
-            _TBT_URL_CACHE.clear()
-        else:
-            _TBT_URL_CACHE.pop(str(access_token), None)
+    if access_token is None:
+        _tbt_url_ttl_cache.clear()
+    else:
+        _tbt_url_ttl_cache.invalidate(str(access_token))
 
 
 def _patch_data_socket_sdk(data_ws: Any) -> None:
@@ -354,20 +361,16 @@ def _patch_tbt_url_lookup(tbt_ws: Any) -> None:
     if not callable(orig_get_url) or getattr(orig_get_url, "_chanakya_cached", False):
         return
 
-    import requests
-
     def _cached_get_url(access_token: str) -> str:
         tok_key = str(access_token or "")
-        now = time.monotonic()
-        with _TBT_URL_LOCK:
-            cached = _TBT_URL_CACHE.get(tok_key)
-            if cached and now < cached[1]:
-                return cached[0]
+        cached_url = _tbt_url_ttl_cache.get(tok_key)
+        if cached_url is not None:
+            return cached_url
 
         url = _TBT_FALLBACK_URL
         ttl_sec = _TBT_URL_TTL_SECONDS
         try:
-            resp = requests.get(
+            resp = _http_pool.get_shared_client().get(
                 "https://api-t1.fyers.in/indus/home/tbtws",
                 headers={"Authorization": tok_key},
                 timeout=5.0,
@@ -402,8 +405,9 @@ def _patch_tbt_url_lookup(tbt_ws: Any) -> None:
         except Exception as exc:
             logger.debug("[FyersSdkHardening] TBT URL bootstrap fallback (%s)", exc)
 
-        with _TBT_URL_LOCK:
-            _TBT_URL_CACHE[tok_key] = (url, time.monotonic() + ttl_sec)
+        _tbt_url_ttl_cache.set(
+            tok_key, url, timestamp=time.time() - (_TBT_URL_TTL_SECONDS - ttl_sec)
+        )
         return url
 
     _cached_get_url._chanakya_cached = True  # type: ignore[attr-defined]

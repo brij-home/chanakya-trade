@@ -52,7 +52,7 @@ def save_secure_token(
 # ── Shared dataclasses ────────────────────────────────────────────────────────
 
 
-@dataclass
+@dataclass(slots=True)
 class UserProfile:
     user_id: str
     name: str
@@ -60,7 +60,7 @@ class UserProfile:
     broker: str  # "ZERODHA" | "GROWW" | "PAPER"
 
 
-@dataclass
+@dataclass(slots=True)
 class Funds:
     available_cash: float  # Cash available to trade
     used_margin: float  # Margin currently blocked
@@ -68,7 +68,7 @@ class Funds:
     currency: str = "INR"
 
 
-@dataclass
+@dataclass(slots=True)
 class Holding:
     """A long-term delivery (CNC) position in the portfolio."""
 
@@ -83,7 +83,7 @@ class Holding:
     day_change_pct: float = 0.0
 
 
-@dataclass
+@dataclass(slots=True)
 class Position:
     """An open intraday or F&O position."""
 
@@ -100,7 +100,7 @@ class Position:
     lot_size: int = 1
 
 
-@dataclass
+@dataclass(slots=True)
 class Quote:
     """Market snapshot with source and freshness evidence.
 
@@ -113,8 +113,8 @@ class Quote:
     open: Optional[float] = None
     high: Optional[float] = None
     low: Optional[float] = None
-    close: Optional[float] = None  # Previous close
-    volume: int = 0
+    close: Optional[float] = None
+    volume: int = 0  # Previous close / day volume
     oi: Optional[int] = None  # Open Interest (F&O only)
     bid: Optional[float] = None
     ask: Optional[float] = None
@@ -138,6 +138,8 @@ class Quote:
     sequence: Optional[str] = None
     quality_flags: tuple[str, ...] = ()
     correlation_id: Optional[str] = None
+    rvol: Optional[float] = None
+    force_live_eval: bool = False
 
     @property
     def ltp(self) -> float:
@@ -156,7 +158,7 @@ class Quote:
             return None
 
 
-@dataclass
+@dataclass(slots=True)
 class OptionsContract:
     """A single row in the options chain."""
 
@@ -189,8 +191,13 @@ class OptionsContract:
     low: Optional[float] = None
     close: Optional[float] = None
 
+    @property
+    def ltp(self) -> float:
+        """Convenience alias for last_price across option chain cache overlays."""
+        return self.last_price
 
-@dataclass
+
+@dataclass(slots=True)
 class OrderRequest:
     """Parameters for placing an order."""
 
@@ -206,7 +213,7 @@ class OrderRequest:
     tag: Optional[str] = None  # Custom tag for tracking
 
 
-@dataclass
+@dataclass(slots=True)
 class OrderResponse:
     """Result of placing an order."""
 
@@ -233,7 +240,7 @@ class OrderResponse:
         raise KeyError(item)
 
 
-@dataclass
+@dataclass(slots=True)
 class Order:
     """A historical or in-flight order."""
 
@@ -252,7 +259,7 @@ class Order:
     tag: Optional[str] = None
 
 
-@dataclass
+@dataclass(slots=True)
 class GTTLeg:
     """A single conditional trigger leg (Stop Loss or Profit Target)."""
 
@@ -264,7 +271,7 @@ class GTTLeg:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class GTTRequest:
     """Request to place a server-side Good-Till-Triggered (GTT) or One-Cancels-Other (OCO) order."""
 
@@ -277,7 +284,7 @@ class GTTRequest:
     leg2: Optional[GTTLeg] = None  # Secondary trigger leg (Target for OCO bracket)
 
 
-@dataclass
+@dataclass(slots=True)
 class GTTResponse:
     """Result of placing or updating a server-side GTT order."""
 
@@ -408,6 +415,16 @@ class BrokerAPI(ABC):
     def get_orders(self) -> list[Order]:
         """Return all orders placed today."""
         ...
+
+    def get_order_status(self, order_id: str) -> Optional[Order]:
+        """Return canonical status for a single order ID (used by marketable-limit chase)."""
+        target = str(order_id or "").strip()
+        if not target:
+            return None
+        for ord_obj in self.get_orders():
+            if str(getattr(ord_obj, "order_id", "") or "").strip() == target:
+                return ord_obj
+        return None
 
     @abstractmethod
     def cancel_order(self, order_id: str) -> bool:

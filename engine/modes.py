@@ -116,10 +116,17 @@ def _is_testing_env() -> bool:
 
 
 def assert_sebi_live_compliance() -> None:
-    """Enforce SEBI Retail Algo `-200` App ID & Static IP egress guardrails before arming LIVE."""
+    """Enforce SEBI Retail Algo `-200` App ID, Static IP & 06:30 IST 2FA guardrails before arming LIVE."""
     from market.compliance import assert_sebi_live_arming_compliant
 
-    assert_sebi_live_arming_compliant()
+    broker_obj = None
+    try:
+        from brokers.session import get_execution_broker
+
+        broker_obj = get_execution_broker()
+    except Exception:
+        broker_obj = None
+    assert_sebi_live_arming_compliant(broker=broker_obj)
 
 
 def assert_live_execution_allowed(account_id: str | None = None) -> None:

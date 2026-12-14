@@ -1249,12 +1249,15 @@ def scan_inflections_universe(
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel_workers) as executor:
-        future_map = {executor.submit(_worker, s): s for s in symbols}
-        for future in concurrent.futures.as_completed(future_map):
-            setup = future.result()
-            if setup and setup.inflection_score >= min_score:
-                candidates.append(setup)
+    from engine.shared_executors import get_scan_executor
+
+    future_map = {
+        get_scan_executor(max_workers=parallel_workers).submit(_worker, s): s for s in symbols
+    }
+    for future in concurrent.futures.as_completed(future_map):
+        setup = future.result()
+        if setup and setup.inflection_score >= min_score:
+            candidates.append(setup)
 
     # Auto-save qualified setups into SQLite Daily Cache for instant < 20ms future hits
     if candidates and use_local_cache:

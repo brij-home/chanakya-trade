@@ -10,8 +10,10 @@
  */
 
 import { create } from 'zustand'
+import { useShallow } from 'zustand/react/shallow'
 import { useEffect, useRef, useMemo, useCallback } from 'react'
 import { useChatStore, getBaseUrl } from '../store/chatStore'
+import { createVisibilityInterval } from '../utils/visibilityPoll'
 
 // Canonical symbol normalization for fast O(1) matching
 function cleanSymbol(sym) {
@@ -111,6 +113,41 @@ let retryTimer = null
 let fallbackTimer = null
 let currentRetryDelay = 1000
 
+function _extractRibbonList(payload) {
+  const explicit = payload?.tickers || payload?.data?.tickers
+  if (Array.isArray(explicit) && explicit.length > 0) return explicit
+
+  const root = payload?.data || payload || {}
+  const buckets = [
+    ...(Array.isArray(root.indian) ? root.indian : []),
+    ...(Array.isArray(root.commodities) ? root.commodities : []),
+    ...(Array.isArray(root.global) ? root.global : []),
+  ]
+  const out = []
+  for (const item of buckets) {
+    if (!item || !(Number(item.price) > 0)) continue
+    const rawSym = String(item.symbol || item.name || '').trim()
+    let shortSym = rawSym.replace(/^(NSE:|BSE:|MCX:|CDS:|CRYPTO:)/i, '').trim().toUpperCase()
+    if (shortSym === 'NIFTY 50') shortSym = 'NIFTY'
+    else if (shortSym === 'NIFTY BANK') shortSym = 'BANKNIFTY'
+    else if (shortSym === 'NIFTY FIN SERVICE') shortSym = 'FINNIFTY'
+    else if (shortSym === 'NIFTY MIDCAP 100' || shortSym === 'NIFTY MID SELECT') shortSym = 'MIDCPNIFTY'
+    const chgPct = Number(item.change_pct || 0)
+    out.push({
+      symbol: shortSym,
+      display_name: item.name || shortSym,
+      inst: rawSym,
+      category: item.key === 'india_vix' ? 'VIX' : (item.category === 'INDIAN' ? 'INDEX' : (item.category || 'INDEX')),
+      unit: item.unit === 'pts' && item.key !== 'india_vix' ? '₹' : (item.unit || '₹'),
+      ltp: Number(item.price),
+      change: Number(item.change || 0),
+      change_pct: chgPct,
+      direction: chgPct > 0 ? 'up' : (chgPct < 0 ? 'down' : 'flat'),
+    })
+  }
+  return out
+}
+
 async function fetchRestTickers(port) {
   if (!port && port !== 0) return
   const url = `${getBaseUrl(port)}/api/ticker/snapshot`
@@ -118,7 +155,7 @@ async function fetchRestTickers(port) {
     const res = await fetch(url)
     if (res.ok) {
       const data = await res.json()
-      const list = data?.tickers || data?.data?.tickers
+      const list = _extractRibbonList(data)
       if (Array.isArray(list) && list.length > 0) {
         useMarketStore.getState().setTickers(list, 'REST')
       }
@@ -152,7 +189,7 @@ function startRealtimeStream(port) {
       if (!event.data || event.data.startsWith(':')) return
       try {
         const payload = JSON.parse(event.data)
-        const tickers = payload?.tickers || payload?.data?.tickers
+        const tickers = _extractRibbonList(payload)
         if (Array.isArray(tickers) && tickers.length > 0) {
           useMarketStore.getState().setTickers(tickers, 'SSE')
         }
@@ -169,7 +206,7 @@ function startRealtimeStream(port) {
       // Start resilient quiet fallback polling if not already started
       if (!fallbackTimer) {
         fetchRestTickers(port)
-        fallbackTimer = setInterval(() => fetchRestTickers(port), 6000)
+        fallbackTimer = createVisibilityInterval(() => fetchRestTickers(port), 6000, { immediateOnVisible: true })
       }
 
       // Exponential backoff reconnect for SSE
@@ -185,7 +222,7 @@ function startRealtimeStream(port) {
     useMarketStore.getState().setConnectionState('error')
     if (!fallbackTimer) {
       fetchRestTickers(port)
-      fallbackTimer = setInterval(() => fetchRestTickers(port), 6000)
+      fallbackTimer = createVisibilityInterval(() => fetchRestTickers(port), 6000, { immediateOnVisible: true })
     }
   }
 }
@@ -196,7 +233,7 @@ function stopRealtimeStream() {
     retryTimer = null
   }
   if (fallbackTimer) {
-    clearInterval(fallbackTimer)
+    fallbackTimer()
     fallbackTimer = null
   }
   if (activeEventSource) {
@@ -280,6 +317,22 @@ export function useRealtimeMarket(symbol = null) {
     lastUpdated,
     refresh,
   }
+}
+
+export function useSymbolTicker(symbol) {
+  const key = symbol ? cleanSymbol(symbol) : ''
+  return useMarketStore((s) => (key ? s.tickerMap[key] || null : null))
+}
+
+export function useMarketMeta() {
+  return useMarketStore(
+    useShallow((s) => ({
+      connectionState: s.connectionState,
+      isRealtime: s.isRealtime,
+      dataSource: s.dataSource,
+      lastUpdated: s.lastUpdated,
+    }))
+  )
 }
 
 useRealtimeMarket.getState = useMarketStore.getState

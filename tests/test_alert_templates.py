@@ -543,7 +543,7 @@ def test_render_auto_alert_integration():
         stop_loss=1655.0,
         confidence=90,
     )
-    msg = render_auto_alert(coiling_alert)
+    msg = render_auto_alert(coiling_alert, in_market=True)
     assert "EARLY WARNING" in msg
     assert "BREAKOUT IGNITED" not in msg
     assert "HDFCBANK" in msg
@@ -564,7 +564,7 @@ def test_render_auto_alert_integration():
         stop_loss=1665.0,
         confidence=92,
     )
-    msg2 = render_auto_alert(ignited_alert)
+    msg2 = render_auto_alert(ignited_alert, in_market=True)
     assert "BREAKOUT IGNITED" in msg2
 
     # Options alert with contract plan and expiry
@@ -594,7 +594,7 @@ def test_render_auto_alert_integration():
         },
         confidence=92,
     )
-    msg3 = render_auto_alert(opt_alert)
+    msg3 = render_auto_alert(opt_alert, in_market=True)
     assert "Data-Driven Options Plan" not in msg3
     assert "NIFTY 24500 CE" in msg3
     assert "Expiry:</b>" in msg3
@@ -1596,7 +1596,7 @@ def test_render_asymmetric_alert_bearish_and_neutral():
         ],
         "when_to_wait": "DO NOT CHASE if price breaks below ₹52,250 without a retest pull-back",
     }
-    bear_msg = render_asymmetric_alert(turtle_soup)
+    bear_msg = render_asymmetric_alert(turtle_soup, in_market=True)
     assert "TURTLE SOUP SHORT" in bear_msg
     assert "🔻" in bear_msg or "🔴" in bear_msg
     assert "Action: SHORT (SELL)" in bear_msg
@@ -1631,7 +1631,7 @@ def test_render_asymmetric_alert_bearish_and_neutral():
         ],
         "when_to_wait": "DO NOT ENTER if Spot breaches ₹25,050 or ₹25,350 short strikes",
     }
-    condor_msg = render_asymmetric_alert(iron_condor)
+    condor_msg = render_asymmetric_alert(iron_condor, in_market=True)
     assert "IRON CONDOR PINNING" in condor_msg
     assert "🦅" in condor_msg
     assert "Action: SELL IRON CONDOR (DELTA-NEUTRAL)" in condor_msg
@@ -2765,7 +2765,7 @@ def test_opening_drive_call_option_header_not_put_surge():
         },
     )
 
-    rendered = format_auto_alert_telegram(alert)
+    rendered = format_auto_alert_telegram(alert, in_market=True)
     # Must NOT have PUT SURGE or red icon in header
     assert "OPTIONS PUT SURGE" not in rendered
     assert "🔴 <b>[LIVE] NEW CALL · OPTIONS PUT SURGE</b>" not in rendered
@@ -2831,7 +2831,7 @@ def test_option_alert_action_line_clarity_with_hedged_spread():
         },
     )
 
-    rendered = format_auto_alert_telegram(alert)
+    rendered = format_auto_alert_telegram(alert, in_market=True)
     # The Action line must NOT start with 'BULL CALL SPREAD NIFTY 22750 CE @ ₹141.05'
     assert "• <b>Action:</b> BULL CALL SPREAD" not in rendered
     # It must render BUY NIFTY 22750 CE @ ₹141.05 with the signpost
@@ -2876,7 +2876,7 @@ def test_monotonic_target_resolution_prevents_t2_less_than_t1():
         },
     )
 
-    rendered = format_auto_alert_telegram(alert)
+    rendered = format_auto_alert_telegram(alert, in_market=True)
     assert "• <b>T1:</b> <code>₹168.1</code> | <b>T2:</b> <code>₹198.8</code>" in rendered
     assert "• <b>T1:</b> <code>₹198.8</code> | <b>T2:</b> <code>₹168.1</code>" not in rendered
 
@@ -2977,7 +2977,7 @@ def test_mcx_commodity_sector_and_prompt_expiry_resolution():
         },
     )
 
-    rendered = format_auto_alert_telegram(alert)
+    rendered = format_auto_alert_telegram(alert, in_market=True)
     # Action line should read 'BUY CRUDEOIL 8750 CE', not 'BUY_CE CRUDEOIL 8750 CE'
     assert "• <b>Action:</b> BUY <b>CRUDEOIL 8750 CE (16 Oct)</b>" in rendered
     # Sector must be Energy, not IT
@@ -3680,7 +3680,7 @@ def test_index_option_alert_action_line_and_spot_sl_currency():
     )
     alert.is_apex_confluence = True
 
-    rendered = format_auto_alert_telegram(alert)
+    rendered = format_auto_alert_telegram(alert, in_market=True)
 
     # 1. Action line must NOT say BEAR PUT SPREAD SENSEX 72700/72100 Bear Put Spread
     assert "BEAR PUT SPREAD" not in rendered.split("• <b>Action:</b>")[1].split("\n")[0]
@@ -3768,7 +3768,7 @@ def test_telegram_alert_trader_ux_and_collapsible_blockquote_invariants():
         },
     )
 
-    rendered = format_auto_alert_telegram(alert)
+    rendered = format_auto_alert_telegram(alert, in_market=True)
 
     # 1. Headline ticker must NOT start with OPTIONS MOMENTUM; symbol & strike lead
     ticker_line = rendered.split("━━━━━━━━━━━━━━━━━━━━\n")[1].split("\n")[0]
@@ -4212,3 +4212,112 @@ def test_consistent_expandable_blockquote_across_alert_and_milestone_renderers()
     collapsed_free = rendered_free.split("<blockquote expandable>")[1].split("</blockquote>")[0]
     assert "Bias:" in collapsed_free
     assert "Edu/Simulation only" in rendered_free.split("</blockquote>")[1]
+
+
+def test_spread_only_hedged_spread_eliminates_split_brain_metrics_and_fixes_cpr():
+    """SPREAD_ONLY alerts backed by hedged_spread must align Action, SL, Risk/lot, Target, R:R, Playbook, and CPR position."""
+    from bot.alert_templates import format_auto_alert_telegram
+    from engine.auto_alert_engine import AutoAlert
+
+    alert = AutoAlert(
+        alert_id="aa-index-put-setup-banknifty-64300pe-20261214",
+        alert_type="INDEX_PUT_SETUP",
+        stage="IGNITED",
+        symbol="BANKNIFTY",
+        exchange="NFO",
+        segment="FNO_INDEX",
+        direction="BEARISH",
+        headline="🔴 BANKNIFTY 64300 PE (Lot: 30) 1m Breakdown",
+        summary="BANKNIFTY 64300 PE micro breakout ignited at ₹858.4. Buy above ₹858.6 (1-min close basis). SL ₹789.9, T1 (+2R) ₹996.0, T2 (+3.5R) ₹1,096.6, Runner ₹1,232.6. High-Delta torque",
+        ltp=858.4,
+        trigger_level=858.6,
+        target_level=996.0,
+        stop_loss=789.9,
+        no_chase_boundary=882.6,
+        strike=64300.0,
+        option_type="PE",
+        contract_symbol="NSE:BANKNIFTY26DEC64300PE",
+        expiry_date="2026-12-29",
+        underlying_spot=64202.4,
+        option_premium=858.4,
+        lot_size=30,
+        confidence=92,
+        preferred_vehicle="SPREAD_ONLY",
+        actionable_plan={
+            "action": "BUY PE",
+            "entry_range": "₹858.6 – ₹882.6",
+            "recommended_entry": "₹858.6 – ₹882.6",
+            "stop_loss": "₹789.90",
+            "spot_invalidation_anchor": 64372.9,
+            "target_1": "₹996.0",
+            "target_2": "₹1,096.6",
+            "target_3": "₹1,232.6",
+            "risk_reward": "1:2.0",
+            "lot_size": 30,
+            "profit_rule": "Institutional Blueprint: Scale 35% at +1.15R (₹937.6) -> compress risk; Book 40% at Target 1 (₹996.0) -> Cost-BE.",
+            "when_to_wait": "DO NOT CHASE above ₹882.6. If premium exceeds ₹882.6, wait for 1m pullback retest into entry zone.",
+            "execution_style_mandate": "HEDGED_SPREAD_MANDATORY",
+            "preferred_vehicle": "SPREAD_ONLY",
+            "hedged_spread": {
+                "strategy_name": "BEAR_PUT_SPREAD",
+                "underlying": "BANKNIFTY",
+                "spot_price": 64202.4,
+                "lot_size": 30,
+                "net_cashflow": 11319.0,
+                "net_debit_per_unit": 377.3,
+                "flow_type": "NET_DEBIT",
+                "max_loss": 11319.0,
+                "max_profit": 18681.0,
+                "risk_reward_ratio": 1.65,
+                "legs": [
+                    {
+                        "symbol": "NSE:BANKNIFTY26DEC64300PE",
+                        "option_type": "PE",
+                        "strike": 64300.0,
+                        "side": "BUY",
+                        "premium": 858.4,
+                        "quantity": 30,
+                        "dte": 15,
+                    },
+                    {
+                        "symbol": "NSE:BANKNIFTY26DEC63300PE",
+                        "option_type": "PE",
+                        "strike": 63300.0,
+                        "side": "SELL",
+                        "premium": 481.1,
+                        "quantity": 30,
+                        "dte": 15,
+                    },
+                ],
+            },
+        },
+        metrics={
+            "spot": 64202.4,
+            "lot_size": 30,
+            "expected_value_r": 1.07,
+            "cpr": {
+                "pivot": 63686.6,
+                "bc": 63674.4,
+                "tc": 63698.9,
+                "bottom": 63674.4,
+                "top": 63698.9,
+                "width_pct": 0.04,
+                "cpr_type": "NARROW",
+                "is_narrow": True,
+            },
+            "cpr_type": "NARROW",
+        },
+    )
+
+    rendered = format_auto_alert_telegram(alert, in_market=True)
+    assert "EXECUTE HEDGED SPREAD" in rendered
+    assert "Net Debit ₹377.3" in rendered
+    assert "[Risk: ₹11,319/lot]" in rendered
+    assert "[Risk: ₹2,061/lot]" not in rendered
+    assert "Safe SL (Spread):</b> <code>₹188.7</code>" in rendered
+    assert "Spread Target (70% Max Gain):</b> <code>₹813.2 spread value</code>" in rendered
+    assert "<b>R:R:</b> <b>1:1.6</b>" in rendered
+    assert "Scale 35% at +1.15R" not in rendered
+    assert "SL ₹789.9, T1" not in rendered
+    assert "Trend Expansion" in rendered
+    assert "Above CPR (+0.78%)" in rendered

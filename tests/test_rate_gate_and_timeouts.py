@@ -59,9 +59,12 @@ def test_fyers_rate_gate_combined_1s_anti_burst() -> None:
 
 
 def test_fyers_sdk_all_rest_calls_and_retries_are_rate_gated() -> None:
-    """Every Fyers HTTP SDK call and retry inside brokers/fyers.py acquires _fyers_rate_limiter first."""
-    fyers_path = Path(__file__).resolve().parents[1] / "brokers" / "fyers.py"
-    lines = fyers_path.read_text(encoding="utf-8").splitlines()
+    """Every Fyers HTTP SDK call and retry inside brokers/fyers.py and fyers_parts/ acquires _fyers_rate_limiter first."""
+    root = Path(__file__).resolve().parents[1]
+    fyers_files = [root / "brokers" / "fyers.py"]
+    parts_dir = root / "brokers" / "fyers_parts"
+    if parts_dir.exists():
+        fyers_files.extend(sorted(parts_dir.glob("*.py")))
     sdk_prefixes = (
         "fyers.quotes(",
         "fyers.depth(",
@@ -84,14 +87,16 @@ def test_fyers_sdk_all_rest_calls_and_retries_are_rate_gated() -> None:
         "fyers.cancel_gtt_order(",
         "fyers.create_smart_order_trail(",
     )
-    missing: list[tuple[int, str]] = []
-    for lineno, line in enumerate(lines, 1):
-        stripped = line.strip()
-        if any(p in stripped for p in sdk_prefixes):
-            # Look back up to 35 lines within the enclosing method for _fyers_rate_limiter.acquire
-            window = "\n".join(lines[max(0, lineno - 36) : lineno])
-            if "_fyers_rate_limiter.acquire" not in window:
-                missing.append((lineno, stripped))
+    missing: list[tuple[str, int, str]] = []
+    for fyers_path in fyers_files:
+        lines = fyers_path.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if any(p in stripped for p in sdk_prefixes):
+                # Look back up to 35 lines within the enclosing method for _fyers_rate_limiter.acquire
+                window = "\n".join(lines[max(0, lineno - 36) : lineno])
+                if "_fyers_rate_limiter.acquire" not in window:
+                    missing.append((fyers_path.name, lineno, stripped))
 
     assert missing == [], f"Un-gated Fyers SDK calls found: {missing}"
 
@@ -286,13 +291,15 @@ def test_gemini_zero_thinking_budget_not_overridden_by_env() -> None:
 
 
 def test_websocket_keepalive_tolerates_burst_pong_latency() -> None:
-    """Fyers & Flattrade WS configs enforce >=20s ping_timeout below 60s watchdog."""
+    """Fyers WS enforces >=20s ping_timeout; Flattrade PiConnect uses 20s JSON {'t': 'h'} heartbeat."""
     root = Path(__file__).resolve().parents[1]
     patch_txt = (root / "market" / "fyers_socket_patch.py").read_text(encoding="utf-8")
     flat_txt = (root / "brokers" / "flattrade.py").read_text(encoding="utf-8")
     assert 'kwargs["ping_interval"] = 45' in patch_txt
     assert 'kwargs["ping_timeout"] = 20' in patch_txt
-    assert "ping_interval=60, ping_timeout=45" in flat_txt
+    assert '{"t": "h"}' in flat_txt
+    assert "_hb_stop.wait(timeout=20.0)" in flat_txt
+    assert "ping_timeout" not in flat_txt
     assert isinstance(Future(), Future)
 
 
@@ -328,5 +335,10 @@ def test_oc_manager_uses_cache_by_default_and_crypto_stream_is_focus_gated() -> 
             mgr.refresh_symbol("NIFTY")
     assert oc_mock.call_args.kwargs.get("bypass_cache") is False
 
-    api_txt = (Path(__file__).resolve().parents[1] / "web" / "api.py").read_text(encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+    api_txt = (
+        (root / "web" / "api.py").read_text(encoding="utf-8")
+        + "\n"
+        + (root / "web" / "background_tasks.py").read_text(encoding="utf-8")
+    )
     assert "FILTERED_BY_FOCUS crypto stream skipped" in api_txt

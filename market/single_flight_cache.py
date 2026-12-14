@@ -25,6 +25,7 @@ import asyncio
 import logging
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -35,6 +36,61 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 K = TypeVar("K")
 V = TypeVar("V")
+
+_CACHE_REGISTRY_LOCK = threading.Lock()
+_CACHE_REGISTRY: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def register_cache_instance(cache: Any) -> None:
+    """Register a cache instance weakly for global HealthHub observability."""
+    with _CACHE_REGISTRY_LOCK:
+        _CACHE_REGISTRY.add(cache)
+
+
+def make_lru_store() -> OrderedDict[Any, Any]:
+    """Create a fresh bounded-LRU-capable OrderedDict via SSOT without duplicate imports."""
+    return OrderedDict()
+
+
+def get_all_cache_stats() -> dict[str, Any]:
+    """Return aggregated telemetry across all live SingleFlightCache and BoundedTTLCache instances."""
+    with _CACHE_REGISTRY_LOCK:
+        instances = list(_CACHE_REGISTRY)
+    items: list[dict[str, Any]] = []
+    total_hits = 0
+    total_swr_hits = 0
+    total_misses = 0
+    total_entries = 0
+    for inst in instances:
+        try:
+            st = inst.stats() if hasattr(inst, "stats") else {}
+            if not isinstance(st, dict) or not st.get("name"):
+                continue
+            items.append(st)
+            total_hits += int(st.get("hits", 0) or 0)
+            total_swr_hits += int(st.get("swr_hits", 0) or 0)
+            total_misses += int(st.get("misses", 0) or 0)
+            total_entries += int(st.get("size", 0) or 0)
+        except Exception as e_st:
+            logger.debug(f"[CacheRegistry] Stats read skipped: {e_st}")
+    items.sort(
+        key=lambda d: (-(int(d.get("hits", 0)) + int(d.get("misses", 0))), str(d.get("name")))
+    )
+    total_lookups = total_hits + total_swr_hits + total_misses
+    hit_ratio_pct = (
+        round(((total_hits + total_swr_hits) / total_lookups) * 100.0, 1)
+        if total_lookups > 0
+        else 100.0
+    )
+    return {
+        "cache_count": len(items),
+        "total_entries": total_entries,
+        "total_hits": total_hits,
+        "total_swr_hits": total_swr_hits,
+        "total_misses": total_misses,
+        "hit_ratio_pct": hit_ratio_pct,
+        "caches": items,
+    }
 
 
 @dataclass
@@ -67,12 +123,16 @@ class SingleFlightCache(Generic[T]):
         max_size: int = 1000,
         name: str = "cache",
         flight_timeout: float = 30.0,
+        negative_ttl: Optional[float] = None,
+        is_negative_fn: Optional[Callable[[Any], bool]] = None,
     ) -> None:
         self.soft_ttl = float(soft_ttl)
         self.hard_ttl = float(hard_ttl)
         self.max_size = int(max_size)
         self.name = name
         self.flight_timeout = max(0.05, float(flight_timeout))
+        self.negative_ttl = float(negative_ttl) if negative_ttl is not None else None
+        self._is_negative_fn = is_negative_fn
 
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, _CacheEntry[T]] = OrderedDict()
@@ -89,6 +149,26 @@ class SingleFlightCache(Generic[T]):
         self._swr_hits = 0
         self._misses = 0
         self._coalesced_waits = 0
+        self._negative_hits = 0
+        register_cache_instance(self)
+
+    def _is_negative_value(self, value: Any) -> bool:
+        """Identify negative/unavailable results eligible for shorter negative_ttl."""
+        if self.negative_ttl is None or self.negative_ttl <= 0:
+            return False
+        if self._is_negative_fn is not None:
+            return bool(self._is_negative_fn(value))
+        if value is None:
+            return True
+        return getattr(value, "status", None) == "UNAVAILABLE"
+
+    def _entry_ttls(self, value: Any) -> tuple[float, float]:
+        """Return (effective_soft_ttl, effective_hard_ttl) accounting for negative backoff."""
+        if self._is_negative_value(value):
+            assert self.negative_ttl is not None
+            neg = max(0.05, float(self.negative_ttl))
+            return (min(self.soft_ttl, neg), min(self.hard_ttl, neg))
+        return (self.soft_ttl, self.hard_ttl)
 
     def get_or_fetch_sync(
         self,
@@ -107,11 +187,14 @@ class SingleFlightCache(Generic[T]):
                 entry = self._entries.get(key)
                 if entry is not None:
                     age = now - entry.created_at
-                    if age <= self.soft_ttl:
+                    eff_soft, eff_hard = self._entry_ttls(entry.value)
+                    if age <= eff_soft:
                         self._hits += 1
+                        if self._is_negative_value(entry.value):
+                            self._negative_hits += 1
                         self._entries.move_to_end(key)
                         return entry.value
-                    elif age <= self.hard_ttl:
+                    elif age <= eff_hard:
                         self._swr_hits += 1
                         self._entries.move_to_end(key)
                         # Trigger background revalidation if not already in flight
@@ -221,11 +304,14 @@ class SingleFlightCache(Generic[T]):
                 entry = self._entries.get(key)
                 if entry is not None:
                     age = now - entry.created_at
-                    if age <= self.soft_ttl:
+                    eff_soft, eff_hard = self._entry_ttls(entry.value)
+                    if age <= eff_soft:
                         self._hits += 1
+                        if self._is_negative_value(entry.value):
+                            self._negative_hits += 1
                         self._entries.move_to_end(key)
                         return entry.value
-                    elif age <= self.hard_ttl:
+                    elif age <= eff_hard:
                         self._swr_hits += 1
                         self._entries.move_to_end(key)
                         self._maybe_trigger_bg_revalidation_async(key, coro_fetcher)
@@ -306,8 +392,10 @@ class SingleFlightCache(Generic[T]):
         """Direct cache read without fetching or SWR."""
         with self._lock:
             entry = self._entries.get(key)
-            if entry and (time.time() - entry.created_at <= self.hard_ttl):
-                return entry.value
+            if entry is not None:
+                _, eff_hard = self._entry_ttls(entry.value)
+                if time.time() - entry.created_at <= eff_hard:
+                    return entry.value
         return None
 
     def put(self, key: str, value: T) -> None:
@@ -323,15 +411,50 @@ class SingleFlightCache(Generic[T]):
             else:
                 self._entries.pop(key, None)
 
+    def clear(self) -> int:
+        """Clear all entries and return count removed (compatible with memory_guard trim)."""
+        with self._lock:
+            cnt = len(self._entries)
+            self._entries.clear()
+            return cnt
+
+    def purge_expired(self) -> int:
+        """Remove entries past effective hard_ttl without evicting live warm keys."""
+        now = time.time()
+        removed = 0
+        with self._lock:
+            expired = [
+                k
+                for k, entry in self._entries.items()
+                if (now - entry.created_at) > self._entry_ttls(entry.value)[1]
+            ]
+            for k in expired:
+                self._entries.pop(k, None)
+                removed += 1
+        return removed
+
+    def trim_lru(self, keep_fraction: float = 0.5) -> int:
+        """Purge expired entries and cap remaining size by LRU ratio under memory pressure."""
+        removed = self.purge_expired()
+        frac = max(0.0, min(1.0, float(keep_fraction)))
+        with self._lock:
+            target = int(len(self._entries) * frac)
+            while len(self._entries) > target:
+                self._entries.popitem(last=False)
+                removed += 1
+        return removed
+
     def stats(self) -> dict[str, Any]:
         """Return cache performance statistics."""
         with self._lock:
             return {
                 "name": self.name,
+                "kind": "SingleFlightCache",
                 "size": len(self._entries),
                 "max_size": self.max_size,
                 "hits": self._hits,
                 "swr_hits": self._swr_hits,
+                "negative_hits": self._negative_hits,
                 "misses": self._misses,
                 "coalesced_waits": self._coalesced_waits,
                 "active_sync_flights": len(self._sync_flights),
@@ -356,20 +479,51 @@ class BoundedTTLCache(Generic[K, V]):
         self.name = name
         self._store: OrderedDict[K, tuple[float, V]] = OrderedDict()
         self._lock = threading.Lock()
+        self._hits = 0
+        self._misses = 0
+        register_cache_instance(self)
 
-    def get(self, key: K) -> Optional[V]:
+    @property
+    def lock(self) -> threading.Lock:
+        """Public lock accessor for backwards-compatible cache observers without private attribute access."""
+        return self._lock
+
+    @property
+    def store(self) -> OrderedDict[K, tuple[float, V]]:
+        """Public backing store accessor for bounded cache adapters."""
+        return self._store
+
+    def get(self, key: K, *, ttl_override: Optional[float] = None) -> Optional[V]:
         """Fetch cached value if present and not expired, promoting MRU order."""
         now = time.time()
+        effective_ttl = float(ttl_override) if ttl_override is not None else self._ttl
         with self._lock:
             item = self._store.get(key)
             if item is None:
+                self._misses += 1
                 return None
             ts, val = item
-            if self._ttl is not None and (now - ts) >= self._ttl:
-                del self._store[key]
+            if effective_ttl is not None and (now - ts) >= effective_ttl:
+                if ttl_override is None:
+                    del self._store[key]
+                self._misses += 1
                 return None
+            self._hits += 1
             self._store.move_to_end(key)
             return val
+
+    def stats(self) -> dict[str, Any]:
+        """Return hit/miss/size metrics for observability."""
+        with self._lock:
+            return {
+                "name": self.name,
+                "kind": "BoundedTTLCache",
+                "size": len(self._store),
+                "max_size": self._max_size,
+                "hits": self._hits,
+                "swr_hits": 0,
+                "misses": self._misses,
+            }
 
     def set(self, key: K, value: V, *, timestamp: Optional[float] = None) -> None:
         """Insert or update `key`, evicting least-recently-used entries beyond max_size."""
@@ -402,6 +556,151 @@ class BoundedTTLCache(Generic[K, V]):
             self._store.clear()
             return cnt
 
+    def purge_expired(self) -> int:
+        """Remove entries past TTL without disturbing fresh keys."""
+        if self._ttl is None:
+            return 0
+        now = time.time()
+        removed = 0
+        with self._lock:
+            expired = [k for k, (ts, _) in self._store.items() if (now - ts) >= self._ttl]
+            for k in expired:
+                self._store.pop(k, None)
+                removed += 1
+        return removed
+
+    def trim_lru(self, keep_fraction: float = 0.5) -> int:
+        """Purge expired entries and cap remaining size by LRU ratio under memory pressure."""
+        removed = self.purge_expired()
+        frac = max(0.0, min(1.0, float(keep_fraction)))
+        with self._lock:
+            target = int(len(self._store) * frac)
+            while len(self._store) > target:
+                self._store.popitem(last=False)
+                removed += 1
+        return removed
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._store)
+
+
+class ObservableCacheAdapter:
+    """
+    Lightweight SSOT registry adapter for bespoke LRU/OrderedDict caches whose storage
+    layout must remain unchanged (e.g. _QUOTE_CACHE, _df_memory_cache, _CHAIN_CACHE).
+    Integrates seamlessly with get_all_cache_stats() and trim_registered_caches().
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        kind: str,
+        lock: Any,
+        store_getter: Callable[[], dict[Any, Any]],
+        max_size: int,
+        ttl_seconds: Optional[float] = None,
+        purge_fn: Optional[Callable[[], int]] = None,
+        trim_fn: Optional[Callable[[float], int]] = None,
+    ) -> None:
+        self.name = name
+        self.kind = kind
+        self._lock = lock
+        self._store_getter = store_getter
+        self._max_size = max(1, int(max_size))
+        self._ttl = float(ttl_seconds) if ttl_seconds is not None else None
+        self._purge_fn = purge_fn
+        self._trim_fn = trim_fn
+        self._hits = 0
+        self._swr_hits = 0
+        self._misses = 0
+        register_cache_instance(self)
+
+    def record_hit(self, count: int = 1) -> None:
+        self._hits += int(count)
+
+    def record_swr_hit(self, count: int = 1) -> None:
+        self._swr_hits += int(count)
+
+    def record_miss(self, count: int = 1) -> None:
+        self._misses += int(count)
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            store = self._store_getter()
+            size = len(store) if store is not None else 0
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "size": size,
+            "max_size": self._max_size,
+            "hits": self._hits,
+            "swr_hits": self._swr_hits,
+            "misses": self._misses,
+        }
+
+    def purge_expired(self) -> int:
+        if self._purge_fn is not None:
+            return int(self._purge_fn() or 0)
+        if self._ttl is None:
+            return 0
+        now = time.time()
+        removed = 0
+        with self._lock:
+            store = self._store_getter()
+            if not isinstance(store, dict):
+                return 0
+            expired = [
+                k
+                for k, v in list(store.items())
+                if isinstance(v, tuple)
+                and len(v) >= 1
+                and isinstance(v[0], (int, float))
+                and (now - v[0]) >= self._ttl
+            ]
+            for k in expired:
+                store.pop(k, None)
+                removed += 1
+        return removed
+
+    def trim_lru(self, keep_fraction: float = 0.5) -> int:
+        if self._trim_fn is not None:
+            return int(self._trim_fn(keep_fraction) or 0)
+        removed = self.purge_expired()
+        frac = max(0.0, min(1.0, float(keep_fraction)))
+        with self._lock:
+            store = self._store_getter()
+            if not isinstance(store, dict):
+                return removed
+            target = int(len(store) * frac)
+            while len(store) > target:
+                if hasattr(store, "popitem"):
+                    try:
+                        store.popitem(last=False)
+                    except TypeError:
+                        first_k = next(iter(store))
+                        store.pop(first_k, None)
+                else:
+                    first_k = next(iter(store))
+                    store.pop(first_k, None)
+                removed += 1
+        return removed
+
+
+def trim_registered_caches(*, expired_only: bool = True, keep_fraction: float = 0.5) -> int:
+    """Trim registered SingleFlightCache/BoundedTTLCache instances cleanly on hygiene ticks."""
+    with _CACHE_REGISTRY_LOCK:
+        instances = list(_CACHE_REGISTRY)
+    evicted = 0
+    for inst in instances:
+        try:
+            if expired_only:
+                if hasattr(inst, "purge_expired"):
+                    evicted += int(inst.purge_expired() or 0)
+            else:
+                if hasattr(inst, "trim_lru"):
+                    evicted += int(inst.trim_lru(keep_fraction=keep_fraction) or 0)
+        except Exception as e_trim:
+            logger.debug(f"[CacheRegistry] Trim skipped: {e_trim}")
+    return evicted

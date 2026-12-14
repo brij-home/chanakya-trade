@@ -6,6 +6,8 @@ import { useState } from 'react'
  */
 export default function OpsGatewaysTab({
   data = {},
+  loading = false,
+  fallbackBrokers = {},
   actionInProgress = '',
   onSetBrokerRole,
   onResetBreaker,
@@ -17,7 +19,9 @@ export default function OpsGatewaysTab({
   const rg = data?.rate_gate || {}
   const tbt = data?.tbt || {}
   const ws = data?.websocket || {}
-  const brokers = data?.brokers || {}
+  const brokers = (data?.brokers && Object.keys(data.brokers).length > 0)
+    ? data.brokers
+    : (fallbackBrokers || {})
   const flattrade = data?.flattrade || {}
   const flattradeWs = flattrade.websocket || {}
   const flattradeRg = flattrade.rate_gate || {}
@@ -213,7 +217,9 @@ export default function OpsGatewaysTab({
                     ? '● AUTHENTICATED'
                     : brokers.fyers?.configured
                       ? '○ CONFIGURED'
-                      : '✕ NOT CONFIGURED'}
+                      : loading
+                        ? '○ SYNCING…'
+                        : '✕ NOT CONFIGURED'}
                 </span>
               </div>
 
@@ -344,7 +350,11 @@ export default function OpsGatewaysTab({
                 >
                   {flattrade.authenticated || brokers.flattrade?.authenticated
                     ? '● AUTHENTICATED'
-                    : '✕ NOT CONFIGURED'}
+                    : flattrade.configured || brokers.flattrade?.configured
+                      ? '○ CONFIGURED'
+                      : loading
+                        ? '○ SYNCING…'
+                        : '✕ NOT CONFIGURED'}
                 </span>
               </div>
 

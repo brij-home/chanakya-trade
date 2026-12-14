@@ -502,6 +502,14 @@ class FyersCircuitBreaker:
 
                 if not suppress_trip_notify:
                     cooldown_eff = max(self._cooldown_sec, bounded_retry)
+                    err_lower = (error_message or "").lower()
+                    is_non_quota_throttle = any(
+                        tok in err_lower
+                        for tok in ("auth", "login", "totp", "cloudflare", "1015", "/profile")
+                    )
+                    effective_count_strike = (
+                        bool(count_rate_gate_strike) and not is_non_quota_throttle
+                    )
                     if rate_gate_ref is not None:
                         gate_cooldown = (
                             bounded_retry
@@ -512,10 +520,32 @@ class FyersCircuitBreaker:
                             "rate_limited",
                             {
                                 "cooldown_sec": gate_cooldown,
-                                "count_strike": bool(count_rate_gate_strike),
+                                "count_strike": effective_count_strike,
                                 "bucket": "TX" if target == CircuitPlane.EXECUTION else "DATA",
+                                "source_reason": (error_message or "")[:120],
                             },
                         )
+                        if (
+                            effective_count_strike
+                            and plan_name == "PRIME"
+                            and target != CircuitPlane.EXECUTION
+                        ):
+                            try:
+                                min_load = int(
+                                    rate_gate_ref.get_diagnostics().get("data_requests_last_min", 0)
+                                    or 0
+                                )
+                                if min_load < 60:
+                                    logger.warning(
+                                        "[CircuitBreaker] Plan mismatch check: FYERS_PLAN=PRIME (500/min) is configured, "
+                                        "yet Fyers returned a rate-limit at %d DATA req/min (<60/min). "
+                                        "Verify Prime activation on broker portal or set FYERS_PLAN=STANDARD.",
+                                        min_load,
+                                    )
+                            except Exception as exc_pm:
+                                logger.debug(
+                                    "[CircuitBreaker] Plan mismatch check skipped: %s", exc_pm
+                                )
                         limit_desc = (
                             f"10 req/s or 500 req/min ({plan_name} Plan)"
                             if plan_name == "PRIME"
@@ -523,9 +553,8 @@ class FyersCircuitBreaker:
                         )
                     else:
                         limit_desc = "10 req/s or rolling window"
-                    err_lower = (error_message or "").lower()
-                    if "auth" in err_lower or "login" in err_lower or "totp" in err_lower:
-                        reason = f"Fyers Auth Endpoint Throttled (Headless Login Backoff): {error_message}"
+                    if is_non_quota_throttle:
+                        reason = f"Fyers Auth/WAF Endpoint Throttled (Zero Quota Strike): {error_message}"
                     else:
                         reason = f"Fyers REST Rate Limit Exceeded ({limit_desc}): {error_message}"
 

@@ -324,7 +324,7 @@ def test_groq_model_cascade_prioritizes_speed_reasoning_and_tool_calling():
         prov = _build_custom_openai_provider("groq", None, MagicMock(), "sys")
     assert prov is not None
     models = [m.strip() for m in prov.model.split(",")]
-    assert models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    assert models == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
 
 
 def test_cascading_provider_fails_over_on_inline_gemini_error_string():

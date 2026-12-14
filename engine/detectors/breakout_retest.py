@@ -216,13 +216,14 @@ def detect_breakout_retest_setups(
         if is_test:
             return []
         try:
-            from market.history import get_ohlcv
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            df = get_ohlcv(
+            df = get_ohlcv_cached_first(
                 clean_sym,
                 exchange=exchange,
                 interval=timeframe,
                 days=5 if is_intraday else 120,
+                min_bars=min_bars,
             )
         except Exception as e_hist:
             logger.debug(f"[breakout_retest] OHLCV fetch failed for {clean_sym}: {e_hist}")
@@ -267,9 +268,11 @@ def detect_breakout_retest_setups(
     # 5. Volume baseline for retest dry-up check (never synthesize fake 1000.0 volume or 1.0x RVOL)
     current_bar_rvol: Optional[float] = float(rvol) if rvol is not None else None
     if current_bar_rvol is None and v_col in df.columns:
+        from engine.feature_store import rolling_mean_last
+
         v_series = df[v_col].astype(float)
         avg_vol_20 = (
-            float(v_series.rolling(20, min_periods=3).mean().iloc[-1])
+            rolling_mean_last(v_series.to_numpy(dtype=float), window=20, min_periods=3)
             if len(v_series) >= 3
             else float(v_series.mean())
         )

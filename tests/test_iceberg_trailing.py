@@ -134,3 +134,43 @@ def test_t1_achieved_with_iceberg_anchor(monkeypatch):
     # Breakeven was 25050.0, but iceberg wall at 25080 gave 25054.92 stop
     assert res.recommended_stop > 25050.0
     assert "Institutional Bid Wall Shield" in res.trailing_rationale
+
+
+def test_underwater_option_after_de_risk_not_choked_by_iceberg_wall(monkeypatch):
+    """After DE_RISK_0_5R sets should_trail=True, underwater option (< entry) must NOT trigger TRAILING_UPDATE."""
+    mock_depth = {
+        "status": "LIVE",
+        "bid_walls": [{"price": 850.55, "qty": 600, "strength": "FORTRESS"}],
+        "ask_walls": [],
+    }
+    mock_mgr = MagicMock()
+    mock_mgr.is_connected = True
+    mock_mgr.get_50_depth.return_value = mock_depth
+    monkeypatch.setattr("market.fyers_tbt_manager.FyersTbtManager", lambda: mock_mgr)
+
+    alert = AutoAlert(
+        alert_id="aa-index-micro-scalp-banknifty-pe-64300-20261214",
+        alert_type="INDEX_MICRO_SCALP",
+        stage="DE_RISK_0_5R",
+        symbol="BANKNIFTY",
+        exchange="NFO",
+        direction="BEARISH",
+        headline="BANKNIFTY 64300 PE",
+        summary="Micro breakout",
+        ltp=855.9,
+        trigger_level=858.6,
+        target_level=996.0,
+        stop_loss=834.56,
+        initial_stop_loss=789.9,
+        trailing_stop=834.56,
+        should_trail=True,
+        achieved_milestones=["DE_RISK_0_5R"],
+        strike=64300.0,
+        option_type="PE",
+        contract_symbol="NSE:BANKNIFTY26DEC64300PE",
+        option_premium=855.9,
+        underlying_spot=64142.5,
+    )
+
+    res = evaluate_alert_targets_and_trailing(alert, current_ltp=855.9)
+    assert res is None or res.new_milestone != "TRAILING_UPDATE"

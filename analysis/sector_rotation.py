@@ -937,6 +937,8 @@ class StockTailwind:
 def get_stock_tailwind(
     symbol: str,
     rrg_matrix: Optional[dict[str, Any]] = None,
+    *,
+    non_blocking: bool = True,
 ) -> StockTailwind:
     """
     Get a stock's parent sector, its RRG quadrant, and alignment tailwind score (0-100).
@@ -991,7 +993,15 @@ def get_stock_tailwind(
     if rrg_matrix is not None:
         matrix = rrg_matrix
     else:
-        matrix = {p.sector: p for p in get_sector_rrg_matrix()}
+        import inspect as _inspect
+
+        _params = _inspect.signature(get_sector_rrg_matrix).parameters
+        _rrg_rows = (
+            get_sector_rrg_matrix(non_blocking=non_blocking)
+            if "non_blocking" in _params
+            else get_sector_rrg_matrix()
+        )
+        matrix = {p.sector: p for p in _rrg_rows}
     sector_point = matrix.get(sector)
     if not sector_point and sector in ("CAPITAL_MARKETS", "FIN_SERV"):
         sector_point = matrix.get("FIN_SERV") or matrix.get("BANK")

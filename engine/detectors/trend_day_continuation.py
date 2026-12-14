@@ -110,9 +110,11 @@ def detect_trend_day_pullback(
     opens = df_5m[col_o]
     volumes = df_5m[col_v]
 
+    from engine.feature_store import ema_last, ema_series, rolling_mean_last
+
     # Calculate indicators: EMA 9, EMA 20, VWAP, Vol SMA 20
-    ema_9 = closes.ewm(span=9, adjust=False).mean()
-    ema_20 = closes.ewm(span=20, adjust=False).mean()
+    ema_9 = ema_series(closes, span=9)
+    ema_20 = ema_series(closes, span=20)
     vwap_series = _calculate_vwap(df_5m)
 
     cur_c = float(closes.iloc[-1])
@@ -129,7 +131,9 @@ def detect_trend_day_pullback(
     prev_ema20 = float(ema_20.iloc[-3])
     val_vwap = float(vwap_series.iloc[-1]) if not np.isnan(vwap_series.iloc[-1]) else cur_c
 
-    vol_sma20_raw = float(volumes.rolling(min(20, len(df_5m)), min_periods=1).mean().iloc[-1])
+    vol_sma20_raw = rolling_mean_last(
+        volumes.to_numpy(dtype=float), window=min(20, len(df_5m)), min_periods=1
+    )
     has_bar_vol = cur_v > 0 and vol_sma20_raw > 0
     vol_sma20 = vol_sma20_raw if vol_sma20_raw > 0 else max(1.0, cur_v)
 
@@ -155,8 +159,9 @@ def detect_trend_day_pullback(
         try:
             span_50 = min(150, max(20, len(closes)))
             span_20 = min(60, max(10, len(closes) // 2))
-            ema_50_15m = float(closes.ewm(span=span_50, adjust=False).mean().iloc[-1])
-            ema_20_15m = float(closes.ewm(span=span_20, adjust=False).mean().iloc[-1])
+            c_arr = closes.to_numpy(dtype=float)
+            ema_50_15m = ema_last(c_arr, span=span_50)
+            ema_20_15m = ema_last(c_arr, span=span_20)
         except Exception as e_ema:
             logger.debug(
                 f"[TrendContinuation] MTF EMA computation skipped for {clean_sym}: {e_ema}"

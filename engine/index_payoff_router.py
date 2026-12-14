@@ -137,9 +137,19 @@ def select_optimal_index_payoff(
         )
 
     # 5. Breakouts/Squeezes under chop, high VIX, or explicit spread mandate -> Debit Vertical
+    # Fast scalps and 0DTE gamma unpins retain naked convexity unless explicitly mandated or VIX >= 19.0.
     elif (
         mandate_spread
-        or (vix is not None and float(vix) >= 17.0)
+        or (
+            vix is not None
+            and float(vix)
+            >= (
+                19.0
+                if atype_u
+                in ("0DTE_GAMMA_UNPIN", "GAMMA_UNPIN", "INDEX_MICRO_SCALP", "FNO_STOCK_MICRO_SCALP")
+                else 17.0
+            )
+        )
         or (
             atype_u in ("ORB_BREAKOUT", "ORB_BREAKDOWN", "SQUEEZE_BREAKOUT")
             and "NEGATIVE" not in gex_u

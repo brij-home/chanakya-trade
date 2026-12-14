@@ -172,7 +172,6 @@ def detect_commodity_breakouts(
     if ohlcv_map is None:
         ohlcv_map = {}
     try:
-        from concurrent.futures import ThreadPoolExecutor
         from market.history import get_ohlcv
 
         def _fetch_target_ohlcv(t_sym: str) -> tuple[str, Any]:
@@ -217,9 +216,10 @@ def detect_commodity_breakouts(
             s for s in targets if s.upper().replace("MCX:", "").strip() not in ohlcv_map
         ]
         if missing_targets:
-            with ThreadPoolExecutor(max_workers=min(6, len(missing_targets))) as pool:
-                for c_sym, df_res in pool.map(_fetch_target_ohlcv, missing_targets):
-                    ohlcv_map[c_sym] = df_res
+            from engine.shared_executors import get_scan_executor
+
+            for c_sym, df_res in get_scan_executor().map(_fetch_target_ohlcv, missing_targets):
+                ohlcv_map[c_sym] = df_res
     except Exception as e_pool:
         logger.debug(f"[CommodityDetector] Concurrent OHLCV pre-fetch error: {e_pool}")
 
@@ -329,9 +329,15 @@ def detect_commodity_breakouts(
         df_5m = ohlcv_map.get(clean_sym)
         if df_5m is None:
             try:
-                from market.history import get_ohlcv
+                from engine.market_data_bus import get_ohlcv_cached_first
 
-                df_5m = get_ohlcv(clean_sym, exchange="MCX", interval="5minute", days=2)
+                df_5m = get_ohlcv_cached_first(
+                    clean_sym,
+                    exchange="MCX",
+                    interval="5m",
+                    days=2,
+                    ohlcv_map=ohlcv_map,
+                )
             except Exception as e:
                 logger.debug(
                     f"[CommodityDetector] Error fetching 5m OHLCV for MCX:{clean_sym}: {e}"
@@ -675,9 +681,15 @@ def detect_commodity_breakouts(
                 ) or (trough_recent > 0 and abs(ltp - trough_recent) <= (ltp * 0.004))
                 if near_high_probe or near_low_probe:
                     try:
-                        from market.history import get_ohlcv
+                        from engine.market_data_bus import get_ohlcv_cached_first
 
-                        df_1m = get_ohlcv(clean_sym, exchange="MCX", interval="1m", days=1)
+                        df_1m = get_ohlcv_cached_first(
+                            clean_sym,
+                            exchange="MCX",
+                            interval="1m",
+                            days=1,
+                            ohlcv_map=ohlcv_map,
+                        )
                     except Exception as e_1m:
                         logger.debug(
                             f"[CommodityDetector] Error fetching 1m OHLCV for {clean_sym}: {e_1m}"
@@ -784,11 +796,13 @@ def detect_commodity_breakouts(
             ema20_15m = 0.0
             if len(df_5m) >= 20:
                 try:
+                    from engine.feature_store import ema_last
+
                     closes_5m = df_5m["close"] if "close" in df_5m.columns else df_5m["Close"]
                     span_50 = min(150, max(20, len(closes_5m)))
                     span_20 = min(60, max(10, len(closes_5m) // 2))
-                    ema50_15m = float(closes_5m.ewm(span=span_50, adjust=False).mean().iloc[-1])
-                    ema20_15m = float(closes_5m.ewm(span=span_20, adjust=False).mean().iloc[-1])
+                    ema50_15m = ema_last(closes_5m.to_numpy(dtype=float), span=span_50)
+                    ema20_15m = ema_last(closes_5m.to_numpy(dtype=float), span=span_20)
                 except Exception as e_ema_mcx:
                     logger.debug(
                         f"[CommodityDetector] MTF EMA skipped for {clean_sym}: {e_ema_mcx}"
@@ -1222,14 +1236,12 @@ def detect_commodity_breakouts(
         atr_calc = None
         if df_5m is not None and len(df_5m) >= 14:
             try:
+                from engine.feature_store import sma_atr_last
+
                 highs_s = df_5m["high"] if "high" in df_5m.columns else df_5m["High"]
                 lows_s = df_5m["low"] if "low" in df_5m.columns else df_5m["Low"]
                 closes_s = df_5m["close"] if "close" in df_5m.columns else df_5m["Close"]
-                tr1 = highs_s - lows_s
-                tr2 = (highs_s - closes_s.shift(1)).abs()
-                tr3 = (lows_s - closes_s.shift(1)).abs()
-                tr_s = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-                atr_calc = float(tr_s.rolling(14).mean().iloc[-1])
+                atr_calc = sma_atr_last(highs_s, lows_s, closes_s, period=14, min_periods=14)
             except Exception:
                 atr_calc = None
 
@@ -1777,12 +1789,13 @@ def detect_commodity_breakouts(
 
         if clean_sym in LIQUID_COMMODITY_OPTIONS:
             try:
-                from market.options import get_options_chain, format_readable_option_symbol
+                from engine.market_data_bus import get_chain_cached_first
+                from market.options import format_readable_option_symbol
                 from brokers.session import get_data_broker_key
 
                 broker_key = (get_data_broker_key() or "").lower()
 
-                chain = get_options_chain(clean_sym)
+                chain = get_chain_cached_first(clean_sym)
                 is_mock_chain = (
                     any(type(c).__name__ == "MagicMock" for c in chain) if chain else False
                 )

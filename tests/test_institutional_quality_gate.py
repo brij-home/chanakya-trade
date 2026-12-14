@@ -589,3 +589,136 @@ class TestFreeRollProtocolAndEngineIntegration:
         assert und == "RELIANCE"
         # Must have requested the safe next-month contract, not current month
         assert exp_arg == "2026-10-29"
+
+
+class TestScalpAndMonthlyIndexCheck5cCoherence:
+    """Regression tests for Check 5c & payoff router on fast scalps and monthly-only indices."""
+
+    def test_banknifty_15dte_micro_scalp_not_forced_into_spread_only(self):
+        """BANKNIFTY 64300 PE 15-DTE 1m Micro-Scalp (₹858.4 on Spot ₹64,202.4) must stay STANDARD."""
+        ref_dt = datetime(2026, 12, 14, 10, 52, tzinfo=IST)
+        alert = AutoAlert(
+            alert_id="aa-index-micro-scalp-banknifty-pe-64300-20261214",
+            alert_type="INDEX_MICRO_SCALP",
+            stage="IGNITED",
+            symbol="BANKNIFTY",
+            exchange="NFO",
+            segment="FNO_INDEX",
+            direction="BEARISH",
+            time_horizon="SCALP",
+            headline="⚡ BANKNIFTY 64300 PE 1m Micro Breakout",
+            summary="BANKNIFTY 64300 PE micro breakout ignited at ₹858.4.",
+            ltp=858.4,
+            trigger_level=858.6,
+            stop_loss=789.9,
+            target_level=996.0,
+            strike=64300.0,
+            option_type="PE",
+            contract_symbol="NSE:BANKNIFTY26DEC64300PE",
+            expiry_date="2026-12-29",
+            underlying_spot=64202.4,
+            option_premium=858.4,
+            lot_size=30,
+            confidence=92,
+            metrics={
+                "dte": 15,
+                "india_vix": 14.5,
+                "rvol": 3.2,
+                "spot": 64202.4,
+                "vwap": 64320.0,
+            },
+            actionable_plan={
+                "target_2": 1096.6,
+                "underlying_sl": 64372.9,
+                "segment": "FNO_INDEX",
+            },
+            is_live=True,
+            environment="LIVE",
+        )
+        verdict = evaluate_institutional_quality_gate(
+            alert, current_ltp=64202.4, current_vwap=64320.0, ref_dt=ref_dt
+        )
+        assert verdict.is_vetoed is False
+        assert verdict.conviction_tier == "APEX_CONFLUENCE"
+        assert verdict.execution_mandate == "STANDARD"
+
+    def test_monthly_only_intraday_index_vs_weekly_index_check_5c(self):
+        """Monthly-only BANKNIFTY intraday ATM option passes STANDARD; NIFTY 15-DTE or >=2% outlay mandates spread."""
+        ref_dt = datetime(2026, 12, 14, 10, 30, tzinfo=IST)
+        bnf_intra = AutoAlert(
+            alert_id="aa-bnf-intra-15dte",
+            alert_type="INDEX_PUT_SETUP",
+            stage="IGNITED",
+            symbol="BANKNIFTY",
+            exchange="NFO",
+            segment="FNO_INDEX",
+            direction="BEARISH",
+            time_horizon="INTRADAY",
+            headline="BANKNIFTY 64300 PE",
+            summary="VWAP breakdown",
+            ltp=858.4,
+            trigger_level=858.6,
+            stop_loss=789.9,
+            target_level=996.0,
+            strike=64300.0,
+            option_type="PE",
+            contract_symbol="NSE:BANKNIFTY26DEC64300PE",
+            underlying_spot=64202.4,
+            option_premium=858.4,
+            confidence=90,
+            metrics={"dte": 15, "india_vix": 14.5, "rvol": 2.4},
+            actionable_plan={"target_2": 1096.6, "segment": "FNO_INDEX"},
+            is_live=True,
+            environment="LIVE",
+        )
+        v_bnf = evaluate_institutional_quality_gate(
+            bnf_intra, current_ltp=64202.4, current_vwap=64300.0, ref_dt=ref_dt
+        )
+        assert v_bnf.execution_mandate == "STANDARD"
+
+        nifty_multiweek = AutoAlert(
+            alert_id="aa-nifty-intra-15dte",
+            alert_type="INDEX_PUT_SETUP",
+            stage="IGNITED",
+            symbol="NIFTY",
+            exchange="NFO",
+            segment="FNO_INDEX",
+            direction="BEARISH",
+            time_horizon="INTRADAY",
+            headline="NIFTY 25000 PE",
+            summary="VWAP breakdown",
+            ltp=350.0,
+            trigger_level=350.0,
+            stop_loss=300.0,
+            target_level=450.0,
+            strike=25000.0,
+            option_type="PE",
+            contract_symbol="NSE:NIFTY26DEC25000PE",
+            underlying_spot=25000.0,
+            option_premium=350.0,
+            confidence=90,
+            metrics={"dte": 15, "india_vix": 14.5, "rvol": 2.4},
+            actionable_plan={"target_2": 500.0, "segment": "FNO_INDEX"},
+            is_live=True,
+            environment="LIVE",
+        )
+        v_nifty = evaluate_institutional_quality_gate(
+            nifty_multiweek, current_ltp=25000.0, current_vwap=25050.0, ref_dt=ref_dt
+        )
+        assert v_nifty.execution_mandate == "HEDGED_SPREAD_MANDATORY"
+
+    def test_index_payoff_router_keeps_micro_scalp_naked_below_vix_19(self):
+        from engine.index_payoff_router import select_optimal_index_payoff
+
+        rec = select_optimal_index_payoff(
+            symbol="BANKNIFTY",
+            direction="BEARISH",
+            alert_type="INDEX_MICRO_SCALP",
+            spot=64202.4,
+            vix=17.5,
+            dte=15,
+            mandate_spread=False,
+            build_spread_preview=False,
+        )
+        assert rec.structure == "NAKED_OPTION"
+        assert rec.execution_mandate == "NAKED_WITH_FREEROLL"

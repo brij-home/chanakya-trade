@@ -9,6 +9,7 @@
  */
 import { useState, useEffect, useRef } from 'react'
 import { useChatStore, getBaseUrl } from '../store/chatStore'
+import { createVisibilityInterval } from '../utils/visibilityPoll'
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000   // UTC+5:30
 
@@ -63,14 +64,19 @@ export function useMarketClock() {
     } catch (_) {}
   }
 
-  // Poll NIFTY every 60s when market is open, every 5min otherwise
+  // Poll NIFTY every 60s when market is open, every 5min otherwise (visibility-aware)
   useEffect(() => {
     if (!port) return
-    if (pollRef.current) clearInterval(pollRef.current)
+    if (pollRef.current) pollRef.current()
     fetchNifty()
     const interval = (status === 'open' || status === 'pre-open') ? 60_000 : 300_000
-    pollRef.current = setInterval(fetchNifty, interval)
-    return () => { if (pollRef.current) clearInterval(pollRef.current) }
+    pollRef.current = createVisibilityInterval(fetchNifty, interval, { immediateOnVisible: true })
+    return () => {
+      if (pollRef.current) {
+        pollRef.current()
+        pollRef.current = null
+      }
+    }
   }, [port, status])
 
   // Clear tray when closed

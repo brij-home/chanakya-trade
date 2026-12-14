@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 import pandas as pd
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
 from brokers.base import Quote
 from market.http_pool import get_binance_client
@@ -498,31 +498,31 @@ class CryptoStreamManager:
                 logger.warning(f"Initial klines bootstrap failed for {sym}: {exc}")
                 return sym, None
 
-        with ThreadPoolExecutor(
-            max_workers=min(len(self.symbols), 4), thread_name_prefix="crypto-boot"
-        ) as executor:
-            futures = {executor.submit(_fetch_one, sym): sym for sym in self.symbols}
-            for fut in as_completed(futures, timeout=20):
-                sym, df = fut.result()
-                if df is None or df.empty:
-                    continue
-                with self._lock:
-                    dq = self._klines[sym]
-                    existing_dates = {c["date"] for c in dq}
-                    for _, row in df.iterrows():
-                        d = row["date"]
-                        if d not in existing_dates:
-                            dq.append(
-                                {
-                                    "date": d,
-                                    "open": float(row["open"]),
-                                    "high": float(row["high"]),
-                                    "low": float(row["low"]),
-                                    "close": float(row["close"]),
-                                    "volume": float(row["volume"]),
-                                    "is_closed": True,
-                                }
-                            )
+        from engine.shared_executors import get_io_executor
+
+        executor = get_io_executor()
+        futures = {executor.submit(_fetch_one, sym): sym for sym in self.symbols}
+        for fut in as_completed(futures, timeout=20):
+            sym, df = fut.result()
+            if df is None or df.empty:
+                continue
+            with self._lock:
+                dq = self._klines[sym]
+                existing_dates = {c["date"] for c in dq}
+                for _, row in df.iterrows():
+                    d = row["date"]
+                    if d not in existing_dates:
+                        dq.append(
+                            {
+                                "date": d,
+                                "open": float(row["open"]),
+                                "high": float(row["high"]),
+                                "low": float(row["low"]),
+                                "close": float(row["close"]),
+                                "volume": float(row["volume"]),
+                                "is_closed": True,
+                            }
+                        )
 
     def fetch_klines_rest(
         self,

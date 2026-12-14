@@ -23,9 +23,6 @@ Implements the Two Pillars of Institutional Equity Excellence:
 from __future__ import annotations
 
 import logging
-import threading
-import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime, time as dtime
 from typing import Any, Optional
@@ -34,6 +31,7 @@ import pandas as pd
 
 from config.constants import IST_ZONE as IST
 from engine.alert_identity import canonical_alert_symbol
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.equity_adaptive_regime")
 
@@ -99,12 +97,30 @@ class AdaptiveEquityDecision:
         }
 
 
-# ── Thread-safe TTL Cache ─────────────────────────────────────────────────────
+# ── Thread-safe TTL Cache (SSOT) ─────────────────────────────────────────────
 
-_EQUITY_REGIME_CACHE_LOCK = threading.Lock()
 _MAX_EQUITY_REGIME_CACHE = 512
-_EQUITY_REGIME_CACHE: OrderedDict[str, tuple[float, AdaptiveEquityDecision]] = OrderedDict()
 _EQUITY_REGIME_CACHE_TTL = 15.0  # 15s refresh interval
+_equity_regime_ttl_cache: BoundedTTLCache[str, AdaptiveEquityDecision] = BoundedTTLCache(
+    ttl_seconds=_EQUITY_REGIME_CACHE_TTL,
+    max_size=_MAX_EQUITY_REGIME_CACHE,
+    name="equity_adaptive_regime",
+)
+_EQUITY_REGIME_CACHE = _equity_regime_ttl_cache._store
+_EQUITY_REGIME_CACHE_LOCK = _equity_regime_ttl_cache.lock
+
+
+def reset_all() -> int:
+    """Clear cached equity regime decisions for test isolation and memory pressure."""
+    return _equity_regime_ttl_cache.clear()
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(reset_all)
+except Exception as _mg_err:
+    logger.debug(f"[EquityAdaptiveRegime] memory_guard trim hook unavailable: {_mg_err}")
 
 
 # ── Mathematical Indicators ───────────────────────────────────────────────────
@@ -213,27 +229,23 @@ def evaluate_equity_adaptive_regime(
     Guarantees regime-adaptive strategy selection to eliminate consolidation false breakouts.
     """
     clean_sym = canonical_alert_symbol(symbol)
-    now_ts = time.time()
 
     # 1. Thread-safe cache check (bypass if custom metrics passed)
     if not force_refresh and not metrics:
-        with _EQUITY_REGIME_CACHE_LOCK:
-            cached = _EQUITY_REGIME_CACHE.get(clean_sym)
-            if cached and (now_ts - cached[0]) < _EQUITY_REGIME_CACHE_TTL:
-                return cached[1]
+        cached = _equity_regime_ttl_cache.get(clean_sym)
+        if cached is not None:
+            return cached
 
     now_dt = ref_time or datetime.now(IST)
     evaluated_str = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
-    # 2. Fetch history if not provided
+    # 2. Fetch history via cache-first MarketDataBus if not provided
     df = ohlcv_df
     if df is None and (metrics is None or ("chop_index" not in metrics and "chop" not in metrics)):
         try:
-            from market.history import get_history_feed
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            hist = get_history_feed()
-            if hist:
-                df = hist.get_candles(clean_sym, interval="5m", lookback=80)
+            df = get_ohlcv_cached_first(clean_sym, interval="5m", days=3, min_bars=20)
         except Exception as exc:
             logger.debug("[EquityAdaptiveRegime] Feed fetch error for %s: %s", clean_sym, exc)
 
@@ -382,10 +394,6 @@ def evaluate_equity_adaptive_regime(
     )
 
     # 6. Store in cache
-    with _EQUITY_REGIME_CACHE_LOCK:
-        _EQUITY_REGIME_CACHE[clean_sym] = (now_ts, decision)
-        _EQUITY_REGIME_CACHE.move_to_end(clean_sym)
-        while len(_EQUITY_REGIME_CACHE) > _MAX_EQUITY_REGIME_CACHE:
-            _EQUITY_REGIME_CACHE.popitem(last=False)
+    _equity_regime_ttl_cache.set(clean_sym, decision)
 
     return decision

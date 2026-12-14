@@ -348,8 +348,6 @@ async def api_order_modify(req: OrderModifyRequest, request: Request):
         raise HTTPException(status_code, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/api/risk/preflight")

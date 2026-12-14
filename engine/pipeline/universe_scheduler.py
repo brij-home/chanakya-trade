@@ -18,11 +18,28 @@ from typing import Any, Callable, Optional, Sequence
 from config.constants import IST
 from config.discovery_policy import allows_context_symbol, get_discovery_policy
 from engine.alert_identity import canonical_alert_symbol
+from market.single_flight_cache import BoundedTTLCache
 
-_SCREENER_BONUS_CACHE_LOCK = threading.Lock()
-_SCREENER_BONUS_CACHE: dict[tuple[str, int], tuple[float, dict[str, float]]] = {}
-_EARLY_MOVER_CACHE_LOCK = threading.Lock()
-_EARLY_MOVER_CACHE: dict[tuple[str, int, int, int], tuple[float, list[str]]] = {}
+_SCREENER_BONUS_TTL_CACHE: BoundedTTLCache[tuple[str, int], dict[str, float]] = BoundedTTLCache(
+    ttl_seconds=30.0,
+    max_size=64,
+    name="universe_screener_bonus",
+)
+_EARLY_MOVER_TTL_CACHE: BoundedTTLCache[tuple[str, int, int, int], list[str]] = BoundedTTLCache(
+    ttl_seconds=10.0,
+    max_size=32,
+    name="universe_early_movers",
+)
+_SCREENER_BONUS_CACHE_LOCK = _SCREENER_BONUS_TTL_CACHE.lock
+_SCREENER_BONUS_CACHE = _SCREENER_BONUS_TTL_CACHE._store
+_EARLY_MOVER_CACHE_LOCK = _EARLY_MOVER_TTL_CACHE.lock
+_EARLY_MOVER_CACHE = _EARLY_MOVER_TTL_CACHE._store
+
+
+def reset_all() -> int:
+    """Clear scheduler screener & early-mover caches."""
+    return _SCREENER_BONUS_TTL_CACHE.clear() + _EARLY_MOVER_TTL_CACHE.clear()
+
 
 logger = logging.getLogger("engine.pipeline.universe_scheduler")
 
@@ -177,11 +194,9 @@ def _screener_bonus_map(
 ) -> dict[str, float]:
     """Build symbol -> rank bonus map from cached Fyers Screener v3 focus bucket (30s TTL)."""
     cache_key = (str(bucket), max(6, int(top_n)))
-    now_m = time.monotonic()
-    with _SCREENER_BONUS_CACHE_LOCK:
-        cached = _SCREENER_BONUS_CACHE.get(cache_key)
-        if cached and (now_m - cached[0]) < 30.0:
-            return dict(cached[1])
+    cached_bonus = _SCREENER_BONUS_TTL_CACHE.get(cache_key)
+    if cached_bonus is not None:
+        return dict(cached_bonus)
     bonus: dict[str, float] = {}
     try:
         from market.fyers_screener_funnel import get_fyers_focus_targets
@@ -198,8 +213,7 @@ def _screener_bonus_map(
         leaders = get_fyers_focus_targets(bucket, **_kw)
         for idx, sym in enumerate(leaders):
             bonus[sym] = max(0.5, max_bonus - idx * 0.16)
-        with _SCREENER_BONUS_CACHE_LOCK:
-            _SCREENER_BONUS_CACHE[cache_key] = (time.monotonic(), dict(bonus))
+        _SCREENER_BONUS_TTL_CACHE.set(cache_key, dict(bonus))
     except Exception:
         return {}
     return bonus
@@ -268,11 +282,9 @@ def identify_early_fno_movers(
             return filtered[: max(1, int(top_n))]
 
     em_key = (str(bucket), max(1, int(top_n)), len(filtered), id(quotes_map))
-    now_em = time.monotonic()
-    with _EARLY_MOVER_CACHE_LOCK:
-        em_cached = _EARLY_MOVER_CACHE.get(em_key)
-        if em_cached and (now_em - em_cached[0]) < 10.0:
-            return list(em_cached[1])
+    em_cached = _EARLY_MOVER_TTL_CACHE.get(em_key)
+    if em_cached is not None:
+        return list(em_cached)
 
     screener_rank_bonus = _screener_bonus_map(
         filtered, bucket=bucket, top_n=min(30, max(6, int(top_n)))
@@ -316,10 +328,7 @@ def identify_early_fno_movers(
     quiet_pool.sort(key=lambda item: item[0], reverse=True)
     ranked = [sym for _, sym in active_movers] + [sym for _, sym in quiet_pool]
     res_list = ranked[: max(1, int(top_n))]
-    with _EARLY_MOVER_CACHE_LOCK:
-        if len(_EARLY_MOVER_CACHE) >= 32:
-            _EARLY_MOVER_CACHE.clear()
-        _EARLY_MOVER_CACHE[em_key] = (time.monotonic(), list(res_list))
+    _EARLY_MOVER_TTL_CACHE.set(em_key, list(res_list))
     return res_list
 
 
@@ -586,15 +595,12 @@ def warm_cycle_target_chains(
     eq_budget = 0
     seen_clean: set[str] = set()
     _ocm_inst = None
-    if fetch_chain_fn is None:
-        try:
-            from market.oc_manager import get_oc_manager
+    try:
+        from market.oc_manager import get_oc_manager
 
-            _ocm_inst = get_oc_manager()
-        except Exception as _ocm_init_exc:
-            logger.debug(
-                f"[UniverseScheduler] OCM unavailable during cycle warmup: {_ocm_init_exc}"
-            )
+        _ocm_inst = get_oc_manager()
+    except Exception as _ocm_init_exc:
+        logger.debug(f"[UniverseScheduler] OCM unavailable during cycle warmup: {_ocm_init_exc}")
     _idx_warm_set = {canonical_alert_symbol(w).upper() for w in (watched_indices or ()) if w}
     max_workers = max(1, min(int(max_workers or 3), 3))
 
@@ -663,31 +669,25 @@ def warm_cycle_target_chains(
             if set_thread_rate_deadline is not None:
                 set_thread_rate_deadline(prev_dl)
 
-    executor = concurrent.futures.ThreadPoolExecutor(
-        max_workers=max(1, min(int(max_workers), len(to_warm))),
-        thread_name_prefix="chanakya-tgt-chain",
-    )
+    from engine.shared_executors import get_io_executor
+
+    executor = get_io_executor()
     futs = [executor.submit(_fetch_one, pair) for pair in to_warm]
     try:
-        try:
-            for fut in concurrent.futures.as_completed(
-                futs, timeout=max(0.5, float(wall_budget_sec))
-            ):
-                tgt, c_tgt, ch = fut.result()
-                if ch:
-                    chains_map[c_tgt] = ch
-                    chains_map[tgt] = ch
-        except concurrent.futures.TimeoutError:
-            for fut in futs:
-                if not fut.done():
-                    fut.cancel()
-            logger.debug(
-                "[UniverseScheduler] Bounded tgt_chains warm reached %.1fs budget; proceeding with %d chains.",
-                wall_budget_sec,
-                len(chains_map),
-            )
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        for fut in concurrent.futures.as_completed(futs, timeout=max(0.5, float(wall_budget_sec))):
+            tgt, c_tgt, ch = fut.result()
+            if ch:
+                chains_map[c_tgt] = ch
+                chains_map[tgt] = ch
+    except concurrent.futures.TimeoutError:
+        for fut in futs:
+            if not fut.done():
+                fut.cancel()
+        logger.debug(
+            "[UniverseScheduler] Bounded tgt_chains warm reached %.1fs budget; proceeding with %d chains.",
+            wall_budget_sec,
+            len(chains_map),
+        )
 
 
 def warm_armed_radar_daily_levels(
@@ -1067,8 +1067,30 @@ def warm_index_cycle_context(
             df_5m = get_index_ohlcv_fn(c_sym, interval="5minute", exchange=exch, days=2)
             if df_5m is not None:
                 ohlcv_map[f"{c_sym}:5m"] = df_5m
+                if f"{c_sym}:15m" not in ohlcv_map:
+                    try:
+                        from market.ohlcv_utils import resample_5m_to_15m
+
+                        df_15m = resample_5m_to_15m(df_5m, min_bars=6)
+                        if df_15m is not None:
+                            ohlcv_map[f"{c_sym}:15m"] = df_15m
+                    except Exception as re_exc:
+                        logger.debug(
+                            f"[UniverseScheduler] 15m resample skipped for {c_sym}: {re_exc}"
+                        )
         except Exception as oe:
             logger.debug(f"[UniverseScheduler] Index OHLCV warm failed for {c_sym}: {oe}")
+    try:
+        from engine.eod_store import get_cached_ohlcv_batch
+
+        missing_daily = [s for s in index_roots if f"{s}:day" not in ohlcv_map]
+        if missing_daily:
+            daily_batch = get_cached_ohlcv_batch(missing_daily, days=60) or {}
+            for d_sym, d_df in daily_batch.items():
+                if d_df is not None and len(d_df) > 0:
+                    ohlcv_map.setdefault(f"{str(d_sym).upper()}:day", d_df)
+    except Exception as de:
+        logger.debug(f"[UniverseScheduler] Index daily EOD warm skipped: {de}")
     if missing_chains:
         warm_cycle_target_chains(
             missing_chains,

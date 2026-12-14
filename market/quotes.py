@@ -43,6 +43,44 @@ _QUOTE_CACHE: OrderedDict[str, tuple[float, Quote]] = OrderedDict()
 _QUOTE_TTL_SECONDS = 10.0  # 10.0-second in-memory coalescing cache window (scaled for 24 GB RAM)
 _MAX_QUOTE_CACHE_ITEMS = 50000  # High-capacity in-memory cache covering full equity & option strike universe (~15 MB RAM)
 
+from market.single_flight_cache import (
+    BoundedTTLCache,
+    ObservableCacheAdapter as _ObservableCacheAdapter,
+)
+
+_EXCH_OPEN_TTL_CACHE: BoundedTTLCache[str, bool] = BoundedTTLCache(
+    ttl_seconds=5.0, max_size=16, name="quotes_market_open"
+)
+
+
+def _is_exch_open_fast(exch: str) -> bool:
+    """5s cached exchange-open check for quote batching in production (bypasses cache in pytest)."""
+    in_test = (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not in_test:
+        hit = _EXCH_OPEN_TTL_CACHE.get(exch)
+        if hit is not None:
+            return hit
+    from market.calendar import is_market_open
+
+    res = bool(is_market_open(exch))
+    if not in_test:
+        _EXCH_OPEN_TTL_CACHE.set(exch, res)
+    return res
+
+
+_QUOTE_CACHE_ADAPTER = _ObservableCacheAdapter(
+    name="quotes_l1",
+    kind="ObservableOrderedDict",
+    lock=_quote_cache_lock,
+    store_getter=lambda: _QUOTE_CACHE,
+    max_size=_MAX_QUOTE_CACHE_ITEMS,
+    ttl_seconds=300.0,  # Hard cleanup ceiling (live quote freshness uses 10s; off-market uses 300s)
+)
+
 # In-flight request coalescing for missing instruments (prevents duplicate REST calls)
 _in_flight_quote_lock = threading.Lock()
 _in_flight_quote_events: dict[str, tuple[threading.Event, list[Any]]] = {}
@@ -53,15 +91,20 @@ _WS_SUB_EXECUTOR = None
 
 
 def _submit_ws_bg_sub(fn, *args) -> None:
-    global _WS_SUB_EXECUTOR
-    from concurrent.futures import ThreadPoolExecutor
+    if hasattr(fn, "assert_called") or type(fn).__name__ in (
+        "MagicMock",
+        "Mock",
+        "NonCallableMagicMock",
+    ):
+        try:
+            fn(*args)
+        except Exception as exc_mock:
+            logger.debug(f"[market.quotes] Mock sync WS subscribe note: {exc_mock}")
+        return
+    from engine.shared_executors import get_io_executor
 
-    with _WS_SUB_EXECUTOR_LOCK:
-        if _WS_SUB_EXECUTOR is None or getattr(_WS_SUB_EXECUTOR, "_shutdown", False):
-            _WS_SUB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="QuoteWS-Sub")
-        ex = _WS_SUB_EXECUTOR
     try:
-        ex.submit(fn, *args)
+        get_io_executor().submit(fn, *args)
     except Exception as exc_sub:
         logger.debug(f"[market.quotes] Bounded WS bg subscribe submit note: {exc_sub}")
 
@@ -102,7 +145,9 @@ def _schedule_bg_vwap_fill(clean_sym: str, canonical_sym: str, instrument: str) 
             with _bg_vwap_lock:
                 _BG_VWAP_SYMBOLS.discard(key)
 
-    threading.Thread(target=_job, daemon=True, name=f"BG-VWAP-{key[:12]}").start()
+    from engine.shared_executors import get_io_executor
+
+    get_io_executor().submit(_job)
 
 
 def clear_quote_cache() -> int:
@@ -115,6 +160,11 @@ def clear_quote_cache() -> int:
             evt_obj.set()
         _in_flight_quote_events.clear()
     return cnt
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_quote_cache()
 
 
 def inject_cached_quote(instrument: str, quote: Quote) -> None:
@@ -360,7 +410,9 @@ _INDEX_WS_ALIAS_MAP: dict[str, str] = {
 }
 
 
-def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quote]:
+def _ws_quotes(
+    instruments: list[str], *, correlation_id: str, subscribe_missing: bool = True
+) -> dict[str, Quote]:
     """Try WebSocket cache first (instant, no API call)."""
     try:
         broker_key = get_data_broker_key()
@@ -452,16 +504,18 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                             try:
                                 from engine.daily_levels import daily_levels_store
 
-                                _idx_clean = (
-                                    inst.split(":")[-1]
-                                    .replace("-INDEX", "")
-                                    .replace(" 50", "")
-                                    .replace(" BANK", "")
-                                    .replace("NIFTY MID SELECT", "MIDCPNIFTY")
-                                    .replace("NIFTY FIN SERVICE", "FINNIFTY")
-                                    .strip()
-                                    .upper()
-                                )
+                                _raw_idx = inst.split(":")[-1].replace("-INDEX", "").strip().upper()
+                                _idx_alias = {
+                                    "NIFTY 50": "NIFTY",
+                                    "NIFTY50": "NIFTY",
+                                    "NIFTY BANK": "BANKNIFTY",
+                                    "NIFTYBANK": "BANKNIFTY",
+                                    "NIFTY MID SELECT": "MIDCPNIFTY",
+                                    "NIFTY MIDCAP 100": "MIDCPNIFTY",
+                                    "NIFTY FIN SERVICE": "FINNIFTY",
+                                    "INDIA VIX": "INDIAVIX",
+                                }
+                                _idx_clean = _idx_alias.get(_raw_idx, _raw_idx)
                                 _dl_q = daily_levels_store.get_levels(
                                     _idx_clean, compute_if_missing=False
                                 )
@@ -521,7 +575,7 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                         missing.append(inst)
 
                 # Subscribe to missing symbols for next time in background to avoid blocking quote query
-                if missing:
+                if missing and subscribe_missing:
                     filter_fn = getattr(ws_manager, "filter_unsubscribed", None)
                     filtered = filter_fn(missing) if callable(filter_fn) else None
                     to_sub = list(filtered) if isinstance(filtered, (list, tuple, set)) else missing
@@ -722,7 +776,11 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                     event = market_streams.latest(inst) or market_streams.latest(clean)
                     if not event:
                         stats = get_market_matrix().get_quant_stats(clean)
-                        if stats and stats.get("ltp", 0.0) > 0:
+                        if (
+                            stats
+                            and stats.get("ltp", 0.0) > 0
+                            and "rest" not in str(stats.get("provider", "")).lower()
+                        ):
                             enriched = _enrich_quote(
                                 Quote(
                                     symbol=clean,
@@ -794,6 +852,8 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                 for inst in unresolved:
                     clean = inst.split(":")[-1].split("-")[0].strip().upper()
                     stats = mm.get_quant_stats(clean)
+                    if "rest" in str(stats.get("provider", "")).lower():
+                        continue
                     ltp = stats.get("ltp", 0.0)
                     ts = stats.get("timestamp", 0.0)
                     if ltp and ltp > 0:
@@ -1166,21 +1226,24 @@ def get_quote(
     category: Any = None,
     ws_only: bool = False,
     rate_gate_acquired: bool = False,
+    auto_subscribe: bool = True,
 ) -> dict[str, Quote]:
     """
     Live quotes for one or more instruments.
 
-    Priority: Short-TTL in-memory cache (3.0s) → WebSocket cache (instant) → Broker REST API → yfinance fallback.
+    Priority: Streaming caches (WebSocket / MarketMatrix / TBT / Crypto, instant) →
+              Short-TTL in-memory REST cache (10.0s live / 300s off-market) → Broker REST API → yfinance fallback.
 
     Args:
         instruments: List of "EXCHANGE:SYMBOL" strings, or a single instrument string.
                      e.g. ["NSE:RELIANCE", "NSE:NIFTY 50", "NFO:NIFTY24APR22900CE", "GOLD", "USDINR"]
-        bypass_cache: Explicitly bypass the 3.0s coalesced cache to force a fresh quote query.
+        bypass_cache: Explicitly bypass the streaming & coalesced caches to force a fresh quote query.
         priority: "NORMAL" or "URGENT" (prioritized over background scanner quotes).
         category: Optional FyersCallCategory (e.g. URGENT_QUOTE).
-        ws_only: If True, restricts quote resolution strictly to in-memory cache and WebSocket ticks,
+        ws_only: If True, restricts quote resolution strictly to streaming caches and fresh in-memory cache,
                  skipping REST broker/options/yfinance calls (zero API rate limit consumption).
         rate_gate_acquired: If True, caller has already acquired rate limiter permit (avoids double token debit).
+        auto_subscribe: When True (default), enqueues background WebSocket subscriptions for stream misses.
 
     Returns:
         Dict keyed by instrument string → Quote dataclass.
@@ -1196,44 +1259,25 @@ def get_quote(
     input_to_canonical = {raw: normalize_instrument(raw) for raw in instruments}
     canonical_instruments = list(set(input_to_canonical.values()))
 
-    # 1. Try in-memory cache (0.01ms) unless explicitly bypassed
     result: dict[str, Quote] = {}
-    if not bypass_cache:
-        with _quote_cache_lock:
-            for inst in canonical_instruments:
-                if inst in _QUOTE_CACHE:
-                    ts, cached_q = _QUOTE_CACHE[inst]
-                    effective_ttl = _QUOTE_TTL_SECONDS
-                    if now_wall - ts >= effective_ttl:
-                        # Extend TTL to 300s off-market for equity venues to prevent redundant REST calls
-                        try:
-                            from market.calendar import is_market_open
+    missing = list(canonical_instruments)
 
-                            exch = inst.split(":")[0] if ":" in inst else "NSE"
-                            if exch in ("NSE", "BSE", "NFO", "BFO", "CDS") and not is_market_open(
-                                exch
-                            ):
-                                effective_ttl = 300.0
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[market.quotes] Non-fatal exception suppressed: {e_suppressed}"
-                            )
-                    if now_wall - ts < effective_ttl and getattr(cached_q, "last_price", 0.0) > 0:
-                        if now_wall - ts >= _QUOTE_TTL_SECONDS:
-                            # Off-market extended TTL: truthfulness contract requires OFF_MARKET state (DATA-06)
-                            cached_q = replace(cached_q, data_state="OFF_MARKET")
-                        result[inst] = cached_q
-
-    missing = [i for i in canonical_instruments if i not in result]
-
-    # 2. Fast Streaming Caches (WebSocket, TBT 50-Depth, Crypto Stream)
+    # 1. Fast Streaming Caches FIRST (WebSocket / MarketMatrix / TBT 50-Depth) so live ticks
+    # are never masked by a 10s REST cache snapshot.
     if not bypass_cache and missing:
-        # 2.1. Try WebSocket cache (instant)
-        ws_quotes = _ws_quotes(missing, correlation_id=correlation_id)
+        # 1.1. Try WebSocket / MarketMatrix cache (instant, zero REST)
+        try:
+            ws_quotes = (
+                _ws_quotes(missing, correlation_id=correlation_id)
+                if auto_subscribe
+                else _ws_quotes(missing, correlation_id=correlation_id, subscribe_missing=False)
+            )
+        except TypeError:
+            ws_quotes = _ws_quotes(missing, correlation_id=correlation_id)
         result.update(ws_quotes)
         missing = [i for i in canonical_instruments if i not in result]
 
-        # 2.2. Try Fyers 50-Level Depth TBT Cache (0.01ms top-of-book resolution)
+        # 1.2. Try Fyers 50-Level Depth TBT Cache (0.01ms top-of-book resolution)
         if missing:
             try:
                 from market.fyers_tbt_manager import FyersTbtManager, is_fresh_tbt_depth
@@ -1275,6 +1319,49 @@ def get_quote(
                 missing = [i for i in canonical_instruments if i not in result]
             except Exception as e_tbt:
                 logger.debug(f"[quotes] TBT depth cache check error: {e_tbt}")
+
+    # 2. Try in-memory REST/off-market coalescing cache (0.01ms) for symbols not streaming live
+    if not bypass_cache and missing:
+        with _quote_cache_lock:
+            for inst in missing:
+                bare_inst = inst.split(":", 1)[1] if ":" in inst else inst
+                cache_k = (
+                    inst
+                    if inst in _QUOTE_CACHE
+                    else (bare_inst if bare_inst in _QUOTE_CACHE else None)
+                )
+                if cache_k is not None:
+                    ts, cached_q = _QUOTE_CACHE[cache_k]
+                    effective_ttl = _QUOTE_TTL_SECONDS
+                    if now_wall - ts >= effective_ttl:
+                        # Extend TTL to 300s off-market for equity venues to prevent redundant REST calls
+                        try:
+                            exch = inst.split(":")[0] if ":" in inst else "NSE"
+                            if exch in (
+                                "NSE",
+                                "BSE",
+                                "NFO",
+                                "BFO",
+                                "CDS",
+                            ) and not _is_exch_open_fast(exch):
+                                effective_ttl = 300.0
+                        except Exception as e_suppressed:
+                            logger.debug(
+                                f"[market.quotes] Non-fatal exception suppressed: {e_suppressed}"
+                            )
+                    if now_wall - ts < effective_ttl and getattr(cached_q, "last_price", 0.0) > 0:
+                        if now_wall - ts >= _QUOTE_TTL_SECONDS:
+                            # Off-market extended TTL: truthfulness contract requires OFF_MARKET state (DATA-06)
+                            cached_q = replace(cached_q, data_state="OFF_MARKET")
+                        _QUOTE_CACHE.move_to_end(cache_k)
+                        result[inst] = cached_q
+                        if bare_inst not in result:
+                            result[bare_inst] = cached_q
+                        _QUOTE_CACHE_ADAPTER.record_hit()
+
+        missing = [i for i in canonical_instruments if i not in result]
+        if missing:
+            _QUOTE_CACHE_ADAPTER.record_miss(len(missing))
 
     # 2.5. Try 24x7 Crypto Stream (instant in-memory Binance ticks)
     if missing:
@@ -1537,6 +1624,7 @@ def get_quote(
                                     c_q, "last_price", 0.0
                                 ) > 0:
                                     fetched_external[inst] = replace(c_q, data_state="DEGRADED")
+                                    _QUOTE_CACHE_ADAPTER.record_swr_hit()
                     rem_leaders = [i for i in leaders if i not in fetched_external]
                     if rem_leaders:
                         try:
@@ -1611,11 +1699,9 @@ def get_quote(
     # Determine if any of the requested instruments belong to an actively open market
     is_live_venue = False
     try:
-        from market.calendar import is_market_open
-
         for inst in canonical_instruments:
             ex = inst.split(":")[0] if ":" in inst else "NSE"
-            if ex in ("CRYPTO", "BINANCE", "DERIBIT") or is_market_open(ex):
+            if ex in ("CRYPTO", "BINANCE", "DERIBIT") or _is_exch_open_fast(ex):
                 is_live_venue = True
                 break
     except Exception:

@@ -516,149 +516,72 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
                 monkeypatch.setenv(_key_var, "")
 
     def _clear_loaded_runtime_caches() -> None:
-        if "market.quotes" in sys.modules:
-            try:
-                from collections import OrderedDict
-                import market.quotes as mq
+        # Modules exposing uniform `reset_all()` lifecycle hook:
+        _uniform_reset_modules = (
+            "market.quotes",
+            "market.history",
+            "market.options",
+            "market.order_book",
+            "market.universe_depth_radar",
+            "market.fyers_tbt_manager",
+            "market.fyers_screener_funnel",
+            "market.websocket",
+            "market.commodity_macro",
+            "market.crypto_options",
+            "engine.daily_levels",
+            "engine.market_regime_gate",
+            "engine.index_velocity",
+            "engine.conviction_score",
+            "engine.equity_adaptive_regime",
+            "engine.market_internals",
+            "engine.market_dynamics_governor",
+            "engine.order_lifecycle",
+            "engine.detectors.intraday_spark",
+            "engine.pipeline.universe_scheduler",
+            "analysis.fundamental",
+            "agent.token_efficiency",
+            "agent.persona_agent",
+        )
+        for mod_name in _uniform_reset_modules:
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "reset_all"):
+                try:
+                    mod.reset_all()
+                except Exception:
+                    pass
 
-                if not isinstance(mq._QUOTE_CACHE, OrderedDict):
-                    mq._QUOTE_CACHE = OrderedDict()
-                with mq._quote_cache_lock:
-                    mq._QUOTE_CACHE.clear()
-                with mq._in_flight_quote_lock:
-                    mq._in_flight_quote_events.clear()
-            except Exception:
-                pass
-        if "market.fyers_tbt_manager" in sys.modules:
-            try:
-                from market.fyers_tbt_manager import FyersTbtManager
+        # Additional custom singleton/session resets:
+        _custom_resets = (
+            ("market.feed_watchdog", "reset_watchdog_state"),
+            ("engine.trade_plan", "clear_trade_plan_cache"),
+        )
+        for mod_name, fn_name in _custom_resets:
+            mod = sys.modules.get(mod_name)
+            fn = getattr(mod, fn_name, None) if mod is not None else None
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
 
-                if FyersTbtManager._instance is not None:
-                    FyersTbtManager._instance.reset_for_testing()
-            except Exception:
-                pass
-        if "market.order_book" in sys.modules:
-            try:
-                from market.order_book import clear_depth_books
-
-                clear_depth_books()
-            except Exception:
-                pass
-        if "market.universe_depth_radar" in sys.modules:
-            try:
-                from market.universe_depth_radar import clear_radar_cache
-
-                clear_radar_cache()
-            except Exception:
-                pass
-        if "engine.market_regime_gate" in sys.modules:
-            try:
-                from engine.market_regime_gate import clear_cached_regime, clear_index_tide_cache
-
-                clear_cached_regime()
-                clear_index_tide_cache()
-            except Exception:
-                pass
-        if "engine.index_velocity" in sys.modules:
-            try:
-                from engine.index_velocity import clear_velocity_cache
-
-                clear_velocity_cache()
-            except Exception:
-                pass
-        if "market.websocket" in sys.modules:
-            try:
-                from market.websocket import FyersWebSocket
-
-                ws = FyersWebSocket._instance
-                if ws:
-                    with ws._lock:
-                        ws._ticks.clear()
-            except Exception:
-                pass
-        if "market.options" in sys.modules:
-            try:
-                from market.options import _CHAIN_CACHE, _EXPIRIES_CACHE, _SNAPSHOT_CACHE
-
-                _CHAIN_CACHE.clear()
-                _EXPIRIES_CACHE.clear()
-                _SNAPSHOT_CACHE.clear()
-            except Exception:
-                pass
-        if "market.history" in sys.modules:
-            try:
-                from market.history import _df_memory_cache, _df_memory_cache_lock
-
-                with _df_memory_cache_lock:
-                    _df_memory_cache.clear()
-            except Exception:
-                pass
-        if "engine.daily_levels" in sys.modules:
-            try:
-                from engine.daily_levels import clear_daily_levels_cache
-
-                clear_daily_levels_cache()
-            except Exception:
-                pass
-        if "engine.trade_plan" in sys.modules:
-            try:
-                from engine.trade_plan import clear_trade_plan_cache
-
-                clear_trade_plan_cache()
-            except Exception:
-                pass
-        if "market.history" in sys.modules:
-            try:
-                from market.history import clear_df_memory_cache
-
-                clear_df_memory_cache()
-            except Exception:
-                pass
-        if "market.feed_watchdog" in sys.modules:
-            try:
-                from market.feed_watchdog import reset_watchdog_state
-
-                reset_watchdog_state()
-            except Exception:
-                pass
-        if "engine.thematic_peer_sympathy" in sys.modules:
-            try:
-                from engine.thematic_peer_sympathy import thematic_sympathy_engine
-
-                thematic_sympathy_engine.clear_sympathy_session_state()
-            except Exception:
-                pass
-        if "engine.detector_circuit_breaker" in sys.modules:
-            try:
-                from engine.detector_circuit_breaker import detector_circuit_breaker
-
-                detector_circuit_breaker.reset_all()
-            except Exception:
-                pass
-        if "engine.risk_limits" in sys.modules:
-            try:
-                from engine.risk_limits import risk_limits
-
-                risk_limits.reset_all()
-            except Exception:
-                pass
-        if "agent.token_efficiency" in sys.modules:
-            try:
-                from agent.token_efficiency import reset_all as reset_token_efficiency
-
-                reset_token_efficiency()
-            except Exception:
-                pass
-        if "engine.market_dynamics_governor" in sys.modules:
-            try:
-                mod = sys.modules["engine.market_dynamics_governor"]
-                gov = getattr(mod, "_governor_instance", None) or getattr(
-                    mod, "market_dynamics_governor", None
-                )
-                if gov is not None and hasattr(gov, "_vix_cache"):
-                    gov._vix_cache = (0.0, None)
-            except Exception:
-                pass
+        for singleton_mod, obj_name, method_name in (
+            (
+                "engine.thematic_peer_sympathy",
+                "thematic_sympathy_engine",
+                "clear_sympathy_session_state",
+            ),
+            ("engine.detector_circuit_breaker", "detector_circuit_breaker", "reset_all"),
+            ("engine.risk_limits", "risk_limits", "reset_all"),
+            ("web.skills", "_chat_sessions", "clear"),
+        ):
+            mod = sys.modules.get(singleton_mod)
+            obj = getattr(mod, obj_name, None) if mod is not None else None
+            fn = getattr(obj, method_name, None) if obj is not None else None
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
 
     _clear_loaded_runtime_caches()
 
@@ -994,6 +917,17 @@ def reset_auto_alert_engine_pacing():
                     print(
                         f"[conftest] auto_alerts.json unlink note: {_exc_unlink}", file=sys.stderr
                     )
+        iv_db = _TEST_DATA_DIR / "iv_history.db"
+        if iv_db.exists():
+            try:
+                iv_db.unlink()
+            except Exception as _exc_iv:
+                print(f"[conftest] iv_history.db unlink note: {_exc_iv}", file=sys.stderr)
+        if "engine.iv_surface" in sys.modules:
+            try:
+                sys.modules["engine.iv_surface"].reset_all()
+            except Exception:
+                pass
         if "engine.daily_levels" in sys.modules:
             try:
                 from engine.daily_levels import get_daily_levels_store

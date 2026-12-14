@@ -53,6 +53,7 @@ from typing import Any, Iterable, Optional, Sequence, Union
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from config.constants import IST
@@ -1152,39 +1153,54 @@ class TickWarehouse:
             pa.concat_tables(aligned_tables) if len(aligned_tables) > 1 else aligned_tables[0]
         )
 
-        # Source-level duplicate suppression. Historic single-file appends and
-        # repeated polling already stored identical ticks; without this, VWAP,
-        # volume and R-multiple maths would double count them. Dedupe is by exact
-        # row, so legitimately distinct ticks in the same millisecond survive.
-        try:
-            combined = pa.Table.from_pandas(
-                combined.to_pandas().drop_duplicates(),
-                schema=TICK_SCHEMA,
-                preserve_index=False,
-            )
-        except Exception as e_dedupe:
-            logger.warning(
-                f"[engine.tick_warehouse] Duplicate suppression failed for {symbol}: {e_dedupe}"
-            )
-
+        # Apply zero-copy Arrow timestamp pushdown before deduplication.
         if start_time_ms is not None or end_time_ms is not None:
             try:
-                df = combined.to_pandas()
+                mask = None
                 if start_time_ms is not None:
-                    df = df[df["timestamp"] >= start_time_ms]
+                    mask = pc.greater_equal(combined["timestamp"], int(start_time_ms))
                 if end_time_ms is not None:
-                    df = df[df["timestamp"] <= end_time_ms]
-                combined = pa.Table.from_pandas(df, schema=TICK_SCHEMA, preserve_index=False)
+                    end_mask = pc.less_equal(combined["timestamp"], int(end_time_ms))
+                    mask = end_mask if mask is None else pc.and_(mask, end_mask)
+                if mask is not None:
+                    combined = combined.filter(mask)
             except Exception as e_filter:
                 logger.warning(
-                    f"[engine.tick_warehouse] In-memory time filter failed for {symbol}: {e_filter}"
+                    f"[engine.tick_warehouse] Arrow time filter failed for {symbol}: {e_filter}"
                 )
 
+        # Source-level duplicate suppression + chronological ordering via zero-copy DuckDB Arrow.
+        # Historic single-file appends and repeated polling already stored identical ticks;
+        # dedupe is by exact row, so legitimately distinct ticks in the same millisecond survive.
+        if combined.num_rows > 0:
+            try:
+                import duckdb
+
+                with duckdb.connect(":memory:") as con:
+                    con.register("_raw_ticks", combined)
+                    combined = (
+                        con.execute("SELECT DISTINCT * FROM _raw_ticks ORDER BY timestamp ASC")
+                        .fetch_arrow_table()
+                        .cast(TICK_SCHEMA)
+                    )
+            except Exception as e_dedupe:
+                logger.warning(
+                    f"[engine.tick_warehouse] DuckDB Arrow dedupe failed for {symbol}, using pandas fallback: {e_dedupe}"
+                )
+                try:
+                    df_fb = combined.to_pandas().drop_duplicates()
+                    if not df_fb.empty and "timestamp" in df_fb.columns:
+                        df_fb = df_fb.sort_values("timestamp").reset_index(drop=True)
+                    if as_dataframe:
+                        return df_fb
+                    combined = pa.Table.from_pandas(df_fb, schema=TICK_SCHEMA, preserve_index=False)
+                except Exception as e_fb:
+                    logger.warning(
+                        f"[engine.tick_warehouse] Duplicate suppression fallback failed for {symbol}: {e_fb}"
+                    )
+
         if as_dataframe:
-            df = combined.to_pandas()
-            if not df.empty and "timestamp" in df.columns:
-                df = df.sort_values("timestamp").reset_index(drop=True)
-            return df
+            return combined.to_pandas()
         return combined
 
     def query_ticks_range(

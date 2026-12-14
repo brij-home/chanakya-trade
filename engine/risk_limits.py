@@ -203,11 +203,10 @@ class RiskLimits:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        from engine.db_pool import managed_sqlite_connection
+        from engine.db_pool import get_sqlite_pool
 
-        with managed_sqlite_connection(self._db, timeout_sec=30.0) as conn:
-            with conn:
-                yield conn
+        with get_sqlite_pool(self._db, max_conns=4, timeout=30.0).transaction() as conn:
+            yield conn
 
     def _today(self) -> str:
         try:

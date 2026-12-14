@@ -630,7 +630,9 @@ def detect_options_momentum_breakouts(
             if chain is None and chains_map is not None:
                 chain = chains_map.get(clean_sym) or chains_map.get(sym)
             if chain is None:
-                chain = get_options_chain(clean_sym)
+                from engine.market_data_bus import get_chain_cached_first
+
+                chain = get_chain_cached_first(clean_sym, chains_map=chains_map)
             if chains_map is not None and chain:
                 chains_map[clean_sym] = chain
                 chains_map[sym] = chain
@@ -1062,13 +1064,12 @@ def detect_options_momentum_breakouts(
                                     f"[OptionsMomentum] MarketMatrix 15m seed skipped for {clean_sym}: {e_om15}"
                                 )
                     if df_15m is not None and len(df_15m) >= 15:
+                        from engine.feature_store import ema_last
+
                         c_15 = df_15m["close"] if "close" in df_15m.columns else df_15m["Close"]
-                        ema20_15 = float(c_15.ewm(span=20, adjust=False).mean().iloc[-1])
-                        ema50_15 = (
-                            float(c_15.ewm(span=50, adjust=False).mean().iloc[-1])
-                            if len(c_15) >= 40
-                            else ema20_15
-                        )
+                        c_15_np = c_15.to_numpy(dtype=float)
+                        ema20_15 = ema_last(c_15_np, span=20)
+                        ema50_15 = ema_last(c_15_np, span=50) if len(c_15) >= 40 else ema20_15
                         if spot >= (ema20_15 * 0.998) and ema20_15 >= (ema50_15 * 0.998):
                             mtf_15m_trend = "BULLISH"
                         elif spot <= (ema20_15 * 1.002) and ema20_15 <= (ema50_15 * 1.002):
@@ -1556,9 +1557,9 @@ def detect_options_momentum_breakouts(
                         if len(rsi_s) > 0:
                             rsi_5m = round(float(rsi_s.iloc[-1]), 1)
                         if len(c_series) >= 20:
-                            ema20_5m = round(
-                                float(c_series.ewm(span=20, adjust=False).mean().iloc[-1]), 2
-                            )
+                            from engine.feature_store import ema_last
+
+                            ema20_5m = round(ema_last(c_series.to_numpy(dtype=float), span=20), 2)
                     except Exception as e_rsi:
                         logger.debug(
                             f"[OptionsBreakout] RSI computation failed for {clean_sym}: {e_rsi}"

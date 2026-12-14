@@ -13,6 +13,7 @@ from web.routers.crypto_api import router as crypto_router
 from web.routers.intelligence_api import router as intelligence_router
 from web.routers.options_desk_api import router as options_desk_router
 from web.routers.macro_telemetry_api import router as macro_telemetry_router
+from web.routers.onboarding_api import router as onboarding_router
 
 __all__ = [
     "alerts_router",
@@ -22,4 +23,5 @@ __all__ = [
     "intelligence_router",
     "options_desk_router",
     "macro_telemetry_router",
+    "onboarding_router",
 ]

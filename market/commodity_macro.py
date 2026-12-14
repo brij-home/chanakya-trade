@@ -16,16 +16,22 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from dataclasses import dataclass
 from typing import Any
 
+from market.single_flight_cache import BoundedTTLCache
+
 logger = logging.getLogger("chanakya.commodity_macro")
 
-_MACRO_CACHE_LOCK = threading.Lock()
-_COMMODITY_MACRO_CACHE: dict[str, tuple[float, Any]] = {}
 _CACHE_TTL_SECONDS = 180.0  # 3 minutes cache
+_commodity_macro_ttl_cache: BoundedTTLCache[str, Any] = BoundedTTLCache(
+    ttl_seconds=_CACHE_TTL_SECONDS,
+    max_size=8,
+    name="commodity_macro",
+)
+_MACRO_CACHE_LOCK = _commodity_macro_ttl_cache.lock
+_COMMODITY_MACRO_CACHE = _commodity_macro_ttl_cache._store
 
 
 @dataclass
@@ -62,10 +68,14 @@ class CommodityMacroSnapshot:
     as_of_ts: float
 
 
-def clear_commodity_macro_cache() -> None:
+def clear_commodity_macro_cache() -> int:
     """Clear in-memory commodity macro cache (used for deterministic test isolation)."""
-    with _MACRO_CACHE_LOCK:
-        _COMMODITY_MACRO_CACHE.clear()
+    return _commodity_macro_ttl_cache.clear()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook."""
+    return clear_commodity_macro_cache()
 
 
 def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroSnapshot:
@@ -75,11 +85,10 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
     """
     now_ts = time.time()
     is_testing = os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
-    with _MACRO_CACHE_LOCK:
-        if not force_refresh and not is_testing and "snapshot" in _COMMODITY_MACRO_CACHE:
-            cached_time, cached_snap = _COMMODITY_MACRO_CACHE["snapshot"]
-            if now_ts - cached_time < _CACHE_TTL_SECONDS:
-                return cached_snap
+    if not force_refresh and not is_testing:
+        cached_snap = _commodity_macro_ttl_cache.get("snapshot")
+        if cached_snap is not None:
+            return cached_snap
 
     try:
         from market.yfinance_provider import _get_yf
@@ -221,8 +230,7 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
             as_of_ts=now_ts,
         )
 
-        with _MACRO_CACHE_LOCK:
-            _COMMODITY_MACRO_CACHE["snapshot"] = (now_ts, snap)
+        _commodity_macro_ttl_cache.set("snapshot", snap, timestamp=now_ts)
 
         return snap
 

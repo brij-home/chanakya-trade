@@ -25,7 +25,6 @@ Usage:
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -33,16 +32,28 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 from market.http_pool import get_shared_client
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
 
 DERIBIT_BOOK_SUMMARY_URL = "https://www.deribit.com/api/v2/public/get_book_summary_by_currency"
 
-_OPTIONS_CACHE_LOCK = threading.Lock()
-_OPTIONS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _OPTIONS_CACHE_TTL = 60.0  # 60s cache
 _OPTIONS_ERROR_COOLDOWN_TTL = 120.0  # Negative cache for transient 503/429 upstream maintenance
-_OPTIONS_ERROR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_options_ttl_cache: BoundedTTLCache[str, dict[str, Any]] = BoundedTTLCache(
+    ttl_seconds=_OPTIONS_CACHE_TTL, max_size=16, name="crypto_options"
+)
+_options_error_ttl_cache: BoundedTTLCache[str, dict[str, Any]] = BoundedTTLCache(
+    ttl_seconds=_OPTIONS_ERROR_COOLDOWN_TTL, max_size=16, name="crypto_options_error"
+)
+_OPTIONS_CACHE_LOCK = _options_ttl_cache.lock
+_OPTIONS_CACHE = _options_ttl_cache._store
+_OPTIONS_ERROR_CACHE = _options_error_ttl_cache._store
+
+
+def reset_all() -> int:
+    """Clear crypto options and error cooldown caches."""
+    return _options_ttl_cache.clear() + _options_error_ttl_cache.clear()
 
 
 @dataclass
@@ -234,15 +245,13 @@ def get_crypto_options_summary(
         curr = "BTC"
 
     now_ts = time.time()
-    with _OPTIONS_CACHE_LOCK:
-        if not force_refresh and curr in _OPTIONS_CACHE:
-            cached_ts, cached_data = _OPTIONS_CACHE[curr]
-            if now_ts - cached_ts < _OPTIONS_CACHE_TTL:
-                return cached_data
-        if curr in _OPTIONS_ERROR_CACHE:
-            err_ts, err_payload = _OPTIONS_ERROR_CACHE[curr]
-            if now_ts - err_ts < _OPTIONS_ERROR_COOLDOWN_TTL:
-                return err_payload
+    if not force_refresh:
+        cached_data = _options_ttl_cache.get(curr)
+        if cached_data is not None:
+            return cached_data
+    err_payload = _options_error_ttl_cache.get(curr)
+    if err_payload is not None:
+        return err_payload
 
     params = {"currency": curr, "kind": "option"}
     try:
@@ -258,8 +267,7 @@ def get_crypto_options_summary(
                 logger.info(
                     f"Deribit options API maintenance/throttle {resp.status_code} (cooldown {_OPTIONS_ERROR_COOLDOWN_TTL:.0f}s): {resp.text[:200]}"
                 )
-                with _OPTIONS_CACHE_LOCK:
-                    _OPTIONS_ERROR_CACHE[curr] = (time.time(), err_payload)
+                _options_error_ttl_cache.set(curr, err_payload)
             else:
                 logger.warning(
                     f"Deribit options API returned {resp.status_code}: {resp.text[:200]}"
@@ -269,8 +277,7 @@ def get_crypto_options_summary(
     except Exception as e:
         logger.info(f"Failed to fetch Deribit options for {curr}: {e}")
         err_payload = {"status": "UNAVAILABLE", "currency": curr, "error": str(e)}
-        with _OPTIONS_CACHE_LOCK:
-            _OPTIONS_ERROR_CACHE[curr] = (time.time(), err_payload)
+        _options_error_ttl_cache.set(curr, err_payload)
         return err_payload
 
     if not raw_data:
@@ -459,8 +466,7 @@ def get_crypto_options_summary(
         "as_of": datetime.now(timezone.utc).isoformat(),
     }
 
-    with _OPTIONS_CACHE_LOCK:
-        _OPTIONS_CACHE[curr] = (now_ts, result)
+    _options_ttl_cache.set(curr, result, timestamp=now_ts)
 
     return result
 

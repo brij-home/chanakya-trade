@@ -692,7 +692,8 @@ def test_persistence_layer_standardization_invariants() -> None:
         "market/eod_store.py",
         "web/auth.py",
         "engine/search.py",
-        "engine/iv_surface.py",
+        "engine/iv_surface_store.py",
+        "engine/cusum_store.py",
         "engine/batch_backtest.py",
         "engine/episodic_memory.py",
         "engine/incubation_radar.py",
@@ -900,3 +901,166 @@ def test_indicator_ohlcv_cache_and_session_isolation_ssot_invariants() -> None:
 
     mm_src = (REPO_ROOT / "engine" / "market_matrix.py").read_text(encoding="utf-8")
     assert "rollover" in mm_src.lower() and "CRYPTO" in mm_src
+
+
+def test_detector_feature_store_ssot_no_inline_ewm_rolling() -> None:
+    """Enforce zero inline pandas .ewm()/.rolling() inside detectors & modular line budgets (<800L)."""
+    import ast
+
+    det_dirs = [
+        REPO_ROOT / "engine" / "detectors",
+        REPO_ROOT / "engine" / "detectors" / "index_directional_stages",
+    ]
+    violations: list[str] = []
+    for d in det_dirs:
+        if not d.exists():
+            continue
+        for py_path in sorted(d.glob("*.py")):
+            src = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr in ("ewm", "rolling"):
+                        violations.append(
+                            f"{py_path.relative_to(REPO_ROOT)}:{node.lineno} calls .{node.func.attr}()"
+                        )
+    assert not violations, (
+        f"Inline .ewm()/.rolling() in detectors violates FeatureStore SSOT: {violations}"
+    )
+
+    for rel in (
+        "engine/feature_store.py",
+        "engine/constituent_lead_lag.py",
+        "engine/feature_bus.py",
+        "engine/detectors/index_directional.py",
+        "engine/detectors/index_directional_spec.py",
+        "engine/detectors/index_directional_gates.py",
+        "engine/detectors/index_directional_chain.py",
+        "engine/detectors/index_directional_risk.py",
+        "engine/detectors/index_call_setup.py",
+        "engine/detectors/index_put_setup.py",
+        "engine/detectors/index_directional_core.py",
+        "engine/iv_surface.py",
+        "engine/iv_surface_core.py",
+        "engine/iv_surface_store.py",
+        "market/order_book.py",
+        "market/order_book_depth.py",
+        "market/order_book_analytics.py",
+        "alpha/meta_model.py",
+        "alpha/meta_model_trainer.py",
+        "engine/cusum_watchdog.py",
+        "engine/cusum_store.py",
+        "engine/backtest.py",
+        "engine/backtest_vectorized.py",
+        "engine/options_replay.py",
+        "engine/options_backtest.py",
+        "engine/replay/vectorized.py",
+        "engine/replay/equity_models.py",
+        "engine/replay/equity_strategies.py",
+        "engine/replay/equity_backtester.py",
+        "engine/replay/equity_walkforward.py",
+        "engine/replay/options_triple_barrier.py",
+        "engine/replay/options_ablation.py",
+        "engine/replay/options_event_replay.py",
+        "engine/replay/options_bs.py",
+        "engine/replay/options_strategies.py",
+        "engine/replay/options_simulator.py",
+        "agent/tools.py",
+        "agent/tool_groups_market.py",
+        "agent/tool_groups_quant.py",
+        "agent/tool_groups_alpha.py",
+        "agent/tool_groups_fyers_ops.py",
+        "agent/tool_groups_execution.py",
+        "web/api.py",
+        "web/background_tasks.py",
+        "web/mcp.py",
+        "web/mcp_registries.py",
+        "web/services/auth_oauth_service.py",
+        "web/services/broker_restore_service.py",
+        "web/services/health_hub_service.py",
+        "web/services/intelligence_service.py",
+        "web/services/options_desk_service.py",
+        "web/services/options_desk_radar.py",
+        "web/services/portfolio_service.py",
+        "web/routers/auth_oauth_router.py",
+        "web/routers/maintenance_sync_router.py",
+        "web/routers/options_desk_api.py",
+        "web/routers/intelligence_api.py",
+        "web/routers/market_data.py",
+        "web/routers/market_flow_router.py",
+        "web/routers/market_fyers_router.py",
+        "web/routers/market_options_router.py",
+        "web/routers/market_tbt_router.py",
+        "web/routers/portfolio_router.py",
+        "web/routers/stream_router.py",
+        "web/routers/system_health_router.py",
+        "web/routers/v1_analytics_router.py",
+        "agent/core.py",
+        "agent/provider_setup.py",
+        "agent/providers_anthropic.py",
+        "agent/providers_base.py",
+        "agent/providers_cli.py",
+        "agent/providers_gemini.py",
+        "agent/providers_openai.py",
+        "agent/symbol_extractor.py",
+        "agent/trading_agent.py",
+    ):
+        line_cnt = len((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines())
+        assert line_cnt < 800, f"{rel} exceeded 800-line ceiling ({line_cnt}L)"
+
+
+def test_phase4_ai_and_ui_architectural_invariants():
+    """Phase 4 regression guards: lock-free pacing, google-genai Vertex, shared tool scope, UI SSOT."""
+    for rel_ai in ("agent/core.py", "agent/providers_openai.py", "agent/providers_gemini.py"):
+        mod_src = (REPO_ROOT / rel_ai).read_text(encoding="utf-8")
+        assert "vertexai.generative_models" not in mod_src, (
+            f"Deprecated vertexai SDK must stay removed from {rel_ai}"
+        )
+        mod_tree = ast.parse(mod_src)
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.With):
+                uses_pool_lock = any(
+                    isinstance(item.context_expr, ast.Attribute)
+                    and item.context_expr.attr == "_pool_lock"
+                    for item in node.items
+                )
+                if uses_pool_lock:
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Call):
+                            func = inner.func
+                            if isinstance(func, ast.Attribute) and func.attr == "sleep":
+                                raise AssertionError(
+                                    f"time.sleep() must not execute while holding _pool_lock in {rel_ai}"
+                                )
+
+    from agent.token_efficiency import DOMAIN_TOOL_SCOPES
+    from agent.tools import get_shared_tool_registry
+
+    assert set(DOMAIN_TOOL_SCOPES.keys()) >= {
+        "analysis",
+        "options",
+        "scanner",
+        "execution",
+        "research",
+    }
+    reg_a = get_shared_tool_registry()
+    reg_b = get_shared_tool_registry()
+    assert reg_a is reg_b, "get_shared_tool_registry must return singleton registry"
+    assert len(reg_a.scoped_names("options")) <= 25
+
+    fno_meta = (
+        REPO_ROOT / "macos-app" / "src" / "renderer" / "src" / "data" / "fnoMetadata.js"
+    ).read_text(encoding="utf-8")
+    assert "2027-01-25" in fno_meta
+    opts_view = (
+        REPO_ROOT
+        / "macos-app"
+        / "src"
+        / "renderer"
+        / "src"
+        / "components"
+        / "Views"
+        / "OptionsDeskView.jsx"
+    ).read_text(encoding="utf-8")
+    assert "function normalCDF" not in opts_view
+    assert "const CANONICAL_INDEX_LOTS" not in opts_view

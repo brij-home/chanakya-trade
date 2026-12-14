@@ -435,7 +435,7 @@ class DeepAnalyzer:
         make one LLM call. Running them concurrently cuts Phase 1 time from
         N×latency down to ~1×latency (the slowest analyst).
         """
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from engine.shared_executors import get_ai_executor
         import os
 
         os.environ["_CLI_BATCH_MODE"] = "1"
@@ -504,19 +504,21 @@ class DeepAnalyzer:
                     error=str(e),
                 )
 
-        # Submit all analysts concurrently; collect in original order
+        # Submit all analysts concurrently on shared AI executor; collect in original order
+        from concurrent.futures import as_completed
+
         name_to_report: dict[str, AnalystReport] = {}
-        with ThreadPoolExecutor(max_workers=len(analysts)) as pool:
-            future_to_name = {pool.submit(_run_one, spec): spec[0] for spec in analysts}
-            for future in as_completed(future_to_name):
-                name = future_to_name[future]
-                report = future.result()
-                name_to_report[name] = report
-                if self.verbose:
-                    if report.error:
-                        console.print(f"  [dim]{name:15s}[/dim] [red]FAIL[/red]")
-                    else:
-                        console.print(f"  [dim]{name:15s}[/dim] [green]{report.verdict}[/green]")
+        pool = get_ai_executor()
+        future_to_name = {pool.submit(_run_one, spec): spec[0] for spec in analysts}
+        for future in as_completed(future_to_name):
+            name = future_to_name[future]
+            report = future.result()
+            name_to_report[name] = report
+            if self.verbose:
+                if report.error:
+                    console.print(f"  [dim]{name:15s}[/dim] [red]FAIL[/red]")
+                else:
+                    console.print(f"  [dim]{name:15s}[/dim] [green]{report.verdict}[/green]")
 
         os.environ.pop("_CLI_BATCH_MODE", None)
 

@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useChatStore, getBaseUrl } from '../../store/chatStore'
 import { useToastStore } from '../../hooks/useToast'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 import { normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
+import { fetchJsonWithEtag } from '../../utils/etagFetch'
 
 /**
  * OpsDrawer — Slide-out triage and operations drawer.
@@ -19,6 +20,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const [actionInProgress, setActionInProgress] = useState('')
   const [expandedIncident, setExpandedIncident] = useState(null)
   const [copiedIncidentId, setCopiedIncidentId] = useState(null)
+  const lastAppliedUrlRef = useRef(null)
 
   const handleCopyIncident = useCallback((inc, id) => {
     try {
@@ -46,12 +48,15 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
     if (!port || !isOpen) return
     try {
       setLoading(true)
-      const res = await fetch(`${getBaseUrl(port)}/api/system/health-hub?limit=30&since_boot=true`, {
+      const url = `${getBaseUrl(port)}/api/system/health-hub?limit=30&since_boot=true`
+      const res = await fetchJsonWithEtag(url, {
         signal: AbortSignal.timeout(10000),
       })
       if (res.ok) {
-        const json = await res.json()
-        setData(json)
+        if (!res.notModified || lastAppliedUrlRef.current !== url) {
+          lastAppliedUrlRef.current = url
+          setData(res.data)
+        }
         setFetchError(null)
       } else {
         setFetchError(`Health telemetry unreachable (HTTP ${res.status})`)
@@ -152,6 +157,8 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const overall = data?.overall_status || (loading ? 'SYNCING…' : 'NOMINAL')
   const cb = data?.circuit_breaker || {}
   const ws = data?.websocket || {}
+  const brokers = data?.brokers || {}
+  const fyersBroker = brokers.fyers || {}
   const flattrade = data?.flattrade || {}
   const flattradeWs = flattrade.websocket || {}
   const counts = data?.incident_counts || { P0: 0, P1: 0, P2: 0, P3: 0 }
@@ -398,21 +405,43 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
               <span>Dynamic Screener: {ws.dynamic_count || 0}</span>
             </div>
 
-            <div className="pt-2 border-t border-border/40 flex items-center justify-between text-[10px] font-mono">
-              <span className="text-muted flex items-center gap-1.5">
-                <span
-                  className="w-1.5 h-1.5 rounded-full"
-                  style={{
-                    background: flattrade.authenticated ? 'var(--color-emerald)' : 'var(--color-muted)',
-                  }}
-                />
-                Standby: <strong className="text-text">Flattrade (Pi)</strong>
-              </span>
-              <span className={flattrade.authenticated ? 'text-emerald font-bold' : 'text-muted'}>
-                {flattrade.authenticated
-                  ? `${flattradeWs.subscriptions_count || 0} tokens ready`
-                  : 'Disconnected'}
-              </span>
+            <div className="pt-2 border-t border-border/40 space-y-1 text-[10px] font-mono">
+              <div className="flex items-center justify-between">
+                <span className="text-muted flex items-center gap-1.5">
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{
+                      background: fyersBroker.authenticated ? 'var(--color-emerald)' : 'var(--color-gold)',
+                    }}
+                  />
+                  Primary: <strong className="text-text">Fyers Prime</strong>
+                </span>
+                <span className={fyersBroker.authenticated ? 'text-emerald font-bold' : 'text-gold'}>
+                  {fyersBroker.authenticated
+                    ? `Connected${fyersBroker.role ? ` (${fyersBroker.role.toUpperCase()})` : ''}`
+                    : fyersBroker.configured
+                      ? 'Configured (Auth needed)'
+                      : 'Disconnected'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted flex items-center gap-1.5">
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{
+                      background: flattrade.authenticated ? 'var(--color-emerald)' : 'var(--color-muted)',
+                    }}
+                  />
+                  Standby: <strong className="text-text">Flattrade (Pi)</strong>
+                </span>
+                <span className={flattrade.authenticated ? 'text-emerald font-bold' : 'text-muted'}>
+                  {flattrade.authenticated
+                    ? `${flattradeWs.subscriptions_count || 0} tokens ready`
+                    : (flattrade.configured || brokers.flattrade?.configured)
+                      ? 'Configured (Standby)'
+                      : 'Disconnected'}
+                </span>
+              </div>
             </div>
           </div>
 

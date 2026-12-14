@@ -127,6 +127,11 @@ class LiveCandleWeaver:
         self._last_tick_price: dict[str, float] = {}
         self._last_tick_sign: dict[str, float] = {}
         self._running_cvd: dict[str, float] = {}
+        from market.single_flight_cache import BoundedTTLCache
+
+        self._df_cache: BoundedTTLCache[tuple[Any, ...], tuple[tuple[Any, ...], pd.DataFrame]] = (
+            BoundedTTLCache(ttl_seconds=10.0, max_size=512, name="candle_weaver_df")
+        )
 
     def get_completed_bar_count(self, symbol: str, timeframe: str) -> int:
         """Return count of completed bars for (symbol, timeframe) safely under LiveCandleWeaver lock."""
@@ -311,17 +316,29 @@ class LiveCandleWeaver:
         """
         Returns chronological list of OHLCV(+CVD) bars.
         Optionally falls back to HistoricalWarehouse on cache miss or insufficient bars.
+        Slices to `limit` BEFORE copying/serializing bars to minimize lock hold & allocations.
         """
         sym = canonical_alert_symbol(symbol)
-        key = (sym, _normalize_timeframe(timeframe))
+        norm_tf = _normalize_timeframe(timeframe)
+        key = (sym, norm_tf)
+        eff_limit = int(limit) if limit and int(limit) > 0 else 0
 
         with self._lock:
-            completed = list(self._completed_bars.get(key, []))
+            completed_dq = self._completed_bars.get(key)
             active = self._active_bars.get(key)
+            raw_active = dict(active) if (include_active and active is not None) else None
+            if completed_dq:
+                if eff_limit > 0:
+                    comp_take = max(0, eff_limit - (1 if raw_active is not None else 0))
+                    raw_completed = list(completed_dq)[-comp_take:] if comp_take > 0 else []
+                else:
+                    raw_completed = list(completed_dq)
+            else:
+                raw_completed = []
 
-            candles = [self._serialize_bar(c) for c in completed]
-            if include_active and active is not None:
-                candles.append(self._serialize_bar(active))
+        candles = [self._serialize_bar(c) for c in raw_completed]
+        if raw_active is not None:
+            candles.append(self._serialize_bar(raw_active))
 
         if fallback_to_warehouse and (not candles or (min_bars > 0 and len(candles) < min_bars)):
             try:
@@ -331,16 +348,29 @@ class LiveCandleWeaver:
                 if not wh_df.empty:
                     self.seed_candles(sym, timeframe, wh_df)
                     with self._lock:
-                        completed = list(self._completed_bars.get(key, []))
+                        completed_dq = self._completed_bars.get(key)
                         active = self._active_bars.get(key)
-                        candles = [self._serialize_bar(c) for c in completed]
-                        if include_active and active is not None:
-                            candles.append(self._serialize_bar(active))
+                        raw_active = (
+                            dict(active) if (include_active and active is not None) else None
+                        )
+                        if completed_dq:
+                            if eff_limit > 0:
+                                comp_take = max(0, eff_limit - (1 if raw_active is not None else 0))
+                                raw_completed = (
+                                    list(completed_dq)[-comp_take:] if comp_take > 0 else []
+                                )
+                            else:
+                                raw_completed = list(completed_dq)
+                        else:
+                            raw_completed = []
+                    candles = [self._serialize_bar(c) for c in raw_completed]
+                    if raw_active is not None:
+                        candles.append(self._serialize_bar(raw_active))
             except Exception as e_wh:
                 logger.debug(f"[LiveCandleWeaver] Warehouse fallback note: {e_wh}")
 
-        if limit and len(candles) > limit:
-            return candles[-limit:]
+        if eff_limit > 0 and len(candles) > eff_limit:
+            return candles[-eff_limit:]
         return candles
 
     def get_candles_df(
@@ -356,9 +386,29 @@ class LiveCandleWeaver:
         """
         Returns OHLCV bars formatted as a pandas DataFrame matching market.history.get_ohlcv.
         Index: timezone-naive datetime in IST.
-        Base columns: open, high, low, close, volume.
-        When `include_delta=True`, includes buy_volume, sell_volume, delta, cvd, cvd_open, cvd_high, cvd_low, delta_provenance.
+        Uses a short-TTL bar-version cache to skip repeated DataFrame allocations across detectors.
         """
+        sym = canonical_alert_symbol(symbol)
+        norm_tf = _normalize_timeframe(timeframe)
+        key = (sym, norm_tf)
+        df_cache_key = (sym, norm_tf, int(limit or 0), bool(include_active), bool(include_delta))
+
+        with self._lock:
+            completed_dq = self._completed_bars.get(key)
+            active = self._active_bars.get(key) if include_active else None
+            bar_ver = (
+                len(completed_dq) if completed_dq else 0,
+                completed_dq[-1]["timestamp"] if completed_dq else None,
+                active["bucket_ts"] if active is not None else None,
+                int(active["trades"]) if active is not None else 0,
+                float(active["close"]) if active is not None else 0.0,
+            )
+
+        if not fallback_to_warehouse and bar_ver[0] + (1 if bar_ver[2] is not None else 0) > 0:
+            cached_entry = self._df_cache.get(df_cache_key)
+            if cached_entry is not None and cached_entry[0] == bar_ver:
+                return cached_entry[1].copy()
+
         candles = self.get_candles(
             symbol,
             timeframe=timeframe,
@@ -409,7 +459,9 @@ class LiveCandleWeaver:
 
         df = pd.DataFrame(rows, index=indices)
         df.index.name = "date"
-        return df
+        if bar_ver[0] + (1 if bar_ver[2] is not None else 0) > 0:
+            self._df_cache.set(df_cache_key, (bar_ver, df))
+        return df.copy()
 
     def get_candles_cvd_df(
         self,
@@ -436,6 +488,8 @@ class LiveCandleWeaver:
         symbol: str,
         timeframe: str,
         df: pd.DataFrame,
+        *,
+        merge: bool = False,
     ) -> int:
         """
         Pre-seeds completed bars in RAM from historical DataFrame.
@@ -537,6 +591,21 @@ class LiveCandleWeaver:
 
             dq = self._completed_bars[key]
             count = 0
+            if merge and dq:
+                # Chronologically backfill gaps while preserving existing live/TickWarehouse bars
+                by_ts: dict[pd.Timestamp, dict[str, Any]] = {
+                    pd.Timestamp(bar["timestamp"]): bar for bar in dq
+                }
+                for c_dict in prepared:
+                    ts_key = pd.Timestamp(c_dict["timestamp"])
+                    if ts_key not in by_ts:
+                        by_ts[ts_key] = c_dict
+                        count += 1
+                cap = TIMEFRAME_CAPACITIES.get(tf, self.max_bars)
+                merged_bars = [by_ts[k] for k in sorted(by_ts.keys())][-cap:]
+                self._completed_bars[key] = deque(merged_bars, maxlen=cap)
+                return count
+
             last_ts = dq[-1]["timestamp"] if dq else None
             for c_dict in prepared:
                 ts = c_dict["timestamp"]
@@ -559,6 +628,10 @@ class LiveCandleWeaver:
             self._last_tick_price.pop(sym, None)
             self._last_tick_sign.pop(sym, None)
             self._running_cvd.pop(sym, None)
+            for dk in [
+                dk for dk in self._df_cache._store if isinstance(dk, tuple) and dk[0] == sym
+            ]:
+                self._df_cache.invalidate(dk)
 
     def clear(self, *, preserve_volume_dates: bool = False) -> None:
         """Evicts in-memory candles to release RAM."""
@@ -571,6 +644,7 @@ class LiveCandleWeaver:
             self._last_tick_price.clear()
             self._last_tick_sign.clear()
             self._running_cvd.clear()
+            self._df_cache.clear()
 
 
 class MarketMatrix:
@@ -1184,9 +1258,11 @@ class MarketMatrix:
         symbol: str,
         timeframe: str,
         df: pd.DataFrame,
+        *,
+        merge: bool = False,
     ) -> int:
         """Warm-starts in-memory candle weaver from historical DataFrame and cascades higher TFs."""
-        added = self.candle_weaver.seed_candles(symbol, timeframe, df)
+        added = self.candle_weaver.seed_candles(symbol, timeframe, df, merge=merge)
         norm_tf = _normalize_timeframe(timeframe)
         cascade_targets: tuple[str, ...] = ()
         if norm_tf == "1m":
@@ -1197,11 +1273,11 @@ class MarketMatrix:
             sym = canonical_alert_symbol(symbol)
             for target_tf in cascade_targets:
                 existing_len = self.candle_weaver.get_completed_bar_count(sym, target_tf)
-                if existing_len >= 15:
+                if not merge and existing_len >= 15:
                     continue
                 resampled = self._resample_for_warmup(df, target_tf)
                 if resampled is not None and not resampled.empty:
-                    self.candle_weaver.seed_candles(symbol, target_tf, resampled)
+                    self.candle_weaver.seed_candles(symbol, target_tf, resampled, merge=merge)
         return added
 
     def get_intraday_breadth(self, universe: Optional[list[str]] = None) -> dict[str, Any]:

@@ -177,11 +177,11 @@ def _inspect_iv_vrp(symbol: str) -> dict[str, Any]:
     clean = canonical_alert_symbol(symbol).upper()
     try:
         from engine.iv_surface import (
-            build_iv_surface_from_warehouse,
             classify_vrp_strategy_envelope,
+            get_cached_iv_surface,
         )
 
-        snap = build_iv_surface_from_warehouse(clean, persist=False)
+        snap = get_cached_iv_surface(clean, non_blocking=True, persist=False)
         env = classify_vrp_strategy_envelope(snap)
         if snap.status != "AVAILABLE":
             return {

@@ -110,8 +110,16 @@ export default function BrokerPanel({ onClose }) {
     : `http://127.0.0.1:${port}`
   const pollRef = { current: null }
 
+  function openExternalUrl(url) {
+    if (window.electronAPI?.openExternal) {
+      window.electronAPI.openExternal(url)
+    } else if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    }
+  }
+
   function openLoginAndPoll(broker) {
-    window.electronAPI?.openExternal(`${base}${broker.loginPath}`)
+    openExternalUrl(`${base}${broker.loginPath}`)
     // Poll for auth completion
     if (pollRef.current) clearInterval(pollRef.current)
     pollRef.current = setInterval(async () => {
@@ -265,7 +273,7 @@ export default function BrokerPanel({ onClose }) {
                 <div className="p-3 border-t border-border space-y-3">
                   {/* Portal link */}
                   <button
-                    onClick={() => window.electronAPI?.openExternal(broker.portalUrl)}
+                    onClick={() => openExternalUrl(broker.portalUrl)}
                     className="w-full text-left text-amber text-[11px] font-ui hover:underline cursor-pointer"
                   >
                     Create app at {broker.portalLabel} &rarr;

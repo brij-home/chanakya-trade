@@ -23,7 +23,6 @@ import logging
 import os
 import threading
 import time
-from collections import OrderedDict
 from typing import Any, Optional
 
 logger = logging.getLogger("market.universe_depth_radar")
@@ -93,18 +92,32 @@ TOP_FNO_STOCKS: list[str] = LIQUID_FNO_LEADERS + [
     s for s in sorted(FNO_EQUITY_SYMBOLS) if s not in set(LIQUID_FNO_LEADERS)
 ]
 
-_RADAR_CACHE_LOCK = threading.Lock()
-_RADAR_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+from market.single_flight_cache import BoundedTTLCache
+
 _MAX_RADAR_CACHE = 64
-_RADAR_CACHE_TTL = 10.0  # 10.0s in-memory coalescing cache window (zero REST during UI polling)
+_RADAR_CACHE_TTL = 10.0  # 10.0s soft TTL (zero REST during UI polling)
+_RADAR_HARD_TTL = 120.0  # 120.0s hard SWR ceiling for instant non-blocking refresh
+_radar_ttl_cache: BoundedTTLCache[str, list[dict[str, Any]]] = BoundedTTLCache(
+    ttl_seconds=_RADAR_HARD_TTL,
+    max_size=_MAX_RADAR_CACHE,
+    name="universe_depth_radar",
+)
+_RADAR_CACHE = _radar_ttl_cache._store
+_RADAR_CACHE_LOCK = _radar_ttl_cache.lock
+_BG_RADAR_LOCK = threading.Lock()
+_BG_RADAR_REFRESH_KEYS: set[str] = set()
 
 
 def clear_radar_cache() -> int:
     """Hermetically purge the in-memory Universe Depth Radar cache for test isolation."""
-    with _RADAR_CACHE_LOCK:
-        cnt = len(_RADAR_CACHE)
-        _RADAR_CACHE.clear()
-        return cnt
+    with _BG_RADAR_LOCK:
+        _BG_RADAR_REFRESH_KEYS.clear()
+    return _radar_ttl_cache.clear()
+
+
+def reset_all() -> int:
+    """Uniform test/memory reset entrypoint."""
+    return clear_radar_cache()
 
 
 try:
@@ -176,7 +189,9 @@ def _schedule_ws_subscribe_async(symbols: list[str]) -> None:
             except Exception as e_sub:
                 logger.debug(f"[universe_depth_radar] Async WS subscribe error: {e_sub}")
 
-    threading.Thread(target=_ws_sub_worker, daemon=True, name="depth-radar-ws-sub").start()
+    from engine.shared_executors import get_scan_executor
+
+    get_scan_executor().submit(_ws_sub_worker)
 
 
 def _get_active_fno_stock_symbols() -> list[str]:
@@ -531,23 +546,65 @@ def get_universe_depth_radar(
     query: Optional[str] = None,
     limit: int = 60,
     allow_rest_fallback: bool = False,
+    *,
+    _skip_swr: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Main aggregator returning rich L2 Depth Radar metrics across curated market symbols.
     """
-    now_mono = time.monotonic()
-    cache_key = f"{segment}_{query or ''}_{limit}_{allow_rest_fallback}"
+    now_wall = time.time()
+    norm_seg = (segment or "ALL").upper().strip()
+    norm_query = (query or "").upper().strip()
+    base_limit = max(100, int(limit))
+    cache_key = f"{norm_seg}_{norm_query}_{base_limit}_{allow_rest_fallback}"
+    row_slice = max(10, int(limit))
 
-    with _RADAR_CACHE_LOCK:
-        if cache_key in _RADAR_CACHE:
-            ts, cached_rows = _RADAR_CACHE[cache_key]
-            if (now_mono - ts) < _RADAR_CACHE_TTL:
-                return cached_rows
+    if not _skip_swr:
+        swr_rows: Optional[list[dict[str, Any]]] = None
+        with _RADAR_CACHE_LOCK:
+            if cache_key in _RADAR_CACHE:
+                ts, cached_rows = _RADAR_CACHE[cache_key]
+                age = now_wall - ts
+                if cached_rows and age < _RADAR_CACHE_TTL:
+                    _RADAR_CACHE.move_to_end(cache_key)
+                    return cached_rows[:row_slice]
+                if (
+                    cached_rows
+                    and age < _RADAR_HARD_TTL
+                    and not os.environ.get("CHANAKYA_TESTING")
+                    and "PYTEST_CURRENT_TEST" not in os.environ
+                ):
+                    _RADAR_CACHE.move_to_end(cache_key)
+                    swr_rows = cached_rows
+        if swr_rows is not None:
+            with _BG_RADAR_LOCK:
+                spawn = cache_key not in _BG_RADAR_REFRESH_KEYS
+                if spawn:
+                    _BG_RADAR_REFRESH_KEYS.add(cache_key)
+            if spawn:
+
+                def _bg_refresh_radar() -> None:
+                    try:
+                        get_universe_depth_radar(
+                            segment=segment,
+                            query=query,
+                            limit=base_limit,
+                            allow_rest_fallback=allow_rest_fallback,
+                            _skip_swr=True,
+                        )
+                    except Exception as exc_bg:
+                        logger.debug(f"[universe_depth_radar] SWR refresh error: {exc_bg}")
+                    finally:
+                        with _BG_RADAR_LOCK:
+                            _BG_RADAR_REFRESH_KEYS.discard(cache_key)
+
+                from engine.shared_executors import get_scan_executor
+
+                get_scan_executor().submit(_bg_refresh_radar)
+            return swr_rows[:row_slice]
 
     # 1. Resolve candidate symbols
     candidates: list[tuple[str, str]] = []  # (symbol, segment_tag)
-
-    norm_seg = (segment or "ALL").upper().strip()
 
     from config.discovery_policy import allows_context_symbol, get_discovery_policy
 
@@ -658,7 +715,7 @@ def get_universe_depth_radar(
             q_upper = "TMPV"
         candidates = [c for c in candidates if q_upper in c[0].upper()]
 
-    candidates = candidates[: max(10, limit)]
+    candidates = candidates[:base_limit]
 
     is_testing_env = bool(
         os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
@@ -714,18 +771,14 @@ def get_universe_depth_radar(
     # Instead of making N separate single-symbol REST calls, pre-warm missing candidate quotes
     # in ONE grouped bulk HTTP request leveraging Fyers Prime's 500,000 req/day bulk quota.
     try:
-        from market.quotes import get_quote, _QUOTE_CACHE, _quote_cache_lock
+        from market.quotes import get_quote
 
-        with _quote_cache_lock:
-            missing_warm = [c[0] for c in candidates if c[0] not in _QUOTE_CACHE]
-        if missing_warm and not os.environ.get("CHANAKYA_TESTING"):
-            get_quote(missing_warm[:60], ws_only=(not allow_rest_fallback))
+        if candidates and not os.environ.get("CHANAKYA_TESTING"):
+            get_quote([c[0] for c in candidates[:60]], ws_only=(not allow_rest_fallback))
     except Exception as e_warm:
         logger.debug(f"[universe_depth_radar] Bulk quotes pre-warm: {e_warm}")
 
     from market.order_book import analyze_symbol_order_book
-
-    from concurrent.futures import ThreadPoolExecutor
 
     # Broad multi-symbol universe sweeps strictly run on streaming ticks and TBT cache (zero REST depth calls).
     # REST depth fallback is permitted exclusively for targeted single-scrip lookups (len(candidates) <= 1)
@@ -789,29 +842,21 @@ def get_universe_depth_radar(
             obi = float(snap.obi_weighted if snap.obi_weighted is not None else (snap.obi_5 or 0.0))
             obi_pct = round(obi * 100.0, 1)
 
-            # Micro price skew
-            best_bid_p = (
-                float(bids[0].get("price", 0.0))
-                if bids
-                else (ltp - spread / 2.0 if ltp > 0 else 0.0)
-            )
-            best_ask_p = (
-                float(asks[0].get("price", 0.0))
-                if asks
-                else (ltp + spread / 2.0 if ltp > 0 else 0.0)
-            )
-            best_bid_q = float(bids[0].get("quantity", 1)) if bids else 1.0
-            best_ask_q = float(asks[0].get("quantity", 1)) if asks else 1.0
-
-            if (best_bid_q + best_ask_q) > 0 and best_ask_p > 0 and best_bid_p > 0:
-                micro_price = round(
-                    (best_bid_q * best_ask_p + best_ask_q * best_bid_p) / (best_bid_q + best_ask_q),
-                    2,
-                )
-            else:
-                micro_price = ltp
-
-            micro_skew_bps = round(((micro_price - ltp) / ltp * 10000), 1) if ltp > 0 else 0.0
+            # Micro price skew (strictly require two-sided book — never fabricate 1.0 qty / ltp)
+            micro_price: Optional[float] = None
+            micro_skew_bps: Optional[float] = None
+            if has_two_sided_book and ltp > 0:
+                best_bid_p = float(bids[0].get("price", 0.0))
+                best_ask_p = float(asks[0].get("price", 0.0))
+                best_bid_q = float(bids[0].get("quantity", bids[0].get("qty", 0)) or 0.0)
+                best_ask_q = float(asks[0].get("quantity", asks[0].get("qty", 0)) or 0.0)
+                if (best_bid_q + best_ask_q) > 0 and best_ask_p > 0 and best_bid_p > 0:
+                    micro_price = round(
+                        (best_bid_q * best_ask_p + best_ask_q * best_bid_p)
+                        / (best_bid_q + best_ask_q),
+                        2,
+                    )
+                    micro_skew_bps = round(((micro_price - ltp) / ltp * 10000), 1)
 
             # Resting wall
             has_wall = bool(getattr(snap, "has_resting_wall", False))
@@ -856,7 +901,7 @@ def get_universe_depth_radar(
                 ltp=ltp,
                 obi=obi,
                 spread_bps=float(spread_bps or 0.0),
-                micro_skew_bps=micro_skew_bps,
+                micro_skew_bps=float(micro_skew_bps or 0.0),
                 has_resting_wall=has_wall,
                 wall_side=wall_side,
                 wall_price=wall_price,
@@ -930,15 +975,13 @@ def get_universe_depth_radar(
         idx, cand = item
         return _process_candidate(cand, idx=idx)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(candidates) or 1)) as executor:
-        computed = list(executor.map(_worker, indexed_candidates))
+    from engine.shared_executors import get_scan_executor
+
+    computed = list(get_scan_executor().map(_worker, indexed_candidates))
 
     rows = [r for r in computed if r is not None]
 
-    with _RADAR_CACHE_LOCK:
-        _RADAR_CACHE[cache_key] = (now_mono, rows)
-        _RADAR_CACHE.move_to_end(cache_key)
-        while len(_RADAR_CACHE) > _MAX_RADAR_CACHE:
-            _RADAR_CACHE.popitem(last=False)
+    if rows:
+        _radar_ttl_cache.set(cache_key, rows)
 
-    return rows
+    return rows[:row_slice]

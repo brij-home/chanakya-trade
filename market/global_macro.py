@@ -237,7 +237,7 @@ def fetch_global_macro_report(
     try:
         import os
         import yfinance as yf
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import as_completed
 
         if os.environ.get("CHANAKYA_TESTING") == "1" and not hasattr(yf.Ticker, "assert_called"):
             # Skip live network fetching in test suite when yfinance is unmocked
@@ -265,12 +265,14 @@ def fetch_global_macro_report(
                     )
                 return k, None
 
-            with ThreadPoolExecutor(max_workers=len(_GLOBAL_TICKERS)) as executor:
-                futures = [executor.submit(_fetch_macro_tick, it) for it in _GLOBAL_TICKERS.items()]
-                for fut in as_completed(futures):
-                    k, res = fut.result()
-                    if res is not None:
-                        raw_data[k] = res
+            from engine.shared_executors import get_io_executor
+
+            executor = get_io_executor()
+            futures = [executor.submit(_fetch_macro_tick, it) for it in _GLOBAL_TICKERS.items()]
+            for fut in as_completed(futures):
+                k, res = fut.result()
+                if res is not None:
+                    raw_data[k] = res
     except Exception as e:
         logger.warning(f"Error fetching global macro ticks from yfinance: {e}")
 

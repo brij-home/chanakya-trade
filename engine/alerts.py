@@ -25,7 +25,6 @@ import threading
 import uuid
 import logging
 import os
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -139,7 +138,7 @@ class Alert:
 
     def __post_init__(self) -> None:
         if not self.created_at:
-            self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+            self.created_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
     def describe(self) -> str:
         if self.alert_type == "CONDITIONAL" and self.conditions:
@@ -218,7 +217,7 @@ class AlertManager:
             exchange=exch,
             condition=cond,
             threshold=thr,
-            created_at=datetime.now().isoformat(timespec="seconds"),
+            created_at=datetime.now(IST).isoformat(timespec="seconds"),
             webhook_url=webhook_url,
             webhook_secret=secrets.token_urlsafe(32) if webhook_url else None,
         )
@@ -268,7 +267,7 @@ class AlertManager:
             condition=cond,
             threshold=thr,
             indicator=ind,
-            created_at=datetime.now().isoformat(timespec="seconds"),
+            created_at=datetime.now(IST).isoformat(timespec="seconds"),
             webhook_url=webhook_url,
             webhook_secret=secrets.token_urlsafe(32) if webhook_url else None,
         )
@@ -308,7 +307,7 @@ class AlertManager:
             condition="AND",
             threshold=0,
             conditions=conditions,
-            created_at=datetime.now().isoformat(timespec="seconds"),
+            created_at=datetime.now(IST).isoformat(timespec="seconds"),
             webhook_url=webhook_url,
             webhook_secret=secrets.token_urlsafe(32) if webhook_url else None,
         )
@@ -420,7 +419,7 @@ class AlertManager:
             alert.triggered_at
             or alert.invalidated_at
             or alert.created_at
-            or datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+            or datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
         )
         return payload
 
@@ -516,7 +515,7 @@ class AlertManager:
                 if condition_met:
                     # Set inside lock — prevents other threads double-firing
                     alert.triggered = True
-                    alert.triggered_at = datetime.now().isoformat(timespec="seconds")
+                    alert.triggered_at = datetime.now(IST).isoformat(timespec="seconds")
                     to_notify.append((alert, ltp))
 
         if to_notify:
@@ -559,7 +558,7 @@ class AlertManager:
             try:
                 if self._evaluate(alert):
                     alert.triggered = True
-                    alert.triggered_at = datetime.now().isoformat(timespec="seconds")
+                    alert.triggered_at = datetime.now(IST).isoformat(timespec="seconds")
                     triggered.append(alert)
             except Exception as e_suppressed:
                 logger.debug(f"[engine.alerts] Non-fatal exception suppressed: {e_suppressed}")
@@ -598,7 +597,7 @@ class AlertManager:
         from market.quotes import get_ltp
 
         invalidated: list[Alert] = []
-        now_iso = datetime.now().isoformat(timespec="seconds")
+        now_iso = datetime.now(IST).isoformat(timespec="seconds")
 
         with self._lock:
             for alert in self._alerts:
@@ -663,7 +662,7 @@ class AlertManager:
         is_invalidation: bool = False,
     ) -> Alert:
         """Create and trigger a simulated test alert clearly marked [TEST]."""
-        now_iso = datetime.now().isoformat(timespec="seconds")
+        now_iso = datetime.now(IST).isoformat(timespec="seconds")
         alert = Alert(
             id=f"test-{uuid.uuid4().hex[:6]}",
             alert_type="PRICE",
@@ -799,7 +798,7 @@ class AlertManager:
             alert.triggered_at
             or alert.invalidated_at
             or alert.created_at
-            or datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+            or datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
         )
 
         # 1. Terminal
@@ -1045,16 +1044,9 @@ class AlertManager:
                 a for a in candidates if assert_production_data_sanctity(a, "AlertManager")
             ]
             data = [asdict(a) for a in clean_alerts]
-            payload = json.dumps(data, indent=2)
-            temp_path = target_path.with_name(
-                f"{target_path.name}.tmp.{os.getpid()}_{time.time_ns()}"
-            )
-            try:
-                temp_path.write_text(payload, encoding="utf-8")
-                os.replace(temp_path, target_path)
-            finally:
-                if temp_path.exists():
-                    temp_path.unlink(missing_ok=True)
+            from engine.storage.atomic_json import atomic_write_json
+
+            atomic_write_json(target_path, data, indent=2, default=None)
         except Exception as e:
             logger.warning(f"[AlertManager] _save error: {e}")
 
@@ -1064,7 +1056,7 @@ class AlertManager:
             from engine.alert_expiry import is_contract_expired
 
             purged = 0
-            now_iso = datetime.now().isoformat(timespec="seconds")
+            now_iso = datetime.now(IST).isoformat(timespec="seconds")
             for alert in self._alerts:
                 if alert.triggered or alert.is_invalidated:
                     continue

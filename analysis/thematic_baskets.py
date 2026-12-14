@@ -305,12 +305,15 @@ def scan_thematic_basket(
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel_workers) as executor:
-        futures = {executor.submit(_worker, sym): sym for sym in symbols}
-        for f in concurrent.futures.as_completed(futures):
-            rep = f.result()
-            if rep and rep.ltp > 0 and rep.magic_trend_score >= min_score:
-                reports.append(rep)
+    from engine.shared_executors import get_scan_executor
+
+    futures = {
+        get_scan_executor(max_workers=parallel_workers).submit(_worker, sym): sym for sym in symbols
+    }
+    for f in concurrent.futures.as_completed(futures):
+        rep = f.result()
+        if rep and rep.ltp > 0 and rep.magic_trend_score >= min_score:
+            reports.append(rep)
 
     reports.sort(key=lambda x: x.magic_trend_score, reverse=True)
     top_candidates = reports[:max_results]

@@ -198,13 +198,14 @@ def detect_smc_orderblock_retest(
         if is_test:
             return []
         try:
-            from market.history import get_ohlcv
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            df = get_ohlcv(
+            df = get_ohlcv_cached_first(
                 clean_sym,
                 exchange=exchange,
                 interval=timeframe,
                 days=250 if not is_intraday else 5,
+                min_bars=min_bars,
             )
         except Exception as e:
             logger.debug(f"[SMC_OB] OHLCV fetch failed for {clean_sym}: {e}")

@@ -156,9 +156,9 @@ def _infer_implied_iv(
 
 def _fetch_chain_safe(symbol: str) -> list[Any]:
     try:
-        from market.options import get_options_chain
+        from engine.market_data_bus import get_chain_cached_first
 
-        return list(get_options_chain(symbol) or [])
+        return get_chain_cached_first(symbol)
     except Exception as exc:
         logger.debug("[defined_risk_spreads] Option chain fetch skipped for %s: %s", symbol, exc)
         return []
@@ -1371,3 +1371,47 @@ def print_defined_risk_spread(spread: DefinedRiskSpread) -> None:
 
     console.print(table)
     console.print(f"[dim]  Thesis: {spread.thesis}[/dim]\n")
+
+
+def annotate_spread_net_delta_and_scalp_viability(
+    spread_obj: DefinedRiskSpread,
+    sp_dict: dict[str, Any],
+    *,
+    spot_price: float,
+    dte: int,
+    is_scalp: bool = False,
+) -> Optional[float]:
+    """Annotate a debit spread dict with leg/net deltas and flag low-delta fast scalps."""
+    if (
+        str(getattr(spread_obj, "flow_type", "") or "").upper() != "NET_DEBIT"
+        or len(getattr(spread_obj, "legs", []) or []) != 2
+        or spot_price <= 0
+    ):
+        return None
+    try:
+        l0, l1 = spread_obj.legs[0], spread_obj.legs[1]
+        eff_dte = max(1, int(dte or 1))
+        iv0 = (
+            _infer_implied_iv(spot_price, l0.strike, eff_dte, l0.premium, l0.option_type)
+            if l0.premium > 0
+            else 0.15
+        )
+        iv1 = (
+            _infer_implied_iv(spot_price, l1.strike, eff_dte, l1.premium, l1.option_type)
+            if l1.premium > 0
+            else iv0
+        )
+        long_d = round(float(bs_delta(spot_price, l0.strike, eff_dte, iv0, l0.option_type)), 2)
+        short_d = round(float(bs_delta(spot_price, l1.strike, eff_dte, iv1, l1.option_type)), 2)
+        net_d = round(long_d - short_d, 2)
+        sp_dict["long_delta"] = long_d
+        sp_dict["short_delta"] = short_d
+        sp_dict["net_delta"] = net_d
+        sp_dict["net_spread_delta"] = net_d
+        if is_scalp and abs(net_d) < 0.22:
+            sp_dict["is_poor_rr"] = True
+            sp_dict["preferred_vehicle"] = "NAKED_OPTION_OR_SPREAD"
+        return net_d
+    except Exception as exc:
+        logger.debug("[defined_risk_spreads] Spread net-delta annotation skipped: %s", exc)
+        return None

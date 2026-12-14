@@ -27,7 +27,7 @@ async def get_crypto_snapshot():
     """
     from market.crypto_stream import crypto_stream
 
-    return crypto_stream.get_snapshot()
+    return await asyncio.to_thread(crypto_stream.get_snapshot)
 
 
 @router.get("/api/crypto/smc", tags=["Crypto 24x7"])

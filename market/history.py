@@ -61,6 +61,17 @@ _df_memory_cache: OrderedDict[str, tuple[float, pd.DataFrame]] = OrderedDict()
 _DF_TTL_SECONDS = 3600.0  # 1 hour in-memory cache for daily EOD history (immutable past bars)
 _INTRADAY_TTL_SECONDS = 300.0  # 5 minutes in-memory cache for intraday (5m, 15m) bars
 
+from market.single_flight_cache import ObservableCacheAdapter as _ObservableCacheAdapter
+
+_DF_CACHE_ADAPTER = _ObservableCacheAdapter(
+    name="ohlcv_df",
+    kind="ObservableOrderedDict",
+    lock=_df_memory_cache_lock,
+    store_getter=lambda: _df_memory_cache,
+    max_size=MAX_MEMORY_DFS,
+    ttl_seconds=_DF_TTL_SECONDS,
+)
+
 _IN_FLIGHT_HISTORY_LOCK = threading.Lock()
 _IN_FLIGHT_HISTORY_EVENTS: dict[str, tuple[int, threading.Event, list[Any]]] = {}
 _BG_HISTORY_REFRESH_KEYS: set[str] = set()
@@ -89,6 +100,11 @@ def clear_df_memory_cache() -> int:
     return count
 
 
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_df_memory_cache()
+
+
 # Register with memory guard sentinel
 try:
     from engine.memory_guard import register_trim_callback
@@ -109,6 +125,7 @@ def get_ohlcv(
     as_of: Optional[datetime] = None,
     include_live_candle: bool = False,
     period: Optional[str] = None,
+    copy: bool = True,
     _skip_swr: bool = False,
     **kwargs,
 ) -> pd.DataFrame:
@@ -225,7 +242,8 @@ def get_ohlcv(
                 )
                 if age_sec < eff_ttl and cache_bar_fresh:
                     _df_memory_cache.move_to_end(cache_key)
-                    return cached_df.copy()
+                    _DF_CACHE_ADAPTER.record_hit()
+                    return cached_df.copy() if copy else cached_df
                 if (
                     not cached_df.empty
                     and cache_bar_fresh
@@ -263,12 +281,14 @@ def get_ohlcv(
                     if sliced.empty:
                         sliced = master_df.iloc[-min(len(master_df), max(15, days * 75)) :]
                     res_df = sliced.copy()
+                    _DF_CACHE_ADAPTER.record_hit()
                     if include_live_candle:
                         res_df = inject_live_tick(
                             res_df, symbol=symbol, exchange=exchange, interval=kite_interval
                         )
                     return res_df
         if swr_candidate is not None:
+            _DF_CACHE_ADAPTER.record_swr_hit()
             with _IN_FLIGHT_HISTORY_LOCK:
                 spawn_hist_bg = cache_key not in _BG_HISTORY_REFRESH_KEYS
                 if spawn_hist_bg:
@@ -294,11 +314,9 @@ def get_ohlcv(
                         with _IN_FLIGHT_HISTORY_LOCK:
                             _BG_HISTORY_REFRESH_KEYS.discard(cache_key)
 
-                threading.Thread(
-                    target=_bg_hist_refresh,
-                    daemon=True,
-                    name=f"SWR-Hist-{clean_sym[:12]}",
-                ).start()
+                from engine.shared_executors import get_io_executor
+
+                get_io_executor().submit(_bg_hist_refresh)
             if include_live_candle:
                 swr_candidate = inject_live_tick(
                     swr_candidate, symbol=symbol, exchange=exchange, interval=kite_interval
@@ -777,62 +795,8 @@ def get_ohlcv(
         except Exception as e_mm:
             logger.debug(f"[market.history] MarketMatrix check non-fatal: {e_mm}")
 
-    # Tier 2.95: In-RAM Real-Time Quote Candle Synthesizer (<0.01ms)
-    # During active market sessions for today's intraday bars (days <= 1), synthesize from streaming WebSocket Quote
-    if not raw and not as_of and kite_interval != "day" and days <= 1 and not is_crypto:
-        try:
-            from market.calendar import is_market_open
-            from config.constants import IST
-
-            now_ist_synth = datetime.now(IST)
-            if is_market_open(exchange, ref_dt=now_ist_synth):
-                from market.quotes import _QUOTE_CACHE, _quote_cache_lock
-
-                cached_entry = None
-                with _quote_cache_lock:
-                    for k in (clean_sym, f"{exchange}:{clean_sym}", f"{clean_sym}.NS"):
-                        if k in _QUOTE_CACHE:
-                            cached_entry = _QUOTE_CACHE[k]
-                            break
-                if cached_entry:
-                    _, q = cached_entry
-                    o = float(getattr(q, "open", 0.0) or 0.0)
-                    c = float(getattr(q, "last_price", 0.0) or getattr(q, "ltp", 0.0) or 0.0)
-                    if o > 0 and c > 0:
-                        h = float(getattr(q, "high", max(o, c)) or max(o, c))
-                        l = float(getattr(q, "low", min(o, c)) or min(o, c))
-                        v = float(getattr(q, "volume", 0) or 0.0)
-                        now_bar_dt = now_ist_synth.replace(second=0, microsecond=0)
-                        synth_df = pd.DataFrame(
-                            [
-                                {
-                                    "date": now_bar_dt,
-                                    "open": o,
-                                    "high": h,
-                                    "low": l,
-                                    "close": c,
-                                    "volume": v,
-                                }
-                            ]
-                        ).set_index("date")
-                        synth_df.attrs["provenance"] = {
-                            "data_source": "WS_QUOTE_SYNTHESIS",
-                            "provider": getattr(q, "provider", "websocket"),
-                            "as_of": to_date.isoformat(),
-                            "snapshot_id": None,
-                            "reproducible": False,
-                        }
-                        with _df_memory_cache_lock:
-                            while len(_df_memory_cache) >= MAX_MEMORY_DFS:
-                                _df_memory_cache.popitem(last=False)
-                            _df_memory_cache[cache_key] = (now_ts, synth_df.copy())
-                        return synth_df
-        except Exception as e_synth:
-            logger.debug(f"[market.history] Quote candle synthesis non-fatal: {e_synth}")
-
     # Tier 3: explicit data-provider API → yfinance → disk cache with in-flight coalescing.
     # CRITICAL: Indian equity brokers (Fyers, Zerodha, etc.) do not host crypto assets.
-    follower_timed_out = False
     if not raw and not is_crypto:
         flight_key = f"{_brk_key}:{clean_sym}:{exchange}:{kite_interval}:{orig_from_date}:{effective_to}:{days}:{as_of}"
         is_leader = False
@@ -869,7 +833,7 @@ def get_ohlcv(
                     raw = box[0]
                     provider_name = box[1] or "broker_coalesced"
             else:
-                follower_timed_out = True
+                logger.debug("[History] Single-flight wait timed out for %s", flight_key)
         else:
             try:
                 from brokers.session import get_data_broker, get_data_broker_key, get_all_brokers
@@ -1164,13 +1128,8 @@ def get_ohlcv(
                     f"[market.history] Daily to {kite_interval} resample error: {e_resample}"
                 )
 
-        empty_df = pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
-        if not follower_timed_out:
-            with _df_memory_cache_lock:
-                while len(_df_memory_cache) >= MAX_MEMORY_DFS:
-                    _df_memory_cache.popitem(last=False)
-                _df_memory_cache[cache_key] = (now_ts, empty_df)
-        return empty_df
+        # Treat empty results as cache misses (never poison _df_memory_cache with empty DataFrames)
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
 
     df = pd.DataFrame(raw)
     if df.empty:

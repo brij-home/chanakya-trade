@@ -20,23 +20,27 @@ import dataclasses
 import logging
 import math
 import re
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-import httpx
 
 from config.constants import FUNDAMENTAL_INDEX_ALIASES
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
 
 
-# Bounded LRU snapshot cache (5-minute TTL)
+# Bounded LRU snapshot cache (5-minute TTL) backed by SSOT BoundedTTLCache
 _MAX_FUND_CACHE = 512
-_fund_cache: OrderedDict[str, tuple[float, "FundamentalSnapshot"]] = OrderedDict()
-_fund_cache_lock = threading.Lock()
 _FUND_TTL_SECONDS = 300.0
+_fund_ttl_cache: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=_FUND_TTL_SECONDS,
+    max_size=_MAX_FUND_CACHE,
+    name="fundamental_snapshots",
+)
+_fund_cache: OrderedDict[str, tuple[float, "FundamentalSnapshot"]] = _fund_ttl_cache._store
+_fund_cache_lock = _fund_ttl_cache.lock
 
 
 def _put_fund_cache(key: str, ts: float, snap: "FundamentalSnapshot") -> None:
@@ -183,15 +187,17 @@ HEADERS = {
 
 def _fetch_screener(symbol: str) -> dict:
     """Fetch raw JSON from Screener.in for a BSE/NSE symbol."""
+    from market.http_pool import get_shared_client
+
+    client = get_shared_client()
     url = SCREENER_URL.format(symbol.upper())
-    r = httpx.get(url, headers=HEADERS, timeout=10, follow_redirects=True)
+    r = client.get(url, headers=HEADERS, timeout=10)
     if r.status_code == 404:
         # Try with consolidated suffix
-        r = httpx.get(
+        r = client.get(
             SCREENER_URL.format(symbol.upper() + "C"),
             headers=HEADERS,
             timeout=10,
-            follow_redirects=True,
         )
     r.raise_for_status()
     return r.json()
@@ -585,20 +591,33 @@ def _score(parsed: dict) -> tuple[int, list[FundamentalFlag]]:
 # ── Main entry point ─────────────────────────────────────────
 
 
-_yf_data_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
-_yf_data_lock = threading.Lock()
+_yf_ttl_cache: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=7200.0,
+    max_size=_MAX_FUND_CACHE,
+    name="yfinance_fundamentals",
+)
+_yf_data_cache: OrderedDict[str, tuple[float, dict]] = _yf_ttl_cache._store
+_yf_data_lock = _yf_ttl_cache.lock
+
+
+def _put_yf_data_cache(sym_clean: str, ts: float, payload: dict) -> None:
+    _yf_data_cache[sym_clean] = (ts, payload)
+    if hasattr(_yf_data_cache, "move_to_end"):
+        _yf_data_cache.move_to_end(sym_clean)
+        while len(_yf_data_cache) > _MAX_FUND_CACHE:
+            _yf_data_cache.popitem(last=False)
 
 
 def clear_fundamental_caches() -> int:
     """Evict in-RAM fundamental & yfinance caches for memory_guard trims."""
-    cleared = 0
-    with _fund_cache_lock:
-        cleared += len(_fund_cache)
-        _fund_cache.clear()
-    with _yf_data_lock:
-        cleared += len(_yf_data_cache)
-        _yf_data_cache.clear()
+    cleared = _fund_ttl_cache.clear()
+    cleared += _yf_ttl_cache.clear()
     return cleared
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_fundamental_caches()
 
 
 try:
@@ -713,12 +732,12 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
         cached_sql = cache.get_macro(f"yf_fund_{sym_clean}")
         if cached_sql and isinstance(cached_sql, dict):
             with _yf_data_lock:
-                _yf_data_cache[sym_clean] = (now, cached_sql)
+                _put_yf_data_cache(sym_clean, now, cached_sql)
             return cached_sql.copy()
 
     try:
         import yfinance as yf
-        from concurrent.futures import ThreadPoolExecutor
+        from engine.shared_executors import get_io_executor
 
         try:
             from market.yfinance_provider import _to_yf_symbol
@@ -836,7 +855,7 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
                 "_data_source": "yfinance_fast",
             }
             with _yf_data_lock:
-                _yf_data_cache[sym_clean] = (now, res)
+                _put_yf_data_cache(sym_clean, now, res)
             if cache:
                 cache.save_macro(f"yf_fund_{sym_clean}", res, ttl_minutes=1440)
             return res
@@ -868,15 +887,15 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
             except Exception:
                 return None
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            f_bs = executor.submit(_get_bs)
-            f_inc = executor.submit(_get_inc)
-            f_cf = executor.submit(_get_cf)
-            f_q_inc = executor.submit(_get_q_inc)
-            bs = f_bs.result()
-            inc = f_inc.result()
-            cf = f_cf.result()
-            q_inc = f_q_inc.result()
+        executor = get_io_executor()
+        f_bs = executor.submit(_get_bs)
+        f_inc = executor.submit(_get_inc)
+        f_cf = executor.submit(_get_cf)
+        f_q_inc = executor.submit(_get_q_inc)
+        bs = f_bs.result()
+        inc = f_inc.result()
+        cf = f_cf.result()
+        q_inc = f_q_inc.result()
 
         roe_computed = None
         roce_computed = None
@@ -1063,7 +1082,7 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
         }
 
         with _yf_data_lock:
-            _yf_data_cache[sym_clean] = (now, res)
+            _put_yf_data_cache(sym_clean, now, res)
 
         return res
     except Exception:
@@ -1162,39 +1181,33 @@ def _fetch_nse_shareholding(symbol: str) -> dict:
     Empty dict on failure.
     """
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "*/*",
-            "Referer": "https://www.nseindia.com",
-        }
-        with httpx.Client(follow_redirects=True) as session:
-            session.get("https://www.nseindia.com", headers=headers, timeout=5)
+        from market.http_pool import get_nse_client
 
-            # Get XBRL URL from master list
-            r = session.get(
-                f"https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol={symbol.upper()}",
-                headers=headers,
-                timeout=8,
-            )
-            if r.status_code != 200:
-                return {}
+        session = get_nse_client()
+        # Get XBRL URL from master list
+        r = session.get(
+            f"https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol={symbol.upper()}",
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return {}
 
-            master = r.json()
-            if not isinstance(master, list) or not master:
-                return {}
+        master = r.json()
+        if not isinstance(master, list) or not master:
+            return {}
 
-            latest = master[0]
-            xbrl_url = latest.get("xbrl", "")
-            quarter = latest.get("date", "")
-            if not xbrl_url:
-                return {}
+        latest = master[0]
+        xbrl_url = latest.get("xbrl", "")
+        quarter = latest.get("date", "")
+        if not xbrl_url:
+            return {}
 
-            # Fetch and parse XBRL
-            r2 = session.get(xbrl_url, headers=headers, timeout=10)
-            if r2.status_code != 200:
-                return {}
+        # Fetch and parse XBRL
+        r2 = session.get(xbrl_url, timeout=10)
+        if r2.status_code != 200:
+            return {}
 
-            return _parse_shareholding_xbrl(r2.text, quarter)
+        return _parse_shareholding_xbrl(r2.text, quarter)
 
     except Exception:
         return {}
@@ -1203,31 +1216,26 @@ def _fetch_nse_shareholding(symbol: str) -> dict:
 def _fetch_nse_announcements(symbol: str, limit: int = 5) -> list[dict]:
     """Fetch recent corporate announcements from NSE."""
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json",
-            "Referer": "https://www.nseindia.com",
-        }
-        with httpx.Client(follow_redirects=True) as session:
-            session.get("https://www.nseindia.com", headers=headers, timeout=5)
-            r = session.get(
-                f"https://www.nseindia.com/api/corporate-announcements?index=equities&symbol={symbol.upper()}",
-                headers=headers,
-                timeout=8,
-            )
-            r.raise_for_status()
-            data = r.json()
-            results = []
-            if isinstance(data, list):
-                for item in data[:limit]:
-                    results.append(
-                        {
-                            "date": item.get("an_dt", "")[:20],
-                            "desc": item.get("desc", ""),
-                            "subject": item.get("attchmntText", item.get("desc", ""))[:100],
-                        }
-                    )
-            return results
+        from market.http_pool import get_nse_client
+
+        session = get_nse_client()
+        r = session.get(
+            f"https://www.nseindia.com/api/corporate-announcements?index=equities&symbol={symbol.upper()}",
+            timeout=8,
+        )
+        r.raise_for_status()
+        data = r.json()
+        results = []
+        if isinstance(data, list):
+            for item in data[:limit]:
+                results.append(
+                    {
+                        "date": item.get("an_dt", "")[:20],
+                        "desc": item.get("desc", ""),
+                        "subject": item.get("attchmntText", item.get("desc", ""))[:100],
+                    }
+                )
+        return results
     except Exception:
         return []
 
@@ -1519,7 +1527,7 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
     )
 
     with _fund_cache_lock:
-        _fund_cache[sym_upper] = (now_ts, snapshot)
+        _put_fund_cache(sym_upper, now_ts, snapshot)
 
     if cache:
         try:

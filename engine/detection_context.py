@@ -234,8 +234,10 @@ class DetectionContext:
         Prevents static stops from being whipped out by volatility noise.
         """
         atr_val = self.compute_atr()
-        vix_val = self.vix or 13.5
-        vix_mult = max(0.8, min(1.6, 1.0 + ((vix_val - 13.0) / 30.0)))
+        if self.vix is not None and self.vix > 0:
+            vix_mult = max(0.8, min(1.6, 1.0 + ((float(self.vix) - 13.0) / 30.0)))
+        else:
+            vix_mult = 1.0
 
         if atr_val and atr_val > 0:
             stop_dist = round(atr_val * multiplier * vix_mult, 2)
@@ -1186,6 +1188,14 @@ def resolve_detector_daily_and_chain(
     from market.ohlcv_utils import pick_ohlcv_from_map
 
     df_daily = pick_ohlcv_from_map(ohlcv_map, f"{sym}:day", f"{clean_sym}:day")
+    if df_daily is None and is_idx:
+        try:
+            from engine.eod_store import get_cached_ohlcv_batch
+
+            cached_daily = get_cached_ohlcv_batch([clean_sym], days=days) or {}
+            df_daily = cached_daily.get(clean_sym)
+        except Exception:
+            df_daily = None
     if df_daily is None and ohlcv_map is None and is_idx:
         try:
             from market.history import get_ohlcv

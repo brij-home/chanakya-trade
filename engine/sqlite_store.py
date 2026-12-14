@@ -93,12 +93,12 @@ class SQLiteAlertStore:
     """
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
-        from engine.db_pool import SQLiteConnectionPool
+        from engine.db_pool import get_sqlite_pool
 
         self.db_path = Path(db_path) if db_path else get_default_db_path()
         self._lock = threading.Lock()
-        self._pool = SQLiteConnectionPool(
-            str(self.db_path),
+        self._pool = get_sqlite_pool(
+            self.db_path,
             max_conns=8,
             timeout=30.0,
             page_cache_kb=65536,
@@ -109,9 +109,9 @@ class SQLiteAlertStore:
 
     def close(self) -> None:
         """Close all pooled connections cleanly."""
-        pool = getattr(self, "_pool", None)
-        if pool is not None:
-            pool.close()
+        from engine.db_pool import close_sqlite_pool
+
+        close_sqlite_pool(self.db_path)
 
     def _get_connection(self) -> _ManagedConnection:
         """Returns SQLite connection with shared institutional PRAGMAs wrapped in auto-closing manager."""
