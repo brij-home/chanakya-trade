@@ -1,4 +1,4 @@
-# ChanakyaTrade — self-healing Python environment bootstrap (Windows)
+﻿# ChanakyaTrade — self-healing Python environment bootstrap (Windows)
 #
 # This script deliberately does not assume that .venv is healthy. Python
 # virtual environments embed the absolute path of the interpreter that created
@@ -68,7 +68,7 @@ function Resolve-Python {
     # Conventional per-user and machine installation locations.
     foreach ($base in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
         if (-not $base) { continue }
-        foreach ($version in @("Python312", "Python311", "Python313")) {
+        foreach ($version in @("Python313", "Python312", "Python311")) {
             $candidates.Add((Join-Path $base "Programs\Python\$version\python.exe"))
             $candidates.Add((Join-Path $base "Python\$version\python.exe"))
         }
@@ -100,7 +100,7 @@ function Invoke-Python([string]$Executable, [string[]]$Arguments) {
 function Test-Venv([switch]$RequireDevTools) {
     if (-not (Test-PythonExecutable $VenvPython)) { return $false }
     try {
-        & $VenvPython -c "import sys; import pip; print(sys.executable)" 2>$null | Out-Null
+        & $VenvPython -c "import sys, ssl, ctypes, pip; print(sys.executable)" 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { return $false }
         if ($RequireDevTools) {
             # Core development readiness must match the .[dev] profile that is
@@ -154,6 +154,17 @@ if ($Force -or -not (Test-Venv)) {
     }
     Write-Step "Creating a fresh .venv with $sourcePython"
     Invoke-Python $sourcePython @("-m", "venv", $VenvDir)
+    & $VenvPython -c "import ssl, ctypes" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        # Workaround for Windows folders inheriting Low Mandatory Integrity ACLs
+        $altVenv = Join-Path $env:LOCALAPPDATA "chanakya-trade\.venv"
+        Write-Step "Relocating .venv physical root to $altVenv (sandbox ACL fallback) + NTFS junction"
+        Remove-Item -LiteralPath $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $altVenv) | Out-Null
+        if (Test-Path -LiteralPath $altVenv) { Remove-Item -LiteralPath $altVenv -Recurse -Force }
+        Invoke-Python $sourcePython @("-m", "venv", $altVenv)
+        cmd /c mklink /J "$VenvDir" "$altVenv" | Out-Null
+    }
 }
 
 if (-not (Test-Venv)) {
@@ -161,11 +172,16 @@ if (-not (Test-Venv)) {
 }
 
 if (-not $SkipInstall) {
-    Write-Step "Installing/updating project and development dependencies"
-    # Some modern Python distributions create venvs without setuptools, but
-    # pip/ensurepip remains sufficient for an editable install.
-    Invoke-Python $VenvPython @("-m", "pip", "install", "--upgrade", "pip")
-    Invoke-Python $VenvPython @("-m", "pip", "install", "-e", ".[dev]")
+    Write-Step "Installing/updating project and locked development dependencies"
+    $lockFile = Join-Path $RootDir "requirements.lock"
+    $uvCmd = Get-Command uv.exe -ErrorAction SilentlyContinue
+    if ($uvCmd -and (Test-Path -LiteralPath $lockFile)) {
+        & $uvCmd.Source pip install --python $VenvPython -r $lockFile
+        & $uvCmd.Source pip install --python $VenvPython --no-deps -e $RootDir
+    } else {
+        Invoke-Python $VenvPython @("-m", "pip", "install", "--upgrade", "pip")
+        Invoke-Python $VenvPython @("-m", "pip", "install", "-e", ".[dev]")
+    }
 }
 
 if (-not $SkipInstall -and -not (Test-Venv -RequireDevTools)) {

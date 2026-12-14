@@ -39,7 +39,14 @@ Run paper trades for several normal, volatile, and degraded-data sessions. Befor
 
 ## 5. Establish reconciliation baseline
 
-Before the first live order, record the opening cash known at the start of the pilot through `POST /api/reconciliation/baseline`. This is intentionally manual: copying today’s broker balance into the internal ledger would make reconciliation meaningless.
+Before the first live or shadow paper session, record the explicit opening cash known at the start of the pilot using either the CLI or HTTP API:
+
+- **CLI (`PAPER` / `SHADOW` / authenticated account):**
+  `.venv\Scripts\python.exe -m app.main --init-reconciliation-baseline 500000`
+- **API:**
+  `POST /api/reconciliation/baseline` with JSON `{"opening_cash": 500000}` (optional `"account_id"` for explicit paper/shadow baseline initialization).
+
+This is intentionally manual: copying today’s broker balance into the internal ledger would make reconciliation meaningless.
 
 After the baseline exists, use `GET /api/reconciliation` before the session, after any live order/cancel, and before market close. A result of `UNAVAILABLE` means evidence is missing; it is not a clean reconciliation.
 

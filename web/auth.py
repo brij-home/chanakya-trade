@@ -36,43 +36,44 @@ def _db_path() -> Path:
 
 def init_db() -> None:
     """Create the users table if it doesn't exist."""
+    from engine.db_pool import open_sqlite_connection
+
     db_path = _db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            email       TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at  TEXT NOT NULL
+    conn = open_sqlite_connection(db_path, timeout_sec=30.0, check_same_thread=False)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                email       TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at  TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS sessions (
-            session_id  TEXT PRIMARY KEY,
-            user_id     INTEGER NOT NULL,
-            email       TEXT NOT NULL,
-            created_at  TEXT NOT NULL,
-            expires_at  TEXT NOT NULL,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id  TEXT PRIMARY KEY,
+                user_id     INTEGER NOT NULL,
+                email       TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                expires_at  TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
         )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
-    conn.commit()
-    conn.close()
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _get_conn() -> sqlite3.Connection:
-    from engine.db_pool import configure_sqlite_connection
+    from engine.db_pool import open_sqlite_connection
 
-    conn = sqlite3.connect(str(_db_path()), timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return configure_sqlite_connection(conn, timeout_sec=30.0)
+    return open_sqlite_connection(_db_path(), timeout_sec=30.0, check_same_thread=False)
 
 
 def user_count() -> int:

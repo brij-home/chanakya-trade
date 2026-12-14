@@ -356,6 +356,9 @@ class TestEnvironmentRoleOverrides:
         session_mod._data_key = "fyers"
         session_mod._exec_key = "fyers"
 
+    def teardown_method(self):
+        session_mod.close_all_brokers()
+
     def test_env_exec_broker_override(self, monkeypatch):
         from brokers.session import get_execution_broker, apply_env_broker_roles
 

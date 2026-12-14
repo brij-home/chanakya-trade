@@ -210,10 +210,12 @@ class MLPredictor:
         X = feats[valid_mask].values
         y = target_aligned[valid_mask].values.astype(int)
 
-        # Chronological 80/20 split
+        # Purged chronological split (5-bar target overlap purge gap prevents label leakage)
         split = int(len(X) * 0.8)
-        X_train, X_test = X[:split], X[split:]
-        y_train, y_test = y[:split], y[split:]
+        purge_gap = 5 if len(X) > 25 else 0
+        train_end = max(1, split - purge_gap)
+        X_train, X_test = X[:train_end], X[split:]
+        y_train, y_test = y[:train_end], y[split:]
 
         clf, model_type = self._build_model()
         clf.fit(X_train, y_train)
@@ -223,6 +225,7 @@ class MLPredictor:
         self._train_meta = {
             "model_type": model_type,
             "samples": len(X_train),
+            "purge_gap_bars": purge_gap,
             "accuracy": float(clf.score(X_test, y_test)) if len(X_test) > 0 else 0.0,
         }
 
@@ -370,3 +373,34 @@ class MLAnalyst:
                 data={},
                 error=str(exc),
             )
+
+
+def purged_walk_forward_splits(
+    n_samples: int,
+    *,
+    n_splits: int = 5,
+    purge_gap: int = 5,
+    embargo: int = 5,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """
+    Generate non-overlapping expanding chronological (train_idx, test_idx) folds
+    enforcing an explicit `purge_gap` before test_start and `embargo` separation.
+    """
+    if n_samples < max(20, n_splits + 5):
+        raise ValueError(f"Insufficient samples ({n_samples}) for {n_splits} purged splits.")
+    fold_size = n_samples // (n_splits + 1)
+    if fold_size <= 0:
+        raise ValueError("Invalid fold_size for purged_walk_forward_splits.")
+
+    splits: list[tuple[np.ndarray, np.ndarray]] = []
+    gap = max(0, int(purge_gap))
+    emb = max(0, int(embargo))
+    for k in range(1, n_splits + 1):
+        test_start = k * fold_size
+        test_end = n_samples if k == n_splits else (k + 1) * fold_size
+        train_end = max(1, test_start - gap)
+        train_idx = np.arange(0, train_end, dtype=int)
+        test_idx = np.arange(test_start + (emb if k > 1 else 0), test_end, dtype=int)
+        if len(train_idx) > 0 and len(test_idx) > 0:
+            splits.append((train_idx, test_idx))
+    return splits

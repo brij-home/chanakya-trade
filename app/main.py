@@ -86,6 +86,28 @@ def main() -> None:
         rep = run_preflight(verbose=True)
         sys.exit(0 if rep.healthy else 1)
 
+    if "--init-reconciliation-baseline" in sys.argv:
+        idx_b = sys.argv.index("--init-reconciliation-baseline")
+        if idx_b + 1 >= len(sys.argv):
+            console.print(
+                "[red]Usage: --init-reconciliation-baseline <OPENING_CASH_INR> [ACCOUNT_ID][/red]"
+            )
+            sys.exit(2)
+        cash_val = float(sys.argv[idx_b + 1])
+        acct_arg = (
+            sys.argv[idx_b + 2]
+            if (idx_b + 2 < len(sys.argv) and not sys.argv[idx_b + 2].startswith("-"))
+            else None
+        )
+        from storage.state_db import establish_reconciliation_baseline
+
+        res_b = establish_reconciliation_baseline(cash_val, account_id=acct_arg, actor="USER_CLI")
+        console.print(
+            f"[green]Reconciliation baseline saved for {res_b['account_id']}: "
+            f"opening_cash=₹{res_b['opening_cash']:,.2f}[/green]"
+        )
+        sys.exit(0)
+
     if "eod" in sys.argv:
         from app.commands.eod import run as run_eod
 

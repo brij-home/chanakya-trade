@@ -2,7 +2,6 @@
 Audit script: checks DB for poisoned/DUMMY entries and price integrity.
 """
 
-import sqlite3
 import os
 import sys
 
@@ -14,8 +13,9 @@ def main():
         print(f"ERROR: DB not found at {DB_PATH}")
         sys.exit(1)
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    from engine.db_pool import open_sqlite_connection
+
+    conn = open_sqlite_connection(DB_PATH, timeout_sec=15.0)
     cur = conn.cursor()
 
     # List all tables

@@ -3059,6 +3059,107 @@ def build_registry() -> ToolRegistry:
         fn=_check_feed_watchdog,
     )
 
+    def _get_execution_tco_summary(account_id: str = "", symbol: str = "", limit: int = 50) -> dict:
+        from storage.state_db import summarize_execution_tco
+
+        return summarize_execution_tco(
+            account_id=account_id.strip() or None,
+            symbol=symbol.strip() or None,
+            limit=int(limit),
+        )
+
+    reg.register(
+        name="get_execution_tco_summary",
+        description=(
+            "Read-only post-trade Execution Implementation Shortfall (IS bps) and Fyers Prime "
+            "Total Cost of Ownership (brokerage + STT + statutory charges) audit summary."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string", "default": ""},
+                "symbol": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "default": 50},
+            },
+        },
+        fn=_get_execution_tco_summary,
+    )
+
+    def _get_telemetry_red_report(window_seconds: float = 900.0) -> dict:
+        from engine.observability import get_registry
+
+        obs = get_registry()
+        return {
+            "red": obs.get_red_metrics_report(window_seconds=float(window_seconds)),
+            "slos": obs.get_slo_report(window_seconds=float(window_seconds)),
+            "readiness": obs.get_readiness(),
+        }
+
+    reg.register(
+        name="get_telemetry_red_report",
+        description=(
+            "Inspect per-journey and per-provider RED telemetry (rate, errors, p50/p95/p99 latency), "
+            "queue-age saturation alerts, SLO error budgets, and readiness checks."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "window_seconds": {"type": "number", "default": 900.0},
+            },
+        },
+        fn=_get_telemetry_red_report,
+    )
+
+    def _get_portfolio_sleeve_allocation(
+        total_capital_inr: float = 500_000.0, is_expiry_day: bool = False
+    ) -> dict:
+        from alpha.portfolio_allocator import build_live_portfolio_allocation_snapshot
+
+        return build_live_portfolio_allocation_snapshot(
+            total_capital_inr=float(total_capital_inr),
+            is_expiry_day=bool(is_expiry_day),
+        )
+
+    reg.register(
+        name="get_portfolio_sleeve_allocation",
+        description=(
+            "Inspect deterministic multi-sleeve capital budgets, regime heat scalars, "
+            "ZERO_FUTURES_POLICY blocks, and dynamic high-water MTM profit-lock status (read-only)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "total_capital_inr": {"type": "number", "default": 500000.0},
+                "is_expiry_day": {"type": "boolean", "default": False},
+            },
+        },
+        fn=_get_portfolio_sleeve_allocation,
+    )
+
+    def _get_live_graduation_scorecard(account_id: str = "", min_shadow_trades: int = 30) -> dict:
+        from engine.graduation_gate import evaluate_live_graduation_scorecard
+
+        return evaluate_live_graduation_scorecard(
+            account_id=account_id.strip() or None,
+            min_shadow_trades=int(min_shadow_trades),
+        ).to_dict()
+
+    reg.register(
+        name="get_live_graduation_scorecard",
+        description=(
+            "Read-only Paper-to-Live graduation scorecard auditing OMS WAL integrity, reconciliation, "
+            "Fyers Prime TCO slippage parity, SEBI algo preflight, and RED queue-age health."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string", "default": ""},
+                "min_shadow_trades": {"type": "integer", "default": 30},
+            },
+        },
+        fn=_get_live_graduation_scorecard,
+    )
+
     # ── Tag tools with explicit read-only vs mutating/notification permissions ──
     # Pure analysis tools default to read-only + auto; stateful alert/Telegram
     # dispatch tools require confirmation so MCP read-only boundaries hold.

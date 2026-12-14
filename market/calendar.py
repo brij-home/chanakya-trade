@@ -397,9 +397,13 @@ def get_current_ist_session(
             dtime(9, 0) <= current_t <= dtime(17, 0)
         )
     else:
+        from market.rule_schedule import cash_continuous_close, cds_close
+
+        _cds_post_eq_start = cash_continuous_close(now.date(), cas_eligible=False)
+        _cds_end = cds_close(now.date())
         is_currency = is_market_open("CDS", ref_dt=now) and (
             (dtime(9, 0) <= current_t < dtime(9, 15))
-            or (dtime(15, 30) <= current_t <= dtime(17, 0))
+            or (_cds_post_eq_start <= current_t <= _cds_end)
         )
 
     # MCX Commodities: Active continuously throughout exchange hours (09:00 - 23:30 IST)

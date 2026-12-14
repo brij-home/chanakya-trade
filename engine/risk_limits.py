@@ -27,12 +27,15 @@ Usage:
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Generator, Optional
+
+logger = logging.getLogger("engine.risk_limits")
 
 
 from dataclasses import dataclass, field
@@ -50,6 +53,7 @@ class RiskPreflightResult:
     coaching_recommendations: list[str] = field(default_factory=list)
     block_reason: str = ""
     overridden: bool = False
+    non_overridable_flags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +64,7 @@ class RiskPreflightResult:
             "coaching_recommendations": self.coaching_recommendations,
             "block_reason": self.block_reason,
             "overridden": self.overridden,
+            "non_overridable_flags": self.non_overridable_flags,
         }
 
 
@@ -127,6 +132,30 @@ class RiskLimits:
         """Max allowed risk per trade in INR (default: 50,000)."""
         return float(os.environ.get("MAX_RISK_PER_TRADE", "50000.0"))
 
+    @property
+    def hard_daily_loss(self) -> float:
+        """Non-overridable absolute daily loss cap in INR (negative value)."""
+        raw = os.environ.get("HARD_MAX_DAILY_LOSS")
+        if raw is not None and str(raw).strip():
+            return -abs(float(raw))
+        return -max(2.0 * abs(self.max_daily_loss), 50000.0)
+
+    @property
+    def hard_daily_drawdown_pct(self) -> float:
+        """Non-overridable hard portfolio drawdown cap %."""
+        raw = os.environ.get("HARD_MAX_DAILY_DRAWDOWN_PCT")
+        if raw is not None and str(raw).strip():
+            return abs(float(raw))
+        return max(self.max_daily_drawdown_pct * 2.0, 5.0)
+
+    @property
+    def hard_order_notional(self) -> float:
+        """Non-overridable hard single-order notional ceiling in INR."""
+        raw = os.environ.get("HARD_MAX_ORDER_NOTIONAL")
+        if raw is not None and str(raw).strip():
+            return abs(float(raw))
+        return self.max_order_notional
+
     # ── DB setup ──────────────────────────────────────────────
 
     def _init_db(self) -> None:
@@ -164,15 +193,11 @@ class RiskLimits:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        from engine.db_pool import configure_sqlite_connection
+        from engine.db_pool import managed_sqlite_connection
 
-        conn = sqlite3.connect(str(self._db), timeout=30.0)
-        configure_sqlite_connection(conn, timeout_sec=30.0)
-        try:
+        with managed_sqlite_connection(self._db, timeout_sec=30.0) as conn:
             with conn:
                 yield conn
-        finally:
-            conn.close()
 
     def _today(self) -> str:
         try:
@@ -265,16 +290,62 @@ class RiskLimits:
         allow_override: bool = False,
         account_id: Optional[str] = None,
         mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        strategy: Optional[str] = None,
+        hard_caps: bool = False,
     ) -> RiskPreflightResult:
         """
-        Evaluate an order against risk rules, returning structured behavioral disclaimers
-        and coaching guidance rather than an opaque block.
+        Evaluate an order against risk rules and non-overridable hard circuit breakers.
+
+        Hard portfolio/daily caps in LIVE (`EXECUTE`) mode, active kill switches,
+        high-water profit locks, and explicit `HARD_*` caps can NEVER be bypassed
+        even when `allow_override=True`.
         """
         sym = symbol.upper()
         act = action.upper()
-        flags = []
-        disclaimers = []
-        recs = []
+        flags: list[str] = []
+        non_overridable: list[str] = []
+        disclaimers: list[str] = []
+        recs: list[str] = []
+
+        eff_mode = (
+            str(execution_mode or mode or os.environ.get("TRADING_MODE", "SIMULATE"))
+            .upper()
+            .strip()
+        )
+        is_live_mode = eff_mode in ("EXECUTE", "LIVE")
+        strict_hard = bool(hard_caps or is_live_mode)
+
+        # -1. Active Multi-Level Kill Switch / Profit-Lock Check (NEVER OVERRIDABLE)
+        try:
+            from engine.kill_switch import (
+                get_kill_switch_registry,
+                get_portfolio_circuit_breaker,
+            )
+
+            blocked, ks_reasons = get_kill_switch_registry().is_blocked(
+                account=account_id,
+                strategy=strategy,
+                symbol=sym,
+            )
+            if blocked:
+                flags.append("KILL_SWITCH_ACTIVE")
+                non_overridable.append("KILL_SWITCH_ACTIVE")
+                disclaimers.append("; ".join(ks_reasons))
+                recs.append("Kill switch active — resolve root condition before re-arming.")
+
+            pcb = get_portfolio_circuit_breaker()
+            if pcb.is_profit_locked(account_id=account_id):
+                flags.append("HIGH_WATER_PROFIT_LOCK")
+                non_overridable.append("HIGH_WATER_PROFIT_LOCK")
+                disclaimers.append(
+                    "Session intraday high-water MTM profit-lock triggered — new entries disabled."
+                )
+                recs.append("Preserve locked session profits; restart only on next trading day.")
+        except Exception as exc_ks:
+            logger.debug(
+                f"[engine.risk_limits] Kill switch/circuit breaker preflight check skipped: {exc_ks}"
+            )
 
         # 0. Order Size & Notional Gate
         notional = float(price or 0.0) * int(quantity or 0)
@@ -285,6 +356,8 @@ class RiskLimits:
                 f"Slicing or risk reduction required."
             )
             recs.append("Reduce quantity to stay within risk limits.")
+            if strict_hard or notional > self.hard_order_notional:
+                non_overridable.append("MAX_ORDER_NOTIONAL")
 
         # 1. Daily Loss Cap & Drawdown %
         current_loss = self._daily_loss(account_id=account_id, mode=mode)
@@ -299,6 +372,15 @@ class RiskLimits:
                     f"Daily portfolio drawdown threshold reached ({dd_pct:.1f}% vs limit {self.max_daily_drawdown_pct:.1f}% of capital ₹{total_cap:,.0f})."
                 )
                 recs.append("Take the remainder of the trading session off to protect capital.")
+                if strict_hard:
+                    non_overridable.append("MAX_DAILY_DRAWDOWN")
+            if dd_pct >= self.hard_daily_drawdown_pct:
+                flags.append("HARD_MAX_DRAWDOWN")
+                non_overridable.append("HARD_MAX_DRAWDOWN")
+                disclaimers.append(
+                    f"HARD daily drawdown cap breached ({dd_pct:.1f}% >= {self.hard_daily_drawdown_pct:.1f}%)."
+                )
+                recs.append("Mandatory session halt enforced; override prohibited.")
         if current_loss <= self.max_daily_loss:
             flags.append("DAILY_LOSS_CAP")
             disclaimers.append(
@@ -308,6 +390,15 @@ class RiskLimits:
             recs.append(
                 "Take the remainder of the trading session off to protect capital and mental clarity."
             )
+            if strict_hard:
+                non_overridable.append("DAILY_LOSS_CAP")
+        if current_loss <= self.hard_daily_loss:
+            flags.append("HARD_DAILY_LOSS_CAP")
+            non_overridable.append("HARD_DAILY_LOSS_CAP")
+            disclaimers.append(
+                f"HARD daily loss cap breached (-₹{abs(current_loss):,.0f} <= -₹{abs(self.hard_daily_loss):,.0f})."
+            )
+            recs.append("Mandatory session halt enforced; override prohibited.")
 
         # 2. Consecutive Losses (Tilt / Revenge Trading)
         streak = self._consecutive_losses_today(account_id=account_id, mode=mode)
@@ -329,6 +420,8 @@ class RiskLimits:
                 f"Overtrading alert: {trades} trades executed today (limit: {self.max_daily_trades}). High frequency increases brokerage drag."
             )
             recs.append("Wait for A+ high-conviction setups only.")
+            if strict_hard:
+                non_overridable.append("MAX_DAILY_TRADES")
 
         # 4. Max Trades per Symbol
         sym_trades = self._trades_today_for_symbol(sym, account_id=account_id, mode=mode)
@@ -355,6 +448,39 @@ class RiskLimits:
                     "Ensure you have a strict invalidation stop-loss rather than emotional averaging."
                 )
 
+        non_overridable = list(dict.fromkeys(non_overridable))
+        if non_overridable:
+            reason = disclaimers[0] if disclaimers else "Order blocked by hard risk limit"
+            try:
+                from engine.order_lifecycle import record_risk_breach
+
+                record_risk_breach(
+                    tier="PREFLIGHT_HARD",
+                    rule_code=",".join(non_overridable),
+                    scope_level="ACCOUNT",
+                    scope_key=str(account_id or "DEFAULT"),
+                    action_taken="BLOCK_ORDER",
+                    reason=reason,
+                    severity="CRITICAL",
+                    metric_value=float(current_loss),
+                    threshold_value=float(self.hard_daily_loss),
+                    metadata={"symbol": sym, "mode": eff_mode, "flags": flags},
+                )
+            except Exception as exc_br:
+                logger.debug(
+                    f"[engine.risk_limits] Non-fatal risk breach persistence note: {exc_br}"
+                )
+            return RiskPreflightResult(
+                allowed=False,
+                requires_double_confirmation=False,
+                flags=flags,
+                disclaimers=disclaimers,
+                coaching_recommendations=recs,
+                block_reason=reason,
+                overridden=False,
+                non_overridable_flags=non_overridable,
+            )
+
         requires_confirm = len(flags) > 0
         if requires_confirm:
             if allow_override:
@@ -366,6 +492,7 @@ class RiskLimits:
                     coaching_recommendations=recs,
                     block_reason="",
                     overridden=True,
+                    non_overridable_flags=[],
                 )
             else:
                 reason = disclaimers[0] if disclaimers else "Order blocked by risk limits"
@@ -377,6 +504,7 @@ class RiskLimits:
                     coaching_recommendations=recs,
                     block_reason=reason,
                     overridden=False,
+                    non_overridable_flags=[],
                 )
 
         return RiskPreflightResult(
@@ -387,6 +515,7 @@ class RiskLimits:
             coaching_recommendations=[],
             block_reason="",
             overridden=False,
+            non_overridable_flags=[],
         )
 
     # ── Core check ────────────────────────────────────────────
@@ -401,20 +530,15 @@ class RiskLimits:
         allow_override: bool = False,
         account_id: Optional[str] = None,
         mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        strategy: Optional[str] = None,
+        hard_caps: bool = False,
     ) -> RiskPreflightResult:
         """
-        Validate an order against risk rules with advisory guidance and override support.
-
-        Args:
-            symbol:           Stock/index symbol
-            action:           "BUY" or "SELL"
-            quantity:         Number of shares/lots
-            price:            Order price (use 0 for market orders)
-            current_position: Optional dict with {avg_price, quantity}
-            allow_override:   If True, permits execution with awareness acknowledgment.
+        Validate an order against hard caps and advisory rules.
 
         Raises:
-            RiskLimitError: if a risk threshold is breached and allow_override is False.
+            RiskLimitError: if a hard cap is breached or an advisory cap is not overridden.
         """
         res = self.evaluate_preflight(
             symbol=symbol,
@@ -425,13 +549,21 @@ class RiskLimits:
             allow_override=allow_override,
             account_id=account_id,
             mode=mode,
+            execution_mode=execution_mode,
+            strategy=strategy,
+            hard_caps=hard_caps,
         )
         if not res.allowed:
+            hint = (
+                "Non-overridable HARD risk cap breached — execution denied."
+                if res.non_overridable_flags
+                else "(To execute with conscious awareness, confirm double-check override)."
+            )
             raise RiskLimitError(
                 f"Order blocked — {res.block_reason}\n"
                 f"  Disclaimer: {res.disclaimers[0] if res.disclaimers else ''}\n"
                 f"  Coaching: {res.coaching_recommendations[0] if res.coaching_recommendations else ''}\n"
-                f"  (To execute with conscious awareness, confirm double-check override)."
+                f"  {hint}"
             )
         return res
 

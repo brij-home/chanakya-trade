@@ -355,6 +355,33 @@ class FyersOrderStreamManager:
 
             self._last_packet_at = time.time()
             logger.info("Fyers Order Update: %s", message)
+            try:
+                from market.event_bus import OrderUpdateEvent, get_market_event_bus
+
+                payload = (
+                    message.get("orders")
+                    if isinstance(message, dict) and isinstance(message.get("orders"), dict)
+                    else (message if isinstance(message, dict) else {})
+                )
+                if payload:
+                    bus = get_market_event_bus()
+                    bus.publish_nowait(
+                        OrderUpdateEvent(
+                            broker_order_id=str(payload.get("id") or payload.get("orderId") or ""),
+                            order_tag=str(payload.get("orderTag") or ""),
+                            symbol=str(payload.get("symbol") or ""),
+                            status=str(payload.get("status") or ""),
+                            filled_quantity=int(payload.get("filledQty") or 0),
+                            remaining_quantity=int(payload.get("remainingQuantity") or 0),
+                            average_price=float(
+                                payload.get("tradedPrice") or payload.get("limitPrice") or 0.0
+                            ),
+                            provenance="FYERS_ORDER_SOCKET",
+                            seq=bus.next_seq(),
+                        )
+                    )
+            except Exception as exc_bus:
+                logger.debug(f"[market.fyers_order_stream] EventBus publish note: {exc_bus}")
             # Broadcast to SSE event bus
             try:
                 from web.sse import event_bus

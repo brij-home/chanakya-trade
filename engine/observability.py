@@ -29,9 +29,10 @@ import time
 import threading
 import uuid
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 
 # ── Correlation Context (contextvars) ────────────────────────────────────────
@@ -46,12 +47,33 @@ _CORRELATION_SYMBOL_VAR: contextvars.ContextVar[Optional[str]] = contextvars.Con
 
 def set_correlation_context(
     correlation_id: Optional[str] = None, symbol: Optional[str] = None
+) -> tuple[
+    Optional[contextvars.Token[Optional[str]]],
+    Optional[contextvars.Token[Optional[str]]],
+]:
+    """Set the correlation context and return reset tokens for try/finally cleanup."""
+    tok_cid = _CORRELATION_ID_VAR.set(correlation_id) if correlation_id is not None else None
+    tok_sym = _CORRELATION_SYMBOL_VAR.set(symbol) if symbol is not None else None
+    return (tok_cid, tok_sym)
+
+
+def reset_correlation_context(
+    tokens: Optional[
+        tuple[
+            Optional[contextvars.Token[Optional[str]]],
+            Optional[contextvars.Token[Optional[str]]],
+        ]
+    ] = None,
 ) -> None:
-    """Set the correlation context for the current async task / thread."""
-    if correlation_id is not None:
-        _CORRELATION_ID_VAR.set(correlation_id)
-    if symbol is not None:
-        _CORRELATION_SYMBOL_VAR.set(symbol)
+    """Restore previous correlation context from tokens (or clear if tokens is None)."""
+    if tokens is None:
+        clear_correlation_context()
+        return
+    tok_cid, tok_sym = tokens
+    if tok_cid is not None:
+        _CORRELATION_ID_VAR.reset(tok_cid)
+    if tok_sym is not None:
+        _CORRELATION_SYMBOL_VAR.reset(tok_sym)
 
 
 def get_current_correlation_id() -> Optional[str]:
@@ -322,6 +344,7 @@ class ObservabilityRegistry:
         self._metrics: deque[MetricEvent] = deque(maxlen=MAX_METRIC_HISTORY)
         self._correlation_ids: deque[str] = deque(maxlen=MAX_CORRELATION_IDS)
         self._provider_freshness: dict[str, ProviderFreshnessRecord] = {}
+        self._queue_samples: dict[str, dict[str, Any]] = {}
         self._startup_time = time.time()
 
     # ── Correlation ───────────────────────────────────────────────────────────
@@ -372,9 +395,135 @@ class ObservabilityRegistry:
             logger.debug(f"[engine.observability] Non-fatal exception suppressed: {e_suppressed}")
 
     def clear_metrics(self) -> None:
-        """Clear recorded journey metrics history."""
+        """Clear recorded journey metrics and queue samples."""
         with self._lock:
             self._metrics.clear()
+            self._queue_samples.clear()
+
+    @contextmanager
+    def trace_span(
+        self,
+        journey_id: str,
+        *,
+        correlation_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        provider: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> Iterator[str]:
+        """Measure journey latency, bind correlation contextvars, and emit RED metrics."""
+        cid = correlation_id or get_current_correlation_id() or new_correlation_id(journey_id[:6])
+        self.register_correlation_id(cid)
+        tok_cid = _CORRELATION_ID_VAR.set(cid)
+        tok_sym = _CORRELATION_SYMBOL_VAR.set(symbol) if symbol is not None else None
+        t0 = time.perf_counter()
+        ok = False
+        err_type: Optional[str] = None
+        try:
+            yield cid
+            ok = True
+        except BaseException as exc:
+            err_type = type(exc).__name__
+            raise
+        finally:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            self.record_metric(
+                journey_id=journey_id,
+                latency_ms=elapsed_ms,
+                success=ok,
+                correlation_id=cid,
+                error_type=err_type,
+                provider=provider,
+                metadata=metadata,
+            )
+            _CORRELATION_ID_VAR.reset(tok_cid)
+            if tok_sym is not None:
+                _CORRELATION_SYMBOL_VAR.reset(tok_sym)
+
+    def record_queue_sample(
+        self,
+        queue_name: str,
+        *,
+        depth: int,
+        oldest_age_ms: float = 0.0,
+        capacity: int = 0,
+        warn_age_ms: float = 5000.0,
+    ) -> dict[str, Any]:
+        """Record bounded queue saturation & oldest-item age telemetry (Finding F10)."""
+        q_key = str(queue_name or "default").strip()
+        q_depth = max(0, int(depth))
+        q_age = max(0.0, float(oldest_age_ms))
+        q_cap = max(0, int(capacity))
+        util_pct = round((q_depth / q_cap) * 100.0, 2) if q_cap > 0 else None
+        breach = q_age > float(warn_age_ms) or (util_pct is not None and util_pct >= 90.0)
+        sample = {
+            "queue_name": q_key,
+            "depth": q_depth,
+            "oldest_age_ms": round(q_age, 2),
+            "capacity": q_cap,
+            "utilization_pct": util_pct,
+            "warn_age_ms": float(warn_age_ms),
+            "queue_age_breach": bool(breach),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock:
+            self._queue_samples[q_key] = sample
+        return sample
+
+    def get_red_metrics_report(self, *, window_seconds: float = 900.0) -> dict[str, Any]:
+        """Compute Rate, Error, Duration (RED) percentiles per journey/provider + Queue-Age."""
+        win = max(1.0, float(window_seconds))
+        cutoff = time.time() - win
+        with self._lock:
+            metrics = list(self._metrics)
+            queues = dict(self._queue_samples)
+
+        filtered: list[MetricEvent] = []
+        for m in metrics:
+            try:
+                ts = datetime.fromisoformat(m.timestamp).timestamp()
+                if ts >= cutoff:
+                    filtered.append(m)
+            except ValueError:
+                filtered.append(m)
+
+        def _summarize(ev_list: list[MetricEvent]) -> dict[str, Any]:
+            n = len(ev_list)
+            errs = sum(1 for e in ev_list if not e.success)
+            lats = sorted(float(e.latency_ms) for e in ev_list)
+
+            def _pct(q: float) -> Optional[float]:
+                if not lats:
+                    return None
+                idx = min(n - 1, max(0, int((n - 1) * q)))
+                return round(lats[idx], 3)
+
+            return {
+                "count": n,
+                "rate_per_sec": round(n / win, 4),
+                "error_count": errs,
+                "error_rate_pct": round((errs / n) * 100.0, 2) if n > 0 else 0.0,
+                "p50_ms": _pct(0.50),
+                "p95_ms": _pct(0.95),
+                "p99_ms": _pct(0.99),
+            }
+
+        by_journey: dict[str, list[MetricEvent]] = defaultdict(list)
+        by_provider: dict[str, list[MetricEvent]] = defaultdict(list)
+        for ev in filtered:
+            by_journey[ev.journey_id].append(ev)
+            by_provider[ev.provider or "internal"].append(ev)
+
+        queue_alerts = [q for q in queues.values() if bool(q.get("queue_age_breach"))]
+        return {
+            "as_of": datetime.now(timezone.utc).isoformat(),
+            "window_seconds": win,
+            "total_events": len(filtered),
+            "by_journey": {k: _summarize(v) for k, v in sorted(by_journey.items())},
+            "by_provider": {k: _summarize(v) for k, v in sorted(by_provider.items())},
+            "queues": queues,
+            "queue_age_alerts": queue_alerts,
+            "overall_status": "DEGRADED" if queue_alerts else "HEALTHY",
+        }
 
     def get_metrics_snapshot(self) -> list[MetricEvent]:
         """Return a shallow thread-safe copy of recorded journey metrics."""
@@ -656,3 +805,23 @@ def get_registry() -> ObservabilityRegistry:
             if _registry is None:
                 _registry = ObservabilityRegistry()
     return _registry
+
+
+@contextmanager
+def trace_span(
+    journey_id: str,
+    *,
+    correlation_id: Optional[str] = None,
+    symbol: Optional[str] = None,
+    provider: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> Iterator[str]:
+    """Module-level helper wrapping `get_registry().trace_span(...)`."""
+    with get_registry().trace_span(
+        journey_id,
+        correlation_id=correlation_id,
+        symbol=symbol,
+        provider=provider,
+        metadata=metadata,
+    ) as cid:
+        yield cid

@@ -15,9 +15,13 @@ import queue
 import sqlite3
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Generator, Mapping, Optional, Sequence, Union
 
 logger = logging.getLogger("chanakya.db_pool")
+
+_POOL_REGISTRY_LOCK = threading.Lock()
+_SHARED_POOLS: dict[str, "SQLiteConnectionPool"] = {}
 
 
 class SQLiteConnectionPool:
@@ -38,7 +42,7 @@ class SQLiteConnectionPool:
         page_cache_kb: int = 32000,
         mmap_size: int = 134217728,
         synchronous: str = "NORMAL",
-        foreign_keys: Optional[bool] = None,
+        foreign_keys: Optional[bool] = True,
         incremental_vacuum: bool = True,
     ) -> None:
         self.db_path = str(db_path)
@@ -174,7 +178,7 @@ def configure_sqlite_connection(
     mmap_size: int = 134217728,
     *,
     synchronous: str = "NORMAL",
-    foreign_keys: Optional[bool] = None,
+    foreign_keys: Optional[bool] = True,
     incremental_vacuum: bool = True,
 ) -> sqlite3.Connection:
     """
@@ -198,7 +202,8 @@ def configure_sqlite_connection(
 
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(f"PRAGMA synchronous = {sync_mode}")
-        conn.execute(f"PRAGMA busy_timeout = {int(timeout_sec * 1000)}")
+        busy_ms = max(5000, int(float(timeout_sec) * 1000))
+        conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
         if foreign_keys is not None:
             conn.execute(f"PRAGMA foreign_keys = {'ON' if foreign_keys else 'OFF'}")
         conn.execute("PRAGMA temp_store = MEMORY")
@@ -258,7 +263,7 @@ def vacuum_sqlite_db(
 ) -> dict[str, Any]:
     """Run incremental or full VACUUM + TRUNCATE WAL checkpoint on a SQLite DB."""
     owns_conn = not isinstance(conn_or_path, sqlite3.Connection)
-    conn = sqlite3.connect(str(conn_or_path), timeout=30.0) if owns_conn else conn_or_path
+    conn = open_sqlite_connection(conn_or_path, timeout_sec=30.0) if owns_conn else conn_or_path
     try:
         ps = int((conn.execute("PRAGMA page_size").fetchone() or [4096])[0] or 4096)
         pc_before = int((conn.execute("PRAGMA page_count").fetchone() or [0])[0] or 0)
@@ -300,3 +305,127 @@ def vacuum_sqlite_db(
     finally:
         if owns_conn:
             conn.close()
+
+
+def open_sqlite_connection(
+    db_path: Union[str, os.PathLike[str]],
+    *,
+    timeout_sec: float = 30.0,
+    row_factory: Any = sqlite3.Row,
+    check_same_thread: bool = False,
+    isolation_level: Optional[str] = "",
+    page_cache_kb: int = 32000,
+    mmap_size: int = 134217728,
+    synchronous: str = "NORMAL",
+    foreign_keys: Optional[bool] = True,
+    incremental_vacuum: bool = True,
+) -> sqlite3.Connection:
+    """Single canonical helper to open a SQLite connection with institutional WAL + FK PRAGMAs."""
+    target = Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, Any] = {
+        "timeout": max(5.0, float(timeout_sec)),
+        "check_same_thread": check_same_thread,
+    }
+    if isolation_level is None:
+        kwargs["isolation_level"] = None
+    conn = sqlite3.connect(str(target), **kwargs)
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    return configure_sqlite_connection(
+        conn,
+        timeout_sec=max(5.0, float(timeout_sec)),
+        page_cache_kb=page_cache_kb,
+        mmap_size=mmap_size,
+        synchronous=synchronous,
+        foreign_keys=foreign_keys,
+        incremental_vacuum=incremental_vacuum,
+    )
+
+
+@contextmanager
+def managed_sqlite_connection(
+    db_path: Union[str, os.PathLike[str]],
+    **kwargs: Any,
+) -> Generator[sqlite3.Connection, None, None]:
+    """Context manager yielding a configured SQLite connection and closing it reliably on exit."""
+    conn = open_sqlite_connection(db_path, **kwargs)
+    try:
+        yield conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_sqlite_pool(
+    db_path: Union[str, os.PathLike[str]],
+    *,
+    max_conns: int = 4,
+    timeout: float = 30.0,
+) -> SQLiteConnectionPool:
+    """Return a shared, thread-safe bounded SQLiteConnectionPool keyed by resolved path."""
+    resolved = str(Path(db_path).resolve())
+    with _POOL_REGISTRY_LOCK:
+        pool = _SHARED_POOLS.get(resolved)
+        if pool is None or pool._closed:
+            pool = SQLiteConnectionPool(resolved, max_conns=max_conns, timeout=timeout)
+            _SHARED_POOLS[resolved] = pool
+        return pool
+
+
+def close_all_sqlite_pools() -> None:
+    """Close all shared SQLite pools cleanly (useful for shutdown and test cleanup)."""
+    with _POOL_REGISTRY_LOCK:
+        for pool in list(_SHARED_POOLS.values()):
+            try:
+                pool.close()
+            except Exception as exc:
+                logger.debug(f"[engine.db_pool] Error closing shared pool {pool.db_path}: {exc}")
+        _SHARED_POOLS.clear()
+
+
+def migrate_runtime_databases_to_wal(
+    root_dir: Optional[Union[str, os.PathLike[str]]] = None,
+) -> dict[str, Any]:
+    """Migrate all SQLite *.db files under DATA_ROOT to journal_mode=WAL and foreign_keys=ON."""
+    from config.paths import app_data_dir
+
+    base = Path(root_dir) if root_dir else app_data_dir()
+    migrated: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    if not base.exists():
+        return {"root": str(base), "migrated": migrated, "errors": errors, "count": 0}
+
+    for db_file in sorted(base.rglob("*.db")):
+        if not db_file.is_file():
+            continue
+        if db_file.stat().st_size == 0:
+            continue
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = open_sqlite_connection(db_file, timeout_sec=15.0)
+            mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+            fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
+            migrated.append(
+                {
+                    "path": str(db_file),
+                    "journal_mode": str(mode_row[0] if mode_row else "unknown").lower(),
+                    "foreign_keys": str(fk_row[0] if fk_row else "0"),
+                }
+            )
+        except Exception as exc:
+            logger.warning(f"[engine.db_pool] WAL migration failed for {db_file}: {exc}")
+            errors.append({"path": str(db_file), "error": str(exc)})
+        finally:
+            if conn is not None:
+                conn.close()
+
+    return {
+        "root": str(base),
+        "count": len(migrated),
+        "migrated": migrated,
+        "errors": errors,
+    }

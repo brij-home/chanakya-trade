@@ -198,10 +198,20 @@ class AnalysisCache:
         with self._get_conn() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO analysis_cache (
+                INSERT INTO analysis_cache (
                     symbol, exchange, channel, spot_price, verdict, confidence,
                     report, trade_plans, analyst_signals, created_at, expires_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, exchange, channel) DO UPDATE SET
+                    spot_price = excluded.spot_price,
+                    verdict = excluded.verdict,
+                    confidence = excluded.confidence,
+                    report = excluded.report,
+                    trade_plans = excluded.trade_plans,
+                    analyst_signals = excluded.analyst_signals,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    hit_count = 0
                 """,
                 (
                     symbol,
@@ -254,8 +264,12 @@ class AnalysisCache:
         with self._get_conn() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO macro_cache (cache_key, data_json, created_at, expires_at)
+                INSERT INTO macro_cache (cache_key, data_json, created_at, expires_at)
                 VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    data_json = excluded.data_json,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at
                 """,
                 (key, json.dumps(data, default=str), now.isoformat(), expires.isoformat()),
             )

@@ -73,17 +73,15 @@ def _get_connection() -> sqlite3.Connection:
     tid = threading.get_ident()
     conn = _local_connections.get(tid)
     if conn is None:
-        db_path = _get_db_path()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(db_path),
-            timeout=30.0,
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        from engine.db_pool import configure_sqlite_connection
+        from engine.db_pool import open_sqlite_connection
 
-        configure_sqlite_connection(conn, timeout_sec=30.0, page_cache_kb=64000)
+        db_path = _get_db_path()
+        conn = open_sqlite_connection(
+            db_path,
+            timeout_sec=30.0,
+            check_same_thread=False,
+            page_cache_kb=64000,
+        )
         _local_connections[tid] = conn
     return conn
 
@@ -650,8 +648,9 @@ def repair_eod_store_anomalies(db_path: Optional[Path] = None) -> dict[str, Any]
         return {"status": "NOT_FOUND", "repaired_bars": 0, "deleted_bars": 0, "symbols_updated": 0}
 
     with _store_lock:
-        conn = sqlite3.connect(str(target_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
+        from engine.db_pool import open_sqlite_connection
+
+        conn = open_sqlite_connection(target_path, timeout_sec=30.0)
         try:
             # 1. Delete rows with non-positive prices
             del_cur = conn.execute(
@@ -739,10 +738,19 @@ def repair_eod_store_anomalies(db_path: Optional[Path] = None) -> dict[str, Any]
 
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO symbol_meta
+                    INSERT INTO symbol_meta
                     (symbol, last_date, first_date, bar_count, median_turnover_20d, 
                      high_52w, low_52w, last_close, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(symbol) DO UPDATE SET
+                        last_date = excluded.last_date,
+                        first_date = excluded.first_date,
+                        bar_count = excluded.bar_count,
+                        median_turnover_20d = excluded.median_turnover_20d,
+                        high_52w = excluded.high_52w,
+                        low_52w = excluded.low_52w,
+                        last_close = excluded.last_close,
+                        updated_at = excluded.updated_at
                     """,
                     (
                         sym,
@@ -833,9 +841,16 @@ def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
         try:
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO ohlcv_daily 
+                INSERT INTO ohlcv_daily 
                 (symbol, date, open, high, low, close, volume, turnover)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, date) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    volume = excluded.volume,
+                    turnover = excluded.turnover
                 """,
                 ohlcv_rows,
             )
@@ -895,10 +910,19 @@ def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
 
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO symbol_meta
+                INSERT INTO symbol_meta
                 (symbol, last_date, first_date, bar_count, median_turnover_20d, 
                  high_52w, low_52w, last_close, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    last_date = excluded.last_date,
+                    first_date = excluded.first_date,
+                    bar_count = excluded.bar_count,
+                    median_turnover_20d = excluded.median_turnover_20d,
+                    high_52w = excluded.high_52w,
+                    low_52w = excluded.low_52w,
+                    last_close = excluded.last_close,
+                    updated_at = excluded.updated_at
                 """,
                 meta_rows,
             )
@@ -983,12 +1007,35 @@ def save_fundamentals_batch(data_dict: dict[str, dict[str, Any]]) -> int:
         conn = _get_connection()
         conn.executemany(
             """
-            INSERT OR REPLACE INTO company_fundamentals
+            INSERT INTO company_fundamentals
             (symbol, name, pe, pb, roe, roce, npm, sales_growth, profit_growth,
              debt_equity, current_ratio, interest_coverage, free_cash_flow,
              promoter_holding, institutional_holding, pledged_pct, dividend_yield,
              ev_ebitda, market_cap, sector, industry, raw_json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                name = excluded.name,
+                pe = excluded.pe,
+                pb = excluded.pb,
+                roe = excluded.roe,
+                roce = excluded.roce,
+                npm = excluded.npm,
+                sales_growth = excluded.sales_growth,
+                profit_growth = excluded.profit_growth,
+                debt_equity = excluded.debt_equity,
+                current_ratio = excluded.current_ratio,
+                interest_coverage = excluded.interest_coverage,
+                free_cash_flow = excluded.free_cash_flow,
+                promoter_holding = excluded.promoter_holding,
+                institutional_holding = excluded.institutional_holding,
+                pledged_pct = excluded.pledged_pct,
+                dividend_yield = excluded.dividend_yield,
+                ev_ebitda = excluded.ev_ebitda,
+                market_cap = excluded.market_cap,
+                sector = excluded.sector,
+                industry = excluded.industry,
+                raw_json = excluded.raw_json,
+                updated_at = excluded.updated_at
             """,
             rows,
         )
@@ -1124,11 +1171,24 @@ def save_forensics_batch(data_dict: dict[str, dict[str, Any]]) -> int:
         conn = _get_connection()
         conn.executemany(
             """
-            INSERT OR REPLACE INTO company_forensics
+            INSERT INTO company_forensics
             (symbol, beneish_m_score, is_manipulator_risk, altman_z_score,
              distress_zone, piotroski_f_score, quality_rating, overall_forensic_verdict,
              red_flags_json, strengths_json, summary_text, raw_json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                beneish_m_score = excluded.beneish_m_score,
+                is_manipulator_risk = excluded.is_manipulator_risk,
+                altman_z_score = excluded.altman_z_score,
+                distress_zone = excluded.distress_zone,
+                piotroski_f_score = excluded.piotroski_f_score,
+                quality_rating = excluded.quality_rating,
+                overall_forensic_verdict = excluded.overall_forensic_verdict,
+                red_flags_json = excluded.red_flags_json,
+                strengths_json = excluded.strengths_json,
+                summary_text = excluded.summary_text,
+                raw_json = excluded.raw_json,
+                updated_at = excluded.updated_at
             """,
             rows,
         )
@@ -1257,7 +1317,7 @@ def save_century_compounders_batch(records: list[dict[str, Any]]) -> int:
         conn = _get_connection()
         conn.executemany(
             """
-            INSERT OR REPLACE INTO century_compounder_cache
+            INSERT INTO century_compounder_cache
             (symbol, century_score, compounder_tier, total_projected_multiple,
              current_market_cap_cr, current_pe, projected_terminal_pe,
              forecast_pat_cagr_pct, pat_expansion_multiple, pe_expansion_multiple,
@@ -1265,6 +1325,27 @@ def save_century_compounders_batch(records: list[dict[str, Any]]) -> int:
              pullback_limit_entry, action_directive, catalyst_badges_json,
              pillar_notes_json, summary, raw_json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                century_score = excluded.century_score,
+                compounder_tier = excluded.compounder_tier,
+                total_projected_multiple = excluded.total_projected_multiple,
+                current_market_cap_cr = excluded.current_market_cap_cr,
+                current_pe = excluded.current_pe,
+                projected_terminal_pe = excluded.projected_terminal_pe,
+                forecast_pat_cagr_pct = excluded.forecast_pat_cagr_pct,
+                pat_expansion_multiple = excluded.pat_expansion_multiple,
+                pe_expansion_multiple = excluded.pe_expansion_multiple,
+                fair_value_anchor = excluded.fair_value_anchor,
+                accumulate_low = excluded.accumulate_low,
+                accumulate_high = excluded.accumulate_high,
+                no_chase_boundary = excluded.no_chase_boundary,
+                pullback_limit_entry = excluded.pullback_limit_entry,
+                action_directive = excluded.action_directive,
+                catalyst_badges_json = excluded.catalyst_badges_json,
+                pillar_notes_json = excluded.pillar_notes_json,
+                summary = excluded.summary,
+                raw_json = excluded.raw_json,
+                updated_at = excluded.updated_at
             """,
             rows,
         )
@@ -1428,7 +1509,7 @@ def save_cached_inflections_batch(candidates: list[dict[str, Any]]) -> int:
         conn = _get_connection()
         conn.executemany(
             """
-            INSERT OR REPLACE INTO inflection_daily_cache
+            INSERT INTO inflection_daily_cache
             (symbol, inflection_score, primary_archetype, archetype_label,
              timing_state, timing_label, horizon, cycle_state, ltp,
              entry_price, stop_loss, target_1, target_2, target_moonshot,
@@ -1437,6 +1518,37 @@ def save_cached_inflections_batch(candidates: list[dict[str, Any]]) -> int:
              forensic_safe, turnover_20d_cr, cap_tier, circuit_state,
              weekly_stage, executive_verdict, executive_summary, raw_json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                inflection_score = excluded.inflection_score,
+                primary_archetype = excluded.primary_archetype,
+                archetype_label = excluded.archetype_label,
+                timing_state = excluded.timing_state,
+                timing_label = excluded.timing_label,
+                horizon = excluded.horizon,
+                cycle_state = excluded.cycle_state,
+                ltp = excluded.ltp,
+                entry_price = excluded.entry_price,
+                stop_loss = excluded.stop_loss,
+                target_1 = excluded.target_1,
+                target_2 = excluded.target_2,
+                target_moonshot = excluded.target_moonshot,
+                risk_reward_ratio = excluded.risk_reward_ratio,
+                vcp_detected = excluded.vcp_detected,
+                squeeze_state = excluded.squeeze_state,
+                rvol_20d = excluded.rvol_20d,
+                trend_template_passed = excluded.trend_template_passed,
+                sector = excluded.sector,
+                sector_tailwind_score = excluded.sector_tailwind_score,
+                rrg_quadrant = excluded.rrg_quadrant,
+                forensic_safe = excluded.forensic_safe,
+                turnover_20d_cr = excluded.turnover_20d_cr,
+                cap_tier = excluded.cap_tier,
+                circuit_state = excluded.circuit_state,
+                weekly_stage = excluded.weekly_stage,
+                executive_verdict = excluded.executive_verdict,
+                executive_summary = excluded.executive_summary,
+                raw_json = excluded.raw_json,
+                updated_at = excluded.updated_at
             """,
             rows,
         )

@@ -45,6 +45,8 @@ dependencies = [
     "pandas>=2.2.0",
     "numpy>=1.26.0",
     "pyarrow>=14.0.0",
+    "duckdb>=1.2.0",
+    "lightgbm>=4.0.0",
     "scikit-learn>=1.3.0",
     "scipy>=1.13.0",
     # py_vollib is optional: depends on numba which breaks on Python 3.13+.
@@ -79,8 +81,8 @@ shoonya = ["websocket-client>=1.8.0"]
 fyers = [
     "fyers-apiv3>=3.2.1",
     "aiohttp>=3.9.0",
-    "websocket-client>=1.8.0",
-    "aws-lambda-powertools>=3.0.0",
+    "websocket-client>=1.6.1",
+    "aws-lambda-powertools>=1.25.5",
     "setuptools",
 ]
 # High-speed parallel analytics for high-frequency tick and order-book data
@@ -116,7 +118,7 @@ trade = "app.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["brokers*", "market*", "analysis*", "agent*", "engine*", "ui*", "app*", "web*", "config*", "bot*", "scripts*"]
+include = ["alpha*", "brokers*", "market*", "analysis*", "agent*", "engine*", "storage*", "ui*", "app*", "web*", "config*", "bot*", "scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

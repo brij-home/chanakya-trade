@@ -260,14 +260,17 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
             )
         )
 
-    # 7. Database Integrity Checks (PRAGMA quick_check with 300s TTL cache)
+    # 7. Database Integrity & Single DATA_ROOT Checks (PRAGMA quick_check with 300s TTL cache)
     try:
-        import sqlite3
-        from config.paths import app_data_path
+        from config.paths import app_data_path, assert_single_data_root
+        from engine.db_pool import open_sqlite_connection
 
         global _last_db_integrity_check
         now_ts = time.time()
         corrupt_dbs = []
+        shadow_report = assert_single_data_root(raise_on_shadow=False)
+        for shadow in shadow_report.get("shadows", []):
+            corrupt_dbs.append(f"SHADOW_DB({shadow['path']})")
 
         if (
             not force_db_check
@@ -299,7 +302,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
                 if db_p.exists():
                     conn = None
                     try:
-                        conn = sqlite3.connect(str(db_p), timeout=5.0)
+                        conn = open_sqlite_connection(db_p, timeout_sec=5.0)
                         row = conn.execute("PRAGMA quick_check").fetchone()
                         if not row or row[0] != "ok":
                             corrupt_dbs.append(f"{db_p.name}: {row[0] if row else 'empty'}")
@@ -514,7 +517,34 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
                 )
             )
 
-    # 10. AI Providers & Model Configuration
+    # 10. SEBI Retail Algo Compliance (-200 App ID, Static IP, 2FA Lifecycle)
+    try:
+        from market.compliance import run_sebi_live_preflight
+
+        sebi_results = run_sebi_live_preflight(trading_mode=trading_mode)
+        for sr in sebi_results:
+            if sr.status == "FAIL" and mode == TradingMode.EXECUTE:
+                healthy = False
+            checks.append(
+                PreflightCheckResult(
+                    name=sr.name,
+                    status=sr.status,  # type: ignore[arg-type]
+                    message=sr.message,
+                    details=sr.details,
+                )
+            )
+    except Exception as exc_sebi:
+        if mode == TradingMode.EXECUTE:
+            healthy = False
+        checks.append(
+            PreflightCheckResult(
+                name="SEBI Compliance Preflight",
+                status="FAIL" if mode == TradingMode.EXECUTE else "WARN",
+                message=f"SEBI compliance check error: {exc_sebi}",
+            )
+        )
+
+    # 11. AI Providers & Model Configuration
     ai_provider = os.environ.get("AI_PROVIDER", "gemini")
     fast_provider = os.environ.get("AI_FAST_PROVIDER", ai_provider)
     deep_provider = os.environ.get("AI_DEEP_PROVIDER", ai_provider)
@@ -553,6 +583,7 @@ def run_preflight(verbose: bool = True, force_db_check: bool = False) -> Preflig
         "OPENAI_API_KEY",
         "FYERS_APP_ID",
         "FYERS_SECRET_KEY",
+        "FYERS_STATIC_IP",
         "KITE_API_KEY",
         "KITE_API_SECRET",
         "GROWW_API_KEY",

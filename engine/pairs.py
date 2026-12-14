@@ -48,6 +48,9 @@ class PairAnalysis:
     signal_strength: str  # "STRONG" / "MODERATE" / "WEAK"
     half_life: Optional[float] = None  # mean reversion half-life in days
     hedge_ratio: float = 1.0  # how many units of B per unit of A
+    adf_stat: Optional[float] = None
+    cointegration_pvalue: Optional[float] = None
+    is_cointegrated: bool = False
 
     # Recent performance
     a_return_30d: float = 0.0  # 30-day return %
@@ -114,12 +117,46 @@ KNOWN_PAIRS = [
 ]
 
 
+def _engle_granger_adf(spread: np.ndarray) -> tuple[float, float, bool]:
+    """Causal 1-lag ADF unit-root check on pair spread residuals (Engle-Granger step 2)."""
+    s = np.asarray(spread, dtype=np.float64)
+    if len(s) < 25:
+        return 0.0, 1.0, False
+    y = np.diff(s)
+    x_lag = s[:-1]
+    design = np.column_stack([x_lag, np.ones_like(x_lag)])
+    try:
+        coeffs, _, _, _ = np.linalg.lstsq(design, y, rcond=None)
+        gamma = float(coeffs[0])
+        resid = y - design @ coeffs
+        dof = max(1, len(y) - 2)
+        sigma2 = float(np.dot(resid, resid) / dof)
+        cov = sigma2 * np.linalg.pinv(design.T @ design)
+        se_gamma = float(np.sqrt(max(cov[0, 0], 1e-18)))
+        t_stat = gamma / se_gamma
+    except Exception:
+        return 0.0, 1.0, False
+
+    # Interpolated MacKinnon (1994) critical thresholds for N=2 Engle-Granger residuals
+    if t_stat <= -3.90:
+        pval = 0.01
+    elif t_stat <= -3.34:
+        pval = 0.05
+    elif t_stat <= -3.04:
+        pval = 0.10
+    elif t_stat <= -2.50:
+        pval = 0.25
+    else:
+        pval = 0.75
+    return round(t_stat, 3), pval, t_stat <= -3.34
+
+
 def analyze_pair(
     stock_a: str,
     stock_b: str,
     lookback_days: int = 252,
 ) -> PairAnalysis:
-    """Analyze a pair of stocks for relative value trading signals."""
+    """Analyze a pair of stocks for relative value trading signals without lookahead bias."""
     stock_a = stock_a.upper()
     stock_b = stock_b.upper()
 
@@ -146,18 +183,26 @@ def analyze_pair(
     # Correlation
     correlation = float(np.corrcoef(a, b)[0, 1])
 
-    # Hedge ratio (OLS regression: A = beta * B + alpha)
-    beta = float(np.cov(a, b)[0, 1] / np.var(b)) if np.var(b) > 0 else 1.0
+    # Causal rolling / prior-only OLS regression (fits up to t-1 / strictly causal window at current bar)
+    window = min(60, max(20, min_len // 2))
+    fit_end = max(10, min_len - 1) if min_len > 15 else min_len
+    fit_start = max(0, fit_end - window)
+    a_fit = a[fit_start:fit_end]
+    b_fit = b[fit_start:fit_end]
+    var_b = float(np.var(b_fit))
+    beta = float(np.cov(a_fit, b_fit)[0, 1] / var_b) if var_b > 0 else 1.0
 
-    # Spread = A - beta * B
-    spread = a - beta * b
-    spread_mean = float(np.mean(spread))
-    spread_std = float(np.std(spread))
-    current_spread = float(spread[-1])
-    zscore = (current_spread - spread_mean) / spread_std if spread_std > 0 else 0
+    # Causal spread mean & std computed on strictly prior history [fit_start:fit_end]
+    prior_spread = a_fit - beta * b_fit
+    spread_mean = float(np.mean(prior_spread))
+    spread_std = float(np.std(prior_spread))
+    current_spread = float(a[-1] - beta * b[-1])
+    zscore = (current_spread - spread_mean) / spread_std if spread_std > 0 else 0.0
 
-    # Half-life of mean reversion (using AR(1) model)
-    half_life = _compute_half_life(spread)
+    # Full-window causal residual for ADF cointegration & half-life estimation up to current bar
+    causal_spread = a - beta * b
+    adf_stat, coint_pval, is_coint = _engle_granger_adf(causal_spread)
+    half_life = _compute_half_life(causal_spread)
 
     # 30-day returns
     if len(a) >= 22:
@@ -171,7 +216,7 @@ def analyze_pair(
     strength = "WEAK"
 
     if abs(zscore) > 2.0 and correlation > 0.5:
-        strength = "STRONG"
+        strength = "STRONG" if (is_coint or len(a) < 25) else "MODERATE"
         signal = "LONG_A_SHORT_B" if zscore < -2.0 else "LONG_B_SHORT_A"
     elif abs(zscore) > 1.5 and correlation > 0.5:
         strength = "MODERATE"
@@ -191,6 +236,9 @@ def analyze_pair(
         signal_strength=strength,
         half_life=round(half_life, 1) if half_life else None,
         hedge_ratio=round(beta, 3),
+        adf_stat=adf_stat,
+        cointegration_pvalue=coint_pval,
+        is_cointegrated=is_coint,
         a_return_30d=round(a_ret, 1),
         b_return_30d=round(b_ret, 1),
         spread_return=round(a_ret - b_ret, 1),

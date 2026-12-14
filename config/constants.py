@@ -83,7 +83,7 @@ BANKEX_LOT_SIZE: int = 30
 #: 'FNO_ONLY': Strict domestic F&O discovery; preserve existing-exposure monitoring.
 #: 'FNO_PRIORITY': Prioritize NSE/BSE F&O while keeping cash/multi-asset discovery active.
 #: 'BALANCED': Standard multi-asset operation across all segments.
-SESSION_FOCUS_MODE: str = "FNO_PRIORITY"
+SESSION_FOCUS_MODE: str = "FNO_ONLY"
 
 # ── Alert & Analysis TTLs ─────────────────────────────────────────────────────
 

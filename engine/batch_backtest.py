@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -519,11 +518,9 @@ class BatchBacktester:
     def _persist(self, report: BatchBacktestReport) -> None:
         """Persist batch report to SQLite for crash-resume and historical comparison."""
         try:
-            from engine.db_pool import configure_sqlite_connection
+            from engine.db_pool import open_sqlite_connection
 
-            self.results_db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.results_db_path), timeout=30.0)
-            configure_sqlite_connection(conn, timeout_sec=30.0)
+            conn = open_sqlite_connection(self.results_db_path, timeout_sec=30.0)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS batch_results (
                     run_id TEXT NOT NULL,
@@ -576,13 +573,29 @@ class BatchBacktester:
                 )
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO batch_results (
+                INSERT INTO batch_results (
                     run_id, symbol, strategy_name, period, data_source,
                     total_return_pct, cagr_pct, sharpe_ratio, sortino_ratio,
                     max_drawdown_pct, profit_factor, trade_win_rate_pct, total_trades,
                     avg_hold_days, total_charges_rs, net_return_after_charges_pct,
                     ranked_position, error, run_at
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(run_id, symbol, strategy_name, period) DO UPDATE SET
+                    data_source = excluded.data_source,
+                    total_return_pct = excluded.total_return_pct,
+                    cagr_pct = excluded.cagr_pct,
+                    sharpe_ratio = excluded.sharpe_ratio,
+                    sortino_ratio = excluded.sortino_ratio,
+                    max_drawdown_pct = excluded.max_drawdown_pct,
+                    profit_factor = excluded.profit_factor,
+                    trade_win_rate_pct = excluded.trade_win_rate_pct,
+                    total_trades = excluded.total_trades,
+                    avg_hold_days = excluded.avg_hold_days,
+                    total_charges_rs = excluded.total_charges_rs,
+                    net_return_after_charges_pct = excluded.net_return_after_charges_pct,
+                    ranked_position = excluded.ranked_position,
+                    error = excluded.error,
+                    run_at = excluded.run_at
             """,
                 rows,
             )

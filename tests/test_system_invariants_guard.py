@@ -629,9 +629,14 @@ def test_persistence_layer_standardization_invariants() -> None:
         "agent/persona_tracker.py",
     ):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "configure_sqlite_connection" in src, (
-            f"{rel} must apply shared PRAGMAs via configure_sqlite_connection"
-        )
+        assert any(
+            h in src
+            for h in (
+                "configure_sqlite_connection",
+                "open_sqlite_connection",
+                "managed_sqlite_connection",
+            )
+        ), f"{rel} must apply shared PRAGMAs via engine.db_pool helpers"
 
     assert "append_jsonl_record" in (REPO_ROOT / "engine" / "oms.py").read_text(encoding="utf-8")
     assert "get_master_contract_by_symbol" in (REPO_ROOT / "market" / "symbol_master.py").read_text(

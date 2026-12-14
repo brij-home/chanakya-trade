@@ -8,6 +8,7 @@ and honest ledger-broker reconciliation endpoints in ChanakyaTrade.
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -15,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+logger = logging.getLogger("web.routers.orders_api")
 router = APIRouter(tags=["Orders & Reconciliation"])
 
 
@@ -113,6 +115,7 @@ class ReconciliationBaselineRequest(BaseModel):
     """User-declared opening cash for the immutable local execution ledger."""
 
     opening_cash: float = Field(..., ge=0)
+    account_id: Optional[str] = None
 
 
 class WingLockExecuteRequest(BaseModel):
@@ -504,25 +507,44 @@ async def api_reconciliation(broker: Optional[str] = None):
     result["broker_account_id"] = broker_account_id
     result["broker_snapshot_at"] = snapshot_at
     result["correlation_id"] = correlation_id
+    try:
+        from engine.order_lifecycle import record_reconciliation_log
+
+        await asyncio.to_thread(
+            record_reconciliation_log,
+            correlation_id=correlation_id,
+            broker_name=str(result["broker_name"]),
+            broker_account_id=str(broker_account_id),
+            status=str(result.get("status", "UNKNOWN")),
+            is_reconciled=bool(result.get("is_reconciled", False)),
+            broker_cash=float(broker_cash) if broker_cash is not None else None,
+            internal_cash=float(internal["cash"]),
+            cash_diff=float(result.get("cash_diff", 0.0) or 0.0),
+            mismatches_count=len(result.get("mismatches", []) or []),
+            broker_snapshot_at=str(snapshot_at),
+            payload=result,
+        )
+    except Exception as exc_rec_log:
+        logger.debug(f"[orders_api] Non-fatal reconciliation log note: {exc_rec_log}")
     return JSONResponse(result)
 
 
 @router.post("/api/reconciliation/baseline")
 async def api_reconciliation_baseline(req: ReconciliationBaselineRequest):
     """Establish or deliberately reset the local reconciliation baseline."""
-    from brokers.session import get_execution_broker
-    from engine.order_lifecycle import set_ledger_cash_baseline
+    from engine.order_lifecycle import establish_reconciliation_baseline
 
-    broker = get_execution_broker()
-    account_id = getattr(broker, "account_id", None) or getattr(broker, "client_id", None)
-    if not account_id:
-        raise HTTPException(
-            status_code=503, detail="An authenticated execution broker is required."
+    try:
+        res = establish_reconciliation_baseline(
+            req.opening_cash,
+            account_id=req.account_id,
+            actor="USER_API",
         )
-    set_ledger_cash_baseline(str(account_id), req.opening_cash, actor="USER_API")
+    except RuntimeError as exc_rt:
+        raise HTTPException(status_code=503, detail=str(exc_rt)) from exc_rt
     return {
         "status": "ok",
-        "account_id": str(account_id),
+        "account_id": res["account_id"],
         "opening_cash": req.opening_cash,
         "message": "Independent ledger baseline saved. Run reconciliation to compare it with the broker.",
     }

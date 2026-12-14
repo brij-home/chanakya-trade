@@ -90,11 +90,27 @@ def test_cloud_mode_requires_csrf_token(monkeypatch, auth_client):
     assert resp_ok.status_code == 200
 
 
+def _seed_user(user_id: int, email: str) -> None:
+    from datetime import datetime, timezone
+    from web.auth import _get_conn
+
+    conn = _get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, email, "pbkdf2:test", datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def test_persistent_sessions_in_sqlite(monkeypatch, tmp_path):
     """Sessions are persisted to SQLite and retrieved even when memory cache is cleared (SEC-10)."""
     db_file = tmp_path / "sessions_test.db"
     monkeypatch.setenv("AUTH_DB_PATH", str(db_file))
     init_db()
+    _seed_user(42, "persisted@test.com")
 
     session_id = create_session(user_id=42, email="persisted@test.com", ttl_seconds=3600)
     assert session_id in _sessions
@@ -115,6 +131,8 @@ def test_per_user_session_cap_prevents_cross_user_eviction(monkeypatch, tmp_path
     db_file = tmp_path / "caps_test.db"
     monkeypatch.setenv("AUTH_DB_PATH", str(db_file))
     init_db()
+    _seed_user(1, "user1@test.com")
+    _seed_user(2, "user2@test.com")
 
     # User 2 creates a session
     u2_session_id = create_session(user_id=2, email="user2@test.com")

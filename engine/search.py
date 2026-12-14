@@ -69,17 +69,13 @@ class AnalysisSearch:
     def _get_conn(self) -> sqlite3.Connection:
         with self._lock:
             if self._conn is None:
-                from engine.db_pool import configure_sqlite_connection
+                from engine.db_pool import open_sqlite_connection
 
-                self._db_path.parent.mkdir(parents=True, exist_ok=True)
-                conn = sqlite3.connect(
-                    str(self._db_path),
-                    timeout=30.0,
+                self._conn = open_sqlite_connection(
+                    self._db_path,
+                    timeout_sec=30.0,
                     check_same_thread=False,
                 )
-                conn.row_factory = sqlite3.Row
-                configure_sqlite_connection(conn, timeout_sec=30.0)
-                self._conn = conn
                 self._init_schema()
             return self._conn
 
@@ -182,9 +178,16 @@ class AnalysisSearch:
 
             conn.execute(
                 """
-                INSERT OR REPLACE INTO analyses
+                INSERT INTO analyses
                 (record_id, symbol, timestamp, verdict, confidence, strategy, full_text)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(record_id) DO UPDATE SET
+                    symbol = excluded.symbol,
+                    timestamp = excluded.timestamp,
+                    verdict = excluded.verdict,
+                    confidence = excluded.confidence,
+                    strategy = excluded.strategy,
+                    full_text = excluded.full_text
                 """,
                 (record_id, symbol, timestamp, verdict, confidence, strategy, full_text),
             )

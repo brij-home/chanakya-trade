@@ -1,4 +1,12 @@
-"""Versioned local EOD snapshots for reproducible research and backtests."""
+"""Versioned local EOD snapshots for reproducible research and backtests.
+
+.. deprecated:: Phase 2 (2026-12-05)
+   Legacy per-symbol SQLite EOD snapshots remain supported as a compatibility
+   facade for existing snapshot callers (`save_eod_snapshot` / `load_eod_snapshot`).
+   New analytical & multi-year queries should use `storage.market_lake.DuckDBMarketLake`
+   (`partitioned Parquet + DuckDB`) with distinct `official_close` and
+   `expiry_settlement_price` columns.
+"""
 
 from __future__ import annotations
 
@@ -21,14 +29,10 @@ def _db_path() -> Path:
 
 @contextmanager
 def _get_db() -> Generator[sqlite3.Connection, None, None]:
-    from engine.db_pool import configure_sqlite_connection
+    from engine.db_pool import managed_sqlite_connection
 
-    conn = sqlite3.connect(_db_path(), timeout=30.0)
-    configure_sqlite_connection(conn, timeout_sec=30.0)
-    try:
+    with managed_sqlite_connection(_db_path(), timeout_sec=30.0) as conn:
         yield conn
-    finally:
-        conn.close()
 
 
 def _init_db() -> None:

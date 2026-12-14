@@ -1988,18 +1988,11 @@ def detect_options_momentum_breakouts(
                     if is_friday_late
                     else ""
                 )
-                _sqoff_om_str = "15:15"
-                if is_zero_dte_pm:
-                    try:
-                        from market.rule_schedule import intraday_squareoff_cutoff
+                from market.rule_schedule import intraday_squareoff_cutoff
 
-                        _sqoff_om_str = intraday_squareoff_cutoff(
-                            now_dt.date(), is_derivative=True, expiring_index=is_idx
-                        ).strftime("%H:%M")
-                    except Exception as _e_sched_om:
-                        logger.debug(
-                            f"[OptionsBreakout] Rule schedule squareoff lookup failed: {_e_sched_om}"
-                        )
+                _sqoff_om_str = intraday_squareoff_cutoff(
+                    now_dt.date(), is_derivative=True, expiring_index=is_idx
+                ).strftime("%H:%M")
                 dte_pm_tag = (
                     f" ⚠️ 0DTE AFTERNOON: Accelerated theta decay active. Deep ATM/ITM only; mandatory square-off by {_sqoff_om_str} IST."
                     if is_zero_dte_pm

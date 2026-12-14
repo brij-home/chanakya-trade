@@ -35,6 +35,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -43,6 +44,98 @@ from rich.panel import Panel
 from rich.table import Table
 
 console = Console()
+_IST_ZONE = ZoneInfo("Asia/Kolkata")
+
+
+def _coerce_naive_ts(value: Any) -> Optional[pd.Timestamp]:
+    if value is None:
+        return None
+    raw = value.now() if callable(getattr(value, "now", None)) else value
+    ts = pd.Timestamp(raw)
+    if ts.tz is not None:
+        ts = ts.tz_localize(None)
+    return ts
+
+
+def _fetch_backtest_ohlcv(
+    symbol: str,
+    *,
+    exchange: str = "NSE",
+    interval: str = "day",
+    days: int = 365,
+    from_date: Optional[Any] = None,
+    to_date: Optional[Any] = None,
+    as_of_ts: Optional[Any] = None,
+    use_lake: bool = True,
+    allow_legacy_fallback: bool = True,
+) -> pd.DataFrame:
+    """
+    Point-in-time historical loader for event-driven backtests.
+
+    Queries ``DuckDBMarketLake`` first so multi-year backtests use partitioned Parquet
+    under DuckDB's 1.5 GB RAM cap with strict ``ts <= as_of_ts`` enforcement while
+    keeping ``official_close`` and ``expiry_settlement_price`` columns distinct.
+    """
+    as_of_norm = _coerce_naive_ts(as_of_ts)
+    end_norm = _coerce_naive_ts(to_date)
+    start_norm = _coerce_naive_ts(from_date)
+
+    if use_lake:
+        try:
+            from storage.market_lake import get_market_lake
+
+            end_ref = end_norm or as_of_norm or pd.Timestamp.now(tz=_IST_ZONE).tz_localize(None)
+            start_ref = start_norm or (end_ref - pd.Timedelta(days=days))
+            lake_df = get_market_lake().query_bars(
+                symbol=symbol,
+                exchange=exchange,
+                interval=interval,
+                start_ts=start_ref,
+                end_ts=end_norm,
+                as_of_ts=as_of_norm,
+                dataset="ohlcv",
+            )
+            if lake_df is not None and not lake_df.empty:
+                work = lake_df.copy()
+                work.columns = [str(c).lower() for c in work.columns]
+                if "ts" in work.columns:
+                    idx = pd.to_datetime(work["ts"])
+                    if getattr(idx.dt, "tz", None) is not None:
+                        idx = idx.dt.tz_localize(None)
+                    work.index = idx
+                    work = work.drop(columns=["ts"])
+                work = work[~work.index.duplicated(keep="last")].sort_index()
+                if not work.empty:
+                    return work
+        except Exception as e_lake:
+            logger.debug(f"[engine.backtest] DuckDB lake query bypassed for {symbol}: {e_lake}")
+
+    if not allow_legacy_fallback:
+        return pd.DataFrame()
+
+    from market.history import get_ohlcv
+
+    kwargs: dict[str, Any] = {
+        "symbol": symbol,
+        "exchange": exchange,
+        "interval": interval,
+        "days": days,
+    }
+    if from_date is not None:
+        kwargs["from_date"] = from_date
+    if to_date is not None:
+        kwargs["to_date"] = to_date
+    df = get_ohlcv(**kwargs)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    work = df.copy()
+    if not isinstance(work.index, pd.DatetimeIndex):
+        work.index = pd.to_datetime(work.index)
+    if getattr(work.index, "tz", None) is not None:
+        work.index = work.index.tz_localize(None)
+    if as_of_norm is not None:
+        work = work.loc[work.index <= as_of_norm]
+    return work
 
 
 # ── Data Models ──────────────────────────────────────────────
@@ -616,10 +709,9 @@ class SMTSweepStrategy(Strategy):
                 index=primary_df.index,
             )
 
-        # Attempt to load sibling from market history
+        # Attempt to load sibling from DuckDB lake first (fallback to legacy market history)
         try:
             from engine.smt_divergence import get_sibling_index
-            from market.history import get_ohlcv
 
             primary_name = self.primary_symbol or "NIFTY"
             sib_sym = self.sibling_symbol or get_sibling_index(primary_name)
@@ -632,7 +724,14 @@ class SMTSweepStrategy(Strategy):
                     if hasattr(start_dt, "days") or isinstance(start_dt, pd.Timestamp)
                     else 365
                 )
-                sib_data = get_ohlcv(symbol=sib_sym, interval="day", days=int(days))
+                sib_data = _fetch_backtest_ohlcv(
+                    symbol=sib_sym,
+                    interval="day",
+                    days=int(days),
+                    from_date=start_dt,
+                    to_date=end_dt,
+                    as_of_ts=end_dt,
+                )
                 if sib_data is not None and not sib_data.empty:
                     sib_data = sib_data.dropna(subset=["close"])
                     if hasattr(sib_data.index, "tz") and sib_data.index.tz is not None:
@@ -976,7 +1075,12 @@ class Backtester:
         conservative_fills: bool = False,
         slippage_bps: float = 10.0,
         clock: Optional[Any] = None,
-        execute_on_next_bar: bool = False,
+        execute_on_next_bar: bool = True,
+        include_charges: bool = True,
+        segment: str = "EQUITY_DELIVERY",
+        fyers_plan: str = "PRIME",
+        use_lake: bool = True,
+        allow_legacy_fallback: bool = True,
     ) -> None:
         self.symbol = symbol.upper()
         self.exchange = exchange.upper()
@@ -986,23 +1090,22 @@ class Backtester:
         self.slippage_bps = slippage_bps
         self.clock = clock
         self.execute_on_next_bar = execute_on_next_bar
+        self.include_charges = include_charges
+        self.segment = segment
+        self.fyers_plan = fyers_plan
+        self.use_lake = use_lake
+        self.allow_legacy_fallback = allow_legacy_fallback
         self._df: Optional[pd.DataFrame] = None
 
     def _load_data(self) -> pd.DataFrame:
-        """Fetch historical OHLCV data."""
+        """Fetch historical OHLCV data (DuckDBMarketLake primary, legacy fallback optional)."""
         if self._df is not None:
             df = self._df
             if self.clock is not None:
-                now_dt = (
-                    self.clock.now() if callable(getattr(self.clock, "now", None)) else self.clock
-                )
-                now_ts = pd.Timestamp(now_dt)
-                if hasattr(now_ts, "tz") and now_ts.tz is not None:
-                    now_ts = now_ts.tz_localize(None)
-                df = df.loc[df.index <= now_ts]
+                now_ts = _coerce_naive_ts(self.clock)
+                if now_ts is not None:
+                    df = df.loc[df.index <= now_ts]
             return df
-
-        from market.history import get_ohlcv
 
         norm_period = str(self.period or "1y").lower().strip()
         period_days = {
@@ -1021,11 +1124,14 @@ class Backtester:
         }
         days = period_days.get(norm_period, 365)
 
-        df = get_ohlcv(
+        df = _fetch_backtest_ohlcv(
             symbol=self.symbol,
             exchange=self.exchange,
             interval="day",
             days=days,
+            as_of_ts=self.clock,
+            use_lake=self.use_lake,
+            allow_legacy_fallback=self.allow_legacy_fallback,
         )
 
         if df.empty:
@@ -1038,11 +1144,9 @@ class Backtester:
             df.index = df.index.tz_localize(None)
 
         if self.clock is not None:
-            now_dt = self.clock.now() if callable(getattr(self.clock, "now", None)) else self.clock
-            now_ts = pd.Timestamp(now_dt)
-            if hasattr(now_ts, "tz") and now_ts.tz is not None:
-                now_ts = now_ts.tz_localize(None)
-            df = df.loc[df.index <= now_ts]
+            now_ts = _coerce_naive_ts(self.clock)
+            if now_ts is not None:
+                df = df.loc[df.index <= now_ts]
 
         self._df = df
         return df
@@ -1070,12 +1174,17 @@ class Backtester:
         trades: list[Trade] = []
         position = 0  # 0 = flat, 1 = long
         entry_price = 0.0
+        entry_qty = 0
+        entry_charges = 0.0
         entry_date = ""
         capital = self.initial_capital
         equity = [capital]
 
+        from engine.charges import calculate_transaction_charges
+
         for i in range(1, len(df)):
             date_str = str(df.index[i])[:10]
+            bar_dt = pd.Timestamp(df.index[i]).date()
             close_p = float(df.iloc[i]["close"])
             open_p = float(df.iloc[i].get("open", close_p)) if "open" in df.columns else close_p
             high_p = float(df.iloc[i].get("high", close_p)) if "high" in df.columns else close_p
@@ -1098,6 +1207,21 @@ class Backtester:
                     entry_price = min(high_p, fill_p) if high_p >= fill_p else fill_p
                 else:
                     entry_price = base_exec_p
+                entry_qty = max(1, int(capital / max(entry_price, 1e-6)))
+                entry_charges = 0.0
+                if self.include_charges and entry_price > 0:
+                    entry_charges = float(
+                        calculate_transaction_charges(
+                            price=entry_price,
+                            quantity=entry_qty,
+                            segment=self.segment,
+                            side="BUY",
+                            trade_date=bar_dt,
+                            exchange=self.exchange,
+                            broker="fyers",
+                            broker_plan=self.fyers_plan,
+                        ).total_charges
+                    )
                 entry_date = date_str
 
             elif position == 1 and signal == -1:
@@ -1109,8 +1233,28 @@ class Backtester:
                 else:
                     exit_price = base_exec_p
 
-                pnl_pct = (exit_price - entry_price) / entry_price * 100
-                pnl = capital * pnl_pct / 100
+                exit_charges = 0.0
+                if self.include_charges and exit_price > 0:
+                    exit_charges = float(
+                        calculate_transaction_charges(
+                            price=exit_price,
+                            quantity=max(1, entry_qty),
+                            segment=self.segment,
+                            side="SELL",
+                            trade_date=bar_dt,
+                            exchange=self.exchange,
+                            broker="fyers",
+                            broker_plan=self.fyers_plan,
+                        ).total_charges
+                    )
+                gross_pnl = (
+                    (capital * ((exit_price - entry_price) / entry_price))
+                    if entry_price > 0
+                    else 0.0
+                )
+                total_fees = entry_charges + exit_charges
+                pnl = gross_pnl - total_fees
+                pnl_pct = (pnl / max(capital, 1e-9)) * 100.0
                 capital += pnl
 
                 try:
@@ -1132,7 +1276,7 @@ class Backtester:
                         direction="LONG",
                         entry_price=entry_price,
                         exit_price=exit_price,
-                        quantity=int(capital / price) if price > 0 else 0,
+                        quantity=entry_qty,
                         pnl=round(pnl, 2),
                         pnl_pct=round(pnl_pct, 2),
                         hold_days=hold_days,
@@ -1140,11 +1284,13 @@ class Backtester:
                     )
                 )
                 position = 0
+                entry_qty = 0
+                entry_charges = 0.0
 
             equity.append(
                 capital
                 + (
-                    position * capital * (price - entry_price) / entry_price
+                    (capital * (price - entry_price) / entry_price) - entry_charges
                     if position and entry_price
                     else 0
                 )
@@ -1153,8 +1299,26 @@ class Backtester:
         # Close any open position at last price
         if position == 1:
             last_price = float(df.iloc[-1]["close"])
-            pnl_pct = (last_price - entry_price) / entry_price * 100
-            pnl = capital * pnl_pct / 100
+            last_dt = pd.Timestamp(df.index[-1]).date()
+            exit_charges = 0.0
+            if self.include_charges and last_price > 0:
+                exit_charges = float(
+                    calculate_transaction_charges(
+                        price=last_price,
+                        quantity=max(1, entry_qty),
+                        segment=self.segment,
+                        side="SELL",
+                        trade_date=last_dt,
+                        exchange=self.exchange,
+                        broker="fyers",
+                        broker_plan=self.fyers_plan,
+                    ).total_charges
+                )
+            gross_pnl = (
+                (capital * ((last_price - entry_price) / entry_price)) if entry_price > 0 else 0.0
+            )
+            pnl = gross_pnl - (entry_charges + exit_charges)
+            pnl_pct = (pnl / max(capital, 1e-9)) * 100.0
             capital += pnl
             trades.append(
                 Trade(
@@ -1163,7 +1327,7 @@ class Backtester:
                     direction="LONG",
                     entry_price=entry_price,
                     exit_price=last_price,
-                    quantity=0,
+                    quantity=entry_qty,
                     pnl=round(pnl, 2),
                     pnl_pct=round(pnl_pct, 2),
                     hold_days=0,
@@ -1408,20 +1572,34 @@ class MultiBacktester:
         period: str = "1y",
         capital: float = 100000,
         max_adverse_pct: float = DEFAULT_PAIR_MAX_ADVERSE_PCT,
+        execute_on_next_bar: bool = True,
+        include_charges: bool = True,
+        slippage_bps: float = 10.0,
+        segment: str = "EQUITY_DELIVERY",
+        fyers_plan: str = "PRIME",
+        clock: Optional[Any] = None,
+        use_lake: bool = True,
+        allow_legacy_fallback: bool = True,
     ) -> None:
         self.symbols = [s.upper() for s in symbols]
         self.exchange = exchange.upper()
         self.period = period
         self.initial_capital = capital
         self.max_adverse_pct = max_adverse_pct
+        self.execute_on_next_bar = execute_on_next_bar
+        self.include_charges = include_charges
+        self.slippage_bps = slippage_bps
+        self.segment = segment
+        self.fyers_plan = fyers_plan
+        self.clock = clock
+        self.use_lake = use_lake
+        self.allow_legacy_fallback = allow_legacy_fallback
         self._data: dict[str, pd.DataFrame] = {}
 
     def _load_data(self) -> dict[str, pd.DataFrame]:
-        """Fetch and align OHLCV data for all symbols."""
+        """Fetch and align OHLCV data for all symbols (DuckDB lake primary)."""
         if self._data:
             return self._data
-
-        from market.history import get_ohlcv
 
         period_days = {
             "1mo": 30,
@@ -1437,7 +1615,15 @@ class MultiBacktester:
 
         raw = {}
         for sym in self.symbols:
-            df = get_ohlcv(symbol=sym, exchange=self.exchange, interval="day", days=days)
+            df = _fetch_backtest_ohlcv(
+                symbol=sym,
+                exchange=self.exchange,
+                interval="day",
+                days=days,
+                as_of_ts=self.clock,
+                use_lake=self.use_lake,
+                allow_legacy_fallback=self.allow_legacy_fallback,
+            )
             if df.empty:
                 raise RuntimeError(f"No historical data for {sym}")
             df = df.dropna(subset=["close"])
@@ -1499,15 +1685,29 @@ class MultiBacktester:
         equity = [capital]
         trades: list[PairTrade] = []
 
+        from engine.charges import calculate_transaction_charges
+
+        slip_frac = max(0.0, float(self.slippage_bps)) / 10_000.0
         for i in range(1, len(common_idx)):
             date_str = str(common_idx[i])[:10]
-            prices = {sym: float(data[sym].iloc[i]["close"]) for sym in self.symbols}
+            bar_dt = pd.Timestamp(common_idx[i]).date()
+            prices = {
+                sym: float(
+                    data[sym].iloc[i].get("open", data[sym].iloc[i]["close"])
+                    if self.execute_on_next_bar and "open" in data[sym].columns
+                    else data[sym].iloc[i]["close"]
+                )
+                for sym in self.symbols
+            }
 
-            # Read signals for this bar
+            # Read causal prior-bar signal when execute_on_next_bar=True
+            sig_idx = (i - 1) if self.execute_on_next_bar else i
             bar_signals = {}
             for sym in self.symbols:
                 if sym in sig_df.columns:
-                    bar_signals[sym] = int(sig_df[sym].iloc[i]) if i < len(sig_df) else 0
+                    bar_signals[sym] = (
+                        int(sig_df[sym].iloc[sig_idx]) if 0 <= sig_idx < len(sig_df) else 0
+                    )
                 else:
                     bar_signals[sym] = 0
 
@@ -1516,12 +1716,15 @@ class MultiBacktester:
             any_signal = any(bar_signals[s] != 0 for s in self.symbols)
 
             if all_flat and any_signal:
-                # Enter positions
+                # Enter positions with adverse slippage
                 for sym in self.symbols:
                     sig = bar_signals[sym]
                     if sig != 0:
                         positions[sym] = sig
-                        entry_prices[sym] = prices[sym]
+                        raw_p = prices[sym]
+                        entry_prices[sym] = (
+                            raw_p * (1.0 + slip_frac) if sig == 1 else raw_p * (1.0 - slip_frac)
+                        )
                 entry_date = date_str
 
             # Check for exit: any symbol signals to close (goes to 0 or flips)
@@ -1566,15 +1769,52 @@ class MultiBacktester:
                     for sym in self.symbols:
                         if positions[sym] != 0:
                             ep = entry_prices[sym]
-                            xp = prices[sym]
+                            raw_xp = prices[sym]
+                            xp = (
+                                raw_xp * (1.0 - slip_frac)
+                                if positions[sym] == 1
+                                else raw_xp * (1.0 + slip_frac)
+                            )
                             direction = "LONG" if positions[sym] == 1 else "SHORT"
+                            leg_qty = max(1, int(capital_per_leg / ep)) if ep > 0 else 0
 
                             if positions[sym] == 1:
-                                pnl_pct = (xp - ep) / ep * 100
+                                gross_pnl = capital_per_leg * ((xp - ep) / ep) if ep > 0 else 0.0
                             else:
-                                pnl_pct = (ep - xp) / ep * 100
+                                gross_pnl = capital_per_leg * ((ep - xp) / ep) if ep > 0 else 0.0
 
-                            pnl = capital_per_leg * pnl_pct / 100
+                            leg_fees = 0.0
+                            if self.include_charges and leg_qty > 0 and ep > 0 and xp > 0:
+                                side_e = "BUY" if positions[sym] == 1 else "SELL"
+                                side_x = "SELL" if positions[sym] == 1 else "BUY"
+                                leg_fees = float(
+                                    calculate_transaction_charges(
+                                        price=ep,
+                                        quantity=leg_qty,
+                                        segment=self.segment,
+                                        side=side_e,
+                                        trade_date=pd.Timestamp(entry_date).date()
+                                        if entry_date
+                                        else bar_dt,
+                                        exchange=self.exchange,
+                                        broker="fyers",
+                                        broker_plan=self.fyers_plan,
+                                    ).total_charges
+                                ) + float(
+                                    calculate_transaction_charges(
+                                        price=xp,
+                                        quantity=leg_qty,
+                                        segment=self.segment,
+                                        side=side_x,
+                                        trade_date=bar_dt,
+                                        exchange=self.exchange,
+                                        broker="fyers",
+                                        broker_plan=self.fyers_plan,
+                                    ).total_charges
+                                )
+
+                            pnl = gross_pnl - leg_fees
+                            pnl_pct = (pnl / max(capital_per_leg, 1e-9)) * 100.0
                             total_pnl += pnl
 
                             legs.append(
@@ -1583,7 +1823,7 @@ class MultiBacktester:
                                     direction=direction,
                                     entry_price=round(ep, 2),
                                     exit_price=round(xp, 2),
-                                    quantity=max(1, int(capital_per_leg / ep)) if ep > 0 else 0,
+                                    quantity=leg_qty,
                                     pnl=round(pnl, 2),
                                     pnl_pct=round(pnl_pct, 2),
                                 )
@@ -1862,7 +2102,7 @@ def walk_forward_test(
     strategy = factory(strategy_args or [])
 
     period_days = {"1y": 365, "2y": 730, "3y": 1095, "5y": 1825}.get(total_period, 1095)
-    end_date = datetime.now()
+    end_date = datetime.now(_IST_ZONE).replace(tzinfo=None)
     start_date = end_date - timedelta(days=period_days)
 
     # Build windows
@@ -1874,11 +2114,14 @@ def walk_forward_test(
         w_start = current
         w_end = current + timedelta(days=window_days)
 
-        bt = Backtester(symbol=symbol, period="1y", capital=capital)
-        # Override dates
-        from market.history import get_ohlcv
-
-        df = get_ohlcv(symbol=symbol, from_date=w_start, to_date=w_end, days=window_days)
+        bt = Backtester(symbol=symbol, period="1y", capital=capital, clock=w_end)
+        df = _fetch_backtest_ohlcv(
+            symbol=symbol,
+            from_date=w_start,
+            to_date=w_end,
+            as_of_ts=w_end,
+            days=window_days,
+        )
         if not df.empty:
             df = df.dropna(subset=["close"])
             bt._df = df

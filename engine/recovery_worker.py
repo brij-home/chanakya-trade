@@ -23,6 +23,7 @@ from engine.order_lifecycle import (
     _init_orders_db,
     _record_order_event,
     ingest_broker_executions,
+    is_valid_order_transition,
 )
 from engine.security_audit import record_audit_event
 from brokers.order_types import normalize_order_status
@@ -128,6 +129,8 @@ def run_recovery_cycle() -> dict[str, Any]:
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    from market.compliance import canonical_broker_order_tag
+
     by_broker_id: dict[str, Any] = {}
     by_tag: dict[str, Any] = {}
 
@@ -139,7 +142,11 @@ def run_recovery_cycle() -> dict[str, Any]:
         if oid:
             by_broker_id[str(oid)] = bo
         if tag:
-            by_tag[str(tag)] = bo
+            tag_s = str(tag).strip()
+            by_tag[tag_s] = bo
+            canon_t = canonical_broker_order_tag(tag_s)
+            if canon_t:
+                by_tag[canon_t] = bo
 
     recovered = 0
     affected_parents: set[str] = set()
@@ -154,10 +161,13 @@ def run_recovery_cycle() -> dict[str, Any]:
         curr_status = row["status"]
 
         matched_order = None
+        canon_oid_tag = canonical_broker_order_tag(order_id)
         if broker_oid and broker_oid in by_broker_id:
             matched_order = by_broker_id[broker_oid]
         elif order_id in by_tag:
             matched_order = by_tag[order_id]
+        elif canon_oid_tag and canon_oid_tag in by_tag:
+            matched_order = by_tag[canon_oid_tag]
 
         if matched_order:
             raw_st = getattr(matched_order, "status", None) or (
@@ -203,44 +213,78 @@ def run_recovery_cycle() -> dict[str, Any]:
             except Exception as e_ingest:
                 logger.error("[RecoveryWorker] Fill ingestion error for %s: %s", order_id, e_ingest)
 
+            # Optimistic CAS update under BEGIN IMMEDIATE so REST polling can never regress
+            # a newer status already applied concurrently by OrderSocket OnOrders/OnTrades.
+            cas_applied = False
             with _get_orders_db() as conn:
-                conn.execute(
-                    """
-                    UPDATE orders_ledger
-                    SET status = ?, broker_order_id = ?, filled_quantity = ?, average_fill_price = ?,
-                        last_sync_at = ?, updated_at = ?
-                    WHERE order_id = ?
-                    """,
-                    (
-                        target_status,
-                        str(real_broker_id) if real_broker_id else None,
-                        filled_qty,
-                        avg_px if avg_px > 0 else None,
-                        now_iso,
-                        now_iso,
-                        order_id,
-                    ),
-                )
-                conn.commit()
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    latest = conn.execute(
+                        "SELECT status, filled_quantity FROM orders_ledger WHERE order_id = ? LIMIT 1",
+                        (order_id,),
+                    ).fetchone()
+                    if latest is None:
+                        conn.rollback()
+                    else:
+                        latest_status = str(latest["status"] or "").upper().strip()
+                        if not is_valid_order_transition(latest_status, target_status):
+                            conn.rollback()
+                            logger.info(
+                                "[RecoveryWorker] Skipped regressive CAS update for %s: %s -> %s",
+                                order_id,
+                                latest_status,
+                                target_status,
+                            )
+                        else:
+                            cur_cas = conn.execute(
+                                """
+                                UPDATE orders_ledger
+                                SET status = ?, broker_order_id = COALESCE(broker_order_id, ?),
+                                    filled_quantity = MAX(filled_quantity, ?),
+                                    average_fill_price = COALESCE(?, average_fill_price),
+                                    last_sync_at = ?, updated_at = ?
+                                WHERE order_id = ? AND status = ?
+                                """,
+                                (
+                                    target_status,
+                                    str(real_broker_id) if real_broker_id else None,
+                                    filled_qty,
+                                    avg_px if avg_px > 0 else None,
+                                    now_iso,
+                                    now_iso,
+                                    order_id,
+                                    latest["status"],
+                                ),
+                            )
+                            if cur_cas.rowcount == 1:
+                                conn.commit()
+                                cas_applied = True
+                            else:
+                                conn.rollback()
+                except Exception:
+                    conn.rollback()
+                    raise
 
-            record_audit_event(
-                event_type="ORDER_RECOVERED",
-                mode=str(row["mode"]),
-                details={
-                    "order_id": order_id,
-                    "previous_status": curr_status,
-                    "recovered_status": target_status,
-                    "broker_order_id": real_broker_id,
-                },
-            )
-            _record_order_event(
-                order_id,
-                "RECOVERY_RESOLVED",
-                broker_name=provider,
-                broker_order_id=str(real_broker_id),
-                payload={"recovered_status": target_status, "filled_quantity": filled_qty},
-            )
-            recovered += 1
+            if cas_applied:
+                record_audit_event(
+                    event_type="ORDER_RECOVERED",
+                    mode=str(row["mode"]),
+                    details={
+                        "order_id": order_id,
+                        "previous_status": curr_status,
+                        "recovered_status": target_status,
+                        "broker_order_id": real_broker_id,
+                    },
+                )
+                _record_order_event(
+                    order_id,
+                    "RECOVERY_RESOLVED",
+                    broker_name=provider,
+                    broker_order_id=str(real_broker_id),
+                    payload={"recovered_status": target_status, "filled_quantity": filled_qty},
+                )
+                recovered += 1
         else:
             # Not found on broker
             if curr_status == "SUBMITTING":
