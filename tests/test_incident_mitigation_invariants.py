@@ -440,6 +440,17 @@ def test_fyers_rate_gate_macro_caller_tracking_and_zero_suppression_telemetry():
     events = [e for e in get_recent_events(limit=25) if e.get("component") == "test.comp"]
     assert len(events) >= 1
 
+    # Fresh container/VM uptime (< cooldown_sec) must still emit the first incident
+    with patch("engine.telemetry.time.monotonic", return_value=15.0):
+        fresh_out = record_throttled_incident(
+            "test.comp",
+            RuntimeError("fresh boot socket reset"),
+            action_taken="Test fallback",
+            reason_prefix="fresh_boot",
+            dedup_key="test_comp_fresh_boot_rt",
+        )
+    assert fresh_out is not None and "fresh_boot" in fresh_out["reason"]
+
 
 def test_terminal_alert_skips_active_lot_lookup_and_fyers_retries_transient_error():
     """

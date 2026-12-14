@@ -523,8 +523,8 @@ def record_throttled_incident(
     key = dedup_key or f"{component}:{type(exc).__name__}:{reason_prefix[:60]}"
     now_m = time.monotonic()
     with _lock:
-        last_m = _THROTTLED_INCIDENT_TIMES.get(key, 0.0)
-        if (now_m - last_m) < float(cooldown_sec):
+        last_m = _THROTTLED_INCIDENT_TIMES.get(key)
+        if last_m is not None and (now_m - last_m) < float(cooldown_sec):
             return None
         if len(_THROTTLED_INCIDENT_TIMES) > 512:
             oldest_key = min(_THROTTLED_INCIDENT_TIMES, key=lambda k: _THROTTLED_INCIDENT_TIMES[k])
