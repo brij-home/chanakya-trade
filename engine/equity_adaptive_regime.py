@@ -23,9 +23,6 @@ Implements the Two Pillars of Institutional Equity Excellence:
 from __future__ import annotations
 
 import logging
-import threading
-import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime, time as dtime
 from typing import Any, Optional
@@ -34,6 +31,7 @@ import pandas as pd
 
 from config.constants import IST_ZONE as IST
 from engine.alert_identity import canonical_alert_symbol
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.equity_adaptive_regime")
 
@@ -99,12 +97,30 @@ class AdaptiveEquityDecision:
         }
 
 
-# ── Thread-safe TTL Cache ─────────────────────────────────────────────────────
+# ── Thread-safe TTL Cache (SSOT) ─────────────────────────────────────────────
 
-_EQUITY_REGIME_CACHE_LOCK = threading.Lock()
 _MAX_EQUITY_REGIME_CACHE = 512
-_EQUITY_REGIME_CACHE: OrderedDict[str, tuple[float, AdaptiveEquityDecision]] = OrderedDict()
 _EQUITY_REGIME_CACHE_TTL = 15.0  # 15s refresh interval
+_equity_regime_ttl_cache: BoundedTTLCache[str, AdaptiveEquityDecision] = BoundedTTLCache(
+    ttl_seconds=_EQUITY_REGIME_CACHE_TTL,
+    max_size=_MAX_EQUITY_REGIME_CACHE,
+    name="equity_adaptive_regime",
+)
+_EQUITY_REGIME_CACHE = _equity_regime_ttl_cache._store
+_EQUITY_REGIME_CACHE_LOCK = _equity_regime_ttl_cache.lock
+
+
+def reset_all() -> int:
+    """Clear cached equity regime decisions for test isolation and memory pressure."""
+    return _equity_regime_ttl_cache.clear()
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(reset_all)
+except Exception as _mg_err:
+    logger.debug(f"[EquityAdaptiveRegime] memory_guard trim hook unavailable: {_mg_err}")
 
 
 # ── Mathematical Indicators ───────────────────────────────────────────────────
@@ -137,39 +153,30 @@ def detect_equity_squeeze_state(df: pd.DataFrame) -> str:
     if df is None or len(df) < 20:
         return "NORMAL"
     try:
-        col_c = "close" if "close" in df.columns else "Close"
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
+        from analysis.technical import compute_squeeze_arrays, extract_hlc_arrays
 
-        closes = df[col_c].astype(float)
-        highs = df[col_h].astype(float)
-        lows = df[col_l].astype(float)
-
-        sma20 = closes.rolling(20).mean()
-        std20 = closes.rolling(20).std()
-        bb_upper = sma20 + (2.0 * std20)
-        bb_lower = sma20 - (2.0 * std20)
-
-        prev_c = closes.shift(1)
-        tr = pd.concat([highs - lows, (highs - prev_c).abs(), (lows - prev_c).abs()], axis=1).max(
-            axis=1
+        highs, lows, closes = extract_hlc_arrays(df)
+        _, bb_upper, bb_lower, kc_upper, kc_lower, sma20 = compute_squeeze_arrays(
+            highs,
+            lows,
+            closes,
+            bb_period=20,
+            bb_mult=2.0,
+            bb_ddof=1,
+            kc_ma="sma",
+            kc_atr_period=20,
+            kc_atr_smoothing="sma",
+            kc_mult=1.5,
         )
-        atr20 = tr.rolling(20).mean()
-        kc_upper = sma20 + (1.5 * atr20)
-        kc_lower = sma20 - (1.5 * atr20)
 
         # Squeeze is ON when BB is completely inside KC
-        is_squeeze = (bb_upper.iloc[-1] <= kc_upper.iloc[-1]) and (
-            bb_lower.iloc[-1] >= kc_lower.iloc[-1]
-        )
-        was_squeeze = (bb_upper.iloc[-2] <= kc_upper.iloc[-2]) and (
-            bb_lower.iloc[-2] >= kc_lower.iloc[-2]
-        )
+        is_squeeze = bool((bb_upper[-1] <= kc_upper[-1]) and (bb_lower[-1] >= kc_lower[-1]))
+        was_squeeze = bool((bb_upper[-2] <= kc_upper[-2]) and (bb_lower[-2] >= kc_lower[-2]))
 
         # Climax exhaustion: price > 3.0 ATR above 20 SMA
-        last_c = closes.iloc[-1]
-        last_sma = sma20.iloc[-1]
-        last_atr = atr20.iloc[-1]
+        last_c = float(closes[-1])
+        last_sma = float(sma20[-1])
+        last_atr = float(kc_upper[-1] - sma20[-1]) / 1.5
         if last_atr > 0 and abs(last_c - last_sma) > (3.0 * last_atr):
             return "EXHAUSTION"
 
@@ -222,27 +229,23 @@ def evaluate_equity_adaptive_regime(
     Guarantees regime-adaptive strategy selection to eliminate consolidation false breakouts.
     """
     clean_sym = canonical_alert_symbol(symbol)
-    now_ts = time.time()
 
     # 1. Thread-safe cache check (bypass if custom metrics passed)
     if not force_refresh and not metrics:
-        with _EQUITY_REGIME_CACHE_LOCK:
-            cached = _EQUITY_REGIME_CACHE.get(clean_sym)
-            if cached and (now_ts - cached[0]) < _EQUITY_REGIME_CACHE_TTL:
-                return cached[1]
+        cached = _equity_regime_ttl_cache.get(clean_sym)
+        if cached is not None:
+            return cached
 
     now_dt = ref_time or datetime.now(IST)
     evaluated_str = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
-    # 2. Fetch history if not provided
+    # 2. Fetch history via cache-first MarketDataBus if not provided
     df = ohlcv_df
     if df is None and (metrics is None or ("chop_index" not in metrics and "chop" not in metrics)):
         try:
-            from market.history import get_history_feed
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            hist = get_history_feed()
-            if hist:
-                df = hist.get_candles(clean_sym, interval="5m", lookback=80)
+            df = get_ohlcv_cached_first(clean_sym, interval="5m", days=3, min_bars=20)
         except Exception as exc:
             logger.debug("[EquityAdaptiveRegime] Feed fetch error for %s: %s", clean_sym, exc)
 
@@ -391,10 +394,6 @@ def evaluate_equity_adaptive_regime(
     )
 
     # 6. Store in cache
-    with _EQUITY_REGIME_CACHE_LOCK:
-        _EQUITY_REGIME_CACHE[clean_sym] = (now_ts, decision)
-        _EQUITY_REGIME_CACHE.move_to_end(clean_sym)
-        while len(_EQUITY_REGIME_CACHE) > _MAX_EQUITY_REGIME_CACHE:
-            _EQUITY_REGIME_CACHE.popitem(last=False)
+    _equity_regime_ttl_cache.set(clean_sym, decision)
 
     return decision

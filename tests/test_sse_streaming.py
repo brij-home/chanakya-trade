@@ -397,8 +397,10 @@ class TestSSEEndpoints:
                 path = getattr(route, "path", None)
                 if path:
                     paths.append(path)
-                children = getattr(route, "routes", None) or getattr(
-                    getattr(route, "router", None), "routes", None
+                children = (
+                    getattr(route, "routes", None)
+                    or getattr(getattr(route, "router", None), "routes", None)
+                    or getattr(getattr(route, "original_router", None), "routes", None)
                 )
                 if children:
                     walk(children)

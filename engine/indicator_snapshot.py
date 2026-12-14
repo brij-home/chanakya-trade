@@ -23,13 +23,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
 from config.constants import IST_ZONE as IST
 from engine.alert_identity import canonical_alert_symbol
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("engine.indicator_snapshot")
 
@@ -44,8 +44,11 @@ PROVENANCE_UNAVAILABLE = "UNAVAILABLE"
 
 _SNAPSHOT_CACHE_TTL = 15.0  # seconds — matches regime cache refresh interval
 _MAX_SNAPSHOT_CACHE = 512
-_SNAPSHOT_CACHE: OrderedDict[str, tuple[float, "IndicatorSnapshot"]] = OrderedDict()
-_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE: BoundedTTLCache[str, "IndicatorSnapshot"] = BoundedTTLCache(
+    ttl_seconds=_SNAPSHOT_CACHE_TTL,
+    max_size=_MAX_SNAPSHOT_CACHE,
+    name="indicator_snapshot",
+)
 
 
 # ── Data Model ────────────────────────────────────────────────────────────────
@@ -225,35 +228,19 @@ def bootstrap_market_matrix_for_symbol(symbol: str, min_bars: int = 15) -> bool:
         # Determine exchange
         exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
 
-        # Fetch historical 5m bars from primary broker
-        from market.history import get_ohlcv
+        # Fetch 5m bars via cache-first MarketDataBus and seed full OHLCV into MarketMatrix
+        from engine.market_data_bus import get_ohlcv_cached_first
 
-        df_5m = get_ohlcv(sym, exchange=exch, interval="5m", days=2)
+        df_5m = get_ohlcv_cached_first(sym, exchange=exch, interval="5m", days=2, min_bars=min_bars)
         if df_5m is None or df_5m.empty:
             logger.debug(
-                f"[IndicatorSnapshot] Bootstrap skipped for {sym}: no 5m history from broker"
+                f"[IndicatorSnapshot] Bootstrap skipped for {sym}: no 5m history available"
             )
             return False
 
-        # Feed bars into MarketMatrix candle weaver using historical timestamps
-        import time as _time
-
-        bars_fed = 0
-        for dt_idx, row in df_5m.iterrows():
-            try:
-                ltp = float(row.get("close", 0.0) or 0.0)
-                vol = float(row.get("volume", 0.0) or 0.0)
-                if ltp <= 0:
-                    continue
-                # Convert datetime index to epoch seconds for tick_ts
-                if hasattr(dt_idx, "timestamp"):
-                    tick_ts = dt_idx.timestamp()
-                else:
-                    tick_ts = _time.time()
-                mm.candle_weaver.on_tick(symbol=sym, ltp=ltp, day_volume=int(vol), tick_ts=tick_ts)
-                bars_fed += 1
-            except Exception as e_feed:
-                logger.debug(f"[IndicatorSnapshot] Bootstrap feed error for {sym}: {e_feed}")
+        bars_fed = mm.seed_historical_candles(sym, "5m", df_5m, merge=True)
+        if bars_fed == 0:
+            bars_fed = len(df_5m)
 
         with _BOOTSTRAP_LOCK:
             _BOOTSTRAP_DONE.add(sym)
@@ -326,11 +313,9 @@ def get_indicator_snapshot(
     now_ts = time.time()
 
     if not force_refresh:
-        with _SNAPSHOT_CACHE_LOCK:
-            if cache_key in _SNAPSHOT_CACHE:
-                cached_ts, cached_snap = _SNAPSHOT_CACHE[cache_key]
-                if now_ts - cached_ts < _SNAPSHOT_CACHE_TTL:
-                    return cached_snap
+        cached_snap = _SNAPSHOT_CACHE.get(cache_key)
+        if cached_snap is not None:
+            return cached_snap
 
     # Bootstrap MarketMatrix if needed (non-blocking: returns immediately if already warm)
     if sym in _BOOTSTRAP_INDEX_SYMBOLS:
@@ -533,12 +518,12 @@ def get_indicator_snapshot(
     }
     if sym in _fno_eligible:
         try:
-            from market.options import get_options_chain
+            from engine.market_data_bus import get_chain_cached_first
 
             spot_price = snap.cmp.value or 0.0
             if spot_price <= 0 and snap.pdc.value and snap.pdc.value > 0:
                 spot_price = snap.pdc.value
-            chain = get_options_chain(sym)
+            chain = get_chain_cached_first(sym, allow_rest_fallback=True)
             calls = [c for c in chain if getattr(c, "option_type", "") == "CE"] if chain else []
             if calls:
                 # Find ATM strike (nearest to spot)
@@ -685,11 +670,7 @@ def get_indicator_snapshot(
         snap.overall_status = "FULL_LIVE"
 
     # Cache result
-    with _SNAPSHOT_CACHE_LOCK:
-        _SNAPSHOT_CACHE[cache_key] = (now_ts, snap)
-        _SNAPSHOT_CACHE.move_to_end(cache_key)
-        while len(_SNAPSHOT_CACHE) > _MAX_SNAPSHOT_CACHE:
-            _SNAPSHOT_CACHE.popitem(last=False)
+    _SNAPSHOT_CACHE.set(cache_key, snap, timestamp=now_ts)
 
     return snap
 
@@ -699,11 +680,8 @@ def get_indicator_snapshot(
 
 def invalidate_snapshot_cache(symbol: Optional[str] = None) -> None:
     """Clears snapshot cache. If symbol is None, clears all entries."""
-    with _SNAPSHOT_CACHE_LOCK:
-        if symbol:
-            sym = canonical_alert_symbol(symbol)
-            keys_to_del = [k for k in _SNAPSHOT_CACHE if k.startswith(f"{sym}:")]
-            for k in keys_to_del:
-                _SNAPSHOT_CACHE.pop(k, None)
-        else:
-            _SNAPSHOT_CACHE.clear()
+    if symbol:
+        sym = canonical_alert_symbol(symbol)
+        _SNAPSHOT_CACHE.invalidate_prefix(f"{sym}:")
+    else:
+        _SNAPSHOT_CACHE.clear()

@@ -167,6 +167,8 @@ def test_subscription_bootstrap_omits_commodity_discovery_but_retains_legacy_tra
     manager = module.WsSubscriptionManager()
     assert "MCX:GOLD" not in manager.get_all_desired_subscriptions()
     monkeypatch.setattr(module, "get_active_index_options_grid", lambda *args, **kwargs: [])
+    monkeypatch.setattr(module, "get_active_stock_options_grid", lambda *args, **kwargs: [])
+    monkeypatch.setattr(module, "get_active_stock_futures_grid", lambda *args, **kwargs: [])
     monkeypatch.setattr(
         module,
         "get_active_commodity_grid",

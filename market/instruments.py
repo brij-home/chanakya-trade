@@ -683,7 +683,7 @@ def parse_derivative_contract(symbol: str) -> Optional[ParsedDerivativeContract]
         except ValueError:
             exp_d = None
         exp_tag = f"{yyyy[2:]}{mm}{dd}"
-        lot = get_fno_lot_size(und)
+        lot = get_fno_lot_size(und, expiry_date=exp_d)
         tick = STANDARD_TICK_SIZES.get("FNO", 0.05)
         from market.symbol_master import get_strike_step
 
@@ -717,7 +717,7 @@ def parse_derivative_contract(symbol: str) -> Optional[ParsedDerivativeContract]
         except ValueError:
             exp_d = None
         exp_tag = f"{yy}{mo_code}{dd}"
-        lot = get_fno_lot_size(und)
+        lot = get_fno_lot_size(und, expiry_date=exp_d)
         tick = STANDARD_TICK_SIZES.get("FNO", 0.05)
         from market.symbol_master import get_strike_step
 
@@ -748,7 +748,7 @@ def parse_derivative_contract(symbol: str) -> Optional[ParsedDerivativeContract]
         stk = float(stk_str)
         exp_d = _calc_monthly_expiry_date(exch, und, yr, mo, is_option=True)
         exp_tag = f"{yy}{mo_str.upper()}"
-        lot = get_fno_lot_size(und)
+        lot = get_fno_lot_size(und, expiry_date=exp_d)
         tick = STANDARD_TICK_SIZES.get("FNO", 0.05)
         from market.symbol_master import get_strike_step
 
@@ -778,7 +778,7 @@ def parse_derivative_contract(symbol: str) -> Optional[ParsedDerivativeContract]
         mo = MONTH_NAME_TO_INT.get(mo_str.upper(), 1)
         exp_d = _calc_monthly_expiry_date(exch, und, yr, mo, is_option=False)
         exp_tag = f"{yy}{mo_str.upper()}"
-        lot = get_fno_lot_size(und)
+        lot = get_fno_lot_size(und, expiry_date=exp_d)
         tick = STANDARD_TICK_SIZES.get("FNO", 0.05)
         from market.symbol_master import get_strike_step
 

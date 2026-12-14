@@ -183,8 +183,9 @@ def unregister_broker(key: str) -> None:
     If the disconnected broker was primary and others are connected, the first
     remaining broker becomes the new primary.
     """
-    global _brokers, _primary_key, _data_key, _exec_key
+    global _brokers, _primary_key, _data_key, _exec_key, _last_auto_restore_attempt
     _brokers.pop(key, None)
+    _last_auto_restore_attempt = 0.0
     if _primary_key == key:
         _primary_key = next(iter(_brokers), "")
     if _data_key == key:
@@ -254,10 +255,8 @@ def _try_auto_restore_sessions() -> None:
     _ensure_session_watchdog()
 
     now = time.time()
-    if (
-        (now - _last_auto_restore_attempt) < _AUTO_RESTORE_COOLDOWN_SEC
-        and _brokers
-        and all(b.is_authenticated() for b in _brokers.values() if b)
+    if (now - _last_auto_restore_attempt) < _AUTO_RESTORE_COOLDOWN_SEC and (
+        not _brokers or all(b.is_authenticated() for b in _brokers.values() if b)
     ):
         return
     _last_auto_restore_attempt = now
@@ -1678,7 +1677,7 @@ def disconnect_broker(choice: Optional[str] = None) -> None:
 
 def close_all_brokers() -> None:
     """Gracefully close all active broker sessions, HTTP clients, and WebSockets."""
-    global _brokers, _primary_key, _data_key, _exec_key
+    global _brokers, _primary_key, _data_key, _exec_key, _last_auto_restore_attempt
     try:
         from market.websocket import ws_manager
 
@@ -1704,6 +1703,7 @@ def close_all_brokers() -> None:
     _data_key = ""
     _exec_key = ""
     _explicit_role_locks.clear()
+    _last_auto_restore_attempt = 0.0
 
 
 def logout() -> None:

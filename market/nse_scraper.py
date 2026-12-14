@@ -101,8 +101,8 @@ def _get_session():
 
             sess = c_requests.Session(impersonate="chrome124")
             sess.headers.update(_NSE_HEADERS)
-            # Warm up session with cookies from option-chain page (resilient 5.0s timeout)
-            r = sess.get(f"{_NSE_BASE}/option-chain", timeout=5.0)
+            # Warm up session with cookies from option-chain page (bounded 3.0s timeout)
+            r = sess.get(f"{_NSE_BASE}/option-chain", timeout=3.0)
             if r.status_code == 200:
                 sess.headers.update(
                     {
@@ -117,16 +117,20 @@ def _get_session():
                 _circuit_broken_until = now + 120.0
                 log.debug(f"[NseScraper] WAF status {r.status_code}. Circuit broken for 120s.")
                 return None
+        except ImportError as e_imp:
+            log.debug(f"curl_cffi unavailable, trying requests: {e_imp}")
         except Exception as e:
-            log.debug(f"curl_cffi session init failed, trying requests: {e}")
+            _circuit_broken_until = now + 60.0
+            log.debug(f"[NseScraper] curl_cffi session init failed ({e}); cooling down 60s.")
+            return None
 
-        # Fallback to requests.Session
+        # Fallback to requests.Session only when curl_cffi is unavailable
         import requests
 
         sess = requests.Session()
         sess.headers.update(_NSE_HEADERS)
         try:
-            r = sess.get(f"{_NSE_BASE}/option-chain", timeout=3.5)
+            r = sess.get(f"{_NSE_BASE}/option-chain", timeout=2.5)
             if r.status_code == 200:
                 sess.headers.update(
                     {
@@ -188,11 +192,14 @@ def nse_get_contract_info(underlying: str) -> dict:
     session = _get_session()
     if not session:
         return {}
+    global _circuit_broken_until
     url = f"{_NSE_BASE}/api/option-chain-contract-info?symbol={clean_sym}"
     try:
-        resp = session.get(url, timeout=7.0)
+        resp = session.get(url, timeout=3.5)
         if resp.status_code == 200:
             return resp.json()
+        if resp.status_code in (403, 429):
+            _circuit_broken_until = time.time() + 120.0
     except Exception as e:
         log.debug(f"nse_get_contract_info failed for {clean_sym}: {e}")
     return {}
@@ -357,7 +364,10 @@ def nse_fetch_full_snapshot(
                 f"{_NSE_BASE}/api/option-chain-v3?"
                 f"type={endpoint_type}&symbol={clean_sym}&expiry={selected_nse_exp}"
             )
-            resp = session.get(url, timeout=7.0)
+            resp = session.get(url, timeout=4.0)
+            if resp.status_code in (403, 429):
+                global _circuit_broken_until
+                _circuit_broken_until = time.time() + 120.0
             if resp.status_code != 200:
                 return [], None, iso_expiries
 
@@ -394,6 +404,18 @@ def nse_get_options_chain(
     Returns:
         List of OptionsContract sorted by strike then type.
     """
+    clean_chk = (
+        underlying.upper()
+        .replace("BSE:", "")
+        .replace("MCX:", "")
+        .replace("NSE:", "")
+        .replace("NFO:", "")
+        .strip()
+    )
+    if clean_chk in ("SENSEX", "BANKEX", "SENSEX50") or underlying.upper().startswith(
+        ("BSE:", "MCX:")
+    ):
+        return []
     # If _fetch_nse_chain is monkeypatched (e.g. in tests), honor it directly
     if _fetch_nse_chain is not _default_fetch_nse_chain:
         try:

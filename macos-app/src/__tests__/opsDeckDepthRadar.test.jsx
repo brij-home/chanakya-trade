@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
 import LiveRadarView from '../renderer/src/components/Views/LiveRadarView'
+import DepthRadarPanel from '../renderer/src/components/Views/liveRadar/DepthRadarPanel'
+import DepthLadderWidget from '../renderer/src/components/Widgets/DepthLadderWidget'
 import { useChatStore } from '../renderer/src/store/chatStore'
 import { deriveSentinelIntel } from '../renderer/src/utils/sentinelIntel'
 
@@ -494,6 +496,119 @@ describe('LiveRadarView — Screener v3, L2 Depth Radar & Honest Regime Integrat
       expect(screen.getByText('5L · 6s')).toBeInTheDocument()
       expect(screen.getByText('5L: -0.37')).toBeInTheDocument()
       expect(screen.queryByText(/BALANCED AUCTION/i)).not.toBeInTheDocument()
+    })
+  })
+
+  it('surfaces explicit retry error state in DepthRadarPanel when depth-radar times out or fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        const urlStr = String(url)
+        if (urlStr.includes('/api/market/depth-radar')) {
+          return Promise.reject(new DOMException('signal timed out', 'TimeoutError'))
+        }
+        return Promise.resolve({ ok: true, json: async () => mockFocusData })
+      })
+    )
+
+    render(<LiveRadarView />)
+    fireEvent.click(screen.getByTestId('live-tab-depth'))
+
+    await waitFor(() => {
+      expect(screen.getByText(/Depth radar request timed out/i)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Retry Depth Radar/i })).toBeInTheDocument()
+    })
+  })
+
+  it('DepthLadderWidget preserves BSE prefix and renders honest empty-book state', async () => {
+    const requestedUrls = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url) => {
+        requestedUrls.push(String(url))
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            data: {
+              symbol: 'BSE:SENSEX26DECFUT',
+              ltp: 84430.0,
+              spread: 0.0,
+              bids: [],
+              asks: [],
+              provenance: 'LIVE_STREAM_L1',
+            },
+          }),
+        })
+      })
+    )
+
+    render(<DepthLadderWidget symbol="BSE:SENSEX26DECFUT" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('BSE:SENSEX26DECFUT')).toBeInTheDocument()
+      expect(screen.getByText(/No L2 depth levels available yet/i)).toBeInTheDocument()
+    })
+    expect(requestedUrls.some((u) => u.includes('BSE%3ASENSEX26DECFUT'))).toBe(true)
+  })
+
+  it('renders EOD settlement snapshot notice and neutralizes wall pills when exchange is closed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          status: 'ok',
+          segment: 'INDICES',
+          count: 1,
+          data: [
+            {
+              symbol: 'BSE:SENSEX26DECFUT',
+              segment: 'INDEX_FUT',
+              is_market_open: false,
+              depth_tier: 'L2_5',
+              ltp: 84282.1,
+              spread: 4.0,
+              spread_bps: 0.5,
+              spread_status: 'TIGHT',
+              total_bid_qty: 160,
+              total_ask_qty: 2040,
+              bid_notional_cr: 1.35,
+              ask_notional_cr: 17.19,
+              notional_ratio: 0.08,
+              obi: -0.643,
+              obi_pct: -64.3,
+              micro_price: 84281.2,
+              micro_skew_bps: -0.1,
+              has_resting_wall: true,
+              wall_side: 'ASK',
+              wall_price: 84290.0,
+              wall_ratio: 4.5,
+              decision_intel: {
+                bias: 'NEUTRAL',
+                badge: '🕰️ EOD SETTLEMENT SNAPSHOT',
+                tag: 'MARKET CLOSED',
+                headline: 'Frozen Closing Book (Bid ₹1.35Cr / Ask ₹17.19Cr)',
+                meaning: 'Closing-auction resting orders.',
+                decision: 'MARKET CLOSED: Wait for next live session.',
+              },
+              bids: [{ price: 84280.0, quantity: 160, orders: 1 }],
+              asks: [{ price: 84284.0, quantity: 2040, orders: 1 }],
+              provenance: 'EOD_SETTLEMENT',
+              updated_at: '17:20:00',
+            },
+          ],
+        }),
+      })
+    )
+
+    render(<DepthRadarPanel isEvening={true} discoveryPolicy="FNO_ONLY" />)
+
+    await waitFor(() => {
+      expect(screen.getByText(/Showing EOD closing settlement snapshots/i)).toBeInTheDocument()
+      expect(screen.getByText('L2-5')).toBeInTheDocument()
+      expect(screen.getByText(/Switch to MCX Live/)).toBeInTheDocument()
+      expect(screen.queryByText(/🛡️ WALL/)).not.toBeInTheDocument()
     })
   })
 })

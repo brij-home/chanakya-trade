@@ -1,18 +1,19 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { useNotificationStore } from '../../store/notificationStore'
 import { useChatStore } from '../../store/chatStore'
+import { isAlertActive, parseAlertTimestampMs } from '../Views/alerts/alertHelpers'
 
 function formatRelativeTime(dateStr) {
   if (!dateStr) return ''
   try {
-    const clean = String(dateStr).replace(' IST', '').trim()
-    const d = new Date(clean)
-    if (isNaN(d.getTime())) return dateStr
-    const diffSec = Math.floor((Date.now() - d.getTime()) / 1000)
+    const tsMs = parseAlertTimestampMs(dateStr)
+    if (tsMs == null) return dateStr
+    const d = new Date(tsMs)
+    const diffSec = Math.floor((Date.now() - tsMs) / 1000)
     if (diffSec < 45) return 'just now'
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`
-    return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false })
+    return d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false })
   } catch (_) {
     return dateStr
   }
@@ -27,14 +28,37 @@ const fmt = (n, dec = 1) =>
     : '—'
 
 const STAGE_CONFIG = {
-  INVALIDATED:     { label: '❌ INVALIDATED', bg: 'bg-rose-500/15', text: 'text-rose-600 dark:text-rose-300', border: 'border-rose-500/30' },
-  TARGET_ACHIEVED: { label: '🎯 TARGET HIT', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/30' },
-  T1_ACHIEVED:     { label: '🎯 T1 HIT', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/30' },
-  TRAILING_UPDATE: { label: '📈 TRAILING STOP', bg: 'bg-blue-500/15', text: 'text-blue-600 dark:text-blue-300', border: 'border-blue-500/30' },
-  IGNITED:         { label: '🔥 IGNITED', bg: 'bg-amber-500/20', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/40' },
-  EARLY_WARNING:   { label: '⏳ EARLY WARNING', bg: 'bg-amber-500/15', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/30' },
-  ACTIVE:          { label: '🟢 ACTIVE', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-400', border: 'border-emerald-500/30' },
+  INVALIDATED:         { label: '❌ INVALIDATED', bg: 'bg-rose-500/15', text: 'text-rose-600 dark:text-rose-300', border: 'border-rose-500/30' },
+  SL_HIT:              { label: '🛑 SL HIT', bg: 'bg-rose-500/15', text: 'text-rose-600 dark:text-rose-300', border: 'border-rose-500/30' },
+  TARGET_ACHIEVED:     { label: '🎯 TARGET HIT', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/30' },
+  T0_5_ACHIEVED:       { label: '🎯 T0.5 HIT', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/30' },
+  T1_ACHIEVED:         { label: '🎯 T1 HIT', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/30' },
+  T2_ACHIEVED:         { label: '🎯 T2 HIT', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/30' },
+  DE_RISK_0_5R:        { label: '🛡️ DE-RISK +0.5R', bg: 'bg-cyan-500/15', text: 'text-cyan-600 dark:text-cyan-300', border: 'border-cyan-500/30' },
+  BREAKEVEN_LOCKED:    { label: '🔒 BREAKEVEN', bg: 'bg-cyan-500/15', text: 'text-cyan-600 dark:text-cyan-300', border: 'border-cyan-500/30' },
+  TRAILING_UPDATE:     { label: '📈 TRAILING STOP', bg: 'bg-blue-500/15', text: 'text-blue-600 dark:text-blue-300', border: 'border-blue-500/30' },
+  TRAIL_POST_SWEEP:    { label: '📈 TRAIL SWEEP', bg: 'bg-blue-500/15', text: 'text-blue-600 dark:text-blue-300', border: 'border-blue-500/30' },
+  COMPRESS_STALL_RISK: { label: '⏳ STALL RISK', bg: 'bg-amber-500/15', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/30' },
+  IGNITED:             { label: '🔥 IGNITED', bg: 'bg-amber-500/20', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/40' },
+  TRIGGERED:           { label: '🔥 TRIGGERED', bg: 'bg-amber-500/20', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/40' },
+  PRIMED:              { label: '⚡ PRIMED', bg: 'bg-amber-500/15', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/30' },
+  EARLY_WARNING:       { label: '⏳ EARLY WARNING', bg: 'bg-amber-500/15', text: 'text-amber-600 dark:text-amber-300', border: 'border-amber-500/30' },
+  STALK:               { label: '👀 STALKING', bg: 'bg-sky-500/15', text: 'text-sky-600 dark:text-sky-300', border: 'border-sky-500/30' },
+  PRECURSOR:           { label: '🔭 PRECURSOR', bg: 'bg-sky-500/15', text: 'text-sky-600 dark:text-sky-300', border: 'border-sky-500/30' },
+  RUNNER_EXIT:         { label: '🏁 RUNNER EXIT', bg: 'bg-emerald-500/10', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/25' },
+  PROFIT_SECURED:      { label: '🏁 PROFIT SECURED', bg: 'bg-emerald-500/10', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/25' },
+  COMPLETED:           { label: '🏁 COMPLETED', bg: 'bg-emerald-500/10', text: 'text-emerald-600 dark:text-emerald-300', border: 'border-emerald-500/25' },
+  TIME_STOP_EXIT:      { label: '⏱️ TIME STOP', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  TIME_STOP_SCRATCH:   { label: '⏱️ SCRATCH EXIT', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  STAGNATION_SCRATCH:  { label: '⏱️ STAGNATION EXIT', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  SESSION_CLOSE_EXIT:  { label: '🌙 SESSION CLOSE', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  SESSION_EXPIRED:     { label: '🌙 SESSION EXPIRED', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  EXPIRED:             { label: '⌛ EXPIRED', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  CANCELLED:           { label: '🚫 CANCELLED', bg: 'bg-slate-500/15', text: 'text-slate-600 dark:text-slate-300', border: 'border-slate-500/30' },
+  ACTIVE:              { label: '🟢 ACTIVE', bg: 'bg-emerald-500/15', text: 'text-emerald-600 dark:text-emerald-400', border: 'border-emerald-500/30' },
 }
+
+const NEUTRAL_STAGE_FALLBACK = { label: '• SIGNAL', bg: 'bg-surface', text: 'text-muted', border: 'border-border' }
 
 export default function NotificationDropdown({ isOpen, onClose, onOpenOrderTicket, onRefresh, isLoading = false }) {
   const [filter, setFilter] = useState('all') // 'all' | 'active' | 'targets' | 'invalidated' | 'unread'
@@ -71,25 +95,30 @@ export default function NotificationDropdown({ isOpen, onClose, onOpenOrderTicke
 
   if (!isOpen) return null
 
-  // Category counts
-  const activeCount = notifications.filter((n) =>
-    n.stage === 'IGNITED' || n.stage === 'ACTIVE' || n.stage === 'EARLY_WARNING'
-  ).length
+  // Category counts — Active uses canonical SSOT isAlertActive() matching AlertsView
+  const isTargetItem = (n) =>
+    Boolean(
+      n.is_target ||
+      n.stage === 'TARGET_ACHIEVED' ||
+      n.stage === 'T1_ACHIEVED' ||
+      n.stage === 'T2_ACHIEVED' ||
+      n.stage === 'T0_5_ACHIEVED'
+    )
 
-  const targetCount = notifications.filter((n) =>
-    n.is_target || n.stage === 'TARGET_ACHIEVED' || n.stage === 'T1_ACHIEVED'
-  ).length
+  const activeCount = notifications.filter((n) => isAlertActive(n)).length
+
+  const targetCount = notifications.filter(isTargetItem).length
 
   const invalidCount = notifications.filter((n) =>
-    n.is_invalidated || n.stage === 'INVALIDATED'
+    n.is_invalidated || n.stage === 'INVALIDATED' || n.stage === 'SL_HIT'
   ).length
 
   // Filtered list
   const filtered = notifications.filter((n) => {
     if (filter === 'unread') return !n.read
-    if (filter === 'active') return n.stage === 'IGNITED' || n.stage === 'ACTIVE' || n.stage === 'EARLY_WARNING'
-    if (filter === 'targets') return n.is_target || n.stage === 'TARGET_ACHIEVED' || n.stage === 'T1_ACHIEVED'
-    if (filter === 'invalidated') return n.is_invalidated || n.stage === 'INVALIDATED'
+    if (filter === 'active') return isAlertActive(n)
+    if (filter === 'targets') return isTargetItem(n)
+    if (filter === 'invalidated') return n.is_invalidated || n.stage === 'INVALIDATED' || n.stage === 'SL_HIT'
     return true
   })
 
@@ -304,7 +333,11 @@ export default function NotificationDropdown({ isOpen, onClose, onOpenOrderTicke
         ) : (
           filtered.map((item) => {
             const isBull = item.direction === 'BULLISH'
-            const stageCfg = STAGE_CONFIG[item.stage] || STAGE_CONFIG.ACTIVE
+            const stageCfg = STAGE_CONFIG[item.stage] || (
+              isAlertActive(item)
+                ? STAGE_CONFIG.ACTIVE
+                : { ...NEUTRAL_STAGE_FALLBACK, label: item.stage ? `• ${item.stage.replace(/_/g, ' ')}` : '• SIGNAL' }
+            )
             const isUnread = !item.read
 
             // Left accent bar color

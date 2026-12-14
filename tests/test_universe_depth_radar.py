@@ -4,6 +4,8 @@ tests/test_universe_depth_radar.py
 Unit tests for Institutional L2 Universe Depth Radar & decision intelligence.
 """
 
+import pytest
+
 from market.universe_depth_radar import (
     get_universe_depth_radar,
     _build_l2_decision_intel,
@@ -377,3 +379,173 @@ def test_evening_session_tbt_standby_and_radar_mcx_prioritization(monkeypatch):
     for r in rows_stocks:
         assert r["is_market_open"] is False
         assert r["provenance"] == "EOD_SETTLEMENT"
+
+
+def test_depth_radar_non_blocking_screener_and_async_tbt_sync(monkeypatch):
+    """Verify cold screener caches and connected TBT worker syncs never block /api/market/depth-radar."""
+    import time
+    from market import fyers_screener_funnel as sf
+    from market import universe_depth_radar as udr
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    sf.clear_screener_funnel_cache()
+    udr.clear_radar_cache()
+    with udr._ACTIVE_FNO_SYMBOLS_LOCK:
+        udr._ACTIVE_FNO_SYMBOLS_CACHE = (0.0, [])
+
+    def _slow_compute(*_args, **_kwargs):
+        raise AssertionError("Blocking _compute_snapshot must not run on non-blocking radar path")
+
+    monkeypatch.setattr(sf, "_compute_snapshot", _slow_compute)
+    monkeypatch.setattr("market.calendar.is_market_open", lambda exch="NSE", ref_dt=None: True)
+    monkeypatch.setattr("market.fyers_tbt_manager.get_market_session", lambda: "EQUITY_NFO")
+
+    tbt = FyersTbtManager()
+    tbt.reset_for_testing()
+    tbt.refresh_grid("EQUITY_NFO")
+
+    slot_lock_held_during_depth_sub = []
+
+    def _check_ws_depth_sub(targets):
+        # Verify _slots_lock is NOT held while calling ws_manager.subscribe_depth
+        acquired = tbt._slots_lock.acquire(blocking=False)
+        if acquired:
+            tbt._slots_lock.release()
+        slot_lock_held_during_depth_sub.append(not acquired)
+        return list(targets)
+
+    class _FakeWorker:
+        connected = True
+        desired = []
+        subscribed = set()
+
+        def sync(self):
+            time.sleep(0.05)
+
+    from market.websocket import ws_manager
+
+    tbt._workers = [_FakeWorker()]
+    try:
+        monkeypatch.setattr(type(ws_manager), "connected", property(lambda self: True))
+        monkeypatch.setattr(ws_manager, "subscribe", lambda *_a, **_k: None)
+        monkeypatch.setattr(ws_manager, "subscribe_depth", _check_ws_depth_sub)
+
+        t0 = time.perf_counter()
+        rows = udr.get_universe_depth_radar(segment="STOCKS", limit=10, allow_rest_fallback=False)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 2500.0
+        assert len(rows) > 0
+        # Desired slots updated immediately in RAM even with async_sync=True
+        desired = tbt.compute_desired_subscriptions()
+        assert any("RELIANCE" in s for s in desired)
+
+        # Wait for coalesced background sync thread to drain before deterministic direct sync check
+        deadline = time.monotonic() + 2.0
+        while getattr(tbt, "_bg_sync_running", False) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        slot_lock_held_during_depth_sub.clear()
+        # Synchronous sync_subscriptions() must release _slots_lock before ws_manager.subscribe_depth()
+        tbt._in_flight = ["NSE:INFY26DECFUT"]
+        tbt.sync_subscriptions()
+        assert slot_lock_held_during_depth_sub and all(
+            x is False for x in slot_lock_held_during_depth_sub
+        )
+    finally:
+        tbt._workers = []
+
+
+@pytest.mark.anyio
+async def test_order_book_endpoint_uses_async_tbt_sampling(monkeypatch):
+    """Verify /api/market/order-book/{symbol} uses non-blocking async_sync=True TBT sampling."""
+    from web.routers.market_data import get_order_book_endpoint
+    from market.fyers_tbt_manager import fyers_tbt_manager
+    from market.order_book import OrderBookSnapshot
+
+    calls = []
+
+    def _spy_sample(symbol, duration_sec=120.0, **kwargs):
+        calls.append((symbol, duration_sec, kwargs.get("async_sync")))
+        return True
+
+    monkeypatch.setattr(fyers_tbt_manager, "sample_symbol", _spy_sample)
+    monkeypatch.setattr("market.calendar.is_market_open", lambda exch="NSE", ref_dt=None: True)
+    monkeypatch.setattr(
+        "market.order_book.analyze_symbol_order_book",
+        lambda sym, allow_rest_fallback=True: OrderBookSnapshot(
+            symbol=sym,
+            ltp=1300.0,
+            spread=0.5,
+            spread_pct=0.04,
+            total_bid_qty=100,
+            total_ask_qty=100,
+            obi_5=0.0,
+            obi_weighted=0.0,
+            bias="BALANCED",
+        ),
+    )
+
+    res = await get_order_book_endpoint("NSE:RELIANCE26DECFUT")
+    assert res["status"] == "ok"
+    assert calls == [("NSE:RELIANCE26DECFUT", 120.0, True)]
+
+
+def test_build_l2_decision_intel_neutralizes_eod_settlement_books():
+    """Closed EOD_SETTLEMENT books must emit neutral frozen-book info instead of live trade calls."""
+    eod = _build_l2_decision_intel(
+        symbol="NSE:NIFTY26DECFUT",
+        ltp=25823.5,
+        obi=0.45,
+        spread_bps=0.0,
+        micro_skew_bps=-3.3,
+        has_resting_wall=True,
+        wall_side="BID",
+        wall_price=25810.0,
+        wall_ratio=13.0,
+        iceberg_detected=False,
+        iceberg_side=None,
+        is_market_open=False,
+        provenance="EOD_SETTLEMENT",
+        bid_notional_cr=31.72,
+        ask_notional_cr=27.70,
+    )
+    assert eod["bias"] == "NEUTRAL"
+    assert "EOD SETTLEMENT" in eod["badge"]
+    assert "MARKET CLOSED" in eod["decision"]
+
+
+def test_sensex_resolves_bse_future_in_depth_radar(monkeypatch):
+    """INDICES depth radar resolves SENSEX to its near-month BSE future rather than bare spot."""
+    from market import order_book as ob
+
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol",
+        lambda sym: "" if sym == "SENSEX" else f"NSE:{sym}26DECFUT",
+    )
+    monkeypatch.setattr(
+        "engine.index_flow_proxy.resolve_front_month_index_future",
+        lambda sym: "BSE:SENSEX26DECFUT" if sym == "SENSEX" else "",
+    )
+    monkeypatch.setattr(
+        ob,
+        "analyze_symbol_order_book",
+        lambda sym, allow_rest_fallback=False: ob.OrderBookSnapshot(
+            symbol=sym,
+            ltp=84300.0,
+            spread=5.0,
+            spread_pct=0.01,
+            total_bid_qty=100,
+            total_ask_qty=100,
+            obi_5=0.0,
+            obi_weighted=0.0,
+            bias="BALANCED",
+            bids=[{"price": 84297.0, "quantity": 100, "orders": 1}],
+            asks=[{"price": 84302.0, "quantity": 100, "orders": 1}],
+            provenance="LIVE_STREAM_L2",
+        ),
+    )
+    rows = get_universe_depth_radar(segment="INDICES", limit=10)
+    syms = [r["symbol"] for r in rows]
+    assert "BSE:SENSEX26DECFUT" in syms
+    assert "SENSEX" not in syms
+    assert all("depth_tier" in r for r in rows)

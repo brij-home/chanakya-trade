@@ -348,8 +348,6 @@ async def api_order_modify(req: OrderModifyRequest, request: Request):
         raise HTTPException(status_code, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/api/risk/preflight")
@@ -357,7 +355,8 @@ async def api_risk_preflight(req: RiskPreflightRequest):
     """Evaluate order against risk limits, returning structured behavioral guidance & double confirmation requirements."""
     from engine.risk_limits import risk_limits
 
-    res = risk_limits.evaluate_preflight(
+    res = await asyncio.to_thread(
+        risk_limits.evaluate_preflight,
         symbol=req.symbol,
         action=req.action,
         quantity=max(1, req.quantity),
@@ -535,7 +534,8 @@ async def api_reconciliation_baseline(req: ReconciliationBaselineRequest):
     from engine.order_lifecycle import establish_reconciliation_baseline
 
     try:
-        res = establish_reconciliation_baseline(
+        res = await asyncio.to_thread(
+            establish_reconciliation_baseline,
             req.opening_cash,
             account_id=req.account_id,
             actor="USER_API",

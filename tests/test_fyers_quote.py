@@ -181,3 +181,49 @@ class TestFyersQuoteChange:
         assert q.close == 1304.7
         assert q.volume == 28_382_724
         assert q.symbol == "RELIANCE-EQ"
+
+    def test_quote_populates_provenance_and_watchdog_metadata(self):
+        """Fyers quotes must carry provider, source, data_state, bid/ask, and exchange_timestamp."""
+        from market.feed_watchdog import _extract_quote_price_and_meta
+
+        f = _make_fyers()
+        resp = {
+            "code": 200,
+            "message": "",
+            "s": "ok",
+            "d": [
+                {
+                    "n": "NSE:RELIANCE-EQ",
+                    "s": "ok",
+                    "v": {
+                        "symbol": "NSE:RELIANCE-EQ",
+                        "lp": 1341.6,
+                        "open_price": 1335.5,
+                        "high_price": 1346.7,
+                        "low_price": 1322.6,
+                        "prev_close_price": 1335.7,
+                        "volume": 16_641_669,
+                        "ch": 5.9,
+                        "chp": 0.44,
+                        "bid": 1341.5,
+                        "ask": 1341.6,
+                        "tt": "1796515200",
+                    },
+                }
+            ],
+        }
+        quotes = self._get_quote(f, "NSE:RELIANCE-EQ", resp)
+        q = quotes["NSE:RELIANCE-EQ"]
+        assert q.provider == "fyers"
+        assert q.source == "REST"
+        assert q.data_state == "LIVE"
+        assert q.provider_symbol == "NSE:RELIANCE-EQ"
+        assert q.bid == 1341.5
+        assert q.ask == 1341.6
+        assert q.exchange_timestamp == "2026-12-06T00:00:00+00:00"
+
+        meta = _extract_quote_price_and_meta(q)
+        assert meta["price"] == 1341.6
+        assert meta["provenance"] == "REST"
+        assert meta["data_state"] == "LIVE"
+        assert meta["timestamp"] == "2026-12-06T00:00:00+00:00"

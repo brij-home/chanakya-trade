@@ -36,7 +36,38 @@ class RegimeStateSnapshot:
     status: str = "CALIBRATED"
 
 
-def extract_regime_features(df: pd.DataFrame) -> pd.DataFrame:
+def infer_annualization_factor(
+    index: Any,
+    *,
+    default_periods_per_year: float = 252.0,
+    session_minutes_per_day: float = 375.0,
+) -> float:
+    """Infer annualized bar frequency from a DatetimeIndex (intraday vs daily bars)."""
+    if index is None or len(index) < 3:
+        return float(default_periods_per_year)
+    try:
+        dt_idx = pd.to_datetime(index, errors="coerce")
+        dt_idx = dt_idx.dropna()
+        if len(dt_idx) < 3:
+            return float(default_periods_per_year)
+        deltas_sec = np.asarray((dt_idx[1:] - dt_idx[:-1]).total_seconds(), dtype=float)
+        pos_deltas = deltas_sec[(deltas_sec > 0.0) & (deltas_sec <= 6.0 * 3600.0)]
+        if len(pos_deltas) == 0:
+            return float(default_periods_per_year)
+        med_min = float(np.median(pos_deltas)) / 60.0
+        if 0.0 < med_min < 240.0:
+            bars_per_day = max(1.0, min(session_minutes_per_day, session_minutes_per_day / med_min))
+            return float(default_periods_per_year * bars_per_day)
+    except Exception:
+        return float(default_periods_per_year)
+    return float(default_periods_per_year)
+
+
+def extract_regime_features(
+    df: pd.DataFrame,
+    *,
+    periods_per_year: Optional[float] = None,
+) -> pd.DataFrame:
     """Extract strictly causal regime feature matrix from OHLCV DataFrame (zero bfill)."""
     if df is None or len(df) < 25:
         raise ValueError("Need at least 25 bars for causal regime feature extraction.")
@@ -45,8 +76,13 @@ def extract_regime_features(df: pd.DataFrame) -> pd.DataFrame:
     high = pd.to_numeric(df[cols.get("high", cols["close"])], errors="coerce").astype(float)
     low = pd.to_numeric(df[cols.get("low", cols["close"])], errors="coerce").astype(float)
 
+    ann_factor = (
+        float(periods_per_year)
+        if periods_per_year is not None and float(periods_per_year) > 0
+        else infer_annualization_factor(df.index)
+    )
     log_ret = np.log(close / close.shift(1)).replace([np.inf, -np.inf], np.nan)
-    rv_20 = log_ret.rolling(20, min_periods=10).std() * np.sqrt(252.0) * 100.0
+    rv_20 = log_ret.rolling(20, min_periods=10).std() * np.sqrt(ann_factor) * 100.0
     ret_5 = close.pct_change(5) * 100.0
     trend_ratio = (ret_5.abs() / rv_20.clip(lower=1.0)).clip(0.0, 5.0)
     bar_range = ((high - low) / close.clip(lower=1e-6)) * 100.0
@@ -92,6 +128,23 @@ class CausalMarkovRegimeModel:
         self._state_to_label: dict[int, str] = {}
         self._transition_mat: Optional[np.ndarray] = None
         self._initial_prior: Optional[np.ndarray] = None
+        self._last_posterior: Optional[np.ndarray] = None
+        self._last_filtered_ts: Optional[Any] = None
+
+    def reset_state(self) -> None:
+        """Reset online filtered Markov posterior state."""
+        self._last_posterior = None
+        self._last_filtered_ts = None
+
+    @property
+    def last_posterior(self) -> Optional[dict[str, float]]:
+        """Return latest filtered Markov state posterior by regime label."""
+        if self._last_posterior is None:
+            return None
+        return {
+            self._state_to_label.get(i, f"STATE_{i}"): round(float(self._last_posterior[i]), 4)
+            for i in range(self.n_states)
+        }
 
     def fit(self, df: pd.DataFrame) -> "CausalMarkovRegimeModel":
         feat_df = extract_regime_features(df)
@@ -153,7 +206,38 @@ class CausalMarkovRegimeModel:
         self._initial_prior = np.bincount(raw_labels, minlength=self.n_states).astype(np.float64)
         self._initial_prior = np.maximum(self._initial_prior, 1.0)
         self._initial_prior /= self._initial_prior.sum()
+        self.reset_state()
         return self
+
+    def _step_posterior(
+        self, prior: np.ndarray, emission: np.ndarray, *, advance: bool
+    ) -> np.ndarray:
+        belief = (
+            (prior @ self._transition_mat)
+            if (advance and self._transition_mat is not None)
+            else prior
+        )
+        belief = belief * emission
+        b_sum = float(belief.sum())
+        if b_sum <= 1e-12:
+            return np.full(self.n_states, 1.0 / self.n_states)
+        return belief / b_sum
+
+    def _format_state_row(self, ts: Any, belief: np.ndarray, feat_row: pd.Series) -> dict[str, Any]:
+        best_comp = int(np.argmax(belief))
+        post_by_label = {
+            self._state_to_label.get(comp_id, f"STATE_{comp_id}"): round(float(belief[comp_id]), 4)
+            for comp_id in range(self.n_states)
+        }
+        return {
+            "ts": ts,
+            "regime": self._state_to_label.get(best_comp, "BALANCED_CHOP"),
+            "confidence": round(float(belief[best_comp]), 4),
+            "rv_20": round(float(feat_row["rv_20"]), 3),
+            "trend_ratio": round(float(feat_row["trend_ratio"]), 3),
+            "range_ratio": round(float(feat_row["range_ratio"]), 3),
+            "posteriors": post_by_label,
+        }
 
     def predict_filter_series(self, df: pd.DataFrame) -> pd.DataFrame:
         """Causal forward filter P(s_t | y_{1:t}) row-by-row (zero lookahead)."""
@@ -162,7 +246,6 @@ class CausalMarkovRegimeModel:
         feat_df = extract_regime_features(df)
         X = feat_df.to_numpy(dtype=np.float64)
         X_norm = (X - self._feat_mean) / self._feat_std
-        # Compute point-wise GMM emission probabilities cleanly without future smoothing
         emissions = np.maximum(self._gmm.predict_proba(X_norm), 1e-12)
         emissions /= np.maximum(emissions.sum(axis=1, keepdims=True), 1e-12)
 
@@ -170,36 +253,38 @@ class CausalMarkovRegimeModel:
         belief = self._initial_prior.copy()
         rows: list[dict[str, Any]] = []
         for idx_t in range(len(emissions)):
-            if idx_t > 0:
-                belief = belief @ self._transition_mat
-            belief = belief * emissions[idx_t]
-            b_sum = float(belief.sum())
-            if b_sum <= 1e-12:
-                belief = np.full(self.n_states, 1.0 / self.n_states)
-            else:
-                belief = belief / b_sum
-
-            best_comp = int(np.argmax(belief))
-            post_by_label: dict[str, float] = {}
-            for comp_id in range(self.n_states):
-                lbl = self._state_to_label.get(comp_id, f"STATE_{comp_id}")
-                post_by_label[lbl] = round(float(belief[comp_id]), 4)
-            rows.append(
-                {
-                    "ts": feat_df.index[idx_t],
-                    "regime": self._state_to_label.get(best_comp, "BALANCED_CHOP"),
-                    "confidence": round(float(belief[best_comp]), 4),
-                    "rv_20": round(float(feat_df.iloc[idx_t]["rv_20"]), 3),
-                    "trend_ratio": round(float(feat_df.iloc[idx_t]["trend_ratio"]), 3),
-                    "range_ratio": round(float(feat_df.iloc[idx_t]["range_ratio"]), 3),
-                    "posteriors": post_by_label,
-                }
-            )
+            belief = self._step_posterior(belief, emissions[idx_t], advance=(idx_t > 0))
+            rows.append(self._format_state_row(feat_df.index[idx_t], belief, feat_df.iloc[idx_t]))
+        self._last_posterior = belief.copy()
+        self._last_filtered_ts = feat_df.index[-1]
         return pd.DataFrame(rows).set_index("ts")
 
-    def classify_latest(self, df: pd.DataFrame) -> RegimeStateSnapshot:
-        filtered = self.predict_filter_series(df)
-        last = filtered.iloc[-1]
+    def classify_latest(self, df: pd.DataFrame, *, stateful: bool = True) -> RegimeStateSnapshot:
+        """Classify latest regime, advancing incrementally from persisted posterior when extending history."""
+        if self._gmm is None or self._feat_mean is None or self._feat_std is None:
+            raise RuntimeError("CausalMarkovRegimeModel must be fitted first.")
+        feat_df = extract_regime_features(df)
+        latest_ts = feat_df.index[-1]
+        if (
+            stateful
+            and self._last_posterior is not None
+            and self._last_filtered_ts is not None
+            and latest_ts > self._last_filtered_ts
+        ):
+            new_feats = feat_df[feat_df.index > self._last_filtered_ts]
+            X = new_feats.to_numpy(dtype=np.float64)
+            X_norm = (X - self._feat_mean) / self._feat_std
+            emissions = np.maximum(self._gmm.predict_proba(X_norm), 1e-12)
+            emissions /= np.maximum(emissions.sum(axis=1, keepdims=True), 1e-12)
+            belief = self._last_posterior.copy()
+            for idx_t in range(len(emissions)):
+                belief = self._step_posterior(belief, emissions[idx_t], advance=True)
+            self._last_posterior = belief.copy()
+            self._last_filtered_ts = latest_ts
+            last = self._format_state_row(latest_ts, belief, new_feats.iloc[-1])
+        else:
+            filtered = self.predict_filter_series(df)
+            last = filtered.iloc[-1]
         return RegimeStateSnapshot(
             regime=str(last["regime"]),
             confidence=float(last["confidence"]),

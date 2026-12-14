@@ -238,3 +238,74 @@ def test_detector_tournament_runs_purged_ablation_and_enforces_uncalibrated_cont
     out_path = save_tournament_report(report, path=tmp_path / "tournament_report.json")
     loaded = load_tournament_report(path=out_path)
     assert loaded["provenance"] == "RESEARCH_ONLY_PURGED_WALK_FORWARD"
+
+
+def test_armed_radar_deduplicates_per_symbol_and_reconciles_tbt_status(monkeypatch):
+    """ArmedRadarStore keeps one coherent anchor per symbol and reconciles live TBT vs EOD status."""
+    from datetime import datetime as _dt
+    from unittest.mock import patch
+    from config.constants import IST as _IST
+    from engine.level_state_machine import LevelStageState
+
+    radar = ArmedRadarStore()
+    s1 = LevelStageState(
+        symbol="KOTAKBANK",
+        asset_class="STOCK_FNO",
+        stage="ARMED",
+        direction="BULLISH",
+        anchor_name="VWAP",
+        anchor_price=519.7,
+        spot=519.7,
+        atr_14=3.0,
+        distance_atr=0.0,
+        extension_atr=0.0,
+        stop_loss=515.0,
+        target_1=529.0,
+        no_chase_boundary=521.0,
+        first_seen_at="2026-12-10 15:25:00 IST",
+        updated_at="2026-12-10 15:30:00 IST",
+        tbt_scout_promoted=True,
+    )
+    s2 = LevelStageState(
+        symbol="KOTAKBANK",
+        asset_class="STOCK_FNO",
+        stage="ARMED",
+        direction="BEARISH",
+        anchor_name="ORL",
+        anchor_price=518.0,
+        spot=519.7,
+        atr_14=3.0,
+        distance_atr=0.56,
+        extension_atr=0.0,
+        stop_loss=522.0,
+        target_1=509.0,
+        no_chase_boundary=516.7,
+        first_seen_at="2026-12-10 15:25:00 IST",
+        updated_at="2026-12-10 15:30:00 IST",
+        tbt_scout_promoted=True,
+    )
+    radar._states[("KOTAKBANK", "VWAP")] = s1
+    radar._states[("KOTAKBANK", "ORL")] = s2
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("CHANAKYA_TESTING", raising=False)
+    with (
+        patch("market.calendar.is_trading_day", return_value=True),
+        patch(
+            "market.rule_schedule.derivative_close",
+            return_value=__import__("datetime").time(15, 45),
+        ),
+        patch(
+            "market.fyers_tbt_manager.FyersTbtManager.get_active_slots_status",
+            return_value={"session_state": "STANDBY_EOD", "subscribed": []},
+        ),
+        patch("engine.level_state_machine.datetime") as mock_dt,
+    ):
+        mock_dt.now.return_value = _dt(2026, 12, 10, 17, 20, tzinfo=_IST)
+        snap = radar.snapshot()
+
+    assert len(snap) == 1
+    assert snap[0]["anchor_name"] == "VWAP"
+    assert snap[0]["tbt_scout_active"] is False
+    assert snap[0]["tbt_scout_status"] == "STANDBY_EOD"
+    assert snap[0]["stage"] == "SESSION_CLOSED"

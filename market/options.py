@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
+import copy
 import inspect
 import logging
 import os
@@ -25,6 +26,7 @@ from brokers.base import OptionsContract
 from brokers.session import get_data_broker
 from engine import alert_expiry
 from market.nse_scraper import nse_get_options_chain
+from market.single_flight_cache import BoundedTTLCache, ObservableCacheAdapter, make_lru_store
 from market.source_tracker import record_source, warn_fallback
 from market.instruments import format_strike
 
@@ -35,11 +37,24 @@ _MAX_SNAPSHOT_CACHE_ITEMS = 300
 _MAX_EXPIRIES_CACHE_ITEMS = 300
 _MAX_BASELINE_OI_ITEMS = 10000
 
-_CHAIN_CACHE: dict[str, tuple[float, list[OptionsContract]]] = {}
+_CHAIN_CACHE: dict[str, tuple[float, list[OptionsContract]]] = make_lru_store()
 _CHAIN_CACHE_LOCK = threading.RLock()
 _IN_FLIGHT_CHAIN_LOCK = threading.RLock()
-_IN_FLIGHT_CHAIN_EVENTS: dict[str, tuple[threading.Event, list[Any]]] = {}
+_IN_FLIGHT_CHAIN_EVENTS: dict[str, tuple[int, threading.Event, list[Any]]] = {}
 _BG_CHAIN_REFRESH_KEYS: set[str] = set()
+_CHAIN_CACHE_ADAPTER = ObservableCacheAdapter(
+    name="options_chain",
+    kind="ObservableLRUCache",
+    lock=_CHAIN_CACHE_LOCK,
+    store_getter=lambda: _CHAIN_CACHE,
+    max_size=_MAX_CHAIN_CACHE_ITEMS,
+    ttl_seconds=180.0,
+)
+
+
+def _clone_options_chain(chain: list[OptionsContract]) -> list[OptionsContract]:
+    """Shallow-clone OptionsContract instances so live overlays never mutate shared cache items."""
+    return [copy.copy(item) for item in chain]
 
 
 def _is_test_runner() -> bool:
@@ -52,9 +67,17 @@ def _is_test_runner() -> bool:
 
 _SNAPSHOT_CACHE: dict[
     str, tuple[float, tuple[list[OptionsContract], Optional[float], list[str], dict[str, Any]]]
-] = {}
+] = make_lru_store()
 _SNAPSHOT_LOCK = threading.RLock()
 _SNAPSHOT_TTL = 45.0  # 45.0-second snapshot cache aligned with OCM refresh cadence
+_SNAPSHOT_CACHE_ADAPTER = ObservableCacheAdapter(
+    name="options_snapshot",
+    kind="ObservableLRUCache",
+    lock=_SNAPSHOT_LOCK,
+    store_getter=lambda: _SNAPSHOT_CACHE,
+    max_size=_MAX_SNAPSHOT_CACHE_ITEMS,
+    ttl_seconds=_SNAPSHOT_TTL,
+)
 
 _STRIKE_BASELINE_OI: dict[str, int] = {}
 _BASELINE_DATE: Optional[str] = None
@@ -62,6 +85,7 @@ _BASELINE_LAST_FLUSH: float = 0.0
 _BASELINE_LOCK = threading.RLock()
 _CHAIN_ARCHIVE_TS: dict[str, float] = {}
 _CHAIN_ARCHIVE_LOCK = threading.Lock()
+_CHAIN_ARCHIVE_EXEC = None
 
 
 def _baseline_oi_cache_path(today_str: str):
@@ -103,15 +127,14 @@ def _flush_baseline_oi_locked(today_str: str, force: bool = False) -> None:
     if not force and (now_t - _BASELINE_LAST_FLUSH) < 60.0:
         return
     try:
-        import json
+        from engine.storage.atomic_json import atomic_write_json
 
         path = _baseline_oi_cache_path(today_str)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"date": today_str, "ts": now_t, "baselines": dict(_STRIKE_BASELINE_OI)}),
-            encoding="utf-8",
+        atomic_write_json(
+            path,
+            {"date": today_str, "ts": now_t, "baselines": dict(_STRIKE_BASELINE_OI)},
+            compact=True,
         )
-        os.replace(tmp, path)
         _BASELINE_LAST_FLUSH = now_t
     except Exception as e_bl_wr:
         logger.debug(f"[market.options] Baseline OI disk flush skipped: {e_bl_wr}")
@@ -203,15 +226,80 @@ def _archive_live_chain_snapshot(
         logger.debug(f"[market.options] Chain snapshot archive note for {clean_sym}: {e_arch}")
 
 
-def _store_in_chain_cache(cache_key: str, chain: list[OptionsContract]) -> None:
-    """Store chain in _CHAIN_CACHE with bounded FIFO/LRU eviction."""
+def _schedule_chain_snapshot_archive(
+    clean_sym: str,
+    chain: list[OptionsContract],
+    *,
+    provider: str = "broker",
+    min_interval_sec: float = 60.0,
+) -> None:
+    """Offload TickWarehouse parquet archival/compaction off the get_options_chain hot path."""
+    if not chain:
+        return
+    if _is_test_runner():
+        _archive_live_chain_snapshot(
+            clean_sym, chain, provider=provider, min_interval_sec=min_interval_sec
+        )
+        return
+    now_ts = time.time()
+    with _CHAIN_ARCHIVE_LOCK:
+        if (now_ts - _CHAIN_ARCHIVE_TS.get(clean_sym, 0.0)) < min_interval_sec:
+            return
+        global _CHAIN_ARCHIVE_EXEC
+        if _CHAIN_ARCHIVE_EXEC is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _CHAIN_ARCHIVE_EXEC = ThreadPoolExecutor(max_workers=2, thread_name_prefix="OC-Archive")
+        exec_pool = _CHAIN_ARCHIVE_EXEC
+    try:
+        snapshot_copy = list(chain)
+        exec_pool.submit(
+            _archive_live_chain_snapshot,
+            clean_sym,
+            snapshot_copy,
+            provider=provider,
+            min_interval_sec=min_interval_sec,
+        )
+    except Exception as e_sched:
+        logger.debug(
+            f"[market.options] Async chain archive submit skipped for {clean_sym}: {e_sched}"
+        )
+
+
+def is_chain_cached_fresh(underlying: str, expiry: Optional[str] = None) -> bool:
+    """Return True if a non-empty options chain is already fresh within soft TTL in RAM."""
+    try:
+        from market.instruments import resolve_corporate_alias
+
+        clean_sym = resolve_corporate_alias(
+            underlying.upper()
+            .replace("MCX:", "")
+            .replace("CDS:", "")
+            .replace("NFO:", "")
+            .replace("NSE:", "")
+            .replace("BSE:", "")
+            .strip()
+        )
+    except Exception:
+        clean_sym = underlying.upper().strip()
+    cache_key = f"{clean_sym}:{expiry or 'nearest'}"
+    now = time.time()
     with _CHAIN_CACHE_LOCK:
-        if len(_CHAIN_CACHE) >= _MAX_CHAIN_CACHE_ITEMS:
-            # Evict oldest 20%
-            keys_to_drop = list(_CHAIN_CACHE.keys())[: max(1, _MAX_CHAIN_CACHE_ITEMS // 5)]
-            for k in keys_to_drop:
-                _CHAIN_CACHE.pop(k, None)
+        entry = _CHAIN_CACHE.get(cache_key)
+        if not entry or not entry[1]:
+            return False
+        cached_at, cached_chain = entry
+        ttl = get_chain_cache_ttl(is_broker=True, is_empty=False, symbol=clean_sym)
+        return (now - cached_at) < ttl
+
+
+def _store_in_chain_cache(cache_key: str, chain: list[OptionsContract]) -> None:
+    """Store chain in _CHAIN_CACHE with O(1) bounded LRU eviction."""
+    with _CHAIN_CACHE_LOCK:
         _CHAIN_CACHE[cache_key] = (time.time(), chain)
+        _CHAIN_CACHE.move_to_end(cache_key)
+        while len(_CHAIN_CACHE) > _MAX_CHAIN_CACHE_ITEMS:
+            _CHAIN_CACHE.popitem(last=False)
 
 
 def _store_in_snapshot_cache(
@@ -219,13 +307,12 @@ def _store_in_snapshot_cache(
     res: tuple[list[OptionsContract], Optional[float], list[str], dict[str, Any]],
     now_ts: float,
 ) -> None:
-    """Store snapshot in _SNAPSHOT_CACHE with bounded eviction."""
+    """Store snapshot in _SNAPSHOT_CACHE with O(1) bounded LRU eviction."""
     with _SNAPSHOT_LOCK:
-        if len(_SNAPSHOT_CACHE) >= _MAX_SNAPSHOT_CACHE_ITEMS:
-            keys_to_drop = list(_SNAPSHOT_CACHE.keys())[: max(1, _MAX_SNAPSHOT_CACHE_ITEMS // 5)]
-            for k in keys_to_drop:
-                _SNAPSHOT_CACHE.pop(k, None)
         _SNAPSHOT_CACHE[cache_key] = (now_ts, res)
+        _SNAPSHOT_CACHE.move_to_end(cache_key)
+        while len(_SNAPSHOT_CACHE) > _MAX_SNAPSHOT_CACHE_ITEMS:
+            _SNAPSHOT_CACHE.popitem(last=False)
 
 
 def _overlay_live_quotes_on_chain(
@@ -237,52 +324,76 @@ def _overlay_live_quotes_on_chain(
     if not cached_chain:
         return
     try:
-        from market.quotes import _QUOTE_CACHE, _quote_cache_lock
+        from market.quotes import get_quote
+
+        clean_und = ""
+        query_syms: list[str] = []
+        seen_q: set[str] = set()
+        for c in cached_chain:
+            if not clean_und:
+                clean_und = str(getattr(c, "underlying", "") or "").upper().strip()
+            csym = str(getattr(c, "symbol", "") or "").strip()
+            if csym and csym not in seen_q:
+                seen_q.add(csym)
+                query_syms.append(csym)
+
+        spot_cands: tuple[str, ...] = ()
+        if refresh_greeks and clean_und:
+            spot_cands = (
+                (f"BSE:{clean_und}-INDEX", f"BSE:{clean_und}", clean_und)
+                if clean_und in ("SENSEX", "BANKEX")
+                else (
+                    f"NSE:{clean_und}-INDEX",
+                    f"NSE:{clean_und} 50",
+                    f"NSE:{clean_und}",
+                    f"NSE:{clean_und}-EQ",
+                    clean_und,
+                )
+            )
+            for sk in spot_cands:
+                if sk not in seen_q:
+                    seen_q.add(sk)
+                    query_syms.append(sk)
+
+        q_map = (
+            get_quote(query_syms, ws_only=True, auto_subscribe=False) or {} if query_syms else {}
+        )
 
         spot_val = 0.0
-        clean_und = ""
-        with _quote_cache_lock:
-            for c in cached_chain:
-                if not clean_und:
-                    clean_und = str(getattr(c, "underlying", "") or "").upper().strip()
-                q_rec = _QUOTE_CACHE.get(c.symbol)
-                if q_rec:
-                    q_obj = q_rec[1]
-                    lp = float(getattr(q_obj, "last_price", 0.0) or 0.0)
-                    if lp > 0:
-                        c.ltp = lp
-                        c.last_price = lp
-                    v = int(getattr(q_obj, "volume", 0) or 0)
-                    if v > 0:
-                        c.volume = v
-                    bid = float(getattr(q_obj, "bid", 0.0) or 0.0)
-                    if bid > 0:
-                        c.bid = bid
-                    ask = float(getattr(q_obj, "ask", 0.0) or 0.0)
-                    if ask > 0:
-                        c.ask = ask
-                    oi = int(getattr(q_obj, "oi", 0) or 0)
-                    if oi > 0:
-                        c.oi = oi
-            if refresh_greeks and clean_und:
-                spot_cands = (
-                    (f"BSE:{clean_und}-INDEX", f"BSE:{clean_und}", clean_und)
-                    if clean_und in ("SENSEX", "BANKEX")
-                    else (
-                        f"NSE:{clean_und}-INDEX",
-                        f"NSE:{clean_und} 50",
-                        f"NSE:{clean_und}",
-                        f"NSE:{clean_und}-EQ",
-                        clean_und,
-                    )
-                )
-                for sk in spot_cands:
-                    s_rec = _QUOTE_CACHE.get(sk)
-                    if s_rec:
-                        s_lp = float(getattr(s_rec[1], "last_price", 0.0) or 0.0)
-                        if s_lp > 0:
-                            spot_val = s_lp
-                            break
+        for c in cached_chain:
+            cs = str(c.symbol or "")
+            bare_cs = cs.split(":", 1)[1] if ":" in cs else cs
+            q_obj = (
+                q_map.get(cs)
+                or q_map.get(bare_cs)
+                or q_map.get(f"NFO:{bare_cs}")
+                or q_map.get(f"BFO:{bare_cs}")
+                or q_map.get(f"NSE:{bare_cs}")
+            )
+            if q_obj:
+                lp = float(getattr(q_obj, "last_price", 0.0) or 0.0)
+                if lp > 0:
+                    c.last_price = lp
+                v = int(getattr(q_obj, "volume", 0) or 0)
+                if v > 0:
+                    c.volume = v
+                bid = float(getattr(q_obj, "bid", 0.0) or 0.0)
+                if bid > 0:
+                    c.bid = bid
+                ask = float(getattr(q_obj, "ask", 0.0) or 0.0)
+                if ask > 0:
+                    c.ask = ask
+                oi = int(getattr(q_obj, "oi", 0) or 0)
+                if oi > 0:
+                    c.oi = oi
+        if refresh_greeks and spot_cands:
+            for sk in spot_cands:
+                s_obj = q_map.get(sk)
+                if s_obj:
+                    s_lp = float(getattr(s_obj, "last_price", 0.0) or 0.0)
+                    if s_lp > 0:
+                        spot_val = s_lp
+                        break
         if refresh_greeks and spot_val > 0:
             try:
                 from datetime import datetime as _dt
@@ -363,13 +474,23 @@ def clear_options_caches() -> int:
         cleared += len(_SNAPSHOT_CACHE)
         _SNAPSHOT_CACHE.clear()
     with _IN_FLIGHT_CHAIN_LOCK:
+        for _, evt_obj, _ in list(_IN_FLIGHT_CHAIN_EVENTS.values()):
+            evt_obj.set()
         _IN_FLIGHT_CHAIN_EVENTS.clear()
+    with _EXPIRIES_CACHE_LOCK:
+        cleared += len(_EXPIRIES_CACHE)
+        _EXPIRIES_CACHE.clear()
     with _BASELINE_LOCK:
         cleared += len(_STRIKE_BASELINE_OI)
         _STRIKE_BASELINE_OI.clear()
     with _CHAIN_ARCHIVE_LOCK:
         _CHAIN_ARCHIVE_TS.clear()
     return cleared
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_options_caches()
 
 
 try:
@@ -386,8 +507,17 @@ _CHAIN_CACHE_TTL_LIVE = (
 )
 _CHAIN_CACHE_TTL_SCRAPER = 45.0  # 45s for scraper fallback
 _CHAIN_CACHE_TTL_EMPTY = 60.0  # 60s negative cache when options chain is empty or broker is tripped
-_EXPIRIES_CACHE: dict[str, tuple[float, list[str]]] = {}
+_EXPIRIES_CACHE: BoundedTTLCache[str, tuple[float, list[str]]] = BoundedTTLCache(
+    ttl_seconds=None,
+    max_size=_MAX_EXPIRIES_CACHE_ITEMS,
+    name="options_expiries",
+)
+_EXPIRIES_CACHE_LOCK = threading.Lock()
 _EXPIRIES_CACHE_TTL = 43200.0  # 12 hours cache for expiry dates (immutable exchange schedules)
+
+
+def _store_expiries_cache(clean_u: str, ts: float, dates: list[str]) -> None:
+    _EXPIRIES_CACHE.set(clean_u, (ts, list(dates)), timestamp=ts)
 
 
 def get_chain_cache_ttl(is_broker: bool = True, is_empty: bool = False, symbol: str = "") -> float:
@@ -432,6 +562,8 @@ def enrich_options_chain_deltas(
     chain: list[OptionsContract],
     underlying: str,
     expiry: Optional[str] = None,
+    *,
+    allow_nse_scrape: bool = True,
 ) -> list[OptionsContract]:
     """
     Enriches option contracts with real-time Open Interest changes (ΔOI) and %ΔOI.
@@ -462,19 +594,38 @@ def enrich_options_chain_deltas(
             _load_baseline_oi_locked(today_str)
 
     # 1. If broker returned 0 oi_change for all strikes, cross-enrich from NSE public API scraper
+    # Skip BSE indices (NSE has no BSE contracts) and tight scanner deadlines.
     needs_enrichment = all(getattr(c, "oi_change", 0) == 0 for c in chain)
+    _dl_skip_nse = False
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
 
-    if needs_enrichment and clean_und not in (
-        "GOLD",
-        "GOLDM",
-        "SILVER",
-        "SILVERM",
-        "CRUDEOIL",
-        "CRUDEOILM",
-        "NATURALGAS",
-        "COPPER",
-        "ZINC",
-        "ALUMINIUM",
+        _dl = get_thread_rate_deadline()
+        if _dl is not None and (_dl - time.monotonic()) < 4.0:
+            _dl_skip_nse = True
+    except Exception:
+        _dl_skip_nse = False
+
+    if (
+        allow_nse_scrape
+        and needs_enrichment
+        and not _dl_skip_nse
+        and clean_und
+        not in (
+            "SENSEX",
+            "BANKEX",
+            "SENSEX50",
+            "GOLD",
+            "GOLDM",
+            "SILVER",
+            "SILVERM",
+            "CRUDEOIL",
+            "CRUDEOILM",
+            "NATURALGAS",
+            "COPPER",
+            "ZINC",
+            "ALUMINIUM",
+        )
     ):
         try:
             from market.nse_scraper import nse_get_options_chain
@@ -546,53 +697,139 @@ def enrich_options_chain_deltas(
                     logger.debug(f"[market.options] Put-Call Parity spot derivation note: {e_pcp}")
 
             if spot > 0:
+                import numpy as np
+                from market.vectorized_greeks import vectorized_black_scholes_greeks
+
+                vec_targets: list[tuple[Any, float, float, float, bool]] = []
+                scalar_targets: list[Any] = []
+                today_d = date.today()
+                exp_t_cache: dict[str, float] = {}
+
                 for c in chain:
-                    if getattr(c, "delta", None) is None:
-                        lp = float(getattr(c, "last_price", 0.0) or 0.0)
-                        stk = float(getattr(c, "strike", 0.0) or 0.0)
-                        c_exp = getattr(c, "expiry", None) or expiry
-                        opt_t = getattr(c, "option_type", "CE")
-                        if lp > 0.05 and stk > 0 and c_exp:
+                    if getattr(c, "delta", None) is not None:
+                        continue
+                    lp = float(getattr(c, "last_price", 0.0) or 0.0)
+                    stk = float(getattr(c, "strike", 0.0) or 0.0)
+                    c_exp = getattr(c, "expiry", None) or expiry
+                    if lp <= 0.05 or stk <= 0 or not c_exp:
+                        continue
+                    iv_raw = float(getattr(c, "iv", 0.0) or 0.0)
+                    if iv_raw > 0:
+                        exp_str = str(c_exp)[:10]
+                        t_yr = exp_t_cache.get(exp_str)
+                        if t_yr is None:
                             try:
-                                g = compute_greeks(
-                                    spot=spot,
-                                    strike=stk,
-                                    expiry=str(c_exp),
-                                    option_type=opt_t,
-                                    ltp=lp,
-                                )
-                                if g:
-                                    c.delta = g.delta
-                                    c.gamma = g.gamma
-                                    c.theta = g.theta
-                                    c.vega = g.vega
-                                    if not getattr(c, "iv", None) and g.iv_pct > 0:
-                                        c.iv = g.iv_pct
-                            except Exception as e_cg:
-                                logger.debug(
-                                    f"[market.options] Greek calculation failed for {getattr(c, 'symbol', 'UNKNOWN')}: {e_cg}"
-                                )
+                                dte_d = max(0, (date.fromisoformat(exp_str) - today_d).days)
+                                t_yr = max(0.0005, (dte_d + 0.5) / 365.25)
+                            except ValueError:
+                                t_yr = 4.0 / 365.25
+                            exp_t_cache[exp_str] = t_yr
+                        sig = iv_raw / 100.0 if iv_raw > 3.0 else iv_raw
+                        opt_t = str(getattr(c, "option_type", "CE") or "CE").upper()
+                        vec_targets.append((c, stk, t_yr, sig, opt_t == "CE"))
+                    else:
+                        scalar_targets.append(c)
+
+                if vec_targets:
+                    strikes_arr = np.array([t[1] for t in vec_targets], dtype=np.float64)
+                    t_arr = np.array([t[2] for t in vec_targets], dtype=np.float64)
+                    sig_arr = np.array([t[3] for t in vec_targets], dtype=np.float64)
+                    calls_arr = np.array([t[4] for t in vec_targets], dtype=bool)
+                    vg = vectorized_black_scholes_greeks(
+                        spots=np.full(len(vec_targets), float(spot), dtype=np.float64),
+                        strikes=strikes_arr,
+                        t_years=t_arr,
+                        sigmas=sig_arr,
+                        is_call=calls_arr,
+                    )
+                    for idx_v, (c_obj, *_rest) in enumerate(vec_targets):
+                        c_obj.delta = round(float(vg["delta"][idx_v]), 4)
+                        c_obj.gamma = round(float(vg["gamma"][idx_v]), 6)
+                        c_obj.theta = round(float(vg["theta"][idx_v]), 4)
+                        c_obj.vega = round(float(vg["vega"][idx_v]), 4)
+
+                for c in scalar_targets:
+                    lp = float(getattr(c, "last_price", 0.0) or 0.0)
+                    stk = float(getattr(c, "strike", 0.0) or 0.0)
+                    c_exp = getattr(c, "expiry", None) or expiry
+                    opt_t = getattr(c, "option_type", "CE")
+                    try:
+                        g = compute_greeks(
+                            spot=spot,
+                            strike=stk,
+                            expiry=str(c_exp),
+                            option_type=opt_t,
+                            ltp=lp,
+                        )
+                        if g:
+                            c.delta = g.delta
+                            c.gamma = g.gamma
+                            c.theta = g.theta
+                            c.vega = g.vega
+                            if not getattr(c, "iv", None) and g.iv_pct > 0:
+                                c.iv = g.iv_pct
+                    except Exception as e_cg:
+                        logger.debug(
+                            f"[market.options] Greek calculation failed for {getattr(c, 'symbol', 'UNKNOWN')}: {e_cg}"
+                        )
         except Exception as e_greeks:
             logger.debug(f"[market.options] Dynamic Greeks enrichment exception: {e_greeks}")
 
     # 4. Canonical Lot Size Verification (SSOT):
-    # Ensure all option contracts carry the authoritative SEBI contract lot size
+    # Ensure all option contracts carry the authoritative SEBI contract lot size (single batch lookup)
     try:
-        from market.symbol_master import get_lot_size as _master_lot
+        from market.symbol_master import get_lot_sizes_batch as _batch_lots
         from market.instruments import get_fno_lot_size as _inst_lot
 
+        lot_by_sym = _batch_lots(
+            [getattr(c, "symbol", "") for c in chain if getattr(c, "symbol", "")]
+        )
+        und_lot_cache: dict[tuple[str, str], int] = {}
         for c in chain:
             sym = getattr(c, "symbol", "")
             und = getattr(c, "underlying", "") or clean_und
-            canon_lot = _master_lot(sym)
+            exp = str(getattr(c, "expiry", "") or "")
+            canon_lot = int(lot_by_sym.get(sym, 0) or 0)
             if canon_lot <= 1:
-                canon_lot = _inst_lot(und)
+                uk = (und, exp)
+                if uk not in und_lot_cache:
+                    und_lot_cache[uk] = int(_inst_lot(und, expiry_date=exp or None) or 0)
+                canon_lot = und_lot_cache[uk]
             if canon_lot > 0:
                 c.lot_size = canon_lot
     except Exception as e_lot:
         logger.debug(f"[market.options] Canonical lot size verification note: {e_lot}")
 
     return chain
+
+
+def _parse_secondary_expiry_date(raw_exp: str) -> Any:
+    """Parse common secondary/scraper expiry formats into a date object or None."""
+    from datetime import datetime as _dt
+
+    clean = str(raw_exp or "").strip()
+    if not clean:
+        return None
+    exp_candidates = [clean]
+    if len(clean) >= 10 and (clean[4] == "-" or clean[2] in "-/"):
+        exp_candidates.append(clean[:10])
+    for cand in exp_candidates:
+        for fmt in (
+            "%Y-%m-%d",
+            "%d-%b-%Y",
+            "%d-%b-%y",
+            "%d-%m-%Y",
+            "%d/%m/%Y",
+            "%Y/%m/%d",
+            "%Y%m%d",
+            "%d%b%Y",
+            "%d%b%y",
+        ):
+            try:
+                return _dt.strptime(cand, fmt).date()
+            except ValueError:
+                continue
+    return None
 
 
 def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str) -> None:
@@ -605,6 +842,25 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
 
         listed = get_listed_contracts(underlying)
         if not listed:
+            # Cold-boot / Fyers-master-offline fallback: synthesize canonical ticker via Fyers SSOT formatter
+            from brokers.fyers import format_fyers_option_symbol
+            from market.instruments import get_fno_lot_size
+
+            for c in chain:
+                exp_d = _parse_secondary_expiry_date(str(getattr(c, "expiry", "") or ""))
+                stk = round(float(getattr(c, "strike", 0.0) or 0.0), 4)
+                opt_t = str(getattr(c, "option_type", "") or "").upper()
+                if exp_d is None or stk <= 0 or opt_t not in ("CE", "PE"):
+                    continue
+                try:
+                    c.symbol = format_fyers_option_symbol(underlying, exp_d, stk, opt_t)
+                    c.expiry = exp_d.isoformat()
+                    if int(getattr(c, "lot_size", 0) or 0) <= 1:
+                        lot = get_fno_lot_size(underlying, expiry_date=exp_d)
+                        if lot > 0:
+                            c.lot_size = lot
+                except (ValueError, TypeError):
+                    continue
             return
         lookup: dict[tuple[Any, float, str], Any] = {}
         by_strike_type: dict[tuple[float, str], list[Any]] = {}
@@ -622,32 +878,7 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
         today_d = _dt.now().date()
 
         for c in chain:
-            raw_exp = str(getattr(c, "expiry", "") or "").strip()
-            exp_candidates = [raw_exp]
-            if len(raw_exp) >= 10 and (raw_exp[4] == "-" or raw_exp[2] in "-/"):
-                exp_candidates.append(raw_exp[:10])
-            exp_d = None
-            for cand in exp_candidates:
-                if not cand:
-                    continue
-                for fmt in (
-                    "%Y-%m-%d",
-                    "%d-%b-%Y",
-                    "%d-%b-%y",
-                    "%d-%m-%Y",
-                    "%d/%m/%Y",
-                    "%Y/%m/%d",
-                    "%Y%m%d",
-                    "%d%b%Y",
-                    "%d%b%y",
-                ):
-                    try:
-                        exp_d = _dt.strptime(cand, fmt).date()
-                        break
-                    except ValueError:
-                        continue
-                if exp_d is not None:
-                    break
+            exp_d = _parse_secondary_expiry_date(str(getattr(c, "expiry", "") or ""))
             stk = round(float(getattr(c, "strike", 0.0) or 0.0), 4)
             opt_t = str(getattr(c, "option_type", "") or "").upper()
             lc = lookup.get((exp_d, stk, opt_t)) if exp_d is not None else None
@@ -672,6 +903,30 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
         logger.debug(
             f"[market.options] Secondary chain canonicalization skipped for {underlying}: {e_canon}"
         )
+
+
+def _should_defer_bg_swr_refresh(clean_sym: str) -> bool:
+    """
+    Skip redundant _bg_refresh_chain submissions when Fyers data bucket is RED
+    or OptionsChainManager already owns periodic refresh for clean_sym.
+    """
+    try:
+        from market.fyers_rate_gate import get_fyers_rate_gate
+
+        rg_status = get_fyers_rate_gate().get_status()
+        if str(rg_status.get("congestion_tier", "")).upper() == "RED":
+            return True
+    except Exception as e_rg:
+        logger.debug(f"[Options] Rate-gate probe for SWR skipped: {e_rg}")
+    try:
+        from market.oc_manager import get_oc_manager
+
+        ocm = get_oc_manager()
+        if bool(getattr(ocm, "_running", False)) and clean_sym in ocm.subscribed_symbols:
+            return True
+    except Exception as e_ocm:
+        logger.debug(f"[Options] OCM ownership probe for SWR skipped: {e_ocm}")
+    return False
 
 
 def get_options_chain(
@@ -726,6 +981,9 @@ def get_options_chain(
     cache_key = f"{clean_sym}:{expiry or 'nearest'}"
     now = time.time()
     if not bypass_cache:
+        hit_chain: Optional[list[OptionsContract]] = None
+        hit_swr = False
+        hit_age_sec = 999.0
         with _CHAIN_CACHE_LOCK:
             if cache_key in _CHAIN_CACHE:
                 cached_at, cached_chain = _CHAIN_CACHE[cache_key]
@@ -733,12 +991,25 @@ def get_options_chain(
                     is_broker=True, is_empty=not bool(cached_chain), symbol=clean_sym
                 )
                 age_sec = now - cached_at
+                hit_age_sec = age_sec
                 if age_sec < ttl:
-                    _overlay_live_quotes_on_chain(cached_chain)
-                    return cached_chain
+                    _CHAIN_CACHE.move_to_end(cache_key)
+                    _CHAIN_CACHE_ADAPTER.record_hit()
+                    hit_chain = _clone_options_chain(cached_chain)
                 # Non-blocking background SWR in live production between soft TTL and hard TTL
-                if cached_chain and not _is_test_runner() and age_sec < max(ttl * 2.5, ttl + 60.0):
-                    _overlay_live_quotes_on_chain(cached_chain, refresh_greeks=True)
+                elif (
+                    cached_chain and not _is_test_runner() and age_sec < max(ttl * 2.5, ttl + 60.0)
+                ):
+                    _CHAIN_CACHE.move_to_end(cache_key)
+                    _CHAIN_CACHE_ADAPTER.record_swr_hit()
+                    hit_chain = _clone_options_chain(cached_chain)
+                    hit_swr = True
+        if hit_chain is None:
+            _CHAIN_CACHE_ADAPTER.record_miss()
+        if hit_chain is not None:
+            if hit_swr:
+                _overlay_live_quotes_on_chain(hit_chain, refresh_greeks=True)
+                if not _should_defer_bg_swr_refresh(clean_sym):
                     with _IN_FLIGHT_CHAIN_LOCK:
                         spawn_bg = cache_key not in _BG_CHAIN_REFRESH_KEYS
                         if spawn_bg:
@@ -761,12 +1032,13 @@ def get_options_chain(
                                 with _IN_FLIGHT_CHAIN_LOCK:
                                     _BG_CHAIN_REFRESH_KEYS.discard(cache_key)
 
-                        threading.Thread(
-                            target=_bg_refresh_chain,
-                            daemon=True,
-                            name=f"SWR-OC-{clean_sym[:12]}",
-                        ).start()
-                    return cached_chain
+                        from engine.shared_executors import get_io_executor
+
+                        get_io_executor().submit(_bg_refresh_chain)
+                return hit_chain
+            if hit_age_sec >= 1.0 or _is_test_runner():
+                _overlay_live_quotes_on_chain(hit_chain)
+            return hit_chain
 
     # Institutional Single-Stock Physical Expiry Rollover:
     # Single-stock options are physically settled. In the final four calendar days
@@ -776,7 +1048,15 @@ def get_options_chain(
     if not is_commodity and not is_index and expiry is None:
         try:
             if alert_expiry.is_monthly_physical_expiry_week():
-                avail_exps = get_expiries(clean_sym)
+                avail_exps: list[str] = []
+                try:
+                    from market.symbol_master import get_active_expiries
+
+                    avail_exps = get_active_expiries(clean_sym, exchange="NFO") or []
+                except Exception:
+                    avail_exps = []
+                if not avail_exps:
+                    avail_exps = get_expiries(clean_sym)
                 if alert_expiry.is_monthly_physical_expiry_week(
                     symbol=clean_sym, available_expiries=avail_exps
                 ):
@@ -793,6 +1073,7 @@ def get_options_chain(
                             f"routed to next-month contract {expiry} and its live data."
                         )
                         # Re-check cache for the resolved next-month contract
+                        resolved_hit: Optional[list[OptionsContract]] = None
                         with _CHAIN_CACHE_LOCK:
                             if cache_key in _CHAIN_CACHE:
                                 cached_at, cached_chain = _CHAIN_CACHE[cache_key]
@@ -803,32 +1084,99 @@ def get_options_chain(
                                 )
                                 if (now - cached_at) < ttl:
                                     _store_in_chain_cache(f"{clean_sym}:nearest", cached_chain)
-                                    return cached_chain
+                                    resolved_hit = _clone_options_chain(cached_chain)
+                        if resolved_hit is not None:
+                            return resolved_hit
         except Exception as e_exp:
             logger.debug(f"[Options] Physical expiry check error for {clean_sym}: {e_exp}")
 
     # Single-Flight: Coalesce concurrent requests for the exact same underlying option chain
     is_leader = False
+    is_reentrant_follower = False
+    current_tid = threading.get_ident()
     with _IN_FLIGHT_CHAIN_LOCK:
         if cache_key in _IN_FLIGHT_CHAIN_EVENTS:
-            evt, box = _IN_FLIGHT_CHAIN_EVENTS[cache_key]
+            leader_tid, evt, box = _IN_FLIGHT_CHAIN_EVENTS[cache_key]
+            if leader_tid == current_tid:
+                is_reentrant_follower = True
         else:
             evt = threading.Event()
             box = [None]
-            _IN_FLIGHT_CHAIN_EVENTS[cache_key] = (evt, box)
+            _IN_FLIGHT_CHAIN_EVENTS[cache_key] = (current_tid, evt, box)
             is_leader = True
-            t0 = time.time()
+            t0 = time.monotonic()
 
-    if not is_leader:
-        evt.wait(timeout=20.0)
+    _rate_dl_now: Optional[float] = None
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
+
+        _rate_dl_now = get_thread_rate_deadline()
+    except Exception:
+        _rate_dl_now = None
+
+    if not is_leader and not is_reentrant_follower:
+        wait_cap = 8.0
+        if _rate_dl_now is not None:
+            rem_wait = _rate_dl_now - time.monotonic() - 0.5
+            if rem_wait <= 0.1:
+                return []
+            wait_cap = min(wait_cap, rem_wait)
+        evt.wait(timeout=wait_cap)
         with _CHAIN_CACHE_LOCK:
             if cache_key in _CHAIN_CACHE:
-                return _CHAIN_CACHE[cache_key][1]
+                return _clone_options_chain(_CHAIN_CACHE[cache_key][1])
         if box[0] is not None:
-            return box[0]
+            return _clone_options_chain(box[0])
+        return []
 
     chain_result: list[OptionsContract] = []
+    _budget_shed = False
+    _inner_dl_active = False
+    _op_deadline = (
+        min(_rate_dl_now, time.monotonic() + 10.0)
+        if _rate_dl_now is not None
+        else (time.monotonic() + 8.5)
+    )
     try:
+
+        def _serve_swr_if_available() -> Optional[list[OptionsContract]]:
+            if is_commodity:
+                return None
+            prior_snap: Optional[tuple[float, list[OptionsContract]]] = None
+            with _CHAIN_CACHE_LOCK:
+                prior = _CHAIN_CACHE.get(cache_key) or (
+                    _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
+                )
+                if (
+                    prior
+                    and prior[1]
+                    and len(prior[1]) > 0
+                    and (now - float(prior[0] or 0.0)) <= 1800.0
+                ):
+                    prior_snap = (prior[0], _clone_options_chain(prior[1]))
+            if prior_snap is not None:
+                cached_at, cloned_chain = prior_snap
+                _overlay_live_quotes_on_chain(cloned_chain)
+                record_source("options", "broker_swr_cached")
+                logger.info(
+                    f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
+                    f"({len(cloned_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
+                )
+                return cloned_chain
+            return None
+
+        if (
+            _rate_dl_now is not None
+            and not _is_test_runner()
+            and (_rate_dl_now - time.monotonic()) <= 0.35
+        ):
+            swr_pre = _serve_swr_if_available()
+            if swr_pre is not None:
+                chain_result = swr_pre
+                return swr_pre
+            _budget_shed = True
+            return []
+
         # If DATA_CHAIN circuit breaker is currently OPEN, skip Tier 1 broker attempt
         broker_available = True
         fyers_congestion_tier = "GREEN"
@@ -850,12 +1198,32 @@ def get_options_chain(
         except Exception as e_cg:
             logger.debug(f"[market.options] Congestion check skipped: {e_cg}")
 
+        # Bound unbudgeted live option-chain calls inside an 8.5s wall budget without masking SLOs
+        if _rate_dl_now is None and not _is_test_runner():
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_chain_dl
+
+                _set_chain_dl(_op_deadline)
+                _inner_dl_active = True
+            except Exception as e_dl_set:
+                logger.debug(f"[market.options] Internal chain deadline skipped: {e_dl_set}")
+
         # Tier 0.9: Active Congestion Read-Offload to healthy Standby Broker (e.g. Flattrade)
         # Only triggers under ORANGE/RED Fyers congestion (never when Fyers is GREEN) and keeps strict single-provider provenance.
+        tried_secondary_keys: set[str] = set()
+        _prime_healthy_chain = False
+        try:
+            from market.fyers_circuit_breaker import CircuitPlane, is_fyers_prime_healthy
+
+            _prime_healthy_chain = is_fyers_prime_healthy(CircuitPlane.DATA_CHAIN)
+        except Exception as exc_ph:
+            logger.debug("[Options] Fyers Prime health check skipped: %s", exc_ph)
+            _prime_healthy_chain = False
         if (
             broker_available
             and not is_commodity
             and not _is_test_runner()
+            and not _prime_healthy_chain
             and fyers_congestion_tier in ("ORANGE", "RED")
         ):
             try:
@@ -865,18 +1233,27 @@ def get_options_chain(
                 for sec_key, sec_broker in get_standby_data_brokers().items():
                     if not is_standby_healthy_for_offload(sec_key):
                         continue
+                    tried_secondary_keys.add(sec_key)
                     if hasattr(sec_broker, "get_options_chain"):
-                        sec_chain = sec_broker.get_options_chain(underlying, expiry)
+                        try:
+                            sec_chain = sec_broker.get_options_chain(underlying, expiry)
+                        except Exception as exc_sec_one:
+                            logger.debug(
+                                f"[market.options] Congestion offload ({sec_key}) failed for {underlying}: {exc_sec_one}"
+                            )
+                            continue
                         if sec_chain and any(
                             float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in sec_chain
                         ):
                             _canonicalize_secondary_chain(sec_chain, clean_sym)
                             record_source("options", sec_key)
-                            sec_chain = enrich_options_chain_deltas(sec_chain, underlying, expiry)
+                            sec_chain = enrich_options_chain_deltas(
+                                sec_chain, underlying, expiry, allow_nse_scrape=False
+                            )
                             _store_in_chain_cache(cache_key, sec_chain)
                             if not is_index:
                                 _store_in_chain_cache(f"{clean_sym}:nearest", sec_chain)
-                            _archive_live_chain_snapshot(clean_sym, sec_chain, provider=sec_key)
+                            _schedule_chain_snapshot_archive(clean_sym, sec_chain, provider=sec_key)
                             logger.info(
                                 f"[market.options] Read-offloaded options chain for {underlying} to healthy standby ({sec_key}) under Fyers {fyers_congestion_tier}."
                             )
@@ -891,7 +1268,8 @@ def get_options_chain(
         primary_chain_failed = not broker_available
         if broker_available:
             try:
-                _b_oc_fn = get_data_broker().get_options_chain
+                primary_brk = get_data_broker()
+                _b_oc_fn = primary_brk.get_options_chain
                 if (
                     int(strikecount) != 20
                     and "strikecount" in inspect.signature(_b_oc_fn).parameters
@@ -901,23 +1279,46 @@ def get_options_chain(
                     chain = _b_oc_fn(underlying, expiry)
                 record_source("options", "broker")
                 if chain and any(float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in chain):
-                    chain = enrich_options_chain_deltas(chain, underlying, expiry)
+                    chain = enrich_options_chain_deltas(
+                        chain, underlying, expiry, allow_nse_scrape=False
+                    )
                     _store_in_chain_cache(cache_key, chain)
                     if not is_commodity and not is_index:
                         _store_in_chain_cache(f"{clean_sym}:nearest", chain)
-                    _archive_live_chain_snapshot(clean_sym, chain, provider="broker")
+                    _schedule_chain_snapshot_archive(clean_sym, chain, provider="broker")
                     chain_result = chain
                     return chain
+                fail_map = getattr(primary_brk, "_last_oc_failure_by_sym", None)
+                if isinstance(fail_map, dict):
+                    now_m_fail = time.monotonic()
+                    if any(
+                        (now_m_fail - float(ts_v or 0.0)) <= 8.0
+                        for k_v, ts_v in fail_map.items()
+                        if clean_sym in str(k_v).upper() or not clean_sym
+                    ):
+                        primary_chain_failed = True
             except Exception as e:
                 primary_chain_failed = True
                 warn_fallback(
                     "options", str(e), "commodity_black76" if is_commodity else "secondary_broker"
                 )
+        if (
+            not chain_result
+            and _rate_dl_now is not None
+            and not _is_test_runner()
+            and (_rate_dl_now - time.monotonic()) <= 0.5
+        ):
+            swr_post = _serve_swr_if_available()
+            if swr_post is not None:
+                chain_result = swr_post
+                return swr_post
+            _budget_shed = True
+            return []
 
         # Tier 1b: Automatic Secondary Broker Failover (e.g. Flattrade) ONLY when primary
         # failed, tripped, or is disconnected — never stampede Flattrade on healthy Fyers misses.
         allow_secondary_chain = primary_chain_failed
-        if not allow_secondary_chain:
+        if not allow_secondary_chain and not _prime_healthy_chain:
             try:
                 from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
 
@@ -932,8 +1333,14 @@ def get_options_chain(
                 pri_key = get_data_broker_key() or "broker"
                 all_connected = get_all_brokers()
                 for sec_key, sec_broker in all_connected.items():
-                    if sec_key == pri_key or getattr(sec_broker, "_is_mock", False):
+                    if (
+                        sec_key == pri_key
+                        or sec_key in tried_secondary_keys
+                        or getattr(sec_broker, "_is_mock", False)
+                    ):
                         continue
+                    if not _is_test_runner() and (_op_deadline - time.monotonic()) < 0.8:
+                        break
                     if sec_key == "flattrade":
                         try:
                             from contextlib import nullcontext
@@ -958,7 +1365,7 @@ def get_options_chain(
                                 _canonicalize_secondary_chain(sec_chain, clean_sym)
                                 record_source("options", sec_key)
                                 sec_chain = enrich_options_chain_deltas(
-                                    sec_chain, underlying, expiry
+                                    sec_chain, underlying, expiry, allow_nse_scrape=False
                                 )
                                 _store_in_chain_cache(cache_key, sec_chain)
                                 if not is_index:
@@ -1008,53 +1415,69 @@ def get_options_chain(
             except Exception as e:
                 warn_fallback("options", str(e), "none")
 
-            _store_in_chain_cache(cache_key, [])
+            if not broker_available:
+                _store_in_chain_cache(cache_key, [])
             chain_result = []
             return []
         elif is_commodity:
-            _store_in_chain_cache(cache_key, [])
+            if not broker_available:
+                _store_in_chain_cache(cache_key, [])
             chain_result = []
             return []
 
-        # Tier 3: NSE public scraper for equities and indices (skip in test envs unless explicitly mocked)
-        is_test_env = (
-            os.environ.get("CHANAKYA_TESTING") == "1"
-            or os.environ.get("DEPLOY_MODE") == "test"
-            or ("PYTEST_CURRENT_TEST" in os.environ)
-        )
+        # Prefer fresh-enough Stale-While-Revalidate cache (overlaid with live WS quotes)
+        # before slow public web scraping when broker feeds are rate-limited/unavailable.
+        swr_chain = _serve_swr_if_available()
+        if swr_chain is not None:
+            chain_result = swr_chain
+            return swr_chain
+
+        # Inside a bounded scanner pool thread or when primary Fyers Prime is healthy,
+        # shed slow NSE public web scraping (up to 60-180s under Cloudflare/throttle)
+        # unless explicitly enabled via CHANAKYA_ENABLE_NSE_SCRAPER_FALLBACK=1.
+        is_bse_underlying = clean_sym in (
+            "SENSEX",
+            "BANKEX",
+            "SENSEX50",
+        ) or underlying.upper().startswith("BSE:")
         is_mocked = (
             getattr(nse_get_options_chain, "__module__", "") != "market.nse_scraper"
             or hasattr(nse_get_options_chain, "mock")
             or hasattr(nse_get_options_chain, "assert_called")
         )
-        if not (is_test_env and not is_mocked):
+        _allow_scraper_fb = (
+            os.environ.get("CHANAKYA_ENABLE_NSE_SCRAPER_FALLBACK", "").strip() == "1"
+        )
+        from market.fyers_rate_gate import get_thread_rate_deadline as _get_thr_dl
+
+        _thr_dl = _get_thr_dl()
+        _scanner_tight_dl = _thr_dl is not None and (_thr_dl - time.monotonic()) < 7.5
+        if not _is_test_runner() and (
+            _scanner_tight_dl
+            or (_prime_healthy_chain and not primary_chain_failed)
+            or (not _allow_scraper_fb and not primary_chain_failed and is_fyers_prime_healthy())
+            or (not is_mocked and (_op_deadline - time.monotonic()) < 7.5)
+        ):
+            _budget_shed = True
+            return []
+
+        # Tier 3: NSE public scraper for NSE equities/indices only (BSE SENSEX/BANKEX have no NSE contracts)
+        is_test_env = (
+            os.environ.get("CHANAKYA_TESTING") == "1"
+            or os.environ.get("DEPLOY_MODE") == "test"
+            or ("PYTEST_CURRENT_TEST" in os.environ)
+        )
+        if not is_bse_underlying and not (is_test_env and not is_mocked):
             chain = nse_get_options_chain(underlying, expiry)
             if chain:
                 _canonicalize_secondary_chain(chain, clean_sym)
-                chain = enrich_options_chain_deltas(chain, underlying, expiry)
+                chain = enrich_options_chain_deltas(
+                    chain, underlying, expiry, allow_nse_scrape=False
+                )
                 record_source("options", "nse_scraper")
                 _store_in_chain_cache(cache_key, chain)
                 chain_result = chain
                 return chain
-
-        # Tier 3.5: Stale-While-Revalidate (SWR) from unified in-memory cache
-        # If live broker request was throttled by rate gate, timed out, or returned empty,
-        # fallback to the existing valid cached chain in RAM overlayed with live quotes.
-        if not is_commodity:
-            with _CHAIN_CACHE_LOCK:
-                prior = _CHAIN_CACHE.get(cache_key) or (
-                    _CHAIN_CACHE.get(f"{clean_sym}:nearest") if not is_index else None
-                )
-                if prior and prior[1] and len(prior[1]) > 0:
-                    cached_at, cached_chain = prior
-                    _overlay_live_quotes_on_chain(cached_chain)
-                    record_source("options", "broker_swr_cached")
-                    logger.info(
-                        f"[market.options] ⚡ Stale-While-Revalidate: Served cached options chain for {clean_sym} "
-                        f"({len(cached_chain)} contracts, age {now - cached_at:.1f}s) under broker throttle."
-                    )
-                    chain_result = cached_chain
-                    return cached_chain
 
         # Tier 4: Synthetic chain ONLY in explicit Mock/Demo mode (never during LIVE/PAPER trading with real brokers)
 
@@ -1108,14 +1531,22 @@ def get_options_chain(
                     logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 
         record_source("options", "none")
-        # Anti-Pattern Fix: Never poison the cache with empty [] if a valid cached chain already exists in memory
-        with _CHAIN_CACHE_LOCK:
-            existing = _CHAIN_CACHE.get(cache_key)
-            if not (existing and existing[1]):
-                _store_in_chain_cache(cache_key, [])
+        # Never poison cache with empty [] on transient misses; negative-cache only when DATA_CHAIN circuit is open.
+        if not broker_available:
+            with _CHAIN_CACHE_LOCK:
+                existing = _CHAIN_CACHE.get(cache_key)
+                if not (existing and existing[1]):
+                    _store_in_chain_cache(cache_key, [])
         chain_result = []
         return []
     finally:
+        if _inner_dl_active:
+            try:
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_chain_dl
+
+                _set_chain_dl(_rate_dl_now)
+            except Exception as e_dl_rst:
+                logger.debug(f"[market.options] Chain deadline restore skipped: {e_dl_rst}")
         if is_leader:
             box[0] = chain_result
             with _IN_FLIGHT_CHAIN_LOCK:
@@ -1133,16 +1564,17 @@ def get_options_chain(
                 is_live = is_market_open(venue)
                 is_success = bool(chain_result) or not is_live
 
-                get_registry().record_metric(
-                    journey_id="options_chain",
-                    latency_ms=(time.time() - t0) * 1000.0,
-                    success=is_success,
-                    metadata={
-                        "symbol": clean_sym,
-                        "count": len(chain_result),
-                        "off_market": not is_live,
-                    },
-                )
+                if not (_budget_shed and not chain_result):
+                    get_registry().record_metric(
+                        journey_id="options_chain",
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        success=is_success,
+                        metadata={
+                            "symbol": clean_sym,
+                            "count": len(chain_result),
+                            "off_market": not is_live,
+                        },
+                    )
             except Exception as e_suppressed:
                 logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -1259,8 +1691,9 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
         return []
 
     now = time.time()
-    if clean_u in _EXPIRIES_CACHE:
-        cached_at, cached_exp = _EXPIRIES_CACHE[clean_u]
+    cached_pair = _EXPIRIES_CACHE.get(clean_u)
+    if cached_pair is not None:
+        cached_at, cached_exp = cached_pair
         ttl = _EXPIRIES_CACHE_TTL if cached_exp else 15.0
         if (now - cached_at) < ttl:
             return list(cached_exp)
@@ -1270,7 +1703,7 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
         if hasattr(broker, "get_expiries"):
             exp = broker.get_expiries(underlying)
             if exp:
-                _EXPIRIES_CACHE[clean_u] = (now, exp)
+                _store_expiries_cache(clean_u, now, exp)
                 return exp
     except Exception as e_suppressed:
         logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -1283,7 +1716,7 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
 
             exp_date, _ = get_mcx_prompt_expiry_and_dte(clean_u)
             if exp_date:
-                _EXPIRIES_CACHE[clean_u] = (now, [exp_date])
+                _store_expiries_cache(clean_u, now, [exp_date])
                 return [exp_date]
         except Exception as e_suppressed:
             logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -1293,7 +1726,7 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
 
         exp = nse_get_expiries(underlying)
         if exp:
-            _EXPIRIES_CACHE[clean_u] = (now, exp)
+            _store_expiries_cache(clean_u, now, exp)
             return exp
     except Exception as e_suppressed:
         logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
@@ -1302,13 +1735,13 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
         try:
             chain = get_options_chain(underlying)
             dates = sorted({c.expiry for c in chain if c.expiry})
-            _EXPIRIES_CACHE[clean_u] = (now, dates)
+            _store_expiries_cache(clean_u, now, dates)
             return dates
         except Exception as e_suppressed:
             logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 
     # Negative caching to prevent hot rate-limit retry loops
-    _EXPIRIES_CACHE[clean_u] = (now, [])
+    _store_expiries_cache(clean_u, now, [])
     return []
 
 
@@ -1351,7 +1784,10 @@ def get_options_snapshot(
         if cache_key in _SNAPSHOT_CACHE:
             cached_at, cached_res = _SNAPSHOT_CACHE[cache_key]
             if (now_ts - cached_at) < _SNAPSHOT_TTL:
+                _SNAPSHOT_CACHE.move_to_end(cache_key)
+                _SNAPSHOT_CACHE_ADAPTER.record_hit()
                 return cached_res
+    _SNAPSHOT_CACHE_ADAPTER.record_miss()
 
     # Tier 1: Delegate through unified get_options_chain() so _CHAIN_CACHE and
     # _IN_FLIGHT_CHAIN_LOCK single-flight coalescing prevent duplicate broker REST storms.
@@ -1359,7 +1795,7 @@ def get_options_snapshot(
         broker = get_data_broker()
         broker_name = get_data_broker_key() or getattr(broker, "name", "broker")
         if broker:
-            chain = get_options_chain(underlying, expiry)
+            chain = _resolve_chain_for_analytics(underlying, expiry)
             if chain and any(float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in chain):
                 spot = 0.0
                 try:
@@ -1539,7 +1975,7 @@ def chain_to_dataframe(contracts: list[Any]) -> pd.DataFrame:
     return df[[c for c in col_order if c in df.columns]]
 
 
-@dataclass
+@dataclass(slots=True)
 class ATMStraddleMetrics:
     """Institutional At-The-Money (ATM) Straddle Pricing & Expected Move Bounds."""
 
@@ -1690,13 +2126,39 @@ def get_atm_strike(underlying: str, spot: float) -> float:
     return min(strikes, key=lambda s: abs(s - spot))
 
 
+def _resolve_chain_for_analytics(
+    underlying: str, expiry: Optional[str] = None
+) -> list[OptionsContract]:
+    """Read options chain from OCManager RAM before falling back to get_options_chain."""
+    try:
+        from market.oc_manager import get_oc_manager
+
+        cached = get_oc_manager().get_cached_chain(underlying, expiry=expiry)
+        if cached:
+            return cached
+    except Exception as exc_ocm:
+        logger.debug(
+            f"[market.options] OCM analytics chain lookup skipped for {underlying}: {exc_ocm}"
+        )
+    return get_options_chain(underlying, expiry)
+
+
 def get_pcr(underlying: str, expiry: Optional[str] = None) -> Optional[float]:
     """
     Put-Call Ratio by Open Interest for the given expiry.
     PCR > 1.2 → bearish sentiment; PCR < 0.8 → bullish.
     Returns None if no options contracts exist for this underlying.
     """
-    chain = get_options_chain(underlying, expiry)
+    if expiry is None:
+        try:
+            from market.oc_manager import get_oc_manager
+
+            metrics = get_oc_manager().get_cached_metrics(underlying)
+            if metrics and metrics.get("pcr_oi") is not None:
+                return float(metrics["pcr_oi"])
+        except Exception as exc_m:
+            logger.debug(f"[market.options] OCM cached PCR skipped for {underlying}: {exc_m}")
+    chain = _resolve_chain_for_analytics(underlying, expiry)
     if not chain:
         return None
     ce_oi = sum(
@@ -1724,7 +2186,16 @@ def get_max_pain(underlying: str, expiry: Optional[str] = None) -> Optional[floa
     Calculated by summing ITM losses across all strikes for CE + PE.
     Returns None if no options contracts exist for this underlying.
     """
-    chain = get_options_chain(underlying, expiry)
+    if expiry is None:
+        try:
+            from market.oc_manager import get_oc_manager
+
+            metrics = get_oc_manager().get_cached_metrics(underlying)
+            if metrics and metrics.get("max_pain") is not None:
+                return float(metrics["max_pain"])
+        except Exception as exc_m:
+            logger.debug(f"[market.options] OCM cached max_pain skipped for {underlying}: {exc_m}")
+    chain = _resolve_chain_for_analytics(underlying, expiry)
     if not chain:
         return None
     strikes = sorted(

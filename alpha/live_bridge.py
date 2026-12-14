@@ -27,7 +27,7 @@ from alpha.dispersion import evaluate_dispersion_sleeve
 from alpha.meta_model import LGBMPurgedMetaArtifact, load_persisted_meta_artifact
 from alpha.pairs_kalman import evaluate_kalman_pair
 from alpha.regime_hmm import CausalMarkovRegimeModel
-from alpha.vrp import evaluate_vrp_sleeve
+from alpha.vrp import evaluate_vrp_sleeve, extract_atm_iv
 from config.constants import IST
 from engine.alert_identity import canonical_alert_symbol, generate_alert_id
 from engine.modes import get_trading_mode
@@ -105,6 +105,7 @@ class AlphaEventBusConsumer:
         self._bars_by_symbol: dict[str, pd.DataFrame] = {}
         self._chains_by_symbol: dict[str, OptionChainEvent] = {}
         self._emitted_signals: list[dict[str, Any]] = []
+        self._regime_models: dict[str, CausalMarkovRegimeModel] = {}
         self._unsubscribes: list[Callable[[], None]] = []
 
     def attach(self, bus: Optional[MarketEventBus] = None) -> None:
@@ -179,18 +180,16 @@ class AlphaEventBusConsumer:
                 bars_df = bars_snap.get(und)
                 if bars_df is None or len(bars_df) < 25:
                     continue
-                ivs = [
-                    float(c["iv"])
-                    for c in (chain.contracts or ())
-                    if c.get("iv") is not None and float(c["iv"]) > 0
-                ]
-                if not ivs:
+                atm_iv = extract_atm_iv(chain.contracts, float(chain.spot_price))
+                if atm_iv is None or atm_iv <= 0:
                     continue
-                atm_iv = float(sum(ivs) / len(ivs))
                 regime_lbl = "BALANCED_CHOP"
                 if len(bars_df) >= 45:
                     try:
-                        rm = CausalMarkovRegimeModel().fit(bars_df)
+                        rm = self._regime_models.get(und)
+                        if rm is None:
+                            rm = CausalMarkovRegimeModel().fit(bars_df)
+                            self._regime_models[und] = rm
                         regime_lbl = rm.classify_latest(bars_df).regime
                     except Exception as exc_reg:
                         logger.debug(
@@ -230,16 +229,12 @@ class AlphaEventBusConsumer:
             }
             if len(const_closes) >= 3:
                 for und, chain in chains_snap.items():
-                    ivs = [
-                        float(c["iv"])
-                        for c in (chain.contracts or ())
-                        if c.get("iv") is not None and float(c["iv"]) > 0
-                    ]
-                    if not ivs:
+                    idx_iv = extract_atm_iv(chain.contracts, float(chain.spot_price))
+                    if idx_iv is None or idx_iv <= 0:
                         continue
                     disp_sig = evaluate_dispersion_sleeve(
                         index_symbol=und,
-                        index_iv=float(sum(ivs) / len(ivs)),
+                        index_iv=idx_iv,
                         constituent_closes=const_closes,
                         as_of=ref_dt,
                     )

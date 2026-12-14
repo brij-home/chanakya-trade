@@ -52,7 +52,6 @@ def detect_learned_pattern_coiling(
         if res.is_explosive_candidate:
             now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
-            import pandas as pd
             from engine.trade_plan import calculate_trade_plan
 
             tp = calculate_trade_plan(
@@ -92,18 +91,11 @@ def detect_learned_pattern_coiling(
             else:
                 atr20 = ltp * 0.015
                 if df is not None and len(df) >= 14:
-                    try:
-                        h = df["high"] if "high" in df.columns else df["High"]
-                        l = df["low"] if "low" in df.columns else df["Low"]
-                        c = df["close"] if "close" in df.columns else df["Close"]
-                        tr = pd.concat(
-                            [h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1
-                        ).max(axis=1)
-                        atr20 = float(tr.rolling(14).mean().iloc[-1])
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.detectors.pattern_coiling] Non-fatal exception suppressed: {e_suppressed}"
-                        )
+                    from analysis.technical import compute_atr_value
+
+                    calc_atr = compute_atr_value(df, period=14, smoothing="sma", default=None)
+                    if calc_atr is not None and calc_atr > 0:
+                        atr20 = float(calc_atr)
                 from engine.dynamic_risk import resolve_price_tier
 
                 abs_risk_floor = resolve_price_tier(ltp).abs_min_risk_pts

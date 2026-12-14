@@ -5,6 +5,7 @@ import SkeletonCard from '../Loading/SkeletonCard'
 import DataStateBadge from '../Common/DataStateBadge'
 import UnavailableState from '../Common/UnavailableState'
 import StrategicHorizonBattleground from './StrategicHorizonBattleground'
+import { createVisibilityInterval } from '../../utils/visibilityPoll'
 
 // ── P0-A: This view NEVER uses hardcoded numeric fallbacks for production data.
 // When data is unavailable (API down, provider error), we show UnavailableState.
@@ -148,10 +149,7 @@ export default function OverviewView() {
 
   useEffect(() => {
     fetchData()
-    const refreshTimer = setInterval(() => {
-      fetchData()
-    }, 5 * 60 * 1000)
-    return () => clearInterval(refreshTimer)
+    return createVisibilityInterval(fetchData, 5 * 60 * 1000, { immediateOnVisible: false })
   }, [fetchData])
 
   useEffect(() => {

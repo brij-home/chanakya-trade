@@ -19,8 +19,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import json
 import logging
+import math
 import os
+import sys
+from types import SimpleNamespace
 from typing import Any, Optional
 
 logger = logging.getLogger("engine.graduation_gate")
@@ -179,12 +183,19 @@ def evaluate_live_graduation_scorecard(
     tco_ok = False
     tco_details: dict[str, Any] = {}
     try:
-        from storage.state_db import summarize_execution_tco
+        from config.discovery_policy import get_discovery_policy
+        from engine.paper_shadow_executor import paper_shadow_executor
+        from storage.state_db import get_execution_tco_breakdown, summarize_execution_tco
 
+        acct_filter = account_id.strip() if account_id else None
         tco = summarize_execution_tco(
-            account_id=account_id.strip() if account_id else None,
+            account_id=acct_filter,
+            sleeve_groups=("GG4_INDEX",),
             limit=max(100, int(min_shadow_trades)),
         )
+        tco_breakdown = get_execution_tco_breakdown(account_id=acct_filter)
+        shadow_stat = paper_shadow_executor.get_status_summary()
+        focus_prof = get_discovery_policy().profile
         n_trades = int(tco.get("trade_count", 0))
         avg_slip = float(tco.get("avg_slippage_bps", 0.0))
         avg_tco = float(tco.get("avg_total_tco_bps", 0.0))
@@ -200,6 +211,19 @@ def evaluate_live_graduation_scorecard(
             "max_avg_slippage_bps": float(max_avg_slippage_bps),
             "avg_total_tco_bps": avg_tco,
             "max_avg_tco_bps": float(max_avg_tco_bps),
+            "sleeve_scope": "GG4_INDEX",
+            "auto_paper_shadow_enabled": bool(shadow_stat.get("enabled", False)),
+            "allow_non_gg4_shadow": bool(shadow_stat.get("allow_non_gg4", False)),
+            "open_shadow_positions": int(shadow_stat.get("open_positions_count", 0)),
+            "focus_profile": focus_prof,
+            "replay_gg4_trade_count": int(tco_breakdown.get("gg4_replay", 0)),
+            "legacy_non_gg4_trade_count": int(tco_breakdown.get("legacy_non_gg4", 0)),
+            "non_gg4_paper_trade_count": int(tco_breakdown.get("non_gg4_live_paper", 0)),
+            "gg4_replay_verified": int(tco_breakdown.get("gg4_replay", 0)) > 0,
+            "cadence_note": (
+                "GG4_INDEX live shadow counts S1/S3/S4 on 0DTE days (Tue NIFTY / Thu SENSEX) "
+                "and S2 on DTE in {0,2,3,4} with VRP > 0; non-0DTE negative-VRP sessions stand down cleanly."
+            ),
         }
         if not tco_ok:
             blockers.append(
@@ -225,9 +249,36 @@ def evaluate_live_graduation_scorecard(
     eff_meta = meta_artifact
     if eff_meta is None:
         try:
-            from alpha.meta_model import load_persisted_meta_artifact
+            alpha_mm = sys.modules.get("alpha.meta_model")
+            if alpha_mm is not None:
+                eff_meta = alpha_mm.load_persisted_meta_artifact()
+            else:
+                from config.paths import app_data_path
 
-            eff_meta = load_persisted_meta_artifact()
+                calib_path = app_data_path("calibration", "alpha_oos_calibration.json")
+                if calib_path.exists():
+                    raw = json.loads(calib_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        eff_meta = SimpleNamespace(
+                            status=str(raw.get("status", "UNCALIBRATED")).upper(),
+                            beats_baseline=bool(raw.get("beats_baseline", False)),
+                            oos_folds_evaluated=int(
+                                raw.get("oos_folds_evaluated", raw.get("fold_count", 0))
+                            ),
+                            sample_count=int(raw.get("sample_count", 0)),
+                            oos_brier_lgbm=raw.get("oos_brier_lgbm", raw.get("brier_score", 1.0)),
+                            oos_brier_baseline=raw.get(
+                                "oos_brier_baseline", raw.get("baseline_brier", 1.0)
+                            ),
+                            brier_skill_score_causal=raw.get("brier_skill_score_causal"),
+                            expected_calibration_error=raw.get("expected_calibration_error"),
+                            profit_factor_after_tco=raw.get("profit_factor_after_tco"),
+                            max_drawdown_pct=raw.get("max_drawdown_pct"),
+                            sharpe=raw.get("sharpe"),
+                            promoted_sleeves=tuple(
+                                str(s).upper() for s in (raw.get("promoted_sleeves") or [])
+                            ),
+                        )
         except Exception as exc_meta:
             logger.debug("[graduation_gate] Persisted meta artifact lookup skipped: %s", exc_meta)
 
@@ -243,7 +294,35 @@ def evaluate_live_graduation_scorecard(
         pf_tco = getattr(eff_meta, "profit_factor_after_tco", None)
         mdd_pct = getattr(eff_meta, "max_drawdown_pct", None)
         sharpe_val = getattr(eff_meta, "sharpe", None)
-        meta_ok = st == "CALIBRATED" and beats and folds >= 2 and samples >= 30
+        bss_causal = getattr(eff_meta, "brier_skill_score_causal", None)
+        ece_val = getattr(eff_meta, "expected_calibration_error", None)
+        brier_val = float(brier) if isinstance(brier, (int, float)) else None
+        base_brier_val = float(base_brier) if isinstance(base_brier, (int, float)) else None
+        pf_val = float(pf_tco) if isinstance(pf_tco, (int, float)) else None
+        bss_causal_val = float(bss_causal) if isinstance(bss_causal, (int, float)) else None
+        ece_float = float(ece_val) if isinstance(ece_val, (int, float)) else None
+        brier_ok = (
+            brier_val is not None
+            and base_brier_val is not None
+            and math.isfinite(brier_val)
+            and math.isfinite(base_brier_val)
+            and brier_val <= base_brier_val
+        )
+        bss_ok = (
+            bss_causal_val is not None and math.isfinite(bss_causal_val) and bss_causal_val >= 0.0
+        )
+        ece_ok = ece_float is not None and math.isfinite(ece_float) and 0.0 <= ece_float <= 0.05
+        pf_ok = pf_val is not None and math.isfinite(pf_val) and pf_val >= 1.35
+        meta_ok = (
+            st == "CALIBRATED"
+            and beats
+            and samples >= 250
+            and folds >= 4
+            and brier_ok
+            and bss_ok
+            and ece_ok
+            and pf_ok
+        )
         meta_details = {
             "evaluated": True,
             "status": st,
@@ -253,14 +332,21 @@ def evaluate_live_graduation_scorecard(
             "sample_count": samples,
             "brier_score": brier,
             "baseline_brier": base_brier,
+            "brier_skill_score_causal": bss_causal_val,
+            "required_bss_causal_min": 0.0,
+            "expected_calibration_error": ece_float,
+            "max_expected_calibration_error": 0.05,
             "profit_factor_after_tco": pf_tco,
+            "required_profit_factor": 1.35,
             "max_drawdown_pct": mdd_pct,
             "sharpe": sharpe_val,
             "promoted_sleeves": list(getattr(eff_meta, "promoted_sleeves", ()) or ()),
         }
         if not meta_ok:
             blockers.append(
-                f"Alpha meta-model not futures-qualified (status={st}, beats_baseline={beats}, folds={folds})"
+                f"Alpha meta-model not futures-qualified (status={st}, samples={samples}/250, "
+                f"folds={folds}/4, brier={brier_val}, base_brier={base_brier_val}, "
+                f"bss_causal={bss_causal_val}, ece={ece_float}, pf_tco={pf_val})"
             )
     elif require_meta_calibration:
         blockers.append("Alpha meta-model artifact missing while calibration required")
@@ -271,7 +357,10 @@ def evaluate_live_graduation_scorecard(
             passed=meta_ok,
             required_for_live_options=bool(require_meta_calibration),
             required_for_futures=True,
-            summary="Purged OOS LightGBM meta-model beat baseline Brier on >=30 samples & >=2 folds",
+            summary=(
+                "Purged OOS LightGBM meta-model: >=250 samples, >=4 folds, "
+                "BSS_causal>=0.0 & <=baseline, ECE<=0.05, PF after TCO>=1.35"
+            ),
             details=meta_details,
         )
     )
@@ -281,9 +370,15 @@ def evaluate_live_graduation_scorecard(
     sebi_details: dict[str, Any] = {}
     if verify_live_sebi_preflight:
         try:
+            from brokers import session as _broker_session
             from market.compliance import run_sebi_live_preflight
 
-            res_list = run_sebi_live_preflight(trading_mode="EXECUTE")
+            active_broker = None
+            loaded_brokers = getattr(_broker_session, "_brokers", None) or {}
+            cand = loaded_brokers.get("fyers")
+            if cand is not None and getattr(cand, "_access_token", None):
+                active_broker = cand
+            res_list = run_sebi_live_preflight(trading_mode="EXECUTE", broker=active_broker)
             sebi_ok = all(bool(r.passed) for r in res_list)
             sebi_details = {
                 "checks": [r.to_dict() for r in res_list],

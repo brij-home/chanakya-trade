@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Apply when working on RVOL/CVD/VWAP/ADR/CPR metrics, options Greeks/VPIN/OBI, lot sizes, or quantitative detectors."
+---
+
 # Quantitative Metric Hierarchy & Anti-Oversimplification Invariants
 
 > **CRITICAL INVARIANT**: Never collapse nuanced multi-dimensional quantitative market metrics into crude, primitive scalar checks (e.g. blindly checking `if rvol > 1.5:`). Real trading capital depends on exact mathematical definitions, localized timeframe context, and contract-level liquidity.
@@ -63,6 +68,9 @@ Whenever authoring, refactoring, or reviewing detectors, filters, or scrutiny ru
            continue
    ```
 3. **Preserve Valid Domain Distinctions**: Never simplify or replace multi-bar impulse metrics or contract-level option checks with a blunt scalar check.
+4. **Canonical Technical Indicator & Session Isolation SSOT**:
+   - Import ATR, True Range, RSI, Choppiness Index, TTM Squeeze, EMA/SMA/MACD/Bollinger, and Session VWAP exclusively from [`analysis/technical.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/technical.py) (Wilder EWM `alpha = 1/period` for ATR/RSI, never rolling-SMA RSI or Python True-Range loops), and DMI/ADX exclusively from [`analysis/dmi_filter.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/dmi_filter.py).
+   - Always normalize timestamps and isolate current-session bars via [`market/ohlcv_utils.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/ohlcv_utils.py) (`ensure_tz_naive_index`, `normalize_ohlcv_df`, `isolate_session_bars`) before computing ORB, session VWAP, AMT, or opening-bar metrics — never fall back to `df.iloc[:N]` on a multi-session `DatetimeIndex`.
 
 ---
 

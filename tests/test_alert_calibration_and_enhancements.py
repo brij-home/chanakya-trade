@@ -271,9 +271,11 @@ def test_opening_drive_heavyweight_calibration():
 
 def test_prioritized_targets_opening_drive_heavyweights(monkeypatch):
     """Verify AutoAlertEngine prioritizes heavyweights in target queue during opening drive window."""
+    import time as _time
     from engine.auto_alert_engine import AutoAlertEngine
     from types import SimpleNamespace
 
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "BALANCED")
     engine = AutoAlertEngine()
     engine._watched_indices = ["NIFTY"]
     engine.watched_equities.clear()
@@ -287,7 +289,7 @@ def test_prioritized_targets_opening_drive_heavyweights(monkeypatch):
         "XYZ_STOCK": SimpleNamespace(change_pct=-0.05, last_price=200.0),
     }
 
-    with patch("market.quotes._QUOTE_CACHE", {k: (0, v) for k, v in quotes.items()}):
+    with patch("market.quotes._QUOTE_CACHE", {k: (_time.time(), v) for k, v in quotes.items()}):
         with patch(
             "engine.alert_preferences.alert_preferences.is_segment_allowed", return_value=False
         ):

@@ -18,11 +18,11 @@ from __future__ import annotations
 import logging
 import math
 import os
-import threading
 import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
+
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.hbcm")
 
@@ -95,9 +95,12 @@ MIN_CONFLUENCE_THRESHOLD = 4  # >= 4 of 5 must agree concurrently
 # Weighted fallback: 3/5 pass if their combined weight >= this % of the index
 MIN_WEIGHTED_CONFLUENCE_PCT = 55.0
 _MAX_HBCM_CACHE = 128
-_HBCM_CACHE: OrderedDict[str, tuple[float, HBCMResult]] = OrderedDict()
-_HBCM_LOCK = threading.Lock()
 _HBCM_TTL = 15.0  # Reduced 30s→15s: halves stale-data window on fast moves
+_HBCM_CACHE: BoundedTTLCache[str, "HBCMResult"] = BoundedTTLCache(
+    ttl_seconds=_HBCM_TTL,
+    max_size=_MAX_HBCM_CACHE,
+    name="hbcm",
+)
 
 
 @dataclass
@@ -193,11 +196,9 @@ def evaluate_hbcm(
     cache_key = f"{clean_und}:{dir_norm}"
     now_ts = time.time()
     if not is_testing:
-        with _HBCM_LOCK:
-            if cache_key in _HBCM_CACHE:
-                cached_time, cached_res = _HBCM_CACHE[cache_key]
-                if now_ts - cached_time < _HBCM_TTL:
-                    return cached_res
+        cached_res = _HBCM_CACHE.get(cache_key)
+        if cached_res is not None:
+            return cached_res
 
     config = get_hbcm_constituents(clean_und)
     if not config:
@@ -225,27 +226,14 @@ def evaluate_hbcm(
         quotes_map = mock_quotes
     elif not is_testing:
         try:
-            from market.quotes import _QUOTE_CACHE, _quote_cache_lock, get_quote
+            from market.quotes import get_quote
 
-            # Try reading fast from in-memory cache first
-            needed_symbols = []
-            with _quote_cache_lock:
-                for s in symbols:
-                    for k in (f"NSE:{s}", s, f"{s}.NS"):
-                        if k in _QUOTE_CACHE:
-                            quotes_map[s] = _QUOTE_CACHE[k][1]
-                            break
-                    if s not in quotes_map:
-                        needed_symbols.append(f"NSE:{s}")
-
-            # If any missing from cache, fetch quote
-            if needed_symbols:
-                live_q = get_quote(needed_symbols)
-                for s in symbols:
-                    for k in (f"NSE:{s}", s):
-                        if k in live_q and live_q[k]:
-                            quotes_map[s] = live_q[k]
-                            break
+            live_q = get_quote([f"NSE:{s}" for s in symbols])
+            for s in symbols:
+                for k in (f"NSE:{s}", s, f"{s}.NS"):
+                    if k in live_q and live_q[k]:
+                        quotes_map[s] = live_q[k]
+                        break
         except Exception as e_q:
             logger.debug(f"[HBCM] Quotes fetch warning: {e_q}")
 
@@ -568,10 +556,6 @@ def evaluate_hbcm(
     )
 
     if not is_testing:
-        with _HBCM_LOCK:
-            _HBCM_CACHE[cache_key] = (now_ts, res)
-            _HBCM_CACHE.move_to_end(cache_key)
-            while len(_HBCM_CACHE) > _MAX_HBCM_CACHE:
-                _HBCM_CACHE.popitem(last=False)
+        _HBCM_CACHE.set(cache_key, res, timestamp=now_ts)
 
     return res

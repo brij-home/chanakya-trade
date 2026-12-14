@@ -130,17 +130,37 @@ def _fresh_live_vix(max_age_seconds: float = 30.0) -> Optional[float]:
             snapshots = get_quote(symbol, ws_only=True)
         except TypeError:
             snapshots = None
-        quote = snapshots.get(symbol) if isinstance(snapshots, dict) else None
+        quote = (
+            (
+                snapshots.get(symbol)
+                or snapshots.get("INDIAVIX")
+                or snapshots.get("NSE:INDIAVIX-INDEX")
+            )
+            if isinstance(snapshots, dict)
+            else None
+        )
         ws_val = _validate_live_vix_quote(quote, max_age_seconds)
         if ws_val is not None:
             return ws_val
 
-        # If WS-only returned None OR a stale/unverified cached tick, fall back to fresh REST quote.
+        # If WS-only returned None OR a stale/unverified cached tick, fall back to fresh REST quote
+        # with URGENT priority so Strike-2 SCANNER_QUOTE shedding never starves Regime Governor.
         try:
-            snapshots = get_quote(symbol, bypass_cache=True)
+            snapshots = get_quote(symbol, bypass_cache=True, priority="URGENT")
         except TypeError:
-            snapshots = get_quote(symbol)
-        quote = snapshots.get(symbol) if isinstance(snapshots, dict) else None
+            try:
+                snapshots = get_quote(symbol, bypass_cache=True)
+            except TypeError:
+                snapshots = get_quote(symbol)
+        quote = (
+            (
+                snapshots.get(symbol)
+                or snapshots.get("INDIAVIX")
+                or snapshots.get("NSE:INDIAVIX-INDEX")
+            )
+            if isinstance(snapshots, dict)
+            else None
+        )
         return _validate_live_vix_quote(quote, max_age_seconds)
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         logger.warning("[regime_governor] Fresh VIX quote unavailable: %s", exc)

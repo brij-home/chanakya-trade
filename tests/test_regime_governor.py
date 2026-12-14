@@ -208,3 +208,29 @@ def test_fresh_vix_falls_back_to_rest_when_ws_only_is_stale(monkeypatch):
     assert governor._fresh_live_vix() == 17.56
     assert (True, False) in seen_calls
     assert (False, True) in seen_calls
+
+
+def test_fresh_vix_rest_fallback_uses_urgent_priority(monkeypatch):
+    """REST fallback for India VIX must request URGENT priority to survive Strike-2 scanner shedding."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import market.quotes
+    import analysis.regime_governor as governor
+
+    fresh_rest = SimpleNamespace(
+        last_price=14.81,
+        provider="FYERS",
+        data_state="LIVE",
+        received_at=datetime.now(timezone.utc).isoformat(),
+    )
+    calls = []
+
+    def _fake_urgent_quote(symbol, ws_only=False, bypass_cache=False, priority="NORMAL"):
+        calls.append((ws_only, bypass_cache, priority))
+        if ws_only:
+            return {}
+        return {"NSE:INDIAVIX-INDEX": fresh_rest}
+
+    monkeypatch.setattr(market.quotes, "get_quote", _fake_urgent_quote)
+    assert governor._fresh_live_vix() == 14.81
+    assert (False, True, "URGENT") in calls

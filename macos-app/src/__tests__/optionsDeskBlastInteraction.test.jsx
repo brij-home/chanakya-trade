@@ -148,6 +148,8 @@ describe('OptionsDeskView - Blast Badge Interaction & Theme-Adaptive Popover', (
     expect(handleOpenOrder).toHaveBeenCalledWith(
       expect.objectContaining({
         symbol: 'NIFTY 23150 CE',
+        lotSize: 65,
+        qty: 65,
       })
     )
 
@@ -171,5 +173,75 @@ describe('OptionsDeskView - Blast Badge Interaction & Theme-Adaptive Popover', (
     await waitFor(() => {
       expect(screen.queryByTitle('Close Popover')).toBeNull()
     })
+  })
+
+  it('shows EOD settled matrix header when market is closed and resolves canonical NIFTY lot size', async () => {
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (String(url).includes('/skills/gex_snapshot')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              symbol: 'NIFTY',
+              spot_price: 25719.45,
+              data_state: 'OFF_MARKET',
+              is_market_open: false,
+              is_realtime: false,
+              is_broker: true,
+              data_source: 'fyers',
+              lot_size: 65,
+              pcr: 0.77,
+              zero_gamma: 25750,
+              call_wall: 26000,
+              put_support: 25000,
+              max_pain: 26000,
+              options_chain: [
+                {
+                  strike: 25700,
+                  is_atm: true,
+                  calls_oi: '40.0L',
+                  calls_oi_chg: '+2.0L',
+                  calls_gex: '+12.5Cr',
+                  calls_iv: '13.1%',
+                  calls_bid: 180.0,
+                  calls_ask: 181.0,
+                  puts_oi: '30.0L',
+                  puts_oi_chg: '+1.5L',
+                  puts_gex: '-10.2Cr',
+                  puts_iv: '13.2%',
+                  puts_bid: 140.0,
+                  puts_ask: 141.0,
+                },
+              ],
+              blast_radar: [],
+            }),
+        })
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ data: {} }) })
+    })
+
+    render(<OptionsDeskView selectedSymbol="NIFTY" />)
+
+    expect(await screen.findByText(/EOD OPTIONS DECISION MATRIX \(NIFTY\)/i)).toBeTruthy()
+    expect(await screen.findByText(/EOD SETTLED ENGINE/i)).toBeTruthy()
+    expect(screen.queryByText(/LIVE QUANT ENGINE/i)).toBeNull()
+    expect(await screen.findByText(/Strad: ₹322/i)).toBeTruthy()
+  })
+
+  it('renders DeltaHedgeCard cleanly without ReferenceError on hedge summary', async () => {
+    const DeltaHedgeCard = (await import('../renderer/src/components/Cards/DeltaHedgeCard')).default
+    render(
+      <DeltaHedgeCard
+        data={{
+          underlying: 'NIFTY',
+          spot_price: 25719.45,
+          net_delta: 0.52,
+          target_delta: 0,
+          lot_size: 65,
+        }}
+      />
+    )
+    expect(await screen.findByText(/DELTA HEDGING & RISK CONTROL/i)).toBeTruthy()
+    expect(await screen.findByText(/Hedge Required:/i)).toBeTruthy()
   })
 })

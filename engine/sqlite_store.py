@@ -93,9 +93,25 @@ class SQLiteAlertStore:
     """
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
+        from engine.db_pool import get_sqlite_pool
+
         self.db_path = Path(db_path) if db_path else get_default_db_path()
         self._lock = threading.Lock()
+        self._pool = get_sqlite_pool(
+            self.db_path,
+            max_conns=8,
+            timeout=30.0,
+            page_cache_kb=65536,
+            mmap_size=268435456,
+            synchronous="NORMAL",
+        )
         self._init_db()
+
+    def close(self) -> None:
+        """Close all pooled connections cleanly."""
+        from engine.db_pool import close_sqlite_pool
+
+        close_sqlite_pool(self.db_path)
 
     def _get_connection(self) -> _ManagedConnection:
         """Returns SQLite connection with shared institutional PRAGMAs wrapped in auto-closing manager."""
@@ -112,11 +128,12 @@ class SQLiteAlertStore:
 
     def _init_db(self) -> None:
         """Initializes database schema and indexes."""
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.acquire() as conn:
             try:
                 conn.execute("PRAGMA journal_mode = WAL;")
             except Exception as e_wal:
                 logger.debug(f"[SQLiteAlertStore] WAL pragma non-fatal: {e_wal}")
+        with self._lock, self._pool.transaction() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS alerts (
@@ -291,7 +308,7 @@ class SQLiteAlertStore:
         updated_at = now_str
         payload_json, payload_z = _encode_payload(d)
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO alerts (
@@ -415,7 +432,7 @@ class SQLiteAlertStore:
         if not rows_to_insert:
             return 0
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             conn.executemany(
                 """
                 INSERT INTO alerts (
@@ -505,7 +522,7 @@ class SQLiteAlertStore:
 
         staged_ids: list[str] = []
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             # 1. Upsert alert
             conn.execute(
                 """
@@ -608,7 +625,7 @@ class SQLiteAlertStore:
 
     def get_latest_outbox_version(self, alert_id: str) -> int:
         """Returns the highest event_version currently recorded in the outbox for an alert_id (0 if none)."""
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             row = conn.execute(
                 "SELECT MAX(event_version) as max_v FROM alert_outbox WHERE alert_id = ?;",
                 (alert_id,),
@@ -640,7 +657,7 @@ class SQLiteAlertStore:
         now_iso = datetime.now(timezone.utc).isoformat()
         payload_json, payload_z = _encode_payload(payload)
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             existing = conn.execute(
                 "SELECT outbox_id, payload_json, payload_z, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ? AND destination = ?;",
                 (alert_id, event_version, channel_upper, dest_clean),
@@ -700,7 +717,7 @@ class SQLiteAlertStore:
 
         chan_upper = channel.upper().strip() if channel else None
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             query = """
                 SELECT outbox_id, alert_id, event_version, channel, status, payload_json, payload_z,
                        attempts, max_attempts, last_error, claimed_by, claimed_at,
@@ -772,7 +789,7 @@ class SQLiteAlertStore:
         now_iso = now_dt.isoformat()
         lease_expiry_iso = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             row = conn.execute(
                 "SELECT claimed_by, status, attempts FROM alert_outbox WHERE outbox_id = ?;",
                 (outbox_id,),
@@ -814,7 +831,7 @@ class SQLiteAlertStore:
         """
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             row = conn.execute(
                 "SELECT claimed_by, status FROM alert_outbox WHERE outbox_id = ?;",
                 (outbox_id,),
@@ -858,7 +875,7 @@ class SQLiteAlertStore:
             return 0
         now_iso = datetime.now(timezone.utc).isoformat()
         channel_upper = channel.upper().strip()
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE alert_outbox
@@ -887,7 +904,7 @@ class SQLiteAlertStore:
         """
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             row = conn.execute(
                 "SELECT claimed_by, status, attempts, max_attempts FROM alert_outbox WHERE outbox_id = ?;",
                 (outbox_id,),
@@ -926,7 +943,7 @@ class SQLiteAlertStore:
     def mark_outbox_unknown(self, outbox_id: str, reason: str) -> bool:
         """Marks an ambiguous/unverified outbox entry explicitly UNKNOWN without blind ack."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE alert_outbox
@@ -957,7 +974,7 @@ class SQLiteAlertStore:
         event_id = f"aev-{uuid.uuid4().hex[:16]}"
         now_iso = datetime.now(timezone.utc).isoformat()
         pj, pz = _encode_payload(payload or {})
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO alert_events (
@@ -988,7 +1005,7 @@ class SQLiteAlertStore:
             query += " AND episode_id = ?"
             params.append(episode_id)
         query += " ORDER BY rowid ASC;"
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
             out = []
             for r in rows:
@@ -999,7 +1016,7 @@ class SQLiteAlertStore:
             return out
 
     def get_outbox_entry(self, outbox_id: str) -> Optional[dict[str, Any]]:
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             row = conn.execute(
                 "SELECT * FROM alert_outbox WHERE outbox_id = ? LIMIT 1;",
                 (outbox_id,),
@@ -1018,7 +1035,7 @@ class SQLiteAlertStore:
             query += " AND channel = ?"
             params.append(channel.upper().strip())
         query += " ORDER BY rowid ASC;"
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
             results = []
             for r in rows:
@@ -1037,7 +1054,7 @@ class SQLiteAlertStore:
         These are ambiguous deliveries needing reconciliation.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM alert_outbox
@@ -1068,7 +1085,7 @@ class SQLiteAlertStore:
         Otherwise transitions to terminal FAILED.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             row = conn.execute(
                 "SELECT status, attempts, max_attempts FROM alert_outbox WHERE outbox_id = ?;",
                 (outbox_id,),
@@ -1097,7 +1114,7 @@ class SQLiteAlertStore:
     def archive_completed_outbox(self, older_than_days: int = 7) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).isoformat()
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE alert_outbox
@@ -1113,14 +1130,14 @@ class SQLiteAlertStore:
 
     def clear(self) -> None:
         """Clears all records from alerts and alert_outbox tables."""
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             conn.execute("DELETE FROM alert_outbox;")
             conn.execute("DELETE FROM alerts;")
             conn.commit()
 
     def get_alert(self, alert_id: str) -> Optional[dict[str, Any]]:
         """Retrieves single alert payload by alert_id."""
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             row = conn.execute(
                 "SELECT payload_json, payload_z FROM alerts WHERE alert_id = ? LIMIT 1;",
                 (alert_id,),
@@ -1158,7 +1175,7 @@ class SQLiteAlertStore:
         query += " ORDER BY rowid DESC LIMIT ?"
         params.append(limit)
 
-        with self._lock, self._get_connection() as conn:
+        with self._pool.acquire() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
             return [_decode_payload(r) for r in rows]
 
@@ -1170,7 +1187,7 @@ class SQLiteAlertStore:
     ) -> bool:
         """Updates alert status and optionally latest LTP."""
         now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             row = conn.execute(
                 "SELECT payload_json, payload_z FROM alerts WHERE alert_id = ? LIMIT 1;",
                 (alert_id,),
@@ -1215,7 +1232,7 @@ class SQLiteAlertStore:
     def compact_bloated_payloads(self, min_bytes: int = 1024) -> int:
         """Losslessly compress legacy plain payload_json rows into payload_z."""
         updated = 0
-        with self._lock, self._get_connection() as conn:
+        with self._lock, self._pool.transaction() as conn:
             for tbl, pk in (
                 ("alerts", "alert_id"),
                 ("alert_outbox", "outbox_id"),

@@ -103,6 +103,44 @@ class OutboxWorker:
                         }
                 return None
 
+            def _is_quote_stale(
+                q_dict: Optional[dict[str, Any]], max_age_sec: float = 12.0
+            ) -> bool:
+                if not isinstance(q_dict, dict):
+                    return True
+                raw_ts = (
+                    q_dict.get("timestamp")
+                    or q_dict.get("exchange_timestamp")
+                    or q_dict.get("received_at")
+                )
+                if raw_ts is None:
+                    return False
+                try:
+                    import time as _time
+                    from datetime import datetime as _dt, timezone as _tz
+
+                    if isinstance(raw_ts, (int, float)):
+                        ts_sec = float(raw_ts) / 1000.0 if float(raw_ts) > 1e12 else float(raw_ts)
+                        return (_time.time() - ts_sec) > max_age_sec
+                    if isinstance(raw_ts, _dt):
+                        dt_utc = (
+                            raw_ts.replace(tzinfo=_tz.utc)
+                            if raw_ts.tzinfo is None
+                            else raw_ts.astimezone(_tz.utc)
+                        )
+                        return (_dt.now(_tz.utc) - dt_utc).total_seconds() > max_age_sec
+                    if isinstance(raw_ts, str):
+                        parsed = _dt.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                        dt_utc = (
+                            parsed.replace(tzinfo=_tz.utc)
+                            if parsed.tzinfo is None
+                            else parsed.astimezone(_tz.utc)
+                        )
+                        return (_dt.now(_tz.utc) - dt_utc).total_seconds() > max_age_sec
+                except Exception:
+                    return False
+                return False
+
             is_test_alert = bool(
                 getattr(alert_obj, "is_test", False)
                 or str(getattr(alert_obj, "environment", "")).upper() == "TEST"
@@ -129,8 +167,14 @@ class OutboxWorker:
                     from market.quotes import get_quote
 
                     live_quote = _normalize_quote_dict(get_quote(sym, ws_only=True), sym)
-                    if live_quote is None and not is_test_alert and in_market_now:
-                        live_quote = _normalize_quote_dict(get_quote(sym, ws_only=False), sym)
+                    if (
+                        not is_test_alert
+                        and in_market_now
+                        and (live_quote is None or _is_quote_stale(live_quote, max_age_sec=12.0))
+                    ):
+                        refreshed_q = _normalize_quote_dict(get_quote(sym, ws_only=False), sym)
+                        if refreshed_q is not None:
+                            live_quote = refreshed_q
                     if isinstance(live_quote, dict) and getattr(alert_obj, "option_type", None) in (
                         "CE",
                         "PE",
@@ -325,7 +369,10 @@ class OutboxWorker:
                     raise RuntimeError("Telegram send_push returned False")
                 return True
             except Exception as e_tg:
-                logger.error(f"[OutboxWorker] Telegram delivery error: {e_tg}")
+                if "Pre-dispatch revalidation held" in str(e_tg):
+                    logger.warning(f"[OutboxWorker] Telegram entry held: {e_tg}")
+                else:
+                    logger.error(f"[OutboxWorker] Telegram delivery error: {e_tg}")
                 raise
 
         elif channel == "FREE_TELEGRAM":
@@ -357,10 +404,17 @@ class OutboxWorker:
 
                 sent = free_index_router.dispatch(alert_obj, repository=self.store)
                 if not sent:
+                    skip_r = str(getattr(free_index_router, "last_skip_reason", "") or "")
+                    if skip_r.startswith("POLICY_FILTER:"):
+                        logger.info(f"[OutboxWorker] FREE_TELEGRAM skipped ({skip_r}) for {aid}")
+                        return True
                     raise RuntimeError(f"FreeIndexRouter dispatch returned False for {aid}")
                 return True
             except Exception as e_free:
-                logger.error(f"[OutboxWorker] FREE_TELEGRAM delivery error: {e_free}")
+                if "Pre-dispatch revalidation held" in str(e_free):
+                    logger.warning(f"[OutboxWorker] FREE_TELEGRAM entry held: {e_free}")
+                else:
+                    logger.error(f"[OutboxWorker] FREE_TELEGRAM delivery error: {e_free}")
                 raise
 
         else:
@@ -389,7 +443,10 @@ class OutboxWorker:
                 self.store.mark_outbox_acknowledged(outbox_id, worker_id=self.worker_id)
                 processed += 1
             except Exception as e:
-                logger.error(f"[OutboxWorker] Delivery error for {outbox_id}: {e}")
+                if "Pre-dispatch revalidation held" in str(e):
+                    logger.info(f"[OutboxWorker] Held {outbox_id}: {e}")
+                else:
+                    logger.error(f"[OutboxWorker] Delivery error for {outbox_id}: {e}")
                 self.store.mark_outbox_failed(outbox_id, error=str(e), worker_id=self.worker_id)
 
         return processed
@@ -443,3 +500,58 @@ def get_outbox_worker() -> OutboxWorker:
         if _global_outbox_worker is None:
             _global_outbox_worker = OutboxWorker()
         return _global_outbox_worker
+
+
+def dispatch_telegram_text(
+    text: str,
+    *,
+    chat_id: Optional[str] = None,
+    signal_id: Optional[str] = None,
+    disable_notification: Optional[bool] = None,
+    reply_to_message_id: Optional[int] = None,
+    on_success: Any = None,
+    alert_id: Optional[str] = None,
+    is_update: bool = False,
+    wait: Optional[bool] = None,
+) -> Optional[bool]:
+    """Single canonical Telegram dispatch gateway for synchronous & OutboxWorker callers."""
+    import inspect
+
+    from engine.alerts import _telegram_notify
+
+    candidate_kwargs: dict[str, Any] = {}
+    if chat_id is not None:
+        candidate_kwargs["chat_id"] = chat_id
+    if signal_id is not None:
+        candidate_kwargs["signal_id"] = signal_id
+    if disable_notification is not None:
+        candidate_kwargs["disable_notification"] = disable_notification
+    if reply_to_message_id is not None:
+        candidate_kwargs["reply_to_message_id"] = reply_to_message_id
+    if on_success is not None:
+        candidate_kwargs["on_success"] = on_success
+    if alert_id is not None:
+        candidate_kwargs["alert_id"] = alert_id
+    if is_update:
+        candidate_kwargs["is_update"] = is_update
+    if wait is not None:
+        candidate_kwargs["wait"] = wait
+
+    try:
+        sig = inspect.signature(_telegram_notify)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_var_kw:
+            return _telegram_notify(text, **candidate_kwargs)
+        filtered = {k: v for k, v in candidate_kwargs.items() if k in params}
+        return _telegram_notify(text, **filtered)
+    except (TypeError, ValueError):
+        try:
+            return _telegram_notify(text, **candidate_kwargs)
+        except TypeError:
+            if chat_id:
+                try:
+                    return _telegram_notify(text, chat_id=chat_id)
+                except TypeError:
+                    return _telegram_notify(text)
+            return _telegram_notify(text)

@@ -42,6 +42,7 @@ class FreeIndexRouter:
         self._lock = threading.Lock()
         self._dispatched_free_milestones: set[str] = set()
         self._dispatch_cooldowns: dict[str, float] = {}
+        self.last_skip_reason: str = ""
 
     def get_chat_id(self) -> Optional[str]:
         """
@@ -263,8 +264,10 @@ class FreeIndexRouter:
         Formats and dispatches the alert to the Free Index Channel with thread linkage
         and transactional FREE_TELEGRAM outbox audit parity.
         """
+        self.last_skip_reason = ""
         chat_id = self.get_chat_id()
         if not chat_id:
+            self.last_skip_reason = "POLICY_FILTER:NO_CHAT_ID"
             return False
 
         aid = str(getattr(alert, "alert_id", "") or getattr(alert, "id", "") or "")
@@ -281,6 +284,7 @@ class FreeIndexRouter:
                 not is_milestone and (now_ts - last_pacing) < 300.0
             ):  # 5 min cooldown per symbol for free channel
                 logger.debug(f"[FreeIndexRouter] Suppressed free channel pacing for {symbol}")
+                self.last_skip_reason = f"POLICY_FILTER:COOLDOWN:{symbol}"
                 return False
 
             # Milestone dedup and zero ghost lifecycle check (Invariant 19)
@@ -291,9 +295,11 @@ class FreeIndexRouter:
                         f"[FreeIndexRouter] Suppressed milestone {stage} for {aid}: "
                         f"Original setup was never dispatched to Free Channel."
                     )
+                    self.last_skip_reason = f"POLICY_FILTER:NO_PARENT_DISPATCH:{aid}"
                     return False
                 m_key = f"FREE:{aid}:{stage}"
                 if m_key in self._dispatched_free_milestones:
+                    self.last_skip_reason = f"POLICY_FILTER:DUPLICATE_MILESTONE:{m_key}"
                     return False
                 self._dispatched_free_milestones.add(m_key)
             else:

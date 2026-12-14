@@ -28,7 +28,7 @@ import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -414,18 +414,69 @@ def _compute_aci_volatility_multiplier(
     aci_ratio = st.target_alpha / max(0.04, cur_alpha)
 
     vol_ratio = 1.0
-    for vk in ("rv_20", "vix", "india_vix", "iv_atm"):
+    for vk in ("rv_20", "rv20", "vix", "india_vix", "iv_atm"):
         raw_v = features.get(vk)
         if raw_v is not None and not isinstance(raw_v, bool):
             try:
                 v_f = float(raw_v)
                 if math.isfinite(v_f) and v_f > 0:
+                    # 0DTE annualized option IV inflates near expiry close; when falling back to iv_atm
+                    # on DTE==0 with finite VRP, recover underlying realized vol proxy cleanly.
+                    if vk == "iv_atm":
+                        raw_dte = features.get("dte")
+                        raw_vrp = features.get("vrp")
+                        if (
+                            raw_dte is not None
+                            and raw_vrp is not None
+                            and float(raw_dte) == 0.0
+                            and math.isfinite(float(raw_vrp))
+                        ):
+                            v_f = max(8.0, min(v_f, v_f - float(raw_vrp)))
                     # Only scale UP above baseline (16%) on vol spikes to prevent premature shrinking
                     vol_ratio = max(1.0, min(1.85, (v_f / 16.0) ** 0.5))
                     break
             except (TypeError, ValueError) as exc_v:
                 logger.debug("[MetaLabeler] Non-numeric volatility skipped: %s", exc_v)
     return round(max(0.75, min(2.0, aci_ratio * vol_ratio)), 4)
+
+
+def compute_conformal_prediction_band(
+    prob: float,
+    conformal_q: float,
+    *,
+    features: Mapping[str, Any] | dict[str, Any] | None = None,
+    regime: str = "GLOBAL",
+    avg_win_r: float = 2.0,
+    avg_loss_r: float = 1.0,
+    epistemic_spread: float = 0.0,
+    enable_abstain: bool = True,
+) -> dict[str, Any]:
+    """Canonical split-conformal + volatility-ACI probability band and no-trade abstention evaluator."""
+    prob_clamped = float(np.clip(float(prob), 0.01, 0.99))
+    feat_dict = dict(features or {})
+    reg_u = str(regime or feat_dict.get("regime") or "GLOBAL").upper()
+    aci_mult = _compute_aci_volatility_multiplier(feat_dict, regime=reg_u)
+    half_band = float(
+        np.clip(
+            max(float(conformal_q or 0.14) * aci_mult, float(epistemic_spread) * 0.75), 0.03, 0.40
+        )
+    )
+    p_lo = round(float(np.clip(prob_clamped - half_band, 0.01, prob_clamped)), 4)
+    p_hi = round(float(np.clip(prob_clamped + half_band, prob_clamped, 0.99)), 4)
+    conf_unc = round(p_hi - p_lo, 4)
+
+    win_v = max(0.01, float(avg_win_r))
+    loss_v = max(0.01, abs(float(avg_loss_r)))
+    breakeven_wr = loss_v / max(1e-6, win_v + loss_v)
+    abstain = bool(enable_abstain and p_lo < (breakeven_wr - 0.04) and conf_unc >= 0.18)
+    return {
+        "conformal_p_lower": p_lo,
+        "conformal_p_upper": p_hi,
+        "conformal_uncertainty": conf_unc,
+        "abstain_recommended": abstain,
+        "breakeven_win_rate": round(breakeven_wr, 4),
+        "aci_multiplier": aci_mult,
+    }
 
 
 def _score_gbdt_isotonic_bundle(
@@ -896,20 +947,37 @@ def score_meta_label_and_kelly(
         x_norm = (imp - means) / np.where(stds > 1e-6, stds, 1.0)
         raw_prob = float(_sigmoid(float(x_norm @ weights + active_model.bias)))
         prob = round(float(np.clip(raw_prob, 0.02, 0.98)), 4)
-        conf_q = float(getattr(active_model, "conformal_q_global", 0.14) or 0.14) * aci_mult
-        p_lo = round(float(np.clip(prob - conf_q, 0.01, prob)), 4)
-        p_hi = round(float(np.clip(prob + conf_q, prob, 0.99)), 4)
-        conf_unc = round(p_hi - p_lo, 4)
+        band = compute_conformal_prediction_band(
+            prob,
+            float(getattr(active_model, "conformal_q_global", 0.14) or 0.14),
+            features=features,
+            regime=reg_u,
+            avg_win_r=float(active_model.avg_win_r),
+            avg_loss_r=float(active_model.avg_loss_r),
+            enable_abstain=False,
+        )
+        p_lo = float(band["conformal_p_lower"])
+        p_hi = float(band["conformal_p_upper"])
+        conf_unc = float(band["conformal_uncertainty"])
         prob_for_kelly = prob
 
     avg_win = max(0.01, float(active_model.avg_win_r))
     avg_loss = max(0.01, abs(float(active_model.avg_loss_r)))
     b_payoff = avg_win / avg_loss
     exp_net_r = round(prob * avg_win - (1.0 - prob) * avg_loss, 4)
-    breakeven_wr = avg_loss / max(1e-6, avg_win + avg_loss)
     is_gbdt_model = (
         getattr(active_model, "model_family", "l2_logistic") == "gbdt_isotonic_conformal"
     )
+    band_eval = compute_conformal_prediction_band(
+        prob,
+        max(0.03, conf_unc * 0.5),
+        features=features,
+        regime=reg_u,
+        avg_win_r=avg_win,
+        avg_loss_r=avg_loss,
+        enable_abstain=is_gbdt_model,
+    )
+    breakeven_wr = float(band_eval["breakeven_win_rate"])
     conformal_abstain = bool(is_gbdt_model and p_lo < (breakeven_wr - 0.04) and conf_unc >= 0.18)
 
     raw_kelly = ((prob_for_kelly * b_payoff) - (1.0 - prob_for_kelly)) / b_payoff

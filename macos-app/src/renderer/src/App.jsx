@@ -21,6 +21,7 @@ import NotificationDetailModal from './components/Notifications/NotificationDeta
 import { useNotificationStore } from './store/notificationStore'
 import SystemHealthPill from './components/Common/SystemHealthPill'
 import OpsDrawer from './components/Common/OpsDrawer'
+import BrokerPanel from './components/Sidebar/BrokerPanel'
 import { createVisibilityInterval } from './utils/visibilityPoll'
 
 // ── Lazy-loaded Workspace Views (Code-Split Chunks) ─────────────────────────
@@ -146,6 +147,7 @@ export default function App() {
   const [sectorDrilldown, setSectorDrilldown] = useState({ isOpen: false, sector: null })
   const [showHotkeyRef, setShowHotkeyRef] = useState(false)
   const [isOpsDrawerOpen, setIsOpsDrawerOpen] = useState(false)
+  const [isBrokerPanelOpen, setIsBrokerPanelOpen] = useState(false)
 
   // Per-view context state (passed to ContextBar and synchronized with global selectedSymbol)
   const [ctxSymbol, setCtxSymbol] = useState(selectedSymbol || 'NIFTY')
@@ -341,6 +343,17 @@ export default function App() {
     enabled: !!(port || port === 0) && setupPhase === 'ready',
   })
 
+  // Real-time Auto-Alert stream reconnect catch-up
+  const alertStreamConnectedOnceRef = useRef(false)
+  const handleAlertStreamOpen = useCallback(() => {
+    if (alertStreamConnectedOnceRef.current) {
+      // Catch up on any alerts, invalidations, or purges missed during SSE disconnect
+      useNotificationStore.getState().fetchAlerts(undefined, false)
+      window.dispatchEvent(new CustomEvent('auto-alerts-sync', { detail: { reason: 'sse_reconnect' } }))
+    }
+    alertStreamConnectedOnceRef.current = true
+  }, [])
+
   // ── Real-Time Auto-Alert Stream (Gamma Blasts, Squeezes, Circuits, Targets, Invalidation) ─────────
   const recentAlertsRef = useRef(new Map())
   const lastToastTimeRef = useRef(0)
@@ -353,6 +366,12 @@ export default function App() {
     const evtType = String(rawPayload.type || rawPayload.event_type || '').toLowerCase()
     if (evtType === 'regime_shift') {
       window.dispatchEvent(new CustomEvent('market-regime-shift', { detail: rawPayload }))
+      return
+    }
+
+    if (rawPayload.type === 'auto_alerts_sync') {
+      useNotificationStore.getState().fetchAlerts(undefined, false)
+      window.dispatchEvent(new CustomEvent('auto-alerts-sync', { detail: rawPayload }))
       return
     }
 
@@ -392,6 +411,12 @@ export default function App() {
 
     // Always record into persistent notification store (glanceable feed & history)
     useNotificationStore.getState().addNotification(payload)
+
+    // Keep Bell unread count at 0 if user is actively inspecting Alerts Manager
+    if (activeView === 'alerts') {
+      const aid = payload.id || payload.alert_id || payload.alert?.alert_id || payload.data?.alert_id
+      if (aid) useNotificationStore.getState().markAsRead(aid)
+    }
 
     // Notify Alerts Manager and other active screens that an alert arrived
     window.dispatchEvent(new CustomEvent('new-market-alert', { detail: payload }))
@@ -478,6 +503,7 @@ export default function App() {
 
   useSSEStream(alertStreamUrl, {
     onMessage: handleAlertMessage,
+    onOpen: handleAlertStreamOpen,
     enabled: !!(port || port === 0) && setupPhase === 'ready',
   })
 
@@ -742,6 +768,7 @@ export default function App() {
           <NotificationBell onOpenOrderTicket={handleOpenOrderTicket} />
 
           <ThemeToggle theme={theme} toggle={toggleTheme} />
+          <BrokerStatusPill onOpenBrokers={() => setIsBrokerPanelOpen(true)} />
           <SystemHealthPill
             onOpenDrawer={() => setIsOpsDrawerOpen((v) => !v)}
             onOpenOpsDeck={() => setActiveView('ops')}
@@ -923,6 +950,8 @@ export default function App() {
         }}
       />
 
+      {isBrokerPanelOpen && <BrokerPanel onClose={() => setIsBrokerPanelOpen(false)} />}
+
       {/* ── Toast Notifications ──────────────────────────────────────────── */}
       <ToastContainer />
     </div>
@@ -979,6 +1008,67 @@ function ThemeToggle({ theme, toggle }) {
     >
       <span className="text-sm">{isDark ? '🌙' : '☀️'}</span>
       <span className="hidden sm:inline text-[11px]">{isDark ? 'Dark' : 'Light'}</span>
+    </button>
+  )
+}
+
+/* ── BrokerStatusPill ──────────────────────────────────────────────────── */
+function BrokerStatusPill({ onOpenBrokers }) {
+  const brokerStatuses = useChatStore((s) => s.brokerStatuses)
+  const brokerStatusReady = useChatStore((s) => s.brokerStatusReady)
+
+  const fyers = brokerStatuses?.fyers
+  const connectedList = Object.entries(brokerStatuses || {}).filter(([, b]) => b?.authenticated)
+  const isFyersLive = !!fyers?.authenticated
+  const primaryEntry = isFyersLive
+    ? ['fyers', fyers]
+    : connectedList[0] || null
+
+  const label = primaryEntry
+    ? (primaryEntry[0] === 'fyers' ? 'FYERS' : primaryEntry[0].toUpperCase())
+    : (fyers?.configured ? 'FYERS' : (brokerStatusReady ? 'NO BROKER' : 'BROKER…'))
+
+  const isConnected = !!primaryEntry
+  const isConfiguredOnly = !isConnected && !!fyers?.configured
+  const color = isConnected
+    ? 'var(--color-emerald)'
+    : isConfiguredOnly
+      ? 'var(--color-gold)'
+      : 'var(--color-muted)'
+  const bg = isConnected
+    ? 'rgba(0, 214, 143, 0.12)'
+    : isConfiguredOnly
+      ? 'rgba(245, 166, 35, 0.14)'
+      : 'var(--color-panel)'
+  const border = isConnected
+    ? 'rgba(0, 214, 143, 0.35)'
+    : isConfiguredOnly
+      ? 'rgba(245, 166, 35, 0.35)'
+      : 'var(--color-border)'
+
+  const title = isConnected
+    ? `${label} Connected (${primaryEntry[1]?.role || 'both'}) — Click to manage brokers`
+    : isConfiguredOnly
+      ? 'Fyers configured but not authenticated — Click to connect'
+      : 'No broker connected — Click to connect Fyers or standby broker'
+
+  return (
+    <button
+      type="button"
+      onClick={onOpenBrokers}
+      className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-mono font-bold transition-all cursor-pointer border hover:brightness-110"
+      style={{ background: bg, borderColor: border, color }}
+      title={title}
+      data-testid="broker-status-pill"
+    >
+      <span
+        className="w-2 h-2 rounded-full flex-shrink-0"
+        style={{
+          background: color,
+          boxShadow: isConnected ? '0 0 6px rgba(0,214,143,0.7)' : 'none',
+        }}
+      />
+      <span>{label}</span>
     </button>
   )
 }

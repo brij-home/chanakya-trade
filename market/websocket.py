@@ -207,6 +207,21 @@ def _to_ws_symbol(instrument: str) -> str:
         if sym_upper in _MALFORMED_INDEX_MAP:
             return _MALFORMED_INDEX_MAP[sym_upper]
 
+        sym_base = sym_upper[:-3] if sym_upper.endswith("-EQ") else sym_upper
+        try:
+            from market.instruments import COMMODITY_SYMBOLS, CURRENCY_SYMBOLS
+
+            if sym_base in COMMODITY_SYMBOLS or sym_base in CURRENCY_SYMBOLS:
+                from brokers.fyers import _to_fyers_symbol
+
+                venue = "MCX" if sym_base in COMMODITY_SYMBOLS else "CDS"
+                resolved_non_eq = _to_fyers_symbol(f"{venue}:{sym_base}")
+                if resolved_non_eq:
+                    return resolved_non_eq
+                return f"{venue}:{sym_base}"
+        except Exception as e_suppressed:
+            logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
+
         # Already in Fyers format (has -EQ, -INDEX, FUT, options, etc.)
         if sym_upper.endswith(
             ("-EQ", "-INDEX", "-BE", "-SM", "-BZ", "-GB", "FUT", "CE", "PE")
@@ -253,7 +268,7 @@ except Exception:
     DEFAULT_SYMBOLS = []
 
 
-@dataclass
+@dataclass(slots=True)
 class Tick:
     """A single price tick from WebSocket."""
 
@@ -292,12 +307,27 @@ class Tick:
         return max(0.0, time.time() - check_ts)
 
 
+_MAX_TICKS_CACHE = 4096
+_MAX_DEPTH5_CACHE = 2048
+
+
 class WebSocketManager:
     """
     Manages the Fyers WebSocket connection for real-time market data.
 
     Singleton — one connection per session, shared across all modules.
     """
+
+    def _cap_caches_locked(self) -> None:
+        """Evict oldest keys if tick or depth caches exceed hard caps (caller holds self._lock)."""
+        if len(self._ticks) > _MAX_TICKS_CACHE:
+            overflow = len(self._ticks) - _MAX_TICKS_CACHE
+            for k in list(self._ticks.keys())[:overflow]:
+                self._ticks.pop(k, None)
+        if len(self._depth_5_cache) > _MAX_DEPTH5_CACHE:
+            overflow = len(self._depth_5_cache) - _MAX_DEPTH5_CACHE
+            for k in list(self._depth_5_cache.keys())[:overflow]:
+                self._depth_5_cache.pop(k, None)
 
     def __init__(self, lite_mode: bool = False) -> None:
         self._ws = None
@@ -405,38 +435,137 @@ class WebSocketManager:
         """Dedicated background worker draining BisectDepthBook sorting off the WS thread."""
         while self._running:
             try:
-                item = self._depth_queue.get(timeout=0.2)
+                raw_item = self._depth_queue.get(timeout=0.2)
             except queue.Empty:
                 self._depth_head_ts = None
                 self.emit_queue_telemetry(force=False)
                 continue
-            if item is None:
+            if raw_item is None:
                 break
-            clean_sym, b_raw, a_raw, tick = item
-            self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
+
+            batch: list[tuple[float, tuple[Any, Any, Any, Any]]] = []
+            if (
+                isinstance(raw_item, tuple)
+                and len(raw_item) == 2
+                and isinstance(raw_item[0], float)
+            ):
+                batch.append(raw_item)
+                self._depth_head_ts = raw_item[0]
+            else:
+                batch.append((time.monotonic(), raw_item))
+
+            max_batch = 256 if self._depth_queue.qsize() >= 256 else 64
+            while len(batch) < max_batch:
+                try:
+                    nxt = self._depth_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    break
+                if isinstance(nxt, tuple) and len(nxt) == 2 and isinstance(nxt[0], float):
+                    batch.append(nxt)
+                else:
+                    batch.append((time.monotonic(), nxt))
+
+            # Coalesce multiple stacked depth updates for the same symbol while keeping latest snapshot
+            latest_by_sym: dict[str, tuple[Any, Any, Any]] = {}
+            for item in batch:
+                try:
+                    _ts_enq, payload = item
+                    clean_sym, b_raw, a_raw, tick = payload
+                    latest_by_sym[clean_sym] = (b_raw, a_raw, tick)
+                except Exception as exc_unpack:
+                    logger.debug("[market.websocket] Malformed depth item skipped: %s", exc_unpack)
+
+            for clean_sym, (b_raw, a_raw, tick) in latest_by_sym.items():
+                self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
+
             if self._depth_queue.empty():
                 self._depth_head_ts = None
+            else:
+                try:
+                    with self._depth_queue.mutex:
+                        q_head = self._depth_queue.queue[0] if self._depth_queue.queue else None
+                    if (
+                        isinstance(q_head, tuple)
+                        and len(q_head) == 2
+                        and isinstance(q_head[0], float)
+                    ):
+                        self._depth_head_ts = q_head[0]
+                    else:
+                        self._depth_head_ts = batch[-1][0]
+                except Exception as exc_head:
+                    logger.debug("[market.websocket] Queue head inspect skipped: %s", exc_head)
+                    self._depth_head_ts = batch[-1][0]
             self.emit_queue_telemetry(force=False)
 
-    def _check_connection_health(self) -> bool:
-        """Evaluates connection health. Returns False and initiates reconnect if connection is a zombie."""
-        if not self._connected or not self._access_token:
+    def _is_any_market_or_preopen_active(self) -> bool:
+        """Returns True if any Indian exchange is open or in pre-open warm window (08:55+ IST)."""
+        try:
+            from market.calendar import is_market_open, is_trading_day, IST
+            from datetime import datetime, time as dt_time
+
+            if is_market_open("NSE") or is_market_open("MCX") or is_market_open("BSE"):
+                return True
+            now_ist = datetime.now(IST)
+            if is_trading_day(now_ist.date()) and dt_time(8, 55) <= now_ist.time() < dt_time(9, 15):
+                return True
+            return False
+        except Exception:
             return True
 
-        with self._lock:
-            sub_count = len(self._subscribed)
-        if sub_count == 0:
-            return True
-
-        # Check if any subscribed exchange market is open
+    def _has_active_streaming_for_subscriptions(self, subscribed_snapshot: set[str]) -> bool:
+        """Return True iff at least one subscribed Fyers exchange is currently in live trading hours."""
+        if not subscribed_snapshot:
+            return False
         try:
             from market.calendar import is_market_open
 
-            mkt_open = is_market_open("NSE") or is_market_open("MCX") or is_market_open("BSE")
-        except Exception:
-            mkt_open = True
+            exchanges_seen: set[str] = set()
+            for sym in subscribed_snapshot:
+                upper = str(sym or "").upper()
+                if upper.startswith(("CRYPTO:", "BINANCE:", "DERIBIT:")):
+                    continue
+                if upper.startswith("MCX:"):
+                    exchanges_seen.add("MCX")
+                elif upper.startswith(("CDS:", "BCD:")):
+                    exchanges_seen.add("CDS")
+                elif upper.startswith(("BSE:", "BFO:")):
+                    exchanges_seen.add("BSE")
+                else:
+                    exchanges_seen.add("NSE")
 
-        if not mkt_open:
+            if not exchanges_seen:
+                return False
+            return any(is_market_open(exch) for exch in exchanges_seen)
+        except Exception:
+            return True
+
+    def _check_connection_health(self) -> bool:
+        """Evaluates connection health. Returns False and initiates reconnect if disconnected or zombie."""
+        if not (self._running or self._connected) or not self._access_token:
+            return True
+
+        mkt_open = self._is_any_market_or_preopen_active()
+
+        if not self._connected:
+            if mkt_open and not self._is_reconnecting:
+                logger.info(
+                    "[WebSocket] Disconnected during active/pre-open market session. Triggering watchdog reconnect."
+                )
+                self._schedule_proactive_reconnect(delay_sec=1.0)
+                return False
+            return True
+
+        with self._lock:
+            sub_snapshot = set(self._subscribed)
+        sub_count = len(sub_snapshot)
+        if sub_count == 0:
+            return True
+
+        # Do not run packet-silence zombie checks during pre-open (08:55-09:15 IST) or when none
+        # of the subscribed exchanges (e.g. NSE/BSE during evening MCX hours) are streaming ticks.
+        if not self._has_active_streaming_for_subscriptions(sub_snapshot):
             return True
 
         now = time.time()
@@ -468,55 +597,136 @@ class WebSocketManager:
 
     def _run_dispatch_worker(self) -> None:
         """Asynchronously dispatches incoming ticks to registered listeners without stalling the socket thread."""
+        mm_getter = None
+        tw_getter = None
         while self._running:
             try:
-                tick = self._dispatch_queue.get(timeout=0.2)
+                raw_item = self._dispatch_queue.get(timeout=0.2)
             except queue.Empty:
                 self._dispatch_head_ts = None
                 self.emit_queue_telemetry(force=False)
                 continue
-            if tick is None:
+            if raw_item is None:
                 break
-            if self._dispatch_queue.empty():
-                self._dispatch_head_ts = None
-            self.emit_queue_telemetry(force=False)
-            # Ingest into MarketMatrix for ultra-low latency RAM stats and live candle weaving
-            try:
-                from engine.market_matrix import get_market_matrix
 
-                get_market_matrix().on_tick(tick)
-            except Exception as e_mm:
-                logger.debug(f"[WebSocket] MarketMatrix ingestion error: {e_mm}")
+            q_backlog = self._dispatch_queue.qsize()
+            batch: list[tuple[float, Any]] = []
+            stop_requested = False
 
-            # Ingest into Columnar Parquet Tick Warehouse
-            try:
-                from engine.tick_warehouse import get_tick_warehouse
+            def _unpack(entry: Any) -> tuple[float, Any]:
+                if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], float):
+                    return entry[0], entry[1]
+                return time.monotonic(), entry
 
-                ts_ms = (
-                    int(tick.timestamp * 1000) if tick.timestamp and tick.timestamp > 0 else None
-                )
-                get_tick_warehouse().record_tick_async(
-                    symbol=tick.symbol,
-                    ltp=tick.ltp,
-                    bid=getattr(tick, "bid", 0.0) or 0.0,
-                    ask=getattr(tick, "ask", 0.0) or 0.0,
-                    bid_qty=int(getattr(tick, "bid_qty", 0) or 0),
-                    ask_qty=int(getattr(tick, "ask_qty", 0) or 0),
-                    volume=int(getattr(tick, "delta_volume", 0) or 0),
-                    oi=int(getattr(tick, "oi", 0) or 0),
-                    flag="WS_TICK",
-                    timestamp_ms=ts_ms,
-                )
-            except Exception as e_wh:
-                logger.debug(f"[WebSocket] TickWarehouse ingestion error: {e_wh}")
+            enq0, tick0 = _unpack(raw_item)
+            if tick0 is None:
+                break
+            batch.append((enq0, tick0))
 
+            max_batch = 512 if q_backlog >= 256 else 32
+            while len(batch) < max_batch:
+                try:
+                    nxt = self._dispatch_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    stop_requested = True
+                    break
+                e_ts, t_obj = _unpack(nxt)
+                if t_obj is None:
+                    stop_requested = True
+                    break
+                batch.append((e_ts, t_obj))
+
+            self._dispatch_head_ts = batch[0][0]
+
+            if q_backlog >= 256 and len(batch) > 1:
+                conflated: dict[str, Any] = {}
+                for _e_ts, t_obj in batch:
+                    sym_k = getattr(t_obj, "symbol", None) or (
+                        t_obj.get("symbol") if isinstance(t_obj, dict) else ""
+                    )
+                    if not sym_k:
+                        continue
+                    prev_t = conflated.get(sym_k)
+                    if (
+                        prev_t is not None
+                        and not isinstance(t_obj, dict)
+                        and not isinstance(prev_t, dict)
+                    ):
+                        try:
+                            prev_dv = int(getattr(prev_t, "delta_volume", 0) or 0)
+                            cur_dv = int(getattr(t_obj, "delta_volume", 0) or 0)
+                            if prev_dv > 0:
+                                t_obj.delta_volume = prev_dv + cur_dv
+                        except Exception as exc_dv:
+                            logger.debug(
+                                f"[WS] Delta volume conflation skipped for {sym_k}: {exc_dv}"
+                            )
+                    conflated[sym_k] = t_obj
+                ticks_to_process = list(conflated.values()) if conflated else [t for _, t in batch]
+            else:
+                ticks_to_process = [t for _, t in batch]
+
+            if mm_getter is None:
+                try:
+                    from engine.market_matrix import get_market_matrix
+
+                    mm_getter = get_market_matrix
+                except Exception:
+                    mm_getter = None
+            if tw_getter is None:
+                try:
+                    from engine.tick_warehouse import get_tick_warehouse
+
+                    tw_getter = get_tick_warehouse
+                except Exception:
+                    tw_getter = None
+
+            mm = mm_getter() if mm_getter else None
+            tw = tw_getter() if tw_getter else None
             with self._lock:
                 callbacks = list(self._callbacks)
-            for cb in callbacks:
-                try:
-                    cb(tick)
-                except Exception as e:
-                    logger.debug(f"[WebSocket] Listener error: {e}")
+
+            for tick in ticks_to_process:
+                if mm is not None:
+                    try:
+                        mm.on_tick(tick)
+                    except Exception as e_mm:
+                        logger.debug(f"[WebSocket] MarketMatrix ingestion error: {e_mm}")
+
+                if tw is not None:
+                    try:
+                        ts_val = getattr(tick, "timestamp", 0.0) or 0.0
+                        ts_ms = int(ts_val * 1000) if ts_val > 0 else None
+                        tw.record_tick_async(
+                            symbol=tick.symbol,
+                            ltp=tick.ltp,
+                            bid=getattr(tick, "bid", 0.0) or 0.0,
+                            ask=getattr(tick, "ask", 0.0) or 0.0,
+                            bid_qty=int(getattr(tick, "bid_qty", 0) or 0),
+                            ask_qty=int(getattr(tick, "ask_qty", 0) or 0),
+                            volume=int(getattr(tick, "delta_volume", 0) or 0),
+                            oi=int(getattr(tick, "oi", 0) or 0),
+                            flag="WS_TICK",
+                            timestamp_ms=ts_ms,
+                        )
+                    except Exception as e_wh:
+                        logger.debug(f"[WebSocket] TickWarehouse ingestion error: {e_wh}")
+
+                for cb in callbacks:
+                    try:
+                        cb(tick)
+                    except Exception as e:
+                        logger.debug(f"[WebSocket] Listener error: {e}")
+
+            if self._dispatch_queue.empty():
+                self._dispatch_head_ts = None
+            else:
+                self._dispatch_head_ts = batch[-1][0]
+            self.emit_queue_telemetry(force=False)
+            if stop_requested:
+                break
 
     def start(self, access_token: str, app_id: str) -> None:
         """
@@ -610,13 +820,18 @@ class WebSocketManager:
             self._depth_queue.put_nowait(None)
         except Exception as e_suppressed:
             logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
-        if self._dispatch_thread and self._dispatch_thread.is_alive():
+        cur_t = threading.current_thread()
+        if (
+            self._dispatch_thread
+            and self._dispatch_thread is not cur_t
+            and self._dispatch_thread.is_alive()
+        ):
             try:
                 self._dispatch_thread.join(timeout=timeout)
             except Exception as e_suppressed:
                 logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
         self._dispatch_thread = None
-        if self._depth_thread and self._depth_thread.is_alive():
+        if self._depth_thread and self._depth_thread is not cur_t and self._depth_thread.is_alive():
             try:
                 self._depth_thread.join(timeout=timeout)
             except Exception as e_suppressed:
@@ -629,6 +844,7 @@ class WebSocketManager:
         self._depth_connected = False
         with self._lock:
             self._subscribed.clear()
+            self._depth_subscribed.clear()
         self._ws = None
         self._depth_ws = None
 
@@ -646,7 +862,7 @@ class WebSocketManager:
         except Exception as exc:
             logger.debug("[market.websocket] Arbiter slot release on disconnect skipped: %s", exc)
 
-        if self._thread and self._thread.is_alive():
+        if self._thread and self._thread is not cur_t and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self._thread = None
 
@@ -714,29 +930,42 @@ class WebSocketManager:
         #     submitting an invalid one (the latter is caught by the broker, the former is silent data loss).
         verified_ws_symbols = []
         dropped_invalids = []
+        _probe_cache: dict[str, bool] = {}
+        try:
+            from market.symbol_master import (
+                _EXCHANGE_MASTERS,
+                get_symbol_info,
+                is_master_snapshot_available,
+            )
+        except Exception:
+            _EXCHANGE_MASTERS = {}
+            get_symbol_info = None  # type: ignore[assignment]
+            is_master_snapshot_available = None  # type: ignore[assignment]
+
         for s in ws_symbols:
             # Bypass check for test mock symbols in unit tests
             if s.startswith(("NSE:EXTRA_", "NSE:PERSIST_")):
                 verified_ws_symbols.append(s)
                 continue
             try:
-                from market.symbol_master import get_symbol_info, load_master
+                if not callable(get_symbol_info) or not callable(is_master_snapshot_available):
+                    verified_ws_symbols.append(s)
+                    continue
 
-                # Probe whether the relevant master file is actually available (not stale/offline).
-                # If load_master itself raises, we are in DEGRADED mode — pass through.
                 exch_prefix = s.split(":", 1)[0].upper() if ":" in s else "NSE"
-                from market.symbol_master import _EXCHANGE_MASTERS
-
                 _probe_master = _EXCHANGE_MASTERS.get(exch_prefix, ("NSE_CM",))[0]
-                try:
-                    load_master(_probe_master)  # raises RuntimeError when truly unavailable
-                    master_available = True
-                except Exception as _e_probe:
-                    master_available = False
-                    logger.warning(
-                        f"[WebSocket] Symbol master DEGRADED for '{s}' (master='{_probe_master}'): {_e_probe}."
-                        " Passing through to broker — Fyers SDK will reject genuine invalids via -300."
-                    )
+                if _probe_master not in _probe_cache:
+                    try:
+                        _probe_cache[_probe_master] = bool(
+                            is_master_snapshot_available(_probe_master)
+                        )
+                    except Exception as _e_probe:
+                        _probe_cache[_probe_master] = False
+                        logger.warning(
+                            f"[WebSocket] Symbol master DEGRADED for '{s}' (master='{_probe_master}'): {_e_probe}."
+                            " Passing through to broker — Fyers SDK will reject genuine invalids via -300."
+                        )
+                master_available = _probe_cache[_probe_master]
 
                 if master_available:
                     info = get_symbol_info(s)
@@ -796,13 +1025,14 @@ class WebSocketManager:
                     )
                     new_symbols = new_symbols[:remaining_cap]
 
-            if not new_symbols:
-                return
+        if not new_symbols:
+            return
 
-            try:
-                CHUNK_SIZE = 400
-                subscribed_any: list[str] = []
-                for i in range(0, len(new_symbols), CHUNK_SIZE):
+        CHUNK_SIZE = 400
+        subscribed_any: list[str] = []
+        try:
+            for i in range(0, len(new_symbols), CHUNK_SIZE):
+                with sub_lock:
                     if not self._ws or not self._connected:
                         logger.debug("[WebSocket] Disconnected during batch subscription dispatch")
                         break
@@ -829,14 +1059,14 @@ class WebSocketManager:
                     with self._lock:
                         self._subscribed.update(batch)
                     subscribed_any.extend(batch)
-                    if i + CHUNK_SIZE < len(new_symbols):
-                        time.sleep(0.05)
-                logger.info(
-                    f"Subscribed to {len(subscribed_any)} symbols (batched in chunks of {CHUNK_SIZE})"
-                )
-            except Exception as e:
-                logger.error(f"Subscribe failed: {e}", exc_info=True)
-                return
+                if i + CHUNK_SIZE < len(new_symbols):
+                    time.sleep(0.05)
+            logger.info(
+                f"Subscribed to {len(subscribed_any)} symbols (batched in chunks of {CHUNK_SIZE})"
+            )
+        except Exception as e:
+            logger.error(f"Subscribe failed: {e}", exc_info=True)
+            return
 
         if record_in_manager and subscribed_any:
             try:
@@ -1069,6 +1299,7 @@ class WebSocketManager:
             return
         with self._lock:
             self._ticks.update(ticks_by_key)
+            self._cap_caches_locked()
 
     def purge_symbols(self, symbols: list[str]) -> int:
         """Remove specified symbols and their canonical aliases from tick cache."""
@@ -1231,12 +1462,7 @@ class WebSocketManager:
 
             # Adaptive delay: back off to 60.0s during off-market hours to avoid thread/socket storms
             if delay_sec is None:
-                try:
-                    from market.calendar import is_market_open
-
-                    market_open = is_market_open("NSE")
-                except Exception:
-                    market_open = True
+                market_open = self._is_any_market_or_preopen_active()
                 effective_delay = 3.0 if market_open else 60.0
             else:
                 effective_delay = delay_sec
@@ -1250,18 +1476,11 @@ class WebSocketManager:
                     time.sleep(effective_delay)
                     if getattr(self, "_running", False) and not getattr(self, "_connected", False):
                         # Re-check market status before attempting connection
-                        try:
-                            from market.calendar import is_market_open
-
-                            if not is_market_open("NSE"):
-                                logger.info(
-                                    "[WebSocket] Off-market session detected ('NSE' closed). Pausing proactive reconnect."
-                                )
-                                return
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[WebSocket] Reconnect market status non-fatal: {e_suppressed}"
+                        if not self._is_any_market_or_preopen_active():
+                            logger.info(
+                                "[WebSocket] Off-market session detected. Pausing proactive reconnect."
                             )
+                            return
 
                         logger.info("[WebSocket] Executing proactive reconnect...")
                         self._connect()
@@ -1327,6 +1546,8 @@ class WebSocketManager:
         self._connected = False
         with self._lock:
             self._subscribed.clear()
+            if self._depth_ws is None or not self._depth_connected:
+                self._depth_subscribed.clear()
         try:
             from market.fyers_ws_arbiter import get_fyers_ws_arbiter
 
@@ -1362,7 +1583,9 @@ class WebSocketManager:
                     try:
                         from market.ws_subscription_manager import get_ws_subscription_manager
 
-                        get_ws_subscription_manager().remove_invalid_symbols(invalid_syms)
+                        get_ws_subscription_manager().remove_invalid_symbols(
+                            invalid_syms, async_persist=True
+                        )
                     except Exception as e_suppressed:
                         logger.debug(
                             f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
@@ -1378,7 +1601,9 @@ class WebSocketManager:
                         if parsed_syms:
                             from market.ws_subscription_manager import get_ws_subscription_manager
 
-                            get_ws_subscription_manager().remove_invalid_symbols(parsed_syms)
+                            get_ws_subscription_manager().remove_invalid_symbols(
+                                parsed_syms, async_persist=True
+                            )
                 except Exception as e_suppressed:
                     logger.debug(
                         f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
@@ -1451,7 +1676,9 @@ class WebSocketManager:
                         try:
                             from market.ws_subscription_manager import get_ws_subscription_manager
 
-                            get_ws_subscription_manager().remove_invalid_symbols(invalid_syms)
+                            get_ws_subscription_manager().remove_invalid_symbols(
+                                invalid_syms, async_persist=True
+                            )
                         except Exception as e_suppressed:
                             logger.debug(
                                 f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
@@ -1663,6 +1890,7 @@ class WebSocketManager:
                     elif symbol == "NSE:INDIAVIX-INDEX":
                         for a in ("NSE:INDIA VIX", "INDIA VIX", "NSE:INDIAVIX", "INDIAVIX", "VIX"):
                             self._ticks[a] = tick
+                    self._cap_caches_locked()
 
                 # Offload BisectDepthBook sorting onto dedicated WsDepthWorker when running
                 clean_sym = symbol.split(":", 1)[1] if ":" in symbol else symbol
@@ -1672,23 +1900,48 @@ class WebSocketManager:
                 b_raw = depth_bids_5 or data.get("bids") or (data.get("depth", {}).get("buy", []))
                 a_raw = depth_asks_5 or data.get("asks") or (data.get("depth", {}).get("sell", []))
 
-                if self._depth_thread is not None and self._depth_thread.is_alive():
-                    try:
-                        if self._depth_head_ts is None:
-                            self._depth_head_ts = time.monotonic()
-                        self._depth_queue.put_nowait((clean_sym, b_raw, a_raw, tick))
-                    except queue.Full:
+                has_depth_payload = bool(
+                    b_raw
+                    or a_raw
+                    or (tick.bid > 0 and tick.ask > 0 and (tick.bid_qty > 0 or tick.ask_qty > 0))
+                    or (tick.ltp > 0 and tick.delta_volume > 0)
+                )
+                if has_depth_payload:
+                    if self._depth_thread is not None and self._depth_thread.is_alive():
                         try:
-                            _ = self._depth_queue.get_nowait()
-                            self._depth_head_ts = time.monotonic()
-                            self._depth_queue.put_nowait((clean_sym, b_raw, a_raw, tick))
-                        except Exception as exc:
-                            logger.debug(
-                                "[market.websocket] Depth queue drop/re-enqueue skipped: %s", exc
-                            )
-                    self.emit_queue_telemetry(force=False)
-                else:
-                    self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
+                            enq_m = time.monotonic()
+                            if self._depth_head_ts is None:
+                                self._depth_head_ts = enq_m
+                            self._depth_queue.put_nowait((enq_m, (clean_sym, b_raw, a_raw, tick)))
+                        except queue.Full:
+                            try:
+                                _ = self._depth_queue.get_nowait()
+                                enq_m = time.monotonic()
+                                self._depth_queue.put_nowait(
+                                    (enq_m, (clean_sym, b_raw, a_raw, tick))
+                                )
+                                with self._depth_queue.mutex:
+                                    q_head = (
+                                        self._depth_queue.queue[0]
+                                        if self._depth_queue.queue
+                                        else None
+                                    )
+                                if (
+                                    isinstance(q_head, tuple)
+                                    and len(q_head) == 2
+                                    and isinstance(q_head[0], float)
+                                ):
+                                    self._depth_head_ts = q_head[0]
+                                else:
+                                    self._depth_head_ts = enq_m
+                            except Exception as exc:
+                                logger.debug(
+                                    "[market.websocket] Depth queue drop/re-enqueue skipped: %s",
+                                    exc,
+                                )
+                        self.emit_queue_telemetry(force=False)
+                    else:
+                        self._apply_depth_book_update(clean_sym, b_raw, a_raw, tick)
 
                 if depth_bids_5 or depth_asks_5:
                     tot_b5 = sum(int(x.get("qty", 0) or 0) for x in depth_bids_5)
@@ -1716,6 +1969,7 @@ class WebSocketManager:
                         self._depth_5_cache[symbol] = depth_snap
                         if ":" in symbol:
                             self._depth_5_cache[symbol.split(":", 1)[1]] = depth_snap
+                        self._cap_caches_locked()
 
                 # Publish typed TickEvent / DepthEvent non-blocking to MarketEventBus
                 try:
@@ -1767,14 +2021,16 @@ class WebSocketManager:
 
                 # Fire callbacks asynchronously via bounded queue to decouple WS thread
                 try:
+                    enq_m = time.monotonic()
                     if self._dispatch_head_ts is None:
-                        self._dispatch_head_ts = time.monotonic()
-                    self._dispatch_queue.put_nowait(tick)
+                        self._dispatch_head_ts = enq_m
+                    self._dispatch_queue.put_nowait((enq_m, tick))
                 except queue.Full:
                     try:
                         _ = self._dispatch_queue.get_nowait()
-                        self._dispatch_head_ts = time.monotonic()
-                        self._dispatch_queue.put_nowait(tick)
+                        enq_m = time.monotonic()
+                        self._dispatch_head_ts = enq_m
+                        self._dispatch_queue.put_nowait((enq_m, tick))
                     except Exception as e_suppressed:
                         logger.debug(
                             f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}"
@@ -1823,7 +2079,44 @@ class WebSocketManager:
         except Exception as exc:
             logger.debug(f"[market.websocket] Queue telemetry emission skipped: {exc}")
 
+    def clear_caches(self) -> None:
+        """Thread-safely clear tick and depth caches for deterministic test isolation."""
+        with self._lock:
+            self._ticks.clear()
+            self._depth_5_cache.clear()
+
+    def trim_excess_caches(self, max_age_seconds: float = 14400.0) -> int:
+        """Trim stale ticks and cap depth snapshots under memory pressure."""
+        removed = self.cleanse_stale_ticks(max_age_seconds=max_age_seconds)
+        with self._lock:
+            cap = _MAX_DEPTH5_CACHE // 2
+            if len(self._depth_5_cache) > cap:
+                excess = len(self._depth_5_cache) - cap
+                for k in list(self._depth_5_cache.keys())[:excess]:
+                    self._depth_5_cache.pop(k, None)
+                    removed += 1
+        return removed
+
 
 # ── Singleton ────────────────────────────────────────────────
 
 ws_manager = WebSocketManager()
+
+
+def reset_all() -> None:
+    """Clear in-memory WebSocket tick and depth caches for deterministic test isolation."""
+    if hasattr(ws_manager, "clear_caches"):
+        ws_manager.clear_caches()
+
+
+def _trim_ws_caches() -> int:
+    """Trim stale WebSocket tick (>4h) and excess depth snapshots under memory pressure."""
+    return ws_manager.trim_excess_caches(max_age_seconds=14400.0)
+
+
+try:
+    from engine.memory_guard import register_trim_callback as _register_ws_trim
+
+    _register_ws_trim(_trim_ws_caches)
+except Exception as exc:
+    logger.debug("WebSocketManager memory_guard registration skipped: %s", exc)

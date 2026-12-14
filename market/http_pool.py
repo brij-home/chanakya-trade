@@ -10,20 +10,37 @@ cookie-persisting session management for NSE endpoints, and deterministic teardo
 from __future__ import annotations
 
 import logging
+import ssl
 import threading
 import time
 from typing import Optional
 
+import certifi
 import httpx
 
 logger = logging.getLogger("chanakya.http_pool")
 
+_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SSL_CONTEXT_LOCK = threading.Lock()
 _SHARED_CLIENT: Optional[httpx.Client] = None
 _NSE_CLIENT: Optional[httpx.Client] = None
 _BINANCE_CLIENT: Optional[httpx.Client] = None
+_ASYNC_CLIENT: Optional[httpx.AsyncClient] = None
+_ASYNC_CLIENT_LOOP: Optional[object] = None
 _CLIENT_LOCK = threading.Lock()
 _NSE_LAST_INIT: float = 0.0
 _NSE_COOKIE_TTL = 300.0  # 5 minutes cookie freshness
+
+
+def get_cached_ssl_context() -> ssl.SSLContext:
+    """Return a shared TLS SSLContext so httpx clients avoid reloading OS/CA stores per instance."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+    return _SSL_CONTEXT
+
 
 _DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -54,6 +71,7 @@ def get_shared_client() -> httpx.Client:
                     headers=_DEFAULT_HEADERS,
                     follow_redirects=True,
                     timeout=httpx.Timeout(10.0, connect=5.0),
+                    verify=get_cached_ssl_context(),
                     limits=httpx.Limits(
                         max_keepalive_connections=20,
                         max_connections=50,
@@ -80,6 +98,7 @@ def get_nse_client() -> httpx.Client:
                     headers=_NSE_HEADERS,
                     follow_redirects=True,
                     timeout=httpx.Timeout(10.0, connect=5.0),
+                    verify=get_cached_ssl_context(),
                     limits=httpx.Limits(
                         max_keepalive_connections=10,
                         max_connections=25,
@@ -129,6 +148,7 @@ def get_binance_client() -> httpx.Client:
                 _BINANCE_CLIENT = httpx.Client(
                     follow_redirects=True,
                     timeout=httpx.Timeout(8.0, connect=4.0),
+                    verify=get_cached_ssl_context(),
                     limits=httpx.Limits(
                         max_keepalive_connections=8,
                         max_connections=16,
@@ -138,9 +158,62 @@ def get_binance_client() -> httpx.Client:
     return _BINANCE_CLIENT
 
 
+def get_async_client() -> httpx.AsyncClient:
+    """
+    Get or create a pooled httpx.AsyncClient bound safely to the active event loop.
+    Automatically recreates if the running loop changes (e.g., pytest event loops).
+    """
+    import asyncio
+
+    global _ASYNC_CLIENT, _ASYNC_CLIENT_LOOP
+    try:
+        curr_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        curr_loop = None
+
+    with _CLIENT_LOCK:
+        loop_changed = curr_loop is not None and _ASYNC_CLIENT_LOOP is not curr_loop
+        if _ASYNC_CLIENT is None or _ASYNC_CLIENT.is_closed or loop_changed:
+            _ASYNC_CLIENT = httpx.AsyncClient(
+                headers=_DEFAULT_HEADERS,
+                follow_redirects=True,
+                timeout=httpx.Timeout(15.0, connect=5.0),
+                verify=get_cached_ssl_context(),
+                limits=httpx.Limits(
+                    max_keepalive_connections=20,
+                    max_connections=50,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            _ASYNC_CLIENT_LOOP = curr_loop
+        return _ASYNC_CLIENT
+
+
+async def aclose_http_pools() -> None:
+    """Async shutdown helper closing pooled async + sync HTTP clients cleanly."""
+    global _ASYNC_CLIENT, _ASYNC_CLIENT_LOOP
+    async_client = None
+    with _CLIENT_LOCK:
+        async_client = _ASYNC_CLIENT
+        _ASYNC_CLIENT = None
+        _ASYNC_CLIENT_LOOP = None
+    if async_client is not None:
+        try:
+            await async_client.aclose()
+        except Exception as e_suppressed:
+            logger.debug(f"[market.http_pool] Async client close note: {e_suppressed}")
+    close_http_pools()
+
+
 def close_http_pools() -> None:
     """Deterministically close all pooled HTTP clients and release socket connections."""
-    global _SHARED_CLIENT, _NSE_CLIENT, _BINANCE_CLIENT, _NSE_LAST_INIT
+    global \
+        _SHARED_CLIENT, \
+        _NSE_CLIENT, \
+        _BINANCE_CLIENT, \
+        _ASYNC_CLIENT, \
+        _ASYNC_CLIENT_LOOP, \
+        _NSE_LAST_INIT
     with _CLIENT_LOCK:
         if _SHARED_CLIENT is not None:
             try:
@@ -163,3 +236,7 @@ def close_http_pools() -> None:
             except Exception as e_suppressed:
                 logger.debug(f"[market.http_pool] Non-fatal exception suppressed: {e_suppressed}")
             _BINANCE_CLIENT = None
+
+        if _ASYNC_CLIENT is not None:
+            _ASYNC_CLIENT = None
+            _ASYNC_CLIENT_LOOP = None

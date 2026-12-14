@@ -38,6 +38,16 @@ DEFAULT_STATIC_IP_ENDPOINTS: tuple[str, ...] = (
 _ALGO_SUFFIX_LIVE = "-200"
 _ALGO_SUFFIX_LEGACY = "-100"
 _FYERS_DAILY_TOKEN_RESET_IST = dtime(6, 30)
+from market.single_flight_cache import BoundedTTLCache
+
+_PUBLIC_IP_TTL_SEC: float = 60.0
+_public_ip_ttl_cache: BoundedTTLCache[Optional[str], str] = BoundedTTLCache(
+    ttl_seconds=_PUBLIC_IP_TTL_SEC,
+    max_size=16,
+    name="compliance_public_ip",
+)
+_PUBLIC_IP_CACHE_LOCK = _public_ip_ttl_cache.lock
+_PUBLIC_IP_CACHE = _public_ip_ttl_cache._store
 
 
 @dataclass
@@ -149,6 +159,11 @@ def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None)
     eff_proxy = (
         proxy_url if proxy_url is not None else os.environ.get("FYERS_ORDER_PROXY_URL", "")
     ).strip() or None
+    is_test = "PYTEST_CURRENT_TEST" in os.environ
+    if not is_test:
+        cached_ip = _public_ip_ttl_cache.get(eff_proxy)
+        if cached_ip is not None:
+            return cached_ip
     client_kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
     if eff_proxy:
         # Enforce explicit proxy routing without ambient env fallback to verify split-tunnel egress.
@@ -164,7 +179,10 @@ def _fetch_public_ipv4(timeout: float = 3.0, *, proxy_url: Optional[str] = None)
                 cand = resp.text.strip()
                 addr = ipaddress.ip_address(cand)
                 if isinstance(addr, ipaddress.IPv4Address):
-                    return str(addr)
+                    ip_str = str(addr)
+                    if not is_test:
+                        _public_ip_ttl_cache.set(eff_proxy, ip_str)
+                    return ip_str
         except Exception as exc:
             last_err = exc
             continue

@@ -90,13 +90,18 @@ def _build_test_alert(
 
 
 def test_session_runway_phases():
-    """Verify session phase classification across the trading day."""
+    """Verify session phase classification across the trading day (CAS 2.0 effective-dated)."""
+    from market.rule_schedule import intraday_squareoff_cutoff
+
+    sq_cutoff = intraday_squareoff_cutoff(datetime.now(IST).date(), is_derivative=True)
     assert classify_session_phase(dtime(9, 20)) == "OPENING_AUCTION_DISCOVERY"
     assert classify_session_phase(dtime(9, 45)) == "MORNING_IMPULSE"
     assert classify_session_phase(dtime(10, 45)) == "MORNING_REVERSAL_ZONE"
     assert classify_session_phase(dtime(12, 15)) == "MIDDAY_COMPRESSION"
     assert classify_session_phase(dtime(14, 15)) == "AFTERNOON_GAMMA_POWER_HOUR"
-    assert classify_session_phase(dtime(15, 20)) == "SQUAREOFF_RECONCILIATION"
+    assert classify_session_phase(dtime(15, 0)) == "SESSION_RUNWAY_EXHAUSTION"
+    sq_probe = dtime(15, 35) if sq_cutoff >= dtime(15, 30) else dtime(15, 20)
+    assert classify_session_phase(sq_probe) == "SQUAREOFF_RECONCILIATION"
 
 
 def test_session_runway_intraday_equity_cutoff_at_1400():

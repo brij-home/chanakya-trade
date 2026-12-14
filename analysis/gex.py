@@ -26,7 +26,7 @@ import logging
 logger = logging.getLogger("analysis.gex")
 
 
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from rich.console import Console
@@ -34,17 +34,22 @@ from rich.panel import Panel
 
 console = Console()
 
-from config.constants import RISK_FREE_RATE  # 6.5% RBI repo rate benchmark SSOT
+from config.constants import (
+    FNO_INDEX_ROOTS,
+    IST,
+    RISK_FREE_RATE,
+)  # 6.5% RBI repo rate benchmark SSOT
 from market.option_pricing_kernel import black_scholes_greeks_raw
+from market.rule_schedule import derivative_close
 
 
 def _bs_gamma(
-    spot: float, strike: float, dte_days: int, iv_pct: float, rate: float = RISK_FREE_RATE
+    spot: float, strike: float, dte_days: float, iv_pct: float, rate: float = RISK_FREE_RATE
 ) -> float:
-    """Analytical Black-Scholes gamma delegating to canonical pricing kernel."""
+    """Analytical Black-Scholes gamma delegating to canonical pricing kernel (supports fractional 0DTE)."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     return black_scholes_greeks_raw(
         spot, strike, t_years, sigma, rate=rate, option_type="CE", min_t=1e-5, min_sigma=0.05
@@ -52,12 +57,12 @@ def _bs_gamma(
 
 
 def _bs_vanna(
-    spot: float, strike: float, dte_days: int, iv_pct: float, rate: float = RISK_FREE_RATE
+    spot: float, strike: float, dte_days: float, iv_pct: float, rate: float = RISK_FREE_RATE
 ) -> float:
     """Analytical Black-Scholes Vanna (dDelta/dVol) delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     # Kernel returns vanna per +1% IV move; scale back by 100 for dDelta/dSigma unit convention
     return (
@@ -71,15 +76,15 @@ def _bs_vanna(
 def _bs_charm(
     spot: float,
     strike: float,
-    dte_days: int,
+    dte_days: float,
     iv_pct: float,
     is_call: bool,
     rate: float = RISK_FREE_RATE,
 ) -> float:
-    """Analytical Black-Scholes Charm delegating to canonical pricing kernel."""
+    """Analytical Black-Scholes Charm (daily dDelta/dt) delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     return black_scholes_greeks_raw(
         spot,
@@ -96,7 +101,7 @@ def _bs_charm(
 def _bs_delta(
     spot: float,
     strike: float,
-    dte_days: int,
+    dte_days: float,
     iv_pct: float,
     is_call: bool,
     rate: float = RISK_FREE_RATE,
@@ -104,7 +109,7 @@ def _bs_delta(
     """Analytical Black-Scholes Delta delegating to canonical pricing kernel."""
     if spot <= 0 or strike <= 0:
         return 0.0
-    t_years = max(1.0 / 365.0, dte_days / 365.0)
+    t_years = max(0.05 / 365.0, float(dte_days) / 365.0)
     sigma = max(0.05, min(3.0, (iv_pct / 100.0) if iv_pct > 0 else 0.15))
     return black_scholes_greeks_raw(
         spot,
@@ -195,6 +200,20 @@ def compute_vex_at_strike(
     # Puts: dealer short puts has +vanna exposure
     vex_cr = ((-vanna if is_call else vanna) * spot * oi * lot_size * 0.01) / 1e7
     return round(vex_cr, 2)
+
+
+def compute_cex_at_strike(
+    oi: int,
+    charm_daily: float,
+    spot: float,
+    lot_size: int,
+    is_call: bool,
+) -> float:
+    """Compute Rupee Charm Exposure (CEX) in Crores of daily dealer delta bleed."""
+    if oi <= 0 or abs(charm_daily) <= 0 or spot <= 0 or lot_size <= 0:
+        return 0.0
+    cex_cr = ((-charm_daily if is_call else charm_daily) * spot * oi * lot_size) / 1e7
+    return round(cex_cr, 2)
 
 
 def find_gex_flip(gex_by_strike: List[Tuple[float, float]]) -> Optional[float]:
@@ -288,84 +307,191 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
             }
 
         if spot <= 0:
-            # Fallback to ATM strike from options chain
-            strikes = [c.strike for c in chain if getattr(c, "strike", 0) > 0]
-            if strikes:
-                spot = sum(strikes) / len(strikes)
-            else:
-                return {
-                    "status": "UNAVAILABLE",
-                    "error": "Could not determine spot price for GEX analysis",
-                }
+            return {
+                "status": "UNAVAILABLE",
+                "error": "Could not determine live spot price for GEX analysis",
+                "underlying": clean,
+                "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
+            }
 
         # 4. Resolve official contract lot size
         lot_size = STANDARD_LOT_SIZES.get(clean, getattr(chain[0], "lot_size", 25) or 25)
 
-        # 5. Determine Days to Expiry (DTE)
-        first_exp = chain[0].expiry if chain and chain[0].expiry else expiry or ""
-        dte_days = 4  # Default near-week
+        # 5. Determine continuous fractional Days to Expiry (DTE) anchored to settlement close
+        first_exp = getattr(chain[0], "expiry", None) if chain else None
+        first_exp = first_exp or expiry or ""
+        dte_days: float = 4.0  # Default near-week
         if first_exp:
             try:
                 exp_date = datetime.strptime(str(first_exp)[:10], "%Y-%m-%d").date()
-                dte_days = max(1, (exp_date - date.today()).days)
+                now_ist = datetime.now(IST)
+                close_t = derivative_close(exp_date, expiring_index=(clean in FNO_INDEX_ROOTS))
+                exp_dt = datetime.combine(exp_date, close_t, tzinfo=IST)
+                dte_days = max(0.05, (exp_dt - now_ist).total_seconds() / 86400.0)
             except Exception as e_suppressed:
                 logger.debug(f"[analysis.gex] Non-fatal exception suppressed: {e_suppressed}")
 
-        # 6. Aggregate by strike
+        # 6. Aggregate by strike without zero-filling or defaulting NULL Greeks
         strike_map: Dict[float, Dict[str, Any]] = {}
+        skipped_null_greek_strikes = 0
         for c in chain:
-            k = float(c.strike)
+            raw_k = getattr(c, "strike", None)
+            if raw_k is None or float(raw_k or 0.0) <= 0:
+                continue
+            k = float(raw_k)
             if k not in strike_map:
                 strike_map[k] = {
                     "strike": k,
                     "ce_oi": 0,
                     "pe_oi": 0,
-                    "ce_iv": 15.0,
-                    "pe_iv": 15.0,
+                    "ce_iv": None,
+                    "pe_iv": None,
+                    "ce_gamma": None,
+                    "pe_gamma": None,
+                    "ce_delta": None,
+                    "pe_delta": None,
                     "ce_price": 0.0,
                     "pe_price": 0.0,
                 }
-            opt_type = str(c.option_type).upper()
-            oi = int(getattr(c, "oi", 0) or 0)
-            iv = float(getattr(c, "iv", 0.0) or 0.0)
+            opt_type = str(getattr(c, "option_type", "") or "").upper()
+            raw_oi = getattr(c, "oi", 0)
+            oi = int(raw_oi or 0) if raw_oi is not None else 0
+            raw_iv = getattr(c, "iv", None)
+            iv_val: Optional[float] = None
+            if raw_iv is not None:
+                try:
+                    iv_cand = float(raw_iv)
+                    if iv_cand > 0:
+                        iv_val = iv_cand
+                except (TypeError, ValueError):
+                    iv_val = None
+            raw_gamma = getattr(c, "gamma", None)
+            gamma_val: Optional[float] = None
+            if raw_gamma is not None:
+                try:
+                    g_cand = float(raw_gamma)
+                    if g_cand > 0:
+                        gamma_val = g_cand
+                except (TypeError, ValueError):
+                    gamma_val = None
+            raw_delta = getattr(c, "delta", None)
+            delta_val: Optional[float] = None
+            if raw_delta is not None:
+                try:
+                    delta_val = float(raw_delta)
+                except (TypeError, ValueError):
+                    delta_val = None
             ltp = float(getattr(c, "last_price", 0.0) or 0.0)
 
             if opt_type == "CE":
                 strike_map[k]["ce_oi"] = oi
                 strike_map[k]["ce_price"] = ltp
-                if iv > 0:
-                    strike_map[k]["ce_iv"] = iv
+                strike_map[k]["ce_iv"] = iv_val
+                strike_map[k]["ce_gamma"] = gamma_val
+                strike_map[k]["ce_delta"] = delta_val
             elif opt_type == "PE":
                 strike_map[k]["pe_oi"] = oi
                 strike_map[k]["pe_price"] = ltp
-                if iv > 0:
-                    strike_map[k]["pe_iv"] = iv
+                strike_map[k]["pe_iv"] = iv_val
+                strike_map[k]["pe_gamma"] = gamma_val
+                strike_map[k]["pe_delta"] = delta_val
 
-        # 7. Compute GEX, VEX & Greeks per strike
+        # 7. Compute GEX, VEX & Greeks per strike (skip NULL Greeks cleanly without zero-filling)
         strikes_sorted = sorted(strike_map.keys())
         gex_strip: List[Dict[str, Any]] = []
 
         for k in strikes_sorted:
             row = strike_map[k]
-            avg_iv = (row["ce_iv"] + row["pe_iv"]) / 2.0
-            gamma = _bs_gamma(spot, k, dte_days, avg_iv)
-            vanna = _bs_vanna(spot, k, dte_days, avg_iv)
-            call_charm = _bs_charm(spot, k, dte_days, avg_iv, is_call=True)
-            put_charm = _bs_charm(spot, k, dte_days, avg_iv, is_call=False)
+            valid_ivs = [v for v in (row["ce_iv"], row["pe_iv"]) if v is not None and v > 0]
+            ce_gamma = (
+                row["ce_gamma"]
+                if row["ce_gamma"] is not None
+                else (_bs_gamma(spot, k, dte_days, row["ce_iv"]) if row["ce_iv"] else None)
+            )
+            pe_gamma = (
+                row["pe_gamma"]
+                if row["pe_gamma"] is not None
+                else (_bs_gamma(spot, k, dte_days, row["pe_iv"]) if row["pe_iv"] else None)
+            )
+            ce_delta = (
+                row["ce_delta"]
+                if row["ce_delta"] is not None
+                else (
+                    _bs_delta(spot, k, dte_days, row["ce_iv"], is_call=True)
+                    if row["ce_iv"]
+                    else None
+                )
+            )
+            pe_delta = (
+                row["pe_delta"]
+                if row["pe_delta"] is not None
+                else (
+                    _bs_delta(spot, k, dte_days, row["pe_iv"], is_call=False)
+                    if row["pe_iv"]
+                    else None
+                )
+            )
+            if ce_gamma is None and pe_gamma is None:
+                skipped_null_greek_strikes += 1
+                continue
 
-            call_gex = compute_gex_at_strike(row["ce_oi"], gamma, spot, lot_size, is_call=True)
-            put_gex = compute_gex_at_strike(row["pe_oi"], gamma, spot, lot_size, is_call=False)
+            avg_iv = (sum(valid_ivs) / len(valid_ivs)) if valid_ivs else None
+            gamma_for_mix = ce_gamma if ce_gamma is not None else pe_gamma
+            vanna = _bs_vanna(spot, k, dte_days, avg_iv) if avg_iv else 0.0
+            call_charm = (
+                _bs_charm(spot, k, dte_days, row["ce_iv"], is_call=True) if row["ce_iv"] else 0.0
+            )
+            put_charm = (
+                _bs_charm(spot, k, dte_days, row["pe_iv"], is_call=False) if row["pe_iv"] else 0.0
+            )
+
+            call_gex = (
+                compute_gex_at_strike(row["ce_oi"], ce_gamma, spot, lot_size, is_call=True)
+                if ce_gamma is not None
+                else 0.0
+            )
+            put_gex = (
+                compute_gex_at_strike(row["pe_oi"], pe_gamma, spot, lot_size, is_call=False)
+                if pe_gamma is not None
+                else 0.0
+            )
             net_gex = round(call_gex + put_gex, 2)
 
-            call_delta = _bs_delta(spot, k, dte_days, row["ce_iv"], is_call=True)
-            put_delta = _bs_delta(spot, k, dte_days, row["pe_iv"], is_call=False)
-            call_dex = compute_dex_at_strike(row["ce_oi"], call_delta, spot, lot_size, is_call=True)
-            put_dex = compute_dex_at_strike(row["pe_oi"], put_delta, spot, lot_size, is_call=False)
+            call_dex = (
+                compute_dex_at_strike(row["ce_oi"], ce_delta, spot, lot_size, is_call=True)
+                if ce_delta is not None
+                else 0.0
+            )
+            put_dex = (
+                compute_dex_at_strike(row["pe_oi"], pe_delta, spot, lot_size, is_call=False)
+                if pe_delta is not None
+                else 0.0
+            )
             net_dex = round(call_dex + put_dex, 2)
 
-            call_vex = compute_vex_at_strike(row["ce_oi"], vanna, spot, lot_size, is_call=True)
-            put_vex = compute_vex_at_strike(row["pe_oi"], vanna, spot, lot_size, is_call=False)
+            call_vex = (
+                compute_vex_at_strike(row["ce_oi"], vanna, spot, lot_size, is_call=True)
+                if avg_iv
+                else 0.0
+            )
+            put_vex = (
+                compute_vex_at_strike(row["pe_oi"], vanna, spot, lot_size, is_call=False)
+                if avg_iv
+                else 0.0
+            )
             net_vex = round(call_vex + put_vex, 2)
+
+            call_cex = (
+                compute_cex_at_strike(row["ce_oi"], call_charm, spot, lot_size, is_call=True)
+                if row["ce_iv"]
+                else 0.0
+            )
+            put_cex = (
+                compute_cex_at_strike(row["pe_oi"], put_charm, spot, lot_size, is_call=False)
+                if row["pe_iv"]
+                else 0.0
+            )
+            net_cex = round(call_cex + put_cex, 2)
 
             dist_pct = round(((k - spot) / spot) * 100.0, 2)
 
@@ -373,14 +499,14 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
                 {
                     "strike": k,
                     "distance_pct": dist_pct,
-                    "gamma": float(f"{gamma:.6f}"),
+                    "gamma": float(f"{gamma_for_mix:.6f}") if gamma_for_mix is not None else None,
                     "vanna": float(f"{vanna:.6f}"),
                     "call_charm": float(f"{call_charm:.6f}"),
                     "put_charm": float(f"{put_charm:.6f}"),
                     "ce_oi": row["ce_oi"],
                     "pe_oi": row["pe_oi"],
-                    "call_delta": float(f"{call_delta:.4f}"),
-                    "put_delta": float(f"{put_delta:.4f}"),
+                    "call_delta": float(f"{ce_delta:.4f}") if ce_delta is not None else None,
+                    "put_delta": float(f"{pe_delta:.4f}") if pe_delta is not None else None,
                     "call_gex_cr": call_gex,
                     "put_gex_cr": put_gex,
                     "net_gex_cr": net_gex,
@@ -390,9 +516,21 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
                     "call_vex_cr": call_vex,
                     "put_vex_cr": put_vex,
                     "net_vex_cr": net_vex,
-                    "avg_iv": round(avg_iv, 1),
+                    "call_cex_cr": call_cex,
+                    "put_cex_cr": put_cex,
+                    "net_cex_cr": net_cex,
+                    "avg_iv": round(avg_iv, 1) if avg_iv is not None else None,
                 }
             )
+
+        if not gex_strip:
+            return {
+                "status": "UNAVAILABLE",
+                "error": "No valid option strikes with non-null Greeks/IV for GEX analysis",
+                "underlying": clean,
+                "skipped_null_greek_strikes": skipped_null_greek_strikes,
+                "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
+            }
 
         # 8. Key Institutional Levels
         total_call_gex = round(sum(s["call_gex_cr"] for s in gex_strip), 2)
@@ -409,6 +547,15 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
         total_call_vex = round(sum(s["call_vex_cr"] for s in gex_strip), 2)
         total_put_vex = round(sum(s["put_vex_cr"] for s in gex_strip), 2)
         total_net_vex = round(total_call_vex + total_put_vex, 2)
+
+        total_call_cex = round(sum(s["call_cex_cr"] for s in gex_strip), 2)
+        total_put_cex = round(sum(s["put_cex_cr"] for s in gex_strip), 2)
+        total_net_cex = round(total_call_cex + total_put_cex, 2)
+        charm_bias = (
+            "CHARM_BUY_UNWIND"
+            if total_net_cex > 5.0
+            else ("CHARM_SELL_UNWIND" if total_net_cex < -5.0 else "BALANCED")
+        )
 
         vanna_bias = (
             "EXPANSIVE_SQUEEZE"
@@ -459,8 +606,11 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
             "spot": round(spot, 2),
             "lot_size": lot_size,
             "expiry": first_exp,
-            "dte_days": dte_days,
+            "dte_days": round(float(dte_days), 3),
             "regime": regime,
+            "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
+            "gex_sign_convention": "DEALER_LONG_CALL_SHORT_PUT_STANDARD",
+            "skipped_null_greek_strikes": skipped_null_greek_strikes,
             "total_net_gex_cr": total_net_gex,
             "total_call_gex_cr": total_call_gex,
             "total_put_gex_cr": total_put_gex,
@@ -473,6 +623,10 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
             "total_call_vex_cr": total_call_vex,
             "total_put_vex_cr": total_put_vex,
             "vanna_bias": vanna_bias,
+            "total_net_cex_cr": total_net_cex,
+            "total_call_cex_cr": total_call_cex,
+            "total_put_cex_cr": total_put_cex,
+            "charm_bias": charm_bias,
             "zero_gamma_level": zero_gamma,
             "gamma_flip": zero_gamma,
             "call_wall": call_wall,

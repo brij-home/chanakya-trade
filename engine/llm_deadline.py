@@ -21,6 +21,60 @@ T = TypeVar("T")
 MAX_INFLIGHT = 4
 _slots = threading.BoundedSemaphore(MAX_INFLIGHT)
 _llm_deadline_tls = threading.local()
+_COOLDOWN_LOCK = threading.Lock()
+_LABEL_TIMEOUT_STREAK: dict[str, int] = {}
+_LABEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def is_label_in_cooldown(label: str) -> bool:
+    """Return True if consecutive external LLM timeouts activated a cooldown window for `label`."""
+    with _COOLDOWN_LOCK:
+        return time.monotonic() < float(_LABEL_COOLDOWN_UNTIL.get(label, 0.0) or 0.0)
+
+
+def record_label_timeout(label: str, *, threshold: int = 2, cooldown_sec: float = 60.0) -> bool:
+    """Record a timeout for `label`; activate cooldown once `threshold` consecutive timeouts hit."""
+    with _COOLDOWN_LOCK:
+        streak = int(_LABEL_TIMEOUT_STREAK.get(label, 0) or 0) + 1
+        _LABEL_TIMEOUT_STREAK[label] = streak
+        if streak >= max(1, int(threshold)):
+            _LABEL_COOLDOWN_UNTIL[label] = time.monotonic() + max(1.0, float(cooldown_sec))
+            return True
+    return False
+
+
+def reset_label_cooldown(label: str) -> None:
+    """Clear timeout streak and active cooldown for `label`."""
+    with _COOLDOWN_LOCK:
+        _LABEL_TIMEOUT_STREAK.pop(label, None)
+        _LABEL_COOLDOWN_UNTIL.pop(label, None)
+
+
+def run_with_deadline_cooled(
+    call: Callable[[], T],
+    *,
+    timeout: float,
+    label: str,
+    threshold: int = 2,
+    cooldown_sec: float = 60.0,
+) -> T:
+    """Run ``call`` via ``run_with_deadline`` with a consecutive-timeout cooldown circuit breaker."""
+    if is_label_in_cooldown(label):
+        raise TimeoutError(f"LLM cooldown active for {label}")
+    try:
+        res = run_with_deadline(call, timeout=timeout, label=label)
+        reset_label_cooldown(label)
+        return res
+    except Exception as exc:
+        if isinstance(exc, TimeoutError) or "deadline" in str(exc).lower():
+            if record_label_timeout(label, threshold=threshold, cooldown_sec=cooldown_sec):
+                logger.warning(
+                    "[llm_deadline] Cooldown (%.0fs) active for %s after %d consecutive timeouts.",
+                    cooldown_sec,
+                    label,
+                    threshold,
+                )
+        raise
 
 
 def get_llm_thread_remaining() -> float | None:

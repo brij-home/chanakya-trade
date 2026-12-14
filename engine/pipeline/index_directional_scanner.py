@@ -83,7 +83,6 @@ def scan_index_directional_setups(
     """Parameterized SMC-driven bidirectional index options scanner."""
     from engine.alert_preferences import alert_preferences
     from market.calendar import is_market_open
-    from market.options import get_options_chain
     from market.quotes import get_computed_vwap, get_ltp, get_quote
 
     if not alert_preferences.is_segment_allowed("FNO_INDEX"):
@@ -366,6 +365,13 @@ def scan_index_directional_setups(
                         return local_alerts
 
             df_5m = ohlcv_map.get(f"{sym}:5m") if ohlcv_map is not None else None
+            if df_5m is not None and not is_test_runner:
+                from market.ohlcv_utils import is_intraday_ohlcv_fresh
+
+                if not is_intraday_ohlcv_fresh(
+                    df_5m, interval="5minute", exchange=exch, max_age_sec=720.0, ref_dt=ref_dt
+                ):
+                    df_5m = None
             if df_5m is None:
                 df_5m = engine_owner._get_cached_index_ohlcv(
                     sym, interval="5minute", exchange=exch, days=2
@@ -373,17 +379,9 @@ def scan_index_directional_setups(
                 if ohlcv_map is not None and df_5m is not None:
                     ohlcv_map[f"{sym}:5m"] = df_5m
 
-            clean_sym = canonical_alert_symbol(sym)
-            chain = (
-                (chains_map.get(sym) or chains_map.get(clean_sym))
-                if chains_map is not None
-                else None
-            )
-            if chain is None:
-                chain = get_options_chain(sym)
-                if chains_map is not None and chain:
-                    chains_map[sym] = chain
-                    chains_map[clean_sym] = chain
+            from engine.market_data_bus import get_chain_cached_first
+
+            chain = get_chain_cached_first(sym, chains_map=chains_map)
             if not chain:
                 return local_alerts
 

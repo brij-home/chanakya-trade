@@ -178,6 +178,14 @@ def resolve_index_flow_dataframe(
                 if float(hist_f[v_c].astype(float).sum()) > 0:
                     fut_df = hist_f
                     fut_source = "FUTURES_OHLCV_PROXY"
+                    try:
+                        from engine.market_matrix import get_market_matrix
+
+                        get_market_matrix().seed_historical_candles(
+                            fut_sym, timeframe, hist_f, merge=True
+                        )
+                    except Exception as e_wb:
+                        logger.debug(f"[IndexFlowProxy] MarketMatrix write-back skipped: {e_wb}")
         except Exception as e_hist:
             logger.debug(f"[IndexFlowProxy] Futures OHLCV fetch skipped for {fut_sym}: {e_hist}")
 

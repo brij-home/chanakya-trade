@@ -1,20 +1,19 @@
 import { useState, useEffect } from 'react'
 import { useInspectorStore } from '../../store/inspectorStore'
 import { getBaseUrl, useChatStore } from '../../store/chatStore'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useSymbolTicker } from '../../hooks/useRealtimeMarket'
 import Tooltip, { InfoBadge } from '../UI/Tooltip'
 
 export default function PositionSizerCard({ data }) {
   const init = data?.data ?? data ?? {}
   const openInspector = useInspectorStore((s) => s.openInspector)
   const sidecarPort = useChatStore((s) => s.port)
-  const { getTicker } = useRealtimeMarket()
 
   const [symbol, setSymbol] = useState(init.symbol || 'NIFTY')
   const [resolvedServerLot, setResolvedServerLot] = useState(
     init.lot_size && Number(init.lot_size) > 1 ? Number(init.lot_size) : null
   )
-  const liveTick = getTicker(symbol)
+  const liveTick = useSymbolTicker(symbol)
   const liveLtp = liveTick?.ltp != null && liveTick.ltp > 0 ? Number(liveTick.ltp) : (liveTick?.price != null && liveTick.price > 0 ? Number(liveTick.price) : null)
 
   const initialEntry = Number(init.entry_price || init.ltp || liveLtp || 0)

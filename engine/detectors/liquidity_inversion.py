@@ -119,34 +119,103 @@ def detect_liquidity_inversion(
     is_bull_trap_short_squeeze = False
     is_bear_trap_long_liquidation = False
 
-    # 1. Bull Trap Short Squeeze Scenario (Failed Bearish Upthrust in Uptrend)
-    # Stock is strong (holding above VWAP, up >= 0.70%), and a bearish sweep failed
+    work_df = df
+    if (
+        failed_sweep_type is None
+        and work_df is not None
+        and isinstance(work_df.index, pd.DatetimeIndex)
+    ):
+        from market.ohlcv_utils import isolate_session_bars
+
+        work_df = isolate_session_bars(
+            work_df,
+            ref_dt=ref_dt,
+            fallback_to_latest_date=False,
+            fallback_to_input=False,
+        )
+
+    # 1. Bear Trap Short Squeeze Scenario (Failed Counter-Trend Fade in Uptrend)
+    # Stock is strong (holding above VWAP, up >= 0.70%), and a bearish sweep/pullback was absorbed
     if effective_vwap and ltp >= effective_vwap * 1.001 and eff_chg >= 0.70:
         if failed_sweep_type in ("BEARISH_UPTHRUST", "BEARISH_SWEEP", "UPTHRUST_FAILURE"):
             is_bull_trap_short_squeeze = True
-        elif df is not None and len(df) >= 3:
-            # Check price action: recent bar had an upper wick but closed above VWAP,
-            # and current ltp is reclaiming upper half of the range
-            col_h = "high" if "high" in df.columns else "High"
-            col_l = "low" if "low" in df.columns else "Low"
-            recent_bars = df.tail(3)
+        elif work_df is not None and len(work_df) >= 3:
+            col_o = (
+                "open"
+                if "open" in work_df.columns
+                else ("Open" if "Open" in work_df.columns else None)
+            )
+            col_h = "high" if "high" in work_df.columns else "High"
+            col_l = "low" if "low" in work_df.columns else "Low"
+            col_c = "close" if "close" in work_df.columns else "Close"
+            recent_bars = work_df.tail(3)
             highest_w = float(recent_bars[col_h].max())
             lowest_w = float(recent_bars[col_l].min())
-            if highest_w > lowest_w and ltp >= (lowest_w + 0.65 * (highest_w - lowest_w)):
+            has_absorption = False
+            for idx_b in range(len(recent_bars)):
+                b_row = recent_bars.iloc[idx_b]
+                b_h = float(b_row[col_h])
+                b_l = float(b_row[col_l])
+                b_c = float(b_row[col_c])
+                b_o = float(b_row[col_o]) if col_o else b_c
+                rng = b_h - b_l
+                if rng > 0 and b_l < b_o and b_c >= b_l + 0.55 * rng and b_c >= effective_vwap:
+                    has_absorption = True
+                    break
+                if (
+                    idx_b > 0
+                    and b_l < float(recent_bars.iloc[idx_b - 1][col_l])
+                    and b_c >= effective_vwap
+                ):
+                    has_absorption = True
+                    break
+            if (
+                has_absorption
+                and highest_w > lowest_w
+                and ltp >= (lowest_w + 0.65 * (highest_w - lowest_w))
+            ):
                 is_bull_trap_short_squeeze = True
 
-    # 2. Bear Trap Long Liquidation Scenario (Failed Bullish Spring in Downtrend)
+    # 2. Bull Trap Long Liquidation Scenario (Failed Counter-Trend Bounce in Downtrend)
     # Stock is weak (submerged below VWAP, down <= -0.70%), and a bullish bounce failed
     elif effective_vwap and ltp <= effective_vwap * 0.999 and eff_chg <= -0.70:
         if failed_sweep_type in ("BULLISH_SPRING", "BULLISH_SWEEP", "SPRING_FAILURE"):
             is_bear_trap_long_liquidation = True
-        elif df is not None and len(df) >= 3:
-            col_h = "high" if "high" in df.columns else "High"
-            col_l = "low" if "low" in df.columns else "Low"
-            recent_bars = df.tail(3)
+        elif work_df is not None and len(work_df) >= 3:
+            col_o = (
+                "open"
+                if "open" in work_df.columns
+                else ("Open" if "Open" in work_df.columns else None)
+            )
+            col_h = "high" if "high" in work_df.columns else "High"
+            col_l = "low" if "low" in work_df.columns else "Low"
+            col_c = "close" if "close" in work_df.columns else "Close"
+            recent_bars = work_df.tail(3)
             highest_w = float(recent_bars[col_h].max())
             lowest_w = float(recent_bars[col_l].min())
-            if highest_w > lowest_w and ltp <= (lowest_w + 0.35 * (highest_w - lowest_w)):
+            has_rejection = False
+            for idx_b in range(len(recent_bars)):
+                b_row = recent_bars.iloc[idx_b]
+                b_h = float(b_row[col_h])
+                b_l = float(b_row[col_l])
+                b_c = float(b_row[col_c])
+                b_o = float(b_row[col_o]) if col_o else b_c
+                rng = b_h - b_l
+                if rng > 0 and b_h > b_o and b_c <= b_h - 0.55 * rng and b_c <= effective_vwap:
+                    has_rejection = True
+                    break
+                if (
+                    idx_b > 0
+                    and b_h > float(recent_bars.iloc[idx_b - 1][col_h])
+                    and b_c <= effective_vwap
+                ):
+                    has_rejection = True
+                    break
+            if (
+                has_rejection
+                and highest_w > lowest_w
+                and ltp <= (lowest_w + 0.35 * (highest_w - lowest_w))
+            ):
                 is_bear_trap_long_liquidation = True
 
     if not (is_bull_trap_short_squeeze or is_bear_trap_long_liquidation):
@@ -154,7 +223,7 @@ def detect_liquidity_inversion(
 
     direction = "BULLISH" if is_bull_trap_short_squeeze else "BEARISH"
 
-    # Compute Pullback-to-Value plan
+    # Compute Pullback-to-Value plan (strictly require listed contract when resolving options)
     plan = resolve_pullback_entry(
         symbol=clean_sym,
         direction=direction,
@@ -163,13 +232,26 @@ def detect_liquidity_inversion(
         day_high=day_high,
         day_low=day_low,
         prefer_options=True,
+        df_5m=work_df if (work_df is not None and len(work_df) >= 12) else None,
+        require_listed_contract=True,
     )
 
     variant = "BEAR_TRAP_SQUEEZE" if is_bull_trap_short_squeeze else "BULL_TRAP_LIQUIDATION"
     alert_id = generate_alert_id(clean_sym, "LIQUIDITY_INVERSION", variant=variant.lower())
 
+    vwap_dist_pct = (
+        round(((ltp - effective_vwap) / effective_vwap) * 100.0, 2)
+        if effective_vwap and effective_vwap > 0
+        else None
+    )
+    vwap_tag = (
+        f"Day {eff_chg:+.1f}%, {vwap_dist_pct:+.1f}% vs VWAP"
+        if vwap_dist_pct is not None
+        else f"Day {eff_chg:+.1f}%"
+    )
+
     if is_bull_trap_short_squeeze:
-        headline = f"⚡ [LIQUIDITY INVERSION] {clean_sym} Bear Trap Short Squeeze (+{eff_chg:.1f}% above VWAP)"
+        headline = f"⚡ [LIQUIDITY INVERSION] {clean_sym} Bear Trap Short Squeeze ({vwap_tag})"
         summary = (
             f"Trapped Bears on {clean_sym}: Sellers attempted to fade highs, but sell-side momentum "
             f"was completely absorbed above VWAP ₹{effective_vwap or ltp:,.1f}. "
@@ -177,7 +259,7 @@ def detect_liquidity_inversion(
             f"{plan.actionable_summary}"
         )
     else:
-        headline = f"🚨 [LIQUIDITY INVERSION] {clean_sym} Bull Trap Long Liquidation ({eff_chg:.1f}% below VWAP)"
+        headline = f"🚨 [LIQUIDITY INVERSION] {clean_sym} Bull Trap Long Liquidation ({vwap_tag})"
         summary = (
             f"Trapped Longs on {clean_sym}: Counter-trend bounce rejected below VWAP ₹{effective_vwap or ltp:,.1f}. "
             f"Forced long liquidation provides aggressive downside momentum. "
@@ -186,27 +268,50 @@ def detect_liquidity_inversion(
 
     is_idx = is_index_symbol(clean_sym)
     opt_type = "CE" if is_bull_trap_short_squeeze else "PE"
+    has_opt = bool(plan.opt_symbol and plan.opt_entry_limit)
+    awaiting_pullback = (is_bull_trap_short_squeeze and ltp > plan.entry_zone_max) or (
+        is_bear_trap_long_liquidation and ltp < plan.entry_zone_min
+    )
+    alert_stage = "PRIMED" if awaiting_pullback else "IGNITED"
+    if awaiting_pullback:
+        headline = f"[PRIMED WAIT-PULLBACK] {headline}"
+
+    conf_score = 78
+    if failed_sweep_type:
+        conf_score += 4
+    if rvol_val >= 2.0:
+        conf_score += 4
+    if plan.metadata.get("structural_quality") == "STRUCTURAL_SMC_VP":
+        conf_score += 3
+    conf_score = min(88, conf_score)
 
     alert = AutoAlert(
         alert_id=alert_id,
         alert_type="LIQUIDITY_INVERSION",
-        stage="IGNITED",
+        stage=alert_stage,
         symbol=clean_sym,
-        exchange="NFO" if (is_idx or plan.opt_symbol) else "NSE",
+        exchange="NFO" if (is_idx or has_opt) else "NSE",
         direction=direction,
         headline=headline,
         summary=summary,
-        ltp=plan.opt_entry_limit if plan.opt_entry_limit else ltp,
-        trigger_level=plan.opt_entry_limit if plan.opt_entry_limit else plan.entry_zone_mid,
-        target_level=plan.opt_t1 if plan.opt_t1 else plan.target_1,
-        stop_loss=plan.opt_sl if plan.opt_sl else plan.stop_loss,
+        ltp=plan.opt_entry_limit if has_opt else ltp,
+        trigger_level=plan.opt_entry_limit if has_opt else plan.entry_zone_mid,
+        target_level=plan.opt_t1 if (has_opt and plan.opt_t1) else plan.target_1,
+        stop_loss=plan.opt_sl if (has_opt and plan.opt_sl) else plan.stop_loss,
         underlying_spot=ltp,
-        contract_symbol=plan.opt_symbol,
-        option_type=opt_type if plan.opt_symbol else None,
-        confidence=90,
+        underlying_sl=plan.stop_loss,
+        structural_spot_sl=plan.stop_loss,
+        no_chase_boundary=(
+            round(plan.opt_entry_limit * 1.04, 2) if has_opt else plan.no_chase_price
+        ),
+        spot_no_chase_boundary=plan.no_chase_price,
+        contract_symbol=plan.opt_symbol if has_opt else None,
+        option_type=opt_type if has_opt else None,
+        confidence=conf_score,
         metrics={
             "variant": variant,
             "vwap": effective_vwap,
+            "vwap_dist_pct": vwap_dist_pct,
             "change_pct": eff_chg,
             "rvol": rvol_val,
             "entry_zone_min": plan.entry_zone_min,
@@ -214,38 +319,46 @@ def detect_liquidity_inversion(
             "entry_zone_mid": plan.entry_zone_mid,
             "risk_pts": plan.risk_pts,
             "no_chase_price": plan.no_chase_price,
+            "spot_invalidation_anchor": plan.stop_loss,
+            "underlying_sl": plan.stop_loss,
             "opt_t2": plan.opt_t2,
         },
     )
-    has_opt = bool(plan.opt_symbol)
     alert.actionable_plan = {
         "entry_type": "PULLBACK_LIMIT_ZONE",
+        "is_watch_only": awaiting_pullback,
         "entry_range": (
             f"₹{plan.opt_entry_limit * 0.98:,.2f} - ₹{plan.opt_entry_limit * 1.02:,.2f}"
-            if has_opt and plan.opt_entry_limit
+            if has_opt
             else f"₹{plan.entry_zone_min:,.1f} - ₹{plan.entry_zone_max:,.1f}"
         ),
-        "entry_mid": plan.opt_entry_limit
-        if has_opt and plan.opt_entry_limit
-        else plan.entry_zone_mid,
-        "stop_loss": plan.opt_sl if has_opt and plan.opt_sl else plan.stop_loss,
+        "entry_mid": plan.opt_entry_limit if has_opt else plan.entry_zone_mid,
+        "stop_loss": plan.opt_sl if (has_opt and plan.opt_sl) else plan.stop_loss,
         "risk_pts": (
             round(abs(plan.opt_entry_limit - plan.opt_sl), 2)
-            if has_opt and plan.opt_entry_limit and plan.opt_sl
+            if has_opt and plan.opt_sl
             else plan.risk_pts
         ),
-        "target_1": plan.opt_t1 if has_opt and plan.opt_t1 else plan.target_1,
-        "target_2": plan.opt_t2 if has_opt and plan.opt_t2 else plan.target_2,
+        "target_1": plan.opt_t1 if (has_opt and plan.opt_t1) else plan.target_1,
+        "target_2": plan.opt_t2 if (has_opt and plan.opt_t2) else plan.target_2,
         "target_3": plan.target_3,
         "underlying_spot": f"₹{ltp:,.1f}",
+        "underlying_sl": f"₹{plan.stop_loss:,.1f}",
+        "spot_invalidation_anchor": f"₹{plan.stop_loss:,.1f}",
         "spot_stop_loss": plan.stop_loss,
         "spot_target_1": plan.target_1,
         "rr_t1": f"+{plan.rr_t1}R",
         "rr_t2": f"+{plan.rr_t2}R",
         "no_chase": plan.no_chase_price,
-        "option_contract": plan.opt_symbol,
-        "option_limit": plan.opt_entry_limit,
-        "option_sl": plan.opt_sl,
-        "option_t1": plan.opt_t1,
+        "no_chase_boundary": (
+            f"₹{round(plan.opt_entry_limit * 1.04, 2):,.1f}"
+            if has_opt
+            else f"₹{plan.no_chase_price:,.1f}"
+        ),
+        "spot_no_chase_boundary": f"₹{plan.no_chase_price:,.1f}",
+        "option_contract": plan.opt_symbol if has_opt else None,
+        "option_limit": plan.opt_entry_limit if has_opt else None,
+        "option_sl": plan.opt_sl if has_opt else None,
+        "option_t1": plan.opt_t1 if has_opt else None,
     }
     return alert

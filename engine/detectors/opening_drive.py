@@ -36,27 +36,19 @@ logger = logging.getLogger("chanakya.detectors.opening_drive")
 
 
 def _calculate_5m_atr(df: Any, period: int = 14) -> float:
-    """Calculate 5-minute ATR to establish dynamic Brownian noise floor."""
-    try:
-        if df is None or len(df) < 1:
-            return 0.0
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
-        high = df[col_h]
-        low = df[col_l]
-        if len(df) == 1:
-            return float(high.iloc[0] - low.iloc[0])
-        close = df[col_c]
-        tr1 = high - low
-        tr2 = (high - close.shift(1)).abs()
-        tr3 = (low - close.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr_series = tr.rolling(window=min(len(tr), period), min_periods=1).mean()
-        val = float(atr_series.iloc[-1])
-        return val if val > 0 and not pd.isna(val) else 0.0
-    except Exception:
-        return 0.0
+    """Calculate 5-minute ATR via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        min_bars=1,
+        min_periods=1,
+        allow_single_bar=True,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
 
 
 def detect_opening_drive(
@@ -109,14 +101,16 @@ def detect_opening_drive(
         if curr_t < min_start_t or curr_t > dtime(9, 45):
             return None
 
-    # Filter df to today's bars
-    today_str = now_dt.strftime("%Y-%m-%d")
-    df_today = (
-        df_5m[df_5m.index.strftime("%Y-%m-%d") == today_str]
-        if hasattr(df_5m.index, "strftime")
-        else df_5m
+    # Filter df to today's IST bars cleanly via market.ohlcv_utils SSOT
+    from market.ohlcv_utils import isolate_session_bars
+
+    df_today = isolate_session_bars(
+        df_5m,
+        ref_dt=now_dt,
+        tz_convert="Asia/Kolkata",
+        fallback_to_input=True,
     )
-    if len(df_today) == 0:
+    if df_today is None or len(df_today) == 0:
         df_today = df_5m
 
     # Compute real bar RVOL when missing instead of synthesizing 1.8x
@@ -660,6 +654,7 @@ def detect_opening_drive(
         underlying_sl=sl_price,
         underlying_target=t1_price,
         prefer_options=should_prefer_opt,
+        require_listed_contract=not is_test_env,
     )
 
     has_opt = resolved_opt is not None and resolved_opt.entry_premium > 0
@@ -840,6 +835,10 @@ def detect_opening_drive(
         "feature_bus": dict(od_feats) if has_od_fb else {},
     }
 
+    if is_spread_mandated and not (resolved_opt and resolved_opt.spread_details):
+        act_plan["spread_construction_failed"] = True
+        metrics_dict["spread_construction_failed"] = True
+
     pullback_res = None
     try:
         from engine.pullback_level_resolver import resolve_pullback_entry
@@ -854,6 +853,7 @@ def detect_opening_drive(
             atr_5m=atr_5m,
             prefer_options=should_prefer_opt,
             df_5m=df_5m,
+            require_listed_contract=not is_test_env,
         )
         if pullback_res:
             act_plan["limit_entry_zone"] = (

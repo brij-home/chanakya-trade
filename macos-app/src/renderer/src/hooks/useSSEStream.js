@@ -118,13 +118,16 @@ export function useSSEStream(url, options = {}) {
         if (!mountedRef.current) return
         setConnectionState('reconnecting')
         onErrorRef.current?.(event)
-        cleanup()
-        // Schedule exponential backoff retry
-        retryTimerRef.current = setTimeout(() => {
-          if (!mountedRef.current) return
-          retryMsRef.current = Math.min(retryMsRef.current * 2, MAX_RETRY_MS)
-          connect()
-        }, retryMsRef.current)
+        // Preserve browser native Last-Event-ID replay when EventSource is auto-reconnecting.
+        // Only recreate a new EventSource when the native stream is definitively CLOSED.
+        if (es.readyState === EventSource.CLOSED) {
+          cleanup()
+          retryTimerRef.current = setTimeout(() => {
+            if (!mountedRef.current) return
+            retryMsRef.current = Math.min(retryMsRef.current * 2, MAX_RETRY_MS)
+            connect()
+          }, retryMsRef.current)
+        }
       }
     } catch {
       if (mountedRef.current) {

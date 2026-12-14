@@ -20,12 +20,14 @@ from web.mcp import MCPServer
 
 
 def test_graduation_scorecard_fails_closed_without_evidence(tmp_path, monkeypatch):
+    from engine.observability import ObservabilityRegistry
+
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_empty"))
     monkeypatch.delenv("LIVE_EXECUTION_QUALIFIED", raising=False)
     monkeypatch.delenv("ALLOW_LIVE_TRADING", raising=False)
     ol.close_orders_db()
-    obs = get_registry()
-    obs.clear_metrics()
+    clean_obs = ObservabilityRegistry()
+    monkeypatch.setattr("engine.observability.get_registry", lambda: clean_obs)
     try:
         card = evaluate_live_graduation_scorecard(
             account_id="ACC-EMPTY",
@@ -45,7 +47,6 @@ def test_graduation_scorecard_fails_closed_without_evidence(tmp_path, monkeypatc
         assert os.environ.get("LIVE_EXECUTION_QUALIFIED") is None
     finally:
         ol.close_orders_db()
-        obs.clear_metrics()
 
 
 def test_graduation_scorecard_passes_options_and_futures_with_verified_evidence(
@@ -88,14 +89,17 @@ def test_graduation_scorecard_passes_options_and_futures_with_verified_evidence(
 
         meta_art = LGBMPurgedMetaArtifact(
             status="CALIBRATED",
-            sample_count=45,
-            win_count=27,
-            loss_count=18,
+            sample_count=260,
+            win_count=160,
+            loss_count=100,
             avg_win_r=1.8,
             avg_loss_r=-0.9,
-            oos_folds_evaluated=3,
+            oos_folds_evaluated=4,
             oos_brier_lgbm=0.18,
             oos_brier_baseline=0.24,
+            brier_skill_score_causal=0.25,
+            expected_calibration_error=0.025,
+            profit_factor_after_tco=1.45,
             beats_baseline=True,
             trained_at=datetime.now(timezone.utc).isoformat(),
             provenance="test_p6",
@@ -353,6 +357,223 @@ def test_patch_a_hot_path_tco_queue_spread_margin_and_baseline(tmp_path, monkeyp
         assert res_spread.spread_margin is not None
         assert res_spread.spread_margin["hedge_margin_benefit_inr"] > 0.0
         assert any(ev["action"] == "MARGIN_EVALUATED" for ev in res_spread.audit_events)
+    finally:
+        ol.close_orders_db()
+        obs.clear_metrics()
+
+
+def test_storage_state_db_imports_without_duckdb_and_scorecard_picks_loaded_fyers_broker(
+    tmp_path, monkeypatch
+):
+    """
+    Regression test:
+    1. Importing storage.state_db must NOT eagerly import duckdb via storage/__init__.py.
+    2. evaluate_live_graduation_scorecard() forwards loaded Fyers broker to run_sebi_live_preflight
+       so Daily 2FA Session Readiness reports PASS when Fyers has a fresh session.
+    """
+    import importlib
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_lazy_duck"))
+    ol.close_orders_db()
+
+    # Block duckdb and re-import storage + storage.state_db
+    for mod in list(sys.modules):
+        if mod == "storage" or mod.startswith("storage."):
+            sys.modules.pop(mod, None)
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+    state_db = importlib.import_module("storage.state_db")
+    assert hasattr(state_db, "query_recent_reconciliation_logs")
+    assert hasattr(state_db, "summarize_execution_tco")
+
+    fake_fyers = SimpleNamespace(_access_token="tok_valid", _token_ts=time.time())
+    from brokers import session as broker_session
+
+    orig_brokers = dict(getattr(broker_session, "_brokers", {}))
+    try:
+        broker_session._brokers["fyers"] = fake_fyers
+        card = evaluate_live_graduation_scorecard(
+            account_id="ACC-2FA",
+            verify_live_sebi_preflight=True,
+        )
+        by_id = {c.check_id: c for c in card.checks}
+        sebi_checks = {
+            item["name"]: item
+            for item in by_id["sebi_algo_static_ip_2fa_preflight"].details["checks"]
+        }
+        assert sebi_checks["Daily 2FA Session Readiness"]["passed"] is True
+        assert sebi_checks["Daily 2FA Session Readiness"]["status"] == "PASS"
+    finally:
+        broker_session._brokers.clear()
+        broker_session._brokers.update(orig_brokers)
+        ol.close_orders_db()
+
+
+def test_alpha_purged_oos_validation_tightened_thresholds(tmp_path, monkeypatch):
+    """Verify tightened OOS meta-model gate rejects weak Brier/PF/sample metrics."""
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_oos_strict"))
+    ol.close_orders_db()
+    obs = get_registry()
+    obs.clear_metrics()
+    try:
+        ol._init_orders_db()
+        record_reconciliation_log(
+            correlation_id="corr-p6-strict",
+            broker_name="FYERS",
+            broker_account_id="ACC-STRICT",
+            status="RECONCILED",
+            is_reconciled=True,
+            broker_cash=0.0,
+            internal_cash=0.0,
+            cash_diff=0.0,
+            mismatches_count=0,
+            broker_snapshot_at=datetime.now(timezone.utc).isoformat(),
+            payload={"ok": True},
+        )
+        for idx in range(5):
+            record_execution_tco(
+                order_id=f"PAPER-STRICT-{idx}",
+                account_id="ACC-STRICT",
+                symbol="NIFTY26DEC24500CE",
+                segment="OPTIONS",
+                side="BUY",
+                quantity=65,
+                arrival_price=200.0,
+                fill_price=200.05,
+                broker="FYERS",
+                broker_plan="PRIME",
+            )
+        obs.record_queue_sample("market_event_bus", depth=1, oldest_age_ms=5.0, capacity=16384)
+        ok_sebi = [
+            ComplianceCheckResult(
+                name="FYERS Algo App ID",
+                passed=True,
+                status="PASS",
+                message="Verified -200 App ID",
+            ),
+        ]
+
+        # Replicate Day-1 weak artifact (110 samples, Brier 0.2608 >= 0.24, PF 1.28 < 1.35) -> must FAIL
+        day1_weak = LGBMPurgedMetaArtifact(
+            status="CALIBRATED",
+            sample_count=110,
+            win_count=60,
+            loss_count=50,
+            avg_win_r=1.5,
+            avg_loss_r=-1.0,
+            oos_folds_evaluated=4,
+            oos_brier_lgbm=0.2608,
+            oos_brier_baseline=0.264,
+            profit_factor_after_tco=1.28,
+            beats_baseline=True,
+            trained_at=datetime.now(timezone.utc).isoformat(),
+            provenance="test_strict",
+        )
+        with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+            c_weak = evaluate_live_graduation_scorecard(
+                account_id="ACC-STRICT",
+                min_shadow_trades=5,
+                meta_artifact=day1_weak,
+                verify_live_sebi_preflight=True,
+            )
+        assert c_weak.can_unlock_futures is False
+        assert {c.check_id: c for c in c_weak.checks}["alpha_purged_oos_validation"].passed is False
+
+        # Individual threshold breaches must each fail
+        cases = [
+            {"sample_count": 249},
+            {"oos_folds_evaluated": 3},
+            {
+                "oos_brier_lgbm": 0.25,
+                "oos_brier_baseline": 0.24,
+                "brier_skill_score_causal": -0.02,
+            },
+            {"brier_skill_score_causal": -0.005},
+            {"expected_calibration_error": 0.055},
+            {"expected_calibration_error": None},
+            {"profit_factor_after_tco": 1.34},
+            {"beats_baseline": False},
+        ]
+        for overrides in cases:
+            kw = {
+                "status": "CALIBRATED",
+                "sample_count": 260,
+                "win_count": 152,
+                "loss_count": 108,
+                "avg_win_r": 1.8,
+                "avg_loss_r": -0.9,
+                "oos_folds_evaluated": 4,
+                "oos_brier_lgbm": 0.241,
+                "oos_brier_baseline": 0.244,
+                "brier_skill_score_causal": 0.012,
+                "expected_calibration_error": 0.025,
+                "profit_factor_after_tco": 1.40,
+                "beats_baseline": True,
+                "trained_at": datetime.now(timezone.utc).isoformat(),
+                "provenance": "test_strict",
+            }
+            kw.update(overrides)
+            with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+                c_fail = evaluate_live_graduation_scorecard(
+                    account_id="ACC-STRICT",
+                    min_shadow_trades=5,
+                    meta_artifact=LGBMPurgedMetaArtifact(**kw),
+                    verify_live_sebi_preflight=True,
+                )
+            assert {c.check_id: c for c in c_fail.checks}[
+                "alpha_purged_oos_validation"
+            ].passed is False, f"Expected failure for {overrides}"
+
+        # Passing artifact with asymmetric payoff (58% WR -> ~0.244 constant floor)
+        strong = LGBMPurgedMetaArtifact(
+            status="CALIBRATED",
+            sample_count=250,
+            win_count=145,
+            loss_count=105,
+            avg_win_r=1.8,
+            avg_loss_r=-0.9,
+            oos_folds_evaluated=4,
+            oos_brier_lgbm=0.241,
+            oos_brier_baseline=0.244,
+            brier_skill_score_causal=0.012,
+            expected_calibration_error=0.025,
+            profit_factor_after_tco=1.35,
+            beats_baseline=True,
+            trained_at=datetime.now(timezone.utc).isoformat(),
+            provenance="test_strict",
+        )
+        with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+            c_pass = evaluate_live_graduation_scorecard(
+                account_id="ACC-STRICT",
+                min_shadow_trades=5,
+                meta_artifact=strong,
+                verify_live_sebi_preflight=True,
+            )
+        assert c_pass.can_unlock_futures is True
+        assert {c.check_id: c for c in c_pass.checks}["alpha_purged_oos_validation"].passed is True
+
+        # Cold fallback (when alpha.meta_model is absent from sys.modules) must still load bss_causal & ece
+        import sys
+        from alpha.meta_model import save_calibration_artifact
+
+        save_calibration_artifact(strong)
+        saved_mod = sys.modules.pop("alpha.meta_model", None)
+        try:
+            with patch("market.compliance.run_sebi_live_preflight", return_value=ok_sebi):
+                c_cold = evaluate_live_graduation_scorecard(
+                    account_id="ACC-STRICT",
+                    min_shadow_trades=5,
+                    verify_live_sebi_preflight=True,
+                )
+            chk = {c.check_id: c for c in c_cold.checks}["alpha_purged_oos_validation"]
+            assert chk.passed is True
+            assert abs(float(chk.details["brier_skill_score_causal"]) - 0.012) < 1e-6
+            assert abs(float(chk.details["expected_calibration_error"]) - 0.025) < 1e-6
+        finally:
+            if saved_mod is not None:
+                sys.modules["alpha.meta_model"] = saved_mod
     finally:
         ol.close_orders_db()
         obs.clear_metrics()

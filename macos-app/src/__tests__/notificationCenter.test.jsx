@@ -251,4 +251,101 @@ describe('Notification UI Components', () => {
     expect(screen.getByText(/T1 ₹/i)).toBeInTheDocument()
     expect(screen.getByText('88%')).toBeInTheDocument()
   })
+
+  it('aligns Bell Active count and badges with isAlertActive (includes STALK/TRAILING_UPDATE, excludes archived)', () => {
+    const store = useNotificationStore.getState()
+    const todayIso = new Date().toISOString()
+    store.syncRecentAlerts([
+      {
+        alert_id: 'aa-index-positional-spread-sensex-20261208',
+        symbol: 'SENSEX',
+        stage: 'STALK',
+        is_active: true,
+        is_archived: false,
+        created_at: todayIso,
+      },
+      {
+        alert_id: 'aa-smt-sweep-midcpnifty-pe-20261208',
+        symbol: 'MIDCPNIFTY',
+        stage: 'TRAILING_UPDATE',
+        is_active: true,
+        is_archived: false,
+        created_at: todayIso,
+      },
+      {
+        alert_id: 'aa-archived-early-warning-tcs-20261208',
+        symbol: 'TCS',
+        stage: 'EARLY_WARNING',
+        is_active: false,
+        is_archived: true,
+        created_at: todayIso,
+      },
+      {
+        alert_id: 'aa-closed-runner-infy-20261208',
+        symbol: 'INFY',
+        stage: 'RUNNER_EXIT',
+        is_active: false,
+        is_archived: true,
+        created_at: todayIso,
+      },
+    ])
+
+    render(
+      <NotificationDropdown
+        isOpen={true}
+        onClose={vi.fn()}
+        onOpenOrderTicket={vi.fn()}
+      />
+    )
+
+    expect(screen.getByText(/Active \(2\)/)).toBeInTheDocument()
+    expect(screen.getByText('🏁 RUNNER EXIT')).toBeInTheDocument()
+    expect(screen.getByText('👀 STALKING')).toBeInTheDocument()
+    expect(screen.queryByText('🟢 ACTIVE')).not.toBeInTheDocument()
+  })
+
+  it('clears stale Bell notifications when backend fetchAlerts returns empty array', async () => {
+    const store = useNotificationStore.getState()
+    store.addNotification({
+      id: 'stale-1',
+      symbol: 'RELIANCE',
+      stage: 'IGNITED',
+      created_at: '2026-12-08 09:00:00 IST',
+      _receivedAtMs: Date.now() - 120_000,
+    })
+    expect(useNotificationStore.getState().notifications.length).toBe(1)
+
+    const mockCall = vi.fn().mockResolvedValue({
+      status: 'ok',
+      data: [],
+      counts: { active: 0, archived: 0, today: 0, today_closed: 0, total: 0 },
+    })
+    await store.fetchAlerts(mockCall, false)
+
+    expect(useNotificationStore.getState().notifications.length).toBe(0)
+    expect(useNotificationStore.getState().serverCounts?.total).toBe(0)
+  })
+
+  it('preserves full AutoAlert fields through normalizeNotification for AlertsView parity', () => {
+    const item = normalizeNotification({
+      alert_id: 'aa-gamma-nifty-20261208',
+      symbol: 'NIFTY',
+      stage: 'TRAILING_UPDATE',
+      environment: 'LIVE',
+      is_live: true,
+      should_trail: true,
+      trailing_stop: 215.5,
+      telegram_dispatched: true,
+      r_multiple: 1.8,
+      pnl_pct: 42.5,
+    })
+
+    expect(item.environment).toBe('LIVE')
+    expect(item.is_live).toBe(true)
+    expect(item.should_trail).toBe(true)
+    expect(item.trailing_stop).toBe(215.5)
+    expect(item.telegram_dispatched).toBe(true)
+    expect(item.r_multiple).toBe(1.8)
+    expect(item.pnl_pct).toBe(42.5)
+  })
 })

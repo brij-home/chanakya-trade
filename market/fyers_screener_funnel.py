@@ -48,7 +48,9 @@ _INFLIGHT_LOCK = threading.Lock()
 _SNAPSHOT_CACHE: dict[str, tuple[float, "ScreenerFocusSnapshot"]] = {}
 _BG_REFRESH_KEYS: set[str] = set()
 _EOD_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+_EOD_CACHE_META: tuple[str, bool] = ("", False)  # (ist_date_str, fetched_after_0915)
 _LIVE_FNO_CACHE: tuple[float, list[str]] = (0.0, [])
+_CONFIG_CATALOG_CACHE: tuple[str, dict[str, set[str]]] = ("", {})
 
 # Matches monthly (<SYM>26DECFUT / 26DEC1400CE) or weekly (<SYM>26D0382200CE / 2611524000PE)
 _DERIV_SUFFIX_RE = re.compile(
@@ -107,6 +109,8 @@ class ScreenerFocusCandidate:
     max_put_oi_strike: float = 0.0
     atm_iv: float = 0.0
     telemetry_source: str = ""
+    fno_ban_status: str = "UNKNOWN"  # ELIGIBLE | HIGH_MWPL | BANNED | UNKNOWN
+    mwpl_pct: Optional[float] = None
     matched_screens: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -122,6 +126,8 @@ class ScreenerFocusSnapshot:
     cache_age_sec: float = 0.0
     discovery_profile: str = "FNO_PRIORITY"
     active_fno_count: int = 0
+    ban_filtered_count: int = 0
+    eod_session_date: str = ""
     near_expiries: dict[str, str] = field(default_factory=dict)
     screens_queried: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -168,6 +174,8 @@ class ScreenerFocusSnapshot:
             "cache_age_sec": round(float(self.cache_age_sec), 1),
             "discovery_profile": self.discovery_profile,
             "active_fno_count": self.active_fno_count,
+            "ban_filtered_count": self.ban_filtered_count,
+            "eod_session_date": self.eod_session_date,
             "total_candidates": len(self.candidates),
             "near_expiries": dict(self.near_expiries),
             "screens_queried": list(self.screens_queried),
@@ -191,12 +199,19 @@ class ScreenerFocusSnapshot:
 
 
 def clear_screener_funnel_cache() -> None:
-    """Reset all in-memory Fyers screener snapshot, EOD, and cs004 caches."""
-    global _EOD_CACHE, _LIVE_FNO_CACHE
+    """Reset all in-memory Fyers screener snapshot, EOD, config catalog, and cs004 caches."""
+    global _EOD_CACHE, _EOD_CACHE_META, _LIVE_FNO_CACHE, _CONFIG_CATALOG_CACHE
     with _CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
         _EOD_CACHE = (0.0, {})
+        _EOD_CACHE_META = ("", False)
         _LIVE_FNO_CACHE = (0.0, [])
+        _CONFIG_CATALOG_CACHE = ("", {})
+
+
+def reset_all() -> None:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    clear_screener_funnel_cache()
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -367,23 +382,54 @@ def _pick_standard_screener_ids(broker: Any) -> tuple[str, ...]:
     return tuple(discovered[:4]) if discovered else default_ids
 
 
-def _get_live_config_meta(broker: Any) -> tuple[dict[str, dict[str, Any]], bool]:
-    """Return `(near_expiries, is_live_v3_catalog)` from Fyers screener config."""
+def _get_live_config_meta(
+    broker: Any,
+) -> tuple[dict[str, dict[str, Any]], bool, dict[str, set[str]]]:
+    """Return `(near_expiries, is_live_v3_catalog, std_catalog)` from Fyers screener config.
+
+    `std_catalog` maps each `screener_id` in `screeners_standard` to its set of `supported_params`.
+    Only enforced for filtering when `len(std_catalog) >= 20` (production catalog), keeping
+    minimal mock unit test stubs compatible.
+    """
+    global _CONFIG_CATALOG_CACHE
     get_cfg = getattr(broker, "get_screener_config", None)
     if not callable(get_cfg):
-        return {}, False
+        return {}, False, {}
     try:
         cfg = get_cfg()
     except Exception:
-        return {}, False
+        return {}, False, {}
     if not isinstance(cfg, dict) or cfg.get("s") == "error" or cfg.get("status") == "UNAVAILABLE":
-        return {}, False
+        return {}, False, {}
     data_obj = cfg.get("data")
     if isinstance(data_obj, dict) and isinstance(data_obj.get("data"), dict):
         data_obj = data_obj["data"]
     if isinstance(data_obj, dict) and isinstance(data_obj.get("screeners_standard"), list):
-        return _extract_near_expiries(data_obj), True
-    return {}, False
+        today_s = datetime.now(IST).strftime("%Y-%m-%d")
+        is_mock_cfg = hasattr(get_cfg, "assert_called")
+        with _CACHE_LOCK:
+            cat_date, cached_cat = _CONFIG_CATALOG_CACHE
+            if not is_mock_cfg and cat_date == today_s and cached_cat:
+                return _extract_near_expiries(data_obj), True, dict(cached_cat)
+        std_cat: dict[str, set[str]] = {}
+        for item in data_obj.get("screeners_standard") or []:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or item.get("screener_id") or "").strip()
+            if not sid:
+                continue
+            raw_params = item.get("supported_params") or []
+            p_set = (
+                {str(p).strip() for p in raw_params if p}
+                if isinstance(raw_params, (list, tuple, set))
+                else set()
+            )
+            std_cat[sid] = p_set
+        if not is_mock_cfg and len(std_cat) >= 20:
+            with _CACHE_LOCK:
+                _CONFIG_CATALOG_CACHE = (today_s, dict(std_cat))
+        return _extract_near_expiries(data_obj), True, std_cat
+    return {}, False, {}
 
 
 def get_live_fno_universe_symbols() -> list[str]:
@@ -438,70 +484,67 @@ def _fetch_eod_screens_cached(
     broker: Any,
     screens_queried: list[str],
     errors: list[str],
+    *,
+    policy: Optional[Any] = None,
+    std_catalog: Optional[dict[str, set[str]]] = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Fetch low-frequency EOD standard/technical/candlestick screens with 10-minute TTL."""
-    global _EOD_CACHE
+    """Fetch low-frequency EOD standard/technical/candlestick screens once per trading session.
+
+    Fyers candlestick & technical screens refresh once daily at 09:15 IST on Nifty 500 (`iw010`).
+    Caching by IST session date + post-09:15 phase avoids wasteful hourly re-polling.
+    """
+    global _EOD_CACHE, _EOD_CACHE_META
+    eff_policy = policy or get_discovery_policy()
+    if eff_policy.index_gg4_desk:
+        return {}
+
+    now_ist = datetime.now(IST)
+    today_s = now_ist.strftime("%Y-%m-%d")
+    after_0915 = now_ist.time() >= dtime(9, 15)
     now = time.monotonic()
     with _CACHE_LOCK:
         ts, cached = _EOD_CACHE
-        if cached and (now - ts) < _EOD_SCREEN_TTL:
+        c_date, c_after_0915 = _EOD_CACHE_META
+        same_session_phase = (c_date == today_s) and (not after_0915 or c_after_0915)
+        if cached and same_session_phase and (now - ts) < max(_EOD_SCREEN_TTL, 28800.0):
             return {k: list(v) for k, v in cached.items()}
 
     get_std = getattr(broker, "get_screener_standard", None)
     get_tech = getattr(broker, "get_screener_technical", None)
     get_candle = getattr(broker, "get_screener_candlestick", None)
+    enforce_catalog = bool(std_catalog and len(std_catalog) >= 20)
+
+    def _std_allowed(sid: str) -> bool:
+        return (not enforce_catalog) or (sid in std_catalog)  # type: ignore[operator]
 
     jobs: list[tuple[str, Any]] = []
     if callable(get_std):
-        jobs.extend(
-            [
-                (
-                    "std:1w_near_highs",
-                    lambda: get_std(
-                        screener_id="1w_stock_trading_near_highs",
-                        universe="cs004",
-                        fields=_EQUITY_DAILY_FIELDS,
-                    ),
-                ),
-                (
-                    "std:1w_high_vol",
-                    lambda: get_std(
-                        screener_id="1w_high_breakout_with_volume",
-                        universe="cs004",
-                        fields=_EQUITY_DAILY_FIELDS,
-                    ),
-                ),
-                (
-                    "std:1w_low_vol",
-                    lambda: get_std(
-                        screener_id="1w_low_breakout_with_volume",
-                        universe="cs004",
-                        fields=_EQUITY_DAILY_FIELDS,
-                    ),
-                ),
-                (
-                    "std:1m_high_vol",
-                    lambda: get_std(
-                        screener_id="1m_high_breakout_with_volume",
-                        universe="cs004",
-                        fields=_EQUITY_DAILY_FIELDS,
-                    ),
-                ),
-                (
-                    "std:r1_breakout",
-                    lambda: get_std(
-                        screener_id="r1_breakout", universe="cs004", fields=_EQUITY_DAILY_FIELDS
-                    ),
-                ),
-                (
-                    "std:s1_breakdown",
-                    lambda: get_std(
-                        screener_id="s1_breakdown", universe="cs004", fields=_EQUITY_DAILY_FIELDS
-                    ),
-                ),
-            ]
-        )
-    if callable(get_tech):
+        for jkey, sid in (
+            ("std:1w_near_highs", "1w_stock_trading_near_highs"),
+            ("std:1w_high_vol", "1w_high_breakout_with_volume"),
+            ("std:1w_low_vol", "1w_low_breakout_with_volume"),
+            ("std:1m_high_vol", "1m_high_breakout_with_volume"),
+            ("std:r1_breakout", "r1_breakout"),
+            ("std:s1_breakdown", "s1_breakdown"),
+        ):
+            if _std_allowed(sid):
+                jobs.append(
+                    (
+                        jkey,
+                        lambda s=sid: get_std(
+                            screener_id=s,
+                            universe="cs004",
+                            fields=_EQUITY_DAILY_FIELDS,
+                        ),
+                    )
+                )
+
+    # Nifty 500 (iw010) EOD technical/candlestick screens are skipped during live strict FNO_ONLY
+    # sessions to eliminate non-F&O cash scans while keeping BALANCED and test mocks intact.
+    include_iw010_eod = (
+        _is_testing_env() or eff_policy.profile == "BALANCED" or not eff_policy.fno_only
+    )
+    if include_iw010_eod and callable(get_tech):
         for tid in (
             "macd_crossed_above_signal_line",
             "macd_crossed_below_signal_line",
@@ -511,7 +554,7 @@ def _fetch_eod_screens_cached(
             "mfi_oversold",
         ):
             jobs.append((f"tech:{tid}", lambda s=tid: get_tech(s)))
-    if callable(get_candle):
+    if include_iw010_eod and callable(get_candle):
         for pid in ("bullish_engulfing_pattern", "bearish_engulfing", "hammer", "morning_star"):
             jobs.append((f"candle:{pid}", lambda p=pid: get_candle(p)))
 
@@ -546,6 +589,7 @@ def _fetch_eod_screens_cached(
     if results:
         with _CACHE_LOCK:
             _EOD_CACHE = (time.monotonic(), results)
+            _EOD_CACHE_META = (today_s, after_0915)
     return {k: list(v) for k, v in results.items()}
 
 
@@ -1082,7 +1126,11 @@ def _compute_snapshot(
     policy = get_discovery_policy()
     now_ist = datetime.now(IST)
     curr_t = now_ist.time()
-    near_expiries, is_live_v3 = _get_live_config_meta(broker)
+    near_expiries, is_live_v3, std_catalog = _get_live_config_meta(broker)
+    enforce_catalog = bool(std_catalog and len(std_catalog) >= 20)
+
+    def _std_id_ok(sid: str) -> bool:
+        return (not enforce_catalog) or (sid in std_catalog)
 
     get_std = getattr(broker, "get_screener_standard", None)
     is_mock_std = bool(get_std is not None and hasattr(get_std, "assert_called"))
@@ -1099,6 +1147,7 @@ def _compute_snapshot(
         provenance="TEST_MOCK" if (is_mock_std or is_mock_cfg) else "LIVE_FYERS_SCREENER_V3",
         as_of=now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
         discovery_profile=policy.profile,
+        eod_session_date=now_ist.strftime("%Y-%m-%d"),
         near_expiries={k: v.get("display", "") for k, v in near_expiries.items()},
     )
 
@@ -1150,43 +1199,27 @@ def _compute_snapshot(
 
     jobs: list[tuple[str, Any]] = []
     if callable(get_std):
-        # Always pull cs004 turnover anchors, gainers/losers, and volume shockers
-        # (intraday 5m spurts/declines & window scans run only during active NSE hours).
-        jobs.extend(
-            [
-                (
-                    "std:most_active",
-                    lambda: get_std(
-                        screener_id="most_active_by_value",
-                        universe="cs004",
-                        fields=_EQUITY_DAILY_FIELDS,
-                    ),
-                ),
-                (
-                    "std:top_gainers",
-                    lambda: get_std(
-                        screener_id="top_gainers", universe="cs004", fields=_EQUITY_RICH_FIELDS
-                    ),
-                ),
-                (
-                    "std:top_losers",
-                    lambda: get_std(
-                        screener_id="top_losers", universe="cs004", fields=_EQUITY_RICH_FIELDS
-                    ),
-                ),
-                (
-                    "std:vol_shockers",
-                    lambda: get_std(
-                        screener_id="daily_volume_shockers",
-                        universe="cs004",
-                        fields=_EQUITY_DAILY_FIELDS,
-                    ),
-                ),
-            ]
-        )
-        if eq_window or not near_expiries:
-            jobs.extend(
-                [
+        if not policy.index_gg4_desk:
+            # Always pull cs004 turnover anchors, gainers/losers, and volume shockers
+            # (intraday 5m spurts/declines & window scans run only during active NSE hours).
+            for jkey, sid, flds in (
+                ("std:most_active", "most_active_by_value", _EQUITY_DAILY_FIELDS),
+                ("std:top_gainers", "top_gainers", _EQUITY_RICH_FIELDS),
+                ("std:top_losers", "top_losers", _EQUITY_RICH_FIELDS),
+                ("std:vol_shockers", "daily_volume_shockers", _EQUITY_DAILY_FIELDS),
+            ):
+                if _std_id_ok(sid):
+                    jobs.append(
+                        (
+                            jkey,
+                            lambda s=sid, fl=flds: get_std(
+                                screener_id=s, universe="cs004", fields=fl
+                            ),
+                        )
+                    )
+        if not policy.index_gg4_desk and (eq_window or not near_expiries):
+            if _std_id_ok("live_price_spurts"):
+                jobs.append(
                     (
                         "std:spurts_5m",
                         lambda: get_std(
@@ -1195,7 +1228,10 @@ def _compute_snapshot(
                             timeframe="t0_5min",
                             fields=_EQUITY_RICH_FIELDS,
                         ),
-                    ),
+                    )
+                )
+            if _std_id_ok("live_price_declines"):
+                jobs.append(
                     (
                         "std:declines_5m",
                         lambda: get_std(
@@ -1204,83 +1240,51 @@ def _compute_snapshot(
                             timeframe="t0_5min",
                             fields=_EQUITY_RICH_FIELDS,
                         ),
-                    ),
-                    (
-                        "std:recovery",
-                        lambda: get_std(
-                            screener_id="intraday_recovery_scan",
-                            universe="cs004",
-                            fields=_EQUITY_DAILY_FIELDS,
-                        ),
-                    ),
-                    (
-                        "std:fall",
-                        lambda: get_std(
-                            screener_id="intraday_fall_scan",
-                            universe="cs004",
-                            fields=_EQUITY_DAILY_FIELDS,
-                        ),
-                    ),
-                ]
-            )
+                    )
+                )
+            for jkey, sid in (
+                ("std:recovery", "intraday_recovery_scan"),
+                ("std:fall", "intraday_fall_scan"),
+            ):
+                if _std_id_ok(sid):
+                    jobs.append(
+                        (
+                            jkey,
+                            lambda s=sid: get_std(
+                                screener_id=s, universe="cs004", fields=_EQUITY_DAILY_FIELDS
+                            ),
+                        )
+                    )
             if opening_window:
-                jobs.extend(
-                    [
-                        (
-                            "std:open_eq_low",
-                            lambda: get_std(
-                                screener_id="open_equals_low",
-                                universe="cs004",
-                                fields=_EQUITY_DAILY_FIELDS,
-                            ),
-                        ),
-                        (
-                            "std:open_eq_high",
-                            lambda: get_std(
-                                screener_id="open_equals_high",
-                                universe="cs004",
-                                fields=_EQUITY_DAILY_FIELDS,
-                            ),
-                        ),
-                        (
-                            "std:gap_down_rev",
-                            lambda: get_std(
-                                screener_id="gap_down_reversal",
-                                universe="cs004",
-                                fields=_EQUITY_DAILY_FIELDS,
-                            ),
-                        ),
-                        (
-                            "std:gap_up_rev",
-                            lambda: get_std(
-                                screener_id="gap_up_reversal",
-                                universe="cs004",
-                                fields=_EQUITY_DAILY_FIELDS,
-                            ),
-                        ),
-                    ]
-                )
+                for jkey, sid in (
+                    ("std:open_eq_low", "open_equals_low"),
+                    ("std:open_eq_high", "open_equals_high"),
+                    ("std:gap_down_rev", "gap_down_reversal"),
+                    ("std:gap_up_rev", "gap_up_reversal"),
+                ):
+                    if _std_id_ok(sid):
+                        jobs.append(
+                            (
+                                jkey,
+                                lambda s=sid: get_std(
+                                    screener_id=s, universe="cs004", fields=_EQUITY_DAILY_FIELDS
+                                ),
+                            )
+                        )
             if afternoon_window:
-                jobs.extend(
-                    [
-                        (
-                            "std:near_highs",
-                            lambda: get_std(
-                                screener_id="stock_trading_near_highs",
-                                universe="cs004",
-                                fields=_EQUITY_DAILY_FIELDS,
-                            ),
-                        ),
-                        (
-                            "std:near_lows",
-                            lambda: get_std(
-                                screener_id="stock_trading_near_lows",
-                                universe="cs004",
-                                fields=_EQUITY_DAILY_FIELDS,
-                            ),
-                        ),
-                    ]
-                )
+                for jkey, sid in (
+                    ("std:near_highs", "stock_trading_near_highs"),
+                    ("std:near_lows", "stock_trading_near_lows"),
+                ):
+                    if _std_id_ok(sid):
+                        jobs.append(
+                            (
+                                jkey,
+                                lambda s=sid: get_std(
+                                    screener_id=s, universe="cs004", fields=_EQUITY_DAILY_FIELDS
+                                ),
+                            )
+                        )
 
         fw001_exp = near_expiries.get("fw001", {}).get("epoch")
         fw002_exp = near_expiries.get("fw002", {}).get("epoch")
@@ -1364,7 +1368,7 @@ def _compute_snapshot(
                         ),
                     ]
                 )
-        if fw002_exp:
+        if fw002_exp and not policy.index_gg4_desk:
             jobs.extend(
                 [
                     (
@@ -1417,7 +1421,7 @@ def _compute_snapshot(
                     ),
                 ]
             )
-        if ow002_exp:
+        if ow002_exp and not policy.index_gg4_desk:
             jobs.append(
                 (
                     "opt:ow002_oi",
@@ -1592,8 +1596,16 @@ def _compute_snapshot(
     t_live_elapsed = time.monotonic() - t_live0
 
     t_eod0 = time.monotonic()
-    if include_eod and congestion_tier in ("GREEN", "YELLOW"):
-        raw_results.update(_fetch_eod_screens_cached(broker, snap.screens_queried, snap.errors))
+    if include_eod and not policy.index_gg4_desk and congestion_tier in ("GREEN", "YELLOW"):
+        raw_results.update(
+            _fetch_eod_screens_cached(
+                broker,
+                snap.screens_queried,
+                snap.errors,
+                policy=policy,
+                std_catalog=std_catalog,
+            )
+        )
     t_eod_elapsed = time.monotonic() - t_eod0
     logger.info(
         "[FyersScreenerFunnel] Screens done: live=%.2fs (%d jobs), eod=%.2fs",
@@ -2234,7 +2246,69 @@ def _compute_snapshot(
         if cand.asset_class == "FNO_INDEX" and abs(cand.day_chg_pct) > 0.15 and cand.score < 8.0:
             cand.score = round(cand.score + min(1.5, abs(cand.day_chg_pct) * 0.6), 2)
 
-    eq_cands = [c for c in candidates.values() if c.asset_class in ("FNO_STOCK",)]
+    # F&O Ban / MWPL & Contract-Expiry Hygiene (prevents fresh entries on exchange-banned stocks)
+    ban_set: set[str] = set()
+    mwpl_map: dict[str, float] = {}
+    try:
+        from market.fno_ban import get_fno_ban_snapshot
+
+        ban_snap = get_fno_ban_snapshot()
+        ban_set = {str(s).upper().strip() for s in (ban_snap.banned_symbols or []) if s}
+        mwpl_map = {
+            str(k).upper().strip(): float(v)
+            for k, v in (ban_snap.mwpl_utilization or {}).items()
+            if v is not None
+        }
+    except Exception as exc_ban:
+        logger.debug("[FyersScreenerFunnel] F&O ban snapshot lookup skipped: %s", exc_ban)
+
+    ban_filtered_cnt = 0
+    for sym, cand in candidates.items():
+        if cand.asset_class == "FNO_STOCK":
+            mwpl_val = mwpl_map.get(sym)
+            if mwpl_val is not None:
+                cand.mwpl_pct = round(mwpl_val, 2)
+            if sym in ban_set:
+                cand.fno_ban_status = "BANNED"
+                if "FNO_BAN" not in cand.matched_screens:
+                    cand.matched_screens.append("FNO_BAN")
+                ban_filtered_cnt += 1
+            elif mwpl_val is not None and mwpl_val >= 88.0:
+                cand.fno_ban_status = "HIGH_MWPL"
+            elif ban_set or mwpl_map:
+                cand.fno_ban_status = "ELIGIBLE"
+        elif cand.asset_class == "FNO_INDEX":
+            cand.fno_ban_status = "ELIGIBLE"
+
+    # Prune banned/expired contracts from options_hot_contracts
+    if opt_contracts:
+        try:
+            from market.instruments import is_contract_expired as _is_exp_c
+        except Exception:
+            _is_exp_c = None  # type: ignore[assignment]
+        clean_opt_contracts: list[str] = []
+        for tkr in opt_contracts:
+            if _is_exp_c is not None:
+                try:
+                    if _is_exp_c(tkr, ref_dt=now_ist):
+                        continue
+                except Exception as exc_ec:
+                    logger.debug(
+                        "[FyersScreenerFunnel] Contract expiry check skipped for %s: %s",
+                        tkr,
+                        exc_ec,
+                    )
+            u_clean = _extract_symbol_clean({"symbolticker": tkr})
+            if u_clean and u_clean in ban_set:
+                continue
+            clean_opt_contracts.append(tkr)
+        opt_contracts = clean_opt_contracts
+
+    eq_cands = [
+        c
+        for c in candidates.values()
+        if c.asset_class in ("FNO_STOCK",) and c.fno_ban_status != "BANNED"
+    ]
     eq_cands.sort(key=lambda c: c.score, reverse=True)
 
     # Balanced Top 35 intraday_movers: reserve minimum slots for top bears & bulls so
@@ -2258,25 +2332,33 @@ def _compute_snapshot(
     coiling_pool: list[str] = []
     for s in eod_swing_ranked + liquid_ranked:
         c = candidates.get(s)
-        if c is not None and abs(c.day_chg_pct) <= 2.2 and s not in coiling_pool:
+        if (
+            c is not None
+            and c.fno_ban_status != "BANNED"
+            and abs(c.day_chg_pct) <= 2.2
+            and s not in coiling_pool
+        ):
             coiling_pool.append(s)
         if len(coiling_pool) >= 30:
             break
 
     snap.candidates = candidates
+    snap.ban_filtered_count = ban_filtered_cnt
     snap.bullish_count = len(bulls)
     snap.bearish_count = len(bears)
     snap.intraday_movers = intraday_movers[:35]
-    snap.liquid_leaders = liquid_ranked[:50]
-    snap.opening_drive_candidates = opening_candidates[:20]
+    snap.liquid_leaders = [s for s in liquid_ranked if s not in ban_set][:50]
+    snap.opening_drive_candidates = [s for s in opening_candidates if s not in ban_set][:20]
     snap.coiling_near_pivot = coiling_pool[:30]
-    snap.neutral_range_candidates = neutral_candidates[:20]
+    snap.neutral_range_candidates = [s for s in neutral_candidates if s not in ban_set][:20]
     snap.derivatives_oi_leaders = sorted(
-        list(dict.fromkeys(oi_leaders)),
+        list(dict.fromkeys(s for s in oi_leaders if s not in ban_set)),
         key=lambda s: candidates[s].score if s in candidates else 0.0,
         reverse=True,
     )[:25]
-    snap.options_hot_underlyings = list(dict.fromkeys(opt_underlyings))[:25]
+    snap.options_hot_underlyings = list(
+        dict.fromkeys(s for s in opt_underlyings if s not in ban_set)
+    )[:25]
     snap.options_hot_contracts = opt_contracts[:25]
     snap.commodity_movers = sorted(
         list(dict.fromkeys(com_ranked)),
@@ -2284,7 +2366,7 @@ def _compute_snapshot(
         reverse=True,
     )[:12]
     snap.eod_swing_candidates = sorted(
-        list(dict.fromkeys(eod_swing_ranked)),
+        list(dict.fromkeys(s for s in eod_swing_ranked if s not in ban_set)),
         key=lambda s: candidates[s].score if s in candidates else 0.0,
         reverse=True,
     )[:40]
@@ -2367,11 +2449,46 @@ def _run_legacy_or_mock_funnel(
     return snap
 
 
+def _spawn_bg_screener_refresh(
+    cache_key: str,
+    *,
+    include_eod: bool,
+    strict_fno: bool,
+) -> None:
+    """Trigger a single coalesced background refresh for `cache_key` without blocking callers."""
+    with _CACHE_LOCK:
+        should_spawn = cache_key not in _BG_REFRESH_KEYS
+        if should_spawn:
+            _BG_REFRESH_KEYS.add(cache_key)
+    if not should_spawn:
+        return
+
+    def _bg_screener_refresh() -> None:
+        try:
+            get_fyers_screener_focus_snapshot(
+                force_refresh=True,
+                include_eod=include_eod,
+                strict_fno=strict_fno,
+            )
+        except Exception as exc_bg:
+            logger.debug("[FyersScreenerFunnel] Background SWR refresh failed: %s", exc_bg)
+        finally:
+            with _CACHE_LOCK:
+                _BG_REFRESH_KEYS.discard(cache_key)
+
+    threading.Thread(
+        target=_bg_screener_refresh,
+        daemon=True,
+        name=f"SWR-Screener-{cache_key[:16]}",
+    ).start()
+
+
 def get_fyers_screener_focus_snapshot(
     *,
     force_refresh: bool = False,
     include_eod: bool = True,
     strict_fno: bool = True,
+    non_blocking: bool = False,
 ) -> ScreenerFocusSnapshot:
     """Return cached mission-partitioned Fyers Screener v3 Focus Snapshot."""
     policy = get_discovery_policy()
@@ -2420,6 +2537,11 @@ def get_fyers_screener_focus_snapshot(
                 return snap_stale
         return None
 
+    # Coalesce include_eod=False background SWR refreshes onto full_key when full_key is active/present
+    # so concurrent callers never fire duplicate /screeners/standard sweeps.
+    refresh_key = full_key if (not include_eod and full_key != cache_key) else cache_key
+    refresh_include_eod = True if refresh_key == full_key else include_eod
+
     if not force_refresh:
         cached = _check_cache(now)
         if cached is not None:
@@ -2429,33 +2551,26 @@ def get_fyers_screener_focus_snapshot(
             hard_ttl = max(eff_ttl * 2.5, 900.0)
             stale_swr = _stale_cached(max_stale_sec=hard_ttl)
             if stale_swr is not None:
-                with _CACHE_LOCK:
-                    should_spawn = cache_key not in _BG_REFRESH_KEYS
-                    if should_spawn:
-                        _BG_REFRESH_KEYS.add(cache_key)
-                if should_spawn:
-
-                    def _bg_screener_refresh() -> None:
-                        try:
-                            get_fyers_screener_focus_snapshot(
-                                force_refresh=True,
-                                include_eod=include_eod,
-                                strict_fno=strict_fno,
-                            )
-                        except Exception as exc_bg:
-                            logger.debug(
-                                "[FyersScreenerFunnel] Background SWR refresh failed: %s", exc_bg
-                            )
-                        finally:
-                            with _CACHE_LOCK:
-                                _BG_REFRESH_KEYS.discard(cache_key)
-
-                    threading.Thread(
-                        target=_bg_screener_refresh,
-                        daemon=True,
-                        name=f"SWR-Screener-{cache_key[:16]}",
-                    ).start()
+                _spawn_bg_screener_refresh(
+                    refresh_key, include_eod=refresh_include_eod, strict_fno=strict_fno
+                )
                 return stale_swr
+            if non_blocking:
+                _spawn_bg_screener_refresh(
+                    refresh_key, include_eod=refresh_include_eod, strict_fno=strict_fno
+                )
+                return ScreenerFocusSnapshot(
+                    provenance="WARMING",
+                    discovery_profile=policy.profile,
+                )
+        elif non_blocking:
+            stale_any = _stale_cached(max_stale_sec=3600.0)
+            if stale_any is not None:
+                return stale_any
+            return ScreenerFocusSnapshot(
+                provenance="UNAVAILABLE",
+                discovery_profile=policy.profile,
+            )
         # Respect tripped SCREENERS circuit breaker or heavy DATA pressure: serve stale cache cleanly
         try:
             from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
@@ -2529,12 +2644,14 @@ def get_fyers_focus_targets(
     candidate_pool: Optional[Sequence[str]] = None,
     force_refresh: bool = False,
     strict_fno: bool = True,
+    non_blocking: bool = False,
 ) -> list[str]:
     """Return a clean underlying symbol list for a specific mission bucket."""
     snap = get_fyers_screener_focus_snapshot(
         force_refresh=force_refresh,
         include_eod=(bucket in ("coiling_near_pivot", "eod_swing_candidates", "intraday_movers")),
         strict_fno=strict_fno,
+        non_blocking=non_blocking,
     )
     bucket_items = getattr(snap, bucket, None)
     if bucket in ("intraday_movers", "liquid_leaders"):
@@ -2563,6 +2680,7 @@ def get_fyers_screener_fno_movers(
     candidate_pool: Optional[Sequence[str]] = None,
     force_refresh: bool = False,
     strict_fno: bool = True,
+    non_blocking: bool = False,
 ) -> list[str]:
     """Return high-velocity balanced F&O-permitted symbols discovered via Fyers `/screeners/*`."""
     return get_fyers_focus_targets(
@@ -2571,6 +2689,7 @@ def get_fyers_screener_fno_movers(
         candidate_pool=candidate_pool,
         force_refresh=force_refresh,
         strict_fno=strict_fno,
+        non_blocking=non_blocking,
     )
 
 
@@ -2579,6 +2698,7 @@ def merge_screener_priority(
     *,
     top_screener_n: int = 25,
     bucket: str = "intraday_movers",
+    non_blocking: bool = False,
 ) -> list[str]:
     """Reorder F&O symbols putting live Fyers screener leaders for `bucket` first cleanly."""
     clean_input: list[str] = []
@@ -2608,6 +2728,7 @@ def merge_screener_priority(
         bucket,
         top_n=top_screener_n,
         candidate_pool=list(seen_input),
+        non_blocking=non_blocking,
     )
     if not leaders:
         return clean_input

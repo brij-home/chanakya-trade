@@ -33,6 +33,9 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.signal import lfilter
+
+from analysis.technical import extract_hlc_arrays, true_range_array, wilder_ewm_array
 
 logger = logging.getLogger("chanakya.analysis.dmi_filter")
 
@@ -81,6 +84,109 @@ class DMITripleFilterResult:
         }
 
 
+def compute_dmi_arrays(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    period: int = 14,
+    *,
+    min_bars: Optional[int] = None,
+    adjust: bool = False,
+    min_periods: int = 1,
+    fill_na: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Fast NumPy SSOT computation for Wilder's (+DI, -DI, ADX) arrays.
+    Uses vectorized True Range and C-speed scipy.signal.lfilter Wilder smoothing.
+    """
+    n = len(close)
+    req = period if min_bars is None else max(1, int(min_bars))
+    if n < req or period <= 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty
+
+    up_move = np.zeros(n, dtype=np.float64)
+    down_move = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        up_move[1:] = high[1:] - high[:-1]
+        down_move[1:] = low[:-1] - low[1:]
+
+    plus_dm = np.where((up_move > down_move) & (up_move > 0.0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0.0), down_move, 0.0)
+
+    tr = true_range_array(high, low, close)
+    smooth_tr = wilder_ewm_array(tr, period, adjust=adjust, min_periods=min_periods)
+    smooth_plus = wilder_ewm_array(plus_dm, period, adjust=adjust, min_periods=min_periods)
+    smooth_minus = wilder_ewm_array(minus_dm, period, adjust=adjust, min_periods=min_periods)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        valid_tr = np.isfinite(smooth_tr)
+        denom_tr = np.where(smooth_tr == 0.0, np.nan, smooth_tr)
+        plus_di = 100.0 * (smooth_plus / denom_tr)
+        minus_di = 100.0 * (smooth_minus / denom_tr)
+        if fill_na:
+            plus_di = np.where(valid_tr & ~np.isfinite(plus_di), 0.0, plus_di)
+            minus_di = np.where(valid_tr & ~np.isfinite(minus_di), 0.0, minus_di)
+
+        di_sum = plus_di + minus_di
+        denom_di = np.where(di_sum == 0.0, np.nan, di_sum)
+        dx = 100.0 * np.abs(plus_di - minus_di) / denom_di
+        if fill_na:
+            dx = np.where(valid_tr & ~np.isfinite(dx), 0.0, dx)
+
+    adx_arr = wilder_ewm_array(dx, period, adjust=adjust, min_periods=min_periods)
+    return plus_di, minus_di, adx_arr
+
+
+def compute_wilder_sum_adx(df: Optional[pd.DataFrame], period: int = 14) -> float:
+    """
+    Vectorized Welles Wilder sum-seeded ADX (classic charting-platform convention).
+    Replaces Python loop smoothing with C-speed lfilter while preserving exact outputs.
+    """
+    if df is None or len(df) < period * 2 + 1:
+        return 0.0
+    try:
+        high, low, close = extract_hlc_arrays(df)
+        n = len(close)
+        tr = true_range_array(high, low, close)
+        up_move = np.zeros(n, dtype=np.float64)
+        down_move = np.zeros(n, dtype=np.float64)
+        up_move[1:] = high[1:] - high[:-1]
+        down_move[1:] = low[:-1] - low[1:]
+        plus_dm = np.where((up_move > down_move) & (up_move > 0.0), up_move, 0.0)
+        minus_dm = np.where((down_move > up_move) & (down_move > 0.0), down_move, 0.0)
+
+        def _wilder_sum(arr: np.ndarray) -> np.ndarray:
+            out = np.full(n, np.nan, dtype=np.float64)
+            seed = float(np.sum(arr[1 : period + 1]))
+            out[period] = seed
+            if n > period + 1:
+                decay = 1.0 - (1.0 / float(period))
+                out[period + 1 :], _ = lfilter(
+                    [1.0], [1.0, -decay], arr[period + 1 :], zi=[seed * decay]
+                )
+            return out
+
+        atr_s = _wilder_sum(tr)
+        pdm_s = _wilder_sum(plus_dm)
+        mdm_s = _wilder_sum(minus_dm)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            denom_tr = np.where(atr_s == 0.0, np.nan, atr_s)
+            pdi = 100.0 * pdm_s / denom_tr
+            mdi = 100.0 * mdm_s / denom_tr
+            di_sum = pdi + mdi
+            dx = 100.0 * np.abs(pdi - mdi) / np.where(di_sum == 0.0, np.nan, di_sum)
+        dx_clean = np.where(np.isfinite(dx), dx, 0.0)
+        adx_s = _wilder_sum(dx_clean)
+        finite = adx_s[np.isfinite(adx_s)]
+        if len(finite) == 0:
+            return 0.0
+        return max(0.0, min(100.0, float(finite[-1])))
+    except Exception as exc:
+        logger.debug("[analysis.dmi_filter] Wilder sum ADX computation error: %s", exc)
+        return 0.0
+
+
 def compute_dmi_series(
     df: pd.DataFrame, period: int = 14
 ) -> Tuple[pd.Series, pd.Series, pd.Series]:
@@ -91,62 +197,46 @@ def compute_dmi_series(
         empty = pd.Series(dtype=float)
         return empty, empty, empty
 
-    high = df["high"] if "high" in df.columns else df["High"]
-    low = df["low"] if "low" in df.columns else df["Low"]
-    close = df["close"] if "close" in df.columns else df["Close"]
-
-    prev_close = close.shift(1)
-    prev_high = high.shift(1)
-    prev_low = low.shift(1)
-
-    # True Range
-    tr1 = high - low
-    tr2 = (high - prev_close).abs()
-    tr3 = (low - prev_close).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-
-    # Directional Movement (+DM, -DM)
-    up_move = high - prev_high
-    down_move = prev_low - low
-
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-    plus_dm_s = pd.Series(plus_dm, index=df.index)
-    minus_dm_s = pd.Series(minus_dm, index=df.index)
-
-    # Wilder smoothing (alpha = 1 / period)
-    alpha = 1.0 / float(period)
-    smooth_tr = tr.ewm(alpha=alpha, adjust=False).mean()
-    smooth_plus = plus_dm_s.ewm(alpha=alpha, adjust=False).mean()
-    smooth_minus = minus_dm_s.ewm(alpha=alpha, adjust=False).mean()
-
-    # Directional Indices
-    plus_di = 100.0 * (smooth_plus / smooth_tr.replace(0, np.nan)).fillna(0.0)
-    minus_di = 100.0 * (smooth_minus / smooth_tr.replace(0, np.nan)).fillna(0.0)
-
-    di_sum = (plus_di + minus_di).replace(0, np.nan)
-    dx = 100.0 * (plus_di - minus_di).abs() / di_sum
-    dx = dx.fillna(0.0)
-
-    adx_series = dx.ewm(alpha=alpha, adjust=False).mean()
-
-    return plus_di, minus_di, adx_series
+    high, low, close = extract_hlc_arrays(df)
+    plus_di, minus_di, adx_arr = compute_dmi_arrays(high, low, close, period=period)
+    return (
+        pd.Series(plus_di, index=df.index, dtype=np.float64),
+        pd.Series(minus_di, index=df.index, dtype=np.float64),
+        pd.Series(adx_arr, index=df.index, dtype=np.float64),
+    )
 
 
-def compute_adx(df: pd.DataFrame, period: int = 14) -> Optional[float]:
+def compute_adx(
+    df: pd.DataFrame,
+    period: int = 14,
+    *,
+    min_bars: Optional[int] = None,
+    adjust: bool = False,
+    min_periods: int = 1,
+    fill_na: bool = True,
+) -> Optional[float]:
     """
     Canonical Single Source of Truth (SSOT) computation for Wilder's ADX(14).
-    Uses pure pandas/numpy with exact Wilder alpha = 1 / period smoothing.
+    Uses fast NumPy + scipy.signal.lfilter with exact Wilder alpha = 1 / period smoothing.
     """
-    if df is None or len(df) < period:
+    req_bars = period if min_bars is None else min_bars
+    if df is None or len(df) < req_bars:
         return None
     try:
-        _, _, adx_series = compute_dmi_series(df, period=period)
-        if adx_series.empty or pd.isna(adx_series.iloc[-1]):
+        high, low, close = extract_hlc_arrays(df)
+        _, _, adx_arr = compute_dmi_arrays(
+            high,
+            low,
+            close,
+            period=period,
+            adjust=adjust,
+            min_periods=min_periods,
+            fill_na=fill_na,
+        )
+        if len(adx_arr) == 0 or not np.isfinite(adx_arr[-1]):
             return None
-        val = float(adx_series.iloc[-1])
-        return round(val, 2) if np.isfinite(val) and val >= 0 else None
+        val = float(adx_arr[-1])
+        return round(val, 2) if val >= 0 else None
     except Exception as exc:
         logger.debug("[analysis.dmi_filter] ADX computation error: %s", exc)
         return None

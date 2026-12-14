@@ -222,9 +222,12 @@ class MetricEvent:
     provider: Optional[str] = None
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     metadata: dict[str, Any] = field(default_factory=dict)
+    timestamp_epoch: Optional[float] = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("timestamp_epoch", None)
+        return d
 
 
 # ── Data Source Freshness Tracker ────────────────────────────────────────────
@@ -342,6 +345,9 @@ class ObservabilityRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._metrics: deque[MetricEvent] = deque(maxlen=MAX_METRIC_HISTORY)
+        self._journey_metrics: dict[str, deque[MetricEvent]] = defaultdict(
+            lambda: deque(maxlen=MAX_METRIC_HISTORY)
+        )
         self._correlation_ids: deque[str] = deque(maxlen=MAX_CORRELATION_IDS)
         self._provider_freshness: dict[str, ProviderFreshnessRecord] = {}
         self._queue_samples: dict[str, dict[str, Any]] = {}
@@ -388,16 +394,36 @@ class ObservabilityRegistry:
                 error_type=error_type,
                 provider=provider,
                 metadata=metadata or {},
+                timestamp_epoch=time.time(),
             )
             with self._lock:
                 self._metrics.append(event)
+                self._journey_metrics[journey_id].append(event)
         except Exception as e_suppressed:
             logger.debug(f"[engine.observability] Non-fatal exception suppressed: {e_suppressed}")
+
+    def _collect_metrics_locked(self) -> list[MetricEvent]:
+        """Collect per-journey metrics plus any legacy direct _metrics entries without duplicates."""
+        collected: list[MetricEvent] = []
+        seen_ids: set[int] = set()
+        for q in self._journey_metrics.values():
+            for ev in q:
+                ev_id = id(ev)
+                if ev_id not in seen_ids:
+                    seen_ids.add(ev_id)
+                    collected.append(ev)
+        for ev in self._metrics:
+            ev_id = id(ev)
+            if ev_id not in seen_ids:
+                seen_ids.add(ev_id)
+                collected.append(ev)
+        return collected
 
     def clear_metrics(self) -> None:
         """Clear recorded journey metrics and queue samples."""
         with self._lock:
             self._metrics.clear()
+            self._journey_metrics.clear()
             self._queue_samples.clear()
 
     @contextmanager
@@ -474,16 +500,20 @@ class ObservabilityRegistry:
         win = max(1.0, float(window_seconds))
         cutoff = time.time() - win
         with self._lock:
-            metrics = list(self._metrics)
+            metrics = self._collect_metrics_locked()
             queues = dict(self._queue_samples)
 
         filtered: list[MetricEvent] = []
         for m in metrics:
-            try:
-                ts = datetime.fromisoformat(m.timestamp).timestamp()
-                if ts >= cutoff:
+            ts = m.timestamp_epoch
+            if ts is None:
+                try:
+                    ts = datetime.fromisoformat(m.timestamp).timestamp()
+                    m.timestamp_epoch = ts
+                except ValueError:
                     filtered.append(m)
-            except ValueError:
+                    continue
+            if ts >= cutoff:
                 filtered.append(m)
 
         def _summarize(ev_list: list[MetricEvent]) -> dict[str, Any]:
@@ -528,7 +558,7 @@ class ObservabilityRegistry:
     def get_metrics_snapshot(self) -> list[MetricEvent]:
         """Return a shallow thread-safe copy of recorded journey metrics."""
         with self._lock:
-            return list(self._metrics)
+            return self._collect_metrics_locked()
 
     def get_slo_report(
         self,
@@ -545,18 +575,29 @@ class ObservabilityRegistry:
         """
         try:
             with self._lock:
-                metrics = list(self._metrics)
+                if journey_id and journey_id in self._journey_metrics:
+                    j_ids = {id(ev) for ev in self._journey_metrics[journey_id]}
+                    metrics = list(self._journey_metrics[journey_id])
+                    for ev in self._metrics:
+                        if ev.journey_id == journey_id and id(ev) not in j_ids:
+                            metrics.append(ev)
+                else:
+                    metrics = self._collect_metrics_locked()
 
             now_ts = time.time()
             if window_seconds is not None:
                 cutoff_ts = now_ts - window_seconds
                 filtered_metrics = []
                 for m in metrics:
-                    try:
-                        ts = datetime.fromisoformat(m.timestamp).timestamp()
-                        if ts >= cutoff_ts:
+                    ts = m.timestamp_epoch
+                    if ts is None:
+                        try:
+                            ts = datetime.fromisoformat(m.timestamp).timestamp()
+                            m.timestamp_epoch = ts
+                        except Exception:
                             filtered_metrics.append(m)
-                    except Exception:
+                            continue
+                    if ts >= cutoff_ts:
                         filtered_metrics.append(m)
                 metrics = filtered_metrics
 
@@ -728,7 +769,8 @@ class ObservabilityRegistry:
         """
         try:
             with self._lock:
-                provider_health = {k: v.to_dict() for k, v in self._provider_freshness.items()}
+                provider_items = list(self._provider_freshness.items())
+            provider_health = {k: v.to_dict() for k, v in provider_items}
 
             unhealthy_providers = [
                 p for p, h in provider_health.items() if h.get("health") == "UNHEALTHY"
@@ -751,7 +793,7 @@ class ObservabilityRegistry:
             try:
                 from market.fyers_rate_gate import get_fyers_rate_gate
 
-                rg_stat = get_fyers_rate_gate().get_status() or {}
+                rg_stat = get_fyers_rate_gate().get_diagnostics() or {}
                 rate_exhausted = bool(rg_stat.get("daily_quota_exhausted"))
             except Exception as e_suppressed:
                 logger.debug(f"[observability] Non-fatal exception suppressed: {e_suppressed}")

@@ -346,6 +346,7 @@ def test_telemetry_health_endpoint_contract(client):
     assert "streams" in data
     assert "brokers" in data
     assert "trading_mode" in data
+    assert "llm_cache" in data
 
 
 def test_compounder_lifecycle_endpoint_with_0dte(client):

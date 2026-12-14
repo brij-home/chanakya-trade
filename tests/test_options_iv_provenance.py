@@ -4,7 +4,8 @@ from analysis.options import compute_iv_rank_from_history
 from market.earnings import get_pre_earnings_iv
 
 
-def test_iv_rank_is_unavailable_without_historical_option_iv():
+def test_iv_rank_is_unavailable_without_historical_option_iv(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path))
     assert compute_iv_rank_from_history("NIFTY") is None
 
 
@@ -25,10 +26,11 @@ def test_pre_earnings_context_does_not_invent_neutral_iv(monkeypatch):
     assert result["status"] == "UNAVAILABLE"
 
 
-def test_realized_volatility_tool_is_separate_from_iv_tool(monkeypatch):
+def test_realized_volatility_tool_is_separate_from_iv_tool(monkeypatch, tmp_path):
     from agent.tools import build_registry
     import analysis.options as options
 
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path))
     monkeypatch.setattr(
         options, "compute_realized_volatility_rank_from_history", lambda _symbol: 82.0
     )

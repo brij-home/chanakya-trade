@@ -48,25 +48,18 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def _compute_atr(df: pd.DataFrame, period: int = 14) -> float:
-    """Computes ATR(14) defensively from OHLCV DataFrame."""
-    if df is None or len(df) < period:
-        return 0.0
-    try:
-        h = df["high"] if "high" in df.columns else df.get("High", df.iloc[:, 1])
-        l = df["low"] if "low" in df.columns else df.get("Low", df.iloc[:, 2])
-        c = df["close"] if "close" in df.columns else df.get("Close", df.iloc[:, 3])
-        tr1 = h - l
-        tr2 = (h - c.shift(1)).abs()
-        tr3 = (l - c.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr_series = tr.rolling(window=period).mean().dropna()
-        if len(atr_series) > 0:
-            val = float(atr_series.iloc[-1])
-            if val > 0:
-                return round(val, 4)
-    except Exception as e_supp:
-        logger.debug(f"[breakout_retest] ATR computation note: {e_supp}")
-    return 0.0
+    """Computes ATR(14) via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        allow_positional=True,
+        round_digits=4,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
 
 
 def _extract_breakout_anchors(
@@ -223,13 +216,14 @@ def detect_breakout_retest_setups(
         if is_test:
             return []
         try:
-            from market.history import get_ohlcv
+            from engine.market_data_bus import get_ohlcv_cached_first
 
-            df = get_ohlcv(
+            df = get_ohlcv_cached_first(
                 clean_sym,
                 exchange=exchange,
                 interval=timeframe,
                 days=5 if is_intraday else 120,
+                min_bars=min_bars,
             )
         except Exception as e_hist:
             logger.debug(f"[breakout_retest] OHLCV fetch failed for {clean_sym}: {e_hist}")
@@ -274,9 +268,11 @@ def detect_breakout_retest_setups(
     # 5. Volume baseline for retest dry-up check (never synthesize fake 1000.0 volume or 1.0x RVOL)
     current_bar_rvol: Optional[float] = float(rvol) if rvol is not None else None
     if current_bar_rvol is None and v_col in df.columns:
+        from engine.feature_store import rolling_mean_last
+
         v_series = df[v_col].astype(float)
         avg_vol_20 = (
-            float(v_series.rolling(20, min_periods=3).mean().iloc[-1])
+            rolling_mean_last(v_series.to_numpy(dtype=float), window=20, min_periods=3)
             if len(v_series) >= 3
             else float(v_series.mean())
         )

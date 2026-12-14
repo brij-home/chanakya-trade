@@ -222,25 +222,11 @@ class DetectionContext:
         return None
 
     def compute_atr(self, period: int = 14) -> Optional[float]:
-        """Computes Average True Range (ATR) across available candles."""
+        """Computes Average True Range (ATR) across available candles via SSOT."""
+        from analysis.technical import compute_atr_value
+
         df = self.candles_5m if self.candles_5m is not None else self.candles_daily
-        if df is None or len(df) < period:
-            return None
-        try:
-            req_cols = {"high", "low", "close"}
-            cols_lower = {str(c).lower(): c for c in df.columns}
-            if not req_cols.issubset(set(cols_lower.keys())):
-                return None
-            h = df[cols_lower["high"]]
-            l = df[cols_lower["low"]]
-            c = df[cols_lower["close"]]
-            prev_c = c.shift(1)
-            tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-            atr_series = tr.rolling(window=period).mean()
-            val = float(atr_series.iloc[-1])
-            return round(val, 2) if not pd.isna(val) and val > 0 else None
-        except Exception:
-            return None
+        return compute_atr_value(df, period=period, smoothing="sma", round_digits=2, default=None)
 
     def get_dynamic_stop_loss(self, direction: str = "BULLISH", multiplier: float = 1.5) -> float:
         """
@@ -248,8 +234,10 @@ class DetectionContext:
         Prevents static stops from being whipped out by volatility noise.
         """
         atr_val = self.compute_atr()
-        vix_val = self.vix or 13.5
-        vix_mult = max(0.8, min(1.6, 1.0 + ((vix_val - 13.0) / 30.0)))
+        if self.vix is not None and self.vix > 0:
+            vix_mult = max(0.8, min(1.6, 1.0 + ((float(self.vix) - 13.0) / 30.0)))
+        else:
+            vix_mult = 1.0
 
         if atr_val and atr_val > 0:
             stop_dist = round(atr_val * multiplier * vix_mult, 2)
@@ -622,7 +610,7 @@ def register_default_detectors() -> None:
             return detect_single_crypto_symbol(
                 symbol=ctx.canonical_symbol,
                 ltp=ctx.ltp,
-                ohlcv_15m=ctx.candles_15m or ctx.candles_5m,
+                ohlcv_15m=(ctx.candles_15m if ctx.candles_15m is not None else ctx.candles_5m),
             )
         return None
 
@@ -1148,3 +1136,185 @@ def register_default_detectors() -> None:
 
 # Auto-populate default institutional detectors into registry
 register_default_detectors()
+
+
+def is_chain_non_empty(chain: Any) -> bool:
+    """Return True if an option chain (list, dict, or DataFrame Proxy) has at least one row."""
+    if chain is None:
+        return False
+    if isinstance(chain, pd.DataFrame):
+        return not chain.empty
+    try:
+        return len(chain) > 0
+    except TypeError:
+        return bool(chain)
+
+
+def pick_chain_from_map(chains_map: Optional[dict[str, Any]], *keys: str) -> Any:
+    """Return the first non-empty option chain entry from `chains_map` without DataFrame.__bool__."""
+    if not isinstance(chains_map, dict):
+        return None
+    for k in keys:
+        val = chains_map.get(k)
+        if is_chain_non_empty(val):
+            return val
+    return None
+
+
+def coerce_chain_records(chain: Any) -> list[Any]:
+    """Normalize list/tuple/DataFrame option chain inputs into a safe Python list."""
+    if chain is None:
+        return []
+    if isinstance(chain, pd.DataFrame):
+        return [] if chain.empty else chain.to_dict("records")
+    if isinstance(chain, list):
+        return chain
+    if isinstance(chain, tuple):
+        return list(chain)
+    return list(chain) if is_chain_non_empty(chain) else []
+
+
+def resolve_detector_daily_and_chain(
+    sym: str,
+    clean_sym: str,
+    exch: str,
+    *,
+    is_idx: bool,
+    ohlcv_map: Optional[dict[str, Any]] = None,
+    chains_map: Optional[dict[str, Any]] = None,
+    days: int = 60,
+) -> tuple[Optional[pd.DataFrame], Any]:
+    """Shared cycle helper resolving daily bars (for causal RV20/PD levels) and cached option chain."""
+    from market.ohlcv_utils import pick_ohlcv_from_map
+
+    df_daily = pick_ohlcv_from_map(ohlcv_map, f"{sym}:day", f"{clean_sym}:day")
+    if df_daily is None and is_idx:
+        try:
+            from engine.eod_store import get_cached_ohlcv_batch
+
+            cached_daily = get_cached_ohlcv_batch([clean_sym], days=days) or {}
+            df_daily = cached_daily.get(clean_sym)
+        except Exception:
+            df_daily = None
+    if df_daily is None and ohlcv_map is None and is_idx:
+        try:
+            from market.history import get_ohlcv
+
+            df_daily = get_ohlcv(clean_sym, exchange=exch, interval="day", days=days)
+        except Exception:
+            df_daily = None
+    chain = pick_chain_from_map(chains_map, sym, clean_sym)
+    if not is_chain_non_empty(chain):
+        try:
+            from market.oc_manager import get_oc_manager
+
+            ocm = get_oc_manager()
+            chain = ocm.get_cached_chain(clean_sym)
+            if not is_chain_non_empty(chain) and sym != clean_sym:
+                chain = ocm.get_cached_chain(sym)
+        except Exception as exc:
+            logger.debug(
+                f"[resolve_detector_daily_and_chain] OCM cache fallback for {clean_sym}: {exc}"
+            )
+            chain = None
+    if not is_chain_non_empty(chain):
+        chain = None
+    return df_daily, chain
+
+
+def _is_mock_or_patched_options_fn(fn: Any) -> bool:
+    """Return True when `fn` is a unittest mock or monkeypatched test callable."""
+    if fn is None:
+        return False
+    cls_mod = getattr(type(fn), "__module__", "") or ""
+    if "unittest.mock" in cls_mod:
+        return True
+    fn_mod = getattr(fn, "__module__", "") or ""
+    if fn_mod and fn_mod != "market.options":
+        return True
+    return hasattr(fn, "assert_called") or hasattr(fn, "side_effect")
+
+
+def resolve_cycle_option_chain(
+    sym: str,
+    *,
+    chains_map: Optional[dict[str, Any]] = None,
+    get_options_chain_fn: Optional[Callable[[str], Any]] = None,
+    is_idx: bool = False,
+    allow_rest_on_miss: bool = True,
+    is_test_runner: Optional[bool] = None,
+    min_rest_budget_sec: float = 2.0,
+) -> Any:
+    """Resolve an option chain via snapshot -> OCM RAM cache -> bounded REST/OCM subscribe.
+
+    Honors mocked/monkeypatched callables in tests, never triggers live REST when the
+    caller's rate deadline has less than `min_rest_budget_sec` left, and subscribes
+    missed non-index underlyings to OptionsChainManager when `allow_rest_on_miss=False`.
+    """
+    import os
+    import time
+
+    clean_sym = canonical_alert_symbol(sym).upper() or str(sym or "").upper()
+    if not clean_sym:
+        return []
+
+    chain = pick_chain_from_map(chains_map, sym, clean_sym)
+    if is_chain_non_empty(chain):
+        return chain
+
+    if is_test_runner is None:
+        is_test_runner = (
+            os.environ.get("CHANAKYA_TESTING") == "1"
+            or os.environ.get("DEPLOY_MODE") == "test"
+            or "PYTEST_CURRENT_TEST" in os.environ
+        )
+
+    if get_options_chain_fn is None:
+        from market.options import get_options_chain as _default_get_options_chain
+
+        get_options_chain_fn = _default_get_options_chain
+
+    if _is_mock_or_patched_options_fn(get_options_chain_fn):
+        res = get_options_chain_fn(sym)
+        return res if res is not None else []
+
+    oc_manager = None
+    try:
+        from market.oc_manager import get_oc_manager
+
+        oc_manager = get_oc_manager()
+        cached = oc_manager.get_cached_chain(clean_sym)
+        if not is_chain_non_empty(cached) and sym != clean_sym:
+            cached = oc_manager.get_cached_chain(sym)
+        if is_chain_non_empty(cached):
+            return cached
+    except ImportError as exc:
+        logger.error(f"[resolve_cycle_option_chain] Failed importing OCM: {exc}")
+        raise
+    except Exception as exc:
+        logger.debug(f"[resolve_cycle_option_chain] OCM lookup failed for {clean_sym}: {exc}")
+
+    try:
+        from market.fyers_rate_gate import get_thread_rate_deadline
+
+        dl = get_thread_rate_deadline()
+        if dl is not None and dl > 0 and (dl - time.monotonic()) < float(min_rest_budget_sec):
+            return []
+    except ImportError as exc:
+        logger.error(f"[resolve_cycle_option_chain] Failed importing rate gate: {exc}")
+        raise
+    except Exception as exc:
+        logger.debug(f"[resolve_cycle_option_chain] Deadline check skipped for {clean_sym}: {exc}")
+
+    if not allow_rest_on_miss and not is_idx and not is_test_runner:
+        if oc_manager is not None:
+            try:
+                oc_manager.subscribe(clean_sym)
+            except Exception as exc:
+                logger.debug(
+                    f"[resolve_cycle_option_chain] OCM background subscribe failed for {clean_sym}: {exc}"
+                )
+        return []
+
+    res = get_options_chain_fn(sym)
+    return res if res is not None else []

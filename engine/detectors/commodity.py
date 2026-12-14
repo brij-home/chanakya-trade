@@ -49,26 +49,12 @@ LIQUID_COMMODITY_OPTIONS = {
 
 
 def compute_commodity_rsi(df_5m: Optional[pd.DataFrame], period: int = 14) -> Optional[float]:
-    """Calculates 14-period Wilder RSI from 5m OHLCV bars for momentum corridor gating."""
-    if df_5m is None or len(df_5m) < period + 1:
-        return None
-    try:
-        close_s = df_5m["close"] if "close" in df_5m.columns else df_5m.get("Close")
-        if close_s is None or len(close_s) < period + 1:
-            return None
-        delta = close_s.diff()
-        gain = delta.clip(lower=0)
-        loss = -delta.clip(upper=0)
-        avg_gain = gain.rolling(window=period, min_periods=period).mean()
-        avg_loss = loss.rolling(window=period, min_periods=period).mean()
-        last_gain = float(avg_gain.iloc[-1])
-        last_loss = float(avg_loss.iloc[-1])
-        if last_loss == 0:
-            return 100.0 if last_gain > 0 else 50.0
-        rs = last_gain / last_loss
-        return round(100.0 - (100.0 / (1.0 + rs)), 2)
-    except Exception:
-        return None
+    """Calculates 14-period Wilder RSI from 5m OHLCV bars via analysis.technical SSOT."""
+    from analysis.technical import compute_rsi_value
+
+    return compute_rsi_value(
+        df_5m, period=period, min_bars=period + 1, round_digits=2, default=None
+    )
 
 
 def get_commodity_max_chase(clean_sym: str, risk_pts: float) -> float:
@@ -109,42 +95,37 @@ def detect_commodity_volatility_squeeze(df: Optional[pd.DataFrame]) -> dict[str,
     if df is None or len(df) < 21:
         return empty_result
     try:
-        closes = df["close"] if "close" in df.columns else df.get("Close")
-        highs = df["high"] if "high" in df.columns else df.get("High")
-        lows = df["low"] if "low" in df.columns else df.get("Low")
-        if closes is None or len(closes) < 21:
-            return empty_result
+        from analysis.technical import compute_squeeze_arrays, extract_hlc_arrays
 
-        # Bollinger Bands (20, 2.0)
-        sma20 = closes.rolling(20).mean()
-        std20 = closes.rolling(20).std()
-        bb_upper = sma20 + 2.0 * std20
-        bb_lower = sma20 - 2.0 * std20
+        highs, lows, closes = extract_hlc_arrays(df)
+        squeeze_mask, _, _, _, _, _ = compute_squeeze_arrays(
+            highs,
+            lows,
+            closes,
+            bb_period=20,
+            bb_mult=2.0,
+            bb_ddof=1,
+            kc_ma="ema",
+            kc_atr_period=14,
+            kc_atr_smoothing="sma",
+            kc_mult=1.5,
+        )
+        from analysis.technical import ema_array
 
-        # Keltner Channels (20, 1.5 ATR)
-        ema20 = closes.ewm(span=20, adjust=False).mean()
-        tr1 = highs - lows
-        tr2 = (highs - closes.shift(1)).abs()
-        tr3 = (lows - closes.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr14 = tr.rolling(14).mean()
-        kc_upper = ema20 + 1.5 * atr14
-        kc_lower = ema20 - 1.5 * atr14
-
-        # Squeeze condition: BB inside KC
-        squeeze_mask = (bb_upper < kc_upper) & (bb_lower > kc_lower)
-        is_squeeze_on = bool(squeeze_mask.iloc[-1])
+        ema20 = ema_array(closes, 20)
+        is_squeeze_on = bool(squeeze_mask[-1])
 
         # How many bars coiled in the last 10 bars
-        recent_squeezes = squeeze_mask.iloc[-10:].tolist()
-        squeeze_bars = sum(1 for s in recent_squeezes if s)
+        squeeze_bars = int(squeeze_mask[-10:].sum())
 
         # Squeeze fired: was in squeeze within the last 1-6 bars, but current bar broke out
-        was_in_squeeze_recently = any(squeeze_mask.iloc[-7:-1]) if len(squeeze_mask) >= 7 else False
+        was_in_squeeze_recently = (
+            bool(squeeze_mask[-7:-1].any()) if len(squeeze_mask) >= 7 else False
+        )
         is_squeeze_fired = was_in_squeeze_recently and not is_squeeze_on
 
-        last_close = float(closes.iloc[-1])
-        last_ema = float(ema20.iloc[-1])
+        last_close = float(closes[-1])
+        last_ema = float(ema20[-1])
         squeeze_dir = "BULLISH" if last_close >= last_ema else "BEARISH"
 
         return {
@@ -191,7 +172,6 @@ def detect_commodity_breakouts(
     if ohlcv_map is None:
         ohlcv_map = {}
     try:
-        from concurrent.futures import ThreadPoolExecutor
         from market.history import get_ohlcv
 
         def _fetch_target_ohlcv(t_sym: str) -> tuple[str, Any]:
@@ -236,9 +216,10 @@ def detect_commodity_breakouts(
             s for s in targets if s.upper().replace("MCX:", "").strip() not in ohlcv_map
         ]
         if missing_targets:
-            with ThreadPoolExecutor(max_workers=min(6, len(missing_targets))) as pool:
-                for c_sym, df_res in pool.map(_fetch_target_ohlcv, missing_targets):
-                    ohlcv_map[c_sym] = df_res
+            from engine.shared_executors import get_scan_executor
+
+            for c_sym, df_res in get_scan_executor().map(_fetch_target_ohlcv, missing_targets):
+                ohlcv_map[c_sym] = df_res
     except Exception as e_pool:
         logger.debug(f"[CommodityDetector] Concurrent OHLCV pre-fetch error: {e_pool}")
 
@@ -348,9 +329,15 @@ def detect_commodity_breakouts(
         df_5m = ohlcv_map.get(clean_sym)
         if df_5m is None:
             try:
-                from market.history import get_ohlcv
+                from engine.market_data_bus import get_ohlcv_cached_first
 
-                df_5m = get_ohlcv(clean_sym, exchange="MCX", interval="5minute", days=2)
+                df_5m = get_ohlcv_cached_first(
+                    clean_sym,
+                    exchange="MCX",
+                    interval="5m",
+                    days=2,
+                    ohlcv_map=ohlcv_map,
+                )
             except Exception as e:
                 logger.debug(
                     f"[CommodityDetector] Error fetching 5m OHLCV for MCX:{clean_sym}: {e}"
@@ -694,9 +681,15 @@ def detect_commodity_breakouts(
                 ) or (trough_recent > 0 and abs(ltp - trough_recent) <= (ltp * 0.004))
                 if near_high_probe or near_low_probe:
                     try:
-                        from market.history import get_ohlcv
+                        from engine.market_data_bus import get_ohlcv_cached_first
 
-                        df_1m = get_ohlcv(clean_sym, exchange="MCX", interval="1m", days=1)
+                        df_1m = get_ohlcv_cached_first(
+                            clean_sym,
+                            exchange="MCX",
+                            interval="1m",
+                            days=1,
+                            ohlcv_map=ohlcv_map,
+                        )
                     except Exception as e_1m:
                         logger.debug(
                             f"[CommodityDetector] Error fetching 1m OHLCV for {clean_sym}: {e_1m}"
@@ -803,11 +796,13 @@ def detect_commodity_breakouts(
             ema20_15m = 0.0
             if len(df_5m) >= 20:
                 try:
+                    from engine.feature_store import ema_last
+
                     closes_5m = df_5m["close"] if "close" in df_5m.columns else df_5m["Close"]
                     span_50 = min(150, max(20, len(closes_5m)))
                     span_20 = min(60, max(10, len(closes_5m) // 2))
-                    ema50_15m = float(closes_5m.ewm(span=span_50, adjust=False).mean().iloc[-1])
-                    ema20_15m = float(closes_5m.ewm(span=span_20, adjust=False).mean().iloc[-1])
+                    ema50_15m = ema_last(closes_5m.to_numpy(dtype=float), span=span_50)
+                    ema20_15m = ema_last(closes_5m.to_numpy(dtype=float), span=span_20)
                 except Exception as e_ema_mcx:
                     logger.debug(
                         f"[CommodityDetector] MTF EMA skipped for {clean_sym}: {e_ema_mcx}"
@@ -1241,14 +1236,12 @@ def detect_commodity_breakouts(
         atr_calc = None
         if df_5m is not None and len(df_5m) >= 14:
             try:
+                from engine.feature_store import sma_atr_last
+
                 highs_s = df_5m["high"] if "high" in df_5m.columns else df_5m["High"]
                 lows_s = df_5m["low"] if "low" in df_5m.columns else df_5m["Low"]
                 closes_s = df_5m["close"] if "close" in df_5m.columns else df_5m["Close"]
-                tr1 = highs_s - lows_s
-                tr2 = (highs_s - closes_s.shift(1)).abs()
-                tr3 = (lows_s - closes_s.shift(1)).abs()
-                tr_s = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-                atr_calc = float(tr_s.rolling(14).mean().iloc[-1])
+                atr_calc = sma_atr_last(highs_s, lows_s, closes_s, period=14, min_periods=14)
             except Exception:
                 atr_calc = None
 
@@ -1796,12 +1789,13 @@ def detect_commodity_breakouts(
 
         if clean_sym in LIQUID_COMMODITY_OPTIONS:
             try:
-                from market.options import get_options_chain, format_readable_option_symbol
+                from engine.market_data_bus import get_chain_cached_first
+                from market.options import format_readable_option_symbol
                 from brokers.session import get_data_broker_key
 
                 broker_key = (get_data_broker_key() or "").lower()
 
-                chain = get_options_chain(clean_sym)
+                chain = get_chain_cached_first(clean_sym)
                 is_mock_chain = (
                     any(type(c).__name__ == "MagicMock" for c in chain) if chain else False
                 )

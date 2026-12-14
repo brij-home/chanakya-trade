@@ -22,10 +22,13 @@ from engine.trader import ExitPlan, OrderLeg, TradePlan
 def bypass_risk_limits(tmp_path, monkeypatch):
     """Isolate risk limits to a fresh temp DB for trade executor tests."""
     monkeypatch.setenv("RISK_DB_PATH", str(tmp_path / "risk_test.db"))
-    # Reset the module-level singleton so it picks up the temp DB
+    # Isolate the module-level singleton in-place so references imported elsewhere stay consistent
     import engine.risk_limits as rl_mod
 
-    rl_mod.risk_limits = rl_mod.RiskLimits()
+    db_path = tmp_path / "risk_test.db"
+    monkeypatch.setattr(rl_mod.risk_limits, "_db", db_path)
+    rl_mod.risk_limits._init_db()
+    rl_mod.risk_limits.reset_all()
     monkeypatch.setattr(
         "market.quotes.get_ltp",
         lambda instrument: 2500.0,
@@ -37,7 +40,7 @@ def bypass_risk_limits(tmp_path, monkeypatch):
         ),
     )
     yield
-    rl_mod.risk_limits = rl_mod.RiskLimits()
+    rl_mod.risk_limits.reset_all()
 
 
 # ── Helpers ───────────────────────────────────────────────────

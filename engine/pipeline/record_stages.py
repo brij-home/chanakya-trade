@@ -1053,3 +1053,103 @@ def evaluate_post_stop_and_quarantine_gates(
                     return False, is_idx_target
 
     return True, is_idx_target
+
+
+_FAST_SCALP_ALERT_TYPES: tuple[str, ...] = (
+    "INDEX_MICRO_SCALP",
+    "MTF_OTE_STOCH_SCALP",
+    "PREDATOR_SWEEP",
+    "LIQUIDITY_INVERSION",
+    "OPENING_DRIVE_IGNITION",
+)
+
+
+def record_candidates_with_budget(
+    engine_owner: Any,
+    candidates: list[Any],
+    *,
+    effective_timeout: float = 10.0,
+    label: str = "",
+    on_recorded: Any = None,
+) -> list[Any]:
+    """Record highest-conviction candidate alerts first within a strict post-pool deadline."""
+    import time as _t_mod
+
+    if not candidates:
+        return []
+    candidates_sorted = sorted(
+        [c for c in candidates if c is not None],
+        key=lambda a: float(getattr(a, "confidence", 0) or 0),
+        reverse=True,
+    )
+    if not candidates_sorted:
+        return []
+
+    pool_tls = getattr(engine_owner, "_pool_tls", None)
+    outer_deadline = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+    record_deadline = _t_mod.monotonic() + max(4.0, min(10.0, float(effective_timeout) * 0.75))
+    if outer_deadline is not None:
+        record_deadline = min(record_deadline, float(outer_deadline) - 10.0)
+
+    found: list[Any] = []
+    for idx_cand, alert in enumerate(candidates_sorted):
+        if outer_deadline is not None and _t_mod.monotonic() >= (float(outer_deadline) - 10.0):
+            logger.debug(
+                f"[AutoAlertEngine] {label} outer scan budget guard reached before {idx_cand}/{len(candidates_sorted)} candidates"
+            )
+            break
+        if idx_cand > 0 and _t_mod.monotonic() >= record_deadline:
+            logger.debug(
+                f"[AutoAlertEngine] {label} recording budget reached after {idx_cand}/{len(candidates_sorted)} candidates"
+            )
+            break
+        if engine_owner.record_alert(alert):
+            found.append(alert)
+            if on_recorded is not None:
+                try:
+                    on_recorded(alert)
+                except Exception as e_cb:
+                    logger.debug(f"[AutoAlertEngine] {label} on_recorded hook skipped: {e_cb}")
+    return found
+
+
+def resolve_cycle_scrutiny_timeout(engine_owner: Any, alert: Any) -> tuple[float, bool]:
+    """
+    Bound synchronous Tier-2 Fast-LLM scrutiny strictly to cycle finalists.
+    Fast scalps, active-cooldown states, low-budget tails, and post-budget candidates
+    evaluate Tier-1 deterministic vetoes synchronously (timeout=0.0).
+    """
+    import time as _t_mod
+
+    atype = str(getattr(alert, "alert_type", "") or "")
+    is_fast_scalp = atype in _FAST_SCALP_ALERT_TYPES
+    base_timeout = 2.5 if is_fast_scalp else 7.5
+
+    try:
+        from engine.llm_deadline import is_label_in_cooldown
+
+        if is_label_in_cooldown("alert-scrutiny"):
+            # Skip waiting AND skip async enqueue + finalist slot burn while all providers cool down.
+            return 0.0, False
+    except Exception as e_cd:
+        logger.debug(f"[RecordStages] LLM cooldown probe skipped: {e_cd}")
+
+    outer_dl = getattr(getattr(engine_owner, "_pool_tls", None), "deadline", None)
+    if outer_dl is None:
+        return base_timeout, False
+
+    rem_outer = float(outer_dl) - _t_mod.monotonic()
+    if is_fast_scalp:
+        return 0.0, True
+    if rem_outer < 4.5 or float(getattr(alert, "confidence", 0) or 0) < 70.0:
+        return 0.0, True
+
+    cycle_budget = getattr(engine_owner, "_cycle_llm_scrutiny_budget", None)
+    cycle_lock = getattr(engine_owner, "_cycle_llm_scrutiny_lock", None)
+    if isinstance(cycle_budget, list) and cycle_lock is not None:
+        with cycle_lock:
+            if cycle_budget[0] > 0:
+                cycle_budget[0] -= 1
+                return min(base_timeout, max(1.5, rem_outer - 2.0)), False
+        return 0.0, True
+    return min(base_timeout, max(1.5, rem_outer - 1.5)), False

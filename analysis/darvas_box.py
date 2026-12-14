@@ -51,16 +51,9 @@ class DarvasBoxReport:
 
 
 def _normalize_bars(df: pd.DataFrame) -> Optional[pd.DataFrame]:
-    if df is None or len(df) < 12:
-        return None
-    out = df.copy()
-    out.columns = [str(c).lower() for c in out.columns]
-    for col in ("open", "high", "low", "close"):
-        if col not in out.columns:
-            return None
-    if "volume" not in out.columns:
-        out["volume"] = 0.0
-    return out
+    from market.ohlcv_utils import normalize_ohlcv_df
+
+    return normalize_ohlcv_df(df, min_bars=12, require_open=True, preserve_extra_cols=True)
 
 
 def _empty_report(

@@ -95,6 +95,70 @@ def intraday_squareoff_cutoff(
     )
 
 
+def fyers_mis_auto_squareoff(
+    as_of: date,
+    *,
+    is_derivative: bool = True,
+    is_fno_stock: bool = False,
+) -> time:
+    """Fyers RMS MIS auto-square-off reference time in IST.
+
+    Eff. Dec 7, 2026 (SEBI CAS 2.0 / Fyers parity):
+      - `15:20 IST` uniformly for BOTH Equity / F&O stocks (updated from old `15:05 IST`)
+        and F&O derivatives.
+    Pre-Dec 7, 2026:
+      - `15:05 IST` for Equity / F&O stocks; `15:15 IST` for index derivatives.
+    """
+    if as_of >= date(2026, 12, 7):
+        return time(15, 20)
+    if (not is_derivative) or is_fno_stock:
+        return time(15, 5)
+    return time(15, 15)
+
+
+def bot_mis_squareoff_buffer_cutoff(
+    as_of: date,
+    *,
+    is_derivative: bool = True,
+    is_fno_stock: bool = False,
+    buffer_minutes: int = 5,
+) -> time:
+    """Return internal bot MIS square-off trigger strictly ahead of Fyers auto-square-off."""
+    rms_t = fyers_mis_auto_squareoff(
+        as_of,
+        is_derivative=is_derivative,
+        is_fno_stock=is_fno_stock,
+    )
+    buf = max(1, int(buffer_minutes))
+    return (datetime.combine(as_of, rms_t) - timedelta(minutes=buf)).time()
+
+
+def resolve_sweep_squareoff_cutoff(
+    as_of: date,
+    *,
+    symbol: str = "",
+    exchange: str = "NSE",
+    segment: str = "",
+    product: str = "",
+    contract_symbol: Optional[str] = None,
+) -> time:
+    """Resolve authoritative intraday square-off cutoff for EOD sweeps (MIS 15:15 buffer vs NRML F&O)."""
+    exch = (exchange or "NSE").upper()
+    if exch == "MCX":
+        return time(23, 15)
+    seg_u = str(segment or "").upper()
+    is_deriv = exch in ("NFO", "BFO") or "FNO" in seg_u or bool(contract_symbol)
+    if str(product or "").upper() == "MIS" and as_of >= date(2026, 12, 7):
+        from engine.option_resolver import is_index_symbol
+
+        return bot_mis_squareoff_buffer_cutoff(
+            as_of,
+            is_derivative=is_deriv,
+            is_fno_stock=(is_deriv and not is_index_symbol(str(symbol or ""))),
+        )
+    return intraday_squareoff_cutoff(as_of, is_derivative=is_deriv)
+
+
 def is_cas_window(ref_dt: datetime) -> bool:
     """True when ref_dt falls inside NSE/BSE Closing Auction Session (15:30-15:40 IST from 2026-12-07)."""
     d = ref_dt.date()
@@ -311,10 +375,33 @@ def effective_option_tick_size(
     return 0.01 if float(underlying_price) < 250.0 else 0.05
 
 
+def _is_us_dst_active(d: date) -> bool:
+    """Return True when US Eastern Daylight Time applies (2nd Sun in Mar to 1st Sun in Nov)."""
+    # 2nd Sunday in March:
+    mar_1 = date(d.year, 3, 1)
+    first_sun_mar = 1 + (6 - mar_1.weekday()) % 7
+    second_sun_mar = date(d.year, 3, first_sun_mar + 7)
+    # 1st Sunday in November:
+    nov_1 = date(d.year, 11, 1)
+    first_sun_nov = 1 + (6 - nov_1.weekday()) % 7
+    first_sun_nov_d = date(d.year, 11, first_sun_nov)
+    return second_sun_mar <= d < first_sun_nov_d
+
+
 def mcx_close(d: Optional[date] = None) -> time:
-    """Return authoritative MCX evening session close in IST (23:30 IST)."""
-    _ = d
-    return time(23, 30)
+    """Return authoritative MCX non-agri evening session close in IST.
+
+    Matches official MCX circulars synchronized to US DST transitions:
+      - Summer (US DST active, ~Mar 2nd Sun to Nov 1st Sun): 23:30 IST
+      - Winter (US Standard Time, ~Nov early to Mar early, e.g. Nov 2, 2026 - Mar 12, 2027): 23:55 IST
+    """
+    if d is None:
+        from config.constants import IST
+
+        ref_d = datetime.now(IST).date()
+    else:
+        ref_d = d
+    return time(23, 30) if _is_us_dst_active(ref_d) else time(23, 55)
 
 
 def cds_close(d: Optional[date] = None) -> time:

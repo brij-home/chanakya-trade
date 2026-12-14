@@ -134,7 +134,22 @@ def test_api_ticker_snapshot_endpoint(web_client):
 def test_api_ticker_stream_routes_registered(web_client):
     from web.api import app
 
-    paths = [getattr(r, "path", "") for r in app.routes]
+    paths: list[str] = []
+
+    def _walk(routes) -> None:
+        for r in routes:
+            p = getattr(r, "path", None)
+            if p:
+                paths.append(p)
+            children = (
+                getattr(r, "routes", None)
+                or getattr(getattr(r, "router", None), "routes", None)
+                or getattr(getattr(r, "original_router", None), "routes", None)
+            )
+            if children:
+                _walk(children)
+
+    _walk(app.routes)
     assert "/api/ticker/stream" in paths
     assert "/stream/ticker" in paths
 

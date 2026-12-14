@@ -23,11 +23,12 @@ Institutional Capabilities:
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from typing import Any
+
+from market.single_flight_cache import BoundedTTLCache
 
 from engine.feature_bus import INDEX_CONSTITUENT_WEIGHTS
 from market.instruments import canonical_symbol
@@ -115,10 +116,15 @@ class IndexInternalsReport:
         return asdict(self)
 
 
-_INTERNALS_CACHE: OrderedDict[str, tuple[float, IndexInternalsReport]] = OrderedDict()
 _MAX_INTERNALS_CACHE = 32
-_INTERNALS_LOCK = threading.Lock()
 _CACHE_TTL_SECS = 15.0
+_INTERNALS_TTL_CACHE: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=_CACHE_TTL_SECS,
+    max_size=_MAX_INTERNALS_CACHE,
+    name="market_internals",
+)
+_INTERNALS_CACHE: OrderedDict[str, tuple[float, IndexInternalsReport]] = _INTERNALS_TTL_CACHE._store
+_INTERNALS_LOCK = _INTERNALS_TTL_CACHE.lock
 
 
 def compute_index_internals(index: str = "NIFTY", *, ws_only: bool = False) -> IndexInternalsReport:
@@ -158,11 +164,9 @@ def compute_index_internals(index: str = "NIFTY", *, ws_only: bool = False) -> I
         constituents = n50_list if len(n50_list) >= 40 else list(NIFTY_WEIGHTS.keys())
 
     now = time.time()
-    with _INTERNALS_LOCK:
-        if target_idx in _INTERNALS_CACHE:
-            cached_time, cached_rep = _INTERNALS_CACHE[target_idx]
-            if now - cached_time < _CACHE_TTL_SECS:
-                return cached_rep
+    cached_rep = _INTERNALS_TTL_CACHE.get(target_idx)
+    if cached_rep is not None:
+        return cached_rep
 
     # Fetch Index Spot and Constituent Quotes (never fabricate default spot prices)
     spot = 0.0
@@ -362,21 +366,19 @@ def compute_index_internals(index: str = "NIFTY", *, ws_only: bool = False) -> I
         as_of=now_iso,
     )
 
-    with _INTERNALS_LOCK:
-        _INTERNALS_CACHE[target_idx] = (now, report)
-        _INTERNALS_CACHE.move_to_end(target_idx)
-        while len(_INTERNALS_CACHE) > _MAX_INTERNALS_CACHE:
-            _INTERNALS_CACHE.popitem(last=False)
+    _INTERNALS_TTL_CACHE.set(target_idx, report, timestamp=now)
 
     return report
 
 
 def clear_index_internals_cache() -> int:
     """Clears the in-memory internals cache (for testing or session reset)."""
-    with _INTERNALS_LOCK:
-        cnt = len(_INTERNALS_CACHE)
-        _INTERNALS_CACHE.clear()
-        return cnt
+    return _INTERNALS_TTL_CACHE.clear()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_index_internals_cache()
 
 
 try:

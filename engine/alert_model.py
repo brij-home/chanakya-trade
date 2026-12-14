@@ -976,23 +976,64 @@ class AutoAlert:
                         f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
                     )
             if self.lot_size is None:
-                try:
-                    from engine.position_sizer import get_lot_size
-
-                    # An underlying is not an exact derivative contract. Never
-                    # authorize an executable lot from its research fallback map.
-                    ls = get_lot_size(self.contract_symbol) if self.contract_symbol else 0
-                    if ls and ls > 1:
-                        self.lot_size = ls
-                        if (
-                            isinstance(self.actionable_plan, dict)
-                            and int(self.actionable_plan.get("lot_size") or 0) <= 1
-                        ):
-                            self.actionable_plan["lot_size"] = ls
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
+                _terminal_stages = {
+                    "EXPIRED",
+                    "COMPLETED",
+                    "INVALIDATED",
+                    "ARCHIVED",
+                    "STOPPED_OUT",
+                    "RUNNER_EXIT",
+                    "TIME_STOP_EXIT",
+                    "SESSION_CLOSE_EXIT",
+                    "TARGET_HIT",
+                    "CANCELLED",
+                }
+                _terminal_target_statuses = {
+                    "ARCHIVED",
+                    "INVALIDATED",
+                    "EXPIRED",
+                    "CLOSED",
+                    "CANCELLED",
+                    "TARGET_ACHIEVED",
+                    "STOPPED_OUT",
+                    "SESSION_CLOSE",
+                    "SETUP_DISQUALIFIED",
+                }
+                _is_terminal_alert = (
+                    (str(self.stage or "").upper() in _terminal_stages)
+                    or (
+                        str(getattr(self, "target_status", "") or "").upper()
+                        in _terminal_target_statuses
                     )
+                    or bool(getattr(self, "is_expired", False))
+                    or bool(getattr(self, "is_invalidated", False))
+                )
+                if _is_terminal_alert:
+                    _spread_lot = (
+                        (self.actionable_plan.get("hedged_spread") or {}).get("lot_size")
+                        if isinstance(self.actionable_plan, dict)
+                        else None
+                    )
+                    if _spread_lot and int(_spread_lot) > 1:
+                        self.lot_size = int(_spread_lot)
+                else:
+                    try:
+                        from engine.position_sizer import get_lot_size
+
+                        # An underlying is not an exact derivative contract. Never
+                        # authorize an executable lot from its research fallback map.
+                        ls = get_lot_size(self.contract_symbol) if self.contract_symbol else 0
+                        if ls and ls > 1:
+                            self.lot_size = ls
+                            if (
+                                isinstance(self.actionable_plan, dict)
+                                and int(self.actionable_plan.get("lot_size") or 0) <= 1
+                            ):
+                                self.actionable_plan["lot_size"] = ls
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
+                        )
 
         # Standardize Smart Limit-with-Protection (LWP) on option tickets (Zero Slippage Drag)
         if self.actionable_plan and isinstance(self.actionable_plan, dict):
@@ -3204,10 +3245,33 @@ class AutoAlert:
     def is_do_not_miss(self) -> bool:
         """
         Flags top-tier 'DoNotMiss' institutional setups (Advisor model):
-        Requires both apex conviction (confidence >= 85 or tier in APEX_CONFLUENCE/DO_NOT_MISS)
-        AND strong mathematical asymmetry (effective R:R >= 2.5).
-        Highlighted prominently without suppressing other setups.
+        Requires both apex conviction (confidence >= 85 or tier in APEX_CONFLUENCE/DO_NOT_MISS),
+        strong mathematical asymmetry (effective R:R >= 2.5), non-estimated option pricing,
+        viable positive EV when scored, and constructed spread legs when spread-mandated.
         """
+        plan = self.actionable_plan if isinstance(self.actionable_plan, dict) else {}
+        metrics = self.metrics if isinstance(self.metrics, dict) else {}
+        opt_plan = plan.get("option_plan") if isinstance(plan.get("option_plan"), dict) else {}
+        if opt_plan.get("is_estimated"):
+            return False
+        ev_raw = metrics.get("expected_value_r")
+        if ev_raw is None and isinstance(metrics.get("predatory_pipeline"), dict):
+            ev_raw = metrics["predatory_pipeline"].get("expected_value_r")
+        if ev_raw is None:
+            ev_raw = plan.get("expected_value_r")
+        if ev_raw is not None:
+            try:
+                if float(ev_raw) < 0.50:
+                    return False
+            except (TypeError, ValueError) as exc_ev:
+                logger.debug(f"[AutoAlert] Non-numeric expected_value_r {ev_raw!r}: {exc_ev}")
+        if self.execution_style_mandate == "HEDGED_SPREAD_MANDATORY":
+            has_spread = bool(
+                plan.get("hedged_spread") or metrics.get("hedged_spread") or plan.get("hedge_plan")
+            )
+            if not has_spread:
+                return False
+
         tier_match = (
             self.conviction_tier in ("APEX_CONFLUENCE", "DO_NOT_MISS") or self.confidence >= 85
         )

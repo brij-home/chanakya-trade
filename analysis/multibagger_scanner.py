@@ -130,16 +130,20 @@ def scan_multibagger_universe(
     if norm_horizon not in ("SHORT_TERM", "MID_TERM", "LONG_TERM", "ALL_HORIZONS"):
         norm_horizon = "ALL_HORIZONS"
 
-    # 2. Parallel Evaluation
+    # 2. Parallel Evaluation via shared bounded scan executor
+    from engine.shared_executors import get_scan_executor
+
     reports: list[MultibaggerReport] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel_workers) as executor:
-        future_map = {
-            executor.submit(_process_single_stock, sym, exchange, df_cache): sym for sym in symbols
-        }
-        for future in concurrent.futures.as_completed(future_map):
-            rep = future.result()
-            if rep and rep.ltp > 0:
-                reports.append(rep)
+    future_map = {
+        get_scan_executor(max_workers=parallel_workers).submit(
+            _process_single_stock, sym, exchange, df_cache
+        ): sym
+        for sym in symbols
+    }
+    for future in concurrent.futures.as_completed(future_map):
+        rep = future.result()
+        if rep and rep.ltp > 0:
+            reports.append(rep)
 
     # 3. Filter & Sort by Horizon
     candidates: list[MultibaggerCandidate] = []

@@ -147,6 +147,7 @@ def _seed_64_expiries_lake(base_dir: Path) -> DuckDBMarketLake:
     return lake
 
 
+@pytest.mark.slow
 def test_accelerated_replay_60_expiries_and_mode_replay_tco_isolation(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "phase_c_data"))
     ol.close_orders_db()
@@ -196,14 +197,16 @@ def test_purged_oos_artifact_persistence_and_graduation_wiring(tmp_path: Path, m
 
         art = LGBMPurgedMetaArtifact(
             status="CALIBRATED",
-            sample_count=48,
-            win_count=31,
-            loss_count=17,
+            sample_count=260,
+            win_count=165,
+            loss_count=95,
             avg_win_r=1.65,
             avg_loss_r=-0.85,
             oos_folds_evaluated=4,
             oos_brier_lgbm=0.172,
             oos_brier_baseline=0.235,
+            brier_skill_score_causal=0.26,
+            expected_calibration_error=0.025,
             beats_baseline=True,
             profit_factor_after_tco=1.92,
             max_drawdown_pct=3.4,
@@ -229,7 +232,7 @@ def test_purged_oos_artifact_persistence_and_graduation_wiring(tmp_path: Path, m
         assert alpha_check.details["evaluated"] is True
         assert alpha_check.details["brier_score"] == pytest.approx(0.172)
         assert alpha_check.details["baseline_brier"] == pytest.approx(0.235)
-        assert alpha_check.details["sample_count"] == 48
+        assert alpha_check.details["sample_count"] == 260
         assert alpha_check.details["fold_count"] == 4
         assert alpha_check.details["profit_factor_after_tco"] == pytest.approx(1.92)
     finally:

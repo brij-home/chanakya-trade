@@ -801,7 +801,6 @@ def scan_century_compounders(
         eval_batch = sym_list[: min(50, len(sym_list))]
 
     if eval_batch:
-        import concurrent.futures
 
         def _eval(s: str):
             try:
@@ -811,12 +810,13 @@ def scan_century_compounders(
                 logger.info(f"[CenturyCompounder] Evaluation skipped for {s}: {e}")
                 return None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(eval_batch))) as executor:
-            for rep in executor.map(_eval, eval_batch):
-                if rep:
-                    to_persist.append(rep.to_dict())
-                    if rep.century_score >= min_score:
-                        results.append(rep)
+        from engine.shared_executors import get_scan_executor
+
+        for rep in get_scan_executor().map(_eval, eval_batch):
+            if rep:
+                to_persist.append(rep.to_dict())
+                if rep.century_score >= min_score:
+                    results.append(rep)
 
         # Bulk persist freshly computed reports into SQLite
         if to_persist and not os.environ.get("CHANAKYA_TESTING"):
@@ -934,15 +934,16 @@ def sync_and_precompute_market_compounders(
             )
             return None
 
-    # Parallel evaluation with 8 worker threads
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-        futures = {executor.submit(_eval_sym, s): s for s in syms}
-        for fut in concurrent.futures.as_completed(futures):
-            rep = fut.result()
-            if rep:
-                to_persist.append(rep.to_dict())
-                if rep.century_score >= 60:
-                    qualified.append(rep.symbol)
+    # Parallel evaluation via shared bounded scan executor
+    from engine.shared_executors import get_scan_executor
+
+    futures = {get_scan_executor().submit(_eval_sym, s): s for s in syms}
+    for fut in concurrent.futures.as_completed(futures):
+        rep = fut.result()
+        if rep:
+            to_persist.append(rep.to_dict())
+            if rep.century_score >= 60:
+                qualified.append(rep.symbol)
 
     if to_persist and not os.environ.get("CHANAKYA_TESTING"):
         try:

@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useChatStore, getBaseUrl } from '../../store/chatStore'
 import { useToastStore } from '../../hooks/useToast'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 import { normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
+import { fetchJsonWithEtag } from '../../utils/etagFetch'
 import OpsIncidentsTab from './ops/OpsIncidentsTab'
 import OpsGatewaysTab from './ops/OpsGatewaysTab'
 import OpsCapacityTab from './ops/OpsCapacityTab'
@@ -17,6 +18,7 @@ import QuantRadarPanel from './QuantRadarPanel'
  */
 export default function OpsDeckView() {
   const port = useChatStore((s) => s.port)
+  const brokerStatuses = useChatStore((s) => s.brokerStatuses)
   const setActiveView = useChatStore((s) => s.setActiveView)
   const addToast = useToastStore((s) => s.addToast)
 
@@ -27,6 +29,7 @@ export default function OpsDeckView() {
   const [scopeFilter, setScopeFilter] = useState('ALL')
   const [actionInProgress, setActionInProgress] = useState('')
   const [hubFetchError, setHubFetchError] = useState(null)
+  const lastAppliedUrlRef = useRef(null)
   const [vitalsExpanded, setVitalsExpanded] = useState(() => {
     try {
       const saved = localStorage.getItem('chanakya_ops_vitals_expanded')
@@ -47,12 +50,15 @@ export default function OpsDeckView() {
     try {
       setLoading(true)
       const sinceParam = scopeFilter === 'SESSION' ? '&since_boot=true' : ''
-      const res = await fetch(`${getBaseUrl(port)}/api/system/health-hub?limit=150${sinceParam}`, {
-        signal: AbortSignal.timeout(10000),
+      const url = `${getBaseUrl(port)}/api/system/health-hub?limit=150${sinceParam}`
+      const res = await fetchJsonWithEtag(url, {
+        signal: AbortSignal.timeout(20000),
       })
       if (res.ok) {
-        const json = await res.json()
-        setData(json)
+        if (!res.notModified || lastAppliedUrlRef.current !== url) {
+          lastAppliedUrlRef.current = url
+          setData(res.data)
+        }
         setHubFetchError(null)
       } else {
         setHubFetchError(`Health telemetry unreachable (HTTP ${res.status})`)
@@ -637,6 +643,8 @@ export default function OpsDeckView() {
         {activeTab === 'feeds' && (
           <OpsGatewaysTab
             data={{ ...data, tbt }}
+            loading={loading && !data}
+            fallbackBrokers={brokerStatuses}
             actionInProgress={actionInProgress}
             onSetBrokerRole={handleSetBrokerRole}
             onResetBreaker={handleResetBreaker}

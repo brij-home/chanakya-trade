@@ -178,6 +178,30 @@ def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch):
     assert idx_dp is False
     assert err == ""
 
+    # -INDEX spots resolve locally (if|...) without acquiring rate gate (immune to Strike-2 SCANNER_QUOTE shedding)
+    def _idx_info(sym):
+        if sym == "BSE:SENSEX-INDEX":
+            return {"fyToken": "12100000001"}
+        return {"fyToken": "101000000026000"}
+
+    with (
+        patch("market.symbol_master.get_symbol_info", side_effect=_idx_info),
+        patch(
+            "market.fyers_rate_gate.get_fyers_rate_gate",
+            side_effect=AssertionError("rate gate must not be called for local -INDEX"),
+        ),
+    ):
+        idx_map, idx_wrong, idx_dp2, idx_err = sc.symbol_to_hsmtoken(
+            ["NSE:NIFTY50-INDEX", "BSE:SENSEX-INDEX"]
+        )
+    assert idx_map == {
+        "if|nse_cm|Nifty 50": "NSE:NIFTY50-INDEX",
+        "if|bse_cm|SENSEX": "BSE:SENSEX-INDEX",
+    }
+    assert idx_wrong == []
+    assert idx_dp2 is False
+    assert idx_err == ""
+
 
 def test_depth_book_preserves_tick_buffer_across_batch_update():
     from market.order_book import BisectDepthBook
@@ -1152,3 +1176,83 @@ def test_get_screener_standard_retries_once_on_360_and_recovers(monkeypatch):
     assert res["s"] == "ok"
     assert len(calls) == 2
     assert not cb.is_tripped(CircuitPlane.SCREENERS)
+
+
+def test_headless_auth_429_does_not_burn_data_strikes_and_uses_long_backoff(monkeypatch):
+    """Auth OTP 429 must apply >=300s backoff and never consume Fyers REST DATA 429 strikes."""
+    import brokers.fyers as bf
+    from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+    from market.fyers_rate_gate import get_fyers_rate_gate
+
+    cb = get_fyers_circuit_breaker()
+    cb.reset()
+    rg = get_fyers_rate_gate()
+    strikes_before = rg.get_diagnostics()["daily_429_strikes_data"]
+    bf._reset_auth_backoff()
+
+    api = bf.FyersAPI.__new__(bf.FyersAPI)
+    api._fy_id = "FY1234"
+    api._totp_secret = "JBSWY3DPEHPK3PXP"
+    api._pin = "1234"
+    api._access_token = ""
+    api._token_ts = 0.0
+    api._profile = None
+    api._fyers = None
+    monkeypatch.setattr(api, "_load_token", lambda: False)
+    monkeypatch.setattr(
+        api,
+        "_auto_login_totp",
+        lambda: (_ for _ in ()).throw(RuntimeError("Fyers auto-login step 1 failed (HTTP 429)")),
+    )
+
+    try:
+        try:
+            api.complete_login()
+        except RuntimeError:
+            pass
+        assert bf._get_auth_backoff_remaining() >= 295.0
+        assert rg.get_diagnostics()["daily_429_strikes_data"] == strikes_before
+        assert cb.is_tripped()
+    finally:
+        bf._reset_auth_backoff()
+        cb.reset()
+
+
+def test_secondary_chain_canonicalization_synthesizes_when_master_empty(monkeypatch):
+    """When Fyers contract master is empty, Flattrade option rows still map to canonical Fyers symbols."""
+    from brokers.base import OptionsContract
+    from market.options import _canonicalize_secondary_chain
+
+    monkeypatch.setattr("market.contract_selection.get_listed_contracts", lambda underlying: [])
+    nifty_c = OptionsContract(
+        symbol="NIFTY15DEC26C25750",
+        underlying="NIFTY",
+        expiry="2026-12-15",
+        strike=25750.0,
+        option_type="CE",
+        last_price=195.0,
+        oi=120000,
+        oi_change=0,
+        volume=50000,
+        lot_size=65,
+        exchange="NFO",
+    )
+    sensex_p = OptionsContract(
+        symbol="SENSEX26D1783900PE",
+        underlying="SENSEX",
+        expiry="17-DEC-2026",
+        strike=83900.0,
+        option_type="PE",
+        last_price=210.0,
+        oi=85000,
+        oi_change=0,
+        volume=40000,
+        lot_size=20,
+        exchange="BFO",
+    )
+    _canonicalize_secondary_chain([nifty_c], "NIFTY")
+    _canonicalize_secondary_chain([sensex_p], "SENSEX")
+    assert nifty_c.symbol == "NSE:NIFTY26D1525750CE"
+    assert nifty_c.expiry == "2026-12-15"
+    assert sensex_p.symbol == "BSE:SENSEX26D1783900PE"
+    assert sensex_p.expiry == "2026-12-17"

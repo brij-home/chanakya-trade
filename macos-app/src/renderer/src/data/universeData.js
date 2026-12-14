@@ -597,6 +597,7 @@ export function resolveInstrument(rawSymbol, rawExchange = null) {
       type: 'equity',
       name: '',
       sector: 'Equity',
+      lotSize: null,
     }
   }
 
@@ -614,7 +615,8 @@ export function resolveInstrument(rawSymbol, rawExchange = null) {
   }
 
   const cleanSymbol = sym.replace(/_/g, '-')
-  let found = INDIAN_UNIVERSE.find((i) => i.symbol === cleanSymbol)
+  const lookupSymbol = cleanSymbol === 'NIFTY' ? 'NIFTY50' : cleanSymbol
+  let found = INDIAN_UNIVERSE.find((i) => i.symbol === cleanSymbol || i.symbol === lookupSymbol)
   if (!found && _DYNAMIC_PROFILE_CACHE.has(cleanSymbol)) {
     found = _DYNAMIC_PROFILE_CACHE.get(cleanSymbol)
   }
@@ -634,6 +636,8 @@ export function resolveInstrument(rawSymbol, rawExchange = null) {
     type: itemType,
     name: found?.name || cleanSymbol,
     sector: found?.sector || (exch === 'MCX' ? 'Commodities' : exch === 'CDS' ? 'Forex' : 'Equity'),
+    lotSize: found?.lotSize ?? null,
+    isFO: Boolean(found?.isFO),
   }
 }
 

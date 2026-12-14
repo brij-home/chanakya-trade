@@ -12,14 +12,70 @@ from engine.alert_evaluator import evaluate_alert_invalidation
 from engine.trade_plan import calculate_trade_plan, calculate_option_execution_plan
 
 
-def test_intraday_index_option_targets_are_feasible():
+def test_intraday_index_option_targets_are_feasible(monkeypatch):
     """Verify Bank Nifty intraday option targets are calibrated to reachable intraday bounds."""
-    # Bank Nifty spot at 55,229 with daily ATR ~650
+    import pandas as pd
+    from engine.trade_plan import clear_trade_plan_cache
+    from market.options import _CHAIN_CACHE, _CHAIN_CACHE_LOCK
+
+    clear_trade_plan_cache()
+    with _CHAIN_CACHE_LOCK:
+        _CHAIN_CACHE.clear()
+
+    # Deterministic 25-day Bank Nifty daily OHLCV (ATR ~700 pts, swing low ~55,100, swing highs at 55,415 & 55,620)
+    idx = pd.bdate_range("2026-10-01", periods=25)
+    closes = [
+        54600.0,
+        54700.0,
+        54800.0,
+        54900.0,
+        55000.0,
+        54900.0,
+        54800.0,
+        54700.0,
+        54780.0,
+        54860.0,
+        54940.0,
+        55000.0,
+        54920.0,
+        54820.0,
+        54720.0,
+        54840.0,
+        54960.0,
+        55040.0,
+        54920.0,
+        54880.0,
+        54980.0,
+        55060.0,
+        55140.0,
+        55180.0,
+        55229.0,
+    ]
+    highs = [c + 340.0 for c in closes]
+    lows = [c - 340.0 for c in closes]
+    highs[5] = 55620.0
+    highs[11] = 55415.0  # Overhead swing high +186 pts above spot 55,229
+    highs[-4:] = [55200.0, 55210.0, 55220.0, 55235.0]
+    lows[19] = 55110.0  # Recent structural swing low for tight ~130 pt stop
+    lows[-4:] = [55130.0, 55140.0, 55150.0, 55160.0]
+    df_bn = pd.DataFrame(
+        {
+            "open": [c - 100.0 for c in closes],
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": [1_500_000.0] * len(closes),
+        },
+        index=idx,
+    )
+
+    # Bank Nifty spot at 55,229 with daily ATR ~700
     tp = calculate_trade_plan(
         symbol="NSE:BANKNIFTY",
         spot=55229.0,
         direction="BULLISH",
         timeframe="INTRADAY",
+        df=df_bn,
     )
     assert tp is not None
     # Intraday spot T1 must be within realistic single-wave ATR (max 0.25 * atr)

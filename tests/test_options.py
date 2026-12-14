@@ -30,9 +30,10 @@ class TestIVRank:
         assert iv_rank(0.0, [10.0, 20.0]) is None
         assert iv_rank(float("nan"), [10.0, 20.0]) is None
 
-    def test_underlying_price_history_is_not_iv_history(self):
+    def test_underlying_price_history_is_not_iv_history(self, monkeypatch, tmp_path):
         from analysis.options import compute_iv_rank_from_history
 
+        monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path))
         assert compute_iv_rank_from_history("NIFTY") is None
 
 

@@ -239,6 +239,20 @@ class CalibrationRunner:
             meta_model = train_purged_meta_model(meta_samples)
             save_meta_model(meta_model)
 
+            alpha_meta_info: dict[str, Any] = {}
+            try:
+                from alpha.meta_model import save_calibration_artifact, train_lgbm_purged_meta_model
+
+                lgbm_art = train_lgbm_purged_meta_model(meta_samples)
+                save_calibration_artifact(lgbm_art)
+                alpha_meta_info = {
+                    "status": lgbm_art.status,
+                    "oos_brier_lgbm": lgbm_art.oos_brier_lgbm,
+                    "beats_baseline": lgbm_art.beats_baseline,
+                }
+            except Exception as exc_lgbm:
+                logger.debug(f"[CalibrationRunner] Alpha LGBM calibration skipped: {exc_lgbm}")
+
             # Backfill constant-tenor IV surface records across archived TickWarehouse chain partitions
             iv_updated = 0
             compacted_segments = 0
@@ -336,6 +350,7 @@ class CalibrationRunner:
                     "loss_count": meta_model.loss_count,
                     "oos_brier_score": meta_model.oos_brier_score,
                 },
+                "alpha_meta_model": alpha_meta_info,
                 "iv_snapshots_persisted": iv_updated + fyers_iv_backfilled,
                 "fyers_iv_backfilled": fyers_iv_backfilled,
                 "tick_segments_compacted": compacted_segments,

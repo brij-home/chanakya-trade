@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Apply when working on broker integrations, Fyers Prime limits/TBT/OrderSocket, Flattrade failover, rate gates, or market feeds."
+---
+
 # Broker Realities, Data Stream Invariants & Zero-Hallucination Contracts
 
 > **CRITICAL INVARIANT**: Real capital is at stake. Trading decisions, alert generation, stop losses, and market breadth must NEVER be predicated on unverified broker capabilities, aspirational docstrings, or imaginary APIs.
@@ -5,6 +10,10 @@
 ---
 
 ## 1. Verified Broker Capabilities & Hard Limits
+
+### Active Broker Scope & Disabled-Adapter Guardrail (MANDATORY)
+- **Active Production Stack**: Only **Fyers Prime (`FYERS_PLAN=PRIME`)** (primary data/execution) and **Flattrade Pi Connect v2** (secondary hot standby failover) are active.
+- **Disabled / Legacy Broker Exclusion**: Do **NOT** modify inactive/disabled broker adapters or their dedicated transports (`brokers/mstock.py`, `market/mstock_websocket.py`, `brokers/zerodha.py`, `brokers/angelone.py`, `brokers/upstox.py`, `brokers/dhan.py`, `brokers/groww.py`, `brokers/stoxkart.py`, `brokers/kotak.py`) during cross-cutting grep sweeps, refactors, or incident fixes unless the user explicitly asks to edit that specific broker.
 
 ### FYERS API v3 (Active Subscription: FYERS PRIME)
 - **Rate Limits & Official API Categories (`FYERS_PLAN=PRIME` vs `STANDARD`)**:
@@ -24,6 +33,8 @@
   - Under `OBSERVE` / `SIMULATE` / unqualified live modes (`should_run_fyers_order_socket() == False`), `FyersOrderStreamManager` (`OrderSocket`) stays paused so active sockets stay at `<= 4/5` (`L1_DATA` + up to 3 `TBT` workers), reserving headroom for `L2_DEPTH`.
 - **Fyers TBT 50-Depth WebSocket (`FYERS_PLAN=PRIME`)**:
   - Maximum **15 symbols** total (3 workers × 5 symbols each); strictly **NSE CM and NFO** only (does **NOT** support BSE `SENSEX`/`BANKEX` or MCX — BSE uses standard 5-depth DataSocket). Exposure registrations preempt discovery slots.
+  - Live WebSocket `recv()` callbacks (`_handle_depth_update`) MUST stay non-blocking in RAM: use `get_tick_warehouse().record_tick_async(...)` (never synchronous `record_tick()`, which runs Parquet `flush()`/`os.fsync()` on socket threads), and never hold `_slots_lock` across `_depth_lock` or REST/sentinel enrichment inside `get_active_slots_status()`.
+  - Passive `ATP_TEST_PROXIMITY` scouts and `/api/market/depth-radar` refreshes must be throttled and must only fill free TBT capacity without evicting warm scouts or triggering `UNSUB/SUB/SWITCH` cascades across all 3 workers.
 - **RateLimits, Regulatory Blocks & Read-Only Surfaces**:
   - Enforce Fyers `-429` / HTTP `429` >3/day block hygiene via split `DATA` (`SCREENER`/`DATA_AUX`/Quotes/History/Chains) vs `TRANSACTION` (`ORDER`/`TX_AUX`) buckets (`market/fyers_rate_gate.py`), full 62s minute-window reset cooldowns, and Strike-3 emergency shedding. Transient `-360` micro-burst retry applies ONLY to `-360` screener calls (never `-429`/`429`).
   - Enforce Fyers Nov 18, 2026 BFO (BSE F&O) GTT `MARKET` order block; read-only Smart Orderbook visibility routes through `FyersAPI.get_smart_orders()` (`brokers/fyers.py` / `chanakya://fyers/smart-orders`).
@@ -53,3 +64,4 @@
    - NEVER claim or assume Fyers TBT provides universe-wide 50-depth order books across all 180+ stocks. It is capped at 15 symbols on Prime and strictly excludes BSE/MCX.
    - NEVER gate alert generation or stop-loss logic on the presence of Level-3 50-depth data for non-NSE symbols.
    - NEVER assume brokers provide server-side breadth or sentiment APIs.
+   - NEVER edit disabled broker modules (e.g. `mstock_websocket.py`, `zerodha.py`, `angelone.py`) opportunistically during cross-cutting searches without explicit user instruction.

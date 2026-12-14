@@ -1,0 +1,576 @@
+"""
+engine/iv_surface_store.py
+──────────────────────────
+Persistence, DuckDB/Parquet lake archival, SABR smile fitting, and strategy envelope helpers
+for Constant-Tenor Implied Volatility Surfaces (`engine/iv_surface.py`).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Optional
+
+import pandas as pd
+
+from config.constants import IST
+from config.paths import app_data_path
+from engine.iv_surface_core import (
+    IVSurfaceSnapshot,
+    build_iv_surface_snapshot,
+    compute_iv_rank_and_percentile,
+    compute_symbol_realized_vol_20d,
+    extract_surface_inputs_from_chain,
+)
+from market.single_flight_cache import SingleFlightCache
+
+logger = logging.getLogger(__name__)
+
+
+def _iv_facade_attr(name: str, fallback: Any) -> Any:
+    mod = sys.modules.get("engine.iv_surface")
+    return getattr(mod, name, fallback) if mod is not None else fallback
+
+
+def _get_iv_db_path() -> Path:
+    return app_data_path("iv_history.db")
+
+
+def _get_iv_parquet_path(symbol: str) -> Path:
+    safe_sym = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in symbol.upper())
+    return app_data_path("warehouse", "lake", "iv_surface", f"symbol={safe_sym}", "history.parquet")
+
+
+def _sync_iv_row_to_parquet(row_dict: dict[str, Any]) -> None:
+    """Append/upsert a daily IV surface observation to partitioned Parquet lake (best-effort)."""
+    try:
+        sym = str(row_dict.get("symbol") or "").upper().strip()
+        s_date = str(row_dict.get("session_date") or "").strip()
+        if not sym or not s_date:
+            return
+        pq_path = _get_iv_parquet_path(sym)
+        pq_path.parent.mkdir(parents=True, exist_ok=True)
+        new_df = pd.DataFrame([row_dict])
+        if pq_path.exists():
+            try:
+                old_df = pd.read_parquet(pq_path)
+                merged = pd.concat([old_df, new_df], ignore_index=True)
+                merged = merged.drop_duplicates(subset=["symbol", "session_date"], keep="last")
+                merged = merged.sort_values("session_date").reset_index(drop=True)
+            except Exception:
+                merged = new_df
+        else:
+            merged = new_df
+        tmp_path = pq_path.with_suffix(".parquet.tmp")
+        merged.to_parquet(tmp_path, index=False, compression="snappy")
+        tmp_path.replace(pq_path)
+    except Exception as exc:
+        logger.debug("[iv_surface] Parquet lake sync skipped: %s", exc)
+
+
+def _ensure_iv_surface_columns(conn: Any) -> None:
+    """Idempotently add extended IV surface columns to existing SQLite archives."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(iv_daily_surface)").fetchall()}
+    migrations = [
+        ("atm_iv_7d", "REAL"),
+        ("term_structure_slope", "REAL"),
+        ("realized_vol_20d", "REAL"),
+        ("vrp", "REAL"),
+        ("near_expiry", "TEXT"),
+        ("next_expiry", "TEXT"),
+        ("source_provenance", "TEXT"),
+    ]
+    for col_name, col_type in migrations:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE iv_daily_surface ADD COLUMN {col_name} {col_type}")
+
+
+def record_iv_observation(
+    snapshot: IVSurfaceSnapshot,
+    session_date: Optional[str] = None,
+    *,
+    overwrite_existing: bool = True,
+    surface_cache: Optional[SingleFlightCache[Any]] = None,
+) -> bool:
+    """Persist one daily constant-tenor IV/skew/VRP observation (idempotent per symbol+date)."""
+    if (
+        snapshot.status != "AVAILABLE"
+        or snapshot.atm_iv_30d is None
+        or not math.isfinite(snapshot.atm_iv_30d)
+        or snapshot.atm_iv_30d <= 0
+    ):
+        return False
+
+    sym = str(snapshot.symbol or "").upper().strip()
+    if not sym:
+        return False
+
+    s_date = session_date or str(snapshot.as_of or "")[:10] or datetime.now(IST).date().isoformat()
+    db_path = _iv_facade_attr("_get_iv_db_path", _get_iv_db_path)()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conflict_clause = (
+        """
+                ON CONFLICT(symbol, session_date) DO UPDATE SET
+                    atm_iv_30d = excluded.atm_iv_30d,
+                    skew_25d = excluded.skew_25d,
+                    near_dte = excluded.near_dte,
+                    next_dte = excluded.next_dte,
+                    atm_iv_7d = excluded.atm_iv_7d,
+                    term_structure_slope = excluded.term_structure_slope,
+                    realized_vol_20d = excluded.realized_vol_20d,
+                    vrp = excluded.vrp,
+                    near_expiry = excluded.near_expiry,
+                    next_expiry = excluded.next_expiry,
+                    source_provenance = excluded.source_provenance,
+                    updated_at = excluded.updated_at
+        """
+        if overwrite_existing
+        else "ON CONFLICT(symbol, session_date) DO NOTHING"
+    )
+    from engine.db_pool import managed_sqlite_connection
+
+    prov = str(getattr(snapshot, "source_provenance", "LIVE_CHAIN") or "LIVE_CHAIN")
+    with managed_sqlite_connection(db_path, timeout_sec=15.0) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS iv_daily_surface (
+                    symbol TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    atm_iv_30d REAL NOT NULL,
+                    skew_25d REAL,
+                    near_dte INTEGER,
+                    next_dte INTEGER,
+                    atm_iv_7d REAL,
+                    term_structure_slope REAL,
+                    realized_vol_20d REAL,
+                    vrp REAL,
+                    near_expiry TEXT,
+                    next_expiry TEXT,
+                    source_provenance TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (symbol, session_date)
+                )
+                """
+            )
+            _ensure_iv_surface_columns(conn)
+            cur = conn.execute(
+                f"""
+                INSERT INTO iv_daily_surface
+                    (symbol, session_date, atm_iv_30d, skew_25d, near_dte, next_dte,
+                     atm_iv_7d, term_structure_slope, realized_vol_20d, vrp,
+                     near_expiry, next_expiry, source_provenance, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {conflict_clause}
+                """,
+                (
+                    sym,
+                    s_date,
+                    float(snapshot.atm_iv_30d),
+                    float(snapshot.skew_25d) if snapshot.skew_25d is not None else None,
+                    snapshot.near_dte,
+                    snapshot.next_dte,
+                    float(snapshot.atm_iv_7d) if snapshot.atm_iv_7d is not None else None,
+                    (
+                        float(snapshot.term_structure_slope)
+                        if snapshot.term_structure_slope is not None
+                        else None
+                    ),
+                    (
+                        float(snapshot.realized_vol_20d)
+                        if snapshot.realized_vol_20d is not None
+                        else None
+                    ),
+                    float(snapshot.vrp) if snapshot.vrp is not None else None,
+                    snapshot.near_expiry,
+                    snapshot.next_expiry,
+                    prov,
+                    snapshot.as_of,
+                ),
+            )
+            saved = bool(cur.rowcount and cur.rowcount > 0)
+    if saved:
+        _sync_iv_row_to_parquet(
+            {
+                "symbol": sym,
+                "session_date": s_date,
+                "atm_iv_30d": float(snapshot.atm_iv_30d),
+                "skew_25d": snapshot.skew_25d,
+                "near_dte": snapshot.near_dte,
+                "next_dte": snapshot.next_dte,
+                "atm_iv_7d": snapshot.atm_iv_7d,
+                "term_structure_slope": snapshot.term_structure_slope,
+                "realized_vol_20d": snapshot.realized_vol_20d,
+                "vrp": snapshot.vrp,
+                "near_expiry": snapshot.near_expiry,
+                "next_expiry": snapshot.next_expiry,
+                "source_provenance": prov,
+                "updated_at": snapshot.as_of,
+            }
+        )
+        if surface_cache is not None:
+            surface_cache.put(sym, snapshot)
+    return saved
+
+
+def load_historical_30d_ivs(symbol: str, limit: int = 252) -> list[float]:
+    """Load persisted chronological daily constant-30D ATM IV observations (SQLite + DuckDB lake fallback)."""
+    sym = str(symbol or "").upper().strip()
+    if not sym:
+        return []
+    db_path = _iv_facade_attr("_get_iv_db_path", _get_iv_db_path)()
+    if db_path.exists():
+        from engine.db_pool import managed_sqlite_connection
+
+        with managed_sqlite_connection(db_path, timeout_sec=15.0) as conn:
+            rows = conn.execute(
+                """
+                SELECT atm_iv_30d FROM (
+                    SELECT session_date, atm_iv_30d
+                    FROM iv_daily_surface
+                    WHERE symbol = ?
+                    ORDER BY session_date DESC
+                    LIMIT ?
+                ) ORDER BY session_date ASC
+                """,
+                (sym, max(1, int(limit))),
+            ).fetchall()
+        vals = [float(r[0]) for r in rows if r and r[0] is not None and float(r[0]) > 0]
+        if vals:
+            return vals
+
+    pq_path = _get_iv_parquet_path(sym)
+    if pq_path.exists():
+        try:
+            import duckdb
+
+            con = duckdb.connect(":memory:")
+            try:
+                res = con.execute(
+                    f"SELECT atm_iv_30d FROM read_parquet('{pq_path.as_posix()}') "
+                    "WHERE atm_iv_30d > 0 ORDER BY session_date ASC LIMIT ?",
+                    [max(1, int(limit))],
+                ).fetchall()
+                return [float(r[0]) for r in res if r and r[0] is not None]
+            finally:
+                con.close()
+        except Exception as exc:
+            logger.debug("[iv_surface] DuckDB parquet fallback read failed for %s: %s", sym, exc)
+    return []
+
+
+def build_iv_surface_from_warehouse(
+    symbol: str,
+    *,
+    ohlcv_daily: Optional[pd.DataFrame] = None,
+    date_str: Optional[str] = None,
+    now_dt: Optional[datetime] = None,
+    persist: bool = True,
+) -> IVSurfaceSnapshot:
+    """Build an IVSurfaceSnapshot from archived TickWarehouse option-chain snapshots."""
+    from engine.alert_identity import canonical_alert_symbol
+    from engine.tick_warehouse import get_tick_warehouse
+
+    clean = canonical_alert_symbol(symbol).upper()
+    ref_now = now_dt or datetime.now(IST)
+    wh = get_tick_warehouse()
+    df = wh.query_option_chain_snapshots(clean, date_str=date_str)
+    if (df is None or df.empty) and not date_str:
+        for days_back in range(1, 31):
+            prev_d = (ref_now - timedelta(days=days_back)).strftime("%Y-%m-%d")
+            cand_df = wh.query_option_chain_snapshots(clean, date_str=prev_d)
+            if cand_df is not None and not cand_df.empty:
+                df = cand_df
+                break
+    if df is None or df.empty:
+        return IVSurfaceSnapshot(
+            symbol=clean,
+            as_of=ref_now.isoformat(),
+            status="UNAVAILABLE",
+            unavailability_reason=f"No archived option chain snapshots for {clean}.",
+        )
+
+    latest_ts = int(df["timestamp"].max())
+    latest_df = df[df["timestamp"] == latest_ts]
+    snap_dt = datetime.fromtimestamp(latest_ts / 1000.0, tz=IST)
+
+    spots = pd.to_numeric(latest_df.get("spot"), errors="coerce").dropna()
+    spot_val = float(spots.iloc[0]) if not spots.empty and float(spots.iloc[0]) > 0 else 0.0
+    if spot_val <= 0 and ohlcv_daily is not None and not ohlcv_daily.empty:
+        try:
+            idx_dates = pd.to_datetime(ohlcv_daily.index).date
+            sub_daily = ohlcv_daily[idx_dates <= snap_dt.date()]
+            if not sub_daily.empty:
+                c_val = float(sub_daily["close"].iloc[-1] or 0.0)
+                if c_val > 0:
+                    spot_val = c_val
+        except Exception as e_daily_iv:
+            logger.debug(f"[iv_surface] Daily close lookup skipped for {clean}: {e_daily_iv}")
+    if spot_val <= 0:
+        try:
+            from engine.historical_warehouse import historical_warehouse
+
+            snap_naive = snap_dt.replace(tzinfo=None)
+            for iv_name in ("5m", "day"):
+                w_df = historical_warehouse.load_bars(clean, interval=iv_name)
+                if w_df is not None and not w_df.empty:
+                    sub_w = w_df[w_df.index <= snap_naive]
+                    if sub_w.empty:
+                        sub_w = w_df[w_df.index.date <= snap_dt.date()]
+                    if not sub_w.empty:
+                        c_val = float(sub_w["close"].iloc[-1] or 0.0)
+                        if c_val > 0:
+                            spot_val = c_val
+                            break
+        except Exception as e_wh_iv:
+            logger.debug(f"[iv_surface] Warehouse spot lookup skipped for {clean}: {e_wh_iv}")
+    if spot_val <= 0 and snap_dt.date() == ref_now.date():
+        try:
+            from market.quotes import get_quote
+
+            q = get_quote(clean)
+            lp = float(
+                getattr(q, "ltp", 0.0) or (q.get("ltp", 0.0) if isinstance(q, dict) else 0.0) or 0.0
+            )
+            if lp > 0:
+                spot_val = lp
+        except Exception as e_qt_iv:
+            logger.debug(f"[iv_surface] Live quote spot lookup skipped for {clean}: {e_qt_iv}")
+    if spot_val <= 0:
+        return IVSurfaceSnapshot(
+            symbol=clean,
+            as_of=snap_dt.isoformat(),
+            status="UNAVAILABLE",
+            unavailability_reason=f"Archived chain snapshot for {clean} lacks underlying spot.",
+        )
+
+    chain_rows = latest_df.to_dict(orient="records")
+    inputs = extract_surface_inputs_from_chain(
+        chain_rows, spot_val, as_of_date=snap_dt, underlying=clean
+    )
+    if not inputs or not inputs.get("near_atm_iv"):
+        return IVSurfaceSnapshot(
+            symbol=clean,
+            as_of=snap_dt.isoformat(),
+            status="UNAVAILABLE",
+            unavailability_reason=f"Archived chain snapshot for {clean} lacks valid IV/DTE strikes.",
+        )
+
+    rv_20 = compute_symbol_realized_vol_20d(clean, ohlcv_daily=ohlcv_daily)
+    hist_30d = load_historical_30d_ivs(clean)
+    snap = build_iv_surface_snapshot(
+        symbol=clean,
+        near_atm_iv=inputs.get("near_atm_iv"),
+        near_dte=inputs.get("near_dte"),
+        next_atm_iv=inputs.get("next_atm_iv"),
+        next_dte=inputs.get("next_dte"),
+        iv_25d_put=inputs.get("iv_25d_put"),
+        iv_25d_call=inputs.get("iv_25d_call"),
+        historical_30d_ivs=hist_30d,
+        now_dt=snap_dt,
+        near_expiry=inputs.get("near_expiry"),
+        next_expiry=inputs.get("next_expiry"),
+        realized_vol_20d=rv_20,
+    )
+    if persist and snap.status == "AVAILABLE":
+        record_iv_observation(snap, session_date=snap_dt.date().isoformat())
+    return snap
+
+
+def classify_vrp_strategy_envelope(snap: Optional[IVSurfaceSnapshot]) -> dict[str, Any]:
+    """Unified VRP + Term-Structure + Skew guidance from the canonical IV surface."""
+    if snap is None or snap.status != "AVAILABLE" or snap.atm_iv_30d is None:
+        return {
+            "status": "UNAVAILABLE",
+            "strategy_bias": "STANDARD_DEFINED_RISK",
+            "prefer_spread": False,
+            "vrp_regime": "UNKNOWN",
+            "iv_rank_status": "UNAVAILABLE",
+        }
+
+    vrp = snap.vrp
+    slope = snap.term_structure_slope
+    skew = snap.skew_25d
+    ivr_status = "CALIBRATED" if snap.iv_rank is not None else "UNAVAILABLE"
+
+    if vrp is not None and vrp >= 4.0:
+        vrp_reg = "HIGH_VRP_RICH"
+    elif vrp is not None and vrp <= -2.0:
+        vrp_reg = "CHEAP_GAMMA_EXPANSION"
+    else:
+        vrp_reg = "BALANCED"
+
+    is_backw = slope is not None and slope < -1.5
+    prefer_spread = bool(vrp_reg == "HIGH_VRP_RICH" or is_backw)
+    if prefer_spread:
+        strat = "VERTICAL_OR_CREDIT_SPREAD"
+    elif vrp_reg == "CHEAP_GAMMA_EXPANSION":
+        strat = "DIRECTIONAL_DEBIT_OR_CALENDAR"
+    else:
+        strat = "ATM_DIRECTIONAL_OR_DEBIT_SPREAD"
+
+    return {
+        "status": "AVAILABLE",
+        "strategy_bias": strat,
+        "prefer_spread": prefer_spread,
+        "vrp_regime": vrp_reg,
+        "vrp": vrp,
+        "term_structure_state": "BACKWARDATION"
+        if is_backw
+        else ("CONTANGO" if (slope is not None and slope > 1.5) else "FLAT"),
+        "skew_25d": skew,
+        "iv_rank": snap.iv_rank,
+        "iv_rank_status": ivr_status,
+    }
+
+
+def fit_sabr_smile_for_surface(
+    chain: list[Any],
+    spot: float,
+    dte_days: float,
+    *,
+    underlying: str = "",
+) -> Optional[dict[str, Any]]:
+    """Calibrate an arbitrage-free Hagan SABR smile via ``analysis.vol_surface``."""
+    try:
+        from analysis.vol_surface import calibrate_sabr_smile
+
+        fit = calibrate_sabr_smile(
+            chain, spot=spot, dte_days=max(0.25, float(dte_days)), underlying=underlying
+        )
+        if fit is None:
+            return None
+        return {
+            "alpha": fit.alpha,
+            "beta": fit.beta,
+            "rho": fit.rho,
+            "nu": fit.nu,
+            "forward": fit.forward,
+            "atm_vol": fit.atm_vol,
+            "rmse_vol_pts": fit.rmse_vol_pts,
+            "butterfly_arbitrage_free": fit.butterfly_arbitrage_free,
+            "strikes_used": fit.strikes_used,
+            "provenance": fit.provenance,
+        }
+    except Exception as exc:
+        logger.debug(f"[iv_surface] SABR fit skipped for {underlying}: {exc}")
+        return None
+
+
+def _load_today_iv_surface_from_db(clean: str, session_date: str) -> Optional[IVSurfaceSnapshot]:
+    """Read an already-persisted today IVSurfaceSnapshot from SQLite without scanning Parquet."""
+    db_path = _iv_facade_attr("_get_iv_db_path", _get_iv_db_path)()
+    if not clean or not db_path.exists():
+        return None
+    try:
+        from engine.db_pool import managed_sqlite_connection
+
+        with managed_sqlite_connection(db_path, timeout_sec=5.0) as conn:
+            row = conn.execute(
+                """
+                SELECT atm_iv_30d, skew_25d, near_dte, next_dte, atm_iv_7d,
+                       term_structure_slope, realized_vol_20d, vrp,
+                       near_expiry, next_expiry, source_provenance, updated_at
+                FROM iv_daily_surface
+                WHERE symbol = ? AND session_date = ?
+                LIMIT 1
+                """,
+                (clean, session_date),
+            ).fetchone()
+        if not row or row[0] is None:
+            return None
+        hist_30d = load_historical_30d_ivs(clean)
+        ivr, ivp, count = compute_iv_rank_and_percentile(float(row[0]), hist_30d, min_samples=20)
+        depth = (
+            "CALIBRATED (>=60)"
+            if count >= 60
+            else ("WARMING (20-59)" if count >= 20 else "INSUFFICIENT (<20)")
+        )
+        return IVSurfaceSnapshot(
+            symbol=clean,
+            as_of=str(row[11] or datetime.now(IST).isoformat()),
+            status="AVAILABLE",
+            atm_iv_30d=float(row[0]),
+            atm_iv_7d=float(row[4]) if row[4] is not None else None,
+            skew_25d=float(row[1]) if row[1] is not None else None,
+            term_structure_slope=float(row[5]) if row[5] is not None else None,
+            realized_vol_20d=float(row[6]) if row[6] is not None else None,
+            vrp=float(row[7]) if row[7] is not None else None,
+            iv_rank=ivr,
+            iv_percentile=ivp,
+            iv_rank_depth_status=depth,
+            sample_count=count,
+            near_expiry=row[8],
+            next_expiry=row[9],
+            near_dte=int(row[2]) if row[2] is not None else None,
+            next_dte=int(row[3]) if row[3] is not None else None,
+            source_provenance=str(row[10] or "SQLITE_IV_ARCHIVE"),
+        )
+    except Exception as exc_db:
+        logger.debug(f"[iv_surface] Today DB read skipped for {clean}: {exc_db}")
+        return None
+
+
+def _build_iv_surface_from_ocm_ram(clean: str) -> Optional[IVSurfaceSnapshot]:
+    """Synthesize IVSurfaceSnapshot directly from in-memory OCManager option chain (0 disk scans)."""
+    try:
+        from market.oc_manager import get_oc_manager
+
+        ocm = get_oc_manager()
+        chain = ocm.get_cached_chain(clean, max_age_sec=900.0)
+        if not chain:
+            return None
+        spot_val = float(ocm._last_spot_at_refresh.get(clean) or 0.0)
+        if spot_val <= 0:
+            try:
+                from engine.market_matrix import get_market_matrix
+
+                mm_spot = get_market_matrix().get_spot(clean)
+                if mm_spot and float(mm_spot) > 0:
+                    spot_val = float(mm_spot)
+            except Exception as e_mm:
+                logger.debug(f"[iv_surface] MarketMatrix spot skipped for {clean}: {e_mm}")
+        if spot_val <= 0:
+            try:
+                from engine.market_data_bus import get_quote_cached_first
+
+                q = get_quote_cached_first(clean, ws_only=True)
+                if q and float(getattr(q, "last_price", 0.0) or 0.0) > 0:
+                    spot_val = float(q.last_price)
+            except Exception as e_q:
+                logger.debug(f"[iv_surface] Cached quote spot skipped for {clean}: {e_q}")
+        if spot_val <= 0:
+            return None
+
+        now_dt = datetime.now(IST)
+        inputs = extract_surface_inputs_from_chain(
+            chain, spot_val, as_of_date=now_dt, underlying=clean
+        )
+        if not inputs or not inputs.get("near_atm_iv"):
+            return None
+        rv_20 = _iv_facade_attr("compute_symbol_realized_vol_20d", compute_symbol_realized_vol_20d)(
+            clean
+        )
+        hist_30d = _iv_facade_attr("load_historical_30d_ivs", load_historical_30d_ivs)(clean)
+        snap = build_iv_surface_snapshot(
+            symbol=clean,
+            near_atm_iv=inputs.get("near_atm_iv"),
+            near_dte=inputs.get("near_dte"),
+            next_atm_iv=inputs.get("next_atm_iv"),
+            next_dte=inputs.get("next_dte"),
+            iv_25d_put=inputs.get("iv_25d_put"),
+            iv_25d_call=inputs.get("iv_25d_call"),
+            historical_30d_ivs=hist_30d,
+            now_dt=now_dt,
+            near_expiry=inputs.get("near_expiry"),
+            next_expiry=inputs.get("next_expiry"),
+            realized_vol_20d=rv_20,
+            source_provenance="OC_MANAGER_RAM",
+        )
+        return snap if snap.status == "AVAILABLE" else None
+    except Exception as exc_ocm:
+        logger.debug(f"[iv_surface] OCM RAM surface build skipped for {clean}: {exc_ocm}")
+        return None

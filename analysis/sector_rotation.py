@@ -16,9 +16,17 @@ Includes stock-to-sector mapping and sector tailwind alignment scoring.
 """
 
 from __future__ import annotations
+
+import concurrent.futures
 import logging
+import threading
+import time
 
 logger = logging.getLogger("analysis.sector_rotation")
+
+_RRG_STALE_LOCK = threading.Lock()
+_RRG_STALE_CACHE: tuple[float, list[Any]] = (0.0, [])
+_RRG_BG_INFLIGHT = False
 
 
 from dataclasses import dataclass
@@ -673,11 +681,16 @@ def compute_rrg_series(
     return compute_rrg_point_at(sector_closes, benchmark_closes, period=period)
 
 
-def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
+def get_sector_rrg_matrix(
+    use_cache: bool = True,
+    *,
+    non_blocking: bool = False,
+) -> list[SectorRRGPoint]:
     """
     Compute RRG coordinates and 4-period rotation trails for all major NSE sectors
-    with 15-minute persistent caching.
+    with 15-minute persistent caching and optional non-blocking SWR background refresh.
     """
+    global _RRG_STALE_CACHE, _RRG_BG_INFLIGHT
     cache_key = "sector_rrg_matrix"
     if use_cache:
         try:
@@ -685,7 +698,7 @@ def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
 
             cached = analysis_cache.get_macro(cache_key)
             if cached and isinstance(cached, list) and len(cached) > 0:
-                return [
+                pts_cached = [
                     SectorRRGPoint(
                         sector=item["sector"],
                         symbol=item["symbol"],
@@ -701,10 +714,42 @@ def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
                     )
                     for item in cached
                 ]
+                with _RRG_STALE_LOCK:
+                    _RRG_STALE_CACHE = (time.monotonic(), list(pts_cached))
+                return pts_cached
         except Exception as e_suppressed:
             logger.debug(
                 f"[analysis.sector_rotation] Non-fatal exception suppressed: {e_suppressed}"
             )
+
+    if non_blocking:
+        stale_pts: list[SectorRRGPoint] = []
+        should_spawn = False
+        with _RRG_STALE_LOCK:
+            ts_stale, prev_pts = _RRG_STALE_CACHE
+            if prev_pts and (time.monotonic() - ts_stale) < 7200.0:
+                stale_pts = list(prev_pts)
+            if not _RRG_BG_INFLIGHT:
+                _RRG_BG_INFLIGHT = True
+                should_spawn = True
+        if should_spawn:
+
+            def _bg_refresh_rrg() -> None:
+                global _RRG_BG_INFLIGHT
+                try:
+                    get_sector_rrg_matrix(use_cache=True, non_blocking=False)
+                except Exception as exc_bg:
+                    logger.debug(
+                        f"[analysis.sector_rotation] Background RRG refresh error: {exc_bg}"
+                    )
+                finally:
+                    with _RRG_STALE_LOCK:
+                        _RRG_BG_INFLIGHT = False
+
+            threading.Thread(
+                target=_bg_refresh_rrg, daemon=True, name="chanakya-rrg-refresh"
+            ).start()
+        return stale_pts
 
     points: list[SectorRRGPoint] = []
     benchmark_change = 0.0
@@ -753,15 +798,20 @@ def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
         pool = _RRGPool(max_workers=6)
         try:
             futs = [pool.submit(_fetch_proxy_closes, p) for p in unique_proxies]
-            for fut in futs:
-                try:
-                    p_sym, closes = fut.result(timeout=6.0)
-                    if closes:
-                        proxy_closes_map[p_sym] = closes
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[sector_rotation] Non-fatal exception suppressed: {e_suppressed}"
-                    )
+            try:
+                for fut in concurrent.futures.as_completed(futs, timeout=6.0):
+                    try:
+                        p_sym, closes = fut.result()
+                        if closes:
+                            proxy_closes_map[p_sym] = closes
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[sector_rotation] Non-fatal exception suppressed: {e_suppressed}"
+                        )
+            except concurrent.futures.TimeoutError:
+                for fut in futs:
+                    if not fut.done():
+                        fut.cancel()
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -817,6 +867,9 @@ def get_sector_rrg_matrix(use_cache: bool = True) -> list[SectorRRGPoint]:
         )
         points.append(point)
 
+    if points:
+        with _RRG_STALE_LOCK:
+            _RRG_STALE_CACHE = (time.monotonic(), list(points))
     # Save to persistent cache (15-min TTL)
     if use_cache and points:
         try:
@@ -884,6 +937,8 @@ class StockTailwind:
 def get_stock_tailwind(
     symbol: str,
     rrg_matrix: Optional[dict[str, Any]] = None,
+    *,
+    non_blocking: bool = True,
 ) -> StockTailwind:
     """
     Get a stock's parent sector, its RRG quadrant, and alignment tailwind score (0-100).
@@ -938,7 +993,15 @@ def get_stock_tailwind(
     if rrg_matrix is not None:
         matrix = rrg_matrix
     else:
-        matrix = {p.sector: p for p in get_sector_rrg_matrix()}
+        import inspect as _inspect
+
+        _params = _inspect.signature(get_sector_rrg_matrix).parameters
+        _rrg_rows = (
+            get_sector_rrg_matrix(non_blocking=non_blocking)
+            if "non_blocking" in _params
+            else get_sector_rrg_matrix()
+        )
+        matrix = {p.sector: p for p in _rrg_rows}
     sector_point = matrix.get(sector)
     if not sector_point and sector in ("CAPITAL_MARKETS", "FIN_SERV"):
         sector_point = matrix.get("FIN_SERV") or matrix.get("BANK")
@@ -1070,6 +1133,8 @@ def get_directional_sector_constituents(
     rrg_matrix: Optional[list[SectorRRGPoint] | dict[str, Any]] = None,
     include_all_mapped: bool = True,
     min_rs_momentum: float = 98.0,
+    *,
+    non_blocking: bool = False,
 ) -> dict[str, set[str]]:
     """
     Returns a dictionary mapping directional biases to constituent stock symbols:
@@ -1085,7 +1150,7 @@ def get_directional_sector_constituents(
         if rrg_matrix is not None:
             points = rrg_matrix
         else:
-            points = get_sector_rrg_matrix(use_cache=True)
+            points = get_sector_rrg_matrix(use_cache=True, non_blocking=non_blocking)
 
         if isinstance(points, dict):
             pts = list(points.values())

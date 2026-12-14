@@ -20,7 +20,7 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, time as dtime
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +29,27 @@ logger = logging.getLogger(__name__)
 from config.constants import IST_ZONE as IST
 from config.paths import app_data_path
 from market.instruments import canonical_symbol
+
+_MCX_ROOTS = frozenset(
+    {
+        "CRUDEOIL",
+        "CRUDEOILM",
+        "NATURALGAS",
+        "NATGASMINI",
+        "GOLD",
+        "GOLDM",
+        "GOLDGUINEA",
+        "GOLDPETAL",
+        "SILVER",
+        "SILVERM",
+        "SILMIC",
+        "COPPER",
+        "ZINC",
+        "ALUMINIUM",
+        "LEAD",
+        "NICKEL",
+    }
+)
 
 
 def _get_cache_dir() -> Path:
@@ -51,6 +72,7 @@ class VwapSessionCache:
 
         # In-memory store: clean_symbol -> (computed_ts, vwap_value)
         self._memory_cache: dict[str, tuple[float, float]] = {}
+        self._symbol_exchanges: dict[str, str] = {}
         self._current_date: str = datetime.now(IST).strftime("%Y%m%d")
         self._load_from_disk()
 
@@ -99,6 +121,7 @@ class VwapSessionCache:
         if today != self._current_date:
             with self._lock:
                 self._memory_cache.clear()
+                self._symbol_exchanges.clear()
                 self._current_date = today
             self._load_from_disk()
 
@@ -107,24 +130,44 @@ class VwapSessionCache:
         with self._lock:
             return len(self._memory_cache)
 
-    def _get_effective_ttl(self, val: float) -> float:
+    def _get_effective_ttl(
+        self,
+        val: float,
+        symbol: Optional[str] = None,
+        exchange: Optional[str] = None,
+    ) -> float:
         """
-        Dynamically adjusts TTL:
-        - Active market hours: 60.0s for fresh reactive VWAP
-        - Negative cache (val <= 0) during active market: 30.0s
-        - Market closed (after 15:30 IST / weekend): infinite (final session value)
+        Segment-aware dynamic TTL:
+          - Crypto (24/7): always finite 60s / 30s
+          - MCX commodities: active 09:00–23:55 IST (never freeze at 15:45 equity close)
+          - NSE/BSE equity & F&O: active 09:15–derivative_close IST
+          - Pre-open negative cache (val <= 0): expires by session open so open ticks recompute
+          - Closed session: permanent for valid positive session VWAP
         """
         from market.rule_schedule import derivative_close
 
+        clean_u = canonical_symbol(symbol or "").upper() if symbol else ""
+        exch_u = str(exchange or self._symbol_exchanges.get(clean_u, "")).upper().strip()
+
+        if exch_u == "CRYPTO" or clean_u.endswith(("USDT", "USDC", "BUSD")):
+            return self._ttl_seconds if val > 0 else 30.0
+
+        is_mcx = exch_u == "MCX" or any(clean_u.startswith(root) for root in _MCX_ROOTS)
         now_ist = datetime.now(IST)
         is_weekday = now_ist.weekday() < 5
-        close_t = derivative_close(now_ist.date())
-        is_market_hours = is_weekday and (
-            datetime.strptime("09:15", "%H:%M").time() <= now_ist.time() <= close_t
-        )
+        open_t = dtime(9, 0) if is_mcx else dtime(9, 15)
+        close_t = dtime(23, 55) if is_mcx else derivative_close(now_ist.date())
+        is_market_hours = is_weekday and (open_t <= now_ist.time() <= close_t)
 
         if not is_market_hours:
-            return float("inf") if val > 0 else 120.0
+            if val > 0:
+                return float("inf")
+            if is_weekday and now_ist.time() < open_t:
+                open_dt = now_ist.replace(
+                    hour=open_t.hour, minute=open_t.minute, second=0, microsecond=0
+                )
+                return min(120.0, max(1.0, (open_dt - now_ist).total_seconds()))
+            return 120.0
         return self._ttl_seconds if val > 0 else 30.0
 
     def _save_to_disk(self) -> None:
@@ -168,7 +211,7 @@ class VwapSessionCache:
             entry = self._memory_cache.get(clean)
             if entry:
                 computed_ts, val = entry
-                ttl = self._get_effective_ttl(val)
+                ttl = self._get_effective_ttl(val, symbol=clean)
                 if now - computed_ts < ttl:
                     return val if val > 0 else None
         return None
@@ -188,16 +231,20 @@ class VwapSessionCache:
         """Alias for put() to ensure API compatibility."""
         self.put(symbol, vwap_val)
 
-    def is_cached_fresh(self, symbol: str) -> tuple[bool, Optional[float]]:
+    def is_cached_fresh(
+        self, symbol: str, exchange: Optional[str] = None
+    ) -> tuple[bool, Optional[float]]:
         """Check if symbol is cached (including negative cache). Returns (is_fresh, value_or_none)."""
         self._ensure_current_session()
         clean = canonical_symbol(symbol)
         now = time.time()
         with self._lock:
+            if exchange:
+                self._symbol_exchanges[clean] = str(exchange).upper().strip()
             entry = self._memory_cache.get(clean)
             if entry:
                 computed_ts, val = entry
-                ttl = self._get_effective_ttl(val)
+                ttl = self._get_effective_ttl(val, symbol=clean, exchange=exchange)
                 if now - computed_ts < ttl:
                     return True, (val if val > 0 else None)
         return False, None
@@ -212,7 +259,11 @@ class VwapSessionCache:
         Get cached VWAP or compute using single-flight deduplication.
         Prevents multiple threads from simultaneously computing VWAP for the same symbol.
         """
-        is_fresh, val = self.is_cached_fresh(symbol)
+        clean = canonical_symbol(symbol)
+        if exchange:
+            with self._lock:
+                self._symbol_exchanges[clean] = str(exchange).upper().strip()
+        is_fresh, val = self.is_cached_fresh(symbol, exchange=exchange)
         if is_fresh:
             return val
 

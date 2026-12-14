@@ -493,6 +493,58 @@ def record_exception(
     }
 
 
+PROGRAMMING_ERROR_TYPES = (ImportError, AttributeError, NameError, TypeError, SyntaxError)
+_THROTTLED_INCIDENT_TIMES: dict[str, float] = {}
+
+
+def record_throttled_incident(
+    component: str,
+    exc: BaseException,
+    *,
+    action_taken: str = "Operational fallback triggered",
+    reason_prefix: str = "",
+    dedup_key: Optional[str] = None,
+    cooldown_sec: float = 120.0,
+    reraise_programming: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Surface programming errors as P1/re-raise and emit deduplicated P2 telemetry for operational fallbacks."""
+    if isinstance(exc, PROGRAMMING_ERROR_TYPES):
+        res = record_exception(
+            component=component,
+            error=exc,
+            action_taken=f"{action_taken} [PROGRAMMING_BUG]",
+            context={"reason_prefix": reason_prefix} if reason_prefix else None,
+            severity="ERROR",
+        )
+        if reraise_programming:
+            raise exc
+        return res
+
+    key = dedup_key or f"{component}:{type(exc).__name__}:{reason_prefix[:60]}"
+    now_m = time.monotonic()
+    with _lock:
+        last_m = _THROTTLED_INCIDENT_TIMES.get(key)
+        if last_m is not None and (now_m - last_m) < float(cooldown_sec):
+            return None
+        if len(_THROTTLED_INCIDENT_TIMES) > 512:
+            oldest_key = min(_THROTTLED_INCIDENT_TIMES, key=lambda k: _THROTTLED_INCIDENT_TIMES[k])
+            _THROTTLED_INCIDENT_TIMES.pop(oldest_key, None)
+        _THROTTLED_INCIDENT_TIMES[key] = now_m
+
+    reason = (
+        f"{reason_prefix + ': ' if reason_prefix else ''}{type(exc).__name__}: {str(exc)[:180]}"
+    )
+    record_event(
+        event_type=EVENT_EXCEPTION,
+        component=component,
+        action_taken=action_taken,
+        reason=reason,
+        severity="WARNING",
+        priority="P2",
+    )
+    return {"dedup_key": key, "reason": reason}
+
+
 def get_error_incidents(limit: int = 50) -> list[dict[str, Any]]:
     """Return recent error and exception incidents formatted for review and fixing."""
     with _lock:
@@ -599,6 +651,77 @@ def _compact_details(d: Any, max_str_len: int = 250) -> Any:
     return d
 
 
+def _resolve_event_priority(ev: Any) -> str:
+    ev_type = getattr(ev, "event_type", "INCIDENT")
+    comp = getattr(ev, "component", "SYSTEM")
+    sev = getattr(ev, "severity", "INFO")
+    rsn = getattr(ev, "reason", "")
+    ev_prio = getattr(ev, "priority", None) or derive_priority(ev_type, comp, sev, rsn)
+    ev.priority = ev_prio
+    return ev_prio
+
+
+def _format_incident_dict(ev: Any, ev_prio: str) -> dict[str, Any]:
+    ev_dict = ev.to_dict()
+    ev_dict["priority"] = ev_prio
+    if isinstance(ev_dict.get("details"), dict):
+        ev_dict["details"] = _compact_details(ev_dict["details"])
+    return ev_dict
+
+
+def get_health_incidents_snapshot(
+    limit: int = 100,
+    priority: Optional[str] = None,
+    component: Optional[str] = None,
+    since_timestamp: Optional[str] = None,
+    active_window_minutes: int = 15,
+) -> tuple[dict[str, int], dict[str, int], list[dict[str, Any]]]:
+    """
+    Single-pass snapshot returning (total_counts, active_counts, prioritized_incidents).
+    Replaces 3 separate rolling-buffer scans on /api/system/health-hub.
+    """
+    with _lock:
+        events = list(_events_buffer)
+
+    total_counts = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    active_counts = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    incidents: list[dict[str, Any]] = []
+
+    now = datetime.now(timezone.utc)
+    since_str = str(since_timestamp) if since_timestamp is not None else None
+    target_prio = priority.upper() if priority else None
+    target_comp = component.lower() if component else None
+    active_cutoff_sec = float(active_window_minutes) * 60.0
+
+    for ev in reversed(events):
+        ts_str = getattr(ev, "timestamp", None)
+        if since_str is not None and ts_str and str(ts_str) < since_str:
+            continue
+
+        ev_prio = _resolve_event_priority(ev)
+        total_counts[ev_prio] = total_counts.get(ev_prio, 0) + 1
+
+        is_active = True
+        if ts_str:
+            try:
+                ts = datetime.fromisoformat(ts_str)
+                if (now - ts).total_seconds() > active_cutoff_sec:
+                    is_active = False
+            except Exception as e_suppressed:
+                logger.debug(f"[engine.telemetry] Non-fatal exception suppressed: {e_suppressed}")
+        if is_active:
+            active_counts[ev_prio] = active_counts.get(ev_prio, 0) + 1
+
+        if len(incidents) < limit:
+            if target_prio and ev_prio != target_prio:
+                continue
+            if target_comp and target_comp not in (getattr(ev, "component", "") or "").lower():
+                continue
+            incidents.append(_format_incident_dict(ev, ev_prio))
+
+    return total_counts, active_counts, incidents
+
+
 def get_prioritized_incidents(
     limit: int = 100,
     priority: Optional[str] = None,
@@ -619,21 +742,12 @@ def get_prioritized_incidents(
             ts_str = getattr(ev, "timestamp", None)
             if ts_str and str(ts_str) < str(since_timestamp):
                 continue
-        ev_type = getattr(ev, "event_type", "INCIDENT")
-        comp = getattr(ev, "component", "SYSTEM")
-        sev = getattr(ev, "severity", "INFO")
-        rsn = getattr(ev, "reason", "")
-        ev_prio = getattr(ev, "priority", None) or derive_priority(ev_type, comp, sev, rsn)
-        ev.priority = ev_prio
+        ev_prio = _resolve_event_priority(ev)
         if target_prio and ev_prio != target_prio:
             continue
         if target_comp and target_comp not in (ev.component or "").lower():
             continue
-        ev_dict = ev.to_dict()
-        ev_dict["priority"] = ev_prio
-        if isinstance(ev_dict.get("details"), dict):
-            ev_dict["details"] = _compact_details(ev_dict["details"])
-        results.append(ev_dict)
+        results.append(_format_incident_dict(ev, ev_prio))
         if len(results) >= limit:
             break
     return results
@@ -672,12 +786,7 @@ def get_incident_counts(
                     logger.debug(
                         f"[engine.telemetry] Non-fatal exception suppressed: {e_suppressed}"
                     )
-        ev_type = getattr(ev, "event_type", "INCIDENT")
-        comp = getattr(ev, "component", "SYSTEM")
-        sev = getattr(ev, "severity", "INFO")
-        rsn = getattr(ev, "reason", "")
-        p = getattr(ev, "priority", None) or derive_priority(ev_type, comp, sev, rsn)
-        ev.priority = p
+        p = _resolve_event_priority(ev)
         counts[p] = counts.get(p, 0) + 1
     return counts
 

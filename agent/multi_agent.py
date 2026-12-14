@@ -51,7 +51,16 @@ import queue as _queue_mod
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import as_completed, wait
+
+
+def _get_debate_executor():
+    """Return shared bounded executor for multi-agent analyst/debate waves."""
+    from engine.shared_executors import get_ai_executor
+
+    return get_ai_executor()
+
+
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -783,7 +792,12 @@ class OptionsAnalyst(BaseAnalyst):
             )
 
 
-_NEWS_SENTIMENT_CACHE: dict[str, tuple[float, tuple[str, float, int, list[str]]]] = {}
+from market.single_flight_cache import BoundedTTLCache
+
+_news_sentiment_ttl_cache: BoundedTTLCache[str, tuple[str, float, int, list[str]]] = (
+    BoundedTTLCache(ttl_seconds=300.0, max_size=128, name="news_sentiment")
+)
+_NEWS_SENTIMENT_CACHE = _news_sentiment_ttl_cache._store
 
 
 class NewsMacroAnalyst(BaseAnalyst):
@@ -819,7 +833,6 @@ class NewsMacroAnalyst(BaseAnalyst):
             data: dict[str, Any] = {}
 
             # ── Gather raw data concurrently (pure Python, no LLM) ───────────
-            from concurrent.futures import ThreadPoolExecutor
 
             def _fetch_stock_news():
                 try:
@@ -857,20 +870,22 @@ class NewsMacroAnalyst(BaseAnalyst):
                 except Exception:
                     return {}
 
-            with ThreadPoolExecutor(max_workers=6) as executor:
-                f_news = executor.submit(_fetch_stock_news)
-                f_mkt = executor.submit(_fetch_market_news)
-                f_fii = executor.submit(_fetch_fii_dii)
-                f_deals = executor.submit(_fetch_deals)
-                f_breadth = executor.submit(_fetch_breadth)
-                f_events = executor.submit(_fetch_events)
+            from engine.shared_executors import get_io_executor
 
-                news = f_news.result()
-                market_news = f_mkt.result()
-                fii = f_fii.result()
-                deals = f_deals.result()
-                breadth = f_breadth.result()
-                events = f_events.result()
+            _io_exec = get_io_executor()
+            f_news = _io_exec.submit(_fetch_stock_news)
+            f_mkt = _io_exec.submit(_fetch_market_news)
+            f_fii = _io_exec.submit(_fetch_fii_dii)
+            f_deals = _io_exec.submit(_fetch_deals)
+            f_breadth = _io_exec.submit(_fetch_breadth)
+            f_events = _io_exec.submit(_fetch_events)
+
+            news = f_news.result()
+            market_news = f_mkt.result()
+            fii = f_fii.result()
+            deals = f_deals.result()
+            breadth = f_breadth.result()
+            events = f_events.result()
 
             if isinstance(news, list) and news:
                 data["news"] = news[:8]
@@ -1017,11 +1032,9 @@ class NewsMacroAnalyst(BaseAnalyst):
         structured sentiment assessment.
         """
         cache_key = f"{exchange}:{symbol}".upper()
-        now_t = time.time()
-        if cache_key in _NEWS_SENTIMENT_CACHE:
-            cached_time, cached_val = _NEWS_SENTIMENT_CACHE[cache_key]
-            if now_t - cached_time < 300.0:
-                return cached_val
+        cached_val = _news_sentiment_ttl_cache.get(cache_key)
+        if cached_val is not None:
+            return cached_val
 
         # Build headlines text
         headlines = []
@@ -1103,7 +1116,7 @@ class NewsMacroAnalyst(BaseAnalyst):
                     label="news-sentiment",
                 )
                 parsed = self._parse_sentiment_response(response)
-                _NEWS_SENTIMENT_CACHE[cache_key] = (now_t, parsed)
+                _news_sentiment_ttl_cache.set(cache_key, parsed)
                 return parsed
             return self._keyword_sentiment([]) + ([],)
         except Exception as e:
@@ -1892,7 +1905,6 @@ class MultiAgentAnalyzer:
 
     def _run_analysts(self, symbol: str, exchange: str) -> list[AnalystReport]:
         """Run all analyst agents. Parallel by default."""
-        import os
 
         os.environ["_CLI_BATCH_MODE"] = "1"
 
@@ -1927,58 +1939,55 @@ class MultiAgentAnalyzer:
 
         if self.verbose:
             console.print()
-        max_workers = min(
-            len(self.analysts), max(1, int(os.environ.get("MAX_CONCURRENT_ANALYSTS", "3")))
-        )
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(a.analyze, symbol, exchange): a for a in self.analysts}
-            for future in as_completed(futures):
-                analyst = futures[future]
-                try:
-                    report = future.result(timeout=30)
-                    reports.append(report)
-                    if self.verbose:
-                        status = (
-                            "[green]OK[/green]"
-                            if not report.error
-                            else f"[red]FAIL: {report.error[:50]}[/red]"
-                        )
-                        console.print(f"  [dim]{analyst.name:<15}[/dim] {status}")
-                    if self.progress_callback:
-                        self.progress_callback(
-                            {
-                                "type": "analyst",
-                                "name": analyst.name,
-                                "verdict": report.verdict,
-                                "confidence": report.confidence,
-                                "score": getattr(report, "score", 0),
-                                "key_points": getattr(report, "key_points", []),
-                                "error": report.error,
-                            }
-                        )
-                except Exception as e:
-                    reports.append(
-                        AnalystReport(
-                            analyst=analyst.name,
-                            verdict="UNKNOWN",
-                            confidence=0,
-                            score=0,
-                            error=str(e),
-                        )
+        executor = _get_debate_executor()
+        futures = {executor.submit(a.analyze, symbol, exchange): a for a in self.analysts}
+        for future in as_completed(futures):
+            analyst = futures[future]
+            try:
+                report = future.result(timeout=30)
+                reports.append(report)
+                if self.verbose:
+                    status = (
+                        "[green]OK[/green]"
+                        if not report.error
+                        else f"[red]FAIL: {report.error[:50]}[/red]"
                     )
-                    if self.verbose:
-                        console.print(f"  [dim]{analyst.name:<15}[/dim] [red]FAIL: {e}[/red]")
-                    if self.progress_callback:
-                        self.progress_callback(
-                            {
-                                "type": "analyst",
-                                "name": analyst.name,
-                                "verdict": "UNKNOWN",
-                                "confidence": 0,
-                                "score": 0,
-                                "error": str(e),
-                            }
-                        )
+                    console.print(f"  [dim]{analyst.name:<15}[/dim] {status}")
+                if self.progress_callback:
+                    self.progress_callback(
+                        {
+                            "type": "analyst",
+                            "name": analyst.name,
+                            "verdict": report.verdict,
+                            "confidence": report.confidence,
+                            "score": getattr(report, "score", 0),
+                            "key_points": getattr(report, "key_points", []),
+                            "error": report.error,
+                        }
+                    )
+            except Exception as e:
+                reports.append(
+                    AnalystReport(
+                        analyst=analyst.name,
+                        verdict="UNKNOWN",
+                        confidence=0,
+                        score=0,
+                        error=str(e),
+                    )
+                )
+                if self.verbose:
+                    console.print(f"  [dim]{analyst.name:<15}[/dim] [red]FAIL: {e}[/red]")
+                if self.progress_callback:
+                    self.progress_callback(
+                        {
+                            "type": "analyst",
+                            "name": analyst.name,
+                            "verdict": "UNKNOWN",
+                            "confidence": 0,
+                            "score": 0,
+                            "error": str(e),
+                        }
+                    )
 
         return reports
 
@@ -2473,20 +2482,20 @@ class MultiAgentAnalyzer:
                 )
             return res
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            f_bull = executor.submit(_run_bull_r1)
-            f_bear = executor.submit(_run_bear_r1)
-            done, not_done = wait([f_bull, f_bear], timeout=12.0)
-            try:
-                bull_argument = f_bull.result(timeout=0) if f_bull in done else bull_fallback
-            except Exception:
-                bull_argument = bull_fallback
-            try:
-                bear_argument = f_bear.result(timeout=0) if f_bear in done else bear_fallback
-            except Exception:
-                bear_argument = bear_fallback
-            for fut in not_done:
-                fut.cancel()
+        _debate_exec = _get_debate_executor()
+        f_bull = _debate_exec.submit(_run_bull_r1)
+        f_bear = _debate_exec.submit(_run_bear_r1)
+        done, not_done = wait([f_bull, f_bear], timeout=12.0)
+        try:
+            bull_argument = f_bull.result(timeout=0) if f_bull in done else bull_fallback
+        except Exception:
+            bull_argument = bull_fallback
+        try:
+            bear_argument = f_bear.result(timeout=0) if f_bear in done else bear_fallback
+        except Exception:
+            bear_argument = bear_fallback
+        for fut in not_done:
+            fut.cancel()
 
         # ── Round 2: Rebuttals (Concurrent) ───────────────────────────────
         if self.verbose:
@@ -2553,24 +2562,23 @@ class MultiAgentAnalyzer:
                 )
             return res
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            f_bull_reb = executor.submit(_run_bull_r2)
-            f_bear_reb = executor.submit(_run_bear_r2)
-            done_reb, not_done_reb = wait([f_bull_reb, f_bear_reb], timeout=12.0)
-            try:
-                bull_rebuttal = (
-                    f_bull_reb.result(timeout=0) if f_bull_reb in done_reb else bull_reb_fallback
-                )
-            except Exception:
-                bull_rebuttal = bull_reb_fallback
-            try:
-                bear_rebuttal = (
-                    f_bear_reb.result(timeout=0) if f_bear_reb in done_reb else bear_reb_fallback
-                )
-            except Exception:
-                bear_rebuttal = bear_reb_fallback
-            for fut in not_done_reb:
-                fut.cancel()
+        f_bull_reb = _debate_exec.submit(_run_bull_r2)
+        f_bear_reb = _debate_exec.submit(_run_bear_r2)
+        done_reb, not_done_reb = wait([f_bull_reb, f_bear_reb], timeout=12.0)
+        try:
+            bull_rebuttal = (
+                f_bull_reb.result(timeout=0) if f_bull_reb in done_reb else bull_reb_fallback
+            )
+        except Exception:
+            bull_rebuttal = bull_reb_fallback
+        try:
+            bear_rebuttal = (
+                f_bear_reb.result(timeout=0) if f_bear_reb in done_reb else bear_reb_fallback
+            )
+        except Exception:
+            bear_rebuttal = bear_reb_fallback
+        for fut in not_done_reb:
+            fut.cancel()
 
         # ── Facilitator: Summarize & pick winner ─────────────
         facilitator_prompt = FACILITATOR_PROMPT.format(
@@ -2698,28 +2706,26 @@ class MultiAgentAnalyzer:
         deep_llm = getattr(self, "llm", None)
 
         if getattr(self, "parallel", True):
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                f_agg = executor.submit(
-                    self._safe_chat, agg_prompt, agg_fallback, 18.0, fast_llm, 550
+            _risk_exec = _get_debate_executor()
+            f_agg = _risk_exec.submit(
+                self._safe_chat, agg_prompt, agg_fallback, 18.0, fast_llm, 550
+            )
+            f_cons = _risk_exec.submit(
+                self._safe_chat, cons_prompt, cons_fallback, 18.0, fast_llm, 550
+            )
+            done_risk, not_done_risk = wait([f_agg, f_cons], timeout=18.0)
+            try:
+                aggressive_view = f_agg.result(timeout=0) if f_agg in done_risk else agg_fallback
+            except Exception:
+                aggressive_view = agg_fallback
+            try:
+                conservative_view = (
+                    f_cons.result(timeout=0) if f_cons in done_risk else cons_fallback
                 )
-                f_cons = executor.submit(
-                    self._safe_chat, cons_prompt, cons_fallback, 18.0, fast_llm, 550
-                )
-                done_risk, not_done_risk = wait([f_agg, f_cons], timeout=18.0)
-                try:
-                    aggressive_view = (
-                        f_agg.result(timeout=0) if f_agg in done_risk else agg_fallback
-                    )
-                except Exception:
-                    aggressive_view = agg_fallback
-                try:
-                    conservative_view = (
-                        f_cons.result(timeout=0) if f_cons in done_risk else cons_fallback
-                    )
-                except Exception:
-                    conservative_view = cons_fallback
-                for fut in not_done_risk:
-                    fut.cancel()
+            except Exception:
+                conservative_view = cons_fallback
+            for fut in not_done_risk:
+                fut.cancel()
         else:
             aggressive_view = self._safe_chat(
                 agg_prompt, agg_fallback, 18.0, fast_llm, max_tokens=1500
@@ -2842,26 +2848,19 @@ class MultiAgentAnalyzer:
                 f"## Neutral Synthesis\n{risk_debate.neutral_view}"
             )
 
-        # Inject user hints into synthesis prompt (#113) — prepend for priority
+        # Inject user hints at the tail (#113) to preserve static prompt prefix caching
         _hint = getattr(self, "_user_hint_text", "")
-        _hint_prefix = ""
         _hint_suffix = ""
         if _hint:
-            _hint_prefix = (
-                f"IMPORTANT USER REQUEST: The user specifically asked you to "
-                f'"{_hint}". Your analysis MUST prominently address this. '
-                f"Dedicate a specific section to this topic.\n\n"
-            )
             _hint_suffix = (
                 f"\n\n## USER CONTEXT — PRIORITIZE THIS\n"
-                f"Reminder: the user asked you to: {_hint}\n"
-                f"You MUST include a dedicated section addressing this request "
-                f"in your synthesis. Do not bury it — make it prominent."
+                f'IMPORTANT USER REQUEST: The user specifically asked you to "{_hint}".\n'
+                f"You MUST include a dedicated, prominent section addressing this request "
+                f"in your synthesis. Do not bury it."
             )
 
         synthesis_prompt = (
-            _hint_prefix
-            + SYNTHESIS_PROMPT.format(
+            SYNTHESIS_PROMPT.format(
                 symbol=symbol,
                 exchange=exchange,
                 analyst_data=analyst_context,

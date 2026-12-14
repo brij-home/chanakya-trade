@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import re
+
+_BARE_PASS_CANDIDATE_RE = re.compile(r"(?:^\s*pass\b|except[^:\n]*:\s*pass\b)", re.MULTILINE)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -53,8 +56,11 @@ def test_no_bare_pass_exceptions_in_core_modules():
             continue
 
         for py_file in target_dir.rglob("*.py"):
+            text = py_file.read_text(encoding="utf-8")
+            if "except" not in text or not _BARE_PASS_CANDIDATE_RE.search(text):
+                continue
             try:
-                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                tree = ast.parse(text, filename=str(py_file))
             except Exception:
                 continue
 

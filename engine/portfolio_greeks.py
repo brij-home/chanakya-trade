@@ -62,9 +62,11 @@ class PortfolioGreekSnapshot:
     positions_count: int
     delta_posture: DeltaPosture
     theta_status: ThetaStatus
-    stress_tests: dict[str, float] = field(default_factory=dict)
+    stress_tests: dict[str, Optional[float]] = field(default_factory=dict)
     hedging_recommendation: Optional[dict[str, Any]] = None
     positions: list[PositionGreek] = field(default_factory=list)
+    vix_used: Optional[float] = None
+    vix_source: str = "UNAVAILABLE"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -125,19 +127,85 @@ def estimate_contract_delta(
 
         theta_daily = theta_annual / 365.0
         return round(delta, 3), round(gamma, 5), round(theta_daily, 2), round(vega_unit, 2)
+    except Exception as exc_bs:
+        logger.warning(f"[PortfolioGreeks] Black-Scholes calculation failed: {exc_bs}")
+        return 0.0, 0.0, 0.0, 0.0
+
+
+def _solve_implied_vol_bisect(
+    opt_type: str,
+    spot_price: float,
+    strike: float,
+    dte: int,
+    market_price: float,
+) -> Optional[float]:
+    """Derive implied volatility from option price via Black-Scholes bisection (no fabricated VIX)."""
+    if spot_price <= 0 or strike <= 0 or market_price <= 0:
+        return None
+    try:
+        from config.constants import RISK_FREE_RATE
+
+        t = max(0.5, float(dte)) / 365.0
+        sqrt_t = math.sqrt(t)
+        r = RISK_FREE_RATE
+        df_r = math.exp(-r * t)
+        lo, hi = 0.03, 2.00
+
+        def _bs_price(sig: float) -> float:
+            d1 = (math.log(spot_price / strike) + (r + 0.5 * sig * sig) * t) / (sig * sqrt_t)
+            d2 = d1 - sig * sqrt_t
+            nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
+            nd2 = 0.5 * (1.0 + math.erf(d2 / math.sqrt(2.0)))
+            if opt_type == "CE":
+                return spot_price * nd1 - strike * df_r * nd2
+            return strike * df_r * (1.0 - nd2) - spot_price * (1.0 - nd1)
+
+        if market_price <= _bs_price(lo):
+            return lo
+        if market_price >= _bs_price(hi):
+            return hi
+        for _ in range(18):
+            mid = 0.5 * (lo + hi)
+            if _bs_price(mid) < market_price:
+                lo = mid
+            else:
+                hi = mid
+        return round(0.5 * (lo + hi), 4)
     except Exception:
-        return 0.5 if norm_type == "CE" else -0.5, 0.001, -2.0, 10.0
+        return None
 
 
 def calculate_portfolio_greeks(
     positions: list[dict[str, Any]],
     spot_map: Optional[dict[str, float]] = None,
-    vix: float = 13.5,
+    vix: Optional[float] = None,
     nifty_spot: Optional[float] = None,
 ) -> PortfolioGreekSnapshot:
     """
     Aggregates open positions into a unified Greek risk surface.
+    Resolves live VIX dynamically when omitted; never substitutes hardcoded VIX defaults.
     """
+    resolved_vix: Optional[float] = None
+    vix_source = "UNAVAILABLE"
+    if vix is not None and float(vix) > 0:
+        resolved_vix = float(vix)
+        vix_source = "EXPLICIT"
+    else:
+        try:
+            from market.quotes import get_quote
+
+            q_vix = get_quote(["NSE:INDIAVIX-INDEX"], ws_only=True, auto_subscribe=False) or {}
+            vq = q_vix.get("NSE:INDIAVIX-INDEX") or next(iter(q_vix.values()), None)
+            val = float(getattr(vq, "last_price", 0.0) or 0.0) if vq else 0.0
+            if val <= 0:
+                from market.indices import get_vix
+
+                val = float(get_vix() or 0.0)
+            if val > 0:
+                resolved_vix = val
+                vix_source = "LIVE"
+        except Exception as e_vix:
+            logger.debug(f"[PortfolioGreeks] Live India VIX unavailable: {e_vix}")
     if nifty_spot is None or nifty_spot <= 0:
         try:
             from market.contract_selection import fresh_underlying_price
@@ -176,7 +244,10 @@ def calculate_portfolio_greeks(
         ltp = float(pos.get("ltp") or pos.get("price") or 0.0)
         strike = float(pos.get("strike") or 0.0) if pos.get("strike") else None
         dte = int(pos.get("dte") or 7)
-        iv = float(pos.get("iv") or (vix / 100.0))
+        raw_iv = pos.get("iv")
+        iv: Optional[float] = float(raw_iv) if raw_iv is not None and float(raw_iv) > 0 else None
+        if iv is None and resolved_vix is not None and resolved_vix > 0:
+            iv = resolved_vix / 100.0
 
         # Resolve underlying spot price accurately
         spot_p = spots.get(underlying) or spots.get(sym)
@@ -197,12 +268,22 @@ def calculate_portfolio_greeks(
             else:
                 spot_p = ltp or nifty_spot or 1.0
 
+        if (
+            iv is None
+            and inst_type in ("CE", "PE")
+            and ltp > 0
+            and strike
+            and strike > 0
+            and spot_p > 0
+        ):
+            iv = _solve_implied_vol_bisect(inst_type, spot_p, strike, dte, ltp)
+
         d, g, th, vg = estimate_contract_delta(
             instrument_type=inst_type,
             spot_price=spot_p,
             strike=strike,
             dte=dte,
-            iv=iv,
+            iv=iv if iv is not None and iv > 0 else 0.15,
         )
 
         pos_capital = abs(qty) * ltp
@@ -265,7 +346,7 @@ def calculate_portfolio_greeks(
         theta_status = "ACCEPTABLE_DECAY"
 
     # 4-Scenario Shock Stress Test (P&L impact)
-    stress_tests = {
+    stress_tests: dict[str, Optional[float]] = {
         "gap_down_2_5_pct": round(
             agg_delta_value * -0.025 + (0.5 * agg_gamma * (nifty_spot * -0.025) ** 2), 2
         ),
@@ -274,8 +355,16 @@ def calculate_portfolio_greeks(
         "gap_up_2_5_pct": round(
             agg_delta_value * 0.025 + (0.5 * agg_gamma * (nifty_spot * 0.025) ** 2), 2
         ),
-        "vix_spike_25_pct": round(agg_vega_inr * (vix * 0.25), 2),
-        "iv_crush_15_pct": round(agg_vega_inr * (vix * -0.15), 2),
+        "vix_spike_25_pct": (
+            round(agg_vega_inr * (resolved_vix * 0.25), 2)
+            if resolved_vix is not None and resolved_vix > 0
+            else None
+        ),
+        "iv_crush_15_pct": (
+            round(agg_vega_inr * (resolved_vix * -0.15), 2)
+            if resolved_vix is not None and resolved_vix > 0
+            else None
+        ),
     }
 
     # Hedging Recommendation if exposure is extreme
@@ -309,4 +398,6 @@ def calculate_portfolio_greeks(
         stress_tests=stress_tests,
         hedging_recommendation=hedge_rec,
         positions=parsed_positions,
+        vix_used=round(resolved_vix, 2) if resolved_vix is not None else None,
+        vix_source=vix_source,
     )

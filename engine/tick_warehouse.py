@@ -53,6 +53,7 @@ from typing import Any, Iterable, Optional, Sequence, Union
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from config.constants import IST
@@ -451,6 +452,9 @@ class TickWarehouse:
             self.flush()
 
     def _ensure_async_flusher_running(self) -> None:
+        t = self._async_flush_thread
+        if t is not None and t.is_alive():
+            return
         with self._async_flush_lock:
             if self._async_flush_thread is not None and self._async_flush_thread.is_alive():
                 return
@@ -577,16 +581,28 @@ class TickWarehouse:
             if not records:
                 continue
             try:
-                table = pa.Table.from_pylist([r.to_dict() for r in records], schema=TICK_SCHEMA)
-                # Idempotent ingestion: multi-feed pollers can deliver the same
-                # tick more than once; identical rows add no information and
-                # would double count in VWAP/volume downstream.
-                if table.num_rows > 1:
-                    table = pa.Table.from_pandas(
-                        table.to_pandas().drop_duplicates(),
-                        schema=TICK_SCHEMA,
-                        preserve_index=False,
+                # Deduplicate in Python before Arrow/Pandas allocation to avoid redundant
+                # PyArrow->Pandas->PyArrow buffer churn in the native memory pool.
+                seen_keys: set[tuple[Any, ...]] = set()
+                dedup_dicts: list[dict[str, Any]] = []
+                for r in records:
+                    d = r.to_dict()
+                    k = (
+                        d["timestamp"],
+                        d["symbol"],
+                        d["ltp"],
+                        d["bid"],
+                        d["ask"],
+                        d["bid_qty"],
+                        d["ask_qty"],
+                        d["volume"],
+                        d["oi"],
+                        d["flag"],
                     )
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        dedup_dicts.append(d)
+                table = pa.Table.from_pylist(dedup_dicts, schema=TICK_SCHEMA)
                 parts_dir = self._symbol_parts_dir(sym, date_str)
                 merged_gen, _ = self._latest_merged(parts_dir)
                 # PID suffix: Windows timer granularity (~15.6 ms) lets two
@@ -622,6 +638,15 @@ class TickWarehouse:
                     f"[engine.tick_warehouse] Opportunistic compaction failed for "
                     f"{sym}: {e_compact}"
                 )
+
+        if total_flushed > 0:
+            try:
+                with self._counter_lock:
+                    segs = int(self._counters.get("segments_written", 0))
+                if segs % 25 == 0:
+                    pa.default_memory_pool().release_unused()
+            except Exception as exc_pa:
+                logger.debug(f"[engine.tick_warehouse] Arrow pool release skipped: {exc_pa}")
 
         return total_flushed
 
@@ -929,7 +954,8 @@ class TickWarehouse:
                     extra = [c for c in tbl.column_names if c not in schema_names]
                     if extra:
                         tbl = tbl.drop(extra)
-                    tbl = tbl.cast(schema)
+                    if not tbl.schema.equals(schema):
+                        tbl = tbl.cast(schema)
                 return tbl
 
             if merged_path is not None:
@@ -1127,39 +1153,54 @@ class TickWarehouse:
             pa.concat_tables(aligned_tables) if len(aligned_tables) > 1 else aligned_tables[0]
         )
 
-        # Source-level duplicate suppression. Historic single-file appends and
-        # repeated polling already stored identical ticks; without this, VWAP,
-        # volume and R-multiple maths would double count them. Dedupe is by exact
-        # row, so legitimately distinct ticks in the same millisecond survive.
-        try:
-            combined = pa.Table.from_pandas(
-                combined.to_pandas().drop_duplicates(),
-                schema=TICK_SCHEMA,
-                preserve_index=False,
-            )
-        except Exception as e_dedupe:
-            logger.warning(
-                f"[engine.tick_warehouse] Duplicate suppression failed for {symbol}: {e_dedupe}"
-            )
-
+        # Apply zero-copy Arrow timestamp pushdown before deduplication.
         if start_time_ms is not None or end_time_ms is not None:
             try:
-                df = combined.to_pandas()
+                mask = None
                 if start_time_ms is not None:
-                    df = df[df["timestamp"] >= start_time_ms]
+                    mask = pc.greater_equal(combined["timestamp"], int(start_time_ms))
                 if end_time_ms is not None:
-                    df = df[df["timestamp"] <= end_time_ms]
-                combined = pa.Table.from_pandas(df, schema=TICK_SCHEMA, preserve_index=False)
+                    end_mask = pc.less_equal(combined["timestamp"], int(end_time_ms))
+                    mask = end_mask if mask is None else pc.and_(mask, end_mask)
+                if mask is not None:
+                    combined = combined.filter(mask)
             except Exception as e_filter:
                 logger.warning(
-                    f"[engine.tick_warehouse] In-memory time filter failed for {symbol}: {e_filter}"
+                    f"[engine.tick_warehouse] Arrow time filter failed for {symbol}: {e_filter}"
                 )
 
+        # Source-level duplicate suppression + chronological ordering via zero-copy DuckDB Arrow.
+        # Historic single-file appends and repeated polling already stored identical ticks;
+        # dedupe is by exact row, so legitimately distinct ticks in the same millisecond survive.
+        if combined.num_rows > 0:
+            try:
+                import duckdb
+
+                with duckdb.connect(":memory:") as con:
+                    con.register("_raw_ticks", combined)
+                    combined = (
+                        con.execute("SELECT DISTINCT * FROM _raw_ticks ORDER BY timestamp ASC")
+                        .fetch_arrow_table()
+                        .cast(TICK_SCHEMA)
+                    )
+            except Exception as e_dedupe:
+                logger.warning(
+                    f"[engine.tick_warehouse] DuckDB Arrow dedupe failed for {symbol}, using pandas fallback: {e_dedupe}"
+                )
+                try:
+                    df_fb = combined.to_pandas().drop_duplicates()
+                    if not df_fb.empty and "timestamp" in df_fb.columns:
+                        df_fb = df_fb.sort_values("timestamp").reset_index(drop=True)
+                    if as_dataframe:
+                        return df_fb
+                    combined = pa.Table.from_pandas(df_fb, schema=TICK_SCHEMA, preserve_index=False)
+                except Exception as e_fb:
+                    logger.warning(
+                        f"[engine.tick_warehouse] Duplicate suppression fallback failed for {symbol}: {e_fb}"
+                    )
+
         if as_dataframe:
-            df = combined.to_pandas()
-            if not df.empty and "timestamp" in df.columns:
-                df = df.sort_values("timestamp").reset_index(drop=True)
-            return df
+            return combined.to_pandas()
         return combined
 
     def query_ticks_range(

@@ -207,3 +207,136 @@ def test_bar_segment_sequence_clears_watermark(tmp_path):
     newest = max(dataset.glob("part-*.parquet"), key=wh._parse_seq)
     assert wh._parse_seq(newest) > future_gen
     assert len(wh.load_bars("SBIN", "5minute")) == 5
+
+
+def test_capture_offpeak_selects_recent_expiries_and_atm_contracts_5m(tmp_path, monkeypatch):
+    """Expired capture must pick most-recent expiries & near-ATM options at 5minute (no deep-tail 1m stalls)."""
+    from unittest.mock import MagicMock, patch
+
+    wh = HistoricalWarehouse(base_dir=tmp_path)
+    # Seed local 5minute spot anchor ~80,020 for SENSEX
+    dates = [datetime(2026, 12, 4, 15, 0) + timedelta(minutes=5 * i) for i in range(6)]
+    spot_df = pd.DataFrame(
+        {
+            "open": [80000.0] * 6,
+            "high": [80050.0] * 6,
+            "low": [79980.0] * 6,
+            "close": [80000.0, 80010.0, 80005.0, 80015.0, 80018.0, 80020.0],
+            "volume": [1000] * 6,
+        },
+        index=pd.DatetimeIndex(dates),
+    )
+    wh.save_bars("SENSEX", interval="5minute", df=spot_df)
+
+    exp_calls: list[tuple[str, str, str]] = []
+
+    class _FakeFyersBroker:
+        _is_mock = False
+
+        def get_history(self, *args, **kwargs):
+            return []
+
+        def get_expired_expiries(self, und):
+            # Intentionally return unsorted older-first dates
+            return ["2026-06-11", "2026-06-18", "2026-11-26", "2026-12-03"]
+
+        def get_expired_fno_contracts(self, und, exp_str):
+            return [
+                "BSE:SENSEX2661166500CE",
+                "BSE:SENSEX2661166500PE",
+                "BSE:SENSEX26DEC80000CE",
+                "BSE:SENSEX26DEC80000PE",
+                "BSE:SENSEX26DEC92000CE",
+            ]
+
+        def get_expired_fno_history(self, symbol, *, exchange, interval, from_date, to_date):
+            exp_calls.append((symbol, exchange, interval))
+            return [
+                {
+                    "date": datetime(2026, 12, 3, 15, 25),
+                    "open": 120.0,
+                    "high": 125.0,
+                    "low": 118.0,
+                    "close": 122.0,
+                    "volume": 500,
+                }
+            ]
+
+    monkeypatch.setattr("brokers.session.get_data_broker_key", lambda: "fyers")
+    monkeypatch.setattr("brokers.session.get_data_broker", lambda: _FakeFyersBroker())
+    cb = MagicMock()
+    cb.is_tripped.return_value = False
+    monkeypatch.setattr("market.fyers_circuit_breaker.get_fyers_circuit_breaker", lambda: cb)
+    with patch("storage.market_lake.get_market_lake"):
+        res = wh.capture_offpeak_seconds_and_expired(
+            symbols=["SENSEX"],
+            seconds_interval="30S",
+            expired_underlyings=["SENSEX"],
+        )
+
+    assert res["status"] == "OK"
+    assert res["expired_contracts_checked"] == 2
+    assert res["expired_bars_saved"] == 4
+    assert all(
+        sym in ("BSE:SENSEX26DEC80000CE", "BSE:SENSEX26DEC80000PE") for sym, _, _ in exp_calls
+    )
+    assert all(ex == "BFO" and iv == "5minute" for _, ex, iv in exp_calls)
+
+
+def test_capture_offpeak_skips_already_archived_expired_contracts(tmp_path, monkeypatch):
+    """Expired F&O contracts already archived through expiry (>=10 5m bars) must not re-fetch on subsequent cycles."""
+    from unittest.mock import MagicMock, patch
+
+    wh = HistoricalWarehouse(base_dir=tmp_path / "warehouse")
+    exp_calls = []
+
+    class _FakeFyersBroker:
+        _is_mock = False
+
+        def get_history(self, *args, **kwargs):
+            return []
+
+        def get_expired_expiries(self, und):
+            return ["2026-11-26"]
+
+        def get_expired_fno_contracts(self, und, exp_str):
+            return ["NSE:BANKNIFTY26NOV64200CE", "NSE:BANKNIFTY26NOV64200PE"]
+
+        def get_expired_fno_history(self, symbol, *, exchange, interval, from_date, to_date):
+            exp_calls.append(symbol)
+            return [
+                {
+                    "date": datetime(2026, 11, 26, 9, 15) + timedelta(minutes=5 * i),
+                    "open": 200.0 + i,
+                    "high": 205.0 + i,
+                    "low": 195.0 + i,
+                    "close": 202.0 + i,
+                    "volume": 1000 + i,
+                }
+                for i in range(12)
+            ]
+
+    monkeypatch.setattr("brokers.session.get_data_broker_key", lambda: "fyers")
+    monkeypatch.setattr("brokers.session.get_data_broker", lambda: _FakeFyersBroker())
+    cb = MagicMock()
+    cb.is_tripped.return_value = False
+    monkeypatch.setattr("market.fyers_circuit_breaker.get_fyers_circuit_breaker", lambda: cb)
+
+    with patch("storage.market_lake.get_market_lake"):
+        res_first = wh.capture_offpeak_seconds_and_expired(
+            symbols=["BANKNIFTY"],
+            seconds_interval="30S",
+            expired_underlyings=["BANKNIFTY"],
+        )
+        assert res_first["expired_bars_saved"] == 24
+        assert len(exp_calls) == 2
+
+        exp_calls.clear()
+        res_second = wh.capture_offpeak_seconds_and_expired(
+            symbols=["BANKNIFTY"],
+            seconds_interval="30S",
+            expired_underlyings=["BANKNIFTY"],
+        )
+        assert res_second["status"] == "OK"
+        assert res_second["expired_bars_saved"] == 0
+        assert exp_calls == []

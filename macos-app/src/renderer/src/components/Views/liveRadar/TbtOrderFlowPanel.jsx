@@ -36,6 +36,7 @@ export default function TbtOrderFlowPanel({
 
   const isTbtStandby =
     tbt.session_state === 'STANDBY_EOD' ||
+    tbt.session_state === 'STANDBY_PREMARKET' ||
     ['COMMODITY_CDS', 'OFF_MARKET'].includes(tbt.current_session)
 
   const uncoveredExposures = Array.isArray(tbt.uncovered_exposure_symbols)
@@ -198,7 +199,7 @@ export default function TbtOrderFlowPanel({
             </span>
             {isTbtStandby && (
               <span className="px-2 py-0.5 rounded font-mono text-[10px] bg-gold/15 border border-gold/40 text-gold font-bold">
-                🌙 STANDBY (EOD)
+                {tbt.session_state === 'STANDBY_PREMARKET' ? '🌅 STANDBY (PRE-MKT)' : '🌙 STANDBY (EOD)'}
               </span>
             )}
           </div>

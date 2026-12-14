@@ -69,6 +69,13 @@ def test_opsdeck_health_hub_ui_contract():
     assert "telemetry" in tiers
     assert "size_mb" in tiers["telemetry"]
 
+    # 7. Standardized Process Cache Registry
+    assert "cache_registry" in data
+    creg = data["cache_registry"]
+    assert "cache_count" in creg
+    assert "hit_ratio_pct" in creg
+    assert isinstance(creg.get("caches"), list)
+
 
 def test_opsdeck_maintenance_actions_contract():
     """

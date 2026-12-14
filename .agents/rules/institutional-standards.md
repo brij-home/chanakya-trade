@@ -1,3 +1,8 @@
+---
+trigger: model_decision
+description: "Apply when modifying backend/frontend code, APIs, UI aesthetics, memory caches, execution safety, or tests."
+---
+
 # Institutional Engineering, Data Quality & UI Aesthetics Standard
 
 > **MANDATORY INVARIANT**: This rule governs all development, architectural decisions, analytical logic, data pipelines, and UI implementations across ChanakyaTrade. Real money and real financial risk depend on this system.
@@ -46,7 +51,7 @@
 - **Hygiene & Concurrency**:
   - All HTTP requests must use `httpx` within `with` or `async with` context managers. No dangling TCP sockets.
   - All shared memory caches and state dictionaries must have thread locks (`threading.Lock()`) and LRU/TTL bounds to prevent memory leaks.
-  - Enforce timezone-naive DatetimeIndex (`df.index.tz_localize(None)`) across all pandas computations.
+  - Enforce timezone-naive IST DatetimeIndex and session isolation via `market.ohlcv_utils` (`ensure_tz_naive_index`, `normalize_ohlcv_df`, `isolate_session_bars`) rather than raw `df.index.tz_localize(None)`.
   - Never silently swallow exceptions (`except: pass`) without structured logging or telemetry emission.
   - Frontend components must never leave unhandled Promise rejections.
 
@@ -78,7 +83,7 @@
 
 ## 7. Memory & Session Safety
 
-- **Unbounded Dict Prohibition**: Never use an unbounded `dict[str, object]` for session or cache storage in a long-running server process without explicit LRU eviction bounds and TTL expiry. Unbounded dicts are guaranteed OOM vectors. Use `_LRUSessionStore` (maxsize=50, TTL=2h) for chat sessions, or a capped `collections.OrderedDict` for any cache.
+- **Unbounded Dict Prohibition**: Never use an unbounded `dict[str, object]` for session or cache storage in a long-running server process without explicit LRU eviction bounds and TTL expiry. Unbounded dicts are guaranteed OOM vectors. Use `_LRUSessionStore` (maxsize=50, TTL=2h) for chat sessions, or `BoundedTTLCache` / `SingleFlightCache` from `market.single_flight_cache` instead of building bespoke `collections.OrderedDict` + lock TTL caches (and purge/reset session-scoped stores on rollover).
 - **Delisted Symbol Cache**: Any market data provider that makes network calls for a symbol MUST maintain a `_DELISTED_CACHE` with a minimum 6-hour TTL blacklist. Retrying the same delisted symbol every poll cycle is prohibited — it pollutes logs and wastes network resources.
 - **WebSocket Circuit Breaker**: Any WebSocket reconnection loop MUST implement a circuit breaker. After 5 consecutive connection failures, the client MUST: (a) stop retrying for a minimum of 10 minutes, (b) emit a `DEGRADED` SSE event to the UI, and (c) log a structured circuit-open event. Silent infinite retry loops masking infrastructure failures are prohibited.
 
@@ -166,5 +171,5 @@
 - **Boundary Exception Honesty (Zero Silent `pass`, Zero Unhandled 500s)**:
   - External I/O, broker auth (`BrokerAuthError`), RSS/CSV feeds, and parser boundaries MUST catch explicit exceptions, log structured warnings, and degrade cleanly to `UNAVAILABLE` or `DEGRADED` payloads with provenance metadata — never `except Exception: pass`.
 - **Single-Definition Utility Hygiene**:
-  - Never create duplicate local `IST` timezones, `.trading_platform` `Path.home()` builders, regex symbol strippers, or static session clocks; import strictly from `config.constants`, `config.paths`, `market.instruments.canonical_symbol`, and `market.rule_schedule`.
+  - Never create duplicate local `IST` timezones, `.trading_platform` `Path.home()` builders, regex symbol strippers, static session clocks, bespoke `OrderedDict` TTL caches, raw `tz_localize(None)` handlers, or local ATR/ADX/RSI/CHOP/Squeeze/VWAP clones; import strictly from `config.constants`, `config.paths`, `market.instruments.canonical_symbol`, `market.rule_schedule`, `market.ohlcv_utils`, `market.single_flight_cache` (`BoundedTTLCache`), `analysis.technical`, and `analysis.dmi_filter`.
 

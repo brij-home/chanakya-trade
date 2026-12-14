@@ -217,6 +217,7 @@ class DailyLevelsStore:
     def __init__(self, persist_dir: Optional[Path] = None):
         self._lock = threading.RLock()
         self._memory_cache: dict[str, DailyLevels] = {}  # key: f"{session_date}:{canonical_symbol}"
+        self._disk_loaded_sigs: dict[str, tuple[float, Optional[tuple[str, int]]]] = {}
         if persist_dir:
             self._persist_dir = Path(persist_dir)
         elif os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
@@ -236,6 +237,11 @@ class DailyLevelsStore:
             self.purge_stale_sessions(max_age_days=5)
         today_str = self._get_today_session_date()
         self.load_from_disk(today_str)
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Public lock accessor for cache registry observers."""
+        return self._lock
 
     def _store_in_memory_cache(self, cache_key: str, dl: DailyLevels) -> None:
         """Store DailyLevels in memory cache with bounded capacity."""
@@ -415,11 +421,18 @@ class DailyLevelsStore:
                     or ("PYTEST_CURRENT_TEST" in os.environ)
                 )
                 if not is_test_env and (bar_age_days > 5 or bar_age_days < 0):
-                    logger.warning(
-                        f"[DailyLevels] Stale historical daily bar for {clean}: "
-                        f"bar date {bar_dt_str} is {bar_age_days} days old relative to session {s_date}. "
-                        f"Rejecting stale OHLCV (Rule 11 Data Provenance)."
-                    )
+                    if preloaded_df is not None:
+                        logger.info(
+                            f"[DailyLevels] Preloaded daily bar for {clean} is stale "
+                            f"(bar date {bar_dt_str}, {bar_age_days}d old relative to {s_date}); "
+                            "attempting fresh OHLCV recovery."
+                        )
+                    else:
+                        logger.warning(
+                            f"[DailyLevels] Stale historical daily bar for {clean}: "
+                            f"bar date {bar_dt_str} is {bar_age_days} days old relative to session {s_date}. "
+                            f"Rejecting stale OHLCV (Rule 11 Data Provenance)."
+                        )
                     df_day = None
                 else:
                     pdh = float(df_hist[col_h].iloc[-1])
@@ -471,29 +484,62 @@ class DailyLevelsStore:
                         col_c = "close" if "close" in fresh_df.columns else "Close"
                         col_o = "open" if "open" in fresh_df.columns else "Open"
 
-                        last_dt = fresh_df.index[-1]
+                        try:
+                            _f_idx_dates = [
+                                (
+                                    idx_v.date()
+                                    if hasattr(idx_v, "date")
+                                    else datetime.strptime(str(idx_v)[:10], "%Y-%m-%d").date()
+                                )
+                                for idx_v in fresh_df.index
+                            ]
+                            _f_hist_mask = [d_v < s_dt for d_v in _f_idx_dates]
+                            fresh_hist = (
+                                fresh_df.loc[_f_hist_mask] if any(_f_hist_mask) else fresh_df
+                            )
+                        except Exception:
+                            fresh_hist = fresh_df
+
+                        last_dt = fresh_hist.index[-1]
                         last_dt_str = (
                             last_dt.strftime("%Y-%m-%d")
                             if hasattr(last_dt, "strftime")
                             else str(last_dt)[:10]
                         )
-                        b_idx = -2 if last_dt_str == s_date else -1
-                        f_pdc = float(fresh_df[col_c].iloc[b_idx])
-                        if ltp <= 0 or abs(ltp - f_pdc) / ltp <= max_allowed_div:
-                            pdh = float(fresh_df[col_h].iloc[b_idx])
-                            pdl = float(fresh_df[col_l].iloc[b_idx])
-                            pdc = f_pdc
-                            pdo = float(fresh_df[col_o].iloc[b_idx])
-                            df_day = fresh_df
-                            if len(fresh_df) >= 15:
-                                tr1 = fresh_df[col_h] - fresh_df[col_l]
-                                tr2 = (fresh_df[col_h] - fresh_df[col_c].shift()).abs()
-                                tr3 = (fresh_df[col_l] - fresh_df[col_c].shift()).abs()
-                                tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-                                atr_14 = float(tr.rolling(14).mean().iloc[-1])
-                            logger.info(
-                                f"[DailyLevels] Successfully recovered levels for {clean} via direct OHLCV fallback (pdc={pdc})"
+                        try:
+                            fresh_age = (
+                                s_dt - datetime.strptime(last_dt_str, "%Y-%m-%d").date()
+                            ).days
+                        except Exception:
+                            fresh_age = 999
+                        is_test_fb = (
+                            os.environ.get("CHANAKYA_TESTING") == "1"
+                            or os.environ.get("DEPLOY_MODE") == "test"
+                            or ("PYTEST_CURRENT_TEST" in os.environ)
+                        )
+                        if not is_test_fb and (fresh_age > 5 or fresh_age < 0):
+                            logger.warning(
+                                f"[DailyLevels] Stale historical daily bar for {clean}: "
+                                f"fallback bar date {last_dt_str} is {fresh_age} days old relative to session {s_date}. "
+                                f"Rejecting stale OHLCV (Rule 11 Data Provenance)."
                             )
+                        else:
+                            f_pdc = float(fresh_hist[col_c].iloc[-1])
+                            if ltp <= 0 or abs(ltp - f_pdc) / ltp <= max_allowed_div:
+                                pdh = float(fresh_hist[col_h].iloc[-1])
+                                pdl = float(fresh_hist[col_l].iloc[-1])
+                                pdc = f_pdc
+                                pdo = float(fresh_hist[col_o].iloc[-1])
+                                df_day = fresh_hist
+                                if len(fresh_hist) >= 15:
+                                    tr1 = fresh_hist[col_h] - fresh_hist[col_l]
+                                    tr2 = (fresh_hist[col_h] - fresh_hist[col_c].shift()).abs()
+                                    tr3 = (fresh_hist[col_l] - fresh_hist[col_c].shift()).abs()
+                                    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+                                    atr_14 = float(tr.rolling(14).mean().iloc[-1])
+                                logger.info(
+                                    f"[DailyLevels] Successfully recovered levels for {clean} via direct OHLCV fallback (pdc={pdc})"
+                                )
                 except Exception as e_fb:
                     logger.debug(f"[DailyLevels] Direct OHLCV fallback notice for {clean}: {e_fb}")
 
@@ -985,6 +1031,26 @@ class DailyLevelsStore:
             if not payload:
                 return
 
+            # Merge with any existing persisted entries on disk so bounded/memory-guard
+            # cache evictions never overwrite or wipe previously primed symbols.
+            disk_source = file_path if file_path.exists() else None
+            sidecars = list(file_path.parent.glob(f"{file_path.stem}.side.*.json"))
+            if sidecars:
+                newest_side = max(sidecars, key=lambda p: p.stat().st_mtime)
+                if not disk_source or newest_side.stat().st_mtime > disk_source.stat().st_mtime:
+                    disk_source = newest_side
+            if disk_source and disk_source.exists():
+                try:
+                    existing_disk = json.loads(disk_source.read_text(encoding="utf-8"))
+                    if isinstance(existing_disk, dict) and existing_disk:
+                        merged = dict(existing_disk)
+                        merged.update(payload)
+                        payload = merged
+                except Exception as exc_merge:
+                    logger.debug(
+                        f"[DailyLevels] Disk merge skipped for {disk_source.name}: {exc_merge}"
+                    )
+
             try:
                 from engine.storage.atomic_json import atomic_write_json
 
@@ -1020,6 +1086,8 @@ class DailyLevelsStore:
                                 f"[DailyLevels] Sidecar cleanup note for {side_f.name}: {exc_side}"
                             )
                 logger.debug(f"[DailyLevels] Persisted {len(payload)} levels to {file_path}")
+                if hasattr(self, "_disk_loaded_sigs"):
+                    self._disk_loaded_sigs.pop(s_date, None)
             except Exception as e:
                 logger.error(f"[DailyLevels] Failed saving levels to {file_path}: {e}")
 
@@ -1027,6 +1095,23 @@ class DailyLevelsStore:
         """Loads levels from daily JSON file (or newest sidecar) into L1 in-memory cache."""
         s_date = session_date or self._get_today_session_date()
         file_path = self._get_file_path(s_date)
+
+        # Avoid re-globbing and re-parsing unchanged daily JSON across 20+ per-cycle lookups
+        loaded_sigs = getattr(self, "_disk_loaded_sigs", None)
+        if loaded_sigs is not None:
+            with self._lock:
+                sig_entry = loaded_sigs.get(s_date)
+                if sig_entry is not None:
+                    checked_at, prev_sig = sig_entry
+                    if prev_sig is None:
+                        if (time.monotonic() - checked_at) < 5.0 and not file_path.exists():
+                            return 0
+                    elif Path(prev_sig[0]).exists():
+                        try:
+                            if Path(prev_sig[0]).stat().st_mtime_ns == prev_sig[1]:
+                                return 0
+                        except OSError as exc_stat:
+                            logger.debug(f"[DailyLevels] Signature stat skipped: {exc_stat}")
 
         target_path = file_path if file_path.exists() else None
         sidecars = list(file_path.parent.glob(f"{file_path.stem}.side.*.json"))
@@ -1046,18 +1131,27 @@ class DailyLevelsStore:
             if legacy_repo_path.exists():
                 target_path = legacy_repo_path
             else:
+                if loaded_sigs is not None:
+                    with self._lock:
+                        loaded_sigs[s_date] = (time.monotonic(), None)
                 return 0
 
         try:
             with open(target_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             loaded_count = 0
+            try:
+                sig_mtime = target_path.stat().st_mtime_ns
+            except OSError:
+                sig_mtime = 0
             with self._lock:
                 for clean_sym, d in data.items():
                     dl = DailyLevels.from_dict(d)
                     cache_key = f"{s_date}:{clean_sym}"
                     self._store_in_memory_cache(cache_key, dl)
                     loaded_count += 1
+                if loaded_sigs is not None:
+                    loaded_sigs[s_date] = (time.monotonic(), (str(target_path), sig_mtime))
             logger.info(
                 f"[DailyLevels] Loaded {loaded_count} levels for {s_date} from {target_path.name}"
             )
@@ -1083,16 +1177,32 @@ class DailyLevelsStore:
         return self.get_levels(symbol, session_date=session_date)
 
     def clear_memory_cache(self) -> int:
-        """Evict all cached DailyLevels from RAM and return count removed."""
+        """Evicts all cached DailyLevels from RAM and resets disk-load signatures."""
         with self._lock:
             cnt = len(self._memory_cache)
             self._memory_cache.clear()
+            if hasattr(self, "_disk_loaded_sigs") and isinstance(self._disk_loaded_sigs, dict):
+                self._disk_loaded_sigs.clear()
             return cnt
 
 
 # Global Singleton Instance
 daily_levels_store = DailyLevelsStore()
 DailyLevelsEngine = DailyLevelsStore  # Class alias for detector compatibility
+
+try:
+    from market.single_flight_cache import ObservableCacheAdapter as _ObservableCacheAdapter
+
+    _DAILY_LEVELS_CACHE_ADAPTER = _ObservableCacheAdapter(
+        name="daily_levels",
+        kind="DailyLevelsStore",
+        lock=daily_levels_store.lock,
+        store_getter=lambda: daily_levels_store._memory_cache,
+        max_size=2048,
+        purge_fn=daily_levels_store.purge_stale_sessions,
+    )
+except Exception as _dl_obs_err:
+    logger.debug(f"[engine.daily_levels] Cache registry adapter skipped: {_dl_obs_err}")
 
 
 def get_daily_levels(symbol: str, session_date: Optional[str] = None) -> Optional[DailyLevels]:
@@ -1782,6 +1892,11 @@ def get_daily_levels_store() -> DailyLevelsStore:
 def clear_daily_levels_cache() -> int:
     """Evicts all cached DailyLevels from RAM. Used by memory_guard."""
     return get_daily_levels_store().clear_memory_cache()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_daily_levels_cache()
 
 
 try:

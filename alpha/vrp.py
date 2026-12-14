@@ -34,6 +34,60 @@ class VRPSleeveSignal:
     rationale: str
 
 
+def extract_atm_iv(
+    chain_contracts: Optional[list],
+    spot: float,
+    *,
+    expiry_date: Optional[str] = None,
+    fallback_iv: Optional[float] = None,
+) -> Optional[float]:
+    """Return robust median ATM implied volatility (%) near spot without OTM wing distortion."""
+    if not chain_contracts:
+        return float(fallback_iv) if fallback_iv is not None and float(fallback_iv) > 0 else None
+
+    rows: list[tuple[float, float]] = []
+    all_ivs: list[float] = []
+    exp_filter = str(expiry_date or "").strip()
+    for c in chain_contracts:
+        raw_iv = c.get("iv") if isinstance(c, dict) else getattr(c, "iv", None)
+        if raw_iv is None:
+            continue
+        try:
+            iv_val = float(raw_iv)
+        except (TypeError, ValueError):
+            continue
+        if iv_val <= 0 or not np.isfinite(iv_val):
+            continue
+        norm_iv = iv_val * 100.0 if iv_val < 1.5 else iv_val
+        all_ivs.append(norm_iv)
+
+        c_exp = str(
+            (c.get("expiry") if isinstance(c, dict) else getattr(c, "expiry", None)) or ""
+        ).strip()
+        if exp_filter and c_exp and c_exp != exp_filter:
+            continue
+
+        raw_k = c.get("strike") if isinstance(c, dict) else getattr(c, "strike", None)
+        try:
+            k_val = float(raw_k) if raw_k is not None else 0.0
+        except (TypeError, ValueError):
+            k_val = 0.0
+        if spot > 0 and k_val > 0:
+            dist = abs(k_val - float(spot)) / float(spot)
+            rows.append((dist, norm_iv))
+
+    if rows:
+        rows.sort(key=lambda item: item[0])
+        near = [iv for dist, iv in rows if dist <= 0.025]
+        pool = near[:6] if len(near) >= 2 else [iv for _, iv in rows[:6]]
+        if pool:
+            return round(float(np.median(pool)), 3)
+
+    if all_ivs:
+        return round(float(np.median(all_ivs)), 3)
+    return float(fallback_iv) if fallback_iv is not None and float(fallback_iv) > 0 else None
+
+
 def compute_realized_vol_20d(bars_df: Optional[pd.DataFrame]) -> Optional[float]:
     """Compute causal annualized close-to-close realized volatility (%) over last 20 bars."""
     if bars_df is None or len(bars_df) < 21:
@@ -47,7 +101,10 @@ def compute_realized_vol_20d(bars_df: Optional[pd.DataFrame]) -> Optional[float]
     log_rets = np.log(close / close.shift(1)).dropna().tail(20)
     if len(log_rets) < 15:
         return None
-    rv = float(log_rets.std(ddof=1) * np.sqrt(252.0) * 100.0)
+    from alpha.regime_hmm import infer_annualization_factor
+
+    ann_factor = infer_annualization_factor(close.index)
+    rv = float(log_rets.std(ddof=1) * np.sqrt(ann_factor) * 100.0)
     return round(rv, 3) if np.isfinite(rv) and rv > 0 else None
 
 

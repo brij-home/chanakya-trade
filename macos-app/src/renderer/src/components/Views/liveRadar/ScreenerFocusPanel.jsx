@@ -277,6 +277,23 @@ export default function ScreenerFocusPanel({
                 Near Fut Exp: <strong className="text-gold">{focusData.near_expiries.fw002}</strong>
               </span>
             ) : null}
+            {typeof focusData?.local_screener_latency_ms === 'number' ? (
+              <span
+                className="px-1.5 py-0.5 rounded bg-elevated border border-border text-[10px] text-text-dim tabular-nums"
+                title="Local NumPy StreamingScreener latency and active WebSocket matrix counts"
+              >
+                Matrix {focusData.streamed_spots_count ?? 0}s/{focusData.streamed_futures_count ?? 0}f ·{' '}
+                {focusData.local_screener_latency_ms.toFixed(1)}ms
+              </span>
+            ) : null}
+            {(focusData?.ban_filtered_count ?? 0) > 0 ? (
+              <span
+                className="px-1.5 py-0.5 rounded bg-rose/10 border border-rose/30 text-rose text-[10px] font-bold tabular-nums"
+                title="Symbols excluded from fresh shortlists due to NSE F&O ban list"
+              >
+                Ban Excluded: {focusData.ban_filtered_count}
+              </span>
+            ) : null}
             <span
               className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
                 provenance === 'LIVE_FYERS_SCREENER_V3'

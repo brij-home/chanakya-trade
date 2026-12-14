@@ -37,6 +37,10 @@ tavily-python>=0.3.0        # Tavily search API
 # ── Web ──────────────────────────────────────────────────────
 fastapi>=0.115.0            # Web API framework
 uvicorn>=0.30.0             # ASGI server (with --reload for dev)
+orjson>=3.10.0              # Fast JSON serialization
+msgspec>=0.19.0             # Fast schema/wire decoding
+polars>=1.0.0               # Multi-threaded Arrow analytics
+winloop>=0.1.7; sys_platform == "win32"  # libuv asyncio loop for Windows
 
 # ── Output ───────────────────────────────────────────────────
 fpdf2>=2.7.0                # PDF export for --pdf flag

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import httpx
 
 from rich.console import Console
 from rich.table import Table
@@ -111,18 +110,13 @@ def get_most_active(by: str = "volume", limit: int = 20) -> list[ActiveStock]:
         return fyers_rows
 
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json",
-            "Referer": "https://www.nseindia.com",
-        }
-        with httpx.Client(follow_redirects=True) as session:
-            session.get("https://www.nseindia.com", headers=headers, timeout=5)
+        from market.http_pool import get_nse_client
 
-            url = f"https://www.nseindia.com/api/live-analysis-most-active-securities?index={by}"
-            r = session.get(url, headers=headers, timeout=8)
-            r.raise_for_status()
-            data = r.json()
+        session = get_nse_client()
+        url = f"https://www.nseindia.com/api/live-analysis-most-active-securities?index={by}"
+        r = session.get(url, timeout=8)
+        r.raise_for_status()
+        data = r.json()
 
         results = []
         for item in data.get("data", [])[:limit]:

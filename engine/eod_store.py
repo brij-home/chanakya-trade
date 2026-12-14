@@ -46,12 +46,26 @@ _store_lock = threading.Lock()
 _local_connections: dict[int, sqlite3.Connection] = {}
 
 # ── L1 In-Memory Process Caches ──────────────────────────────────────
-_L1_MAX_ITEMS = max(128, int(os.environ.get("CHANAKYA_EOD_L1_MAX_ITEMS", "600")))
-_L1_TTL_SECONDS = 3600.0  # 1 hour
+_L1_MAX_ITEMS = max(64, int(os.environ.get("CHANAKYA_EOD_L1_MAX_ITEMS", "256")))
+_L1_TTL_SECONDS = 14400.0  # 4 hours (Tier 0 daily EOD RAM retention)
 _l1_ohlcv_cache: dict[str, tuple[float, pd.DataFrame]] = {}
 _l1_fundamentals_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _l1_forensics_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _l1_lock = threading.Lock()
+
+
+def _put_l1_capped_locked(
+    cache: dict[str, tuple[float, Any]],
+    key: str,
+    value: Any,
+    now_ts: float,
+) -> None:
+    """Insert into a bounded L1 cache with LRU refresh and O(1) eviction (caller holds _l1_lock)."""
+    if key in cache:
+        cache.pop(key, None)
+    elif len(cache) >= _L1_MAX_ITEMS:
+        cache.pop(next(iter(cache)), None)
+    cache[key] = (now_ts, value)
 
 
 def _get_db_path() -> Path:
@@ -80,7 +94,7 @@ def _get_connection() -> sqlite3.Connection:
             db_path,
             timeout_sec=30.0,
             check_same_thread=False,
-            page_cache_kb=64000,
+            page_cache_kb=8000,
         )
         _local_connections[tid] = conn
     return conn
@@ -386,10 +400,7 @@ def get_cached_ohlcv(symbol: str, days: int = 504) -> Optional[pd.DataFrame]:
 
     # Populate L1 cache
     with _l1_lock:
-        if len(_l1_ohlcv_cache) >= _L1_MAX_ITEMS:
-            # O(1) FIFO eviction
-            _l1_ohlcv_cache.pop(next(iter(_l1_ohlcv_cache)), None)
-        _l1_ohlcv_cache[clean_sym] = (now_ts, df)
+        _put_l1_capped_locked(_l1_ohlcv_cache, clean_sym, df, now_ts)
 
     if days and len(df) > days:
         df = df.iloc[-days:]
@@ -494,10 +505,7 @@ def get_cached_ohlcv_batch(
     if newly_loaded:
         with _l1_lock:
             for sym, df in newly_loaded.items():
-                if len(_l1_ohlcv_cache) >= _L1_MAX_ITEMS:
-                    # O(1) FIFO eviction
-                    _l1_ohlcv_cache.pop(next(iter(_l1_ohlcv_cache)), None)
-                _l1_ohlcv_cache[sym] = (now_ts, df)
+                _put_l1_capped_locked(_l1_ohlcv_cache, sym, df, now_ts)
 
     return results
 
@@ -814,23 +822,32 @@ def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
 
         affected_symbols.add(clean_sym)
 
-        for idx, row in sanitized_df.iterrows():
-            d_str = str(idx)[:10]
-            c = float(row["close"])
-            v = int(row["volume"])
-            to = float(row.get("turnover", (c * v) / 1e7))
-            ohlcv_rows.append(
-                (
-                    clean_sym,
-                    d_str,
-                    float(row["open"]),
-                    float(row["high"]),
-                    float(row["low"]),
-                    c,
-                    v,
-                    round(to, 4),
-                )
+        dates_arr = [str(idx)[:10] for idx in sanitized_df.index]
+        opens_arr = sanitized_df["open"].to_numpy(dtype=np.float64, copy=False)
+        highs_arr = sanitized_df["high"].to_numpy(dtype=np.float64, copy=False)
+        lows_arr = sanitized_df["low"].to_numpy(dtype=np.float64, copy=False)
+        closes_arr = sanitized_df["close"].to_numpy(dtype=np.float64, copy=False)
+        vols_arr = sanitized_df["volume"].to_numpy(dtype=np.int64, copy=False)
+        if "turnover" in sanitized_df.columns:
+            tos_arr = sanitized_df["turnover"].to_numpy(dtype=np.float64, copy=False)
+        else:
+            tos_arr = (closes_arr * vols_arr) / 1e7
+
+        ohlcv_rows.extend(
+            (
+                clean_sym,
+                d_str,
+                float(o),
+                float(h),
+                float(lo),
+                float(c),
+                int(v),
+                round(float(to), 4),
             )
+            for d_str, o, h, lo, c, v, to in zip(
+                dates_arr, opens_arr, highs_arr, lows_arr, closes_arr, vols_arr, tos_arr
+            )
+        )
 
     if not ohlcv_rows:
         return 0
@@ -1044,7 +1061,7 @@ def save_fundamentals_batch(data_dict: dict[str, dict[str, Any]]) -> int:
     with _l1_lock:
         for sym, d in data_dict.items():
             clean_sym = _clean_eod_symbol(sym)
-            _l1_fundamentals_cache[clean_sym] = (now_ts, d)
+            _put_l1_capped_locked(_l1_fundamentals_cache, clean_sym, d, now_ts)
 
     return len(rows)
 
@@ -1105,7 +1122,7 @@ def get_cached_fundamentals_batch(
                     raw["updated_at"] = d["updated_at"]
                     results[sym] = raw
                     with _l1_lock:
-                        _l1_fundamentals_cache[sym] = (now_ts, raw)
+                        _put_l1_capped_locked(_l1_fundamentals_cache, sym, raw, now_ts)
                     continue
                 except Exception as e:
                     logger.warning(
@@ -1113,7 +1130,7 @@ def get_cached_fundamentals_batch(
                     )
             results[sym] = d
             with _l1_lock:
-                _l1_fundamentals_cache[sym] = (now_ts, d)
+                _put_l1_capped_locked(_l1_fundamentals_cache, sym, d, now_ts)
 
     return results
 
@@ -1197,7 +1214,7 @@ def save_forensics_batch(data_dict: dict[str, dict[str, Any]]) -> int:
     with _l1_lock:
         for sym, d in data_dict.items():
             clean_sym = _clean_eod_symbol(sym)
-            _l1_forensics_cache[clean_sym] = (now_ts, d)
+            _put_l1_capped_locked(_l1_forensics_cache, clean_sym, d, now_ts)
 
     return len(rows)
 
@@ -1258,13 +1275,13 @@ def get_cached_forensics_batch(
                     raw["updated_at"] = d["updated_at"]
                     results[sym] = raw
                     with _l1_lock:
-                        _l1_forensics_cache[sym] = (now_ts, raw)
+                        _put_l1_capped_locked(_l1_forensics_cache, sym, raw, now_ts)
                     continue
                 except Exception as e:
                     logger.warning(f"[eod_store] Failed parsing raw_json forensics for {sym}: {e}")
             results[sym] = d
             with _l1_lock:
-                _l1_forensics_cache[sym] = (now_ts, d)
+                _put_l1_capped_locked(_l1_forensics_cache, sym, d, now_ts)
 
     return results
 

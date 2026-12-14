@@ -33,22 +33,45 @@ Score Interpretation:
 from __future__ import annotations
 
 import logging
-import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.conviction_score")
 
 MAX_SCORE_PER_FACTOR = 10
 
 _MAX_CONVICTION_CACHE = 256
-_CONVICTION_CACHE: OrderedDict[str, tuple[float, Any]] = OrderedDict()
-_CONVICTION_LOCK = threading.Lock()
 _CONVICTION_CACHE_TTL = 45.0  # 45-second TTL cache for institutional factor aggregation
-_EVENT_CALENDAR_CACHE: dict[str, tuple[float, Any]] = {}
 _EVENT_CALENDAR_CACHE_TTL = 900.0  # 15-minute TTL cache for event calendar
+_conviction_ttl_cache: BoundedTTLCache[str, Any] = BoundedTTLCache(
+    ttl_seconds=_CONVICTION_CACHE_TTL,
+    max_size=_MAX_CONVICTION_CACHE,
+    name="conviction_score",
+)
+_event_calendar_ttl_cache: BoundedTTLCache[str, Any] = BoundedTTLCache(
+    ttl_seconds=_EVENT_CALENDAR_CACHE_TTL,
+    max_size=16,
+    name="conviction_event_calendar",
+)
+_CONVICTION_CACHE = _conviction_ttl_cache._store
+_CONVICTION_LOCK = _conviction_ttl_cache.lock
+_EVENT_CALENDAR_CACHE = _event_calendar_ttl_cache._store
+
+
+def reset_all() -> int:
+    """Clear all in-memory conviction score caches for hermetic tests and memory pressure."""
+    return _conviction_ttl_cache.clear() + _event_calendar_ttl_cache.clear()
+
+
+try:
+    from engine.memory_guard import register_trim_callback
+
+    register_trim_callback(reset_all)
+except Exception as _mg_err:
+    logger.debug(f"[conviction_score] memory_guard trim hook unavailable: {_mg_err}")
 
 
 @dataclass
@@ -90,11 +113,13 @@ class ConvictionScore:
     trade_plan: Optional[Any] = None
     as_of: str = ""
     directional_score: Optional[int] = None
+    directional_bias: str = "NEUTRAL"
 
     def as_dict(self) -> dict:
         return {
             "total_score": self.total_score,
             "directional_score": self.directional_score,
+            "directional_bias": self.directional_bias,
             "verdict": self.verdict,
             "verdict_color": self.verdict_color,
             "summary": self.summary,
@@ -401,14 +426,19 @@ def _score_global_macro(spot: float) -> FactorScore:
         )
 
 
-_VIX_REGIME_CACHE: dict[str, tuple[float, FactorScore]] = {}
+_vix_regime_ttl_cache: BoundedTTLCache[str, FactorScore] = BoundedTTLCache(
+    ttl_seconds=60.0,
+    max_size=64,
+    name="conviction_vix_regime",
+)
+_VIX_REGIME_CACHE = _vix_regime_ttl_cache._store
 
 
 def clear_conviction_cache() -> None:
     """Clears conviction and VIX scoring in-memory caches (used in testing and forced refreshes)."""
-    with _CONVICTION_LOCK:
-        _CONVICTION_CACHE.clear()
-    _VIX_REGIME_CACHE.clear()
+    _conviction_ttl_cache.clear()
+    _event_calendar_ttl_cache.clear()
+    _vix_regime_ttl_cache.clear()
 
 
 def _score_india_vix_regime(vix: Optional[float] = None) -> FactorScore:
@@ -422,9 +452,9 @@ def _score_india_vix_regime(vix: Optional[float] = None) -> FactorScore:
     is_testing = bool(os.environ.get("CHANAKYA_TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
     now_ts = time.time()
     cache_key = f"{round(vix, 1) if vix is not None else 'auto'}"
-    if not is_testing and cache_key in _VIX_REGIME_CACHE:
-        cached_ts, cached_score = _VIX_REGIME_CACHE[cache_key]
-        if now_ts - cached_ts < 60.0:
+    if not is_testing:
+        cached_score = _vix_regime_ttl_cache.get(cache_key)
+        if cached_score is not None:
             return cached_score
 
     try:
@@ -521,7 +551,7 @@ def _score_india_vix_regime(vix: Optional[float] = None) -> FactorScore:
             raw_value=vix_now,
             axis="MACRO",
         )
-        _VIX_REGIME_CACHE[cache_key] = (now_ts, res)
+        _vix_regime_ttl_cache.set(cache_key, res, timestamp=now_ts)
         return res
     except Exception as e:
         logger.debug("india_vix error: %s", e)
@@ -1002,10 +1032,9 @@ def _score_event_calendar() -> FactorScore:
     import os
 
     is_testing = bool(os.environ.get("CHANAKYA_TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
-    now_ts = time.time()
-    if not is_testing and "event_calendar" in _EVENT_CALENDAR_CACHE:
-        cached_ts, cached_score = _EVENT_CALENDAR_CACHE["event_calendar"]
-        if now_ts - cached_ts < _EVENT_CALENDAR_CACHE_TTL:
+    if not is_testing:
+        cached_score = _event_calendar_ttl_cache.get("event_calendar")
+        if cached_score is not None:
             return cached_score
 
     try:
@@ -1036,11 +1065,11 @@ def _score_event_calendar() -> FactorScore:
 
         if not high_impact and not medium_impact:
             score = 9
-            signal = "BULLISH"
+            signal = "NEUTRAL"
             detail = "Clear 36h window — no scheduled high-impact events"
         elif not high_impact and len(medium_impact) <= 2:
             score = 7
-            signal = "BULLISH"
+            signal = "NEUTRAL"
             detail = f"Low-risk window: {len(medium_impact)} medium-impact events only"
         elif len(high_impact) == 1:
             score = 4
@@ -1060,7 +1089,7 @@ def _score_event_calendar() -> FactorScore:
             axis="TIMING",
         )
         if not is_testing:
-            _EVENT_CALENDAR_CACHE["event_calendar"] = (now_ts, res)
+            _event_calendar_ttl_cache.set("event_calendar", res)
         return res
     except Exception as e:
         logger.debug("event_calendar error: %s", e)
@@ -1078,10 +1107,12 @@ def _score_blast_signal_quality(
     blast_score: Optional[int] = None,
     vol_oi_ratio: Optional[float] = None,
     imbalance_ratio: Optional[float] = None,
+    option_type: Optional[str] = None,
 ) -> FactorScore:
     """
     Factor 12: Institutional Real-Time Order Flow Blast Quality.
     This is the ONLY real-time intraday factor — all others are EOD/daily.
+    Directionally tags CE blasts as BULLISH and PE blasts as BEARISH.
     """
     if blast_score is None and vol_oi_ratio is None:
         return FactorScore(
@@ -1093,6 +1124,8 @@ def _score_blast_signal_quality(
             axis="TIMING",
         )
 
+    opt_dir = str(option_type or "").strip().upper()
+    is_put_blast = opt_dir == "PE"
     score = 5
     details = []
 
@@ -1122,7 +1155,11 @@ def _score_blast_signal_quality(
         score = min(10, score + 1)
         details.append(f"Queue imbalance {imbalance_ratio:.1f}x — buyer aggression confirmed")
 
-    signal = "BULLISH" if score >= 7 else "BEARISH" if score <= 3 else "NEUTRAL"
+    if is_put_blast:
+        details.append("Put (PE) surge — bearish hedging/breakdown flow")
+        signal = "BEARISH" if score >= 7 else "NEUTRAL"
+    else:
+        signal = "BULLISH" if score >= 7 else "BEARISH" if score <= 3 else "NEUTRAL"
     return FactorScore(
         factor_id="blast_signal",
         label="Real-Time Blast Signal Quality",
@@ -1190,6 +1227,7 @@ def get_conviction_score(
     iv_skew: Optional[list] = None,
     max_pain: Optional[float] = None,
     data_state: Optional[str] = None,
+    blast_option_type: Optional[str] = None,
 ) -> ConvictionScore:
     """
     Compute the 12-Factor Orthogonal Conviction Score.
@@ -1210,17 +1248,15 @@ def get_conviction_score(
     is_testing = bool(os.environ.get("CHANAKYA_TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
 
     # ── Check 45s TTL Cache (Institutional factors are macro/daily/hourly) ───
-    cache_key = f"{underlying.strip().upper()}_{round(spot, 1)}_{round(pcr, 2) if pcr else 0}_{gex_posture}_{round(vix, 1) if vix else 0}_{blast_score}_{data_state}"
+    cache_key = f"{underlying.strip().upper()}_{round(spot, 1)}_{round(pcr, 2) if pcr else 0}_{gex_posture}_{round(vix, 1) if vix else 0}_{blast_score}_{blast_option_type}_{data_state}"
     clean_sym_key = underlying.strip().upper()
 
-    now = time.time()
     if not is_testing:
-        with _CONVICTION_LOCK:
-            cached = _CONVICTION_CACHE.get(cache_key) or _CONVICTION_CACHE.get(clean_sym_key)
-            if cached is not None:
-                cached_time, cached_res = cached
-                if now - cached_time < _CONVICTION_CACHE_TTL:
-                    return cached_res
+        cached_res = _conviction_ttl_cache.get(cache_key) or _conviction_ttl_cache.get(
+            clean_sym_key
+        )
+        if cached_res is not None:
+            return cached_res
 
     # ── Fetch veto prerequisites ──────────────────────────────────────────────
     fii_streak = None
@@ -1254,7 +1290,7 @@ def get_conviction_score(
         # AXIS 5: TIMING
         _score_sector_rotation(underlying),
         _score_event_calendar(),
-        _score_blast_signal_quality(blast_score, vol_oi_ratio, imbalance_ratio),
+        _score_blast_signal_quality(blast_score, vol_oi_ratio, imbalance_ratio, blast_option_type),
     ]
 
     # ── Aggregate ─────────────────────────────────────────────────────────────
@@ -1303,10 +1339,28 @@ def get_conviction_score(
 
     # ── Data-Driven Trade Plan (Empirical Invalidation, Targets, R:R & ETA) ───
     trade_plan = None
+    _blast_opt_dir = str(blast_option_type or "").strip().upper()
+    if bullish > bearish:
+        plan_direction = "BUY"
+        dir_bias = "BULLISH"
+    elif bearish > bullish:
+        plan_direction = "SELL"
+        dir_bias = "BEARISH"
+    else:
+        # Tied directional count: break tie with options positioning (Put blast / sub-0.85 PCR)
+        if _blast_opt_dir == "PE" or (pcr is not None and pcr <= 0.85):
+            plan_direction = "SELL"
+            dir_bias = "CONFLICTED_BEARISH"
+        elif _blast_opt_dir == "CE" or (pcr is not None and pcr >= 1.05):
+            plan_direction = "BUY"
+            dir_bias = "CONFLICTED_BULLISH"
+        else:
+            plan_direction = "BUY"
+            dir_bias = "CONFLICTED"
+
     try:
         from engine.trade_plan import calculate_trade_plan
 
-        plan_direction = "BUY" if (bullish >= bearish) else "SELL"
         has_blast = blast_score is not None and blast_score >= 80
         trade_plan = calculate_trade_plan(
             symbol=underlying,
@@ -1332,20 +1386,11 @@ def get_conviction_score(
         trade_plan=trade_plan,
         as_of=datetime.now().strftime("%H:%M:%S IST"),
         directional_score=dir_normalized,
+        directional_bias=dir_bias,
     )
 
     if not is_testing:
-        with _CONVICTION_LOCK:
-            _CONVICTION_CACHE[cache_key] = (now, res)
-            _CONVICTION_CACHE.move_to_end(cache_key)
-            _CONVICTION_CACHE[clean_sym_key] = (now, res)
-            _CONVICTION_CACHE.move_to_end(clean_sym_key)
-            cutoff = now - _CONVICTION_CACHE_TTL
-            if len(_CONVICTION_CACHE) > 50:
-                for k in list(_CONVICTION_CACHE.keys()):
-                    if _CONVICTION_CACHE[k][0] < cutoff:
-                        _CONVICTION_CACHE.pop(k, None)
-            while len(_CONVICTION_CACHE) > _MAX_CONVICTION_CACHE:
-                _CONVICTION_CACHE.popitem(last=False)
+        _conviction_ttl_cache.set(cache_key, res)
+        _conviction_ttl_cache.set(clean_sym_key, res)
 
     return res

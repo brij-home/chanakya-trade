@@ -8,6 +8,20 @@ critical analysis, detector, engine, and web modules.
 
 import ast
 from pathlib import Path
+import re
+
+_AST_CACHE: dict[Path, ast.Module] = {}
+_BARE_PASS_CANDIDATE_RE = re.compile(r"(?:^\s*pass\b|except[^:\n]*:\s*pass\b)", re.MULTILINE)
+_EXT_LOCK_CANDIDATE_RE = re.compile(r"\._lock\b")
+
+
+def _parse_cached(file_path: Path, src: str) -> ast.Module:
+    tree = _AST_CACHE.get(file_path)
+    if tree is None:
+        tree = ast.parse(src, filename=str(file_path))
+        _AST_CACHE[file_path] = tree
+    return tree
+
 
 # Explicitly guarded critical modules where silent swallowing has caused bugs
 GUARDED_MODULES = [
@@ -27,7 +41,10 @@ def test_no_silent_exception_swallowing_in_guarded_modules():
         assert file_path.exists(), f"Guarded module does not exist: {file_path}"
 
         with open(file_path, "r", encoding="utf-8") as f:
-            tree = ast.parse(f.read(), filename=str(file_path))
+            src = f.read()
+        if "except" not in src:
+            continue
+        tree = _parse_cached(file_path, src)
 
         for node in ast.walk(tree):
             if isinstance(node, ast.ExceptHandler):
@@ -122,7 +139,10 @@ def test_no_bare_pass_in_remediated_modules():
         assert file_path.exists(), f"Remediated module does not exist: {file_path}"
 
         with open(file_path, "r", encoding="utf-8") as f:
-            tree = ast.parse(f.read(), filename=str(file_path))
+            src = f.read()
+        if "except" not in src or not _BARE_PASS_CANDIDATE_RE.search(src):
+            continue
+        tree = _parse_cached(file_path, src)
 
         for node in ast.walk(tree):
             if isinstance(node, ast.ExceptHandler):
@@ -160,10 +180,13 @@ def test_zero_bare_pass_across_entire_codebase():
             continue
         for py_path in dir_path.rglob("*.py"):
             with open(py_path, "r", encoding="utf-8", errors="ignore") as f:
-                try:
-                    tree = ast.parse(f.read(), filename=str(py_path))
-                except Exception:
-                    continue
+                src = f.read()
+            if "except" not in src or not _BARE_PASS_CANDIDATE_RE.search(src):
+                continue
+            try:
+                tree = _parse_cached(py_path, src)
+            except Exception:
+                continue
 
             rel_path = str(py_path.relative_to(root))
             for node in ast.walk(tree):
@@ -202,10 +225,11 @@ def test_zero_external_private_lock_access():
         if not dir_path.exists():
             continue
         for py_path in dir_path.rglob("*.py"):
+            src = py_path.read_text(encoding="utf-8", errors="ignore")
+            if not _EXT_LOCK_CANDIDATE_RE.search(src):
+                continue
             try:
-                tree = ast.parse(
-                    py_path.read_text(encoding="utf-8", errors="ignore"), filename=str(py_path)
-                )
+                tree = _parse_cached(py_path, src)
             except Exception:
                 continue
 

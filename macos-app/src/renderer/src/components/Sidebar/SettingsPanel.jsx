@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useChatStore } from '../../store/chatStore'
+import BrokerPanel from './BrokerPanel'
 
 const SECTIONS = [
   {
@@ -59,6 +60,7 @@ const SECTIONS = [
 
 export default function SettingsPanel({ onClose }) {
   const port = useChatStore((s) => s.port)
+  const brokerStatuses = useChatStore((s) => s.brokerStatuses)
   const base = window.__CHANAKYA_TRADE_WEB__
     ? window.location.origin
     : `http://127.0.0.1:${port}`
@@ -68,6 +70,7 @@ export default function SettingsPanel({ onClose }) {
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState(null)
+  const [showBrokers, setShowBrokers] = useState(false)
 
   useEffect(() => {
     fetch(`${base}/skills/settings`)
@@ -139,6 +142,54 @@ export default function SettingsPanel({ onClose }) {
 
         {/* Sections */}
         <div className="flex-1 overflow-y-auto px-4 py-3 space-y-5">
+          {/* Broker Gateways */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-subtle text-[10px] font-ui font-semibold uppercase tracking-wider">
+                Brokers &amp; Gateways
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowBrokers(true)}
+                className="text-[11px] font-ui font-semibold text-amber hover:underline cursor-pointer"
+              >
+                Manage Brokers &rarr;
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { key: 'fyers', label: 'Fyers Prime' },
+                { key: 'flattrade', label: 'Flattrade (Standby)' },
+              ].map(({ key, label }) => {
+                const st = brokerStatuses?.[key] || {}
+                const statusLabel = st.authenticated
+                  ? `Connected${st.role ? ` (${st.role.toUpperCase()})` : ''}`
+                  : st.configured
+                    ? 'Configured'
+                    : 'Not configured'
+                const dotClass = st.authenticated
+                  ? 'bg-green'
+                  : st.configured
+                    ? 'bg-amber'
+                    : 'bg-subtle'
+                return (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-elevated border border-border text-[11px] font-ui"
+                  >
+                    <span className="flex items-center gap-1.5 text-text font-medium">
+                      <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
+                      {label}
+                    </span>
+                    <span className={st.authenticated ? 'text-green font-mono text-[10px]' : 'text-muted font-mono text-[10px]'}>
+                      {statusLabel}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
           {SECTIONS.map((section) => (
             <div key={section.title}>
               <p className="text-subtle text-[10px] font-ui font-semibold uppercase tracking-wider mb-2">
@@ -218,6 +269,7 @@ export default function SettingsPanel({ onClose }) {
           </div>
         </div>
       </div>
+      {showBrokers && <BrokerPanel onClose={() => setShowBrokers(false)} />}
     </div>
   )
 }

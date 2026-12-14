@@ -156,6 +156,56 @@ def _extract_waiter_category(entry: tuple[Any, ...]) -> Optional[FyersCallCatego
     return entry[2] if len(entry) >= 3 else None
 
 
+class _SplitWaitersProxy:
+    """Backward-compatible sequence view across split DATA/TX heaps for diagnostic tests."""
+
+    __slots__ = ("_gate",)
+
+    def __init__(self, gate: "UnifiedFyersRateGate") -> None:
+        self._gate = gate
+
+    def _buckets(self) -> tuple[list[Any], list[Any], list[Any]]:
+        return (self._gate._waiters_data, self._gate._waiters_tx, self._gate._waiters_legacy)
+
+    def __len__(self) -> int:
+        return sum(len(b) for b in self._buckets())
+
+    def __bool__(self) -> bool:
+        return any(bool(b) for b in self._buckets())
+
+    def __iter__(self):
+        for b in self._buckets():
+            yield from b
+
+    def __getitem__(self, idx: int) -> Any:
+        combined = self._gate._waiters_data + self._gate._waiters_tx + self._gate._waiters_legacy
+        return combined[idx]
+
+    def __setitem__(self, idx: int, val: Any) -> None:
+        d, t, leg = self._buckets()
+        n_d = len(d)
+        if idx < 0:
+            idx += n_d + len(t) + len(leg)
+        if 0 <= idx < n_d:
+            d[idx] = val
+            return
+        idx -= n_d
+        n_t = len(t)
+        if 0 <= idx < n_t:
+            t[idx] = val
+            return
+        idx -= n_t
+        leg[idx] = val
+
+    def append(self, val: Any) -> None:
+        self._gate._waiters_legacy.append(val)
+
+    def clear(self) -> None:
+        self._gate._waiters_data.clear()
+        self._gate._waiters_tx.clear()
+        self._gate._waiters_legacy.clear()
+
+
 class UnifiedFyersRateGate:
     """
     Thread-safe prioritized rate limiter and budget governor for Fyers API calls.
@@ -245,9 +295,14 @@ class UnifiedFyersRateGate:
         self._sliding_window: deque[tuple[float, FyersCallCategory]] = deque()
         self._sliding_window_tx: deque[tuple[float, FyersCallCategory]] = deque()
 
-        # Priority queue for threads waiting on tokens:
+        # Split priority queues for DATA vs TX threads waiting on tokens so DATA
+        # cooldowns/bursts never head-of-line block ORDER or TX_AUX fast-paths.
         # Elements are: (priority, tie_breaker, category, threading.Event(), enqueued_at)
-        self._waiters: list[tuple[int, int, FyersCallCategory, threading.Event, float]] = []
+        self._waiters_data: list[tuple[Any, int, FyersCallCategory, threading.Event, float]] = []
+        self._waiters_tx: list[tuple[Any, int, FyersCallCategory, threading.Event, float]] = []
+        # Retained empty legacy list for older diagnostic tests inspecting/setting `_waiters` directly.
+        self._waiters_legacy: list[tuple[Any, int, FyersCallCategory, threading.Event, float]] = []
+        self._disk_write_lock = threading.Lock()
         self._counter = itertools.count()
 
         # Telemetry and diagnostics counters
@@ -286,6 +341,7 @@ class UnifiedFyersRateGate:
         self._daily_429_strikes: int = 0
         self._daily_429_strikes_data: int = 0
         self._daily_429_strikes_tx: int = 0
+        self._strike_events: list[dict[str, Any]] = []
         self._minute_shield_active_data: bool = False
         self._minute_shield_active_tx: bool = False
         self._aimd_scale_data: float = 1.0
@@ -298,6 +354,17 @@ class UnifiedFyersRateGate:
         self._load_daily_quota()
         self._start_quota_persistence_loop()
         atexit.register(self.flush_quota)
+
+    @property
+    def _waiters(self) -> _SplitWaitersProxy:
+        return _SplitWaitersProxy(self)
+
+    @_waiters.setter
+    def _waiters(self, value: Any) -> None:
+        items = list(value) if value else []
+        self._waiters_data.clear()
+        self._waiters_tx.clear()
+        self._waiters_legacy = items
 
     @property
     def plan(self) -> str:
@@ -347,9 +414,16 @@ class UnifiedFyersRateGate:
         with self._lock:
             self._sliding_window.clear()
             self._sliding_window_tx.clear()
-            for entry in self._waiters:
+            for entry in self._waiters_data:
                 entry[3].set()
-            self._waiters.clear()
+            for entry in self._waiters_tx:
+                entry[3].set()
+            for entry in self._waiters_legacy:
+                if len(entry) >= 4 and hasattr(entry[3], "set"):
+                    entry[3].set()
+            self._waiters_data.clear()
+            self._waiters_tx.clear()
+            self._waiters_legacy.clear()
             self._last_dispatch_ts = 0.0
             self._last_tx_dispatch_ts = 0.0
             self._last_depth_dispatch_ts = 0.0
@@ -371,6 +445,7 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._aimd_scale_data = 1.0
@@ -387,6 +462,7 @@ class UnifiedFyersRateGate:
         retry_after_ms: Optional[float] = None,
         count_strike: bool = True,
         bucket: str = "DATA",
+        source_reason: str = "",
     ) -> None:
         """Apply reactive AIMD backoff + full-minute reset cooldown + 3-strike pre-block shield.
 
@@ -408,8 +484,10 @@ class UnifiedFyersRateGate:
         # Unhinted/default SDK 429s wait at least 62s; explicit short test/retry hints stay >= 0.5s
         bounded = max(0.5 if has_explicit_hint else 62.0, min(eff, 300.0))
         bucket_norm = (bucket or "DATA").strip().upper()
+        rollover_snap: Optional[tuple[Path, dict[str, Any]]] = None
+        strike_snap: Optional[tuple[Path, dict[str, Any]]] = None
         with self._lock:
-            self._check_and_rollover_day()
+            rollover_snap = self._check_and_rollover_day(persist=False)
             now = _mono_epoch()
             self._last_429_ts = now
             if count_strike:
@@ -418,6 +496,20 @@ class UnifiedFyersRateGate:
                     self._daily_429_strikes_tx += 1
                 else:
                     self._daily_429_strikes_data += 1
+                self._strike_events.append(
+                    {
+                        "timestamp": datetime.now(IST).isoformat(),
+                        "bucket": bucket_norm,
+                        "reason": str(source_reason or "API_429")[:120],
+                        "minute_load": (
+                            len(self._sliding_window_tx)
+                            if bucket_norm == "TX"
+                            else len(self._sliding_window)
+                        ),
+                    }
+                )
+                if len(self._strike_events) > 20:
+                    self._strike_events = self._strike_events[-20:]
                 self._quota_dirty = True
 
             if bucket_norm == "TX":
@@ -451,7 +543,7 @@ class UnifiedFyersRateGate:
                 "PYTEST_CURRENT_TEST" not in os.environ
                 or getattr(self, "_quota_file", _QUOTA_FILE) != _QUOTA_FILE
             ):
-                self._save_daily_quota()
+                strike_snap = self._snapshot_daily_quota_locked()
                 self._quota_dirty = False
 
             if count_strike and self._daily_429_strikes >= 2:
@@ -468,6 +560,9 @@ class UnifiedFyersRateGate:
                     else self._minute_shield_active_tx,
                 )
 
+        if strike_snap is not None or rollover_snap is not None:
+            self._save_daily_quota()
+
     def reset_daily_quota(self, requests: int = 0) -> None:
         """Reset the persisted daily quota counter (e.g. after purchasing Prime)."""
         with self._lock:
@@ -477,6 +572,7 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._cooldown_until = 0.0
@@ -484,7 +580,6 @@ class UnifiedFyersRateGate:
             self._aimd_scale_data = 1.0
             self._aimd_scale_tx = 1.0
             self._quota_dirty = False
-            self._save_daily_quota()
             if (
                 getattr(UnifiedFyersRateGate._last_instance, "_quota_file", None)
                 == self._quota_file
@@ -493,6 +588,7 @@ class UnifiedFyersRateGate:
             logger.info(
                 f"[FyersRateGate] Daily request counter set to {requests} / {int(self._max_per_day):,}"
             )
+        self._save_daily_quota()
 
     def _start_quota_persistence_loop(self) -> None:
         """Persist daily quota to disk every 30s in background to eliminate ~1M sync disk writes per session."""
@@ -501,10 +597,13 @@ class UnifiedFyersRateGate:
             while True:
                 time.sleep(30.0)
                 try:
+                    needs_flush = False
                     with self._lock:
                         if self._quota_dirty:
-                            self._save_daily_quota()
                             self._quota_dirty = False
+                            needs_flush = True
+                    if needs_flush:
+                        self._save_daily_quota()
                 except Exception as exc:
                     logger.debug(f"[FyersRateGate] Quota persistence background error: {exc}")
 
@@ -512,11 +611,14 @@ class UnifiedFyersRateGate:
         t.start()
 
     def flush_quota(self) -> None:
-        """Synchronously persist quota to disk if dirty."""
+        """Synchronously persist quota to disk if dirty (without holding _lock across disk I/O)."""
+        needs_flush = False
         with self._lock:
             if self._quota_dirty:
-                self._save_daily_quota()
                 self._quota_dirty = False
+                needs_flush = True
+        if needs_flush:
+            self._save_daily_quota()
 
     def _load_daily_quota(self) -> None:
         """Load persisted daily request count and per-tier breakdown to survive service restarts."""
@@ -533,6 +635,12 @@ class UnifiedFyersRateGate:
                     self._daily_429_strikes = int(data.get("daily_429_strikes", 0) or 0)
                     self._daily_429_strikes_data = int(data.get("daily_429_strikes_data", 0) or 0)
                     self._daily_429_strikes_tx = int(data.get("daily_429_strikes_tx", 0) or 0)
+                    raw_events = data.get("strike_events")
+                    self._strike_events = (
+                        [e for e in raw_events if isinstance(e, dict)][-20:]
+                        if isinstance(raw_events, list)
+                        else []
+                    )
                     self._minute_shield_active_data = bool(
                         data.get("minute_shield_active_data", False)
                         or self._daily_429_strikes_data >= 3
@@ -572,6 +680,7 @@ class UnifiedFyersRateGate:
                     self._daily_429_strikes = 0
                     self._daily_429_strikes_data = 0
                     self._daily_429_strikes_tx = 0
+                    self._strike_events.clear()
                     self._minute_shield_active_data = False
                     self._minute_shield_active_tx = False
                     self._daily_by_category = {c: 0 for c in FyersCallCategory}
@@ -584,33 +693,55 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._daily_by_category = {c: 0 for c in FyersCallCategory}
 
-    def _save_daily_quota(self) -> None:
-        """Atomically persist daily counters and per-tier breakdown to disk."""
+    def _snapshot_daily_quota_locked(self) -> tuple[Path, dict[str, Any]]:
+        """Capture quota counters into an immutable dict while _lock is held (no disk I/O)."""
+        q_file = getattr(self, "_quota_file", _QUOTA_FILE)
+        payload = {
+            "date": self._today_str,
+            "requests": self._daily_requests,
+            "data_requests": self._daily_data_requests,
+            "tx_requests": self._daily_tx_requests,
+            "daily_429_strikes": self._daily_429_strikes,
+            "daily_429_strikes_data": self._daily_429_strikes_data,
+            "daily_429_strikes_tx": self._daily_429_strikes_tx,
+            "strike_events": list(self._strike_events[-20:]),
+            "minute_shield_active_data": self._minute_shield_active_data,
+            "minute_shield_active_tx": self._minute_shield_active_tx,
+            "by_category": {c.name: int(cnt) for c, cnt in self._daily_by_category.items()},
+            "last_updated": datetime.now(IST).isoformat(),
+        }
+        return q_file, payload
+
+    def _write_daily_quota_snapshot(self, q_file: Path, payload: dict[str, Any]) -> None:
+        """Atomically persist pre-snapshotted daily quota outside self._lock."""
+        disk_lock = getattr(self, "_disk_write_lock", None)
+        lock_ctx = disk_lock if disk_lock is not None else threading.Lock()
         try:
-            q_file = getattr(self, "_quota_file", _QUOTA_FILE)
-            q_file.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "date": self._today_str,
-                "requests": self._daily_requests,
-                "data_requests": self._daily_data_requests,
-                "tx_requests": self._daily_tx_requests,
-                "daily_429_strikes": self._daily_429_strikes,
-                "daily_429_strikes_data": self._daily_429_strikes_data,
-                "daily_429_strikes_tx": self._daily_429_strikes_tx,
-                "minute_shield_active_data": self._minute_shield_active_data,
-                "minute_shield_active_tx": self._minute_shield_active_tx,
-                "by_category": {c.name: int(cnt) for c, cnt in self._daily_by_category.items()},
-                "last_updated": datetime.now(IST).isoformat(),
-            }
-            tmp_path = q_file.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-            tmp_path.replace(q_file)
+            with lock_ctx:
+                try:
+                    from engine.storage.atomic_json import atomic_write_json
+
+                    atomic_write_json(q_file, payload)
+                except Exception:
+                    q_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = q_file.with_name(
+                        f"{q_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    )
+                    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+                    tmp_path.replace(q_file)
         except Exception as e_suppressed:
             logger.debug(f"[market.fyers_rate_gate] Non-fatal exception suppressed: {e_suppressed}")
+
+    def _save_daily_quota(self) -> None:
+        """Atomically persist daily counters and per-tier breakdown to disk."""
+        with self._lock:
+            q_file, payload = self._snapshot_daily_quota_locked()
+        self._write_daily_quota_snapshot(q_file, payload)
 
     def record_external_exhaustion(self, bucket: str = "DATA") -> None:
         """Explicitly record that Fyers returned 429 daily limit reached."""
@@ -624,9 +755,11 @@ class UnifiedFyersRateGate:
                 self._daily_requests, self._daily_data_requests + self._daily_tx_requests
             )
             self._quota_dirty = False
-            self._save_daily_quota()
+        self._save_daily_quota()
 
-    def _check_and_rollover_day(self) -> None:
+    def _check_and_rollover_day(
+        self, *, persist: bool = True
+    ) -> Optional[tuple[Path, dict[str, Any]]]:
         """Rollover daily counter if calendar day in IST has changed."""
         now_day = datetime.now(IST).strftime("%Y-%m-%d")
         if now_day != self._today_str:
@@ -637,14 +770,13 @@ class UnifiedFyersRateGate:
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
+            self._strike_events.clear()
             self._minute_shield_active_data = False
             self._minute_shield_active_tx = False
             self._aimd_scale_data = 1.0
             self._aimd_scale_tx = 1.0
             self._last_429_ts = 0.0
             self._daily_by_category = {c: 0 for c in FyersCallCategory}
-            self._quota_dirty = False
-            self._save_daily_quota()
             if (
                 getattr(UnifiedFyersRateGate._last_instance, "_quota_file", None)
                 == self._quota_file
@@ -653,6 +785,11 @@ class UnifiedFyersRateGate:
             logger.info(
                 "[FyersRateGate] Daily request counter reset for new calendar session: %s", now_day
             )
+            if persist:
+                self._quota_dirty = False
+                return self._snapshot_daily_quota_locked()
+            self._quota_dirty = True
+        return None
 
     def _purge_stale_timestamps(self, now: float) -> None:
         """Evict records older than 60.0 seconds from Data and Transaction sliding windows."""
@@ -1032,8 +1169,14 @@ class UnifiedFyersRateGate:
             elif category == FyersCallCategory.SCANNER_QUOTE:
                 cat_min_cap = max(15.0, eff_per_min * 0.90)
 
+        bucket_waiters = self._waiters_tx if is_tx else self._waiters_data
         waiter_load = (
-            sum(1 for w in self._waiters if _is_tx_category(_extract_waiter_category(w)) == is_tx)
+            len(bucket_waiters)
+            + sum(
+                1
+                for w in self._waiters_legacy
+                if _is_tx_category(_extract_waiter_category(w)) == is_tx
+            )
             if include_waiters
             else 0
         )
@@ -1124,27 +1267,40 @@ class UnifiedFyersRateGate:
         timeout: Optional[float] = None,
         *,
         action_priority: Optional[OrderActionPriority] = None,
+        caller: Optional[str] = None,
     ) -> bool:
         """
         Acquire permission to dispatch a Fyers API request.
         Blocks until capacity is available under independent DATA/TX sliding windows with AIMD recovery.
         """
         if _ENABLE_CALLER_TRACKING:
-            import traceback
+            import sys
 
             try:
-                frames = traceback.extract_stack(limit=12)[:-1]
-                relevant = [
-                    f"{Path(fr.filename).name}:{fr.lineno} ({fr.name})"
-                    for fr in frames
-                    if "fyers_rate_gate" not in fr.filename and "threading" not in fr.filename
-                ]
+                frame = sys._getframe(1)
+                relevant: list[str] = []
+                depth = 0
+                while frame is not None and depth < 14 and len(relevant) < 3:
+                    code = frame.f_code
+                    fname = code.co_filename
+                    if "fyers_rate_gate" not in fname and "threading" not in fname:
+                        relevant.append(
+                            f"{os.path.basename(fname)}:{frame.f_lineno} ({code.co_name})"
+                        )
+                    frame = frame.f_back
+                    depth += 1
                 if relevant:
-                    c_key = " <- ".join(reversed(relevant[-3:]))
+                    c_key = f"{category.name}:{' <- '.join(relevant)}"
                     with self._lock:
-                        self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
-            except Exception as e_suppressed:
-                logger.debug(f"[market.fyers_rate_gate] Caller tracking error: {e_suppressed}")
+                        if c_key in self._caller_counts or len(self._caller_counts) < 500:
+                            self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
+            except Exception as e_ct:
+                logger.debug(f"[market.fyers_rate_gate] Caller tracking skipped: {e_ct}")
+        else:
+            c_key = f"{category.name}:{caller or 'direct'}"
+            with self._lock:
+                if c_key in self._caller_counts or len(self._caller_counts) < 500:
+                    self._caller_counts[c_key] = self._caller_counts.get(c_key, 0) + 1
 
         # Cooperate with scanner worker-pool monotonic deadlines so timed-out threads exit immediately
         if category not in (FyersCallCategory.ORDER, FyersCallCategory.URGENT_QUOTE):
@@ -1167,8 +1323,12 @@ class UnifiedFyersRateGate:
         )
         waiter_entry = ((int(category), sub_prio), tie_breaker, category, event, start_wait)
 
+        is_tx = _is_tx_category(category)
+        rollover_snap: Optional[tuple[Path, dict[str, Any]]] = None
+        shed_reason: Optional[str] = None
+        fast_granted = False
         with self._lock:
-            self._check_and_rollover_day()
+            rollover_snap = self._check_and_rollover_day(persist=True)
             now = start_wait
             self._purge_stale_timestamps(now)
 
@@ -1184,26 +1344,37 @@ class UnifiedFyersRateGate:
                         int(self._max_per_day),
                         category.name,
                     )
-                return False
-            if shed_reason == "ORDER_EMERGENCY_CAP":
+            elif shed_reason == "ORDER_EMERGENCY_CAP":
                 logger.critical(
                     "[FyersRateGate] Fyers daily emergency order budget reached (%d/%d reqs). "
                     "Halting order dispatch to avoid broker freeze.",
                     self._daily_tx_requests,
                     int(self._order_emergency_cap),
                 )
-                return False
-            if shed_reason is not None:
-                return False
+            elif shed_reason is None:
+                bucket_heap = self._waiters_tx if is_tx else self._waiters_data
+                # Immediate fast-path grant when target bucket queue is empty and no delay needed
+                sleep_needed = self._calculate_sleep_needed(now, category=category)
+                if (
+                    not bucket_heap
+                    and not any(
+                        _is_tx_category(_extract_waiter_category(w)) == is_tx
+                        for w in self._waiters_legacy
+                    )
+                    and sleep_needed <= 0.0
+                ):
+                    self._record_grant_locked(category, now, start_wait, from_waiter=False)
+                    fast_granted = True
+                else:
+                    heapq.heappush(bucket_heap, waiter_entry)
+                    self._total_throttled += 1
 
-            # Immediate fast-path grant when queue empty and no spacing/cooldown delay
-            sleep_needed = self._calculate_sleep_needed(now, category=category)
-            if not self._waiters and sleep_needed <= 0.0:
-                self._record_grant_locked(category, now, start_wait, from_waiter=False)
-                return True
-
-            heapq.heappush(self._waiters, waiter_entry)
-            self._total_throttled += 1
+        if rollover_snap is not None:
+            self._save_daily_quota()
+        if shed_reason is not None:
+            return False
+        if fast_granted:
+            return True
 
         if timeout is None:
             if category in (FyersCallCategory.ORDER, FyersCallCategory.URGENT_QUOTE):
@@ -1211,7 +1382,7 @@ class UnifiedFyersRateGate:
             elif category == FyersCallCategory.HISTORICAL:
                 timeout = 30.0
             elif category == FyersCallCategory.DEPTH_CHAIN:
-                timeout = 25.0
+                timeout = 4.5
             else:
                 timeout = 8.0
 
@@ -1221,13 +1392,14 @@ class UnifiedFyersRateGate:
         try:
             while True:
                 with self._lock:
+                    bucket_heap = self._waiters_tx if is_tx else self._waiters_data
                     now = _mono_epoch()
                     self._purge_stale_timestamps(now)
 
-                    # Anti-starvation priority aging (skip scan if queue length <= 1)
-                    if len(self._waiters) > 1:
+                    # Anti-starvation priority aging (skip scan if bucket queue length <= 1)
+                    if len(bucket_heap) > 1:
                         needs_aging = False
-                        for entry in self._waiters:
+                        for entry in bucket_heap:
                             cat = _extract_waiter_category(entry)
                             enq_t = entry[4] if len(entry) >= 5 else now
                             if cat not in (None, FyersCallCategory.ORDER) and (now - enq_t) >= 2.5:
@@ -1240,31 +1412,36 @@ class UnifiedFyersRateGate:
                                     break
                         if needs_aging:
                             aged_waiters = []
-                            for entry in self._waiters:
+                            for entry in bucket_heap:
                                 prio, tb, cat, evt = entry[0], entry[1], entry[2], entry[3]
                                 enq_t = entry[4] if len(entry) >= 5 else now
                                 if cat != FyersCallCategory.ORDER:
                                     aging_boost = int(max(0.0, now - enq_t) // 2.5)
                                     prio = (max(1, int(cat) - aging_boost), 0)
                                 aged_waiters.append((prio, tb, cat, evt, enq_t))
-                            self._waiters = aged_waiters
-                            heapq.heapify(self._waiters)
+                            if is_tx:
+                                self._waiters_tx = aged_waiters
+                                bucket_heap = self._waiters_tx
+                            else:
+                                self._waiters_data = aged_waiters
+                                bucket_heap = self._waiters_data
+                            heapq.heapify(bucket_heap)
 
-                    if self._waiters and self._waiters[0][1] == tie_breaker:
-                        waiter_cat = self._waiters[0][2]
+                    if bucket_heap and bucket_heap[0][1] == tie_breaker:
+                        waiter_cat = bucket_heap[0][2]
                         sleep_needed = self._calculate_sleep_needed(
                             now, category=waiter_cat, include_waiters=False
                         )
                         if sleep_needed <= 0.0:
-                            heapq.heappop(self._waiters)
+                            heapq.heappop(bucket_heap)
                             self._record_grant_locked(category, now, start_wait, from_waiter=True)
-                            if self._waiters:
-                                self._waiters[0][3].set()
+                            if bucket_heap:
+                                bucket_heap[0][3].set()
                             acquired = True
                             return True
                         sleep_to_use = sleep_needed
                     else:
-                        head_cat = self._waiters[0][2] if self._waiters else category
+                        head_cat = bucket_heap[0][2] if bucket_heap else category
                         head_sleep = self._calculate_sleep_needed(
                             now, category=head_cat, include_waiters=False
                         )
@@ -1281,11 +1458,18 @@ class UnifiedFyersRateGate:
         finally:
             if not acquired:
                 with self._lock:
-                    if any(w[1] == tie_breaker for w in self._waiters):
-                        self._waiters = [w for w in self._waiters if w[1] != tie_breaker]
-                        heapq.heapify(self._waiters)
-                        if self._waiters:
-                            self._waiters[0][3].set()
+                    bucket_heap = self._waiters_tx if is_tx else self._waiters_data
+                    if any(w[1] == tie_breaker for w in bucket_heap):
+                        filtered = [w for w in bucket_heap if w[1] != tie_breaker]
+                        if is_tx:
+                            self._waiters_tx = filtered
+                            bucket_heap = self._waiters_tx
+                        else:
+                            self._waiters_data = filtered
+                            bucket_heap = self._waiters_data
+                        heapq.heapify(bucket_heap)
+                        if bucket_heap:
+                            bucket_heap[0][3].set()
 
     def get_diagnostics(self) -> dict[str, Any]:
         """Return real-time usage telemetry, independent bucket headroom, and AIMD status."""
@@ -1318,7 +1502,9 @@ class UnifiedFyersRateGate:
             utilization_pct = round(max(data_util, tx_util), 1)
 
             waiting_by_tier: dict[str, int] = {c.name: 0 for c in FyersCallCategory}
-            for entry in self._waiters:
+            for entry in itertools.chain(
+                self._waiters_data, self._waiters_tx, self._waiters_legacy
+            ):
                 cat = _extract_waiter_category(entry)
                 if cat is not None:
                     waiting_by_tier[cat.name] += 1
@@ -1378,6 +1564,7 @@ class UnifiedFyersRateGate:
                 "daily_429_strikes": self._daily_429_strikes,
                 "daily_429_strikes_data": self._daily_429_strikes_data,
                 "daily_429_strikes_tx": self._daily_429_strikes_tx,
+                "strike_events": list(self._strike_events[-10:]),
                 "minute_shield_active": minute_shield_active,
                 "rest_of_day_block_risk": block_risk,
                 "aimd_scale_data": round(self._aimd_scale_data, 2),
@@ -1411,7 +1598,11 @@ class UnifiedFyersRateGate:
                 "peak_minute_recorded": self._peak_minute_count,
                 "total_throttled_calls": self._total_throttled,
                 "total_throttle_seconds": round(self._total_throttle_seconds, 3),
-                "active_waiters_count": len(self._waiters),
+                "active_waiters_count": (
+                    len(self._waiters_data) + len(self._waiters_tx) + len(self._waiters_legacy)
+                ),
+                "waiters_data_count": len(self._waiters_data),
+                "waiters_tx_count": len(self._waiters_tx),
                 "waiters_by_tier": waiting_by_tier,
                 "requests_last_min_by_tier": by_category_last_min,
                 "total_requests_by_tier": by_category_total,

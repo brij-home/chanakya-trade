@@ -73,14 +73,14 @@ def _read_disk_event_cache(
 
 def _write_disk_event_cache(kind: str, items: list[Any]) -> None:
     try:
+        from engine.storage.atomic_json import atomic_write_json
+
         path = _event_cache_file(kind)
         payload = {
             "ts": time.time(),
             "items": [asdict(x) if hasattr(x, "__dataclass_fields__") else x for x in items],
         }
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_write_json(path, payload, compact=True)
     except Exception as e_wr:
         logger.debug(f"[market.events] Disk event cache write skipped ({kind}): {e_wr}")
 
@@ -254,19 +254,18 @@ def _fetch_bse_forthcoming_results(today: date, max_cutoff: date) -> list[Earnin
     """Fetch upcoming corporate results from BSE's public DownloadCSV1 feed."""
     import csv
     import io
-    import httpx
+    from market.http_pool import get_shared_client
 
-    with httpx.Client(
+    r = get_shared_client().get(
+        BSE_FORTHCOMING_RESULTS_URL,
         headers={
             "User-Agent": "Mozilla/5.0",
             "Referer": "https://www.bseindia.com/",
         },
-        follow_redirects=True,
         timeout=8.0,
-    ) as client:
-        r = client.get(BSE_FORTHCOMING_RESULTS_URL)
-        r.raise_for_status()
-        text = r.text or ""
+    )
+    r.raise_for_status()
+    text = r.text or ""
     if not text.strip():
         return []
 

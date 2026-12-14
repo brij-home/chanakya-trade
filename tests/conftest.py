@@ -53,6 +53,71 @@ os.environ["DEPLOY_MODE"] = "test"
 os.environ.setdefault("CSRF_SECRET", "test-strong-csrf-secret-1234567890-32chars")
 os.environ.setdefault("KEYRING_DISABLE", "1")
 os.environ.setdefault("PYTHONKEYRING_BACKEND", "keyring.backends.null.Keyring")
+# Prevent BLAS/OpenMP/LightGBM thread oversubscription across parallel xdist workers.
+for _thread_var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_thread_var, "1")
+
+# Scrub any ambient broker credentials before test modules import and no-op dotenv.load_dotenv
+# unless a test explicitly requests dotenv loading (CHANAKYA_TEST_ALLOW_DOTENV=1).
+_BROKER_ENV_VARS_TO_SCRUB = (
+    "FYERS_APP_ID",
+    "FYERS_SECRET_KEY",
+    "FYERS_ACCESS_TOKEN",
+    "FYERS_REDIRECT_URI",
+    "FLATTRADE_USER_ID",
+    "FLATTRADE_PASSWORD",
+    "FLATTRADE_TOTP_SECRET",
+    "FLATTRADE_API_KEY",
+    "FLATTRADE_API_SECRET",
+    "MSTOCK_API_KEY",
+    "MSTOCK_API_SECRET",
+    "MSTOCK_CLIENT_CODE",
+    "MSTOCK_PASSWORD",
+    "MSTOCK_TOTP_SECRET",
+    "ENABLE_MSTOCK",
+    "SHOONYA_USER_ID",
+    "SHOONYA_PASSWORD",
+    "SHOONYA_API_KEY",
+    "SHOONYA_VENDOR_CODE",
+    "SHOONYA_TOTP_SECRET",
+    "KOTAK_CONSUMER_KEY",
+    "KOTAK_CONSUMER_SECRET",
+    "KOTAK_MOBILE_NUMBER",
+    "KOTAK_UCC",
+    "KOTAK_TOTP_SECRET",
+    "KOTAK_MPIN",
+    "KITE_API_KEY",
+    "KITE_API_SECRET",
+    "UPSTOX_API_KEY",
+    "UPSTOX_API_SECRET",
+    "ANGEL_API_KEY",
+    "ANGEL_CLIENT_ID",
+    "ANGEL_PASSWORD",
+    "ANGEL_TOTP_SECRET",
+    "GROWW_API_KEY",
+    "GROWW_API_SECRET",
+    "STOXKART_API_KEY",
+    "STOXKART_API_SECRET",
+    "STOXKART_CLIENT_CODE",
+    "DHAN_CLIENT_ID",
+    "DHAN_ACCESS_TOKEN",
+)
+for _bvar in _BROKER_ENV_VARS_TO_SCRUB:
+    os.environ.pop(_bvar, None)
+
+if os.environ.get("CHANAKYA_TEST_ALLOW_DOTENV") != "1":
+    try:
+        import dotenv as _dotenv
+
+        _dotenv.load_dotenv = lambda *args, **kwargs: False  # type: ignore[assignment]
+    except Exception:
+        pass
 
 # Institutional thread safety & leak prevention:
 # 1. Patch fyers_apiv3 WebSocket SDK so all its internal ping/worker threads are daemon threads.
@@ -66,7 +131,49 @@ except Exception:
 # 2. Defensively ensure ANY thread instantiated during pytest sessions is a daemon thread,
 # preventing non-daemon threads from hanging Python process shutdown (threading._shutdown).
 import socket
+import ssl
 import threading
+
+try:
+    import certifi as _certifi
+
+    _DEFAULT_CAFILE = _certifi.where()
+except Exception:
+    _DEFAULT_CAFILE = None
+
+_orig_create_default_context = ssl.create_default_context
+_cached_default_ssl_contexts: dict[tuple[object, object], ssl.SSLContext] = {}
+_ssl_cache_lock = threading.Lock()
+
+
+def _test_cached_create_default_context(
+    purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH,
+    *,
+    cafile=None,
+    capath=None,
+    cadata=None,
+):
+    if (
+        purpose == ssl.Purpose.SERVER_AUTH
+        and capath is None
+        and cadata is None
+        and (cafile is None or cafile == _DEFAULT_CAFILE)
+    ):
+        key = (purpose, cafile)
+        ctx = _cached_default_ssl_contexts.get(key)
+        if ctx is None:
+            with _ssl_cache_lock:
+                ctx = _cached_default_ssl_contexts.get(key)
+                if ctx is None:
+                    ctx = _orig_create_default_context(
+                        purpose, cafile=cafile, capath=capath, cadata=cadata
+                    )
+                    _cached_default_ssl_contexts[key] = ctx
+        return ctx
+    return _orig_create_default_context(purpose, cafile=cafile, capath=capath, cadata=cadata)
+
+
+ssl.create_default_context = _test_cached_create_default_context
 
 _orig_thread_init = threading.Thread.__init__
 
@@ -130,6 +237,13 @@ def _isolate_fyers_rate_gate_and_circuit_breaker():
                 from brokers.fyers import _reset_auth_backoff
 
                 _reset_auth_backoff()
+            except Exception:
+                pass
+        if "brokers.session" in sys.modules:
+            try:
+                import brokers.session as _bs
+
+                _bs._last_auto_restore_attempt = 0.0
             except Exception:
                 pass
         if "market.fyers_rate_gate" in sys.modules:
@@ -292,6 +406,57 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 _CALIBRATION_SEEDED = False
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _offline_yfinance_session():
+    """Patch yfinance once per worker session unless a test marks @pytest.mark.network."""
+    try:
+        import pandas as _pd
+        import yfinance as _yf
+
+        _orig_ticker = _yf.Ticker
+        _orig_download = _yf.download
+
+        class _OfflineTestTicker:
+            def __new__(cls, *args, **kwargs):
+                if _PROCESS_ALLOW_NETWORK:
+                    return _orig_ticker(*args, **kwargs)
+                return super().__new__(cls)
+
+            def __init__(self, *args, **kwargs):
+                self.info = {}
+                self.fast_info = {}
+                self.options = ()
+                self.financials = _pd.DataFrame()
+                self.quarterly_financials = _pd.DataFrame()
+                self.balance_sheet = _pd.DataFrame()
+                self.cashflow = _pd.DataFrame()
+                self.major_holders = _pd.DataFrame()
+                self.institutional_holders = _pd.DataFrame()
+
+            def history(self, *args, **kwargs):
+                return _pd.DataFrame()
+
+            def option_chain(self, *args, **kwargs):
+                from types import SimpleNamespace
+
+                return SimpleNamespace(calls=_pd.DataFrame(), puts=_pd.DataFrame())
+
+        def _guarded_download(*args, **kwargs):
+            if _PROCESS_ALLOW_NETWORK:
+                return _orig_download(*args, **kwargs)
+            return _pd.DataFrame()
+
+        _yf.Ticker = _OfflineTestTicker
+        _yf.download = _guarded_download
+        try:
+            yield
+        finally:
+            _yf.Ticker = _orig_ticker
+            _yf.download = _orig_download
+    except Exception:
+        yield
+
+
 @pytest.fixture(autouse=True)
 def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
     global _CALIBRATION_SEEDED
@@ -345,160 +510,78 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
             "SAMBANOVA_API_KEY",
             "DEEPINFRA_API_KEY",
             "TOGETHER_API_KEY",
+            *_BROKER_ENV_VARS_TO_SCRUB,
         ):
-            monkeypatch.setenv(_key_var, "")
-        try:
-            import pandas as _pd
-            import yfinance as _yf
-
-            class _OfflineTestTicker:
-                def __init__(self, *args, **kwargs):
-                    self.info = {}
-                    self.fast_info = {}
-                    self.options = ()
-                    self.financials = _pd.DataFrame()
-                    self.quarterly_financials = _pd.DataFrame()
-                    self.balance_sheet = _pd.DataFrame()
-                    self.cashflow = _pd.DataFrame()
-                    self.major_holders = _pd.DataFrame()
-                    self.institutional_holders = _pd.DataFrame()
-
-                def history(self, *args, **kwargs):
-                    return _pd.DataFrame()
-
-                def option_chain(self, *args, **kwargs):
-                    from types import SimpleNamespace
-
-                    return SimpleNamespace(calls=_pd.DataFrame(), puts=_pd.DataFrame())
-
-            monkeypatch.setattr(_yf, "Ticker", _OfflineTestTicker)
-            monkeypatch.setattr(_yf, "download", lambda *args, **kwargs: _pd.DataFrame())
-        except Exception:
-            pass
+            if os.environ.get(_key_var):
+                monkeypatch.setenv(_key_var, "")
 
     def _clear_loaded_runtime_caches() -> None:
-        if "market.quotes" in sys.modules:
-            try:
-                from collections import OrderedDict
-                import market.quotes as mq
+        # Modules exposing uniform `reset_all()` lifecycle hook:
+        _uniform_reset_modules = (
+            "market.quotes",
+            "market.history",
+            "market.options",
+            "market.order_book",
+            "market.universe_depth_radar",
+            "market.fyers_tbt_manager",
+            "market.fyers_screener_funnel",
+            "market.websocket",
+            "market.commodity_macro",
+            "market.crypto_options",
+            "engine.daily_levels",
+            "engine.market_regime_gate",
+            "engine.index_velocity",
+            "engine.conviction_score",
+            "engine.equity_adaptive_regime",
+            "engine.market_internals",
+            "engine.market_dynamics_governor",
+            "engine.order_lifecycle",
+            "engine.detectors.intraday_spark",
+            "engine.pipeline.universe_scheduler",
+            "analysis.fundamental",
+            "agent.token_efficiency",
+            "agent.persona_agent",
+        )
+        for mod_name in _uniform_reset_modules:
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "reset_all"):
+                try:
+                    mod.reset_all()
+                except Exception:
+                    pass
 
-                if not isinstance(mq._QUOTE_CACHE, OrderedDict):
-                    mq._QUOTE_CACHE = OrderedDict()
-                with mq._quote_cache_lock:
-                    mq._QUOTE_CACHE.clear()
-                with mq._in_flight_quote_lock:
-                    mq._in_flight_quote_events.clear()
-            except Exception:
-                pass
-        if "market.fyers_tbt_manager" in sys.modules:
-            try:
-                from market.fyers_tbt_manager import FyersTbtManager
+        # Additional custom singleton/session resets:
+        _custom_resets = (
+            ("market.feed_watchdog", "reset_watchdog_state"),
+            ("engine.trade_plan", "clear_trade_plan_cache"),
+        )
+        for mod_name, fn_name in _custom_resets:
+            mod = sys.modules.get(mod_name)
+            fn = getattr(mod, fn_name, None) if mod is not None else None
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
 
-                if FyersTbtManager._instance is not None:
-                    FyersTbtManager._instance.reset_for_testing()
-            except Exception:
-                pass
-        if "market.order_book" in sys.modules:
-            try:
-                from market.order_book import clear_depth_books
-
-                clear_depth_books()
-            except Exception:
-                pass
-        if "market.universe_depth_radar" in sys.modules:
-            try:
-                from market.universe_depth_radar import clear_radar_cache
-
-                clear_radar_cache()
-            except Exception:
-                pass
-        if "engine.market_regime_gate" in sys.modules:
-            try:
-                from engine.market_regime_gate import clear_cached_regime, clear_index_tide_cache
-
-                clear_cached_regime()
-                clear_index_tide_cache()
-            except Exception:
-                pass
-        if "engine.index_velocity" in sys.modules:
-            try:
-                from engine.index_velocity import clear_velocity_cache
-
-                clear_velocity_cache()
-            except Exception:
-                pass
-        if "market.websocket" in sys.modules:
-            try:
-                from market.websocket import FyersWebSocket
-
-                ws = FyersWebSocket._instance
-                if ws:
-                    with ws._lock:
-                        ws._ticks.clear()
-            except Exception:
-                pass
-        if "market.options" in sys.modules:
-            try:
-                from market.options import _CHAIN_CACHE, _EXPIRIES_CACHE, _SNAPSHOT_CACHE
-
-                _CHAIN_CACHE.clear()
-                _EXPIRIES_CACHE.clear()
-                _SNAPSHOT_CACHE.clear()
-            except Exception:
-                pass
-        if "market.history" in sys.modules:
-            try:
-                from market.history import _df_memory_cache, _df_memory_cache_lock
-
-                with _df_memory_cache_lock:
-                    _df_memory_cache.clear()
-            except Exception:
-                pass
-        if "engine.daily_levels" in sys.modules:
-            try:
-                from engine.daily_levels import clear_daily_levels_cache
-
-                clear_daily_levels_cache()
-            except Exception:
-                pass
-        if "engine.trade_plan" in sys.modules:
-            try:
-                from engine.trade_plan import clear_trade_plan_cache
-
-                clear_trade_plan_cache()
-            except Exception:
-                pass
-        if "engine.thematic_peer_sympathy" in sys.modules:
-            try:
-                from engine.thematic_peer_sympathy import thematic_sympathy_engine
-
-                thematic_sympathy_engine.clear_sympathy_session_state()
-            except Exception:
-                pass
-        if "engine.detector_circuit_breaker" in sys.modules:
-            try:
-                from engine.detector_circuit_breaker import detector_circuit_breaker
-
-                detector_circuit_breaker.reset_all()
-            except Exception:
-                pass
-        if "engine.risk_limits" in sys.modules:
-            try:
-                from engine.risk_limits import risk_limits
-
-                risk_limits.reset_all()
-            except Exception:
-                pass
-        if "engine.market_dynamics_governor" in sys.modules:
-            try:
-                mod = sys.modules["engine.market_dynamics_governor"]
-                gov = getattr(mod, "_governor_instance", None) or getattr(
-                    mod, "market_dynamics_governor", None
-                )
-                if gov is not None and hasattr(gov, "_vix_cache"):
-                    gov._vix_cache = (0.0, None)
-            except Exception:
-                pass
+        for singleton_mod, obj_name, method_name in (
+            (
+                "engine.thematic_peer_sympathy",
+                "thematic_sympathy_engine",
+                "clear_sympathy_session_state",
+            ),
+            ("engine.detector_circuit_breaker", "detector_circuit_breaker", "reset_all"),
+            ("engine.risk_limits", "risk_limits", "reset_all"),
+            ("web.skills", "_chat_sessions", "clear"),
+        ):
+            mod = sys.modules.get(singleton_mod)
+            obj = getattr(mod, obj_name, None) if mod is not None else None
+            fn = getattr(obj, method_name, None) if obj is not None else None
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
 
     _clear_loaded_runtime_caches()
 
@@ -568,33 +651,51 @@ def isolate_market_websockets(monkeypatch: pytest.MonkeyPatch, request: pytest.F
 
 
 @pytest.fixture(autouse=True)
-def isolate_alert_preferences(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def isolate_alert_preferences(monkeypatch: pytest.MonkeyPatch):
     """Ensure alert preferences start from clean defaults and disk writes are isolated."""
-    try:
-        from engine.alert_preferences import AlertPreferences, alert_preferences
+    pref_file = _TEST_DATA_DIR / "alert_preferences.json"
 
-        test_file = tmp_path / "alert_preferences.json"
-        monkeypatch.setattr(alert_preferences, "_pref_file", test_file)
-        with alert_preferences._lock:
-            alert_preferences._preferences = AlertPreferences()
+    def _reset_prefs() -> None:
+        if pref_file.exists():
+            try:
+                pref_file.unlink()
+            except Exception:
+                pass
+        if "engine.alert_preferences" in sys.modules:
+            try:
+                from engine.alert_preferences import AlertPreferences, alert_preferences
+
+                monkeypatch.setattr(alert_preferences, "_pref_file", pref_file)
+                with alert_preferences._lock:
+                    alert_preferences._preferences = AlertPreferences()
+            except Exception:
+                pass
+
+    _reset_prefs()
+    try:
         yield
-        with alert_preferences._lock:
-            alert_preferences._preferences = AlertPreferences()
-    except ImportError:
-        yield
+    finally:
+        _reset_prefs()
 
 
 @pytest.fixture(autouse=True)
-def isolate_learning_engine(monkeypatch: pytest.MonkeyPatch):
+def isolate_learning_engine():
     """Ensure learning engine symbol lockouts and temporary states do not leak between tests."""
-    try:
-        from engine.learning_engine import pattern_learning_engine
 
-        pattern_learning_engine.clear_symbol_lockout()
+    def _reset_learning() -> None:
+        if "engine.learning_engine" in sys.modules:
+            try:
+                from engine.learning_engine import pattern_learning_engine
+
+                pattern_learning_engine.clear_symbol_lockout()
+            except Exception:
+                pass
+
+    _reset_learning()
+    try:
         yield
-        pattern_learning_engine.clear_symbol_lockout()
-    except Exception:
-        yield
+    finally:
+        _reset_learning()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -759,6 +860,14 @@ def reset_auto_alert_engine_pacing():
     """Ensure hermetic test isolation for AutoAlertEngine & daily levels when loaded."""
 
     def _do_reset():
+        if "engine.alert_scrutiny" in sys.modules:
+            try:
+                aud = getattr(sys.modules["engine.alert_scrutiny"], "alert_scrutiny_auditor", None)
+                if aud is not None and hasattr(aud, "_cache") and hasattr(aud, "_cache_lock"):
+                    with aud._cache_lock:
+                        aud._cache.clear()
+            except Exception:
+                pass
         if "engine.auto_alert_engine" in sys.modules:
             try:
                 auto_alert_engine = getattr(
@@ -766,27 +875,57 @@ def reset_auto_alert_engine_pacing():
                 )
 
                 if auto_alert_engine is not None:
-                    auto_alert_engine._alerts.clear()
-                    auto_alert_engine._directional_quarantine.clear()
-                    auto_alert_engine._directional_failure_history.clear()
-                    auto_alert_engine._stopped_strike_quarantine.clear()
-                    auto_alert_engine._alert_index.clear()
-                    auto_alert_engine._recent_pacing.clear()
-                    auto_alert_engine._sector_daily_telegram.clear()
-                    auto_alert_engine._daily_index_telegram.clear()
-                    auto_alert_engine._index_half_telegram.clear()
-                    auto_alert_engine._sector_hourly_telegram.clear()
-                    for k in auto_alert_engine._hourly_telegram_dispatches:
-                        auto_alert_engine._hourly_telegram_dispatches[k].clear()
-                    auto_alert_engine._hourly_index_directional.clear()
-                    auto_alert_engine._hourly_fno_stock_directional.clear()
-                    if "engine.sqlite_store" in sys.modules:
-                        try:
-                            from engine.sqlite_store import alert_sqlite_store
+                    for _attr_name in (
+                        "_alerts",
+                        "_exiting_alert_ids",
+                        "_directional_quarantine",
+                        "_directional_failure_history",
+                        "_stopped_strike_quarantine",
+                        "_cooldowns",
+                        "_dispatch_cooldowns",
+                        "_dispatched_milestones",
+                        "_alert_index",
+                        "_recent_pacing",
+                        "_sector_daily_telegram",
+                        "_daily_index_telegram",
+                        "_index_half_telegram",
+                        "_sector_hourly_telegram",
+                        "_hourly_index_directional",
+                        "_hourly_fno_stock_directional",
+                    ):
+                        _obj = getattr(auto_alert_engine, _attr_name, None)
+                        if _obj is not None and hasattr(_obj, "clear"):
+                            _obj.clear()
+                    _htd = getattr(auto_alert_engine, "_hourly_telegram_dispatches", None)
+                    if isinstance(_htd, dict):
+                        for k in _htd:
+                            _htd[k].clear()
+            except Exception as _exc_aae:
+                print(f"[conftest] AutoAlertEngine reset note: {_exc_aae}", file=sys.stderr)
+            if "engine.sqlite_store" in sys.modules:
+                try:
+                    from engine.sqlite_store import alert_sqlite_store
 
-                            alert_sqlite_store.clear()
-                        except Exception:
-                            pass
+                    alert_sqlite_store.clear()
+                except Exception as _exc_sql:
+                    print(f"[conftest] sqlite_store clear note: {_exc_sql}", file=sys.stderr)
+            alerts_json = _TEST_DATA_DIR / "auto_alerts.json"
+            if alerts_json.exists():
+                try:
+                    alerts_json.unlink()
+                except Exception as _exc_unlink:
+                    print(
+                        f"[conftest] auto_alerts.json unlink note: {_exc_unlink}", file=sys.stderr
+                    )
+        iv_db = _TEST_DATA_DIR / "iv_history.db"
+        if iv_db.exists():
+            try:
+                iv_db.unlink()
+            except Exception as _exc_iv:
+                print(f"[conftest] iv_history.db unlink note: {_exc_iv}", file=sys.stderr)
+        if "engine.iv_surface" in sys.modules:
+            try:
+                sys.modules["engine.iv_surface"].reset_all()
             except Exception:
                 pass
         if "engine.daily_levels" in sys.modules:
@@ -806,33 +945,11 @@ def reset_auto_alert_engine_pacing():
                                 pass
             except Exception:
                 pass
-
-        if "engine.market_matrix" in sys.modules:
+        if "market.ticker_stream" in sys.modules:
             try:
-                from engine.market_matrix import get_market_matrix
-
-                get_market_matrix().clear()
-            except Exception:
-                pass
-        if "engine.eod_store" in sys.modules:
-            try:
-                from engine.eod_store import clear_l1_caches
-
-                clear_l1_caches()
-            except Exception:
-                pass
-        if "market.history" in sys.modules:
-            try:
-                from market.history import clear_df_memory_cache
-
-                clear_df_memory_cache()
-            except Exception:
-                pass
-        if "engine.llm_deadline" in sys.modules:
-            try:
-                from engine.llm_deadline import reset_deadline_slots
-
-                reset_deadline_slots()
+                ts_obj = getattr(sys.modules["market.ticker_stream"], "ticker_stream", None)
+                if ts_obj is not None and getattr(ts_obj, "_running", False):
+                    ts_obj.stop(timeout=0.2)
             except Exception:
                 pass
 

@@ -542,3 +542,43 @@ def test_preloaded_df_divergence_triggers_direct_ohlcv_recovery(monkeypatch):
     assert dl.pdc == 2745.0
     assert dl.pdh == 2760.0
     assert dl.pdl == 2720.0
+
+
+def test_daily_levels_save_merges_disk_after_memory_guard_trim(tmp_path, monkeypatch):
+    """
+    RCA Verification: memory_guard clearing _memory_cache must reset _disk_loaded_sigs,
+    and save_to_disk() must merge with persisted entries on disk rather than wiping
+    previously primed symbols with a single-symbol update.
+    """
+    from engine.daily_levels import DailyLevelsStore
+
+    mock_df = pd.DataFrame(
+        [
+            {"open": 100.0, "high": 110.0, "low": 90.0, "close": 105.0, "volume": 1000},
+            {"open": 105.0, "high": 115.0, "low": 95.0, "close": 110.0, "volume": 1200},
+        ],
+        index=pd.to_datetime(["2026-12-08", "2026-12-09"]),
+    )
+    monkeypatch.setattr("market.history.get_ohlcv", lambda *a, **k: mock_df)
+    monkeypatch.setattr("market.quotes.get_quote", lambda *a, **k: {})
+
+    store = DailyLevelsStore(persist_dir=tmp_path)
+    store.compute_and_store("NIFTY", session_date="2026-12-10", persist=False)
+    store.compute_and_store("BANKNIFTY", session_date="2026-12-10", persist=False)
+    store.save_to_disk("2026-12-10")
+
+    # Simulate memory_guard trimming RAM cache
+    cleared = store.clear_memory_cache()
+    assert cleared >= 2
+    assert store._disk_loaded_sigs == {}
+
+    # Single-symbol write must merge with BANKNIFTY/NIFTY already on disk
+    store.compute_and_store("SENSEX", session_date="2026-12-10", persist=True)
+    disk_path = tmp_path / "daily_levels_2026-12-10.json"
+    saved = json.loads(disk_path.read_text(encoding="utf-8"))
+    assert set(["NIFTY", "BANKNIFTY", "SENSEX"]).issubset(saved.keys())
+
+    # Reloading from disk after clear recovers all 3 symbols
+    store.clear_memory_cache()
+    all_today = store.get_all_for_today("2026-12-10")
+    assert set(["NIFTY", "BANKNIFTY", "SENSEX"]).issubset(all_today.keys())

@@ -149,18 +149,14 @@ async def skill_global_macro(req: Optional[GlobalMacroRequest] = None):
 
 def _fetch_rrg_sectors_bounded(timeout_s: float = 6.0) -> list[dict]:
     """Fetch and format RRG sectors under a hard non-blocking Future timeout."""
-    import concurrent.futures as _cf
     from analysis.sector_rotation import get_sector_rrg_matrix
+    from engine.shared_executors import get_io_executor
 
-    _ex = _cf.ThreadPoolExecutor(max_workers=1)
+    _fut = get_io_executor().submit(get_sector_rrg_matrix, use_cache=True)
     try:
-        _fut = _ex.submit(get_sector_rrg_matrix, use_cache=True)
-        try:
-            rrg = _fut.result(timeout=timeout_s)
-        except Exception:
-            rrg = []
-    finally:
-        _ex.shutdown(wait=False, cancel_futures=True)
+        rrg = _fut.result(timeout=timeout_s)
+    except Exception:
+        rrg = []
 
     sectors: list[dict] = []
     for entry in rrg or []:
@@ -348,8 +344,10 @@ async def skill_fii_flow():
         from market.flow_intel import get_flow_analysis
         from market.sentiment import get_fii_dii_data
 
-        flow = get_flow_analysis()
-        raw = get_fii_dii_data(days=5)
+        flow, raw = await asyncio.gather(
+            asyncio.to_thread(get_flow_analysis),
+            asyncio.to_thread(get_fii_dii_data, days=5),
+        )
 
         recent_days = [
             {
@@ -389,8 +387,11 @@ async def skill_telemetry_summary():
     """Return institutional telemetry summary with failure patterns & self-learning recommendations."""
     try:
         from engine.telemetry import get_telemetry_summary
+        from agent.token_efficiency import get_cache_telemetry_summary
 
-        return _ok(get_telemetry_summary())
+        summary = dict(get_telemetry_summary())
+        summary["llm_cache"] = get_cache_telemetry_summary()
+        return _ok(summary)
     except Exception as e:
         raise _err(str(e))
 
@@ -437,7 +438,7 @@ async def skill_portfolio_health(req: Optional[PortfolioHealthRequest] = None):
     try:
         from engine.portfolio import audit_portfolio_health
 
-        audit = audit_portfolio_health()
+        audit = await asyncio.to_thread(audit_portfolio_health)
         return _ok(audit.to_dict())
     except RuntimeError as e:
         return _ok({"_status": "UNAVAILABLE", "reason": str(e), "actionable": False})
@@ -451,7 +452,8 @@ async def skill_tax_estimate(req: TaxEstimateRequest):
     try:
         from engine.charges import calculate_capital_gains_tax
 
-        estimate = calculate_capital_gains_tax(
+        estimate = await asyncio.to_thread(
+            calculate_capital_gains_tax,
             gross_pnl=req.gross_pnl,
             holding_period_days=req.holding_period_days,
             segment=req.segment,  # type: ignore
@@ -462,20 +464,24 @@ async def skill_tax_estimate(req: TaxEstimateRequest):
         raise _err(str(e))
 
 
+def _compute_tax_harvesting_sync() -> list[dict]:
+    from engine.charges import suggest_tax_loss_harvesting
+    from engine.portfolio import get_portfolio_summary
+
+    summary = get_portfolio_summary()
+    holdings_dicts = [
+        {"symbol": h.symbol, "qty": h.qty, "ltp": h.ltp, "pnl": h.pnl, "days_held": 90}
+        for h in summary.holdings
+    ]
+    return suggest_tax_loss_harvesting(holdings_dicts)
+
+
 @router.post("/tax/harvesting")
 @router.get("/tax/harvesting")
 async def skill_tax_harvesting():
     """Identify tax-loss harvesting candidates across retail holdings to offset STCG."""
     try:
-        from engine.charges import suggest_tax_loss_harvesting
-        from engine.portfolio import get_portfolio_summary
-
-        summary = get_portfolio_summary()
-        holdings_dicts = [
-            {"symbol": h.symbol, "qty": h.qty, "ltp": h.ltp, "pnl": h.pnl, "days_held": 90}
-            for h in summary.holdings
-        ]
-        suggestions = suggest_tax_loss_harvesting(holdings_dicts)
+        suggestions = await asyncio.to_thread(_compute_tax_harvesting_sync)
         return _ok({"tax_loss_harvest_opportunities": suggestions})
     except RuntimeError as e:
         return _ok({"_status": "UNAVAILABLE", "reason": str(e), "actionable": False})

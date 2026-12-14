@@ -1,4 +1,4 @@
-import { useRef, useCallback } from 'react'
+import { useRef, useCallback, useEffect, useState } from 'react'
 
 /**
  * usePriceFlash — triggers a CSS flash animation on a DOM element
@@ -46,34 +46,41 @@ export function usePriceFlash() {
 }
 
 /**
- * usePriceDirection — returns 'up' | 'down' | 'neutral' based on value change
+ * usePriceDirection — returns 'up' | 'down' | 'neutral' based on value change (StrictMode-pure).
  */
 export function usePriceDirection(value) {
   const prev = useRef(null)
-  const direction = useRef('neutral')
-  const curr = Number(value)
-  if (prev.current !== null && !isNaN(curr) && !isNaN(prev.current)) {
-    if (curr > prev.current) direction.current = 'up'
-    else if (curr < prev.current) direction.current = 'down'
-    else direction.current = 'neutral'
-  }
-  prev.current = curr
-  return direction.current
+  const [direction, setDirection] = useState('neutral')
+
+  useEffect(() => {
+    const curr = Number(value)
+    if (prev.current !== null && !isNaN(curr) && !isNaN(prev.current)) {
+      if (curr > prev.current) setDirection('up')
+      else if (curr < prev.current) setDirection('down')
+      else setDirection('neutral')
+    }
+    prev.current = curr
+  }, [value])
+
+  return direction
 }
 
 /**
- * PriceFlash — wrapper component that auto-flashes on value change
+ * PriceFlash — wrapper component that auto-flashes on value change inside useEffect (React 19 safe).
  * Usage: <PriceFlash value={ltp} className="font-mono font-bold" />
  */
 export function PriceFlash({ value, className = '', children }) {
   const { ref, flash } = usePriceFlash()
   const prev = useRef(null)
 
-  // Flash on every render where value changes
-  if (prev.current !== null) {
-    flash(value, prev.current)
-  }
-  prev.current = Number(value)
+  useEffect(() => {
+    let cleanup
+    if (prev.current !== null) {
+      cleanup = flash(value, prev.current)
+    }
+    prev.current = Number(value)
+    return cleanup
+  }, [value, flash])
 
   return (
     <span ref={ref} className={`tabular-nums transition-colors ${className}`}>

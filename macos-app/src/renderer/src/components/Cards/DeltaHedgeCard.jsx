@@ -196,8 +196,8 @@ export default function DeltaHedgeCard({ data, onOpenOrderTicket }) {
 
         <div className="flex justify-between items-center text-[10px] text-muted font-mono pt-0.5">
           <span>Net Delta: <strong className={status.color}>{totalUnitDelta >= 0 ? '+' : ''}{totalUnitDelta.toFixed(2)} Δ ({currentDeltaQty >= 0 ? '+' : ''}{currentDeltaQty.toFixed(0)} shares)</strong></span>
-          <span>Target: <strong>0.00</strong></span>
-          <span>Hedge Required: <strong className="text-amber">{hedgeSide} {futureLots} Lot{futureLots > 1 ? 's' : ''} ({futureQty} Qty)</strong></span>
+          <span>Target: <strong>{Number(d.target_delta || 0).toFixed(2)}</strong></span>
+          <span>Hedge Required: <strong className="text-amber">{activeRecipe.action} {activeRecipe.lots} Lot{activeRecipe.lots > 1 ? 's' : ''} ({activeRecipe.quantity} Qty)</strong></span>
         </div>
       </div>
 

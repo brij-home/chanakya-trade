@@ -333,25 +333,19 @@ def get_pre_earnings_iv(symbol: str) -> dict:
 def _fetch_earnings_date_nse(symbol: str) -> Optional[str]:
     """Try to get the actual earnings date from NSE corporate filings."""
     try:
-        import httpx
+        from market.http_pool import get_nse_client
 
         url = "https://www.nseindia.com/api/corporate-board-meetings"
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json",
-            "Referer": "https://www.nseindia.com",
-        }
-        with httpx.Client(headers=headers, timeout=10, follow_redirects=True) as client:
-            client.get("https://www.nseindia.com")  # cookie warmup
-            params = {"index": "equities", "symbol": symbol}
-            resp = client.get(url, params=params)
-            if resp.status_code == 200:
-                data = resp.json()
-                meetings = data if isinstance(data, list) else []
-                for m in meetings:
-                    purpose = (m.get("bm_purpose", "") or "").lower()
-                    if "financial result" in purpose or "quarterly" in purpose:
-                        return m.get("bm_date", "TBD")
+        client = get_nse_client()
+        params = {"index": "equities", "symbol": symbol}
+        resp = client.get(url, params=params, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            meetings = data if isinstance(data, list) else []
+            for m in meetings:
+                purpose = (m.get("bm_purpose", "") or "").lower()
+                if "financial result" in purpose or "quarterly" in purpose:
+                    return m.get("bm_date", "TBD")
     except Exception as e_suppressed:
         logger.debug(f"[market.earnings] Non-fatal exception suppressed: {e_suppressed}")
     return None

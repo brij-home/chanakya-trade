@@ -321,10 +321,16 @@ def _gate_cas_window_transition(
     order_type: str,
     ref_dt: Optional[datetime] = None,
     is_modification: bool = False,
+    *,
+    validity: str = "DAY",
+    is_iceberg: bool = False,
+    disclosed_qty: int = 0,
+    is_cancellation: bool = False,
+    routing_mode: Optional[str] = None,
 ) -> GateResult:
-    """Enforce Phase 2 CAS (2027-02-08+) phase-aware entry & modification controls (15:30-15:45 IST)."""
+    """Enforce Dec 7, 2026 CAS operational parity + Feb 8, 2027 Phase 2 CAS transition controls."""
     try:
-        from datetime import time as dtime
+        from datetime import date as dt_date, time as dtime
         from config.constants import IST_ZONE
         from market.rule_schedule import (
             cas_phase,
@@ -345,6 +351,64 @@ def _gate_cas_window_transition(
             re.search(r"(?:\d+(?:CE|PE)|-?FUT)$", sym_u)
         ):
             return GateResult(gate="cas_transition", passed=True)
+
+        in_cas = is_cas_window(now_ist)
+        phase = cas_phase(now_ist)
+        ot = (order_type or "LIMIT").upper().strip()
+        val_u = (validity or "DAY").upper().strip()
+        route_u = (routing_mode or "").upper().strip()
+        iceberg_req = bool(
+            is_iceberg or int(disclosed_qty or 0) > 0 or route_u == "ICEBERG" or ot == "ICEBERG"
+        )
+
+        # Dec 7, 2026+ live Fyers/NSE CAS operational controls (15:30-15:40 IST)
+        if now_ist.date() >= dt_date(2026, 12, 7) and in_cas:
+            if ot in ("SL", "SL-M", "SLM"):
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=(
+                        f"NSE CAS (15:30–15:40 IST) prohibits {ot} stop-loss orders for {symbol}."
+                    ),
+                    details={"cas_phase": phase, "order_type": ot, "rule": "DEC7_CAS_BLOCK_SL"},
+                )
+            if val_u == "IOC":
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=f"NSE CAS (15:30–15:40 IST) prohibits IOC validity orders for {symbol}.",
+                    details={"cas_phase": phase, "validity": val_u, "rule": "DEC7_CAS_BLOCK_IOC"},
+                )
+            if iceberg_req:
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=f"NSE CAS (15:30–15:40 IST) prohibits Iceberg/disclosed orders for {symbol}.",
+                    details={"cas_phase": phase, "rule": "DEC7_CAS_BLOCK_ICEBERG"},
+                )
+            if (
+                (is_modification or is_cancellation)
+                and dtime(15, 36) <= now_ist.time() < dtime(15, 40)
+                and ot
+                in (
+                    "MARKET",
+                    "MKT",
+                    "SL-M",
+                )
+            ):
+                op = "cancellation" if is_cancellation else "modification"
+                return GateResult(
+                    gate="cas_transition",
+                    passed=False,
+                    reason=(f"NSE CAS (15:36–15:40 IST) blocks {ot} order {op} for {symbol}."),
+                    details={
+                        "cas_phase": phase,
+                        "is_modification": is_modification,
+                        "is_cancellation": is_cancellation,
+                        "rule": "DEC7_CAS_BLOCK_MARKET_MOD_CANCEL",
+                    },
+                )
+
         if not is_cas_order_transition_active(now_ist.date()):
             return GateResult(gate="cas_transition", passed=True)
 
@@ -1565,6 +1629,11 @@ def validate_pretrade(
     futeq_gross_cr: Optional[float] = None,
     ref_dt: Optional[datetime] = None,
     is_modification: bool = False,
+    is_cancellation: bool = False,
+    validity: str = "DAY",
+    is_iceberg: bool = False,
+    disclosed_qty: int = 0,
+    routing_mode: Optional[str] = None,
     enforce_stage1_lot_cap: bool = False,
 ) -> PreTradeValidationResult:
     """
@@ -1748,6 +1817,11 @@ def validate_pretrade(
             order_type=order_type,
             ref_dt=ref_dt,
             is_modification=is_modification,
+            validity=validity,
+            is_iceberg=is_iceberg,
+            disclosed_qty=disclosed_qty,
+            is_cancellation=is_cancellation,
+            routing_mode=routing_mode,
         )
         gate_results["cas_transition"] = cas_gate
         if cas_gate.details.get("warning"):
@@ -1926,9 +2000,12 @@ def validate_spread_pretrade(
     is_expiry_day: Optional[bool] = None,
     is_calendar_spread: bool = False,
     buffer_pct: float = 0.05,
+    min_leg_premium: float = 4.0,
+    max_spread_pct: float = 0.12,
 ) -> GateResult:
     """
-    Evaluate multi-leg F&O spread margin with defined-risk hedge relief and SEBI 2% Expiry ELM.
+    Evaluate multi-leg F&O spread margin with defined-risk hedge relief, SEBI 2% Expiry ELM,
+    and wing liquidity / L2 bid-ask spread-width protection.
 
     Accepts `OptionSpreadLeg` or any duck-typed leg object (`symbol`, `side`, `option_type`,
     `strike`, `quantity`, `price`/`premium`/`limit_price`, optional `expiry`).
@@ -1954,14 +2031,52 @@ def validate_spread_pretrade(
             px = getattr(lg, "limit_price", None)
         if px is None:
             px = getattr(lg, "premium", 0.0)
+        px_f = float(px or 0.0)
+        lsym = str(getattr(lg, "symbol", "") or "")
+        if min_leg_premium > 0 and 0.0 < px_f < min_leg_premium:
+            return GateResult(
+                gate="spread_wing_liquidity",
+                passed=False,
+                reason=(
+                    f"Illiquid Wing Guard: Spread leg {lsym} premium ₹{px_f:.2f} < "
+                    f"minimum ₹{min_leg_premium:.2f}; rejected to prevent phantom wing fills."
+                ),
+                details={"symbol": lsym, "premium": px_f, "min_leg_premium": min_leg_premium},
+            )
+        b_raw = getattr(lg, "best_bid", None) or getattr(lg, "bid", None)
+        a_raw = getattr(lg, "best_ask", None) or getattr(lg, "ask", None)
+        if (b_raw is None or a_raw is None) and lsym:
+            try:
+                from market.order_book import get_depth_book
+
+                bk = get_depth_book(lsym) or get_depth_book(lsym.split(":")[-1])
+                if bk and bk.best_bid > 0 and bk.best_ask >= bk.best_bid:
+                    b_raw, a_raw = bk.best_bid, bk.best_ask
+            except Exception as exc_bk:
+                logger.debug("[pretrade] Spread leg depth lookup skipped for %s: %s", lsym, exc_bk)
+        if b_raw is not None and a_raw is not None:
+            bf, af = float(b_raw or 0.0), float(a_raw or 0.0)
+            if bf > 0 and af >= bf:
+                mid_f = (bf + af) / 2.0
+                spread_f = af - bf
+                if spread_f > max(2.0, max_spread_pct * mid_f):
+                    return GateResult(
+                        gate="spread_wing_liquidity",
+                        passed=False,
+                        reason=(
+                            f"Spread-Width Pretrade Guard: {lsym} L2 bid-ask spread ₹{spread_f:.2f} "
+                            f"exceeds max(₹2.00, {max_spread_pct * 100:.0f}% of mid ₹{mid_f:.2f})."
+                        ),
+                        details={"symbol": lsym, "bid": bf, "ask": af, "spread": spread_f},
+                    )
         norm_legs.append(
             OptionSpreadLeg(
-                symbol=str(getattr(lg, "symbol", "")),
+                symbol=lsym,
                 side=str(getattr(lg, "side", "BUY")).upper(),  # type: ignore[arg-type]
                 option_type=str(getattr(lg, "option_type", "CE")).upper(),
                 strike=float(getattr(lg, "strike", 0.0) or 0.0),
                 quantity=int(getattr(lg, "quantity", 0) or 0),
-                price=float(px or 0.0),
+                price=px_f,
                 expiry=str(getattr(lg, "expiry", "") or ""),
             )
         )
@@ -1970,31 +2085,31 @@ def validate_spread_pretrade(
     if eff_exp is None:
         today_ist = datetime.now(IST_ZONE).date()
         eff_exp = False
-        try:
-            from market.rule_schedule import is_expiry_weekday
+        from market.rule_schedule import is_expiring_index_contract, monthly_expiry
 
-            for nl in norm_legs:
-                if nl.expiry:
-                    try:
-                        if datetime.fromisoformat(nl.expiry[:10]).date() == today_ist:
-                            eff_exp = True
-                            break
-                    except ValueError as exc_dt:
-                        logger.debug(
-                            "[pretrade] Skipping malformed spread leg expiry %r: %s",
-                            nl.expiry,
-                            exc_dt,
-                        )
-            if not eff_exp and all(not nl.expiry for nl in norm_legs):
-                exch_hint = (
-                    "BFO"
-                    if norm_legs[0].symbol.upper().startswith(("SENSEX", "BANKEX", "BFO:"))
-                    else "NSE"
-                )
-                eff_exp = bool(is_expiry_weekday(today_ist, exch_hint))
-        except Exception as exc_exp:
-            logger.debug("[pretrade] Spread expiry-day detection fallback: %s", exc_exp)
-            eff_exp = False
+        has_explicit_expiry = False
+        for nl in norm_legs:
+            if nl.expiry:
+                has_explicit_expiry = True
+                try:
+                    if datetime.fromisoformat(nl.expiry[:10]).date() == today_ist:
+                        eff_exp = True
+                        break
+                except ValueError as exc_dt:
+                    logger.warning(
+                        "[pretrade] Invalid spread leg expiry %r during ELM check: %s",
+                        nl.expiry,
+                        exc_dt,
+                    )
+        if not eff_exp and not has_explicit_expiry and norm_legs:
+            first_sym = norm_legs[0].symbol.upper()
+            exch_hint = (
+                "BFO" if first_sym.startswith(("SENSEX", "BANKEX", "BFO:", "BSE:")) else "NSE"
+            )
+            eff_exp = bool(
+                is_expiring_index_contract(first_sym, today_ist)
+                or today_ist == monthly_expiry(today_ist.year, today_ist.month, exchange=exch_hint)
+            )
 
     spread_req = calculate_spread_margin(
         norm_legs,

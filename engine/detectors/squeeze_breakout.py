@@ -11,7 +11,6 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import numpy as np
-import pandas as pd
 
 from engine.alert_identity import (
     generate_alert_id,
@@ -29,43 +28,22 @@ IST = ZoneInfo("Asia/Kolkata")
 
 def compute_adx(df: Any, period: int = 14) -> tuple[float, float]:
     """
-    Computes Welles Wilder's ADX(14) and 3-bar slope from an OHLCV DataFrame.
+    Computes Welles Wilder's ADX(14) and 3-bar slope from an OHLCV DataFrame via SSOT.
     Returns (adx_value, adx_slope).
     """
     if df is None or len(df) < period + 5:
         return 25.0, 0.0
 
     try:
-        highs = df["high"].values if "high" in df.columns else df["High"].values
-        lows = df["low"].values if "low" in df.columns else df["Low"].values
-        closes = df["close"].values if "close" in df.columns else df["Close"].values
+        from analysis.dmi_filter import compute_dmi_arrays
+        from analysis.technical import extract_hlc_arrays
 
-        up_move = highs[1:] - highs[:-1]
-        down_move = lows[:-1] - lows[1:]
-
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-        tr = np.maximum(
-            highs[1:] - lows[1:],
-            np.maximum(
-                np.abs(highs[1:] - closes[:-1]),
-                np.abs(lows[1:] - closes[:-1]),
-            ),
-        )
-
-        tr_s = pd.Series(tr).ewm(alpha=1.0 / period, adjust=False).mean()
-        pdm_s = pd.Series(plus_dm).ewm(alpha=1.0 / period, adjust=False).mean()
-        mdm_s = pd.Series(minus_dm).ewm(alpha=1.0 / period, adjust=False).mean()
-
-        plus_di = 100.0 * (pdm_s / np.maximum(1e-6, tr_s))
-        minus_di = 100.0 * (mdm_s / np.maximum(1e-6, tr_s))
-
-        dx = 100.0 * np.abs(plus_di - minus_di) / np.maximum(1e-6, (plus_di + minus_di))
-        adx_series = dx.ewm(alpha=1.0 / period, adjust=False).mean()
-
-        adx_val = float(adx_series.iloc[-1])
-        slope = float(adx_series.iloc[-1] - adx_series.iloc[-3]) if len(adx_series) >= 3 else 0.0
+        high, low, close = extract_hlc_arrays(df)
+        _, _, adx_arr = compute_dmi_arrays(high, low, close, period=period)
+        if len(adx_arr) == 0 or not np.isfinite(adx_arr[-1]):
+            return 25.0, 0.0
+        adx_val = float(adx_arr[-1])
+        slope = float(adx_arr[-1] - adx_arr[-3]) if len(adx_arr) >= 3 else 0.0
         return round(adx_val, 1), round(slope, 1)
     except Exception:
         return 25.0, 0.0
@@ -480,29 +458,31 @@ def detect_squeeze_breakout(
         return None
 
     try:
-        closes = df["close"].values
-        highs = df["high"].values
-        lows = df["low"].values
+        from analysis.technical import compute_squeeze_arrays, extract_hlc_arrays
+
+        highs, lows, closes = extract_hlc_arrays(df)
         volumes = df["volume"].values if "volume" in df.columns else None
 
-        # 20-period Bollinger Bands
+        # 20-period Bollinger Bands & Keltner Channels via analysis.technical SSOT
         period = min(20, len(closes))
-        sma20 = float(pd.Series(closes).rolling(period).mean().iloc[-1])
-        std20 = float(pd.Series(closes).rolling(period).std().iloc[-1])
-        bb_upper = sma20 + (2.0 * std20)
-        bb_lower = sma20 - (2.0 * std20)
-
-        # 20-period ATR & Keltner Channels
-        tr = [
-            max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
-            for i in range(1, len(closes))
-        ]
-        atr20 = float(pd.Series(tr).rolling(period).mean().iloc[-1]) if tr else (std20 * 0.8)
-        keltner_upper = sma20 + (1.5 * atr20)
-        keltner_lower = sma20 - (1.5 * atr20)
+        squeeze_mask, _, _, kc_upper_arr, _, sma_arr = compute_squeeze_arrays(
+            highs,
+            lows,
+            closes,
+            bb_period=period,
+            bb_mult=2.0,
+            bb_ddof=1,
+            kc_ma="sma",
+            kc_atr_period=period,
+            kc_atr_smoothing="sma",
+            kc_mult=1.5,
+        )
+        sma20 = float(sma_arr[-1])
+        keltner_upper = float(kc_upper_arr[-1])
+        atr20 = float(keltner_upper - sma20) / 1.5
 
         # Squeeze is ON when BB is inside Keltner Channel
-        is_squeeze_on = (bb_upper < keltner_upper) and (bb_lower > keltner_lower)
+        is_squeeze_on = bool(squeeze_mask[-1])
 
         # Pivot levels
         lookback = min(period, len(highs) - 1)

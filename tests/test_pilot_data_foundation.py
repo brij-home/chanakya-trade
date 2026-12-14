@@ -141,3 +141,60 @@ def test_cash_equity_suffix_is_not_misclassified_as_option():
 
     assert not is_derivative_query("RELIANCE")
     assert is_derivative_query("NIFTY26SEP25000CE")
+
+
+def test_verified_contracts_provider_isolation_and_migration(tmp_path, monkeypatch):
+    """Legacy single-PK verified_contracts must migrate cleanly so Fyers and Flattrade never overwrite each other."""
+    import sqlite3
+    from market import instrument_master
+
+    instrument_master.close_db()
+    db_path = tmp_path / "instrument_master.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE verified_contracts (
+                lookup_symbol TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                provider_symbol TEXT NOT NULL,
+                provider_token TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                segment TEXT NOT NULL,
+                lot_size INTEGER NOT NULL,
+                tick_size REAL NOT NULL,
+                expiry_date TEXT,
+                verified_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO verified_contracts VALUES (
+                'NSE:NIFTY26DECFUT', 'fyers', 'NSE:NIFTY26DECFUT', 'FY101',
+                'NFO', 'FNO', 65, 0.05, '2026-12-29', '2026-12-11T00:00:00+00:00'
+            )
+            """
+        )
+        conn.commit()
+
+    monkeypatch.setattr(instrument_master, "_db_path", lambda: db_path)
+    try:
+        instrument_master.upsert_verified_contract(
+            lookup_symbol="NSE:NIFTY26DECFUT",
+            provider="flattrade",
+            provider_symbol="NIFTY29DEC26F",
+            provider_token="58875",
+            exchange="NFO",
+            segment="FNO",
+            lot_size=65,
+            tick_size=0.05,
+            expiry_date="29-DEC-2026",
+        )
+        fy = instrument_master.get_verified_contract("NSE:NIFTY26DECFUT", provider="fyers")
+        ft = instrument_master.get_verified_contract("NSE:NIFTY26DECFUT", provider="flattrade")
+        assert fy is not None and fy["provider_symbol"] == "NSE:NIFTY26DECFUT"
+        assert fy["provider_token"] == "FY101"
+        assert ft is not None and ft["provider_symbol"] == "NIFTY29DEC26F"
+        assert ft["provider_token"] == "58875"
+    finally:
+        instrument_master.close_db()

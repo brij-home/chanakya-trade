@@ -1,39 +1,39 @@
 import { useState, useEffect } from 'react'
 import { useAPI } from '../../hooks/useAPI'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useSymbolTicker } from '../../hooks/useRealtimeMarket'
 import { formatINR, formatINRFull } from '../../utils/formatINR'
 import { resolveInstrument } from '../../data/universeData'
 
 const PRESETS = {
-  'Bull Call Spread': (spot, lotSize = 25) => {
+  'Bull Call Spread': (spot, lotSize = 65) => {
     const s = Math.round(spot / 50) * 50
     return [
       { action: 'BUY', option_type: 'CE', strike: s, premium: 140, lots: 1, lot_size: lotSize },
       { action: 'SELL', option_type: 'CE', strike: s + 200, premium: 50, lots: 1, lot_size: lotSize },
     ]
   },
-  'Bear Put Spread': (spot, lotSize = 25) => {
+  'Bear Put Spread': (spot, lotSize = 65) => {
     const s = Math.round(spot / 50) * 50
     return [
       { action: 'BUY', option_type: 'PE', strike: s, premium: 130, lots: 1, lot_size: lotSize },
       { action: 'SELL', option_type: 'PE', strike: s - 200, premium: 45, lots: 1, lot_size: lotSize },
     ]
   },
-  'Long Straddle': (spot, lotSize = 25) => {
+  'Long Straddle': (spot, lotSize = 65) => {
     const s = Math.round(spot / 50) * 50
     return [
       { action: 'BUY', option_type: 'CE', strike: s, premium: 140, lots: 1, lot_size: lotSize },
       { action: 'BUY', option_type: 'PE', strike: s, premium: 130, lots: 1, lot_size: lotSize },
     ]
   },
-  'Short Straddle': (spot, lotSize = 25) => {
+  'Short Straddle': (spot, lotSize = 65) => {
     const s = Math.round(spot / 50) * 50
     return [
       { action: 'SELL', option_type: 'CE', strike: s, premium: 140, lots: 1, lot_size: lotSize },
       { action: 'SELL', option_type: 'PE', strike: s, premium: 130, lots: 1, lot_size: lotSize },
     ]
   },
-  'Iron Condor': (spot, lotSize = 25) => {
+  'Iron Condor': (spot, lotSize = 65) => {
     const s = Math.round(spot / 50) * 50
     return [
       { action: 'BUY', option_type: 'PE', strike: s - 400, premium: 20, lots: 1, lot_size: lotSize },
@@ -42,7 +42,7 @@ const PRESETS = {
       { action: 'BUY', option_type: 'CE', strike: s + 400, premium: 22, lots: 1, lot_size: lotSize },
     ]
   },
-  'Iron Butterfly': (spot, lotSize = 25) => {
+  'Iron Butterfly': (spot, lotSize = 65) => {
     const s = Math.round(spot / 50) * 50
     return [
       { action: 'BUY', option_type: 'PE', strike: s - 300, premium: 35, lots: 1, lot_size: lotSize },
@@ -60,7 +60,6 @@ export default function PayoffSimulatorCard({
   initialPreset = null,
 }) {
   const { call } = useAPI()
-  const { getTicker } = useRealtimeMarket()
   const [symbol, setSymbol] = useState(initialSymbol)
   const [serverLotSize, setServerLotSize] = useState(null)
   const resolvedLotSize = Number(initialLegs?.[0]?.lot_size || resolveInstrument(symbol)?.lotSize || serverLotSize || 1)
@@ -80,7 +79,7 @@ export default function PayoffSimulatorCard({
       cancelled = true
     }
   }, [symbol])
-  const liveTick = getTicker(symbol)
+  const liveTick = useSymbolTicker(symbol)
   const liveSpot = liveTick?.ltp != null && liveTick.ltp > 0 ? Number(liveTick.ltp) : (liveTick?.price != null && liveTick.price > 0 ? Number(liveTick.price) : null)
   const resolvedSpot = Number(initialSpot || liveSpot || 0)
 
@@ -109,31 +108,36 @@ export default function PayoffSimulatorCard({
   const [simData, setSimData] = useState(null)
   const [loading, setLoading] = useState(false)
 
-  // Sync with incoming props or live stream when underlying or spot price changes
+  // Sync with incoming props or live stream when underlying, spot, or explicit initialLegs change
   useEffect(() => {
     if (initialSymbol) setSymbol(initialSymbol)
+    if (initialPreset) setSelectedPreset(initialPreset)
+    if (initialLegs && Array.isArray(initialLegs) && initialLegs.length > 0) {
+      setLegs(
+        initialLegs.map((l) => ({
+          action: l.action || 'BUY',
+          option_type: l.type || l.option_type || 'CE',
+          strike: Number(l.strike) || resolvedSpot,
+          premium: Number(l.premium || l.price || 50),
+          lots: Number(l.lots || 1),
+          lot_size: Number(l.lot_size || resolvedLotSize),
+        }))
+      )
+    }
     const effective = Number(initialSpot || liveSpot || 0)
     if (effective > 0) {
       setSpotPrice((prev) => (prev > 0 ? prev : effective))
       setSliderSpot((prev) => (prev > 0 ? prev : effective))
-      setLegs((prevLegs) => {
-        if (!prevLegs || prevLegs.length === 0) {
-          if (initialLegs && Array.isArray(initialLegs) && initialLegs.length > 0) {
-            return initialLegs.map((l) => ({
-              action: l.action || 'BUY',
-              option_type: l.type || l.option_type || 'CE',
-              strike: Number(l.strike) || effective,
-              premium: Number(l.premium || l.price || 50),
-              lots: Number(l.lots || 1),
-              lot_size: Number(l.lot_size || resolvedLotSize),
-            }))
+      if (!initialLegs || initialLegs.length === 0) {
+        setLegs((prevLegs) => {
+          if (!prevLegs || prevLegs.length === 0) {
+            return PRESETS[selectedPreset] ? PRESETS[selectedPreset](effective, resolvedLotSize) : []
           }
-          return PRESETS[selectedPreset] ? PRESETS[selectedPreset](effective, resolvedLotSize) : []
-        }
-        return prevLegs
-      })
+          return prevLegs
+        })
+      }
     }
-  }, [initialSymbol, initialSpot, liveSpot, resolvedLotSize, initialLegs])
+  }, [initialSymbol, initialSpot, liveSpot, resolvedLotSize, initialLegs, initialPreset])
 
   // Apply preset
   const handlePresetSelect = (presetName) => {

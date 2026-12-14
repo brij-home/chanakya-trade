@@ -422,13 +422,28 @@ class TradeLifecycleManager:
                 alert.initial_stop_loss = alert.stop_loss
 
             rec_stop = eval_res.recommended_stop
+            _is_opt_rec = is_alert_option_premium_level(alert)
+            _spot_rec = float(getattr(alert, "underlying_spot", 0.0) or 0.0)
+            if _is_opt_rec and _spot_rec > 0 and float(rec_stop) >= (_spot_rec * 0.35):
+                logger.warning(
+                    f"[TradeLifecycleManager] Blocked spot-scale stop leakage (₹{rec_stop}) "
+                    f"for option {getattr(alert, 'alert_id', '')}; retaining ₹{alert.stop_loss}."
+                )
+                rec_stop = float(
+                    getattr(alert, "stop_loss", 0.0)
+                    or getattr(alert, "initial_stop_loss", 0.0)
+                    or 0.0
+                )
+                eval_res.recommended_stop = rec_stop
+                alert.trailing_stop = rec_stop
+
             if eval_res.new_milestone in (
                 "T1_ACHIEVED",
                 "T0_5_ACHIEVED",
                 "BREAKEVEN_LOCKED",
                 "DEAD_MONEY_BREAKEVEN",
             ):
-                if is_alert_option_premium_level(alert):
+                if _is_opt_rec:
                     # Option breakeven floor MUST anchor to immutable entry premium,
                     # NEVER mutable alert.option_premium (which tracks live LTP on every tick).
                     plan_d = getattr(alert, "actionable_plan", None) or {}
@@ -450,10 +465,22 @@ class TradeLifecycleManager:
                     )
                 if ref_entry > 0:
                     dir_str = str(getattr(alert, "direction", "BULLISH")).upper()
-                    if dir_str == "BEARISH" and not is_alert_option_premium_level(alert):
-                        rec_stop = min(rec_stop, ref_entry)
+                    if dir_str == "BEARISH" and not _is_opt_rec:
+                        clamped = min(rec_stop, ref_entry)
+                        if not (
+                            eval_res.new_milestone == "DEAD_MONEY_BREAKEVEN"
+                            and cur_quote_ltp > 0
+                            and clamped <= cur_quote_ltp
+                        ):
+                            rec_stop = clamped
                     else:
-                        rec_stop = max(rec_stop, ref_entry)
+                        clamped = max(rec_stop, ref_entry)
+                        if not (
+                            eval_res.new_milestone == "DEAD_MONEY_BREAKEVEN"
+                            and cur_quote_ltp > 0
+                            and clamped >= cur_quote_ltp
+                        ):
+                            rec_stop = clamped
 
             alert.stop_loss = rec_stop
             alert.last_trail_alert_time = now_ts

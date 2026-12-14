@@ -27,11 +27,20 @@ from typing import Any, Optional
 logger = logging.getLogger("market.fyers_sdk_hardening")
 
 _HARDEN_LOCK = threading.Lock()
+_REQUESTS_PATCH_LOCK = threading.Lock()
 _HARDENED = False
 
-_TBT_URL_LOCK = threading.Lock()
-_TBT_URL_CACHE: dict[str, tuple[str, float]] = {}
+import market.http_pool as _http_pool
+from market.single_flight_cache import BoundedTTLCache
+
 _TBT_URL_TTL_SECONDS = 300.0
+_tbt_url_ttl_cache: BoundedTTLCache[str, str] = BoundedTTLCache(
+    ttl_seconds=_TBT_URL_TTL_SECONDS,
+    max_size=32,
+    name="fyers_tbt_url",
+)
+_TBT_URL_LOCK = _tbt_url_ttl_cache.lock
+_TBT_URL_CACHE = _tbt_url_ttl_cache._store
 _TBT_FALLBACK_URL = "wss://rtsocket-api.fyers.in/versova"
 
 _DEFAULT_EXCH_SEG_DICT: dict[str, str] = {
@@ -61,31 +70,46 @@ class _O1MessageDeque(collections.deque):
         return item
 
 
-def _load_sdk_exch_seg_dict() -> dict[str, str]:
-    merged = dict(_DEFAULT_EXCH_SEG_DICT)
+def _read_sdk_map_json() -> dict[str, Any]:
     try:
         import fyers_apiv3.FyersWebsocket as _fw
 
         map_path = pathlib.Path(_fw.__file__).parent / "map.json"
         if map_path.exists():
             raw = json.loads(map_path.read_text(encoding="utf-8"))
-            exch_map = raw.get("exch_seg_dict")
-            if isinstance(exch_map, dict):
-                for k, v in exch_map.items():
-                    if k and v:
-                        merged[str(k)] = str(v)
+            if isinstance(raw, dict):
+                return raw
     except Exception as exc:
-        logger.debug("[FyersSdkHardening] Could not load map.json exch_seg_dict: %s", exc)
+        logger.debug("[FyersSdkHardening] Could not load map.json HSM tables: %s", exc)
+    return {}
+
+
+def _load_sdk_exch_seg_dict() -> dict[str, str]:
+    merged = dict(_DEFAULT_EXCH_SEG_DICT)
+    exch_map = _read_sdk_map_json().get("exch_seg_dict")
+    if isinstance(exch_map, dict):
+        for k, v in exch_map.items():
+            if k and v:
+                merged[str(k)] = str(v)
+    return merged
+
+
+def _load_sdk_index_dict() -> dict[str, str]:
+    merged: dict[str, str] = {}
+    idx_map = _read_sdk_map_json().get("index_dict")
+    if isinstance(idx_map, dict):
+        for k, v in idx_map.items():
+            if k and v:
+                merged[str(k)] = str(v)
     return merged
 
 
 def invalidate_tbt_url_cache(access_token: Optional[str] = None) -> None:
     """Clear cached TBT WebSocket bootstrap URL(s)."""
-    with _TBT_URL_LOCK:
-        if access_token is None:
-            _TBT_URL_CACHE.clear()
-        else:
-            _TBT_URL_CACHE.pop(str(access_token), None)
+    if access_token is None:
+        _tbt_url_ttl_cache.clear()
+    else:
+        _tbt_url_ttl_cache.invalidate(str(access_token))
 
 
 def _patch_data_socket_sdk(data_ws: Any) -> None:
@@ -189,6 +213,7 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         return
 
     exch_seg_dict = _load_sdk_exch_seg_dict()
+    index_dict = _load_sdk_index_dict()
 
     @functools.wraps(orig_fn)
     def _hardened_symbol_to_hsmtoken(
@@ -208,20 +233,34 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         except Exception:
             get_symbol_info = None  # type: ignore[assignment]
 
-        if callable(get_symbol_info):
+        if callable(get_symbol_info) or index_dict:
             prefix = "dp" if is_depth else "sf"
             for raw_sym in sym_list:
                 sym = str(raw_sym or "").strip()
                 if not sym:
                     continue
-                if "-INDEX" in sym:
+                if sym.endswith("-INDEX"):
                     if is_depth:
                         idx_dp_flag = True
+                        continue
+                    try:
+                        info = get_symbol_info(sym) if callable(get_symbol_info) else None
+                    except Exception:
+                        info = None
+                    fy_tok = str((info or {}).get("fyToken") or "").strip()
+                    seg = exch_seg_dict.get(fy_tok[:4], "") if len(fy_tok) >= 4 else ""
+                    if not seg and sym in index_dict:
+                        seg = "bse_cm" if sym.startswith("BSE:") else "nse_cm"
+                    exch_tok = index_dict.get(sym, "")
+                    if not exch_tok and info and ":" in sym:
+                        exch_tok = sym.split(":", 1)[1].rsplit("-", 1)[0]
+                    if seg and exch_tok:
+                        local_map[f"if|{seg}|{exch_tok}"] = sym
                     else:
                         fallback_syms.append(sym)
                     continue
                 try:
-                    info = get_symbol_info(sym)
+                    info = get_symbol_info(sym) if callable(get_symbol_info) else None
                 except Exception:
                     info = None
                 fy_tok = str((info or {}).get("fyToken") or "").strip()
@@ -240,7 +279,7 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         try:
             from market.fyers_rate_gate import FyersCallCategory, get_fyers_rate_gate
 
-            if not get_fyers_rate_gate().acquire(FyersCallCategory.SCANNER_QUOTE, timeout=3.0):
+            if not get_fyers_rate_gate().acquire(FyersCallCategory.URGENT_QUOTE, timeout=3.0):
                 logger.debug("[fyers_sdk_hardening] Rate gate denied symbol_to_hsmtoken lookup")
                 return (
                     local_map,
@@ -255,44 +294,45 @@ def _patch_symbol_conversion_sdk(data_ws: Any) -> None:
         import requests as _req
 
         req_mod = getattr(data_ws, "requests", _req)
-        orig_post = getattr(req_mod, "post", None)
-        orig_get = getattr(req_mod, "get", None)
-        patched_http = False
-        try:
-            if (
-                req_mod is not None
-                and callable(orig_post)
-                and not getattr(orig_post, "_chanakya_timed", False)
-            ):
+        with _REQUESTS_PATCH_LOCK:
+            orig_post = getattr(req_mod, "post", None)
+            orig_get = getattr(req_mod, "get", None)
+            patched_post = False
+            patched_get = False
+            try:
+                if (
+                    req_mod is not None
+                    and callable(orig_post)
+                    and not getattr(orig_post, "_chanakya_timed", False)
+                ):
 
-                def _timed_post(*p_args: Any, **p_kwargs: Any) -> Any:
-                    p_kwargs.setdefault("timeout", 6.0)
-                    return orig_post(*p_args, **p_kwargs)
+                    def _timed_post(*p_args: Any, **p_kwargs: Any) -> Any:
+                        p_kwargs.setdefault("timeout", 6.0)
+                        return orig_post(*p_args, **p_kwargs)
 
-                _timed_post._chanakya_timed = True  # type: ignore[attr-defined]
-                setattr(req_mod, "post", _timed_post)
-                patched_http = True
+                    _timed_post._chanakya_timed = True  # type: ignore[attr-defined]
+                    setattr(req_mod, "post", _timed_post)
+                    patched_post = True
 
-            if (
-                req_mod is not None
-                and callable(orig_get)
-                and not getattr(orig_get, "_chanakya_timed", False)
-            ):
+                if (
+                    req_mod is not None
+                    and callable(orig_get)
+                    and not getattr(orig_get, "_chanakya_timed", False)
+                ):
 
-                def _timed_get(*g_args: Any, **g_kwargs: Any) -> Any:
-                    g_kwargs.setdefault("timeout", 6.0)
-                    return orig_get(*g_args, **g_kwargs)
+                    def _timed_get(*g_args: Any, **g_kwargs: Any) -> Any:
+                        g_kwargs.setdefault("timeout", 6.0)
+                        return orig_get(*g_args, **g_kwargs)
 
-                _timed_get._chanakya_timed = True  # type: ignore[attr-defined]
-                setattr(req_mod, "get", _timed_get)
-                patched_http = True
+                    _timed_get._chanakya_timed = True  # type: ignore[attr-defined]
+                    setattr(req_mod, "get", _timed_get)
+                    patched_get = True
 
-            fb_res = orig_fn(self, fallback_syms)
-        finally:
-            if patched_http:
-                if callable(orig_post):
+                fb_res = orig_fn(self, fallback_syms)
+            finally:
+                if patched_post and callable(orig_post):
                     setattr(req_mod, "post", orig_post)
-                if callable(orig_get):
+                if patched_get and callable(orig_get):
                     setattr(req_mod, "get", orig_get)
 
         if not isinstance(fb_res, tuple) or len(fb_res) < 4:
@@ -321,20 +361,16 @@ def _patch_tbt_url_lookup(tbt_ws: Any) -> None:
     if not callable(orig_get_url) or getattr(orig_get_url, "_chanakya_cached", False):
         return
 
-    import requests
-
     def _cached_get_url(access_token: str) -> str:
         tok_key = str(access_token or "")
-        now = time.monotonic()
-        with _TBT_URL_LOCK:
-            cached = _TBT_URL_CACHE.get(tok_key)
-            if cached and now < cached[1]:
-                return cached[0]
+        cached_url = _tbt_url_ttl_cache.get(tok_key)
+        if cached_url is not None:
+            return cached_url
 
         url = _TBT_FALLBACK_URL
         ttl_sec = _TBT_URL_TTL_SECONDS
         try:
-            resp = requests.get(
+            resp = _http_pool.get_shared_client().get(
                 "https://api-t1.fyers.in/indus/home/tbtws",
                 headers={"Authorization": tok_key},
                 timeout=5.0,
@@ -369,8 +405,9 @@ def _patch_tbt_url_lookup(tbt_ws: Any) -> None:
         except Exception as exc:
             logger.debug("[FyersSdkHardening] TBT URL bootstrap fallback (%s)", exc)
 
-        with _TBT_URL_LOCK:
-            _TBT_URL_CACHE[tok_key] = (url, time.monotonic() + ttl_sec)
+        _tbt_url_ttl_cache.set(
+            tok_key, url, timestamp=time.time() - (_TBT_URL_TTL_SECONDS - ttl_sec)
+        )
         return url
 
     _cached_get_url._chanakya_cached = True  # type: ignore[attr-defined]
@@ -378,18 +415,119 @@ def _patch_tbt_url_lookup(tbt_ws: Any) -> None:
 
 
 def _patch_tbt_ws_sdk(tbt_ws: Any) -> None:
-    """Fix FyersTbtSocket singleton collision, close_connection() crash, and server pong tracking."""
+    """Fix FyersTbtSocket singleton collision, shared DataStore, uninterruptible ping, on_open double-sub, and close_connection()."""
     cls = getattr(tbt_ws, "FyersTbtSocket", None)
     if cls is None or getattr(cls, "_chanakya_tbt_hardened", False):
         return
 
-    # RCA Fix: fyers_apiv3's FyersTbtSocket.__new__ enforces a module-wide singleton (`cls._instance`),
+    # RCA Fix 1: fyers_apiv3's FyersTbtSocket.__new__ enforces a module-wide singleton (`cls._instance`),
     # causing our 3 concurrent TbtWorkers (5 symbols each) to share and overwrite the same socket,
     # subscription table, and onDepthUpdate callback. Allocate an independent instance per worker.
     def _isolated_tbt_new(sub_cls: Any, *args: Any, **kwargs: Any) -> Any:
         return object.__new__(sub_cls)
 
     setattr(cls, "__new__", _isolated_tbt_new)
+
+    # RCA Fix 2: Isolate DataStore.depth per socket instance (SDK declares depth={} on the class body)
+    # and attach per-socket send lock + interruptible ping stop event.
+    orig_tbt_init = getattr(cls, "__init__", None)
+    if callable(orig_tbt_init):
+
+        @functools.wraps(orig_tbt_init)
+        def _hardened_tbt_init(self: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_tbt_init(self, *args, **kwargs)
+            ds = getattr(self, "_datastore", None)
+            if ds is not None:
+                ds.depth = {}
+            self._chanakya_send_lock = threading.Lock()
+            self._chanakya_ping_stop = threading.Event()
+            return res
+
+        cls.__init__ = _hardened_tbt_init
+
+    # RCA Fix 3: Guard all socket .send() paths (subscribe/unsubscribe/switchChannel/__ping) with a per-socket lock.
+    for _send_method_name in ("subscribe", "unsubscribe", "switchChannel"):
+        _orig_sm = getattr(cls, _send_method_name, None)
+        if callable(_orig_sm):
+
+            def _make_locked_send(orig_fn: Any) -> Any:
+                @functools.wraps(orig_fn)
+                def _locked_send(self: Any, *args: Any, **kwargs: Any) -> Any:
+                    lk = getattr(self, "_chanakya_send_lock", None)
+                    if lk is None:
+                        return orig_fn(self, *args, **kwargs)
+                    with lk:
+                        return orig_fn(self, *args, **kwargs)
+
+                return _locked_send
+
+            setattr(cls, _send_method_name, _make_locked_send(_orig_sm))
+
+    # RCA Fix 4: Make FyersTbtSocket.__ping() interruptible via Event.wait(10.0) so teardown completes in <50ms
+    # instead of stalling ping_thread.join(timeout=1.5) past FyersWsArbiter's 2.0s close timeout.
+    orig_ping_name = "_FyersTbtSocket__ping"
+    if callable(getattr(cls, orig_ping_name, None)):
+
+        def _interruptible_ping(self: Any) -> None:
+            stop_ev = getattr(self, "_chanakya_ping_stop", None)
+            if stop_ev is None:
+                stop_ev = threading.Event()
+                self._chanakya_ping_stop = stop_ev
+            stop_ev.clear()
+            while not stop_ev.is_set():
+                ws_obj = getattr(self, "_FyersTbtSocket__ws_object", None)
+                sock = getattr(ws_obj, "sock", None) if ws_obj is not None else None
+                if ws_obj is None or sock is None or not getattr(sock, "connected", False):
+                    break
+                try:
+                    lk = getattr(self, "_chanakya_send_lock", None)
+                    if lk is not None:
+                        with lk:
+                            ws_obj.send("ping")
+                    else:
+                        ws_obj.send("ping")
+                except Exception as exc_ping:
+                    logger.debug(
+                        "[FyersSdkHardening] TBT ping skipped during teardown: %s", exc_ping
+                    )
+                    break
+                if stop_ev.wait(timeout=10.0):
+                    break
+
+        setattr(cls, orig_ping_name, _interruptible_ping)
+
+    # RCA Fix 5: Avoid duplicate subscribe/switchChannel frames (and empty switchChannel(set(), set()))
+    # right after self.onopen() inside on_open().
+    orig_on_open = getattr(cls, "on_open", None)
+    if callable(orig_on_open):
+
+        def _dedup_on_open(self: Any) -> None:
+            try:
+                user_cb = getattr(self, "onopen", None)
+                subs = getattr(self, "_subsinfo", None)
+                before_chans = set(subs.getChannelInfo()) if subs is not None else set()
+                if user_cb:
+                    user_cb()
+                if subs is None:
+                    return
+                open_chans = set(subs.getChannelInfo())
+                # If user_cb newly activated channels during this open, user_cb already sent switchChannel/subscribe.
+                # Only replay pre-existing channels if user_cb did not modify/activate them itself.
+                replay_chans = open_chans.intersection(before_chans) if user_cb else open_chans
+                if replay_chans:
+                    self.switchChannel(replay_chans, set())
+                    for channel in replay_chans:
+                        self.subscribe(
+                            subs.getSymbolsInfo(channel),
+                            channel,
+                            subs.getModeInfo(channel),
+                        )
+            except Exception as exc_open:
+                on_err_fn = getattr(self, "On_error", None)
+                if callable(on_err_fn):
+                    on_err_fn(exc_open)
+
+        cls.on_open = _dedup_on_open
 
     orig_on_msg_name = "_FyersTbtSocket__on_message"
     orig_on_msg = getattr(cls, orig_on_msg_name, None)
@@ -411,6 +549,9 @@ def _patch_tbt_ws_sdk(tbt_ws: Any) -> None:
         setattr(cls, orig_on_msg_name, _hardened_on_message)
 
     def _safe_close_connection(self: Any) -> None:
+        stop_ev = getattr(self, "_chanakya_ping_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
         ws_obj = getattr(self, "_FyersTbtSocket__ws_object", None)
         setattr(self, "restart_flag", False)
         setattr(self, "_FyersTbtSocket__ws_run", None)
@@ -420,11 +561,13 @@ def _patch_tbt_ws_sdk(tbt_ws: Any) -> None:
                 ws_obj.close()
             except Exception as exc:
                 logger.debug("[FyersSdkHardening] TBT ws_obj close skipped: %s", exc)
-        for attr in ("running_thread", "t", "ping_thread"):
+        deadline = time.monotonic() + 0.9
+        for attr in ("ping_thread", "running_thread", "t"):
             th = getattr(self, attr, None)
             if th is not None and hasattr(th, "is_alive") and th.is_alive():
+                rem = max(0.05, deadline - time.monotonic())
                 try:
-                    th.join(timeout=1.5)
+                    th.join(timeout=min(0.45, rem))
                 except Exception as e_suppressed:
                     logger.debug(
                         f"[fyers_sdk_hardening] Non-fatal exception suppressed: {e_suppressed}"

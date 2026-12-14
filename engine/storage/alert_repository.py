@@ -58,6 +58,29 @@ def get_auto_alerts_file() -> Path:
 AUTO_ALERTS_FILE = get_auto_alerts_file()
 
 
+def alert_recency_epoch(alert: Any) -> float:
+    """Return effective Unix epoch timestamp for deterministic newest-first alert ordering."""
+    raw = (
+        getattr(alert, "created_at", None)
+        or getattr(alert, "timestamp", None)
+        or getattr(alert, "invalidated_at", None)
+        or ""
+    )
+    if raw:
+        try:
+            clean = str(raw).replace(" IST", "").strip()
+            if clean.endswith("Z"):
+                return datetime.fromisoformat(clean.replace("Z", "+00:00")).timestamp()
+            if "+" in clean[10:] or ("-" in clean[10:] and clean.rfind("-") > 10):
+                return datetime.fromisoformat(clean).timestamp()
+            return (
+                datetime.fromisoformat(clean.replace(" ", "T")[:19]).replace(tzinfo=IST).timestamp()
+            )
+        except Exception as exc:
+            logger.debug("[AlertRepository] Unparseable timestamp %r: %s", raw, exc)
+    return float(getattr(alert, "_recorded_epoch", 0.0) or 0.0)
+
+
 class AlertRepository:
     """
     Autonomous alert repository managing persistence, recovery, and pruning lifecycles.
@@ -286,6 +309,7 @@ class AlertRepository:
                         f"[AlertRepository] Failed to deserialize alert {aid}: {item_err}"
                     )
 
+        alerts.sort(key=alert_recency_epoch, reverse=True)
         return alerts
 
     def prune_expired_archived(

@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Optional
 from datetime import datetime, timezone
 
-import httpx
 
 from market.http_pool import get_nse_client
 
@@ -228,8 +227,10 @@ def get_market_news(n: int = 20) -> list[NewsItem]:
 
 def _newsapi_fetch(query: str, api_key: str, n: int = 10) -> list[NewsItem]:
     """Fetch from NewsAPI.org /everything endpoint."""
+    from market.http_pool import get_shared_client
+
     try:
-        r = httpx.get(
+        r = get_shared_client().get(
             NEWSAPI_ENDPOINT,
             params={
                 "q": query,

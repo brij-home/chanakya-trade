@@ -13,6 +13,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from market.single_flight_cache import BoundedTTLCache
+
 logger = logging.getLogger(__name__)
 
 _VIX_EDGELESS_THRESHOLD: float = 12.5
@@ -367,10 +369,15 @@ class IndexTideGateResult:
     is_decoupled: bool = False
 
 
-_index_tide_lock = threading.Lock()
-_index_tide_cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
 _MAX_INDEX_TIDE_CACHE = 32
 _INDEX_TIDE_TTL: float = 30.0
+_index_tide_ttl_cache: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=_INDEX_TIDE_TTL,
+    max_size=_MAX_INDEX_TIDE_CACHE,
+    name="index_tide",
+)
+_index_tide_cache: OrderedDict[str, tuple[float, Any]] = _index_tide_ttl_cache._store
+_index_tide_lock = _index_tide_ttl_cache.lock
 
 BANKING_SYMBOLS = frozenset(
     {
@@ -405,11 +412,13 @@ INDEX_EXCLUSIONS = frozenset(
 
 def clear_index_tide_cache() -> int:
     """Clear benchmark index tide cache. Used in conftest test isolation."""
-    global _index_tide_cache
-    with _index_tide_lock:
-        cnt = len(_index_tide_cache)
-        _index_tide_cache.clear()
-        return cnt
+    return _index_tide_ttl_cache.clear()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    clear_cached_regime()
+    return clear_index_tide_cache()
 
 
 try:
@@ -468,10 +477,7 @@ def evaluate_index_tide_gate(
 
     # Fast in-memory cache lookup
     if bench_q is None:
-        with _index_tide_lock:
-            cached_item = _index_tide_cache.get(bench_sym)
-            if cached_item and (now - cached_item[0] < _INDEX_TIDE_TTL):
-                bench_q = cached_item[1]
+        bench_q = _index_tide_ttl_cache.get(bench_sym)
 
     # Live query fallback
     if bench_q is None:
@@ -482,11 +488,7 @@ def evaluate_index_tide_gate(
             q_res = get_quote([query_sym])
             bench_q = q_res.get(query_sym) or next(iter(q_res.values()), None)
             if bench_q:
-                with _index_tide_lock:
-                    _index_tide_cache[bench_sym] = (now, bench_q)
-                    _index_tide_cache.move_to_end(bench_sym)
-                    while len(_index_tide_cache) > _MAX_INDEX_TIDE_CACHE:
-                        _index_tide_cache.popitem(last=False)
+                _index_tide_ttl_cache.set(bench_sym, bench_q, timestamp=now)
         except Exception as e_quote:
             logger.debug(f"[IndexTideGate] Benchmark quote query error for {bench_sym}: {e_quote}")
 

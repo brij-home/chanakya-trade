@@ -39,13 +39,11 @@ Implements the Three Pillars of Institutional Trading Excellence for Indian Comm
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, time as dtime
 import threading
 from typing import Any, Optional
 
-import numpy as np
 import pandas as pd
 
 from config.constants import IST
@@ -179,59 +177,16 @@ def compute_commodity_choppiness_index(
     df: Optional[pd.DataFrame], period: int = 14
 ) -> Optional[float]:
     """
-    Computes E.W. Dreiss Choppiness Index (CHOP) on commodity OHLCV bars.
-
-    Formula:
-        CHOP = 100 * LOG10(Sum(TrueRange, period) / (MaxHigh(period) - MinLow(period))) / LOG10(period)
-
-    Interpretation:
-        - CHOP >= 61.8: Severe consolidation / chop. High false breakout risk!
-        - CHOP <= 38.2: Strong trending expansion. Real directional thrust!
-        - 38.2 < CHOP < 61.8: Transitional consolidation or mature trend.
+    Computes E.W. Dreiss Choppiness Index (CHOP) on commodity OHLCV bars via SSOT.
     """
-    if df is None or len(df) < period + 1:
-        return None
-    try:
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
+    from analysis.technical import compute_choppiness_value
 
-        highs = df[col_h].astype(float).values
-        lows = df[col_l].astype(float).values
-        closes = df[col_c].astype(float).values
-
-        tr_list = []
-        for i in range(1, len(df)):
-            tr1 = highs[i] - lows[i]
-            tr2 = abs(highs[i] - closes[i - 1])
-            tr3 = abs(lows[i] - closes[i - 1])
-            tr_list.append(max(tr1, tr2, tr3))
-
-        if len(tr_list) < period:
-            return None
-
-        tr_sum = sum(tr_list[-period:])
-        max_high = max(highs[-period:])
-        min_low = min(lows[-period:])
-        hl_range = max_high - min_low
-
-        if hl_range <= 0.0:
-            return 100.0  # Zero range = complete stagnation
-
-        ratio = tr_sum / hl_range
-        if ratio <= 0.0:
-            return 0.0
-
-        chop = 100.0 * (math.log10(ratio) / math.log10(period))
-        return round(max(0.0, min(100.0, chop)), 2)
-    except Exception as exc:
-        logger.debug("[CommodityAdaptiveRegime] Choppiness calculation failed: %s", exc)
-        return None
+    return compute_choppiness_value(df, period=period, min_bars=period + 1)
 
 
 def compute_commodity_adx(df: Optional[pd.DataFrame], period: int = 14) -> Optional[float]:
     """
-    Computes 14-period Wilder's Average Directional Index (ADX) on commodity bars.
+    Computes 14-period Wilder's Average Directional Index (ADX) on commodity bars via SSOT.
 
     Interpretation:
         - ADX < 20.0: Non-trending, weak directional momentum, rangebound drift.
@@ -239,46 +194,18 @@ def compute_commodity_adx(df: Optional[pd.DataFrame], period: int = 14) -> Optio
         - ADX >= 25.0: Healthy directional trend.
         - ADX >= 40.0: Parabolic or explosive impulse trend.
     """
-    if df is None or len(df) < period + 2:
+    if df is None:
         return None
-    try:
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
+    from analysis.dmi_filter import compute_adx as _ssot_compute_adx
 
-        h = df[col_h].astype(float)
-        l = df[col_l].astype(float)
-        c = df[col_c].astype(float)
-
-        up_move = h - h.shift(1)
-        down_move = l.shift(1) - l
-
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-        prev_c = c.shift(1)
-        tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-
-        atr = tr.ewm(alpha=1.0 / period, min_periods=period).mean()
-        atr_clean = atr.replace(0, np.nan)
-        plus_di = 100.0 * (
-            pd.Series(plus_dm, index=df.index).ewm(alpha=1.0 / period, min_periods=period).mean()
-            / atr_clean
-        )
-        minus_di = 100.0 * (
-            pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, min_periods=period).mean()
-            / atr_clean
-        )
-
-        di_sum = (plus_di + minus_di + 1e-9).replace(0, np.nan)
-        dx = (abs(plus_di - minus_di) / di_sum) * 100.0
-        adx = dx.ewm(alpha=1.0 / period, min_periods=period).mean()
-
-        val = float(adx.iloc[-1])
-        return round(val, 2) if not np.isnan(val) and val >= 0 else None
-    except Exception as exc:
-        logger.debug("[CommodityAdaptiveRegime] ADX calculation failed: %s", exc)
-        return None
+    return _ssot_compute_adx(
+        df,
+        period=period,
+        min_bars=period + 2,
+        adjust=True,
+        min_periods=period,
+        fill_na=True,
+    )
 
 
 def get_commodity_session_phase(

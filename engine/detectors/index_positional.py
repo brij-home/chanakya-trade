@@ -142,9 +142,11 @@ def detect_index_positional_setup(
     if spot <= 0:
         return None
 
-    ema10 = closes.ewm(span=10, adjust=False).mean()
-    ema20 = closes.ewm(span=20, adjust=False).mean()
-    ema50 = closes.ewm(span=min(50, len(closes)), adjust=False).mean()
+    from engine.feature_store import ema_series, rolling_mean_last
+
+    ema10 = ema_series(closes, span=10)
+    ema20 = ema_series(closes, span=20)
+    ema50 = ema_series(closes, span=min(50, len(closes)))
 
     tr = pd.concat(
         [
@@ -154,10 +156,11 @@ def detect_index_positional_setup(
         ],
         axis=1,
     ).max(axis=1)
-    atr14_series = tr.rolling(14, min_periods=5).mean()
-    atr5_series = tr.rolling(5, min_periods=3).mean()
-    atr14 = float(atr14_series.iloc[-1]) if pd.notna(atr14_series.iloc[-1]) else spot * 0.01
-    atr5 = float(atr5_series.iloc[-1]) if pd.notna(atr5_series.iloc[-1]) else atr14
+    tr_np = tr.to_numpy(dtype=float)
+    atr14_v = rolling_mean_last(tr_np, window=14, min_periods=5, default=0.0)
+    atr5_v = rolling_mean_last(tr_np, window=5, min_periods=3, default=0.0)
+    atr14 = atr14_v if atr14_v > 0 else spot * 0.01
+    atr5 = atr5_v if atr5_v > 0 else atr14
     atr14 = max(spot * 0.0025, atr14)
     compression_ratio = float(atr5 / max(1e-6, atr14))
 
@@ -183,7 +186,9 @@ def detect_index_positional_setup(
     df_h = _norm_df_cols(df_hourly)
     if df_h is not None and len(df_h) >= 20:
         h_c = df_h["close"].astype(float)
-        h_e20 = float(h_c.ewm(span=20, adjust=False).mean().iloc[-1])
+        from engine.feature_store import ema_last
+
+        h_e20 = ema_last(h_c.to_numpy(dtype=float), span=20)
         htf_1h_bull = float(h_c.iloc[-1]) >= h_e20 * 0.9985
         htf_1h_bear = float(h_c.iloc[-1]) <= h_e20 * 1.0015
 

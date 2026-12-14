@@ -27,13 +27,24 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Generator
 
-from engine.db_pool import SQLiteConnectionPool
+from config.constants import IST
 from config.paths import app_data_path
+from engine.db_pool import SQLiteConnectionPool
 
 DEFAULT_DB_PATH = app_data_path("analysis_cache.db")
 DEFAULT_TTL_MINUTES = 15
 DEFAULT_MAX_PRICE_DRIFT_PCT = 1.0
 DEFAULT_MAX_RECORDS = 500
+
+
+def _now_ist_naive() -> datetime:
+    """Return current IST wall-clock time as naive datetime for SQLite ISO string parity."""
+    return datetime.now(IST).replace(tzinfo=None)
+
+
+def _parse_ist_naive(iso_str: str) -> datetime:
+    dt = datetime.fromisoformat(iso_str)
+    return dt.astimezone(IST).replace(tzinfo=None) if dt.tzinfo is not None else dt
 
 
 class AnalysisCache:
@@ -106,7 +117,7 @@ class AnalysisCache:
         symbol = symbol.upper().strip()
         exchange = exchange.upper().strip()
         channel = channel.lower().strip()
-        now = datetime.now().isoformat()
+        now = _now_ist_naive().isoformat()
 
         with self._get_conn() as conn:
             row = conn.execute(
@@ -140,8 +151,8 @@ class AnalysisCache:
             )
             conn.commit()
 
-            created_dt = datetime.fromisoformat(row["created_at"])
-            age_seconds = int((datetime.now() - created_dt).total_seconds())
+            created_dt = _parse_ist_naive(row["created_at"])
+            age_seconds = int((_now_ist_naive() - created_dt).total_seconds())
 
             try:
                 trade_plans = json.loads(row["trade_plans"]) if row["trade_plans"] else {}
@@ -189,7 +200,7 @@ class AnalysisCache:
         symbol = symbol.upper().strip()
         exchange = exchange.upper().strip()
         channel = channel.lower().strip()
-        now = datetime.now()
+        now = _now_ist_naive()
         expires = now + timedelta(minutes=ttl_minutes)
 
         trade_plans_json = json.dumps(trade_plans or {}, default=str)
@@ -234,7 +245,7 @@ class AnalysisCache:
 
     def get_macro(self, key: str, max_age_seconds: int | None = None) -> Any | None:
         """Get cached macro or flow data if not expired and within max_age_seconds."""
-        now_dt = datetime.now()
+        now_dt = _now_ist_naive()
         now = now_dt.isoformat()
         with self._get_conn() as conn:
             row = conn.execute(
@@ -244,7 +255,7 @@ class AnalysisCache:
             if row:
                 if max_age_seconds is not None and max_age_seconds > 0:
                     try:
-                        created_dt = datetime.fromisoformat(row["created_at"])
+                        created_dt = _parse_ist_naive(row["created_at"])
                         if (now_dt - created_dt).total_seconds() > max_age_seconds:
                             return None
                     except Exception as e_suppressed:
@@ -259,7 +270,7 @@ class AnalysisCache:
 
     def save_macro(self, key: str, data: Any, ttl_minutes: int = 30) -> None:
         """Save macro or flow snapshot with TTL."""
-        now = datetime.now()
+        now = _now_ist_naive()
         expires = now + timedelta(minutes=ttl_minutes)
         with self._get_conn() as conn:
             conn.execute(
@@ -283,7 +294,7 @@ class AnalysisCache:
         """Fetch multiple fundamental/forensic records in a single fast indexed query."""
         if not keys:
             return {}
-        now = datetime.now().isoformat()
+        now = _now_ist_naive().isoformat()
         results: dict[str, Any] = {}
         chunk_size = 400
         with self._get_conn() as conn:
@@ -325,7 +336,7 @@ class AnalysisCache:
         """
         Prune expired entries and enforce MAX_RECORDS limit.
         """
-        now = datetime.now().isoformat()
+        now = _now_ist_naive().isoformat()
         deleted = 0
         with self._get_conn() as conn:
             # 1. Delete expired

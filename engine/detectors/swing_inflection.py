@@ -490,10 +490,14 @@ def detect_bearish_fno_swing_setups(
             fetcher = None
         if fetcher is None:
             try:
-                from market.quotes import get_historical_ohlcv
+                from engine.market_data_bus import get_ohlcv_cached_first
 
-                fetcher = get_historical_ohlcv
-            except Exception:
+                def fetcher(s: str):
+                    return get_ohlcv_cached_first(
+                        s, exchange=exchange, interval="day", days=120, min_bars=55
+                    )
+            except Exception as exc_bus:
+                logger.debug(f"[SwingInflection] MarketDataBus fetcher unavailable: {exc_bus}")
                 fetcher = None
 
     is_test = (
@@ -537,9 +541,13 @@ def detect_bearish_fno_swing_setups(
             else:
                 avg_val_cr = min_turnover_cr
 
+            from engine.feature_store import rolling_mean_last
+
             ema20_s = calc_ema(close_s, 20)
             ema20_val = float(ema20_s.iloc[-1])
-            sma50_val = float(close_s.rolling(50).mean().iloc[-1])
+            sma50_val = rolling_mean_last(
+                close_s.to_numpy(dtype=float), window=50, min_periods=50, default=float("nan")
+            )
             atr_val = (
                 float(calc_atr(df, period=14).iloc[-1])
                 if {"high", "low", "close"}.issubset(df.columns)

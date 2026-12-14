@@ -66,8 +66,11 @@ def run_recovery_cycle() -> dict[str, Any]:
         stuck_orders = conn.execute(
             """
             SELECT * FROM orders_ledger
-            WHERE status IN ('SUBMITTING', 'UNKNOWN_FREEZE')
-               OR ledger_status IN ('PENDING_FACTS', 'INGESTION_FAILED')
+            WHERE mode = 'EXECUTE'
+              AND (
+                status IN ('SUBMITTING', 'UNKNOWN_FREEZE')
+                OR ledger_status IN ('PENDING_FACTS', 'INGESTION_FAILED')
+              )
             """
         ).fetchall()
 
@@ -130,6 +133,16 @@ def run_recovery_cycle() -> dict[str, Any]:
         }
 
     from market.compliance import canonical_broker_order_tag
+
+    broker_account_id = str(
+        getattr(broker, "account_id", None) or getattr(broker, "client_id", None) or ""
+    ).strip()
+    if broker_account_id:
+        stuck_orders = [
+            o
+            for o in stuck_orders
+            if str(o["account_id"] or "").strip() in ("", "LIVE_ACCOUNT", broker_account_id)
+        ]
 
     by_broker_id: dict[str, Any] = {}
     by_tag: dict[str, Any] = {}
@@ -298,7 +311,9 @@ def run_recovery_cycle() -> dict[str, Any]:
                 if age_seconds > 60.0:
                     # Transition timed-out SUBMITTING to UNKNOWN_FREEZE for operator review
                     msg = f"Submission timed out ({age_seconds:.0f}s elapsed) and not found on broker order book."
-                    with _get_orders_db() as conn:
+                    from engine.order_lifecycle import _get_orders_pool
+
+                    with _get_orders_pool().transaction() as conn:
                         conn.execute(
                             """
                             UPDATE orders_ledger
@@ -307,7 +322,6 @@ def run_recovery_cycle() -> dict[str, Any]:
                             """,
                             (msg, now_iso, order_id),
                         )
-                        conn.commit()
 
                     record_audit_event(
                         event_type="ORDER_UNKNOWN_FREEZE",
@@ -322,12 +336,11 @@ def run_recovery_cycle() -> dict[str, Any]:
                     )
 
     if affected_parents:
-        from engine.order_lifecycle import _reconcile_parent_order_in_conn
+        from engine.order_lifecycle import _get_orders_pool, _reconcile_parent_order_in_conn
 
-        with _get_orders_db() as conn:
+        with _get_orders_pool().transaction() as conn:
             for pid in affected_parents:
                 _reconcile_parent_order_in_conn(conn, pid, now_iso)
-            conn.commit()
 
     try:
         from engine.order_lifecycle import reconcile_spread_orders

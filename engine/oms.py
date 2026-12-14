@@ -270,6 +270,7 @@ class OrderBook:
         self._index_file = self._data_dir / "order_index.json"
         self._idempotency_index: dict[str, str] = {}  # idem_key → order_id
         self._orders: dict[str, Order] = {}
+        self._order_dicts: dict[str, dict[str, Any]] = {}
         self._load_index()
 
     def _load_index(self) -> None:
@@ -281,31 +282,38 @@ class OrderBook:
                         **{k: v for k, v in order_dict.items() if k in Order.__dataclass_fields__}
                     )
                     self._orders[order.order_id] = order
+                    self._order_dicts[order.order_id] = order.to_dict()
                     self._idempotency_index[order.idempotency_key] = order.order_id
-        except Exception as e_suppressed:
-            logger.debug(f"[engine.oms] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_load:
+            logger.error(f"[engine.oms] Failed loading OMS index {self._index_file}: {e_load}")
 
     def _persist(self, order: Order, event: OrderEvent) -> None:
-        """Persist an order event to the append-only audit log."""
+        """Persist an order event to the append-only audit log and raise visibly on failure."""
         try:
+            order_snapshot = order.to_dict()
             entry = {
                 "order_id": order.order_id,
                 "state": order.state,
                 "event": event.to_dict(),
-                "order_snapshot": order.to_dict(),
+                "order_snapshot": order_snapshot,
                 "logged_at": datetime.now(timezone.utc).isoformat(),
             }
             from engine.storage.atomic_json import append_jsonl_record, atomic_write_json
 
             append_jsonl_record(self._log_file, entry)
-            # Update live index atomically
+            self._order_dicts[order.order_id] = order_snapshot
             index_data = {
                 "as_of": datetime.now(timezone.utc).isoformat(),
-                "orders": {oid: o.to_dict() for oid, o in self._orders.items()},
+                "orders": dict(self._order_dicts),
             }
-            atomic_write_json(self._index_file, index_data, indent=2, fsync=False)
-        except Exception as e_suppressed:
-            logger.debug(f"[engine.oms] Non-fatal exception suppressed: {e_suppressed}")
+            atomic_write_json(self._index_file, index_data, compact=True, fsync=False)
+        except Exception as exc_persist:
+            logger.error(
+                f"[engine.oms] Critical persistence failure for order {order.order_id}: {exc_persist}"
+            )
+            raise RuntimeError(
+                f"OMS persistence failed for {order.order_id}: {exc_persist}"
+            ) from exc_persist
 
     def _transition(
         self,
@@ -315,7 +323,7 @@ class OrderBook:
         reason: Optional[str] = None,
         details: Optional[dict[str, Any]] = None,
     ) -> None:
-        """Perform a validated state transition and append to audit log."""
+        """Perform a validated state transition and append to audit log atomically."""
         from_state = OrderState(order.state)
         allowed = VALID_TRANSITIONS.get(from_state, set())
         if to_state not in allowed:
@@ -331,10 +339,19 @@ class OrderBook:
             reason=reason,
             details=details or {},
         )
+        prev_state = order.state
+        prev_updated_at = order.updated_at
         order.state = to_state.value
         order.updated_at = event.timestamp
         order.events.append(event.to_dict())
-        self._persist(order, event)
+        try:
+            self._persist(order, event)
+        except Exception:
+            order.state = prev_state
+            order.updated_at = prev_updated_at
+            order.events.pop()
+            self._order_dicts[order.order_id] = order.to_dict()
+            raise
 
     # ── Public API ──────────────────────────────────────────────────────────────
 
@@ -403,7 +420,13 @@ class OrderBook:
             order.events.append(event.to_dict())
             self._orders[order_id] = order
             self._idempotency_index[idem_key] = order_id
-            self._persist(order, event)
+            try:
+                self._persist(order, event)
+            except Exception:
+                self._orders.pop(order_id, None)
+                self._order_dicts.pop(order_id, None)
+                self._idempotency_index.pop(idem_key, None)
+                raise
         return order
 
     def preview(self, order_id: str, actor: str) -> Order:

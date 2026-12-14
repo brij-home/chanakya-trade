@@ -225,47 +225,46 @@ def _run_parallel(
     exchange: str,
     progress_callback: Any = None,
 ) -> list[Any]:
-    """Run analysts concurrently using ThreadPoolExecutor."""
+    """Run analysts concurrently using the shared AI executor."""
     import concurrent.futures
+    from engine.shared_executors import get_ai_executor
 
     reports: list[Any] = [None] * len(analysts)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(analysts)) as pool:
-        futures = {pool.submit(a.analyze, symbol, exchange): i for i, a in enumerate(analysts)}
-        for fut in concurrent.futures.as_completed(futures):
-            idx = futures[fut]
+    pool = get_ai_executor()
+    futures = {pool.submit(a.analyze, symbol, exchange): i for i, a in enumerate(analysts)}
+    for fut in concurrent.futures.as_completed(futures):
+        idx = futures[fut]
+        try:
+            report = fut.result()
+            reports[idx] = report
+        except Exception as exc:
+            from agent.multi_agent import AnalystReport
+
+            report = AnalystReport(
+                analyst=analysts[idx].name,
+                verdict="UNKNOWN",
+                confidence=0,
+                score=0,
+                error=str(exc),
+            )
+            reports[idx] = report
+
+        if progress_callback:
             try:
-                report = fut.result()
-                reports[idx] = report
-            except Exception as exc:
-                from agent.multi_agent import AnalystReport
-
-                report = AnalystReport(
-                    analyst=analysts[idx].name,
-                    verdict="UNKNOWN",
-                    confidence=0,
-                    score=0,
-                    error=str(exc),
+                progress_callback(
+                    {
+                        "type": "analyst",
+                        "name": report.analyst,
+                        "verdict": report.verdict,
+                        "confidence": report.confidence,
+                        "score": getattr(report, "score", 0),
+                        "key_points": getattr(report, "key_points", []),
+                        "error": report.error,
+                    }
                 )
-                reports[idx] = report
-
-            if progress_callback:
-                try:
-                    progress_callback(
-                        {
-                            "type": "analyst",
-                            "name": report.analyst,
-                            "verdict": report.verdict,
-                            "confidence": report.confidence,
-                            "score": getattr(report, "score", 0),
-                            "key_points": getattr(report, "key_points", []),
-                            "error": report.error,
-                        }
-                    )
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[analysis.pipeline] Non-fatal exception suppressed: {e_suppressed}"
-                    )
+            except Exception as e_suppressed:
+                logger.debug(f"[analysis.pipeline] Non-fatal exception suppressed: {e_suppressed}")
 
     return reports
 

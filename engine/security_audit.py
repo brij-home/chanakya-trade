@@ -41,19 +41,18 @@ def _get_db_path() -> Path:
 
 def _get_audit_pool() -> SQLiteConnectionPool:
     global _AUDIT_POOL
-    current_path = str(_get_db_path())
-    if _AUDIT_POOL is None or _AUDIT_POOL._closed or _AUDIT_POOL.db_path != current_path:
-        with _AUDIT_POOL_LOCK:
-            if _AUDIT_POOL is None or _AUDIT_POOL._closed or _AUDIT_POOL.db_path != current_path:
-                if _AUDIT_POOL and not _AUDIT_POOL._closed:
-                    try:
-                        _AUDIT_POOL.close()
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[engine.security_audit] Non-fatal exception suppressed: {e_suppressed}"
-                        )
-                _AUDIT_POOL = SQLiteConnectionPool(current_path, max_conns=5)
-    return _AUDIT_POOL
+    from engine.db_pool import close_sqlite_pool, get_sqlite_pool
+
+    current_path = str(_get_db_path().resolve())
+    with _AUDIT_POOL_LOCK:
+        if (
+            _AUDIT_POOL is not None
+            and _AUDIT_POOL.db_path != current_path
+            and not _AUDIT_POOL._closed
+        ):
+            close_sqlite_pool(_AUDIT_POOL.db_path)
+        _AUDIT_POOL = get_sqlite_pool(current_path, max_conns=5)
+        return _AUDIT_POOL
 
 
 @contextmanager
@@ -65,9 +64,11 @@ def _get_audit_db() -> Generator[sqlite3.Connection, None, None]:
 def close_audit_db() -> None:
     """Close all pooled connections for audit."""
     global _AUDIT_POOL
+    from engine.db_pool import close_sqlite_pool
+
     with _AUDIT_POOL_LOCK:
         if _AUDIT_POOL is not None:
-            _AUDIT_POOL.close()
+            close_sqlite_pool(_AUDIT_POOL.db_path)
             _AUDIT_POOL = None
 
 

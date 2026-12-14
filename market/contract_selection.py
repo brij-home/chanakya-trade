@@ -8,12 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime, date
 import logging
 import math
-import threading
+import os
 from typing import Any, Mapping
 
 from config.constants import IST
 from market.instruments import canonical_symbol
 from market.rule_schedule import derivative_close
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
 GRID_QUOTE_MAX_AGE_SECONDS = 10.0
@@ -174,15 +175,29 @@ def validate_master_contract_row(
     return ActiveContractResolution(contract=contract, is_valid=True, row=row)
 
 
-_UNDERLYING_BUCKET_CACHE: dict[int, dict[str, list[tuple[str, Any]]]] = {}
-_UNDERLYING_BUCKET_LOCK = threading.Lock()
+_UNDERLYING_BUCKET_CACHE: BoundedTTLCache[int, dict[str, list[tuple[str, Any]]]] = BoundedTTLCache(
+    ttl_seconds=None, max_size=3, name="underlying_bucket_cache"
+)
+
+
+def clear_contract_selection_cache() -> int:
+    """Release cached raw master row buckets so evicted SymbolMaster dicts can be GC'd."""
+    return _UNDERLYING_BUCKET_CACHE.clear()
+
+
+try:
+    from engine.memory_guard import register_trim_callback as _register_cs_trim
+
+    _register_cs_trim(clear_contract_selection_cache)
+except Exception as _exc_cs_trim:
+    logger.debug("[ContractSelection] Trim callback registration skipped: %s", _exc_cs_trim)
 
 
 def _get_underlying_records_index(records: Mapping[str, Any]) -> dict[str, list[tuple[str, Any]]]:
     rec_id = id(records)
-    with _UNDERLYING_BUCKET_LOCK:
-        if rec_id in _UNDERLYING_BUCKET_CACHE:
-            return _UNDERLYING_BUCKET_CACHE[rec_id]
+    cached = _UNDERLYING_BUCKET_CACHE.get(rec_id)
+    if cached is not None:
+        return cached
 
     idx: dict[str, list[tuple[str, Any]]] = {}
     for key, row in records.items():
@@ -191,10 +206,7 @@ def _get_underlying_records_index(records: Mapping[str, Any]) -> dict[str, list[
             clean = canonical_symbol(str(raw_und))
             idx.setdefault(clean, []).append((key, row))
 
-    with _UNDERLYING_BUCKET_LOCK:
-        if len(_UNDERLYING_BUCKET_CACHE) > 8:
-            _UNDERLYING_BUCKET_CACHE.clear()
-        _UNDERLYING_BUCKET_CACHE[rec_id] = idx
+    _UNDERLYING_BUCKET_CACHE.set(rec_id, idx)
     return idx
 
 
@@ -204,8 +216,16 @@ def contracts_from_master(
     """Read exact rows, excluding malformed, suspended, mismatched or expired contracts."""
     clean = canonical_symbol(underlying)
     if isinstance(records, dict):
-        rec_idx = _get_underlying_records_index(records)
-        target_items = rec_idx.get(clean, [])
+        # Single-underlying SQLite subsets (<10k rows) are fast to scan directly without pinning in RAM
+        if len(records) < 10000:
+            target_items = [
+                (k, v)
+                for k, v in records.items()
+                if canonical_symbol(str(v.get("underSym") or v.get("exSymbol") or "")) == clean
+            ]
+        else:
+            rec_idx = _get_underlying_records_index(records)
+            target_items = rec_idx.get(clean, [])
     else:
         target_items = [
             (k, v)
@@ -488,7 +508,7 @@ def validate_options_snapshot_provenance(
 def get_listed_contracts(
     underlying: str, *, exchange: str | None = None, as_of: datetime | None = None
 ) -> list[ListedContract]:
-    from market.symbol_master import load_master
+    from market.symbol_master import _try_sqlite_underlying_records, load_master
     from market.indices import INDEX_INSTRUMENTS
 
     clean = canonical_symbol(underlying)
@@ -497,8 +517,32 @@ def get_listed_contracts(
     venue = {"NFO": "NSE", "BFO": "BSE"}.get(venue.upper(), venue.upper())
     if venue not in {"NSE", "BSE"}:
         return []
+    master_name = f"{venue}_FO"
+    sub_records = _try_sqlite_underlying_records(master_name, clean, require_trade_status=True)
+    if sub_records:
+        return contracts_from_master(
+            sub_records, clean, exchange=venue, as_of=as_of or datetime.now(IST)
+        )
+    # If SQLite already holds a complete fresh daily master, an empty subset means clean genuinely
+    # has zero listed contracts — do not parse the 80+ MB JSON file only to return [].
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not is_test_runner:
+        try:
+            from datetime import timezone as _tz
+            from market.instrument_master import has_fresh_master
+            from market.symbol_master import _cache_path, _is_fresh
+
+            today_utc = datetime.now(_tz.utc).strftime("%Y-%m-%d")
+            if _is_fresh(_cache_path(master_name)) and has_fresh_master(
+                master_name, fresh_date_prefix=today_utc, require_qty_freeze=True
+            ):
+                return []
+        except Exception as exc_sql_chk:
+            logger.debug("[ContractSelection] SQLite completeness probe skipped: %s", exc_sql_chk)
     try:
-        records = load_master(f"{venue}_FO", offline_fallback=False)
+        records = load_master(master_name, offline_fallback=False)
         return contracts_from_master(
             records, clean, exchange=venue, as_of=as_of or datetime.now(IST)
         )

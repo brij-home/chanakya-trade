@@ -139,7 +139,9 @@ async def skill_persona_track_records(req: Optional[PersonaTrackRecordRequest] =
         tracker = get_persona_tracker()
         sector = req.sector if req else None
         regime = req.regime if req else None
-        records = tracker.get_all_track_records(sector=sector, regime=regime)
+        records = await asyncio.to_thread(
+            tracker.get_all_track_records, sector=sector, regime=regime
+        )
         return _ok({"track_records": records, "total_personas": len(records)})
     except Exception as e:
         raise _err(str(e))
@@ -162,7 +164,8 @@ async def skill_persona_post_mortem(req: PostMortemRequest):
         from agent.persona_tracker import get_persona_tracker
 
         tracker = get_persona_tracker()
-        res = tracker.generate_post_mortem(
+        res = await asyncio.to_thread(
+            tracker.generate_post_mortem,
             persona_id=req.persona_id,
             symbol=req.symbol,
             outcome_status=req.outcome_status,
@@ -192,7 +195,9 @@ async def skill_whale_flows(req: Optional[WhaleFlowsRequest] = None):
         inv = req.investor if req else None
         sec = req.sector if req else None
         min_cr = req.min_deal_cr if (req and req.min_deal_cr is not None) else 0.0
-        res = get_whale_flows(investor_filter=inv, sector_filter=sec, min_deal_cr=min_cr)
+        res = await asyncio.to_thread(
+            get_whale_flows, investor_filter=inv, sector_filter=sec, min_deal_cr=min_cr
+        )
         return _ok(res)
     except Exception as e:
         raise _err(str(e))
@@ -295,7 +300,7 @@ async def skill_journal_list(status: Optional[str] = None):
         from engine.journal import get_trade_journal
 
         mgr = get_trade_journal()
-        entries = mgr.list_entries(status=status)
+        entries = await asyncio.to_thread(mgr.list_entries, status=status)
         return _ok({"entries": entries, "total_entries": len(entries)})
     except Exception as e:
         raise _err(str(e))
@@ -308,7 +313,8 @@ async def skill_journal_add(req: JournalAddRequest):
         from engine.journal import get_trade_journal
 
         mgr = get_trade_journal()
-        entry = mgr.add_entry(
+        entry = await asyncio.to_thread(
+            mgr.add_entry,
             symbol=req.symbol,
             direction=req.direction.upper(),  # type: ignore
             entry_price=req.entry_price,
@@ -332,7 +338,7 @@ async def skill_journal_stats():
         from engine.journal import get_trade_journal
 
         mgr = get_trade_journal()
-        stats = mgr.compute_statistics()
+        stats = await asyncio.to_thread(mgr.compute_statistics)
         return _ok(stats.to_dict())
     except Exception as e:
         raise _err(str(e))
@@ -357,7 +363,7 @@ async def skill_security_360(
         sym = (req.symbol if req and req.symbol else symbol) or "RELIANCE"
         # A browser must not be able to influence trade-facing valuation or
         # levels with a stale or manipulated price.
-        dossier = build_security_360_dossier(symbol=sym)
+        dossier = await asyncio.to_thread(build_security_360_dossier, symbol=sym)
         return _ok(dossier.to_dict())
     except Exception as e:
         raise _err(str(e))
@@ -381,7 +387,8 @@ async def skill_strategy_manifest(req: StrategyManifestRequest):
     try:
         from engine.strategy_manifest import create_run_manifest
 
-        manifest = create_run_manifest(
+        manifest = await asyncio.to_thread(
+            create_run_manifest,
             strategy_id=req.strategy_id,
             strategy_name=req.strategy_name,
             strategy_version=req.strategy_version,
@@ -412,52 +419,55 @@ async def skill_options_chain_integrity(req: ChainIntegrityRequest):
         from datetime import datetime, timezone
         from engine.options_chain_integrity import validate_options_chain
 
-        chain_rows = req.chain_rows
-        expiry = req.expiry
-        underlying_price = req.underlying_price
-        chain_ts = req.chain_timestamp_utc
+        def _evaluate_chain_integrity() -> dict:
+            chain_rows = req.chain_rows
+            expiry = req.expiry
+            underlying_price = req.underlying_price
+            chain_ts = req.chain_timestamp_utc
 
-        if chain_rows is None:
-            from market.options import get_options_chain
+            if chain_rows is None:
+                from market.options import get_options_chain
 
-            live_contracts = get_options_chain(req.symbol, expiry=expiry)
-            if live_contracts:
-                chain_rows = [
-                    {
-                        "strike": float(getattr(c, "strike", 0.0) or 0.0),
-                        "option_type": str(getattr(c, "option_type", "") or "").upper(),
-                        "bid": float(getattr(c, "bid", 0.0) or 0.0),
-                        "ask": float(getattr(c, "ask", 0.0) or 0.0),
-                        "iv_pct": float(getattr(c, "iv", 0.0) or 0.0),
-                        "oi": int(getattr(c, "oi", 0) or 0),
-                        "volume": int(getattr(c, "volume", 0) or 0),
-                    }
-                    for c in live_contracts
-                ]
-                if not expiry:
-                    expiry = str(getattr(live_contracts[0], "expiry", "") or "")
-                if chain_ts is None:
-                    chain_ts = datetime.now(timezone.utc).isoformat()
-            else:
-                chain_rows = []
+                live_contracts = get_options_chain(req.symbol, expiry=expiry)
+                if live_contracts:
+                    chain_rows = [
+                        {
+                            "strike": float(getattr(c, "strike", 0.0) or 0.0),
+                            "option_type": str(getattr(c, "option_type", "") or "").upper(),
+                            "bid": float(getattr(c, "bid", 0.0) or 0.0),
+                            "ask": float(getattr(c, "ask", 0.0) or 0.0),
+                            "iv_pct": float(getattr(c, "iv", 0.0) or 0.0),
+                            "oi": int(getattr(c, "oi", 0) or 0),
+                            "volume": int(getattr(c, "volume", 0) or 0),
+                        }
+                        for c in live_contracts
+                    ]
+                    if not expiry:
+                        expiry = str(getattr(live_contracts[0], "expiry", "") or "")
+                    if chain_ts is None:
+                        chain_ts = datetime.now(timezone.utc).isoformat()
+                else:
+                    chain_rows = []
 
-        if underlying_price is None or float(underlying_price) <= 0:
-            try:
-                from market.quotes import get_ltp
+            if underlying_price is None or float(underlying_price) <= 0:
+                try:
+                    from market.quotes import get_ltp
 
-                live_px = float(get_ltp(req.symbol) or 0.0)
-                underlying_price = live_px if live_px > 0 else 0.0
-            except Exception:
-                underlying_price = 0.0
+                    live_px = float(get_ltp(req.symbol) or 0.0)
+                    underlying_price = live_px if live_px > 0 else 0.0
+                except Exception:
+                    underlying_price = 0.0
 
-        report = validate_options_chain(
-            symbol=req.symbol,
-            expiry=str(expiry or ""),
-            underlying_price=float(underlying_price or 0.0),
-            chain_rows=chain_rows,
-            chain_timestamp_utc=chain_ts,
-        )
-        return _ok(report.to_dict())
+            report = validate_options_chain(
+                symbol=req.symbol,
+                expiry=str(expiry or ""),
+                underlying_price=float(underlying_price or 0.0),
+                chain_rows=chain_rows,
+                chain_timestamp_utc=chain_ts,
+            )
+            return report.to_dict()
+
+        return _ok(await asyncio.to_thread(_evaluate_chain_integrity))
     except Exception as e:
         raise _err(str(e))
 
@@ -481,7 +491,7 @@ async def skill_get_learned_patterns():
     try:
         from engine.learning_engine import pattern_learning_engine
 
-        archetypes = pattern_learning_engine.get_learned_archetypes()
+        archetypes = await asyncio.to_thread(pattern_learning_engine.get_learned_archetypes)
         return _ok(
             {
                 "count": len(archetypes),
@@ -498,7 +508,7 @@ async def skill_evaluate_pattern_match(req: PatternMatchSkillRequest):
     try:
         from engine.learning_engine import pattern_learning_engine
 
-        res = pattern_learning_engine.evaluate_candidate(symbol=req.symbol)
+        res = await asyncio.to_thread(pattern_learning_engine.evaluate_candidate, symbol=req.symbol)
         return _ok(
             {
                 "symbol": res.symbol,
@@ -520,7 +530,8 @@ async def skill_register_explosive_move(req: RegisterExplosiveMoveRequest):
     try:
         from engine.learning_engine import pattern_learning_engine
 
-        fp = pattern_learning_engine.register_explosive_move(
+        fp = await asyncio.to_thread(
+            pattern_learning_engine.register_explosive_move,
             symbol=req.symbol,
             move_pct=req.move_pct,
             rvol_surge=req.rvol_surge,
@@ -538,7 +549,7 @@ async def get_quant_armed_radar(stage: Optional[str] = None):
     try:
         from engine.level_state_machine import armed_radar
 
-        items = armed_radar.snapshot(stage_filter=stage)
+        items = await asyncio.to_thread(armed_radar.snapshot, stage_filter=stage)
         return _ok({"count": len(items), "stage_filter": stage, "items": items})
     except Exception as e:
         raise _err(str(e))
@@ -734,87 +745,11 @@ async def get_quant_operational_readiness():
 async def skill_terminal_target_setup(symbol: str = "NIFTY", timeframe: str = "15m"):
     """Lightweight grounded setup context for ChartStudioView sidecar (no synthetic numbers)."""
     try:
-        from analysis.market_structure import analyze_market_structure
-        from analysis.volume_profile import analyze_volume_profile
-        from market.history import get_ohlcv
-        from market.quotes import get_quote
+        from web.services.intelligence_service import build_terminal_target_setup
 
         clean_sym, exch = _normalize_symbol_and_exchange(symbol, "NSE")
-        quotes = await asyncio.to_thread(get_quote, [f"{exch}:{clean_sym}"])
-        q_val = next(iter(quotes.values()), None) if isinstance(quotes, dict) else None
-        if isinstance(q_val, dict):
-            ltp = float(q_val.get("ltp") or q_val.get("last_price") or 0.0)
-            chg_pct = float(q_val.get("change_pct") or 0.0)
-        elif q_val is not None:
-            ltp = float(getattr(q_val, "ltp", 0.0) or 0.0)
-            chg_pct = float(getattr(q_val, "change_pct", 0.0) or 0.0)
-        else:
-            ltp, chg_pct = 0.0, 0.0
-
-        tf_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "1D": "day", "1W": "week"}
-        hist_tf = tf_map.get(timeframe, "day")
-        df = await asyncio.to_thread(get_ohlcv, clean_sym, exchange=exch, interval=hist_tf, days=20)
-        atr_val = None
-        if df is not None and not df.empty and len(df) >= 14:
-            highs = df["high"].astype(float)
-            lows = df["low"].astype(float)
-            closes = df["close"].astype(float)
-            prev_c = closes.shift(1).fillna(closes)
-            tr = (
-                (highs - lows)
-                .combine((highs - prev_c).abs(), max)
-                .combine((lows - prev_c).abs(), max)
-            )
-            raw_atr = float(tr.tail(14).mean())
-            if raw_atr > 0:
-                atr_val = round(raw_atr, 2)
-
-        vp_data = {}
-        try:
-            vp = await asyncio.to_thread(
-                analyze_volume_profile, clean_sym, df=df, exchange=exch, timeframe=hist_tf
-            )
-            if vp:
-                vp_data = {
-                    "poc": round(float(vp.poc_price), 2) if getattr(vp, "poc_price", 0) else None,
-                    "vah": round(float(vp.vah_price), 2) if getattr(vp, "vah_price", 0) else None,
-                    "val": round(float(vp.val_price), 2) if getattr(vp, "val_price", 0) else None,
-                }
-        except Exception as e_vp:
-            logger.debug(f"[web.skills] Volume profile fallback skipped for {clean_sym}: {e_vp}")
-
-        ob_data = None
-        try:
-            smc = await asyncio.to_thread(
-                analyze_market_structure, clean_sym, df=df, exchange=exch, timeframe=hist_tf
-            )
-            obs = getattr(smc, "order_blocks", None) or []
-            if obs:
-                ob = obs[-1]
-                top = getattr(ob, "top", None) or (ob.get("top") if isinstance(ob, dict) else None)
-                bot = getattr(ob, "bottom", None) or (
-                    ob.get("bottom") if isinstance(ob, dict) else None
-                )
-                if top and bot:
-                    ob_data = {"top": round(float(top), 2), "bottom": round(float(bot), 2)}
-        except Exception as e_smc:
-            logger.debug(f"[web.skills] Order block fallback skipped for {clean_sym}: {e_smc}")
-
-        stop_loss = round(ltp - 1.5 * atr_val, 2) if (ltp > 0 and atr_val) else None
-        target_1 = round(ltp + 3.0 * atr_val, 2) if (ltp > 0 and atr_val) else None
-        return _ok(
-            {
-                "symbol": clean_sym,
-                "exchange": exch,
-                "timeframe": timeframe,
-                "live_quote": {"ltp": ltp if ltp > 0 else None, "change_pct": round(chg_pct, 2)},
-                "volume_profile": vp_data,
-                "order_block": ob_data,
-                "atr": atr_val,
-                "stop_loss": stop_loss,
-                "target_1": target_1,
-            }
-        )
+        data = await asyncio.to_thread(build_terminal_target_setup, clean_sym, exch, timeframe)
+        return _ok(data)
     except Exception as e:
         raise _err(str(e))
 

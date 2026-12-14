@@ -109,7 +109,8 @@ class SymbolMasterFacade:
             tsym = item.get("tsym") or sym
             if tok:
                 self._reverse_token_cache[f"{exch}|{tok}"] = tsym
-                self._reverse_token_cache[str(tok)] = tsym
+                self._reverse_token_cache[f"flattrade|{exch}|{tok}"] = tsym
+                self._reverse_token_cache.setdefault(str(tok), tsym)
 
     def to_canonical(self, symbol: str) -> str:
         """
@@ -262,10 +263,11 @@ class SymbolMasterFacade:
                         self._flattrade_cache[raw_upper] = resolved
                         self._flattrade_cache[canonical] = resolved
                         tok = str(resolved["token"])
-                        self._reverse_token_cache[f"{resolved['exch']}|{tok}"] = (
-                            resolved.get("tsym") or canonical
-                        )
-                        self._reverse_token_cache[tok] = resolved.get("tsym") or canonical
+                        exch_res = resolved["exch"]
+                        tsym_res = resolved.get("tsym") or canonical
+                        self._reverse_token_cache[f"{exch_res}|{tok}"] = tsym_res
+                        self._reverse_token_cache[f"flattrade|{exch_res}|{tok}"] = tsym_res
+                        self._reverse_token_cache.setdefault(tok, tsym_res)
                     return dict(resolved)
             except Exception as e_suppressed:
                 logger.debug(f"[symbol_facade] Flattrade dynamic lookup suppressed: {e_suppressed}")
@@ -278,24 +280,35 @@ class SymbolMasterFacade:
         }
         return fallback
 
-    def register_token_symbol(self, token: str, symbol: str, exchange: str = "NSE") -> None:
-        """Register bidirectional mapping for an exchange token and symbol."""
+    def register_token_symbol(
+        self, token: str, symbol: str, exchange: str = "NSE", provider: str = "flattrade"
+    ) -> None:
+        """Register provider- and exchange-scoped reverse mapping for a token and trading symbol."""
         if not token or not symbol:
             return
         t_str = str(token).strip()
+        exch_u = exchange.upper()
+        prov_l = str(provider or "flattrade").strip().lower()
         with self._lock:
-            self._reverse_token_cache[f"{exchange.upper()}|{t_str}"] = symbol
-            self._reverse_token_cache[t_str] = symbol
+            self._reverse_token_cache[f"{prov_l}|{exch_u}|{t_str}"] = symbol
+            self._reverse_token_cache[f"{exch_u}|{t_str}"] = symbol
+            self._reverse_token_cache.setdefault(t_str, symbol)
 
-    def get_symbol_by_token(self, token: str, exchange: Optional[str] = None) -> Optional[str]:
+    def get_symbol_by_token(
+        self, token: str, exchange: Optional[str] = None, provider: Optional[str] = None
+    ) -> Optional[str]:
         """
-        Reverse token lookup: returns canonical trading symbol given exchange token.
+        Reverse token lookup: returns provider trading symbol given token, exchange, and optional provider.
         E.g.: ('26000', 'NSE') -> 'Nifty 50', ('1', 'BSE') -> 'SENSEX', ('3045', 'NSE') -> 'SBIN-EQ'.
         """
         if not token:
             return None
         t_str = str(token).strip()
         with self._lock:
+            if provider and exchange:
+                pkey = f"{provider.strip().lower()}|{exchange.upper()}|{t_str}"
+                if pkey in self._reverse_token_cache:
+                    return self._reverse_token_cache[pkey]
             if exchange:
                 key = f"{exchange.upper()}|{t_str}"
                 if key in self._reverse_token_cache:

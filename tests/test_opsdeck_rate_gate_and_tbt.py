@@ -530,3 +530,94 @@ def test_tbt_staleness_calculation_uses_local_received_at():
     # Must use received_at (approx 1.0s), NOT timestamp (60s)
     assert slot["last_packet_age_seconds"] <= 2.5
     assert slot["is_stale"] is False
+
+
+def test_tbt_premarket_standby_and_commodity_cds_no_connect(monkeypatch):
+    """
+    RCA Verification:
+    1. Trading-day morning pre-market (<09:15 IST) must report STANDBY_PREMARKET, not STANDBY_EOD.
+    2. _connect() must stay in standby during COMMODITY_CDS (Fyers TBT streams NSE/NFO only).
+    """
+    from datetime import datetime
+    from unittest.mock import patch
+    from config.constants import IST
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    mgr._current_session = "OFF_MARKET"
+
+    class _FakeMorningDt(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 10, 8, 55, 0, tzinfo=IST)
+
+    with (
+        patch("datetime.datetime", _FakeMorningDt),
+        patch("market.calendar.is_trading_holiday", return_value=False),
+    ):
+        status = mgr.get_active_slots_status()
+    assert status["session_state"] == "STANDBY_PREMARKET"
+    assert "09:15 IST" in status["session_note"]
+
+    with (
+        patch.object(mgr, "_get_auth_token", return_value="MOCK:AUTH_TOKEN"),
+        patch("market.fyers_tbt_manager.get_market_session", return_value="COMMODITY_CDS"),
+        patch("market.fyers_tbt_manager._is_fyers_sdk_available", return_value=True),
+    ):
+        mgr._workers = []
+        mgr._connect()
+        assert len(mgr._workers) == 3
+        assert all(not w.connected for w in mgr._workers)
+
+
+def test_tbt_sample_and_jit_scout_reject_closed_commodity_session(monkeypatch):
+    """sample_symbol() and promote_jit_scout() must not admit daytime NFO scouts during COMMODITY_CDS/OFF_MARKET."""
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    mgr._current_session = "COMMODITY_CDS"
+    monkeypatch.delenv("CHANAKYA_TESTING", raising=False)
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol",
+        lambda s: "NSE:BANKNIFTY26DECFUT",
+    )
+    monkeypatch.setattr("market.fyers_tbt_manager.is_tbt_eligible_symbol", lambda s: True)
+
+    assert mgr.sample_symbol("BANKNIFTY") is False
+    assert mgr.promote_jit_scout("BANKNIFTY", reason="PRE_INFLECTION") is False
+    assert mgr._scout == {}
+
+
+def test_tbt_index_gg4_desk_blocks_equity_scouts_but_preserves_in_flight(monkeypatch):
+    """Under INDEX_GG4_DESK, equities must never occupy TBT scout slots while IN_FLIGHT exposure stays covered."""
+    from market.fyers_tbt_manager import FyersTbtManager
+
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_GG4_DESK")
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    mgr._current_session = "EQUITY_NFO"
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol",
+        lambda s: f"NSE:{s}-EQ" if ":" not in s and not s.endswith(("CE", "PE", "FUT")) else s,
+    )
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.is_tbt_eligible_symbol", lambda s: s.startswith("NSE:")
+    )
+    monkeypatch.setattr("market.fyers_tbt_manager.resolve_stock_future", lambda s: "")
+
+    mgr.subscribe(["NSE:GRASIM-EQ", "NSE:NIFTY26D1525600CE"])
+    assert "NSE:GRASIM-EQ" not in mgr._scout
+    assert "NSE:NIFTY26D1525600CE" in mgr._scout
+
+    assert mgr.sample_symbol("NSE:SBIN-EQ") is False
+    assert mgr.promote_jit_scout("NSE:ADANIENT-EQ", reason="TOP_FNO_MOVER") is False
+    assert mgr.sample_symbol("NSE:NIFTY26D1525600CE") is True
+
+    # Existing live exposure registered in _in_flight must still remain covered
+    mgr._in_flight.append("NSE:GRASIM-EQ")
+    desired = mgr.compute_desired_subscriptions()
+    assert "NSE:GRASIM-EQ" in desired
+    assert "NSE:NIFTY26D1525600CE" in desired
+    assert "NSE:SBIN-EQ" not in desired

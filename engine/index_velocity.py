@@ -20,13 +20,14 @@ Used by:
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Any
 import pandas as pd
+
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
 from config.constants import IST
@@ -116,10 +117,15 @@ class RocMomentumMetric:
 
 
 # ── Thread-safe TTL Cache for Velocity Metrics ─────────────────────────
-_velocity_cache_lock = threading.Lock()
-_velocity_cache: OrderedDict[str, tuple[float, IndexVelocityMetric]] = OrderedDict()
 _MAX_VELOCITY_CACHE = 64
 _CACHE_TTL_SECONDS = 15.0  # 15s cache matching index polling loop
+_velocity_ttl_cache: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=_CACHE_TTL_SECONDS,
+    max_size=_MAX_VELOCITY_CACHE,
+    name="index_velocity",
+)
+_velocity_cache: OrderedDict[str, tuple[float, IndexVelocityMetric]] = _velocity_ttl_cache._store
+_velocity_cache_lock = _velocity_ttl_cache.lock
 
 
 def _resolve_exchange(symbol: str) -> str:
@@ -146,10 +152,9 @@ def calculate_index_velocity(
     now_ts = time.time()
 
     if not force_refresh:
-        with _velocity_cache_lock:
-            cached = _velocity_cache.get(clean_sym)
-            if cached and (now_ts - cached[0]) < _CACHE_TTL_SECONDS:
-                return cached[1]
+        cached_metric = _velocity_ttl_cache.get(clean_sym)
+        if cached_metric is not None:
+            return cached_metric
 
     # Resolve live quote data if not provided
     if spot is None or spot <= 0 or change_pct is None:
@@ -171,7 +176,25 @@ def calculate_index_velocity(
     spot = spot or 1000.0
     change_pct = change_pct or 0.0
 
-    # Fetch 5m OHLCV if not provided
+    # Resolve 5m OHLCV from RAM MarketMatrix first, falling back to market.history
+    if ohlcv_5m is None:
+        try:
+            from market.ohlcv_utils import get_fresh_ram_candles
+
+            exch = _resolve_exchange(clean_sym)
+            ram_df = get_fresh_ram_candles(
+                clean_sym,
+                timeframe="5m",
+                limit=60,
+                exchange=exch,
+                max_age_sec=720.0,
+                min_bars=4,
+            )
+            if ram_df is not None and len(ram_df) >= 4:
+                ohlcv_5m = ram_df
+        except Exception as e_ram:
+            logger.debug(f"[IndexVelocity] RAM 5m lookup skipped for {clean_sym}: {e_ram}")
+
     if ohlcv_5m is None:
         try:
             from market.history import get_ohlcv
@@ -213,8 +236,7 @@ def calculate_index_velocity(
             updated_at=datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
             summary=f"{clean_sym} {regime} (Est Score: {base_score:.0f}/100)",
         )
-        with _velocity_cache_lock:
-            _velocity_cache[clean_sym] = (now_ts, metric)
+        _velocity_ttl_cache.set(clean_sym, metric, timestamp=now_ts)
         return metric
 
     # ── Full Quantitative Metrics from 5m OHLCV ───────────────────────────
@@ -299,11 +321,7 @@ def calculate_index_velocity(
         summary=summary,
     )
 
-    with _velocity_cache_lock:
-        _velocity_cache[clean_sym] = (now_ts, metric)
-        _velocity_cache.move_to_end(clean_sym)
-        while len(_velocity_cache) > _MAX_VELOCITY_CACHE:
-            _velocity_cache.popitem(last=False)
+    _velocity_ttl_cache.set(clean_sym, metric, timestamp=now_ts)
 
     return metric
 
@@ -311,6 +329,9 @@ def calculate_index_velocity(
 def rank_indices_by_velocity(
     indices: Optional[list[str]] = None,
     force_refresh: bool = False,
+    *,
+    quotes_map: Optional[dict[str, Any]] = None,
+    ohlcv_map: Optional[dict[str, Any]] = None,
 ) -> list[IndexVelocityMetric]:
     """
     Ranks all watched indices from highest velocity (Leader) to lowest (Chop).
@@ -321,7 +342,58 @@ def rank_indices_by_velocity(
 
     for sym in targets:
         try:
-            m = calculate_index_velocity(sym, force_refresh=force_refresh)
+            clean = sym.replace("NSE:", "").replace("BSE:", "").strip().upper()
+            exch = _resolve_exchange(clean)
+            q_pre = None
+            if quotes_map:
+                q_pre = (
+                    quotes_map.get(f"{exch}:{clean}")
+                    or quotes_map.get(clean)
+                    or quotes_map.get(sym)
+                )
+            df_pre = None
+            if ohlcv_map:
+                for _ok in (f"{clean}:5m", f"{exch}:{clean}:5m", clean):
+                    _cand = ohlcv_map.get(_ok)
+                    if _cand is not None and not getattr(_cand, "empty", False):
+                        df_pre = _cand
+                        break
+            kw: dict[str, Any] = {"force_refresh": force_refresh}
+            if df_pre is not None:
+                kw["ohlcv_5m"] = df_pre
+            if q_pre is not None:
+                is_q_dict = isinstance(q_pre, dict)
+                s_val = float(
+                    (
+                        q_pre.get("last_price") or q_pre.get("ltp")
+                        if is_q_dict
+                        else (getattr(q_pre, "last_price", 0.0) or getattr(q_pre, "ltp", 0.0))
+                    )
+                    or 0.0
+                )
+                if s_val > 0:
+                    kw["spot"] = s_val
+                    kw["change_pct"] = float(
+                        (
+                            q_pre.get("change_pct")
+                            if is_q_dict
+                            else getattr(q_pre, "change_pct", 0.0)
+                        )
+                        or 0.0
+                    )
+                    kw["day_high"] = (
+                        float(
+                            (q_pre.get("high") if is_q_dict else getattr(q_pre, "high", 0.0)) or 0.0
+                        )
+                        or None
+                    )
+                    kw["day_low"] = (
+                        float(
+                            (q_pre.get("low") if is_q_dict else getattr(q_pre, "low", 0.0)) or 0.0
+                        )
+                        or None
+                    )
+            m = calculate_index_velocity(sym, **kw)
             metrics.append(m)
         except Exception as e:
             logger.debug(f"[IndexVelocity] Error ranking {sym}: {e}")
@@ -339,11 +411,16 @@ def rank_indices_by_velocity(
     return metrics
 
 
-def get_prioritized_index_symbols(indices: Optional[list[str]] = None) -> list[str]:
+def get_prioritized_index_symbols(
+    indices: Optional[list[str]] = None,
+    *,
+    quotes_map: Optional[dict[str, Any]] = None,
+    ohlcv_map: Optional[dict[str, Any]] = None,
+) -> list[str]:
     """
     Returns index symbols sorted by Velocity: fastest moving index first!
     """
-    ranked = rank_indices_by_velocity(indices)
+    ranked = rank_indices_by_velocity(indices, quotes_map=quotes_map, ohlcv_map=ohlcv_map)
     return [m.symbol for m in ranked]
 
 
@@ -463,10 +540,17 @@ def calculate_roc_momentum(
 
 
 # ── Option Premium Velocity Tracker (₹/min) ───────────────────────────
-_premium_velocity_lock = threading.Lock()
-# contract_symbol -> (last_timestamp, last_ltp, smoothed_velocity_rs_per_min)
-_PREMIUM_VELOCITY_CACHE: OrderedDict[str, tuple[float, float, float]] = OrderedDict()
 _MAX_PREMIUM_VELOCITY_CACHE = 512
+_premium_velocity_ttl_cache: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=600.0,
+    max_size=_MAX_PREMIUM_VELOCITY_CACHE,
+    name="option_premium_velocity",
+)
+_premium_velocity_lock = _premium_velocity_ttl_cache.lock
+# contract_symbol -> (last_timestamp, (last_ltp, smoothed_velocity_rs_per_min))
+_PREMIUM_VELOCITY_CACHE: OrderedDict[str, tuple[float, tuple[float, float]]] = (
+    _premium_velocity_ttl_cache._store
+)
 
 
 def calculate_premium_velocity(
@@ -496,11 +580,12 @@ def calculate_premium_velocity(
 
         cached = _PREMIUM_VELOCITY_CACHE.get(clean_sym)
         if cached is None:
-            _PREMIUM_VELOCITY_CACHE[clean_sym] = (ts, ltp, 0.0)
+            _PREMIUM_VELOCITY_CACHE[clean_sym] = (ts, (ltp, 0.0))
             _PREMIUM_VELOCITY_CACHE.move_to_end(clean_sym)
             return 0.0
 
-        last_ts, last_ltp, prev_vel = cached
+        last_ts, val_pair = cached
+        last_ltp, prev_vel = val_pair
         dt = ts - last_ts
 
         # Wait at least 3 seconds between updates to avoid tick-noise spikes
@@ -513,21 +598,19 @@ def calculate_premium_velocity(
 
         # Exponential moving average smoothing: 0.6 * inst + 0.4 * prev
         smoothed_vel = round(0.6 * inst_vel + 0.4 * prev_vel, 2)
-        _PREMIUM_VELOCITY_CACHE[clean_sym] = (ts, ltp, smoothed_vel)
+        _PREMIUM_VELOCITY_CACHE[clean_sym] = (ts, (ltp, smoothed_vel))
         _PREMIUM_VELOCITY_CACHE.move_to_end(clean_sym)
         return smoothed_vel
 
 
 def clear_velocity_cache() -> int:
     """Hermetically clear real-time index velocity and option premium velocity caches for test isolation."""
-    cnt = 0
-    with _velocity_cache_lock:
-        cnt += len(_velocity_cache)
-        _velocity_cache.clear()
-    with _premium_velocity_lock:
-        cnt += len(_PREMIUM_VELOCITY_CACHE)
-        _PREMIUM_VELOCITY_CACHE.clear()
-    return cnt
+    return _velocity_ttl_cache.clear() + _premium_velocity_ttl_cache.clear()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_velocity_cache()
 
 
 try:

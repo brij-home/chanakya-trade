@@ -412,11 +412,19 @@ def _market_posture(nifty: IndexSnapshot, vix: IndexSnapshot) -> tuple[str, str]
 
 
 def get_vix() -> float:
-    """Quick India VIX level."""
+    """Quick India VIX level (uses URGENT priority on REST fallback to bypass scanner shedding)."""
     from market.quotes import get_quote
 
-    q = get_quote([INDEX_INSTRUMENTS["VIX"]])
-    vix_quote = q.get(INDEX_INSTRUMENTS["VIX"])
+    sym = INDEX_INSTRUMENTS["VIX"]
+    try:
+        q = get_quote([sym], priority="URGENT")
+    except TypeError:
+        q = get_quote([sym])
+    vix_quote = (
+        (q.get(sym) or q.get("INDIAVIX") or q.get("NSE:INDIAVIX-INDEX"))
+        if isinstance(q, dict)
+        else None
+    )
     return vix_quote.last_price if vix_quote else 0.0
 
 
@@ -720,54 +728,40 @@ def get_heavyweights_posture(underlying: str) -> dict[str, Any]:
         }
 
     try:
-        from market.quotes import _QUOTE_CACHE, _quote_cache_lock
+        from market.quotes import get_quote
 
-        missing = []
-        with _quote_cache_lock:
-            for sym in heavyweights:
-                if not any(
-                    k in _QUOTE_CACHE for k in (f"NSE:{sym}", f"BSE:{sym}", sym, f"{sym}.NS")
-                ):
-                    missing.append(f"NSE:{sym}")
-        if missing:
-            try:
-                from market.quotes import get_quote
-
-                get_quote(missing)
-            except Exception as _e_q:
-                logger.debug(f"[get_heavyweights_posture] Quote prefetch note: {_e_q}")
+        quotes = get_quote([f"NSE:{sym}" for sym in heavyweights]) or {}
 
         details = []
         bull_count = 0
         bear_count = 0
 
-        with _quote_cache_lock:
-            for sym in heavyweights:
-                q = None
-                for k in (f"NSE:{sym}", f"BSE:{sym}", sym, f"{sym}.NS"):
-                    if k in _QUOTE_CACHE:
-                        _, q = _QUOTE_CACHE[k]
-                        break
-                if q:
-                    ltp = float(getattr(q, "last_price", 0.0) or getattr(q, "ltp", 0.0) or 0.0)
-                    chg = float(getattr(q, "change_pct", 0.0) or 0.0)
-                    vwap = float(getattr(q, "vwap", 0.0) or 0.0)
-                    is_bull = (chg > 0.20) and (ltp >= vwap if vwap > 0 else True)
-                    is_bear = (chg < -0.20) and (ltp <= vwap if vwap > 0 else True)
-                    if is_bull:
-                        bull_count += 1
-                    elif is_bear:
-                        bear_count += 1
-                    details.append(
-                        {
-                            "symbol": sym,
-                            "ltp": ltp,
-                            "change_pct": chg,
-                            "vwap": vwap,
-                            "is_bullish": is_bull,
-                            "is_bearish": is_bear,
-                        }
-                    )
+        for sym in heavyweights:
+            q = None
+            for k in (f"NSE:{sym}", f"BSE:{sym}", sym, f"{sym}.NS"):
+                if k in quotes and quotes[k]:
+                    q = quotes[k]
+                    break
+            if q:
+                ltp = float(getattr(q, "last_price", 0.0) or getattr(q, "ltp", 0.0) or 0.0)
+                chg = float(getattr(q, "change_pct", 0.0) or 0.0)
+                vwap = float(getattr(q, "vwap", 0.0) or 0.0)
+                is_bull = (chg > 0.20) and (ltp >= vwap if vwap > 0 else True)
+                is_bear = (chg < -0.20) and (ltp <= vwap if vwap > 0 else True)
+                if is_bull:
+                    bull_count += 1
+                elif is_bear:
+                    bear_count += 1
+                details.append(
+                    {
+                        "symbol": sym,
+                        "ltp": ltp,
+                        "change_pct": chg,
+                        "vwap": vwap,
+                        "is_bullish": is_bull,
+                        "is_bearish": is_bear,
+                    }
+                )
 
         n = len(details)
         if n == 0:

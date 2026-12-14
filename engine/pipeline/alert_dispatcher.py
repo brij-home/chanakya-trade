@@ -825,8 +825,6 @@ def dispatch_alert(
 
                 return
 
-        from engine.alerts import _telegram_notify
-
         from engine.alert_preferences import classify_alert_segment
 
         target_seg = classify_alert_segment(alert)
@@ -1493,86 +1491,19 @@ def dispatch_alert(
         # Never block the real-time UI/execution critical path up to 25s waiting on Telegram HTTPS;
         # send_push dispatches non-blocking on background thread + on_success callback (opt-in sync via SYNC_TELEGRAM_WAIT=1).
         sync_root_wait = os.environ.get("SYNC_TELEGRAM_WAIT", "").strip() == "1"
-        tg_notify_res: Optional[bool] = None
+        from engine.outbox_worker import dispatch_telegram_text
 
-        if tg_target_chat_id:
-            try:
-                tg_notify_res = _telegram_notify(
-                    tg_msg,
-                    chat_id=tg_target_chat_id,
-                    signal_id=sig_id,
-                    disable_notification=disable_notification,
-                    reply_to_message_id=reply_to_message_id,
-                    on_success=_on_tg_sent,
-                    alert_id=getattr(alert, "alert_id", None),
-                    is_update=is_milestone,
-                    wait=sync_root_wait,
-                )
-
-            except TypeError:
-                try:
-                    tg_notify_res = _telegram_notify(
-                        tg_msg,
-                        chat_id=tg_target_chat_id,
-                        signal_id=sig_id,
-                        disable_notification=disable_notification,
-                        reply_to_message_id=reply_to_message_id,
-                        on_success=_on_tg_sent,
-                        alert_id=getattr(alert, "alert_id", None),
-                        is_update=is_milestone,
-                    )
-
-                except TypeError:
-                    try:
-                        tg_notify_res = _telegram_notify(
-                            tg_msg,
-                            chat_id=tg_target_chat_id,
-                            signal_id=sig_id,
-                            disable_notification=disable_notification,
-                        )
-
-                    except TypeError:
-                        try:
-                            tg_notify_res = _telegram_notify(tg_msg, chat_id=tg_target_chat_id)
-
-                        except TypeError:
-                            tg_notify_res = _telegram_notify(tg_msg)
-
-        else:
-            try:
-                tg_notify_res = _telegram_notify(
-                    tg_msg,
-                    signal_id=sig_id,
-                    disable_notification=disable_notification,
-                    reply_to_message_id=reply_to_message_id,
-                    on_success=_on_tg_sent,
-                    alert_id=getattr(alert, "alert_id", None),
-                    is_update=is_milestone,
-                    wait=sync_root_wait,
-                )
-
-            except TypeError:
-                try:
-                    tg_notify_res = _telegram_notify(
-                        tg_msg,
-                        signal_id=sig_id,
-                        disable_notification=disable_notification,
-                        reply_to_message_id=reply_to_message_id,
-                        on_success=_on_tg_sent,
-                        alert_id=getattr(alert, "alert_id", None),
-                        is_update=is_milestone,
-                    )
-
-                except TypeError:
-                    try:
-                        tg_notify_res = _telegram_notify(
-                            tg_msg,
-                            signal_id=sig_id,
-                            disable_notification=disable_notification,
-                        )
-
-                    except TypeError:
-                        tg_notify_res = _telegram_notify(tg_msg)
+        tg_notify_res: Optional[bool] = dispatch_telegram_text(
+            tg_msg,
+            chat_id=tg_target_chat_id or None,
+            signal_id=sig_id,
+            disable_notification=disable_notification,
+            reply_to_message_id=reply_to_message_id,
+            on_success=_on_tg_sent,
+            alert_id=getattr(alert, "alert_id", None),
+            is_update=bool(is_milestone),
+            wait=sync_root_wait,
+        )
 
         # Recover root Telegram message ID from thread registry if on_success was bypassed (e.g., digest dedup)
         if not is_milestone and not getattr(alert, "telegram_root_message_id", None):

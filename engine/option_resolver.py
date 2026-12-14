@@ -56,7 +56,7 @@ class ResolvedOptionPlan:
     vix_regime: str = (
         "NORMAL_MOMENTUM"  # "COMPRESSED_VOL" | "NORMAL_MOMENTUM" | "ELEVATED_VOL_SPREAD"
     )
-    vix_value: float = 14.5
+    vix_value: Optional[float] = None
     execution_style_mandate: str = "STANDARD"  # "STANDARD" | "HEDGED_SPREAD_MANDATORY"
     hedge_contract_symbol: Optional[str] = None
     hedge_strike: Optional[float] = None
@@ -97,7 +97,7 @@ class ResolvedOptionPlan:
             "is_estimated": self.is_estimated,
             "strategy_type": self.strategy_type,
             "vix_regime": self.vix_regime,
-            "vix_value": round(self.vix_value, 2),
+            "vix_value": round(self.vix_value, 2) if self.vix_value is not None else None,
             "execution_style_mandate": self.execution_style_mandate,
             "strike_tier": self.strike_tier,
             "execution_trigger": self.execution_trigger,
@@ -300,16 +300,21 @@ def resolve_option_contract(
                 clean_sym,
             )
             return None
-        vix_val = 14.5
         is_est = True
 
     # VIX Regime Classification: Mandate Defined-Risk Spreads when VIX >= 16.0 or momentum velocity is slow (< 0.20%)
     is_slow_momentum = roc_velocity is not None and abs(float(roc_velocity)) < 0.20
-    is_elevated_vix = (vix_val >= 16.0) or (prefer_spread is True) or is_slow_momentum
+    is_elevated_vix = (
+        (vix_val is not None and vix_val >= 16.0) or (prefer_spread is True) or is_slow_momentum
+    )
     if is_elevated_vix:
         vix_regime = "ELEVATED_VOL_SPREAD"
         strategy_type = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
         exec_mandate = "HEDGED_SPREAD_MANDATORY"
+    elif vix_val is None:
+        vix_regime = "VIX_UNAVAILABLE"
+        strategy_type = "NAKED_DIRECTIONAL"
+        exec_mandate = "STANDARD"
     elif vix_val <= 13.5:
         vix_regime = "COMPRESSED_VOL"
         strategy_type = "NAKED_DIRECTIONAL"
@@ -416,12 +421,23 @@ def resolve_option_contract(
                 if exp_matches:
                     raw_chain = exp_matches
         else:
+            from engine.market_data_bus import get_chain_cached_first
             from market.options import get_options_chain
 
             if recommended_expiry_str:
-                raw_chain = get_options_chain(clean_sym, expiry=recommended_expiry_str)
+                cached_full = get_chain_cached_first(clean_sym, allow_rest_fallback=False)
+                exp_matches = [
+                    c
+                    for c in cached_full
+                    if str(getattr(c, "expiry", "") or "").strip() == recommended_expiry_str
+                ]
+                raw_chain = (
+                    exp_matches
+                    if exp_matches
+                    else get_options_chain(clean_sym, expiry=recommended_expiry_str)
+                )
             else:
-                raw_chain = get_options_chain(clean_sym)
+                raw_chain = get_chain_cached_first(clean_sym)
         contracts = (
             raw_chain.contracts
             if hasattr(raw_chain, "contracts")
@@ -679,18 +695,16 @@ def resolve_option_contract(
                     from engine.index_calibration import get_calibrated_adr
 
                     calib_adr = get_calibrated_adr(clean_sym)
+                    iv_rv_ratio: Optional[float] = None
                     if calib_adr and calib_adr > 0 and spot > 0:
                         realized_vol = (calib_adr / spot) * 15.8745 * 100.0
                         iv_rv_ratio = contract_iv / max(1.0, realized_vol)
-                    else:
-                        iv_rv_ratio = contract_iv / max(
-                            1.0,
-                            vix_val if (vix_val and vix_val > 0) else (14.5 if is_idx else 30.0),
-                        )
+                    elif vix_val is not None and vix_val > 0:
+                        iv_rv_ratio = contract_iv / max(1.0, float(vix_val))
 
                     # When IV is bloated (IV/RV >= 1.40 or raw IV elevated), mandate defined-risk spread
                     if (
-                        (iv_rv_ratio >= 1.40)
+                        (iv_rv_ratio is not None and iv_rv_ratio >= 1.40)
                         or (is_idx and contract_iv >= 24.0)
                         or (not is_idx and contract_iv >= 50.0)
                     ):
@@ -741,16 +755,28 @@ def resolve_option_contract(
 
         try:
             from engine.iv_history_backfill import black76_option_price
+            from market.rule_schedule import monthly_expiry
 
-            eff_dte_fb = float(
-                max(
-                    1,
-                    dte_days
-                    if dte_days is not None
-                    else (max(10, h_spec.min_dte) if not h_spec.is_intraday else 3),
-                )
-            )
-            eff_iv_fb = max(0.08, min(1.5, float(vix_val) / 100.0))
+            if dte_days is not None:
+                eff_dte_fb = float(max(1, dte_days))
+            elif not h_spec.is_intraday:
+                eff_dte_fb = float(max(10, h_spec.min_dte))
+            elif not is_idx:
+                # Single-stock options only have monthly expiries; use calendar DTE to monthly expiry
+                exch_fb = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
+                m_exp = monthly_expiry(ref_ist.year, ref_ist.month, exchange=exch_fb)
+                if m_exp < ref_ist.date():
+                    nxt_m = 1 if ref_ist.month == 12 else ref_ist.month + 1
+                    nxt_y = ref_ist.year + 1 if ref_ist.month == 12 else ref_ist.year
+                    m_exp = monthly_expiry(nxt_y, nxt_m, exchange=exch_fb)
+                eff_dte_fb = float(max(5, (m_exp - ref_ist.date()).days))
+            else:
+                eff_dte_fb = 3.0
+
+            if vix_val is None or vix_val <= 0:
+                raise ValueError("Live VIX unavailable for Black-76 estimate")
+            base_iv = float(vix_val) / 100.0
+            eff_iv_fb = max(0.08, min(1.5, base_iv if is_idx else max(0.28, base_iv * 1.8)))
             from config.constants import RISK_FREE_RATE
 
             carry_fb = math.exp(RISK_FREE_RATE * (eff_dte_fb / 365.0))
@@ -761,9 +787,11 @@ def resolve_option_contract(
                 eff_iv_fb,
                 option_type=opt_type,
             )
-            opt_ltp = round(max(min_fb, b76_px), 1)
+            intrinsic_fb = max(0.0, (spot - opt_strike) if is_bull else (opt_strike - spot))
+            opt_ltp = round(max(min_fb, intrinsic_fb + 0.5, b76_px), 1)
         except Exception:
-            opt_ltp = round(max(min_fb, spot * 0.007), 1)
+            intrinsic_fb = max(0.0, (spot - opt_strike) if is_bull else (opt_strike - spot))
+            opt_ltp = round(max(min_fb, intrinsic_fb + 0.5, spot * 0.007), 1)
 
         opt_sym = f"{clean_sym} {format_strike(opt_strike)} {opt_type}"
         is_est = True
@@ -960,8 +988,9 @@ def resolve_option_contract(
         opt_t3 = round(opt_t2 * 1.18, 2)
 
     if is_est:
+        vix_note = f"assumed VIX={vix_val:.1f}" if vix_val is not None else "live VIX unavailable"
         exec_notes = (
-            f"[ESTIMATE - RESEARCH ONLY] Modeled option levels (live chain unavailable; assumed VIX={vix_val:.1f}). "
+            f"[ESTIMATE - RESEARCH ONLY] Modeled option levels (live chain unavailable; {vix_note}). "
             f"Not verified for execution. {exec_notes}"
         )
 
@@ -1085,6 +1114,8 @@ def resolve_option_contract(
                     ),
                     "thesis": (
                         f"Elevated India VIX ({vix_val:.1f} >= 16.0) favors defined-risk vertical spread to mitigate volatility crush and limit maximum risk to net debit."
+                        if vix_val is not None
+                        else "Defined-risk vertical spread mandated to mitigate volatility crush and limit maximum risk to net debit."
                     ),
                 }
             else:
@@ -1153,7 +1184,11 @@ def resolve_option_contract(
                 "breakeven_point": round(
                     opt_strike + net_debit if is_bull else opt_strike - net_debit, 1
                 ),
-                "thesis": (f"Research Spread Model (VIX={vix_val:.1f})"),
+                "thesis": (
+                    f"Research Spread Model (VIX={vix_val:.1f})"
+                    if vix_val is not None
+                    else "Research Spread Model (VIX=UNAVAILABLE)"
+                ),
             }
 
     return ResolvedOptionPlan(

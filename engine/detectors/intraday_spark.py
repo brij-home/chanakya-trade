@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from collections import OrderedDict
 from datetime import datetime, time as dtime
@@ -24,31 +23,54 @@ from config.constants import IST
 from engine.alert_model import AutoAlert
 from engine.alert_identity import canonical_alert_symbol
 from engine.dynamic_risk import resolve_price_tier
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("chanakya.detectors.intraday_spark")
 
 _MAX_AVG_VOL_CACHE = 512
-_AVG_VOL_CACHE_LOCK = threading.Lock()
-_AVG_VOL_SESSION_CACHE: OrderedDict[str, tuple[str, float]] = OrderedDict()
+_AVG_VOL_TTL_CACHE: BoundedTTLCache = BoundedTTLCache(
+    ttl_seconds=86400.0,
+    max_size=_MAX_AVG_VOL_CACHE,
+    name="avg_vol_session",
+)
+_AVG_VOL_CACHE_LOCK = _AVG_VOL_TTL_CACHE.lock
+_avg_vol_lock = _AVG_VOL_CACHE_LOCK
+_AVG_VOL_SESSION_CACHE: OrderedDict[str, tuple[float, tuple[str, float]]] = (
+    _AVG_VOL_TTL_CACHE._store
+)
 
 
 def _set_cached_avg_vol(clean_sym: str, today_str: str, avg_v: float) -> None:
-    with _AVG_VOL_CACHE_LOCK:
-        _AVG_VOL_SESSION_CACHE[clean_sym] = (today_str, avg_v)
-        _AVG_VOL_SESSION_CACHE.move_to_end(clean_sym)
-        while len(_AVG_VOL_SESSION_CACHE) > _MAX_AVG_VOL_CACHE:
-            _AVG_VOL_SESSION_CACHE.popitem(last=False)
+    _AVG_VOL_TTL_CACHE.set(clean_sym, (today_str, avg_v))
+
+
+def get_cached_avg_vol_only(symbol: str) -> Optional[float]:
+    """Fast RAM-only lookup for today's cached 20d average daily volume (never blocks on DB/HTTP)."""
+    clean_sym = canonical_alert_symbol(symbol)
+    today_str = datetime.now(IST).strftime("%Y%m%d")
+    cached = _AVG_VOL_TTL_CACHE.get(clean_sym)
+    if cached and cached[0] == today_str and cached[1] > 0:
+        return cached[1]
+    return None
+
+
+def clear_avg_vol_cache() -> int:
+    """Clear in-session 20d average volume cache."""
+    return _AVG_VOL_TTL_CACHE.clear()
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_avg_vol_cache()
 
 
 def get_cached_avg_volume_20(symbol: str) -> float:
     """Returns 20-day average daily volume with L1 in-session caching (< 0.01ms lookup)."""
+    cached_val = get_cached_avg_vol_only(symbol)
+    if cached_val is not None:
+        return cached_val
     clean_sym = canonical_alert_symbol(symbol)
     today_str = datetime.now(IST).strftime("%Y%m%d")
-    with _AVG_VOL_CACHE_LOCK:
-        cached = _AVG_VOL_SESSION_CACHE.get(clean_sym)
-        if cached and cached[0] == today_str and cached[1] > 0:
-            _AVG_VOL_SESSION_CACHE.move_to_end(clean_sym)
-            return cached[1]
 
     # 1. Try DailyLevelsStore if available
     try:
@@ -98,11 +120,18 @@ def get_cached_avg_volume_20(symbol: str) -> float:
         except Exception as e_eod:
             logger.debug("[IntradaySpark] get_eod_df failed for %s: %s", fetch_sym, e_eod)
 
-    # 2. Fetch from history once per session and cache
+    # 2. Fetch via cache-first bus once per session and cache
     try:
-        from market.history import get_ohlcv
+        from engine.market_data_bus import get_ohlcv_cached_first
 
-        df = get_ohlcv(fetch_sym, exchange=fetch_exch, interval="day", days=30)
+        df = get_ohlcv_cached_first(
+            fetch_sym,
+            exchange=fetch_exch,
+            interval="day",
+            days=30,
+            min_bars=15,
+            include_live_candle=False,
+        )
         if df is not None and len(df) >= 15:
             col_v = (
                 "volume"
@@ -889,66 +918,27 @@ def detect_intraday_mover_sparks(
                 or (os.environ.get("DEPLOY_MODE") == "test")
                 or ("PYTEST_CURRENT_TEST" in os.environ)
             )
-            df_5m = (
-                (ohlcv_map.get(f"{clean_sym}:5m") or ohlcv_map.get(f"{clean_sym}:5minute"))
-                if ohlcv_map
-                else None
+            from engine.market_data_bus import get_ohlcv_cached_first
+
+            allow_mtf_rest = is_test_env or time.monotonic() < mtf_rest_deadline
+            df_5m = get_ohlcv_cached_first(
+                clean_sym,
+                exchange="NSE",
+                interval="5m",
+                days=3,
+                min_bars=6,
+                ohlcv_map=ohlcv_map,
+                allow_rest_fallback=allow_mtf_rest,
             )
-            if (df_5m is None or len(df_5m) < 6) and not is_test_env:
-                try:
-                    from engine.market_matrix import get_market_matrix
-
-                    mm = get_market_matrix()
-                    df_5m = mm.get_candles_df(clean_sym, timeframe="5m", limit=80)
-                except Exception:
-                    df_5m = None
-
-            if (df_5m is None or len(df_5m) < 6) and (
-                is_test_env or time.monotonic() < mtf_rest_deadline
-            ):
-                from market.history import get_ohlcv
-
-                df_5m = get_ohlcv(clean_sym, exchange="NSE", interval="5minute", days=3)
-                if df_5m is not None and len(df_5m) >= 6 and not is_test_env:
-                    try:
-                        from engine.market_matrix import get_market_matrix
-
-                        get_market_matrix().seed_historical_candles(clean_sym, "5m", df_5m)
-                    except Exception as e_seed5:
-                        logger.debug(
-                            f"[IntradaySpark] MarketMatrix 5m seed skipped for {clean_sym}: {e_seed5}"
-                        )
-
-            df_15m = (
-                (ohlcv_map.get(f"{clean_sym}:15m") or ohlcv_map.get(f"{clean_sym}:15minute"))
-                if ohlcv_map
-                else None
+            df_15m = get_ohlcv_cached_first(
+                clean_sym,
+                exchange="NSE",
+                interval="15m",
+                days=5,
+                min_bars=10,
+                ohlcv_map=ohlcv_map,
+                allow_rest_fallback=allow_mtf_rest,
             )
-            if (df_15m is None or len(df_15m) < 10) and not is_test_env:
-                try:
-                    from engine.market_matrix import get_market_matrix
-
-                    df_15m = get_market_matrix().get_candles_df(
-                        clean_sym, timeframe="15m", limit=80
-                    )
-                except Exception:
-                    df_15m = None
-
-            if (df_15m is None or len(df_15m) < 10) and (
-                is_test_env or time.monotonic() < mtf_rest_deadline
-            ):
-                from market.history import get_ohlcv
-
-                df_15m = get_ohlcv(clean_sym, exchange="NSE", interval="15minute", days=5)
-                if df_15m is not None and len(df_15m) >= 10 and not is_test_env:
-                    try:
-                        from engine.market_matrix import get_market_matrix
-
-                        get_market_matrix().seed_historical_candles(clean_sym, "15m", df_15m)
-                    except Exception as e_seed15:
-                        logger.debug(
-                            f"[IntradaySpark] MarketMatrix 15m seed skipped for {clean_sym}: {e_seed15}"
-                        )
 
             from analysis.market_structure import compute_mtf_alignment
 

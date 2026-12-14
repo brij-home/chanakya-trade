@@ -729,26 +729,28 @@ class SmartFunnel:
                 logger.debug(f"[agent.smart_funnel] Non-fatal exception suppressed: {e_suppressed}")
 
         reports: list[PreFilterReport] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_sym = {
-                executor.submit(self.evaluate_stock_quant, sym, exchange, rrg_matrix): sym
-                for sym in symbols
-            }
-            for future in concurrent.futures.as_completed(future_to_sym):
-                try:
-                    res = future.result()
-                    reports.append(res)
-                except Exception as e:
-                    sym = future_to_sym[future]
-                    reports.append(
-                        PreFilterReport(
-                            symbol=sym,
-                            exchange=exchange,
-                            score=0.0,
-                            qualified=False,
-                            rejection_reason=f"Evaluation failed: {e}",
-                        )
+        from engine.shared_executors import get_scan_executor
+
+        executor = get_scan_executor(max_workers=max_workers)
+        future_to_sym = {
+            executor.submit(self.evaluate_stock_quant, sym, exchange, rrg_matrix): sym
+            for sym in symbols
+        }
+        for future in concurrent.futures.as_completed(future_to_sym):
+            try:
+                res = future.result()
+                reports.append(res)
+            except Exception as e:
+                sym = future_to_sym[future]
+                reports.append(
+                    PreFilterReport(
+                        symbol=sym,
+                        exchange=exchange,
+                        score=0.0,
+                        qualified=False,
+                        rejection_reason=f"Evaluation failed: {e}",
                     )
+                )
         return sorted(reports, key=lambda r: r.score, reverse=True)
 
     # ── Stage 2: Multi-Agent Synthesis on Top Qualified Setups ─────────────────

@@ -32,6 +32,12 @@ describe('Phase D OpsDeck Graduation & RED Telemetry Panel', () => {
                     required_trades: 30,
                     avg_slippage_bps: 7.5,
                     avg_total_tco_bps: 18.2,
+                    sleeve_scope: 'GG4_INDEX',
+                    auto_paper_shadow_enabled: true,
+                    open_shadow_positions: 2,
+                    replay_gg4_trade_count: 1519,
+                    legacy_non_gg4_trade_count: 60,
+                    non_gg4_paper_trade_count: 0,
                   },
                 },
                 {
@@ -93,6 +99,9 @@ describe('Phase D OpsDeck Graduation & RED Telemetry Panel', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('grad-tco-progress')).toHaveTextContent('14 / 30')
+      expect(screen.getByTestId('grad-tco-scope')).toHaveTextContent(
+        'GG4_INDEX PAPER • Shadow ON • Open 2 • Excl: 1519 Replay / 60 Non-GG4'
+      )
       expect(screen.getByTestId('telemetry-ram-status')).toHaveTextContent('NOMINAL')
       expect(screen.getByTestId('grad-static-ip-badge')).toHaveTextContent('PENDING_STATIC_IP')
       expect(screen.getByText('market_event_bus')).toBeInTheDocument()
@@ -133,6 +142,55 @@ describe('Phase D OpsDeck Graduation & RED Telemetry Panel', () => {
     await waitFor(() => {
       expect(screen.getByTestId('ops-graduation-panel')).toBeInTheDocument()
       expect(screen.getByTestId('telemetry-ram-status')).toHaveTextContent('HIGH (>80%)')
+    })
+  })
+
+  it('renders live backend telemetry-red queue schema (depth, oldest_age_ms, warn_age_ms, breach)', async () => {
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (String(url).includes('/api/system/graduation')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ zero_futures_policy_active: true, checks: [] }),
+        })
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            memory_pressure: { process_rss_mb: 780, system_ram_pct: 62.0, pressure_warning: false },
+            red: {
+              queue_age_alerts: [{ queue_name: 'ws_dispatch_queue', depth: 412, oldest_age_ms: 8250.4 }],
+              queues: {
+                ws_dispatch_queue: {
+                  depth: 412,
+                  capacity: 32768,
+                  utilization_pct: 1.26,
+                  oldest_age_ms: 8250.4,
+                  warn_age_ms: 5000.0,
+                  queue_age_breach: true,
+                },
+                market_event_bus: {
+                  depth: 1,
+                  capacity: 16384,
+                  utilization_pct: 0.01,
+                  oldest_age_ms: 0.2,
+                  warn_age_ms: 5000.0,
+                  queue_age_breach: false,
+                },
+              },
+            },
+          }),
+      })
+    })
+
+    render(<OpsGraduationTelemetryPanel />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('telemetry-queue-alerts')).toHaveTextContent('1 Alert(s)')
+      expect(screen.getByText('412 / 32768 (1.3%)')).toBeInTheDocument()
+      expect(screen.getByText('8250.4')).toBeInTheDocument()
+      expect(screen.getByText('BREACH')).toBeInTheDocument()
+      expect(screen.getByText('OK')).toBeInTheDocument()
     })
   })
 })

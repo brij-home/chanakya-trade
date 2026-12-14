@@ -1,0 +1,16 @@
+{
+  "command-token-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/command_token_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

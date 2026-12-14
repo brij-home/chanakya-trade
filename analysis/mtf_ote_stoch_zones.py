@@ -27,29 +27,15 @@ logger = logging.getLogger("chanakya.analysis.mtf_ote_stoch_zones")
 
 def normalize_ohlcv(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     """Normalize OHLCV columns to lowercase and enforce tz-naive index."""
-    if df is None or getattr(df, "empty", True) or len(df) < 5:
-        return None
-    col_map = {str(c).lower(): c for c in df.columns}
-    for req in ("open", "high", "low", "close"):
-        if req not in col_map:
-            return None
-    out = pd.DataFrame(
-        {
-            "open": pd.to_numeric(df[col_map["open"]], errors="coerce"),
-            "high": pd.to_numeric(df[col_map["high"]], errors="coerce"),
-            "low": pd.to_numeric(df[col_map["low"]], errors="coerce"),
-            "close": pd.to_numeric(df[col_map["close"]], errors="coerce"),
-            "volume": pd.to_numeric(df[col_map["volume"]], errors="coerce").fillna(0.0)
-            if "volume" in col_map
-            else pd.Series(0.0, index=df.index),
-        },
-        index=df.index,
-    ).dropna(subset=["open", "high", "low", "close"])
-    if out.empty:
-        return None
-    if isinstance(out.index, pd.DatetimeIndex) and out.index.tz is not None:
-        out.index = out.index.tz_localize(None)
-    return out
+    from market.ohlcv_utils import normalize_ohlcv_df
+
+    return normalize_ohlcv_df(
+        df,
+        min_bars=5,
+        require_open=True,
+        coerce_numeric=True,
+        dropna_ohlc=True,
+    )
 
 
 def resample_causal_bars(

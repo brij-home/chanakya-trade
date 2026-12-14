@@ -324,7 +324,7 @@ def test_groq_model_cascade_prioritizes_speed_reasoning_and_tool_calling():
         prov = _build_custom_openai_provider("groq", None, MagicMock(), "sys")
     assert prov is not None
     models = [m.strip() for m in prov.model.split(",")]
-    assert models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    assert models == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
 
 
 def test_cascading_provider_fails_over_on_inline_gemini_error_string():
@@ -1558,3 +1558,66 @@ def test_fast_llm_scrutiny_passes_thinking_budget_zero_unconditionally():
     assert res.status == "APPROVED"
     assert captured.get("thinking_budget") == 0
     assert captured.get("max_tokens") == 700
+
+
+def test_gemini_404_model_not_found_does_not_cooldown_keys_and_skips_to_next_model():
+    """A 404 on a deprecated model name must fail over immediately to the next model without cooling down API keys."""
+    from google.genai import types as genai_types
+    from agent.core import GeminiProvider
+
+    prov = GeminiProvider.__new__(GeminiProvider)
+    prov.model = "gemini-dead-preview,gemini-3.6-flash"
+    prov.registry = MagicMock()
+    prov.system_prompt = "sys"
+    prov.supports_tools = False
+    prov.default_max_tokens = 1200
+    prov._genai_types = genai_types
+    prov._clients = [MagicMock(), MagicMock()]
+    prov._client_cooldowns = {}
+    prov._client_idx = 0
+    prov._pool_lock = threading.Lock()
+    prov._pace_request = lambda: None
+
+    dead_sess = MagicMock()
+    dead_sess.send_message.side_effect = RuntimeError(
+        "404 not_found. {'error': {'code': 404, 'message': 'models/gemini-dead-preview is not found'}}"
+    )
+    ok_sess = MagicMock()
+    ok_part = MagicMock()
+    ok_part.function_call = None
+    ok_part.text = "Recovered cleanly"
+    ok_cand = MagicMock()
+    ok_cand.content.parts = [ok_part]
+    ok_resp = MagicMock()
+    ok_resp.text = "Recovered cleanly"
+    ok_resp.candidates = [ok_cand]
+    ok_sess.send_message.return_value = ok_resp
+
+    created_models = []
+
+    def _create_side_effect(model=None, **kwargs):
+        created_models.append(model)
+        return dead_sess if model == "gemini-dead-preview" else ok_sess
+
+    for c in prov._clients:
+        c.chats.create.side_effect = _create_side_effect
+
+    with patch("engine.telemetry.record_event"):
+        out = prov.chat(messages=[{"role": "user", "content": "hi"}], stream=False)
+
+    assert out == "Recovered cleanly"
+    assert prov._client_cooldowns == {}
+    assert created_models == ["gemini-dead-preview", "gemini-3.6-flash"]
+
+
+def test_mcx_commodity_never_normalizes_to_nse_eq():
+    """Commodities like CRUDEOIL must never leak into NSE:CRUDEOIL-EQ."""
+    from market.quotes import normalize_instrument
+    from market.websocket import _to_ws_symbol
+
+    assert normalize_instrument("NSE:CRUDEOIL-EQ") == "MCX:CRUDEOIL"
+    assert normalize_instrument("NSE:CRUDEOIL") == "MCX:CRUDEOIL"
+    assert normalize_instrument("CRUDEOIL") == "MCX:CRUDEOIL"
+    ws_sym = _to_ws_symbol("NSE:CRUDEOIL-EQ")
+    assert ws_sym.startswith("MCX:CRUDEOIL")
+    assert not ws_sym.startswith("NSE:")

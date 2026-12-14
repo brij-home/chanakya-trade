@@ -29,6 +29,7 @@ export default function ConvictionScoreCard({
   pcr = null,
   blastRadar = [],
   convictionScore = null,
+  matrixBias = null,
 }) {
   const { call } = useAPI()
   const [score, setScore] = useState(convictionScore)
@@ -57,6 +58,7 @@ export default function ConvictionScoreCard({
           blast_score: topBlast?.score ?? undefined,
           vol_oi_ratio: topBlast?.vol_oi_ratio ?? undefined,
           imbalance_ratio: topBlast?.imbalance_ratio ?? undefined,
+          blast_option_type: topBlast?.option_type ?? undefined,
         })
         if (res?.data) {
           setScore(res.data)
@@ -101,6 +103,10 @@ export default function ConvictionScoreCard({
   const factors = score.factors ?? []
   const posSize = score.recommended_position_size ?? 'FLAT'
   const veto = score.veto
+  const neutralCount = Math.max(
+    0,
+    factors.length - (score.bullish_count ?? 0) - (score.bearish_count ?? 0) - (score.unavailable_count ?? 0)
+  )
 
   // Color palettes per verdict
   const verdictStyles = {
@@ -161,8 +167,7 @@ export default function ConvictionScoreCard({
   const factorSignalIcon = (signal) => {
     if (signal === 'BULLISH') return '▲'
     if (signal === 'BEARISH') return '▼'
-    if (signal === 'UNAVAILABLE') return '—'
-    return '●'
+    return ''
   }
 
   const posSizeBadge = {
@@ -247,12 +252,18 @@ export default function ConvictionScoreCard({
             <span className="ml-auto text-[11px] text-muted font-mono">{score.as_of}</span>
           </div>
 
-          <div className="flex items-center gap-1.5 text-[11px] font-mono">
+          <div className="flex items-center gap-1.5 text-[11px] font-mono flex-wrap">
             <span className="text-emerald-600 dark:text-emerald-400 font-bold">{score.bullish_count}▲ Bullish</span>
             <span className="text-muted">/</span>
             <span className="text-rose-600 dark:text-rose-400 font-bold">{score.bearish_count}▼ Bearish</span>
             <span className="text-muted">/</span>
-            <span className="text-muted">{score.unavailable_count}— Neutral</span>
+            <span className="text-amber-600 dark:text-amber-400 font-semibold">{neutralCount} Neutral</span>
+            {(score.unavailable_count ?? 0) > 0 && (
+              <>
+                <span className="text-muted">/</span>
+                <span className="text-muted">{score.unavailable_count} N/A</span>
+              </>
+            )}
             <span className="text-muted/60 text-[10px] ml-auto font-sans font-semibold">12-Factor Orthogonal Engine</span>
           </div>
 
@@ -287,109 +298,166 @@ export default function ConvictionScoreCard({
       {expanded && factors.length > 0 && (
         <div className="px-3 pb-3 space-y-2.5 border-t border-border/30 pt-2.5 bg-surface/30">
           {/* Data-Driven Trade Plan & ETA Section */}
-          {score.trade_plan && (
+          {score.trade_plan && (() => {
+            const tp = score.trade_plan
+            const isTied = (score.bullish_count ?? 0) === (score.bearish_count ?? 0)
+            const matrixIsBear = Boolean(matrixBias && String(matrixBias).toUpperCase().includes('BEAR'))
+            const matrixIsBull = Boolean(matrixBias && String(matrixBias).toUpperCase().includes('BULL'))
+            const hasMatrixConflict = (tp.direction === 'LONG' && matrixIsBear) || (tp.direction === 'SHORT' && matrixIsBull)
+            const isPoorRR = tp.is_asymmetry_viable === false
+
+            return (
             <div className="p-3 rounded-xl bg-elevated/50 border border-border/50 space-y-2.5">
               <div className="flex items-center justify-between flex-wrap gap-1">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[10px] font-black uppercase tracking-wider text-text flex items-center gap-1">
                     <span>📐</span> Data-Driven Trade Plan
                   </span>
                   <span className={`text-[10px] font-black px-1.5 py-0.2 rounded border uppercase ${
-                    score.trade_plan.direction === 'LONG'
+                    tp.direction === 'LONG'
                       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
                       : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
                   }`}>
-                    {score.trade_plan.direction}
+                    {tp.direction}
                   </span>
+                  {isTied && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded border bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40">
+                      TIED SIGNALS ({score.bullish_count} vs {score.bearish_count})
+                    </span>
+                  )}
+                  {hasMatrixConflict && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded border bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40">
+                      CONFLICTS WITH MATRIX ({matrixBias})
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded border ${
-                    score.trade_plan.is_asymmetry_viable
+                    tp.is_asymmetry_viable
                       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
-                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
                   }`}>
-                    ⚖️ R:R {score.trade_plan.rr_t2}:1
+                    ⚖️ R:R {tp.rr_t2}:1 {isPoorRR ? '• POOR R:R' : ''}
                   </span>
                   <span className="text-[11px] font-mono text-muted">
-                    Entry: ₹{score.trade_plan.entry_price?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
+                    Entry: ₹{tp.entry_price?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
                   </span>
                 </div>
               </div>
 
+              {(isPoorRR || hasMatrixConflict || verdict === 'WAIT') && (
+                <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[10.5px] font-ui text-rose-600 dark:text-rose-300 leading-snug">
+                  <strong>⚠️ Execution Caution:</strong>{' '}
+                  {isPoorRR
+                    ? (tp.asymmetry_note || `R:R asymmetry rejected (${tp.asymmetry_verdict}). Avoid naked directional entry; prefer defined-risk spreads or stand down.`)
+                    : hasMatrixConflict
+                    ? `12-Factor spot trend (${tp.direction}) diverges from Options Chain Matrix (${matrixBias}). Reduce size or wait for alignment.`
+                    : `Conviction is ${verdict} (${total}/100). Stand down until alignment improves.`}
+                </div>
+              )}
+
               {/* Levels Grid: Invalidation (SL) vs Targets */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10px]">
+              <div className={`grid grid-cols-1 ${tp.target_3 > 0 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-2 text-[10px]`}>
                 {/* Invalidation Stop-Loss */}
                 <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/20">
                   <div className="flex items-center justify-between text-rose-600 dark:text-rose-400 font-bold text-[11px] uppercase">
                     <span>🛑 Invalidation (SL)</span>
-                    <span className="font-mono">-{score.trade_plan.stop_distance_pts} pts</span>
+                    <span className="font-mono">-{tp.stop_distance_pts} pts</span>
                   </div>
                   <div className="font-mono font-black text-sm text-text mt-0.5">
-                    ₹{score.trade_plan.invalidation_stop?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
+                    ₹{tp.invalidation_stop?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
                   </div>
                   <div className="text-[10px] text-muted leading-tight mt-1 line-clamp-2">
-                    {score.trade_plan.sl_rationale}
+                    {tp.sl_rationale}
                   </div>
                 </div>
 
                 {/* Target 1 (Friction Point) */}
                 <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-500/20">
                   <div className="flex items-center justify-between text-cyan-700 dark:text-cyan-400 font-bold text-[11px] uppercase">
-                    <span>🎯 Target 1 ({score.trade_plan.rr_t1}:1 R:R)</span>
-                    <span className="font-mono">+{score.trade_plan.t1_distance_pts} pts</span>
+                    <span>🎯 Target 1 ({tp.rr_t1}:1 R:R)</span>
+                    <span className="font-mono">+{tp.t1_distance_pts} pts</span>
                   </div>
                   <div className="font-mono font-black text-sm text-text mt-0.5">
-                    ₹{score.trade_plan.target_1?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
+                    ₹{tp.target_1?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
                   </div>
                   <div className="flex items-center gap-1 text-[10px] font-mono text-cyan-700/90 dark:text-cyan-300/80 mt-1">
-                    <span>⏱️ ETA: {score.trade_plan.eta_t1_str}</span>
+                    <span>⏱️ ETA: {tp.eta_t1_str}</span>
                   </div>
                   <div className="text-[10px] text-muted leading-tight mt-0.5 line-clamp-1">
-                    {score.trade_plan.t1_rationale}
+                    {tp.t1_rationale}
                   </div>
                 </div>
 
                 {/* Target 2 (Liquidity Expansion) */}
                 <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
                   <div className="flex items-center justify-between text-emerald-600 dark:text-emerald-400 font-bold text-[11px] uppercase">
-                    <span>🚀 Target 2 ({score.trade_plan.rr_t2}:1 R:R)</span>
-                    <span className="font-mono">+{score.trade_plan.t2_distance_pts} pts</span>
+                    <span>🚀 Target 2 ({tp.rr_t2}:1 R:R)</span>
+                    <span className="font-mono">+{tp.t2_distance_pts} pts</span>
                   </div>
                   <div className="font-mono font-black text-sm text-text mt-0.5">
-                    ₹{score.trade_plan.target_2?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
+                    ₹{tp.target_2?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
                   </div>
                   <div className="flex items-center gap-1 text-[10px] font-mono text-emerald-700/90 dark:text-emerald-300/80 mt-1">
-                    <span>⏱️ ETA: {score.trade_plan.eta_t2_str}</span>
+                    <span>⏱️ ETA: {tp.eta_t2_str}</span>
                   </div>
                   <div className="text-[10px] text-muted leading-tight mt-0.5 line-clamp-1">
-                    {score.trade_plan.t2_rationale}
+                    {tp.t2_rationale}
                   </div>
                 </div>
+
+                {/* Target 3 (Moonshot Runner) */}
+                {tp.target_3 > 0 && (
+                  <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/20">
+                    <div className="flex items-center justify-between text-amber-700 dark:text-amber-400 font-bold text-[11px] uppercase">
+                      <span>🔥 Runner ({tp.rr_t3}:1 R:R)</span>
+                      <span className="font-mono">+{tp.t3_distance_pts} pts</span>
+                    </div>
+                    <div className="font-mono font-black text-sm text-text mt-0.5">
+                      ₹{tp.target_3?.toLocaleString('en-IN', { minimumFractionDigits: 1 })}
+                    </div>
+                    <div className="flex items-center gap-1 text-[10px] font-mono text-amber-700/90 dark:text-amber-300/80 mt-1">
+                      <span>⏱️ ETA: {tp.eta_t3_str}</span>
+                    </div>
+                    <div className="text-[10px] text-muted leading-tight mt-0.5 line-clamp-1">
+                      {tp.t3_rationale}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* ETA, Clock & Options Friction Insights */}
               <div className="pt-1.5 border-t border-border/30 flex flex-col gap-1 text-[11px]">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-muted font-mono">
-                    ATR Velocity: <b className="text-text">{score.trade_plan.velocity_pts_per_bar} pts/5m bar</b>
+                    ATR Velocity: <b className="text-text">{tp.velocity_pts_per_bar} pts/5m bar</b>
                   </span>
                   <span className="text-muted font-mono">•</span>
                   <span className="text-muted">
-                    Session Clock: <b className={score.trade_plan.session_overrun_risk ? 'text-amber-400' : 'text-text'}>{score.trade_plan.session_clock_note}</b>
+                    Session Clock: <b className={tp.session_overrun_risk ? 'text-amber-400' : 'text-text'}>{tp.session_clock_note}</b>
                   </span>
+                  {tp.optimal_entry_range && (
+                    <>
+                      <span className="text-muted font-mono">•</span>
+                      <span className="text-muted font-mono">
+                        Pullback Zone: <b className="text-emerald-600 dark:text-emerald-400">{tp.optimal_entry_range}</b>
+                      </span>
+                    </>
+                  )}
                 </div>
-                {score.trade_plan.structure_advice && (
+                {tp.structure_advice && (
                   <div className="text-[11px] text-text/80 bg-surface/40 p-1.5 rounded border border-border/30 flex items-start gap-1.5">
                     <span className="text-xs">🛡️</span>
                     <div className="flex-1">
                       <span className="font-bold text-amber mr-1">Structure Guidance:</span>
-                      {score.trade_plan.structure_advice}
+                      {tp.structure_advice}
                     </div>
                   </div>
                 )}
               </div>
             </div>
-          )}
+            )
+          })()}
 
           {/* Axis Filter Pills + View Mode Toggle */}
           <div className="flex items-center justify-between gap-2 flex-wrap pb-1">
@@ -495,24 +563,32 @@ export default function ConvictionScoreCard({
 
                         {/* Score with mini bar */}
                         <td className="py-1.5 px-2.5 text-center whitespace-nowrap">
-                          <div className="inline-flex flex-col items-center gap-0.5 w-16">
-                            <div className="flex items-center gap-1 font-black text-[10px]">
-                              <span className={factorSignalBadge(f.signal)}>
-                                {factorSignalIcon(f.signal)}
-                              </span>
-                              <span className="text-text">{f.score}</span>
-                              <span className="text-[10px] text-muted font-normal">/10</span>
+                          {isUnavailable ? (
+                            <span className="text-[10px] font-mono font-bold text-muted px-2 py-0.5 rounded bg-surface border border-border/40">
+                              N/A
+                            </span>
+                          ) : (
+                            <div className="inline-flex flex-col items-center gap-0.5 w-16">
+                              <div className="flex items-center gap-1 font-black text-[10px]">
+                                {factorSignalIcon(f.signal) && (
+                                  <span className={factorSignalBadge(f.signal)}>
+                                    {factorSignalIcon(f.signal)}
+                                  </span>
+                                )}
+                                <span className="text-text">{f.score}</span>
+                                <span className="text-[10px] text-muted font-normal">/10</span>
+                              </div>
+                              <div className="w-full h-1 rounded-full bg-surface overflow-hidden border border-border/40">
+                                <div
+                                  className={`h-full rounded-full transition-all duration-300 ${
+                                    f.score >= 7 ? 'bg-emerald-500' :
+                                    f.score >= 5 ? 'bg-amber-500' : 'bg-rose-500'
+                                  }`}
+                                  style={{ width: `${(f.score / 10) * 100}%` }}
+                                />
+                              </div>
                             </div>
-                            <div className="w-full h-1 rounded-full bg-surface overflow-hidden border border-border/40">
-                              <div
-                                className={`h-full rounded-full transition-all duration-300 ${
-                                  f.score >= 7 ? 'bg-emerald-500' :
-                                  f.score >= 5 ? 'bg-amber-500' : 'bg-rose-500'
-                                }`}
-                                style={{ width: `${(f.score / 10) * 100}%` }}
-                              />
-                            </div>
-                          </div>
+                          )}
                         </td>
 
                         {/* Live Observation / Reading */}

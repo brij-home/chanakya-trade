@@ -58,21 +58,21 @@ def detect_pairs_arbitrage(
 
         try:
             import concurrent.futures
+            from engine.shared_executors import get_scan_executor
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _pool:
-                _fut = _pool.submit(analyze_pair, matched_pair[0], matched_pair[1])
-                try:
-                    # Hard 8s per-detector cap -- half of 18s scan cycle guard.
-                    # RCA: INC-005 2026-10-30 -- pairs_arbitrage stalled scan cycle at open.
-                    analysis = _fut.result(timeout=8.0)
-                except concurrent.futures.TimeoutError:
-                    logger.warning(
-                        "[pairs_arbitrage] analyze_pair(%s, %s) exceeded 8s timeout "
-                        "-- skipping this cycle",
-                        matched_pair[0],
-                        matched_pair[1],
-                    )
-                    return None
+            _fut = get_scan_executor().submit(analyze_pair, matched_pair[0], matched_pair[1])
+            try:
+                # Hard 8s per-detector cap -- half of 18s scan cycle guard.
+                # RCA: INC-005 2026-10-30 -- pairs_arbitrage stalled scan cycle at open.
+                analysis = _fut.result(timeout=8.0)
+            except concurrent.futures.TimeoutError:
+                logger.warning(
+                    "[pairs_arbitrage] analyze_pair(%s, %s) exceeded 8s timeout "
+                    "-- skipping this cycle",
+                    matched_pair[0],
+                    matched_pair[1],
+                )
+                return None
         except Exception as exc:
             logger.debug("Failed analyzing pair %s: %s", matched_pair, exc)
             return None

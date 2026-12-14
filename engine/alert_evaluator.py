@@ -7,6 +7,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
@@ -1169,10 +1171,177 @@ def _resolve_cost_aware_breakeven_stop(
     return fallback_be
 
 
+_PHANTOM_WARN_LOCK = threading.Lock()
+_PHANTOM_WARN_LAST: dict[tuple[str, str], float] = {}
+
+
+def _should_log_phantom_warning(
+    alert_id: str, side_key: str, *, cooldown_sec: float = 60.0
+) -> bool:
+    """Rate-limit repeated identical phantom-tick warnings per alert and direction."""
+    now_m = time.monotonic()
+    k = (str(alert_id or ""), str(side_key or ""))
+    with _PHANTOM_WARN_LOCK:
+        last = _PHANTOM_WARN_LAST.get(k)
+        if last is not None and (now_m - last) < cooldown_sec:
+            return False
+        if len(_PHANTOM_WARN_LAST) >= 256:
+            oldest_k = min(_PHANTOM_WARN_LAST, key=_PHANTOM_WARN_LAST.get)  # type: ignore[arg-type]
+            _PHANTOM_WARN_LAST.pop(oldest_k, None)
+        _PHANTOM_WARN_LAST[k] = now_m
+        return True
+
+
+def _resolve_live_exchange_hl(
+    alert: Any,
+    lookup_sym: str,
+    day_high: float,
+    day_low: float,
+    current_ltp: float,
+    *,
+    is_bullish: bool,
+    is_coherent: bool,
+    is_testing_env: bool,
+) -> tuple[float, float]:
+    """Refresh stale creation-time alert high/low from live quotes & L2 book before rejecting ticks."""
+    clean_s = lookup_sym.split(":", 1)[-1].strip()
+    exch_sym_cands = [lookup_sym]
+    if clean_s:
+        for pref in (
+            clean_s,
+            f"NFO:{clean_s}",
+            f"NSE:{clean_s}",
+            f"BFO:{clean_s}",
+            f"BSE:{clean_s}",
+        ):
+            if pref not in exch_sym_cands:
+                exch_sym_cands.append(pref)
+
+    # 1. Zero-latency WS/cache quote high/low refresh
+    try:
+        from market.quotes import get_quote
+
+        ws_q = get_quote(exch_sym_cands, ws_only=True) or {}
+        if isinstance(ws_q, dict):
+            for c in exch_sym_cands:
+                q_obj = ws_q.get(c)
+                if q_obj is not None:
+                    qh = float(getattr(q_obj, "high", 0.0) or 0.0)
+                    ql = float(getattr(q_obj, "low", 0.0) or 0.0)
+                    if qh > day_high:
+                        day_high = qh
+                    if ql > 0 and (day_low <= 0 or ql < day_low):
+                        day_low = ql
+                    if qh > 0 or ql > 0:
+                        break
+    except Exception as exc_ws_hl:
+        logger.debug(f"[AlertEvaluator] WS OHLC refresh skipped for {lookup_sym}: {exc_ws_hl}")
+
+    needs_bull_check = bool(
+        is_bullish and day_high > 0 and is_coherent and current_ltp > day_high * 1.02
+    )
+    needs_bear_check = bool(
+        (not is_bullish) and day_low > 0 and is_coherent and current_ltp < day_low * 0.98
+    )
+
+    # 2. Fresh OHLC lookup when threshold exceeded or missing in live runtime (fixes stale alert.metrics['high'])
+    if (
+        needs_bull_check or needs_bear_check or day_high <= 0 or day_low <= 0
+    ) and not is_testing_env:
+        try:
+            from market.quotes import get_ohlc
+
+            ohlc = get_ohlc(lookup_sym)
+            if isinstance(ohlc, dict):
+                lh = float(ohlc.get("high") or 0.0)
+                ll = float(ohlc.get("low") or 0.0)
+                if lh > day_high:
+                    day_high = lh
+                if ll > 0 and (day_low <= 0 or ll < day_low):
+                    day_low = ll
+        except Exception as exc_ohlc:
+            logger.debug(
+                f"[AlertEvaluator] Live get_ohlc fallback skipped for {lookup_sym}: {exc_ohlc}"
+            )
+
+    # 3. Fast-tick lag corroborate via live L2 order book before flagging phantom tick
+    if not is_testing_env and is_coherent:
+        still_above = bool(is_bullish and day_high > 0 and current_ltp > day_high * 1.02)
+        still_below = bool((not is_bullish) and day_low > 0 and current_ltp < day_low * 0.98)
+        if still_above or still_below:
+            best_bid = 0.0
+            best_ask = 0.0
+            try:
+                from market.order_book import get_depth_book
+
+                for c in exch_sym_cands:
+                    db = get_depth_book(c)
+                    if db and (getattr(db, "best_bid", 0.0) or getattr(db, "best_ask", 0.0)):
+                        best_bid = float(getattr(db, "best_bid", 0.0) or 0.0)
+                        best_ask = float(getattr(db, "best_ask", 0.0) or 0.0)
+                        break
+            except Exception as exc_db:
+                logger.debug(
+                    f"[AlertEvaluator] Depth book sanity lookup skipped for {lookup_sym}: {exc_db}"
+                )
+            if best_bid <= 0 and best_ask <= 0:
+                try:
+                    from market.fyers_tbt_manager import fyers_tbt_manager
+
+                    d_tbt = fyers_tbt_manager.get_depth(lookup_sym)
+                    if isinstance(d_tbt, dict):
+                        bids = d_tbt.get("bids") or []
+                        asks = d_tbt.get("asks") or []
+                        if bids:
+                            best_bid = float(bids[0].get("price", 0.0) or 0.0)
+                        if asks:
+                            best_ask = float(asks[0].get("price", 0.0) or 0.0)
+                except Exception as exc_tbt:
+                    logger.debug(
+                        f"[AlertEvaluator] TBT depth sanity skipped for {lookup_sym}: {exc_tbt}"
+                    )
+
+            ref_lo = best_bid if best_bid > 0 else best_ask
+            ref_hi = best_ask if best_ask > 0 else best_bid
+            if ref_lo > 0 and ref_hi > 0 and (ref_lo * 0.975 <= current_ltp <= ref_hi * 1.025):
+                if still_above:
+                    day_high = max(day_high, float(current_ltp))
+                if still_below:
+                    day_low = (
+                        min(day_low, float(current_ltp)) if day_low > 0 else float(current_ltp)
+                    )
+
+    # Sync validated exchange extremes back to alert metadata so subsequent ticks stay fast & accurate
+    metrics_ref = getattr(alert, "metrics", None)
+    if isinstance(metrics_ref, dict):
+        if day_high > float(metrics_ref.get("high") or 0.0):
+            metrics_ref["high"] = day_high
+        if day_low > 0 and (
+            float(metrics_ref.get("low") or 0.0) <= 0
+            or day_low < float(metrics_ref.get("low") or 0.0)
+        ):
+            metrics_ref["low"] = day_low
+    if hasattr(alert, "high") and day_high > float(getattr(alert, "high", 0.0) or 0.0):
+        try:
+            alert.high = day_high
+        except Exception as exc_sh:
+            logger.debug(f"[AlertEvaluator] alert.high update skipped: {exc_sh}")
+    if hasattr(alert, "low") and day_low > 0:
+        try:
+            cur_al = float(getattr(alert, "low", 0.0) or 0.0)
+            if cur_al <= 0 or day_low < cur_al:
+                alert.low = day_low
+        except Exception as exc_sl:
+            logger.debug(f"[AlertEvaluator] alert.low update skipped: {exc_sl}")
+    return day_high, day_low
+
+
 def evaluate_alert_targets_and_trailing(
     alert: Any,
     current_ltp: Optional[float] = None,
     current_volume_ratio: Optional[float] = None,
+    exchange_day_high: Optional[float] = None,
+    exchange_day_low: Optional[float] = None,
 ) -> Optional[TargetTrailingEvaluation]:
     """
     Evaluates an active AutoAlert against current market price to determine:
@@ -1214,7 +1383,12 @@ def evaluate_alert_targets_and_trailing(
     exch = getattr(alert, "exchange", "NSE") or "NSE"
 
     if is_option and c_sym:
-        lookup_sym = c_sym if ":" in c_sym else f"{exch}:{c_sym}"
+        opt_exch = (
+            "BFO"
+            if str(exch).upper() in ("BSE", "BFO")
+            else ("NFO" if str(exch).upper() in ("NSE", "NFO") else exch)
+        )
+        lookup_sym = c_sym if ":" in c_sym else f"{opt_exch}:{c_sym}"
     else:
         lookup_sym = f"{exch}:{raw_sym}" if (raw_sym and ":" not in raw_sym) else raw_sym
 
@@ -1450,41 +1624,86 @@ def evaluate_alert_targets_and_trailing(
     # Reference stop loss
     stop = None
     plan = getattr(alert, "actionable_plan", None)
-    # Check canonical trade_plan invalidation_stop first
-    if plan and isinstance(plan, dict):
-        tp = plan.get("trade_plan")
-        if isinstance(tp, dict) and tp.get("invalidation_stop"):
+    _opt_spot_ref = float(getattr(alert, "underlying_spot", 0.0) or 0.0)
+    _opt_strike_ref = getattr(alert, "strike", None)
+
+    def _is_coherent_stop(val: Optional[float]) -> bool:
+        if not val or val <= 0:
+            return False
+        if not is_option:
+            return True
+        if _opt_strike_ref and abs(val - float(_opt_strike_ref)) < 1e-6:
+            return False
+        if _opt_spot_ref > 0 and (
+            abs(val - _opt_spot_ref) / _opt_spot_ref < 0.20 or val >= _opt_spot_ref * 0.35
+        ):
+            return False
+        if not is_option_sell and entry and entry > 0 and val >= entry * 2.5:
+            return False
+        return True
+
+    if is_option:
+        # For options, check option-native SL fields BEFORE trade_plan.invalidation_stop (which can hold spot SL)
+        for _cand_raw in (
+            getattr(alert, "initial_stop_loss", None),
+            (plan.get("option_plan") or {}).get("sl_premium")
+            if isinstance(plan, dict) and isinstance(plan.get("option_plan"), dict)
+            else None,
+            getattr(alert, "stop_loss", None),
+            plan.get("stop_loss") if isinstance(plan, dict) else None,
+            plan.get("invalidation_stop") if isinstance(plan, dict) else None,
+            (plan.get("trade_plan") or {}).get("invalidation_stop")
+            if isinstance(plan, dict) and isinstance(plan.get("trade_plan"), dict)
+            else None,
+        ):
+            if _cand_raw is None:
+                continue
             try:
-                stop = float(tp["invalidation_stop"])
+                if isinstance(_cand_raw, str):
+                    _m_c = re.search(r"[\d,]+(?:\.\d+)?", _cand_raw)
+                    _cand_f = float(_m_c.group(0).replace(",", "")) if _m_c else 0.0
+                else:
+                    _cand_f = float(_cand_raw)
             except (ValueError, TypeError):
-                stop = None
-    if not stop and getattr(alert, "initial_stop_loss", None) and alert.initial_stop_loss > 0:
-        stop = float(alert.initial_stop_loss)
-    if not stop and getattr(alert, "stop_loss", None) and alert.stop_loss > 0:
-        stop = float(alert.stop_loss)
-    if (
-        not stop
-        and not is_option
-        and plan
-        and (
-            plan.get("instrument_type") == "OPTION"
-            or plan.get("preferred_vehicle") == "DEFINED_RISK_OPTION"
-        )
-    ):
-        fut_ref = plan.get("futures_reference")
-        if fut_ref and isinstance(fut_ref, dict) and fut_ref.get("stop_loss"):
-            stop = float(fut_ref["stop_loss"])
-        elif alert.stop_loss and alert.stop_loss > 0:
-            stop = alert.stop_loss
-    elif not stop and plan and plan.get("stop_loss"):
-        m_sl = re.search(r"[\d,]+(?:\.\d+)?", str(plan["stop_loss"]))
-        if m_sl:
-            try:
-                stop = float(m_sl.group(0).replace(",", ""))
-            except ValueError as e_suppressed:
-                logger.debug(
-                    f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
-                )
+                continue
+            if _is_coherent_stop(_cand_f):
+                stop = _cand_f
+                break
+    else:
+        # Check canonical trade_plan invalidation_stop first for equity/futures
+        if plan and isinstance(plan, dict):
+            tp = plan.get("trade_plan")
+            if isinstance(tp, dict) and tp.get("invalidation_stop"):
+                try:
+                    stop = float(tp["invalidation_stop"])
+                except (ValueError, TypeError):
+                    stop = None
+        if not stop and getattr(alert, "initial_stop_loss", None) and alert.initial_stop_loss > 0:
+            stop = float(alert.initial_stop_loss)
+        if not stop and getattr(alert, "stop_loss", None) and alert.stop_loss > 0:
+            stop = float(alert.stop_loss)
+        if (
+            not stop
+            and plan
+            and (
+                plan.get("instrument_type") == "OPTION"
+                or plan.get("preferred_vehicle") == "DEFINED_RISK_OPTION"
+            )
+        ):
+            fut_ref = plan.get("futures_reference")
+            if fut_ref and isinstance(fut_ref, dict) and fut_ref.get("stop_loss"):
+                stop = float(fut_ref["stop_loss"])
+            elif alert.stop_loss and alert.stop_loss > 0:
+                stop = alert.stop_loss
+        elif not stop and plan and plan.get("stop_loss"):
+            m_sl = re.search(r"[\d,]+(?:\.\d+)?", str(plan["stop_loss"]))
+            if m_sl:
+                try:
+                    stop = float(m_sl.group(0).replace(",", ""))
+                except ValueError as e_suppressed:
+                    logger.debug(
+                        f"[engine.alert_evaluator] Non-fatal exception suppressed: {e_suppressed}"
+                    )
     if not stop:
         stop = round(entry * 0.98 if is_bullish else entry * 1.02, 2)
 
@@ -1893,42 +2112,61 @@ def evaluate_alert_targets_and_trailing(
             is_t0_5_hit = bool(t0_5_level and current_ltp <= t0_5_level and t0_5_level > t1_level)
 
     # Exchange High/Low & Dirty Tick Sanity Filter:
-    # Discard unverified phantom spikes where current_ltp violates the day's exchange high/low.
-    # Primarily guards option contracts against broker token cross-pollution or unverified feed spikes.
-    day_high = float(
+    # Discard unverified phantom spikes where current_ltp violates verified live exchange high/low.
+    # Refreshes stale creation-time alert.high/low against live quote & L2 depth before rejecting genuine runners.
+    alert_day_high = float(
         getattr(alert, "high", 0.0) or (getattr(alert, "metrics", {}) or {}).get("high", 0.0) or 0.0
     )
-    day_low = float(
+    alert_day_low = float(
         getattr(alert, "low", 0.0) or (getattr(alert, "metrics", {}) or {}).get("low", 0.0) or 0.0
+    )
+    day_high = max(alert_day_high, float(exchange_day_high or 0.0))
+    ex_low_in = float(exchange_day_low or 0.0)
+    day_low = (
+        min(v for v in (alert_day_low, ex_low_in) if v > 0)
+        if (alert_day_low > 0 or ex_low_in > 0)
+        else 0.0
     )
 
     if is_t1_hit or is_t2_hit or is_final_hit:
         try:
-            if (
-                is_option
-                and (day_high <= 0 or day_low <= 0)
-                and not os.environ.get("CHANAKYA_TESTING")
-            ):
-                lookup_sym = getattr(alert, "contract_symbol", None) or (
-                    f"{alert.exchange}:{alert.symbol}"
-                    if ":" not in getattr(alert, "symbol", "")
-                    else getattr(alert, "symbol", "")
-                )
-                from market.quotes import get_ohlc
-
-                ohlc = get_ohlc(lookup_sym)
-                if ohlc and isinstance(ohlc, dict):
-                    day_high = day_high or float(ohlc.get("high") or 0.0)
-                    day_low = day_low or float(ohlc.get("low") or 0.0)
-
+            is_testing_env = (
+                (os.environ.get("CHANAKYA_TESTING") == "1")
+                or (os.environ.get("DEPLOY_MODE") == "test")
+                or ("PYTEST_CURRENT_TEST" in os.environ)
+                or (getattr(alert, "environment", "LIVE") == "TEST")
+                or (not getattr(alert, "is_live", True))
+            )
+            is_coherent = (entry <= 0) or (0.4 * entry <= (day_high or entry) <= 2.5 * entry)
+            day_high, day_low = _resolve_live_exchange_hl(
+                alert,
+                lookup_sym,
+                day_high,
+                day_low,
+                float(current_ltp),
+                is_bullish=is_bullish,
+                is_coherent=is_coherent,
+                is_testing_env=is_testing_env,
+            )
             is_coherent = (entry <= 0) or (0.4 * entry <= day_high <= 2.5 * entry)
+            aid_s = str(getattr(alert, "alert_id", "") or getattr(alert, "symbol", ""))
+            is_opt_contract = bool(
+                getattr(alert, "option_type", None)
+                or getattr(alert, "strike", None)
+                or str(getattr(alert, "derivative_type", "") or "").upper()
+                in ("CE", "PE", "OPTION")
+            )
+            tol_up = 1.10 if is_opt_contract else 1.02
+            tol_dn = 0.90 if is_opt_contract else 0.98
+            tol_label = "10%" if is_opt_contract else "2%"
 
             if is_bullish and day_high > 0 and is_coherent:
-                if current_ltp > day_high * 1.02:
-                    logger.warning(
-                        f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
-                        f"current_ltp={current_ltp} exceeds exchange day_high={day_high} by >2%."
-                    )
+                if current_ltp > day_high * tol_up:
+                    if _should_log_phantom_warning(aid_s, "HIGH"):
+                        logger.warning(
+                            f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
+                            f"current_ltp={current_ltp} exceeds exchange day_high={day_high} by >{tol_label}."
+                        )
                     current_ltp = day_high
                     pnl_pts = current_ltp - entry
                     pnl_pct = (pnl_pts / entry) * 100 if entry > 0 else 0.0
@@ -1940,11 +2178,12 @@ def evaluate_alert_targets_and_trailing(
                     is_t2_hit = bool(t2_level and current_ltp >= t2_level and t2_level > t1_level)
                     is_final_hit = current_ltp >= target_final
             elif not is_bullish and day_low > 0 and is_coherent:
-                if current_ltp < day_low * 0.98:
-                    logger.warning(
-                        f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
-                        f"current_ltp={current_ltp} below exchange day_low={day_low} by >2%."
-                    )
+                if current_ltp < day_low * tol_dn:
+                    if _should_log_phantom_warning(aid_s, "LOW"):
+                        logger.warning(
+                            f"[AlertEvaluator] Discarded phantom dirty tick for {alert.symbol}: "
+                            f"current_ltp={current_ltp} below exchange day_low={day_low} by >{tol_label}."
+                        )
                     current_ltp = day_low
                     pnl_pts = entry - current_ltp
                     pnl_pct = (pnl_pts / entry) * 100 if entry > 0 else 0.0
@@ -2233,11 +2472,25 @@ def evaluate_alert_targets_and_trailing(
         )
 
     # 5. Trailing Stop Ratchet Higher (Dynamic Trail)
+    # Never ratchet dynamically while underwater or before +1.15R (options) / +0.80R (equity/fut) or T1/BE lock
+    _min_trail_r = 1.15 if (is_option and is_bullish) else 0.80
+    _has_trail_milestone = any(
+        m in achieved
+        for m in (
+            "T0_5_ACHIEVED",
+            "T1_ACHIEVED",
+            "T2_ACHIEVED",
+            "TARGET_ACHIEVED",
+            "BREAKEVEN_LOCKED",
+        )
+    )
     if (
         getattr(alert, "should_trail", False)
         and getattr(alert, "trailing_stop", None)
         and alert.trailing_stop > 0
         and getattr(alert, "stage", "") != "COMPLETED"
+        and pnl_pts > 0
+        and (r_multiple >= _min_trail_r or _has_trail_milestone)
     ):
         # Dynamic ATR Trailing Buffer: scale buffer by 1.5x ATR if available to prevent noise whipsaws
         atr_val = (
@@ -2272,7 +2525,14 @@ def evaluate_alert_targets_and_trailing(
                 lookup_sym, is_bullish, current_ltp=current_ltp, current_stop=higher_trail
             )
             if iceberg_stop and iceberg_stop > higher_trail:
-                higher_trail = iceberg_stop
+                if is_option and current_ltp > 0:
+                    # Keep at least 2% option breathing room unless guaranteed profit floor sits higher
+                    max_opt_iceberg = max(guaranteed_floor, round(current_ltp * 0.980, 2))
+                    iceberg_stop = min(iceberg_stop, max_opt_iceberg)
+                if iceberg_stop > higher_trail:
+                    higher_trail = iceberg_stop
+                else:
+                    iceberg_note = None
 
             min_dist = 0.5 if is_option else 2.0
             if (
@@ -2460,7 +2720,10 @@ def evaluate_alert_targets_and_trailing(
     if post_sweep_sl and "TRAIL_POST_SWEEP" not in achieved:
         cur_trail = getattr(alert, "trailing_stop", None) or stop
         ps_sl = float(post_sweep_sl)
-        if (is_bullish and ps_sl > cur_trail) or (not is_bullish and ps_sl < cur_trail):
+        if _is_coherent_stop(ps_sl) and (
+            (is_bullish and ps_sl > cur_trail and ps_sl < current_ltp)
+            or (not is_bullish and ps_sl < cur_trail and ps_sl > current_ltp)
+        ):
             risk_saved = abs(ps_sl - stop)
             risk_reduction = (risk_saved / initial_risk) * 100.0 if initial_risk > 0 else 40.0
             rationale = (
@@ -2493,7 +2756,7 @@ def evaluate_alert_targets_and_trailing(
         and r_multiple < 0.35
         and pnl_pct < 6.0
     ):
-        created_str = getattr(alert, "created_at", "")
+        created_str = getattr(alert, "triggered_at", None) or getattr(alert, "created_at", "")
         if created_str:
             clean_ts = created_str.replace(" IST", "").strip()[:19]
             for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
@@ -2913,8 +3176,8 @@ def evaluate_alert_targets_and_trailing(
             or ("PYTEST_CURRENT_TEST" in os.environ)
         )
         created_str = (
-            getattr(alert, "original_call_time", None)
-            or getattr(alert, "triggered_at", None)
+            getattr(alert, "triggered_at", None)
+            or getattr(alert, "original_call_time", None)
             or getattr(alert, "created_at", "")
         )
         if created_str:
@@ -2935,8 +3198,12 @@ def evaluate_alert_targets_and_trailing(
                     if elapsed_s >= min_dead_money_s:
                         be_stop = round(entry * 1.002 if is_bullish else entry * 0.998, 2)
                         cur_trail = getattr(alert, "trailing_stop", None) or stop
-                        if (is_bullish and be_stop > cur_trail) or (
-                            not is_bullish and be_stop < cur_trail
+                        has_room_to_be = (
+                            (be_stop < current_ltp) if is_bullish else (be_stop > current_ltp)
+                        )
+                        if has_room_to_be and (
+                            (is_bullish and be_stop > cur_trail)
+                            or (not is_bullish and be_stop < cur_trail)
                         ):
                             locked_pts = abs(be_stop - entry)
                             curr_sym = (

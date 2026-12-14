@@ -98,14 +98,32 @@ class SQLiteConnectionPool:
         try:
             conn = self._pool.get_nowait()
         except queue.Empty:
-            # 2. If no idle connection, check if we can spawn a new one under max_conns
+            # 2. Reserve a capacity slot under _lock, then construct the connection
+            # (with its 8 PRAGMAs) OUTSIDE _lock so sibling threads are never stalled.
+            reserved_slot = False
             with self._lock:
                 if self._closed:
                     raise RuntimeError(f"SQLiteConnectionPool for {self.db_path} is closed.")
                 if self._created < self.max_conns:
-                    conn = self._create_connection()
                     self._created += 1
+                    reserved_slot = True
+
+            if reserved_slot:
+                try:
+                    conn = self._create_connection()
+                    if self._closed:
+                        raise RuntimeError(f"SQLiteConnectionPool for {self.db_path} is closed.")
                     created_new = True
+                except BaseException:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception as e_close:
+                            logger.debug(f"[engine.db_pool] Connection close note: {e_close}")
+                        conn = None
+                    with self._lock:
+                        self._created = max(0, self._created - 1)
+                    raise
 
             # 3. If pool is saturated at max_conns, wait for an available connection
             if not created_new:
@@ -124,6 +142,11 @@ class SQLiteConnectionPool:
             raise
         finally:
             if conn is not None:
+                if conn.in_transaction:
+                    try:
+                        conn.rollback()
+                    except Exception as e_rb:
+                        logger.debug(f"[engine.db_pool] Dangling transaction rollback note: {e_rb}")
                 if self._closed:
                     try:
                         conn.close()
@@ -153,9 +176,11 @@ class SQLiteConnectionPool:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
-                conn.commit()
+                if conn.in_transaction:
+                    conn.commit()
             except BaseException:
-                conn.rollback()
+                if conn.in_transaction:
+                    conn.rollback()
                 raise
 
     def close(self) -> None:
@@ -365,15 +390,41 @@ def get_sqlite_pool(
     *,
     max_conns: int = 4,
     timeout: float = 30.0,
+    page_cache_kb: int = 32000,
+    mmap_size: int = 134217728,
+    synchronous: str = "NORMAL",
+    foreign_keys: Optional[bool] = True,
+    incremental_vacuum: bool = True,
 ) -> SQLiteConnectionPool:
     """Return a shared, thread-safe bounded SQLiteConnectionPool keyed by resolved path."""
     resolved = str(Path(db_path).resolve())
     with _POOL_REGISTRY_LOCK:
         pool = _SHARED_POOLS.get(resolved)
         if pool is None or pool._closed:
-            pool = SQLiteConnectionPool(resolved, max_conns=max_conns, timeout=timeout)
+            pool = SQLiteConnectionPool(
+                resolved,
+                max_conns=max_conns,
+                timeout=timeout,
+                page_cache_kb=page_cache_kb,
+                mmap_size=mmap_size,
+                synchronous=synchronous,
+                foreign_keys=foreign_keys,
+                incremental_vacuum=incremental_vacuum,
+            )
             _SHARED_POOLS[resolved] = pool
         return pool
+
+
+def close_sqlite_pool(db_path: Union[str, os.PathLike[str]]) -> None:
+    """Close and evict a specific shared SQLiteConnectionPool by path."""
+    resolved = str(Path(db_path).resolve())
+    with _POOL_REGISTRY_LOCK:
+        pool = _SHARED_POOLS.pop(resolved, None)
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception as exc:
+                logger.debug(f"[engine.db_pool] Error closing pool {resolved}: {exc}")
 
 
 def close_all_sqlite_pools() -> None:

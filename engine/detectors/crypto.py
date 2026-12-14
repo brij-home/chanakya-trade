@@ -46,48 +46,19 @@ class CryptoTradeLevels:
 
 
 def compute_crypto_atr(df: Optional[pd.DataFrame], period: int = 14) -> float:
-    """Computes true ATR(14) from OHLCV candles."""
-    if df is None or len(df) < period:
-        return 0.0
-    try:
-        req = {"high", "low", "close"}
-        cols = {str(c).lower(): c for c in df.columns}
-        if not req.issubset(set(cols.keys())):
-            return 0.0
-        h = df[cols["high"]].astype(float)
-        l = df[cols["low"]].astype(float)
-        c = df[cols["close"]].astype(float)
-        prev_c = c.shift(1).fillna(c)
-        tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-        val = float(tr.rolling(window=period).mean().iloc[-1])
-        return round(val, 2) if not pd.isna(val) and val > 0 else 0.0
-    except Exception:
-        return 0.0
+    """Computes true ATR(14) from OHLCV candles via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(df, period=period, smoothing="sma", round_digits=2, default=0.0)
+    return float(val) if val is not None else 0.0
 
 
 def compute_crypto_rsi(df: Optional[pd.DataFrame], period: int = 14) -> float:
-    """Computes 14-period Wilder RSI from OHLCV candles."""
-    if df is None or len(df) < (period + 2):
-        return 50.0
-    try:
-        cols = {str(c).lower(): c for c in df.columns}
-        if "close" not in cols:
-            return 50.0
-        c = df[cols["close"]].astype(float)
-        delta = c.diff()
-        gain = delta.where(delta > 0, 0.0)
-        loss = -delta.where(delta < 0, 0.0)
-        avg_gain = gain.rolling(window=period, min_periods=period).mean()
-        avg_loss = loss.rolling(window=period, min_periods=period).mean()
-        rs = avg_gain / avg_loss.replace(0, float("nan"))
-        rsi_series = 100.0 - (100.0 / (1.0 + rs))
-        clean_rsi = rsi_series.dropna()
-        if clean_rsi.empty:
-            return 50.0
-        val = float(clean_rsi.iloc[-1])
-        return round(val, 1) if (0.0 <= val <= 100.0) else 50.0
-    except Exception:
-        return 50.0
+    """Computes 14-period Wilder RSI from OHLCV candles via analysis.technical SSOT."""
+    from analysis.technical import compute_rsi_value
+
+    val = compute_rsi_value(df, period=period, min_bars=period + 2, round_digits=1, default=50.0)
+    return float(val) if val is not None else 50.0
 
 
 def derive_crypto_trade_plan(
@@ -468,9 +439,11 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                             bar_elapsed_sec = max(60.0, diff_sec)
                 except Exception:
                     bar_elapsed_sec = 900.0
+            from engine.feature_store import ema_last
+
             cur_vol_proj = cur_vol * (900.0 / bar_elapsed_sec)
             rvol = round(cur_vol_proj / max(v20, 1.0), 2)
-            ema20 = float(df["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            ema20 = ema_last(df["close"].to_numpy(dtype=float), span=20)
 
             # Institutional Order Flow & CVD Divergence Check
             from engine.detectors.order_flow import compute_order_flow_cvd_divergence
@@ -1021,10 +994,12 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                                 bar_elapsed_sec = max(60.0, diff_sec)
                     except Exception:
                         bar_elapsed_sec = 900.0
+                from engine.feature_store import ema_last
+
                 cur_v_proj = cur_v * (900.0 / bar_elapsed_sec)
                 rvol = round(cur_v_proj / max(1.0, avg_v), 2) if avg_v > 0 else 1.0
 
-            ema20 = float(df["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            ema20 = ema_last(df["close"].to_numpy(dtype=float), span=20)
             is_breakout_long = (
                 (ltp >= prior_high * 0.999 or cur_close >= prior_high)
                 and ltp > ema20
@@ -1174,8 +1149,10 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                 # Trend momentum sanity: Do not short into a runaway bull breakout or catch a free-falling liquidation knife
                 trend_ok = True
                 if df is not None and len(df) >= 20:
+                    from engine.feature_store import ema_last
+
                     c_rsi = compute_crypto_rsi(df)
-                    c_ema20 = float(df["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                    c_ema20 = ema_last(df["close"].to_numpy(dtype=float), span=20)
                     if not is_bullish and ltp > c_ema20 and c_rsi >= 72.0:
                         trend_ok = False  # Strong bull impulse; do not fade with Max Pain short
                     elif is_bullish and ltp < c_ema20 and c_rsi <= 28.0:

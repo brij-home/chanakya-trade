@@ -27,7 +27,7 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class TickerIndexItem:
     key: str
     symbol: str
@@ -669,6 +669,7 @@ class MarketTickerStream:
                     "BANKNIFTY": "bank_nifty",
                     "SENSEX": "sensex",
                     "FINNIFTY": "finnifty",
+                    "MIDCPNIFTY": "midcpnifty",
                     "INDIA VIX": "india_vix",
                     "CRUDEOIL": "crudeoil",
                     "NATURALGAS": "naturalgas",

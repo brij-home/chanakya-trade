@@ -19,6 +19,8 @@ _DERIVATIVE_PATTERN = re.compile(r"\d(?:CE|PE)$", re.IGNORECASE)
 
 _POOL: Optional[SQLiteConnectionPool] = None
 _POOL_LOCK = threading.Lock()
+_INIT_LOCK = threading.Lock()
+_DB_INITIALIZED_PATH: Optional[str] = None
 
 
 def is_derivative_query(symbol: str) -> bool:
@@ -34,11 +36,14 @@ def _db_path() -> Path:
 
 def _get_pool() -> SQLiteConnectionPool:
     global _POOL
-    if _POOL is None or _POOL._closed:
-        with _POOL_LOCK:
-            if _POOL is None or _POOL._closed:
-                _POOL = SQLiteConnectionPool(str(_db_path()), max_conns=5)
-    return _POOL
+    from engine.db_pool import close_sqlite_pool, get_sqlite_pool
+
+    current_path = str(_db_path().resolve())
+    with _POOL_LOCK:
+        if _POOL is not None and _POOL.db_path != current_path and not _POOL._closed:
+            close_sqlite_pool(_POOL.db_path)
+        _POOL = get_sqlite_pool(current_path, max_conns=16)
+        return _POOL
 
 
 @contextmanager
@@ -49,55 +54,120 @@ def _get_db() -> Generator[sqlite3.Connection, None, None]:
 
 def close_db() -> None:
     """Close all pooled connections for instrument master."""
-    global _POOL
+    global _POOL, _DB_INITIALIZED_PATH
+    from engine.db_pool import close_sqlite_pool
+
+    with _INIT_LOCK:
+        _DB_INITIALIZED_PATH = None
     with _POOL_LOCK:
         if _POOL is not None:
-            _POOL.close()
+            close_sqlite_pool(_POOL.db_path)
             _POOL = None
 
 
 def _init_db() -> None:
-    with _get_db() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS verified_contracts (
-                lookup_symbol TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                provider_symbol TEXT NOT NULL,
-                provider_token TEXT NOT NULL,
-                exchange TEXT NOT NULL,
-                segment TEXT NOT NULL,
-                lot_size INTEGER NOT NULL,
-                tick_size REAL NOT NULL,
-                expiry_date TEXT,
-                verified_at TEXT NOT NULL
+    global _DB_INITIALIZED_PATH
+    if (
+        _DB_INITIALIZED_PATH is not None
+        and getattr(_db_path, "__module__", "") == __name__
+        and str(app_data_path("instrument_master.db")) == _DB_INITIALIZED_PATH
+    ):
+        return
+    db_key = str(_db_path())
+    if _DB_INITIALIZED_PATH == db_key:
+        return
+    with _INIT_LOCK:
+        if _DB_INITIALIZED_PATH == db_key:
+            return
+        with _get_db() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS verified_contracts (
+                    lookup_symbol TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    provider_symbol TEXT NOT NULL,
+                    provider_token TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    segment TEXT NOT NULL,
+                    lot_size INTEGER NOT NULL,
+                    tick_size REAL NOT NULL,
+                    expiry_date TEXT,
+                    verified_at TEXT NOT NULL,
+                    PRIMARY KEY (lookup_symbol, provider)
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS master_contracts (
-                master TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                under_sym TEXT NOT NULL,
-                opt_type TEXT NOT NULL,
-                strike_price REAL NOT NULL,
-                expiry_epoch INTEGER NOT NULL,
-                lot_size INTEGER NOT NULL,
-                tick_size REAL NOT NULL,
-                fy_token TEXT NOT NULL,
-                ex_sym_name TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (master, symbol)
+            vc_cols = conn.execute("PRAGMA table_info(verified_contracts)").fetchall()
+            provider_pk = next((int(r[5] or 0) for r in vc_cols if r[1] == "provider"), 0)
+            if vc_cols and provider_pk == 0:
+                conn.execute(
+                    """
+                    CREATE TABLE verified_contracts_migrated (
+                        lookup_symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        provider_symbol TEXT NOT NULL,
+                        provider_token TEXT NOT NULL,
+                        exchange TEXT NOT NULL,
+                        segment TEXT NOT NULL,
+                        lot_size INTEGER NOT NULL,
+                        tick_size REAL NOT NULL,
+                        expiry_date TEXT,
+                        verified_at TEXT NOT NULL,
+                        PRIMARY KEY (lookup_symbol, provider)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO verified_contracts_migrated (
+                        lookup_symbol, provider, provider_symbol, provider_token,
+                        exchange, segment, lot_size, tick_size, expiry_date, verified_at
+                    )
+                    SELECT lookup_symbol, provider, provider_symbol, provider_token,
+                           exchange, segment, lot_size, tick_size, expiry_date, verified_at
+                    FROM verified_contracts
+                    """
+                )
+                conn.execute("DROP TABLE verified_contracts")
+                conn.execute("ALTER TABLE verified_contracts_migrated RENAME TO verified_contracts")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_verified_lookup_provider "
+                "ON verified_contracts(lookup_symbol, provider)"
             )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_master_under_exp "
-            "ON master_contracts(master, under_sym, expiry_epoch, opt_type)"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_master_token ON master_contracts(fy_token)")
-        conn.commit()
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS master_contracts (
+                    master TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    under_sym TEXT NOT NULL,
+                    opt_type TEXT NOT NULL,
+                    strike_price REAL NOT NULL,
+                    expiry_epoch INTEGER NOT NULL,
+                    lot_size INTEGER NOT NULL,
+                    tick_size REAL NOT NULL,
+                    fy_token TEXT NOT NULL,
+                    ex_sym_name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    trade_status INTEGER,
+                    qty_freeze INTEGER,
+                    PRIMARY KEY (master, symbol)
+                )
+                """
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(master_contracts)").fetchall()}
+            if "trade_status" not in cols:
+                conn.execute("ALTER TABLE master_contracts ADD COLUMN trade_status INTEGER")
+            if "qty_freeze" not in cols:
+                conn.execute("ALTER TABLE master_contracts ADD COLUMN qty_freeze INTEGER")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_master_under_exp "
+                "ON master_contracts(master, under_sym, expiry_epoch, opt_type)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_master_token ON master_contracts(fy_token)"
+            )
+            conn.commit()
+        _DB_INITIALIZED_PATH = db_key
 
 
 def upsert_verified_contract(
@@ -125,8 +195,8 @@ def upsert_verified_contract(
                 lookup_symbol, provider, provider_symbol, provider_token, exchange,
                 segment, lot_size, tick_size, expiry_date, verified_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(lookup_symbol) DO UPDATE SET
-                provider=excluded.provider, provider_symbol=excluded.provider_symbol,
+            ON CONFLICT(lookup_symbol, provider) DO UPDATE SET
+                provider_symbol=excluded.provider_symbol,
                 provider_token=excluded.provider_token, exchange=excluded.exchange,
                 segment=excluded.segment, lot_size=excluded.lot_size,
                 tick_size=excluded.tick_size, expiry_date=excluded.expiry_date,
@@ -148,14 +218,42 @@ def upsert_verified_contract(
         conn.commit()
 
 
-def get_verified_contract(symbol: str) -> Optional[dict[str, Any]]:
-    """Return recently persisted contract metadata; never synthesize an F&O lot."""
+def get_verified_contract(
+    symbol: str, *, provider: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """Return recently persisted contract metadata scoped by provider; never synthesize an F&O lot."""
     _init_db()
+    sym_u = (symbol or "").upper()
     with _get_db() as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM verified_contracts WHERE lookup_symbol = ?", ((symbol or "").upper(),)
-        ).fetchone()
+        if provider:
+            row = conn.execute(
+                "SELECT * FROM verified_contracts WHERE lookup_symbol = ? AND provider = ? LIMIT 1",
+                (sym_u, str(provider).strip().lower()),
+            ).fetchone()
+        else:
+            preferred = ""
+            try:
+                from brokers.session import get_execution_broker_key
+
+                preferred = str(get_execution_broker_key() or "").strip().lower()
+            except Exception:
+                preferred = ""
+            if preferred:
+                row = conn.execute(
+                    """
+                    SELECT * FROM verified_contracts
+                    WHERE lookup_symbol = ?
+                    ORDER BY CASE WHEN provider = ? THEN 0 ELSE 1 END, verified_at DESC
+                    LIMIT 1
+                    """,
+                    (sym_u, preferred),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM verified_contracts WHERE lookup_symbol = ? ORDER BY verified_at DESC LIMIT 1",
+                    (sym_u,),
+                ).fetchone()
     return dict(row) if row else None
 
 
@@ -193,19 +291,39 @@ def upsert_master_contracts(master_name: str, records: dict[str, Any]) -> int:
             tick_sz = 0.05
         tok = str(rec.get("fyToken") or "")
         ex_name = str(rec.get("exSymName") or rec.get("symDetails") or "")
+        t_status = 1 if rec.get("tradeStatus") in (1, "1") else 0
+        try:
+            q_frz_f = float(rec.get("qtyFreeze"))
+            q_frz: Optional[int] = int(q_frz_f) if q_frz_f.is_integer() and q_frz_f > 0 else 0
+        except (TypeError, ValueError):
+            q_frz = 0
         rows.append(
-            (m_key, sym_t, under, opt_t, stk, exp_ep, lot_sz, tick_sz, tok, ex_name, now_iso)
+            (
+                m_key,
+                sym_t,
+                under,
+                opt_t,
+                stk,
+                exp_ep,
+                lot_sz,
+                tick_sz,
+                tok,
+                ex_name,
+                now_iso,
+                t_status,
+                q_frz,
+            )
         )
     if not rows:
         return 0
-    with _get_db() as conn:
+    with _get_pool().transaction() as conn:
         conn.execute("DELETE FROM master_contracts WHERE master = ?", (m_key,))
         conn.executemany(
             """
             INSERT INTO master_contracts(
                 master, symbol, under_sym, opt_type, strike_price,
-                expiry_epoch, lot_size, tick_size, fy_token, ex_sym_name, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expiry_epoch, lot_size, tick_size, fy_token, ex_sym_name, updated_at, trade_status, qty_freeze
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(master, symbol) DO UPDATE SET
                 under_sym = excluded.under_sym,
                 opt_type = excluded.opt_type,
@@ -215,11 +333,12 @@ def upsert_master_contracts(master_name: str, records: dict[str, Any]) -> int:
                 tick_size = excluded.tick_size,
                 fy_token = excluded.fy_token,
                 ex_sym_name = excluded.ex_sym_name,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                trade_status = excluded.trade_status,
+                qty_freeze = excluded.qty_freeze
             """,
             rows,
         )
-        conn.commit()
     return len(rows)
 
 
@@ -257,6 +376,93 @@ def query_master_contracts(
     return [dict(r) for r in fetched]
 
 
+def _row_to_master_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a SQLite master_contracts row into a SymbolMaster-compatible dict."""
+    rec: dict[str, Any] = {
+        "symTicker": row["symbol"],
+        "underSym": row["under_sym"],
+        "exSymbol": row["under_sym"],
+        "optType": row["opt_type"],
+        "strikePrice": float(row["strike_price"]),
+        "expiryDate": int(row["expiry_epoch"]),
+        "minLotSize": int(row["lot_size"]),
+        "tickSize": float(row["tick_size"]),
+        "fyToken": row["fy_token"],
+        "exSymName": row["ex_sym_name"],
+        "_from_sqlite_index": True,
+    }
+    if row["trade_status"] is not None:
+        rec["tradeStatus"] = int(row["trade_status"])
+    if row["qty_freeze"] is not None:
+        rec["qtyFreeze"] = int(row["qty_freeze"])
+    return rec
+
+
+def get_master_records_for_underlying(
+    master_name: str,
+    underlying: str,
+    *,
+    fresh_date_prefix: Optional[str] = None,
+    require_trade_status: bool = False,
+    limit: int = 12000,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Return master-dict-compatible rows from SQLite for one underlying without loading 87MB JSON."""
+    if not master_name or not underlying:
+        return None
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    u_key = str(underlying).upper().strip()
+    sql = (
+        "SELECT symbol, under_sym, opt_type, strike_price, expiry_epoch, "
+        "lot_size, tick_size, fy_token, ex_sym_name, updated_at, trade_status, qty_freeze "
+        "FROM master_contracts WHERE master = ? AND under_sym = ? "
+    )
+    params: list[Any] = [m_key, u_key]
+    if fresh_date_prefix:
+        sql += "AND updated_at LIKE ? "
+        params.append(f"{fresh_date_prefix}%")
+    sql += "ORDER BY expiry_epoch ASC, strike_price ASC LIMIT ?"
+    params.append(max(1, int(limit)))
+    with _get_db() as conn:
+        conn.row_factory = sqlite3.Row
+        fetched = conn.execute(sql, params).fetchall()
+    if not fetched:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for row in fetched:
+        sym = str(row["symbol"] or "")
+        if not sym:
+            continue
+        if require_trade_status and row["trade_status"] is None:
+            return None
+        out[sym] = _row_to_master_dict(row)
+    return out or None
+
+
+def has_fresh_master(
+    master_name: str,
+    *,
+    fresh_date_prefix: Optional[str] = None,
+    require_qty_freeze: bool = False,
+) -> bool:
+    """Return True when SQLite master_contracts already holds rows for master (optionally from today)."""
+    if not master_name:
+        return False
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    sql = "SELECT 1 FROM master_contracts WHERE master = ? "
+    params: list[Any] = [m_key]
+    if fresh_date_prefix:
+        sql += "AND updated_at LIKE ? "
+        params.append(f"{fresh_date_prefix}%")
+    if require_qty_freeze:
+        sql += "AND qty_freeze IS NOT NULL "
+    sql += "LIMIT 1"
+    with _get_db() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return row is not None
+
+
 def get_master_contract_by_symbol(
     master_name: str,
     symbol_candidates: list[str] | tuple[str, ...],
@@ -272,7 +478,7 @@ def get_master_contract_by_symbol(
     placeholders = ",".join("?" for _ in cands)
     sql = (
         "SELECT symbol, under_sym, opt_type, strike_price, expiry_epoch, "
-        "lot_size, tick_size, fy_token, ex_sym_name, updated_at "
+        "lot_size, tick_size, fy_token, ex_sym_name, updated_at, trade_status, qty_freeze "
         f"FROM master_contracts WHERE master = ? AND symbol IN ({placeholders}) "
         "LIMIT 1"
     )
@@ -283,16 +489,106 @@ def get_master_contract_by_symbol(
         return None
     if fresh_date_prefix and not str(row["updated_at"] or "").startswith(fresh_date_prefix):
         return None
-    return {
-        "symTicker": row["symbol"],
-        "underSym": row["under_sym"],
-        "exSymbol": row["under_sym"],
-        "optType": row["opt_type"],
-        "strikePrice": float(row["strike_price"]),
-        "expiryDate": int(row["expiry_epoch"]),
-        "minLotSize": int(row["lot_size"]),
-        "tickSize": float(row["tick_size"]),
-        "fyToken": row["fy_token"],
-        "exSymName": row["ex_sym_name"],
-        "_from_sqlite_index": True,
-    }
+    return _row_to_master_dict(row)
+
+
+def get_master_expiries_and_epochs(
+    master_name: str,
+    underlying: str,
+    *,
+    min_expiry_epoch: int = 0,
+    fresh_date_prefix: Optional[str] = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Return sorted ISO expiry dates and epoch map from indexed SQLite master_contracts in <1 ms."""
+    if not master_name or not underlying:
+        return [], {}
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    u_key = str(underlying).upper().strip()
+    sql = (
+        "SELECT DISTINCT expiry_epoch FROM master_contracts "
+        "WHERE master = ? AND under_sym = ? AND expiry_epoch >= ? "
+    )
+    params: list[Any] = [m_key, u_key, int(min_expiry_epoch)]
+    if fresh_date_prefix:
+        sql += "AND updated_at LIKE ? "
+        params.append(f"{fresh_date_prefix}%")
+    sql += "ORDER BY expiry_epoch ASC"
+    with _get_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        return [], {}
+    dates: list[str] = []
+    epoch_map: dict[str, str] = {}
+    for (ep,) in rows:
+        try:
+            ep_int = int(ep)
+            iso = datetime.fromtimestamp(ep_int, timezone.utc).date().isoformat()
+            if iso not in epoch_map:
+                epoch_map[iso] = str(ep_int)
+                dates.append(iso)
+        except (TypeError, ValueError, OSError):
+            continue
+    return sorted(set(dates)), epoch_map
+
+
+def get_master_strikes_for_underlying(
+    master_name: str,
+    underlying: str,
+    *,
+    fresh_date_prefix: Optional[str] = None,
+) -> set[float]:
+    """Return distinct positive option strike prices for an underlying directly from SQLite."""
+    if not master_name or not underlying:
+        return set()
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    u_key = str(underlying).upper().strip()
+    sql = (
+        "SELECT DISTINCT strike_price FROM master_contracts "
+        "WHERE master = ? AND under_sym = ? AND strike_price > 0 "
+    )
+    params: list[Any] = [m_key, u_key]
+    if fresh_date_prefix:
+        sql += "AND updated_at LIKE ? "
+        params.append(f"{fresh_date_prefix}%")
+    with _get_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    out: set[float] = set()
+    for (stk,) in rows:
+        try:
+            val = float(stk)
+            if val > 0:
+                out.add(val)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def get_master_lot_sizes_batch(
+    master_name: str,
+    symbols: list[str] | tuple[str, ...],
+    *,
+    fresh_date_prefix: Optional[str] = None,
+) -> dict[str, int]:
+    """Batch-resolve authoritative lot sizes from SQLite in a single query."""
+    clean_syms = list(dict.fromkeys(str(s).strip() for s in symbols if s and str(s).strip()))
+    if not master_name or not clean_syms:
+        return {}
+    _init_db()
+    m_key = str(master_name).upper().strip()
+    out: dict[str, int] = {}
+    with _get_db() as conn:
+        for i in range(0, len(clean_syms), 400):
+            chunk = clean_syms[i : i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT symbol, lot_size, updated_at FROM master_contracts "
+                f"WHERE master = ? AND symbol IN ({placeholders})"
+            )
+            for sym, lot_sz, upd_at in conn.execute(sql, [m_key, *chunk]).fetchall():
+                if fresh_date_prefix and not str(upd_at or "").startswith(fresh_date_prefix):
+                    continue
+                if lot_sz and int(lot_sz) > 0:
+                    out[str(sym)] = int(lot_sz)
+    return out

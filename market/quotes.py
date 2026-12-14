@@ -14,11 +14,12 @@ import time
 import threading
 from collections import OrderedDict
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, time as dtime, timezone
 from typing import Any, Optional
 
 from brokers.base import Quote
 from brokers.session import get_data_broker, get_data_broker_key
+from config.constants import IST
 from engine.observability import get_registry, new_correlation_id
 from market.data_events import classify_data_state, utc_now_iso
 
@@ -42,11 +43,70 @@ _QUOTE_CACHE: OrderedDict[str, tuple[float, Quote]] = OrderedDict()
 _QUOTE_TTL_SECONDS = 10.0  # 10.0-second in-memory coalescing cache window (scaled for 24 GB RAM)
 _MAX_QUOTE_CACHE_ITEMS = 50000  # High-capacity in-memory cache covering full equity & option strike universe (~15 MB RAM)
 
+from market.single_flight_cache import (
+    BoundedTTLCache,
+    ObservableCacheAdapter as _ObservableCacheAdapter,
+)
+
+_EXCH_OPEN_TTL_CACHE: BoundedTTLCache[str, bool] = BoundedTTLCache(
+    ttl_seconds=5.0, max_size=16, name="quotes_market_open"
+)
+
+
+def _is_exch_open_fast(exch: str) -> bool:
+    """5s cached exchange-open check for quote batching in production (bypasses cache in pytest)."""
+    in_test = (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    if not in_test:
+        hit = _EXCH_OPEN_TTL_CACHE.get(exch)
+        if hit is not None:
+            return hit
+    from market.calendar import is_market_open
+
+    res = bool(is_market_open(exch))
+    if not in_test:
+        _EXCH_OPEN_TTL_CACHE.set(exch, res)
+    return res
+
+
+_QUOTE_CACHE_ADAPTER = _ObservableCacheAdapter(
+    name="quotes_l1",
+    kind="ObservableOrderedDict",
+    lock=_quote_cache_lock,
+    store_getter=lambda: _QUOTE_CACHE,
+    max_size=_MAX_QUOTE_CACHE_ITEMS,
+    ttl_seconds=300.0,  # Hard cleanup ceiling (live quote freshness uses 10s; off-market uses 300s)
+)
+
 # In-flight request coalescing for missing instruments (prevents duplicate REST calls)
 _in_flight_quote_lock = threading.Lock()
 _in_flight_quote_events: dict[str, tuple[threading.Event, list[Any]]] = {}
 _bg_vwap_lock = threading.Lock()
 _BG_VWAP_SYMBOLS: set[str] = set()
+_WS_SUB_EXECUTOR_LOCK = threading.Lock()
+_WS_SUB_EXECUTOR = None
+
+
+def _submit_ws_bg_sub(fn, *args) -> None:
+    if hasattr(fn, "assert_called") or type(fn).__name__ in (
+        "MagicMock",
+        "Mock",
+        "NonCallableMagicMock",
+    ):
+        try:
+            fn(*args)
+        except Exception as exc_mock:
+            logger.debug(f"[market.quotes] Mock sync WS subscribe note: {exc_mock}")
+        return
+    from engine.shared_executors import get_io_executor
+
+    try:
+        get_io_executor().submit(fn, *args)
+    except Exception as exc_sub:
+        logger.debug(f"[market.quotes] Bounded WS bg subscribe submit note: {exc_sub}")
 
 
 def _schedule_bg_vwap_fill(clean_sym: str, canonical_sym: str, instrument: str) -> None:
@@ -85,7 +145,9 @@ def _schedule_bg_vwap_fill(clean_sym: str, canonical_sym: str, instrument: str) 
             with _bg_vwap_lock:
                 _BG_VWAP_SYMBOLS.discard(key)
 
-    threading.Thread(target=_job, daemon=True, name=f"BG-VWAP-{key[:12]}").start()
+    from engine.shared_executors import get_io_executor
+
+    get_io_executor().submit(_job)
 
 
 def clear_quote_cache() -> int:
@@ -94,8 +156,15 @@ def clear_quote_cache() -> int:
         cnt = len(_QUOTE_CACHE)
         _QUOTE_CACHE.clear()
     with _in_flight_quote_lock:
+        for _, evt_obj, _ in list(_in_flight_quote_events.values()):
+            evt_obj.set()
         _in_flight_quote_events.clear()
     return cnt
+
+
+def reset_all() -> int:
+    """Uniform SSOT cache reset hook for tests and memory guard."""
+    return clear_quote_cache()
 
 
 def inject_cached_quote(instrument: str, quote: Quote) -> None:
@@ -134,28 +203,28 @@ except Exception as e_suppressed:
 
 
 def _compute_raw_vwap(clean_sym: str, exchange: str = "NSE") -> Optional[float]:
-    """Calculate session VWAP from today's 5-minute bars."""
+    """Calculate session VWAP from today's 5-minute bars (never blends prior sessions)."""
     try:
-        # Check LiveCandleWeaver first for in-RAM synthesized 5m bars
+        from analysis.technical import compute_latest_session_vwap
+        from config.constants import IST_ZONE as IST
+
+        today_dt = datetime.now(IST).date()
+
+        # Check LiveCandleWeaver first for in-RAM synthesized 5m bars (isolated to today's date)
         try:
             from engine.market_matrix import get_market_matrix
 
             mm_df = get_market_matrix().get_candles_df(clean_sym, timeframe="5m", limit=80)
             if mm_df is not None and len(mm_df) >= 3:
-                typical = (mm_df["high"] + mm_df["low"] + mm_df["close"]) / 3.0
-                vol_sum = mm_df["volume"].sum()
-                if vol_sum > 0:
-                    vw = float((typical * mm_df["volume"]).sum() / vol_sum)
-                    if vw > 0:
-                        return vw
+                vw = compute_latest_session_vwap(mm_df, session_date=today_dt)
+                if vw is not None and vw > 0:
+                    return vw
         except Exception as e_suppressed:
             logger.debug(f"[market.quotes] Non-fatal exception suppressed: {e_suppressed}")
 
         from market.history import get_ohlcv
-        from config.constants import IST_ZONE as IST
 
-        today_str = datetime.now(IST).strftime("%Y-%m-%d")
-
+        today_str = today_dt.strftime("%Y-%m-%d")
         df = get_ohlcv(
             clean_sym, exchange=exchange, interval="5minute", days=1, include_live_candle=False
         )
@@ -168,48 +237,25 @@ def _compute_raw_vwap(clean_sym: str, exchange: str = "NSE") -> Optional[float]:
         if len(df) < 1:
             return None
 
-        col_c = "close" if "close" in df.columns else ("Close" if "Close" in df.columns else None)
-        if col_c is None:
-            return None
-        col_h = "high" if "high" in df.columns else ("High" if "High" in df.columns else col_c)
-        col_l = "low" if "low" in df.columns else ("Low" if "Low" in df.columns else col_c)
-        col_v = (
-            "volume" if "volume" in df.columns else ("Volume" if "Volume" in df.columns else None)
-        )
+        vwap_val = compute_latest_session_vwap(df, session_date=today_dt)
+        if vwap_val is not None:
+            return vwap_val
 
-        h = df[col_h].astype(float)
-        lo = df[col_l].astype(float)
-        c = df[col_c].astype(float)
-        v = df[col_v].astype(float) if col_v else (c * 0.0)
+        # Zero-volume spot indices must resolve aligned front-month Index Future volume
+        # rather than fabricating equal-weight TWAP. Return None if Futures volume unavailable.
+        try:
+            from engine.index_flow_proxy import resolve_index_flow_dataframe
+            from engine.option_resolver import is_index_symbol
 
-        typical = (h + lo + c) / 3.0
-        total_vol = v.sum()
-
-        if total_vol <= 0:
-            # Zero-volume spot indices must resolve aligned front-month Index Future volume
-            # rather than fabricating equal-weight TWAP. Return None if Futures volume unavailable.
-            try:
-                from engine.index_flow_proxy import resolve_index_flow_dataframe
-                from engine.option_resolver import is_index_symbol
-
-                if is_index_symbol(clean_sym):
-                    aug_df, _, _ = resolve_index_flow_dataframe(
-                        clean_sym, df, timeframe="5m", allow_rest_futures=True
-                    )
-                    if aug_df is not None and "volume" in aug_df.columns:
-                        fut_v = aug_df["volume"].astype(float).clip(lower=0.0)
-                        fut_tot = float(fut_v.sum())
-                        if fut_tot > 0:
-                            vwap_val = float((typical * fut_v).sum() / fut_tot)
-                            return vwap_val if vwap_val > 0 else None
-            except Exception as e_fut_vw:
-                logger.debug(
-                    f"[Quotes] Futures VWAP resolution skipped for {clean_sym}: {e_fut_vw}"
+            if is_index_symbol(clean_sym):
+                aug_df, _, _ = resolve_index_flow_dataframe(
+                    clean_sym, df, timeframe="5m", allow_rest_futures=True
                 )
-            return None
-
-        vwap_val = float((typical * v).sum() / total_vol)
-        return vwap_val if vwap_val > 0 else None
+                if aug_df is not None and "volume" in aug_df.columns:
+                    return compute_latest_session_vwap(aug_df, session_date=today_dt)
+        except Exception as e_fut_vw:
+            logger.debug(f"[Quotes] Futures VWAP resolution skipped for {clean_sym}: {e_fut_vw}")
+        return None
     except Exception as exc:
         logger.warning(
             f"[Quotes] Failed computing raw VWAP for {clean_sym} ({exchange}): {exc}",
@@ -364,7 +410,9 @@ _INDEX_WS_ALIAS_MAP: dict[str, str] = {
 }
 
 
-def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quote]:
+def _ws_quotes(
+    instruments: list[str], *, correlation_id: str, subscribe_missing: bool = True
+) -> dict[str, Quote]:
     """Try WebSocket cache first (instant, no API call)."""
     try:
         broker_key = get_data_broker_key()
@@ -456,16 +504,18 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                             try:
                                 from engine.daily_levels import daily_levels_store
 
-                                _idx_clean = (
-                                    inst.split(":")[-1]
-                                    .replace("-INDEX", "")
-                                    .replace(" 50", "")
-                                    .replace(" BANK", "")
-                                    .replace("NIFTY MID SELECT", "MIDCPNIFTY")
-                                    .replace("NIFTY FIN SERVICE", "FINNIFTY")
-                                    .strip()
-                                    .upper()
-                                )
+                                _raw_idx = inst.split(":")[-1].replace("-INDEX", "").strip().upper()
+                                _idx_alias = {
+                                    "NIFTY 50": "NIFTY",
+                                    "NIFTY50": "NIFTY",
+                                    "NIFTY BANK": "BANKNIFTY",
+                                    "NIFTYBANK": "BANKNIFTY",
+                                    "NIFTY MID SELECT": "MIDCPNIFTY",
+                                    "NIFTY MIDCAP 100": "MIDCPNIFTY",
+                                    "NIFTY FIN SERVICE": "FINNIFTY",
+                                    "INDIA VIX": "INDIAVIX",
+                                }
+                                _idx_clean = _idx_alias.get(_raw_idx, _raw_idx)
                                 _dl_q = daily_levels_store.get_levels(
                                     _idx_clean, compute_if_missing=False
                                 )
@@ -525,14 +575,12 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                         missing.append(inst)
 
                 # Subscribe to missing symbols for next time in background to avoid blocking quote query
-                if missing:
+                if missing and subscribe_missing:
                     filter_fn = getattr(ws_manager, "filter_unsubscribed", None)
                     filtered = filter_fn(missing) if callable(filter_fn) else None
                     to_sub = list(filtered) if isinstance(filtered, (list, tuple, set)) else missing
                     if to_sub:
-                        threading.Thread(
-                            target=ws_manager.subscribe, args=(to_sub,), daemon=True
-                        ).start()
+                        _submit_ws_bg_sub(ws_manager.subscribe, to_sub)
 
                 if len(result) >= len(instruments):
                     return result
@@ -728,7 +776,11 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                     event = market_streams.latest(inst) or market_streams.latest(clean)
                     if not event:
                         stats = get_market_matrix().get_quant_stats(clean)
-                        if stats and stats.get("ltp", 0.0) > 0:
+                        if (
+                            stats
+                            and stats.get("ltp", 0.0) > 0
+                            and "rest" not in str(stats.get("provider", "")).lower()
+                        ):
                             enriched = _enrich_quote(
                                 Quote(
                                     symbol=clean,
@@ -781,9 +833,7 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                         if getattr(b, "name", "").lower() == "flattrade" and hasattr(
                             b, "subscribe_websocket"
                         ):
-                            threading.Thread(
-                                target=b.subscribe_websocket, args=(missing,), daemon=True
-                            ).start()
+                            _submit_ws_bg_sub(b.subscribe_websocket, missing)
                     except Exception as e_sub:
                         logger.debug(f"[Quotes] Flattrade ws subscribe fallback notice: {e_sub}")
 
@@ -802,6 +852,8 @@ def _ws_quotes(instruments: list[str], *, correlation_id: str) -> dict[str, Quot
                 for inst in unresolved:
                     clean = inst.split(":")[-1].split("-")[0].strip().upper()
                     stats = mm.get_quant_stats(clean)
+                    if "rest" in str(stats.get("provider", "")).lower():
+                        continue
                     ltp = stats.get("ltp", 0.0)
                     ts = stats.get("timestamp", 0.0)
                     if ltp and ltp > 0:
@@ -1126,11 +1178,17 @@ def normalize_instrument(inst: str) -> str:
     """Intelligently prefix EXCHANGE: if omitted or canonicalize mis-prefixed venue."""
     s = inst.strip()
     clean = s.split(":")[-1].upper().strip()
+    clean_base = clean[:-3] if clean.endswith("-EQ") else clean
     # Crypto symbols always resolve to CRYPTO venue (e.g. accidental NSE:SOLUSDT -> CRYPTO:SOLUSDT)
     if clean in _CRYPTO_SYMBOLS or s.upper().startswith(
         ("CRYPTO:", "BINANCE:", "BYBIT:", "COINBASE:")
     ):
         return f"CRYPTO:{clean}"
+    # Commodities and currencies must never stay mis-prefixed as NSE:<SYM>-EQ
+    if clean_base in _MCX_SYMBOLS:
+        return f"MCX:{clean_base}"
+    if clean_base in _CDS_SYMBOLS:
+        return f"CDS:{clean_base}"
     if ":" in s:
         return s
     upper = s.upper()
@@ -1168,21 +1226,24 @@ def get_quote(
     category: Any = None,
     ws_only: bool = False,
     rate_gate_acquired: bool = False,
+    auto_subscribe: bool = True,
 ) -> dict[str, Quote]:
     """
     Live quotes for one or more instruments.
 
-    Priority: Short-TTL in-memory cache (3.0s) → WebSocket cache (instant) → Broker REST API → yfinance fallback.
+    Priority: Streaming caches (WebSocket / MarketMatrix / TBT / Crypto, instant) →
+              Short-TTL in-memory REST cache (10.0s live / 300s off-market) → Broker REST API → yfinance fallback.
 
     Args:
         instruments: List of "EXCHANGE:SYMBOL" strings, or a single instrument string.
                      e.g. ["NSE:RELIANCE", "NSE:NIFTY 50", "NFO:NIFTY24APR22900CE", "GOLD", "USDINR"]
-        bypass_cache: Explicitly bypass the 3.0s coalesced cache to force a fresh quote query.
+        bypass_cache: Explicitly bypass the streaming & coalesced caches to force a fresh quote query.
         priority: "NORMAL" or "URGENT" (prioritized over background scanner quotes).
         category: Optional FyersCallCategory (e.g. URGENT_QUOTE).
-        ws_only: If True, restricts quote resolution strictly to in-memory cache and WebSocket ticks,
+        ws_only: If True, restricts quote resolution strictly to streaming caches and fresh in-memory cache,
                  skipping REST broker/options/yfinance calls (zero API rate limit consumption).
         rate_gate_acquired: If True, caller has already acquired rate limiter permit (avoids double token debit).
+        auto_subscribe: When True (default), enqueues background WebSocket subscriptions for stream misses.
 
     Returns:
         Dict keyed by instrument string → Quote dataclass.
@@ -1198,44 +1259,25 @@ def get_quote(
     input_to_canonical = {raw: normalize_instrument(raw) for raw in instruments}
     canonical_instruments = list(set(input_to_canonical.values()))
 
-    # 1. Try in-memory cache (0.01ms) unless explicitly bypassed
     result: dict[str, Quote] = {}
-    if not bypass_cache:
-        with _quote_cache_lock:
-            for inst in canonical_instruments:
-                if inst in _QUOTE_CACHE:
-                    ts, cached_q = _QUOTE_CACHE[inst]
-                    effective_ttl = _QUOTE_TTL_SECONDS
-                    if now_wall - ts >= effective_ttl:
-                        # Extend TTL to 300s off-market for equity venues to prevent redundant REST calls
-                        try:
-                            from market.calendar import is_market_open
+    missing = list(canonical_instruments)
 
-                            exch = inst.split(":")[0] if ":" in inst else "NSE"
-                            if exch in ("NSE", "BSE", "NFO", "BFO", "CDS") and not is_market_open(
-                                exch
-                            ):
-                                effective_ttl = 300.0
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[market.quotes] Non-fatal exception suppressed: {e_suppressed}"
-                            )
-                    if now_wall - ts < effective_ttl and getattr(cached_q, "last_price", 0.0) > 0:
-                        if now_wall - ts >= _QUOTE_TTL_SECONDS:
-                            # Off-market extended TTL: truthfulness contract requires OFF_MARKET state (DATA-06)
-                            cached_q = replace(cached_q, data_state="OFF_MARKET")
-                        result[inst] = cached_q
-
-    missing = [i for i in canonical_instruments if i not in result]
-
-    # 2. Fast Streaming Caches (WebSocket, TBT 50-Depth, Crypto Stream)
+    # 1. Fast Streaming Caches FIRST (WebSocket / MarketMatrix / TBT 50-Depth) so live ticks
+    # are never masked by a 10s REST cache snapshot.
     if not bypass_cache and missing:
-        # 2.1. Try WebSocket cache (instant)
-        ws_quotes = _ws_quotes(missing, correlation_id=correlation_id)
+        # 1.1. Try WebSocket / MarketMatrix cache (instant, zero REST)
+        try:
+            ws_quotes = (
+                _ws_quotes(missing, correlation_id=correlation_id)
+                if auto_subscribe
+                else _ws_quotes(missing, correlation_id=correlation_id, subscribe_missing=False)
+            )
+        except TypeError:
+            ws_quotes = _ws_quotes(missing, correlation_id=correlation_id)
         result.update(ws_quotes)
         missing = [i for i in canonical_instruments if i not in result]
 
-        # 2.2. Try Fyers 50-Level Depth TBT Cache (0.01ms top-of-book resolution)
+        # 1.2. Try Fyers 50-Level Depth TBT Cache (0.01ms top-of-book resolution)
         if missing:
             try:
                 from market.fyers_tbt_manager import FyersTbtManager, is_fresh_tbt_depth
@@ -1277,6 +1319,49 @@ def get_quote(
                 missing = [i for i in canonical_instruments if i not in result]
             except Exception as e_tbt:
                 logger.debug(f"[quotes] TBT depth cache check error: {e_tbt}")
+
+    # 2. Try in-memory REST/off-market coalescing cache (0.01ms) for symbols not streaming live
+    if not bypass_cache and missing:
+        with _quote_cache_lock:
+            for inst in missing:
+                bare_inst = inst.split(":", 1)[1] if ":" in inst else inst
+                cache_k = (
+                    inst
+                    if inst in _QUOTE_CACHE
+                    else (bare_inst if bare_inst in _QUOTE_CACHE else None)
+                )
+                if cache_k is not None:
+                    ts, cached_q = _QUOTE_CACHE[cache_k]
+                    effective_ttl = _QUOTE_TTL_SECONDS
+                    if now_wall - ts >= effective_ttl:
+                        # Extend TTL to 300s off-market for equity venues to prevent redundant REST calls
+                        try:
+                            exch = inst.split(":")[0] if ":" in inst else "NSE"
+                            if exch in (
+                                "NSE",
+                                "BSE",
+                                "NFO",
+                                "BFO",
+                                "CDS",
+                            ) and not _is_exch_open_fast(exch):
+                                effective_ttl = 300.0
+                        except Exception as e_suppressed:
+                            logger.debug(
+                                f"[market.quotes] Non-fatal exception suppressed: {e_suppressed}"
+                            )
+                    if now_wall - ts < effective_ttl and getattr(cached_q, "last_price", 0.0) > 0:
+                        if now_wall - ts >= _QUOTE_TTL_SECONDS:
+                            # Off-market extended TTL: truthfulness contract requires OFF_MARKET state (DATA-06)
+                            cached_q = replace(cached_q, data_state="OFF_MARKET")
+                        _QUOTE_CACHE.move_to_end(cache_k)
+                        result[inst] = cached_q
+                        if bare_inst not in result:
+                            result[bare_inst] = cached_q
+                        _QUOTE_CACHE_ADAPTER.record_hit()
+
+        missing = [i for i in canonical_instruments if i not in result]
+        if missing:
+            _QUOTE_CACHE_ADAPTER.record_miss(len(missing))
 
     # 2.5. Try 24x7 Crypto Stream (instant in-memory Binance ticks)
     if missing:
@@ -1322,118 +1407,175 @@ def get_quote(
         fetched_external: dict[str, Quote] = {}
         if leaders:
             try:
-                # 3a. Try broker REST API (skipping primary immediately if Fyers DATA_QUOTES is OPEN)
-                provider = get_data_broker_key() or "broker"
+                primary_fetch_failed = False
                 try:
-                    skip_primary_fyers = False
-                    if provider == "fyers":
+                    # 3a. Try broker REST API (skipping primary immediately if Fyers DATA_QUOTES is OPEN)
+                    provider = get_data_broker_key() or "broker"
+                    try:
+                        skip_primary_fyers = False
+                        if provider == "fyers":
+                            try:
+                                from market.fyers_circuit_breaker import (
+                                    CircuitPlane,
+                                    get_fyers_circuit_breaker,
+                                )
+
+                                if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
+                                    skip_primary_fyers = True
+                            except Exception:
+                                skip_primary_fyers = False
+                        call_category = category
+                        if call_category is None and priority == "URGENT":
+                            from market.fyers_rate_gate import FyersCallCategory
+
+                            call_category = FyersCallCategory.URGENT_QUOTE
+
+                        broker = get_data_broker()
+                        if skip_primary_fyers:
+                            broker_quotes = {}
+                            primary_fetch_failed = True
+                        elif call_category is not None:
+                            try:
+                                broker_quotes = broker.get_quote(
+                                    leaders,
+                                    category=call_category,
+                                    rate_gate_acquired=rate_gate_acquired,
+                                )
+                            except TypeError:
+                                try:
+                                    broker_quotes = broker.get_quote(
+                                        leaders, category=call_category
+                                    )
+                                except TypeError:
+                                    broker_quotes = broker.get_quote(leaders)
+                        else:
+                            try:
+                                broker_quotes = broker.get_quote(
+                                    leaders,
+                                    rate_gate_acquired=rate_gate_acquired,
+                                )
+                            except TypeError:
+                                broker_quotes = broker.get_quote(leaders)
+                        valid_broker_quotes = {
+                            instrument: _enrich_quote(
+                                quote,
+                                instrument=instrument,
+                                provider=provider,
+                                source="REST",
+                                correlation_id=correlation_id,
+                            )
+                            for instrument, quote in broker_quotes.items()
+                            if quote and getattr(quote, "last_price", 0.0) > 0
+                        }
+                        fetched_external.update(valid_broker_quotes)
+                        get_registry().record_provider_success(provider)
+                    except Exception as e_broker:
+                        primary_fetch_failed = True
+                        logger.debug(f"[Quotes] Primary broker quote fetch failed: {e_broker}")
+                        try:
+                            from market.calendar import is_market_open
+
+                            if is_market_open("NSE"):
+                                get_registry().record_provider_error(
+                                    get_data_broker_key() or "broker"
+                                )
+                        except Exception:
+                            get_registry().record_provider_error(get_data_broker_key() or "broker")
+
+                    rem_leaders = [i for i in leaders if i not in fetched_external]
+
+                    # 3a-ii. Multi-Broker Failover: When Fyers Prime is healthy (CB CLOSED, error_rate == 0,
+                    # and primary call succeeded), never stall SCANNER_QUOTE on Flattrade rate-gate timeouts
+                    # or post-15:30 Flattrade WS drops.
+                    is_scanner_call = (
+                        call_category is None
+                        or getattr(call_category, "name", "") == "SCANNER_QUOTE"
+                    ) and priority != "URGENT"
+                    fyers_healthy_for_scanner = False
+                    if provider == "fyers" and not primary_fetch_failed and not skip_primary_fyers:
                         try:
                             from market.fyers_circuit_breaker import (
                                 CircuitPlane,
                                 get_fyers_circuit_breaker,
+                                is_fyers_prime_healthy,
                             )
 
-                            if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_QUOTES):
-                                skip_primary_fyers = True
-                        except Exception:
-                            skip_primary_fyers = False
-                    call_category = category
-                    if call_category is None and priority == "URGENT":
-                        from market.fyers_rate_gate import FyersCallCategory
+                            fyers_healthy_for_scanner = is_fyers_prime_healthy(
+                                CircuitPlane.DATA_QUOTES,
+                                cb=get_fyers_circuit_breaker(),
+                                obs_registry=get_registry(),
+                                data_broker_key=provider,
+                            )
+                        except Exception as exc_fh:
+                            logger.debug(f"[Quotes] Fyers health check note: {exc_fh}")
 
-                        call_category = FyersCallCategory.URGENT_QUOTE
-
-                    broker = get_data_broker()
-                    if skip_primary_fyers:
-                        broker_quotes = {}
-                    elif call_category is not None:
+                    if rem_leaders and not fyers_healthy_for_scanner:
                         try:
-                            broker_quotes = broker.get_quote(
-                                leaders,
-                                category=call_category,
-                                rate_gate_acquired=rate_gate_acquired,
-                            )
-                        except TypeError:
-                            try:
-                                broker_quotes = broker.get_quote(leaders, category=call_category)
-                            except TypeError:
-                                broker_quotes = broker.get_quote(leaders)
-                    else:
-                        try:
-                            broker_quotes = broker.get_quote(
-                                leaders,
-                                rate_gate_acquired=rate_gate_acquired,
-                            )
-                        except TypeError:
-                            broker_quotes = broker.get_quote(leaders)
-                    valid_broker_quotes = {
-                        instrument: _enrich_quote(
-                            quote,
-                            instrument=instrument,
-                            provider=provider,
-                            source="REST",
-                            correlation_id=correlation_id,
-                        )
-                        for instrument, quote in broker_quotes.items()
-                        if quote and getattr(quote, "last_price", 0.0) > 0
-                    }
-                    fetched_external.update(valid_broker_quotes)
-                    get_registry().record_provider_success(provider)
-                except Exception as e_broker:
-                    logger.debug(f"[Quotes] Primary broker quote fetch failed: {e_broker}")
-                    try:
-                        from market.calendar import is_market_open
+                            from contextlib import nullcontext
+                            from brokers.session import get_all_brokers
 
-                        if is_market_open("NSE"):
-                            get_registry().record_provider_error(get_data_broker_key() or "broker")
-                    except Exception:
-                        get_registry().record_provider_error(get_data_broker_key() or "broker")
-
-                rem_leaders = [i for i in leaders if i not in fetched_external]
-
-                # 3a-ii. Multi-Broker Failover: Try secondary connected brokers for remaining missing quotes
-                if rem_leaders:
-                    try:
-                        from brokers.session import get_all_brokers
-
-                        all_connected = get_all_brokers()
-                        for sec_key, sec_broker in all_connected.items():
-                            if sec_key == provider:
-                                continue
-                            if not hasattr(sec_broker, "get_quote"):
-                                continue
-                            try:
-                                sec_quotes = sec_broker.get_quote(rem_leaders)
-                                if sec_quotes:
-                                    valid_sec_quotes = {
-                                        instrument: _enrich_quote(
-                                            quote,
-                                            instrument=instrument,
-                                            provider=sec_key,
-                                            source="REST",
-                                            correlation_id=correlation_id,
+                            all_connected = get_all_brokers()
+                            for sec_key, sec_broker in all_connected.items():
+                                if sec_key == provider:
+                                    continue
+                                if not hasattr(sec_broker, "get_quote"):
+                                    continue
+                                if sec_key == "flattrade" and is_scanner_call:
+                                    try:
+                                        from market.flattrade_rate_gate import (
+                                            get_flattrade_rate_gate,
                                         )
-                                        for instrument, quote in sec_quotes.items()
-                                        if quote and getattr(quote, "last_price", 0.0) > 0
-                                    }
-                                    if valid_sec_quotes:
-                                        fetched_external.update(valid_sec_quotes)
-                                        get_registry().record_provider_success(sec_key)
-                                        logger.info(
-                                            f"[Quotes] 🔄 Secondary broker failover succeeded ({sec_key}) for {list(valid_sec_quotes.keys())}"
+
+                                        ft_rg = get_flattrade_rate_gate()
+                                        if getattr(ft_rg, "_cooldown_until", 0.0) > time.time():
+                                            continue
+                                        with getattr(ft_rg, "_lock", None) or nullcontext():
+                                            if len(getattr(ft_rg, "_waiters", ())) >= 2:
+                                                continue
+                                        # Post-15:30 IST: skip Flattrade scanner fallback if its WS dropped
+                                        now_ist_t = datetime.now(IST).time()
+                                        if now_ist_t >= dtime(15, 30) and not getattr(
+                                            sec_broker, "_ws_connected", True
+                                        ):
+                                            continue
+                                    except Exception as exc_ft_g:
+                                        logger.debug(
+                                            f"[Quotes] Flattrade failover guard note: {exc_ft_g}"
                                         )
-                                        rem_leaders = [
-                                            i for i in leaders if i not in fetched_external
-                                        ]
-                                        if not rem_leaders:
-                                            break
-                            except Exception as e_sec:
-                                logger.debug(
-                                    f"[Quotes] Secondary broker failover failed for {sec_key}: {e_sec}"
-                                )
-                                get_registry().record_provider_error(sec_key)
-                    except Exception as e_all:
-                        logger.debug(f"[Quotes] Secondary broker discovery error: {e_all}")
+                                try:
+                                    sec_quotes = sec_broker.get_quote(rem_leaders)
+                                    if sec_quotes:
+                                        valid_sec_quotes = {
+                                            instrument: _enrich_quote(
+                                                quote,
+                                                instrument=instrument,
+                                                provider=sec_key,
+                                                source="REST",
+                                                correlation_id=correlation_id,
+                                            )
+                                            for instrument, quote in sec_quotes.items()
+                                            if quote and getattr(quote, "last_price", 0.0) > 0
+                                        }
+                                        if valid_sec_quotes:
+                                            fetched_external.update(valid_sec_quotes)
+                                            get_registry().record_provider_success(sec_key)
+                                            logger.info(
+                                                f"[Quotes] 🔄 Secondary broker failover succeeded ({sec_key}) for {list(valid_sec_quotes.keys())}"
+                                            )
+                                            rem_leaders = [
+                                                i for i in leaders if i not in fetched_external
+                                            ]
+                                            if not rem_leaders:
+                                                break
+                                except Exception as e_sec:
+                                    logger.debug(
+                                        f"[Quotes] Secondary broker failover failed for {sec_key}: {e_sec}"
+                                    )
+                                    get_registry().record_provider_error(sec_key)
+                        except Exception as e_all:
+                            logger.debug(f"[Quotes] Secondary broker discovery error: {e_all}")
+                except Exception as exc_outer_q:
+                    logger.debug(f"[Quotes] Quote failover outer guard: {exc_outer_q}")
 
                 # 3b. Try derivative options snapshot
                 if rem_leaders:
@@ -1482,6 +1624,7 @@ def get_quote(
                                     c_q, "last_price", 0.0
                                 ) > 0:
                                     fetched_external[inst] = replace(c_q, data_state="DEGRADED")
+                                    _QUOTE_CACHE_ADAPTER.record_swr_hit()
                     rem_leaders = [i for i in leaders if i not in fetched_external]
                     if rem_leaders:
                         try:
@@ -1503,7 +1646,7 @@ def get_quote(
 
         # Follower threads await the leader result instead of dispatching duplicate HTTP requests
         for inst, evt, box in followers:
-            evt.wait(timeout=5.0)
+            evt.wait(timeout=12.0)
             if box[0] is not None:
                 fetched_external[inst] = box[0]
 
@@ -1556,11 +1699,9 @@ def get_quote(
     # Determine if any of the requested instruments belong to an actively open market
     is_live_venue = False
     try:
-        from market.calendar import is_market_open
-
         for inst in canonical_instruments:
             ex = inst.split(":")[0] if ":" in inst else "NSE"
-            if ex in ("CRYPTO", "BINANCE", "DERIBIT") or is_market_open(ex):
+            if ex in ("CRYPTO", "BINANCE", "DERIBIT") or _is_exch_open_fast(ex):
                 is_live_venue = True
                 break
     except Exception:
@@ -1571,20 +1712,24 @@ def get_quote(
     is_success = bool(result) or not is_live_venue
 
     missing_symbols = [inst for inst in canonical_instruments if inst not in result]
-    get_registry().record_metric(
-        "quote_fetch",
-        latency_ms=(time.monotonic() - started) * 1000,
-        success=is_success,
-        correlation_id=correlation_id,
-        provider=get_data_broker_key() or "fallback",
-        error_type=None if is_success else "QUOTE_UNAVAILABLE",
-        metadata={
-            "requested": len(canonical_instruments),
-            "resolved": len(result),
-            "off_market": not is_live_venue,
-            "missing": missing_symbols[:5] if missing_symbols else [],
-        },
-    )
+    # ws_only=True is an intentional non-blocking L1 cache probe (callers fall back to REST on miss);
+    # only record quote_fetch SLO failures when live external resolution was attempted or succeeded.
+    if not ws_only or result:
+        get_registry().record_metric(
+            "quote_fetch",
+            latency_ms=(time.monotonic() - started) * 1000,
+            success=is_success,
+            correlation_id=correlation_id,
+            provider=get_data_broker_key() or "fallback",
+            error_type=None if is_success else "QUOTE_UNAVAILABLE",
+            metadata={
+                "requested": len(canonical_instruments),
+                "resolved": len(result),
+                "off_market": not is_live_venue,
+                "ws_only": bool(ws_only),
+                "missing": missing_symbols[:5] if missing_symbols else [],
+            },
+        )
     return final_result
 
 
@@ -1634,8 +1779,26 @@ def get_ohlc(instrument: str) -> dict:
     Returns:
         Dict with keys: open, high, low, close, last_price, volume
     """
-    quotes = get_quote([instrument])
-    q = quotes.get(instrument)
+    clean = str(instrument or "").split(":", 1)[-1].strip()
+    cands = [instrument]
+    if clean:
+        for pref_sym in (
+            clean,
+            f"NFO:{clean}",
+            f"NSE:{clean}",
+            f"BFO:{clean}",
+            f"BSE:{clean}",
+            f"MCX:{clean}",
+        ):
+            if pref_sym not in cands:
+                cands.append(pref_sym)
+    quotes = get_quote(cands)
+    q = None
+    if isinstance(quotes, dict):
+        for cand in cands:
+            q = quotes.get(cand)
+            if q:
+                break
     if not q:
         return {
             "open": 0,

@@ -359,7 +359,7 @@ def test_b12_static_ast_no_raw_sqlite_connect_or_insert_or_replace():
             text = py_file.read_text(encoding="utf-8", errors="ignore")
             if "INSERT OR REPLACE" in text.upper():
                 insert_replace_sites.append(rel)
-            if rel == "engine/db_pool.py":
+            if rel == "engine/db_pool.py" or "sqlite3" not in text:
                 continue
             tree = ast.parse(text, filename=rel)
             for node in ast.walk(tree):

@@ -41,50 +41,26 @@ from config.constants import IST
 
 
 def _calculate_5m_atr(df: Any, period: int = 14) -> float:
-    """Calculate 5-minute ATR to establish dynamic noise floor."""
-    try:
-        if df is None or len(df) < 1:
-            return 0.0
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
-        high = df[col_h]
-        low = df[col_l]
-        if len(df) == 1:
-            return float(high.iloc[0] - low.iloc[0])
-        close = df[col_c]
-        tr1 = high - low
-        tr2 = (high - close.shift(1)).abs()
-        tr3 = (low - close.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        val = tr.rolling(min(period, len(df)), min_periods=1).mean().iloc[-1]
-        return float(val) if not np.isnan(val) else 0.0
-    except Exception:
-        return 0.0
+    """Calculate 5-minute ATR via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        min_bars=1,
+        min_periods=1,
+        allow_single_bar=True,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
 
 
 def _calculate_vwap(df: pd.DataFrame) -> pd.Series:
-    """Calculates single-session VWAP from intraday bars (resets on latest trading date)."""
-    df_sess = df
-    if hasattr(df.index, "date"):
-        try:
-            dates = df.index.date
-            if len(dates) > 0:
-                latest_date = dates[-1]
-                sub = df[dates == latest_date]
-                if len(sub) >= 1:
-                    df_sess = sub
-        except Exception:
-            df_sess = df
-    col_h = "high" if "high" in df_sess.columns else "High"
-    col_l = "low" if "low" in df_sess.columns else "Low"
-    col_c = "close" if "close" in df_sess.columns else "Close"
-    col_v = "volume" if "volume" in df_sess.columns else "Volume"
-    typical_price = (df_sess[col_h] + df_sess[col_l] + df_sess[col_c]) / 3.0
-    cum_vol = df_sess[col_v].cumsum()
-    cum_vp = (typical_price * df_sess[col_v]).cumsum()
-    sess_vwap = cum_vp / cum_vol.replace(0, np.nan)
-    return sess_vwap.reindex(df.index)
+    """Calculates single-session VWAP from intraday bars via analysis.technical SSOT."""
+    from analysis.technical import session_vwap_series
+
+    return session_vwap_series(df, latest_session_only=True, fallback_to_tp=False)
 
 
 def detect_trend_day_pullback(
@@ -134,9 +110,11 @@ def detect_trend_day_pullback(
     opens = df_5m[col_o]
     volumes = df_5m[col_v]
 
+    from engine.feature_store import ema_last, ema_series, rolling_mean_last
+
     # Calculate indicators: EMA 9, EMA 20, VWAP, Vol SMA 20
-    ema_9 = closes.ewm(span=9, adjust=False).mean()
-    ema_20 = closes.ewm(span=20, adjust=False).mean()
+    ema_9 = ema_series(closes, span=9)
+    ema_20 = ema_series(closes, span=20)
     vwap_series = _calculate_vwap(df_5m)
 
     cur_c = float(closes.iloc[-1])
@@ -153,7 +131,9 @@ def detect_trend_day_pullback(
     prev_ema20 = float(ema_20.iloc[-3])
     val_vwap = float(vwap_series.iloc[-1]) if not np.isnan(vwap_series.iloc[-1]) else cur_c
 
-    vol_sma20_raw = float(volumes.rolling(min(20, len(df_5m)), min_periods=1).mean().iloc[-1])
+    vol_sma20_raw = rolling_mean_last(
+        volumes.to_numpy(dtype=float), window=min(20, len(df_5m)), min_periods=1
+    )
     has_bar_vol = cur_v > 0 and vol_sma20_raw > 0
     vol_sma20 = vol_sma20_raw if vol_sma20_raw > 0 else max(1.0, cur_v)
 
@@ -179,8 +159,9 @@ def detect_trend_day_pullback(
         try:
             span_50 = min(150, max(20, len(closes)))
             span_20 = min(60, max(10, len(closes) // 2))
-            ema_50_15m = float(closes.ewm(span=span_50, adjust=False).mean().iloc[-1])
-            ema_20_15m = float(closes.ewm(span=span_20, adjust=False).mean().iloc[-1])
+            c_arr = closes.to_numpy(dtype=float)
+            ema_50_15m = ema_last(c_arr, span=span_50)
+            ema_20_15m = ema_last(c_arr, span=span_20)
         except Exception as e_ema:
             logger.debug(
                 f"[TrendContinuation] MTF EMA computation skipped for {clean_sym}: {e_ema}"

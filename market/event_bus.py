@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional, Union
 logger = logging.getLogger("market.event_bus")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TickEvent:
     symbol: str
     exchange: str
@@ -46,7 +46,7 @@ class TickEvent:
     seq: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DepthEvent:
     symbol: str
     exchange: str
@@ -62,7 +62,7 @@ class DepthEvent:
     seq: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BarEvent:
     symbol: str
     exchange: str
@@ -81,7 +81,7 @@ class BarEvent:
     seq: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OptionChainEvent:
     underlying: str
     expiry_date: str
@@ -92,7 +92,7 @@ class OptionChainEvent:
     seq: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OrderUpdateEvent:
     broker_order_id: str
     order_tag: str

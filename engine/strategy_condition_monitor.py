@@ -49,70 +49,17 @@ _ADX_MIN_ROWS = 28
 
 def compute_adx(df: pd.DataFrame, period: int = 14) -> float:
     """
-    Compute the 14-period ADX from an OHLCV DataFrame.
-
-    Uses standard Wilder's smoothing (same as most charting platforms).
+    Compute the 14-period ADX from an OHLCV DataFrame via analysis.dmi_filter SSOT.
     Returns 0.0 when there is insufficient data.
-
-    Parameters
-    ----------
-    df : DataFrame with columns open, high, low, close, volume
-    period : smoothing period (default 14)
     """
     if df is None or len(df) < _ADX_MIN_ROWS:
         return 0.0
+    from analysis.dmi_filter import compute_adx as _ssot_compute_adx
 
-    high = df["high"]
-    low = df["low"]
-    close = df["close"]
-
-    # True Range
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-
-    # Directional movement
-    up_move = high.diff()
-    down_move = (-low).diff()  # note: low decreasing = positive down-move
-
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-    plus_dm_s = pd.Series(plus_dm, index=df.index)
-    minus_dm_s = pd.Series(minus_dm, index=df.index)
-
-    # Wilder's smoothing: first value = sum of first `period` values
-    def wilder_smooth(series: pd.Series, p: int) -> pd.Series:
-        result = pd.Series(np.nan, index=series.index)
-        # First smoothed value
-        result.iloc[p] = series.iloc[1 : p + 1].sum()
-        for i in range(p + 1, len(series)):
-            result.iloc[i] = result.iloc[i - 1] - result.iloc[i - 1] / p + series.iloc[i]
-        return result
-
-    atr_s = wilder_smooth(tr, period)
-    plus_dm_smooth = wilder_smooth(plus_dm_s, period)
-    minus_dm_smooth = wilder_smooth(minus_dm_s, period)
-
-    # DI lines
-    plus_di = 100 * plus_dm_smooth / atr_s.replace(0, np.nan)
-    minus_di = 100 * minus_dm_smooth / atr_s.replace(0, np.nan)
-
-    # DX
-    di_sum = plus_di + minus_di
-    dx = 100 * (plus_di - minus_di).abs() / di_sum.replace(0, np.nan)
-
-    # ADX = Wilder's smooth of DX
-    adx_s = wilder_smooth(dx.fillna(0), period)
-
-    last_val = adx_s.dropna()
-    if last_val.empty:
+    val = _ssot_compute_adx(df, period=period, min_bars=_ADX_MIN_ROWS, fill_na=False)
+    if val is None or not np.isfinite(val):
         return 0.0
-
-    result_val = float(last_val.iloc[-1])
-    # Clamp to valid range
-    return max(0.0, min(100.0, result_val))
+    return max(0.0, min(100.0, float(val)))
 
 
 # ── Data model ────────────────────────────────────────────────

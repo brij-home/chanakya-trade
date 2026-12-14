@@ -137,6 +137,29 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
     bid_walls = depth_data.get("bid_walls", [])
     ask_walls = depth_data.get("ask_walls", [])
 
+    # Hawkes self-exciting arrival intensity & exhaustion state (O(1) kernel)
+    hawkes_meta: dict[str, Any] = dict((ctx.extra_metrics or {}).get("hawkes") or {})
+    if not hawkes_meta:
+        try:
+            from market.order_book import get_depth_book
+
+            book = get_depth_book(ctx.symbol)
+            if hasattr(book, "compute_ofi_metrics"):
+                hawkes_meta = book.compute_ofi_metrics()
+        except Exception as e_hw:
+            logger.debug(f"[order_book_thrust] Hawkes lookup notice: {e_hw}")
+
+    hw_fields = {
+        "hawkes_lambda_buy": float(hawkes_meta.get("hawkes_lambda_buy", 0.0) or 0.0),
+        "hawkes_lambda_sell": float(hawkes_meta.get("hawkes_lambda_sell", 0.0) or 0.0),
+        "hawkes_surge_ratio": float(hawkes_meta.get("hawkes_surge_ratio", 1.0) or 1.0),
+        "hawkes_branching_ratio": float(hawkes_meta.get("hawkes_branching_ratio", 0.0) or 0.0),
+        "hawkes_ignition": bool(hawkes_meta.get("hawkes_ignition", False)),
+        "hawkes_exhaustion_divergence": bool(
+            hawkes_meta.get("hawkes_exhaustion_divergence", False)
+        ),
+    }
+
     alerts: list[AutoAlert] = []
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -192,6 +215,11 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                     confidence += 3.0
                 if density_score >= 40.0:
                     confidence += 2.0
+                if (
+                    hw_fields["hawkes_ignition"]
+                    and hw_fields["hawkes_lambda_buy"] >= hw_fields["hawkes_lambda_sell"]
+                ):
+                    confidence += 2.0
                 confidence = min(96.0, confidence)
 
                 ticket = ctx.build_execution_ticket(
@@ -240,6 +268,7 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                             "r_multiple_t1": 2.0,
                             "r_multiple_t2": 4.0,
                             "provenance": depth_data.get("provenance", "LIVE_TBT_50"),
+                            **hw_fields,
                         },
                         actionable_plan={
                             "action": "BUY",
@@ -298,6 +327,11 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                     confidence += 3.0
                 if density_score >= 40.0:
                     confidence += 2.0
+                if (
+                    hw_fields["hawkes_ignition"]
+                    and hw_fields["hawkes_lambda_sell"] >= hw_fields["hawkes_lambda_buy"]
+                ):
+                    confidence += 2.0
                 confidence = min(96.0, confidence)
 
                 ticket = ctx.build_execution_ticket(
@@ -346,6 +380,7 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                             "r_multiple_t1": 2.0,
                             "r_multiple_t2": 4.0,
                             "provenance": depth_data.get("provenance", "LIVE_TBT_50"),
+                            **hw_fields,
                         },
                         actionable_plan={
                             "action": "SELL",

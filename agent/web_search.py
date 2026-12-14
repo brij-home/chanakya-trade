@@ -339,16 +339,13 @@ def _perplexity_search(query: str, n: int) -> list[WebSearchResult]:
     Perplexity Sonar search (perplexity.ai).
     Returns an AI-synthesised answer with citations.
 
-    Requires: PERPLEXITY_API_KEY env var, requests package.
+    Requires: PERPLEXITY_API_KEY env var.
     """
     key = os.environ.get("PERPLEXITY_API_KEY")
     if not key:
         raise ValueError("PERPLEXITY_API_KEY not set")
 
-    try:
-        import requests
-    except ImportError as e:
-        raise ImportError("requests not installed. Run: pip install requests") from e
+    from market.http_pool import get_shared_client
 
     headers = {
         "Authorization": f"Bearer {key}",
@@ -360,11 +357,11 @@ def _perplexity_search(query: str, n: int) -> list[WebSearchResult]:
         "max_tokens": 800,
         "return_citations": True,
     }
-    resp = requests.post(
+    resp = get_shared_client().post(
         "https://api.perplexity.ai/chat/completions",
         headers=headers,
         json=payload,
-        timeout=15,
+        timeout=15.0,
     )
     resp.raise_for_status()
     data = resp.json()

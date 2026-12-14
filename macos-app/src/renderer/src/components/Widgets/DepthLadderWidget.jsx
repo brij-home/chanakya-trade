@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { getBaseUrl, useChatStore } from '../../store/chatStore'
+import { createVisibilityInterval } from '../../utils/visibilityPoll'
 
 /**
  * DepthLadderWidget — Institutional DOM (Depth of Market) Ladder Widget
@@ -31,8 +32,16 @@ export default function DepthLadderWidget({
   const cleanSymbol = useMemo(() => {
     if (!symbol) return ''
     const s = String(symbol).trim().toUpperCase()
-    if (s.startsWith('MCX:') || s.startsWith('CDS:') || s.startsWith('CRYPTO:')) return s
-    const stripped = s.replace(/^(NSE|BSE|NFO):/, '').trim()
+    if (
+      s.startsWith('BSE:') ||
+      s.startsWith('BFO:') ||
+      s.startsWith('MCX:') ||
+      s.startsWith('CDS:') ||
+      s.startsWith('CRYPTO:')
+    ) {
+      return s
+    }
+    const stripped = s.replace(/^(NSE|NFO):/, '').trim()
     if (
       ['CRUDEOIL', 'NATURALGAS', 'GOLD', 'SILVER', 'COPPER', 'ZINC', 'ALUMINIUM'].some(
         (c) => stripped.startsWith(c) && (stripped.endsWith('FUT') || stripped.includes('CE') || stripped.includes('PE'))
@@ -53,6 +62,13 @@ export default function DepthLadderWidget({
     }
     const controller = new AbortController()
     abortControllerRef.current = controller
+    const timeoutId = setTimeout(() => {
+      try {
+        controller.abort(new DOMException('Depth request timed out', 'TimeoutError'))
+      } catch (_) {
+        controller.abort()
+      }
+    }, 8000)
     try {
       const baseUrl = getBaseUrl(sidecarPort)
       const res = await fetch(`${baseUrl}/api/market/order-book/${encodeURIComponent(cleanSymbol)}`, {
@@ -68,12 +84,17 @@ export default function DepthLadderWidget({
         setError(null)
       }
     } catch (err) {
-      if (err?.name === 'AbortError') return
+      if (err?.name === 'AbortError' && controller.signal.reason?.name !== 'TimeoutError') return
       if (isMountedRef.current) {
-        setError(err.message || 'Depth feed error')
+        setError(
+          controller.signal.reason?.name === 'TimeoutError'
+            ? 'DOM depth request timed out (>8s)'
+            : err.message || 'Depth feed error'
+        )
       }
     } finally {
-      if (isMountedRef.current && !controller.signal.aborted) {
+      clearTimeout(timeoutId)
+      if (isMountedRef.current && (!controller.signal.aborted || controller.signal.reason?.name === 'TimeoutError')) {
         setLoading(false)
       }
     }
@@ -86,7 +107,7 @@ export default function DepthLadderWidget({
 
     // 1. Attempt sub-100ms real-time SSE stream with polling fallback
     let eventSource = null
-    let pollInterval = null
+    let stopPoll = null
     const baseUrl = getBaseUrl(sidecarPort)
 
     if (typeof EventSource !== 'undefined' && cleanSymbol) {
@@ -113,15 +134,15 @@ export default function DepthLadderWidget({
             eventSource.close()
             eventSource = null
           }
-          if (!pollInterval && isMountedRef.current) {
-            pollInterval = setInterval(fetchDepth, refreshIntervalMs)
+          if (!stopPoll && isMountedRef.current) {
+            stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
           }
         }
       } catch (_) {
-        pollInterval = setInterval(fetchDepth, refreshIntervalMs)
+        stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
       }
     } else {
-      pollInterval = setInterval(fetchDepth, refreshIntervalMs)
+      stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
     }
 
     return () => {
@@ -131,7 +152,7 @@ export default function DepthLadderWidget({
         abortControllerRef.current = null
       }
       if (eventSource) eventSource.close()
-      if (pollInterval) clearInterval(pollInterval)
+      if (stopPoll) stopPoll()
     }
   }, [cleanSymbol, sidecarPort, fetchDepth, refreshIntervalMs])
 
@@ -374,6 +395,10 @@ export default function DepthLadderWidget({
         </div>
       ) : error && !data ? (
         <div className="py-6 text-center text-rose-400 text-xs">⚠️ {error}</div>
+      ) : bids.length === 0 && asks.length === 0 ? (
+        <div className="py-6 text-center text-muted text-xs">
+          No L2 depth levels available yet ({provenance.replace(/_/g, ' ')})
+        </div>
       ) : (
         <div className="space-y-0.5 max-h-[320px] overflow-y-auto pr-0.5">
           {/* Ask Rows (Reversed so lowest ask is at center adjacent to highest bid) */}

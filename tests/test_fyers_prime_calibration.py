@@ -359,6 +359,12 @@ def test_tbt_url_429_backoff_ws_recalibrate_and_strike_alert_copy(tmp_path, monk
         "get",
         lambda *_a, **_kw: MagicMock(status_code=429, headers={"Retry-After": "90"}),
     )
+    monkeypatch.setattr(
+        "market.http_pool.get_shared_client",
+        lambda: MagicMock(
+            get=lambda *_a, **_kw: MagicMock(status_code=429, headers={"Retry-After": "90"})
+        ),
+    )
     fsh._patch_tbt_url_lookup(fake_tbt_ws)
     url = fake_tbt_ws.getUrl("APP:TOK")
     assert url == fsh._TBT_FALLBACK_URL
@@ -383,3 +389,47 @@ def test_tbt_url_429_backoff_ws_recalibrate_and_strike_alert_copy(tmp_path, monk
     assert sent_msgs
     assert "480,000 req/day PRIME Plan" in sent_msgs[0]
     assert "5,000 req/day" not in sent_msgs[0]
+
+
+def test_auth_and_cloudflare_429_never_burn_data_strikes_and_real_429_records_audit(
+    tmp_path, monkeypatch
+) -> None:
+    """Auth/login/Cloudflare-1015 429s must NOT burn Data API strikes; real -429 records strike_events."""
+    quota_file = tmp_path / "fyers_daily_quota.json"
+    monkeypatch.setattr("market.fyers_rate_gate._QUOTA_FILE", quota_file)
+
+    gate = UnifiedFyersRateGate(plan="PRIME")
+    cb = FyersCircuitBreaker(cooldown_sec=60.0)
+    monkeypatch.setattr("market.fyers_rate_gate.get_fyers_rate_gate", lambda: gate)
+    monkeypatch.setattr("market.fyers_circuit_breaker.get_fyers_circuit_breaker", lambda: cb)
+    monkeypatch.setattr("web.sse.event_bus.publish_sync", lambda *_a, **_kw: None)
+
+    # 1. Headless auth 429 and Cloudflare 1015 (/profile) must trip CB cooldown WITHOUT incrementing Data strikes
+    cb.record_failure(
+        status_code=429,
+        error_message="Fyers auto-login step 1 failed (HTTP 429): Too many requests.",
+        is_429=True,
+    )
+    cb.record_failure(
+        status_code=429,
+        error_message="Cloudflare Error 1015 on /profile rate limited",
+        is_429=True,
+    )
+    diag_after_auth = gate.get_diagnostics()
+    assert diag_after_auth["daily_429_strikes"] == 0
+    assert diag_after_auth["daily_429_strikes_data"] == 0
+    assert diag_after_auth["strike_events"] == []
+
+    # 2. Genuine Data API -429 DOES record 1 strike with auditable strike_events metadata
+    cb2 = FyersCircuitBreaker(cooldown_sec=60.0)
+    cb2.record_failure(
+        status_code=-429,
+        error_message="Per-minute Data API limit reached (-429)",
+        is_429=True,
+        plane=CircuitPlane.DATA_CHAIN,
+    )
+    diag_after_real = gate.get_diagnostics()
+    assert diag_after_real["daily_429_strikes_data"] == 1
+    assert len(diag_after_real["strike_events"]) == 1
+    assert diag_after_real["strike_events"][0]["bucket"] == "DATA"
+    assert "-429" in diag_after_real["strike_events"][0]["reason"]

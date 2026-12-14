@@ -209,6 +209,16 @@ def enrich_alert_with_feature_bus(
                         metrics["ofi_imbalance"] = float(ofi_meta["ofi_normalized"])
                         metrics["ofi_source"] = "LIVE_L2_OFI"
                         metrics["hawkes_imbalance"] = float(ofi_meta["hawkes_imbalance"])
+                        for h_key in (
+                            "hawkes_lambda_buy",
+                            "hawkes_lambda_sell",
+                            "hawkes_surge_ratio",
+                            "hawkes_branching_ratio",
+                            "hawkes_ignition",
+                            "hawkes_exhaustion_divergence",
+                        ):
+                            if h_key in ofi_meta:
+                                metrics[h_key] = ofi_meta[h_key]
                 if metrics.get("ofi_imbalance") is None:
                     metrics["ofi_imbalance"] = (
                         metrics["ofi_bar"] if metrics.get("ofi_bar") is not None else obi_val
@@ -455,10 +465,13 @@ def enrich_alert_with_feature_bus(
                 sec_quad = metrics.get("rrg_quadrant") or metrics.get("sector_quadrant")
                 if not sec_quad:
                     try:
-                        from analysis.sector_rotation import get_stock_tailwind
+                        from engine.option_resolver import is_index_symbol
 
-                        tw_sec = get_stock_tailwind(sym)
-                        sec_quad = getattr(tw_sec, "quadrant", None) if tw_sec else None
+                        if not is_index_symbol(clean_fb_sym):
+                            from analysis.sector_rotation import get_stock_tailwind
+
+                            tw_sec = get_stock_tailwind(sym, non_blocking=True)
+                            sec_quad = getattr(tw_sec, "quadrant", None) if tw_sec else None
                     except Exception:
                         sec_quad = None
 
@@ -549,9 +562,9 @@ def enrich_alert_with_feature_bus(
                     )
 
         if metrics.get("vrp") is None or metrics.get("iv_atm") is None:
-            from engine.iv_surface import build_iv_surface_from_warehouse
+            from engine.iv_surface import get_cached_iv_surface
 
-            _surf = build_iv_surface_from_warehouse(sym, persist=False)
+            _surf = get_cached_iv_surface(sym, non_blocking=True, persist=False)
             if _surf is not None and getattr(_surf, "status", "") == "AVAILABLE":
                 if getattr(_surf, "atm_iv_30d", None) is not None:
                     metrics.setdefault("iv_atm", float(_surf.atm_iv_30d))
@@ -756,9 +769,16 @@ def normalize_alert_metrics_schema(
                             cand_skew = sk_info.get("skew_25d")
             if cand_skew is None:
                 try:
-                    from engine.iv_surface import build_iv_surface_from_warehouse
+                    from engine.iv_surface import (
+                        build_iv_surface_from_warehouse,
+                        get_cached_iv_surface,
+                    )
 
-                    iv_snap = build_iv_surface_from_warehouse(sym, persist=False)
+                    iv_snap = get_cached_iv_surface(sym, non_blocking=True, persist=False)
+                    if getattr(iv_snap, "status", "") != "AVAILABLE" and bool(
+                        getattr(alert, "replay_mode", False)
+                    ):
+                        iv_snap = build_iv_surface_from_warehouse(sym, persist=False)
                     if getattr(iv_snap, "status", "") == "AVAILABLE":
                         if getattr(iv_snap, "skew_25d", None) is not None:
                             cand_skew = iv_snap.skew_25d

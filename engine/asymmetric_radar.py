@@ -68,33 +68,20 @@ def _extract_price(obj: Any, *attr_names: str) -> float:
 
 
 def _compute_atr(df: Optional[pd.DataFrame], ltp: float, period: int = 14) -> float:
-    """Computes 14-period ATR from OHLCV DataFrame with fallback to 1.5% daily range proxy."""
-    if df is not None and len(df) >= 5:
-        try:
-            high = (
-                df["high"]
-                if "high" in df.columns
-                else (df["High"] if "High" in df.columns else df["close"])
-            )
-            low = (
-                df["low"]
-                if "low" in df.columns
-                else (df["Low"] if "Low" in df.columns else df["close"])
-            )
-            close = df["close"] if "close" in df.columns else df["Close"]
-            tr1 = high - low
-            tr2 = (high - close.shift(1)).abs()
-            tr3 = (low - close.shift(1)).abs()
-            tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-            atr_series = tr.rolling(min(period, len(tr))).mean().dropna()
-            if len(atr_series) > 0:
-                val = float(atr_series.iloc[-1])
-                if val > 0:
-                    return round(val, 2)
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[engine.asymmetric_radar] Non-fatal exception suppressed: {e_suppressed}"
-            )
+    """Computes 14-period ATR via analysis.technical SSOT with 1.5% daily range fallback."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        min_bars=5,
+        fallback_to_close=True,
+        round_digits=2,
+        default=None,
+    )
+    if val is not None and val > 0:
+        return float(val)
     return round(ltp * 0.015, 2) if ltp > 0 else 1.0
 
 
@@ -2515,10 +2502,10 @@ class AsymmetricOpportunityRadar:
                     )
 
                     coils = get_fyers_focus_targets(
-                        "coiling_near_pivot", top_n=25, candidate_pool=universe
+                        "coiling_near_pivot", top_n=25, candidate_pool=universe, non_blocking=True
                     )
                     reordered = merge_screener_priority(
-                        universe, top_screener_n=35, bucket="intraday_movers"
+                        universe, top_screener_n=35, bucket="intraday_movers", non_blocking=True
                     )
                     universe = list(dict.fromkeys(coils + reordered))[:65]
                 except Exception as e_scr_as:

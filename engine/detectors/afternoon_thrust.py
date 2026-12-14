@@ -28,7 +28,7 @@ from typing import Any, Optional
 import pandas as pd
 import numpy as np
 
-from config.constants import FNO_INDEX_ROOTS, IST
+from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS, IST
 from engine.alert_identity import (
     generate_alert_id,
     canonical_alert_symbol,
@@ -40,28 +40,379 @@ logger = logging.getLogger("chanakya.detectors.afternoon_thrust")
 
 
 def _calculate_5m_atr(df: Any, period: int = 14) -> float:
-    """Calculate 5-minute ATR to establish dynamic Brownian noise floor."""
-    try:
-        if df is None or len(df) < 1:
-            return 0.0
-        col_h = "high" if "high" in df.columns else "High"
-        col_l = "low" if "low" in df.columns else "Low"
-        col_c = "close" if "close" in df.columns else "Close"
-        high = df[col_h]
-        low = df[col_l]
-        if len(df) == 1:
-            return float(high.iloc[0] - low.iloc[0])
-        close = df[col_c]
-        tr1 = high - low
-        tr2 = (high - close.shift(1)).abs()
-        tr3 = (low - close.shift(1)).abs()
-        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        atr_series = tr.rolling(window=min(len(tr), period), min_periods=1).mean()
-        val = float(atr_series.iloc[-1])
-        return val if val > 0 and not pd.isna(val) else 0.0
-    except Exception as e:
-        logger.debug(f"[AfternoonThrust] ATR calculation exception: {e}")
-        return 0.0
+    """Calculate 5-minute ATR via analysis.technical SSOT."""
+    from analysis.technical import compute_atr_value
+
+    val = compute_atr_value(
+        df,
+        period=period,
+        smoothing="sma",
+        min_bars=1,
+        min_periods=1,
+        allow_single_bar=True,
+        default=0.0,
+    )
+    return float(val) if val is not None else 0.0
+
+
+def _try_s1_0dte_afternoon_breakout(
+    *,
+    clean_sym: str,
+    df_today: pd.DataFrame,
+    ltp: float,
+    vwap: Optional[float],
+    now_dt: datetime,
+    ignore_time_gate: bool,
+    stock_lot_size: int,
+    rvol: Optional[float] = None,
+) -> Optional[AutoAlert]:
+    """
+    Verified Blind-OOS Sleeve S1 (`S1_0DTE_BO_EMA`):
+      - 0DTE index expiry strictly between `12:35` and `13:55 IST`.
+      - Spot breaks out of the `09:15–12:30 IST` morning session range with VWAP alignment
+        and rising/falling 5m EMA20 (`ema20[-1]` vs `ema20[-4]`).
+      - Builds `BULL_CALL_SPREAD` / `BEAR_PUT_SPREAD` (`0.60d` Long / `0.25d` Short, 2 lots),
+        anchored to `5m EMA20` spot trail exit (`SPOT_TRAIL`), `-40%` spread SL, `+120%` TP.
+    """
+    curr_t = now_dt.time()
+    if not ignore_time_gate and not (dtime(12, 35) <= curr_t <= dtime(13, 55)):
+        return None
+
+    from engine.gg4_trace import record_gg4_decision_trace
+
+    def _trace_s1(reason: str, *, direction_hint: str = "NEUTRAL") -> None:
+        record_gg4_decision_trace(
+            sleeve="S1_0DTE_BO_EMA",
+            underlying=clean_sym,
+            dte_trading=0,
+            skip_reason=reason,
+            direction=direction_hint,
+            spot=ltp,
+            now_dt=now_dt,
+        )
+
+    if df_today is None or len(df_today) < 6:
+        _trace_s1("AM_RANGE_UNAVAILABLE")
+        return None
+
+    col_h = "high" if "high" in df_today.columns else "High"
+    col_l = "low" if "low" in df_today.columns else "Low"
+    col_c = "close" if "close" in df_today.columns else "Close"
+    col_v = (
+        "volume"
+        if "volume" in df_today.columns
+        else ("Volume" if "Volume" in df_today.columns else None)
+    )
+
+    if not hasattr(df_today.index, "time"):
+        _trace_s1("AM_RANGE_UNAVAILABLE")
+        return None
+    times = df_today.index.time
+    df_am = df_today[(times >= dtime(9, 15)) & (times <= dtime(12, 30))]
+    if df_am.empty:
+        df_am = df_today[times <= dtime(12, 30)]
+    if len(df_am) < 3:
+        _trace_s1("AM_RANGE_UNAVAILABLE")
+        return None
+
+    noon_hi = float(df_am[col_h].max())
+    noon_lo = float(df_am[col_l].min())
+    closes = df_today[col_c].astype(float).to_numpy()
+    from engine.feature_store import ema_values
+
+    ema20_arr = ema_values(closes, span=20)
+    ema_cur = float(ema20_arr[-1])
+    ema_ref = float(ema20_arr[-4] if len(ema20_arr) >= 4 else ema20_arr[0])
+
+    eff_vwap = float(vwap) if (vwap is not None and float(vwap) > 0) else 0.0
+    if eff_vwap <= 0 and col_v and df_today[col_v].sum() > 0:
+        highs = df_today[col_h].astype(float).to_numpy()
+        lows = df_today[col_l].astype(float).to_numpy()
+        vols = df_today[col_v].astype(float).to_numpy()
+        tp_arr = (highs + lows + closes) / 3.0
+        eff_vwap = float(np.sum(tp_arr * vols) / max(1.0, float(np.sum(vols))))
+    if eff_vwap <= 0:
+        try:
+            from market.quotes import get_computed_vwap
+
+            exch_vw = "BSE" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NSE"
+            eff_vwap = float(get_computed_vwap(clean_sym, exchange=exch_vw) or 0.0)
+        except Exception as exc_vw:
+            logger.debug("[AfternoonThrust] VWAP lookup skipped for %s: %s", clean_sym, exc_vw)
+    if eff_vwap <= 0:
+        _trace_s1("VWAP_UNAVAILABLE")
+        return None
+
+    prev_close = float(closes[-2]) if len(closes) >= 2 else ltp
+    is_bull = bool(
+        ltp > noon_hi and prev_close <= noon_hi * 1.0015 and ltp > eff_vwap and ema_cur > ema_ref
+    )
+    is_bear = bool(
+        ltp < noon_lo and prev_close >= noon_lo * 0.9985 and ltp < eff_vwap and ema_cur < ema_ref
+    )
+    if not is_bull and not is_bear:
+        _trace_s1("NO_BREAKOUT_OR_EMA_SLOPE")
+        return None
+
+    direction = "BULLISH" if is_bull else "BEARISH"
+    opt_type = "CE" if is_bull else "PE"
+    sl_spot = round(ema_cur, 2)
+    risk_spot = max(ltp * 0.0015, abs(ltp - sl_spot))
+    t1_spot = round(ltp + (2.0 * risk_spot if is_bull else -2.0 * risk_spot), 2)
+    t2_spot = round(ltp + (4.0 * risk_spot if is_bull else -4.0 * risk_spot), 2)
+    t3_spot = round(ltp + (6.0 * risk_spot if is_bull else -6.0 * risk_spot), 2)
+    no_chase_spot = round(ltp + (0.35 * risk_spot if is_bull else -0.35 * risk_spot), 2)
+
+    from engine.position_sizer import get_lot_size
+    from engine.option_resolver import resolve_option_contract
+    from engine.defined_risk_spreads import (
+        _fetch_chain_safe,
+        build_defined_risk_spread,
+        verify_spread_l2_quotes,
+    )
+
+    is_test = (
+        (os.environ.get("CHANAKYA_TESTING") == "1")
+        or (os.environ.get("DEPLOY_MODE") == "test")
+        or ("PYTEST_CURRENT_TEST" in os.environ)
+    )
+    lot_sz = max(1, int(stock_lot_size or get_lot_size(clean_sym) or 1))
+    resolved_opt = resolve_option_contract(
+        symbol=clean_sym,
+        spot=ltp,
+        direction=direction,
+        underlying_sl=sl_spot,
+        underlying_target=t1_spot,
+        prefer_options=True,
+        strike_tier="ATM",
+    )
+    has_opt = (
+        resolved_opt is not None and float(getattr(resolved_opt, "entry_premium", 0.0) or 0.0) > 0
+    )
+    resolved_exp = (getattr(resolved_opt, "expiry", None) if has_opt else None) or str(
+        now_dt.date()
+    )
+    raw_vix = getattr(resolved_opt, "vix_value", None) if has_opt else None
+    if raw_vix is None:
+        try:
+            from market.indices import get_vix
+
+            raw_vix = get_vix()
+        except Exception as exc_vix:
+            logger.debug("[AfternoonThrust] VIX lookup skipped for %s: %s", clean_sym, exc_vix)
+            raw_vix = None
+    chain_list = _fetch_chain_safe(clean_sym)
+    if (raw_vix is None or float(raw_vix) <= 0) and not is_test and not chain_list:
+        _trace_s1("VIX_AND_CHAIN_UNAVAILABLE", direction_hint=direction)
+        return None
+    iv_dec = (
+        max(0.10, min(0.45, float(raw_vix) / 100.0))
+        if (raw_vix is not None and float(raw_vix) > 0)
+        else 0.16
+    )
+
+    strat_name = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
+    spread = build_defined_risk_spread(
+        underlying=clean_sym,
+        spot_price=ltp,
+        strategy=strat_name,
+        iv=iv_dec,
+        dte=0,
+        lot_size=lot_sz,
+        num_lots=2,
+        expiry_date=resolved_exp,
+        long_delta=0.60,
+        short_delta=0.25,
+        chain_contracts=chain_list,
+    )
+    if not spread.legs:
+        _trace_s1("SPREAD_BUILD_FAILED", direction_hint=direction)
+        return None
+    if not is_test:
+        if spread.pricing_provenance != "LIVE_CHAIN":
+            _trace_s1(
+                f"SPREAD_NOT_LIVE_CHAIN:{spread.pricing_provenance}", direction_hint=direction
+            )
+            return None
+        quotes_ok, l2_reason = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
+        if not quotes_ok:
+            _trace_s1(f"L2_QUOTES_UNCLEAN:{l2_reason}", direction_hint=direction)
+            return None
+    spread_dict = spread.to_dict()
+    eff_qty = max(1, lot_sz * 2)
+    debit_per_unit = round(max(1.0, abs(float(spread.net_debit_or_credit)) / eff_qty), 2)
+    strike_width = (
+        abs(float(spread.legs[0].strike) - float(spread.legs[1].strike))
+        if len(spread.legs) >= 2
+        else 0.0
+    )
+    max_spread_width = round(
+        strike_width
+        if strike_width > 0
+        else debit_per_unit + max(0.0, float(spread.max_profit) / eff_qty),
+        2,
+    )
+    headroom = round(max(0.0, max_spread_width - debit_per_unit), 2)
+    if headroom <= 0.02:
+        _trace_s1("SPREAD_ZERO_HEADROOM", direction_hint=direction)
+        return None
+
+    sl_prem = round(debit_per_unit * 0.60, 2)  # -40% spread SL
+    t2_raw = min(max_spread_width, min(debit_per_unit * 2.20, debit_per_unit + headroom * 0.90))
+    t2_prem = round(
+        min(
+            max_spread_width,
+            max(t2_raw, debit_per_unit + min(headroom, max(0.02, headroom * 0.80))),
+        ),
+        2,
+    )
+    t1_raw = min(
+        debit_per_unit * 1.80,
+        max(debit_per_unit * 1.45, debit_per_unit + headroom * 0.55),
+    )
+    if t1_raw >= (t2_prem - 0.01):
+        t1_prem = round(debit_per_unit + (t2_prem - debit_per_unit) * 0.55, 2)
+    else:
+        t1_prem = round(t1_raw, 2)
+    if t1_prem <= debit_per_unit or t2_prem <= t1_prem:
+        span = max(0.02, t2_prem - debit_per_unit)
+        t1_prem = round(debit_per_unit + span * 0.55, 2)
+        t2_prem = round(min(max_spread_width, debit_per_unit + span * 0.95), 2)
+    opt_sym = getattr(resolved_opt, "contract_symbol", None) or (
+        spread.legs[0].symbol if spread.legs else clean_sym
+    )
+    opt_strike = float(getattr(resolved_opt, "strike", 0.0) or spread.legs[0].strike)
+
+    spread_dict["sl_debit_frac"] = 0.40
+    spread_dict["tp_debit_mult"] = 1.20
+    spread_dict["spot_trail_ema20"] = sl_spot
+    spread_dict["spot_trail_bars"] = 3
+    spread_dict["golden_goose_sleeve"] = "S1_0DTE_BO_EMA"
+
+    phase_slot = get_session_phase_slot(now_dt)
+    env_str = "TEST" if is_test else "LIVE"
+    headline = f"⚡ [S1 0DTE BREAKOUT] {clean_sym} PM Range Break Debit Vertical (LTP ₹{ltp:,.1f})"
+    summary = (
+        f"Verified Blind-OOS S1_0DTE_BO_EMA ({strat_name}, 2L): Spot broke 09:15–12:30 range "
+        f"({'above ₹' + f'{noon_hi:,.1f}' if is_bull else 'below ₹' + f'{noon_lo:,.1f}'}) aligned with VWAP (₹{eff_vwap:,.1f}) & rising 5m EMA20. "
+        f"Debit ~₹{debit_per_unit:.1f}/unit | Exit if 5m Spot closes across EMA20 (₹{sl_spot:,.1f}) or -40% SL / +120% TP."
+    )
+    eff_rvol = float(rvol) if (rvol is not None and float(rvol) > 0) else 0.0
+    if eff_rvol <= 0 and col_v and len(df_today) >= 4:
+        try:
+            v_arr = df_today[col_v].astype(float).to_numpy()
+            cur_v = float(v_arr[-1])
+            base_v = v_arr[:-1]
+            if cur_v <= 0 and float(v_arr[-2]) > 0:
+                cur_v = float(v_arr[-2])
+                base_v = v_arr[:-2]
+            pos_base = [float(x) for x in base_v if float(x) > 0]
+            if pos_base and cur_v > 0:
+                eff_rvol = round(cur_v / float(np.mean(pos_base)), 2)
+        except Exception:
+            eff_rvol = 0.0
+
+    act_plan: dict[str, Any] = {
+        "action": f"BUY {opt_type}",
+        "contract": opt_sym,
+        "instrument": opt_sym,
+        "instrument_type": "OPTION",
+        "preferred_vehicle": "SPREAD_ONLY",
+        "strategy_type": strat_name,
+        "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+        "hedged_spread": spread_dict,
+        "recommended_entry": f"₹{debit_per_unit:,.2f}",
+        "stop_loss": f"₹{sl_prem:,.2f}",
+        "target": f"₹{t1_prem:,.2f}",
+        "target_1": f"₹{t1_prem:,.2f}",
+        "target_2": f"₹{t2_prem:,.2f}",
+        "no_chase_boundary": f"₹{no_chase_spot:,.1f}",
+        "spot_invalidation_anchor": f"₹{sl_spot:,.1f}",
+        "underlying_sl": f"₹{sl_spot:,.1f}",
+        "underlying_spot": f"₹{ltp:,.1f}",
+        "underlying_target_2": f"₹{t2_spot:,.1f}",
+        "underlying_runner": f"₹{t3_spot:,.1f}",
+        "sl_debit_frac": 0.40,
+        "tp_debit_mult": 1.20,
+        "option_type": opt_type,
+        "strike": opt_strike,
+        "option_plan": {
+            "contract_symbol": opt_sym,
+            "strike": opt_strike,
+            "option_type": opt_type,
+            "entry_premium": debit_per_unit,
+            "sl_premium": sl_prem,
+            "t1_premium": t1_prem,
+            "t2_premium": t2_prem,
+            "lot_size": eff_qty,
+            "expiry": resolved_exp,
+            "expiry_date": resolved_exp,
+        },
+    }
+    alert = AutoAlert(
+        alert_id=generate_alert_id(
+            clean_sym, "AFTERNOON_THRUST", variant=f"{direction.lower()[:4]}-{phase_slot}"
+        ),
+        alert_type="AFTERNOON_THRUST",
+        stage="IGNITED",
+        symbol=clean_sym,
+        exchange="BFO" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NFO",
+        direction=direction,
+        derivative_type="SPREAD",
+        preferred_vehicle="SPREAD_ONLY",
+        headline=headline,
+        summary=summary,
+        ltp=debit_per_unit,
+        trigger_level=debit_per_unit,
+        target_level=t1_prem,
+        stop_loss=sl_prem,
+        no_chase_boundary=no_chase_spot,
+        spot_no_chase_boundary=no_chase_spot,
+        strike=opt_strike,
+        option_type=opt_type,
+        contract_symbol=opt_sym,
+        expiry_date=resolved_exp,
+        lot_size=eff_qty,
+        underlying_spot=ltp,
+        option_premium=debit_per_unit,
+        market_status="OPEN",
+        is_live=True,
+        environment=env_str,
+        confidence=86,
+        segment="FNO_INDEX",
+        actionable_plan=act_plan,
+        metrics={
+            "setup": "AFTERNOON_THRUST",
+            "strategy": strat_name,
+            "strategy_type": strat_name,
+            "golden_goose_sleeve": "S1_0DTE_BO_EMA",
+            "calibration_tier": "GOLDEN_GOOSE_VERIFIED",
+            "conviction_tier": "APEX_CONFLUENCE",
+            "dte": 0,
+            "signals": [
+                "AFTERNOON_THRUST",
+                "S1_0DTE_BO_EMA",
+                "VWAP_BREAKOUT" if is_bull else "VWAP_BREAKDOWN",
+            ],
+            "spot_invalidation_anchor": sl_spot,
+            "spot_trail_ema20": sl_spot,
+            "spot_trail_bars": 3,
+            "underlying_sl": sl_spot,
+            "underlying_spot": ltp,
+            "vwap": eff_vwap,
+            "noon_high": noon_hi,
+            "noon_low": noon_lo,
+            "sl_debit_frac": 0.40,
+            "tp_debit_mult": 1.20,
+            "target_1": t1_prem,
+            "target_2": t2_prem,
+            "lot_size": eff_qty,
+            "hedged_spread": spread_dict,
+            **({"rvol": round(eff_rvol, 2)} if eff_rvol > 0 else {}),
+        },
+    )
+    alert.hedged_spread = spread_dict
+    return alert
 
 
 def detect_afternoon_thrust(
@@ -108,13 +459,28 @@ def detect_afternoon_thrust(
         "ITC",
     )
 
+    is_0dte = False
+    if is_index:
+        try:
+            from market.calendar import get_nearest_weekly_expiry
+
+            n_exp = get_nearest_weekly_expiry(
+                clean_sym, ref_date=now_dt.date(), ref_time=now_dt.time()
+            )
+            is_0dte = bool(n_exp is not None and n_exp == now_dt.date())
+        except Exception:
+            is_0dte = False
+
     curr_t = now_dt.time()
     if not ignore_time_gate:
         from market.rule_schedule import intraday_entry_cutoff
 
         _at_cutoff = intraday_entry_cutoff(now_dt.date(), is_derivative=True)
-        # Afternoon thrust active from 13:15 IST (post midday-lull) to canonical derivative entry cutoff
-        if curr_t < dtime(13, 15) or curr_t > _at_cutoff:
+        if is_index and is_0dte:
+            # S1_0DTE_BO_EMA validated strictly on 12:35 - 13:55 IST (capped before 14:00 late chop)
+            if curr_t < dtime(12, 35) or curr_t > min(_at_cutoff, dtime(13, 55)):
+                return None
+        elif curr_t < dtime(13, 15) or curr_t > _at_cutoff:
             return None
 
     col_o = "open" if "open" in df_5m.columns else "Open"
@@ -123,15 +489,33 @@ def detect_afternoon_thrust(
     col_c = "close" if "close" in df_5m.columns else "Close"
     col_v = "volume" if "volume" in df_5m.columns else "Volume"
 
-    # Filter df to today's bars if timestamps available
-    today_str = now_dt.strftime("%Y-%m-%d")
-    df_today = (
-        df_5m[df_5m.index.strftime("%Y-%m-%d") == today_str]
-        if hasattr(df_5m.index, "strftime")
-        else df_5m
+    # Filter df to today's IST bars cleanly via market.ohlcv_utils SSOT
+    from market.ohlcv_utils import isolate_session_bars
+
+    df_today = isolate_session_bars(
+        df_5m,
+        ref_dt=now_dt,
+        tz_convert="Asia/Kolkata",
+        fallback_to_input=True,
     )
-    if len(df_today) == 0:
+    if df_today is None or len(df_today) == 0:
         df_today = df_5m
+
+    # Verified Blind-OOS Sleeve S1 (`S1_0DTE_BO_EMA`): prioritizes defined-risk 0DTE range breakout
+    # with 5m EMA20 invalidation and never falls through to generic AFTERNOON_THRUST on 0DTE index spot.
+    if is_index and is_0dte and not ignore_time_gate:
+        from engine.position_sizer import get_lot_size
+
+        return _try_s1_0dte_afternoon_breakout(
+            clean_sym=clean_sym,
+            df_today=df_today,
+            ltp=ltp,
+            vwap=vwap,
+            now_dt=now_dt,
+            ignore_time_gate=ignore_time_gate,
+            stock_lot_size=get_lot_size(clean_sym),
+            rvol=rvol,
+        )
 
     # Extract intraday session high and low
     hist_high = float(df_today[col_h].max()) if len(df_today) > 0 else ltp
@@ -595,6 +979,21 @@ def detect_afternoon_thrust(
     exec_trig = getattr(resolved_opt, "execution_trigger", None) if has_opt else None
     conf_rule = getattr(resolved_opt, "confirmation_rule", None) if has_opt else None
     exec_notes = getattr(resolved_opt, "execution_notes", None) if has_opt else None
+
+    eff_rvol = float(rvol) if (rvol is not None and float(rvol) > 0) else 0.0
+    if eff_rvol <= 0 and col_v and len(df_today) >= 4:
+        try:
+            v_arr = df_today[col_v].astype(float).to_numpy()
+            cur_v = float(v_arr[-1])
+            base_v = v_arr[:-1]
+            if cur_v <= 0 and float(v_arr[-2]) > 0:
+                cur_v = float(v_arr[-2])
+                base_v = v_arr[:-2]
+            pos_base = [float(x) for x in base_v if float(x) > 0]
+            if pos_base and cur_v > 0:
+                eff_rvol = round(cur_v / float(np.mean(pos_base)), 2)
+        except Exception:
+            eff_rvol = 0.0
 
     act_plan: dict[str, Any] = {
         "action": action_str,

@@ -77,7 +77,7 @@ def simulate_trade_trajectories(
     target_1: float,
     target_2: Optional[float] = None,
     atr_14: Optional[float] = None,
-    vix: float = 14.5,
+    vix: Optional[float] = None,
     vpin: float = 0.50,
     day_archetype: str = "NORMAL_DAY",
     rvol: float = 1.0,

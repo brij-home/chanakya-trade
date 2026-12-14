@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useChatStore, getBaseUrl } from '../../store/chatStore'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 import { getCompactDegradedTag, normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
+import { fetchJsonWithEtag } from '../../utils/etagFetch'
 
 /**
  * SystemHealthPill — Institutional proactive health badge in top navigation.
@@ -17,23 +18,28 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
   const [fetchError, setFetchError] = useState(null)
   const [cooldownRemaining, setCooldownRemaining] = useState(0)
   const timerRef = useRef(null)
+  const lastAppliedUrlRef = useRef(null)
 
   const fetchHealth = useCallback(async () => {
     if (!port || sidecarError) return
     try {
       setLoading(true)
-      const res = await fetch(`${getBaseUrl(port)}/api/system/health-hub?limit=10&since_boot=true`, {
+      const url = `${getBaseUrl(port)}/api/system/health-hub?limit=10&since_boot=true`
+      const res = await fetchJsonWithEtag(url, {
         signal: AbortSignal.timeout(3000),
       })
       if (res.ok) {
-        const data = await res.json()
-        setHealthData(data)
-        setFetchError(null)
-        if (data.circuit_breaker?.remaining_cooldown_seconds > 0) {
-          setCooldownRemaining(Math.ceil(data.circuit_breaker.remaining_cooldown_seconds))
-        } else {
-          setCooldownRemaining(0)
+        if (!res.notModified || lastAppliedUrlRef.current !== url) {
+          const data = res.data
+          lastAppliedUrlRef.current = url
+          setHealthData(data)
+          if (data?.circuit_breaker?.remaining_cooldown_seconds > 0) {
+            setCooldownRemaining(Math.ceil(data.circuit_breaker.remaining_cooldown_seconds))
+          } else {
+            setCooldownRemaining(0)
+          }
         }
+        setFetchError(null)
       } else {
         setFetchError(`Health telemetry HTTP ${res.status}`)
       }

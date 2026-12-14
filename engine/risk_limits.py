@@ -185,19 +185,28 @@ class RiskLimits:
                 conn.execute(
                     "ALTER TABLE daily_trades ADD COLUMN mode TEXT NOT NULL DEFAULT 'UNKNOWN'"
                 )
+            if "sleeve" not in cols:
+                conn.execute("ALTER TABLE daily_trades ADD COLUMN sleeve TEXT NOT NULL DEFAULT ''")
+            if "underlying" not in cols:
+                conn.execute(
+                    "ALTER TABLE daily_trades ADD COLUMN underlying TEXT NOT NULL DEFAULT ''"
+                )
 
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_trade_date_account_mode
                 ON daily_trades (trade_date, account_id, mode)
             """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_trade_date_sleeve_underlying
+                ON daily_trades (trade_date, sleeve, underlying)
+            """)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        from engine.db_pool import managed_sqlite_connection
+        from engine.db_pool import get_sqlite_pool
 
-        with managed_sqlite_connection(self._db, timeout_sec=30.0) as conn:
-            with conn:
-                yield conn
+        with get_sqlite_pool(self._db, max_conns=4, timeout=30.0).transaction() as conn:
+            yield conn
 
     def _today(self) -> str:
         try:
@@ -277,6 +286,89 @@ class RiskLimits:
             else:
                 break
         return streak
+
+    GG4_SLEEVES: tuple[str, ...] = (
+        "S1_0DTE_BO_EMA",
+        "S2_PM_PB_CR",
+        "S3_0DTE_GEX_FLY",
+        "S4_0DTE_CONDOR_COMB",
+    )
+
+    @property
+    def gg4_max_daily_loss(self) -> float:
+        """Combined portfolio daily loss lock across all GG4 sleeves (negative INR)."""
+        raw = os.environ.get("GG4_MAX_DAILY_LOSS")
+        if raw is not None and str(raw).strip():
+            return -abs(float(raw))
+        return -min(abs(self.max_daily_loss), 15000.0)
+
+    @staticmethod
+    def _extract_underlying_root(symbol: str) -> str:
+        raw = str(symbol or "").upper().strip()
+        if ":" in raw:
+            raw = raw.split(":", 1)[-1]
+        for root in ("MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "NIFTY", "SENSEX", "BANKEX"):
+            if raw.startswith(root):
+                return root
+        return raw
+
+    def check_gg4_session_budget(
+        self,
+        *,
+        sleeve: str,
+        underlying: str,
+        session_date: Optional[str] = None,
+        account_id: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """
+        Enforce Anti-Revenge / Anti-FOMO session budget for Golden Goose sleeves:
+          1. Hard cap of 1 trade per `(sleeve, underlying, session_date)` (zero re-entry after SL).
+          2. Combined portfolio daily loss lock across all GG4 sleeves.
+        """
+        slv = str(sleeve or "").upper().strip()
+        if not slv:
+            return True, "NO_SLEEVE"
+        und = self._extract_underlying_root(underlying)
+        sess = str(session_date or self._today())[:10]
+
+        q_cnt = "SELECT COUNT(*) FROM daily_trades WHERE trade_date = ? AND sleeve = ? AND underlying = ?"
+        p_cnt: list[Any] = [sess, slv, und]
+        if account_id:
+            q_cnt += " AND account_id = ?"
+            p_cnt.append(account_id)
+        if mode:
+            q_cnt += " AND mode = ?"
+            p_cnt.append(mode)
+
+        placeholders = ",".join("?" for _ in self.GG4_SLEEVES)
+        q_loss = (
+            f"SELECT COALESCE(SUM(pnl), 0.0) FROM daily_trades "
+            f"WHERE trade_date = ? AND sleeve IN ({placeholders})"
+        )
+        p_loss: list[Any] = [sess, *self.GG4_SLEEVES]
+        if account_id:
+            q_loss += " AND account_id = ?"
+            p_loss.append(account_id)
+        if mode:
+            q_loss += " AND mode = ?"
+            p_loss.append(mode)
+
+        with self._connect() as conn:
+            cnt = int(conn.execute(q_cnt, tuple(p_cnt)).fetchone()[0] or 0)
+            gg4_pnl = float(conn.execute(q_loss, tuple(p_loss)).fetchone()[0] or 0.0)
+
+        if cnt >= 1:
+            return (
+                False,
+                f"GG4_SESSION_BUDGET_CAP: {slv} on {und} already traded {cnt}x on {sess} (max 1/session, no re-entry).",
+            )
+        if gg4_pnl <= self.gg4_max_daily_loss:
+            return (
+                False,
+                f"GG4_PORTFOLIO_DAILY_LOSS_LOCK: combined GG4 session PnL ₹{gg4_pnl:,.2f} <= lock ₹{self.gg4_max_daily_loss:,.2f}.",
+            )
+        return True, "OK"
 
     # ── Preflight Evaluation & Guided Advisory ─────────────────
 
@@ -434,6 +526,22 @@ class RiskLimits:
                 f"Diversify attention across other uncorrelated sectors or wait for a clearer structure on {sym}."
             )
 
+        # 4b. GG4 Anti-Revenge / Anti-FOMO Session Budget (hard 1-trade per sleeve/underlying/date + portfolio loss lock)
+        if strategy and str(strategy).upper().strip() in self.GG4_SLEEVES:
+            gg4_ok, gg4_reason = self.check_gg4_session_budget(
+                sleeve=str(strategy),
+                underlying=sym,
+                account_id=account_id,
+                mode=mode,
+            )
+            if not gg4_ok:
+                flags.append("GG4_SESSION_BUDGET_LOCK")
+                non_overridable.append("GG4_SESSION_BUDGET_LOCK")
+                disclaimers.append(gg4_reason)
+                recs.append(
+                    "Golden Goose sleeves enforce max 1 trade per (sleeve, underlying, session) with zero re-entry after SL."
+                )
+
         # 5. Anti-Pyramiding into Losers
         if current_position and act == "BUY" and quantity > 0:
             avg = float(current_position.get("avg_price", 0))
@@ -578,19 +686,25 @@ class RiskLimits:
         pnl: float = 0.0,
         account_id: Optional[str] = None,
         mode: Optional[str] = None,
+        sleeve: Optional[str] = None,
+        underlying: Optional[str] = None,
+        session_date: Optional[str] = None,
     ) -> None:
-        """Record a completed trade for daily tracking with account and mode scoping."""
+        """Record a completed trade for daily tracking with account, mode, and sleeve scoping."""
         acc = account_id or "UNKNOWN"
         md = mode or os.environ.get("TRADING_MODE", "UNKNOWN")
+        slv = str(sleeve or "").upper().strip()
+        und = self._extract_underlying_root(underlying or symbol)
+        sess = str(session_date or self._today())[:10]
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO daily_trades
-                    (trade_date, symbol, action, quantity, price, pnl, recorded_at, account_id, mode)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (trade_date, symbol, action, quantity, price, pnl, recorded_at, account_id, mode, sleeve, underlying)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    self._today(),
+                    sess,
                     symbol.upper(),
                     action.upper(),
                     quantity,
@@ -599,6 +713,8 @@ class RiskLimits:
                     datetime.now().isoformat(),
                     acc,
                     md,
+                    slv,
+                    und,
                 ),
             )
 

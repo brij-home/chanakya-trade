@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, time as dtime
 from typing import Any, Optional
@@ -34,6 +35,8 @@ logger = logging.getLogger("chanakya.detectors.options_momentum")
 from config.constants import IST
 
 DEFAULT_WATCHED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
+_OPTMOM_POOL_LOCK = threading.Lock()
+_OPTMOM_PERSISTENT_POOL: Any = None
 
 
 def resolve_index_exchange(sym: str) -> str:
@@ -374,10 +377,19 @@ def detect_options_momentum_breakouts(
         from engine.position_sizer import get_lot_size
 
         try:
+            # Fail-fast if pool deadline is already nearly exhausted before doing OHLCV/chain work
+            try:
+                from market.fyers_rate_gate import get_thread_rate_deadline as _opt_get_dl
+
+                _dl_now = _opt_get_dl()
+                if _dl_now is not None and (_dl_now - time.monotonic()) <= 0.75:
+                    return None
+            except Exception as e_dl:
+                logger.debug("[OptionsMomentum] Rate deadline check skipped: %s", e_dl)
             # ── Spot-First Pre-Filter Funnel (compute 5m/VWAP/RVOL BEFORE cold REST option-chain calls) ──
-            df_5m = None
-            if ohlcv_map:
-                df_5m = ohlcv_map.get(f"{clean_sym}:5m") or ohlcv_map.get(f"{clean_sym}:5minute")
+            from market.ohlcv_utils import pick_ohlcv_from_map
+
+            df_5m = pick_ohlcv_from_map(ohlcv_map, f"{clean_sym}:5m", f"{clean_sym}:5minute")
             if (df_5m is None or len(df_5m) < 6) and not is_test_env:
                 try:
                     from engine.market_matrix import get_market_matrix
@@ -618,7 +630,9 @@ def detect_options_momentum_breakouts(
             if chain is None and chains_map is not None:
                 chain = chains_map.get(clean_sym) or chains_map.get(sym)
             if chain is None:
-                chain = get_options_chain(clean_sym)
+                from engine.market_data_bus import get_chain_cached_first
+
+                chain = get_chain_cached_first(clean_sym, chains_map=chains_map)
             if chains_map is not None and chain:
                 chains_map[clean_sym] = chain
                 chains_map[sym] = chain
@@ -1019,12 +1033,11 @@ def detect_options_momentum_breakouts(
 
                 mtf_15m_trend = "NEUTRAL"
                 try:
-                    df_15m = None
-                    df_15m = None
-                    if ohlcv_map:
-                        df_15m = ohlcv_map.get(f"{clean_sym}:15m") or ohlcv_map.get(
-                            f"{clean_sym}:15minute"
-                        )
+                    from market.ohlcv_utils import pick_ohlcv_from_map
+
+                    df_15m = pick_ohlcv_from_map(
+                        ohlcv_map, f"{clean_sym}:15m", f"{clean_sym}:15minute"
+                    )
                     if (df_15m is None or len(df_15m) < 15) and not is_test_env:
                         try:
                             from engine.market_matrix import get_market_matrix
@@ -1051,13 +1064,12 @@ def detect_options_momentum_breakouts(
                                     f"[OptionsMomentum] MarketMatrix 15m seed skipped for {clean_sym}: {e_om15}"
                                 )
                     if df_15m is not None and len(df_15m) >= 15:
+                        from engine.feature_store import ema_last
+
                         c_15 = df_15m["close"] if "close" in df_15m.columns else df_15m["Close"]
-                        ema20_15 = float(c_15.ewm(span=20, adjust=False).mean().iloc[-1])
-                        ema50_15 = (
-                            float(c_15.ewm(span=50, adjust=False).mean().iloc[-1])
-                            if len(c_15) >= 40
-                            else ema20_15
-                        )
+                        c_15_np = c_15.to_numpy(dtype=float)
+                        ema20_15 = ema_last(c_15_np, span=20)
+                        ema50_15 = ema_last(c_15_np, span=50) if len(c_15) >= 40 else ema20_15
                         if spot >= (ema20_15 * 0.998) and ema20_15 >= (ema50_15 * 0.998):
                             mtf_15m_trend = "BULLISH"
                         elif spot <= (ema20_15 * 1.002) and ema20_15 <= (ema50_15 * 1.002):
@@ -1545,9 +1557,9 @@ def detect_options_momentum_breakouts(
                         if len(rsi_s) > 0:
                             rsi_5m = round(float(rsi_s.iloc[-1]), 1)
                         if len(c_series) >= 20:
-                            ema20_5m = round(
-                                float(c_series.ewm(span=20, adjust=False).mean().iloc[-1]), 2
-                            )
+                            from engine.feature_store import ema_last
+
+                            ema20_5m = round(ema_last(c_series.to_numpy(dtype=float), span=20), 2)
                     except Exception as e_rsi:
                         logger.debug(
                             f"[OptionsBreakout] RSI computation failed for {clean_sym}: {e_rsi}"
@@ -2881,14 +2893,67 @@ def detect_options_momentum_breakouts(
 
         import concurrent.futures
 
-        executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(8, max(1, len(active_targets))),
-            thread_name_prefix="chanakya-optmom-pool",
-        )
+        _caller_dl = None
         try:
-            future_to_sym = {executor.submit(_eval_sym, sym): sym for sym in active_targets}
+            from market.fyers_rate_gate import get_thread_rate_deadline
+
+            _caller_dl = get_thread_rate_deadline()
+        except Exception:
+            _caller_dl = None
+        _pool_budget_sec = 20.0
+        if _caller_dl is not None:
+            _pool_budget_sec = max(1.0, min(_pool_budget_sec, _caller_dl - time.monotonic() - 1.5))
+        _pool_dl = time.monotonic() + _pool_budget_sec
+
+        def _bounded_optmom_eval(sym: str) -> Any:
+            if time.monotonic() >= (_pool_dl - 0.3):
+                return None
+            _prev_dl = None
+            _set_dl = None
             try:
-                for future in concurrent.futures.as_completed(future_to_sym, timeout=20.0):
+                from market.fyers_rate_gate import set_thread_rate_deadline as _set_opt_dl
+
+                _set_dl = _set_opt_dl
+                _prev_dl = _set_opt_dl(_pool_dl)
+            except Exception:
+                _set_dl = None
+            try:
+                return _eval_sym(sym)
+            finally:
+                if _set_dl is not None:
+                    _set_dl(_prev_dl)
+
+        tpe_cls = concurrent.futures.ThreadPoolExecutor
+        is_real_tpe = (
+            getattr(tpe_cls, "__module__", "") == "concurrent.futures.thread"
+            and getattr(tpe_cls, "__name__", "") == "ThreadPoolExecutor"
+        )
+        global _OPTMOM_PERSISTENT_POOL
+        if is_real_tpe:
+            with _OPTMOM_POOL_LOCK:
+                if _OPTMOM_PERSISTENT_POOL is None or getattr(
+                    _OPTMOM_PERSISTENT_POOL, "_shutdown", False
+                ):
+                    _OPTMOM_PERSISTENT_POOL = tpe_cls(
+                        max_workers=8,
+                        thread_name_prefix="chanakya-optmom-pool",
+                    )
+                executor = _OPTMOM_PERSISTENT_POOL
+            is_persistent = True
+        else:
+            executor = tpe_cls(
+                max_workers=min(8, max(1, len(active_targets))),
+                thread_name_prefix="chanakya-optmom-pool",
+            )
+            is_persistent = False
+        try:
+            future_to_sym = {
+                executor.submit(_bounded_optmom_eval, sym): sym for sym in active_targets
+            }
+            try:
+                for future in concurrent.futures.as_completed(
+                    future_to_sym, timeout=_pool_budget_sec
+                ):
                     try:
                         cand_res = future.result()
                         if cand_res:
@@ -2899,12 +2964,24 @@ def detect_options_momentum_breakouts(
                             f"[OptionsBreakout] Target evaluation notice for {sym_name}: {e_sym}"
                         )
             except concurrent.futures.TimeoutError:
+                pending_opt = [fut for fut in future_to_sym if not fut.done()]
+                for fut in pending_opt:
+                    fut.cancel()
+                if is_persistent and pending_opt:
+                    with _OPTMOM_POOL_LOCK:
+                        if _OPTMOM_PERSISTENT_POOL is executor:
+                            _OPTMOM_PERSISTENT_POOL = None
+                    try:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                    except TypeError:
+                        executor.shutdown(wait=False)
                 logger.info(
-                    f"[OptionsBreakout] Evaluation timeout (20s) reached. "
+                    f"[OptionsBreakout] Evaluation timeout ({_pool_budget_sec:.1f}s) reached. "
                     f"Proceeding safely with {len(candidate_alerts)} qualified candidates."
                 )
         finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+            if not is_persistent:
+                executor.shutdown(wait=False, cancel_futures=True)
 
     # ── ANTI-STORM PACING & TOP-N QUALITY SELECTION ──
     candidate_alerts.sort(key=lambda x: x[0], reverse=True)

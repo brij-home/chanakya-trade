@@ -79,13 +79,20 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
         if not (start_t <= curr_time <= end_t):
             return []
 
-    # 3. Retrieve Option Chain
+    # 3. Retrieve Option Chain (OCM RAM -> deadline-guarded REST fallback)
     chain = ctx.option_chain
     if not chain:
         try:
+            from engine.detection_context import resolve_cycle_option_chain
             from market.options import get_options_chain
 
-            chain = get_options_chain(ctx.symbol)
+            chain = resolve_cycle_option_chain(
+                ctx.symbol,
+                get_options_chain_fn=get_options_chain,
+                is_idx=canonical_sym
+                in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"),
+                allow_rest_on_miss=True,
+            )
         except Exception as e_ch:
             logger.debug(f"[gamma_unpin_squeezer] Chain lookup error: {e_ch}")
             chain = []
@@ -128,40 +135,53 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
     vwap_ref = ctx.vwap if (ctx.vwap and ctx.vwap > 0) else None
     atr_14 = 0.0
     if ctx.candles_5m is not None and len(ctx.candles_5m) >= 5:
-        try:
-            _h = ctx.candles_5m["high" if "high" in ctx.candles_5m.columns else "High"].astype(
-                float
-            )
-            _l = ctx.candles_5m["low" if "low" in ctx.candles_5m.columns else "Low"].astype(float)
-            _c = ctx.candles_5m["close" if "close" in ctx.candles_5m.columns else "Close"].astype(
-                float
-            )
-            _pc = _c.shift(1).fillna(_c)
-            _tr = (_h - _l).combine((_h - _pc).abs(), max).combine((_l - _pc).abs(), max)
-            atr_14 = float(_tr.rolling(min(14, len(_tr)), min_periods=1).mean().iloc[-1])
-        except Exception:
-            atr_14 = 0.0
+        from analysis.technical import compute_atr_value
+
+        atr_val = compute_atr_value(
+            ctx.candles_5m,
+            period=14,
+            smoothing="sma",
+            min_bars=5,
+            min_periods=1,
+            default=0.0,
+        )
+        atr_14 = float(atr_val) if atr_val is not None else 0.0
+
+    _MIN_UNPIN_PREMIUM = 4.0
+
+    def _cand_field(cand: Any, *names: str, default: Any = 0.0) -> Any:
+        for nm in names:
+            v = cand.get(nm) if isinstance(cand, dict) else getattr(cand, nm, None)
+            if v is not None and v != "":
+                return v
+        return default
+
+    def _pick_unpin_option(is_bull: bool) -> Any:
+        want_type = "CE" if is_bull else "PE"
+        liquid: list[tuple[int, float, float, Any]] = []
+        for c in chain:
+            if str(_cand_field(c, "option_type", default="")).upper() != want_type:
+                continue
+            stk = float(_cand_field(c, "strike") or 0.0)
+            prem = float(_cand_field(c, "ltp", "last_price") or 0.0)
+            if stk <= 0 or prem < _MIN_UNPIN_PREMIUM:
+                continue
+            on_otm_side = (stk >= spot) if is_bull else (stk <= spot)
+            delta_v = abs(float(_cand_field(c, "delta") or 0.0))
+            delta_pen = abs(delta_v - 0.35) if 0.05 <= delta_v <= 0.95 else 0.5
+            liquid.append((0 if on_otm_side else 1, round(abs(stk - spot), 4), delta_pen, c))
+        if not liquid:
+            return None
+        liquid.sort(key=lambda item: (item[0], item[1], item[2]))
+        return liquid[0][3]
 
     def _select_unpin_option_levels(cand: Any, is_bull: bool) -> Optional[dict[str, Any]]:
-        strike_p = float(
-            getattr(cand, "strike", 0.0)
-            or (cand.get("strike", 0.0) if isinstance(cand, dict) else 0.0)
-        )
-        premium = float(
-            getattr(cand, "ltp", 0.0)
-            or getattr(cand, "last_price", 0.0)
-            or (cand.get("ltp", 0.0) if isinstance(cand, dict) else 0.0)
-            or (cand.get("last_price", 0.0) if isinstance(cand, dict) else 0.0)
-        )
-        # Fail closed when live/chain option LTP is missing or zero (never fabricate 25.0)
-        if strike_p <= 0 or premium <= 0:
+        strike_p = float(_cand_field(cand, "strike") or 0.0)
+        premium = float(_cand_field(cand, "ltp", "last_price") or 0.0)
+        # Fail closed when option LTP is missing, zero, or dead-OTM (< ₹4.0)
+        if strike_p <= 0 or premium < _MIN_UNPIN_PREMIUM:
             return None
-        contract_sym = str(
-            getattr(cand, "contract_symbol", "")
-            or getattr(cand, "symbol", "")
-            or (cand.get("contract_symbol", "") if isinstance(cand, dict) else "")
-            or (cand.get("symbol", "") if isinstance(cand, dict) else "")
-        )
+        contract_sym = str(_cand_field(cand, "contract_symbol", "symbol", default=""))
         if not contract_sym:
             from market.instruments import format_strike
 
@@ -212,10 +232,10 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
                 resolved_atr = 0.0
         eff_atr = resolved_atr if resolved_atr > 0 else max(spot * 0.0025, 10.0)
         raw_delta_risk = eff_delta * eff_atr * 0.8
-        # Bound option SL risk between 25% and 35% of option premium (respecting 45% sanity ceiling)
+        # Bound option SL risk between 25% and 35% of option premium (strictly < premium)
         bounded_risk = min(premium * 0.35, max(premium * 0.25, raw_delta_risk))
         opt_risk = max(0.5, round(bounded_risk, 2))
-        opt_sl = round(max(0.50, premium - opt_risk), 2)
+        opt_sl = round(max(0.05, min(premium * 0.75, premium - opt_risk)), 2)
         actual_risk = max(0.50, premium - opt_sl)
         opt_t1 = round(premium + (2.0 * actual_risk), 2)
         opt_t2 = round(premium + (3.5 * actual_risk), 2)
@@ -242,43 +262,7 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
     )
 
     if is_bullish_unpin:
-        # Find optimal strike: immediate next OTM call with delta 0.20-0.45
-        ce_candidates = [
-            c
-            for c in chain
-            if (
-                str(
-                    getattr(c, "option_type", "")
-                    or (c.get("option_type") if isinstance(c, dict) else "")
-                ).upper()
-                == "CE"
-            )
-            and float(
-                getattr(c, "strike", 0.0) or (c.get("strike", 0.0) if isinstance(c, dict) else 0.0)
-            )
-            >= spot
-        ]
-        if not ce_candidates:
-            ce_candidates = [
-                c
-                for c in chain
-                if str(
-                    getattr(c, "option_type", "")
-                    or (c.get("option_type") if isinstance(c, dict) else "")
-                ).upper()
-                == "CE"
-            ]
-            ce_candidates.sort(
-                key=lambda c: abs(
-                    float(
-                        getattr(c, "strike", 0.0)
-                        or (c.get("strike", 0.0) if isinstance(c, dict) else 0.0)
-                    )
-                    - spot
-                )
-            )
-
-        selected_opt = ce_candidates[0] if ce_candidates else None
+        selected_opt = _pick_unpin_option(is_bull=True)
         opt_lvl = _select_unpin_option_levels(selected_opt, is_bull=True) if selected_opt else None
         if opt_lvl:
             strike_p = opt_lvl["strike_p"]
@@ -366,42 +350,7 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
     )
 
     if is_bearish_unpin:
-        pe_candidates = [
-            c
-            for c in chain
-            if (
-                str(
-                    getattr(c, "option_type", "")
-                    or (c.get("option_type") if isinstance(c, dict) else "")
-                ).upper()
-                == "PE"
-            )
-            and float(
-                getattr(c, "strike", 0.0) or (c.get("strike", 0.0) if isinstance(c, dict) else 0.0)
-            )
-            <= spot
-        ]
-        if not pe_candidates:
-            pe_candidates = [
-                c
-                for c in chain
-                if str(
-                    getattr(c, "option_type", "")
-                    or (c.get("option_type") if isinstance(c, dict) else "")
-                ).upper()
-                == "PE"
-            ]
-            pe_candidates.sort(
-                key=lambda c: abs(
-                    float(
-                        getattr(c, "strike", 0.0)
-                        or (c.get("strike", 0.0) if isinstance(c, dict) else 0.0)
-                    )
-                    - spot
-                )
-            )
-
-        selected_opt = pe_candidates[0] if pe_candidates else None
+        selected_opt = _pick_unpin_option(is_bull=False)
         opt_lvl = _select_unpin_option_levels(selected_opt, is_bull=False) if selected_opt else None
         if opt_lvl:
             strike_p = opt_lvl["strike_p"]

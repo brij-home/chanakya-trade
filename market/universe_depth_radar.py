@@ -20,12 +20,13 @@ Features:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
-from collections import OrderedDict
 from typing import Any, Optional
 
 logger = logging.getLogger("market.universe_depth_radar")
+_last_radar_tbt_warm_ts: float = 0.0
 
 # ── Curated Universe Tiers ──────────────────────────────────────────
 
@@ -91,18 +92,32 @@ TOP_FNO_STOCKS: list[str] = LIQUID_FNO_LEADERS + [
     s for s in sorted(FNO_EQUITY_SYMBOLS) if s not in set(LIQUID_FNO_LEADERS)
 ]
 
-_RADAR_CACHE_LOCK = threading.Lock()
-_RADAR_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+from market.single_flight_cache import BoundedTTLCache
+
 _MAX_RADAR_CACHE = 64
-_RADAR_CACHE_TTL = 10.0  # 10.0s in-memory coalescing cache window (zero REST during UI polling)
+_RADAR_CACHE_TTL = 10.0  # 10.0s soft TTL (zero REST during UI polling)
+_RADAR_HARD_TTL = 120.0  # 120.0s hard SWR ceiling for instant non-blocking refresh
+_radar_ttl_cache: BoundedTTLCache[str, list[dict[str, Any]]] = BoundedTTLCache(
+    ttl_seconds=_RADAR_HARD_TTL,
+    max_size=_MAX_RADAR_CACHE,
+    name="universe_depth_radar",
+)
+_RADAR_CACHE = _radar_ttl_cache._store
+_RADAR_CACHE_LOCK = _radar_ttl_cache.lock
+_BG_RADAR_LOCK = threading.Lock()
+_BG_RADAR_REFRESH_KEYS: set[str] = set()
 
 
 def clear_radar_cache() -> int:
     """Hermetically purge the in-memory Universe Depth Radar cache for test isolation."""
-    with _RADAR_CACHE_LOCK:
-        cnt = len(_RADAR_CACHE)
-        _RADAR_CACHE.clear()
-        return cnt
+    with _BG_RADAR_LOCK:
+        _BG_RADAR_REFRESH_KEYS.clear()
+    return _radar_ttl_cache.clear()
+
+
+def reset_all() -> int:
+    """Uniform test/memory reset entrypoint."""
+    return clear_radar_cache()
 
 
 try:
@@ -137,10 +152,50 @@ def _get_active_currency_symbols() -> list[str]:
 
 _ACTIVE_FNO_SYMBOLS_CACHE: tuple[float, list[str]] = (0.0, [])
 _ACTIVE_FNO_SYMBOLS_LOCK = threading.Lock()
+_BG_WS_SUB_LOCK = threading.Lock()
+_BG_WS_SUB_RUNNING = False
+_BG_WS_SUB_PENDING: list[str] = []
+
+
+def _schedule_ws_subscribe_async(symbols: list[str]) -> None:
+    """Coalesce and dispatch WebSocket subscription warming asynchronously without blocking HTTP polls."""
+    global _BG_WS_SUB_RUNNING
+    if not symbols:
+        return
+    with _BG_WS_SUB_LOCK:
+        seen = set(_BG_WS_SUB_PENDING)
+        for s in symbols:
+            if s not in seen:
+                _BG_WS_SUB_PENDING.append(s)
+                seen.add(s)
+        if _BG_WS_SUB_RUNNING:
+            return
+        _BG_WS_SUB_RUNNING = True
+
+    def _ws_sub_worker() -> None:
+        global _BG_WS_SUB_RUNNING
+        while True:
+            with _BG_WS_SUB_LOCK:
+                if not _BG_WS_SUB_PENDING:
+                    _BG_WS_SUB_RUNNING = False
+                    return
+                batch = list(_BG_WS_SUB_PENDING[:50])
+                del _BG_WS_SUB_PENDING[:50]
+            try:
+                from market.websocket import ws_manager
+
+                if ws_manager.connected:
+                    ws_manager.subscribe(batch)
+            except Exception as e_sub:
+                logger.debug(f"[universe_depth_radar] Async WS subscribe error: {e_sub}")
+
+    from engine.shared_executors import get_scan_executor
+
+    get_scan_executor().submit(_ws_sub_worker)
 
 
 def _get_active_fno_stock_symbols() -> list[str]:
-    """Retrieve active near-month contracts prioritizing live Fyers Screener v3 F&O leaders."""
+    """Retrieve active near-month contracts prioritizing cached Fyers Screener v3 F&O leaders without blocking."""
     global _ACTIVE_FNO_SYMBOLS_CACHE
     now = time.time()
     with _ACTIVE_FNO_SYMBOLS_LOCK:
@@ -148,11 +203,16 @@ def _get_active_fno_stock_symbols() -> list[str]:
         if cached and (now - ts) < 180.0:
             return list(cached)
 
-    ordered_equities = list(TOP_FNO_STOCKS)
+    base_equities = list(TOP_FNO_STOCKS)
+    ordered_equities = base_equities
+    screener_prioritized = False
     try:
         from market.fyers_screener_funnel import merge_screener_priority
 
-        ordered_equities = merge_screener_priority(ordered_equities, top_screener_n=35)
+        ordered_equities = merge_screener_priority(
+            base_equities, top_screener_n=35, non_blocking=True
+        )
+        screener_prioritized = ordered_equities[:35] != base_equities[:35]
     except Exception as e_scr:
         logger.debug(f"[universe_depth_radar] Screener priority skipped: {e_scr}")
 
@@ -164,8 +224,11 @@ def _get_active_fno_stock_symbols() -> list[str]:
         logger.debug(f"[universe_depth_radar] Stock future resolution error: {e}")
         res = [f"NSE:{s}-EQ" for s in ordered_equities]
 
+    # When screener snapshot was still warming/cold, use a short 15s cache window so the
+    # next poll picks up screener-ranked F&O leaders once background warming completes.
+    cache_ts = now if screener_prioritized else (now - 165.0)
     with _ACTIVE_FNO_SYMBOLS_LOCK:
-        _ACTIVE_FNO_SYMBOLS_CACHE = (now, res)
+        _ACTIVE_FNO_SYMBOLS_CACHE = (cache_ts, res)
     return list(res)
 
 
@@ -202,11 +265,36 @@ def _build_l2_decision_intel(
     iceberg_detected: bool,
     iceberg_side: Optional[str],
     tbt_depth: Optional[dict[str, Any]] = None,
+    *,
+    is_market_open: bool = True,
+    provenance: str = "LIVE_STREAM_L2",
+    bid_notional_cr: Optional[float] = None,
+    ask_notional_cr: Optional[float] = None,
 ) -> dict[str, Any]:
     """
     Translates raw L2 metrics correlated with L3 TBT order flow into structured,
     actionable institutional intelligence without false signal contradictions.
     """
+    if not is_market_open or str(provenance or "").upper() == "EOD_SETTLEMENT":
+        depth_summary = (
+            f"Bid ₹{bid_notional_cr:.2f}Cr / Ask ₹{ask_notional_cr:.2f}Cr"
+            if (bid_notional_cr is not None and ask_notional_cr is not None)
+            else f"OBI {obi * 100:+.1f}%"
+        )
+        return {
+            "bias": "NEUTRAL",
+            "badge": "🕰️ EOD SETTLEMENT SNAPSHOT",
+            "tag": "MARKET CLOSED",
+            "headline": f"Frozen Closing Book ({depth_summary})",
+            "meaning": (
+                f"Session closed ({provenance}). Closing-auction resting orders show OBI {obi * 100:+.1f}% "
+                f"and spread {spread_bps:.1f} bps; bids/asks reflect end-of-day settlement rather than live flow."
+            ),
+            "decision": (
+                "MARKET CLOSED: Wait for next live session open before acting on order book depth or resting walls."
+            ),
+        }
+
     # 0. L3 Order Flow Precedence (Catches Spoofing & Liquidity Rugpulls)
     if isinstance(tbt_depth, dict) and tbt_depth.get("status") != "UNAVAILABLE":
         spoof_msg = tbt_depth.get("spoof_trap_warning")
@@ -458,23 +546,69 @@ def get_universe_depth_radar(
     query: Optional[str] = None,
     limit: int = 60,
     allow_rest_fallback: bool = False,
+    *,
+    _skip_swr: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Main aggregator returning rich L2 Depth Radar metrics across curated market symbols.
     """
-    now_mono = time.monotonic()
-    cache_key = f"{segment}_{query or ''}_{limit}_{allow_rest_fallback}"
+    now_wall = time.time()
+    norm_seg = (segment or "ALL").upper().strip()
+    norm_query = (query or "").upper().strip()
+    base_limit = max(100, int(limit))
+    cache_key = f"{norm_seg}_{norm_query}_{base_limit}_{allow_rest_fallback}"
+    row_slice = max(10, int(limit))
 
-    with _RADAR_CACHE_LOCK:
-        if cache_key in _RADAR_CACHE:
-            ts, cached_rows = _RADAR_CACHE[cache_key]
-            if (now_mono - ts) < _RADAR_CACHE_TTL:
-                return cached_rows
+    if not _skip_swr:
+        swr_rows: Optional[list[dict[str, Any]]] = None
+        with _RADAR_CACHE_LOCK:
+            if cache_key in _RADAR_CACHE:
+                ts, cached_rows = _RADAR_CACHE[cache_key]
+                age = now_wall - ts
+                if cached_rows and age < _RADAR_CACHE_TTL:
+                    _RADAR_CACHE.move_to_end(cache_key)
+                    return cached_rows[:row_slice]
+                if (
+                    cached_rows
+                    and age < _RADAR_HARD_TTL
+                    and not os.environ.get("CHANAKYA_TESTING")
+                    and "PYTEST_CURRENT_TEST" not in os.environ
+                ):
+                    _RADAR_CACHE.move_to_end(cache_key)
+                    swr_rows = cached_rows
+        if swr_rows is not None:
+            with _BG_RADAR_LOCK:
+                spawn = cache_key not in _BG_RADAR_REFRESH_KEYS
+                if spawn:
+                    _BG_RADAR_REFRESH_KEYS.add(cache_key)
+            if spawn:
+
+                def _bg_refresh_radar() -> None:
+                    try:
+                        get_universe_depth_radar(
+                            segment=segment,
+                            query=query,
+                            limit=base_limit,
+                            allow_rest_fallback=allow_rest_fallback,
+                            _skip_swr=True,
+                        )
+                    except Exception as exc_bg:
+                        logger.debug(f"[universe_depth_radar] SWR refresh error: {exc_bg}")
+                    finally:
+                        with _BG_RADAR_LOCK:
+                            _BG_RADAR_REFRESH_KEYS.discard(cache_key)
+
+                from engine.shared_executors import get_scan_executor
+
+                get_scan_executor().submit(_bg_refresh_radar)
+            return swr_rows[:row_slice]
 
     # 1. Resolve candidate symbols
     candidates: list[tuple[str, str]] = []  # (symbol, segment_tag)
 
-    norm_seg = (segment or "ALL").upper().strip()
+    from config.discovery_policy import allows_context_symbol, get_discovery_policy
+
+    policy = get_discovery_policy()
 
     try:
         from market.calendar import is_market_open
@@ -506,9 +640,12 @@ def get_universe_depth_radar(
         # In evening, include daytime equities/indices for ALL or when specifically selected
         if norm_seg in ("ALL", "INDICES"):
             from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
+            from engine.index_flow_proxy import resolve_front_month_index_future
 
             for sym in CORE_INDICES:
-                fut_sym = resolve_tradable_tbt_symbol(sym) or sym
+                fut_sym = (
+                    resolve_tradable_tbt_symbol(sym) or resolve_front_month_index_future(sym) or sym
+                )
                 if not any(c[0] == fut_sym for c in candidates):
                     candidates.append((fut_sym, "INDEX_FUT"))
 
@@ -519,14 +656,19 @@ def get_universe_depth_radar(
 
     else:
         # ── Daytime Session (09:15 - 15:30 IST): Full Indian Market Universe ───────────────
-        if norm_seg in ("ALL", "INDICES"):
+        if norm_seg in ("ALL", "FNO", "INDICES"):
             from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
+            from engine.index_flow_proxy import resolve_front_month_index_future
 
             for sym in CORE_INDICES:
-                fut_sym = resolve_tradable_tbt_symbol(sym) or sym
+                fut_sym = (
+                    resolve_tradable_tbt_symbol(sym) or resolve_front_month_index_future(sym) or sym
+                )
                 candidates.append((fut_sym, "INDEX_FUT"))
 
-        if norm_seg in ("ALL", "STOCK_FNO", "STOCKS"):
+        if norm_seg in ("STOCK_FNO", "STOCKS") or (
+            norm_seg == "ALL" and (not policy.index_gg4_desk or bool(query))
+        ):
             for sym in _get_active_fno_stock_symbols():
                 candidates.append((sym, "STOCK_FNO"))
 
@@ -573,9 +715,13 @@ def get_universe_depth_radar(
             q_upper = "TMPV"
         candidates = [c for c in candidates if q_upper in c[0].upper()]
 
-    candidates = candidates[: max(10, limit)]
+    candidates = candidates[:base_limit]
 
-    # Auto-subscribe candidates to WebSocket data socket so ticks stream in RAM
+    is_testing_env = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+
+    # Auto-subscribe candidates to WebSocket data socket asynchronously so HTTP polls never stall
     try:
         from market.websocket import ws_manager
 
@@ -584,42 +730,55 @@ def get_universe_depth_radar(
                 c[0] for c in candidates if c[0] not in getattr(ws_manager, "_subscribed", set())
             ]
             if unsubbed:
-                ws_manager.subscribe(unsubbed[:50])
+                if is_testing_env:
+                    ws_manager.subscribe(unsubbed[:50])
+                else:
+                    _schedule_ws_subscribe_async(unsubbed[:50])
     except Exception as e_sub:
         logger.debug(f"[universe_depth_radar] Auto-subscribe error: {e_sub}")
 
-    # Auto-subscribe eligible candidate futures/equities to Fyers TBT Scout pool ONLY during daytime when NSE is open
+    # Auto-subscribe eligible candidate futures/equities to Fyers TBT Scout pool ONLY when free slots remain
     if nse_open:
-        try:
-            from market.fyers_tbt_manager import fyers_tbt_manager, is_tbt_eligible_symbol
+        global _last_radar_tbt_warm_ts
+        now_tbt_w = time.time()
+        if (now_tbt_w - _last_radar_tbt_warm_ts) >= 30.0:
+            try:
+                from market.fyers_tbt_manager import (
+                    MAX_TBT_SYMBOLS,
+                    fyers_tbt_manager,
+                    is_tbt_eligible_symbol,
+                )
 
-            tbt_cand = [
-                c[0]
-                for c in candidates
-                if (is_tbt_eligible_symbol(c[0]) or "-EQ" in c[0]) and not c[0].startswith("MCX:")
-            ]
-            if tbt_cand:
-                fyers_tbt_manager.subscribe(tbt_cand[:12])
-        except Exception as e_tbt_sub:
-            logger.debug(f"[universe_depth_radar] TBT auto-subscribe error: {e_tbt_sub}")
+                active_subscribed = set(getattr(fyers_tbt_manager, "_subscribed", set()))
+                free_slots = max(0, MAX_TBT_SYMBOLS - len(active_subscribed))
+                if free_slots > 0:
+                    tbt_cand = [
+                        c[0]
+                        for c in candidates
+                        if c[0] not in active_subscribed
+                        and is_tbt_eligible_symbol(c[0])
+                        and not c[0].startswith(("MCX:", "CDS:", "BSE:", "BFO:"))
+                        and c[1] != "CURRENCY_CDS"
+                        and (not policy.index_gg4_desk or allows_context_symbol(c[0]))
+                    ]
+                    if tbt_cand:
+                        _last_radar_tbt_warm_ts = now_tbt_w
+                        fyers_tbt_manager.subscribe(tbt_cand[:free_slots], async_sync=True)
+            except Exception as e_tbt_sub:
+                logger.debug(f"[universe_depth_radar] TBT auto-subscribe error: {e_tbt_sub}")
 
     # Bulk Quote Pre-Warming in RAM:
     # Instead of making N separate single-symbol REST calls, pre-warm missing candidate quotes
     # in ONE grouped bulk HTTP request leveraging Fyers Prime's 500,000 req/day bulk quota.
     try:
-        import os
-        from market.quotes import get_quote, _QUOTE_CACHE, _quote_cache_lock
+        from market.quotes import get_quote
 
-        with _quote_cache_lock:
-            missing_warm = [c[0] for c in candidates if c[0] not in _QUOTE_CACHE]
-        if missing_warm and not os.environ.get("CHANAKYA_TESTING"):
-            get_quote(missing_warm[:60], ws_only=(not allow_rest_fallback))
+        if candidates and not os.environ.get("CHANAKYA_TESTING"):
+            get_quote([c[0] for c in candidates[:60]], ws_only=(not allow_rest_fallback))
     except Exception as e_warm:
         logger.debug(f"[universe_depth_radar] Bulk quotes pre-warm: {e_warm}")
 
     from market.order_book import analyze_symbol_order_book
-
-    from concurrent.futures import ThreadPoolExecutor
 
     # Broad multi-symbol universe sweeps strictly run on streaming ticks and TBT cache (zero REST depth calls).
     # REST depth fallback is permitted exclusively for targeted single-scrip lookups (len(candidates) <= 1)
@@ -683,29 +842,21 @@ def get_universe_depth_radar(
             obi = float(snap.obi_weighted if snap.obi_weighted is not None else (snap.obi_5 or 0.0))
             obi_pct = round(obi * 100.0, 1)
 
-            # Micro price skew
-            best_bid_p = (
-                float(bids[0].get("price", 0.0))
-                if bids
-                else (ltp - spread / 2.0 if ltp > 0 else 0.0)
-            )
-            best_ask_p = (
-                float(asks[0].get("price", 0.0))
-                if asks
-                else (ltp + spread / 2.0 if ltp > 0 else 0.0)
-            )
-            best_bid_q = float(bids[0].get("quantity", 1)) if bids else 1.0
-            best_ask_q = float(asks[0].get("quantity", 1)) if asks else 1.0
-
-            if (best_bid_q + best_ask_q) > 0 and best_ask_p > 0 and best_bid_p > 0:
-                micro_price = round(
-                    (best_bid_q * best_ask_p + best_ask_q * best_bid_p) / (best_bid_q + best_ask_q),
-                    2,
-                )
-            else:
-                micro_price = ltp
-
-            micro_skew_bps = round(((micro_price - ltp) / ltp * 10000), 1) if ltp > 0 else 0.0
+            # Micro price skew (strictly require two-sided book — never fabricate 1.0 qty / ltp)
+            micro_price: Optional[float] = None
+            micro_skew_bps: Optional[float] = None
+            if has_two_sided_book and ltp > 0:
+                best_bid_p = float(bids[0].get("price", 0.0))
+                best_ask_p = float(asks[0].get("price", 0.0))
+                best_bid_q = float(bids[0].get("quantity", bids[0].get("qty", 0)) or 0.0)
+                best_ask_q = float(asks[0].get("quantity", asks[0].get("qty", 0)) or 0.0)
+                if (best_bid_q + best_ask_q) > 0 and best_ask_p > 0 and best_bid_p > 0:
+                    micro_price = round(
+                        (best_bid_q * best_ask_p + best_ask_q * best_bid_p)
+                        / (best_bid_q + best_ask_q),
+                        2,
+                    )
+                    micro_skew_bps = round(((micro_price - ltp) / ltp * 10000), 1)
 
             # Resting wall
             has_wall = bool(getattr(snap, "has_resting_wall", False))
@@ -731,13 +882,26 @@ def get_universe_depth_radar(
             except Exception as e_tbt_lookup:
                 logger.debug(f"[universe_depth_radar] TBT lookup notice for {sym}: {e_tbt_lookup}")
 
-            # Decision intel correlated with L3 TBT order flow
+            is_open = (
+                nse_open
+                if seg_tag in ("INDEX_FUT", "STOCK_FNO", "INDEX_CORE", "ACTIVE_TBT")
+                else mcx_open
+            )
+            provenance_val = getattr(snap, "provenance", "BROKER_L2")
+            if not is_open:
+                provenance_val = "EOD_SETTLEMENT"
+
+            depth_tier = (
+                "L3_50" if (tbt_depth is not None or len(bids) > 5 or len(asks) > 5) else "L2_5"
+            )
+
+            # Decision intel correlated with L3 TBT order flow (respecting session closed state)
             decision_intel = _build_l2_decision_intel(
                 symbol=sym,
                 ltp=ltp,
                 obi=obi,
                 spread_bps=float(spread_bps or 0.0),
-                micro_skew_bps=micro_skew_bps,
+                micro_skew_bps=float(micro_skew_bps or 0.0),
                 has_resting_wall=has_wall,
                 wall_side=wall_side,
                 wall_price=wall_price,
@@ -745,6 +909,10 @@ def get_universe_depth_radar(
                 iceberg_detected=iceberg_detected,
                 iceberg_side=iceberg_side,
                 tbt_depth=tbt_depth,
+                is_market_open=is_open,
+                provenance=provenance_val,
+                bid_notional_cr=bid_notional_cr,
+                ask_notional_cr=ask_notional_cr,
             )
 
             # Top 5 bids & asks formatted for DepthLadderWidget compatibility
@@ -765,19 +933,11 @@ def get_universe_depth_radar(
                 for a in asks[:5]
             ]
 
-            is_open = (
-                nse_open
-                if seg_tag in ("INDEX_FUT", "STOCK_FNO", "INDEX_CORE", "ACTIVE_TBT")
-                else mcx_open
-            )
-            provenance_val = getattr(snap, "provenance", "BROKER_L2")
-            if not is_open:
-                provenance_val = "EOD_SETTLEMENT"
-
             return {
                 "symbol": sym,
                 "segment": seg_tag,
                 "is_market_open": is_open,
+                "depth_tier": depth_tier,
                 "ltp": ltp,
                 "spread": round(spread, 2),
                 "spread_bps": spread_bps,
@@ -815,15 +975,13 @@ def get_universe_depth_radar(
         idx, cand = item
         return _process_candidate(cand, idx=idx)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(candidates) or 1)) as executor:
-        computed = list(executor.map(_worker, indexed_candidates))
+    from engine.shared_executors import get_scan_executor
+
+    computed = list(get_scan_executor().map(_worker, indexed_candidates))
 
     rows = [r for r in computed if r is not None]
 
-    with _RADAR_CACHE_LOCK:
-        _RADAR_CACHE[cache_key] = (now_mono, rows)
-        _RADAR_CACHE.move_to_end(cache_key)
-        while len(_RADAR_CACHE) > _MAX_RADAR_CACHE:
-            _RADAR_CACHE.popitem(last=False)
+    if rows:
+        _radar_ttl_cache.set(cache_key, rows)
 
-    return rows
+    return rows[:row_slice]

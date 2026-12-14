@@ -1,11 +1,7 @@
 """Unified institutional storage package (Phase 1B B12)."""
 
-from storage.market_lake import (
-    DuckDBMarketLake,
-    compute_expiry_settlement_vwap,
-    get_market_lake,
-    session_regime_tag_for_date,
-)
+from typing import Any
+
 from storage.state_db import (
     apply_sqlite_migrations,
     assert_single_data_root,
@@ -23,6 +19,23 @@ from storage.state_db import (
     record_reconciliation_log,
     record_risk_breach,
 )
+
+_MARKET_LAKE_EXPORTS = {
+    "DuckDBMarketLake",
+    "compute_expiry_settlement_vwap",
+    "get_market_lake",
+    "session_regime_tag_for_date",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy-load DuckDB market lake exports so SQLite state_db callers work even without duckdb."""
+    if name in _MARKET_LAKE_EXPORTS:
+        from storage import market_lake
+
+        return getattr(market_lake, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "DuckDBMarketLake",

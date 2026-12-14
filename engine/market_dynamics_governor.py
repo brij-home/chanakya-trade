@@ -243,7 +243,9 @@ class MarketDynamicsGovernor:
                 return float(val)
             if not self._vix_fetching:
                 self._vix_fetching = True
-                threading.Thread(target=self._bg_refresh_vix, daemon=True).start()
+                from engine.shared_executors import get_io_executor
+
+                get_io_executor().submit(self._bg_refresh_vix)
             return None
 
     def _fetch_live_vix(self) -> Optional[float]:
@@ -571,11 +573,11 @@ class MarketDynamicsGovernor:
             ).to_dict(),
         }
 
-    def reset_for_testing(self) -> None:
+    def reset_for_testing(self, *, clear_vix: bool = False) -> None:
         """Reset internal caches for isolated deterministic testing."""
         with self._lock:
             self._cache.clear()
-            self._vix_cache = (0.0, 14.0)
+            self._vix_cache = (0.0, None if clear_vix else 14.0)
             self._reset_seeded = True
 
 
@@ -593,3 +595,9 @@ def get_market_dynamics_governor() -> MarketDynamicsGovernor:
             if _governor_instance is None:
                 _governor_instance = MarketDynamicsGovernor()
     return _governor_instance
+
+
+def reset_all() -> None:
+    """Uniform SSOT reset hook for MarketDynamicsGovernor singleton caches."""
+    if _governor_instance is not None:
+        _governor_instance.reset_for_testing(clear_vix=True)

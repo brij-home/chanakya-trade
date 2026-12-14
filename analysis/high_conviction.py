@@ -580,14 +580,17 @@ def scan_high_conviction_opportunities(
             for s in rrg_matrix.get("leading", [])
         ]
 
-    # Parallel evaluation
+    # Parallel evaluation via shared bounded scan executor
+    from engine.shared_executors import get_scan_executor
+
     candidates: list[HighConvictionOpportunity] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(symbols))) as executor:
-        futures = {executor.submit(_evaluate_single_stock, sym, exchange): sym for sym in symbols}
-        for fut in concurrent.futures.as_completed(futures):
-            res = fut.result()
-            if res is not None:
-                candidates.append(res)
+    futures = {
+        get_scan_executor().submit(_evaluate_single_stock, sym, exchange): sym for sym in symbols
+    }
+    for fut in concurrent.futures.as_completed(futures):
+        res = fut.result()
+        if res is not None:
+            candidates.append(res)
 
     # Sort descending by conviction score
     candidates.sort(key=lambda x: (x.conviction_score, x.risk_reward_ratio), reverse=True)

@@ -95,7 +95,8 @@ def test_intraday_alert_invalidation_at_cutoff():
     reason = evaluate_alert_invalidation(alert, current_ltp=152.0)
     assert reason is not None
     assert "Intraday session expired" in reason
-    assert "15:15 IST cutoff reached" in reason
+    assert "cutoff reached" in reason
+    assert ("15:15 IST cutoff reached" in reason) or ("15:30 IST cutoff reached" in reason)
 
 
 def test_unignited_early_warning_time_stop():
@@ -387,7 +388,7 @@ def test_opening_drive_ignition_ce_header_is_not_put_surge():
         metrics={},
     )
 
-    msg = format_auto_alert_telegram(alert)
+    msg = format_auto_alert_telegram(alert, in_market=True)
     # The header must contain OPENING DRIVE IGNITION, not OPTIONS PUT SURGE
     assert "OPENING DRIVE IGNITION" in msg, (
         f"Expected 'OPENING DRIVE IGNITION' in header for CE OPENING_DRIVE_IGNITION alert.\n"
@@ -469,7 +470,7 @@ def test_multibagger_and_eta_metadata_in_auto_alert_and_telegram():
     assert alert.is_expired is False
 
     # 2. Verify Telegram formatting layout
-    msg = format_auto_alert_telegram(alert)
+    msg = format_auto_alert_telegram(alert, in_market=True)
     assert "MULTIBAGGER ALPHA" in msg
     assert "<b>Action:</b>" in msg
     assert "<b>SL:</b>" in msg

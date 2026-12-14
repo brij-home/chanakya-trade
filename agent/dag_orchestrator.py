@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from dataclasses import dataclass
 from typing import Any
 
@@ -285,36 +285,38 @@ def run_dag(
     if parallel:
         # Wave-based parallel execution: each wave is the set of nodes whose
         # dependencies have all completed.
+        from engine.shared_executors import get_ai_executor
+
         remaining = list(nodes)
-        with ThreadPoolExecutor() as executor:
-            while remaining:
-                # Find nodes ready to run (all deps satisfied)
-                ready = [n for n in remaining if all(dep in completed for dep in n.depends_on)]
-                if not ready:
-                    # Safety: should not happen if topo sort is correct, but guard anyway
-                    raise RuntimeError(
-                        "DAG execution stalled — no nodes ready to run. "
-                        f"Remaining: {[n.name for n in remaining]}"
+        executor = get_ai_executor()
+        while remaining:
+            # Find nodes ready to run (all deps satisfied)
+            ready = [n for n in remaining if all(dep in completed for dep in n.depends_on)]
+            if not ready:
+                # Safety: should not happen if topo sort is correct, but guard anyway
+                raise RuntimeError(
+                    "DAG execution stalled — no nodes ready to run. "
+                    f"Remaining: {[n.name for n in remaining]}"
+                )
+
+            futures = {executor.submit(_run_analyst, node): node for node in ready}
+            for future in as_completed(futures, timeout=timeout_seconds):
+                node = futures[future]
+                try:
+                    report = future.result()
+                except Exception as exc:
+                    cls_name = getattr(node.analyst_class, "name", node.name)
+                    report = AnalystReport(
+                        analyst=cls_name,
+                        verdict="UNKNOWN",
+                        confidence=0,
+                        score=0,
+                        error=str(exc),
                     )
+                completed[node.name] = report
 
-                futures = {executor.submit(_run_analyst, node): node for node in ready}
-                for future in as_completed(futures, timeout=timeout_seconds):
-                    node = futures[future]
-                    try:
-                        report = future.result()
-                    except Exception as exc:
-                        cls_name = getattr(node.analyst_class, "name", node.name)
-                        report = AnalystReport(
-                            analyst=cls_name,
-                            verdict="UNKNOWN",
-                            confidence=0,
-                            score=0,
-                            error=str(exc),
-                        )
-                    completed[node.name] = report
-
-                for node in ready:
-                    remaining.remove(node)
+            for node in ready:
+                remaining.remove(node)
     else:
         # Sequential execution following topological order
         for node in nodes:

@@ -150,11 +150,16 @@ def parse_persona_response(text: str, persona_id: str) -> PersonaSignal:
 # When run_debate() or run_council() runs N personas on the same symbol,
 # data is fetched ONCE and shared across all personas (big token savings).
 # TTL is intentionally short (5min) — intraday prices change rapidly.
-import time as _time
+from market.single_flight_cache import BoundedTTLCache
 
-_BRIEF_CACHE: dict[str, tuple[dict, float]] = {}  # key -> (brief, timestamp)
 _BRIEF_CACHE_TTL = 300.0  # 5 minutes
 _BRIEF_CACHE_MAX = 20  # max symbols in cache to prevent memory growth
+_brief_ttl_cache: BoundedTTLCache[str, dict[str, Any]] = BoundedTTLCache(
+    ttl_seconds=_BRIEF_CACHE_TTL,
+    max_size=_BRIEF_CACHE_MAX,
+    name="persona_brief",
+)
+_BRIEF_CACHE = _brief_ttl_cache._store
 
 
 def _get_shared_brief(
@@ -168,29 +173,25 @@ def _get_shared_brief(
     All personas for the same symbol in the same analysis run share this brief.
     """
     key = f"{symbol.upper()}:{exchange.upper()}"
-    now = _time.monotonic()
 
-    if not force_refresh and key in _BRIEF_CACHE:
-        cached_brief, cached_ts = _BRIEF_CACHE[key]
-        if now - cached_ts < _BRIEF_CACHE_TTL:
+    if not force_refresh:
+        cached_brief = _brief_ttl_cache.get(key)
+        if cached_brief is not None:
             return cached_brief
 
-    # Evict oldest if at capacity
-    if len(_BRIEF_CACHE) >= _BRIEF_CACHE_MAX:
-        oldest_key = min(_BRIEF_CACHE, key=lambda k: _BRIEF_CACHE[k][1])
-        _BRIEF_CACHE.pop(oldest_key, None)
-
     brief = _fetch_data_brief(symbol, exchange, registry)
-    _BRIEF_CACHE[key] = (brief, now)
+    _brief_ttl_cache.set(key, brief)
     return brief
 
 
 def invalidate_brief_cache(symbol: str, exchange: str = "") -> None:
     """Invalidate cached brief for a symbol (call after portfolio changes or force-refresh)."""
-    prefix = symbol.upper()
-    to_remove = [k for k in _BRIEF_CACHE if k.startswith(prefix)]
-    for k in to_remove:
-        _BRIEF_CACHE.pop(k, None)
+    _brief_ttl_cache.invalidate_prefix(symbol.upper())
+
+
+def reset_all() -> int:
+    """Clear shared persona brief cache."""
+    return _brief_ttl_cache.clear()
 
 
 def _fetch_data_brief(
@@ -988,7 +989,7 @@ def run_council(
     # ── OPTIMIZATION: fetch data ONCE and share across all council personas ───────────
     shared_brief = _get_shared_brief(symbol, exchange, registry)
 
-    from concurrent.futures import ThreadPoolExecutor
+    from engine.shared_executors import get_ai_executor
 
     def _run_single_persona(pid: str) -> PersonaSignal:
         try:
@@ -1008,23 +1009,23 @@ def run_council(
                 )
 
     signals_by_pid: dict[str, PersonaSignal] = {}
-    with ThreadPoolExecutor(max_workers=min(len(persona_ids), 4)) as executor:
-        future_to_pid = {executor.submit(_run_single_persona, pid): pid for pid in persona_ids}
-        for future, pid in future_to_pid.items():
+    executor = get_ai_executor()
+    future_to_pid = {executor.submit(_run_single_persona, pid): pid for pid in persona_ids}
+    for future, pid in future_to_pid.items():
+        try:
+            sig = future.result(timeout=15.0)
+            signals_by_pid[pid] = sig
+        except Exception:
             try:
-                sig = future.result(timeout=15.0)
-                signals_by_pid[pid] = sig
-            except Exception:
-                try:
-                    signals_by_pid[pid] = _rule_based_signal(pid, shared_brief)
-                except Exception as e_rule:
-                    signals_by_pid[pid] = PersonaSignal(
-                        persona=pid,
-                        verdict="UNAVAILABLE",
-                        confidence=0,
-                        rationale=[f"Analysis timed out: {e_rule}"],
-                        key_metrics={},
-                    )
+                signals_by_pid[pid] = _rule_based_signal(pid, shared_brief)
+            except Exception as e_rule:
+                signals_by_pid[pid] = PersonaSignal(
+                    persona=pid,
+                    verdict="UNAVAILABLE",
+                    confidence=0,
+                    rationale=[f"Analysis timed out: {e_rule}"],
+                    key_metrics={},
+                )
 
     signals = [signals_by_pid[pid] for pid in persona_ids if pid in signals_by_pid]
 

@@ -1,0 +1,583 @@
+"""
+web/services/health_hub_service.py
+──────────────────────────────────
+System Telemetry RED, Graduation Scorecard, Diagnostics, and Health Hub (OpsDeck)
+aggregation services extracted from web/api.py.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import hashlib
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from starlette.responses import Response
+
+from engine.shared_executors import get_io_executor as _get_health_hub_executor
+from market.single_flight_cache import BoundedTTLCache
+from web.services.auth_oauth_service import _has_flattrade
+from web.services.portfolio_service import compute_status_sync
+
+logger = logging.getLogger("chanakya.web.health_hub")
+
+_TELEMETRY_RED_TTL_CACHE: BoundedTTLCache[int, dict[str, Any]] = BoundedTTLCache(
+    ttl_seconds=2.0, max_size=16, name="diag_telemetry_red"
+)
+_GRADUATION_TTL_CACHE: BoundedTTLCache[tuple[Optional[str], int], dict[str, Any]] = BoundedTTLCache(
+    ttl_seconds=5.0, max_size=32, name="diag_graduation"
+)
+_HEALTH_HUB_TTL_CACHE: BoundedTTLCache[tuple[bool, int, str, str], dict[str, Any]] = (
+    BoundedTTLCache(ttl_seconds=2.0, max_size=24, name="diag_health_hub")
+)
+_DIAG_CACHE_LOCK = _HEALTH_HUB_TTL_CACHE.lock
+_TELEMETRY_RED_CACHE = _TELEMETRY_RED_TTL_CACHE._store
+_GRADUATION_CACHE = _GRADUATION_TTL_CACHE._store
+_HEALTH_HUB_CACHE = _HEALTH_HUB_TTL_CACHE._store
+
+
+def gather_diagnostics_sync() -> dict[str, Any]:
+    """Gather comprehensive hardware, storage, SQLite, preflight, and telemetry diagnostics."""
+    from engine.maintenance import get_storage_breakdown
+    from engine.memory_guard import get_memory_status
+    from engine.preflight import run_preflight
+    from engine.telemetry import get_telemetry_summary
+
+    preflight_rep = run_preflight(verbose=False, stale_ok=True)
+    mem_status = get_memory_status(stale_ok=True)
+    storage_bd = get_storage_breakdown(stale_ok=True)
+    telem_summary = get_telemetry_summary()
+    return {
+        "status": "HEALTHY" if preflight_rep.healthy else "DEGRADED",
+        "mode": preflight_rep.mode,
+        "memory": mem_status.to_dict(),
+        "storage": storage_bd.to_dict(),
+        "telemetry": telem_summary,
+        "preflight": preflight_rep.to_dict(),
+    }
+
+
+def collect_telemetry_red_sync(win_sec: float, is_test: bool) -> dict[str, Any]:
+    """Collect RED metrics, SLOs, readiness, host memory pressure, and CUSUM drift."""
+    from config.runtime_profile import RuntimeProfile, get_memory_pressure_snapshot
+    from engine.cusum_watchdog import get_cusum_watchdog
+    from engine.observability import get_registry
+
+    obs = get_registry()
+    mem_snap = get_memory_pressure_snapshot()
+    rp_summary = mem_snap.get("runtime_profile")
+    if not isinstance(rp_summary, dict):
+        rp_summary = RuntimeProfile.detect(mode="LIVE").to_summary_dict(
+            process_rss_mb=mem_snap.get("process_rss_mb")
+        )
+    cusum_wd = get_cusum_watchdog()
+    cusum_wd.ingest_execution_tco_logs(limit=100, min_interval_sec=0.0 if is_test else 15.0)
+    return {
+        "red": obs.get_red_metrics_report(window_seconds=win_sec),
+        "slos": obs.get_slo_report(window_seconds=win_sec),
+        "readiness": obs.get_readiness(),
+        "memory_pressure": mem_snap,
+        "runtime_profile": rp_summary,
+        "cusum_drift": cusum_wd.get_status_report(),
+    }
+
+
+def _build_status_diagnostics(
+    incidents: list[dict[str, Any]],
+    active_counts: dict[str, int],
+    cb_diag: dict[str, Any],
+    provider_health: dict[str, Any],
+    rate_gate_diag: dict[str, Any],
+    slo_report: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]], list[str]]:
+    """Evaluate prioritized OpsDeck diagnostics and derive unified overall_status."""
+    status_diagnostics: list[dict[str, Any]] = []
+    latest_p0 = next((i for i in incidents if i.get("priority") == "P0"), None)
+    latest_p1 = next((i for i in incidents if i.get("priority") == "P1"), None)
+
+    if active_counts.get("P0", 0) > 0:
+        sample_p0 = (
+            f"{latest_p0.get('component', 'SYSTEM')}: {str(latest_p0.get('reason', ''))[:100]}"
+            if latest_p0
+            else "Inspect Incidents Matrix"
+        )
+        status_diagnostics.append(
+            {
+                "code": "P0_ACTIVE",
+                "severity": "CRITICAL",
+                "title": f"Active P0 incidents ({active_counts['P0']}) in last 15m",
+                "detail": sample_p0,
+                "target_tab": "incidents",
+                "action": "view_incidents",
+            }
+        )
+
+    if cb_diag.get("state") == "OPEN":
+        status_diagnostics.append(
+            {
+                "code": "BREAKER_OPEN",
+                "severity": "CRITICAL",
+                "title": f"Fyers circuit breaker OPEN ({cb_diag.get('last_trip_reason') or 'cooldown active'})",
+                "detail": (
+                    f"Cooldown {round(cb_diag.get('remaining_cooldown_seconds') or 0)}s remaining"
+                    + (
+                        f" • open planes: {', '.join(cb_diag.get('open_planes') or [])}"
+                        if cb_diag.get("open_planes")
+                        else ""
+                    )
+                ),
+                "target_tab": "feeds",
+                "action": "check_breaker",
+            }
+        )
+    elif cb_diag.get("state") == "HALF_OPEN":
+        status_diagnostics.append(
+            {
+                "code": "BREAKER_HALF_OPEN",
+                "severity": "DEGRADED",
+                "title": "Fyers circuit breaker in HALF_OPEN probe",
+                "detail": cb_diag.get("last_trip_reason")
+                or "Awaiting successful probe request to return CLOSED",
+                "target_tab": "feeds",
+                "action": "check_breaker",
+            }
+        )
+
+    prov_overall = provider_health.get("overall_health")
+    if prov_overall in ("DEGRADED", "UNHEALTHY"):
+        bad_provs = []
+        for p, info in (provider_health.get("providers") or {}).items():
+            if info.get("health") in ("DEGRADED", "UNHEALTHY"):
+                age_s = round(info.get("age_seconds") or 0)
+                errs = info.get("consecutive_errors") or 0
+                why = (
+                    f"{errs} consecutive errors"
+                    if errs > 0
+                    else f"stale ({age_s}s since last update)"
+                )
+                bad_provs.append(f"{p}: {why}")
+        status_diagnostics.append(
+            {
+                "code": "PROVIDER_UNHEALTHY"
+                if prov_overall == "UNHEALTHY"
+                else "PROVIDER_DEGRADED",
+                "severity": "CRITICAL" if prov_overall == "UNHEALTHY" else "DEGRADED",
+                "title": f"Provider health {prov_overall}"
+                + (f" [{', '.join(bad_provs)}]" if bad_provs else ""),
+                "detail": ", ".join(bad_provs)
+                if bad_provs
+                else "Primary data provider reported degraded freshness",
+                "target_tab": "feeds",
+                "action": "check_gateway",
+            }
+        )
+
+    rg_status = rate_gate_diag.get("status")
+    if rg_status in ("EXHAUSTED", "SATURATED"):
+        status_diagnostics.append(
+            {
+                "code": "RATE_GATE_EXHAUSTED"
+                if rg_status == "EXHAUSTED"
+                else "RATE_GATE_SATURATED",
+                "severity": "CRITICAL" if rg_status == "EXHAUSTED" else "DEGRADED",
+                "title": f"Rate gate {rg_status}",
+                "detail": f"{rate_gate_diag.get('requests_last_min', 0)}/{round(rate_gate_diag.get('max_per_min') or 500)} rpm",
+                "target_tab": "capacity",
+                "action": "check_capacity",
+            }
+        )
+
+    if active_counts.get("P1", 0) > 0:
+        sample_p1 = (
+            f"{latest_p1.get('component', 'SYSTEM')}: {str(latest_p1.get('reason', ''))[:100]}"
+            if latest_p1
+            else "Inspect P1 incidents"
+        )
+        status_diagnostics.append(
+            {
+                "code": "P1_ACTIVE",
+                "severity": "DEGRADED",
+                "title": f"Active P1 incidents ({active_counts['P1']}) in last 15m",
+                "detail": sample_p1,
+                "target_tab": "incidents",
+                "action": "view_incidents",
+            }
+        )
+
+    if slo_report.get("overall_status") == "BREACHED":
+        breached_details = []
+        breached = []
+        for jid, jinfo in (slo_report.get("journeys") or {}).items():
+            if jinfo.get("slo_breach"):
+                breached.append(jid)
+                breached_details.append(
+                    f"{jid} (avail={jinfo.get('availability_pct')}%, p95={jinfo.get('p95_latency_ms')}ms)"
+                )
+        status_diagnostics.append(
+            {
+                "code": "SLO_BREACHED",
+                "severity": "DEGRADED",
+                "title": "SLO breached" + (f" ({', '.join(breached)})" if breached else ""),
+                "detail": ", ".join(breached_details)
+                if breached_details
+                else "Rolling 15m availability/latency target breached",
+                "target_tab": "feeds",
+                "action": "check_slo",
+            }
+        )
+
+    status_reasons = [d["title"] for d in status_diagnostics]
+    if (
+        active_counts.get("P0", 0) > 0
+        or cb_diag.get("state") == "OPEN"
+        or prov_overall == "UNHEALTHY"
+        or rg_status == "EXHAUSTED"
+    ):
+        overall_status = "CRITICAL"
+    elif (
+        active_counts.get("P1", 0) > 0
+        or cb_diag.get("state") == "HALF_OPEN"
+        or prov_overall == "DEGRADED"
+        or slo_report.get("overall_status") == "BREACHED"
+        or rg_status == "SATURATED"
+    ):
+        overall_status = "DEGRADED"
+    else:
+        overall_status = "HEALTHY"
+
+    return overall_status, status_diagnostics, status_reasons
+
+
+async def build_health_hub_response(
+    request: Any,
+    priority: Optional[str] = None,
+    component: Optional[str] = None,
+    limit: int = 100,
+    since_boot: bool = False,
+) -> Response:
+    """Aggregate OpsDeck Health Hub telemetry with ETag caching and parallel thread execution."""
+    from brokers.session import (
+        get_broker_role,
+        get_data_broker,
+        get_data_broker_key,
+        get_execution_broker_key,
+        get_registered_brokers,
+    )
+    from engine.code_provenance import get_code_provenance
+    from engine.maintenance import get_storage_breakdown
+    from engine.market_dynamics_governor import get_market_dynamics_governor
+    from engine.memory_guard import get_memory_status
+    from engine.observability import get_registry
+    from engine.telemetry import get_health_incidents_snapshot, get_telemetry_summary
+    from market.flattrade_rate_gate import get_flattrade_rate_gate
+    from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+    from market.fyers_rate_gate import get_fyers_rate_gate
+    from market.fyers_tbt_manager import fyers_tbt_manager
+    from market.single_flight_cache import get_all_cache_stats
+    from market.streaming import market_streams
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    is_test = "PYTEST_CURRENT_TEST" in os.environ
+    eff_limit = max(1, int(limit))
+    base_hh_limit = max(150, eff_limit)
+    hh_cache_key = (
+        bool(since_boot),
+        base_hh_limit,
+        (priority or "").strip().upper(),
+        (component or "").strip().lower(),
+    )
+    if not is_test:
+        cached_payload = _HEALTH_HUB_TTL_CACHE.get(hh_cache_key)
+        if cached_payload is not None:
+            sliced_payload = (
+                {
+                    **cached_payload,
+                    "incidents": list(cached_payload.get("incidents", [])[:eff_limit]),
+                }
+                if eff_limit < base_hh_limit
+                else cached_payload
+            )
+            body_bytes = json.dumps(sliced_payload, default=str).encode("utf-8")
+            etag = f'W/"{hashlib.blake2b(body_bytes, digest_size=8).hexdigest()}"'
+            inm = (request.headers.get("if-none-match") or "").strip() if request else ""
+            if inm and inm == etag:
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
+            return Response(
+                content=body_bytes,
+                media_type="application/json",
+                status_code=200,
+                headers={
+                    "content-length": str(len(body_bytes)),
+                    "ETag": etag,
+                    "Cache-Control": "no-cache",
+                },
+            )
+
+    _t_hh = time.time()
+    logger.info("[HealthHub] Starting health-hub data aggregation")
+
+    cb_diag = get_fyers_circuit_breaker().get_diagnostics()
+    rate_gate_diag = get_fyers_rate_gate().get_diagnostics()
+
+    loop = asyncio.get_running_loop()
+    _hh_timings: dict[str, float] = {}
+
+    def _timed_run(label: str, fn, *args, **kwargs):
+        _ts = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _hh_timings[label] = time.perf_counter() - _ts
+
+    _hub_exec = _get_health_hub_executor()
+    (
+        ws_diag,
+        tbt_diag,
+        market_dynamics_diag,
+        broker_statuses,
+        code_prov,
+        storage_bd,
+        mem_status_obj,
+    ) = await asyncio.gather(
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "ws_diag",
+            get_ws_subscription_manager().get_diagnostics,
+        ),
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "tbt_diag",
+            fyers_tbt_manager.get_active_slots_status,
+        ),
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "market_dynamics",
+            get_market_dynamics_governor().get_diagnostics,
+        ),
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "broker_status",
+            compute_status_sync,
+        ),
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "code_provenance",
+            functools.partial(get_code_provenance, force_refresh=False, stale_ok=True),
+        ),
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "storage_breakdown",
+            functools.partial(get_storage_breakdown, stale_ok=True),
+        ),
+        loop.run_in_executor(
+            _hub_exec,
+            _timed_run,
+            "memory_status",
+            functools.partial(get_memory_status, stale_ok=True),
+        ),
+    )
+    obs_reg = get_registry()
+    provider_health = obs_reg.get_provider_health()
+    slo_report = obs_reg.get_slo_report()
+    telem_summary = get_telemetry_summary()
+    code_prov_dict = code_prov.to_dict()
+    since_ts = code_prov.boot_timestamp if since_boot else None
+
+    incident_counts, active_counts, incidents = await loop.run_in_executor(
+        _hub_exec,
+        _timed_run,
+        "incidents_snapshot",
+        functools.partial(
+            get_health_incidents_snapshot,
+            limit=base_hh_limit,
+            priority=priority,
+            component=component,
+            since_timestamp=since_ts,
+            active_window_minutes=15,
+        ),
+    )
+    _hh_elapsed = time.time() - _t_hh
+    if _hh_elapsed >= 2.0:
+        slow_parts = {k: round(v, 3) for k, v in _hh_timings.items() if v >= 0.5}
+        logger.warning(
+            f"[HealthHub] Slow diagnostics aggregation: {_hh_elapsed:.2f}s (subtasks={slow_parts})"
+        )
+    mem_status = mem_status_obj.to_dict()
+
+    all_brks = get_registered_brokers()
+    flat_brk = all_brks.get("flattrade")
+    flat_ws = getattr(flat_brk, "_ws", None)
+    flat_sock = getattr(flat_ws, "sock", None) if flat_ws else None
+    flat_ws_conn = bool(flat_sock and getattr(flat_sock, "connected", False))
+    flat_stream = market_streams.status("flattrade")
+    flat_subs = list(getattr(flat_brk, "_subscriptions", set())) if flat_brk else []
+    flat_rg_diag = get_flattrade_rate_gate().get_diagnostics()
+
+    flat_ws_state = flat_stream.state
+    if flat_ws_conn and flat_ws_state == "DEGRADED":
+        try:
+            from market.calendar import is_market_open as _is_mkt_open
+
+            if not _is_mkt_open("NSE") and not _is_mkt_open("BSE"):
+                flat_ws_state = "STANDBY_EOD"
+        except Exception as _flt_state_err:
+            logger.debug(f"[HealthHub] Flattrade market-open state check skipped: {_flt_state_err}")
+
+    flattrade_diag = {
+        "configured": _has_flattrade(),
+        "authenticated": bool((broker_statuses.get("flattrade") or {}).get("authenticated", False)),
+        "role": get_broker_role("flattrade"),
+        "user_id": getattr(flat_brk, "user_id", "") if flat_brk else "",
+        "account_id": getattr(flat_brk, "account_id", "") if flat_brk else "",
+        "token_date": getattr(flat_brk, "_token_date", "") if flat_brk else "",
+        "auto_refresh_configured": bool(
+            os.environ.get("FLATTRADE_USER_ID") and os.environ.get("FLATTRADE_TOTP_SECRET")
+        ),
+        "rate_gate": flat_rg_diag,
+        "websocket": {
+            "connected": flat_ws_conn,
+            "state": flat_ws_state,
+            "subscriptions_count": len(flat_subs),
+            "subscriptions": flat_subs[:60],
+            "last_event_at": flat_stream.last_event_at,
+            "dropped_events": flat_stream.dropped_events,
+        },
+    }
+
+    if code_prov.is_stale_in_memory:
+        sample_path = code_prov.stale_files[0]["path"] if code_prov.stale_files else "unknown"
+        incidents.insert(
+            0,
+            {
+                "incident_id": f"INC-CODE-STALE-{code_prov.git_commit}",
+                "priority": "P3",
+                "severity": "INFO",
+                "component": "RuntimeCodeProvenance",
+                "action_taken": "Reload recommended when convenient",
+                "reason": (
+                    f"Stale in-memory bytecode: {code_prov.stale_files_count} file(s) modified on disk since boot "
+                    f"(latest: {sample_path})"
+                ),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "details": {
+                    "boot_timestamp": code_prov.boot_timestamp,
+                    "uptime_seconds": code_prov.uptime_seconds,
+                    "stale_count": code_prov.stale_files_count,
+                    "stale_files": code_prov.stale_files[:5],
+                    "staleness_latency_seconds": code_prov.staleness_latency_seconds,
+                },
+            },
+        )
+        active_counts["P3"] = active_counts.get("P3", 0) + 1
+        incident_counts["P3"] = incident_counts.get("P3", 0) + 1
+
+    overall_status, status_diagnostics, status_reasons = _build_status_diagnostics(
+        incidents=incidents,
+        active_counts=active_counts,
+        cb_diag=cb_diag,
+        provider_health=provider_health,
+        rate_gate_diag=rate_gate_diag,
+        slo_report=slo_report,
+    )
+
+    _primary_data_key = get_data_broker_key()
+    _exec_brk_key = get_execution_broker_key()
+    _fyers_cb_state = cb_diag.get("state", "CLOSED")
+    _ft_ready = bool(flattrade_diag.get("authenticated"))
+    _tbt_active_total = (
+        int(tbt_diag.get("active_total", 0) or 0) if isinstance(tbt_diag, dict) else 0
+    )
+    _tbt_workers_active = (
+        int(tbt_diag.get("workers_active", 0) or 0) if isinstance(tbt_diag, dict) else 0
+    )
+    broker_failover = {
+        "primary_data_broker": _primary_data_key,
+        "execution_broker": _exec_brk_key,
+        "fyers_circuit_state": _fyers_cb_state,
+        "flattrade_standby_ready": _ft_ready,
+        "failover_active": bool(
+            (_fyers_cb_state == "OPEN" and _ft_ready) or _primary_data_key == "flattrade"
+        ),
+        "active_depth_tier": (
+            "50-DEPTH"
+            if (_tbt_workers_active > 0 and _tbt_active_total > 0 and _fyers_cb_state != "OPEN")
+            else "5-DEPTH"
+        ),
+    }
+
+    fyers_cap_diag: dict[str, Any] = {}
+    try:
+        fyers_brk = all_brks.get("fyers") or get_data_broker()
+        if fyers_brk and hasattr(fyers_brk, "get_fyers_capability_status"):
+            fyers_cap_diag = fyers_brk.get_fyers_capability_status()
+    except Exception as e_fcap:
+        logger.debug(f"[HealthHub] fyers capability diag skipped: {e_fcap}")
+
+    payload = {
+        "overall_status": overall_status,
+        "overall_status_reasons": status_reasons,
+        "status_diagnostics": status_diagnostics,
+        "incident_counts": incident_counts,
+        "active_incident_counts": active_counts,
+        "circuit_breaker": cb_diag,
+        "rate_gate": rate_gate_diag,
+        "fyers_capabilities": fyers_cap_diag,
+        "tbt": tbt_diag,
+        "broker_failover": broker_failover,
+        "market_dynamics": market_dynamics_diag,
+        "websocket": ws_diag,
+        "brokers": broker_statuses,
+        "flattrade": flattrade_diag,
+        "provider_health": provider_health,
+        "slo_report": slo_report,
+        "telemetry_summary": telem_summary,
+        "incidents": incidents,
+        "memory": mem_status,
+        "storage": storage_bd.to_dict() if hasattr(storage_bd, "to_dict") else storage_bd,
+        "code_provenance": code_prov_dict,
+        "cache_registry": get_all_cache_stats(),
+        "as_of": datetime.now(timezone.utc).isoformat(),
+    }
+    _hh_elapsed = time.time() - _t_hh
+    if not is_test:
+        _HEALTH_HUB_TTL_CACHE.set(hh_cache_key, payload)
+    out_payload = (
+        {**payload, "incidents": list(incidents[:eff_limit])}
+        if eff_limit < len(incidents)
+        else payload
+    )
+    body_bytes = json.dumps(out_payload, default=str).encode("utf-8")
+    etag = f'W/"{hashlib.blake2b(body_bytes, digest_size=8).hexdigest()}"'
+    inm = (request.headers.get("if-none-match") or "").strip() if request else ""
+    logger.info(
+        f"[HealthHub] Completed and serialized {len(body_bytes)} bytes in {_hh_elapsed:.3f}s"
+    )
+    if inm and inm == etag:
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
+    return Response(
+        content=body_bytes,
+        media_type="application/json",
+        status_code=200,
+        headers={
+            "content-length": str(len(body_bytes)),
+            "ETag": etag,
+            "Cache-Control": "no-cache",
+        },
+    )
