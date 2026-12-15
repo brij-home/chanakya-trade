@@ -1134,6 +1134,9 @@ def resolve_cycle_scrutiny_timeout(engine_owner: Any, alert: Any) -> tuple[float
     except Exception as e_cd:
         logger.debug(f"[RecordStages] LLM cooldown probe skipped: {e_cd}")
 
+    if os.environ.get("CHANAKYA_ASYNC_TIER2_SCRUTINY", "").strip() == "1":
+        return 0.0, True
+
     outer_dl = getattr(getattr(engine_owner, "_pool_tls", None), "deadline", None)
     if outer_dl is None:
         return base_timeout, False

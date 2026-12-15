@@ -299,9 +299,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     os.environ.setdefault("CHANAKYA_PROCESS_ROLE", "compute")
-    from config.encoding import ensure_utf8_io
+    from config.encoding import fix_windows_console
 
-    ensure_utf8_io()
+    fix_windows_console()
 
     runner = ComputeWorkerRunner(poll_interval_seconds=args.poll_interval)
     if args.once:

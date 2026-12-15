@@ -1698,6 +1698,11 @@ def test_p1_1_process_role_split_control_plane_wal_relay_and_compute_runner(
     finally:
         runner.stop(close_pools=False)
 
+    # Verify CLI entrypoint main(["--once"]) imports and executes cleanly
+    from engine.worker_runner import main as worker_main
+
+    assert worker_main(["--once", "--poll-interval", "20"]) == 0
+
 
 def test_p2_2_freshness_and_preview_ttl_respect_exchange_clock_offset(
     isolated_orders_db: Path,
@@ -1773,3 +1778,26 @@ def test_p2_2_freshness_and_preview_ttl_respect_exchange_clock_offset(
         assert confirmed.status == "CONFIRMED"
     finally:
         reset_all()
+
+
+def test_p1_1_async_scrutiny_flag_and_compose_split_profile(monkeypatch: pytest.MonkeyPatch):
+    """Verify CHANAKYA_ASYNC_TIER2_SCRUTINY defers Tier-2 LLM sync blocking and compose defines split services."""
+    from types import SimpleNamespace
+    import yaml
+    from engine.pipeline.record_stages import resolve_cycle_scrutiny_timeout
+
+    monkeypatch.setenv("CHANAKYA_ASYNC_TIER2_SCRUTINY", "1")
+    fake_engine = SimpleNamespace(_pool_tls=SimpleNamespace(deadline=None))
+    fake_alert = SimpleNamespace(alert_type="SQUEEZE_BREAKOUT", confidence=82.0)
+    timeout, needs_async = resolve_cycle_scrutiny_timeout(fake_engine, fake_alert)
+    assert timeout == 0.0
+    assert needs_async is True
+
+    compose_path = Path(__file__).resolve().parents[1] / "docker" / "docker-compose.yml"
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    services = compose["services"]
+    assert services["app"]["environment"]["CHANAKYA_PROCESS_ROLE"] == "all"
+    assert services["control"]["environment"]["CHANAKYA_PROCESS_ROLE"] == "control"
+    assert services["compute"]["environment"]["CHANAKYA_PROCESS_ROLE"] == "compute"
+    assert services["control"]["profiles"] == ["split"]
+    assert services["compute"]["profiles"] == ["split"]

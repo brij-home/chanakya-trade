@@ -7,6 +7,7 @@ import {
 } from '../renderer/src/utils/multiplexStream'
 import { useCardData, invalidateCardCache } from '../renderer/src/hooks/useCardData'
 import { useNotificationStore } from '../renderer/src/store/notificationStore'
+import VirtualizedCardList from '../renderer/src/components/UI/VirtualizedCardList'
 
 describe('Phase 3 Performance & Multiplex Gates (P0-3, P1-6)', () => {
   const OriginalWebSocket = globalThis.WebSocket
@@ -114,5 +115,36 @@ describe('Phase 3 Performance & Multiplex Gates (P0-3, P1-6)', () => {
     vi.advanceTimersByTime(450)
     // Coalesced into 1 asynchronous write
     expect(setItemSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('virtualizes large card lists while keeping compact lists in normal flow layout', () => {
+    const small = Array.from({ length: 8 }, (_, i) => ({ id: `S-${i}` }))
+    const { container, rerender } = render(
+      <VirtualizedCardList
+        items={small}
+        threshold={24}
+        estimateSize={200}
+        getItemKey={(x) => x.id}
+        renderItem={(x) => <div data-testid="vcard">{x.id}</div>}
+      />
+    )
+    expect(container.querySelector('[data-virtualized="false"]')).toBeTruthy()
+    expect(container.querySelectorAll('[data-testid="vcard"]').length).toBe(8)
+
+    const large = Array.from({ length: 120 }, (_, i) => ({ id: `L-${i}` }))
+    rerender(
+      <VirtualizedCardList
+        items={large}
+        threshold={24}
+        estimateSize={200}
+        columns={3}
+        getItemKey={(x) => x.id}
+        renderItem={(x) => <div data-testid="vcard">{x.id}</div>}
+      />
+    )
+    expect(container.querySelector('[data-virtualized="true"]')).toBeTruthy()
+    const mountedCount = container.querySelectorAll('[data-testid="vcard"]').length
+    expect(mountedCount).toBeGreaterThan(0)
+    expect(mountedCount).toBeLessThan(large.length)
   })
 })

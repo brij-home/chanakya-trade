@@ -302,6 +302,11 @@ export default function App() {
       return
     }
 
+    if (payload.type === 'alert_scrutiny_update') {
+      window.dispatchEvent(new CustomEvent('alert-scrutiny-update', { detail: payload }))
+      return
+    }
+
     if (payload.type === 'fyers_circuit_breaker_tripped') {
       window.dispatchEvent(new CustomEvent('fyers-circuit-breaker-tripped', { detail: payload }))
       useToastStore.getState().addToast({

@@ -10,6 +10,7 @@ import { parseSearchQuery, matchesSmartSearchCandidate } from '../../utils/smart
 import Badge from '../Common/Badge'
 import Tooltip, { HelpHint } from '../UI/Tooltip'
 import SmtDivergenceRadar from '../Cards/SmtDivergenceRadar'
+import VirtualizedCardList from '../UI/VirtualizedCardList'
 
 import {
   isAllOrEmpty,
@@ -2045,8 +2046,14 @@ export default function InflectionScannerView({
           </div>
         ) : (
           /* ── CARDS MATRIX VIEW ────────────────────────────────────────── */
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {filteredCandidates.map((c) => (
+          <VirtualizedCardList
+            items={filteredCandidates}
+            columns={3}
+            threshold={24}
+            estimateSize={320}
+            className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
+            getItemKey={(c) => c.symbol}
+            renderItem={(c) => (
               <div
                 key={c.symbol}
                 onClick={() => openDecisionDrawer(c)}
@@ -2327,8 +2334,8 @@ export default function InflectionScannerView({
                   </div>
                 </div>
               </div>
-            ))}
-          </div>
+            )}
+          />
         )}
       </div>
 
