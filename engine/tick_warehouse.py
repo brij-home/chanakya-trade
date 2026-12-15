@@ -1178,11 +1178,19 @@ class TickWarehouse:
 
                 with duckdb.connect(":memory:") as con:
                     con.register("_raw_ticks", combined)
-                    combined = (
-                        con.execute("SELECT DISTINCT * FROM _raw_ticks ORDER BY timestamp ASC")
-                        .fetch_arrow_table()
-                        .cast(TICK_SCHEMA)
+                    partition_cols = ", ".join(TICK_SCHEMA.names)
+                    query = (
+                        "SELECT * EXCLUDE (_ord) "
+                        "FROM (SELECT *, row_number() OVER () AS _ord FROM _raw_ticks) "
+                        f"QUALIFY row_number() OVER (PARTITION BY {partition_cols} ORDER BY _ord) = 1 "
+                        "ORDER BY timestamp ASC, _ord ASC"
                     )
+                    arrow_tbl = (
+                        con.sql(query).to_arrow_table()
+                        if hasattr(con, "sql") and hasattr(con.sql("SELECT 1"), "to_arrow_table")
+                        else con.execute(query).fetch_arrow_table()
+                    )
+                    combined = arrow_tbl.cast(TICK_SCHEMA)
             except Exception as e_dedupe:
                 logger.warning(
                     f"[engine.tick_warehouse] DuckDB Arrow dedupe failed for {symbol}, using pandas fallback: {e_dedupe}"

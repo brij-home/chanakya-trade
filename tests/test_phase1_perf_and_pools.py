@@ -61,7 +61,7 @@ def test_tick_warehouse_query_ticks_zero_copy_dedup_and_filter(tmp_path: Path) -
     from engine.tick_warehouse import TickWarehouse
 
     wh = TickWarehouse(base_dir=tmp_path)
-    date_str = "20261214"
+    date_str = wh._get_current_date_partition()
     ts_base = 1765700000000
     ticks = [
         {"timestamp_ms": ts_base + 200, "ltp": 24502.0, "volume": 10},

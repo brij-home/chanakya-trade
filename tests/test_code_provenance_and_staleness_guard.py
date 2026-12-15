@@ -272,3 +272,31 @@ def test_sensex_contract_expiry_metadata_handles_date_object():
 
     meta = get_expiry_metadata(None, symbol="SENSEX", contract_symbol="BSE:SENSEX26NOV84600CE")
     assert meta["raw_date"] == "2026-11-26"
+
+
+def test_code_provenance_emits_stale_telemetry_once_per_signature(tmp_path: Path):
+    """Verify repeated stale checks with unchanged disk state do not spam CODE_STALE events."""
+    clear_telemetry()
+    past_boot = time.time() - 500.0
+    sentinel = CodeProvenanceSentinel(
+        root_dir=tmp_path,
+        boot_time=past_boot,
+        boot_timestamp=datetime.fromtimestamp(past_boot, tz=timezone.utc).isoformat(),
+    )
+    eng_dir = tmp_path / "engine"
+    eng_dir.mkdir()
+    target_py = eng_dir / "sample_mod.py"
+    target_py.write_text("X = 1\n", encoding="utf-8")
+
+    sentinel.get_provenance(force_refresh=True)
+    # Simulate >300s elapsed without any file changes on disk
+    sentinel._last_telemetry_emit_time = time.time() - 400.0
+    sentinel.get_provenance(force_refresh=True)
+
+    p3s = [
+        inc
+        for inc in get_prioritized_incidents(priority="P3", limit=50)
+        if inc.get("event_type") == EVENT_CODE_STALE
+    ]
+    assert len(p3s) == 1
+    clear_telemetry()

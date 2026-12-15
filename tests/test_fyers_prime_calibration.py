@@ -419,6 +419,9 @@ def test_auth_and_cloudflare_429_never_burn_data_strikes_and_real_429_records_au
     assert diag_after_auth["daily_429_strikes"] == 0
     assert diag_after_auth["daily_429_strikes_data"] == 0
     assert diag_after_auth["strike_events"] == []
+    assert diag_after_auth["aimd_scale_data"] == 1.0
+    assert diag_after_auth["lockout_shield_active"] is False
+    assert diag_after_auth["congestion_tier"] == "GREEN"
 
     # 2. Genuine Data API -429 DOES record 1 strike with auditable strike_events metadata
     cb2 = FyersCircuitBreaker(cooldown_sec=60.0)

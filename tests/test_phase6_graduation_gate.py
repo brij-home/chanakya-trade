@@ -27,6 +27,8 @@ def test_graduation_scorecard_fails_closed_without_evidence(tmp_path, monkeypatc
     monkeypatch.delenv("ALLOW_LIVE_TRADING", raising=False)
     ol.close_orders_db()
     clean_obs = ObservabilityRegistry()
+    # Prevent lingering background WS threads in shared pytest-xdist workers from polluting clean_obs
+    monkeypatch.setattr(clean_obs, "record_queue_sample", lambda *a, **kw: {})
     monkeypatch.setattr("engine.observability.get_registry", lambda: clean_obs)
     try:
         card = evaluate_live_graduation_scorecard(

@@ -26,7 +26,7 @@ export default function OpsDeckView() {
   const [data, setData] = useState(null)
   const [dedicatedTbt, setDedicatedTbt] = useState(null)
   const [loading, setLoading] = useState(false)
-  const [scopeFilter, setScopeFilter] = useState('ALL')
+  const [scopeFilter, setScopeFilter] = useState('SESSION')
   const [actionInProgress, setActionInProgress] = useState('')
   const [hubFetchError, setHubFetchError] = useState(null)
   const lastAppliedUrlRef = useRef(null)
@@ -285,6 +285,14 @@ export default function OpsDeckView() {
   const storage = data?.storage || {}
 
   const counts = useMemo(() => {
+    if (data?.incident_counts) {
+      return {
+        P0: Number(data.incident_counts.P0 ?? 0),
+        P1: Number(data.incident_counts.P1 ?? 0),
+        P2: Number(data.incident_counts.P2 ?? 0),
+        P3: Number(data.incident_counts.P3 ?? 0),
+      }
+    }
     const list = data?.incidents || []
     const derived = { P0: 0, P1: 0, P2: 0, P3: 0 }
     for (const inc of list) {
@@ -292,7 +300,7 @@ export default function OpsDeckView() {
       if (derived[p] !== undefined) derived[p]++
     }
     return derived
-  }, [data?.incidents])
+  }, [data?.incident_counts, data?.incidents])
 
   const overallColor =
     overall === 'HEALTHY' || overall === 'NOMINAL'
@@ -381,6 +389,7 @@ export default function OpsDeckView() {
           </span>
           {statusDiagnostics.map((diag) => {
             const isCrit = diag.severity === 'CRITICAL'
+            const compactTitle = String(diag.title || '').replace(/\s+/g, ' ').trim()
             return (
               <button
                 key={diag.code + diag.title}
@@ -388,13 +397,13 @@ export default function OpsDeckView() {
                 data-testid="ops-status-reason"
                 onClick={() => diag.target_tab && setActiveTab(diag.target_tab)}
                 title={diag.detail ? `${diag.title} — ${diag.detail} (Click to inspect)` : diag.title}
-                className={`px-2 py-0.5 rounded border text-left transition-colors cursor-pointer ${
+                className={`px-2 py-0.5 rounded border text-left transition-colors cursor-pointer max-w-full ${
                   isCrit
                     ? 'border-rose/40 bg-rose/10 text-rose hover:bg-rose/20'
                     : 'border-gold/40 bg-gold/10 text-gold hover:bg-gold/20'
                 }`}
               >
-                <span>{diag.title}</span>
+                <span className="truncate inline-block max-w-[42rem] align-bottom">{compactTitle}</span>
                 {diag.detail && (
                   <span className="opacity-75 ml-1.5 hidden xl:inline">• {diag.detail}</span>
                 )}
@@ -417,7 +426,7 @@ export default function OpsDeckView() {
           <span>
             REST:{' '}
             <strong className="text-text">
-              {rg.requests_last_min ?? 0}/{Math.round(rg.max_per_min || 500)} rpm
+              {rg.requests_last_min ?? 0}/{Math.round(rg.max_per_min || 360)} rpm
             </strong>
           </span>
           <span>
@@ -510,7 +519,7 @@ export default function OpsDeckView() {
               <span className="text-emerald font-bold">{rg.plan || 'PRIME'}</span>
             </div>
             <div className="text-xs font-bold text-text">
-              {rg.requests_last_min ?? 0} / {Math.round(rg.max_per_min || 500)} req/min
+              {rg.requests_last_min ?? 0} / {Math.round(rg.max_per_min || 360)} req/min
             </div>
             <div className="text-muted">
               DATA {rg.daily_data_requests ?? 0} • TX {rg.daily_tx_requests ?? 0}

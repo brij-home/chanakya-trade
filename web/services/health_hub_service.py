@@ -521,9 +521,36 @@ async def build_health_hub_response(
 
     fyers_cap_diag: dict[str, Any] = {}
     try:
-        fyers_brk = all_brks.get("fyers") or get_data_broker()
+        fyers_brk = all_brks.get("fyers")
+        if fyers_brk is None:
+            data_brk = get_data_broker()
+            if data_brk and hasattr(data_brk, "get_fyers_capability_status"):
+                fyers_brk = data_brk
         if fyers_brk and hasattr(fyers_brk, "get_fyers_capability_status"):
             fyers_cap_diag = fyers_brk.get_fyers_capability_status()
+        elif bool((broker_statuses.get("fyers") or {}).get("configured")):
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            ws_arb_status = get_fyers_ws_arbiter().get_status()
+            fyers_cap_diag = {
+                "authenticated": False,
+                "sdk_available": True,
+                "plan": rate_gate_diag.get("plan", "PRIME"),
+                "quotes_v2_ready": False,
+                "screeners_v3_ready": False,
+                "futures_chain_ready": False,
+                "order_socket_paused": bool(ws_arb_status.get("order_socket_paused", True)),
+                "order_socket_policy": str(ws_arb_status.get("order_socket_policy", "UNKNOWN")),
+                "ws_arbiter": ws_arb_status,
+                "rate_gate": {
+                    "status": rate_gate_diag.get("status"),
+                    "daily_requests": rate_gate_diag.get("daily_requests"),
+                    "daily_data_requests": rate_gate_diag.get("daily_data_requests"),
+                    "daily_tx_requests": rate_gate_diag.get("daily_tx_requests"),
+                    "daily_budget_remaining": rate_gate_diag.get("daily_budget_remaining"),
+                    "aimd_scale_data": rate_gate_diag.get("aimd_scale_data"),
+                },
+            }
     except Exception as e_fcap:
         logger.debug(f"[HealthHub] fyers capability diag skipped: {e_fcap}")
 

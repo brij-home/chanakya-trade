@@ -94,6 +94,21 @@ from config.encoding import fix_windows_console
 
 fix_windows_console()
 
+if os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os.environ:
+    _root_logger = logging.getLogger()
+    if not any(
+        isinstance(h, logging.StreamHandler) and type(h).__name__ != "TelemetryLogHandler"
+        for h in _root_logger.handlers
+    ):
+        _stream_handler = logging.StreamHandler(sys.stdout)
+        _stream_handler.setLevel(logging.INFO)
+        _stream_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        )
+        _root_logger.addHandler(_stream_handler)
+    if _root_logger.level == logging.NOTSET or _root_logger.level > logging.INFO:
+        _root_logger.setLevel(logging.INFO)
+
 if (
     sys.platform == "win32"
     and os.environ.get("CHANAKYA_TESTING") != "1"
