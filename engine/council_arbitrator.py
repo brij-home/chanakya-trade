@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -125,6 +126,17 @@ def _score_alert(alert: object, nifty_posture: str = "NEUTRAL") -> float:
         return 50.0
 
 
+def _engine_lock_ctx(engine: object):
+    """Acquire AutoAlertEngine.lock_guard() or _lock when available; nullcontext for test doubles."""
+    guard = getattr(engine, "lock_guard", None)
+    if callable(guard):
+        return guard()
+    raw_lock = getattr(engine, "_lock", None)
+    if raw_lock is not None:
+        return raw_lock
+    return contextlib.nullcontext()
+
+
 def run_council_arbitration(engine: object) -> list:
     global _last_arb_at, _last_winners
 
@@ -134,7 +146,8 @@ def run_council_arbitration(engine: object) -> list:
             return _last_winners[:]
 
     try:
-        alerts = list(getattr(engine, "_alerts", []) or [])
+        with _engine_lock_ctx(engine):
+            alerts = list(getattr(engine, "_alerts", []) or [])
     except Exception:
         return []
 
@@ -183,47 +196,48 @@ def run_council_arbitration(engine: object) -> list:
     winners = scored[:_SOTD_COUNT]
 
     winner_ids: list = []
-    for rank, (alert, score) in enumerate(winners, start=1):
-        alert_id = getattr(alert, "alert_id", "")
-        action_plan = getattr(alert, "actionable_plan", None)
-        if not isinstance(action_plan, dict):
+    with _engine_lock_ctx(engine):
+        for rank, (alert, score) in enumerate(winners, start=1):
+            alert_id = getattr(alert, "alert_id", "")
+            action_plan = getattr(alert, "actionable_plan", None)
+            if not isinstance(action_plan, dict):
+                try:
+                    alert.actionable_plan = {}
+                    action_plan = alert.actionable_plan
+                except Exception:
+                    action_plan = {}
+
+            action_plan["council_rank"] = rank
+            action_plan["council_score"] = score
+            action_plan["council_approved"] = True
+            action_plan["is_apex_sotd"] = True
             try:
-                alert.actionable_plan = {}
-                action_plan = alert.actionable_plan
-            except Exception:
-                action_plan = {}
-
-        action_plan["council_rank"] = rank
-        action_plan["council_score"] = score
-        action_plan["council_approved"] = True
-        action_plan["is_apex_sotd"] = True
-        try:
-            alert.is_apex_sotd = True
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[engine.council_arbitrator] Non-fatal exception suppressed: {e_suppressed}"
+                alert.is_apex_sotd = True
+            except Exception as e_suppressed:
+                logger.debug(
+                    f"[engine.council_arbitrator] Non-fatal exception suppressed: {e_suppressed}"
+                )
+            action_plan["council_note"] = (
+                "🏆 APEX SOTD #%d: Selected by Institutional Council arbitration (score %.1f). "
+                "Benchmark: %s. Highest conviction setup in session." % (rank, score, nifty_posture)
             )
-        action_plan["council_note"] = (
-            "🏆 APEX SOTD #%d: Selected by Institutional Council arbitration (score %.1f). "
-            "Benchmark: %s. Highest conviction setup in session." % (rank, score, nifty_posture)
-        )
-        winner_ids.append(alert_id)
-        logger.info(
-            "[CouncilArbitrator] SOTD #%d: %s %s %s (score=%.1f, conf=%s)",
-            rank,
-            getattr(alert, "symbol", "?"),
-            getattr(alert, "direction", "?"),
-            getattr(alert, "alert_type", "?"),
-            score,
-            getattr(alert, "confidence", "?"),
-        )
+            winner_ids.append(alert_id)
+            logger.info(
+                "[CouncilArbitrator] SOTD #%d: %s %s %s (score=%.1f, conf=%s)",
+                rank,
+                getattr(alert, "symbol", "?"),
+                getattr(alert, "direction", "?"),
+                getattr(alert, "alert_type", "?"),
+                score,
+                getattr(alert, "confidence", "?"),
+            )
 
-    winner_set = set(winner_ids)
-    for a in candidates:
-        if getattr(a, "alert_id", "") not in winner_set:
-            action_plan = getattr(a, "actionable_plan", None)
-            if isinstance(action_plan, dict):
-                action_plan["council_approved"] = False
+        winner_set = set(winner_ids)
+        for a in candidates:
+            if getattr(a, "alert_id", "") not in winner_set:
+                action_plan = getattr(a, "actionable_plan", None)
+                if isinstance(action_plan, dict):
+                    action_plan["council_approved"] = False
 
     try:
         engine._save()

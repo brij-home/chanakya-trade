@@ -288,6 +288,49 @@ async def _background_broker_health_sentinel() -> None:
             logger.debug(f"[BrokerHealthSentinel] Sentinel loop note: {e_suppressed}")
 
 
+def _relay_wal_alert_events_once(last_rowid: int) -> int:
+    """Poll SQLite WAL alert_events beyond last_rowid and forward new items onto SSEEventBus."""
+    from engine.sqlite_store import alert_sqlite_store
+    from web.sse import event_bus
+
+    max_rowid, rows = alert_sqlite_store.get_alert_events_since_rowid(
+        last_rowid=last_rowid,
+        limit=200,
+    )
+    for row in rows:
+        event_type = str(row.get("event_type") or "")
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            payload = {
+                "alert_id": row.get("alert_id"),
+                "event_type": event_type,
+                "occurred_at": row.get("occurred_at"),
+            }
+        channel = "system" if event_type == "BUS:system" else "alert"
+        event_bus.publish_sync(channel, payload)
+    return max_rowid
+
+
+async def _background_wal_sse_relay(poll_interval: float = 0.5) -> None:
+    """Control-plane SQLite WAL -> SSE/WS bridge when compute pollers run in worker_runner."""
+    from engine.sqlite_store import alert_sqlite_store
+
+    try:
+        last_rowid = await asyncio.to_thread(alert_sqlite_store.get_latest_alert_event_rowid)
+    except Exception as e_init:
+        logger.debug(f"[WalSseRelay] Baseline rowid probe note: {e_init}")
+        last_rowid = 0
+
+    while True:
+        try:
+            await asyncio.sleep(poll_interval)
+            last_rowid = await asyncio.to_thread(_relay_wal_alert_events_once, last_rowid)
+        except asyncio.CancelledError:
+            break
+        except Exception as e_relay:
+            logger.debug(f"[WalSseRelay] Poll note: {e_relay}")
+
+
 @asynccontextmanager
 async def lifespan(app: Any):
     """Lifespan context manager for startup and shutdown events."""
@@ -397,6 +440,16 @@ async def lifespan(app: Any):
 
     event_bus._main_loop = asyncio.get_running_loop()
 
+    from config.runtime_profile import get_process_role, should_run_compute_plane
+
+    process_role = get_process_role()
+    compute_enabled = should_run_compute_plane()
+    logger.info(
+        "[lifespan] Starting Chanakya service (process_role=%s, compute_enabled=%s)",
+        process_role,
+        compute_enabled,
+    )
+
     from market.ticker_stream import ticker_stream
 
     ticker_stream.start(poll_interval_seconds=3.0)
@@ -419,64 +472,75 @@ async def lifespan(app: Any):
     except Exception as e_suppressed:
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
-    try:
-        from market.oc_manager import get_oc_manager
+    warmer_task = None
+    maintenance_task = None
+    wal_relay_task = None
 
-        get_oc_manager().start()
-    except Exception as e_oc:
-        logger.warning(f"[lifespan] Failed starting OptionsChainManager: {e_oc}")
-
-    try:
-        from engine.data_sync_scheduler import data_sync_scheduler
-
-        data_sync_scheduler.start()
-    except Exception as e_sync:
-        logger.warning(f"[lifespan] Failed starting data sync scheduler: {e_sync}")
-
-    try:
-        from engine.auto_alert_engine import auto_alert_engine
-
-        auto_alert_engine.start_polling(interval_seconds=45)
-    except Exception as e_suppressed:
-        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-
-    if (
-        os.environ.get("CHANAKYA_TESTING") != "1"
-        and os.environ.get("DEPLOY_MODE", "") != "test"
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-    ):
+    if compute_enabled:
         try:
-            from engine.host_sentinel import host_sentinel
+            from market.oc_manager import get_oc_manager
 
-            host_sentinel.sync_market_hours_sleep_guard()
-        except Exception as e_sentinel:
-            logger.debug(f"[web.api] Host sentinel startup sync note: {e_sentinel}")
+            get_oc_manager().start()
+        except Exception as e_oc:
+            logger.warning(f"[lifespan] Failed starting OptionsChainManager: {e_oc}")
 
-    warmer_task = asyncio.create_task(_background_cache_warmer())
-    maintenance_task = asyncio.create_task(_background_maintenance_scheduler())
+        try:
+            from engine.data_sync_scheduler import data_sync_scheduler
+
+            data_sync_scheduler.start()
+        except Exception as e_sync:
+            logger.warning(f"[lifespan] Failed starting data sync scheduler: {e_sync}")
+
+        try:
+            from engine.auto_alert_engine import auto_alert_engine
+
+            auto_alert_engine.start_polling(interval_seconds=45)
+        except Exception as e_suppressed:
+            logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+
+        if (
+            os.environ.get("CHANAKYA_TESTING") != "1"
+            and os.environ.get("DEPLOY_MODE", "") != "test"
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            try:
+                from engine.host_sentinel import host_sentinel
+
+                host_sentinel.sync_market_hours_sleep_guard()
+            except Exception as e_sentinel:
+                logger.debug(f"[web.api] Host sentinel startup sync note: {e_sentinel}")
+
+        warmer_task = asyncio.create_task(_background_cache_warmer())
+        maintenance_task = asyncio.create_task(_background_maintenance_scheduler())
+
+        try:
+            from engine.outbox_worker import get_outbox_worker
+
+            get_outbox_worker().start(poll_interval=2.0)
+        except Exception as e_outbox:
+            logger.warning(f"[lifespan] Failed starting OutboxWorker: {e_outbox}")
+
+        try:
+            from engine.recovery_worker import start_recovery_worker
+
+            start_recovery_worker(interval_seconds=30.0)
+        except Exception as e_rec:
+            logger.warning(f"[lifespan] Failed starting RecoveryWorker: {e_rec}")
+
+        try:
+            from engine.indicator_snapshot import bootstrap_all_index_symbols
+
+            bootstrap_all_index_symbols()
+        except Exception as e_bs:
+            logger.warning(f"[lifespan] Failed starting indicator bootstrap: {e_bs}")
+    else:
+        logger.info(
+            "[lifespan] Control-plane role active: compute pollers offloaded; starting WAL SSE relay"
+        )
+        wal_relay_task = asyncio.create_task(_background_wal_sse_relay())
+
     staleness_task = asyncio.create_task(_background_code_staleness_sentinel())
     broker_health_task = asyncio.create_task(_background_broker_health_sentinel())
-
-    try:
-        from engine.outbox_worker import get_outbox_worker
-
-        get_outbox_worker().start(poll_interval=2.0)
-    except Exception as e_outbox:
-        logger.warning(f"[lifespan] Failed starting OutboxWorker: {e_outbox}")
-
-    try:
-        from engine.recovery_worker import start_recovery_worker
-
-        start_recovery_worker(interval_seconds=30.0)
-    except Exception as e_rec:
-        logger.warning(f"[lifespan] Failed starting RecoveryWorker: {e_rec}")
-
-    try:
-        from engine.indicator_snapshot import bootstrap_all_index_symbols
-
-        bootstrap_all_index_symbols()
-    except Exception as e_bs:
-        logger.warning(f"[lifespan] Failed starting indicator bootstrap: {e_bs}")
 
     try:
         from config.runtime_profile import is_headless_desk_mode
@@ -498,10 +562,15 @@ async def lifespan(app: Any):
 
     if not broker_restore_task.done():
         broker_restore_task.cancel()
-    warmer_task.cancel()
-    maintenance_task.cancel()
-    staleness_task.cancel()
-    broker_health_task.cancel()
+    for _bg_task in (
+        warmer_task,
+        maintenance_task,
+        wal_relay_task,
+        staleness_task,
+        broker_health_task,
+    ):
+        if _bg_task is not None and not _bg_task.done():
+            _bg_task.cancel()
 
     try:
         from market.event_bus import get_market_event_bus
@@ -509,18 +578,19 @@ async def lifespan(app: Any):
         get_market_event_bus().stop()
     except Exception as e_suppressed:
         logger.debug(f"[web.api] MarketEventBus stop skipped: {e_suppressed}")
-    try:
-        from engine.recovery_worker import stop_recovery_worker
+    if compute_enabled:
+        try:
+            from engine.recovery_worker import stop_recovery_worker
 
-        stop_recovery_worker()
-    except Exception as e_suppressed:
-        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-    try:
-        from engine.outbox_worker import get_outbox_worker
+            stop_recovery_worker()
+        except Exception as e_suppressed:
+            logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+        try:
+            from engine.outbox_worker import get_outbox_worker
 
-        get_outbox_worker().stop()
-    except Exception as e_suppressed:
-        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+            get_outbox_worker().stop()
+        except Exception as e_suppressed:
+            logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
     try:
         from web.routers import stream_router as _sr
 
@@ -529,24 +599,25 @@ async def lifespan(app: Any):
             poll_task.cancel()
     except Exception as e_suppressed:
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-    try:
-        from engine.data_sync_scheduler import data_sync_scheduler
+    if compute_enabled:
+        try:
+            from engine.data_sync_scheduler import data_sync_scheduler
 
-        data_sync_scheduler.stop()
-    except Exception as e_suppressed:
-        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-    try:
-        from engine.auto_alert_engine import auto_alert_engine
+            data_sync_scheduler.stop()
+        except Exception as e_suppressed:
+            logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+        try:
+            from engine.auto_alert_engine import auto_alert_engine
 
-        auto_alert_engine.stop_polling()
-    except Exception as e_suppressed:
-        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-    try:
-        from engine.host_sentinel import host_sentinel
+            auto_alert_engine.stop_polling()
+        except Exception as e_suppressed:
+            logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+        try:
+            from engine.host_sentinel import host_sentinel
 
-        host_sentinel.allow_sleep()
-    except Exception as e_sentinel:
-        logger.debug(f"[web.api] Host sentinel shutdown note: {e_sentinel}")
+            host_sentinel.allow_sleep()
+        except Exception as e_sentinel:
+            logger.debug(f"[web.api] Host sentinel shutdown note: {e_sentinel}")
     try:
         ticker_stream.stop(timeout=1.5)
     except Exception as e_suppressed:

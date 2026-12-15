@@ -497,9 +497,12 @@ class EngineScannerLoopsMixin:
                         _idx_tasks = [
                             (
                                 "index_micro_scalp",
-                                lambda qm=quotes_map, cm=dict(chains_map), ts=list(index_targets): (
+                                lambda qm=quotes_map, cm=dict(chains_map), om=dict(ohlcv_map), ts=list(index_targets): (
                                     self.scan_index_micro_scalp(
-                                        quotes_map=qm, chains_map=cm, target_symbols=ts
+                                        quotes_map=qm,
+                                        chains_map=cm,
+                                        ohlcv_map=om,
+                                        target_symbols=ts,
                                     )
                                 ),
                             ),

@@ -24,6 +24,7 @@ class EngineMainLoopMixin:
     def _run_loop(self, interval: int) -> None:
 
         last_cleanup_time = 0.0
+        _last_session_date_str = aae_facade().datetime.now(IST).strftime("%Y-%m-%d")
 
         # Fix 5: Fast-path index scan tracking (NIFTY/BANKNIFTY every ~20s during active session)
 
@@ -55,6 +56,33 @@ class EngineMainLoopMixin:
                 now_loop = aae_facade().time.time()
 
                 now_ist = aae_facade().datetime.now(IST)
+                _cur_date_str = now_ist.strftime("%Y-%m-%d")
+                if _cur_date_str != _last_session_date_str:
+                    _last_session_date_str = _cur_date_str
+                    with self._lock:
+                        for _roll_attr in (
+                            "_cooldowns",
+                            "_dispatch_cooldowns",
+                            "_dispatched_milestones",
+                            "_sector_ui_counts",
+                            "_daily_index_telegram",
+                            "_sector_daily_telegram",
+                        ):
+                            _roll_obj = getattr(self, _roll_attr, None)
+                            if _roll_obj is not None and hasattr(_roll_obj, "clear"):
+                                _roll_obj.clear()
+                    with getattr(
+                        self, "_shared_intraday_inflight_lock", aae_facade().threading.Lock()
+                    ):
+                        _inf = getattr(self, "_shared_intraday_inflight", None)
+                        if isinstance(_inf, dict):
+                            _inf.clear()
+                    try:
+                        from engine.detectors.mtf_ote_stoch_payload import trim_session_baseline_oi
+
+                        trim_session_baseline_oi(keep_session_date=_cur_date_str.replace("-", ""))
+                    except Exception as _exc_roll_oi:
+                        logger.debug(f"[AutoAlertEngine] Rollover OI trim note: {_exc_roll_oi}")
 
                 now_t = now_ist.time()
 

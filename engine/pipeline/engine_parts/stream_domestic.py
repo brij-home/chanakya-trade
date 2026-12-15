@@ -575,6 +575,7 @@ class EngineStreamDomesticMixin:
                 scalp_alerts = self.scan_index_micro_scalp(
                     quotes_map=warm_quotes,
                     chains_map=warm_chains or None,
+                    ohlcv_map=warm_ohlcv or None,
                     target_symbols=[sym],
                 )
                 found.extend(

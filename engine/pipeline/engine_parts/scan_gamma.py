@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections import defaultdict
 import logging
 import os
+import threading
 from typing import TYPE_CHECKING, Any, Optional
 
 from config.constants import (
@@ -281,6 +282,19 @@ class EngineScanGammaMixin:
             except Exception as e_pre:
                 logger.debug(f"[AutoAlertEngine] Gamma pre-filter error for {sym}: {e_pre}")
 
+        if eval_targets and not is_testing_env and chains_map is not None:
+            try:
+                from engine.pipeline.universe_scheduler import prewarm_expiry_week_next_month_chains
+
+                prewarm_expiry_week_next_month_chains(
+                    [t[1] for t in eval_targets if not t[5]],
+                    chains_map=chains_map,
+                    now_ist=now_ist,
+                    wall_budget_sec=3.5,
+                )
+            except Exception as e_nm_pw:
+                logger.debug(f"[AutoAlertEngine] Gamma expiry-week pre-warm skipped: {e_nm_pw}")
+
         def _eval_gamma_sym(item):
 
             (
@@ -302,12 +316,14 @@ class EngineScanGammaMixin:
             local_stock: list[AutoAlert] = []
 
             try:
+                if not self._pool_has_budget(0.5):
+                    return (local_idx, local_stock)
                 clean_sym = aae_facade().canonical_alert_symbol(sym)
                 from engine.market_data_bus import get_chain_cached_first
 
                 chain = get_chain_cached_first(sym, chains_map=chains_map, allow_rest_fallback=True)
 
-                if not chain:
+                if not chain or not self._pool_has_budget(0.5):
                     return (local_idx, local_stock)
 
                 chains_to_scan = [chain]
@@ -328,18 +344,34 @@ class EngineScanGammaMixin:
                         if first_exp and is_monthly_physical_expiry_week(
                             str(first_exp), symbol=clean_sym, ref_dt=now_ist
                         ):
-                            avail_exps = get_expiries(clean_sym)
-
-                            exp_res = resolve_recommended_derivative_expiry(
-                                symbol=clean_sym,
-                                instrument_type="OPTION",
-                                available_expiries=avail_exps,
-                                ref_dt=now_ist,
+                            next_exp_cached = (
+                                chains_map.get(f"{clean_sym}:next_month_expiry")
+                                if chains_map is not None
+                                else None
                             )
+                            if next_exp_cached:
+                                next_chain = chains_map.get(
+                                    f"{clean_sym}:next_month:{next_exp_cached}"
+                                )
+                            else:
+                                avail_exps = get_expiries(clean_sym)
 
-                            if exp_res.get("is_next_month_routed"):
-                                next_exp_str = exp_res.get("recommended_expiry")
-                                next_chain = get_options_chain(clean_sym, expiry=next_exp_str)
+                                exp_res = resolve_recommended_derivative_expiry(
+                                    symbol=clean_sym,
+                                    instrument_type="OPTION",
+                                    available_expiries=avail_exps,
+                                    ref_dt=now_ist,
+                                )
+
+                                if exp_res.get("is_next_month_routed"):
+                                    next_exp_str = exp_res.get("recommended_expiry")
+                                    next_chain = get_options_chain(clean_sym, expiry=next_exp_str)
+                                else:
+                                    next_chain = None
+
+                            if next_exp_cached or (locals().get("exp_res") or {}).get(
+                                "is_next_month_routed"
+                            ):
                                 if next_chain and any(
                                     float(getattr(c, "last_price", 0.0) or 0.0) > 0
                                     for c in next_chain
@@ -358,6 +390,8 @@ class EngineScanGammaMixin:
                         )
 
                 for active_chain in chains_to_scan:
+                    if not self._pool_has_budget(0.4):
+                        break
                     alerts = aae_facade().detect_gamma_blast(
                         sym,
                         spot,
@@ -444,11 +478,18 @@ class EngineScanGammaMixin:
                     1.0, min(14.0, outer_deadline - aae_facade().time.monotonic() - 2.0)
                 )
             gamma_eval_deadline = aae_facade().time.monotonic() + gamma_pool_timeout
+            gamma_cancel_event = threading.Event()
 
             def _eval_gamma_bounded(item):
-                if aae_facade().time.monotonic() >= gamma_eval_deadline:
+                if (
+                    gamma_cancel_event.is_set()
+                    or aae_facade().time.monotonic() >= gamma_eval_deadline
+                ):
                     return ([], [])
                 prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+                prev_cancel = (
+                    getattr(pool_tls, "cancel_event", None) if pool_tls is not None else None
+                )
                 prev_rate_dl = None
                 set_rate_dl = None
                 try:
@@ -460,11 +501,15 @@ class EngineScanGammaMixin:
                     set_rate_dl = None
                 if pool_tls is not None:
                     pool_tls.deadline = gamma_eval_deadline
+                    pool_tls.cancel_event = gamma_cancel_event
                 try:
+                    if gamma_cancel_event.is_set():
+                        return ([], [])
                     return _eval_gamma_sym(item)
                 finally:
                     if pool_tls is not None:
                         pool_tls.deadline = prev_dl
+                        pool_tls.cancel_event = prev_cancel
                     if set_rate_dl is not None:
                         set_rate_dl(prev_rate_dl)
 
@@ -499,11 +544,13 @@ class EngineScanGammaMixin:
                             found.append(a)
                     stock_candidates.extend(stk_alerts)
             except concurrent.futures.TimeoutError:
+                gamma_cancel_event.set()
                 aae_facade()._cancel_pending_futures(future_to_tgt.keys(), owner=self)
                 logger.info(
                     f"[AutoAlertEngine] Gamma blast pool timeout ({gamma_pool_timeout:.1f}s) reached; proceeding with {len(found)} index and {len(stock_candidates)} stock candidates."
                 )
             finally:
+                gamma_cancel_event.set()
                 if not is_persistent:
                     aae_facade()._shutdown_executor_nonblocking(executor)
 

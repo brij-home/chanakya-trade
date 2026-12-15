@@ -15,6 +15,7 @@ cointegrated Indian equities (e.g. HDFCBANK vs ICICIBANK, TCS vs INFY, SBIN vs B
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 from typing import Any, Optional
 
@@ -58,21 +59,24 @@ def detect_pairs_arbitrage(
 
         try:
             import concurrent.futures
-            from engine.shared_executors import get_scan_executor
+            from engine.shared_executors import get_io_executor
 
-            _fut = get_scan_executor().submit(analyze_pair, matched_pair[0], matched_pair[1])
-            try:
-                # Hard 8s per-detector cap -- half of 18s scan cycle guard.
-                # RCA: INC-005 2026-10-30 -- pairs_arbitrage stalled scan cycle at open.
-                analysis = _fut.result(timeout=8.0)
-            except concurrent.futures.TimeoutError:
-                logger.warning(
-                    "[pairs_arbitrage] analyze_pair(%s, %s) exceeded 8s timeout "
-                    "-- skipping this cycle",
-                    matched_pair[0],
-                    matched_pair[1],
-                )
-                return None
+            if threading.current_thread().name.startswith("CT-IO"):
+                analysis = analyze_pair(matched_pair[0], matched_pair[1])
+            else:
+                _fut = get_io_executor().submit(analyze_pair, matched_pair[0], matched_pair[1])
+                try:
+                    # Hard 8s per-detector cap -- half of 18s scan cycle guard.
+                    # RCA: INC-005 2026-10-30 -- pairs_arbitrage stalled scan cycle at open.
+                    analysis = _fut.result(timeout=8.0)
+                except concurrent.futures.TimeoutError:
+                    logger.warning(
+                        "[pairs_arbitrage] analyze_pair(%s, %s) exceeded 8s timeout "
+                        "-- skipping this cycle",
+                        matched_pair[0],
+                        matched_pair[1],
+                    )
+                    return None
         except Exception as exc:
             logger.debug("Failed analyzing pair %s: %s", matched_pair, exc)
             return None

@@ -54,7 +54,13 @@ class EngineAdmissionClusterMixin:
                 return False
 
             with self._lock:
-                for active_a in list(self._alerts):
+                cand_alerts = list(self._get_alerts_by_underlying_unlocked(target_root))
+                if clean_target != target_root:
+                    seen_ids = {id(x) for x in cand_alerts}
+                    for extra_a in self._get_alerts_by_underlying_unlocked(clean_target):
+                        if id(extra_a) not in seen_ids:
+                            cand_alerts.append(extra_a)
+                for active_a in cand_alerts:
                     if not _same_conflict_underlying(active_a):
                         continue
 
@@ -100,21 +106,18 @@ class EngineAdmissionClusterMixin:
                             is_opposite = True
 
                     if is_opposite:
-                        a_ts = None
-
-                        try:
-                            c_str = (active_a.created_at or "").replace(" IST", "").strip()
-
-                            a_dt = aae_facade().datetime.fromisoformat(c_str)
-                            if a_dt.tzinfo is None:
-                                a_dt = a_dt.replace(tzinfo=IST)
-
-                            a_ts = a_dt.timestamp()
-
-                        except Exception as e_suppressed:
-                            logger.debug(
-                                f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
-                            )
+                        a_ts = float(getattr(active_a, "created_epoch", 0.0) or 0.0) or None
+                        if a_ts is None:
+                            try:
+                                c_str = (active_a.created_at or "").replace(" IST", "").strip()
+                                a_dt = aae_facade().datetime.fromisoformat(c_str)
+                                if a_dt.tzinfo is None:
+                                    a_dt = a_dt.replace(tzinfo=IST)
+                                a_ts = a_dt.timestamp()
+                            except Exception as e_suppressed:
+                                logger.debug(
+                                    f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
+                                )
 
                         age_sec = (now - a_ts) if a_ts else 0.0
 
@@ -304,7 +307,7 @@ class EngineAdmissionClusterMixin:
                     with self._lock:
                         active_sector_leaders = [
                             a
-                            for a in self._alerts
+                            for a in self._get_active_alerts_unlocked()
                             if not a.is_invalidated
                             and getattr(a, "is_active", True)
                             and a.stage

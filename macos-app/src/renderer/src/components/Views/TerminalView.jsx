@@ -12,7 +12,7 @@ import { useSymbolTicker, useMarketStore } from '../../hooks/useRealtimeMarket'
 import TerminalTradeRail from './terminal/TerminalTradeRail'
 import TerminalBottomGrid from './terminal/TerminalBottomGrid'
 import { formatLivePrice, formatLiveChange, classifyDataSource } from '../../utils/marketDataUtils'
-import { cleanMojibake, sanitizeData } from '../../utils/cleanText'
+import { cleanMojibake } from '../../utils/cleanText'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 
 export default function TerminalView({
@@ -91,7 +91,7 @@ export default function TerminalView({
       )
       const payload = res?.data || res
       if (payload) {
-        setData(sanitizeData(payload))
+        setData(payload)
       }
     } catch (err) {
       setFetchError(err.message || 'Failed to fetch terminal data')

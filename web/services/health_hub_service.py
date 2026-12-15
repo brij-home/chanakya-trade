@@ -8,19 +8,35 @@ aggregation services extracted from web/api.py.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from starlette.responses import Response
 
-from engine.shared_executors import get_io_executor as _get_health_hub_executor
 from market.single_flight_cache import BoundedTTLCache
+
+_HH_EXEC_LOCK = threading.Lock()
+_HH_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_health_hub_executor() -> ThreadPoolExecutor:
+    """Dedicated bounded executor so HealthHub diagnostics never queue behind scanner I/O."""
+    global _HH_EXECUTOR
+    if _HH_EXECUTOR is None or getattr(_HH_EXECUTOR, "_shutdown", False):
+        with _HH_EXEC_LOCK:
+            if _HH_EXECUTOR is None or getattr(_HH_EXECUTOR, "_shutdown", False):
+                _HH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CT-HealthHub")
+    return _HH_EXECUTOR
+
+
 from web.services.auth_oauth_service import _has_flattrade
 from web.services.portfolio_service import compute_status_sync
 

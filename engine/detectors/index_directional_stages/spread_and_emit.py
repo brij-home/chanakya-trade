@@ -20,7 +20,6 @@ from engine.detectors.index_directional_risk import build_delta_translated_spot_
 from engine.detectors.index_directional_spec import DirectionSpec, DirectionalEvalState
 from engine.detectors.index_option_common import (
     compute_structural_sniper_anchors,
-    detect_wall_collision_and_squeeze,
     has_sufficient_adr_runway,
 )
 from market.instruments import format_strike
@@ -371,19 +370,13 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
     if is_term_close and not is_spread_mandated:
         return None
 
-    wall_gex_kw: dict[str, Any] = {
-        "direction": spec.direction,
-        "spot": spot,
-        "max_call_oi_strike": st.max_call_oi_strike,
-        "max_put_oi_strike": st.max_put_oi_strike,
-        "gex_regime": gex_regime,
-        "curr_time": now_time,
-    }
-    if spec.is_bullish:
-        wall_gex_kw["max_ce_oi_change"] = st.extra.get("max_ce_oi_change", 0)
-    else:
-        wall_gex_kw["max_pe_oi_change"] = st.extra.get("max_pe_oi_change", 0)
-    wall_gex = detect_wall_collision_and_squeeze(**wall_gex_kw)
+    wall_gex = st.get_or_eval_wall(
+        direction=spec.direction,
+        max_ce_oi_change=int(st.extra.get("max_ce_oi_change", 0) or 0) if spec.is_bullish else 0,
+        max_pe_oi_change=0 if spec.is_bullish else int(st.extra.get("max_pe_oi_change", 0) or 0),
+        gex_regime=gex_regime,
+        curr_time=now_time,
+    )
     if wall_gex["is_wall_collision"]:
         is_wall_coll = True
         if wall_gex["should_veto"] and not hedge_plan and not st.is_test_runner:

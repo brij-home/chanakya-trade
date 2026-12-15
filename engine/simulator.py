@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, Optional
 
 from rich.console import Console
 from rich.panel import Panel
@@ -93,6 +94,58 @@ class Simulator:
         self._positions = []
         self._loaded = False
         self._beta_cache: dict[str, float] = {}
+        self._nifty_closes_cache: Optional[dict[str, float]] = None
+        self._eod_closes_cache: dict[str, dict[str, float]] = {}
+
+    @staticmethod
+    def _df_to_date_closes(df: Any) -> dict[str, float]:
+        if df is None or len(df) < 30:
+            return {}
+        col_c = "close" if "close" in df.columns else ("Close" if "Close" in df.columns else None)
+        if not col_c:
+            return {}
+        out: dict[str, float] = {}
+        for idx, val in df[col_c].items():
+            if val is not None and float(val) > 0:
+                out[str(idx)[:10]] = float(val)
+        return out
+
+    def _get_nifty_closes(self) -> dict[str, float]:
+        if self._nifty_closes_cache is not None:
+            return self._nifty_closes_cache
+        closes_map: dict[str, float] = {}
+        try:
+            from engine.eod_store import get_cached_ohlcv_batch
+
+            batch = get_cached_ohlcv_batch(["NIFTY 50", "NIFTY"], days=260) or {}
+            closes_map = self._df_to_date_closes(batch.get("NIFTY 50") or batch.get("NIFTY"))
+        except Exception:
+            closes_map = {}
+        if len(closes_map) < 30:
+            from market.yfinance_provider import yf_get_ohlcv
+
+            nifty_data = yf_get_ohlcv("NIFTY 50", period="1y") or []
+            closes_map = {
+                str(d["date"])[:10]: float(d["close"]) for d in nifty_data if d.get("close")
+            }
+        self._nifty_closes_cache = closes_map
+        return closes_map
+
+    def _warm_holding_closes(self, symbols: list[str]) -> None:
+        self._get_nifty_closes()
+        missing = [s for s in symbols if s and s not in self._eod_closes_cache]
+        if not missing:
+            return
+        try:
+            from engine.eod_store import get_cached_ohlcv_batch
+
+            batch = get_cached_ohlcv_batch(missing, days=260) or {}
+            for s, df in batch.items():
+                cmap = self._df_to_date_closes(df)
+                if len(cmap) >= 30:
+                    self._eod_closes_cache[s] = cmap
+        except Exception:
+            return
 
     def _load_portfolio(self) -> None:
         """Load current holdings and positions from broker."""
@@ -119,19 +172,34 @@ class Simulator:
             return self._beta_cache[symbol]
 
         try:
-            from market.yfinance_provider import yf_get_ohlcv
             import numpy as np
 
-            stock_data = yf_get_ohlcv(symbol, period="1y")
-            nifty_data = yf_get_ohlcv("NIFTY 50", period="1y")
+            stock_closes = self._eod_closes_cache.get(symbol)
+            if not stock_closes:
+                try:
+                    from engine.eod_store import get_cached_ohlcv_batch
 
-            if not stock_data or not nifty_data or len(stock_data) < 30:
+                    df_s = (get_cached_ohlcv_batch([symbol], days=260) or {}).get(symbol)
+                    stock_closes = self._df_to_date_closes(df_s)
+                except Exception:
+                    stock_closes = {}
+            if len(stock_closes) < 30:
+                from market.yfinance_provider import yf_get_ohlcv
+
+                stock_data = yf_get_ohlcv(symbol, period="1y")
+                if not stock_data or len(stock_data) < 30:
+                    self._beta_cache[symbol] = 1.0
+                    return 1.0
+                stock_closes = {
+                    str(d["date"])[:10]: float(d["close"]) for d in stock_data if d.get("close")
+                }
+            if stock_closes:
+                self._eod_closes_cache[symbol] = stock_closes
+
+            nifty_closes = self._get_nifty_closes()
+            if not stock_closes or not nifty_closes or len(stock_closes) < 30:
                 self._beta_cache[symbol] = 1.0
                 return 1.0
-
-            # Align by date
-            stock_closes = {str(d["date"])[:10]: d["close"] for d in stock_data}
-            nifty_closes = {str(d["date"])[:10]: d["close"] for d in nifty_data}
 
             common_dates = sorted(set(stock_closes) & set(nifty_closes))
             if len(common_dates) < 30:
@@ -162,6 +230,7 @@ class Simulator:
         Each stock moves by NIFTY change * its beta (calculated from historical data).
         """
         self._load_portfolio()
+        self._warm_holding_closes([h.symbol for h in self._holdings])
         change = nifty_change_pct / 100
 
         impacts = []

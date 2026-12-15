@@ -321,7 +321,6 @@ def _eval_cpr_and_camarilla(spec: DirectionSpec, st: DirectionalEvalState) -> bo
 def _eval_smt_pd_pw_day_extreme(spec: DirectionSpec, st: DirectionalEvalState) -> None:
     """Detect SMT divergence, PDH/PDL, PWH/PWL, and Day Low/High bounce/rejection."""
     spot = st.spot
-    clean_sym = st.clean_sym
     eff_vwap = st.effective_vwap
     is_5m_opp = bool(st.extra.get("is_5m_opp_trend", False))
 
@@ -331,17 +330,7 @@ def _eval_smt_pd_pw_day_extreme(spec: DirectionSpec, st: DirectionalEvalState) -
         prox = abs(spot - anchor_lvl) / max(1.0, anchor_lvl) * 100.0
         if prox <= 0.35:
             try:
-                from engine.smt_divergence import evaluate_smt_divergence
-
-                smt_res = evaluate_smt_divergence(
-                    clean_sym,
-                    spec.direction,
-                    spot,
-                    primary_day_high=st.day_high,
-                    primary_day_low=st.day_low,
-                    primary_vwap=eff_vwap,
-                    quotes_map=st.quotes_map,
-                )
+                smt_res = st.get_or_eval_smt(spec.direction, eff_vwap)
                 if smt_res and smt_res.is_trap and smt_res.divergence_type == spec.smt_trap_type:
                     sig_name = (
                         "SMT_BULLISH_DIVERGENCE" if spec.is_bullish else "SMT_BEARISH_DIVERGENCE"

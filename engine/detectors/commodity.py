@@ -216,9 +216,9 @@ def detect_commodity_breakouts(
             s for s in targets if s.upper().replace("MCX:", "").strip() not in ohlcv_map
         ]
         if missing_targets:
-            from engine.shared_executors import get_scan_executor
+            from engine.shared_executors import get_io_executor
 
-            for c_sym, df_res in get_scan_executor().map(_fetch_target_ohlcv, missing_targets):
+            for c_sym, df_res in get_io_executor().map(_fetch_target_ohlcv, missing_targets):
                 ohlcv_map[c_sym] = df_res
     except Exception as e_pool:
         logger.debug(f"[CommodityDetector] Concurrent OHLCV pre-fetch error: {e_pool}")

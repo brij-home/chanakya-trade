@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useEnsureMarketStream, useMarketStore } from '../../hooks/useRealtimeMarket'
 import Tooltip, { InfoBadge } from '../UI/Tooltip'
 
 const QUADRANT_CONFIG = {
@@ -46,7 +46,8 @@ export default function SectorDrilldownModal({ isOpen, sector, onClose, onOpenOr
   const [expandedSymbol, setExpandedSymbol] = useState(null)
   const [telegramStatus, setTelegramStatus] = useState({})
   const { call } = useAPI()
-  const { getTicker } = useRealtimeMarket()
+  useEnsureMarketStream()
+  const getTicker = useCallback((sym) => useMarketStore.getState().getTicker(sym), [])
   const sendDraft = useChatStore((s) => s.sendDraft)
 
   const fetchSectorDrilldown = async (secName, forceRefresh = false) => {

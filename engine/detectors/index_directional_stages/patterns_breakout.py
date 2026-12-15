@@ -19,7 +19,6 @@ import numpy as np
 
 from analysis.technical import atr_array, rolling_mean_array
 from engine.detectors.index_directional_spec import DirectionSpec, DirectionalEvalState
-from engine.feature_store import ema_last
 
 logger = logging.getLogger(__name__)
 
@@ -159,14 +158,13 @@ def _eval_zone_and_reversal_patterns(spec: DirectionSpec, st: DirectionalEvalSta
             except Exception as e_vcp:
                 logger.debug("%s VCP coiling check error: %s", spec.log_tag, e_vcp)
 
-        # 8. Trend Continuation Pullback (EMA 9/20 & VWAP via FeatureStore EMA SSOT)
+        # 8. Trend Continuation Pullback (EMA 9/20 & VWAP via single-pass state cache)
         if len(ohlcv) >= 6:
             c_arr = ohlcv[col_c].to_numpy(dtype=float)
             h_arr = ohlcv[col_h].to_numpy(dtype=float)
             l_arr = ohlcv[col_l].to_numpy(dtype=float)
             o_arr = ohlcv[col_o].to_numpy(dtype=float)
-            ema9 = ema_last(c_arr, span=9)
-            ema20 = ema_last(c_arr, span=20) if len(c_arr) >= 20 else float(np.mean(c_arr))
+            ema9, ema20 = st.get_or_eval_emas(ohlcv)
             b_o, b_h, b_l, b_c = (
                 float(o_arr[-1]),
                 float(h_arr[-1]),
@@ -440,17 +438,7 @@ def _eval_breakout_thrust_and_accumulation(spec: DirectionSpec, st: DirectionalE
             smt_res = None
             if st.quotes_map:
                 try:
-                    from engine.smt_divergence import evaluate_smt_divergence
-
-                    smt_res = evaluate_smt_divergence(
-                        clean_sym,
-                        spec.direction,
-                        spot,
-                        primary_day_high=st.day_high,
-                        primary_day_low=st.day_low,
-                        primary_vwap=eff_vwap,
-                        quotes_map=st.quotes_map,
-                    )
+                    smt_res = st.get_or_eval_smt(spec.direction, eff_vwap)
                 except Exception as e_s:
                     logger.debug("%s SMT check bypassed: %s", spec.log_tag, e_s)
             if not (smt_res and smt_res.is_trap) and not (
@@ -838,9 +826,7 @@ def _apply_post_pattern_filters(spec: DirectionSpec, st: DirectionalEvalState) -
 
     if ohlcv is not None and len(ohlcv) >= 6:
         try:
-            from engine.detectors.order_flow import compute_order_flow_cvd_divergence
-
-            cvd_d = compute_order_flow_cvd_divergence(ohlcv, spot, symbol=st.clean_sym)
+            cvd_d = st.get_or_eval_cvd(ohlcv)
             if cvd_d.get("is_bearish_exhaustion"):
                 st.cvd_divergence_status = "BEARISH_EXHAUSTION"
             elif cvd_d.get("is_bullish_absorption"):

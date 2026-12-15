@@ -27,6 +27,11 @@ def _validate_pre_execution_invariants(
     from engine.risk_limits import risk_limits, RiskLimitError
 
     try:
+        charges_preview = (
+            json.loads(d.get("charges_json") or "{}")
+            if isinstance(d.get("charges_json"), str)
+            else (d.get("charges") or {})
+        )
         risk_limits.check(
             symbol=d["symbol"],
             action=d["side"],
@@ -34,6 +39,9 @@ def _validate_pre_execution_invariants(
             price=float(d["price"]),
             allow_override=allow_override,
             execution_mode=d.get("mode"),
+            strategy=(
+                charges_preview.get("strategy") if isinstance(charges_preview, dict) else None
+            ),
         )
     except RiskLimitError as rle:
         raise PermissionError(f"Order execution violates risk limits: {rle}") from rle
@@ -459,22 +467,20 @@ def _prepare_live_pretrade_context(
             "requiring reconciliation. Resolve outstanding frozen orders before placing new trades."
         )
 
-    # All local safety gates passed! Atomic transition CONFIRMED -> SUBMITTING right before broker place_order
-    with ol_facade()._get_orders_pool().transaction() as conn:
-        cursor = conn.execute(
-            """
-            UPDATE orders_ledger
-            SET status = 'SUBMITTING',
-                account_id = COALESCE(NULLIF(NULLIF(account_id, ''), 'LIVE_ACCOUNT'), ?),
-                updated_at = ?
-            WHERE order_id = ? AND status = 'CONFIRMED' AND mode = ?
-            """,
-            (_account, now_iso, order_id, mode_info.mode.name),
-        )
-        if cursor.rowcount == 0:
-            raise ValueError(
-                f"Order {order_id} state transition to SUBMITTING failed (order is not CONFIRMED, mode mismatched, or already submitted)."
-            )
+    # All local safety gates passed! Atomic reservation + CONFIRMED -> SUBMITTING right before broker place_order
+    from engine.oms_core.reservations import claim_order_submission_and_reserve
+
+    claim_order_submission_and_reserve(
+        order_id=order_id,
+        account_id=_account,
+        mode_name=mode_info.mode.name,
+        now_iso=now_iso,
+        available_cash=_available_cash,
+        enforce_cash_cap=(_available_cash is not None),
+        allow_override=allow_override,
+        strategy=(charges_d.get("strategy") if isinstance(charges_d, dict) else None),
+        update_account_id=True,
+    )
     d["status"] = "SUBMITTING"
     if str(d.get("account_id") or "").strip() in ("", "LIVE_ACCOUNT"):
         d["account_id"] = _account
@@ -536,7 +542,9 @@ def _execute_order_intent_body(
     if mode_info.is_observe:
         return _execute_observe_order(order_id, d, mode_info, now_iso)
     if mode_info.is_simulate:
-        return _execute_simulate_order(order_id, d, mode_info, now_iso, sl_val, tgt_val)
+        return _execute_simulate_order(
+            order_id, d, mode_info, now_iso, sl_val, tgt_val, allow_override=allow_override
+        )
     pretrade_correlation_id, _live_exchange, _account, _ltp, _q, execution_lot = (
         _prepare_live_pretrade_context(
             order_id,

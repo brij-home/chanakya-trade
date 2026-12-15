@@ -174,14 +174,10 @@ class EngineAlertsQueryMixin:
         return res[:limit]
 
     def get_alert_by_id(self, alert_id: str) -> Optional[AutoAlert]:
-        """Returns a single alert by ID from buffer, or None if not found."""
+        """Returns a single alert by ID from O(1) index, or None if not found."""
 
         with self._lock:
-            for a in self._alerts:
-                if a.alert_id == alert_id:
-                    return a
-
-        return None
+            return self._get_alert_by_id_unlocked(alert_id)
 
     def get_audit_trail(
         self,
@@ -366,6 +362,7 @@ class EngineAlertsQueryMixin:
 
         if purged > 0:
             self._alerts = surviving
+            self._rebuild_alert_indexes_unlocked()
 
             self._save()
 
@@ -389,6 +386,7 @@ class EngineAlertsQueryMixin:
 
         if count > 0:
             self._alerts = surviving
+            self._rebuild_alert_indexes_unlocked()
 
             self._save()
 
@@ -436,6 +434,7 @@ class EngineAlertsQueryMixin:
 
             if purged > 0:
                 self._alerts = surviving
+                self._rebuild_alert_indexes_unlocked()
 
                 self._save()
 
@@ -457,6 +456,7 @@ class EngineAlertsQueryMixin:
 
             if purged > 0 or len(surviving) != len(self._alerts):
                 self._alerts = surviving
+                self._rebuild_alert_indexes_unlocked()
 
                 self._save()
 
@@ -496,7 +496,7 @@ class EngineAlertsQueryMixin:
     def apply_manual_rescrutiny(self, alert_id: str, scrutiny: Any) -> Optional[dict[str, Any]]:
         """Public thread-safe helper to apply manual rescrutiny verdict & probation scaling."""
         with self._lock:
-            target = next((a for a in self._alerts if a.alert_id == alert_id), None)
+            target = self._get_alert_by_id_unlocked(alert_id)
             if not target:
                 return None
             if not isinstance(target.metrics, dict):
@@ -535,7 +535,7 @@ class EngineAlertsQueryMixin:
     ) -> bool:
         """Public thread-safe helper to record manual UI Telegram dispatch state and audit entry."""
         with self._lock:
-            target = next((a for a in self._alerts if a.alert_id == alert_id), None)
+            target = self._get_alert_by_id_unlocked(alert_id)
             if not target:
                 return False
             target.telegram_dispatched = True
@@ -563,6 +563,7 @@ class EngineAlertsQueryMixin:
 
         with self._lock:
             self._alerts.clear()
+            self._rebuild_alert_indexes_unlocked()
 
             self._cooldowns.clear()
 

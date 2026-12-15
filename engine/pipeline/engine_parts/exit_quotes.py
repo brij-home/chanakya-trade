@@ -260,6 +260,8 @@ class EngineExitQuotesMixin:
                 from config.constants import now_ist
 
                 today_ist = now_ist().date()
+                loop_vix_vol: Optional[float] = None
+                loop_spot_cache: dict[str, float] = {}
 
                 for a in alerts:
                     opt_cand = getattr(a, "contract_symbol", None) or getattr(a, "symbol", "")
@@ -278,7 +280,8 @@ class EngineExitQuotesMixin:
                         und_sym = parsed.underlying
 
                         und_spot = (
-                            res.get(und_sym)
+                            loop_spot_cache.get(und_sym)
+                            or res.get(und_sym)
                             or res.get(f"{parsed.exchange}:{und_sym}")
                             or res.get(f"NSE:{und_sym}")
                             or res.get(f"BSE:{und_sym}")
@@ -288,6 +291,8 @@ class EngineExitQuotesMixin:
                         if not und_spot or und_spot <= 0:
                             try:
                                 und_spot = float(_mq.get_ltp(und_sym) or 0.0)
+                                if und_spot > 0:
+                                    loop_spot_cache[und_sym] = und_spot
 
                             except Exception as e_ltp:
                                 logger.debug(
@@ -305,18 +310,19 @@ class EngineExitQuotesMixin:
                             else:
                                 t_years = 7.0 / 365.0
 
-                            vol = 0.15
+                            if loop_vix_vol is None:
+                                loop_vix_vol = 0.15
+                                try:
+                                    vix_val = float(_mq.get_ltp("NSE:INDIAVIX") or 0.0)
 
-                            try:
-                                vix_val = float(_mq.get_ltp("NSE:INDIAVIX") or 0.0)
+                                    if vix_val > 0:
+                                        loop_vix_vol = max(0.08, min(0.60, vix_val / 100.0))
 
-                                if vix_val > 0:
-                                    vol = max(0.08, min(0.60, vix_val / 100.0))
-
-                            except Exception as e_vix:
-                                logger.debug(
-                                    f"[AutoAlertEngine] VIX lookup for BS fallback: {e_vix}"
-                                )
+                                except Exception as e_vix:
+                                    logger.debug(
+                                        f"[AutoAlertEngine] VIX lookup for BS fallback: {e_vix}"
+                                    )
+                            vol = loop_vix_vol
 
                             from config.constants import RISK_FREE_RATE
 
@@ -519,7 +525,7 @@ class EngineExitQuotesMixin:
         )
 
         with self._lock:
-            if any(a.alert_id == inv_id for a in self._alerts):
+            if self._get_alert_by_id_unlocked(inv_id) is not None:
                 return None
 
         headline = f"🐢 [WYCKOFF TRAP INVERSION] {clean_sym} {inv_label}: Inverting Failed {alert.alert_type}"
@@ -589,9 +595,11 @@ class EngineExitQuotesMixin:
 
         with self._lock:
             self._alerts.insert(0, inv_alert)
+            self._index_add_alert_unlocked(inv_alert, prepend=True)
 
             if len(self._alerts) > self._max_buffer:
-                self._alerts.pop()
+                evicted = self._alerts.pop()
+                self._index_remove_alert_unlocked(evicted)
 
             self._save()
 

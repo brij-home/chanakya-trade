@@ -415,7 +415,9 @@ def preview_order_intent(
     )
 
     # Concurrency-safe atomic insert: INSERT ... ON CONFLICT(idempotency_key) DO NOTHING
-    now_iso = datetime.now(timezone.utc).isoformat()
+    from market.clock_sync import exchange_now_utc
+
+    now_iso = exchange_now_utc().isoformat()
     with ol_facade()._get_orders_pool().transaction() as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -554,13 +556,15 @@ def confirm_order_intent(order_id: str, preview_hash: str) -> OrderIntent:
                 f"Order preview {order_id} has missing or invalid created_at timestamp. Failing closed."
             )
         try:
+            from market.clock_sync import exchange_now_utc
+
             if created_at_val.endswith("Z"):
                 created_dt = datetime.fromisoformat(created_at_val.replace("Z", "+00:00"))
             elif "+" in created_at_val or ("-" in created_at_val[10:]):
                 created_dt = datetime.fromisoformat(created_at_val)
             else:
                 created_dt = datetime.fromisoformat(created_at_val).replace(tzinfo=timezone.utc)
-            age_sec = (datetime.now(timezone.utc) - created_dt).total_seconds()
+            age_sec = (exchange_now_utc() - created_dt).total_seconds()
             if age_sec > 60.0:
                 raise TimeoutError(
                     f"Order preview {order_id} has expired (age: {age_sec:.1f}s > 60.0s TTL). "

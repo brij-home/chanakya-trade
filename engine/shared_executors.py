@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("chanakya.shared_executors")
 
@@ -19,6 +19,9 @@ _POOL_LOCK = threading.Lock()
 _IO_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _SCAN_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _AI_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_AI_PENDING_LOCK = threading.Lock()
+_AI_PENDING_COUNT = 0
+_AI_MAX_PENDING_DEFAULT = 16
 
 
 def _is_alive(pool: Optional[ThreadPoolExecutor]) -> bool:
@@ -67,6 +70,41 @@ def get_ai_executor(max_workers: int = 8) -> ThreadPoolExecutor:
     return _AI_EXECUTOR
 
 
+def submit_ai_bounded(
+    fn: Callable[..., Any],
+    *args: Any,
+    max_pending: int = _AI_MAX_PENDING_DEFAULT,
+    **kwargs: Any,
+) -> Optional[Future[Any]]:
+    """Submit an async AI task with a hard pending queue cap (returns None when saturated)."""
+    global _AI_PENDING_COUNT
+    cap = max(1, int(max_pending))
+    with _AI_PENDING_LOCK:
+        if _AI_PENDING_COUNT >= cap:
+            logger.debug(
+                "[SharedExecutors] AI pending queue saturated (%d/%d); skipping task",
+                _AI_PENDING_COUNT,
+                cap,
+            )
+            return None
+        _AI_PENDING_COUNT += 1
+
+    def _run() -> Any:
+        global _AI_PENDING_COUNT
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with _AI_PENDING_LOCK:
+                _AI_PENDING_COUNT = max(0, _AI_PENDING_COUNT - 1)
+
+    try:
+        return get_ai_executor().submit(_run)
+    except RuntimeError:
+        with _AI_PENDING_LOCK:
+            _AI_PENDING_COUNT = max(0, _AI_PENDING_COUNT - 1)
+        return None
+
+
 def shutdown_shared_executors(wait: bool = False) -> None:
     """Deterministically shut down shared executors during process teardown."""
     global _IO_EXECUTOR, _SCAN_EXECUTOR, _AI_EXECUTOR
@@ -88,4 +126,7 @@ def shutdown_shared_executors(wait: bool = False) -> None:
 
 def reset_all() -> None:
     """Reset hook for test isolation."""
+    global _AI_PENDING_COUNT
     shutdown_shared_executors(wait=False)
+    with _AI_PENDING_LOCK:
+        _AI_PENDING_COUNT = 0

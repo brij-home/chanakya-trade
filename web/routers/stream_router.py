@@ -134,22 +134,86 @@ async def stream_ticker():
     )
 
 
+async def _authorize_ws_if_hosted(ws: WebSocket) -> bool:
+    """Enforce session authentication on WebSocket endpoints in hosted mode."""
+    deploy_mode = os.environ.get("DEPLOY_MODE", "")
+    is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+    if not is_hosted:
+        return True
+    session_id = ws.cookies.get("__Host-session_id") or ws.cookies.get("session_id")
+    api_mod = sys.modules.get("web.api")
+    get_sess = getattr(api_mod, "get_session", None) if api_mod else None
+    if get_sess is None:
+        from web.auth import get_session as get_sess
+    session = get_sess(session_id) if session_id else None
+    if not session:
+        await ws.close(code=1008, reason="Unauthorized")
+        return False
+    return True
+
+
+def _build_system_status_snapshot() -> dict:
+    """Gather current broker status, mode, pilot guard, and code provenance."""
+    from engine.modes import get_trading_mode
+
+    broker_statuses = compute_status_sync()
+    mode_info = get_trading_mode()
+    _UI_MODE_MAP = {"OBSERVE": "DEMO", "SIMULATE": "PAPER", "EXECUTE": "LIVE"}
+    ui_mode = _UI_MODE_MAP.get(mode_info.mode.value, "PAPER")
+
+    pilot = None
+    try:
+        from engine.pilot import get_pilot_status
+
+        pilot = get_pilot_status()
+        if hasattr(pilot, "__dict__"):
+            pilot = vars(pilot)
+    except Exception as e_suppressed:
+        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+
+    code_prov = None
+    try:
+        from engine.code_provenance import get_code_provenance
+
+        code_prov = get_code_provenance().to_dict()
+    except Exception as e_suppressed:
+        logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
+
+    exchange_offset_ms = 0
+    try:
+        from market.clock_sync import get_exchange_clock_offset_ms
+
+        exchange_offset_ms = int(get_exchange_clock_offset_ms())
+    except Exception:
+        exchange_offset_ms = 0
+
+    trading_holidays: list[str] = []
+    try:
+        from market.calendar import get_equity_holiday_iso_list
+
+        trading_holidays = get_equity_holiday_iso_list()
+    except Exception:
+        trading_holidays = []
+
+    return {
+        "type": "system_status",
+        "broker_statuses": broker_statuses,
+        "mode": ui_mode,
+        "backend_mode": mode_info.mode.value,
+        "pilot": pilot,
+        "code_provenance": code_prov,
+        "exchange_clock_offset_ms": exchange_offset_ms,
+        "trading_holidays": trading_holidays,
+        "ts": time.time(),
+    }
+
+
 @router.websocket("/ws/ticker")
 @router.websocket("/api/ticker/ws")
 async def websocket_ticker(ws: WebSocket):
     """WebSocket endpoint for sub-second real-time market ticks."""
-    deploy_mode = os.environ.get("DEPLOY_MODE", "")
-    is_hosted = deploy_mode not in ("", "desktop", "local", "test")
-    if is_hosted:
-        session_id = ws.cookies.get("__Host-session_id") or ws.cookies.get("session_id")
-        api_mod = sys.modules.get("web.api")
-        get_sess = getattr(api_mod, "get_session", None) if api_mod else None
-        if get_sess is None:
-            from web.auth import get_session as get_sess
-        session = get_sess(session_id) if session_id else None
-        if not session:
-            await ws.close(code=1008, reason="Unauthorized")
-            return
+    if not await _authorize_ws_if_hosted(ws):
+        return
 
     if len(_event_bus._channels.get("ticker", [])) >= getattr(
         _event_bus, "MAX_SUBSCRIBERS_PER_CHANNEL", 50
@@ -178,49 +242,189 @@ async def websocket_ticker(ws: WebSocket):
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
 
+@router.websocket("/ws/stream")
+@router.websocket("/api/ws/stream")
+async def websocket_multiplex_stream(ws: WebSocket, channels: str = "tickers,alerts,system"):
+    """
+    Multiplexed WebSocket carrying `tickers`, `alerts`, `system`, and `dom:<sym>`
+    with monotonic sequence IDs (`{channel, seq, data}`) over a single HTTP/1.1 connection.
+    Supports dynamic client JSON messages:
+      {"action": "subscribe", "channels": [...], "last_seq": {"alerts": 12}}
+      {"action": "unsubscribe", "channels": [...]}
+    """
+    if not await _authorize_ws_if_hosted(ws):
+        return
+
+    await ws.accept()
+    out_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
+    channel_tasks: dict[str, asyncio.Task] = {}
+    conn_seq = 0
+
+    def _enqueue(channel_name: str, payload: dict, *, seq_override: Optional[int] = None) -> None:
+        nonlocal conn_seq
+        conn_seq += 1
+        seq = seq_override if seq_override is not None else conn_seq
+        msg = json.dumps({"channel": channel_name, "seq": seq, "data": payload}, default=str)
+        try:
+            out_q.put_nowait(msg)
+        except asyncio.QueueFull:
+            try:
+                out_q.get_nowait()
+                out_q.put_nowait(msg)
+            except Exception as e_q:
+                logger.debug("[ws/stream] queue overflow drop skipped: %s", e_q)
+
+    def _parse_sse_chunk(chunk: str) -> tuple[Optional[int], Optional[dict]]:
+        seq_val: Optional[int] = None
+        data_obj: Optional[dict] = None
+        for line in chunk.splitlines():
+            if line.startswith("id: "):
+                try:
+                    seq_val = int(line[4:].strip())
+                except ValueError as e_seq:
+                    logger.debug("[ws/stream] non-integer SSE seq ignored: %s", e_seq)
+            elif line.startswith("data: "):
+                try:
+                    data_obj = json.loads(line[6:].strip())
+                except Exception as e_json:
+                    logger.debug("[ws/stream] non-JSON SSE frame ignored: %s", e_json)
+        return seq_val, data_obj
+
+    async def _pump_tickers() -> None:
+        from market.ticker_stream import compute_ribbon_tickers, ticker_stream
+
+        ticker_stream.start(poll_interval_seconds=3.0)
+        snap = ticker_stream.get_snapshot()
+        tickers = snap.get("tickers", [])
+        if not tickers:
+            try:
+                tickers = await asyncio.to_thread(compute_ribbon_tickers)
+                ticker_stream._cached_ribbon_tickers = tickers
+                snap["tickers"] = tickers
+            except Exception:
+                tickers = []
+        _enqueue("tickers", {"type": "ticker_snapshot", "data": snap, "tickers": tickers})
+        async for chunk in _event_bus.subscribe("ticker"):
+            seq_val, data_obj = _parse_sse_chunk(chunk)
+            if data_obj is not None:
+                _enqueue("tickers", data_obj, seq_override=seq_val)
+
+    async def _pump_alerts(last_id: Optional[int]) -> None:
+        async for chunk in _event_bus.subscribe("alert", last_event_id=last_id):
+            seq_val, data_obj = _parse_sse_chunk(chunk)
+            if data_obj is not None:
+                _enqueue("alerts", data_obj, seq_override=seq_val)
+
+    async def _pump_system() -> None:
+        try:
+            snap = await asyncio.to_thread(_build_system_status_snapshot)
+            _enqueue("system", snap)
+        except Exception as exc_sys:
+            logger.debug("[ws/stream] initial system snapshot skipped: %s", exc_sys)
+        async for chunk in _event_bus.subscribe("system"):
+            seq_val, data_obj = _parse_sse_chunk(chunk)
+            if data_obj is not None:
+                _enqueue("system", data_obj, seq_override=seq_val)
+
+    async def _pump_dom(channel_name: str, sym: str) -> None:
+        from market.order_book import analyze_symbol_order_book
+
+        last_sig = None
+        while True:
+            try:
+                snap = await asyncio.to_thread(
+                    analyze_symbol_order_book, sym, allow_rest_fallback=True
+                )
+                d = snap.to_dict() if hasattr(snap, "to_dict") else snap
+                sig = (
+                    d.get("ltp"),
+                    d.get("spread"),
+                    d.get("obi_5"),
+                    d.get("has_resting_wall"),
+                    len(d.get("bids", [])),
+                )
+                if sig != last_sig:
+                    last_sig = sig
+                    _enqueue(channel_name, {"type": "dom_snapshot", "data": d})
+            except Exception as exc_dom:
+                logger.debug("[ws/stream] dom poll error for %s: %s", sym, exc_dom)
+            await asyncio.sleep(0.5)
+
+    def _subscribe_channel(ch: str, last_id: Optional[int] = None) -> None:
+        clean_ch = str(ch or "").strip()
+        if not clean_ch or clean_ch in channel_tasks:
+            return
+        if clean_ch == "tickers":
+            channel_tasks[clean_ch] = asyncio.create_task(_pump_tickers())
+        elif clean_ch == "alerts":
+            channel_tasks[clean_ch] = asyncio.create_task(_pump_alerts(last_id))
+        elif clean_ch == "system":
+            channel_tasks[clean_ch] = asyncio.create_task(_pump_system())
+        elif clean_ch.startswith("dom:") and len(clean_ch) > 4:
+            sym = clean_ch.split(":", 1)[1].strip()
+            if sym:
+                channel_tasks[clean_ch] = asyncio.create_task(_pump_dom(clean_ch, sym))
+
+    def _unsubscribe_channel(ch: str) -> None:
+        task = channel_tasks.pop(str(ch or "").strip(), None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    for ch in (channels or "").split(","):
+        _subscribe_channel(ch)
+
+    async def _sender_loop() -> None:
+        while True:
+            try:
+                raw_msg = await asyncio.wait_for(out_q.get(), timeout=15.0)
+                await ws.send_text(raw_msg)
+            except asyncio.TimeoutError:
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "channel": "system",
+                            "seq": 0,
+                            "data": {"type": "ping", "ts": time.time()},
+                        }
+                    )
+                )
+
+    sender_task = asyncio.create_task(_sender_loop())
+    try:
+        while True:
+            raw_in = await ws.receive_text()
+            try:
+                cmd = json.loads(raw_in)
+            except Exception:
+                continue
+            action = str(cmd.get("action") or "").lower().strip()
+            targets = cmd.get("channels") or []
+            last_seq_map = cmd.get("last_seq") or {}
+            if action == "subscribe" and isinstance(targets, list):
+                for ch in targets:
+                    _subscribe_channel(ch, last_id=last_seq_map.get(ch))
+            elif action == "unsubscribe" and isinstance(targets, list):
+                for ch in targets:
+                    _unsubscribe_channel(ch)
+    except WebSocketDisconnect as e_disc:
+        logger.debug("[ws/stream] client disconnected: %s", e_disc)
+    except Exception as exc_ws:
+        logger.debug("[ws/stream] multiplexed loop ended: %s", exc_ws)
+    finally:
+        sender_task.cancel()
+        for task in channel_tasks.values():
+            if not task.done():
+                task.cancel()
+        channel_tasks.clear()
+
+
 @router.get("/api/system/stream", tags=["SSE"])
 async def stream_system_status():
     """SSE stream pushing system status, broker auth, trading mode, pilot, and code provenance."""
 
     async def _system_generator():
         try:
-            from engine.modes import get_trading_mode
-
-            def _gather_system_snap():
-                broker_statuses = compute_status_sync()
-                mode_info = get_trading_mode()
-                _UI_MODE_MAP = {"OBSERVE": "DEMO", "SIMULATE": "PAPER", "EXECUTE": "LIVE"}
-                ui_mode = _UI_MODE_MAP.get(mode_info.mode.value, "PAPER")
-
-                pilot = None
-                try:
-                    from engine.pilot import get_pilot_status
-
-                    pilot = get_pilot_status()
-                    if hasattr(pilot, "__dict__"):
-                        pilot = vars(pilot)
-                except Exception as e_suppressed:
-                    logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-
-                code_prov = None
-                try:
-                    from engine.code_provenance import get_code_provenance
-
-                    code_prov = get_code_provenance().to_dict()
-                except Exception as e_suppressed:
-                    logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
-
-                return {
-                    "type": "system_status",
-                    "broker_statuses": broker_statuses,
-                    "mode": ui_mode,
-                    "backend_mode": mode_info.mode.value,
-                    "pilot": pilot,
-                    "code_provenance": code_prov,
-                    "ts": time.time(),
-                }
-
-            snapshot = await asyncio.to_thread(_gather_system_snap)
+            snapshot = await asyncio.to_thread(_build_system_status_snapshot)
             yield f"data: {json.dumps(snapshot)}\n\n"
         except Exception:
             yield ": system_stream_ready\n\n"

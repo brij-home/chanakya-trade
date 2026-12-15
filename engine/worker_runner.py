@@ -1,0 +1,325 @@
+"""
+engine/worker_runner.py
+───────────────────────
+Standalone Compute-Plane Worker Entrypoint (P1-1 Control/Compute Split).
+
+When deployed with `CHANAKYA_PROCESS_ROLE=control` on the FastAPI web server and
+`CHANAKYA_PROCESS_ROLE=compute` via `python -m engine.worker_runner`:
+  - Heavy scanner loops (`auto_alert_engine`), options chain polling (`oc_manager`),
+    data backfills (`data_sync_scheduler`), durable alert delivery (`outbox_worker`),
+    and OMS reconciliation (`recovery_worker`) execute in this worker process so the
+    GIL never delays WebSocket heartbeats, HTTP requests, or user order confirms.
+  - Cross-process UI alert/system fanout flows over SQLite WAL (`alert_events`) via
+    an installed WAL bridge sink tailed by `web.background_tasks._background_wal_sse_relay`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import sys
+import threading
+from typing import Any, Optional
+
+logger = logging.getLogger("engine.worker_runner")
+
+
+class ComputeWorkerRunner:
+    """Lifecycle coordinator for Chanakya's standalone compute-plane worker."""
+
+    def __init__(
+        self,
+        *,
+        poll_interval_seconds: float = 45.0,
+        outbox_interval_seconds: float = 2.0,
+        recovery_interval_seconds: float = 30.0,
+    ) -> None:
+        self.poll_interval_seconds = max(5.0, float(poll_interval_seconds))
+        self.outbox_interval_seconds = max(0.5, float(outbox_interval_seconds))
+        self.recovery_interval_seconds = max(5.0, float(recovery_interval_seconds))
+        self._started = False
+        self._stop_event = threading.Event()
+
+    @staticmethod
+    def _wal_ipc_sink(channel: str, data: dict[str, Any]) -> None:
+        from engine.sqlite_store import alert_sqlite_store
+
+        alert_payload = data.get("alert") if isinstance(data.get("alert"), dict) else data
+        alert_id = str(
+            (alert_payload or {}).get("alert_id") or data.get("alert_id") or f"bus-{channel}"
+        )
+        episode_id = str((alert_payload or {}).get("episode_id") or data.get("episode_id") or "")
+        decision_version = int(
+            (alert_payload or {}).get("decision_version") or data.get("decision_version") or 1
+        )
+        alert_sqlite_store.record_alert_event(
+            alert_id=alert_id,
+            episode_id=episode_id,
+            decision_version=decision_version,
+            event_type=f"BUS:{channel}",
+            payload=dict(data),
+        )
+
+    def _install_wal_bridge(self) -> None:
+        try:
+            from web.sse import event_bus
+
+            event_bus.set_wal_bridge_sink(self._wal_ipc_sink)
+        except Exception as e_bridge:
+            logger.debug(f"[worker_runner] WAL bridge sink attach skipped: {e_bridge}")
+
+    @staticmethod
+    def _uninstall_wal_bridge() -> None:
+        try:
+            from web.sse import event_bus
+
+            event_bus.set_wal_bridge_sink(None)
+        except Exception as e_bridge:
+            logger.debug(f"[worker_runner] WAL bridge sink detach skipped: {e_bridge}")
+
+    def start(self) -> dict[str, bool]:
+        """Start all compute-plane services and attach WAL SSE IPC sink."""
+        from config.paths import assert_single_data_root
+        from config.runtime_profile import get_process_role
+
+        role = get_process_role()
+        logger.info("[worker_runner] Starting compute worker (CHANAKYA_PROCESS_ROLE=%s)", role)
+
+        report = assert_single_data_root(raise_on_shadow=False)
+        if not report.get("ok", True):
+            logger.critical(
+                "[worker_runner] Shadow DBs detected outside canonical root %s: %s",
+                report.get("canonical_root"),
+                [s.get("path") for s in report.get("shadows", [])],
+            )
+
+        status: dict[str, bool] = {}
+        self._install_wal_bridge()
+
+        try:
+            from web.services.broker_restore_service import _restore_primary_brokers_sync
+
+            _restore_primary_brokers_sync()
+            status["broker_restore"] = True
+        except Exception as e_brk:
+            logger.debug(f"[worker_runner] Broker restore skipped: {e_brk}")
+            status["broker_restore"] = False
+
+        try:
+            from market.event_bus import get_market_event_bus
+
+            get_market_event_bus().start()
+            status["market_event_bus"] = True
+        except Exception as e_mbus:
+            logger.warning(f"[worker_runner] MarketEventBus start failed: {e_mbus}")
+            status["market_event_bus"] = False
+
+        try:
+            from market.oc_manager import get_oc_manager
+
+            get_oc_manager().start()
+            status["oc_manager"] = True
+        except Exception as e_oc:
+            logger.warning(f"[worker_runner] OptionsChainManager start failed: {e_oc}")
+            status["oc_manager"] = False
+
+        try:
+            from engine.data_sync_scheduler import data_sync_scheduler
+
+            data_sync_scheduler.start()
+            status["data_sync_scheduler"] = True
+        except Exception as e_sync:
+            logger.warning(f"[worker_runner] DataSyncScheduler start failed: {e_sync}")
+            status["data_sync_scheduler"] = False
+
+        try:
+            from engine.auto_alert_engine import auto_alert_engine
+
+            auto_alert_engine.start_polling(interval_seconds=self.poll_interval_seconds)
+            status["auto_alert_engine"] = True
+        except Exception as e_ae:
+            logger.warning(f"[worker_runner] AutoAlertEngine start failed: {e_ae}")
+            status["auto_alert_engine"] = False
+
+        try:
+            from engine.outbox_worker import get_outbox_worker
+
+            get_outbox_worker().start(poll_interval=self.outbox_interval_seconds)
+            status["outbox_worker"] = True
+        except Exception as e_ob:
+            logger.warning(f"[worker_runner] OutboxWorker start failed: {e_ob}")
+            status["outbox_worker"] = False
+
+        try:
+            from engine.recovery_worker import start_recovery_worker
+
+            start_recovery_worker(interval_seconds=self.recovery_interval_seconds)
+            status["recovery_worker"] = True
+        except Exception as e_rec:
+            logger.warning(f"[worker_runner] RecoveryWorker start failed: {e_rec}")
+            status["recovery_worker"] = False
+
+        try:
+            from engine.indicator_snapshot import bootstrap_all_index_symbols
+
+            bootstrap_all_index_symbols()
+            status["indicator_bootstrap"] = True
+        except Exception as e_bs:
+            logger.warning(f"[worker_runner] Indicator bootstrap note: {e_bs}")
+            status["indicator_bootstrap"] = False
+
+        self._started = True
+        return status
+
+    def stop(self, *, close_pools: bool = False) -> None:
+        """Stop compute-plane workers cleanly in reverse dependency order."""
+        self._stop_event.set()
+        self._uninstall_wal_bridge()
+
+        steps: list[tuple[str, Any]] = [
+            (
+                "recovery_worker",
+                lambda: __import__(
+                    "engine.recovery_worker", fromlist=["stop_recovery_worker"]
+                ).stop_recovery_worker(),
+            ),
+            (
+                "outbox_worker",
+                lambda: (
+                    __import__("engine.outbox_worker", fromlist=["get_outbox_worker"])
+                    .get_outbox_worker()
+                    .stop()
+                ),
+            ),
+            (
+                "auto_alert_engine",
+                lambda: __import__(
+                    "engine.auto_alert_engine", fromlist=["auto_alert_engine"]
+                ).auto_alert_engine.stop_polling(),
+            ),
+            (
+                "data_sync_scheduler",
+                lambda: __import__(
+                    "engine.data_sync_scheduler", fromlist=["data_sync_scheduler"]
+                ).data_sync_scheduler.stop(),
+            ),
+            (
+                "oc_manager",
+                lambda: (
+                    __import__("market.oc_manager", fromlist=["get_oc_manager"])
+                    .get_oc_manager()
+                    .stop()
+                ),
+            ),
+            (
+                "market_event_bus",
+                lambda: (
+                    __import__("market.event_bus", fromlist=["get_market_event_bus"])
+                    .get_market_event_bus()
+                    .stop()
+                ),
+            ),
+            (
+                "fyers_rate_gate",
+                lambda: (
+                    __import__("market.fyers_rate_gate", fromlist=["get_fyers_rate_gate"])
+                    .get_fyers_rate_gate()
+                    .flush_quota()
+                ),
+            ),
+        ]
+        if close_pools:
+            steps.extend(
+                [
+                    (
+                        "shared_executors",
+                        lambda: __import__(
+                            "engine.shared_executors", fromlist=["shutdown_shared_executors"]
+                        ).shutdown_shared_executors(wait=False),
+                    ),
+                    (
+                        "orders_db",
+                        lambda: __import__(
+                            "engine.order_lifecycle", fromlist=["close_orders_db"]
+                        ).close_orders_db(),
+                    ),
+                    (
+                        "sqlite_pools",
+                        lambda: __import__(
+                            "engine.db_pool", fromlist=["close_all_sqlite_pools"]
+                        ).close_all_sqlite_pools(),
+                    ),
+                ]
+            )
+
+        for label, fn in steps:
+            try:
+                fn()
+            except Exception as exc:
+                logger.debug(f"[worker_runner] Stop {label} note: {exc}")
+
+        self._started = False
+        logger.info("[worker_runner] Compute worker stopped cleanly")
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def run_forever(
+        self,
+        *,
+        stop_event: Optional[threading.Event] = None,
+        max_seconds: Optional[float] = None,
+        close_pools: bool = False,
+    ) -> dict[str, bool]:
+        """Run compute services until signaled or max_seconds elapses."""
+        wait_ev = stop_event or self._stop_event
+        status = self.start()
+        try:
+            wait_ev.wait(timeout=max_seconds)
+        finally:
+            self.stop(close_pools=close_pools)
+        return status
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="ChanakyaTrade standalone compute worker")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Initialize compute services cleanly and exit immediately (smoke probe).",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=45.0,
+        help="AutoAlertEngine polling cadence in seconds (default: 45.0).",
+    )
+    args = parser.parse_args(argv)
+
+    os.environ.setdefault("CHANAKYA_PROCESS_ROLE", "compute")
+    from config.encoding import ensure_utf8_io
+
+    ensure_utf8_io()
+
+    runner = ComputeWorkerRunner(poll_interval_seconds=args.poll_interval)
+    if args.once:
+        runner.run_forever(max_seconds=0.05, close_pools=False)
+        return 0
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        runner.request_stop()
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                signal.signal(sig, _on_signal)
+
+    runner.run_forever(close_pools=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

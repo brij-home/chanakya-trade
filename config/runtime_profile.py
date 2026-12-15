@@ -32,6 +32,7 @@ from config.paths import app_data_dir, app_data_path
 logger = logging.getLogger("config.runtime_profile")
 
 RuntimeMode = Literal["LIVE", "RESEARCH"]
+ProcessRole = Literal["all", "control", "compute"]
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
@@ -706,3 +707,25 @@ def get_memory_pressure_snapshot(
             "min_free_disk_gb": profile.min_free_disk_gb,
             "runtime_profile": profile.to_summary_dict(process_rss_mb=None),
         }
+
+
+def get_process_role() -> ProcessRole:
+    """Return active process role (`all`, `control`, or `compute`) from `CHANAKYA_PROCESS_ROLE`."""
+    raw = str(os.environ.get("CHANAKYA_PROCESS_ROLE", "all") or "all").strip().lower()
+    if raw in ("all", "control", "compute"):
+        return raw  # type: ignore[return-value]
+    logger.warning(
+        "[runtime_profile] Invalid CHANAKYA_PROCESS_ROLE=%r; falling back to 'all'",
+        raw,
+    )
+    return "all"
+
+
+def should_run_control_plane() -> bool:
+    """Return True when this process serves FastAPI/WS/SSE control-plane duties."""
+    return get_process_role() in ("all", "control")
+
+
+def should_run_compute_plane() -> bool:
+    """Return True when this process executes scanner, backfill, and OMS worker duties."""
+    return get_process_role() in ("all", "compute")

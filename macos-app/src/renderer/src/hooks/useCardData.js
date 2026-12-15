@@ -27,10 +27,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useAPI } from './useAPI'
 
-// Module-level shared cache (survives remounts, lost on page reload)
+// Module-level shared bounded LRU cache (survives remounts, capped at 200 keys)
+const MAX_CACHE_SIZE = 200
 const _cache = new Map() // key -> { data, ts }
 // Module-level in-flight deduplication
 const _inflight = new Map() // key -> Promise
+
+function _setBoundedCache(key, entry) {
+  if (_cache.has(key)) _cache.delete(key)
+  _cache.set(key, entry)
+  while (_cache.size > MAX_CACHE_SIZE) {
+    const oldestKey = _cache.keys().next().value
+    if (oldestKey === undefined) break
+    _cache.delete(oldestKey)
+  }
+}
 
 function cacheKey(endpoint, body) {
   try {
@@ -67,6 +78,8 @@ export function useCardData(endpoint, body = {}, options = {}) {
     if (!forceRefresh && ttl > 0) {
       const cached = _cache.get(key)
       if (cached && Date.now() - cached.ts < ttl) {
+        _cache.delete(key)
+        _cache.set(key, cached)
         if (mountedRef.current) {
           setData(cached.data)
           setLoading(false)
@@ -117,7 +130,7 @@ export function useCardData(endpoint, body = {}, options = {}) {
     try {
       const result = await promise
       if (ttl > 0) {
-        _cache.set(key, { data: result, ts: Date.now() })
+        _setBoundedCache(key, { data: result, ts: Date.now() })
       }
       if (!cancelled && mountedRef.current) {
         setData(result)

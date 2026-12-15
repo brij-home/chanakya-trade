@@ -690,6 +690,106 @@ def warm_cycle_target_chains(
         )
 
 
+def prewarm_expiry_week_next_month_chains(
+    active_targets: Sequence[str],
+    *,
+    chains_map: dict[str, Any],
+    now_ist: Optional[Any] = None,
+    watched_indices: Sequence[str] = DEFAULT_WATCHED_INDICES,
+    wall_budget_sec: float = 4.0,
+) -> dict[str, str]:
+    """
+    During single-stock physical delivery expiry week, concurrently pre-warm next-month
+    option chains into `chains_map[f"{clean}:next_month:{next_exp}"]` + `chains_map[f"{clean}:next_month_expiry"]`
+    so `scan_gamma.py` never serializes `get_expiries()` + `get_options_chain()` inside per-symbol loops.
+    """
+    resolved: dict[str, str] = {}
+    if not active_targets:
+        return resolved
+
+    try:
+        from config.constants import IST
+        from datetime import datetime as _dt
+        from engine.alert_expiry import (
+            is_monthly_physical_expiry_week,
+            resolve_recommended_derivative_expiry,
+        )
+        from market.options import get_expiries, get_options_chain
+    except Exception:
+        return resolved
+
+    ref_dt = now_ist or _dt.now(IST)
+    idx_set = {canonical_alert_symbol(s).upper() for s in (watched_indices or ()) if s}
+    needs_next: list[tuple[str, str]] = []
+    seen_clean: set[str] = set()
+
+    for sym in active_targets:
+        clean = canonical_alert_symbol(sym).upper()
+        if not clean or clean in idx_set or clean in seen_clean:
+            continue
+        seen_clean.add(clean)
+        if f"{clean}:next_month_expiry" in chains_map:
+            resolved[clean] = str(chains_map[f"{clean}:next_month_expiry"])
+            continue
+        base_chain = chains_map.get(clean) or chains_map.get(sym)
+        first_exp = getattr(base_chain[0], "expiry", None) if base_chain else None
+        if not first_exp:
+            continue
+        try:
+            if not is_monthly_physical_expiry_week(str(first_exp), symbol=clean, ref_dt=ref_dt):
+                continue
+        except Exception:
+            continue
+        needs_next.append((clean, str(first_exp)))
+
+    if not needs_next:
+        return resolved
+
+    deadline = time.monotonic() + max(0.5, float(wall_budget_sec))
+
+    def _warm_one(pair: tuple[str, str]) -> tuple[str, Optional[str], Any]:
+        clean, _ = pair
+        try:
+            if time.monotonic() >= deadline - 0.2:
+                return clean, None, None
+            avail_exps = get_expiries(clean)
+            exp_res = resolve_recommended_derivative_expiry(
+                symbol=clean,
+                instrument_type="OPTION",
+                available_expiries=avail_exps,
+                ref_dt=ref_dt,
+            )
+            if not exp_res.get("is_next_month_routed"):
+                return clean, None, None
+            next_exp_str = exp_res.get("recommended_expiry")
+            if not next_exp_str or time.monotonic() >= deadline - 0.15:
+                return clean, next_exp_str, None
+            next_chain = get_options_chain(clean, expiry=next_exp_str)
+            return clean, next_exp_str, next_chain
+        except Exception as exc_nm:
+            logger.debug(
+                "[UniverseScheduler] Next-month pre-warm skipped for %s: %s", clean, exc_nm
+            )
+            return clean, None, None
+
+    from engine.shared_executors import get_io_executor
+
+    executor = get_io_executor()
+    futs = [executor.submit(_warm_one, pair) for pair in needs_next]
+    try:
+        for fut in concurrent.futures.as_completed(futs, timeout=max(0.5, float(wall_budget_sec))):
+            clean, next_exp_str, next_chain = fut.result()
+            if next_exp_str:
+                resolved[clean] = str(next_exp_str)
+                chains_map[f"{clean}:next_month_expiry"] = str(next_exp_str)
+                chains_map[f"{clean}:next_month:{next_exp_str}"] = next_chain or []
+    except concurrent.futures.TimeoutError:
+        for fut in futs:
+            if not fut.done():
+                fut.cancel()
+    return resolved
+
+
 def warm_armed_radar_daily_levels(
     shadow_syms: Sequence[str],
     *,
@@ -1047,6 +1147,7 @@ def warm_index_cycle_context(
     wall_budget_sec: float = 5.5,
 ) -> None:
     """Warm index chains (OCM RAM first, bounded concurrent REST for misses) and 5m OHLCV."""
+    from engine.shared_executors import get_io_executor
     from market.oc_manager import get_oc_manager
     from market.options import get_options_chain
 
@@ -1062,24 +1163,65 @@ def warm_index_cycle_context(
         except Exception as ce:
             logger.debug(f"[UniverseScheduler] Index chain lookup failed for {c_sym}: {ce}")
             missing_chains.append(c_sym)
-        try:
-            exch = resolve_exchange_fn(c_sym)
-            df_5m = get_index_ohlcv_fn(c_sym, interval="5minute", exchange=exch, days=2)
-            if df_5m is not None:
-                ohlcv_map[f"{c_sym}:5m"] = df_5m
-                if f"{c_sym}:15m" not in ohlcv_map:
-                    try:
-                        from market.ohlcv_utils import resample_5m_to_15m
 
-                        df_15m = resample_5m_to_15m(df_5m, min_bars=6)
-                        if df_15m is not None:
-                            ohlcv_map[f"{c_sym}:15m"] = df_15m
-                    except Exception as re_exc:
-                        logger.debug(
-                            f"[UniverseScheduler] 15m resample skipped for {c_sym}: {re_exc}"
-                        )
+    budget = max(0.5, float(wall_budget_sec))
+    ohlcv_deadline = time.monotonic() + budget
+
+    def _warm_index_ohlcv_one(c_sym: str) -> tuple[str, Any]:
+        try:
+            from market.fyers_rate_gate import set_thread_rate_deadline
+
+            prev_dl = set_thread_rate_deadline(ohlcv_deadline)
+        except Exception:
+            set_thread_rate_deadline = None  # type: ignore[assignment]
+            prev_dl = None
+        try:
+            if time.monotonic() >= ohlcv_deadline - 0.15:
+                return c_sym, None
+            exch = resolve_exchange_fn(c_sym)
+            return c_sym, get_index_ohlcv_fn(c_sym, interval="5minute", exchange=exch, days=2)
         except Exception as oe:
             logger.debug(f"[UniverseScheduler] Index OHLCV warm failed for {c_sym}: {oe}")
+            return c_sym, None
+        finally:
+            if set_thread_rate_deadline is not None:
+                set_thread_rate_deadline(prev_dl)
+
+    def _store_index_ohlcv(c_sym: str, df_5m: Any) -> None:
+        if df_5m is None:
+            return
+        ohlcv_map[f"{c_sym}:5m"] = df_5m
+        if f"{c_sym}:15m" not in ohlcv_map:
+            try:
+                from market.ohlcv_utils import resample_5m_to_15m
+
+                df_15m = resample_5m_to_15m(df_5m, min_bars=6)
+                if df_15m is not None:
+                    ohlcv_map[f"{c_sym}:15m"] = df_15m
+            except Exception as re_exc:
+                logger.debug(f"[UniverseScheduler] 15m resample skipped for {c_sym}: {re_exc}")
+
+    roots_list = list(index_roots)
+    if len(roots_list) == 1:
+        sym_0, df_0 = _warm_index_ohlcv_one(roots_list[0])
+        _store_index_ohlcv(sym_0, df_0)
+    elif roots_list:
+        executor = get_io_executor()
+        futs = [executor.submit(_warm_index_ohlcv_one, c_sym) for c_sym in roots_list]
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=budget):
+                sym_r, df_r = fut.result()
+                _store_index_ohlcv(sym_r, df_r)
+        except concurrent.futures.TimeoutError:
+            for fut in futs:
+                if not fut.done():
+                    fut.cancel()
+            logger.debug(
+                "[UniverseScheduler] Bounded index OHLCV warm reached %.1fs budget; proceeding with %d frames.",
+                budget,
+                len(ohlcv_map),
+            )
+
     try:
         from engine.eod_store import get_cached_ohlcv_batch
 
@@ -1092,6 +1234,7 @@ def warm_index_cycle_context(
     except Exception as de:
         logger.debug(f"[UniverseScheduler] Index daily EOD warm skipped: {de}")
     if missing_chains:
+        rem_budget = max(1.5, min(budget, (ohlcv_deadline + budget) - time.monotonic()))
         warm_cycle_target_chains(
             missing_chains,
             chains_map=chains_map,
@@ -1099,7 +1242,7 @@ def warm_index_cycle_context(
             watched_indices=index_roots,
             max_equity_chains=0,
             max_workers=min(4, len(missing_chains)),
-            wall_budget_sec=wall_budget_sec,
+            wall_budget_sec=rem_budget,
         )
 
 
@@ -1139,10 +1282,11 @@ def run_armed_radar_pretrigger_pass(
                 shadow_ohlcv[s_key[:-3]] = s_df
 
         rest_hydrations = 0
+        hydrate_cutoff = armed_deadline - max(5.5, float(budget_sec) * 0.5)
         for s_sym in shadow_syms:
             c_sym = canonical_alert_symbol(s_sym).upper()
             if c_sym not in shadow_ohlcv:
-                if time.monotonic() >= (armed_deadline - 4.0) or rest_hydrations >= 8:
+                if time.monotonic() >= hydrate_cutoff or rest_hydrations >= 4:
                     break
                 rest_hydrations += 1
                 ex_sym = "BSE" if c_sym in ("SENSEX", "BANKEX") else "NSE"

@@ -97,17 +97,7 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
 
     if st.quotes_map:
         try:
-            from engine.smt_divergence import evaluate_smt_divergence
-
-            smt_res = evaluate_smt_divergence(
-                primary_symbol=st.clean_sym,
-                direction=spec.direction,
-                primary_spot=spot,
-                primary_day_high=st.day_high,
-                primary_day_low=st.day_low,
-                primary_vwap=st.vwap if spec.is_bullish else eff_vwap,
-                quotes_map=st.quotes_map,
-            )
+            smt_res = st.get_or_eval_smt(spec.direction, st.vwap if spec.is_bullish else eff_vwap)
             if smt_res and (
                 smt_res.divergence_type in (spec.smt_trap_type, "CONFIRMED_HARMONY")
                 or smt_res.is_trap
@@ -322,12 +312,8 @@ def _eval_timing_roc_and_cvd(spec: DirectionSpec, st: DirectionalEvalState) -> b
         return False
 
     try:
-        from engine.detectors.order_flow import compute_order_flow_cvd_divergence
-
         if st.active_ohlcv is not None and len(st.active_ohlcv) >= 6 and not st.is_reversal_escape:
-            of_div = compute_order_flow_cvd_divergence(
-                st.active_ohlcv, st.spot, symbol=st.clean_sym
-            )
+            of_div = st.get_or_eval_cvd(st.active_ohlcv)
             veto_key = "is_bearish_exhaustion" if spec.is_bullish else "is_bullish_absorption"
             if of_div.get(veto_key):
                 logger.info(

@@ -144,32 +144,33 @@ def run_portfolio_monte_carlo(
 
     rng = np.random.default_rng(seed)
 
-    # Generate standard normal random variables: shape = (num_paths, time_horizon_days, n_assets)
-    Z = rng.standard_normal((num_paths, time_horizon_days, n_assets))
+    # Chunked float32 GBM path simulation (~8x lower peak RSS than monolithic float64 3D arrays)
+    l_f32 = np.asarray(L.T, dtype=np.float32)
+    drift_adj_f32 = np.asarray(drifts - 0.5 * vols**2, dtype=np.float32)
+    initial_values_f32 = np.array([holdings[s] for s in symbols], dtype=np.float32)
+    chunk_size = min(max(1, int(num_paths)), 2500)
 
-    # Apply Cholesky transformation to obtain correlated asset returns: (num_paths, time_horizon_days, n_assets)
-    # L has shape (n_assets, n_assets) -> dot on last axis
-    correlated_returns = np.dot(Z, L.T) + (drifts - 0.5 * vols**2)
+    ending_values = np.empty(num_paths, dtype=np.float64)
+    max_drawdowns_per_path = np.empty(num_paths, dtype=np.float64)
 
-    # Calculate cumulative price multiples per asset: shape = (num_paths, time_horizon_days, n_assets)
-    cum_asset_multipliers = np.exp(np.cumsum(correlated_returns, axis=1))
+    offset = 0
+    while offset < num_paths:
+        n_batch = min(chunk_size, num_paths - offset)
+        z_chunk = rng.standard_normal((n_batch, time_horizon_days, n_assets), dtype=np.float32)
+        corr_ret = np.dot(z_chunk, l_f32) + drift_adj_f32
+        cum_mult = np.exp(np.cumsum(corr_ret, axis=1, dtype=np.float32))
+        port_traj = np.dot(cum_mult, initial_values_f32)
 
-    # Initial portfolio values at t=0
-    # Portfolio trajectory at each day t: dot product of asset values and initial holdings
-    # initial_values has shape (n_assets,)
-    initial_values = np.array([holdings[s] for s in symbols], dtype=float)
+        t0_col = np.full((n_batch, 1), total_portfolio_value, dtype=np.float32)
+        traj_full = np.hstack([t0_col, port_traj])
 
-    # portfolio_trajectories shape = (num_paths, time_horizon_days)
-    portfolio_trajectories = np.dot(cum_asset_multipliers, initial_values)
-
-    # Prepend t=0 baseline column
-    t0_col = np.full((num_paths, 1), total_portfolio_value)
-    all_trajectories = np.hstack(
-        [t0_col, portfolio_trajectories]
-    )  # (num_paths, time_horizon_days + 1)
+        ending_values[offset : offset + n_batch] = traj_full[:, -1]
+        running_max = np.maximum.accumulate(traj_full, axis=1)
+        drawdowns = (running_max - traj_full) / np.maximum(running_max, np.float32(1e-6))
+        max_drawdowns_per_path[offset : offset + n_batch] = np.max(drawdowns, axis=1) * 100.0
+        offset += n_batch
 
     # Final day portfolio values
-    ending_values = all_trajectories[:, -1]
     pnl_distribution = ending_values - total_portfolio_value
     pnl_pct_distribution = (pnl_distribution / total_portfolio_value) * 100.0
 
@@ -191,12 +192,6 @@ def run_portfolio_monte_carlo(
     tail_99 = pnl_distribution[pnl_distribution <= -var_99_inr]
     cvar_99_inr = float(-np.mean(tail_99)) if len(tail_99) > 0 else var_99_inr
     cvar_99_pct = (cvar_99_inr / total_portfolio_value) * 100.0
-
-    # ── Maximum Drawdown Calculation Across Trajectories ──────────
-    # Running maximum along time axis (axis 1)
-    running_max = np.maximum.accumulate(all_trajectories, axis=1)
-    drawdowns = (running_max - all_trajectories) / running_max
-    max_drawdowns_per_path = np.max(drawdowns, axis=1) * 100.0
 
     median_mdd = float(np.median(max_drawdowns_per_path))
     worst_5pct_mdd = float(np.percentile(max_drawdowns_per_path, 95))

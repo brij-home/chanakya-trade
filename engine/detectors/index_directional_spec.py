@@ -313,3 +313,100 @@ class DirectionalEvalState:
     # Extra carried locals populated across stages
     extra: dict[str, Any] = field(default_factory=dict)
     result_alerts: list[Any] = field(default_factory=list)
+
+    # Single-pass intra-cycle memoized snapshots (P1-3: zero duplicate stage recomputation)
+    cached_smt_results: dict[tuple[str, float], Any] = field(default_factory=dict)
+    cached_cvd_div: Optional[dict[str, Any]] = None
+    cached_cvd_ohlcv_id: int = -1
+    cached_ema9: Optional[float] = None
+    cached_ema20: Optional[float] = None
+    cached_ema_ohlcv_id: int = -1
+    cached_wall_res: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def get_or_eval_smt(self, direction: str, primary_vwap: Optional[float]) -> Any:
+        """Memoize `evaluate_smt_divergence` per `(direction, primary_vwap)` within one cycle."""
+        if not self.quotes_map:
+            return None
+        key = (str(direction).upper(), round(float(primary_vwap or 0.0), 4))
+        if key in self.cached_smt_results:
+            return self.cached_smt_results[key]
+        from engine.smt_divergence import evaluate_smt_divergence
+
+        res = evaluate_smt_divergence(
+            primary_symbol=self.clean_sym,
+            direction=direction,
+            primary_spot=self.spot,
+            primary_day_high=self.day_high,
+            primary_day_low=self.day_low,
+            primary_vwap=primary_vwap,
+            quotes_map=self.quotes_map,
+        )
+        self.cached_smt_results[key] = res
+        return res
+
+    def get_or_eval_cvd(self, ohlcv: Any) -> dict[str, Any]:
+        """Memoize `compute_order_flow_cvd_divergence` per OHLCV object within one cycle."""
+        if ohlcv is None:
+            return {}
+        oid = id(ohlcv)
+        if self.cached_cvd_div is not None and self.cached_cvd_ohlcv_id == oid:
+            return self.cached_cvd_div
+        from engine.detectors.order_flow import compute_order_flow_cvd_divergence
+
+        res = compute_order_flow_cvd_divergence(ohlcv, self.spot, symbol=self.clean_sym)
+        self.cached_cvd_div = res
+        self.cached_cvd_ohlcv_id = oid
+        return res
+
+    def get_or_eval_emas(self, ohlcv: Any) -> tuple[float, float]:
+        """Memoize 5m EMA(9) and EMA(20) on `ohlcv` within one cycle."""
+        oid = id(ohlcv)
+        if (
+            self.cached_ema9 is not None
+            and self.cached_ema20 is not None
+            and self.cached_ema_ohlcv_id == oid
+        ):
+            return self.cached_ema9, self.cached_ema20
+        import numpy as np
+        from engine.feature_store import ema_last
+
+        col_c = "close" if "close" in ohlcv.columns else "Close"
+        c_arr = ohlcv[col_c].to_numpy(dtype=float)
+        ema9 = float(ema_last(c_arr, span=9))
+        ema20 = float(ema_last(c_arr, span=20)) if len(c_arr) >= 20 else float(np.mean(c_arr))
+        self.cached_ema9 = ema9
+        self.cached_ema20 = ema20
+        self.cached_ema_ohlcv_id = oid
+        return ema9, ema20
+
+    def get_or_eval_wall(
+        self,
+        *,
+        direction: str,
+        max_ce_oi_change: int = 0,
+        max_pe_oi_change: int = 0,
+        gex_regime: str = "NEUTRAL",
+        curr_time: Any = None,
+    ) -> dict[str, Any]:
+        """Memoize `detect_wall_collision_and_squeeze` per `(direction, gex_regime)` within one cycle."""
+        gex_k = str(gex_regime or "NEUTRAL").upper()
+        key = f"{str(direction).upper()}:{gex_k}:{int(max_ce_oi_change)}:{int(max_pe_oi_change)}"
+        if key in self.cached_wall_res:
+            return self.cached_wall_res[key]
+        from engine.detectors.index_option_common import detect_wall_collision_and_squeeze
+
+        kw: dict[str, Any] = {
+            "direction": direction,
+            "spot": self.spot,
+            "max_call_oi_strike": self.max_call_oi_strike,
+            "max_put_oi_strike": self.max_put_oi_strike,
+            "gex_regime": gex_k,
+            "curr_time": curr_time,
+        }
+        if str(direction).upper() == "BULLISH":
+            kw["max_ce_oi_change"] = max_ce_oi_change
+        else:
+            kw["max_pe_oi_change"] = max_pe_oi_change
+        res = detect_wall_collision_and_squeeze(**kw)
+        self.cached_wall_res[key] = res
+        return res

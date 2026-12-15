@@ -22,6 +22,19 @@ export const NSE_TRADING_HOLIDAYS = new Set([
 ])
 
 /**
+ * Sync trading holidays from backend `/api/system/status` (`market/calendar.py` SSOT),
+ * preserving static seed data as offline fallback before the first server snapshot.
+ */
+export function syncTradingHolidaysFromBackend(holidays) {
+  if (!Array.isArray(holidays) || holidays.length === 0) return
+  for (const iso of holidays) {
+    if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+      NSE_TRADING_HOLIDAYS.add(iso)
+    }
+  }
+}
+
+/**
  * Computes official market trading days between startDate and endDate (inclusive).
  * Strictly excludes:
  *   - Weekends (Saturday & Sunday)

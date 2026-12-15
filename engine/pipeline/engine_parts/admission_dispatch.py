@@ -5,7 +5,6 @@ engine/pipeline/engine_parts/admission_dispatch.py — Async Tier-2 enrichment, 
 from __future__ import annotations
 
 import logging
-import threading
 from typing import TYPE_CHECKING, Optional
 
 from config.constants import (
@@ -69,9 +68,7 @@ class EngineAdmissionDispatchMixin:
                     applied_to_target = False
 
                     with self._lock:
-                        target = next(
-                            (a for a in self._alerts if a.alert_id == alert.alert_id), None
-                        )
+                        target = self._get_alert_by_id_unlocked(alert.alert_id)
 
                         if target:
                             t_details = getattr(target, "details", None) or {}
@@ -146,13 +143,9 @@ class EngineAdmissionDispatchMixin:
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] Async scrutiny error for {alert.alert_id}: {e}")
 
-        try:
-            from engine.shared_executors import get_ai_executor
+        from engine.shared_executors import submit_ai_bounded
 
-            get_ai_executor().submit(_worker)
-        except RuntimeError:
-            t = threading.Thread(target=_worker, daemon=True, name=f"scrutiny-{alert.alert_id[:8]}")
-            t.start()
+        submit_ai_bounded(_worker, max_pending=16)
 
     def _eval_telegram_apex_gate(
         self, alert: AutoAlert, in_market: bool = True, now_ts: Optional[float] = None

@@ -70,7 +70,7 @@ class EngineAdmissionDedupLockoutMixin:
             existing_opp = next(
                 (
                     a
-                    for a in self._alerts
+                    for a in self._get_alerts_by_underlying_unlocked(in_idx_root or clean_target)
                     if _matches_opp(a)
                     and a.is_active
                     and not a.is_invalidated
@@ -206,22 +206,18 @@ class EngineAdmissionDedupLockoutMixin:
                         existing_opp, "status", ""
                     ) in ("TARGET_ACHIEVED", "COMPLETED")
 
-                    opp_created_sec = 0.0
-
-                    try:
-                        c_str = (existing_opp.created_at or "").replace(" IST", "").strip()
-
-                        dt_val = aae_facade().datetime.fromisoformat(c_str)
-
-                        if dt_val.tzinfo is None:
-                            dt_val = dt_val.replace(tzinfo=IST)
-
-                        opp_created_sec = dt_val.timestamp()
-
-                    except Exception as e_suppressed:
-                        logger.debug(
-                            f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
-                        )
+                    opp_created_sec = float(getattr(existing_opp, "created_epoch", 0.0) or 0.0)
+                    if opp_created_sec <= 0.0:
+                        try:
+                            c_str = (existing_opp.created_at or "").replace(" IST", "").strip()
+                            dt_val = aae_facade().datetime.fromisoformat(c_str)
+                            if dt_val.tzinfo is None:
+                                dt_val = dt_val.replace(tzinfo=IST)
+                            opp_created_sec = dt_val.timestamp()
+                        except Exception as e_suppressed:
+                            logger.debug(
+                                f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
+                            )
 
                     opp_elapsed_sec = (now - opp_created_sec) if opp_created_sec else 9999.0
 
@@ -452,25 +448,27 @@ class EngineAdmissionDedupLockoutMixin:
 
                         # Time elapsed since existing alert
 
-                        existing_ts = getattr(existing_opp, "created_at", None)
-
+                        existing_ep = float(getattr(existing_opp, "created_epoch", 0.0) or 0.0)
                         alert_age_secs = 9999.0
-
-                        if existing_ts:
-                            try:
-                                clean_ts = str(existing_ts).replace(" IST", "").strip()
-                                t_dt = (
-                                    aae_facade()
-                                    .datetime.fromisoformat(clean_ts.replace(" ", "T"))
-                                    .replace(tzinfo=IST)
-                                )
-                                now_ist = aae_facade().datetime.now(IST)
-                                alert_age_secs = (now_ist - t_dt).total_seconds()
-                            except Exception as e_ts_age:
-                                logger.debug(
-                                    f"[AutoAlertEngine] Existing TS parse note: {e_ts_age}"
-                                )
-                                alert_age_secs = 9999.0
+                        if existing_ep > 0.0:
+                            alert_age_secs = now - existing_ep
+                        else:
+                            existing_ts = getattr(existing_opp, "created_at", None)
+                            if existing_ts:
+                                try:
+                                    clean_ts = str(existing_ts).replace(" IST", "").strip()
+                                    t_dt = (
+                                        aae_facade()
+                                        .datetime.fromisoformat(clean_ts.replace(" ", "T"))
+                                        .replace(tzinfo=IST)
+                                    )
+                                    now_ist = aae_facade().datetime.now(IST)
+                                    alert_age_secs = (now_ist - t_dt).total_seconds()
+                                except Exception as e_ts_age:
+                                    logger.debug(
+                                        f"[AutoAlertEngine] Existing TS parse note: {e_ts_age}"
+                                    )
+                                    alert_age_secs = 9999.0
 
                         # Directional hysteresis: standard lock is 1200s (20m),
 
@@ -615,6 +613,7 @@ class EngineAdmissionDedupLockoutMixin:
                         self._alerts = [
                             a for a in self._alerts if a.alert_id != existing_opp.alert_id
                         ]
+                        self._index_remove_alert_unlocked(existing_opp)
 
                         self._save()
 
@@ -674,7 +673,7 @@ class EngineAdmissionDedupLockoutMixin:
             self._clean_sym(a.symbol) == clean_target
             and a.stage in ("EARLY_WARNING", "RADAR")
             and not a.is_invalidated
-            for a in self._alerts
+            for a in self._get_alerts_by_symbol_unlocked(clean_target)
         )
 
         if not is_early_warning_ignition and (now - last_time) < self._cooldown_ttl:

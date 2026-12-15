@@ -110,6 +110,8 @@ def record_execution_fill(
     fill_time: Optional[str] = None,
     charges: float = 0.0,
     product: str = "MIS",
+    *,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> dict[str, Any]:
     """Record an immutable execution fill for honest account-scoped reconciliation.
 
@@ -179,11 +181,13 @@ def record_execution_fill(
     fill_id = f"fill-{clean_broker}-{clean_account}-{broker_trade_id.strip()}"
 
     ol_facade()._init_orders_db()
-    with ol_facade()._get_orders_db() as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN IMMEDIATE")
+
+    def _apply_fill_in_tx(tx_conn: sqlite3.Connection, *, manage_tx: bool) -> dict[str, Any]:
+        tx_conn.row_factory = sqlite3.Row
+        if manage_tx:
+            tx_conn.execute("BEGIN IMMEDIATE")
         try:
-            existing = conn.execute(
+            existing = tx_conn.execute(
                 """
                 SELECT fill_id, account_id, broker_name, exchange, segment, product,
                        symbol, side, quantity, fill_price, fill_time, broker_order_id,
@@ -236,7 +240,7 @@ def record_execution_fill(
                             f"[order_lifecycle] Authorized fee adjustment for {broker_trade_id}: "
                             f"charges updated from {ex_charges} to {charges}"
                         )
-                        conn.execute(
+                        tx_conn.execute(
                             "UPDATE execution_fills SET charges = ?, updated_at = ? WHERE fill_id = ?",
                             (
                                 float(charges),
@@ -244,7 +248,8 @@ def record_execution_fill(
                                 existing["fill_id"],
                             ),
                         )
-                        conn.execute("COMMIT")
+                        if manage_tx:
+                            tx_conn.execute("COMMIT")
                         return {
                             "fill_id": existing["fill_id"],
                             "account_id": clean_account,
@@ -260,7 +265,8 @@ def record_execution_fill(
                             "is_fee_adjustment": True,
                         }
 
-                    conn.execute("COMMIT")
+                    if manage_tx:
+                        tx_conn.execute("COMMIT")
                     return {
                         "fill_id": existing["fill_id"],
                         "account_id": clean_account,
@@ -276,20 +282,21 @@ def record_execution_fill(
                         "is_fee_adjustment": False,
                     }
                 else:
-                    conn.execute("ROLLBACK")
+                    if manage_tx:
+                        tx_conn.execute("ROLLBACK")
                     raise ValueError(
                         f"Conflicting duplicate broker execution retry for {broker_trade_id.strip()}: "
                         f"existing execution facts ({ex_sym} {ex_side} {ex_qty} @ {ex_price}) "
                         f"differ from incoming fill ({clean_symbol} {clean_side} {int_qty} @ {fill_price})"
                     )
 
-            seq_row = conn.execute(
+            seq_row = tx_conn.execute(
                 "SELECT COALESCE(MAX(sequence_num), 0) + 1 FROM execution_fills WHERE account_id = ?",
                 (clean_account,),
             ).fetchone()
             sequence_num = int(seq_row[0]) if seq_row else 1
 
-            conn.execute(
+            tx_conn.execute(
                 """
                 INSERT INTO execution_fills (
                     fill_id, account_id, broker_name, order_id, broker_order_id,
@@ -318,28 +325,35 @@ def record_execution_fill(
                     now_iso,
                 ),
             )
-            conn.execute("COMMIT")
+            if manage_tx:
+                tx_conn.execute("COMMIT")
         except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception as e_rb:
-                logger.debug(f"[order_lifecycle] Rollback exception suppressed: {e_rb}")
+            if manage_tx:
+                try:
+                    tx_conn.execute("ROLLBACK")
+                except Exception as e_rb:
+                    logger.debug(f"[order_lifecycle] Rollback exception suppressed: {e_rb}")
             raise
+        return {
+            "fill_id": fill_id,
+            "account_id": clean_account,
+            "broker_trade_id": broker_trade_id.strip(),
+            "sequence_num": sequence_num,
+            "symbol": clean_symbol,
+            "side": clean_side,
+            "quantity": int_qty,
+            "fill_price": float(fill_price),
+            "fill_time": fill_time_str,
+            "charges": float(charges),
+            "is_idempotent_retry": False,
+            "is_fee_adjustment": False,
+        }
 
-    return {
-        "fill_id": fill_id,
-        "account_id": clean_account,
-        "broker_trade_id": broker_trade_id.strip(),
-        "sequence_num": sequence_num,
-        "symbol": clean_symbol,
-        "side": clean_side,
-        "quantity": int_qty,
-        "fill_price": float(fill_price),
-        "fill_time": fill_time_str,
-        "charges": float(charges),
-        "is_idempotent_retry": False,
-        "is_fee_adjustment": False,
-    }
+    if conn is not None:
+        return _apply_fill_in_tx(conn, manage_tx=False)
+
+    with ol_facade()._get_orders_db() as own_conn:
+        return _apply_fill_in_tx(own_conn, manage_tx=True)
 
 
 def ingest_broker_executions(
@@ -478,6 +492,7 @@ def ingest_broker_executions(
     ).upper()
 
     try:
+        prepared_fills: list[tuple[str, float, int, str, float]] = []
         for item in trade_items:
             raw_trade_id = (
                 item.get("trade_id")
@@ -540,53 +555,57 @@ def ingest_broker_executions(
                 ),
             )
             total_chg = float(chg_breakdown.total_charges)
+            prepared_fills.append((clean_trade_id, f_price, f_qty, t_str, total_chg))
 
-            res_fill = ol_facade().record_execution_fill(
-                account_id=clean_account,
-                broker_name=provider,
-                order_id=order_id,
-                broker_order_id=broker_order_id,
-                broker_trade_id=clean_trade_id,
-                symbol=d["symbol"],
-                exchange=d.get("exchange", "NSE"),
-                segment=resolved_seg,
-                side=d["side"],
-                quantity=f_qty,
-                fill_price=f_price,
-                fill_time=t_str,
-                charges=total_chg,
-                product=prod,
-            )
-            recorded_fills.append(res_fill)
-            if not res_fill.get("is_idempotent_retry"):
-                ol_facade()._record_tco_nonfatal(
-                    order_id=order_id,
+        tco_pending: list[tuple[int, float]] = []
+        with ol_facade()._get_orders_pool().transaction() as conn:
+            for clean_trade_id, f_price, f_qty, t_str, total_chg in prepared_fills:
+                res_fill = ol_facade().record_execution_fill(
                     account_id=clean_account,
+                    broker_name=provider,
+                    order_id=order_id,
+                    broker_order_id=broker_order_id,
+                    broker_trade_id=clean_trade_id,
                     symbol=d["symbol"],
                     exchange=d.get("exchange", "NSE"),
                     segment=resolved_seg,
                     side=d["side"],
                     quantity=f_qty,
-                    arrival_price=float(d.get("price") or f_price),
                     fill_price=f_price,
-                    broker=provider,
-                    routing_mode=str(d.get("routing_mode") or "DIRECT_LIMIT"),
+                    fill_time=t_str,
+                    charges=total_chg,
+                    product=prod,
+                    conn=conn,
                 )
-
-        with ol_facade()._get_orders_db() as conn:
+                recorded_fills.append(res_fill)
+                if not res_fill.get("is_idempotent_retry"):
+                    tco_pending.append((f_qty, f_price))
             conn.execute(
                 "UPDATE orders_ledger SET ledger_status = 'RECORDED', ledger_error = NULL, updated_at = ? WHERE order_id = ?",
                 (datetime.now(timezone.utc).isoformat(), order_id),
             )
-            conn.commit()
+
+        for f_qty, f_price in tco_pending:
+            ol_facade()._record_tco_nonfatal(
+                order_id=order_id,
+                account_id=clean_account,
+                symbol=d["symbol"],
+                exchange=d.get("exchange", "NSE"),
+                segment=resolved_seg,
+                side=d["side"],
+                quantity=f_qty,
+                arrival_price=float(d.get("price") or f_price),
+                fill_price=f_price,
+                broker=provider,
+                routing_mode=str(d.get("routing_mode") or "DIRECT_LIMIT"),
+            )
     except Exception as e_ingest:
         logger.error(f"[order_lifecycle] Ingestion failure for order {order_id}: {e_ingest}")
-        with ol_facade()._get_orders_db() as conn:
+        with ol_facade()._get_orders_pool().transaction() as conn:
             conn.execute(
                 "UPDATE orders_ledger SET ledger_status = 'INGESTION_FAILED', ledger_error = ?, updated_at = ? WHERE order_id = ?",
                 (str(e_ingest), datetime.now(timezone.utc).isoformat(), order_id),
             )
-            conn.commit()
         raise
 
     return recorded_fills

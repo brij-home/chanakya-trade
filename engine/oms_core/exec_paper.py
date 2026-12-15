@@ -22,21 +22,29 @@ def _dispatch_paper_order(
     d: dict[str, Any],
     mode_info: Any,
     now_iso: str,
+    *,
+    allow_override: bool = False,
 ) -> tuple[Any, float]:
-    """Transition CONFIRMED -> SUBMITTING and execute single or sliced paper order."""
-    with ol_facade()._get_orders_pool().transaction() as conn:
-        cursor = conn.execute(
-            """
-            UPDATE orders_ledger
-            SET status = 'SUBMITTING', updated_at = ?
-            WHERE order_id = ? AND status = 'CONFIRMED' AND mode = ?
-            """,
-            (now_iso, order_id, mode_info.mode.name),
-        )
-        if cursor.rowcount == 0:
-            raise ValueError(
-                f"Order {order_id} state transition to SUBMITTING failed (order is not CONFIRMED, mode mismatched, or already submitted)."
-            )
+    """Atomically reserve risk capacity, transition CONFIRMED -> SUBMITTING, and execute paper order."""
+    from engine.oms_core.reservations import claim_order_submission_and_reserve
+
+    charges_meta = (
+        json.loads(d.get("charges_json") or "{}")
+        if isinstance(d.get("charges_json"), str)
+        else (d.get("charges") or {})
+    )
+    paper_acc = str(d.get("account_id") or "").strip() or "SIMULATED_PAPER_ACCOUNT"
+    claim_order_submission_and_reserve(
+        order_id=order_id,
+        account_id=paper_acc,
+        mode_name=mode_info.mode.name,
+        now_iso=now_iso,
+        available_cash=None,
+        enforce_cash_cap=False,
+        allow_override=allow_override,
+        strategy=(charges_meta.get("strategy") if isinstance(charges_meta, dict) else None),
+        update_account_id=False,
+    )
     d["status"] = "SUBMITTING"
     # Paper trading execution: apply to PaperBroker for balance & position tracking
     t_order_0 = time.time()
@@ -316,6 +324,8 @@ def _finalize_paper_execution(
     except Exception as e_obs:
         logger.debug(f"[order_lifecycle] Failed recording paper order metric: {e_obs}")
 
+    from engine.oms_core.reservations import release_order_reservation_in_conn
+
     with ol_facade()._get_orders_db() as conn:
         conn.execute(
             """
@@ -335,6 +345,8 @@ def _finalize_paper_execution(
                 order_id,
             ),
         )
+        if d["status"] in ("FILLED_PAPER", "FILLED", "REJECTED", "CANCELLED", "EXPIRED"):
+            release_order_reservation_in_conn(conn, order_id, now_iso)
         conn.commit()
 
     # Persist execution fill into institutional ledger with simulation provenance
@@ -468,9 +480,13 @@ def _execute_simulate_order(
     now_iso: str,
     sl_val: float,
     tgt_val: float,
+    *,
+    allow_override: bool = False,
 ) -> Any:
     """Execute a confirmed order intent in SIMULATE/PAPER mode."""
-    paper_broker, t_order_0 = _dispatch_paper_order(order_id, d, mode_info, now_iso)
+    paper_broker, t_order_0 = _dispatch_paper_order(
+        order_id, d, mode_info, now_iso, allow_override=allow_override
+    )
     _finalize_paper_execution(
         order_id, d, mode_info, now_iso, sl_val, tgt_val, paper_broker, t_order_0
     )

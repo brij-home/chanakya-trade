@@ -116,13 +116,16 @@ from engine.oms_core.preview import (  # noqa: F401
 )
 from engine.oms_core.recovery import (
     emergency_flatten_all_positions,
+    escalate_unprotected_live_fill,
     mark_order_carried_to_cas,
     reconcile_cas_carryover_orders,
     recover_stale_inflight_orders,
     sync_execution_orders,
 )
 from engine.oms_core.reservations import (
+    claim_order_submission_and_reserve,
     get_account_commitment_summary,
+    release_order_reservation_in_conn,
     reserve_account_risk_allocation,
 )
 from engine.oms_core.router import (  # noqa: F401
@@ -153,6 +156,7 @@ from engine.oms_core.stream_sync import (  # noqa: F401
     apply_fyers_stream_trade_fill,
     bind_fyers_order_stream,
     reconcile_fill_driven_protection,
+    replay_all_pending_early_broker_fills,
 )
 from engine.security_audit import record_audit_event  # noqa: F401
 from market.single_flight_cache import BoundedTTLCache
@@ -284,6 +288,8 @@ __all__ = [
     "get_execution_tco_breakdown",
     "get_account_commitment_summary",
     "reserve_account_risk_allocation",
+    "claim_order_submission_and_reserve",
+    "release_order_reservation_in_conn",
     "preview_order_intent",
     "confirm_order_intent",
     "submit_simulated_order_intent",
@@ -305,6 +311,7 @@ __all__ = [
     "apply_fyers_stream_order_update",
     "apply_fyers_stream_trade_fill",
     "reconcile_fill_driven_protection",
+    "replay_all_pending_early_broker_fills",
     "bind_fyers_order_stream",
     "mark_order_carried_to_cas",
     "reconcile_cas_carryover_orders",
@@ -312,6 +319,7 @@ __all__ = [
     "sync_execution_orders",
     "execute_wing_lock_hedge",
     "emergency_flatten_all_positions",
+    "escalate_unprotected_live_fill",
     "create_spread_order_record",
     "link_child_order_to_spread",
     "update_spread_order_status",

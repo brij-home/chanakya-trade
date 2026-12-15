@@ -210,6 +210,21 @@ class EngineScanNfoPrepMixin:
                     max_workers=3,
                     wall_budget_sec=8.0,
                 )
+                try:
+                    from engine.pipeline.universe_scheduler import (
+                        prewarm_expiry_week_next_month_chains,
+                    )
+
+                    prewarm_expiry_week_next_month_chains(
+                        _chain_candidates,
+                        chains_map=chains_map,
+                        watched_indices=tuple(_idx_w_set),
+                        wall_budget_sec=4.0,
+                    )
+                except Exception as _e_nm:
+                    logger.debug(
+                        f"[AutoAlertEngine] Next-month expiry chain pre-warm skipped: {_e_nm}"
+                    )
             except Exception as _ce_tgt:
                 logger.debug(f"[AutoAlertEngine] Bounded tgt_chains warm skipped: {_ce_tgt}")
         _stage_timings["tgt_chains"] = round(aae_facade().time.perf_counter() - _t_stage, 2)
@@ -287,16 +302,21 @@ class EngineScanNfoPrepMixin:
             try:
                 from engine.pipeline.universe_scheduler import run_armed_radar_pretrigger_pass
 
+                _idx_arm_roots = list(
+                    aae_facade().resolve_desk_index_roots(
+                        _cycle_policy, getattr(self, "_watched_indices", None)
+                    )
+                )
                 shadow_syms = list(
                     dict.fromkeys(
-                        list(
-                            aae_facade().resolve_desk_index_roots(
-                                _cycle_policy, getattr(self, "_watched_indices", None)
-                            )
-                        )
+                        _idx_arm_roots
                         + list(stream_coil_focus)
                         + list(stream_ign_focus)
-                        + list(active_cycle_targets[:20] if active_cycle_targets else [])
+                        + (
+                            []
+                            if _is_gg4_desk
+                            else list(active_cycle_targets[:20] if active_cycle_targets else [])
+                        )
                     )
                 )
                 pre_armed_results.extend(

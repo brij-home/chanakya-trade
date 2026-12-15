@@ -60,6 +60,10 @@ AUTO_ALERTS_FILE = get_auto_alerts_file()
 
 def alert_recency_epoch(alert: Any) -> float:
     """Return effective Unix epoch timestamp for deterministic newest-first alert ordering."""
+    if not getattr(alert, "invalidated_at", None):
+        ce = getattr(alert, "created_epoch", 0.0)
+        if ce and float(ce) > 0.0:
+            return float(ce)
     raw = (
         getattr(alert, "created_at", None)
         or getattr(alert, "timestamp", None)

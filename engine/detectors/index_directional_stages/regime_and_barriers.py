@@ -16,7 +16,6 @@ from typing import Any
 
 from engine.detectors.index_directional_gates import check_futures_basis_directional_gate
 from engine.detectors.index_directional_spec import DirectionSpec, DirectionalEvalState
-from engine.feature_store import ema_last
 from engine.options_hedging import classify_vix_strategy_regime
 
 logger = logging.getLogger(__name__)
@@ -135,22 +134,13 @@ def _eval_pcr_and_strike_wall(spec: DirectionSpec, st: DirectionalEvalState) -> 
     st.max_call_oi_strike = max_call_strike
     st.max_put_oi_strike = max_put_strike
 
-    from engine.detectors.index_option_common import detect_wall_collision_and_squeeze
-
-    wall_kwargs: dict[str, Any] = {
-        "direction": spec.direction,
-        "spot": spot,
-        "max_call_oi_strike": max_call_strike,
-        "max_put_oi_strike": max_put_strike,
-        "gex_regime": "NEUTRAL",
-        "curr_time": st.curr_time,
-    }
-    if spec.is_bullish:
-        wall_kwargs["max_ce_oi_change"] = max_ce_oi_chg
-    else:
-        wall_kwargs["max_pe_oi_change"] = max_pe_oi_chg
-
-    wall_res = detect_wall_collision_and_squeeze(**wall_kwargs)
+    wall_res = st.get_or_eval_wall(
+        direction=spec.direction,
+        max_ce_oi_change=max_ce_oi_chg if spec.is_bullish else 0,
+        max_pe_oi_change=0 if spec.is_bullish else max_pe_oi_chg,
+        gex_regime="NEUTRAL",
+        curr_time=st.curr_time,
+    )
     is_wall_collision = bool(wall_res["is_wall_collision"])
     is_squeeze_unwind = bool(wall_res["is_squeeze_unwind"])
     if is_wall_collision and wall_res["should_veto"] and not st.is_test_runner:
@@ -887,7 +877,7 @@ def _eval_hbcm_basis_and_barriers(spec: DirectionSpec, st: DirectionalEvalState)
             "status": "BEARISH_DISCOUNT_CONFIRMED",
         }
 
-    # 5m opposing trend check via FeatureStore EMA SSOT (zero inline .ewm)
+    # 5m opposing trend check via single-pass EMA cache (zero duplicate FeatureStore recompute)
     is_5m_opp = False
     if (
         st.active_ohlcv is not None
@@ -895,10 +885,7 @@ def _eval_hbcm_basis_and_barriers(spec: DirectionSpec, st: DirectionalEvalState)
         and len(st.active_ohlcv) >= 12
     ):
         try:
-            col_c = "close" if "close" in st.active_ohlcv.columns else "Close"
-            c_arr = st.active_ohlcv[col_c].to_numpy(dtype=float)
-            ema9 = ema_last(c_arr, span=9)
-            ema20 = ema_last(c_arr, span=20) if len(c_arr) >= 20 else float(c_arr.mean())
+            ema9, ema20 = st.get_or_eval_emas(st.active_ohlcv)
             if spec.is_bullish:
                 is_5m_opp = bool(
                     ema9 < (ema20 * 0.9995) and eff_vwap > 0 and spot < eff_vwap * 0.999

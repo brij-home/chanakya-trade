@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -136,13 +136,15 @@ def compute_var(
     confidence: float = 0.95,
     days: int = 1,
     lookback_days: int = 252,
+    returns: Optional[np.ndarray] = None,
 ) -> VaRResult:
     """
     Compute VaR for a single stock using historical simulation.
 
     Method: sort historical daily returns, VaR = percentile loss.
     """
-    returns = _get_daily_returns(symbol, lookback_days)
+    if returns is None:
+        returns = _get_daily_returns(symbol, lookback_days)
     if returns is None or len(returns) < 30:
         # Fallback: assume 2% daily vol
         daily_vol = 0.02
@@ -207,16 +209,26 @@ def compute_portfolio_risk() -> PortfolioRiskReport:
     values = [h["value"] for h in holdings]
     total_value = sum(values)
 
-    # Per-holding VaR
+    # Pre-load local EOD history once in batch before falling back to yfinance, and fetch returns ONCE per holding.
+    eod_batch: dict[str, Any] = {}
+    try:
+        from engine.eod_store import get_cached_ohlcv_batch
+
+        eod_batch = get_cached_ohlcv_batch(symbols, days=260) or {}
+    except Exception:
+        eod_batch = {}
+
+    # Per-holding VaR & returns (single pass per symbol)
     holding_vars = []
     all_returns = {}
 
     for h in holdings:
-        var = compute_var(h["symbol"], h["value"])
+        sym = h["symbol"]
+        returns = _get_daily_returns(sym, prefetched_df=eod_batch.get(sym))
+        var = compute_var(sym, h["value"], returns=returns)
         holding_vars.append(var)
-        returns = _get_daily_returns(h["symbol"])
         if returns is not None:
-            all_returns[h["symbol"]] = returns
+            all_returns[sym] = returns
 
     # Correlation matrix
     corr_matrix = {}
@@ -303,15 +315,39 @@ def compute_portfolio_risk() -> PortfolioRiskReport:
 # ── Helpers ──────────────────────────────────────────────────
 
 
-def _get_daily_returns(symbol: str, days: int = 252) -> Optional[np.ndarray]:
-    """Fetch daily returns from yfinance."""
+def _get_daily_returns(
+    symbol: str,
+    days: int = 252,
+    prefetched_df: Optional[Any] = None,
+) -> Optional[np.ndarray]:
+    """Fetch daily returns from local EOD store first, falling back to yfinance."""
     try:
+        df_local = prefetched_df
+        if df_local is None:
+            try:
+                from engine.eod_store import get_cached_ohlcv_batch
+
+                df_local = (get_cached_ohlcv_batch([symbol], days=max(260, days + 10)) or {}).get(
+                    symbol
+                )
+            except Exception:
+                df_local = None
+        if df_local is not None and len(df_local) >= 30:
+            col_c = "close" if "close" in df_local.columns else "Close"
+            if col_c in df_local.columns:
+                closes = df_local[col_c].dropna().to_numpy(dtype=float)
+                closes = closes[closes > 0]
+                if len(closes) >= 30:
+                    return np.diff(closes) / closes[:-1]
+
         from market.yfinance_provider import yf_get_ohlcv
 
         data = yf_get_ohlcv(symbol, period="1y")
         if not data or len(data) < 30:
             return None
         closes = np.array([d["close"] for d in data if d["close"] and d["close"] > 0])
+        if len(closes) < 30:
+            return None
         returns = np.diff(closes) / closes[:-1]
         return returns
     except Exception:

@@ -337,6 +337,21 @@ def _migrate_orders_v3(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tco_order ON execution_tco_logs(order_id)")
     _ensure_tco_mode_column(conn)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS early_broker_fills (
+            broker_name TEXT NOT NULL,
+            broker_trade_id TEXT NOT NULL,
+            broker_order_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (broker_name, broker_trade_id)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_early_fills_order ON early_broker_fills(broker_name, broker_order_id)"
+    )
 
 
 def _init_orders_db():

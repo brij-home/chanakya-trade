@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, memo, useCallback } from 'react'
 import { createChart, ColorType, CandlestickSeries, HistogramSeries, LineSeries } from 'lightweight-charts'
 import { useAPI } from '../../hooks/useAPI'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useSymbolTicker } from '../../hooks/useRealtimeMarket'
 
 // Timezone formatters for Indian Exchange Sessions (Asia/Kolkata)
 const formatCrosshairTime = (time) => {
@@ -73,8 +73,7 @@ function CandlestickChartComponent({
   const ohlcTextRef = useRef(null)
 
   const { call } = useAPI()
-  const { getTicker } = useRealtimeMarket()
-  const liveTick = getTicker(symbol)
+  const liveTick = useSymbolTicker(symbol)
   const currentTickPrice = (liveTick?.ltp != null && Number(liveTick.ltp) > 0)
     ? Number(liveTick.ltp)
     : ((liveTick?.price != null && Number(liveTick.price) > 0) ? Number(liveTick.price) : null)

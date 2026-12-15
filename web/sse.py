@@ -62,6 +62,20 @@ class SSEEventBus:
         self._replay: dict[str, deque[tuple[int, dict]]] = defaultdict(
             lambda: deque(maxlen=self.REPLAY_BUFFER_SIZE)
         )
+        self._wal_bridge_sink: Optional[Any] = None
+
+    def set_wal_bridge_sink(self, sink: Optional[Any]) -> None:
+        """Register or clear optional cross-process WAL bridge sink(channel, data)."""
+        self._wal_bridge_sink = sink
+
+    def _emit_wal_bridge(self, channel: str, data: dict) -> None:
+        sink = self._wal_bridge_sink
+        if sink is None or channel not in ("alert", "system"):
+            return
+        try:
+            sink(channel, data)
+        except Exception as e_wal:
+            logger.debug(f"[web.sse] WAL bridge sink skipped for {channel}: {e_wal}")
 
     @staticmethod
     def _push_to_queue(q: asyncio.Queue, envelope: dict[str, Any]) -> bool:
@@ -107,6 +121,7 @@ class SSEEventBus:
 
     async def publish(self, channel: str, data: dict) -> int:
         """Publish to all subscribers on channel. Returns subscriber count."""
+        self._emit_wal_bridge(channel, data)
         return self._dispatch_to_queues(channel, data)
 
     async def subscribe(
@@ -175,6 +190,7 @@ class SSEEventBus:
 
     def publish_sync(self, channel: str, data: dict) -> None:
         """Thread-safe publish from sync code (e.g. background polling threads)."""
+        self._emit_wal_bridge(channel, data)
         target_loop = getattr(self, "_main_loop", None)
         if target_loop and target_loop.is_running():
             try:

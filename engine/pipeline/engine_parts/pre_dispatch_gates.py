@@ -452,6 +452,6 @@ class EnginePreDispatchGatesMixin:
         self.record_alert(alert)
 
         with self._lock:
-            existing = next((a for a in self._alerts if a.alert_id == aid), None)
+            existing = self._get_alert_by_id_unlocked(aid)
 
             return existing or alert

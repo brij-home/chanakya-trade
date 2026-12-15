@@ -121,8 +121,6 @@ class EngineScanNeutralSparkMixin:
             try:
                 exch = self.resolve_symbol_exchange(sym)
                 clean = self._clean_sym(sym)
-                if clean in _active_dir_syms:
-                    return []
                 is_idx = clean in (
                     "NIFTY",
                     "BANKNIFTY",
@@ -131,6 +129,16 @@ class EngineScanNeutralSparkMixin:
                     "SENSEX",
                     "BANKEX",
                 )
+                now_ist_t = aae_facade().datetime.now(IST).time()
+                in_0dte_trinity_win = (
+                    is_idx
+                    and aae_facade().datetime.strptime("10:15", "%H:%M").time()
+                    <= now_ist_t
+                    <= aae_facade().datetime.strptime("10:35", "%H:%M").time()
+                )
+                is_active_dir = clean in _active_dir_syms
+                if is_active_dir and not in_0dte_trinity_win:
+                    return []
                 if not is_idx:
                     from engine.position_sizer import get_lot_size
 
@@ -197,7 +205,7 @@ class EngineScanNeutralSparkMixin:
                     vix=live_vix,
                 )
 
-                alert = detect_defined_risk_neutral(ctx)
+                alert = detect_defined_risk_neutral(ctx, trinity_only=is_active_dir)
                 return [alert] if alert else []
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] Defined risk neutral error on {sym}: {e}")
@@ -209,7 +217,7 @@ class EngineScanNeutralSparkMixin:
                 self._run_nonblocking_symbol_pool(
                     idx_scan_targets,
                     _eval_neutral,
-                    timeout_sec=8.0,
+                    timeout_sec=15.0,
                     label="Defined risk neutral index",
                     max_workers=min(4, max(1, len(idx_scan_targets))),
                 )

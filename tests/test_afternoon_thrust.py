@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from datetime import date, datetime, time as dtime, timedelta
+from typing import Optional
 from zoneinfo import ZoneInfo
 import pandas as pd
 
@@ -17,8 +18,8 @@ os.environ.setdefault("CHANAKYA_TESTING", "1")
 IST = ZoneInfo("Asia/Kolkata")
 
 
-def _make_dt(hour: int, minute: int) -> datetime:
-    d = date.today()
+def _make_dt(hour: int, minute: int, base_date: Optional[date] = None) -> datetime:
+    d = base_date if base_date is not None else date.today()
     return datetime(d.year, d.month, d.day, hour, minute, 0, tzinfo=IST)
 
 
@@ -27,9 +28,10 @@ def _generate_intraday_5m_bars(
     end_time: dtime = dtime(13, 30),
     base_price: float = 25000.0,
     regime: str = "BULLISH_PM_BREAKOUT",
+    base_date: Optional[date] = None,
 ) -> pd.DataFrame:
     """Generates synthetic 5m OHLCV bars across morning, midday lull, and PM sessions."""
-    today = date.today()
+    today = base_date if base_date is not None else date.today()
     cur = datetime.combine(today, start_time, tzinfo=IST)
     end_dt = datetime.combine(today, end_time, tzinfo=IST)
 
@@ -165,14 +167,16 @@ class TestAfternoonThrustTimeGates:
     def test_active_during_power_hour(self):
         from engine.detectors.afternoon_thrust import detect_afternoon_thrust
 
-        df = _generate_intraday_5m_bars(end_time=dtime(13, 35))
+        # Non-expiry Wednesday ensures deterministic S2/S3 evaluation regardless of run day (Tuesday 0DTE)
+        non_expiry_day = date(2026, 12, 16)
+        df = _generate_intraday_5m_bars(end_time=dtime(13, 35), base_date=non_expiry_day)
         ltp = float(df["close"].iloc[-1])
         alert = detect_afternoon_thrust(
             symbol="NIFTY",
             df_5m=df,
             ltp=ltp,
             vwap=ltp - 30.0,
-            ref_time=_make_dt(13, 35),
+            ref_time=_make_dt(13, 35, base_date=non_expiry_day),
             ignore_time_gate=False,
         )
         assert alert is not None

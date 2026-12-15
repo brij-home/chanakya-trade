@@ -103,12 +103,13 @@ def is_intraday_ohlcv_fresh(
     try:
         from zoneinfo import ZoneInfo
         from market.calendar import is_market_open
+        from market.clock_sync import exchange_now_utc
 
         ist_zone = ZoneInfo("Asia/Kolkata")
         now_ist = (
             ref_dt.astimezone(ist_zone)
             if (ref_dt is not None and getattr(ref_dt, "tzinfo", None) is not None)
-            else (ref_dt if ref_dt is not None else datetime.now(ist_zone))
+            else (ref_dt if ref_dt is not None else exchange_now_utc().astimezone(ist_zone))
         )
         if not is_market_open(exchange=exchange, ref_dt=now_ist if ref_dt is not None else None):
             return True

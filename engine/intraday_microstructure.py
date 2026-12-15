@@ -148,9 +148,9 @@ def get_market_intelligence(
     micro_price_skew_bps = None
     book_pressure = "BALANCED"
     try:
-        from market.fyers_tbt_manager import FyersTbtManager
+        from market.fyers_tbt_manager import fyers_tbt_manager
 
-        mgr = FyersTbtManager()
+        mgr = fyers_tbt_manager
         depth = mgr.get_50_depth(clean)
         if depth and depth.get("bids") and depth.get("asks"):
             bids = depth["bids"]

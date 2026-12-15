@@ -211,6 +211,21 @@ class ActionableBlueprint:
         return d
 
 
+def parse_alert_epoch(raw: Any) -> float:
+    """Parse an alert timestamp string into Unix epoch seconds (0.0 if empty/invalid)."""
+    if not raw:
+        return 0.0
+    try:
+        clean = str(raw).replace(" IST", "").strip()
+        if clean.endswith("Z"):
+            return datetime.fromisoformat(clean.replace("Z", "+00:00")).timestamp()
+        if "+" in clean[10:] or ("-" in clean[10:] and clean.rfind("-") > 10):
+            return datetime.fromisoformat(clean).timestamp()
+        return datetime.fromisoformat(clean.replace(" ", "T")[:19]).replace(tzinfo=IST).timestamp()
+    except Exception:
+        return 0.0
+
+
 @dataclass
 class AutoAlert:
     alert_id: str
@@ -234,6 +249,7 @@ class AutoAlert:
     actionable_plan: dict[str, Any] = field(default_factory=dict)
     confidence: int = 75  # 0 - 100
     created_at: str = ""
+    created_epoch: float = 0.0
     read: bool = False
     is_live: bool = True  # True if generated from real live market data; False if TEST/simulation
     environment: str = "LIVE"  # "LIVE" | "TEST"
@@ -883,6 +899,9 @@ class AutoAlert:
 
         if not self.created_at:
             self.created_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        if not self.created_epoch or float(self.created_epoch) <= 0.0:
+            parsed_ep = parse_alert_epoch(self.created_at)
+            self.created_epoch = parsed_ep if parsed_ep > 0.0 else time.time()
         if not self.trace_id:
             try:
                 date_compact = (

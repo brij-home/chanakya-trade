@@ -1,0 +1,118 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import React from 'react'
+import { render, waitFor } from '@testing-library/react'
+import {
+  subscribeMultiplexChannel,
+  resetMultiplexStreamForTests,
+} from '../renderer/src/utils/multiplexStream'
+import { useCardData, invalidateCardCache } from '../renderer/src/hooks/useCardData'
+import { useNotificationStore } from '../renderer/src/store/notificationStore'
+
+describe('Phase 3 Performance & Multiplex Gates (P0-3, P1-6)', () => {
+  const OriginalWebSocket = globalThis.WebSocket
+
+  beforeEach(() => {
+    resetMultiplexStreamForTests()
+    invalidateCardCache('')
+    localStorage.clear()
+    vi.restoreAllMocks()
+  })
+
+  afterEach(() => {
+    resetMultiplexStreamForTests()
+    globalThis.WebSocket = OriginalWebSocket
+    vi.useRealTimers()
+  })
+
+  it('multiplexes tickers, alerts, system, and dynamic dom:<sym> over ONE WebSocket socket', () => {
+    const createdSockets = []
+    class FakeWS {
+      static OPEN = 1
+      static CONNECTING = 0
+      constructor(url) {
+        this.url = url
+        this.readyState = FakeWS.OPEN
+        this.sent = []
+        createdSockets.push(this)
+        setTimeout(() => this.onopen?.(), 0)
+      }
+      send(raw) {
+        this.sent.push(JSON.parse(raw))
+      }
+      close() {
+        this.readyState = 3
+        this.onclose?.()
+      }
+    }
+    globalThis.WebSocket = FakeWS
+
+    const received = { tickers: [], alerts: [], dom: [] }
+    const unsub1 = subscribeMultiplexChannel('tickers', 8765, {
+      onMessage: (d) => received.tickers.push(d),
+    })
+    const unsub2 = subscribeMultiplexChannel('alerts', 8765, {
+      onMessage: (d) => received.alerts.push(d),
+    })
+    const unsub3 = subscribeMultiplexChannel('dom:NIFTY', 8765, {
+      onMessage: (d) => received.dom.push(d),
+    })
+
+    expect(createdSockets.length).toBe(1)
+    expect(createdSockets[0].sent.some((m) => m.action === 'subscribe' && m.channels.includes('alerts'))).toBe(true)
+
+    createdSockets[0].onmessage({ data: JSON.stringify({ channel: 'tickers', seq: 1, data: { tickers: [{ symbol: 'NIFTY', ltp: 25000 }] } }) })
+    createdSockets[0].onmessage({ data: JSON.stringify({ channel: 'alerts', seq: 2, data: { alert_id: 'a-1' } }) })
+    createdSockets[0].onmessage({ data: JSON.stringify({ channel: 'dom:NIFTY', seq: 3, data: { best_bid: 25000 } }) })
+
+    expect(received.tickers).toHaveLength(1)
+    expect(received.alerts).toHaveLength(1)
+    expect(received.dom).toHaveLength(1)
+
+    unsub3()
+    expect(createdSockets[0].sent.some((m) => m.action === 'unsubscribe' && m.channels.includes('dom:NIFTY'))).toBe(true)
+    unsub1()
+    unsub2()
+  })
+
+  it('bounds useCardData LRU cache to 200 entries so long sessions never leak', async () => {
+    let fetchCount = 0
+    globalThis.fetch = vi.fn().mockImplementation(async (_url, opts) => {
+      fetchCount += 1
+      return {
+        ok: true,
+        json: async () => ({ status: 'ok', data: { body: opts?.body || fetchCount } }),
+      }
+    })
+
+    function Probe({ sym }) {
+      const { data } = useCardData('/skills/test_lru', { sym }, { ttl: 60_000 })
+      return <span>{data ? 'ok' : 'wait'}</span>
+    }
+
+    const { rerender } = render(<Probe sym="S0" />)
+    for (let i = 1; i <= 205; i++) {
+      rerender(<Probe sym={`S${i}`} />)
+    }
+    await waitFor(() => expect(fetchCount).toBeGreaterThanOrEqual(205))
+    const callsBeforeRepeat = fetchCount
+    // S0 was evicted (>200 entries pushed after it), so re-mounting S0 refetches
+    rerender(<Probe sym="S0" />)
+    await waitFor(() => expect(fetchCount).toBe(callsBeforeRepeat + 1))
+  })
+
+  it('debounces notificationStore localStorage writes instead of blocking on every SSE push', () => {
+    vi.useFakeTimers()
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+
+    const store = useNotificationStore.getState()
+    for (let i = 0; i < 10; i++) {
+      store.addNotification({ id: `burst-${i}`, symbol: 'NIFTY' })
+    }
+    // Zero synchronous localStorage writes during 10-alert burst
+    expect(setItemSpy).not.toHaveBeenCalled()
+
+    vi.advanceTimersByTime(450)
+    // Coalesced into 1 asynchronous write
+    expect(setItemSpy).toHaveBeenCalledTimes(1)
+  })
+})

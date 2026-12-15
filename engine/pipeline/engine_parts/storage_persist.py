@@ -48,6 +48,8 @@ class EngineStoragePersistMixin:
 
                 aae_facade().time.sleep(0.1)
 
+                self._flush_pending_dirty_alerts()
+
                 is_test_env = (
                     "PYTEST_CURRENT_TEST" in os.environ
                     or "pytest" in sys.modules
@@ -71,25 +73,47 @@ class EngineStoragePersistMixin:
             except Exception as e:
                 logger.warning(f"[AutoAlertEngine] Background persistence worker error: {e}")
 
+    def _flush_pending_dirty_alerts(self) -> int:
+        """Persist queued single-alert updates in one batched SQLite WAL transaction."""
+        pending_lock = getattr(self, "_pending_dirty_lock", None)
+        pending_map = getattr(self, "_pending_dirty_alerts", None)
+        if not pending_map:
+            return 0
+        if pending_lock is not None:
+            with pending_lock:
+                batch = list(pending_map.values())
+                pending_map.clear()
+        else:
+            batch = list(pending_map.values())
+            pending_map.clear()
+        if not batch:
+            return 0
+        is_test_env = (
+            "PYTEST_CURRENT_TEST" in os.environ
+            or "pytest" in sys.modules
+            or os.environ.get("CHANAKYA_TESTING") == "1"
+        )
+        if is_test_env:
+            return 0
+        try:
+            from engine.sqlite_store import alert_sqlite_store
+
+            return int(alert_sqlite_store.save_alerts_batch(batch) or 0)
+        except Exception as e_batch:
+            logger.debug(f"[AutoAlertEngine] Batched dirty-alert flush note: {e_batch}")
+            return 0
+
     def _save(self, sync: bool = False, single_alert: Optional[AutoAlert] = None) -> None:
         """
 
         Persists alerts to disk and SQLite store.
 
-        If single_alert is provided, performs an immediate row-level SQLite WAL upsert (microsecond hot-path).
+        If single_alert is provided while running asynchronously, queues it for a batched
+        SQLite WAL transaction on the background worker rather than committing per alert.
 
         In test environments or on shutdown flush (sync=True), writes synchronously.
 
-        In live production, triggers background persistence worker without blocking the engine lock.
-
         """
-
-        if single_alert is not None:
-            try:
-                self._repository.save_single_alert(single_alert)
-
-            except Exception as e_row:
-                logger.debug(f"[AutoAlertEngine] Row-level save note: {e_row}")
 
         is_test_env = (
             "PYTEST_CURRENT_TEST" in os.environ
@@ -97,7 +121,26 @@ class EngineStoragePersistMixin:
             or os.environ.get("CHANAKYA_TESTING") == "1"
         )
 
+        if single_alert is not None:
+            if getattr(self, "_is_running", False) and not sync and not is_test_env:
+                pending_lock = getattr(self, "_pending_dirty_lock", None)
+                pending_map = getattr(self, "_pending_dirty_alerts", None)
+                aid = getattr(single_alert, "alert_id", None) or str(id(single_alert))
+                if pending_map is not None:
+                    if pending_lock is not None:
+                        with pending_lock:
+                            pending_map[aid] = single_alert
+                    else:
+                        pending_map[aid] = single_alert
+            else:
+                try:
+                    self._repository.save_single_alert(single_alert)
+                except Exception as e_row:
+                    logger.debug(f"[AutoAlertEngine] Row-level save note: {e_row}")
+
         if sync or is_test_env or not getattr(self, "_is_running", False):
+            if sync:
+                self._flush_pending_dirty_alerts()
             with self._lock:
                 if not is_test_env:
                     snapshot = [
@@ -136,6 +179,7 @@ class EngineStoragePersistMixin:
         surviving, purged = self._repository.sanitize_legacy_alerts(self._alerts)
 
         self._alerts = surviving
+        self._rebuild_alert_indexes_unlocked()
 
         self._save()
 
@@ -154,6 +198,7 @@ class EngineStoragePersistMixin:
 
         if purged > 0:
             self._alerts = surviving
+            self._rebuild_alert_indexes_unlocked()
 
             self._save()
 
@@ -178,6 +223,7 @@ class EngineStoragePersistMixin:
 
             with self._lock:
                 self._alerts = alerts
+                self._rebuild_alert_indexes_unlocked()
 
                 # 1. Automatically reap and archive expired derivative alerts
 

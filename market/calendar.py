@@ -155,6 +155,11 @@ _HOLIDAYS_CATALOG: dict[date, HolidayRule] = {
 }
 
 
+def get_equity_holiday_iso_list() -> list[str]:
+    """Return sorted ISO YYYY-MM-DD holiday dates where Indian equity markets are closed."""
+    return sorted(d.isoformat() for d, rule in _HOLIDAYS_CATALOG.items() if rule.is_equity_closed)
+
+
 def _load_custom_holidays() -> dict[date, HolidayRule]:
     """Loads optional user custom holidays from ~/.trading_platform/holidays.json."""
     custom = {}

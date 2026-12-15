@@ -321,8 +321,8 @@ export default function OptionsDeskView({
 
   const isNearExpiryStock = isStockOption && (dteDays !== null ? dteDays <= 4 : false)
 
-  // Mathematically robust ATM index calculation (guaranteed valid index)
-  const atmIdx = (() => {
+  // Mathematically robust ATM index calculation (memoized)
+  const atmIdx = useMemo(() => {
     if (!optionsChain || optionsChain.length === 0 || spot <= 0) return -1
     const explicitIdx = optionsChain.findIndex((r) => r.is_atm)
     if (explicitIdx >= 0) return explicitIdx
@@ -336,7 +336,7 @@ export default function OptionsDeskView({
       }
     })
     return closestIdx
-  })()
+  }, [optionsChain, spot])
 
   // Dynamic IV Curve SVG Points calculation derived from live skew or option chain
   const ivValues = (ivSkew || []).map((p) => p.iv).filter((v) => typeof v === 'number' && !isNaN(v))
@@ -399,50 +399,56 @@ export default function OptionsDeskView({
         .join(' ')
     : ''
 
-  // Filtered & Sorted Options Chain (ATM ±5, ATM ±10, ATM ±15, ALL)
-  const filteredChain = optionsChain.filter((row, idx) => {
-    if (atmIdx < 0 || strikeFilter === 'ALL') return true
-    if (strikeFilter === 'ATM_5') {
-      return Math.abs(idx - atmIdx) <= 5
-    }
-    if (strikeFilter === 'ATM_10') {
-      return Math.abs(idx - atmIdx) <= 10
-    }
-    if (strikeFilter === 'ATM_15') {
-      return Math.abs(idx - atmIdx) <= 15
-    }
-    return true
-  })
+  // Filtered & Sorted Options Chain (memoized to avoid re-sorting on modal/drawer toggles)
+  const filteredChain = useMemo(() => {
+    return optionsChain.filter((row, idx) => {
+      if (atmIdx < 0 || strikeFilter === 'ALL') return true
+      if (strikeFilter === 'ATM_5') {
+        return Math.abs(idx - atmIdx) <= 5
+      }
+      if (strikeFilter === 'ATM_10') {
+        return Math.abs(idx - atmIdx) <= 10
+      }
+      if (strikeFilter === 'ATM_15') {
+        return Math.abs(idx - atmIdx) <= 15
+      }
+      return true
+    })
+  }, [optionsChain, atmIdx, strikeFilter])
 
-  const sortedChain = [...filteredChain].sort((a, b) => {
-    if (chainSort === 'strike_desc') return Number(b.strike) - Number(a.strike)
-    if (chainSort === 'call_oi_desc') {
-      const vA = parseFloat(String(a.calls_oi || 0).replace(/[^0-9.-]/g, '')) || 0
-      const vB = parseFloat(String(b.calls_oi || 0).replace(/[^0-9.-]/g, '')) || 0
-      return vB - vA
-    }
-    if (chainSort === 'put_oi_desc') {
-      const vA = parseFloat(String(a.puts_oi || 0).replace(/[^0-9.-]/g, '')) || 0
-      const vB = parseFloat(String(b.puts_oi || 0).replace(/[^0-9.-]/g, '')) || 0
-      return vB - vA
-    }
-    return Number(a.strike) - Number(b.strike)
-  })
+  const sortedChain = useMemo(() => {
+    return [...filteredChain].sort((a, b) => {
+      if (chainSort === 'strike_desc') return Number(b.strike) - Number(a.strike)
+      if (chainSort === 'call_oi_desc') {
+        const vA = parseFloat(String(a.calls_oi || 0).replace(/[^0-9.-]/g, '')) || 0
+        const vB = parseFloat(String(b.calls_oi || 0).replace(/[^0-9.-]/g, '')) || 0
+        return vB - vA
+      }
+      if (chainSort === 'put_oi_desc') {
+        const vA = parseFloat(String(a.puts_oi || 0).replace(/[^0-9.-]/g, '')) || 0
+        const vB = parseFloat(String(b.puts_oi || 0).replace(/[^0-9.-]/g, '')) || 0
+        return vB - vA
+      }
+      return Number(a.strike) - Number(b.strike)
+    })
+  }, [filteredChain, chainSort])
 
   const atmTargetStrike = optionsChain[atmIdx]?.strike
-  const atmSortedIndex = sortedChain.findIndex(
-    (r) => Number(r.strike) === Number(atmTargetStrike) || r.is_atm
+  const atmSortedIndex = useMemo(
+    () => sortedChain.findIndex((r) => Number(r.strike) === Number(atmTargetStrike) || r.is_atm),
+    [sortedChain, atmTargetStrike]
   )
   const isPageSizeAll = chainPageSize === 'ALL'
   const pageSizeNum = isPageSizeAll ? sortedChain.length : Number(chainPageSize)
   const totalChainPages = isPageSizeAll ? 1 : Math.max(1, Math.ceil(sortedChain.length / pageSizeNum))
   const safeChainPage = isPageSizeAll ? 1 : Math.min(chainPage, totalChainPages)
-  const paginatedChain = isPageSizeAll
-    ? sortedChain
-    : sortedChain.slice(
-        (safeChainPage - 1) * pageSizeNum,
-        safeChainPage * pageSizeNum
-      )
+  const paginatedChain = useMemo(
+    () =>
+      isPageSizeAll
+        ? sortedChain
+        : sortedChain.slice((safeChainPage - 1) * pageSizeNum, safeChainPage * pageSizeNum),
+    [isPageSizeAll, sortedChain, safeChainPage, pageSizeNum]
+  )
 
   const scrollToATM = () => {
     if (tableContainerRef.current && atmRowRef.current) {

@@ -1,7 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useMarketMeta, useMarketStore } from '../../hooks/useRealtimeMarket'
 import { formatINR, formatPct } from '../../utils/formatINR'
 import UnavailableState from '../Common/UnavailableState'
 import MultiSelectDropdown from '../Common/MultiSelectDropdown'
@@ -30,7 +30,8 @@ export default function InflectionScannerView({
   const setActiveView = useChatStore((s) => s.setActiveView)
   const startActivity = useChatStore((s) => s.startActivity)
   const stopActivity = useChatStore((s) => s.stopActivity)
-  const { getTicker, connectionState } = useRealtimeMarket()
+  const { connectionState } = useMarketMeta()
+  const getTicker = useCallback((sym) => useMarketStore.getState().getTicker(sym), [])
   const isLiveConnected = connectionState === 'live' || connectionState === 'connected'
 
   // Scanner State

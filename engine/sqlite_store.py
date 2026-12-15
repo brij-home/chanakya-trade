@@ -1015,6 +1015,49 @@ class SQLiteAlertStore:
                 out.append(d)
             return out
 
+    def get_latest_alert_event_rowid(self) -> int:
+        """Return the highest current rowid in alert_events (0 if empty)."""
+        with self._pool.acquire() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(rowid), 0) AS max_id FROM alert_events;"
+            ).fetchone()
+            return int(row["max_id"] or 0) if row else 0
+
+    def get_alert_events_since_rowid(
+        self, last_rowid: int = 0, limit: int = 200
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Tail append-only alert_events with rowid > last_rowid for cross-process WAL IPC."""
+        max_seen = int(last_rowid or 0)
+        events: list[dict[str, Any]] = []
+        with self._pool.acquire() as conn:
+            rows = conn.execute(
+                """
+                SELECT rowid AS _rowid, event_id, alert_id, episode_id, decision_version,
+                       event_type, occurred_at, payload_json, payload_z
+                FROM alert_events
+                WHERE rowid > ?
+                ORDER BY rowid ASC
+                LIMIT ?;
+                """,
+                (max_seen, max(1, int(limit or 200))),
+            ).fetchall()
+            for r in rows:
+                rid = int(r["_rowid"])
+                if rid > max_seen:
+                    max_seen = rid
+                d = {
+                    "rowid": rid,
+                    "event_id": r["event_id"],
+                    "alert_id": r["alert_id"],
+                    "episode_id": r["episode_id"],
+                    "decision_version": r["decision_version"],
+                    "event_type": r["event_type"],
+                    "occurred_at": r["occurred_at"],
+                    "payload": _decode_payload(r),
+                }
+                events.append(d)
+        return max_seen, events
+
     def get_outbox_entry(self, outbox_id: str) -> Optional[dict[str, Any]]:
         with self._pool.acquire() as conn:
             row = conn.execute(

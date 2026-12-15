@@ -88,6 +88,9 @@ def _dispatch_live_single_order(
             target_status,
             now_iso=now_iso,
             broker_order_id=broker_res.order_id,
+            release_reservation=(
+                target_status in ("FILLED", "FILLED_PAPER", "REJECTED", "CANCELLED", "EXPIRED")
+            ),
         )
         if updated or latest_row is None:
             d["status"] = target_status
@@ -161,38 +164,45 @@ def _dispatch_live_single_order(
 
         # Server-side native GTT OCO bracket auto-arming on live fill
         if d["status"] == "FILLED" and d.get("auto_gtt_oco") and d.get("stop_loss"):
-            try:
-                from brokers.base import GTTLeg, GTTRequest
+            from brokers.base import GTTLeg, GTTRequest
 
-                exit_side = "SELL" if d["side"] == "BUY" else "BUY"
-                sl_val = float(d["stop_loss"])
-                sl_limit = (
-                    round(sl_val * 0.995, 2) if exit_side == "SELL" else round(sl_val * 1.005, 2)
-                )
-                leg1 = GTTLeg(price=sl_limit, trigger_price=sl_val, quantity=d["quantity"])
-                leg2 = None
-                trigger_type = "SINGLE"
-                if d.get("target"):
-                    tgt_val = float(d["target"])
-                    leg2 = GTTLeg(price=tgt_val, trigger_price=tgt_val, quantity=d["quantity"])
-                    trigger_type = "OCO"
-                gtt_req = GTTRequest(
-                    symbol=d["symbol"],
-                    exchange=_live_exchange,
-                    transaction_type=exit_side,
-                    trigger_type=trigger_type,
-                    product=d["product"],
-                    leg1=leg1,
-                    leg2=leg2,
-                )
-                if hasattr(live_broker, "place_gtt"):
+            exit_side = "SELL" if d["side"] == "BUY" else "BUY"
+            sl_val = float(d["stop_loss"])
+            sl_limit = round(sl_val * 0.995, 2) if exit_side == "SELL" else round(sl_val * 1.005, 2)
+            leg1 = GTTLeg(price=sl_limit, trigger_price=sl_val, quantity=d["quantity"])
+            leg2 = None
+            trigger_type = "SINGLE"
+            if d.get("target"):
+                tgt_val = float(d["target"])
+                leg2 = GTTLeg(price=tgt_val, trigger_price=tgt_val, quantity=d["quantity"])
+                trigger_type = "OCO"
+            gtt_req = GTTRequest(
+                symbol=d["symbol"],
+                exchange=_live_exchange,
+                transaction_type=exit_side,
+                trigger_type=trigger_type,
+                product=d["product"],
+                leg1=leg1,
+                leg2=leg2,
+            )
+            gtt_armed = False
+            gtt_error = ""
+            if hasattr(live_broker, "place_gtt"):
+                try:
                     gtt_res = live_broker.place_gtt(gtt_req)
-                    if getattr(gtt_res, "status", None) == "ACTIVE":
+                    if getattr(gtt_res, "status", None) == "ACTIVE" and getattr(
+                        gtt_res, "gtt_id", None
+                    ):
                         d["gtt_order_id"] = gtt_res.gtt_id
+                        d["protection_status"] = "ACTIVE"
                         with ol_facade()._get_orders_db() as conn_gtt:
                             conn_gtt.execute(
-                                "UPDATE orders_ledger SET gtt_order_id = ? WHERE order_id = ?",
-                                (d["gtt_order_id"], order_id),
+                                "UPDATE orders_ledger SET gtt_order_id = ?, protection_status = 'ACTIVE', protected_quantity = ? WHERE order_id = ?",
+                                (
+                                    d["gtt_order_id"],
+                                    int(d.get("filled_quantity") or d["quantity"]),
+                                    order_id,
+                                ),
                             )
                             conn_gtt.commit()
                         ol_facade()._record_order_event(
@@ -208,8 +218,38 @@ def _dispatch_live_single_order(
                                 "target": d.get("target"),
                             },
                         )
-            except Exception as e_gtt:
-                logger.warning(f"[order_lifecycle] Live GTT auto-arming failed: {e_gtt}")
+                        gtt_armed = True
+                    else:
+                        gtt_error = f"GTT status={getattr(gtt_res, 'status', None)!r}"
+                except Exception as e_gtt:
+                    gtt_error = f"{type(e_gtt).__name__}: {e_gtt}"
+                    logger.warning(f"[order_lifecycle] Live GTT auto-arming failed: {e_gtt}")
+            else:
+                gtt_error = "Live broker lacks place_gtt capability"
+
+            if not gtt_armed:
+                logger.warning(
+                    "[order_lifecycle] Triggering P0-2 protection escalation for %s (%s)",
+                    order_id,
+                    gtt_error,
+                )
+                esc_res = ol_facade().escalate_unprotected_live_fill(
+                    order_id=order_id,
+                    symbol=d["symbol"],
+                    exchange=_live_exchange,
+                    exit_side=exit_side,
+                    quantity=int(d.get("filled_quantity") or d["quantity"]),
+                    product=d["product"],
+                    stop_loss=sl_val,
+                    target=d.get("target"),
+                    live_broker=live_broker,
+                    pretrade_correlation_id=pretrade_correlation_id,
+                    execution_provider=execution_provider,
+                    ref_ltp=_ref_ltp,
+                )
+                d["protection_status"] = esc_res.get("status")
+                if esc_res.get("gtt_order_id"):
+                    d["gtt_order_id"] = esc_res["gtt_order_id"]
 
     elif broker_res.status == "REJECTED":
         rej_reason = broker_res.message or "Rejected by live broker"
@@ -356,7 +396,42 @@ def _dispatch_live_sliced_order(
         conn.commit()
 
     from brokers.order_types import normalize_order_status
+    from engine.oms_core.reservations import release_order_reservation_in_conn
 
+    def _cancel_remaining_and_open_children(failed_idx: int, reason_msg: str) -> None:
+        """Cancel unsubmitted CONFIRMED tranches and best-effort cancel OPEN prior tranches."""
+        remaining_ids = [f"{order_id}-C{j + 1}" for j in range(failed_idx + 1, len(slices))]
+        if remaining_ids:
+            with ol_facade()._get_orders_pool().transaction() as conn_rem:
+                for rem_oid in remaining_ids:
+                    conn_rem.execute(
+                        """
+                        UPDATE orders_ledger
+                        SET status = 'CANCELLED', rejection_reason = ?, updated_at = ?
+                        WHERE order_id = ? AND status = 'CONFIRMED'
+                        """,
+                        (reason_msg, now_iso, rem_oid),
+                    )
+                    release_order_reservation_in_conn(conn_rem, rem_oid, now_iso)
+        for open_c_oid, open_b_oid in submitted_open_children:
+            if hasattr(live_broker, "cancel_order"):
+                try:
+                    live_broker.cancel_order(open_b_oid)
+                except Exception as exc_c:
+                    logger.warning(
+                        "[order_lifecycle] Failed cancelling open child tranche %s (%s): %s",
+                        open_c_oid,
+                        open_b_oid,
+                        exc_c,
+                    )
+            ol_facade()._update_order_status_monotonic(
+                open_c_oid,
+                "CANCEL_PENDING",
+                now_iso=now_iso,
+                rejection_reason=reason_msg,
+            )
+
+    submitted_open_children: list[tuple[str, str]] = []
     for idx, s_qty in enumerate(slices):
         c_order_id = f"{order_id}-C{idx + 1}"
         with ol_facade()._get_orders_db() as conn:
@@ -399,6 +474,7 @@ def _dispatch_live_sliced_order(
                 total_cost += c_filled * c_avg_px
                 if norm_status != "COMPLETE":
                     all_complete = False
+                    submitted_open_children.append((c_order_id, c_broker_id))
 
                 ol_facade()._update_order_status_monotonic(
                     c_order_id,
@@ -434,6 +510,9 @@ def _dispatch_live_sliced_order(
                     broker_name=execution_provider,
                     payload={"reason": rej_msg},
                 )
+                _cancel_remaining_and_open_children(
+                    idx, f"Sibling tranche {idx + 1} rejected: {rej_msg}"
+                )
                 break
             else:
                 tranche_order_ids.append(str(b_res.order_id))
@@ -455,6 +534,9 @@ def _dispatch_live_sliced_order(
                 "UNKNOWN_FREEZE",
                 correlation_id=pretrade_correlation_id,
                 payload={"reason": c_reason},
+            )
+            _cancel_remaining_and_open_children(
+                idx, f"Sibling tranche {idx + 1} froze: {type(tranche_exc).__name__}"
             )
 
             d["status"] = "UNKNOWN_FREEZE"
@@ -498,9 +580,9 @@ def _dispatch_live_sliced_order(
         d["status"] = "REJECTED"
         d["rejection_reason"] = rej_msg
     elif any_rejected:
-        d["status"] = "PARTIALLY_FILLED"
+        d["status"] = "PARTIAL_UNWIND_REQUIRED"
         d["rejection_reason"] = (
-            f"Partial fill: {len(tranche_order_ids)} tranches submitted before rejection: {rej_msg}"
+            f"Partial unwind required: {len(tranche_order_ids)} tranches submitted before rejection: {rej_msg}"
         )
         d["broker_order_id"] = f"SLICED:{','.join(str(tid) for tid in tranche_order_ids)}"
     else:
@@ -515,7 +597,26 @@ def _dispatch_live_sliced_order(
         rejection_reason=d.get("rejection_reason"),
         filled_quantity=d["filled_quantity"],
         average_fill_price=d["average_fill_price"],
+        release_reservation=(
+            d["status"] in ("FILLED", "FILLED_PAPER", "REJECTED", "CANCELLED", "EXPIRED")
+        ),
     )
+    if d["status"] == "PARTIAL_UNWIND_REQUIRED":
+        with ol_facade()._get_orders_pool().transaction() as conn_pu:
+            conn_pu.execute(
+                "UPDATE orders_ledger SET protection_status = 'PARTIAL_UNWIND_REQUIRED', updated_at = ? WHERE order_id = ?",
+                (now_iso, order_id),
+            )
+        ol_facade().record_audit_event(
+            event_type="ORDER_PARTIAL_UNWIND_REQUIRED",
+            mode=mode_info.mode.name,
+            details={
+                "order_id": order_id,
+                "correlation_id": pretrade_correlation_id,
+                "filled_quantity": total_filled_qty,
+                "rejection_reason": d.get("rejection_reason"),
+            },
+        )
 
     ol_facade()._record_order_event(
         order_id,

@@ -155,15 +155,9 @@ class EngineAdmissionCommitMixin:
 
             # Retire prior-session alerts for the same underlying when a fresh session alert arrives
 
-            for a in self._alerts:
+            for a in self._get_alerts_by_symbol_unlocked(clean_target):
                 if (
-                    a.symbol.replace("NSE:", "")
-                    .replace("BSE:", "")
-                    .replace("MCX:", "")
-                    .replace("NFO:", "")
-                    .strip()
-                    .upper()
-                    == clean_target
+                    self._clean_sym(a.symbol) == clean_target
                     and a.alert_id != alert.alert_id
                     and not getattr(a, "is_invalidated", False)
                     and a.stage not in ("INVALIDATED", "CLOSED", "COMPLETED", "RUNNER_EXIT")
@@ -181,38 +175,27 @@ class EngineAdmissionCommitMixin:
                 a
                 for a in self._alerts
                 if not (
-                    a.symbol.replace("NSE:", "")
-                    .replace("BSE:", "")
-                    .replace("MCX:", "")
-                    .replace("NFO:", "")
-                    .strip()
-                    .upper()
-                    == clean_target
+                    self._clean_sym(a.symbol) == clean_target
                     and not a.is_active
                     and _alert_date(a) is not None
                     and _alert_date(a) < alert_dt_date
                     and not _is_same_session(a, alert_dt_date)
                 )
             ]
+            self._rebuild_alert_indexes_unlocked()
 
             # Multi-Horizon Confluence Alignment Check (Recommendation 6)
 
             try:
                 aligned_horizons = {alert.time_horizon} if alert.time_horizon else set()
 
-                for existing in self._alerts:
+                for existing in self._get_alerts_by_symbol_unlocked(clean_target):
                     if (
                         existing.is_active
                         and not existing.is_invalidated
                         and existing.alert_id != alert.alert_id
                         and existing.alert_type != alert.alert_type
-                        and existing.symbol.replace("NSE:", "")
-                        .replace("BSE:", "")
-                        .replace("NFO:", "")
-                        .replace("MCX:", "")
-                        .strip()
-                        .upper()
-                        == clean_target
+                        and self._clean_sym(existing.symbol) == clean_target
                         and existing.direction == alert.direction
                         and existing.time_horizon
                     ):
@@ -309,9 +292,11 @@ class EngineAdmissionCommitMixin:
             setattr(alert, "_recorded_epoch", aae_facade().time.time())
 
             self._alerts.insert(0, alert)
+            self._index_add_alert_unlocked(alert, prepend=True)
 
             if len(self._alerts) > self._max_buffer:
-                self._alerts.pop()
+                evicted = self._alerts.pop()
+                self._index_remove_alert_unlocked(evicted)
 
             # Executable R:R and friction computation
 
@@ -504,11 +489,16 @@ class EngineAdmissionCommitMixin:
                         )
                     if alert in self._alerts:
                         self._alerts.remove(alert)
+                        self._index_remove_alert_unlocked(alert)
                     to_dispatch = None
                     return False
 
+            outbox_staged = hasattr(self._repository, "save_alert_with_outbox")
             try:
-                self._save(single_alert=alert)
+                if outbox_staged:
+                    self._save()
+                else:
+                    self._save(single_alert=alert)
             except TypeError:
                 self._save()
             to_dispatch = alert

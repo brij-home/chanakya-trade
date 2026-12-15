@@ -31,6 +31,32 @@ _SESSION_OI_LOCK = threading.Lock()
 _SESSION_BASELINE_OI: dict[tuple[str, str], int] = {}
 
 
+def trim_session_baseline_oi(*, keep_session_date: Optional[str] = None) -> int:
+    """Prune stale session baseline OI entries and register with memory guard (returns evicted count)."""
+    from config.constants import IST
+
+    cur_sess = str(keep_session_date or datetime.now(IST).strftime("%Y%m%d"))[:10]
+    with _SESSION_OI_LOCK:
+        stale_keys = [k for k in _SESSION_BASELINE_OI if k[0] != cur_sess]
+        for k in stale_keys:
+            _SESSION_BASELINE_OI.pop(k, None)
+        evicted = len(stale_keys)
+        if not evicted and len(_SESSION_BASELINE_OI) > 2500:
+            drop_n = len(_SESSION_BASELINE_OI) - 2500
+            for k in list(_SESSION_BASELINE_OI.keys())[:drop_n]:
+                _SESSION_BASELINE_OI.pop(k, None)
+                evicted += 1
+        return evicted
+
+
+try:
+    from engine.memory_guard import register_trim_callback as _reg_trim_cb
+
+    _reg_trim_cb(trim_session_baseline_oi)
+except Exception as _exc_reg_oi:
+    logger.debug("[mtf_ote_stoch_payload] Memory guard registration skipped: %s", _exc_reg_oi)
+
+
 def _resolve_effective_oi_change(contract: Any, session_date: Optional[str]) -> int:
     """Return exchange oi_change if provided, else derive intraday ΔOI from session baseline OI."""
     raw_oi = int(getattr(contract, "oi", 0) or 0)

@@ -53,7 +53,7 @@ class EngineAdmissionDedupConsolidationMixin:
             existing_opt = next(
                 (
                     a
-                    for a in self._alerts
+                    for a in self._get_alerts_by_underlying_unlocked(clean_target)
                     if (
                         self._clean_sym(a.symbol) == clean_target
                         or (getattr(a, "metrics", {}) or {}).get("underlying") == clean_target
@@ -159,6 +159,10 @@ class EngineAdmissionDedupConsolidationMixin:
                     existing_opt.confidence = max(existing_opt.confidence, alert.confidence)
 
                     existing_opt.created_at = alert.created_at or now_iso
+                    existing_opt.created_epoch = (
+                        float(getattr(alert, "created_epoch", 0.0) or 0.0)
+                        or aae_facade().time.time()
+                    )
 
                     existing_opt.timestamp = alert.created_at or now_iso
 
@@ -223,7 +227,7 @@ class EngineAdmissionDedupConsolidationMixin:
             existing_same_thesis = next(
                 (
                     a
-                    for a in self._alerts
+                    for a in self._get_alerts_by_symbol_unlocked(clean_target)
                     if self._clean_sym(a.symbol) == clean_target
                     and (a.direction or "").upper() == (alert.direction or "").upper()
                     and a.alert_type != alert.alert_type

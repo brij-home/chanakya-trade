@@ -4,6 +4,8 @@ engine/oms_core/stream_sync.py — Fyers OrderSocket push reconciliation, early-
 
 from __future__ import annotations
 
+import json
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -173,35 +175,154 @@ _EARLY_FYERS_TRADES: dict[str, list[dict[str, Any]]] = {}
 _MAX_EARLY_TRADE_ORDERS = 200
 
 
+def _ensure_early_fills_table(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure early_broker_fills staging table exists on existing v3 DBs."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS early_broker_fills (
+            broker_name TEXT NOT NULL,
+            broker_trade_id TEXT NOT NULL,
+            broker_order_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (broker_name, broker_trade_id)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_early_fills_order ON early_broker_fills(broker_name, broker_order_id)"
+    )
+
+
+def _derive_early_trade_id(broker_order_id: str, payload: dict[str, Any], payload_json: str) -> str:
+    raw = str(
+        payload.get("tradeNumber")
+        or payload.get("tradeId")
+        or payload.get("id")
+        or payload.get("exchangeOrderNo")
+        or ""
+    ).strip()
+    if raw:
+        return raw
+    digest = hashlib.sha256(f"{broker_order_id}:{payload_json}".encode("utf-8")).hexdigest()[:24]
+    return f"SYNTH-{digest}"
+
+
 def _buffer_early_fyers_trade(broker_order_id: str, payload: dict[str, Any]) -> None:
-    if not broker_order_id:
+    bid = str(broker_order_id or "").strip()
+    if not bid or not isinstance(payload, dict):
         return
     with _EARLY_TRADES_LOCK:
-        if (
-            broker_order_id not in _EARLY_FYERS_TRADES
-            and len(_EARLY_FYERS_TRADES) >= _MAX_EARLY_TRADE_ORDERS
-        ):
+        if bid not in _EARLY_FYERS_TRADES and len(_EARLY_FYERS_TRADES) >= _MAX_EARLY_TRADE_ORDERS:
             oldest_key = next(iter(_EARLY_FYERS_TRADES))
             _EARLY_FYERS_TRADES.pop(oldest_key, None)
-        bucket = _EARLY_FYERS_TRADES.setdefault(broker_order_id, [])
+        bucket = _EARLY_FYERS_TRADES.setdefault(bid, [])
         if len(bucket) < 10:
             bucket.append(dict(payload))
+    try:
+        ol_facade()._init_orders_db()
+        payload_json = json.dumps(payload, sort_keys=True, default=str)
+        trade_id = _derive_early_trade_id(bid, payload, payload_json)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with ol_facade()._get_orders_pool().transaction() as conn:
+            _ensure_early_fills_table(conn)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO early_broker_fills (
+                    broker_name, broker_trade_id, broker_order_id, payload_json, created_at
+                ) VALUES ('fyers', ?, ?, ?, ?)
+                """,
+                (trade_id, bid, payload_json, now_iso),
+            )
+    except Exception as exc_wal:
+        logger.debug("[order_lifecycle] Early fill WAL buffer note for %s: %s", bid, exc_wal)
 
 
 def _replay_early_fyers_trades(broker_order_id: str) -> list[dict[str, Any]]:
-    if not broker_order_id:
+    bid = str(broker_order_id or "").strip()
+    if not bid:
         return []
     with _EARLY_TRADES_LOCK:
-        pending = _EARLY_FYERS_TRADES.pop(str(broker_order_id).strip(), [])
+        ram_pending = _EARLY_FYERS_TRADES.pop(bid, [])
+
+    db_pending: list[tuple[str, dict[str, Any]]] = []
+    try:
+        ol_facade()._init_orders_db()
+        with ol_facade()._get_orders_db() as conn:
+            _ensure_early_fills_table(conn)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT broker_trade_id, payload_json
+                FROM early_broker_fills
+                WHERE broker_name = 'fyers' AND broker_order_id = ?
+                ORDER BY created_at ASC
+                """,
+                (bid,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    parsed = json.loads(r["payload_json"])
+                    if isinstance(parsed, dict):
+                        db_pending.append((str(r["broker_trade_id"]), parsed))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    db_pending.append((str(r["broker_trade_id"]), {}))
+    except Exception as exc_db:
+        logger.debug("[order_lifecycle] Early fill WAL read note for %s: %s", bid, exc_db)
+
+    combined: list[dict[str, Any]] = []
+    seen_trade_ids: set[str] = set()
+    for tid, p in db_pending:
+        if tid not in seen_trade_ids and p:
+            seen_trade_ids.add(tid)
+            combined.append(p)
+    for p in ram_pending:
+        if not isinstance(p, dict):
+            continue
+        pj = json.dumps(p, sort_keys=True, default=str)
+        tid = _derive_early_trade_id(bid, p, pj)
+        if tid not in seen_trade_ids:
+            seen_trade_ids.add(tid)
+            combined.append(p)
+
     replayed: list[dict[str, Any]] = []
-    for p in pending:
+    for p in combined:
         try:
             replayed.append(ol_facade().apply_fyers_stream_trade_fill({"trades": p}))
         except Exception as exc:
-            logger.debug(
-                "[order_lifecycle] Early fill replay skipped for %s: %s", broker_order_id, exc
-            )
+            logger.debug("[order_lifecycle] Early fill replay skipped for %s: %s", bid, exc)
+
+    if db_pending:
+        try:
+            with ol_facade()._get_orders_pool().transaction() as conn:
+                conn.execute(
+                    "DELETE FROM early_broker_fills WHERE broker_name = 'fyers' AND broker_order_id = ?",
+                    (bid,),
+                )
+        except Exception as exc_del:
+            logger.debug("[order_lifecycle] Early fill WAL cleanup note for %s: %s", bid, exc_del)
     return replayed
+
+
+def replay_all_pending_early_broker_fills() -> list[dict[str, Any]]:
+    """Replay any durable `early_broker_fills` rows whose broker_order_id is now in `orders_ledger`."""
+    ol_facade()._init_orders_db()
+    ready_bids: list[str] = []
+    with ol_facade()._get_orders_db() as conn:
+        _ensure_early_fills_table(conn)
+        rows = conn.execute(
+            """
+            SELECT DISTINCT e.broker_order_id
+            FROM early_broker_fills e
+            INNER JOIN orders_ledger o ON o.broker_order_id = e.broker_order_id
+            WHERE e.broker_name = 'fyers'
+            """
+        ).fetchall()
+        ready_bids = [str(r[0]) for r in rows if r and r[0]]
+    all_replayed: list[dict[str, Any]] = []
+    for bid in ready_bids:
+        all_replayed.extend(ol_facade()._replay_early_fyers_trades(bid))
+    return all_replayed
 
 
 def apply_fyers_stream_order_update(message: Any) -> dict[str, Any]:
@@ -341,7 +462,12 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
     return {"recorded": True, "fill": fill_res, "protection": prot_res}
 
 
-def reconcile_fill_driven_protection(order_id: str) -> dict[str, Any]:
+def reconcile_fill_driven_protection(
+    order_id: str,
+    *,
+    allow_live_gtt: bool = False,
+    live_broker: Any = None,
+) -> dict[str, Any]:
     """Synchronize cumulative verified fills onto orders_ledger and stage fill-driven protection.
 
     Strictly bases protection size on persisted verified execution_fills (never order qty).
@@ -423,6 +549,8 @@ def reconcile_fill_driven_protection(order_id: str) -> dict[str, Any]:
             }
 
         gtt_id = row["gtt_order_id"] if "gtt_order_id" in row.keys() else None
+        needs_live_escalation = False
+        esc_params: Optional[dict[str, Any]] = None
         if mode_val in ("PAPER", "SIMULATE"):
             prot_status = (
                 "ACTIVE"
@@ -467,8 +595,25 @@ def reconcile_fill_driven_protection(order_id: str) -> dict[str, Any]:
                     logger.debug(f"[order_lifecycle] Paper fill GTT staging note: {e_gtt}")
                     prot_status = "DEGRADED"
         else:
-            # SAFETY_CONTRACTS: Live automatic protective GTT submission remains blocked
-            prot_status = "BLOCKED_LIVE_SAFETY"
+            if allow_live_gtt and live_broker is not None:
+                exit_side = "SELL" if str(row["side"]).upper() == "BUY" else "BUY"
+                prot_status = "PENDING_PROTECTION"
+                needs_live_escalation = True
+                esc_params = {
+                    "order_id": order_id,
+                    "symbol": str(row["symbol"]),
+                    "exchange": str(row["exchange"] or "NSE"),
+                    "exit_side": exit_side,
+                    "quantity": verified_qty,
+                    "product": str(row["product"] or "MIS"),
+                    "stop_loss": sl_val,
+                    "target": tgt_val if tgt_val > 0 else None,
+                    "live_broker": live_broker,
+                    "execution_provider": "fyers",
+                }
+            else:
+                # SAFETY_CONTRACTS: Live automatic protective GTT submission remains blocked
+                prot_status = "BLOCKED_LIVE_SAFETY"
 
         conn.execute(
             """
@@ -500,6 +645,12 @@ def reconcile_fill_driven_protection(order_id: str) -> dict[str, Any]:
                 "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
                 (now_iso, order_id),
             )
+
+    if needs_live_escalation and esc_params is not None:
+        esc_res = ol_facade().escalate_unprotected_live_fill(**esc_params)
+        prot_status = str(esc_res.get("status") or "DEGRADED")
+        if esc_res.get("gtt_order_id"):
+            gtt_id = str(esc_res["gtt_order_id"])
 
     ol_facade()._record_order_event(
         order_id,

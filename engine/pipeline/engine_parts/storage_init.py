@@ -10,6 +10,7 @@ from datetime import time as dtime
 import logging
 import threading
 from typing import TYPE_CHECKING, Any, Optional
+import weakref
 
 from config.constants import (
     IST,
@@ -39,6 +40,14 @@ class EngineStorageInitMixin:
         self._lifecycle = lifecycle or aae_facade().trade_lifecycle_manager
 
         self._alerts: list[AutoAlert] = []
+        self._active_by_id: dict[str, AutoAlert] = {}
+        self._active_by_symbol: dict[str, list[AutoAlert]] = {}
+        self._active_by_underlying: dict[str, list[AutoAlert]] = {}
+        self._active_alerts_cache: list[AutoAlert] = []
+        self._indexed_alerts_list_id: int = id(self._alerts)
+        self._indexed_alerts_count: int = 0
+        self._pending_dirty_alerts: dict[str, AutoAlert] = {}
+        self._pending_dirty_lock = threading.Lock()
 
         self._exiting_alert_ids: set[str] = set()
 
@@ -444,3 +453,180 @@ class EngineStorageInitMixin:
             register_trim_callback(self.trim_caches_for_memory_pressure)
         except Exception as exc_mem_reg:
             logger.debug(f"[AutoAlertEngine] Memory trim registration skipped: {exc_mem_reg}")
+
+    def _extract_alert_index_keys_unlocked(self, alert: AutoAlert) -> tuple[str, str]:
+        """Return (clean_symbol, underlying_root) keys for secondary alert indexes."""
+        clean_sym = self._clean_sym(getattr(alert, "symbol", "") or "")
+        metrics = getattr(alert, "metrics", None)
+        raw_und = metrics.get("underlying") if isinstance(metrics, dict) else None
+        und_key = self._clean_sym(str(raw_und)) if raw_und else ""
+        if not und_key:
+            idx_roots = aae_facade()._INDEX_SYMS_SET
+            if clean_sym in idx_roots:
+                und_key = clean_sym
+            else:
+                for root in idx_roots:
+                    if clean_sym.startswith(root):
+                        und_key = root
+                        break
+                if not und_key:
+                    csym = str(getattr(alert, "contract_symbol", "") or "").upper()
+                    for root in idx_roots:
+                        if csym.startswith(root):
+                            und_key = root
+                            break
+        return clean_sym, (und_key or clean_sym)
+
+    def _rebuild_alert_indexes_unlocked(self) -> None:
+        """Rebuild O(1) secondary lookup maps from `self._alerts` (caller holds self._lock)."""
+        by_id: dict[str, AutoAlert] = {}
+        by_sym: dict[str, list[AutoAlert]] = {}
+        by_und: dict[str, list[AutoAlert]] = {}
+        active_only: list[AutoAlert] = []
+        for a in self._alerts:
+            aid = getattr(a, "alert_id", None)
+            if aid:
+                by_id[aid] = a
+            csym, und = self._extract_alert_index_keys_unlocked(a)
+            if csym:
+                by_sym.setdefault(csym, []).append(a)
+            if und:
+                by_und.setdefault(und, []).append(a)
+            if csym and und != csym:
+                by_und.setdefault(csym, []).append(a)
+            if getattr(a, "is_active", True) and not getattr(a, "is_invalidated", False):
+                active_only.append(a)
+        self._active_by_id = by_id
+        self._active_by_symbol = by_sym
+        self._active_by_underlying = by_und
+        self._active_alerts_cache = active_only
+        self._sync_alert_index_watermark_unlocked()
+
+    def _sync_alert_index_watermark_unlocked(self) -> None:
+        self._indexed_alerts_list_id = id(self._alerts)
+        self._indexed_alerts_count = len(self._alerts)
+        if self._alerts:
+            head, tail = self._alerts[0], self._alerts[-1]
+            self._indexed_head_sig = (id(head), getattr(head, "alert_id", None))
+            self._indexed_tail_sig = (id(tail), getattr(tail, "alert_id", None))
+            try:
+                self._indexed_head_ref = weakref.ref(head)
+                self._indexed_tail_ref = weakref.ref(tail)
+            except TypeError:
+                self._indexed_head_ref = None
+                self._indexed_tail_ref = None
+        else:
+            self._indexed_head_sig = (0, None)
+            self._indexed_tail_sig = (0, None)
+            self._indexed_head_ref = None
+            self._indexed_tail_ref = None
+
+    def _invalidate_alert_indexes_unlocked(self) -> None:
+        """Reset secondary index structures and watermarks (used on full resets)."""
+        for map_attr in ("_active_by_id", "_active_by_symbol", "_active_by_underlying"):
+            m = getattr(self, map_attr, None)
+            if isinstance(m, dict):
+                m.clear()
+        cache = getattr(self, "_active_alerts_cache", None)
+        if isinstance(cache, list):
+            cache.clear()
+        self._indexed_alerts_count = -1
+        self._indexed_alerts_list_id = -1
+        self._indexed_head_sig = None
+        self._indexed_tail_sig = None
+        self._indexed_head_ref = None
+        self._indexed_tail_ref = None
+
+    def _ensure_alert_indexes_unlocked(self) -> None:
+        """Lazy O(1) sync guard in case external code or tests mutated `self._alerts` directly."""
+        if not hasattr(self, "_active_by_id"):
+            self._rebuild_alert_indexes_unlocked()
+            return
+        if self._alerts:
+            head, tail = self._alerts[0], self._alerts[-1]
+            cur_head_sig = (id(head), getattr(head, "alert_id", None))
+            cur_tail_sig = (id(tail), getattr(tail, "alert_id", None))
+            href = getattr(self, "_indexed_head_ref", None)
+            tref = getattr(self, "_indexed_tail_ref", None)
+            head_alive_match = href is None or href() is head
+            tail_alive_match = tref is None or tref() is tail
+        else:
+            cur_head_sig = (0, None)
+            cur_tail_sig = (0, None)
+            head_alive_match = True
+            tail_alive_match = True
+        if (
+            id(self._alerts) != getattr(self, "_indexed_alerts_list_id", -1)
+            or len(self._alerts) != getattr(self, "_indexed_alerts_count", -1)
+            or cur_head_sig != getattr(self, "_indexed_head_sig", None)
+            or cur_tail_sig != getattr(self, "_indexed_tail_sig", None)
+            or not head_alive_match
+            or not tail_alive_match
+        ):
+            self._rebuild_alert_indexes_unlocked()
+
+    def _index_add_alert_unlocked(self, alert: AutoAlert, *, prepend: bool = True) -> None:
+        """Insert a single alert into secondary indexes in O(1) (caller holds self._lock)."""
+        self._ensure_alert_indexes_unlocked()
+        aid = getattr(alert, "alert_id", None)
+        if aid:
+            self._active_by_id[aid] = alert
+        csym, und = self._extract_alert_index_keys_unlocked(alert)
+        for bucket_map, key in (
+            (self._active_by_symbol, csym),
+            (self._active_by_underlying, und),
+            *(((self._active_by_underlying, csym),) if csym and und != csym else ()),
+        ):
+            if not key:
+                continue
+            lst = bucket_map.setdefault(key, [])
+            if prepend:
+                lst.insert(0, alert)
+            else:
+                lst.append(alert)
+        if getattr(alert, "is_active", True) and not getattr(alert, "is_invalidated", False):
+            if prepend:
+                self._active_alerts_cache.insert(0, alert)
+            else:
+                self._active_alerts_cache.append(alert)
+        self._sync_alert_index_watermark_unlocked()
+
+    def _index_remove_alert_unlocked(self, alert: AutoAlert) -> None:
+        """Remove a single alert from secondary indexes (caller holds self._lock)."""
+        if not hasattr(self, "_active_by_id"):
+            return
+        aid = getattr(alert, "alert_id", None)
+        if aid and self._active_by_id.get(aid) is alert:
+            self._active_by_id.pop(aid, None)
+        csym, und = self._extract_alert_index_keys_unlocked(alert)
+        for bucket_map, key in (
+            (self._active_by_symbol, csym),
+            (self._active_by_underlying, und),
+            *(((self._active_by_underlying, csym),) if csym and und != csym else ()),
+        ):
+            if key and key in bucket_map:
+                bucket_map[key] = [a for a in bucket_map[key] if a is not alert]
+                if not bucket_map[key]:
+                    bucket_map.pop(key, None)
+        self._active_alerts_cache = [a for a in self._active_alerts_cache if a is not alert]
+        self._sync_alert_index_watermark_unlocked()
+
+    def _get_alert_by_id_unlocked(self, alert_id: str) -> Optional[AutoAlert]:
+        self._ensure_alert_indexes_unlocked()
+        return self._active_by_id.get(alert_id)
+
+    def _get_alerts_by_symbol_unlocked(self, clean_sym: str) -> list[AutoAlert]:
+        self._ensure_alert_indexes_unlocked()
+        return self._active_by_symbol.get(clean_sym, [])
+
+    def _get_alerts_by_underlying_unlocked(self, und_sym: str) -> list[AutoAlert]:
+        self._ensure_alert_indexes_unlocked()
+        return self._active_by_underlying.get(und_sym, [])
+
+    def _get_active_alerts_unlocked(self) -> list[AutoAlert]:
+        self._ensure_alert_indexes_unlocked()
+        return [
+            a
+            for a in self._active_alerts_cache
+            if getattr(a, "is_active", True) and not getattr(a, "is_invalidated", False)
+        ]
