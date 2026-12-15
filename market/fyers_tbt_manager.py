@@ -1610,7 +1610,13 @@ class FyersTbtManager:
         """Start Fyers TBT WebSocket multi-connection pool in background threads."""
         if os.environ.get("DISABLE_TBT_SOCKET") == "1":
             return
-        if self.is_connected and self._access_token == access_token:
+        guardian_alive = bool(self._guardian_thread and self._guardian_thread.is_alive())
+        if (
+            (self.is_connected or guardian_alive)
+            and self._access_token == access_token
+            and self._app_id == app_id
+            and not self._stop_event.is_set()
+        ):
             return
 
         if self.is_connected and self._access_token != access_token:
@@ -1633,6 +1639,28 @@ class FyersTbtManager:
             self._guardian_thread.start()
 
         logger.info("Fyers 50-Depth TBT Socket background thread started")
+
+    def _enter_standby_mode(self, session: str = "") -> None:
+        """Close idle TBT sockets during non-EQUITY_NFO sessions so Fyers WS slots stay free."""
+        workers_snap = list(self._workers)
+        active_workers = [
+            w
+            for w in workers_snap
+            if getattr(w, "connected", False) or getattr(w, "status", "") == "CONNECTING"
+        ]
+        if not active_workers:
+            return
+        for w in active_workers:
+            try:
+                w.close()
+            except Exception as exc_close:
+                logger.debug(f"[TbtManager] Standby close worker {w.worker_id} note: {exc_close}")
+        self._connected = any(getattr(w, "connected", False) for w in workers_snap)
+        if not self._connected:
+            self._ws = None
+        logger.info(
+            f"[TbtManager] Closed {len(active_workers)} idle TBT socket(s) for standby session '{session or self._current_session}' (3/5 Fyers WS slots freed)."
+        )
 
     def update_token(self, access_token: str, app_id: Optional[str] = None) -> None:
         """Update access token and reconnect if changed."""
@@ -1919,9 +1947,9 @@ class FyersTbtManager:
                                         w_stale.last_packet_at = now_reset
                                     self.force_reconnect()
 
-                # 5. Connection Pool Sentinel: recover disconnected or backoff-expired workers during active market sessions
+                # 5. Connection Pool Sentinel: recover disconnected or backoff-expired workers strictly during EQUITY_NFO
                 active_session = get_market_session()
-                if active_session != "OFF_MARKET":
+                if active_session == "EQUITY_NFO":
                     now_w = time.time()
                     entitled = self._eval_multi_socket_entitled()
                     try:
@@ -1943,6 +1971,8 @@ class FyersTbtManager:
                                 f"[TbtManager] Pool sentinel reconnecting worker {w.worker_id} (status={w.status})"
                             )
                             break
+                else:
+                    self._enter_standby_mode(session=active_session)
 
             except Exception as e:
                 logger.debug(f"[TbtManager] Guardian loop pass error: {e}")
@@ -2926,6 +2956,8 @@ class FyersTbtManager:
 
         # Refresh TBT's own 15-slot grid immediately, then run DataSocket L1 seeding/cleanse outside _slots_lock
         self.refresh_grid(session=session_name)
+        if session_name != "EQUITY_NFO":
+            self._enter_standby_mode(session=session_name)
         if session_name == "EQUITY_NFO":
             try:
                 from market.ws_subscription_manager import get_ws_subscription_manager

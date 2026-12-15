@@ -406,6 +406,7 @@ def analyze_symbol_order_book(
     symbol: str,
     *,
     allow_rest_fallback: bool = False,
+    auto_subscribe: Optional[bool] = None,
 ) -> OrderBookSnapshot:
     """Resolve real-time L2/L3 order-book snapshot from RAM first, with optional REST fallback."""
     from market.order_book import get_depth_book
@@ -443,7 +444,11 @@ def analyze_symbol_order_book(
 
                 fut_sym = resolve_active_future(clean_sym, exch="BSE")
             if fut_sym and fut_sym != symbol and fut_sym != clean_sym:
-                snap = analyze_symbol_order_book(fut_sym, allow_rest_fallback=allow_rest_fallback)
+                snap = analyze_symbol_order_book(
+                    fut_sym,
+                    allow_rest_fallback=allow_rest_fallback,
+                    **({"auto_subscribe": auto_subscribe} if auto_subscribe is not None else {}),
+                )
                 snap.symbol = clean_sym
                 return snap
         except Exception as e_idx_proxy:
@@ -590,7 +595,12 @@ def analyze_symbol_order_book(
         from market.quotes import get_quote
 
         q_sym = symbol if is_mcx else (f"BSE:{clean_sym}" if is_bse else f"NSE:{clean_sym}")
-        q_dict = get_quote([q_sym], ws_only=(not allow_rest_fallback))
+        eff_auto_sub = allow_rest_fallback if auto_subscribe is None else bool(auto_subscribe)
+        q_dict = get_quote(
+            [q_sym],
+            ws_only=(not allow_rest_fallback),
+            auto_subscribe=eff_auto_sub,
+        )
         q = q_dict.get(q_sym) or q_dict.get(clean_sym)
         if q:
             ltp = float(getattr(q, "last_price", 0.0) or 0.0)

@@ -244,7 +244,11 @@ async def websocket_ticker(ws: WebSocket):
 
 @router.websocket("/ws/stream")
 @router.websocket("/api/ws/stream")
-async def websocket_multiplex_stream(ws: WebSocket, channels: str = "tickers,alerts,system"):
+async def websocket_multiplex_stream(
+    ws: WebSocket,
+    channels: str = "tickers,alerts,system",
+    last_seq: str = "",
+):
     """
     Multiplexed WebSocket carrying `tickers`, `alerts`, `system`, and `dom:<sym>`
     with monotonic sequence IDs (`{channel, seq, data}`) over a single HTTP/1.1 connection.
@@ -258,7 +262,31 @@ async def websocket_multiplex_stream(ws: WebSocket, channels: str = "tickers,ale
     await ws.accept()
     out_q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
     channel_tasks: dict[str, asyncio.Task] = {}
+    replayed_channels: set[str] = set()
     conn_seq = 0
+
+    initial_last_seq: dict[str, int] = {}
+    if last_seq:
+        raw_ls = last_seq.strip()
+        if raw_ls.startswith("{"):
+            try:
+                parsed_ls = json.loads(raw_ls)
+                if isinstance(parsed_ls, dict):
+                    for k, v in parsed_ls.items():
+                        try:
+                            initial_last_seq[str(k).strip()] = int(v)
+                        except (TypeError, ValueError):
+                            continue
+            except Exception as e_ls:
+                logger.debug("[ws/stream] invalid JSON last_seq query ignored: %s", e_ls)
+        else:
+            for item in raw_ls.split(","):
+                if ":" in item:
+                    k, v = item.split(":", 1)
+                    try:
+                        initial_last_seq[k.strip()] = int(v.strip())
+                    except ValueError:
+                        continue
 
     def _enqueue(channel_name: str, payload: dict, *, seq_override: Optional[int] = None) -> None:
         nonlocal conn_seq
@@ -352,8 +380,17 @@ async def websocket_multiplex_stream(ws: WebSocket, channels: str = "tickers,ale
 
     def _subscribe_channel(ch: str, last_id: Optional[int] = None) -> None:
         clean_ch = str(ch or "").strip()
-        if not clean_ch or clean_ch in channel_tasks:
+        if not clean_ch:
             return
+        if clean_ch in channel_tasks:
+            if last_id is not None and clean_ch not in replayed_channels and clean_ch == "alerts":
+                old_task = channel_tasks.pop(clean_ch)
+                if not old_task.done():
+                    old_task.cancel()
+            else:
+                return
+        if last_id is not None:
+            replayed_channels.add(clean_ch)
         if clean_ch == "tickers":
             channel_tasks[clean_ch] = asyncio.create_task(_pump_tickers())
         elif clean_ch == "alerts":
@@ -366,12 +403,15 @@ async def websocket_multiplex_stream(ws: WebSocket, channels: str = "tickers,ale
                 channel_tasks[clean_ch] = asyncio.create_task(_pump_dom(clean_ch, sym))
 
     def _unsubscribe_channel(ch: str) -> None:
-        task = channel_tasks.pop(str(ch or "").strip(), None)
+        clean_ch = str(ch or "").strip()
+        replayed_channels.discard(clean_ch)
+        task = channel_tasks.pop(clean_ch, None)
         if task is not None and not task.done():
             task.cancel()
 
     for ch in (channels or "").split(","):
-        _subscribe_channel(ch)
+        clean_init = str(ch or "").strip()
+        _subscribe_channel(clean_init, last_id=initial_last_seq.get(clean_init))
 
     async def _sender_loop() -> None:
         while True:

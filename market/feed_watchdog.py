@@ -14,12 +14,14 @@ Implements docs/FNO_DESK_ROADMAP.md §5.3:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import datetime
 from typing import Any, Optional
 
 from config.constants import IST
+from market.single_flight_cache import SingleFlightCache
 
 logger = logging.getLogger("market.feed_watchdog")
 
@@ -31,6 +33,13 @@ DEFAULT_WATCHDOG_SYMBOLS: tuple[str, ...] = (
 DEFAULT_DIVERGENCE_BPS_THRESHOLD = 25.0
 _WATCHDOG_CACHE_LOCK = threading.Lock()
 _LAST_WATCHDOG_REPORT: tuple[float, dict[str, Any]] = (0.0, {})
+_WATCHDOG_SF_CACHE: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
+    soft_ttl=2.0,
+    hard_ttl=3.0,
+    max_size=16,
+    name="feed_watchdog",
+    flight_timeout=12.0,
+)
 
 
 def reset_watchdog_state() -> None:
@@ -38,6 +47,10 @@ def reset_watchdog_state() -> None:
     global _LAST_WATCHDOG_REPORT
     with _WATCHDOG_CACHE_LOCK:
         _LAST_WATCHDOG_REPORT = (0.0, {})
+    _WATCHDOG_SF_CACHE.clear()
+
+
+reset_all = reset_watchdog_state
 
 
 def _extract_quote_price_and_meta(raw: Any) -> dict[str, Any]:
@@ -107,13 +120,42 @@ def check_feed_watchdog(
     instruments: Optional[list[str]] = None,
     *,
     divergence_bps_threshold: float = DEFAULT_DIVERGENCE_BPS_THRESHOLD,
+    force_refresh: bool = False,
+    use_cache: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Compare primary data broker vs independent standby broker on exact instruments."""
-    from brokers.session import get_all_brokers, get_data_broker, get_data_broker_key
-
     targets = [
         str(s).strip() for s in (instruments or list(DEFAULT_WATCHDOG_SYMBOLS)) if str(s).strip()
     ]
+    is_test_env = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    should_cache = (not is_test_env) if use_cache is None else bool(use_cache)
+
+    def _compute() -> dict[str, Any]:
+        return _compute_feed_watchdog_uncached(
+            targets=targets,
+            divergence_bps_threshold=divergence_bps_threshold,
+        )
+
+    if not should_cache:
+        return _compute()
+
+    cache_key = f"{','.join(targets)}|{float(divergence_bps_threshold):.2f}"
+    return _WATCHDOG_SF_CACHE.get_or_fetch_sync(
+        cache_key,
+        _compute,
+        force_refresh=force_refresh,
+    )
+
+
+def _compute_feed_watchdog_uncached(
+    *,
+    targets: list[str],
+    divergence_bps_threshold: float,
+) -> dict[str, Any]:
+    from brokers.session import get_all_brokers, get_data_broker, get_data_broker_key
+
     now_ist = datetime.now(IST)
     t0 = time.perf_counter()
 

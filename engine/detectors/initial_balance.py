@@ -299,7 +299,8 @@ def _evaluate_s2_pm_pullback_credit(
             logger.debug("[InitialBalance] S2 DTE lookup skipped for %s: %s", clean_sym, exc_dte)
             dte_val = None
     if dte_val not in (0, 2, 3, 4):
-        _trace_s2(f"TRADING_DTE_EXCLUDED:{dte_val}")
+        if dte_val is None or dte_val <= 5:
+            _trace_s2(f"TRADING_DTE_EXCLUDED:{dte_val}")
         return None
 
     # Strictly causal VRP > 0 check using prior daily bars vs ATM IV / VIX
@@ -402,7 +403,11 @@ def _evaluate_s2_pm_pullback_credit(
     strat_name = "BULL_PUT_SPREAD" if is_bull else "BEAR_CALL_SPREAD"
 
     from engine.position_sizer import get_lot_size
-    from engine.defined_risk_spreads import build_defined_risk_spread, verify_spread_l2_quotes
+    from engine.defined_risk_spreads import (
+        build_defined_risk_spread,
+        schedule_wing_ws_subscriptions,
+        verify_spread_l2_quotes,
+    )
 
     lot_sz = max(1, int(get_lot_size(clean_sym) or 1))
     num_lots = 3
@@ -429,6 +434,7 @@ def _evaluate_s2_pm_pullback_credit(
     if not quotes_clean:
         _trace_s2(f"L2_QUOTES_UNCLEAN:{l2_reason}", direction_hint=direction)
         return None
+    schedule_wing_ws_subscriptions(spread)
     eff_qty = max(1, lot_sz * num_lots)
     credit_tot = abs(float(spread.net_debit_or_credit))
     credit_per_unit = credit_tot / eff_qty

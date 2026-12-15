@@ -23,9 +23,16 @@ export function isMultiplexWebSocketSupported() {
   return typeof WebSocket !== 'undefined' && !_wsDisabled
 }
 
-function _toWsUrl(baseUrl, channels) {
+function _toWsUrl(baseUrl, channels, lastSeqObj = null) {
   const wsBase = String(baseUrl || '').replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
-  const qs = channels.length > 0 ? `?channels=${encodeURIComponent(channels.join(','))}` : ''
+  const params = []
+  if (channels.length > 0) {
+    params.push(`channels=${encodeURIComponent(channels.join(','))}`)
+  }
+  if (lastSeqObj && Object.keys(lastSeqObj).length > 0) {
+    params.push(`last_seq=${encodeURIComponent(JSON.stringify(lastSeqObj))}`)
+  }
+  const qs = params.length > 0 ? `?${params.join('&')}` : ''
   return `${wsBase}/ws/stream${qs}`
 }
 
@@ -64,8 +71,14 @@ function _connectIfNeeded(baseUrl) {
 
   _activeBaseUrl = baseUrl
   const channels = Array.from(_channelListeners.keys())
+  const initLastSeq = {}
+  for (const ch of channels) {
+    if (_lastSeqByChannel.has(ch)) {
+      initLastSeq[ch] = _lastSeqByChannel.get(ch)
+    }
+  }
   try {
-    const ws = new WebSocket(_toWsUrl(baseUrl, channels))
+    const ws = new WebSocket(_toWsUrl(baseUrl, channels, initLastSeq))
     _socket = ws
 
     ws.onopen = () => {

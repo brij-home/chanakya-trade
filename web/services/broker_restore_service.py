@@ -111,11 +111,18 @@ def _restore_primary_brokers_sync() -> None:
 
 def _auto_restore_brokers_sync() -> None:
     """Synchronous worker validating broker tokens, headless logins, and WebSockets."""
-    from brokers.session import register_broker
+    from brokers.session import get_registered_brokers, register_broker
 
     env_fn = _resolve_api("_env", _env)
 
-    if _resolve_api("_has_fyers", _has_fyers)():
+    existing_fyers = get_registered_brokers().get("fyers")
+    if (
+        existing_fyers is not None
+        and getattr(existing_fyers, "is_authenticated", None)
+        and existing_fyers.is_authenticated(headless_retry=False)
+    ):
+        logger.debug("[startup] Fyers already restored & active; skipping redundant re-init")
+    elif _resolve_api("_has_fyers", _has_fyers)():
         try:
             from brokers.fyers import TOKEN_FILE as _FT
             from brokers.fyers import FyersAPI

@@ -197,12 +197,10 @@ def resolve_index_flow_dataframe(
         merged = spot_bars.copy()
         f_cols = {str(c).lower(): c for c in fut_df.columns}
         v_col_f = f_cols.get("volume", "volume")
-        fut_sorted = fut_df.sort_index()
-        if getattr(fut_sorted.index, "tz", None) is not None:
-            fut_sorted = fut_sorted.copy()
-            fut_sorted.index = fut_sorted.index.tz_localize(None)
-        if getattr(merged.index, "tz", None) is not None:
-            merged.index = merged.index.tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index
+
+        fut_sorted = ensure_tz_naive_index(fut_df.sort_index(), tz_convert="Asia/Kolkata")
+        merged = ensure_tz_naive_index(merged, tz_convert="Asia/Kolkata")
 
         # Strictly backward as-of alignment (never method="nearest" or positional fallback)
         tol = pd.Timedelta(minutes=5)

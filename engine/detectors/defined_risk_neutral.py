@@ -219,14 +219,14 @@ def _compute_trinity_0dte_neutral_context(
         )
         return None
 
-    from engine.defined_risk_spreads import verify_spread_l2_quotes
+    from engine.defined_risk_spreads import schedule_wing_ws_subscriptions, verify_spread_l2_quotes
 
     lot_size = get_fno_lot_size(symbol)
     iv_dec = max(0.10, min(0.45, eff_atm_iv / 100.0))
     sleeve_name = "S3_0DTE_GEX_FLY" if is_s3_fly else "S4_0DTE_CONDOR_COMB"
     strat_choice = "IRON_FLY" if is_s3_fly else "IRON_CONDOR"
     num_lots = 2 if is_s3_fly else 3
-    wing_delta_candidates = (0.12,) if is_s3_fly else (0.06, 0.09, 0.12)
+    wing_delta_candidates = (0.12,) if is_s3_fly else (0.06, 0.09, 0.12, 0.15)
 
     spread = None
     selected_wing_delta = wing_delta_candidates[0]
@@ -318,6 +318,7 @@ def _compute_trinity_0dte_neutral_context(
     long_call = next((l for l in call_legs if l.side == "BUY"), None)
     if not (short_put and long_put and short_call and long_call):
         return None
+    schedule_wing_ws_subscriptions(spread)
 
     spread_dict = spread.to_dict()
     spread_dict["spread_name"] = (

@@ -197,29 +197,49 @@ def _get_tbt_l2_book(
     side: Optional[str] = None,
     quantity: int = 1,
 ) -> tuple[float, float, float]:
-    """Return `(best_bid, best_ask, sweep_price)` from live TBT L2 depth if available."""
+    """Return `(best_bid, best_ask, sweep_price)` from live TBT L2 or BisectDepthBook if available."""
     sym_u = str(symbol or "").strip()
     if not sym_u or not sym_u.upper().endswith(("CE", "PE")):
         return 0.0, 0.0, 0.0
+    side_u = str(side or "").upper()
     try:
         from market.fyers_tbt_manager import fyers_tbt_manager
 
         depth = fyers_tbt_manager.get_depth(sym_u)
-        if not isinstance(depth, dict):
-            return 0.0, 0.0, 0.0
-        bids = list(depth.get("bids") or [])
-        asks = list(depth.get("asks") or [])
-        best_bid = float(bids[0].get("price", 0.0) or 0.0) if bids else 0.0
-        best_ask = float(asks[0].get("price", 0.0) or 0.0) if asks else 0.0
-        sweep_px = 0.0
-        side_u = str(side or "").upper()
-        if side_u in ("BUY", "SELL"):
-            levels = asks if side_u == "BUY" else bids
-            sweep_px = walk_l2_book_price(levels, quantity)
-        return best_bid, best_ask, sweep_px
+        if isinstance(depth, dict):
+            bids = list(depth.get("bids") or [])
+            asks = list(depth.get("asks") or [])
+            best_bid = float(bids[0].get("price", 0.0) or 0.0) if bids else 0.0
+            best_ask = float(asks[0].get("price", 0.0) or 0.0) if asks else 0.0
+            if best_bid > 0 and best_ask > best_bid:
+                sweep_px = 0.0
+                if side_u in ("BUY", "SELL"):
+                    levels = asks if side_u == "BUY" else bids
+                    sweep_px = walk_l2_book_price(levels, quantity)
+                return best_bid, best_ask, sweep_px
     except Exception as exc:
         logger.debug("[defined_risk_spreads] TBT L2 lookup skipped for %s: %s", sym_u, exc)
-        return 0.0, 0.0, 0.0
+    try:
+        from market.instruments import canonical_symbol
+        from market.order_book import _DEPTH_BOOKS, _DEPTH_LOCK
+
+        canon_sym = canonical_symbol(sym_u)
+        with _DEPTH_LOCK:
+            book = _DEPTH_BOOKS.get(canon_sym) or _DEPTH_BOOKS.get(sym_u)
+        if book is not None:
+            b_bid = float(getattr(book, "best_bid", 0.0) or 0.0)
+            b_ask = float(getattr(book, "best_ask", 0.0) or 0.0)
+            if b_bid > 0 and b_ask > b_bid:
+                sweep_px = 0.0
+                if side_u in ("BUY", "SELL"):
+                    lvls = book.get_asks() if side_u == "BUY" else book.get_bids()
+                    sweep_px = walk_l2_book_price(lvls, quantity)
+                return b_bid, b_ask, sweep_px
+    except Exception as exc_bk:
+        logger.debug(
+            "[defined_risk_spreads] BisectDepthBook lookup skipped for %s: %s", sym_u, exc_bk
+        )
+    return 0.0, 0.0, 0.0
 
 
 def _is_clean_l2_book(
@@ -230,8 +250,8 @@ def _is_clean_l2_book(
     max_spread_pct: float = 0.12,
     max_abs_floor: float = 2.0,
 ) -> bool:
-    """Validate non-zero, non-crossed L2 bid/ask spread within `max(₹2.0, 12% of mid)`."""
-    if bid <= 0 or ask < bid:
+    """Validate strictly positive, non-crossed BBO (`bid > 0`, `ask > bid`, `spread <= max(₹2.0, 12% of mid)`)."""
+    if bid <= 0 or ask <= bid:
         return False
     spread_abs = ask - bid
     mid = (bid + ask) / 2.0
@@ -252,8 +272,10 @@ def _extract_contract_price(
     ask = float(_c_attr(contract, "best_ask", 0.0) or _c_attr(contract, "ask", 0.0) or 0.0)
     c_sym = str(_c_attr(contract, "symbol", "") or "").strip()
     tbt_bid, tbt_ask, tbt_sweep = _get_tbt_l2_book(c_sym, side=side, quantity=quantity)
-    if tbt_bid > 0 and tbt_ask >= tbt_bid:
+    if _is_clean_l2_book(tbt_bid, tbt_ask, ltp, max_spread_pct=max_spread_pct):
         bid, ask = tbt_bid, tbt_ask
+    else:
+        tbt_sweep = 0.0
     if _is_clean_l2_book(bid, ask, ltp, max_spread_pct=max_spread_pct):
         side_u = str(side or "").upper()
         if side_u == "BUY":
@@ -309,7 +331,7 @@ def _is_leg_l2_clean(
     max_spread_pct: float = 0.12,
     min_leg_premium: float = 4.0,
 ) -> tuple[bool, str]:
-    """Check whether a SpreadLeg meets `>= ₹4.0` wing liquidity and `<= max(₹2.0, 12% mid)` L2 spread."""
+    """Check whether a SpreadLeg meets `>= ₹4.0` wing liquidity and clean BBO via BisectDepthBook OR option-chain."""
     lsym = str(leg.symbol or "").strip()
     if not lsym or not lsym.upper().endswith(("CE", "PE")):
         return False, f"SYNTHETIC_LEG:{leg.strike}{leg.option_type}"
@@ -318,11 +340,13 @@ def _is_leg_l2_clean(
         return False, f"ZERO_PREMIUM:{lsym}"
     if min_leg_premium > 0 and prem_val < min_leg_premium:
         return False, f"ILLIQUID_WING_LT_{min_leg_premium:.0f}:{lsym}"
+
+    # Path 1: Live BisectDepthBook / TBT depth has clean BBO
     tbt_bid, tbt_ask, _ = _get_tbt_l2_book(lsym, side=leg.side, quantity=leg.quantity)
-    if tbt_bid > 0 or tbt_ask > 0:
-        if not _is_clean_l2_book(tbt_bid, tbt_ask, prem_val, max_spread_pct=max_spread_pct):
-            return False, f"WIDE_TBT_L2_SPREAD:{lsym}"
+    if _is_clean_l2_book(tbt_bid, tbt_ask, prem_val, max_spread_pct=max_spread_pct):
         return True, "OK"
+
+    # Path 2: Live Fyers /options-chain-v3 record has valid BBO + >= ₹4.0 LTP
     match = (
         _match_chain_contract(
             chain_contracts,
@@ -334,13 +358,64 @@ def _is_leg_l2_clean(
         else None
     )
     if match is None:
+        if tbt_bid > 0 or tbt_ask > 0:
+            return False, f"WIDE_TBT_L2_SPREAD:{lsym}"
         return False, f"UNQUOTED_CHAIN_LEG:{lsym}"
     bid = float(_c_attr(match, "best_bid", 0.0) or _c_attr(match, "bid", 0.0) or 0.0)
     ask = float(_c_attr(match, "best_ask", 0.0) or _c_attr(match, "ask", 0.0) or 0.0)
     ltp = float(_c_attr(match, "last_price", 0.0) or prem_val or 0.0)
-    if not _is_clean_l2_book(bid, ask, ltp, max_spread_pct=max_spread_pct):
-        return False, f"UNCLEAN_BID_ASK:{lsym}"
-    return True, "OK"
+    if min_leg_premium > 0 and ltp < min_leg_premium:
+        return False, f"ILLIQUID_WING_LT_{min_leg_premium:.0f}:{lsym}"
+    if _is_clean_l2_book(bid, ask, ltp, max_spread_pct=max_spread_pct):
+        return True, "OK"
+    if tbt_bid > 0 or tbt_ask > 0:
+        return False, f"WIDE_TBT_L2_SPREAD:{lsym}"
+    return False, f"UNCLEAN_BID_ASK:{lsym}"
+
+
+def schedule_wing_ws_subscriptions(spread: Optional[DefinedRiskSpread]) -> list[str]:
+    """Best-effort async WS quote subscription for spread leg tokens to support live exit tracking."""
+    if spread is None or not getattr(spread, "legs", None):
+        return []
+    import os
+
+    if (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or ("PYTEST_CURRENT_TEST" in os.environ)
+    ):
+        return []
+    leg_syms = list(
+        dict.fromkeys(
+            str(leg.symbol).strip()
+            for leg in spread.legs
+            if str(getattr(leg, "symbol", "") or "").strip().upper().endswith(("CE", "PE"))
+        )
+    )
+    if not leg_syms:
+        return []
+    try:
+        from engine.shared_executors import get_io_executor
+        from market.websocket import ws_manager
+        from market.ws_subscription_manager import get_ws_subscription_manager
+
+        if not getattr(ws_manager, "_connected", False):
+            return []
+
+        def _do_sub() -> None:
+            try:
+                mgr = get_ws_subscription_manager()
+                added = mgr.add_subscriptions(leg_syms, ws_client=ws_manager)
+                for s in added:
+                    mgr.assign_subscription_purpose(s, "EXPOSURE")
+            except Exception as exc_sub:
+                logger.debug("[defined_risk_spreads] Async wing WS subscribe skipped: %s", exc_sub)
+
+        get_io_executor().submit(_do_sub)
+        return leg_syms
+    except Exception as exc:
+        logger.debug("[defined_risk_spreads] Wing WS subscription schedule skipped: %s", exc)
+        return []
 
 
 def verify_spread_l2_quotes(

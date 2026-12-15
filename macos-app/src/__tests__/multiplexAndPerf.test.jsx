@@ -75,6 +75,41 @@ describe('Phase 3 Performance & Multiplex Gates (P0-3, P1-6)', () => {
     unsub2()
   })
 
+  it('passes last_seq in reconnect WebSocket URL for gap-free alert replay', () => {
+    vi.useFakeTimers()
+    const createdSockets = []
+    class FakeWS {
+      static OPEN = 1
+      static CONNECTING = 0
+      constructor(url) {
+        this.url = url
+        this.readyState = FakeWS.OPEN
+        this.sent = []
+        createdSockets.push(this)
+        setTimeout(() => this.onopen?.(), 0)
+      }
+      send(raw) {
+        this.sent.push(JSON.parse(raw))
+      }
+      close() {
+        this.readyState = 3
+        this.onclose?.()
+      }
+    }
+    globalThis.WebSocket = FakeWS
+
+    const unsub = subscribeMultiplexChannel('alerts', 8765, { onMessage: () => {} })
+    expect(createdSockets).toHaveLength(1)
+    createdSockets[0].onmessage({ data: JSON.stringify({ channel: 'alerts', seq: 42, data: { alert_id: 'a-42' } }) })
+    // Simulate unexpected drop + reconnect backoff
+    createdSockets[0].onclose()
+    vi.advanceTimersByTime(1100)
+
+    expect(createdSockets).toHaveLength(2)
+    expect(decodeURIComponent(createdSockets[1].url)).toContain('last_seq={"alerts":42}')
+    unsub()
+  })
+
   it('bounds useCardData LRU cache to 200 entries so long sessions never leak', async () => {
     let fetchCount = 0
     globalThis.fetch = vi.fn().mockImplementation(async (_url, opts) => {
@@ -146,5 +181,31 @@ describe('Phase 3 Performance & Multiplex Gates (P0-3, P1-6)', () => {
     const mountedCount = container.querySelectorAll('[data-testid="vcard"]').length
     expect(mountedCount).toBeGreaterThan(0)
     expect(mountedCount).toBeLessThan(large.length)
+  })
+
+  it('mounts App without TDZ ReferenceError when multiplex WebSocket is enabled', async () => {
+    localStorage.setItem('chanakya_setup_ready', 'true')
+    class FakeWS {
+      static OPEN = 1
+      static CONNECTING = 0
+      constructor(url) {
+        this.url = url
+        this.readyState = FakeWS.OPEN
+        setTimeout(() => this.onopen?.(), 0)
+      }
+      send() {}
+      close() {
+        this.readyState = 3
+      }
+    }
+    globalThis.WebSocket = FakeWS
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ onboarding_complete: true, mode: 'PAPER', tickers: [] }),
+    })
+
+    const { default: App } = await import('../renderer/src/App')
+    const { container } = render(<App />)
+    await waitFor(() => expect(container.textContent).toContain('ChanakyaTrade'))
   })
 })

@@ -126,6 +126,7 @@ class EngineStorageInitMixin:
         self._index_scanner_thread: Optional[threading.Thread] = None
 
         self._is_running = False
+        self._shutdown_flushed = False
 
         atexit.register(self._on_process_exit)
 
@@ -232,12 +233,6 @@ class EngineStorageInitMixin:
         self._synthetic_quote_symbols: set[str] = set()
         self._cycle_quotes_lock = threading.Lock()
         self._cycle_quotes_ttl = 60.0  # 60s cycle cache
-        self._prioritized_targets_cache: list[str] = []
-        self._prioritized_targets_ts: float = 0.0
-        self._prioritized_targets_lock = threading.RLock()
-        self._prioritized_targets_ttl: float = 30.0  # 30s cache for target ranking
-        self._prioritized_targets_index_allowed: Optional[bool] = None
-        self._prioritized_targets_profile: Optional[str] = None
         self._directional_quarantine: dict[str, tuple[float, str]] = {}
         self._directional_failure_history: dict[tuple[str, str], list[float]] = {}
         self._session_closing_warned_date: Optional[str] = None

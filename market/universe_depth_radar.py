@@ -690,10 +690,9 @@ def get_universe_depth_radar(
     # Also check active Fyers TBT slots during daytime to include live ATM strikes
     if nse_open:
         try:
-            from market.fyers_tbt_manager import FyersTbtManager
+            from market.fyers_tbt_manager import fyers_tbt_manager
 
-            tbt = FyersTbtManager()
-            active_status = tbt.get_active_slots_status()
+            active_status = fyers_tbt_manager.get_active_slots_status()
             slots_list = (
                 active_status.get("slots", [])
                 if isinstance(active_status, dict)
@@ -731,9 +730,9 @@ def get_universe_depth_radar(
             ]
             if unsubbed:
                 if is_testing_env:
-                    ws_manager.subscribe(unsubbed[:50])
+                    ws_manager.subscribe(unsubbed[:base_limit])
                 else:
-                    _schedule_ws_subscribe_async(unsubbed[:50])
+                    _schedule_ws_subscribe_async(unsubbed[:base_limit])
     except Exception as e_sub:
         logger.debug(f"[universe_depth_radar] Auto-subscribe error: {e_sub}")
 
@@ -774,7 +773,11 @@ def get_universe_depth_radar(
         from market.quotes import get_quote
 
         if candidates and not os.environ.get("CHANAKYA_TESTING"):
-            get_quote([c[0] for c in candidates[:60]], ws_only=(not allow_rest_fallback))
+            get_quote(
+                [c[0] for c in candidates[:base_limit]],
+                ws_only=(not allow_rest_fallback),
+                auto_subscribe=False,
+            )
     except Exception as e_warm:
         logger.debug(f"[universe_depth_radar] Bulk quotes pre-warm: {e_warm}")
 
@@ -791,6 +794,7 @@ def get_universe_depth_radar(
         sym, seg_tag = cand
         try:
             # 1. Fast in-memory check (TBT stream, TBT cache, or broker depth cache)
+            # Subscriptions are already batched asynchronously above; never emit N 1-by-1 subscribes.
             snap = analyze_symbol_order_book(sym, allow_rest_fallback=False)
 
             # 2. If depth is absent in RAM and single-scrip REST fallback is explicitly permitted
@@ -873,10 +877,9 @@ def get_universe_depth_radar(
             # Query Level-3 TBT order flow status only if fresh (ignore stale 120s+ TBT cache)
             tbt_depth = None
             try:
-                from market.fyers_tbt_manager import FyersTbtManager, is_fresh_tbt_depth
+                from market.fyers_tbt_manager import fyers_tbt_manager, is_fresh_tbt_depth
 
-                tbt_mgr = FyersTbtManager()
-                cand_tbt = tbt_mgr.get_50_depth(sym)
+                cand_tbt = fyers_tbt_manager.get_50_depth(sym)
                 if cand_tbt and is_fresh_tbt_depth(cand_tbt):
                     tbt_depth = cand_tbt
             except Exception as e_tbt_lookup:

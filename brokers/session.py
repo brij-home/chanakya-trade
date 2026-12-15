@@ -1307,6 +1307,17 @@ def _start_websocket(broker: BrokerAPI) -> None:
     ):
         return
     try:
+        from config.runtime_profile import get_process_role
+
+        process_role = get_process_role()
+    except Exception:
+        process_role = "all"
+    if process_role == "control":
+        logger.info(
+            "[Session] Control-plane role active (CHANAKYA_PROCESS_ROLE=control); broker WebSocket/TBT ownership delegated to compute worker."
+        )
+        return
+    try:
         broker_name = getattr(broker, "name", "").lower()
         broker_cls_name = broker.__class__.__name__
 
@@ -1407,7 +1418,8 @@ def _start_websocket(broker: BrokerAPI) -> None:
 
                 _skip_dup_tbt = False
                 if (
-                    "uvicorn" not in sys.modules
+                    process_role == "all"
+                    and "uvicorn" not in sys.modules
                     and "web.api" not in sys.modules
                     and not os.getenv("PYTEST_CURRENT_TEST")
                     and os.getenv("FORCE_STANDALONE_TBT") != "1"

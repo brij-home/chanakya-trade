@@ -152,7 +152,12 @@ class AlertRepository:
 
                         alert_sqlite_store.save_alerts_batch(alerts_snapshot)
                     except Exception as e_sql:
-                        logger.warning(f"[AlertRepository] SQLite store save error: {e_sql}")
+                        if "is closed" in str(e_sql):
+                            logger.debug(
+                                f"[AlertRepository] SQLite pool already closed during shutdown: {e_sql}"
+                            )
+                        else:
+                            logger.warning(f"[AlertRepository] SQLite store save error: {e_sql}")
 
                 # In production with canonical path, SQLite WAL (chanakya_ledger.db) is sole SSOT;
                 # skip redundant full-array JSON rewrites unless explicitly requested or running under custom/test target.

@@ -122,6 +122,7 @@ class EngineStoragePersistMixin:
         )
 
         if single_alert is not None:
+            self._shutdown_flushed = False
             if getattr(self, "_is_running", False) and not sync and not is_test_env:
                 pending_lock = getattr(self, "_pending_dirty_lock", None)
                 pending_map = getattr(self, "_pending_dirty_alerts", None)
@@ -160,7 +161,8 @@ class EngineStoragePersistMixin:
 
     def _on_process_exit(self) -> None:
         """Emergency fail-safe persistence flush on interpreter termination."""
-
+        if getattr(self, "_shutdown_flushed", False):
+            return
         try:
             self._save(sync=True)
 

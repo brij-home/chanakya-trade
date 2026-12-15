@@ -524,6 +524,8 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
             "market.options",
             "market.order_book",
             "market.universe_depth_radar",
+            "market.feed_watchdog",
+            "web.services.portfolio_service",
             "market.fyers_tbt_manager",
             "market.fyers_screener_funnel",
             "market.websocket",

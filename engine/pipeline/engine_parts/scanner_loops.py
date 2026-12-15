@@ -26,6 +26,7 @@ class EngineScannerLoopsMixin:
         if self._is_running:
             return
         self._is_running = True
+        self._shutdown_flushed = False
         self._stop_event.clear()
         self._init_crypto_stream_listener()
         self._init_domestic_stream_listener()
@@ -178,6 +179,7 @@ class EngineScannerLoopsMixin:
 
         try:
             self._save(sync=True)
+            self._shutdown_flushed = True
 
         except Exception as e_flush:
             logger.debug(f"[AutoAlertEngine] Shutdown save flush notice: {e_flush}")

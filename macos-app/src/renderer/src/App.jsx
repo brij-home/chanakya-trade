@@ -348,28 +348,6 @@ export default function App() {
 
 
   const useWsMultiplex = isMultiplexWebSocketSupported()
-  const handleSystemMsgRef = useRef(handleSystemMessage)
-  const handleAlertMsgRef = useRef(handleAlertMessage)
-  const handleAlertOpenRef = useRef(handleAlertStreamOpen)
-  handleSystemMsgRef.current = handleSystemMessage
-  handleAlertMsgRef.current = handleAlertMessage
-  handleAlertOpenRef.current = handleAlertStreamOpen
-
-  useEffect(() => {
-    if (!useWsMultiplex || (!(port || port === 0)) || setupPhase !== 'ready') return
-    const unsubSys = subscribeMultiplexChannel('system', port, {
-      onOpen: () => setModeLoading(false),
-      onMessage: (payload) => handleSystemMsgRef.current?.(payload),
-    })
-    const unsubAlerts = subscribeMultiplexChannel('alerts', port, {
-      onOpen: () => handleAlertOpenRef.current?.(),
-      onMessage: (payload) => handleAlertMsgRef.current?.(payload),
-    })
-    return () => {
-      unsubSys()
-      unsubAlerts()
-    }
-  }, [useWsMultiplex, port, setupPhase]) // eslint-disable-line
 
   useSSEStream(systemStreamUrl, {
     onMessage: handleSystemMessage,
@@ -534,6 +512,29 @@ export default function App() {
       maxQueue: 2,
     })
   }, [activeView])
+
+  const handleSystemMsgRef = useRef(handleSystemMessage)
+  const handleAlertMsgRef = useRef(handleAlertMessage)
+  const handleAlertOpenRef = useRef(handleAlertStreamOpen)
+  handleSystemMsgRef.current = handleSystemMessage
+  handleAlertMsgRef.current = handleAlertMessage
+  handleAlertOpenRef.current = handleAlertStreamOpen
+
+  useEffect(() => {
+    if (!useWsMultiplex || (!(port || port === 0)) || setupPhase !== 'ready') return
+    const unsubSys = subscribeMultiplexChannel('system', port, {
+      onOpen: () => setModeLoading(false),
+      onMessage: (payload) => handleSystemMsgRef.current?.(payload),
+    })
+    const unsubAlerts = subscribeMultiplexChannel('alerts', port, {
+      onOpen: () => handleAlertOpenRef.current?.(),
+      onMessage: (payload) => handleAlertMsgRef.current?.(payload),
+    })
+    return () => {
+      unsubSys()
+      unsubAlerts()
+    }
+  }, [useWsMultiplex, port, setupPhase]) // eslint-disable-line
 
   useSSEStream(alertStreamUrl, {
     onMessage: handleAlertMessage,
