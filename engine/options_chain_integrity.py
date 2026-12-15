@@ -114,7 +114,9 @@ def validate_options_chain(
     Returns:
         ChainIntegrityReport with is_actionable=True only if all quality gates pass.
     """
-    now_utc = datetime.now(timezone.utc)
+    from market.clock_sync import exchange_now_utc
+
+    now_utc = exchange_now_utc()
 
     # Parse chain timestamp
     if chain_timestamp_utc:

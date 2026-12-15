@@ -123,7 +123,7 @@ def _record_order_event(
         with ol_facade()._get_orders_db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute(
-                "SELECT event_hash FROM order_events WHERE order_id = ? ORDER BY occurred_at DESC LIMIT 1",
+                "SELECT event_hash FROM order_events WHERE order_id = ? ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
                 (order_id,),
             ).fetchone()
             previous_hash = previous[0] if previous else None

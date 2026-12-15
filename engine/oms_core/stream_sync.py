@@ -139,9 +139,9 @@ def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
 
     if unreg_symbol:
         try:
-            from market.fyers_tbt_manager import FyersTbtManager
+            from market.fyers_tbt_manager import fyers_tbt_manager
 
-            FyersTbtManager().unregister_in_flight(unreg_symbol)
+            fyers_tbt_manager.unregister_in_flight(unreg_symbol)
         except Exception as e_unreg:
             logger.debug(f"[order_lifecycle] TBT unregister note: {e_unreg}")
 
@@ -304,12 +304,18 @@ def _replay_early_fyers_trades(broker_order_id: str) -> list[dict[str, Any]]:
     return replayed
 
 
-def replay_all_pending_early_broker_fills() -> list[dict[str, Any]]:
-    """Replay any durable `early_broker_fills` rows whose broker_order_id is now in `orders_ledger`."""
+def replay_all_pending_early_broker_fills(*, max_age_hours: float = 24.0) -> list[dict[str, Any]]:
+    """Replay durable `early_broker_fills` rows matching `orders_ledger` and prune stale unmatched rows."""
+    from datetime import timedelta
+
     ol_facade()._init_orders_db()
+    cutoff_iso = (
+        datetime.now(timezone.utc) - timedelta(hours=max(1.0, float(max_age_hours)))
+    ).isoformat()
     ready_bids: list[str] = []
     with ol_facade()._get_orders_db() as conn:
         _ensure_early_fills_table(conn)
+        conn.execute("DELETE FROM early_broker_fills WHERE created_at < ?", (cutoff_iso,))
         rows = conn.execute(
             """
             SELECT DISTINCT e.broker_order_id
@@ -318,6 +324,7 @@ def replay_all_pending_early_broker_fills() -> list[dict[str, Any]]:
             WHERE e.broker_name = 'fyers'
             """
         ).fetchall()
+        conn.commit()
         ready_bids = [str(r[0]) for r in rows if r and r[0]]
     all_replayed: list[dict[str, Any]] = []
     for bid in ready_bids:
