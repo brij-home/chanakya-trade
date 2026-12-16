@@ -87,8 +87,7 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
         )
     else:
         st.is_reversal_escape = bool(
-            (st.curr_time >= dtime(9, 30) or st.is_test_runner)
-            and st.day_high
+            st.day_high
             and st.day_high > 0
             and excursion >= min_excursion
             and eff_vwap > 0
@@ -108,25 +107,41 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
                 "%s SMT divergence check skipped for %s: %s", spec.log_tag, st.clean_sym, e_smt
             )
 
+    is_gap_down_bear_regime = bool(
+        st.prev_close and st.prev_close > 0 and spot < st.prev_close * 0.996
+    )
     if spec.is_bullish:
+        pdl_reclaimed = bool(
+            st.prev_day_low
+            and st.prev_day_low > 0
+            and st.day_low
+            and st.day_low <= st.prev_day_low * 1.002
+            and spot > st.day_low * 1.001
+            and (not is_gap_down_bear_regime or spot >= st.prev_day_low)
+        )
+        pwl_reclaimed = bool(
+            st.prev_week_level
+            and st.prev_week_level > 0
+            and st.day_low
+            and st.day_low <= st.prev_week_level * 1.002
+            and spot > st.day_low * 1.001
+            and (not is_gap_down_bear_regime or spot >= st.prev_week_level)
+        )
+        # In a gap-down regime (spot <= -0.4% vs prev_close), session VWAP resets near the
+        # gap-down open; do not bypass broad-market breadth vetoes on a tiny 0.10%-0.15% wiggle.
+        vwap_excursion_rev = (
+            (excursion >= 0.35 and (st.curr_time >= dtime(9, 30) or st.is_test_runner))
+            if is_gap_down_bear_regime
+            else (
+                (st.is_reversal_escape)
+                or (st.vwap and st.vwap > 0 and spot >= st.vwap and excursion >= 0.10)
+            )
+        )
         struct_rev = bool(
-            st.is_reversal_escape
-            or st.has_smt_reversal
-            or (
-                st.prev_day_low
-                and st.prev_day_low > 0
-                and st.day_low
-                and st.day_low <= st.prev_day_low * 1.002
-                and spot > st.day_low * 1.001
-            )
-            or (
-                st.prev_week_level
-                and st.prev_week_level > 0
-                and st.day_low
-                and st.day_low <= st.prev_week_level * 1.002
-                and spot > st.day_low * 1.001
-            )
-            or (st.vwap and st.vwap > 0 and spot >= st.vwap and excursion >= 0.10)
+            st.has_smt_reversal
+            or pdl_reclaimed
+            or pwl_reclaimed
+            or vwap_excursion_rev
             or (
                 st.vwap
                 and st.vwap > 0

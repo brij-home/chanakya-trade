@@ -12,6 +12,7 @@ from typing import Any, Optional
 from config.constants import IST
 from market.instruments import format_strike
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import dedupe_headline_option_verb
 
 logger = logging.getLogger("bot.alert_templates")
 
@@ -51,7 +52,10 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         else None
     )
     if pref_veh_banner == "SPREAD_ONLY":
-        verdict_line = "🛡️ <b>EXECUTION REGIME:</b> <code>HEDGED SPREAD MANDATED</code> <i>(Defined Risk / Zero Theta & Gamma Pin Defense)</i>\n"
+        m_reason = (
+            _hp_chk.get("mandate_reason") if isinstance(_hp_chk, dict) else None
+        ) or "Defined Risk / Zero Theta & Gamma Pin Defense"
+        verdict_line = f"🛡️ <b>EXECUTION REGIME:</b> <code>HEDGED SPREAD MANDATED</code> <i>({m_reason} · DO NOT BUY NAKED)</i>\n"
         plan_str = (verdict_line + plan_str) if plan_str else verdict_line.strip()
     elif rv:
         verdict_line = (
@@ -150,11 +154,15 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         elif pref_veh == "HEDGED_SPREAD":
             chop_banner = " ⚠️ <i>(Midday Chop Defense: Preferred)</i>"
 
-        target_str = (
-            f"<code>₹{bk_70:,.1f} spread value</code> or <code>Spot ₹{sh_strike:,.0f}</code>"
-            if sh_strike > 0
-            else f"<code>₹{bk_70:,.1f} spread value</code>"
-        )
+        hp_dte = int(hedge_plan.get("dte", 0) or 0)
+        if sh_strike > 0 and hp_dte > 1:
+            target_str = f"<code>₹{bk_70:,.1f} spread value</code> (Expiry Pin: <code>Spot ₹{sh_strike:,.0f}</code>)"
+        elif sh_strike > 0:
+            target_str = (
+                f"<code>₹{bk_70:,.1f} spread value</code> or <code>Spot ₹{sh_strike:,.0f}</code>"
+            )
+        else:
+            target_str = f"<code>₹{bk_70:,.1f} spread value</code>"
 
         ratio_sp = hedge_plan.get("ratio_spread_1x2")
         ratio_str = ""
@@ -217,21 +225,36 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
             else "SEBI Hedged Margin (Defined-Risk Debit Spread): Max loss capped at Net Debit (short leg reduces cash outlay vs naked buy)."
         )
 
-        hedge_box = (
-            f"🛡️ <b>DEFINED-RISK HEDGE SPREAD{chop_banner}</b>\n"
-            f"• <b>Strategy:</b> <code>{strat}</code> ({rr_h}){adapt_str}\n"
-            f"• <b>Leg 1 (Long):</b> <code>{buy_leg}</code>\n"
-            f"• <b>Leg 2 (Short):</b> <code>{sell_leg}</code>"
-            f"{greeks_str}\n"
-            f"• <b>Net Debit / Max Loss:</b> <code>₹{net_deb:,.1f}/sh (₹{max_l:,.0f} total)</code>\n"
-            f"• <b>Max Profit Potential:</b> <code>₹{max_p:,.0f}</code>\n"
-            f"• <b>Booking Target (70%):</b> {target_str}\n"
-            f"• <b>Spread SL:</b> <code>₹{sl_val:,.1f}</code> (50% net debit)"
-            f"{ratio_str}"
-            f"{exp_rec_str}"
-            f"{warn_block}\n"
-            f"💡 <i>{margin_benefit_str}</i>"
+        _is_spread_only_box = bool(
+            pref_veh_banner == "SPREAD_ONLY" and not hedge_plan.get("is_poor_rr")
         )
+        if _is_spread_only_box:
+            hedge_box = (
+                f"🛡️ <b>DEFINED-RISK HEDGE SPREAD{chop_banner}</b>\n"
+                f"• <b>Strategy:</b> <code>{strat}</code> ({rr_h}){adapt_str}"
+                f"{greeks_str}\n"
+                f"• <b>Payoff Cap:</b> Max Loss <code>₹{max_l:,.0f}</code> | Max Profit <code>₹{max_p:,.0f}</code>"
+                f"{ratio_str}"
+                f"{exp_rec_str}"
+                f"{warn_block}\n"
+                f"💡 <i>{margin_benefit_str}</i>"
+            )
+        else:
+            hedge_box = (
+                f"🛡️ <b>DEFINED-RISK HEDGE SPREAD{chop_banner}</b>\n"
+                f"• <b>Strategy:</b> <code>{strat}</code> ({rr_h}){adapt_str}\n"
+                f"• <b>Leg 1 (Long):</b> <code>{buy_leg}</code>\n"
+                f"• <b>Leg 2 (Short):</b> <code>{sell_leg}</code>"
+                f"{greeks_str}\n"
+                f"• <b>Net Debit / Max Loss:</b> <code>₹{net_deb:,.1f}/sh (₹{max_l:,.0f} total)</code>\n"
+                f"• <b>Max Profit Potential:</b> <code>₹{max_p:,.0f}</code>\n"
+                f"• <b>Booking Target (70%):</b> {target_str}\n"
+                f"• <b>Spread SL:</b> <code>₹{sl_val:,.1f}</code> (50% net debit)"
+                f"{ratio_str}"
+                f"{exp_rec_str}"
+                f"{warn_block}\n"
+                f"💡 <i>{margin_benefit_str}</i>"
+            )
     else:
         hedge_box = ""
 
@@ -248,6 +271,7 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         or actionable_plan.get("option_plan")
     )
     is_spot_asset = is_crypto or (not has_opt_vehicle)
+    mandate_box = ""
     if actionable_plan.get("execution_style_mandate") == "HEDGED_SPREAD_MANDATORY" or (
         isinstance(getattr(alert, "metrics", None), dict)
         and alert.metrics.get("execution_style_mandate") == "HEDGED_SPREAD_MANDATORY"
@@ -330,6 +354,13 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         or (alert.get("symbol", "") if isinstance(alert, dict) else getattr(alert, "symbol", ""))
     )
     clean_hl = templates_facade().strip_provenance_and_icons(raw_headline)
+    if pref_veh_banner == "SPREAD_ONLY":
+        clean_hl = re.sub(
+            r"^\s*(?:🛡️\s*)?\[HEDGED\s+SPREAD\s+MANDATE\]\s*",
+            "",
+            clean_hl,
+            flags=re.IGNORECASE,
+        ).strip()
     clean_hl = re.sub(r"\b(?:NSE|BSE):([A-Za-z0-9_&]+)", r"\1", clean_hl)
 
     # Reformat any raw broker contract token embedded in the headline.
@@ -431,7 +462,6 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         re.IGNORECASE,
     )
     if m_pfx:
-        strat_tag = m_pfx.group(1).strip()
         extra_badges = m_pfx.group(2).strip()
         rest_hl = m_pfx.group(3).strip()
         extra_badges = re.sub(
@@ -449,23 +479,7 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
                 rest_hl = f"{rest_hl} · {extra_badges}"
         clean_hl = rest_hl.strip()
 
-    # Deduplicate redundant CE/PE tokens in headline:
-    # e.g. "BUY PE · MIDCPNIFTY 13750 PE [29-OCT]" → "BUY MIDCPNIFTY 13750 PE [29-OCT]"
-    # e.g. "MIDCPNIFTY 13750 PE · BUY PE" → "MIDCPNIFTY 13750 PE · BUY"
-    for opt_tok in ("CE", "PE"):
-        if re.search(
-            rf"\b(?:BUY|SELL)[_\s]+{opt_tok}\b.*?\b{opt_tok}\b", clean_hl, flags=re.IGNORECASE
-        ):
-            clean_hl = re.sub(
-                rf"\b(BUY|SELL)[_\s]+{opt_tok}\s*[·\-]?\s*", r"\1 ", clean_hl, flags=re.IGNORECASE
-            )
-            clean_hl = re.sub(r"\s+", " ", clean_hl).strip()
-        if re.search(
-            rf"\b{opt_tok}\b.*?[·\-]\s*(?:BUY|SELL)[_\s]+{opt_tok}\b", clean_hl, flags=re.IGNORECASE
-        ):
-            clean_hl = re.sub(
-                rf"\s*[·\-]\s*(?:BUY|SELL)[_\s]+{opt_tok}\b", "", clean_hl, flags=re.IGNORECASE
-            ).strip()
+    clean_hl = dedupe_headline_option_verb(clean_hl)
 
     if (
         not clean_hl
@@ -483,28 +497,15 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
     # Clean summary to serve as rationale AFTER the execution levels
     raw_summary = getattr(alert, "summary", "") or ""
     clean_summary = raw_summary
-    if "_pre_action_meta" in locals():
-        state._pre_action_meta = locals()["_pre_action_meta"]
-    if "actionable_plan" in locals():
-        state.actionable_plan = locals()["actionable_plan"]
-    if "clean_hl" in locals():
-        state.clean_hl = locals()["clean_hl"]
-    if "clean_summary" in locals():
-        state.clean_summary = locals()["clean_summary"]
-    if "fr_str" in locals():
-        state.fr_str = locals()["fr_str"]
-    if "hedge_box" in locals():
-        state.hedge_box = locals()["hedge_box"]
-    if "is_crypto" in locals():
-        state.is_crypto = locals()["is_crypto"]
-    if "mandate_box" in locals():
-        state.mandate_box = locals()["mandate_box"]
-    if "now_ts_str" in locals():
-        state.now_ts_str = locals()["now_ts_str"]
-    if "opt_tok" in locals():
-        state.opt_tok = locals()["opt_tok"]
-    if "opt_type_val" in locals():
-        state.opt_type_val = locals()["opt_type_val"]
-    if "plan_str" in locals():
-        state.plan_str = locals()["plan_str"]
+    state._pre_action_meta = _pre_action_meta
+    state.actionable_plan = actionable_plan
+    state.clean_hl = clean_hl
+    state.clean_summary = clean_summary
+    state.fr_str = fr_str
+    state.hedge_box = hedge_box
+    state.is_crypto = is_crypto
+    state.mandate_box = mandate_box
+    state.now_ts_str = now_ts_str
+    state.opt_type_val = getattr(alert, "option_type", "") or ""
+    state.plan_str = plan_str
     return None

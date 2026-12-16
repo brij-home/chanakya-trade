@@ -9,6 +9,8 @@ import re
 from typing import Any, Optional
 
 
+from config.taxonomy import classify_instrument_profile
+
 logger = logging.getLogger("bot.alert_templates")
 
 
@@ -19,25 +21,30 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
     is_crypto = state.is_crypto
     is_primed = state.is_primed
     is_test = state.is_test
+    profile = classify_instrument_profile(alert)
+    veh_tag = f" · [{profile.vehicle_badge}]"
+    asset_veh_tag = f" · [{profile.asset_badge} · {profile.vehicle_badge}]"
     if is_test:
-        tg_header = f"🧪 <b>{env_tag} NEW CALL · TEST SETUP</b>"
+        tg_header = f"🧪 <b>{env_tag} NEW SETUP · TEST SETUP</b>"
     elif is_crypto:
-        tg_header = "🪙 <b>[CRYPTO 24x7] NEW CALL · ALPHA VORTEX</b>"
+        tg_header = "🪙 <b>[CRYPTO 24x7] NEW SETUP · ALPHA VORTEX</b>"
     elif not in_market:
-        tg_header = f"🌙 <b>{env_tag} NEW CALL · NEW EOD WATCHLIST</b>"
+        tg_header = f"🌙 <b>{env_tag} NEW SETUP · NEW EOD WATCHLIST{asset_veh_tag}</b>"
     else:
         if (
             getattr(alert, "exchange", "") == "MCX"
             or getattr(alert, "alert_type", "") == "COMMODITY_MOMENTUM"
         ):
-            tg_header = f"🛢️ <b>{env_tag} NEW CALL · MCX MOMENTUM</b>"
+            mcx_veh = profile.vehicle_badge
+            tg_header = f"🛢️ <b>{env_tag} NEW SETUP · MCX MOMENTUM · [MCX {mcx_veh}]</b>"
         elif (
             getattr(alert, "exchange", "") == "CDS"
             or getattr(alert, "alert_type", "") == "CURRENCY_BREAKOUT"
         ):
-            tg_header = f"💱 <b>{env_tag} NEW CALL · CURRENCY BREAKOUT</b>"
+            cds_veh = profile.vehicle_badge
+            tg_header = f"💱 <b>{env_tag} NEW SETUP · CURRENCY BREAKOUT · [CDS {cds_veh}]</b>"
         elif getattr(alert, "alert_type", "") == "PRE_INFLECTION_DRYUP":
-            tg_header = f"🤫 <b>{env_tag} NEW CALL · PRE-INFLECTION DRY-UP (ANTI-FOMO)</b>"
+            tg_header = f"🤫 <b>{env_tag} NEW SETUP · PRE-INFLECTION DRY-UP (ANTI-FOMO)</b>"
         elif (
             getattr(alert, "alert_type", "")
             in (
@@ -128,39 +135,40 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
                 )
             else:
                 icon = "🔴" if is_put else "🟢"
-                tg_header = f"{icon} <b>{env_tag} NEW CALL · {opt_tag}</b>"
+                spread_sfx = veh_tag if profile.is_spread else ""
+                tg_header = f"{icon} <b>{env_tag} NEW SETUP · {opt_tag}{spread_sfx}</b>"
         elif getattr(alert, "stage", "") == "EARLY_WARNING" or getattr(alert, "alert_type", "") in (
             "PATTERN_COILING",
             "CIRCUIT_WARNING",
         ):
-            tg_header = f"⚡ <b>{env_tag} RADAR · EARLY WARNING (COILING)</b>"
+            tg_header = f"⚡ <b>{env_tag} RADAR · EARLY WARNING (COILING){asset_veh_tag}</b>"
         elif (
             getattr(alert, "alert_type", "") == "SQUEEZE_BREAKOUT"
             and getattr(alert, "stage", "") != "IGNITED"
         ):
-            tg_header = f"⚡ <b>{env_tag} RADAR · SQUEEZE COILING</b>"
+            tg_header = f"⚡ <b>{env_tag} RADAR · SQUEEZE COILING{asset_veh_tag}</b>"
         elif getattr(alert, "time_horizon", "") == "MULTIBAGGER" or getattr(
             alert, "alert_type", ""
         ) in (
             "MULTIBAGGER",
             "STAGE_1_TO_2_EXPANSION",
         ):
-            tg_header = f"🚀 <b>{env_tag} NEW CALL · MULTIBAGGER ALPHA (6–24M)</b>"
+            tg_header = f"🚀 <b>{env_tag} NEW SETUP · MULTIBAGGER ALPHA (6–24M){asset_veh_tag}</b>"
         elif (getattr(alert, "time_horizon", "") or "").upper() == "POSITIONAL":
             ignited_suffix = (
                 " · BREAKOUT IGNITED" if getattr(alert, "stage", "") == "IGNITED" else ""
             )
-            tg_header = f"🏛️ <b>{env_tag} NEW CALL · POSITIONAL BREAKOUT (1–6M){ignited_suffix}</b>"
+            tg_header = f"🏛️ <b>{env_tag} NEW SETUP · POSITIONAL BREAKOUT (1–6M){ignited_suffix}{asset_veh_tag}</b>"
         elif (getattr(alert, "time_horizon", "") or "").upper() == "SWING_SHORT":
             ignited_suffix = (
                 " · BREAKOUT IGNITED" if getattr(alert, "stage", "") == "IGNITED" else ""
             )
-            tg_header = f"⚡ <b>{env_tag} NEW CALL · SHORT SWING (2–5 SESSIONS){ignited_suffix}</b>"
+            tg_header = f"⚡ <b>{env_tag} NEW SETUP · SHORT SWING (2–5 SESSIONS){ignited_suffix}{asset_veh_tag}</b>"
         elif (getattr(alert, "time_horizon", "") or "").upper() == "SWING_MID":
             ignited_suffix = (
                 " · BREAKOUT IGNITED" if getattr(alert, "stage", "") == "IGNITED" else ""
             )
-            tg_header = f"📈 <b>{env_tag} NEW CALL · MID SWING (1–4 WEEKS){ignited_suffix}</b>"
+            tg_header = f"📈 <b>{env_tag} NEW SETUP · MID SWING (1–4 WEEKS){ignited_suffix}{asset_veh_tag}</b>"
         elif (getattr(alert, "time_horizon", "") or "").upper() in (
             "SCALP",
             "INTRADAY_SCALP_ONLY",
@@ -168,7 +176,7 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
             ignited_suffix = (
                 " · BREAKOUT IGNITED" if getattr(alert, "stage", "") == "IGNITED" else ""
             )
-            tg_header = f"⚡ <b>{env_tag} NEW CALL · MICRO-SCALP (15–45m){ignited_suffix}</b>"
+            tg_header = f"⚡ <b>{env_tag} NEW SETUP · MICRO-SCALP (15–45m){ignited_suffix}{asset_veh_tag}</b>"
         elif getattr(alert, "stage", "") == "IGNITED":
             is_bear = (
                 (getattr(alert, "direction", "") or "").upper() in ("BEARISH", "SHORT", "SELL")
@@ -176,7 +184,7 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
                 or "SHORT" in str(getattr(alert, "headline", "")).upper()
             )
             icon = "🔴" if is_bear else "🟢"
-            tg_header = f"{icon} <b>{env_tag} NEW CALL · BREAKOUT IGNITED</b>"
+            tg_header = f"{icon} <b>{env_tag} NEW SETUP · BREAKOUT IGNITED{asset_veh_tag}</b>"
         elif getattr(alert, "alert_type", "") == "EXECUTION_READY":
             is_bear = (
                 (getattr(alert, "direction", "") or "").upper() in ("BEARISH", "SHORT", "SELL")
@@ -184,7 +192,7 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
                 or "SHORT" in str(getattr(alert, "headline", "")).upper()
             )
             icon = "🔴" if is_bear else "🟢"
-            tg_header = f"{icon} <b>{env_tag} NEW CALL · EXECUTION READINESS</b>"
+            tg_header = f"{icon} <b>{env_tag} NEW SETUP · EXECUTION READINESS{asset_veh_tag}</b>"
         else:
             is_bear = (
                 (getattr(alert, "direction", "") or "").upper() in ("BEARISH", "SHORT", "SELL")
@@ -192,7 +200,7 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
                 or "SHORT" in str(getattr(alert, "headline", "")).upper()
             )
             icon = "🔴" if is_bear else "🟢"
-            tg_header = f"{icon} <b>{env_tag} NEW CALL · BREAKOUT IGNITED</b>"
+            tg_header = f"{icon} <b>{env_tag} NEW SETUP · BREAKOUT IGNITED{asset_veh_tag}</b>"
 
     is_crypto_alert = is_crypto
     off_note = (
@@ -245,35 +253,16 @@ def _aa_prepare_header(state: Any) -> Optional[str]:
         getattr(alert, "exchange", "") == "MCX"
         or getattr(alert, "alert_type", "") == "COMMODITY_MOMENTUM"
     )
-    is_mcx_commodity_flow = bool(
-        is_mcx
-        and not (
-            actionable_plan.get("hedge_plan")
-            or actionable_plan.get("hedged_spread")
-            or getattr(alert, "alert_type", "")
-            in ("OPTIONS_MOMENTUM", "GAMMA_BLAST", "INDEX_CALL_SETUP", "INDEX_PUT_SETUP")
-        )
-    )
-    if "actionable_plan" in locals():
-        state.actionable_plan = locals()["actionable_plan"]
-    if "is_crypto" in locals():
-        state.is_crypto = locals()["is_crypto"]
-    if "is_crypto_alert" in locals():
-        state.is_crypto_alert = locals()["is_crypto_alert"]
-    if "is_mcx_commodity_flow" in locals():
-        state.is_mcx_commodity_flow = locals()["is_mcx_commodity_flow"]
-    if "is_option_plan" in locals():
-        state.is_option_plan = locals()["is_option_plan"]
-    if "is_primed" in locals():
-        state.is_primed = locals()["is_primed"]
-    if "off_note" in locals():
-        state.off_note = locals()["off_note"]
-    if "plan_str" in locals():
-        state.plan_str = locals()["plan_str"]
-    if "sector_line_str" in locals():
-        state.sector_line_str = locals()["sector_line_str"]
-    if "signals_line_str" in locals():
-        state.signals_line_str = locals()["signals_line_str"]
-    if "tg_header" in locals():
-        state.tg_header = locals()["tg_header"]
+    is_mcx_commodity_flow = bool(is_mcx and not profile.is_spread)
+    state.actionable_plan = actionable_plan
+    state.is_crypto = is_crypto
+    state.is_crypto_alert = is_crypto_alert
+    state.is_mcx_commodity_flow = is_mcx_commodity_flow
+    state.is_option_plan = is_option_plan
+    state.is_primed = is_primed
+    state.off_note = off_note
+    state.plan_str = plan_str
+    state.sector_line_str = sector_line_str
+    state.signals_line_str = signals_line_str
+    state.tg_header = tg_header
     return None

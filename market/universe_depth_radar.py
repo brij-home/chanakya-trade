@@ -690,9 +690,16 @@ def get_universe_depth_radar(
     # Also check active Fyers TBT slots during daytime to include live ATM strikes
     if nse_open:
         try:
+            from config.runtime_profile import get_process_role
             from market.fyers_tbt_manager import fyers_tbt_manager
 
-            active_status = fyers_tbt_manager.get_active_slots_status()
+            active_status = None
+            if get_process_role() == "control":
+                from engine.compute_telemetry import get_bridged_tbt_status
+
+                active_status = get_bridged_tbt_status()
+            if active_status is None:
+                active_status = fyers_tbt_manager.get_active_slots_status()
             slots_list = (
                 active_status.get("slots", [])
                 if isinstance(active_status, dict)
@@ -877,9 +884,16 @@ def get_universe_depth_radar(
             # Query Level-3 TBT order flow status only if fresh (ignore stale 120s+ TBT cache)
             tbt_depth = None
             try:
+                from config.runtime_profile import get_process_role
                 from market.fyers_tbt_manager import fyers_tbt_manager, is_fresh_tbt_depth
 
-                cand_tbt = fyers_tbt_manager.get_50_depth(sym)
+                cand_tbt = None
+                if get_process_role() == "control":
+                    from engine.compute_telemetry import get_bridged_tbt_depth
+
+                    cand_tbt = get_bridged_tbt_depth(sym)
+                if cand_tbt is None:
+                    cand_tbt = fyers_tbt_manager.get_50_depth(sym)
                 if cand_tbt and is_fresh_tbt_depth(cand_tbt):
                     tbt_depth = cand_tbt
             except Exception as e_tbt_lookup:

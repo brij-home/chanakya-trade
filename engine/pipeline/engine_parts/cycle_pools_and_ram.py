@@ -133,6 +133,8 @@ class EngineCyclePoolsMixin:
             try:
                 from engine.market_data_bus import get_ohlcv_cached_first
 
+                _tls_dl = getattr(getattr(self, "_pool_tls", None), "deadline", None)
+                _in_hot_pool = _tls_dl is not None
                 fetched = get_ohlcv_cached_first(
                     clean_sym,
                     exchange=exchange,
@@ -140,11 +142,30 @@ class EngineCyclePoolsMixin:
                     days=days,
                     min_bars=min_bars,
                     ohlcv_map=getattr(self, "_last_cycle_ohlcv_map", None),
-                    allow_rest_fallback=True,
+                    allow_rest_fallback=not _in_hot_pool,
                 )
                 is_empty_miss = fetched is None or (
                     hasattr(fetched, "empty") and bool(fetched.empty)
                 )
+                if is_empty_miss and _in_hot_pool and not is_test_env:
+                    try:
+                        from engine.shared_executors import get_io_executor
+
+                        get_io_executor().submit(
+                            get_ohlcv_cached_first,
+                            clean_sym,
+                            exchange=exchange,
+                            interval=interval,
+                            days=days,
+                            min_bars=min_bars,
+                            allow_rest_fallback=True,
+                        )
+                    except Exception as exc_bg_ohlcv:
+                        logger.debug(
+                            "[AutoAlertEngine] Background OHLCV backfill skipped for %s: %s",
+                            clean_sym,
+                            exc_bg_ohlcv,
+                        )
                 if cache_map is not None and cache_lock is not None:
                     now_store = aae_facade().time.monotonic()
                     # Short 15s negative miss memo prevents Fyers->Flattrade->yfinance retry storms under congestion.

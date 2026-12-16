@@ -296,8 +296,12 @@ class OutboxWorker:
                 # dict causes "expected string or bytes-like object, got 'dict'".
                 try:
                     from bot.alert_templates import render_auto_alert
+                    from bot.cards.auto_alert_state import resolve_alert_in_market
 
-                    rendered_text = render_auto_alert(payload)
+                    rendered_text = render_auto_alert(
+                        payload,
+                        in_market=resolve_alert_in_market(payload, None),
+                    )
                 except Exception as e_render:
                     logger.warning(
                         f"[OutboxWorker] render_auto_alert failed, falling back to headline: {e_render}"

@@ -39,6 +39,39 @@ from brokers.base import (
 logger = logging.getLogger("brokers.flattrade")
 log = logger
 
+
+def _log_flattrade_ws_notice(error: Any) -> None:
+    """Log WebSocket transport errors cleanly, downgrading off-market transient resets to INFO."""
+    err_str = str(error)
+    err_lower = err_str.lower()
+    if "1000" in err_str or "normally" in err_lower:
+        log.info(f"[Flattrade] WebSocket notice: {error}")
+        return
+    is_transient_sock = any(
+        sig in err_lower
+        for sig in (
+            "10054",
+            "10060",
+            "10061",
+            "timed out",
+            "forcibly closed",
+            "connection is already closed",
+        )
+    )
+    is_off_market = False
+    if is_transient_sock:
+        try:
+            from market.calendar import is_market_open as _ft_mkt_open
+
+            is_off_market = not _ft_mkt_open("NSE") and not _ft_mkt_open("MCX")
+        except Exception as e_cal:
+            log.debug(f"[Flattrade] Market-open check skipped: {e_cal}")
+    if is_off_market:
+        log.info(f"[Flattrade] WebSocket off-market notice: {error}")
+    else:
+        log.warning(f"[Flattrade] WebSocket notice: {error}")
+
+
 from config.paths import app_data_path
 from market.single_flight_cache import BoundedTTLCache
 
@@ -2133,10 +2166,7 @@ class FlattradeAPI(BrokerAPI):
                 )
             ):
                 ws_attempt_state["gateway_err"] = True
-            if "1000" in err_str or "normally" in err_lower:
-                log.info(f"[Flattrade] WebSocket notice: {error}")
-            else:
-                log.warning(f"[Flattrade] WebSocket notice: {error}")
+            _log_flattrade_ws_notice(error)
 
         _hb_stop = threading.Event()
         _hb_lock = threading.Lock()

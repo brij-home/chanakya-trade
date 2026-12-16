@@ -547,7 +547,9 @@ class EngineScanIndexSuitesMixin:
                 vwap_val = self._extract_quote_val(q_obj, "vwap", "average_price")
                 from engine.market_data_bus import get_chain_cached_first
 
-                chain = get_chain_cached_first(sym, chains_map=chains_map, allow_rest_fallback=True)
+                chain = get_chain_cached_first(
+                    sym, chains_map=chains_map, allow_rest_fallback=False
+                )
                 if not chain:
                     continue
                 ctx = DetectionContext(

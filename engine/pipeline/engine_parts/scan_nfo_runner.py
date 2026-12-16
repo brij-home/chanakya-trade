@@ -340,7 +340,7 @@ class EngineScanNfoRunnerMixin:
                     lambda: self.scan_index_positional_setups(
                         quotes_map=quotes_map,
                         chains_map=chains_map,
-                        use_local_cache=False,
+                        use_local_cache=True,
                     ),
                 )
             )
@@ -383,6 +383,21 @@ class EngineScanNfoRunnerMixin:
             tasks = [t for t in tasks if t[0] in INDEX_GG4_DESK_DETECTORS]
         elif _is_screener_desk:
             tasks = [t for t in tasks if t[0] in INDEX_SCREENER_DESK_DETECTORS]
+
+        # Consolidate duplicate index scans: when the dedicated 10s _index_scanner_thread is alive,
+        # avoid re-running the exact same index-only detectors in the outer loop.
+        _idx_thread = getattr(self, "_index_scanner_thread", None)
+        if not is_test and _idx_thread is not None and _idx_thread.is_alive():
+            _hf_owned = {
+                "index_micro_scalp",
+                "index_contagion",
+                "smt_sweeps",
+                "index_calls",
+                "index_puts",
+            }
+            if _is_gg4_desk:
+                _hf_owned.add("gamma_blasts")
+            tasks = [t for t in tasks if t[0] not in _hf_owned]
         if (
             not _is_gg4_desk
             and not _is_screener_desk

@@ -247,21 +247,48 @@ class EngineScanOptionsDrivesMixin:
         found: list[AutoAlert] = []
 
         try:
+            import concurrent.futures as _cf_ic
             from engine.index_contagion import index_contagion_engine
+            from engine.shared_executors import get_io_executor
 
-            for idx in aae_facade().resolve_desk_index_roots(
-                aae_facade().get_discovery_policy(),
-                ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY"),
-            ):
+            roots = list(
+                aae_facade().resolve_desk_index_roots(
+                    aae_facade().get_discovery_policy(),
+                    ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX", "FINNIFTY"),
+                )
+            )
+            if not roots:
+                return found
+
+            def _eval_one(idx_sym: str) -> Any:
                 try:
-                    res = index_contagion_engine.evaluate_index(idx, quotes_map=quotes_map)
-
-                    if res and res.alert:
-                        if self.record_alert(res.alert):
-                            found.append(res.alert)
-
+                    return index_contagion_engine.evaluate_index(
+                        idx_sym, quotes_map=quotes_map, allow_rest_fallback=False
+                    )
+                except TypeError:
+                    return index_contagion_engine.evaluate_index(idx_sym, quotes_map=quotes_map)
                 except Exception as e_sub:
-                    logger.debug(f"[AutoAlertEngine] Index contagion error for {idx}: {e_sub}")
+                    logger.debug(f"[AutoAlertEngine] Index contagion error for {idx_sym}: {e_sub}")
+                    return None
+
+            if len(roots) == 1:
+                res = _eval_one(roots[0])
+                if res and res.alert and self.record_alert(res.alert):
+                    found.append(res.alert)
+            else:
+                futs = [get_io_executor().submit(_eval_one, idx) for idx in roots]
+                try:
+                    for fut in _cf_ic.as_completed(futs, timeout=8.0):
+                        res = fut.result()
+                        if res and res.alert and self.record_alert(res.alert):
+                            found.append(res.alert)
+                except _cf_ic.TimeoutError:
+                    for fut in futs:
+                        if not fut.done():
+                            fut.cancel()
+                    logger.debug(
+                        "[AutoAlertEngine] Index contagion parallel scan hit 8.0s ceiling."
+                    )
 
         except Exception as e:
             logger.debug(f"[AutoAlertEngine] Index contagion scan failure: {e}")

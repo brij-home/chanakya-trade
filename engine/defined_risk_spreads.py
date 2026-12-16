@@ -520,8 +520,11 @@ def _select_debit_spread_short_wing(
         eff_bs_dte = dte if int(dte) >= 0 else 1
         long_d = abs(float(bs_delta(spot, buy_strike, eff_bs_dte, eff_iv, option_type) or 0.5))
         use_dte_widening = int(dte or 0) >= 10
-        mults = (2, 3, 4, 5, 6, 8, 10) if use_dte_widening else (2, 3, 4, 5)
-        best_score: Optional[tuple[int, float, float]] = None
+        mults = (2, 3, 4, 5, 6, 8, 10)
+        # Ensure short strike sits strictly beyond current spot by at least one strike step
+        # so spreads never short ATM right against spot with near-zero target runway.
+        min_runway = float(step)
+        best_score: Optional[tuple[int, int, float, float]] = None
         best_pair: Optional[tuple[float, float]] = None
         fallback_positive: Optional[tuple[float, float]] = None
         for mult in mults:
@@ -535,31 +538,38 @@ def _select_debit_spread_short_wing(
                 if fallback_positive is None:
                     fallback_positive = (cand_s, cand_p)
                 if net_debit < (width_c * 0.85):
-                    if not use_dte_widening:
-                        best_sell = cand_s
-                        best_sell_prem = cand_p
-                        break
                     short_d = abs(
                         float(bs_delta(spot, cand_s, max(1, dte), eff_iv, option_type) or 0.3)
                     )
                     net_delta_c = abs(long_d - short_d)
                     rr_c = (width_c - net_debit) / max(0.01, net_debit)
                     debit_frac = net_debit / width_c
-                    # Require meaningful R:R and spread delta before terminating early on >= 10 DTE
-                    if debit_frac <= 0.48 and net_delta_c >= 0.16:
+                    otm_runway = (
+                        ((cand_s - spot) if is_call else (spot - cand_s))
+                        if spot > 0
+                        else min_runway
+                    )
+                    has_otm_runway = otm_runway >= min_runway
+                    if use_dte_widening:
+                        if has_otm_runway and debit_frac <= 0.48 and net_delta_c >= 0.16:
+                            best_sell = cand_s
+                            best_sell_prem = cand_p
+                            break
+                    elif has_otm_runway and rr_c >= 1.0:
                         best_sell = cand_s
                         best_sell_prem = cand_p
                         break
                     cand_score = (
+                        1 if has_otm_runway else 0,
                         1 if (rr_c >= 1.05 and net_delta_c >= 0.15) else 0,
-                        round(min(net_delta_c, 0.30), 3),
+                        round(min(net_delta_c, 0.35), 3),
                         round(rr_c, 3),
                     )
                     if best_score is None or cand_score > best_score:
                         best_score = cand_score
                         best_pair = (cand_s, cand_p)
         else:
-            if use_dte_widening and best_pair is not None:
+            if best_pair is not None:
                 best_sell, best_sell_prem = best_pair
             elif best_sell_prem >= buy_prem and fallback_positive is not None:
                 best_sell, best_sell_prem = fallback_positive

@@ -172,14 +172,28 @@ def _eval_zone_and_reversal_patterns(spec: DirectionSpec, st: DirectionalEvalSta
                 float(c_arr[-1]),
             )
             b_rng = max(0.1, b_h - b_l)
+            day_rng_pct = (
+                ((st.day_high - st.day_low) / max(1.0, spot) * 100.0)
+                if (st.day_high and st.day_low and st.day_high > st.day_low > 0)
+                else 0.25
+            )
             if spec.is_bullish and "TREND_PULLBACK_RECLAIM" not in st.signals:
                 drop_dh = (
                     ((st.day_high - spot) / max(1.0, st.day_high)) * 100.0
                     if (st.day_high and st.day_high > 0)
                     else 0.0
                 )
+                counter_cpr_bull = bool(
+                    st.cpr_bottom and st.cpr_bottom > 0 and spot < st.cpr_bottom * 0.9965
+                )
+                ema_ok = (
+                    (ema9 > ema20 * 1.0002)
+                    if (counter_cpr_bull or day_rng_pct < 0.20)
+                    else (ema9 >= (ema20 * 0.998))
+                )
                 if (
-                    ema9 >= (ema20 * 0.998)
+                    ema_ok
+                    and (not counter_cpr_bull or day_rng_pct >= 0.20)
                     and (eff_vwap <= 0 or spot >= eff_vwap * 0.9995)
                     and drop_dh < 0.22
                 ):
@@ -197,8 +211,18 @@ def _eval_zone_and_reversal_patterns(spec: DirectionSpec, st: DirectionalEvalSta
                             "rvol": round(rvol, 2),
                         }
             elif (not spec.is_bullish) and "TREND_PULLBACK_REJECTION" not in st.signals:
-                if ema9 <= (ema20 * 1.002) and spot <= (
-                    eff_vwap * 1.003 if eff_vwap else spot * 1.01
+                counter_cpr_bear = bool(
+                    st.cpr_top and st.cpr_top > 0 and spot > st.cpr_top * 1.0035
+                )
+                ema_ok = (
+                    (ema9 < ema20 * 0.9998)
+                    if (counter_cpr_bear or day_rng_pct < 0.20)
+                    else (ema9 <= (ema20 * 1.002))
+                )
+                if (
+                    ema_ok
+                    and (not counter_cpr_bear or day_rng_pct >= 0.20)
+                    and spot <= (eff_vwap * 1.003 if eff_vwap else spot * 1.01)
                 ):
                     t_ema = b_h >= (ema9 * 0.998) and b_c <= (ema9 * 1.001)
                     t_vwap = (
@@ -401,6 +425,17 @@ def _eval_breakout_thrust_and_accumulation(spec: DirectionSpec, st: DirectionalE
     prox_sig = "DAY_HIGH_PROXIMITY" if spec.is_bullish else "DAY_LOW_PROXIMITY"
     if ext_lvl and ext_lvl > 0 and brk_sig not in st.signals:
         dist_pct = ((spot - ext_lvl) if spec.is_bullish else (ext_lvl - spot)) / ext_lvl * 100.0
+        day_rng_pct = (
+            ((st.day_high - st.day_low) / max(1.0, spot) * 100.0)
+            if (st.day_high and st.day_low and st.day_high > st.day_low > 0)
+            else 0.25
+        )
+        has_opp_sweep = (
+            "FAILED_DAY_LOW_BREAKDOWN" in st.signals
+            if spec.is_bullish
+            else "FAILED_DAY_HIGH_BREAKOUT" in st.signals
+        )
+        tight_sweep_conflict = bool(has_opp_sweep and (day_rng_pct < 0.20 or dist_pct < 0.0))
         vwap_aligned = (
             (spot >= eff_vwap * 0.998 if spec.is_bullish else spot <= eff_vwap * 1.002)
             if eff_vwap > 0
@@ -433,6 +468,15 @@ def _eval_breakout_thrust_and_accumulation(spec: DirectionSpec, st: DirectionalE
                 "%s Suppressed DAY_HIGH_BREAKOUT/PROXIMITY on %s: Shooting star / upper rejection wick detected on bar.",
                 spec.log_tag,
                 clean_sym,
+            )
+        elif tight_sweep_conflict:
+            logger.info(
+                "%s Suppressed %s on %s: Co-occurring liquidity sweep with tight range (%.2f%%, dist %+.3f%%).",
+                spec.log_tag,
+                brk_sig,
+                clean_sym,
+                day_rng_pct,
+                dist_pct,
             )
         elif -0.02 <= dist_pct <= 0.50 and vwap_aligned:
             smt_res = None

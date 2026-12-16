@@ -52,25 +52,32 @@ def _eval_pcr_and_strike_wall(spec: DirectionSpec, st: DirectionalEvalState) -> 
     side_chg_sum = ce_oi_chg_sum if spec.is_bullish else pe_oi_chg_sum
     opp_chg_sum = pe_oi_chg_sum if spec.is_bullish else ce_oi_chg_sum
 
-    is_opp_decaying = atm_opp_pchange <= 2.0
-    if spec.is_bullish:
-        is_writer_wall = is_opp_decaying and (
-            atm_opp_oi_chg > 500 or (opp_chg_sum > 2000 and opp_chg_sum > side_chg_sum)
-        )
-    else:
-        is_opp_dominant = side_chg_sum >= 100_000 and side_chg_sum >= (max(1, opp_chg_sum) * 1.15)
-        is_writer_wall = (
-            is_opp_decaying
-            and not is_opp_dominant
-            and (atm_opp_oi_chg > 500 or (opp_chg_sum > 2000 and opp_chg_sum > side_chg_sum))
-        )
-
     chain_pcr = (
         round(pe_oi_total / max(1, ce_oi_total), 2)
         if (ce_oi_total > 5000 and pe_oi_total > 5000)
         else None
     )
     st.pcr_val = chain_pcr
+
+    is_opp_decaying = atm_opp_pchange <= 2.0
+    is_gap_down_bear = bool(st.prev_close and st.prev_close > 0 and spot < st.prev_close * 0.996)
+    is_gap_up_bull = bool(st.prev_close and st.prev_close > 0 and spot > st.prev_close * 1.004)
+    if spec.is_bullish:
+        is_writer_wall = (
+            is_opp_decaying
+            and opp_chg_sum >= side_chg_sum
+            and (atm_opp_oi_chg > 500 or opp_chg_sum > 2000)
+            and not (is_gap_down_bear and (chain_pcr is None or chain_pcr < 0.85))
+        )
+    else:
+        is_opp_dominant = side_chg_sum >= 100_000 and side_chg_sum >= (max(1, opp_chg_sum) * 1.15)
+        is_writer_wall = (
+            is_opp_decaying
+            and not is_opp_dominant
+            and opp_chg_sum >= side_chg_sum
+            and (atm_opp_oi_chg > 500 or opp_chg_sum > 2000)
+            and not (is_gap_up_bull and (chain_pcr is None or chain_pcr > 1.15))
+        )
 
     writers_unwinding = side_chg_sum < 0
     basket_override = bool(st.lead_info.get("strongly_aligned"))

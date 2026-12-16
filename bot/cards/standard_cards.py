@@ -45,17 +45,10 @@ def render_fno_alert(
     action_label = d.action_title or f"BUY {display_contract}"
     if action_label.upper() in ("BUY PE", "BUY CE", "BUY_PE", "BUY_CE"):
         action_label = f"BUY {display_contract}"
-    elif display_contract and any(
-        tok in display_contract.upper() for tok in (" CE", " PE", "CE", "PE")
-    ):
-        for tok in ("CE", "PE"):
-            if (
-                re.search(rf"\bBUY[_\s]+{tok}\b", action_label, flags=re.IGNORECASE)
-                and tok in display_contract.upper()
-            ):
-                action_label = re.sub(
-                    rf"\bBUY[_\s]+{tok}\b", "BUY", action_label, flags=re.IGNORECASE
-                ).strip()
+    else:
+        from bot.cards.primitives import dedupe_option_action_and_contract
+
+        action_label = dedupe_option_action_and_contract(action_label, display_contract)
     from engine.alert_view_model import compute_display_cost_be
 
     be_price = (
@@ -214,21 +207,31 @@ def render_fno_alert(
             f"• <b>SL:</b> <code>₹{d.stop_loss:,.2f}</code> ({d.stop_loss_pct}){risk_inr_str}\n"
         )
 
+    from bot.cards.primitives import format_compact_targets_line
+
+    t3_val = (
+        f"₹{round(d.target_2 + (d.target_2 - d.target_1), 2):,.2f}"
+        if (d.target_1 and d.target_2 and d.target_2 > d.target_1)
+        else None
+    )
+    targets_fno_line = format_compact_targets_line(
+        f"₹{d.target_1:,.2f}",
+        f"₹{d.target_2:,.2f}" if d.target_2 else None,
+        t3_val,
+        t1_label=f"T1 ({t1_r_label})",
+        t2_label=f"T2 ({t2_r_label})",
+        t1_meta=f" ({d.target_1_pct}) — <i>Scale 50% & SL to Cost{be_str}</i>",
+        t2_meta=f" ({d.target_2_pct})",
+    )
     msg = (
-        f"{icon} <b>{env_tag} NEW CALL · GAMMA BLAST SURGE</b>\n"
+        f"{icon} <b>{env_tag} NEW SETUP · GAMMA BLAST SURGE</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{icon} <b>{display_contract}</b> @ <code>₹{d.premium:,.2f}</code>{lot_beside_p}{price_bar}\n"
         f"{exp_line}"
         f"🎯 <b>Action:</b> <b>{action_label}</b>\n"
         f"• <b>Entry Zone:</b> <code>{d.entry_range}</code>{opt_cmp_entry}\n"
         f"{sl_line}"
-        f"• <b>T1 ({t1_r_label}):</b> <code>₹{d.target_1:,.2f}</code> ({d.target_1_pct}) — <i>Scale 50% & SL to Cost{be_str}</i>\n"
-        f"• <b>T2 ({t2_r_label}):</b> <code>₹{d.target_2:,.2f}</code> ({d.target_2_pct}) — <i>Full Extension</i>"
-        + (
-            f" | <b>T3 (Runner):</b> <code>₹{round(d.target_2 + (d.target_2 - d.target_1), 2):,.2f}</code>\n"
-            if (d.target_1 and d.target_2 and d.target_2 > d.target_1)
-            else "\n"
-        )
+        f"{targets_fno_line}\n"
         + f"• <b>R:R:</b> <b>{rr_display}</b>{lot_rr_str}{no_chase_str}{fno_hedge_line}\n"
         + flow_line
         + f"<blockquote expandable>💡 <b>Reason:</b> {d.trigger_reason} · {d.vol_oi:.1f}x Vol/OI (Imbalance: {d.imbalance:.1f}x)\n"
@@ -255,9 +258,9 @@ def render_equity_alert(data: EquityAlertData | dict[str, Any], in_market: bool 
     is_bear = str(d.action).upper() in ("SELL", "SHORT") or "SHORT" in str(d.setup_title).upper()
     icon = "🔴" if is_bear else "🟢"
     status_badge = (
-        f"{icon} <b>{env_tag} NEW CALL · READY TO EXECUTE</b>"
+        f"{icon} <b>{env_tag} NEW SETUP · READY TO EXECUTE</b>"
         if d.status == "READY"
-        else f"🎯 <b>{env_tag} NEW CALL · STALK ON RETEST</b>"
+        else f"🎯 <b>{env_tag} NEW SETUP · STALK ON RETEST</b>"
     )
 
     t2_str = (
@@ -333,7 +336,9 @@ def render_precursor_alert(data: dict[str, Any], in_market: bool = True) -> str:
     sl = float(data.get("stop_loss", 0.0))
     t1 = float(data.get("target_1", 0.0))
     t2 = float(data.get("target_2", 0.0))
-    rr = data.get("risk_reward", "1:2.5")
+    from bot.cards.primitives import compute_rr_from_levels, format_compact_targets_line
+
+    rr = data.get("risk_reward") or compute_rr_from_levels(ltp, sl, t1) or "N/A"
 
     sym_upper = str(sym).upper()
     is_bear = (
@@ -357,12 +362,12 @@ def render_precursor_alert(data: dict[str, Any], in_market: bool = True) -> str:
 
     env_tag = templates_facade().normalize_env_tag(data.get("environment", "LIVE"), in_market)
     if not in_market:
-        header_line = f"🌙 <b>{env_tag} NEW CALL · POST-MARKET EOD WATCHLIST [{seg}]</b>"
+        header_line = f"🌙 <b>{env_tag} NEW SETUP · POST-MARKET EOD WATCHLIST [{seg}]</b>"
         off_note = (
             "\n\n⏸️ <i>Market is closed. Setup calibrated for tomorrow's opening gameplan.</i>"
         )
     else:
-        header_line = f"{dir_icon} <b>{env_tag} NEW CALL · PRECURSOR RADAR [{seg}]</b>"
+        header_line = f"{dir_icon} <b>{env_tag} NEW SETUP · PRECURSOR RADAR [{seg}]</b>"
         off_note = ""
 
     is_opt = bool(
@@ -402,8 +407,14 @@ def render_precursor_alert(data: dict[str, Any], in_market: bool = True) -> str:
         f"<b>{sym} [{seg}]</b> · {cmp_label}: <b>₹{ltp:,.2f}</b> · 🧠 <b>Score: {score}/100</b> ({verdict})\n"
         f"🎯 <b>Action: {act_verb}</b> @ <code>{entry_range}</code>{lot_beside_p}\n"
         f"• <b>SL:</b> <code>₹{sl:,.2f}</code>\n"
-        f"• <b>T1 (1.5R):</b> <code>₹{t1:,.2f}</code> — <i>Scale 50% & SL to Cost</i>\n"
-        f"• <b>T2 (2.5R):</b> <code>₹{t2:,.2f}</code> — <i>Full Extension</i>\n"
+        + format_compact_targets_line(
+            f"₹{t1:,.2f}",
+            f"₹{t2:,.2f}" if t2 else None,
+            t1_label="T1 (1.5R)",
+            t2_label="T2 (2.5R)",
+            t1_meta=" — <i>Scale 50% & SL to Cost</i>",
+        )
+        + "\n"
         f"• <b>R:R:</b> <b>{rr}</b>{lot_str}\n"
         f"🚫 <b>{no_chase}</b>\n"
         f"<blockquote expandable>💡 <b>Reason:</b> {factors_str}"
@@ -442,7 +453,9 @@ def render_primed_strike_clock_alert(data: dict[str, Any] | Any, in_market: bool
     raw_plan = d.get("actionable_plan")
     plan = raw_plan if isinstance(raw_plan, dict) else {}
     opt_plan = plan.get("option_plan") if isinstance(plan.get("option_plan"), dict) else {}
-    rr = plan.get("risk_reward") or "1:2.0"
+    from bot.cards.primitives import compute_rr_from_levels
+
+    rr = plan.get("risk_reward") or compute_rr_from_levels(trigger, sl, t1) or "N/A"
 
     env_tag = templates_facade().normalize_env_tag(d.get("environment", "LIVE"), in_market)
     header = f"🎯 <b>{env_tag} ADVANCE CALL · PREDATOR STRIKE CLOCK (T-60s) [{seg}]</b>"

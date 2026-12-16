@@ -52,6 +52,76 @@ class SpreadEvaluationResult:
     roll_plan: Optional[dict[str, Any]] = None
 
 
+def resolve_spread_only_plan(alert: Any) -> Optional[dict[str, Any]]:
+    """
+    SSOT extractor for defined-risk SPREAD_ONLY vertical spread metadata.
+    Returns normalized spread parameters if and only if the alert mandates SPREAD_ONLY
+    and carries a valid hedged spread definition; otherwise returns None.
+    """
+    if alert is None:
+        return None
+    if isinstance(alert, dict):
+        plan = alert.get("actionable_plan") or {}
+        metrics = alert.get("metrics") or {}
+        pref = str(alert.get("preferred_vehicle") or "").upper()
+    else:
+        plan = getattr(alert, "actionable_plan", None) or {}
+        metrics = getattr(alert, "metrics", None) or {}
+        pref = str(getattr(alert, "preferred_vehicle", None) or "").upper()
+
+    plan = plan if isinstance(plan, dict) else {}
+    metrics = metrics if isinstance(metrics, dict) else {}
+    hedge_plan = plan.get("hedge_plan") or metrics.get("hedge_plan") or plan.get("hedged_spread")
+    if not isinstance(hedge_plan, dict) or not hedge_plan:
+        return None
+
+    hp_pref = str(
+        hedge_plan.get("preferred_vehicle")
+        or plan.get("preferred_vehicle")
+        or metrics.get("preferred_vehicle")
+        or pref
+        or ""
+    ).upper()
+    if hp_pref != "SPREAD_ONLY":
+        return None
+
+    try:
+        net_debit = float(
+            hedge_plan.get("net_debit_per_share")
+            or hedge_plan.get("net_debit")
+            or hedge_plan.get("entry_net_debit")
+            or 0.0
+        )
+    except (TypeError, ValueError):
+        net_debit = 0.0
+    try:
+        spread_sl = float(hedge_plan.get("spread_stop_loss") or 0.0)
+    except (TypeError, ValueError):
+        spread_sl = 0.0
+    try:
+        width = float(hedge_plan.get("strike_width") or 0.0)
+    except (TypeError, ValueError):
+        width = 0.0
+    if net_debit <= 0 and spread_sl <= 0 and width <= 0:
+        return None
+
+    max_loss_pts = (
+        round(max(0.0, net_debit - spread_sl), 2)
+        if net_debit > 0 and spread_sl > 0
+        else round(net_debit * 0.50, 2)
+        if net_debit > 0
+        else 0.0
+    )
+    return {
+        "preferred_vehicle": "SPREAD_ONLY",
+        "net_debit_per_share": net_debit,
+        "spread_stop_loss": spread_sl,
+        "strike_width": width,
+        "max_loss_pts": max_loss_pts,
+        "hedge_plan": hedge_plan,
+    }
+
+
 @dataclass
 class VIXStrategyRegime:
     """Institutional Volatility Regime for Options Strategy Selection."""

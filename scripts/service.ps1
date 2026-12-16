@@ -23,7 +23,8 @@ param (
     [int]$TimeoutSeconds = 90,
     [switch]$Reload,
     [switch]$Calibrate,
-    [switch]$SplitWorker
+    [switch]$SplitWorker,
+    [switch]$Monolith
 )
 
 $ErrorActionPreference = "Stop"
@@ -131,7 +132,7 @@ function Get-ServiceStatus {
     try {
         $pInfo = if (Test-Path $PidFile) { Get-Content -Path $PidFile -Raw | ConvertFrom-Json } else { $null }
         $workerMatch = Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%engine.worker_runner%'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "python*" } | Select-Object -First 1
+            Where-Object { $_.Name -like "python*" } | Sort-Object WorkingSetSize -Descending | Select-Object -First 1
         $wPid = if ($workerMatch) { $workerMatch.ProcessId } elseif ($pInfo) { $pInfo.worker_pid } else { $null }
         $wAlive = $wPid -and (Get-Process -Id $wPid -ErrorAction SilentlyContinue)
         if ($wAlive) {
@@ -243,10 +244,11 @@ $startupInfo = $startupClass.CreateInstance()
 $startupInfo.ShowWindow = 0  # SW_HIDE (0): zero black console window
 
 $processClass = [wmiclass]"Win32_Process"
+$UseSplitWorker = ($SplitWorker -or (-not $Monolith))
 $reloadFlag = if ($Reload) { "--reload" } else { "" }
 $userProf = [System.Environment]::GetFolderPath('UserProfile')
-$processRoleEnv = if ($SplitWorker) { "control" } else { "all" }
-$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
+$processRoleEnv = if ($UseSplitWorker) { "control" } else { "all" }
+$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
 $bRes = $processClass.Create($backendCmd, $RootDir, $startupInfo)
 $backendPid = $bRes.ProcessId
 
@@ -299,19 +301,19 @@ try {
     }
 } catch {}
 
-# 4. Launch Standalone Compute Worker if -SplitWorker is requested
+# 4. Launch Standalone Compute Worker (default Control/Compute split unless -Monolith)
 $workerPid = $null
-if ($SplitWorker) {
+if ($UseSplitWorker) {
     $workerOut = Join-Path $LogDir "worker.log"
     $workerErr = Join-Path $LogDir "worker_err.log"
     Write-Host "[*] Launching detached Compute Worker (CHANAKYA_PROCESS_ROLE=compute) ..." -ForegroundColor Cyan
-    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
+    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
     $wRes = $processClass.Create($workerCmd, $RootDir, $startupInfo)
     $workerPid = $wRes.ProcessId
     Start-Sleep -Milliseconds 500
     try {
         $pyWorker = Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%engine.worker_runner%'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "python*" } | Select-Object -First 1
+            Where-Object { $_.Name -like "python*" } | Sort-Object WorkingSetSize -Descending | Select-Object -First 1
         if ($pyWorker) { $workerPid = $pyWorker.ProcessId }
     } catch {}
     if ($workerPid -and (Get-Process -Id $workerPid -ErrorAction SilentlyContinue)) {
@@ -361,7 +363,7 @@ if (-not $NoFrontend -and (Test-Path $FrontendDir)) {
 }
 
 # Save PID info
-$recordedRole = if ($SplitWorker) { "split" } else { "all" }
+$recordedRole = if ($UseSplitWorker) { "split" } else { "all" }
 $pids = @{
     backend_pid = $backendPid
     worker_pid = $workerPid

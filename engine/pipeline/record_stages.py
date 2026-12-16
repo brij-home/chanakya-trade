@@ -31,6 +31,31 @@ from config.constants import (
 )
 from engine.alert_expiry import is_alert_option_premium_level
 from market.instruments import format_strike
+import threading
+
+_PREDATOR_WARN_LOCK = threading.Lock()
+_PREDATOR_WARN_LAST: dict[tuple[str, str], float] = {}
+
+
+def _should_log_predator_cap_warning(
+    idx_name: str, direction: str, *, cooldown_sec: float = 600.0
+) -> bool:
+    """Rate-limit repeated Predator Index lock warnings per (index, direction)."""
+    now_m = time.monotonic()
+    k = (str(idx_name or "").upper(), str(direction or "").upper())
+    with _PREDATOR_WARN_LOCK:
+        last = _PREDATOR_WARN_LAST.get(k)
+        if last is not None and (now_m - last) < cooldown_sec:
+            return False
+        _PREDATOR_WARN_LAST[k] = now_m
+        return True
+
+
+def clear_predator_cap_warn_cache() -> None:
+    """Reset Predator lock warning throttle cache (for tests / singleton resets)."""
+    with _PREDATOR_WARN_LOCK:
+        _PREDATOR_WARN_LAST.clear()
+
 
 _OPPOSING_QUARANTINE_TTL_SEC: float = 1200.0
 _SAME_DIR_LOCKOUT_TTL_SEC: float = 1800.0
@@ -903,12 +928,16 @@ def evaluate_post_stop_and_quarantine_gates(
                         f"({alert.direction}) due to verified {override_reason}."
                     )
                 else:
-                    logger.warning(
+                    msg = (
                         f"[AutoAlertEngine] 🛡️ Predator Index Directional Attempt Cap REACHED for {idx_name} ({alert.direction}): "
                         f"{len(recent_idx_fails)} stopped attempts in the last hour. 1-hour directional lock active "
                         f"(elapsed {elapsed_idx_fail / 60:.1f}m < 60m). "
                         f"Suppressing {alert.alert_type} ({alert.symbol}). Halting counter-trend index attempts to preserve capital."
                     )
+                    if _should_log_predator_cap_warning(idx_name, str(alert.direction or "")):
+                        logger.warning(msg)
+                    else:
+                        logger.debug(msg)
                     return False, is_idx_target
 
     # 00f-1d. In-Flight Index Thesis Shield & Pacing Governor

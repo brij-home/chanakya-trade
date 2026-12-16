@@ -223,6 +223,7 @@ class EngineScanAfternoonTrendMixin:
                         days=1,
                         min_bars=3,
                         ohlcv_map=ohlcv_map,
+                        allow_rest_fallback=(ohlcv_map is None),
                     )
 
                 if df_5m is None or len(df_5m) < 3:
@@ -237,7 +238,7 @@ class EngineScanAfternoonTrendMixin:
                             df_5m,
                             timeframe="5m",
                             quotes_map=quotes_map,
-                            allow_rest_futures=True,
+                            allow_rest_futures=(ohlcv_map is None),
                         )
                         if aug_at is not None:
                             df_5m = aug_at

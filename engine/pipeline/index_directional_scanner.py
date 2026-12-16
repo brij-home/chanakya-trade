@@ -577,7 +577,16 @@ def scan_index_directional_setups(
                     )
                 )
 
-                if is_thrust:
+                is_spread_only_alert = bool(
+                    a.actionable_plan.get("preferred_vehicle") == "SPREAD_ONLY"
+                    or a.actionable_plan.get("instrument_type") == "OPTION_SPREAD"
+                    or (
+                        isinstance(a.actionable_plan.get("hedge_plan"), dict)
+                        and a.actionable_plan["hedge_plan"].get("preferred_vehicle")
+                        == "SPREAD_ONLY"
+                    )
+                )
+                if is_thrust and not is_spread_only_alert:
                     tick_step = (
                         2.0 if sym == "NIFTY" else (10.0 if sym in ("BANKNIFTY", "SENSEX") else 1.0)
                     )

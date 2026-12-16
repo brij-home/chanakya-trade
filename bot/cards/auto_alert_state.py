@@ -8,8 +8,35 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from config.taxonomy import is_crypto_alert
 
 logger = logging.getLogger("bot.alert_templates")
+
+
+def resolve_alert_in_market(alert_or_dict: Any, in_market: Optional[bool] = None) -> bool:
+    """Resolve live-market status automatically when callers leave `in_market=None`."""
+    if in_market is not None:
+        return bool(in_market)
+    if is_crypto_alert(alert_or_dict):
+        return True
+    exch = (
+        alert_or_dict.get("exchange", "NSE")
+        if isinstance(alert_or_dict, dict)
+        else getattr(alert_or_dict, "exchange", "NSE")
+    ) or "NSE"
+    try:
+        from engine.alerts import _is_market_hours
+
+        return bool(_is_market_hours(str(exch)))
+    except Exception as e_mh:
+        logger.debug(f"[bot.cards] _is_market_hours fallback for {exch}: {e_mh}")
+        try:
+            from market.calendar import is_market_open
+
+            return bool(is_market_open(str(exch).upper()))
+        except Exception as e_cal:
+            logger.debug(f"[bot.cards] is_market_open fallback for {exch}: {e_cal}")
+            return True
 
 
 @dataclass
@@ -105,3 +132,6 @@ class AutoAlertRenderState:
     wait_rule: Any = None
     wait_str: Any = None
     warn_str: Any = None
+
+    def __post_init__(self) -> None:
+        self.in_market = resolve_alert_in_market(self.alert, self.in_market)

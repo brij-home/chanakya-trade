@@ -333,6 +333,9 @@ class UnifiedFyersRateGate:
         self._rtt_ewma_data_ms: float = 0.0
         self._rtt_baseline_data_ms: float = 0.0
         self._rtt_samples_data: int = 0
+        self._rtt_ewma_chain_ms: float = 0.0
+        self._rtt_baseline_chain_ms: float = 0.0
+        self._rtt_samples_chain: int = 0
         self._rtt_ewma_tx_ms: float = 0.0
         self._rtt_baseline_tx_ms: float = 0.0
         self._rtt_samples_tx: int = 0
@@ -437,6 +440,9 @@ class UnifiedFyersRateGate:
             self._rtt_ewma_data_ms = 0.0
             self._rtt_baseline_data_ms = 0.0
             self._rtt_samples_data = 0
+            self._rtt_ewma_chain_ms = 0.0
+            self._rtt_baseline_chain_ms = 0.0
+            self._rtt_samples_chain = 0
             self._rtt_ewma_tx_ms = 0.0
             self._rtt_baseline_tx_ms = 0.0
             self._rtt_samples_tx = 0
@@ -877,6 +883,7 @@ class UnifiedFyersRateGate:
     ) -> None:
         """Release an active socket slot and feed response RTT into congestion telemetry."""
         is_tx = _is_tx_category(category)
+        is_chain = category == FyersCallCategory.DEPTH_CHAIN
         with self._cond:
             if is_tx:
                 if self._in_flight_tx > 0:
@@ -885,11 +892,18 @@ class UnifiedFyersRateGate:
                 if self._in_flight_data > 0:
                     self._in_flight_data -= 1
             if rtt_ms is not None:
-                self._record_rtt_locked(rtt_ms, is_tx=is_tx, success=success)
+                self._record_rtt_locked(rtt_ms, is_tx=is_tx, is_chain=is_chain, success=success)
             self._cond.notify_all()
 
-    def _record_rtt_locked(self, rtt_ms: float, *, is_tx: bool, success: bool = True) -> None:
-        """Update bounded EWMA RTT and slow-drifting baseline for Vegas-style latency sensing."""
+    def _record_rtt_locked(
+        self,
+        rtt_ms: float,
+        *,
+        is_tx: bool,
+        is_chain: bool = False,
+        success: bool = True,
+    ) -> None:
+        """Update bounded EWMA RTT and slow-drifting baseline per payload class."""
         try:
             sample = max(5.0, min(float(rtt_ms), 15_000.0))
         except (TypeError, ValueError):
@@ -908,6 +922,21 @@ class UnifiedFyersRateGate:
                 self._rtt_baseline_tx_ms = 0.25 * sample + 0.75 * self._rtt_baseline_tx_ms
             else:
                 self._rtt_baseline_tx_ms = 0.02 * sample + 0.98 * self._rtt_baseline_tx_ms
+        elif is_chain:
+            # Heavy multi-strike option-chain payloads (~400-600ms normal) are tracked separately
+            # so they do not falsely skew lightweight quote/history congestion ratio.
+            self._rtt_samples_chain += 1
+            self._rtt_ewma_chain_ms = (
+                sample
+                if self._rtt_samples_chain == 1
+                else (alpha * sample + (1.0 - alpha) * self._rtt_ewma_chain_ms)
+            )
+            if self._rtt_baseline_chain_ms <= 0.0:
+                self._rtt_baseline_chain_ms = sample
+            elif success and sample < self._rtt_baseline_chain_ms:
+                self._rtt_baseline_chain_ms = 0.25 * sample + 0.75 * self._rtt_baseline_chain_ms
+            else:
+                self._rtt_baseline_chain_ms = 0.02 * sample + 0.98 * self._rtt_baseline_chain_ms
         else:
             self._rtt_samples_data += 1
             self._rtt_ewma_data_ms = (
@@ -933,7 +962,12 @@ class UnifiedFyersRateGate:
         if rtt_ms is None:
             return
         with self._lock:
-            self._record_rtt_locked(rtt_ms, is_tx=_is_tx_category(category), success=success)
+            self._record_rtt_locked(
+                rtt_ms,
+                is_tx=_is_tx_category(category),
+                is_chain=(category == FyersCallCategory.DEPTH_CHAIN),
+                success=success,
+            )
 
     @contextmanager
     def lease(
@@ -1574,6 +1608,8 @@ class UnifiedFyersRateGate:
                 or minute_shield_active,
                 "rtt_ewma_ms": round(self._rtt_ewma_data_ms, 1),
                 "rtt_baseline_ms": round(self._rtt_baseline_data_ms, 1),
+                "chain_rtt_ewma_ms": round(self._rtt_ewma_chain_ms, 1),
+                "chain_rtt_baseline_ms": round(self._rtt_baseline_chain_ms, 1),
                 "rtt_congestion_ratio": rtt_ratio,
                 "in_flight_data": self._in_flight_data,
                 "max_in_flight_data": max_inflight_eff,

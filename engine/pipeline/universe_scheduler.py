@@ -912,6 +912,7 @@ def record_armed_radar_alerts(
     enable_seconds_confirmation: bool = True,
     seconds_verify_fn: Optional[Callable[[str, str], dict[str, Any]]] = None,
     max_seconds_checks: int = 5,
+    allow_seconds_rest: bool = True,
 ) -> list[Any]:
     """Build, enrich, and record armed/triggered radar alerts within a strict budget."""
     import os
@@ -990,7 +991,16 @@ def record_armed_radar_alerts(
             ):
                 sec_checks_done += 1
                 try:
-                    sec_meta = sec_checker(st.symbol, st.direction)
+                    try:
+                        sec_meta = sec_checker(
+                            st.symbol,
+                            st.direction,
+                            allow_rest_fallback=allow_seconds_rest,
+                        )
+                    except TypeError:
+                        sec_meta = (
+                            sec_checker(st.symbol, st.direction) if allow_seconds_rest else None
+                        )
                     if isinstance(sec_meta, dict) and sec_meta.get("status") == "AVAILABLE":
                         if sec_meta.get("accepted") is True:
                             eff_signals.append("15S_CONFIRMED")
@@ -1281,26 +1291,60 @@ def run_armed_radar_pretrigger_pass(
             if isinstance(s_key, str) and s_key.endswith(":5m"):
                 shadow_ohlcv[s_key[:-3]] = s_df
 
-        rest_hydrations = 0
-        hydrate_cutoff = armed_deadline - max(5.5, float(budget_sec) * 0.5)
+        from engine.market_data_bus import get_ohlcv_cached_first
+        from engine.shared_executors import get_io_executor
+
+        missing_bg: list[tuple[str, str]] = []
         for s_sym in shadow_syms:
             c_sym = canonical_alert_symbol(s_sym).upper()
             if c_sym not in shadow_ohlcv:
-                if time.monotonic() >= hydrate_cutoff or rest_hydrations >= 4:
+                if time.monotonic() >= (armed_deadline - 1.5):
                     break
-                rest_hydrations += 1
                 ex_sym = "BSE" if c_sym in ("SENSEX", "BANKEX") else "NSE"
-                df_cached = get_shared_intraday_df_fn(
+                df_cached = get_ohlcv_cached_first(
                     c_sym,
-                    ex_sym,
-                    interval="5m",
+                    exchange=ex_sym,
+                    interval="5minute",
                     days=2,
                     min_bars=12,
-                    is_test_env=False,
+                    ohlcv_map=ohlcv_map,
+                    allow_rest_fallback=False,
                 )
                 if df_cached is not None and not df_cached.empty:
                     shadow_ohlcv[c_sym] = df_cached
                     ohlcv_map.setdefault(f"{c_sym}:5m", df_cached)
+                elif len(missing_bg) < 4:
+                    missing_bg.append((c_sym, ex_sym))
+
+        import os as _os_arm
+
+        if missing_bg and not (
+            _os_arm.environ.get("CHANAKYA_TESTING") == "1"
+            or "PYTEST_CURRENT_TEST" in _os_arm.environ
+        ):
+
+            def _bg_hydrate_shadow(pairs: list[tuple[str, str]]) -> None:
+                for b_sym, b_exch in pairs:
+                    try:
+                        get_shared_intraday_df_fn(
+                            b_sym,
+                            b_exch,
+                            interval="5m",
+                            days=2,
+                            min_bars=12,
+                            is_test_env=False,
+                        )
+                    except Exception as exc_bg:
+                        logger.debug(
+                            "[UniverseScheduler] Background shadow hydration failed for %s: %s",
+                            b_sym,
+                            exc_bg,
+                        )
+
+            try:
+                get_io_executor().submit(_bg_hydrate_shadow, missing_bg)
+            except Exception as exc_sub:
+                logger.debug("[UniverseScheduler] Background shadow submit skipped: %s", exc_sub)
 
         if not shadow_ohlcv or time.monotonic() >= (armed_deadline - 1.0):
             return []
@@ -1384,7 +1428,8 @@ def run_armed_radar_pretrigger_pass(
             enrich_fno_fn=enrich_fno_fn,
             record_alert_fn=record_alert_fn,
             pool_tls=pool_tls,
-            budget_sec=min(6.0, rem_arm_budget),
+            budget_sec=min(4.0, rem_arm_budget),
+            allow_seconds_rest=False,
         )
     finally:
         if pool_tls is not None:

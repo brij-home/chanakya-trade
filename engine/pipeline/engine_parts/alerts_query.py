@@ -33,6 +33,7 @@ class EngineAlertsQueryMixin:
         is_archived: Optional[bool] = None,
         segment: Optional[str | list[str]] = None,
         horizon: Optional[str] = None,
+        vehicle: Optional[str | list[str]] = None,
     ) -> list[AutoAlert]:
         """Returns buffered alerts with optional filtering and active/archived partitioning."""
 
@@ -80,21 +81,33 @@ class EngineAlertsQueryMixin:
             res = [a for a in res if (a.created_at or "").startswith(today_str)]
 
         if segment:
-            from engine.alert_preferences import classify_alert_segment, normalize_segment_list
+            from config.taxonomy import (
+                CANONICAL_SEGMENTS,
+                classify_alert_segment,
+                normalize_segment_list,
+            )
 
             allowed_segs = set(normalize_segment_list(segment))
-
             raw_tokens = (
                 [segment.upper()] if isinstance(segment, str) else [str(s).upper() for s in segment]
             )
-
             if "ALL" not in raw_tokens:
-                res = [
-                    a
-                    for a in res
-                    if (getattr(a, "segment", None) or classify_alert_segment(a)).upper()
-                    in allowed_segs
-                ]
+
+                def _canonical_seg(al: Any) -> str:
+                    raw = str(getattr(al, "segment", None) or "").upper()
+                    return raw if raw in CANONICAL_SEGMENTS else classify_alert_segment(al)
+
+                res = [a for a in res if _canonical_seg(a) in allowed_segs]
+
+        if vehicle:
+            from config.taxonomy import classify_execution_vehicle, normalize_vehicle_list
+
+            allowed_vehs = set(normalize_vehicle_list(vehicle))
+            raw_vtokens = (
+                [vehicle.upper()] if isinstance(vehicle, str) else [str(v).upper() for v in vehicle]
+            )
+            if "ALL" not in raw_vtokens:
+                res = [a for a in res if classify_execution_vehicle(a) in allowed_vehs]
 
         if horizon:
             h_upper = horizon.upper()

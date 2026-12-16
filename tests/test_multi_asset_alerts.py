@@ -152,7 +152,7 @@ def test_mcx_commodity_alert_template_rendering():
     )
 
     rendered = render_auto_alert(alert, in_market=True)
-    assert "[LIVE] NEW CALL · MCX MOMENTUM" in rendered or "[LIVE] MCX MOMENTUM" in rendered
+    assert "[LIVE] NEW SETUP · MCX MOMENTUM" in rendered or "[LIVE] MCX MOMENTUM" in rendered
     assert rendered.count("[LIVE]") == 1
     assert "[REAL / LIVE" not in rendered
     assert "MCX Commodity Plan" not in rendered
@@ -195,7 +195,7 @@ def test_cds_currency_alert_template_rendering():
 
     rendered = render_auto_alert(alert, in_market=True)
     assert (
-        "[LIVE] NEW CALL · CURRENCY BREAKOUT" in rendered or "[LIVE] CURRENCY BREAKOUT" in rendered
+        "[LIVE] NEW SETUP · CURRENCY BREAKOUT" in rendered or "[LIVE] CURRENCY BREAKOUT" in rendered
     )
     assert rendered.count("[LIVE]") == 1
     assert "[REAL / LIVE" not in rendered

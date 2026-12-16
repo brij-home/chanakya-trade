@@ -42,21 +42,31 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
         (st.vix_val is not None and float(st.vix_val) > 0.0 and float(st.vix_val) < 13.0)
         or st.extra.get("is_low_vix_range")
     )
-    is_chop_regime = bool(
-        (
-            dtime(11, 30) <= st.now_dt.time() <= dtime(14, 0)
-            and vel_score < 65
-            and not any(s in spec.coiling_signals for s in st.signals)
-        )
-        or is_low_vix
-        or vel_regime == "CHOP_PINNED"
-        or vel_score < 55
-    )
     is_explosive = bool(
         st.is_institutional_thrust
         or vel_score >= 75
-        or (("DAY_HIGH_BREAKOUT" if spec.is_bullish else "DAY_LOW_BREAKDOWN") in st.signals)
+        or any(
+            s in st.signals
+            for s in (
+                ("DAY_HIGH_BREAKOUT" if spec.is_bullish else "DAY_LOW_BREAKDOWN"),
+                ("CAMARILLA_H5_EXPANSION" if spec.is_bullish else "CAMARILLA_L5_EXPANSION"),
+                ("CAMARILLA_H4_BREAKOUT" if spec.is_bullish else "CAMARILLA_L4_BREAKDOWN"),
+            )
+        )
         or vel_regime == "LEADER_EXPANSION"
+    )
+    is_chop_regime = bool(
+        not is_explosive
+        and (
+            (
+                dtime(11, 30) <= st.now_dt.time() <= dtime(14, 0)
+                and vel_score < 65
+                and not any(s in spec.coiling_signals for s in st.signals)
+            )
+            or is_low_vix
+            or vel_regime == "CHOP_PINNED"
+            or vel_score < 55
+        )
     )
 
     dte = 7
@@ -166,6 +176,15 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
             ]
             if d_viable:
                 pref = d_viable
+            opp_wall_cap = (
+                float(
+                    (gex_data.get("call_wall") if gex_data else 0.0) or st.max_call_oi_strike or 0.0
+                )
+                if spec.is_bullish
+                else float(
+                    (gex_data.get("put_wall") if gex_data else 0.0) or st.max_put_oi_strike or 0.0
+                )
+            )
             pref.sort(
                 key=lambda c: (
                     abs(
@@ -181,6 +200,25 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
                         else 0.0
                     )
                     + abs(float(getattr(c, "strike", 0.0)) - otm_target) / max(1.0, step) * 0.1
+                    + (
+                        0.45
+                        if (
+                            opp_wall_cap > 0
+                            and (
+                                (
+                                    spec.is_bullish
+                                    and opp_wall_cap >= strike + step
+                                    and float(getattr(c, "strike", 0.0)) > opp_wall_cap
+                                )
+                                or (
+                                    (not spec.is_bullish)
+                                    and opp_wall_cap <= strike - step
+                                    and float(getattr(c, "strike", 0.0)) < opp_wall_cap
+                                )
+                            )
+                        )
+                        else 0.0
+                    )
                 )
             )
             otm_cand = pref[0]
@@ -238,11 +276,18 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
     spread_pct = float(st.extra.get("bid_ask_spread_pct", 0.0))
     is_wall_coll = bool(st.extra.get("is_wall_collision"))
 
+    mandate_reason = "Defined Risk / Theta & Wall Defense"
     if mandate_aft:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = "Defined Risk / Late-Day Theta Defense"
         guidance = f"🚀 AFTERNOON TREND EXPANSION: Execute defined-risk {spec.spread_title} only to eliminate late-day theta decay."
     elif st.vix_regime_info.mandate_spread or is_low_vix:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = (
+            "Defined Risk / Low-VIX Theta Defense"
+            if is_low_vix
+            else "Defined Risk / High-VIX IV Defense"
+        )
         guidance = (
             f"⚠️ LOW-VIX REGIME (India VIX {st.vix_val:.1f} < 13.0): Execute defined-risk {spec.spread_title} only."
             if is_low_vix
@@ -250,26 +295,33 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
         )
     elif is_high_iv:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = "Defined Risk / High-VIX IV Defense"
         guidance = f"⚠️ HIGH-VIX REGIME (India VIX {st.vix_val:.1f} >= 17.5): Execute defined-risk {spec.spread_title} or Deep ITM only."
     elif is_0dte_late:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = "Defined Risk / 0DTE Theta Collapse Defense"
         guidance = (
             f"⚠️ 0DTE LATE SESSION THETA COLLAPSE: Execute defined-risk {spec.spread_title} only."
         )
     elif is_0dte_midday:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = "Defined Risk / 0DTE Midday Theta Defense"
         guidance = f"⚠️ 0DTE MIDDAY THETA TRAP: Execute defined-risk {spec.spread_title} only."
     elif is_gex_pin_active:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = "Defined Risk / Positive Gamma Pin Defense"
         guidance = f"⚠️ POSITIVE DEALER GAMMA PIN (Net GEX +₹{net_gex / 1e7:,.1f} Cr): {spec.spread_title} required."
     elif is_wide_risk:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = f"Defined Risk / Wide Spot Stop ({st.extra['actual_spot_risk']:.0f} pts)"
         guidance = f"🛡️ WIDE STRUCTURAL SPOT RISK ({st.extra['actual_spot_risk']:.1f} pts): Execute defined-risk {spec.spread_title}."
     elif spread_pct > 2.5:
         pref_veh = "SPREAD_ONLY"
+        mandate_reason = "Defined Risk / Wide Bid-Ask Defense"
         guidance = f"⚠️ WIDE BID-ASK SPREAD ({spread_pct:.1f}%): Execute defined-risk {spec.spread_title} only using strict limit orders."
     elif is_midday:
         pref_veh = "HEDGED_SPREAD"
+        mandate_reason = "Defined Risk / Midday Chop Defense"
         guidance = f"⚠️ MIDDAY CHOP WINDOW: Execute {spec.spread_title} to avoid theta decay."
     elif gex_regime == "NEGATIVE_GAMMA_ACCELERATION" and (
         (spot >= gex_flip) if spec.is_bullish else (spot <= gex_flip)
@@ -281,6 +333,9 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
     else:
         pref_veh = "NAKED_OPTION_OR_SPREAD"
         guidance = f"High Momentum: Fast scalpers can trade Naked {spec.option_type}; for defined risk, trade {spec.spread_title}."
+
+    if is_wall_coll and mandate_reason == "Defined Risk / Theta & Wall Defense":
+        mandate_reason = "Defined Risk / Opposing OI Wall Defense"
 
     is_spread_mandated = bool(
         mandate_aft
@@ -305,10 +360,28 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
             max_profit = round((s_width - net_debit) * st.lot_sz, 2)
             be_spot = round(strike + (net_debit * sign), 2)
             rr_sp = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
+            eff_regime_label = (
+                "WIDE STRUCTURE SPREAD"
+                if actual_width > w_exp
+                else (
+                    "TREND CONTINUATION"
+                    if (is_chop_regime and actual_width > w_trend)
+                    else regime_label
+                )
+            )
+            bk_70_val = round(net_debit + 0.70 * (actual_width - net_debit), 2)
+            sp_sl_val = round(net_debit * 0.50, 2)
+            spot_ref_note = (
+                f"or if Spot touches ₹{sell_strike:,.0f}"
+                if dte <= 1
+                else f"Expiry Pin: Spot ₹{sell_strike:,.0f}"
+            )
             hedge_plan = {
                 "strategy": spec.spread_strategy_name,
                 "sentiment": spec.direction,
                 "preferred_vehicle": pref_veh if not is_spread_mandated else "SPREAD_ONLY",
+                "mandate_reason": mandate_reason,
+                "dte": dte,
                 "description": f"Buy {format_strike(strike)} {spec.option_type} & Sell {format_strike(sell_strike)} {spec.option_type} (Defined Risk / Capped Loss)",
                 "buy_leg": f"BUY {clean_sym} {format_strike(strike)} {spec.option_type} @ ₹{opt_ltp:,.1f}",
                 "sell_leg": f"SELL {clean_sym} {format_strike(sell_strike)} {spec.option_type} @ ₹{sell_prem:,.1f}",
@@ -328,7 +401,7 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
                 "short_delta": round(short_delta, 2),
                 "net_spread_delta": net_spread_delta,
                 "net_delta": net_spread_delta,
-                "adaptive_regime": f"{regime_label} ({int(actual_width)} pt width)"
+                "adaptive_regime": f"{eff_regime_label} ({int(actual_width)} pt width)"
                 if actual_width > 0
                 else regime_note,
                 "greeks": {
@@ -336,11 +409,11 @@ def _build_hedged_spread(spec: DirectionSpec, st: DirectionalEvalState) -> dict[
                     "short_delta": round(short_delta, 2),
                     "net_delta": net_spread_delta,
                 },
-                "booking_target_70": round(net_debit + 0.70 * (actual_width - net_debit), 2),
-                "spread_stop_loss": round(net_debit * 0.50, 2),
+                "booking_target_70": bk_70_val,
+                "spread_stop_loss": sp_sl_val,
                 "booking_rule": (
-                    f"Book 70%–80% Max Profit (Net Spread value ₹{round(net_debit + 0.70 * (actual_width - net_debit), 2):,.1f}) "
-                    f"or if Spot touches {sell_strike:,.0f}. Stop loss below ₹{round(net_debit * 0.50, 2):,.1f}."
+                    f"Book 70%–80% Max Profit (Net Spread value ₹{bk_70_val:,.1f}; {spot_ref_note}). "
+                    f"Stop loss below ₹{sp_sl_val:,.1f} spread value."
                 ),
                 "margin_benefit_note": "SEBI Hedged Margin: ~70% margin reduction when executing both legs simultaneously.",
                 "peace_of_mind_benefit": "Zero Theta Bleed — short OTM leg finances time decay. Maximum risk strictly capped.",
@@ -715,13 +788,35 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
         None,
     )
     gex_data = sp_res["gex_data"]
-    pdl_sw = spec.is_bullish and any(
-        s in ("PDL_DEMAND_REJECTION", "FAILED_DAY_LOW_BREAKDOWN", "DEMAND_ZONE_SWEEP")
-        for s in signals
+    pdl_sw = spec.is_bullish and (
+        "PDL_DEMAND_REJECTION" in signals
+        or (
+            "FAILED_DAY_LOW_BREAKDOWN" in signals
+            and bool(
+                st.prev_day_low
+                and st.day_low
+                and st.day_low <= st.prev_day_low * 1.001
+                and spot >= st.prev_day_low * 0.999
+            )
+        )
     )
-    pdh_sw = (not spec.is_bullish) and any(
-        s in ("PDH_SUPPLY_REJECTION", "FAILED_DAY_HIGH_BREAKOUT", "SUPPLY_ZONE_SWEEP")
-        for s in signals
+    pdh_sw = (not spec.is_bullish) and (
+        "PDH_SUPPLY_REJECTION" in signals
+        or (
+            "FAILED_DAY_HIGH_BREAKOUT" in signals
+            and bool(
+                st.prev_day_high
+                and st.day_high
+                and st.day_high >= st.prev_day_high * 0.999
+                and spot <= st.prev_day_high * 1.001
+            )
+        )
+    )
+    day_low_sw = spec.is_bullish and any(
+        s in ("FAILED_DAY_LOW_BREAKDOWN", "DEMAND_ZONE_SWEEP") for s in signals
+    )
+    day_high_sw = (not spec.is_bullish) and any(
+        s in ("FAILED_DAY_HIGH_BREAKOUT", "SUPPLY_ZONE_SWEEP") for s in signals
     )
     sweep_sigs = (
         (
@@ -743,6 +838,33 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
     )
     thrust_det = signal_tags.get(thrust_k, {})
 
+    reversal_style_sigs = {
+        "FAILED_DAY_LOW_BREAKDOWN",
+        "FAILED_DAY_HIGH_BREAKOUT",
+        "INTRADAY_CAPITULATION_REVERSAL",
+        "INTRADAY_CAPITULATION_TOP",
+        "PDL_DEMAND_REJECTION",
+        "PDH_SUPPLY_REJECTION",
+        "DAY_LOW_DEMAND_BOUNCE",
+        "DAY_HIGH_SUPPLY_REJECTION",
+        "ACCUMULATION_BOTTOM",
+        "DISTRIBUTION_TOP",
+        "DEMAND_ZONE_SWEEP",
+        "SUPPLY_ZONE_SWEEP",
+        "SMT_BULLISH_DIVERGENCE",
+        "SMT_BEARISH_DIVERGENCE",
+    }
+    counter_cpr_style = (
+        (st.cpr_bottom > 0 and spot < st.cpr_bottom * 0.997)
+        if spec.is_bullish
+        else (st.cpr_top > 0 and spot > st.cpr_top * 1.003)
+    )
+    resolved_setup_style = (
+        "REVERSAL"
+        if (any(s in reversal_style_sigs for s in signals) or counter_cpr_style)
+        else "CONTINUATION"
+    )
+
     alert = AutoAlert(
         alert_id=generate_alert_id(
             clean_sym,
@@ -754,6 +876,7 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
         symbol=clean_sym,
         exchange=st.opt_exchange,
         direction=spec.direction,
+        setup_style=resolved_setup_style,
         headline=annotated_hl,
         summary=f"{summary} | OTE: {entry_range_str} | No Chase > ₹{no_chase_lvl:,.1f} | Rule: 50% @ T1 -> SL to BE",
         ltp=opt_ltp or spot,
@@ -812,6 +935,8 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
             "mss": any(s in spec.choch_signals for s in signals),
             "pdl_sweep": pdl_sw,
             "pdh_sweep": pdh_sw,
+            "day_low_sweep": day_low_sw,
+            "day_high_sweep": day_high_sw,
             "has_structural_sweep": bool(fractal_info.get("has_micro_sweep"))
             or any(s in sweep_sigs for s in signals),
             "day_high": st.day_high,

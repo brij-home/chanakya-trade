@@ -11,6 +11,13 @@ from typing import Any, Optional
 
 from config.constants import IST
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import (
+    compute_rr_from_levels,
+    dedupe_option_action_and_contract,
+    format_compact_targets_line,
+    format_no_chase_and_discipline,
+    parse_numeric_price,
+)
 
 logger = logging.getLogger("bot.alert_templates")
 
@@ -20,14 +27,11 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
     act = state.act
     act_raw = state.act_raw
     actionable_plan = state.actionable_plan
-    clean_wait = state.clean_wait
     comparator = state.comparator
     entry = state.entry
     entry_p = state.entry_p
     get_lot_size = state.get_lot_size
-    has_letters = state.has_letters
     inst = state.inst
-    inst_u = state.inst_u
     is_crypto_alert = state.is_crypto_alert
     lot_beside_p = state.lot_beside_p
     lot_rr_str = state.lot_rr_str
@@ -47,10 +51,7 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
     t2_disp = state.t2_disp
     t3_disp = state.t3_disp
     tgt2 = state.tgt2
-    tgt2_str = state.tgt2_str
     tgt3 = state.tgt3
-    tgt3_str = state.tgt3_str
-    wait_rule = state.wait_rule
     wait_str = state.wait_str
     if (
         getattr(alert, "exchange", "") == "MCX"
@@ -82,14 +83,7 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
             # Strip redundant exchange prefix for futures contract display (e.g. MCX:NATURALGAS -> NATURALGAS)
             inst = re.sub(r"^MCX:", "", inst, flags=re.IGNORECASE)
 
-        # Deduplicate option type from action verb if contract already specifies it
-        # e.g., act="BUY_CE", inst="CRUDEOIL 8750 CE (16 Oct)" -> act="BUY"
-        inst_u = inst.upper()
-        if any(tok in inst_u for tok in (" CE", " PE", "CE", "PE")) and any(
-            tok in act.upper() for tok in ("_CE", "_PE", " CE", " PE")
-        ):
-            act = re.sub(r"[_\s]*(?:CE|PE)\b", "", act, flags=re.IGNORECASE).strip()
-            act = re.sub(r"\s+", " ", act)
+        act = dedupe_option_action_and_contract(act, inst)
 
         entry = actionable_plan.get("entry_range", f"₹{alert.ltp:,.1f}")
         entry_mcx_num = None
@@ -115,15 +109,7 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
                     )
 
         sl = actionable_plan.get("stop_loss", f"₹{getattr(alert, 'stop_loss', 0):,.1f}")
-        sl_mcx_num = None
-        m_sl = re.search(r"₹?\s*([\d,]+(?:\.\d+)?)", str(sl))
-        if m_sl:
-            try:
-                sl_mcx_num = float(m_sl.group(1).replace(",", ""))
-            except Exception as e_suppressed:
-                logger.debug(
-                    f"[bot.alert_templates] Non-fatal exception suppressed: {e_suppressed}"
-                )
+        sl_mcx_num = parse_numeric_price(sl, default=0.0) or None
 
         lot = actionable_plan.get("lot_size", "")
         lot_num = None
@@ -190,17 +176,22 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
         tgt2_meta = _format_mcx_target_meta(tgt2) if tgt2 else ""
         tgt3_meta = _format_mcx_target_meta(tgt3) if tgt3 else ""
 
-        rr = actionable_plan.get("risk_reward", "1:2.4")
+        t1_mcx_num = parse_numeric_price(tgt1, default=0.0) or None
+        rr = (
+            actionable_plan.get("risk_reward")
+            or compute_rr_from_levels(entry_mcx_num, sl_mcx_num, t1_mcx_num)
+            or "N/A"
+        )
         lot_beside_p = f" (Lot: {lot})" if lot else ""
         lot_str = f" | Lot: {lot}" if lot else ""
         lot_rr_str = lot_str if not lot_beside_p else ""
-        tgt2_str = (
-            f" | <b>T2:</b> <code>{tgt2}</code>{tgt2_meta}" if (tgt2 and tgt2 != tgt1) else ""
-        )
-        tgt3_str = (
-            f" | <b>T3 (Runner):</b> <code>{tgt3}</code>{tgt3_meta}"
-            if (tgt3 and tgt3 not in (tgt1, tgt2))
-            else ""
+        targets_mcx_line = format_compact_targets_line(
+            tgt1,
+            tgt2,
+            tgt3,
+            t1_meta=tgt1_meta,
+            t2_meta=tgt2_meta,
+            t3_meta=tgt3_meta,
         )
         rule = actionable_plan.get("profit_rule", "Book 50% at T1, trail stop to cost.")
         confluence = actionable_plan.get("setup_confluence")
@@ -273,30 +264,9 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
                 f"(Invalidation: ₹{fut_sl:,.1f})"
             )
 
-        no_chase_val = getattr(alert, "no_chase_boundary", None)
-        no_chase_inline = ""
-        if no_chase_val and float(no_chase_val) > 0:
-            comparator = templates_facade().get_no_chase_comparator(alert, actionable_plan, act)
-            no_chase_inline = (
-                f" | 🛑 <b>No-Chase:</b> <i>{comparator} ₹{float(no_chase_val):,.1f}</i>"
-            )
-
-        wait_rule = actionable_plan.get("when_to_wait")
-        wait_str = ""
-        if wait_rule:
-            if no_chase_inline and (
-                "DO NOT CHASE" in wait_rule.upper() or "NO CHASE" in wait_rule.upper()
-            ):
-                clean_wait = re.sub(
-                    r"^(?:DO NOT CHASE|NO CHASE).*?(?:\.(?!\d)|$)\s*",
-                    "",
-                    wait_rule,
-                    flags=re.IGNORECASE,
-                ).strip()
-                has_letters = bool(re.search(r"[a-zA-Z]", clean_wait))
-                wait_str = f"\n• <b>Discipline:</b> <i>{clean_wait}</i>" if has_letters else ""
-            else:
-                wait_str = f"\n• <b>Discipline:</b> <i>{wait_rule}</i>"
+        no_chase_inline, wait_str, _ = format_no_chase_and_discipline(
+            alert, actionable_plan, act, entry_mcx_num, currency="₹", decimals=1
+        )
 
         mini_alt = actionable_plan.get("mini_alternative")
         mini_str = ""
@@ -316,7 +286,7 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
             plan_str = (
                 f"• <b>Action:</b> {act} <b>{inst}</b> @ <code>{entry}</code>{lot_beside_p}\n"
                 f"• <b>SL:</b> <code>{sl}</code>{sl_meta}\n"
-                f"• <b>T1:</b> <code>{tgt1}</code>{tgt1_meta}{tgt2_str}{tgt3_str}\n"
+                f"{targets_mcx_line}\n"
                 f"• <b>R:R:</b> <b>{rr}</b>{lot_rr_str}{no_chase_inline}"
                 f"{capped_risk_str}"
                 f"{confluence_str}"
@@ -350,7 +320,7 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
             plan_str = (
                 f"• <b>Action:</b> {act} <b>{inst}</b> @ <code>{entry}</code>{lot_beside_p}\n"
                 f"• <b>SL:</b> <code>{sl}</code>{sl_meta}\n"
-                f"• <b>T1:</b> <code>{tgt1}</code>{tgt1_meta}{tgt2_str}{tgt3_str}\n"
+                f"{targets_mcx_line}\n"
                 f"• <b>R:R:</b> <b>{rr}</b>{lot_rr_str}{no_chase_inline}"
                 f"{confluence_str}"
                 f"{mini_str}"
@@ -395,44 +365,33 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
         tgt2 = t2_disp
         tgt3 = t3_disp or actionable_plan.get("target_3") or actionable_plan.get("runner")
         sl = actionable_plan.get("stop_loss", f"₹{getattr(alert, 'stop_loss', 0):.4f}")
-        rr = actionable_plan.get("risk_reward", "1:2.2")
-        lot = actionable_plan.get("lot_size", 1000)
-        lot_beside_p = f" (Lot: {lot})" if lot else ""
-        tgt2_str = f" | <b>T2:</b> <code>{tgt2}</code>" if (tgt2 and tgt2 != tgt1) else ""
-        tgt3_str = (
-            f" | <b>T3 (Runner):</b> <code>{tgt3}</code>"
-            if (tgt3 and tgt3 not in (tgt1, tgt2))
-            else ""
+        sl_cds_num = parse_numeric_price(sl, default=0.0) or None
+        t1_cds_num = parse_numeric_price(tgt1, default=0.0) or None
+        rr = (
+            actionable_plan.get("risk_reward")
+            or compute_rr_from_levels(entry_cds_num, sl_cds_num, t1_cds_num)
+            or "N/A"
         )
+        lot = actionable_plan.get("lot_size") or getattr(alert, "lot_size", None)
+        if not lot:
+            try:
+                from engine.position_sizer import get_lot_size
+
+                lot = get_lot_size(getattr(alert, "symbol", ""))
+            except Exception:
+                lot = None
+        lot_beside_p = f" (Lot: {lot})" if lot else ""
+        targets_cds_line = format_compact_targets_line(tgt1, tgt2, tgt3)
         rule = actionable_plan.get("profit_rule", "Scale 50% at T1, move SL to entry.")
-        no_chase_val = getattr(alert, "no_chase_boundary", None)
-        no_chase_inline = ""
-        if no_chase_val and float(no_chase_val) > 0:
-            comparator = templates_facade().get_no_chase_comparator(alert, actionable_plan, act)
-            no_chase_inline = (
-                f" | 🛑 <b>No-Chase:</b> <i>{comparator} ₹{float(no_chase_val):.4f}</i>"
-            )
-        wait_rule = actionable_plan.get("when_to_wait")
-        wait_str = ""
-        if wait_rule:
-            if no_chase_inline and (
-                "DO NOT CHASE" in wait_rule.upper() or "NO CHASE" in wait_rule.upper()
-            ):
-                clean_wait = re.sub(
-                    r"^(?:DO NOT CHASE|NO CHASE).*?(?:\.(?!\d)|$)\s*",
-                    "",
-                    wait_rule,
-                    flags=re.IGNORECASE,
-                ).strip()
-                has_letters = bool(re.search(r"[a-zA-Z]", clean_wait))
-                wait_str = f"\n• <b>Discipline:</b> <i>{clean_wait}</i>" if has_letters else ""
-            else:
-                wait_str = f"\n• <b>Discipline:</b> <i>{wait_rule}</i>"
+        no_chase_inline, wait_str, _ = format_no_chase_and_discipline(
+            alert, actionable_plan, act, entry_cds_num, currency="₹", decimals=4
+        )
+        lot_meta_cds = f" | Lot: {lot}" if lot else ""
         plan_str = (
             f"• <b>Action:</b> {act} <b>{inst}</b> @ <code>{entry}</code>{lot_beside_p}\n"
             f"• <b>SL:</b> <code>{sl}</code>\n"
-            f"• <b>T1:</b> <code>{tgt1}</code>{tgt2_str}{tgt3_str}\n"
-            f"• <b>R:R:</b> <b>{rr}</b> | Lot: {lot}{no_chase_inline}\n"
+            f"{targets_cds_line}\n"
+            f"• <b>R:R:</b> <b>{rr}</b>{lot_meta_cds}{no_chase_inline}\n"
             f"• <b>Playbook:</b> <i>{rule}</i>"
             f"{wait_str}"
         )
@@ -456,44 +415,26 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
         sl = actionable_plan.get(
             "stop_loss", f"${float(getattr(alert, 'stop_loss', 0.0) or 0.0):,.2f}"
         )
-        rr = actionable_plan.get("risk_reward", "1:2.5")
-        tgt2_str = f" | <b>T2:</b> <code>{tgt2}</code>" if (tgt2 and tgt2 != tgt1) else ""
-        tgt3_str = (
-            f" | <b>T3 Runner:</b> <code>{tgt3}</code>"
-            if (tgt3 and tgt3 not in (tgt1, tgt2))
-            else ""
+        sl_c_num = parse_numeric_price(sl, default=0.0) or None
+        t1_c_num = parse_numeric_price(tgt1, default=0.0) or None
+        rr = (
+            actionable_plan.get("risk_reward")
+            or compute_rr_from_levels(ltp, sl_c_num, t1_c_num)
+            or "N/A"
         )
+        targets_crypto_line = format_compact_targets_line(tgt1, tgt2, tgt3)
         rule = actionable_plan.get("profit_rule", "Scale 50% at T1, trail stop on 20-EMA.")
-        confluence = actionable_plan.get("setup_confluence") or "SMC Order Block + FVG Reclaim"
-        no_chase_val = getattr(alert, "no_chase_boundary", None)
-        no_chase_inline = ""
-        if no_chase_val and float(no_chase_val) > 0:
-            comparator = templates_facade().get_no_chase_comparator(alert, actionable_plan, act)
-            no_chase_inline = (
-                f" | 🛑 <b>No-Chase:</b> <i>{comparator} ${float(no_chase_val):,.2f}</i>"
-            )
-        wait_rule = actionable_plan.get("when_to_wait")
-        wait_str = ""
-        if wait_rule:
-            if no_chase_inline and (
-                "DO NOT CHASE" in wait_rule.upper() or "NO CHASE" in wait_rule.upper()
-            ):
-                clean_wait = re.sub(
-                    r"^(?:DO NOT CHASE|NO CHASE).*?(?:\.(?!\d)|$)\s*",
-                    "",
-                    wait_rule,
-                    flags=re.IGNORECASE,
-                ).strip()
-                has_letters = bool(re.search(r"[a-zA-Z]", clean_wait))
-                wait_str = f"\n• <b>Discipline:</b> <i>{clean_wait}</i>" if has_letters else ""
-            else:
-                wait_str = f"\n• <b>Discipline:</b> <i>{wait_rule}</i>"
+        confluence = actionable_plan.get("setup_confluence")
+        struct_crypto_line = f"\n• <b>Structure:</b> <i>{confluence}</i>" if confluence else ""
+        no_chase_inline, wait_str, _ = format_no_chase_and_discipline(
+            alert, actionable_plan, act, ltp, currency="$", decimals=2
+        )
         plan_str = (
             f"• <b>Action:</b> {act} <b>{inst}</b> @ <code>{entry}</code>\n"
             f"• <b>SL:</b> <code>{sl}</code>{no_chase_inline}\n"
-            f"• <b>T1:</b> <code>{tgt1}</code>{tgt2_str}{tgt3_str}\n"
-            f"• <b>R:R:</b> <b>{rr}</b> | 24x7 Continuous Liquidity\n"
-            f"• <b>Structure:</b> <i>{confluence}</i>\n"
+            f"{targets_crypto_line}\n"
+            f"• <b>R:R:</b> <b>{rr}</b> | 24x7 Continuous Liquidity"
+            f"{struct_crypto_line}\n"
             f"• <b>Playbook:</b> <i>{rule}</i>"
             f"{wait_str}"
         )
@@ -714,14 +655,7 @@ def _aa_render_non_option_plan(state: Any) -> Optional[str]:
             target = actionable_plan.get("target", f"₹{getattr(alert, 'target_level', 0)}")
             sl = actionable_plan.get("stop_loss", f"₹{getattr(alert, 'stop_loss', 0)}")
             plan_str = f"• <b>Action:</b> {action} @ <code>{entry}</code>\n• <b>T1:</b> <code>{target}</code> | 🛑 <b>SL:</b> <code>{sl}</code>"
-    if "actionable_plan" in locals():
-        state.actionable_plan = locals()["actionable_plan"]
-    if "get_lot_size" in locals():
-        state.get_lot_size = locals()["get_lot_size"]
-    if "inst" in locals():
-        state.inst = locals()["inst"]
-    if "ls" in locals():
-        state.ls = locals()["ls"]
-    if "plan_str" in locals():
-        state.plan_str = locals()["plan_str"]
+    state.actionable_plan = actionable_plan
+    state.inst = inst
+    state.plan_str = plan_str
     return None

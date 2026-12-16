@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any, Optional
 
 from config.constants import IST_ZONE as IST
+from config.taxonomy import CANONICAL_SEGMENTS, classify_instrument_profile, is_crypto_alert
 
 logger = logging.getLogger(__name__)
 
@@ -1186,11 +1187,7 @@ class AutoAlert:
                     self.time_horizon = "INTRADAY"
                 else:
                     self.time_horizon = "SWING_SHORT"
-            elif (
-                "CRYPTO" in atype
-                or (self.exchange or "").upper() in ("CRYPTO", "BINANCE", "DERIBIT")
-                or (getattr(self, "segment", "") or "").upper() == "CRYPTO"
-            ):
+            elif is_crypto_alert(self):
                 self.time_horizon = "ROLLING_24H"
             elif atype in (
                 "INDEX_MICRO_SCALP",
@@ -1231,14 +1228,7 @@ class AutoAlert:
         exch = (self.exchange or "NSE").upper()
         seg = (getattr(self, "segment", "") or "").upper()
         sym_u = (self.symbol or "").upper()
-        is_crypto = (
-            exch in ("CRYPTO", "BINANCE", "DERIBIT", "COINBASE")
-            or seg == "CRYPTO"
-            or sym_u.startswith("CRYPTO:")
-            or sym_u.endswith("USDT")
-            or sym_u.endswith("USDC")
-            or sym_u.endswith("BTC")
-        )
+        is_crypto = is_crypto_alert(self)
         from market.instruments import COMMODITY_SYMBOLS
 
         is_comm_eta = exch == "MCX" or seg == "COMMODITY" or sym_u in COMMODITY_SYMBOLS
@@ -2318,12 +2308,7 @@ class AutoAlert:
 
                 exch = (self.exchange or "NSE").upper()
                 seg = (getattr(self, "segment", "") or "").upper()
-                is_crypto = (
-                    exch in ("CRYPTO", "BINANCE", "DERIBIT", "COINBASE")
-                    or seg == "CRYPTO"
-                    or self.symbol.upper().startswith("CRYPTO:")
-                    or self.symbol.upper().endswith("USDT")
-                )
+                is_crypto = is_crypto_alert(self)
 
                 from market.rule_schedule import intraday_squareoff_cutoff
 
@@ -2371,14 +2356,7 @@ class AutoAlert:
                 "MULTIBAGGER",
             )
             if self.stage in ("EARLY_WARNING", "STALK", "PRIMED"):
-                exch = (self.exchange or "NSE").upper()
-                seg = (getattr(self, "segment", "") or "").upper()
-                is_crypto = (
-                    exch in ("CRYPTO", "BINANCE", "DERIBIT", "COINBASE")
-                    or seg == "CRYPTO"
-                    or self.symbol.upper().startswith("CRYPTO:")
-                    or self.symbol.upper().endswith("USDT")
-                )
+                is_crypto = is_crypto_alert(self)
                 if is_crypto:
                     if (now - created_dt).total_seconds() >= 14400:
                         return True
@@ -3403,6 +3381,12 @@ class AutoAlert:
         if self.is_do_not_miss:
             d["do_not_miss_label"] = "🌟 DO NOT MISS"
         d["execution_style_mandate"] = self.execution_style_mandate
+        _profile = classify_instrument_profile(self)
+        _raw_seg = str(d.get("segment") or "").upper()
+        d["segment"] = _raw_seg if _raw_seg in CANONICAL_SEGMENTS else _profile.segment
+        d["execution_vehicle"] = _profile.vehicle
+        d["vehicle_badge"] = _profile.vehicle_badge
+        d["asset_badge"] = _profile.asset_badge
         m_dict = self.metrics if isinstance(self.metrics, dict) else {}
         if "jackpot_score" in m_dict:
             d["jackpot_score"] = m_dict["jackpot_score"]

@@ -50,14 +50,13 @@ class MilestoneDataBuildState:
 def extract_milestone_base_fields(state: Any) -> None:
     alert = state.alert
     milestone_type = state.milestone_type
-    in_market = state.in_market
-    timestamp = state.timestamp
     if isinstance(alert, dict):
         from engine.alert_model import AutoAlert
 
         alert = AutoAlert.from_dict(alert)
 
     ltp = float(getattr(alert, "ltp", 0.0) or 0.0)
+    m = None
     trailing_stop = getattr(alert, "trailing_stop", None)
     target_level = getattr(alert, "target_level", getattr(alert, "target_price", None))
     # Prefer original_call_time (immutable anchor set at signal creation) over created_at
@@ -586,49 +585,26 @@ def extract_milestone_base_fields(state: Any) -> None:
         init_risk = abs(entry_price - initial_sl)
         if init_risk > 0 and pnl_pts is not None:
             r_multiple = round(pnl_pts / init_risk, 2)
-    if "act_plan" in locals():
-        state.act_plan = locals()["act_plan"]
-    if "contract" in locals():
-        state.contract = locals()["contract"]
-    if "created_at" in locals():
-        state.created_at = locals()["created_at"]
-    if "direction" in locals():
-        state.direction = locals()["direction"]
-    if "entry_price" in locals():
-        state.entry_price = locals()["entry_price"]
-    if "entry_range" in locals():
-        state.entry_range = locals()["entry_range"]
-    if "free_roll_rec" in locals():
-        state.free_roll_rec = locals()["free_roll_rec"]
-    if "initial_sl" in locals():
-        state.initial_sl = locals()["initial_sl"]
-    if "is_opt_contract" in locals():
-        state.is_opt_contract = locals()["is_opt_contract"]
-    if "is_payoff_bullish" in locals():
-        state.is_payoff_bullish = locals()["is_payoff_bullish"]
-    if "ltp" in locals():
-        state.ltp = locals()["ltp"]
-    if "m" in locals():
-        state.m = locals()["m"]
-    if "moon_val" in locals():
-        state.moon_val = locals()["moon_val"]
-    if "pnl_pct" in locals():
-        state.pnl_pct = locals()["pnl_pct"]
-    if "pnl_pts" in locals():
-        state.pnl_pts = locals()["pnl_pts"]
-    if "r_multiple" in locals():
-        state.r_multiple = locals()["r_multiple"]
-    if "sig_ref" in locals():
-        state.sig_ref = locals()["sig_ref"]
-    if "strike_roll_rec" in locals():
-        state.strike_roll_rec = locals()["strike_roll_rec"]
-    if "t0_5_val" in locals():
-        state.t0_5_val = locals()["t0_5_val"]
-    if "t1_val" in locals():
-        state.t1_val = locals()["t1_val"]
-    if "t2_val" in locals():
-        state.t2_val = locals()["t2_val"]
-    if "target_level" in locals():
-        state.target_level = locals()["target_level"]
-    if "trailing_stop" in locals():
-        state.trailing_stop = locals()["trailing_stop"]
+    state.act_plan = act_plan
+    state.contract = contract
+    state.created_at = created_at
+    state.direction = direction
+    state.entry_price = entry_price
+    state.entry_range = entry_range
+    state.free_roll_rec = free_roll_rec
+    state.initial_sl = initial_sl
+    state.is_opt_contract = is_opt_contract
+    state.is_payoff_bullish = is_payoff_bullish
+    state.ltp = ltp
+    state.m = m
+    state.moon_val = moon_val
+    state.pnl_pct = pnl_pct
+    state.pnl_pts = pnl_pts
+    state.r_multiple = r_multiple
+    state.sig_ref = sig_ref
+    state.strike_roll_rec = strike_roll_rec
+    state.t0_5_val = t0_5_val
+    state.t1_val = t1_val
+    state.t2_val = t2_val
+    state.target_level = target_level
+    state.trailing_stop = trailing_stop

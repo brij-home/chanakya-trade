@@ -170,12 +170,42 @@ class ComputeWorkerRunner:
             logger.warning(f"[worker_runner] Indicator bootstrap note: {e_bs}")
             status["indicator_bootstrap"] = False
 
+        try:
+            from engine.compute_telemetry import (
+                drain_and_execute_compute_commands,
+                publish_compute_telemetry_snapshot,
+            )
+
+            publish_compute_telemetry_snapshot()
+
+            def _telemetry_loop() -> None:
+                while not self._stop_event.wait(timeout=2.0):
+                    drain_and_execute_compute_commands()
+                    publish_compute_telemetry_snapshot()
+
+            t_tel = threading.Thread(
+                target=_telemetry_loop,
+                daemon=True,
+                name="Compute-TelemetryPublisher",
+            )
+            t_tel.start()
+            status["telemetry_publisher"] = True
+        except Exception as e_tel:
+            logger.debug(f"[worker_runner] Telemetry publisher note: {e_tel}")
+            status["telemetry_publisher"] = False
+
         self._started = True
         return status
 
     def stop(self, *, close_pools: bool = False) -> None:
         """Stop compute-plane workers cleanly in reverse dependency order."""
         self._stop_event.set()
+        try:
+            from engine.compute_telemetry import publish_compute_telemetry_snapshot
+
+            publish_compute_telemetry_snapshot()
+        except Exception as e_tel_stop:
+            logger.debug(f"[worker_runner] Final telemetry flush note: {e_tel_stop}")
         self._uninstall_wal_bridge()
 
         steps: list[tuple[str, Any]] = [
@@ -302,6 +332,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     from config.encoding import fix_windows_console
 
     fix_windows_console()
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+            stream=sys.stdout,
+        )
 
     runner = ComputeWorkerRunner(poll_interval_seconds=args.poll_interval)
     if args.once:

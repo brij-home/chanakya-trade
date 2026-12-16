@@ -519,11 +519,14 @@ def get_indicator_snapshot(
     if sym in _fno_eligible:
         try:
             from engine.market_data_bus import get_chain_cached_first
+            from market.fyers_rate_gate import get_thread_rate_deadline
 
             spot_price = snap.cmp.value or 0.0
             if spot_price <= 0 and snap.pdc.value and snap.pdc.value > 0:
                 spot_price = snap.pdc.value
-            chain = get_chain_cached_first(sym, allow_rest_fallback=True)
+            chain = get_chain_cached_first(
+                sym, allow_rest_fallback=(get_thread_rate_deadline() is None)
+            )
             calls = [c for c in chain if getattr(c, "option_type", "") == "CE"] if chain else []
             if calls:
                 # Find ATM strike (nearest to spot)

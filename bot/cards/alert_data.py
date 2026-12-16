@@ -33,7 +33,7 @@ class FNOAlertData:
     target_1_pct: str = "+30.0%"
     target_2: float = 0.0
     target_2_pct: str = "+55.0%"
-    risk_reward: str = "1:2.5"
+    risk_reward: str = "N/A"
     no_chase_limit: Optional[str] = None
     vol_oi: float = 2.5
     imbalance: float = 2.0

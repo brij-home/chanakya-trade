@@ -310,7 +310,7 @@ def vectorized_compute_gex(
             break
 
     is_acceleration = net_gex < 0 or (net_gex >= 0 and spot < flip_strike)
-    regime = "POSITIVE_GAMMA_PIN" if net_gex >= 0 else "NEGATIVE_GAMMA_ACCELERATION"
+    regime = "NEGATIVE_GAMMA_ACCELERATION" if is_acceleration else "POSITIVE_GAMMA_PIN"
 
     # DEX Regime & Neutral Strike
     dex_regime = (

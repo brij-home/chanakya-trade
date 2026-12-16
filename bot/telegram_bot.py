@@ -1187,6 +1187,7 @@ async def cmd_filter(update, context) -> None:
     View or update allowed Telegram push alert segments.
     """
     try:
+        from config.taxonomy import DEFAULT_TELEGRAM_CHAT_IDS
         from engine.alert_preferences import (
             alert_preferences,
             CANONICAL_SEGMENTS,
@@ -1206,6 +1207,7 @@ async def cmd_filter(update, context) -> None:
                 "EQUITY": "🏢 Cash Equity",
                 "COMMODITY": "🌙 Commodity (MCX)",
                 "CURRENCY": "💱 Currency (CDS)",
+                "CRYPTO": "🪙 Crypto 24x7 (BTC, ETH, SOL, BNB)",
             }
             status_lines = []
             for s in CANONICAL_SEGMENTS:
@@ -1216,14 +1218,14 @@ async def cmd_filter(update, context) -> None:
 
             dest_lines = []
             fno_idx_cid = prefs.get("fno_index_chat_id") or os.environ.get(
-                "TELEGRAM_FNO_INDEX_CHAT_ID", "-1004380788314"
+                "TELEGRAM_FNO_INDEX_CHAT_ID", DEFAULT_TELEGRAM_CHAT_IDS["FNO_INDEX"]
             )
             if fno_idx_cid:
                 dest_lines.append(
                     f"• <b>F&O Index:</b> <code>Premium_Alpha_Vortex_FnO_Index</code> (<code>{fno_idx_cid}</code>)"
                 )
             free_idx_cid = prefs.get("free_index_chat_id") or os.environ.get(
-                "TELEGRAM_FREE_INDEX_CHAT_ID", "-1004298387260"
+                "TELEGRAM_FREE_INDEX_CHAT_ID", DEFAULT_TELEGRAM_CHAT_IDS["FREE_INDEX"]
             )
             if free_idx_cid:
                 dest_lines.append(
@@ -1233,14 +1235,14 @@ async def cmd_filter(update, context) -> None:
             if fno_cid:
                 dest_lines.append(f"• <b>F&O Stock:</b> <code>{fno_cid}</code>")
             mcx_cid = prefs.get("mcx_chat_id") or os.environ.get(
-                "TELEGRAM_MCX_CHAT_ID", "-1004320002599"
+                "TELEGRAM_MCX_CHAT_ID", DEFAULT_TELEGRAM_CHAT_IDS["COMMODITY"]
             )
             if mcx_cid:
                 dest_lines.append(
                     f"• <b>MCX/Currency:</b> <code>Premium_Alpha_Vortex_MCX_Channel</code> (<code>{mcx_cid}</code>)"
                 )
             eq_cid = prefs.get("equity_chat_id") or os.environ.get(
-                "TELEGRAM_EQUITY_CHAT_ID", "-1003524867091"
+                "TELEGRAM_EQUITY_CHAT_ID", DEFAULT_TELEGRAM_CHAT_IDS["EQUITY"]
             )
             if eq_cid:
                 dest_lines.append(
@@ -1295,51 +1297,15 @@ async def cmd_channels(update, context) -> None:
     their destination chat IDs, bound market segments, and delivery status.
     """
     try:
+        from config.taxonomy import TELEGRAM_CHANNEL_CATALOG
         from engine.alert_preferences import alert_preferences
 
         channels_info = [
             {
-                "segment": "EQUITY",
-                "name": "Equity_Premium_Alpha_Vortex",
-                "chat_id": alert_preferences.get_telegram_chat_id("EQUITY"),
-                "desc": "Cash Equities & High-Momentum SEPA Breakouts",
-                "icon": "🏢",
-            },
-            {
-                "segment": "FNO_STOCK",
-                "name": "FnO_Stocks_Premium_Alpha_Vortex",
-                "chat_id": alert_preferences.get_telegram_chat_id("FNO_STOCK"),
-                "desc": "Single-Stock Options (CE/PE) & Hedged Spreads",
-                "icon": "🎯",
-            },
-            {
-                "segment": "FNO_INDEX",
-                "name": "FnO_Index_Premium_Alpha_Vortex",
-                "chat_id": alert_preferences.get_telegram_chat_id("FNO_INDEX"),
-                "desc": "Index Options (NIFTY, BANKNIFTY, MIDCP, SENSEX)",
-                "icon": "⚡",
-            },
-            {
-                "segment": "FREE_INDEX",
-                "name": "Nifty BankNifty Free Signals",
-                "chat_id": alert_preferences.get_telegram_chat_id("FREE_INDEX"),
-                "desc": "Public Broadcast Index Signals",
-                "icon": "📢",
-            },
-            {
-                "segment": "COMMODITY",
-                "name": "MCX_Premium_Alpha_Vortex",
-                "chat_id": alert_preferences.get_telegram_chat_id("COMMODITY"),
-                "desc": "Crude Oil, Natural Gas, Gold, Silver & CDS",
-                "icon": "🌙",
-            },
-            {
-                "segment": "CRYPTO",
-                "name": "Crypto_Premium_Alpha_Vortex",
-                "chat_id": alert_preferences.get_telegram_chat_id("CRYPTO"),
-                "desc": "24x7 Crypto Majors (BTC, ETH, SOL, BNB)",
-                "icon": "💎",
-            },
+                **entry,
+                "chat_id": alert_preferences.get_telegram_chat_id(entry["segment"]),
+            }
+            for entry in TELEGRAM_CHANNEL_CATALOG
         ]
 
         lines = [
@@ -4031,7 +3997,7 @@ def format_telegram_push_payload(
         if is_update is None:
             is_new_call = bool(
                 re.search(
-                    r"\b(?:NEW\s+CALL|NEW\s+TRADE\s+SETUP|NEW\s+RADAR|PRECURSOR\s+RADAR|EOD\s+WATCHLIST|WATCHLIST|ALPHA\s+VORTEX)\b",
+                    r"\b(?:NEW\s+CALL|NEW\s+SETUP|CALL\s+SETUP|PUT\s+SETUP|NEW\s+TRADE\s+SETUP|NEW\s+RADAR|PRECURSOR\s+RADAR|EOD\s+WATCHLIST|WATCHLIST|ALPHA\s+VORTEX)\b",
                     message,
                     re.IGNORECASE,
                 )
@@ -4100,7 +4066,10 @@ def format_telegram_push_payload(
                 "SL HIT",
                 "INVALIDATED",
             )
-        ) or ("NEW CALL" in header_upper and not _is_always_quiet)
+        ) or (
+            any(tok in header_upper for tok in ("NEW CALL", "NEW SETUP", "CALL SETUP", "PUT SETUP"))
+            and not _is_always_quiet
+        )
         _is_quiet_card = _is_always_quiet or any(
             q in header_upper
             for q in (

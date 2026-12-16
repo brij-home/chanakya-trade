@@ -63,6 +63,39 @@ class ClosedBarState:
     sess_close_minus3: Optional[float]
     sess_close_0: Optional[float]
     base_features: dict[str, Any]
+    last_forming_vol: float = 0.0
+
+
+def _resolve_ram_forming_futures_vol(
+    symbol: str, timeframe: str, last_bar_idx: str
+) -> Optional[float]:
+    """Read latest forming front-month index future volume purely from RAM MarketMatrix (0 REST)."""
+    try:
+        from engine.index_flow_proxy import resolve_front_month_index_future
+        from engine.market_matrix import get_market_matrix
+
+        fut_sym = resolve_front_month_index_future(symbol)
+        if not fut_sym:
+            return None
+        mm = get_market_matrix()
+        ram_fut = mm.get_candles_cvd_df(fut_sym, timeframe=timeframe, limit=4)
+        if (ram_fut is None or ram_fut.empty) and ":" in fut_sym:
+            ram_fut = mm.get_candles_cvd_df(fut_sym.split(":", 1)[-1], timeframe=timeframe, limit=4)
+        if ram_fut is None or ram_fut.empty or "volume" not in ram_fut.columns:
+            return None
+        # Match forming bar timestamp when available; otherwise use latest RAM forming bar volume.
+        if last_bar_idx and str(ram_fut.index[-1]) == str(last_bar_idx):
+            v = float(ram_fut["volume"].iloc[-1] or 0.0)
+            return v if v > 0 else None
+        if last_bar_idx:
+            for ts_val, vol_val in zip(ram_fut.index, ram_fut["volume"]):
+                if str(ts_val) == str(last_bar_idx):
+                    v = float(vol_val or 0.0)
+                    return v if v > 0 else None
+        v_last = float(ram_fut["volume"].iloc[-1] or 0.0)
+        return v_last if v_last > 0 else None
+    except Exception:
+        return None
 
 
 class BarFeatureStore:
@@ -129,9 +162,19 @@ class BarFeatureStore:
         state = self._closed_cache.get(prefix_key)
         if state is None:
             return None
-        # Index spot DataFrames overlay futures volume externally; refresh via full path on change
+
+        eff_last_vol = max(0.0, float(last_vol))
+        # Zero-volume spot index DataFrames overlay front-month futures volume via RAM MarketMatrix.
         if state.vwap_source not in ("SPOT_VOLUME", "UNAVAILABLE"):
-            return None
+            if eff_last_vol <= 0.0:
+                ram_fut_vol = _resolve_ram_forming_futures_vol(
+                    state.symbol, state.timeframe, state.last_bar_idx
+                )
+                eff_last_vol = (
+                    ram_fut_vol
+                    if (ram_fut_vol is not None and ram_fut_vol > 0.0)
+                    else max(0.0, float(state.last_forming_vol))
+                )
 
         feat = dict(state.base_features)
 
@@ -155,12 +198,10 @@ class BarFeatureStore:
         atr14 = max(1e-6, atr14)
         natr_pct = (atr14 / max(last_close, 1e-6)) * 100.0
 
-        sess_vol_tot = state.sess_vol_prev + max(0.0, last_vol)
+        sess_vol_tot = state.sess_vol_prev + eff_last_vol
         tp_cur = (last_high + last_low + last_close) / 3.0
         if sess_vol_tot > 0:
-            vwap: Optional[float] = (
-                state.sess_tp_vol_prev + tp_cur * max(0.0, last_vol)
-            ) / sess_vol_tot
+            vwap: Optional[float] = (state.sess_tp_vol_prev + tp_cur * eff_last_vol) / sess_vol_tot
             vwap_dist_atr = (last_close - vwap) / atr14
             vwap_source = state.vwap_source
         else:
@@ -217,10 +258,10 @@ class BarFeatureStore:
         )
 
         v_cnt = state.vol19_count + 1
-        vol_ma20 = (state.vol19_sum + last_vol) / float(v_cnt) if v_cnt >= 5 else 0.0
-        vol_ratio = (last_vol / vol_ma20) if vol_ma20 > 0 else 0.0
+        vol_ma20 = (state.vol19_sum + eff_last_vol) / float(v_cnt) if v_cnt >= 5 else 0.0
+        vol_ratio = (eff_last_vol / vol_ma20) if vol_ma20 > 0 else 0.0
         tod_rvol = (
-            (last_vol / state.tod_median)
+            (eff_last_vol / state.tod_median)
             if (state.tod_median is not None and state.tod_median > 0)
             else vol_ratio
         )
@@ -461,6 +502,7 @@ def _build_closed_bar_state_hook(
         sess_close_minus3=sess_close_minus3,
         sess_close_0=sess_close_0,
         base_features=dict(features),
+        last_forming_vol=float(v_np[-1]) if len(v_np) else 0.0,
     )
 
 

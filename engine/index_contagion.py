@@ -76,6 +76,7 @@ class IndexContagionEngine:
         index_name: str,
         quotes_map: Optional[dict[str, Any]] = None,
         ref_dt: Optional[datetime] = None,
+        allow_rest_fallback: bool = True,
     ) -> Optional[IndexContagionResult]:
         """
         Evaluates constituent synchronization for a specific index.
@@ -120,7 +121,14 @@ class IndexContagionEngine:
 
         if not quotes_map:
             try:
-                quotes_map = get_quote(symbols_to_fetch)
+                try:
+                    quotes_map = (
+                        get_quote(symbols_to_fetch, ws_only=True)
+                        if not allow_rest_fallback
+                        else get_quote(symbols_to_fetch)
+                    )
+                except TypeError:
+                    quotes_map = get_quote(symbols_to_fetch) if allow_rest_fallback else {}
             except Exception as e:
                 logger.debug(f"[IndexContagion] Failed to fetch quotes: {e}")
                 return None
@@ -133,16 +141,17 @@ class IndexContagionEngine:
             ]
             if missing:
                 try:
-                    use_ws_only = False
-                    try:
-                        from market.websocket import ws_manager as _ws_mgr
+                    use_ws_only = not allow_rest_fallback
+                    if not use_ws_only:
+                        try:
+                            from market.websocket import ws_manager as _ws_mgr
 
-                        use_ws_only = bool(getattr(_ws_mgr, "connected", False))
-                    except Exception as e_ws:
-                        logger.debug(
-                            f"[IndexContagion] WS status probe skipped for missing quotes: {e_ws}"
-                        )
-                        use_ws_only = False
+                            use_ws_only = bool(getattr(_ws_mgr, "connected", False))
+                        except Exception as e_ws:
+                            logger.debug(
+                                f"[IndexContagion] WS status probe skipped for missing quotes: {e_ws}"
+                            )
+                            use_ws_only = False
                     if not use_ws_only:
                         try:
                             from market.fyers_rate_gate import get_fyers_rate_gate
@@ -157,7 +166,7 @@ class IndexContagionEngine:
                         )
                     except TypeError:
                         # Support test stubs monkeypatching get_quote(syms) without ws_only kwarg.
-                        fetched = get_quote(missing)
+                        fetched = get_quote(missing) if allow_rest_fallback else {}
                     if fetched:
                         quotes_map = {**quotes_map, **fetched}
                 except Exception as e:
@@ -177,7 +186,7 @@ class IndexContagionEngine:
             or (quotes_map.get("NSE:FINNIFTY") if clean_idx == "FINNIFTY" else None)
         )
         idx_ltp = float(getattr(idx_q, "last_price", 0.0) or getattr(idx_q, "ltp", 0.0) or 0.0)
-        if idx_ltp <= 0:
+        if idx_ltp <= 0 and allow_rest_fallback:
             idx_ltp = get_ltp(idx_sym) or get_ltp(clean_idx)
             if idx_ltp <= 0 and clean_idx == "SENSEX":
                 idx_ltp = get_ltp("BSE:SENSEX-INDEX")
@@ -190,13 +199,30 @@ class IndexContagionEngine:
 
         idx_vwap = float(getattr(idx_q, "vwap", 0.0) or 0.0)
         if idx_vwap <= 0:
+            idx_exch = "BSE" if clean_idx in ("SENSEX", "BANKEX") else "NSE"
             try:
-                from market.quotes import get_computed_vwap
+                from analysis.technical import compute_latest_session_vwap
+                from engine.market_data_bus import get_ohlcv_cached_first
 
-                idx_exch = "BSE" if clean_idx in ("SENSEX", "BANKEX") else "NSE"
-                idx_vwap = float(get_computed_vwap(clean_idx, exchange=idx_exch) or 0.0)
+                ram_df = get_ohlcv_cached_first(
+                    clean_idx,
+                    exchange=idx_exch,
+                    interval="5minute",
+                    days=1,
+                    min_bars=3,
+                    allow_rest_fallback=False,
+                )
+                if ram_df is not None and not ram_df.empty:
+                    idx_vwap = float(compute_latest_session_vwap(ram_df) or 0.0)
             except Exception:
                 idx_vwap = 0.0
+            if idx_vwap <= 0 and allow_rest_fallback:
+                try:
+                    from market.quotes import get_computed_vwap
+
+                    idx_vwap = float(get_computed_vwap(clean_idx, exchange=idx_exch) or 0.0)
+                except Exception:
+                    idx_vwap = 0.0
         if idx_vwap <= 0:
             idx_vwap = idx_ltp
         idx_chg = float(getattr(idx_q, "change_pct", 0.0) or 0.0)
@@ -318,6 +344,7 @@ class IndexContagionEngine:
                 leading=leading_bulls,
                 now_iso=now_iso,
                 quotes_map=quotes_map,
+                allow_rest_fallback=allow_rest_fallback,
             )
         elif bearish_pct >= 68.0 and net_score <= -1.2 and is_index_bear_active:
             alert = self._create_contagion_alert(
@@ -330,6 +357,7 @@ class IndexContagionEngine:
                 leading=leading_bears,
                 now_iso=now_iso,
                 quotes_map=quotes_map,
+                allow_rest_fallback=allow_rest_fallback,
             )
 
         result.alert = alert
@@ -346,6 +374,7 @@ class IndexContagionEngine:
         leading: list[str],
         now_iso: str,
         quotes_map: Optional[dict[str, Any]] = None,
+        allow_rest_fallback: bool = True,
     ) -> Optional[AutoAlert]:
         """Creates an early-warning institutional contagion alert."""
         from engine.trade_plan import calculate_trade_plan
@@ -498,9 +527,15 @@ class IndexContagionEngine:
             from market.options import get_options_snapshot
             from engine.trade_plan import calculate_option_execution_plan
 
-            chain, _, _, source_info = get_options_snapshot(index_name)
+            try:
+                chain, _, _, source_info = get_options_snapshot(
+                    index_name, allow_rest_fallback=allow_rest_fallback
+                )
+            except TypeError:
+                chain, _, _, source_info = get_options_snapshot(index_name)
             if (
-                str(source_info.get("source", "")).upper() != "BROKER_REST"
+                str(source_info.get("source", "")).upper()
+                not in ("BROKER_REST", "BROKER_SWR_CACHED")
                 or str(source_info.get("data_state", "")).upper() != "LIVE"
                 or source_info.get("is_realtime") is not True
                 or source_info.get("is_market_open") is not True

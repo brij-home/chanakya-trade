@@ -326,7 +326,7 @@ def test_dual_dispatch_parity_premium_and_free_channels(monkeypatch):
 
     # Premium message verification
     premium_msg = next(m["message"] for m in sent_messages if m["chat_id"] == "-1004380788314")
-    assert "NEW CALL · GAMMA BLAST" in premium_msg
+    assert "NEW SETUP · GAMMA BLAST" in premium_msg
 
     # Free message verification: must include compact SEBI disclosure & community link (shared once in new call)
     free_msg = next(m["message"] for m in sent_messages if m["chat_id"] == "-1004298387260")
@@ -626,9 +626,9 @@ def test_free_index_new_call_vs_update_number_header_disambiguation():
     )
 
     rendered_new = render_free_index_alert(put_alert, in_market=True)
-    # Must clearly declare NEW CALL in header
-    assert "NEW CALL · INDEX PUT SETUP" in rendered_new
-    assert "🔴 <b>[LIVE] NEW CALL · INDEX PUT SETUP · OPTIONS MOMENTUM</b>" in rendered_new
+    # Must clearly declare NEW SETUP in header
+    assert "NEW SETUP · INDEX PUT SETUP" in rendered_new
+    assert "🔴 <b>[LIVE] NEW SETUP · INDEX PUT SETUP · OPTIONS MOMENTUM</b>" in rendered_new
     assert "UPDATE #" not in rendered_new
 
     # 2. Subsequent Update - Milestone T1 HIT with update_number=1

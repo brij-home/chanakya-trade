@@ -139,6 +139,7 @@ async def api_fyers_budget():
     """Real-time Fyers API budget governor, rate gate telemetry, and circuit breaker status."""
 
     def _collect():
+        from config.runtime_profile import get_process_role
         from market.fyers_circuit_breaker import get_fyers_circuit_breaker
         from market.fyers_rate_gate import get_fyers_rate_gate
         from market.vwap_session_cache import get_vwap_session_cache
@@ -150,8 +151,33 @@ async def api_fyers_budget():
         all_subs = ws_mgr.get_all_desired_subscriptions()
         cached_vwap_count = get_vwap_session_cache().get_cached_count()
         ws_diag = ws_mgr.get_diagnostics()
+        compute_worker_meta = None
+        if get_process_role() == "control":
+            try:
+                from engine.compute_telemetry import (
+                    merge_circuit_breaker_diagnostics,
+                    merge_rate_gate_diagnostics,
+                    read_fresh_compute_telemetry,
+                )
 
-        return {
+                comp = read_fresh_compute_telemetry()
+                if comp:
+                    rate_diag = merge_rate_gate_diagnostics(rate_diag, comp.get("rate_gate"))
+                    cb_diag = merge_circuit_breaker_diagnostics(
+                        cb_diag, comp.get("circuit_breaker")
+                    )
+                    cached_vwap_count = max(
+                        int(cached_vwap_count or 0), int(comp.get("vwap_cached_count") or 0)
+                    )
+                    compute_worker_meta = {
+                        "active": True,
+                        "pid": comp.get("pid"),
+                        "age_sec": comp.get("age_sec"),
+                    }
+            except Exception as e_ct:
+                logger.debug(f"[FyersBudget] Compute telemetry merge skipped: {e_ct}")
+
+        out = {
             "status": "HEALTHY" if not cb_diag["is_tripped"] else "DEGRADED",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "rate_gate": rate_diag,
@@ -169,6 +195,9 @@ async def api_fyers_budget():
                 "cached_symbols_count": cached_vwap_count,
             },
         }
+        if compute_worker_meta is not None:
+            out["compute_worker"] = compute_worker_meta
+        return out
 
     return JSONResponse(await asyncio.to_thread(_collect))
 

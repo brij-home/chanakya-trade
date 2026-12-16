@@ -241,13 +241,16 @@ def compute_shared_features(
     )
 
     if use_cache:
-        cached = store.get_exact(exact_key) or _FEATURE_CACHE.get(exact_key)
+        cached = _FEATURE_CACHE.get(exact_key)
+        if cached is None:
+            cached = store.get_exact(exact_key)
         if cached is not None:
             return dict(cached)
         inc = store.try_incremental_forming_update(
             prefix_key, last_close, last_high, last_low, last_vol, exact_key
         )
         if inc is not None:
+            _FEATURE_CACHE.set(exact_key, dict(inc))
             return inc
 
     c_arr = close.to_numpy(dtype=np.float64)

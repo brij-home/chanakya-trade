@@ -354,6 +354,7 @@ class OptionsChainManager:
         """Read directly from memory cache with live quote overlay. Never triggers synchronous broker REST calls."""
         from market.options import (
             _CHAIN_CACHE,
+            _CHAIN_CACHE_ADAPTER,
             _CHAIN_CACHE_LOCK,
             _clone_options_chain,
             _overlay_live_quotes_on_chain,
@@ -373,6 +374,7 @@ class OptionsChainManager:
                     is_broker=True, is_empty=not bool(cached_chain), symbol=clean_sym
                 )
                 if (now - cached_at) < max(ttl, max_age_sec):
+                    _CHAIN_CACHE_ADAPTER.record_hit()
                     snap_chain = _clone_options_chain(cached_chain)
         if snap_chain is not None:
             _overlay_live_quotes_on_chain(snap_chain)
@@ -548,6 +550,7 @@ class OptionsChainManager:
                 except Exception as exc_ocm_scope:
                     logger.debug(f"[OCM] INDEX_GG4_DESK scope check skipped: {exc_ocm_scope}")
 
+                due_refreshes: list[tuple[str, int]] = []
                 for sym in symbols_to_refresh:
                     if not self._running:
                         break
@@ -585,7 +588,7 @@ class OptionsChainManager:
                     if market_open:
                         if is_index_bench:
                             interval = (
-                                self._refresh_interval_live
+                                min(self._refresh_interval_live, 14.0)
                                 if clean_sym in _PRIMARY_WEEKLY_INDICES
                                 else max(105.0, self._refresh_interval_live * 2.2)
                             )
@@ -632,11 +635,12 @@ class OptionsChainManager:
                         skip_for_low_drift = False
                         if (
                             not breakout_trigger
+                            and not is_index_bench
                             and market_open
                             and last_ts > 0.0
                             and not is_commodity
                         ):
-                            hard_ceiling = max(interval, 90.0 if is_index_bench else 240.0)
+                            hard_ceiling = max(interval, 240.0)
                             if (
                                 spot_now_chk > 0.0
                                 and last_spot_ref > 0.0
@@ -672,9 +676,34 @@ class OptionsChainManager:
                                     )
                         if not skip_for_low_drift:
                             eff_sc = 20 if clean_sym in _PRIMARY_WEEKLY_INDICES else 12
-                            self.refresh_symbol(sym, bypass_cache=True, strikecount=eff_sc)
-                            # Micro-pacing between consecutive options chains (0.5s)
-                            time.sleep(0.5)
+                            due_refreshes.append((sym, eff_sc))
+
+                if due_refreshes:
+                    if len(due_refreshes) == 1:
+                        sym_0, sc_0 = due_refreshes[0]
+                        self.refresh_symbol(sym_0, bypass_cache=True, strikecount=sc_0)
+                    else:
+                        import concurrent.futures as _cf_ocm
+
+                        with _cf_ocm.ThreadPoolExecutor(
+                            max_workers=min(3, len(due_refreshes)),
+                            thread_name_prefix="OCM-Batch",
+                        ) as _ocm_pool:
+                            futs = []
+                            for idx_i, (due_sym, due_sc) in enumerate(due_refreshes):
+                                if not self._running:
+                                    break
+                                futs.append(
+                                    _ocm_pool.submit(
+                                        self.refresh_symbol,
+                                        due_sym,
+                                        bypass_cache=True,
+                                        strikecount=due_sc,
+                                    )
+                                )
+                                if idx_i + 1 < len(due_refreshes):
+                                    time.sleep(0.08)
+                            _cf_ocm.wait(futs, timeout=20.0)
 
             except Exception as e:
                 logger.warning(f"[OCM] Refresh loop error: {e}", exc_info=True)

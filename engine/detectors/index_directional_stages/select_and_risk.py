@@ -111,27 +111,33 @@ def run_select_and_risk(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
         confidence += 3
 
     if spec.is_bullish:
-        cpr_ok = bool(st.cpr_bottom <= 0 or spot >= (st.cpr_bottom * 0.992))
+        cpr_pivot_ref = st.cpr_pivot if st.cpr_pivot > 0 else st.cpr_bottom
+        cpr_ok = bool(cpr_pivot_ref <= 0 or spot >= (cpr_pivot_ref * 0.9995))
         cpr_sigs = (
             "DAY_HIGH_BREAKOUT",
             "DAY_HIGH_PROXIMITY",
             "CAMARILLA_H4_BREAKOUT",
             "CAMARILLA_H4_PROXIMITY",
         )
+        counter_cpr_headwind = bool(st.cpr_bottom > 0 and spot < (st.cpr_bottom * 0.996))
     else:
-        cpr_ok = bool(st.cpr_top <= 0 or spot <= (st.cpr_top * 1.008))
+        cpr_pivot_ref = st.cpr_pivot if st.cpr_pivot > 0 else st.cpr_top
+        cpr_ok = bool(cpr_pivot_ref <= 0 or spot <= (cpr_pivot_ref * 1.0005))
         cpr_sigs = (
             "DAY_LOW_BREAKDOWN",
             "DAY_LOW_PROXIMITY",
             "CAMARILLA_L4_BREAKDOWN",
             "CAMARILLA_L4_PROXIMITY",
         )
+        counter_cpr_headwind = bool(st.cpr_top > 0 and spot > (st.cpr_top * 1.004))
     if (
         st.is_narrow_cpr
         and cpr_ok
         and (st.is_institutional_thrust or any(s in signals for s in cpr_sigs))
     ):
         confidence += 6
+    elif counter_cpr_headwind:
+        confidence -= 8
 
     vsa_sig, avwap_bias, obv_div, dmi_model, flow_bonus, flow_penalty = (
         evaluate_institutional_flow_confluence(

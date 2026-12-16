@@ -14,16 +14,7 @@ from bot.cards._facade import templates_facade
 logger = logging.getLogger("bot.alert_templates")
 
 
-def _parse_price(val: Any) -> float:
-    """Parse a price that may be a float, int, or ₹-prefixed string."""
-    if val is None:
-        return 0.0
-    if isinstance(val, (int, float)):
-        return float(val)
-    try:
-        return float(str(val).replace("₹", "").replace(",", "").strip())
-    except (ValueError, TypeError):
-        return 0.0
+from bot.cards.primitives import format_compact_targets_line, parse_numeric_price
 
 
 def _render_asymmetric_body_section(
@@ -179,7 +170,7 @@ def _render_asymmetric_body_section(
         )
         opt_cmp_val = raw_opt_ltp
         if opt_cmp_val <= 0:
-            opt_cmp_val = _parse_price(re.split(r"[–-]", str(entry_range))[0])
+            opt_cmp_val = parse_numeric_price(re.split(r"[–-]", str(entry_range))[0])
         opt_cmp_tag = (
             f" · Opt CMP: <b>₹{opt_cmp_val:,.2f}</b>"
             if (opt_cmp_val > 0 and f"₹{opt_cmp_val:,.2f}" not in str(entry_range))
@@ -191,7 +182,7 @@ def _render_asymmetric_body_section(
             if (lot_sz and int(lot_sz) > 1 and opt_risk > 0)
             else ""
         )
-        spot_sl_ref = _parse_price(
+        spot_sl_ref = parse_numeric_price(
             data.get("structural_spot_sl")
             or data.get("underlying_sl")
             or act_plan.get("structural_spot_sl")
@@ -204,7 +195,7 @@ def _render_asymmetric_body_section(
             if spot_sl_ref > 0
             else ""
         )
-        no_chase_opt = _parse_price(
+        no_chase_opt = parse_numeric_price(
             data.get("no_chase_boundary")
             or act_plan.get("no_chase_boundary")
             or act_plan.get("option_no_chase_boundary")
@@ -214,15 +205,14 @@ def _render_asymmetric_body_section(
             if (no_chase_opt > 0 and (opt_cmp_val <= 0 or no_chase_opt < opt_cmp_val * 3.0))
             else ""
         )
-        t2_opt_line = (
-            f"\n• <b>T2 (+4R):</b> <code>₹{t2:,.2f}</code> — <i>Scale 40% & Trail</i>"
-            if (t2 > 0 and t2 > t1)
-            else ""
-        )
-        moon_opt_line = (
-            f"\n• <b>Moonshot (+6R+):</b> <code>₹{moonshot:,.2f}</code> — <i>Runner Extension</i>"
-            if (moonshot > 0 and moonshot > max(t1, t2))
-            else ""
+        targets_opt_line = format_compact_targets_line(
+            f"₹{t1:,.2f}",
+            f"₹{t2:,.2f}" if (t2 > 0 and t2 > t1) else None,
+            f"₹{moonshot:,.2f}" if (moonshot > 0 and moonshot > max(t1, t2)) else None,
+            t1_label="T1 (+2R)",
+            t2_label="T2 (+4R)",
+            t3_label="Moonshot (+6R+)",
+            t1_meta=" — <i>Scale 40% & SL to Cost</i>",
         )
         lot_rr_str = "" if lot_beside_p else lot_str
         msg = (
@@ -233,8 +223,7 @@ def _render_asymmetric_body_section(
             f"🎯 <b>Action: BUY {opt_display}</b> @ <code>{entry_range}</code>{lot_beside_p}\n"
             f"• <b>SL (Option):</b> <code>₹{sl:,.2f}</code> (Risk: ₹{opt_risk:,.2f}{lot_risk_str})"
             f"{spot_sl_line}\n"
-            f"• <b>T1 (+2R):</b> <code>₹{t1:,.2f}</code> — <i>Scale 40% & SL to Cost</i>"
-            f"{t2_opt_line}{moon_opt_line}\n"
+            f"{targets_opt_line}\n"
             f"• <b>R:R:</b> <b>{rr_display}</b>{lot_rr_str}{no_chase_inline}{hedge_line}{fut_line}\n"
             f"<blockquote expandable>💡 <b>Reason:</b> {conf_str}"
             f"{off_note}\n"
@@ -242,7 +231,7 @@ def _render_asymmetric_body_section(
         )
     elif is_bearish:
         if spot_ltp > 100 and sl > 0 and sl < (0.35 * spot_ltp):
-            spot_sl_fb = _parse_price(
+            spot_sl_fb = parse_numeric_price(
                 act_plan.get("spot_stop_loss")
                 or metrics.get("spot_stop_loss")
                 or act_plan.get("underlying_sl")
@@ -250,6 +239,15 @@ def _render_asymmetric_body_section(
             )
             if spot_sl_fb > (0.5 * spot_ltp):
                 sl = spot_sl_fb
+        targets_bear_line = format_compact_targets_line(
+            f"₹{t1:,.2f}",
+            f"₹{t2:,.2f}" if t2 > 0 else None,
+            f"₹{moonshot:,.2f}" if moonshot > 0 else None,
+            t1_label="T1 (Downside)",
+            t2_label="T2 (Downside)",
+            t3_label="Moonshot (+6R+)",
+            t1_meta=" — <i>Cover 40% & SL to Cost</i>",
+        )
         msg = (
             f"{header_line}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -257,8 +255,7 @@ def _render_asymmetric_body_section(
             f"{exp_line}"
             f"🎯 <b>Action: SHORT (SELL)</b> @ <code>{entry_range}</code>{lot_beside_p}\n"
             f"• <b>SL (Above High):</b> <code>₹{sl:,.2f}</code> (Risk: ₹{abs(sl - spot_ltp):,.2f})\n"
-            f"• <b>T1 (Downside):</b> <code>₹{t1:,.2f}</code> — <i>Cover 40% & SL to Cost</i>\n"
-            f"• <b>T2 (Downside):</b> <code>₹{t2:,.2f}</code> — <i>Cover 40% & Trail</i>{moon_line}\n"
+            f"{targets_bear_line}\n"
             f"• <b>R:R:</b> <b>{rr_display}</b>{lot_str}{hedge_line}{fut_line}{opt_line}\n"
             f"<blockquote expandable>💡 <b>Reason:</b> {conf_str}"
             f"{off_note}\n"
@@ -266,7 +263,7 @@ def _render_asymmetric_body_section(
         )
     else:
         if spot_ltp > 100 and sl > 0 and sl < (0.35 * spot_ltp):
-            spot_sl_fb = _parse_price(
+            spot_sl_fb = parse_numeric_price(
                 act_plan.get("spot_stop_loss")
                 or metrics.get("spot_stop_loss")
                 or act_plan.get("underlying_sl")
@@ -297,6 +294,15 @@ def _render_asymmetric_body_section(
         )
         act_verb_disp = "BUY (Limit Retest)" if is_ext else "BUY"
 
+        targets_bull_line = format_compact_targets_line(
+            f"₹{t1:,.2f}",
+            f"₹{t2:,.2f}" if t2 > 0 else None,
+            f"₹{moonshot:,.2f}" if moonshot > 0 else None,
+            t1_label="T1 (+2R)",
+            t2_label="T2 (+4R)",
+            t3_label="Moonshot (+6R+)",
+            t1_meta=" — <i>Scale 40% & SL to Cost</i>",
+        )
         msg = (
             f"{header_line}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -305,8 +311,7 @@ def _render_asymmetric_body_section(
             f"🎯 <b>Action: {act_verb_disp}</b> @ <code>{entry_range}</code>{lot_beside_p}{struct_tag}\n"
             f"{ext_warning}"
             f"• <b>SL:</b> <code>₹{sl:,.2f}</code> (Risk: ₹{abs(spot_ltp - sl):,.2f})\n"
-            f"• <b>T1 (+2R):</b> <code>₹{t1:,.2f}</code> — <i>Scale 40% & SL to Cost</i>\n"
-            f"• <b>T2 (+4R):</b> <code>₹{t2:,.2f}</code> — <i>Scale 40% & Trail</i>{moon_line}\n"
+            f"{targets_bull_line}\n"
             f"• <b>R:R:</b> <b>{rr_display}</b>{lot_str}{hedge_line}{fut_line}{opt_line}\n"
             f"<blockquote expandable>💡 <b>Reason:</b> {conf_str}"
             f"{off_note}\n"

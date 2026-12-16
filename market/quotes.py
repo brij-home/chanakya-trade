@@ -1381,7 +1381,7 @@ def get_quote(
                         _QUOTE_CACHE_ADAPTER.record_hit()
 
         missing = [i for i in canonical_instruments if i not in result]
-        if missing:
+        if missing and not ws_only:
             _QUOTE_CACHE_ADAPTER.record_miss(len(missing))
 
     # 2.5. Try 24x7 Crypto Stream (instant in-memory Binance ticks)

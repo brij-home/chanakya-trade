@@ -1,0 +1,300 @@
+"""
+tests/test_scan_latency_and_cache_holistic.py
+─────────────────────────────────────────────
+Regression invariants verifying:
+1. BarFeatureStore O(1) incremental forming updates work for index FUTURES_PROXY flows.
+2. ws_only=True L1 quote probes do not inflate quotes_l1 miss telemetry.
+3. get_options_chain(allow_rest_fallback=False) never triggers synchronous broker REST.
+4. UnifiedFyersRateGate isolates DEPTH_CHAIN RTT from lightweight quote/order congestion.
+5. IndexContagionEngine honors allow_rest_fallback=False during hot scan cycles.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import numpy as np
+import pandas as pd
+
+
+def test_feature_store_incremental_supports_futures_proxy():
+    from engine.feature_bus import _FEATURE_CACHE, clear_feature_bus_cache, compute_shared_features
+    from engine.feature_store import ClosedBarState, get_feature_store
+
+    clear_feature_bus_cache()
+    dates = pd.date_range("2026-12-16 09:15", periods=25, freq="5min")
+    close = np.array([25000.0 + i * 2.0 for i in range(25)])
+    df = pd.DataFrame(
+        {
+            "open": close - 1.0,
+            "high": close + 4.0,
+            "low": close - 4.0,
+            "close": close,
+            "volume": [0.0] * 25,
+        },
+        index=dates,
+    )
+
+    store = get_feature_store()
+    high_s = df["high"].astype(float)
+    low_s = df["low"].astype(float)
+    close_s = df["close"].astype(float)
+    vol_s = df["volume"].astype(float)
+    prefix_key = store.build_prefix_key("NIFTY", "5m", df, high_s, low_s, close_s, vol_s)
+    exact_key_0 = (
+        prefix_key,
+        round(float(close_s.iloc[-1]), 4),
+        round(float(high_s.iloc[-1]), 4),
+        round(float(low_s.iloc[-1]), 4),
+        0.0,
+    )
+
+    state = ClosedBarState(
+        prefix_key=prefix_key,
+        symbol="NIFTY",
+        timeframe="5m",
+        last_bar_idx=str(dates[-1]),
+        last_sess_date=dates[-1].date(),
+        vwap_source="FUTURES_PROXY",
+        prev_close=float(close_s.iloc[-2]),
+        ema9_prev=float(close_s.iloc[-2]),
+        ema20_prev=float(close_s.iloc[-2]),
+        ema50_prev=float(close_s.iloc[-2]),
+        tr13_sum=130.0,
+        tr_window_count=13,
+        close19_sum=float(close_s.iloc[-20:-1].sum()),
+        close19_sq_sum=float((close_s.iloc[-20:-1] ** 2).sum()),
+        close_window_count=19,
+        range6_min=8.0,
+        range_window_count=6,
+        vol19_sum=190_000.0,
+        vol19_count=19,
+        tod_median=10_000.0,
+        sess_tp_vol_prev=25000.0 * 100_000.0,
+        sess_vol_prev=100_000.0,
+        session_bar_count=20,
+        sess_vwap_minus3=25010.0,
+        sess_ema20_minus3=25015.0,
+        sess_close_minus3=25040.0,
+        sess_close_0=25000.0,
+        base_features={"symbol": "NIFTY", "status": "AVAILABLE", "vwap_source": "FUTURES_PROXY"},
+        last_forming_vol=12_500.0,
+    )
+    store.store(exact_key=exact_key_0, closed_state=state, features=dict(state.base_features))
+
+    # Next intra-bar tick updates close & high while spot volume stays 0.0
+    df2 = df.copy()
+    df2.iloc[-1, df2.columns.get_loc("close")] = float(close_s.iloc[-1]) + 7.5
+    df2.iloc[-1, df2.columns.get_loc("high")] = float(high_s.iloc[-1]) + 8.0
+    out = compute_shared_features("NIFTY", df2, use_cache=True, timeframe="5m")
+    assert out["status"] == "AVAILABLE"
+    assert out["vwap_source"] == "FUTURES_PROXY"
+    assert out["vwap"] is not None
+    assert (
+        _FEATURE_CACHE.get(
+            (
+                prefix_key,
+                round(float(df2["close"].iloc[-1]), 4),
+                round(float(df2["high"].iloc[-1]), 4),
+                round(float(df2["low"].iloc[-1]), 4),
+                0.0,
+            )
+        )
+        is not None
+    )
+
+
+def test_ws_only_quote_probe_does_not_inflate_cache_misses(monkeypatch):
+    from market.quotes import _QUOTE_CACHE_ADAPTER, _quote_cache_lock, _QUOTE_CACHE, get_quote
+
+    with _quote_cache_lock:
+        _QUOTE_CACHE.clear()
+    before_misses = _QUOTE_CACHE_ADAPTER.stats().get("misses", 0)
+    monkeypatch.setattr("market.quotes._ws_quotes", lambda *a, **kw: {})
+    res = get_quote(
+        ["NFO:NIFTY26DEC25000CE", "NFO:NIFTY26DEC25100PE"], ws_only=True, auto_subscribe=False
+    )
+    assert res == {}
+    after_misses = _QUOTE_CACHE_ADAPTER.stats().get("misses", 0)
+    assert after_misses == before_misses
+
+
+def test_options_chain_allow_rest_fallback_false_skips_broker(monkeypatch):
+    from market.options import _CHAIN_CACHE, _CHAIN_CACHE_LOCK, get_options_chain
+
+    with _CHAIN_CACHE_LOCK:
+        _CHAIN_CACHE.clear()
+
+    mock_broker = MagicMock()
+    monkeypatch.setattr("brokers.session.get_data_broker", lambda: mock_broker)
+    monkeypatch.setattr(
+        "market.nse_scraper.nse_get_options_chain",
+        MagicMock(side_effect=AssertionError("REST/scraper disallowed")),
+    )
+    out = get_options_chain("NIFTY", allow_rest_fallback=False)
+    assert out == []
+    mock_broker.get_options_chain.assert_not_called()
+
+
+def test_fyers_rate_gate_isolates_depth_chain_rtt(tmp_path, monkeypatch):
+    from market.fyers_rate_gate import FyersCallCategory, UnifiedFyersRateGate
+
+    monkeypatch.setattr("market.fyers_rate_gate._QUOTA_FILE", tmp_path / "quota_iso.json")
+    gate = UnifiedFyersRateGate(plan="PRIME", max_per_sec=8.0, max_per_min=360.0)
+    gate.reset_state()
+
+    for _ in range(5):
+        gate.record_completion(FyersCallCategory.SCANNER_QUOTE, rtt_ms=60.0, success=True)
+    for _ in range(8):
+        gate.record_completion(FyersCallCategory.DEPTH_CHAIN, rtt_ms=520.0, success=True)
+
+    diag = gate.get_diagnostics()
+    assert diag["congestion_tier"] == "GREEN"
+    assert diag["max_in_flight_data"] == 6
+    assert diag["chain_rtt_ewma_ms"] > 300.0
+
+
+def test_index_contagion_allow_rest_fallback_false(monkeypatch):
+    from engine.index_contagion import IndexContagionEngine
+
+    eng = IndexContagionEngine()
+    mock_get_quote = MagicMock(return_value={})
+    mock_get_ltp = MagicMock(side_effect=AssertionError("Must not call get_ltp REST"))
+    monkeypatch.setattr("market.quotes.get_quote", mock_get_quote)
+    monkeypatch.setattr("market.quotes.get_ltp", mock_get_ltp)
+    res = eng.evaluate_index("NIFTY", quotes_map={}, allow_rest_fallback=False)
+    assert res is None
+    mock_get_ltp.assert_not_called()
+
+
+def test_compute_telemetry_bridge_merges_split_stats(tmp_path, monkeypatch):
+    from engine.compute_telemetry import (
+        merge_cache_registry_stats,
+        merge_rate_gate_diagnostics,
+        publish_compute_telemetry_snapshot,
+        read_fresh_compute_telemetry,
+    )
+
+    tpath = tmp_path / "compute_telemetry.json"
+    monkeypatch.setattr("engine.compute_telemetry.compute_telemetry_path", lambda: tpath)
+    snap = publish_compute_telemetry_snapshot()
+    assert isinstance(snap, dict)
+    loaded = read_fresh_compute_telemetry(max_age_sec=30.0)
+    assert loaded is not None and loaded["pid"] == snap["pid"]
+
+    merged_caches = merge_cache_registry_stats(
+        {
+            "caches": [
+                {"name": "quotes_l1", "size": 10, "hits": 100, "swr_hits": 0, "misses": 5},
+                {"name": "options_chain", "size": 0, "hits": 0, "swr_hits": 0, "misses": 0},
+            ]
+        },
+        {
+            "caches": [
+                {"name": "quotes_l1", "size": 25, "hits": 50, "swr_hits": 0, "misses": 2},
+                {"name": "options_chain", "size": 4, "hits": 80, "swr_hits": 5, "misses": 3},
+            ]
+        },
+    )
+    by_name = {c["name"]: c for c in merged_caches["caches"]}
+    assert by_name["options_chain"]["hits"] == 80
+    assert by_name["quotes_l1"]["hits"] == 150
+    assert merged_caches["telemetry_source"] == "SPLIT_CONTROL_PLUS_COMPUTE"
+
+    merged_rg = merge_rate_gate_diagnostics(
+        {"congestion_tier": "GREEN", "max_in_flight_data": 6, "chain_rtt_ewma_ms": 0.0},
+        {"congestion_tier": "GREEN", "max_in_flight_data": 6, "chain_rtt_ewma_ms": 480.0},
+    )
+    assert merged_rg["chain_rtt_ewma_ms"] == 480.0
+    assert merged_rg["telemetry_source"] == "SPLIT_CONTROL_PLUS_COMPUTE"
+
+
+def test_compute_telemetry_bridges_tbt_and_commands(tmp_path, monkeypatch):
+    from engine.compute_telemetry import (
+        drain_and_execute_compute_commands,
+        enqueue_compute_command,
+        get_bridged_tbt_depth,
+        get_bridged_tbt_status,
+        publish_compute_telemetry_snapshot,
+    )
+
+    tpath = tmp_path / "compute_telemetry.json"
+    cpath = tmp_path / "compute_commands.json"
+    monkeypatch.setattr("engine.compute_telemetry.compute_telemetry_path", lambda: tpath)
+    monkeypatch.setattr("engine.compute_telemetry.compute_commands_path", lambda: cpath)
+
+    fake_status = {
+        "max_slots": 15,
+        "active_total": 3,
+        "free_slots": 12,
+        "workers_active": 3,
+        "workers_total": 3,
+        "session_state": "STREAMING_LIVE",
+        "slots": [{"slot_number": 1, "symbol": "NSE:NIFTY26DECFUT", "depth_source": "LIVE"}],
+    }
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.fyers_tbt_manager.get_active_slots_status", lambda: fake_status
+    )
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.fyers_tbt_manager._depth_cache",
+        {
+            "NSE:NIFTY26DECFUT": {
+                "symbol": "NSE:NIFTY26DECFUT",
+                "ltp": 25800.0,
+                "bids": [{"price": 25799.0, "quantity": 100}],
+                "asks": [{"price": 25801.0, "quantity": 90}],
+                "timestamp": 9999999999.0,
+            }
+        },
+    )
+
+    publish_compute_telemetry_snapshot()
+    assert get_bridged_tbt_status()["workers_active"] == 3
+    assert get_bridged_tbt_status()["active_total"] == 3
+    depth = get_bridged_tbt_depth("NSE:NIFTY26DECFUT")
+    assert depth is not None and depth["ltp"] == 25800.0
+
+    called = []
+    monkeypatch.setattr(
+        "market.fyers_tbt_manager.fyers_tbt_manager.set_primary_focus",
+        lambda *, index_name=None: called.append(index_name),
+    )
+    assert enqueue_compute_command("tbt_focus", {"focus": "NIFTY"}) is True
+    assert drain_and_execute_compute_commands() == 1
+    assert called == ["NIFTY"]
+
+
+def test_merge_provider_health_prevents_false_stale():
+    from engine.compute_telemetry import merge_provider_health
+
+    merged = merge_provider_health(
+        {
+            "providers": {
+                "fyers": {
+                    "provider": "fyers",
+                    "age_seconds": 140.0,
+                    "is_stale": True,
+                    "health": "DEGRADED",
+                    "total_requests": 1,
+                    "error_count": 0,
+                }
+            }
+        },
+        {
+            "as_of": "2026-12-16T08:15:00+00:00",
+            "providers": {
+                "fyers": {
+                    "provider": "fyers",
+                    "age_seconds": 1.2,
+                    "is_stale": False,
+                    "health": "HEALTHY",
+                    "total_requests": 42,
+                    "error_count": 0,
+                }
+            },
+        },
+    )
+    f = merged["providers"]["fyers"]
+    assert f["is_stale"] is False
+    assert f["health"] == "HEALTHY"
+    assert f["total_requests"] == 42

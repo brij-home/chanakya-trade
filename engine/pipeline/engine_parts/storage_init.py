@@ -422,22 +422,15 @@ class EngineStorageInitMixin:
                                 self._sector_daily_telegram[d_key].get(sec_k, 0) + 1
                             )
                         if a_epoch and (now_epoch - a_epoch) < 3600.0:
+                            from config.taxonomy import classify_alert_segment
+
                             self._hourly_telegram_dispatches["STOCKS"].append(a_epoch)
-                            is_fno_a = (a.segment == "FNO_STOCK") or bool(
-                                a.contract_symbol
-                                and any(x in a.contract_symbol for x in ("CE", "PE"))
-                            )
-                            if is_fno_a:
-                                self._hourly_telegram_dispatches.setdefault("FNO_STOCK", []).append(
-                                    a_epoch
-                                )
+                            c_seg = classify_alert_segment(a)
+                            self._hourly_telegram_dispatches.setdefault(c_seg, []).append(a_epoch)
+                            if c_seg == "FNO_STOCK":
                                 a_dir_stk = (getattr(a, "direction", "") or "BULLISH").upper()
                                 getattr(self, "_hourly_fno_stock_directional", []).append(
                                     (a_epoch, a_dir_stk)
-                                )
-                            else:
-                                self._hourly_telegram_dispatches.setdefault("EQUITY", []).append(
-                                    a_epoch
                                 )
                             if sec and sec != "index":
                                 self._sector_hourly_telegram[str(sec).lower()].append(a_epoch)

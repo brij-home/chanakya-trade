@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from config.constants import IST
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import format_no_chase_and_discipline
 
 logger = logging.getLogger("bot.alert_templates")
 
@@ -239,67 +240,25 @@ def _aa_render_option_plan_b(state: Any) -> Optional[str]:
         else ""
     )
 
-    no_chase_val = getattr(alert, "no_chase_boundary", None)
-    if is_option_plan and entry_val and entry_val > 0:
-        if wait_rule and (no_chase_val is None or float(no_chase_val) > entry_val * 3.0):
-            m_wait = re.search(
-                r"(?:DO NOT CHASE|NO CHASE).*?₹\s*([\d,]+(?:\.\d+)?)",
-                str(wait_rule),
-                re.IGNORECASE,
-            )
-            if m_wait:
-                cand = float(m_wait.group(1).replace(",", ""))
-                if cand < entry_val * 3.0:
-                    no_chase_val = cand
-        elif not no_chase_val or float(no_chase_val) > entry_val * 3.0:
-            no_chase_val = round(entry_val * 1.05, 1)
-
-    no_chase_inline = ""
-    if no_chase_val and float(no_chase_val) > 0:
-        comparator = templates_facade().get_no_chase_comparator(alert, actionable_plan, act)
-        nc_num = float(no_chase_val)
-        # Enforce directional boundary coherence: a BUY no-chase ceiling must never sit <= entry,
-        # and a SELL no-chase floor must never sit >= entry.
-        if entry_val and entry_val > 0:
-            if comparator == "above" and nc_num <= entry_val:
-                rebound_nc = None
-                if wait_rule:
-                    m_w2 = re.search(
-                        r"(?:DO NOT CHASE|NO CHASE).*?₹\s*([\d,]+(?:\.\d+)?)",
-                        str(wait_rule),
-                        re.IGNORECASE,
-                    )
-                    if m_w2:
-                        cand_w2 = float(m_w2.group(1).replace(",", ""))
-                        if entry_val < cand_w2 < entry_val * 3.0:
-                            rebound_nc = cand_w2
-                nc_num = rebound_nc if rebound_nc is not None else round(entry_val * 1.05, 1)
-            elif comparator == "below" and nc_num >= entry_val:
-                nc_num = round(entry_val * 0.95, 1)
-        no_chase_label = (
-            "Spot No-Chase"
-            if (is_option_plan and entry_val and nc_num > entry_val * 3.0)
-            else "No-Chase"
-        )
-        no_chase_inline = f" | 🛑 <b>{no_chase_label}:</b> <i>{comparator} ₹{nc_num:,.1f}</i>"
-
-    wait_str = ""
-    if wait_rule:
-        if no_chase_inline and (
-            "DO NOT CHASE" in wait_rule.upper() or "NO CHASE" in wait_rule.upper()
-        ):
-            # Strip initial "Do not chase..." sentence without breaking on currency/percentage decimals like ₹13.0 or 1.5%
-            clean_wait = re.sub(
-                r"^(?:DO NOT CHASE|NO CHASE).*?(?:\.(?!\d)|$)\s*",
-                "",
-                wait_rule,
-                flags=re.IGNORECASE,
-            ).strip()
-            # Sanitize: if clean_wait is empty or contains no letters (e.g. "0.", ".", "0"), suppress it
-            has_letters = bool(re.search(r"[a-zA-Z]", clean_wait))
-            wait_str = f"\n• <b>Discipline:</b> <i>{clean_wait}</i>" if has_letters else ""
-        else:
-            wait_str = f"\n• <b>Discipline:</b> <i>{wait_rule}</i>"
+    no_chase_inline, wait_str, nc_num = format_no_chase_and_discipline(
+        alert,
+        actionable_plan,
+        act,
+        entry_val,
+        currency="₹",
+        decimals=1,
+        is_option_plan=is_option_plan,
+    )
+    no_chase_val = nc_num if nc_num is not None else getattr(alert, "no_chase_boundary", None)
+    comparator = (
+        templates_facade().get_no_chase_comparator(alert, actionable_plan, act)
+        if no_chase_val
+        else "above"
+    )
+    clean_wait = (
+        wait_str.replace("\n• <b>Discipline:</b> <i>", "").rstrip("</i>") if wait_str else ""
+    )
+    has_letters = bool(clean_wait)
 
     lot_rr_str = lot_str if not (lot_beside_p or ev_str) else ""
 
@@ -332,11 +291,6 @@ def _aa_render_option_plan_b(state: Any) -> Optional[str]:
             if wait_str and ("LIMIT order in OTE" in wait_str or "pullback" in wait_str.lower()):
                 wait_str = ""
 
-    fric_badge = actionable_plan.get("execution_friction_badge") or (
-        alert.metrics.get("execution_friction_badge")
-        if isinstance(getattr(alert, "metrics", None), dict)
-        else None
-    )
     fric_str = ""
 
     is_spread_only_exec = bool(
@@ -361,33 +315,53 @@ def _aa_render_option_plan_b(state: Any) -> Optional[str]:
         _sp_rr = str(resolved_hp.get("risk_reward") or rr)
         _sp_nc = round(_sp_deb * 1.08, 1)
         _sp_risk_str = f" · [Risk: ₹{_sp_max_l:,.0f}/lot]" if _sp_max_l > 0 else max_loss_str
+        _sp_buy_leg = str(resolved_hp.get("buy_leg") or "").strip()
+        _sp_sell_leg = str(resolved_hp.get("sell_leg") or "").strip()
+        if (
+            (not _sp_buy_leg or not _sp_sell_leg)
+            and isinstance(resolved_hp.get("legs"), list)
+            and len(resolved_hp["legs"]) >= 2
+        ):
+            _und_sp = str(getattr(alert, "symbol", "") or "")
+            _sp_buy_leg = _sp_buy_leg or templates_facade()._format_spread_leg_str(
+                resolved_hp["legs"][0], _und_sp
+            )
+            _sp_sell_leg = _sp_sell_leg or templates_facade()._format_spread_leg_str(
+                resolved_hp["legs"][1], _und_sp
+            )
+        _sp_legs_line = (
+            f"• <b>Legs:</b> <code>{_sp_buy_leg}</code> | <code>{_sp_sell_leg}</code>\n"
+            if (_sp_buy_leg and _sp_sell_leg)
+            else ""
+        )
         _sp_entry_disp = f"Net Debit ₹{_sp_deb:,.1f}"
-        _sp_opt_cmp_disp = f" (Leg 1 CMP: ₹{opt_cmp:,.2f})" if (opt_cmp and opt_cmp > 0) else ""
+        _sp_opt_cmp_disp = (
+            f" (Leg 1 CMP: ₹{opt_cmp:,.2f})"
+            if (opt_cmp and opt_cmp > 0 and not _sp_legs_line)
+            else ""
+        )
+        _sp_dte = int(resolved_hp.get("dte", 0) or 0)
+        _sp_spot_lbl = "Expiry Pin: Spot" if _sp_dte > 1 else "or Spot"
         if spot_anchor:
             _sp_sl_line = (
                 f"• <b>🛑 Safe SL (Spread):</b> <code>₹{_sp_sl:,.1f}</code> <i>(50% net debit — closes both legs)</i>\n"
-                f"• <b>🏛️ Structural SL (Spot):</b> <code>{spot_anchor_fmt}</code>{_sp_risk_str}\n"
+                f"• <b>🏛️ Structural SL (Spot):</b> <code>{spot_anchor_fmt}</code>{_sp_risk_str} <i>(exit both legs if spot breaches)</i>\n"
             )
         else:
             _sp_sl_line = f"• <b>🛑 Safe SL (Spread):</b> <code>₹{_sp_sl:,.1f}</code> <i>(50% net debit)</i>{_sp_risk_str}\n"
         _sp_tgt_line = (
             f"• <b>🎯 Spread Target (70% Max Gain):</b> <code>₹{_sp_bk70:,.1f} spread value</code>"
-            + (f" <i>(or Spot ₹{_sp_sh_strk:,.0f})</i>\n" if _sp_sh_strk > 0 else "\n")
+            + (f" <i>({_sp_spot_lbl} ₹{_sp_sh_strk:,.0f})</i>\n" if _sp_sh_strk > 0 else "\n")
             if _sp_bk70 > 0
             else f"• <b>T1:</b> <code>{tgt}</code>{tgt2_str}{tgt3_str}\n"
         )
         _sp_nc_inline = f" | 🛑 <b>No-Chase:</b> <i>above ₹{_sp_nc:,.1f} net debit</i>"
-        _sp_tgt_note = (
-            f"Book 70%–80% profit near ₹{_sp_bk70:,.1f} spread value; " if _sp_bk70 > 0 else ""
-        )
-        _sp_rule_str = (
-            f"\n• <b>Playbook:</b> <i>Execute both legs together (atomic limit @ ₹{_sp_deb:,.1f} net debit). "
-            f"{_sp_tgt_note}exit both legs if spread drops to ₹{_sp_sl:,.1f}.</i>"
-        )
-        _sp_wait_str = f"\n• <b>Discipline:</b> <i>If net debit widens above ₹{_sp_nc:,.1f}, wait for spread pullback into ₹{_sp_deb:,.1f} zone.</i>"
+        _sp_rule_str = f"\n• <b>Execution:</b> <i>Atomic combo limit @ ₹{_sp_deb:,.1f} net debit — exit both legs on SL or spot breach.</i>"
+        _sp_wait_str = ""
         plan_str = (
             f"{exp_line}"
             f"• <b>Action:</b> {act} <b>{inst}</b> @ <code>{_sp_entry_disp}</code>{lot_beside_p}{_sp_opt_cmp_disp}{spot_ref}{spread_ref_inline}\n"
+            f"{_sp_legs_line}"
             f"{primed_order_str}"
             f"{_sp_sl_line}"
             f"{_sp_tgt_line}"
@@ -412,66 +386,32 @@ def _aa_render_option_plan_b(state: Any) -> Optional[str]:
             f"{warn_str}"
             f"{session_clock_warn}"
         )
-    if "act" in locals():
-        state.act = locals()["act"]
-    if "actionable_plan" in locals():
-        state.actionable_plan = locals()["actionable_plan"]
-    if "clean_wait" in locals():
-        state.clean_wait = locals()["clean_wait"]
-    if "comparator" in locals():
-        state.comparator = locals()["comparator"]
-    if "entry" in locals():
-        state.entry = locals()["entry"]
-    if "free_roll_data" in locals():
-        state.free_roll_data = locals()["free_roll_data"]
-    if "get_lot_size" in locals():
-        state.get_lot_size = locals()["get_lot_size"]
-    if "has_letters" in locals():
-        state.has_letters = locals()["has_letters"]
-    if "inst" in locals():
-        state.inst = locals()["inst"]
-    if "intraday_squareoff_cutoff" in locals():
-        state.intraday_squareoff_cutoff = locals()["intraday_squareoff_cutoff"]
-    if "is_spread_only_exec" in locals():
-        state.is_spread_only_exec = locals()["is_spread_only_exec"]
-    if "lot_beside_p" in locals():
-        state.lot_beside_p = locals()["lot_beside_p"]
-    if "lot_rr_str" in locals():
-        state.lot_rr_str = locals()["lot_rr_str"]
-    if "lot_str" in locals():
-        state.lot_str = locals()["lot_str"]
-    if "lot_sz" in locals():
-        state.lot_sz = locals()["lot_sz"]
-    if "ls" in locals():
-        state.ls = locals()["ls"]
-    if "max_loss" in locals():
-        state.max_loss = locals()["max_loss"]
-    if "no_chase_inline" in locals():
-        state.no_chase_inline = locals()["no_chase_inline"]
-    if "no_chase_val" in locals():
-        state.no_chase_val = locals()["no_chase_val"]
-    if "now_dt" in locals():
-        state.now_dt = locals()["now_dt"]
-    if "opt_cmp" in locals():
-        state.opt_cmp = locals()["opt_cmp"]
-    if "plan_str" in locals():
-        state.plan_str = locals()["plan_str"]
-    if "pref_veh" in locals():
-        state.pref_veh = locals()["pref_veh"]
-    if "rr" in locals():
-        state.rr = locals()["rr"]
-    if "sl" in locals():
-        state.sl = locals()["sl"]
-    if "spot_ref" in locals():
-        state.spot_ref = locals()["spot_ref"]
-    if "tgt2" in locals():
-        state.tgt2 = locals()["tgt2"]
-    if "tgt2_str" in locals():
-        state.tgt2_str = locals()["tgt2_str"]
-    if "tgt3_str" in locals():
-        state.tgt3_str = locals()["tgt3_str"]
-    if "wait_rule" in locals():
-        state.wait_rule = locals()["wait_rule"]
-    if "wait_str" in locals():
-        state.wait_str = locals()["wait_str"]
+    state.act = act
+    state.actionable_plan = actionable_plan
+    state.clean_wait = clean_wait
+    state.comparator = comparator
+    state.entry = entry
+    state.free_roll_data = free_roll_data
+    state.has_letters = has_letters
+    state.inst = inst
+    state.is_spread_only_exec = is_spread_only_exec
+    state.lot_beside_p = lot_beside_p
+    state.lot_rr_str = lot_rr_str
+    state.lot_str = lot_str
+    state.lot_sz = lot_sz
+    state.max_loss = max_loss
+    state.no_chase_inline = no_chase_inline
+    state.no_chase_val = no_chase_val
+    state.now_dt = now_dt
+    state.opt_cmp = opt_cmp
+    state.plan_str = plan_str
+    state.pref_veh = pref_veh
+    state.rr = rr
+    state.sl = sl
+    state.spot_ref = spot_ref
+    state.tgt2 = tgt2
+    state.tgt2_str = tgt2_str
+    state.tgt3_str = tgt3_str
+    state.wait_rule = wait_rule
+    state.wait_str = wait_str
     return None

@@ -321,7 +321,11 @@ class EngineScanGammaMixin:
                 clean_sym = aae_facade().canonical_alert_symbol(sym)
                 from engine.market_data_bus import get_chain_cached_first
 
-                chain = get_chain_cached_first(sym, chains_map=chains_map, allow_rest_fallback=True)
+                chain = get_chain_cached_first(
+                    sym,
+                    chains_map=chains_map,
+                    allow_rest_fallback=(is_testing_env or chains_map is None),
+                )
 
                 if not chain or not self._pool_has_budget(0.5):
                     return (local_idx, local_stock)
@@ -513,24 +517,16 @@ class EngineScanGammaMixin:
                     if set_rate_dl is not None:
                         set_rate_dl(prev_rate_dl)
 
-            executor, is_persistent = aae_facade()._get_persistent_engine_pool(
-                self,
-                "gamma_pool",
-                max_workers=12,
-                thread_name_prefix="chanakya-gamma-pool",
-            )
-            future_to_tgt: dict[Any, Any] = {}
-            try:
-                future_to_tgt = {
-                    executor.submit(_eval_gamma_bounded, tgt): tgt for tgt in eval_targets
-                }
-                for fut in concurrent.futures.as_completed(
-                    future_to_tgt, timeout=gamma_pool_timeout
-                ):
+            if len(eval_targets) <= 4:
+                for tgt in eval_targets:
+                    if outer_deadline is not None and aae_facade().time.monotonic() >= (
+                        outer_deadline - 1.5
+                    ):
+                        break
                     try:
-                        idx_alerts, stk_alerts = fut.result()
+                        idx_alerts, stk_alerts = _eval_gamma_bounded(tgt)
                     except Exception as e_g:
-                        logger.debug(f"[AutoAlertEngine] Gamma worker error: {e_g}")
+                        logger.debug(f"[AutoAlertEngine] Gamma inline eval error: {e_g}")
                         continue
                     if regime_info and regime_info.regime == "INSTITUTIONAL_DISTRIBUTION":
                         idx_alerts = [a for a in idx_alerts if a.direction != "BULLISH"]
@@ -543,16 +539,47 @@ class EngineScanGammaMixin:
                         if self.record_alert(a):
                             found.append(a)
                     stock_candidates.extend(stk_alerts)
-            except concurrent.futures.TimeoutError:
-                gamma_cancel_event.set()
-                aae_facade()._cancel_pending_futures(future_to_tgt.keys(), owner=self)
-                logger.info(
-                    f"[AutoAlertEngine] Gamma blast pool timeout ({gamma_pool_timeout:.1f}s) reached; proceeding with {len(found)} index and {len(stock_candidates)} stock candidates."
+            else:
+                executor, is_persistent = aae_facade()._get_persistent_engine_pool(
+                    self,
+                    "gamma_pool",
+                    max_workers=12,
+                    thread_name_prefix="chanakya-gamma-pool",
                 )
-            finally:
-                gamma_cancel_event.set()
-                if not is_persistent:
-                    aae_facade()._shutdown_executor_nonblocking(executor)
+                future_to_tgt: dict[Any, Any] = {}
+                try:
+                    future_to_tgt = {
+                        executor.submit(_eval_gamma_bounded, tgt): tgt for tgt in eval_targets
+                    }
+                    for fut in concurrent.futures.as_completed(
+                        future_to_tgt, timeout=gamma_pool_timeout
+                    ):
+                        try:
+                            idx_alerts, stk_alerts = fut.result()
+                        except Exception as e_g:
+                            logger.debug(f"[AutoAlertEngine] Gamma worker error: {e_g}")
+                            continue
+                        if regime_info and regime_info.regime == "INSTITUTIONAL_DISTRIBUTION":
+                            idx_alerts = [a for a in idx_alerts if a.direction != "BULLISH"]
+                            stk_alerts = [a for a in stk_alerts if a.direction != "BULLISH"]
+                        for a in idx_alerts:
+                            if outer_deadline is not None and aae_facade().time.monotonic() >= (
+                                outer_deadline - 1.5
+                            ):
+                                break
+                            if self.record_alert(a):
+                                found.append(a)
+                        stock_candidates.extend(stk_alerts)
+                except concurrent.futures.TimeoutError:
+                    gamma_cancel_event.set()
+                    aae_facade()._cancel_pending_futures(future_to_tgt.keys(), owner=self)
+                    logger.info(
+                        f"[AutoAlertEngine] Gamma blast pool timeout ({gamma_pool_timeout:.1f}s) reached; proceeding with {len(found)} index and {len(stock_candidates)} stock candidates."
+                    )
+                finally:
+                    gamma_cancel_event.set()
+                    if not is_persistent:
+                        aae_facade()._shutdown_executor_nonblocking(executor)
 
         # Anti-storm pacing & daily sector cap for stock options:
 

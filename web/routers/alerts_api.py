@@ -36,6 +36,7 @@ async def get_auto_alerts(
     is_archived: Optional[bool] = None,
     horizon: Optional[str] = None,
     segment: Optional[str] = None,
+    vehicle: Optional[str] = None,
 ):
     """
     Get real-time auto-detected alerts with active/archived partitioning and horizon differentiation.
@@ -56,6 +57,7 @@ async def get_auto_alerts(
         is_archived=is_archived,
         horizon=horizon,
         segment=segment,
+        vehicle=vehicle,
     )
 
     def _encode_payload(alts):
