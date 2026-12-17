@@ -670,6 +670,12 @@ class DataSyncScheduler:
                 now_ist.hour > 8 or now_ist.minute >= 45
             ) and self._last_matrix_warmup_date != today_str:
                 await asyncio.to_thread(self.warm_market_matrix_from_warehouse)
+            if (
+                now_ist.hour == 8
+                and now_ist.minute >= 45
+                and self._last_master_sync_date != today_str
+            ):
+                await asyncio.to_thread(self.sync_weekly_symbol_master, False)
             if self._last_fno_ban_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_fno_ban)
             if self._last_events_sync_date != today_str:
@@ -781,7 +787,12 @@ class DataSyncScheduler:
 
         while self._running:
             try:
-                await asyncio.sleep(900)  # Check every 15 minutes
+                now_loop = datetime.now(IST)
+                in_preopen_window = now_loop.weekday() < 5 and (
+                    (now_loop.hour == 8 and now_loop.minute >= 30)
+                    or (now_loop.hour == 9 and now_loop.minute <= 5)
+                )
+                await asyncio.sleep(60 if in_preopen_window else 900)
                 await self._check_cadence()
             except asyncio.CancelledError:
                 break

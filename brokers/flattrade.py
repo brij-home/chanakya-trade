@@ -355,6 +355,27 @@ def _canonical_symbol(value: Any) -> str:
     return symbol[:-3] if symbol.upper().endswith("-EQ") else symbol
 
 
+def extract_noren_depth_levels(
+    raw: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse 5-level PiConnect/Noren depth keys (bp1..5, sp1..5) into canonical book levels."""
+    bids: list[dict[str, Any]] = []
+    asks: list[dict[str, Any]] = []
+    for level in range(1, 6):
+        bp = _num(raw.get(f"bp{level}"))
+        bq = _int(raw.get(f"bq{level}"))
+        bo = max(1, _int(raw.get(f"bo{level}"), 1))
+        if bp > 0 and bq > 0:
+            bids.append({"price": bp, "qty": bq, "quantity": bq, "orders": bo})
+
+        sp = _num(raw.get(f"sp{level}"))
+        sq = _int(raw.get(f"sq{level}"))
+        so = max(1, _int(raw.get(f"so{level}"), 1))
+        if sp > 0 and sq > 0:
+            asks.append({"price": sp, "qty": sq, "quantity": sq, "orders": so})
+    return bids, asks
+
+
 class FlattradeAPI(BrokerAPI):
     """Flattrade Pi Connect REST adapter with headless TOTP auto-login."""
 
@@ -462,6 +483,7 @@ class FlattradeAPI(BrokerAPI):
         self._ws_stop = threading.Event()
         self._ws_wake = threading.Event()
         self._subscriptions: set[str] = set()
+        self._depth_subscriptions: set[str] = set()
         self._sub_lock = threading.Lock()
         self._ws_lock = threading.RLock()
         self._rest_executor = None
@@ -2124,10 +2146,16 @@ class FlattradeAPI(BrokerAPI):
                         if sub_lock is not None:
                             with sub_lock:
                                 subs_snap = sorted(self._subscriptions)
+                                depth_subs_snap = sorted(
+                                    getattr(self, "_depth_subscriptions", set())
+                                )
                         else:
                             subs_snap = sorted(self._subscriptions)
+                            depth_subs_snap = sorted(getattr(self, "_depth_subscriptions", set()))
                         if subs_snap:
                             self._send_subscription_batches(ws, subs_snap, task="t")
+                        if depth_subs_snap:
+                            self._send_subscription_batches(ws, depth_subs_snap, task="d")
                     else:
                         log.warning(
                             f"[Flattrade] WebSocket authentication rejected ({msg}). "
@@ -2237,9 +2265,13 @@ class FlattradeAPI(BrokerAPI):
                 sub_lock = getattr(self, "_sub_lock", None)
                 if sub_lock is not None:
                     with sub_lock:
-                        has_subs = bool(self._subscriptions)
+                        has_subs = bool(
+                            self._subscriptions or getattr(self, "_depth_subscriptions", None)
+                        )
                 else:
-                    has_subs = bool(self._subscriptions)
+                    has_subs = bool(
+                        self._subscriptions or getattr(self, "_depth_subscriptions", None)
+                    )
                 if not has_subs and on_order is None and os.environ.get("CHANAKYA_TESTING") != "1":
                     if wake_evt is not None:
                         wake_evt.clear()
@@ -2367,6 +2399,59 @@ class FlattradeAPI(BrokerAPI):
                     )
             if tokens:
                 self._send_subscription_batches(ws_obj, tokens, task="u")
+
+    def subscribe_depth(self, instruments: list[str], max_symbols: int = 80) -> list[str]:
+        """Subscribe to 5-level Noren depth updates (task='d') without consuming Fyers WS slots."""
+        if not instruments:
+            return []
+        depth_subs = getattr(self, "_depth_subscriptions", None)
+        if depth_subs is None:
+            depth_subs = set()
+            self._depth_subscriptions = depth_subs
+
+        sub_lock = getattr(self, "_sub_lock", None)
+        if sub_lock is not None:
+            with sub_lock:
+                already = set(depth_subs)
+        else:
+            already = set(depth_subs)
+
+        remaining_cap = max(0, int(max_symbols) - len(already))
+        if remaining_cap <= 0:
+            return []
+
+        new_tokens: list[str] = []
+        subscribed_instruments: list[str] = []
+        for instrument in dict.fromkeys(str(i).strip() for i in instruments if str(i).strip()):
+            if len(new_tokens) >= remaining_cap:
+                break
+            try:
+                resolved = self._resolve_instrument(instrument)
+                token = f"{resolved['exch']}|{resolved['token']}"
+                if token in already or token in new_tokens:
+                    continue
+                new_tokens.append(token)
+                subscribed_instruments.append(instrument)
+            except Exception as e_dsub:
+                log.debug(f"[Flattrade] Resolve failed for depth sub {instrument}: {e_dsub}")
+
+        if not new_tokens:
+            return []
+
+        if sub_lock is not None:
+            with sub_lock:
+                depth_subs.update(new_tokens)
+        else:
+            depth_subs.update(new_tokens)
+
+        ws_obj = self._ws
+        if ws_obj:
+            self._send_subscription_batches(ws_obj, new_tokens, task="d")
+        wake_evt = getattr(self, "_ws_wake", None)
+        if wake_evt is not None:
+            wake_evt.set()
+        log.info(f"[Flattrade] Subscribed {len(new_tokens)} symbol(s) to 5-level Depth (task='d')")
+        return subscribed_instruments
 
     def subscribe_websocket(self, instruments: list[str], on_tick: Optional[Any] = None) -> None:
         """Canonical streaming interface matching primary adapters: ensures WS started and subscribes."""

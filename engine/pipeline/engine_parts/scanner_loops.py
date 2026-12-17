@@ -400,14 +400,26 @@ class EngineScannerLoopsMixin:
         )
         if not is_test_runner_boot and self._is_running and not self._stop_event.is_set():
             try:
+                import threading
                 import time
 
                 from engine.market_matrix import get_market_matrix
+                from engine.session_rehydrator import (
+                    ensure_session_rehydrated,
+                    is_session_rehydrated,
+                )
                 from market.oc_manager import get_oc_manager
+
+                if not is_session_rehydrated():
+                    threading.Thread(
+                        target=lambda: ensure_session_rehydrated(allow_rest_gap_fill=True),
+                        daemon=True,
+                        name="IndexLoop-SessionRehydrate",
+                    ).start()
 
                 ocm_boot = get_oc_manager()
                 mm_boot = get_market_matrix()
-                deadline_boot = time.monotonic() + 10.0
+                deadline_boot = time.monotonic() + 15.0
                 while (
                     self._is_running
                     and not self._stop_event.is_set()
@@ -416,11 +428,12 @@ class EngineScannerLoopsMixin:
                     has_chain = any(
                         bool(ocm_boot.get_cached_chain(s)) for s in ("NIFTY", "BANKNIFTY", "SENSEX")
                     )
+                    rehydrated = is_session_rehydrated()
                     has_bars = (
                         mm_boot.get_completed_bar_count("NIFTY", "5m") >= 5
                         or mm_boot.get_completed_bar_count("BANKNIFTY", "5m") >= 5
-                    )
-                    if has_chain and has_bars:
+                    ) and (mm_boot.get_completed_bar_count("NIFTY", "1m") >= 5 or rehydrated)
+                    if has_chain and has_bars and rehydrated:
                         break
                     self._stop_event.wait(0.5)
             except Exception as exc_boot:

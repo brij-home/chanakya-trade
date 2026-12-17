@@ -651,3 +651,117 @@ def test_geometry_gate_evaluates_spread_risk_when_hedge_plan_mandated():
     )
     ok, reason, _ = run_geometry_and_sl_gates(ctx)
     assert ok is True, f"Unexpected rejection for SPREAD_ONLY mandate: {reason}"
+
+
+def test_flattrade_5depth_task_d_feeds_cache_and_bisect_book(monkeypatch):
+    from brokers.flattrade import FlattradeAPI, extract_noren_depth_levels
+    from market.order_book import clear_depth_books, get_depth_book
+    from market.websocket import WebSocketManager
+
+    clear_depth_books()
+    sent: list[tuple[list[str], str]] = []
+    api = FlattradeAPI(
+        user_id="U1",
+        password="P1",
+        totp_secret="BASE32SECRET3232",
+        api_key="K1",
+        api_secret="S1",
+    )
+    api._ws = object()
+    monkeypatch.setattr(
+        api,
+        "_resolve_instrument",
+        lambda sym: {"exch": "BFO", "token": "881234", "tsym": "SENSEX26DECFUT"},
+    )
+    monkeypatch.setattr(
+        api,
+        "_send_subscription_batches",
+        lambda ws, toks, task="t", batch_size=25: sent.append((list(toks), task)),
+    )
+
+    added = api.subscribe_depth(["BSE:SENSEX26DECFUT", "BSE:SENSEX26DECFUT"])
+    assert added == ["BSE:SENSEX26DECFUT"]
+    assert sent == [(["BFO|881234"], "d")]
+    # Re-subscribing already tracked tokens is idempotent (no duplicate send)
+    assert api.subscribe_depth(["BSE:SENSEX26DECFUT"]) == []
+
+    bids, asks = extract_noren_depth_levels(
+        {
+            "t": "dk",
+            "bp1": "83400.0",
+            "bq1": "40",
+            "bo1": "2",
+            "bp2": "83395.0",
+            "bq2": "80",
+            "sp1": "83405.0",
+            "sq1": "60",
+            "so1": "3",
+        }
+    )
+    assert len(bids) == 2 and len(asks) == 1
+
+    mgr = WebSocketManager()
+    assert mgr.ingest_external_l2_depth(
+        "BSE:SENSEX26DECFUT",
+        bids,
+        asks,
+        ltp=83402.0,
+        volume=1200,
+        provider="flattrade_ws_depth_5",
+    )
+    snap = mgr.get_l2_depth("BSE:SENSEX26DECFUT", max_age_seconds=30.0)
+    assert snap is not None
+    assert snap["provider"] == "flattrade_ws_depth_5"
+    assert snap["total_buy_qty"] == 120
+    assert snap["total_sell_qty"] == 60
+    book = get_depth_book("SENSEX26DECFUT")
+    assert book.best_bid == 83400.0
+    assert book.best_ask == 83405.0
+
+
+def test_dedicated_l2_depth_respects_live_order_socket_policy(monkeypatch):
+    from market.websocket import WebSocketManager
+
+    mgr = WebSocketManager()
+    mgr._access_token = "tok"
+    mgr._app_id = "app"
+    monkeypatch.setattr("market.fyers_ws_arbiter.should_run_fyers_order_socket", lambda: True)
+    assert mgr._subscribe_dedicated_depth(["BSE:SENSEX26DECFUT"]) is False
+
+
+def test_live_candle_weaver_negative_memoizes_empty_and_invalidates_on_tick(monkeypatch):
+    import pandas as pd
+    from engine.market_matrix import LiveCandleWeaver
+
+    weaver = LiveCandleWeaver()
+    wh_calls = 0
+
+    class _EmptyWH:
+        def load_bars(self, *_a, **_kw):
+            nonlocal wh_calls
+            wh_calls += 1
+            return pd.DataFrame()
+
+    monkeypatch.setattr("engine.historical_warehouse.historical_warehouse", _EmptyWH())
+    df1 = weaver.get_candles_df("EMPTYIDX", timeframe="5m", limit=10, fallback_to_warehouse=True)
+    df2 = weaver.get_candles_df("EMPTYIDX", timeframe="5m", limit=10, fallback_to_warehouse=True)
+    assert df1.empty and df2.empty
+    assert wh_calls == 1
+
+    # Once a live tick arrives, bar_ver advances -> memo bypassed cleanly
+    weaver.on_tick("EMPTYIDX", ltp=24500.0, day_volume=100, tick_ts=1797480000.0)
+    df3 = weaver.get_candles_df("EMPTYIDX", timeframe="1m", limit=10, include_active=True)
+    assert not df3.empty
+    assert float(df3["close"].iloc[-1]) == 24500.0
+
+
+def test_session_rehydrator_status_and_preopen_cadence_helpers(monkeypatch):
+    import engine.session_rehydrator as sr
+    from datetime import datetime
+    from config.constants import IST
+
+    now_dt = datetime(2026, 12, 17, 8, 50, tzinfo=IST)
+    monkeypatch.setattr(sr, "_LAST_REHYDRATED_DATE", "")
+    assert sr.is_session_rehydrated(now_dt=now_dt) is False
+    monkeypatch.setattr(sr, "_LAST_REHYDRATED_DATE", "20261217")
+    assert sr.is_session_rehydrated(now_dt=now_dt) is True

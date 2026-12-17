@@ -259,3 +259,12 @@ def ensure_session_rehydrated(
         res = rehydrate_intraday_session(now_dt=now_ist, allow_rest_gap_fill=allow_rest_gap_fill)
         _LAST_REHYDRATED_DATE = today_yyyymmdd
         return res
+
+
+def is_session_rehydrated(now_dt: Optional[datetime] = None) -> bool:
+    """Return True once intraday session rehydration has finished for the active IST date."""
+    now_ist = now_dt or datetime.now(IST)
+    today_yyyymmdd = (
+        now_ist.replace(tzinfo=IST) if now_ist.tzinfo is None else now_ist.astimezone(IST)
+    ).strftime("%Y%m%d")
+    return _LAST_REHYDRATED_DATE == today_yyyymmdd

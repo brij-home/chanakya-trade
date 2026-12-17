@@ -132,6 +132,9 @@ class LiveCandleWeaver:
         self._df_cache: BoundedTTLCache[tuple[Any, ...], tuple[tuple[Any, ...], pd.DataFrame]] = (
             BoundedTTLCache(ttl_seconds=120.0, max_size=512, name="candle_weaver_df")
         )
+        self._empty_df_cache: BoundedTTLCache[tuple[Any, ...], float] = BoundedTTLCache(
+            ttl_seconds=5.0, max_size=256, name="candle_weaver_empty_df"
+        )
 
     def get_completed_bar_count(self, symbol: str, timeframe: str) -> int:
         """Return count of completed bars for (symbol, timeframe) safely under LiveCandleWeaver lock."""
@@ -404,19 +407,12 @@ class LiveCandleWeaver:
                 float(active["close"]) if active is not None else 0.0,
             )
 
-        if not fallback_to_warehouse and bar_ver[0] + (1 if bar_ver[2] is not None else 0) > 0:
+        has_ram_bars = bar_ver[0] + (1 if bar_ver[2] is not None else 0) > 0
+        if not fallback_to_warehouse and has_ram_bars:
             cached_entry = self._df_cache.get(df_cache_key)
             if cached_entry is not None and cached_entry[0] == bar_ver:
                 return cached_entry[1].copy()
 
-        candles = self.get_candles(
-            symbol,
-            timeframe=timeframe,
-            limit=limit,
-            include_active=include_active,
-            fallback_to_warehouse=fallback_to_warehouse,
-            min_bars=min_bars,
-        )
         base_cols = ["open", "high", "low", "close", "volume"]
         delta_cols = [
             "buy_volume",
@@ -428,7 +424,20 @@ class LiveCandleWeaver:
             "cvd_low",
             "delta_provenance",
         ]
+        empty_key = df_cache_key + (bool(fallback_to_warehouse),)
+        if not has_ram_bars and self._empty_df_cache.get(empty_key) is not None:
+            return pd.DataFrame(columns=base_cols + delta_cols if include_delta else base_cols)
+
+        candles = self.get_candles(
+            symbol,
+            timeframe=timeframe,
+            limit=limit,
+            include_active=include_active,
+            fallback_to_warehouse=fallback_to_warehouse,
+            min_bars=min_bars,
+        )
         if not candles:
+            self._empty_df_cache.set(empty_key, time.monotonic())
             return pd.DataFrame(columns=base_cols + delta_cols if include_delta else base_cols)
 
         rows = []
@@ -645,6 +654,7 @@ class LiveCandleWeaver:
             self._last_tick_sign.clear()
             self._running_cvd.clear()
             self._df_cache.clear()
+            self._empty_df_cache.clear()
 
 
 class MarketMatrix:

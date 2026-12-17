@@ -3390,13 +3390,48 @@ class FyersTbtManager:
                 logger.debug(f"[TbtManager] BSE Ch-12 depth resolution note: {exc_bse_d5}")
 
         if depth_targets:
+            # Prioritize BFO/BSE contracts first (SENSEX/BANKEX futures & ATM options lack Fyers TBT)
+            prioritized_depth = sorted(
+                depth_targets,
+                key=lambda s: 0 if str(s).upper().startswith(("BSE:", "BFO:")) else 1,
+            )
             try:
                 from market.websocket import ws_manager
 
                 if getattr(ws_manager, "connected", False):
-                    ws_manager.subscribe_depth(depth_targets)
+                    ws_manager.subscribe_depth(prioritized_depth)
             except Exception as e_cov:
                 logger.debug(f"[TbtManager] Exposure/radar DepthUpdate fallback note: {e_cov}")
+
+            # Non-blocking Flattrade task='d' 5-level depth companion (0/5 Fyers WS slots; Paper + Execute)
+            try:
+                from brokers.session import get_all_brokers
+
+                ft_brk = get_all_brokers().get("flattrade")
+                if (
+                    ft_brk is not None
+                    and hasattr(ft_brk, "subscribe_depth")
+                    and callable(getattr(ft_brk, "is_authenticated", None))
+                    and ft_brk.is_authenticated()
+                ):
+                    ft_targets = list(prioritized_depth)
+
+                    def _sync_ft_depth() -> None:
+                        try:
+                            ft_brk.subscribe_depth(ft_targets)
+                        except Exception as exc_ft_d:
+                            logger.debug(f"[TbtManager] Flattrade 5-depth sync note: {exc_ft_d}")
+
+                    if os.environ.get("PYTEST_CURRENT_TEST"):
+                        _sync_ft_depth()
+                    else:
+                        threading.Thread(
+                            target=_sync_ft_depth,
+                            daemon=True,
+                            name="flattrade-depth-sync",
+                        ).start()
+            except Exception as e_ft_cov:
+                logger.debug(f"[TbtManager] Flattrade 5-depth dispatch note: {e_ft_cov}")
 
     def _schedule_async_sync(self) -> None:
         """Coalesced non-blocking TBT + DepthUpdate sync so HTTP handlers never stall on sockets."""

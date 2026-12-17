@@ -135,6 +135,15 @@ class ComputeWorkerRunner:
             status["data_sync_scheduler"] = False
 
         try:
+            from engine.indicator_snapshot import bootstrap_all_index_symbols
+
+            bootstrap_all_index_symbols()
+            status["indicator_bootstrap"] = True
+        except Exception as e_bs:
+            logger.warning(f"[worker_runner] Indicator bootstrap note: {e_bs}")
+            status["indicator_bootstrap"] = False
+
+        try:
             from engine.auto_alert_engine import auto_alert_engine
 
             auto_alert_engine.start_polling(interval_seconds=self.poll_interval_seconds)
@@ -160,15 +169,6 @@ class ComputeWorkerRunner:
         except Exception as e_rec:
             logger.warning(f"[worker_runner] RecoveryWorker start failed: {e_rec}")
             status["recovery_worker"] = False
-
-        try:
-            from engine.indicator_snapshot import bootstrap_all_index_symbols
-
-            bootstrap_all_index_symbols()
-            status["indicator_bootstrap"] = True
-        except Exception as e_bs:
-            logger.warning(f"[worker_runner] Indicator bootstrap note: {e_bs}")
-            status["indicator_bootstrap"] = False
 
         try:
             from engine.compute_telemetry import (
