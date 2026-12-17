@@ -544,6 +544,52 @@ def analyze_symbol_order_book(
     except Exception as e_tbt:
         logger.debug(f"[market.order_book] TBT depth lookup suppressed: {e_tbt}")
 
+    # Channel-12 5-level DepthUpdate WebSocket stream (for BFO SENSEX/BANKEX & non-TBT symbols)
+    try:
+        from config.runtime_profile import get_process_role
+        from market.websocket import ws_manager
+
+        d5_obj = None
+        for cand_d5 in (symbol, query_sym, clean_sym):
+            d5_obj = ws_manager.get_l2_depth(cand_d5, max_age_seconds=30.0)
+            if d5_obj:
+                break
+        if not d5_obj and get_process_role() == "control":
+            from engine.compute_telemetry import get_bridged_depth_5
+
+            for cand_d5 in (symbol, query_sym, clean_sym):
+                d5_obj = get_bridged_depth_5(cand_d5, max_age_sec=30.0)
+                if d5_obj:
+                    break
+        if d5_obj and (d5_obj.get("bids") or d5_obj.get("asks")):
+            raw_depth = {
+                "buy": [
+                    {
+                        "price": b["price"],
+                        "quantity": b.get("quantity", b.get("qty", 0)),
+                        "orders": b.get("orders", 1),
+                    }
+                    for b in d5_obj.get("bids", [])
+                ],
+                "sell": [
+                    {
+                        "price": a["price"],
+                        "quantity": a.get("quantity", a.get("qty", 0)),
+                        "orders": a.get("orders", 1),
+                    }
+                    for a in d5_obj.get("asks", [])
+                ],
+            }
+            return compute_order_book_metrics(
+                sym_to_report,
+                raw_depth,
+                float(d5_obj.get("ltp") or 0.0),
+                live_broker_connected=True,
+                provenance="LIVE_WS_DEPTH_5",
+            )
+    except Exception as e_d5:
+        logger.debug(f"[market.order_book] Ch-12 depth5 lookup suppressed: {e_d5}")
+
     try:
         from brokers.session import get_data_broker, get_execution_broker
 

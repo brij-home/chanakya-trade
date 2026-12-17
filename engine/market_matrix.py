@@ -130,7 +130,7 @@ class LiveCandleWeaver:
         from market.single_flight_cache import BoundedTTLCache
 
         self._df_cache: BoundedTTLCache[tuple[Any, ...], tuple[tuple[Any, ...], pd.DataFrame]] = (
-            BoundedTTLCache(ttl_seconds=10.0, max_size=512, name="candle_weaver_df")
+            BoundedTTLCache(ttl_seconds=120.0, max_size=512, name="candle_weaver_df")
         )
 
     def get_completed_bar_count(self, symbol: str, timeframe: str) -> int:

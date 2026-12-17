@@ -79,6 +79,17 @@ def _collect_tbt_snapshot() -> tuple[Optional[dict[str, Any]], dict[str, dict[st
         return None, {}
 
 
+def _collect_depth_5_snapshot(*, max_age_sec: float = 30.0) -> dict[str, dict[str, Any]]:
+    """Capture Compute's fresh Channel-12 5-level DepthUpdate books (BFO SENSEX/BANKEX + overflow)."""
+    try:
+        from market.websocket import ws_manager
+
+        return dict(ws_manager.get_fresh_l2_depth_snapshots(max_age_seconds=max_age_sec) or {})
+    except Exception as exc:
+        logger.debug("[ComputeTelemetry] Ch-12 depth5 snapshot skipped: %s", exc)
+        return {}
+
+
 def collect_process_telemetry() -> dict[str, Any]:
     """Capture FyersRateGate, circuit breaker, cache_registry, VWAP, WS arbiter, and TBT state."""
     from config.runtime_profile import get_process_role
@@ -88,6 +99,7 @@ def collect_process_telemetry() -> dict[str, Any]:
     from market.vwap_session_cache import get_vwap_session_cache
 
     tbt_status, tbt_books = _collect_tbt_snapshot()
+    depth_5_books = _collect_depth_5_snapshot()
     ws_arbiter_diag: Optional[dict[str, Any]] = None
     try:
         from market.fyers_ws_arbiter import get_fyers_ws_arbiter
@@ -122,6 +134,7 @@ def collect_process_telemetry() -> dict[str, Any]:
         "vwap_cached_count": int(get_vwap_session_cache().get_cached_count() or 0),
         "tbt_status": tbt_status,
         "tbt_books": tbt_books,
+        "depth_5_books": depth_5_books,
         "ws_arbiter": ws_arbiter_diag,
         "provider_health": provider_health_diag,
         "market_dynamics": market_dynamics_diag,
@@ -209,6 +222,25 @@ def get_bridged_tbt_depth(symbol: str, *, max_age_sec: float = 30.0) -> Optional
     for k in candidates:
         if k in books and isinstance(books[k], dict):
             return dict(books[k])
+    return None
+
+
+def get_bridged_depth_5(symbol: str, *, max_age_sec: float = 30.0) -> Optional[dict[str, Any]]:
+    """Lookup fresh Channel-12 5-level depth book published by Compute worker."""
+    comp = read_fresh_compute_telemetry(max_age_sec=max_age_sec)
+    if not comp:
+        return None
+    books = comp.get("depth_5_books")
+    if not isinstance(books, dict) or not books:
+        return None
+    clean = str(symbol or "").split(":")[-1].strip()
+    candidates = [symbol, str(symbol or "").upper(), clean, clean.upper()]
+    for k in candidates:
+        if k in books and isinstance(books[k], dict):
+            snap = books[k]
+            recv = float(snap.get("received_at", 0.0) or 0.0)
+            if recv > 0.0 and (time.time() - recv) <= max_age_sec:
+                return dict(snap)
     return None
 
 

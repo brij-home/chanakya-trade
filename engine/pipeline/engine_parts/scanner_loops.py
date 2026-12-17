@@ -393,6 +393,39 @@ class EngineScannerLoopsMixin:
             f"[AutoAlertEngine] High-Frequency Index Options Scanner thread active (interval={interval:.1f}s)"
         )
 
+        # Bounded cold-boot readiness barrier (up to 10s) so initial live scan waits for
+        # OCM chains & MarketMatrix backfill rather than hitting 10-12s detector timeouts.
+        is_test_runner_boot = bool(
+            os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+        )
+        if not is_test_runner_boot and self._is_running and not self._stop_event.is_set():
+            try:
+                import time
+
+                from engine.market_matrix import get_market_matrix
+                from market.oc_manager import get_oc_manager
+
+                ocm_boot = get_oc_manager()
+                mm_boot = get_market_matrix()
+                deadline_boot = time.monotonic() + 10.0
+                while (
+                    self._is_running
+                    and not self._stop_event.is_set()
+                    and time.monotonic() < deadline_boot
+                ):
+                    has_chain = any(
+                        bool(ocm_boot.get_cached_chain(s)) for s in ("NIFTY", "BANKNIFTY", "SENSEX")
+                    )
+                    has_bars = (
+                        mm_boot.get_completed_bar_count("NIFTY", "5m") >= 5
+                        or mm_boot.get_completed_bar_count("BANKNIFTY", "5m") >= 5
+                    )
+                    if has_chain and has_bars:
+                        break
+                    self._stop_event.wait(0.5)
+            except Exception as exc_boot:
+                logger.debug(f"[AutoAlertEngine] Index scanner warmup barrier skipped: {exc_boot}")
+
         while self._is_running and not self._stop_event.is_set():
             try:
                 now_ist = aae_facade().datetime.now(IST)

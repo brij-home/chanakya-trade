@@ -3375,6 +3375,20 @@ class FyersTbtManager:
             depth_targets = (uncovered_exposures + radar_depth_candidates)[:40]
 
         # Never hold _slots_lock across ws_manager._sub_lock / socket subscribe operations
+        if getattr(self, "_current_session", "AUTO") == "EQUITY_NFO":
+            try:
+                from config.discovery_policy import allows_context_symbol
+                from engine.index_flow_proxy import resolve_front_month_index_future
+
+                for bse_idx in ("SENSEX", "BANKEX"):
+                    if not allows_context_symbol(bse_idx):
+                        continue
+                    bse_fut = resolve_front_month_index_future(bse_idx)
+                    if bse_fut and bse_fut not in depth_targets:
+                        depth_targets.append(bse_fut)
+            except Exception as exc_bse_d5:
+                logger.debug(f"[TbtManager] BSE Ch-12 depth resolution note: {exc_bse_d5}")
+
         if depth_targets:
             try:
                 from market.websocket import ws_manager

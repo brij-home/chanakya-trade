@@ -242,8 +242,6 @@ def compute_shared_features(
 
     if use_cache:
         cached = _FEATURE_CACHE.get(exact_key)
-        if cached is None:
-            cached = store.get_exact(exact_key)
         if cached is not None:
             return dict(cached)
         inc = store.try_incremental_forming_update(

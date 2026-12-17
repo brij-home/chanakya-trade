@@ -1207,6 +1207,20 @@ class WebSocketManager:
             return None
         return dict(snap)
 
+    def get_fresh_l2_depth_snapshots(self, max_age_seconds: float = 30.0) -> dict[str, dict]:
+        """Return shallow copies of all fresh Channel-12 DepthUpdate books safely under lock."""
+        now_ts = time.time()
+        fresh: dict[str, dict] = {}
+        with self._lock:
+            items = list(self._depth_5_cache.items())
+        for k, snap in items:
+            if not isinstance(snap, dict):
+                continue
+            recv = float(snap.get("received_at", 0.0) or 0.0)
+            if recv > 0.0 and (now_ts - recv) <= max_age_seconds:
+                fresh[str(k)] = dict(snap)
+        return fresh
+
     def _sanitize_sdk_subscription_state(self) -> tuple[int, int, set[str]]:
         """
         Repair FyersDataSocket internal list/dict drift before subscribe/unsubscribe calls.

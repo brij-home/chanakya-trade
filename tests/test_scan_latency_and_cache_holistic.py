@@ -520,3 +520,134 @@ def test_stream_domestic_prunes_stale_impulse_history(monkeypatch):
     )
     assert len(dummy._domestic_tick_history["NIFTY26DEC25500CE"]) == 1
     assert "NIFTY" not in dummy._fast_scan_inflight
+
+
+def test_ocm_warm_ws_atm_strikes_subscribes_atm_band(monkeypatch):
+    from types import SimpleNamespace
+    from market.oc_manager import OptionsChainManager
+
+    ocm = OptionsChainManager()
+    chain = [
+        SimpleNamespace(symbol=f"NFO:NIFTY26DEC{25000 + i * 50}{opt}", strike=25000.0 + i * 50)
+        for i in range(20)
+        for opt in ("CE", "PE")
+    ]
+    subscribed = []
+    mock_ws = SimpleNamespace(connected=True, subscribe=lambda syms: subscribed.append(list(syms)))
+    monkeypatch.setattr("market.websocket.ws_manager", mock_ws)
+
+    cnt1 = ocm._warm_ws_atm_strikes("NIFTY", chain, spot=25500.0, wing_count=2)
+    # 5 strikes (25400..25600) * 2 (CE+PE) = 10 contracts
+    assert cnt1 == 10
+    assert len(subscribed) == 1 and len(subscribed[0]) == 10
+
+    # Same strike band on subsequent cycle must not re-subscribe
+    cnt2 = ocm._warm_ws_atm_strikes("NIFTY", chain, spot=25505.0, wing_count=2)
+    assert cnt2 == 0
+    assert len(subscribed) == 1
+
+
+def test_order_book_analytics_bridges_ch12_depth5_for_bse_futures(monkeypatch):
+    import time as _t
+    from engine.compute_telemetry import collect_process_telemetry, get_bridged_depth_5
+    from market.order_book import clear_depth_books
+    from market.order_book_analytics import analyze_symbol_order_book
+
+    clear_depth_books()
+    now_t = _t.time()
+    d5_book = {
+        "symbol": "BSE:SENSEX26DECFUT",
+        "status": "ok",
+        "market_data_state": "LIVE",
+        "depth_level": 5,
+        "provider": "fyers_ws_depth_5",
+        "bids": [{"price": 83390.0 - i * 5, "qty": 20, "orders": 1} for i in range(5)],
+        "asks": [{"price": 83400.0 + i * 5, "qty": 40, "orders": 1} for i in range(5)],
+        "ltp": 83395.0,
+        "received_at": now_t,
+    }
+    monkeypatch.setattr("config.runtime_profile.get_process_role", lambda: "control")
+    monkeypatch.setattr(
+        "market.websocket.ws_manager",
+        __import__("types").SimpleNamespace(
+            connected=False,
+            get_fresh_l2_depth_snapshots=lambda max_age_seconds=30.0: {
+                "BSE:SENSEX26DECFUT": d5_book
+            },
+            get_l2_depth=lambda *a, **kw: None,
+            get_tick=lambda *a, **kw: None,
+        ),
+    )
+    snap_ct = collect_process_telemetry()
+    assert "BSE:SENSEX26DECFUT" in snap_ct["depth_5_books"]
+    monkeypatch.setattr(
+        "engine.compute_telemetry.read_fresh_compute_telemetry",
+        lambda max_age_sec=30.0: snap_ct,
+    )
+    assert get_bridged_depth_5("BSE:SENSEX26DECFUT") is not None
+    ob = analyze_symbol_order_book("BSE:SENSEX26DECFUT", allow_rest_fallback=False)
+    assert ob.provenance == "LIVE_WS_DEPTH_5"
+    assert ob.total_bid_qty == 100
+    assert ob.total_ask_qty == 200
+    assert ob.spread == 10.0
+
+
+def test_geometry_gate_evaluates_spread_risk_when_hedge_plan_mandated():
+    from types import SimpleNamespace
+    from engine.pipeline.gates.context import Tier1Context
+    from engine.pipeline.gates.geometry_and_sl import run_geometry_and_sl_gates
+
+    alert = SimpleNamespace(
+        alert_id="aa-index_call_setup-sensex-20261217",
+        alert_type="INDEX_CALL_SETUP",
+        symbol="SENSEX",
+        exchange="BFO",
+        direction="BULLISH",
+        derivative_type="OPTION",
+        option_type="CE",
+        strike=83300.0,
+        contract_symbol="BFO:SENSEX26D1783300CE",
+        ltp=250.0,
+        trigger_level=250.0,
+        stop_loss=75.0,  # 70% naked distance, but wrapped in BULL_CALL_SPREAD
+        target_level=500.0,
+        time_horizon="INTRADAY",
+        execution_style_mandate="HEDGED_SPREAD_MANDATORY",
+        metrics={
+            "india_vix": 14.7,
+            "hedge_plan": {
+                "preferred_vehicle": "SPREAD_ONLY",
+                "net_debit_per_share": 150.0,
+                "spread_stop_loss": 80.0,  # 46.7% spread risk <= 55% spread ceiling
+                "risk_reward": "1:2.2",
+            },
+        },
+        actionable_plan={
+            "instrument_type": "OPTION_SPREAD",
+            "preferred_vehicle": "SPREAD_ONLY",
+            "risk_reward": "1:2.2",
+        },
+    )
+    auditor = SimpleNamespace(
+        max_intraday_risk_pct=8.0,
+        min_risk_reward=1.5,
+        _resolve_index_exchange=lambda s: "BSE",
+        _extract_quote_val=lambda *a, **kw: 0.0,
+    )
+    ctx = Tier1Context(
+        auditor=auditor,
+        alert=alert,
+        clean_sym="SENSEX",
+        direction="BULLISH",
+        flags={"level_coherence": False, "risk_within_bounds": False, "min_rr_met": False},
+        is_index_sym=True,
+        is_test_runner=True,
+        ltp=250.0,
+        metrics_d=alert.metrics,
+        raw_atype="INDEX_CALL_SETUP",
+        sl=75.0,
+        t1=500.0,
+        underlying_idx="SENSEX",
+    )
+    ok, reason, _ = run_geometry_and_sl_gates(ctx)
+    assert ok is True, f"Unexpected rejection for SPREAD_ONLY mandate: {reason}"

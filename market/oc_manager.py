@@ -71,6 +71,7 @@ class OptionsChainManager:
         self._thread: Optional[threading.Thread] = None
         self._last_refresh_ts: dict[str, float] = {}
         self._last_spot_at_refresh: dict[str, float] = {}
+        self._ws_warmed_strikes: dict[str, tuple[float, ...]] = {}
         self._chain_metrics: dict[str, dict[str, Any]] = {}
 
     def subscribe(self, underlying: str, *, allow_out_of_scope: bool = False) -> None:
@@ -138,6 +139,53 @@ class OptionsChainManager:
         except Exception as exc_spot:
             logger.debug(f"[OCM] WS spot read skipped for {clean_sym}: {exc_spot}")
         return 0.0
+
+    def _warm_ws_atm_strikes(
+        self,
+        clean_sym: str,
+        chain: list[Any],
+        spot: float,
+        wing_count: int = 5,
+    ) -> int:
+        """Subscribe ATM +/- wing_count CE/PE strikes for active indices to L1 WS for <100ms overlays."""
+        if clean_sym not in _DEFAULT_INDEX_SUBSCRIPTIONS or spot <= 0 or not chain:
+            return 0
+        try:
+            from market.websocket import ws_manager
+
+            if not getattr(ws_manager, "connected", False):
+                return 0
+            strikes = sorted(
+                {float(getattr(c, "strike", 0.0) or 0.0) for c in chain if getattr(c, "strike", 0)}
+            )
+            if not strikes:
+                return 0
+            atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
+            lo = max(0, atm_idx - wing_count)
+            hi = min(len(strikes), atm_idx + wing_count + 1)
+            band = set(strikes[lo:hi])
+            contract_syms = tuple(
+                sorted(
+                    {
+                        str(getattr(c, "symbol", "")).strip()
+                        for c in chain
+                        if getattr(c, "strike", None) is not None
+                        and float(getattr(c, "strike", 0.0) or 0.0) in band
+                        and getattr(c, "symbol", None)
+                    }
+                )
+            )
+            if not contract_syms:
+                return 0
+            with self._lock:
+                if self._ws_warmed_strikes.get(clean_sym) == contract_syms:
+                    return 0
+                self._ws_warmed_strikes[clean_sym] = contract_syms
+            ws_manager.subscribe(list(contract_syms))
+            return len(contract_syms)
+        except Exception as exc_ws:
+            logger.debug(f"[OCM] ATM strike WS warmup skipped for {clean_sym}: {exc_ws}")
+            return 0
 
     def _compute_and_store_chain_metrics(
         self,
@@ -441,6 +489,7 @@ class OptionsChainManager:
                         )
                 if spot_now > 0:
                     self._last_spot_at_refresh[clean] = spot_now
+                self._warm_ws_atm_strikes(clean, chain, spot_now)
                 self._compute_and_store_chain_metrics(clean, chain, spot=spot_now)
             return bool(chain)
         except Exception as exc:
@@ -601,11 +650,26 @@ class OptionsChainManager:
                     last_ts = self._last_refresh_ts.get(sym, 0.0)
                     if market_open:
                         if is_index_bench:
-                            interval = (
-                                min(self._refresh_interval_live, 14.0)
-                                if clean_sym in _PRIMARY_WEEKLY_INDICES
-                                else max(105.0, self._refresh_interval_live * 2.2)
-                            )
+                            if clean_sym in _PRIMARY_WEEKLY_INDICES:
+                                exp_today = False
+                                ws_conn = False
+                                try:
+                                    from market.calendar import is_expiry_day
+                                    from market.websocket import ws_manager
+
+                                    exp_today = bool(is_expiry_day(clean_sym))
+                                    ws_conn = bool(getattr(ws_manager, "connected", False))
+                                except Exception:
+                                    exp_today = False
+                                    ws_conn = False
+                                base_idx_iv = (
+                                    14.0
+                                    if (exp_today or not ws_conn)
+                                    else max(28.0, float(self._refresh_interval_live))
+                                )
+                                interval = min(max(self._refresh_interval_live, base_idx_iv), 30.0)
+                            else:
+                                interval = max(105.0, self._refresh_interval_live * 2.2)
                         else:
                             interval = self._equity_refresh_interval_live
                         if strikes_data >= 1:
