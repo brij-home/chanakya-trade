@@ -3381,10 +3381,10 @@ class FyersTbtManager:
                 from engine.index_flow_proxy import resolve_front_month_index_future
 
                 for bse_idx in ("SENSEX", "BANKEX"):
-                    if not allows_context_symbol(bse_idx):
-                        continue
                     bse_fut = resolve_front_month_index_future(bse_idx)
-                    if bse_fut and bse_fut not in depth_targets:
+                    if not bse_fut or not allows_context_symbol(bse_fut):
+                        continue
+                    if bse_fut not in depth_targets:
                         depth_targets.append(bse_fut)
             except Exception as exc_bse_d5:
                 logger.debug(f"[TbtManager] BSE Ch-12 depth resolution note: {exc_bse_d5}")

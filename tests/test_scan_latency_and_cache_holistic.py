@@ -765,3 +765,12 @@ def test_session_rehydrator_status_and_preopen_cadence_helpers(monkeypatch):
     assert sr.is_session_rehydrated(now_dt=now_dt) is False
     monkeypatch.setattr(sr, "_LAST_REHYDRATED_DATE", "20261217")
     assert sr.is_session_rehydrated(now_dt=now_dt) is True
+
+
+def test_tbt_manager_allows_context_symbol_with_bse_future_prefix():
+    from config.discovery_policy import allows_context_symbol
+
+    # Root cause guard: bare "SENSEX" lacks an exchange prefix and fails allows_context_symbol,
+    # whereas resolved futures/index IDs ("BSE:SENSEX26DECFUT", "BSE:SENSEX-INDEX") pass.
+    assert allows_context_symbol("BSE:SENSEX26DECFUT") is True
+    assert allows_context_symbol("BSE:BANKEX26DECFUT") is True
