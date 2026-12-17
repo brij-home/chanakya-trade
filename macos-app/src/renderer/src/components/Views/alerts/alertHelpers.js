@@ -22,6 +22,8 @@ export {
   CRYPTO_SYMBOLS,
   NSE_INDEX_SYMBOLS,
   classifyAlertSegment,
+  classifyExecutionVehicle,
+  CANONICAL_VEHICLES,
   formatExpiryDetails,
   computeNextExpiryOpportunity,
   resolveSpreadClassification,

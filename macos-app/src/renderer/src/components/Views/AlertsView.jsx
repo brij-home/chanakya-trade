@@ -36,6 +36,7 @@ import {
   CDS_CURRENCY_SYMBOLS,
   NSE_INDEX_SYMBOLS,
   classifyAlertSegment,
+  classifyExecutionVehicle,
   formatExpiryDetails,
   computeNextExpiryOpportunity,
   computeExecutionLevels,
@@ -139,6 +140,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
 
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedDirection, setSelectedDirection] = useState('ALL') // ALL | BULLISH | BEARISH
+  const [selectedVehicle, setSelectedVehicle] = useState('ALL') // ALL | NAKED_CALL | NAKED_PUT | HEDGED_SPREAD | RATIO_SPREAD | FUTURES | SPOT_CASH | CRYPTO_SPOT
   // Multi-select allowed segments: set of 'FNO_INDEX' | 'FNO_STOCK' | 'EQUITY' | 'COMMODITY' | 'CURRENCY' | 'CRYPTO'
   const ALL_CANONICAL_SEGMENTS = useMemo(() => ['FNO_INDEX', 'FNO_STOCK', 'EQUITY', 'COMMODITY', 'CURRENCY', 'CRYPTO'], [])
 
@@ -979,6 +981,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     setSearchQuery('')
     setSelectedFilter(new Set())
     setSelectedDirection(new Set())
+    setSelectedVehicle('ALL')
     setSelectedSegment('ALL')
     setSelectedStage(new Set())
     setSelectedEnv(new Set())
@@ -1410,6 +1413,16 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     { value: 'BEARISH', label: 'Bearish', icon: '📉' },
   ], [])
 
+  const VEHICLE_OPTIONS = useMemo(() => [
+    { value: 'NAKED_CALL', label: 'Call Opt (CE)', icon: '📈' },
+    { value: 'NAKED_PUT', label: 'Put Opt (PE)', icon: '📉' },
+    { value: 'HEDGED_SPREAD', label: 'Hedged Spread', icon: '🛡️' },
+    { value: 'RATIO_SPREAD', label: '1x2 Ratio Spread', icon: '⚡' },
+    { value: 'FUTURES', label: 'Futures (MCX/CDS)', icon: '📦' },
+    { value: 'SPOT_CASH', label: 'Equity Spot', icon: '🏢' },
+    { value: 'CRYPTO_SPOT', label: 'Crypto 24x7', icon: '🪙' },
+  ], [])
+
   const STAGE_OPTIONS = useMemo(() => [
     { value: 'STALK', label: 'Stalk (Radar)', icon: '🦅' },
     { value: 'PRIMED', label: 'Primed (Proximity)', icon: '🎯' },
@@ -1439,6 +1452,12 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       if (!isAllOrEmpty(selectedDirection)) {
         const dSet = normalizeToSet(selectedDirection)
         if (!dSet.has(a.direction)) return false
+      }
+
+      // 2b. Execution Vehicle Filter (Options Call/Put, Hedged Spread, Ratio Spread, Futures, Equity Spot, Crypto)
+      if (!isAllOrEmpty(selectedVehicle)) {
+        const vSet = normalizeToSet(selectedVehicle)
+        if (!vSet.has(classifyExecutionVehicle(a))) return false
       }
 
       // 3. Unified Multi-Select Segment Filter (FNO_INDEX, FNO_STOCK, EQUITY, COMMODITY, CURRENCY, CRYPTO)
@@ -1576,7 +1595,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     })
 
     return results
-  }, [baseViewModeAlerts, searchQuery, selectedDirection, selectedSegments, selectedFilter, selectedStage, selectedEnv, selectedHorizon, selectedSort])
+  }, [baseViewModeAlerts, searchQuery, selectedDirection, selectedVehicle, selectedSegments, selectedFilter, selectedStage, selectedEnv, selectedHorizon, selectedSort])
 
   // Group repeated attempts for the same symbol so the screen remains clean and uncluttered
   const groupedAutoAlerts = useMemo(() => {
@@ -2374,6 +2393,17 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
                   hiddenSelectTitle="Filter by direction"
                 />
 
+                {/* Execution Vehicle Filter */}
+                <MultiSelectDropdown
+                  title="Vehicle"
+                  allLabel="All Vehicles"
+                  options={VEHICLE_OPTIONS}
+                  selected={selectedVehicle}
+                  onChange={setSelectedVehicle}
+                  colorTheme="sapphire"
+                  hiddenSelectTitle="Filter by execution vehicle"
+                />
+
                 {/* Stage Filter */}
                 <MultiSelectDropdown
                   title="Stage"
@@ -2467,7 +2497,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
                 </button>
 
                 {/* Reset Filters Button */}
-                {(searchQuery || !isAllOrEmpty(selectedFilter) || !isAllOrEmpty(selectedStage) || !isAllOrEmpty(selectedEnv) || !isAllOrEmpty(selectedDirection) || !isAllOrEmpty(selectedHorizon) || selectedSegment !== 'ALL' || selectedSort !== 'NEWEST') && (
+                {(searchQuery || !isAllOrEmpty(selectedFilter) || !isAllOrEmpty(selectedStage) || !isAllOrEmpty(selectedEnv) || !isAllOrEmpty(selectedDirection) || !isAllOrEmpty(selectedVehicle) || !isAllOrEmpty(selectedHorizon) || selectedSegment !== 'ALL' || selectedSort !== 'NEWEST') && (
                   <button
                     onClick={handleResetFilters}
                     className="btn btn-sm btn-ghost text-xs text-gold hover:text-gold-light border border-gold/30 hover:bg-gold/10 flex items-center gap-1 font-bold px-2 py-0.5"
@@ -2521,7 +2551,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
                 >
                   {scanningSwing ? '⚡ Scanning F&O…' : '⚡ F&O Swings (NRML)'}
                 </button>
-                {(selectedSegment !== 'ALL' || selectedFilter !== 'ALL' || selectedStage !== 'ALL' || searchQuery) && (
+                {(selectedSegment !== 'ALL' || !isAllOrEmpty(selectedFilter) || !isAllOrEmpty(selectedStage) || !isAllOrEmpty(selectedEnv) || !isAllOrEmpty(selectedDirection) || !isAllOrEmpty(selectedVehicle) || !isAllOrEmpty(selectedHorizon) || searchQuery) && (
                   <button onClick={handleResetFilters} className="btn btn-sm btn-ghost text-gold border border-gold/30">
                     ✕ Clear Filters
                   </button>
