@@ -2,7 +2,7 @@ import React from 'react'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import AlertsView from '../renderer/src/components/Views/AlertsView'
-import { resolveHorizonAndETA } from '../renderer/src/components/Views/alerts/alertHelpers'
+import { resolveHorizonAndETA, classifyExecutionVehicle, CANONICAL_VEHICLES } from '../renderer/src/components/Views/alerts/alertHelpers'
 
 // Mock useAPI hook
 const mockCall = vi.fn()
@@ -580,6 +580,70 @@ describe('AlertsView - Institutional Active/Archived standard & Derivative Clari
     // Segment pills should reflect today's alerts without leaking archived counts
     await waitFor(() => {
       expect(screen.getByText('🌐 All Segments')).toBeTruthy()
+    })
+  })
+
+  it('classifies all 7 canonical execution vehicles in parity with backend taxonomy SSOT', () => {
+    expect(CANONICAL_VEHICLES).toEqual([
+      'NAKED_CALL',
+      'NAKED_PUT',
+      'HEDGED_SPREAD',
+      'RATIO_SPREAD',
+      'FUTURES',
+      'SPOT_CASH',
+      'CRYPTO_SPOT',
+    ])
+
+    expect(classifyExecutionVehicle({ execution_vehicle: 'RATIO_SPREAD', symbol: 'NIFTY' })).toBe('RATIO_SPREAD')
+    expect(classifyExecutionVehicle({ symbol: 'NIFTY', actionable_plan: { preferred_vehicle: 'RATIO_SPREAD_1X2' } })).toBe('RATIO_SPREAD')
+
+    expect(classifyExecutionVehicle({ symbol: 'NIFTY', alert_type: 'CREDIT_SPREAD' })).toBe('HEDGED_SPREAD')
+    expect(classifyExecutionVehicle({ symbol: 'NIFTY', actionable_plan: { preferred_vehicle: 'CREDIT_SPREAD' } })).toBe('HEDGED_SPREAD')
+
+    // is_poor_rr guard must prevent false spread classification so option/spot fallback runs
+    expect(
+      classifyExecutionVehicle({
+        symbol: 'NIFTY',
+        option_type: 'PE',
+        actionable_plan: {
+          preferred_vehicle: 'SPREAD_ONLY',
+          hedge_plan: { preferred_vehicle: 'SPREAD_ONLY', is_poor_rr: true },
+        },
+      })
+    ).toBe('NAKED_PUT')
+
+    expect(classifyExecutionVehicle({ symbol: 'USDINR', alert_type: 'CURRENCY_BREAKOUT' })).toBe('FUTURES')
+    expect(classifyExecutionVehicle({ symbol: 'NIFTY26DECFUT' })).toBe('FUTURES')
+
+    expect(classifyExecutionVehicle({ symbol: 'NIFTY', actionable_plan: { action: 'BUY_PUT' } })).toBe('NAKED_PUT')
+    expect(classifyExecutionVehicle({ symbol: 'NIFTY', actionable_plan: { action: 'BUY_CALL' } })).toBe('NAKED_CALL')
+
+    expect(classifyExecutionVehicle({ symbol: 'BTCUSDT', exchange: 'BINANCE' })).toBe('CRYPTO_SPOT')
+    expect(classifyExecutionVehicle({ symbol: 'TCS', exchange: 'NSE' })).toBe('SPOT_CASH')
+  })
+
+  it('filters alerts by execution vehicle and exposes Clear Filters on empty-state match', async () => {
+    render(<AlertsView />)
+
+    await waitFor(() => {
+      expect(screen.getByText('NIFTY')).toBeTruthy()
+    })
+
+    // Select a vehicle with zero matching sample alerts (1x2 Ratio Spread)
+    const vehicleSelect = screen.getByTitle(/Filter by execution vehicle/i)
+    fireEvent.change(vehicleSelect, { target: { value: 'RATIO_SPREAD' } })
+
+    await waitFor(() => {
+      expect(screen.getByText(/No alerts match the current filters/i)).toBeTruthy()
+    })
+
+    // Clear Filters CTA must appear in the empty state even when only Vehicle is filtered
+    const clearBtn = screen.getByRole('button', { name: /Clear Filters/i })
+    expect(clearBtn).toBeTruthy()
+    fireEvent.click(clearBtn)
+
+    await waitFor(() => {
+      expect(screen.getByText('NIFTY')).toBeTruthy()
     })
   })
 })
