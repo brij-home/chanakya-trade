@@ -349,7 +349,7 @@ class OptionsChainManager:
         self,
         underlying: str,
         expiry: Optional[str] = None,
-        max_age_sec: float = 600.0,
+        max_age_sec: Optional[float] = None,
     ) -> list[Any]:
         """Read directly from memory cache with live quote overlay. Never triggers synchronous broker REST calls."""
         from market.options import (
@@ -358,22 +358,36 @@ class OptionsChainManager:
             _CHAIN_CACHE_LOCK,
             _clone_options_chain,
             _overlay_live_quotes_on_chain,
-            get_chain_cache_ttl,
         )
-        from market.instruments import resolve_corporate_alias
+        from config.constants import FNO_INDEX_ROOTS
+        from market.calendar import is_market_open
+        from market.instruments import COMMODITY_SYMBOLS, resolve_corporate_alias
 
         clean_sym = resolve_corporate_alias(_clean_ocm_symbol(underlying))
         cache_key = f"{clean_sym}:{expiry or 'nearest'}"
+        if max_age_sec is not None:
+            eff_max_age = float(max_age_sec)
+        else:
+            is_comm = clean_sym in COMMODITY_SYMBOLS or str(underlying).upper().startswith("MCX:")
+            exch = "MCX" if is_comm else ("BSE" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
+            try:
+                mkt_open = bool(is_market_open(exch))
+            except Exception:
+                mkt_open = True
+            if not mkt_open:
+                eff_max_age = 600.0
+            elif clean_sym in FNO_INDEX_ROOTS:
+                eff_max_age = 120.0
+            else:
+                eff_max_age = 240.0
+
         now = time.time()
         snap_chain: Optional[list[Any]] = None
         with _CHAIN_CACHE_LOCK:
             prior = _CHAIN_CACHE.get(cache_key) or _CHAIN_CACHE.get(f"{clean_sym}:nearest")
             if prior and prior[1]:
                 cached_at, cached_chain = prior
-                ttl = get_chain_cache_ttl(
-                    is_broker=True, is_empty=not bool(cached_chain), symbol=clean_sym
-                )
-                if (now - cached_at) < max(ttl, max_age_sec):
+                if (now - cached_at) < eff_max_age:
                     _CHAIN_CACHE_ADAPTER.record_hit()
                     snap_chain = _clone_options_chain(cached_chain)
         if snap_chain is not None:

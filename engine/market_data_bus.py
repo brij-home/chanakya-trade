@@ -189,7 +189,7 @@ def get_chain_cached_first(
     *,
     chains_map: Optional[dict[str, Any]] = None,
     allow_rest_fallback: bool = True,
-    max_age_sec: float = 600.0,
+    max_age_sec: Optional[float] = None,
 ) -> list[Any]:
     """Return option chain from cycle `chains_map` -> `oc_manager` RAM -> single-flight fetch."""
     clean = canonical_alert_symbol(symbol).upper()
@@ -201,9 +201,13 @@ def get_chain_cached_first(
     try:
         from market.oc_manager import get_oc_manager
 
-        ocm_chain = _coerce_contracts(
-            get_oc_manager().get_cached_chain(clean, max_age_sec=max_age_sec)
+        ocm = get_oc_manager()
+        raw_ocm = (
+            ocm.get_cached_chain(clean)
+            if max_age_sec is None
+            else ocm.get_cached_chain(clean, max_age_sec=max_age_sec)
         )
+        ocm_chain = _coerce_contracts(raw_ocm)
         if ocm_chain:
             if chains_map is not None:
                 chains_map[symbol] = ocm_chain

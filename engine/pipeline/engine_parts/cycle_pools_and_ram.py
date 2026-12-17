@@ -92,7 +92,7 @@ class EngineCyclePoolsMixin:
             timeframe=tf_label,
             limit=80,
             exchange=exchange,
-            max_age_sec=720.0 if tf_label == "5m" else None,
+            max_age_sec=600.0 if tf_label == "5m" else None,
             min_bars=min_bars,
             allow_stale=is_test_env,
         )
@@ -135,13 +135,20 @@ class EngineCyclePoolsMixin:
 
                 _tls_dl = getattr(getattr(self, "_pool_tls", None), "deadline", None)
                 _in_hot_pool = _tls_dl is not None
+                _cycle_map = getattr(self, "_last_cycle_ohlcv_map", None)
+                _cycle_ts = getattr(self, "_last_cycle_ohlcv_map_ts", None)
+                if (
+                    _cycle_ts is not None
+                    and (aae_facade().time.monotonic() - float(_cycle_ts)) > 90.0
+                ):
+                    _cycle_map = None
                 fetched = get_ohlcv_cached_first(
                     clean_sym,
                     exchange=exchange,
                     interval=interval,
                     days=days,
                     min_bars=min_bars,
-                    ohlcv_map=getattr(self, "_last_cycle_ohlcv_map", None),
+                    ohlcv_map=_cycle_map,
                     allow_rest_fallback=not _in_hot_pool,
                 )
                 is_empty_miss = fetched is None or (

@@ -163,6 +163,7 @@ class EngineScanNfoPrepMixin:
             logger.debug(f"[AutoAlertEngine] Cycle FeatureBus warmup skipped: {_e_fb}")
         self._last_cycle_features_map = features_map
         self._last_cycle_ohlcv_map = ohlcv_map
+        self._last_cycle_ohlcv_map_ts = aae_facade().time.monotonic()
         _stage_timings["features"] = round(aae_facade().time.perf_counter() - _t_stage, 2)
         _t_stage = aae_facade().time.perf_counter()
 

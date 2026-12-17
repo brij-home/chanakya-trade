@@ -306,6 +306,25 @@ def run_preflight(
         for shadow in shadow_report.get("shadows", []):
             corrupt_dbs.append(f"SHADOW_DB({shadow['path']})")
 
+        try:
+            from engine.eod_store import _get_db_path as _get_eod_db_path
+
+            eod_db_path = _get_eod_db_path()
+        except Exception:
+            eod_db_path = app_data_path("eod_bars.db")
+        dbs_to_check = [
+            app_data_path("users.db"),
+            app_data_path("orders.db"),
+            app_data_path("audit.db"),
+            app_data_path("market_data.db"),
+            app_data_path("analysis_cache.db"),
+            app_data_path("analysis_search.db"),
+            app_data_path("chanakya_ledger.db"),
+            app_data_path("risk_limits.db"),
+            app_data_path("instrument_master.db"),
+            app_data_path("iv_history.db"),
+            eod_db_path,
+        ]
         if (
             not force_db_check
             and _last_db_integrity_check[0] > 0
@@ -313,25 +332,6 @@ def run_preflight(
         ):
             corrupt_dbs = list(_last_db_integrity_check[1])
         else:
-            try:
-                from engine.eod_store import _get_db_path as _get_eod_db_path
-
-                eod_db_path = _get_eod_db_path()
-            except Exception:
-                eod_db_path = app_data_path("eod_bars.db")
-            dbs_to_check = [
-                app_data_path("users.db"),
-                app_data_path("orders.db"),
-                app_data_path("audit.db"),
-                app_data_path("market_data.db"),
-                app_data_path("analysis_cache.db"),
-                app_data_path("analysis_search.db"),
-                app_data_path("chanakya_ledger.db"),
-                app_data_path("risk_limits.db"),
-                app_data_path("instrument_master.db"),
-                app_data_path("iv_history.db"),
-                eod_db_path,
-            ]
             for db_p in dbs_to_check:
                 if db_p.exists():
                     conn = None
@@ -555,7 +555,15 @@ def run_preflight(
     try:
         from market.compliance import run_sebi_live_preflight
 
-        sebi_results = run_sebi_live_preflight(trading_mode=trading_mode)
+        fyers_broker = None
+        try:
+            from brokers.session import get_all_brokers
+
+            fyers_broker = (get_all_brokers() or {}).get("fyers")
+        except Exception as exc_fb:
+            logger.debug(f"[engine.preflight] Fyers broker lookup skipped: {exc_fb}")
+            fyers_broker = None
+        sebi_results = run_sebi_live_preflight(trading_mode=trading_mode, broker=fyers_broker)
         for sr in sebi_results:
             if sr.status == "FAIL" and mode == TradingMode.EXECUTE:
                 healthy = False

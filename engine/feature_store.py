@@ -92,6 +92,9 @@ def _resolve_ram_forming_futures_vol(
                 if str(ts_val) == str(last_bar_idx):
                     v = float(vol_val or 0.0)
                     return v if v > 0 else None
+        # Only use latest RAM futures volume when timestamps match or share the same session date.
+        if last_bar_idx and str(ram_fut.index[-1])[:10] != str(last_bar_idx)[:10]:
+            return None
         v_last = float(ram_fut["volume"].iloc[-1] or 0.0)
         return v_last if v_last > 0 else None
     except Exception:

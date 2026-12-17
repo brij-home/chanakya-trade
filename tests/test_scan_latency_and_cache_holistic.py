@@ -298,3 +298,132 @@ def test_merge_provider_health_prevents_false_stale():
     assert f["is_stale"] is False
     assert f["health"] == "HEALTHY"
     assert f["total_requests"] == 42
+
+
+def test_ocm_get_cached_chain_honors_explicit_and_live_max_age(monkeypatch):
+    import time as _t
+    from types import SimpleNamespace
+    from market.oc_manager import get_oc_manager
+    from market.options import _CHAIN_CACHE, _CHAIN_CACHE_LOCK
+
+    ocm = get_oc_manager()
+    contract = SimpleNamespace(
+        symbol="NFO:NIFTY26DEC25700CE",
+        underlying="NIFTY",
+        strike=25700.0,
+        option_type="CE",
+        expiry="2026-12-29",
+        last_price=120.0,
+        oi=50000,
+        oi_change=1000,
+        volume=100000,
+    )
+    monkeypatch.setattr("market.calendar.is_market_open", lambda *a, **kw: True)
+    monkeypatch.setattr("market.options._overlay_live_quotes_on_chain", lambda *a, **kw: None)
+
+    with _CHAIN_CACHE_LOCK:
+        _CHAIN_CACHE["NIFTY:nearest"] = (_t.time() - 45.0, [contract])
+    # Caller passing explicit max_age_sec=30.0 must reject 45s-old chain (not inflated by ttl)
+    assert ocm.get_cached_chain("NIFTY", max_age_sec=30.0) == []
+    # Default live index tolerance (120s) still accepts 45s-old chain
+    assert len(ocm.get_cached_chain("NIFTY")) == 1
+
+    # 180s-old live index chain must NOT be served under default live index ceiling (120s)
+    with _CHAIN_CACHE_LOCK:
+        _CHAIN_CACHE["NIFTY:nearest"] = (_t.time() - 180.0, [contract])
+    assert ocm.get_cached_chain("NIFTY") == []
+    with _CHAIN_CACHE_LOCK:
+        _CHAIN_CACHE.pop("NIFTY:nearest", None)
+
+
+def test_ohlcv_freshness_fails_closed_on_exception(monkeypatch):
+    import pandas as pd
+    from market.ohlcv_utils import is_intraday_ohlcv_fresh
+
+    idx = pd.date_range("2026-12-17 09:15", periods=5, freq="5min")
+    df = pd.DataFrame({"open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 10}, index=idx)
+    monkeypatch.setattr(
+        "market.calendar.is_market_open",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert is_intraday_ohlcv_fresh(df, interval="5m", exchange="NSE") is False
+
+
+def test_feature_store_rejects_prior_session_futures_vol(monkeypatch):
+    from types import SimpleNamespace
+    import pandas as pd
+    from engine.feature_store import _resolve_ram_forming_futures_vol
+
+    prev_idx = pd.date_range("2026-12-16 15:10", periods=4, freq="5min")
+    prev_fut_df = pd.DataFrame({"volume": [1000.0, 1200.0, 1500.0, 2000.0]}, index=prev_idx)
+    mock_mm = SimpleNamespace(get_candles_cvd_df=lambda *a, **kw: prev_fut_df)
+    monkeypatch.setattr(
+        "engine.index_flow_proxy.resolve_front_month_index_future", lambda s: "NSE:NIFTY26DECFUT"
+    )
+    monkeypatch.setattr("engine.market_matrix.get_market_matrix", lambda: mock_mm)
+    assert _resolve_ram_forming_futures_vol("NIFTY", "5m", "2026-12-17 09:15:00") is None
+
+
+def test_preflight_db_cache_hit_no_unbound_local(monkeypatch):
+    from engine.preflight import run_preflight
+
+    run_preflight(verbose=False, stale_ok=False, force_db_check=True)
+    r2 = run_preflight(verbose=False, stale_ok=False, force_db_check=False)
+    db_checks = [c for c in r2.checks if c.name == "Database Integrity"]
+    assert len(db_checks) == 1
+    assert "dbs_to_check" not in db_checks[0].message
+
+
+def test_flattrade_reloads_sibling_token_on_http_401(monkeypatch):
+    from brokers.flattrade import FlattradeAPI
+
+    ft = FlattradeAPI.__new__(FlattradeAPI)
+    ft.user_id = "FZ59464"
+    ft._password = "pw"
+    ft._totp_secret = "sec"
+    ft._api_key = "ak"
+    ft._api_secret = "as"
+    ft.api_url = "https://example.test/"
+    ft._token = "old_tok"
+    ft._token_date = "2026-12-17"
+    ft._token_updated_at = None
+
+    monkeypatch.setattr(ft, "is_authenticated", lambda headless_retry=True: True)
+
+    def _reload():
+        ft._token = "fresh_sibling_tok"
+        return True
+
+    monkeypatch.setattr(ft, "_load_token", _reload)
+    monkeypatch.setattr(
+        ft,
+        "complete_login",
+        lambda: (_ for _ in ()).throw(AssertionError("should reuse reloaded token")),
+    )
+
+    class _FakeResp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._data
+
+    seen_tokens = []
+
+    class _FakeClient:
+        def post(self, url, content="", headers=None):
+            seen_tokens.append(content)
+            if "jKey=old_tok" in content:
+                return _FakeResp(401, {"stat": "Not_Ok", "emsg": "Session Expired"})
+            return _FakeResp(200, {"stat": "Ok", "lp": "25666.7"})
+
+    ft._client = _FakeClient()
+    res = ft._post("GetQuotes", {"exch": "NSE", "token": "26000"})
+    assert res["stat"] == "Ok"
+    assert len(seen_tokens) == 2
+    assert "jKey=fresh_sibling_tok" in seen_tokens[1]

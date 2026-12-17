@@ -10,11 +10,14 @@ across analysis/ and engine/.
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger("market.ohlcv_utils")
 
 _INTRADAY_INTERVAL_SECONDS: dict[str, int] = {
     "5s": 5,
@@ -129,8 +132,9 @@ def is_intraday_ohlcv_fresh(
         )
         age_sec = (now_naive - last_ts).total_seconds()
         return age_sec <= eff_max_age
-    except Exception:
-        return True
+    except Exception as exc_fresh:
+        logger.debug(f"[ohlcv_utils] Freshness verification error: {exc_fresh}")
+        return False
 
 
 def get_fresh_ram_candles(

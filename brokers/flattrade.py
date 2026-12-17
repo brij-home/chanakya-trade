@@ -912,6 +912,43 @@ class FlattradeAPI(BrokerAPI):
             gate.notify_rate_limited(2.0)
         if endpoint == "SearchScrip" and response.status_code == 404:
             return {"stat": "Ok", "values": []}
+
+        def _retry_after_reauth(reason: str) -> dict[str, Any]:
+            log.info(
+                f"[Flattrade] Session expired during {endpoint} ({reason}). Reloading/re-authenticating and retrying once..."
+            )
+            with _GLOBAL_FT_AUTH_LOCK:
+                if not self._token or self._token == used_token:
+                    self._token = ""
+                    if not (self._load_token() and self._token != used_token):
+                        self.complete_login()
+            body["uid"] = self.user_id
+            retry_raw = f"jData={json.dumps(body, separators=(',', ':'))}&jKey={self._token}"
+            r2 = self._client.post(
+                f"{self.api_url}{endpoint}",
+                content=retry_raw,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            r2.raise_for_status()
+            res2 = r2.json()
+            if isinstance(res2, dict) and str(res2.get("stat", "")).lower() in ("ok", "success"):
+                return res2
+            msg2 = (
+                res2.get("emsg") or res2.get("error")
+                if isinstance(res2, dict)
+                else type(res2).__name__
+            )
+            raise RuntimeError(f"Flattrade {endpoint} retry failed: {msg2}")
+
+        if response.status_code == 401 and authenticated:
+            if (
+                self.user_id
+                and self._password
+                and self._totp_secret
+                and self._api_key
+                and self._api_secret
+            ):
+                return _retry_after_reauth("HTTP 401")
         response.raise_for_status()
         try:
             result = response.json()
@@ -945,31 +982,7 @@ class FlattradeAPI(BrokerAPI):
                     and self._api_secret
                 ):
                     try:
-                        log.info(
-                            f"[Flattrade] Session expired during {endpoint}. Auto-reauthenticating and retrying once..."
-                        )
-                        with _GLOBAL_FT_AUTH_LOCK:
-                            # Only clear/relogin if another thread has not already replaced `used_token`
-                            if not self._token or self._token == used_token:
-                                self._token = ""
-                                if not (self._load_token() and self._token != used_token):
-                                    self.complete_login()
-                        body["uid"] = self.user_id
-                        retry_raw = (
-                            f"jData={json.dumps(body, separators=(',', ':'))}&jKey={self._token}"
-                        )
-                        r2 = self._client.post(
-                            f"{self.api_url}{endpoint}",
-                            content=retry_raw,
-                            headers={"Content-Type": "application/x-www-form-urlencoded"},
-                        )
-                        r2.raise_for_status()
-                        res2 = r2.json()
-                        if isinstance(res2, dict) and str(res2.get("stat", "")).lower() in (
-                            "ok",
-                            "success",
-                        ):
-                            return res2
+                        return _retry_after_reauth(str(message))
                     except Exception as e_retry:
                         log.warning(
                             f"[Flattrade] Auto-retry after re-auth failed for {endpoint}: {e_retry}"
