@@ -210,11 +210,13 @@ class EngineScanAfternoonTrendMixin:
 
                 local_clean_sym = aae_facade().canonical_alert_symbol(sym).upper()
                 df_5m = self._pick_df(ohlcv_map, f"{sym}:5m", f"{local_clean_sym}:5m")
+                am_missing = False
                 if df_5m is not None and is_sym_index and hasattr(df_5m.index, "time"):
                     # Post-restart RAM caches may lack 09:15-12:30 morning range bars needed by S1_0DTE_BO_EMA
                     am_cnt = int((df_5m.index.time <= dtime(12, 30)).sum())
                     if am_cnt < 3:
                         df_5m = None
+                        am_missing = True
                 if df_5m is None or len(df_5m) < 3:
                     df_5m = get_ohlcv_cached_first(
                         sym,
@@ -223,7 +225,7 @@ class EngineScanAfternoonTrendMixin:
                         days=1,
                         min_bars=3,
                         ohlcv_map=ohlcv_map,
-                        allow_rest_fallback=(ohlcv_map is None),
+                        allow_rest_fallback=(ohlcv_map is None or am_missing),
                     )
 
                 if df_5m is None or len(df_5m) < 3:

@@ -411,41 +411,60 @@ def _evaluate_s2_pm_pullback_credit(
 
     lot_sz = max(1, int(get_lot_size(clean_sym) or 1))
     num_lots = 3
-    spread = build_defined_risk_spread(
-        underlying=clean_sym,
-        spot_price=c_cur,
-        strategy=strat_name,
-        iv=max(0.10, min(0.45, eff_iv / 100.0)),
-        dte=int(dte_val),
-        lot_size=lot_sz,
-        num_lots=num_lots,
-        expiry_date=exp_date_str,
-        short_delta=0.22,
-        wing_delta=0.08,
-        chain_contracts=chain_list if chain_list else None,
-    )
-    if len(spread.legs) < 2 or spread.net_debit_or_credit >= 0:
-        _trace_s2("SPREAD_NOT_CREDIT", direction_hint=direction)
-        return None
-    if spread.pricing_provenance != "LIVE_CHAIN" or spread.quoted_legs_count < 2:
-        _trace_s2(f"SPREAD_NOT_LIVE_CHAIN:{spread.pricing_provenance}", direction_hint=direction)
-        return None
-    quotes_clean, l2_reason = verify_spread_l2_quotes(spread, chain_list, legs_filter="ALL")
-    if not quotes_clean:
-        _trace_s2(f"L2_QUOTES_UNCLEAN:{l2_reason}", direction_hint=direction)
+    spread = None
+    credit_tot = 0.0
+    credit_per_unit = 0.0
+    last_fail_reason = "SPREAD_NOT_CREDIT"
+    for cand_wd in (0.08, 0.10, 0.12):
+        cand_spread = build_defined_risk_spread(
+            underlying=clean_sym,
+            spot_price=c_cur,
+            strategy=strat_name,
+            iv=max(0.10, min(0.45, eff_iv / 100.0)),
+            dte=int(dte_val),
+            lot_size=lot_sz,
+            num_lots=num_lots,
+            expiry_date=exp_date_str,
+            short_delta=0.22,
+            wing_delta=cand_wd,
+            chain_contracts=chain_list if chain_list else None,
+        )
+        if len(cand_spread.legs) < 2 or cand_spread.net_debit_or_credit >= 0:
+            last_fail_reason = "SPREAD_NOT_CREDIT"
+            continue
+        if cand_spread.pricing_provenance != "LIVE_CHAIN" or cand_spread.quoted_legs_count < 2:
+            last_fail_reason = f"SPREAD_NOT_LIVE_CHAIN:{cand_spread.pricing_provenance}"
+            continue
+        quotes_clean, l2_reason = verify_spread_l2_quotes(
+            cand_spread, chain_list, legs_filter="ALL"
+        )
+        if not quotes_clean:
+            last_fail_reason = f"L2_QUOTES_UNCLEAN:{l2_reason}"
+            continue
+        cand_qty = max(1, lot_sz * num_lots)
+        cand_ctot = abs(float(cand_spread.net_debit_or_credit))
+        cand_cpu = cand_ctot / cand_qty
+        cand_width = abs(float(cand_spread.legs[0].strike) - float(cand_spread.legs[1].strike))
+        min_ratio = (
+            0.12 if (int(dte_val) == 0 and cand_width <= max(100.0, c_cur * 0.002)) else 0.16
+        )
+        if (
+            cand_cpu < 7.0
+            or cand_width <= cand_cpu + 10.0
+            or (cand_cpu / max(1.0, cand_width)) < min_ratio
+        ):
+            last_fail_reason = "CREDIT_OR_WIDTH_BELOW_MIN"
+            continue
+        spread = cand_spread
+        credit_tot = cand_ctot
+        credit_per_unit = cand_cpu
+        break
+
+    if spread is None:
+        _trace_s2(last_fail_reason, direction_hint=direction)
         return None
     schedule_wing_ws_subscriptions(spread)
     eff_qty = max(1, lot_sz * num_lots)
-    credit_tot = abs(float(spread.net_debit_or_credit))
-    credit_per_unit = credit_tot / eff_qty
-    width = abs(float(spread.legs[0].strike) - float(spread.legs[1].strike))
-    if (
-        credit_per_unit < 7.0
-        or width <= credit_per_unit + 10.0
-        or (credit_per_unit / max(1.0, width)) < 0.16
-    ):
-        _trace_s2("CREDIT_OR_WIDTH_BELOW_MIN", direction_hint=direction)
-        return None
 
     sl_credit_mult = 0.90
     tp_credit_frac = 0.60

@@ -136,6 +136,26 @@ export default function OpsGraduationTelemetryPanel() {
               Number(tcoDetails.non_gg4_paper_trade_count ?? 0)}{' '}
             Non-GG4
           </div>
+          {tcoDetails.compute_env_mismatch && (
+            <div data-testid="grad-tco-mismatch" className="text-[10px] text-rose font-bold">
+              Compute/Control env mismatch — restart worker
+            </div>
+          )}
+          {Number(tcoDetails.gg4_trace_summary?.total_skips ?? 0) > 0 && (
+            <div
+              data-testid="grad-tco-gg4-skips"
+              className="text-[10px] text-amber-400/90 tabular-nums truncate"
+              title={(tcoDetails.gg4_trace_summary?.top_reasons || [])
+                .map((r) => `${r.sleeve} ${r.underlying}: ${r.reason} (${r.count})`)
+                .join(' | ')}
+            >
+              Today GG4 Skips ({tcoDetails.gg4_trace_summary.total_skips}):{' '}
+              {(tcoDetails.gg4_trace_summary?.top_reasons || [])
+                .slice(0, 2)
+                .map((r) => `${r.sleeve.split('_')[0]} ${r.underlying} ${r.reason} (${r.count})`)
+                .join(' • ')}
+            </div>
+          )}
         </div>
 
         <div className="p-2.5 rounded-xl border border-border bg-elevated space-y-1">

@@ -158,6 +158,30 @@ def collect_process_telemetry() -> dict[str, Any]:
     except Exception as exc_md:
         logger.debug("[ComputeTelemetry] Market dynamics snapshot skipped: %s", exc_md)
 
+    paper_shadow_diag: Optional[dict[str, Any]] = None
+    try:
+        from engine.paper_shadow_executor import paper_shadow_executor
+
+        paper_shadow_diag = paper_shadow_executor.get_status_summary()
+    except Exception as exc_pse:
+        logger.debug("[ComputeTelemetry] Paper shadow summary skipped: %s", exc_pse)
+
+    discovery_prof: Optional[str] = None
+    try:
+        from config.discovery_policy import get_discovery_policy
+
+        discovery_prof = get_discovery_policy().profile
+    except Exception as exc_dp:
+        logger.debug("[ComputeTelemetry] Discovery policy skipped: %s", exc_dp)
+
+    gg4_trace_diag: Optional[dict[str, Any]] = None
+    try:
+        from engine.gg4_trace import get_gg4_trace_summary
+
+        gg4_trace_diag = get_gg4_trace_summary()
+    except Exception as exc_gg4:
+        logger.debug("[ComputeTelemetry] GG4 trace summary skipped: %s", exc_gg4)
+
     return {
         "ts": time.time(),
         "pid": os.getpid(),
@@ -173,6 +197,9 @@ def collect_process_telemetry() -> dict[str, Any]:
         "ws_arbiter": ws_arbiter_diag,
         "provider_health": provider_health_diag,
         "market_dynamics": market_dynamics_diag,
+        "paper_shadow": paper_shadow_diag,
+        "discovery_profile": discovery_prof,
+        "gg4_trace_summary": gg4_trace_diag,
     }
 
 

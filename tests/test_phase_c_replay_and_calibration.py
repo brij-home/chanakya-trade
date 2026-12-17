@@ -360,3 +360,143 @@ def test_selective_promotion_gate_feature_flags_and_auto_alert_bridge(tmp_path: 
         assert alerts[0].metrics["execution_mode_scope"] == "SHADOW_ONLY"
     finally:
         consumer.detach()
+
+
+def test_train_lgbm_populates_tco_pf_only_when_net_of_cost():
+    from alpha.meta_model import train_lgbm_purged_meta_model
+
+    rng = np.random.default_rng(101)
+    base_ts = pd.date_range("2026-01-01 10:15", periods=80, freq="1D")
+    recs = []
+    for i in range(80):
+        vrp = float(rng.uniform(0.5, 6.0))
+        win = rng.random() < (0.72 if vrp > 2.5 else 0.45)
+        recs.append(
+            {
+                "timestamp": base_ts[i].isoformat(),
+                "sleeve": "S3_0DTE_GEX_FLY",
+                "features": {"vrp": vrp, "tod_rvol": 1.3},
+                "net_r": 1.2 if win else -0.9,
+                "net_pnl_inr": 2400.0 if win else -1800.0,
+            }
+        )
+    art_net = train_lgbm_purged_meta_model(
+        recs, n_splits=4, purge_bars=2, embargo_bars=2, outcomes_already_net_of_cost=True
+    )
+    assert art_net.status == "CALIBRATED"
+    assert art_net.profit_factor_after_tco is not None and art_net.profit_factor_after_tco > 1.0
+    assert art_net.max_drawdown_pct is not None and art_net.max_drawdown_pct >= 0.0
+    assert art_net.sharpe is not None
+
+    art_gross = train_lgbm_purged_meta_model(
+        recs, n_splits=4, purge_bars=2, embargo_bars=2, outcomes_already_net_of_cost=False
+    )
+    assert art_gross.profit_factor_after_tco is None
+    assert art_gross.max_drawdown_pct is None
+    assert art_gross.sharpe is None
+
+
+def test_gg4_historical_replay_executes_s3_and_skips_malformed_partition(tmp_path: Path):
+    from research.gg4_replay import GG4ReplayConfig, run_gg4_historical_replay
+
+    lake = DuckDBMarketLake(base_dir=tmp_path / "gg4_lake")
+    # 25 prior calm daily bars so RV20 is low (~6%) and PDH/PDL wrap 0DTE IB
+    d_dates = pd.bdate_range("2025-12-01", "2026-01-05")
+    daily_df = pd.DataFrame(
+        {
+            "ts": d_dates,
+            "open": 25000.0,
+            "high": 25120.0,
+            "low": 24880.0,
+            "close": [25000.0 + ((-1) ** i) * 12.0 for i in range(len(d_dates))],
+            "volume": 0.0,
+        }
+    )
+    lake.upsert_bars(daily_df, symbol="NIFTY", exchange="NSE", instrument="INDEX", interval="day")
+
+    # Tuesday 2026-01-06 0DTE 5m spot bars staying tight inside [24950, 25050]
+    ts_5m = pd.date_range("2026-01-06 09:15", "2026-01-06 15:00", freq="5min")
+    spot_df = pd.DataFrame(
+        {
+            "ts": ts_5m,
+            "open": 25000.0,
+            "high": 25030.0,
+            "low": 24970.0,
+            "close": 25000.0,
+            "volume": 0.0,
+        }
+    )
+    lake.upsert_bars(spot_df, symbol="NIFTY", exchange="NSE", instrument="INDEX", interval="5m")
+
+    # Real-schema NFO OPT contracts (ATM CE/PE + 0.12d wings losing theta smoothly from 10:15 to 14:55)
+    contract_specs = [
+        ("NSE:NIFTY2610625000CE", 25000.0, "CE", 0.50, 0.0020, 120.0, 90.0),
+        ("NSE:NIFTY2610625000PE", 25000.0, "PE", -0.50, 0.0020, 118.0, 88.0),
+        ("NSE:NIFTY2610625200CE", 25200.0, "CE", 0.12, 0.0004, 18.0, 8.0),
+        ("NSE:NIFTY2610624800PE", 24800.0, "PE", -0.12, 0.0004, 16.0, 7.0),
+    ]
+    for sym, strike, otype, dlt, gam, p_in, p_out in contract_specs:
+        cdf = pd.DataFrame(
+            [
+                {
+                    "ts": pd.Timestamp("2026-01-06 10:15"),
+                    "open": p_in,
+                    "high": p_in,
+                    "low": p_in,
+                    "close": p_in,
+                    "volume": 5000.0,
+                    "oi": 250000.0 if otype == "CE" else 100000.0,
+                    "iv": 16.0,
+                    "delta": dlt,
+                    "gamma": gam,
+                },
+                {
+                    "ts": pd.Timestamp("2026-01-06 14:55"),
+                    "open": p_out,
+                    "high": p_out,
+                    "low": p_out,
+                    "close": p_out,
+                    "volume": 5000.0,
+                    "oi": 250000.0 if otype == "CE" else 100000.0,
+                    "iv": 16.0,
+                    "delta": dlt,
+                    "gamma": gam,
+                },
+            ]
+        )
+        lake.upsert_expired_fno_history(
+            cdf,
+            symbol=sym,
+            underlying="NIFTY",
+            expiry_date="2026-01-06",
+            strike=strike,
+            option_type=otype,
+            interval="5m",
+            exchange="NFO",
+            instrument="OPT",
+        )
+
+    # Malformed non-option schema parquet under BFO OPT partition must be skipped gracefully
+    bad_dir = (
+        tmp_path
+        / "gg4_lake"
+        / "fno_history"
+        / "exchange=BFO"
+        / "instrument=OPT"
+        / "year=2026"
+        / "month=12"
+    )
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {"ts": [pd.Timestamp("2026-12-01 09:15")], "symbol": ["X"], "interval": ["5m"]}
+    ).to_parquet(bad_dir / "part-bad.parquet", index=False)
+
+    res = run_gg4_historical_replay(
+        lake=lake,
+        config=GG4ReplayConfig(underlyings=("NIFTY", "SENSEX"), persist_tco_logs=False),
+    )
+    assert res.total_trades >= 1
+    s3_trades = [t for t in res.trades if t.sleeve == "S3_0DTE_GEX_FLY"]
+    assert len(s3_trades) == 1
+    assert s3_trades[0].charges_inr > 0.0
+    assert s3_trades[0].net_pnl_inr > 0.0

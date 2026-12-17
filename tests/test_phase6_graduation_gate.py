@@ -579,3 +579,195 @@ def test_alpha_purged_oos_validation_tightened_thresholds(tmp_path, monkeypatch)
     finally:
         ol.close_orders_db()
         obs.clear_metrics()
+
+
+def test_shadow_tco_compute_bridge_and_gg4_lockout_isolation(tmp_path, monkeypatch):
+    """
+    Verify:
+    1. Control-plane graduation_gate reads compute_telemetry.json shadow/discovery/gg4_trace state
+       and flags `compute_env_mismatch` when control and compute diverge.
+    2. ComputeWorkerRunner._load_worker_env loads credentials outside test mode.
+    3. NEUTRAL direction and GG4_INDEX sleeves are isolated from directional naked-scalp lockouts.
+    """
+    import time as _time
+    from config.constants import IST
+    from engine.alert_model import AutoAlert
+    from engine.compute_telemetry import compute_telemetry_path
+    from engine.gg4_trace import record_gg4_decision_trace, reset_gg4_trace_cache
+    from engine.learning_engine import (
+        is_alert_exempt_from_symbol_lockout,
+        pattern_learning_engine,
+    )
+    from engine.alert_scrutiny import alert_scrutiny_auditor  # noqa: F401
+    from engine.signal_policy import evaluate_candidate_policy
+    from engine.storage.atomic_json import atomic_write_json
+    from engine.worker_runner import ComputeWorkerRunner
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "p6_bridge"))
+    monkeypatch.setenv("CHANAKYA_PROCESS_ROLE", "control")
+    monkeypatch.setenv("AUTO_PAPER_SHADOW_EXECUTE", "1")
+    monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_GG4_DESK")
+    ol.close_orders_db()
+    reset_gg4_trace_cache()
+    try:
+        record_gg4_decision_trace(
+            sleeve="S2_PM_PB_CR",
+            underlying="NIFTY",
+            skip_reason="VRP_NON_POSITIVE:-2.5",
+        )
+        atomic_write_json(
+            compute_telemetry_path(),
+            {
+                "ts": _time.time(),
+                "pid": 99999,
+                "process_role": "compute",
+                "paper_shadow": {
+                    "enabled": False,
+                    "allow_non_gg4": False,
+                    "open_positions_count": 0,
+                },
+                "discovery_profile": "INDEX_SCREENER_DESK",
+                "gg4_trace_summary": {
+                    "total_skips": 4,
+                    "by_sleeve": {"S2_PM_PB_CR": 4},
+                    "top_reasons": [
+                        {
+                            "sleeve": "S2_PM_PB_CR",
+                            "underlying": "NIFTY",
+                            "reason": "VRP_NON_POSITIVE",
+                            "count": 4,
+                        }
+                    ],
+                },
+            },
+            compact=True,
+        )
+
+        card = evaluate_live_graduation_scorecard(
+            account_id="ACC-BRIDGE",
+            verify_live_sebi_preflight=False,
+        )
+        tco_chk = {c.check_id: c for c in card.checks}["execution_tco_slippage_parity"]
+        assert tco_chk.details["compute_shadow_telemetry_available"] is True
+        assert tco_chk.details["auto_paper_shadow_enabled"] is False
+        assert tco_chk.details["focus_profile"] == "INDEX_SCREENER_DESK"
+        assert tco_chk.details["compute_env_mismatch"] is True
+        assert tco_chk.details["gg4_trace_summary"]["total_skips"] == 4
+        assert any("mismatch" in b.lower() for b in card.blockers)
+
+        # ComputeWorkerRunner._load_worker_env invokes config.credentials.load_all outside test mode
+        monkeypatch.delenv("CHANAKYA_TESTING", raising=False)
+        monkeypatch.delenv("DEPLOY_MODE", raising=False)
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        called = []
+        with patch("config.credentials.load_all", side_effect=lambda: called.append(True)):
+            ComputeWorkerRunner._load_worker_env()
+        assert called == [True]
+
+        # Directional Two-Strike Lockout on SENSEX:BULLISH must NOT lock out NEUTRAL or GG4 sleeves
+        pattern_learning_engine.clear_symbol_lockout("SENSEX")
+        pattern_learning_engine.set_symbol_lockout("SENSEX", direction="BULLISH", reason="strike1")
+        pattern_learning_engine.set_symbol_lockout("SENSEX", direction="BULLISH", reason="strike2")
+
+        locked_bull, _ = pattern_learning_engine.is_symbol_locked_out("SENSEX", direction="BULLISH")
+        locked_neut, _ = pattern_learning_engine.is_symbol_locked_out("SENSEX", direction="NEUTRAL")
+        assert locked_bull is True
+        assert locked_neut is False
+
+        now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        spread_payload = {
+            "strategy_name": "BULL_PUT_SPREAD",
+            "flow_type": "NET_CREDIT",
+            "risk_reward_ratio": 0.45,
+            "net_cashflow": -900.0,
+            "pricing_provenance": "LIVE_CHAIN",
+            "golden_goose_sleeve": "S2_PM_PB_CR",
+            "legs": [
+                {
+                    "symbol": "BSE:SENSEX26D1783500PE",
+                    "option_type": "PE",
+                    "strike": 83500.0,
+                    "side": "SELL",
+                    "premium": 30.0,
+                    "quantity": 60,
+                },
+                {
+                    "symbol": "BSE:SENSEX26D1783300PE",
+                    "option_type": "PE",
+                    "strike": 83300.0,
+                    "side": "BUY",
+                    "premium": 15.0,
+                    "quantity": 60,
+                },
+            ],
+        }
+        s2_alert = AutoAlert(
+            alert_id="test-s2-lockout-exempt",
+            alert_type="INITIAL_BALANCE_BREAKOUT",
+            stage="IGNITED",
+            symbol="SENSEX",
+            exchange="BFO",
+            segment="FNO_INDEX",
+            direction="BULLISH",
+            derivative_type="SPREAD",
+            preferred_vehicle="DEFINED_RISK_SPREAD",
+            headline="S2 lockout exempt test",
+            summary="S2 test",
+            ltp=83550.0,
+            trigger_level=83550.0,
+            target_level=83850.0,
+            stop_loss=83300.0,
+            strike=83500.0,
+            option_type="PE",
+            contract_symbol="BSE:SENSEX26D1783500PE",
+            expiry_date="2026-12-17",
+            lot_size=60,
+            underlying_spot=83550.0,
+            option_premium=15.0,
+            confidence=85,
+            created_at=now_iso,
+            is_live=True,
+            environment="LIVE",
+            actionable_plan={
+                "action": "EXECUTE_BULL_PUT_SPREAD",
+                "preferred_vehicle": "DEFINED_RISK_SPREAD",
+                "golden_goose_sleeve": "S2_PM_PB_CR",
+                "hedged_spread": spread_payload,
+                "entry_price": 15.0,
+                "stop_loss": 28.5,
+                "target_1": 6.0,
+            },
+            metrics={
+                "strategy": "BULL_PUT_SPREAD",
+                "golden_goose_sleeve": "S2_PM_PB_CR",
+                "calibration_tier": "GOLDEN_GOOSE_VERIFIED",
+                "conviction_tier": "APEX_CONFLUENCE",
+                "net_credit": 900.0,
+                "hedged_spread": spread_payload,
+            },
+        )
+        assert is_alert_exempt_from_symbol_lockout(s2_alert) is True
+        pol = evaluate_candidate_policy(alert=s2_alert)
+        assert pol.blocking_gate is None or pol.blocking_gate.gate_name != "LEARNING_LOCKOUT_GATE"
+
+        # scan_initial_balance_setups(indices_only=True) must exclude equity targets
+        from engine.auto_alert_engine import AutoAlertEngine
+
+        ae = AutoAlertEngine.__new__(AutoAlertEngine)
+        seen_evals: list[str] = []
+        ae._watched_indices = ["NIFTY", "BANKNIFTY", "SENSEX"]
+        ae.watched_equities = ["RELIANCE", "TCS"]
+        ae._pool_tls = None
+        ae.resolve_symbol_exchange = lambda s: "BSE" if "SENSEX" in s else "NSE"
+        ae.resolve_quote_ltp = lambda s, quotes_map=None: 0.0
+        ae._get_cycle_ohlcv = lambda *a, **kw: None
+        ae._map_nonblocking = lambda items, fn, **kw: [seen_evals.extend(items) or []]
+        monkeypatch.setenv("SESSION_FOCUS_MODE", "INDEX_SCREENER_DESK")
+        ae.scan_initial_balance_setups(indices_only=True)
+        assert seen_evals
+        assert set(seen_evals) <= {"NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"}
+        assert "RELIANCE" not in seen_evals and "TCS" not in seen_evals
+    finally:
+        pattern_learning_engine.clear_symbol_lockout("SENSEX")
+        reset_gg4_trace_cache()
+        ol.close_orders_db()

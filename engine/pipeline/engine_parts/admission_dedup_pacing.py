@@ -156,19 +156,23 @@ class EngineAdmissionDedupPacingMixin:
 
         if not is_sim and not to_dispatch:
             try:
-                from engine.learning_engine import pattern_learning_engine
-
-                is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
-                    clean_target, direction=alert.direction, ltp=alert.ltp
+                from engine.learning_engine import (
+                    is_alert_exempt_from_symbol_lockout,
+                    pattern_learning_engine,
                 )
 
-                if is_locked:
-                    logger.info(
-                        f"[AutoAlertEngine] 🛑 Suppressed alert for {clean_target} ({alert.direction}): "
-                        f"Negative learning lockout active ({lock_reason})"
+                if not is_alert_exempt_from_symbol_lockout(alert):
+                    is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
+                        clean_target, direction=alert.direction, ltp=alert.ltp
                     )
 
-                    return False
+                    if is_locked:
+                        logger.info(
+                            f"[AutoAlertEngine] 🛑 Suppressed alert for {clean_target} ({alert.direction}): "
+                            f"Negative learning lockout active ({lock_reason})"
+                        )
+
+                        return False
 
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] Error checking learning lockout: {e}")

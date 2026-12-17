@@ -473,11 +473,15 @@ class EngineScannerLoopsMixin:
 
                 if is_active_index_window and fno_allowed:
                     try:
+                        _idx_policy = aae_facade().get_discovery_policy()
                         index_targets = list(
-                            getattr(
-                                self,
-                                "_watched_indices",
-                                ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"],
+                            aae_facade().resolve_desk_index_roots(
+                                _idx_policy,
+                                getattr(
+                                    self,
+                                    "_watched_indices",
+                                    ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"],
+                                ),
                             )
                         )
 
@@ -606,12 +610,14 @@ class EngineScannerLoopsMixin:
                             )
 
                         # High-Frequency Index Precursor Coiling Radar (10s dedicated scan)
+                        if not _idx_policy.index_gg4_desk:
+                            try:
+                                self.scan_precursor_radars(segment="INDEX", top_n=5)
 
-                        try:
-                            self.scan_precursor_radars(segment="INDEX", top_n=5)
-
-                        except Exception as e_pr:
-                            logger.debug(f"[AutoAlertEngine] HF Index precursor scan error: {e_pr}")
+                            except Exception as e_pr:
+                                logger.debug(
+                                    f"[AutoAlertEngine] HF Index precursor scan error: {e_pr}"
+                                )
 
                         _is_pullback_window = (
                             now_ist.hour > 10 or (now_ist.hour == 10 and now_ist.minute >= 15)
@@ -628,19 +634,47 @@ class EngineScannerLoopsMixin:
                                     f"[AutoAlertEngine] HF Index trend pullback error: {e_pb}"
                                 )
 
-                        # ── Power Hour Squeeze Scan (13:15 – 15:10 IST) ──────────────────
+                        # S2_PM_PB_CR window (11:45 - 14:15 IST): run fast 10s IB/S2 index scan
+                        _is_s2_pb_window = (
+                            (now_ist.hour == 11 and now_ist.minute >= 45)
+                            or (now_ist.hour in (12, 13))
+                            or (now_ist.hour == 14 and now_ist.minute <= 15)
+                        )
+                        if _is_s2_pb_window:
+                            try:
+                                self.scan_initial_balance_setups(
+                                    quotes_map=quotes_map,
+                                    ohlcv_map=ohlcv_map,
+                                    chains_map=chains_map,
+                                    indices_only=True,
+                                )
+                            except Exception as e_s2:
+                                logger.debug(
+                                    f"[AutoAlertEngine] HF Index S2 IB pullback error: {e_s2}"
+                                )
 
-                        # TTM squeeze coils built during the midday lull (11:30–13:15) release
-
-                        # their energy in the PM power hour. Explicitly scan indices for
-
-                        # squeeze breakouts at session transition so no coil is missed.
-
+                        # S1_0DTE_BO_EMA opens at 12:35 IST; run fast 10s index thrust scan from 12:35 through Power Hour
+                        _is_s1_0dte_pm = (now_ist.hour == 12 and now_ist.minute >= 35) or (
+                            now_ist.hour == 13 and now_ist.minute < 15
+                        )
                         _is_power_hour = (
                             (now_ist.hour == 13 and now_ist.minute >= 15)
                             or (now_ist.hour == 14)
                             or (now_ist.hour == 15 and now_ist.minute <= 10)
                         )
+
+                        if _is_s1_0dte_pm:
+                            try:
+                                self.scan_afternoon_thrusts(
+                                    indices_only=True,
+                                    quotes_map=quotes_map,
+                                    targets=index_targets,
+                                    ohlcv_map=ohlcv_map,
+                                )
+                            except Exception as e_s1:
+                                logger.debug(
+                                    f"[AutoAlertEngine] S1 0DTE PM thrust scan error: {e_s1}"
+                                )
 
                         if _is_power_hour:
                             try:
@@ -655,7 +689,10 @@ class EngineScannerLoopsMixin:
                                 )
 
                                 self.scan_afternoon_thrusts(
-                                    indices_only=True, quotes_map=quotes_map
+                                    indices_only=True,
+                                    quotes_map=quotes_map,
+                                    targets=index_targets,
+                                    ohlcv_map=ohlcv_map,
                                 )
 
                             except Exception as e_ph:

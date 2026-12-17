@@ -249,17 +249,30 @@ class CalibrationRunner:
 
                 lgbm_art = train_lgbm_purged_meta_model(meta_samples)
                 existing_art = load_persisted_meta_artifact()
-                existing_has_tco_replay = bool(
+                existing_is_qualified = bool(
                     existing_art is not None
-                    and existing_art.profit_factor_after_tco is not None
+                    and existing_art.status == "CALIBRATED"
                     and existing_art.beats_baseline
+                    and (
+                        existing_art.profit_factor_after_tco is not None
+                        or bool(existing_art.promoted_sleeves)
+                    )
                 )
-                if existing_has_tco_replay and (
+                if existing_is_qualified and (
                     lgbm_art.profit_factor_after_tco is None or not lgbm_art.beats_baseline
                 ):
                     logger.info(
-                        "[CalibrationRunner] Preserving existing TCO-calibrated alpha artifact (pf_tco=%s) instead of overwriting with generic tournament fit.",
+                        "[CalibrationRunner] Preserving existing qualified alpha artifact (pf_tco=%s, beats_baseline=%s) instead of overwriting with generic tournament fit.",
                         existing_art.profit_factor_after_tco,
+                        existing_art.beats_baseline,
+                    )
+                elif (
+                    existing_art is not None
+                    and existing_art.beats_baseline
+                    and not lgbm_art.beats_baseline
+                ):
+                    logger.info(
+                        "[CalibrationRunner] Preserving existing beats_baseline=True alpha artifact instead of overwriting with failed generic fit."
                     )
                 else:
                     save_calibration_artifact(lgbm_art)
