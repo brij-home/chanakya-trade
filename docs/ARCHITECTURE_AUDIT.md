@@ -101,7 +101,8 @@ ChanakyaTrade is an institutional-grade, multi-asset trading, scanning, and OMS 
 
 ### P1 — High Throughput, Concurrency & Latency
 
-#### P1-1: Single-Worker GIL Contention & Synchronous I/O in Hot Paths
+#### [x] P1-1: Single-Worker GIL Contention & Synchronous I/O in Hot Paths
+* **Status:** `[x]` Phase 2 + Phase 4 Complete (`engine/worker_runner.py` Control/Compute process split via SQLite WAL + `web/background_tasks.py:_background_wal_sse_relay`; non-blocking `kotak_ws_dispatcher`; bounded async Tier-2 LLM scrutiny delta events via `CHANAKYA_ASYNC_TIER2_SCRUTINY=1`).
 * **Files & Symbols:** `docker/Dockerfile` (`--workers 1`), `engine/pipeline/engine_parts/main_loop.py`, `engine/pipeline/engine_parts/admission_scrutiny.py`, `engine/pipeline/engine_parts/admission_commit.py`, `engine/pipeline/engine_parts/enrichment.py`, `brokers/dhan.py`, `market/kotak_websocket.py`
 * **Root Cause & Failure Mode:**
   * `admission_scrutiny.py` runs synchronous LLM scrutiny (`scrutinize_alert`) and synchronous option/quote enrichment (`_enrich_fno_contract_if_applicable`, `get_quote`) directly on scanner threads.
@@ -112,7 +113,7 @@ ChanakyaTrade is an institutional-grade, multi-asset trading, scanning, and OMS 
   * Make Tier-2 LLM scrutiny strictly asynchronous (admit alert immediately on Tier-1 deterministic pass; stream LLM enrichment as an `ALERT_ENRICHED` delta event).
   * Plan process split: keep FastAPI + WebSocket/SSE gateway in a lean async process, and run heavy scanner/backtest/LLM compute in a dedicated worker process communicating via SQLite WAL + local IPC.
 
-#### P1-2: Coarse-Grained `self._lock` Contention & Unsynchronized `self._alerts` Mutation
+#### [x] P1-2: Coarse-Grained `self._lock` Contention & Unsynchronized `self._alerts` Mutation
 * **Status:** `[x]` Phase 1 + Phase 2a Complete (`engine/council_arbitrator.py`: `_engine_lock_ctx`; `engine/alert_model.py`: `parse_alert_epoch`, `AutoAlert.created_epoch`; `engine/pipeline/engine_parts/storage_init.py`: `_active_by_id`, `_active_by_symbol`, `_active_by_underlying`, `_active_alerts_cache`, `_rebuild_alert_indexes_unlocked`, `_ensure_alert_indexes_unlocked`, `_index_add_alert_unlocked`, `_index_remove_alert_unlocked`, `_get_alert_by_id_unlocked`, `_get_alerts_by_symbol_unlocked`, `_get_alerts_by_underlying_unlocked`, `_get_active_alerts_unlocked`; migrated all `admission_dedup_*.py`, `admission_cluster.py`, `admission_commit.py`, `admission_dispatch.py`, `alerts_query.py`, `exit_quotes.py`, `pre_dispatch_gates.py`, `storage_persist.py`, `storage/alert_repository.py`).
 * **Files & Symbols:** `engine/pipeline/engine_parts/admission_dedup_*.py`, `engine/pipeline/engine_parts/admission_cluster.py`, `engine/pipeline/engine_parts/alerts_query.py`, `engine/council_arbitrator.py` (`run_council_arbitration`, `_engine_lock_ctx`), `engine/alert_model.py` (`AutoAlert.created_epoch`, `parse_alert_epoch`), `engine/pipeline/engine_parts/storage_init.py`
 * **Root Cause & Failure Mode:**
@@ -123,7 +124,7 @@ ChanakyaTrade is an institutional-grade, multi-asset trading, scanning, and OMS 
   * Store numeric `created_epoch: float` on `AutoAlert` at creation time to eliminate repeated ISO string parsing inside locks.
   * Require `council_arbitrator.py` to acquire `engine.lock_guard()` (or apply mutations via an engine method).
 
-#### P1-3: Redundant Multi-Pass Indicator & Greeks Recomputation Per Cycle
+#### [x] P1-3: Redundant Multi-Pass Indicator & Greeks Recomputation Per Cycle
 * **Status:** `[x]` Phase 2b Complete (`engine/detectors/index_directional_spec.py`: memoized `get_or_eval_smt`, `get_or_eval_cvd`, `get_or_eval_emas`, `get_or_eval_wall` on `DirectionalEvalState`; wired across `pre_gates.py`, `regime_and_barriers.py`, `patterns_reversal.py`, `patterns_breakout.py`, `spread_and_emit.py`; optimized `cycle_quotes_ohlcv.py` incremental suffix concat without redundant full sorts alongside `engine/feature_bus.py` + `BarFeatureStore`).
 * **Files & Symbols:** `engine/detectors/index_directional_stages/` (`pre_gates.py`, `regime_and_barriers.py`, `patterns_reversal.py`, `patterns_breakout.py`, `spread_and_emit.py`), `engine/detectors/index_directional_spec.py` (`DirectionalEvalState`), `engine/pipeline/engine_parts/cycle_quotes_ohlcv.py`
 * **Root Cause & Failure Mode:** Within a single index evaluation cycle, `evaluate_smt_divergence` runs 3×, `compute_order_flow_cvd_divergence` runs 2×, `ema_last` runs 2×, `detect_wall_collision_and_squeeze` runs 2×, and Black-Scholes Greeks/GEX are recomputed across detector stages, `hedge_plan_vm.py`, and again in React (`OptionsDeskView.jsx`). Hot paths also repeatedly copy DataFrames (`pd.concat` + `sort_index` in `_get_cached_index_ohlcv`) and probe column casing (`"close" if "close" in df.columns else "Close"`).
@@ -132,7 +133,7 @@ ChanakyaTrade is an institutional-grade, multi-asset trading, scanning, and OMS 
   * Normalize OHLCV DataFrame schemas strictly once at ingestion (`market/history.py` & `engine/market_matrix.py`).
   * Attach precomputed Greeks and GEX curves to backend API/SSE payloads so `OptionsDeskView.jsx` renders without client-side Black-Scholes loops.
 
-#### P1-4: N+1 SQLite Queries, Unbatched Writes & Multi-DB Fragmentation
+#### [x] P1-4: N+1 SQLite Queries, Unbatched Writes & Multi-DB Fragmentation
 * **Status:** `[x]` Phase 2a Complete (`engine/oms_core/spreads.py`: `get_spread_orders` + `reconcile_spread_orders` batched `WHERE parent_order_id IN (...)` + deferred audit events; `engine/oms_core/fills.py`: `record_execution_fill(..., conn=...)` + single-tx `ingest_broker_executions`; `engine/oms_core/recovery.py`: batched `orders_ledger WHERE order_id IN (...)` in `sync_execution_orders`; `engine/oms_core/ledger.py`: `_record_order_event` `BEGIN IMMEDIATE`; `engine/pipeline/engine_parts/storage_persist.py` + `admission_commit.py`: `_pending_dirty_alerts` + `_flush_pending_dirty_alerts()` via `save_alerts_batch()`). Remaining scope: optional multi-DB consolidation if cross-domain ACID is needed later.
 * **Files & Symbols:** `engine/oms_core/spreads.py` (`get_spread_orders`, `reconcile_spread_orders`), `engine/oms_core/recovery.py` (`sync_execution_orders`), `engine/oms_core/fills.py` (`ingest_broker_executions`), `engine/oms_core/ledger.py`, `engine/pipeline/engine_parts/admission_commit.py`, `engine/storage/alert_repository.py`
 * **Root Cause & Failure Mode:**
@@ -146,7 +147,7 @@ ChanakyaTrade is an institutional-grade, multi-asset trading, scanning, and OMS 
   * Enforce `BEGIN IMMEDIATE` inside `ledger.py` for all hash-chained audit writes.
   * Batch alert/milestone SQLite upserts per guardian/scan cycle rather than committing per individual alert mutation.
 
-#### P1-5: Unbatched Per-Symbol Broker & `yfinance` Calls Bypassing Rate Gates
+#### [x] P1-5: Unbatched Per-Symbol Broker & `yfinance` Calls Bypassing Rate Gates
 * **Status:** `[x]` Phase 2b Complete (`engine/risk_metrics.py`: local `eod_store` batch lookup + `compute_var(..., returns=...)` eliminating double `yf_get_ohlcv` per holding; `engine/simulator.py`: `_get_nifty_closes` / `_warm_holding_closes` hoisting `NIFTY 50` outside holding loop; `engine/pipeline/engine_parts/exit_quotes.py`: hoisted `INDIAVIX` + per-underlying spot cache outside BS loop; `engine/pipeline/universe_scheduler.py` + `scan_nfo_prep.py` + `scan_gamma.py`: `prewarm_expiry_week_next_month_chains`).
 * **Files & Symbols:** `engine/pipeline/engine_parts/scan_gamma.py` (`_eval_gamma_sym`), `engine/pipeline/engine_parts/scan_nfo_prep.py`, `engine/pipeline/universe_scheduler.py` (`prewarm_expiry_week_next_month_chains`), `engine/pipeline/engine_parts/exit_quotes.py`, `engine/risk_metrics.py` (`compute_portfolio_risk`, `compute_var`), `engine/simulator.py` (`Simulator._get_beta`)
 * **Root Cause & Failure Mode:**

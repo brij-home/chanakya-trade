@@ -774,3 +774,39 @@ def test_tbt_manager_allows_context_symbol_with_bse_future_prefix():
     # whereas resolved futures/index IDs ("BSE:SENSEX26DECFUT", "BSE:SENSEX-INDEX") pass.
     assert allows_context_symbol("BSE:SENSEX26DECFUT") is True
     assert allows_context_symbol("BSE:BANKEX26DECFUT") is True
+
+
+def test_compute_telemetry_bridges_flattrade_ws_and_filters_code1000(monkeypatch):
+    import logging
+    from types import SimpleNamespace
+    from config.log_hygiene import install_websocket_close_filter
+    from engine.compute_telemetry import _collect_flattrade_ws_snapshot
+
+    fake_ft = SimpleNamespace(
+        _ws=SimpleNamespace(sock=SimpleNamespace(connected=True)),
+        _subscriptions={"BFO|1145756", "BSE|1"},
+        _depth_subscriptions={"BFO|1145756", "BFO|822855"},
+    )
+    monkeypatch.setattr("brokers.session.get_registered_brokers", lambda: {"flattrade": fake_ft})
+    snap = _collect_flattrade_ws_snapshot()
+    assert snap is not None
+    assert snap["connected"] is True
+    assert snap["subscriptions_count"] == 2
+    assert snap["depth_subscriptions_count"] == 2
+
+    install_websocket_close_filter()
+    ws_log = logging.getLogger("websocket")
+    rec_normal = logging.LogRecord(
+        "websocket",
+        logging.ERROR,
+        __file__,
+        1,
+        "Connection closed normally (code 1000) - goodbye",
+        (),
+        None,
+    )
+    rec_real = logging.LogRecord(
+        "websocket", logging.ERROR, __file__, 1, "Unexpected socket handshake timeout", (), None
+    )
+    assert all(f.filter(rec_normal) for f in ws_log.filters) is False
+    assert all(f.filter(rec_real) for f in ws_log.filters) is True

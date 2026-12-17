@@ -1349,6 +1349,9 @@ def _start_websocket(broker: BrokerAPI) -> None:
         if (broker_name == "flattrade" or broker_cls_name == "FlattradeAPI") and hasattr(
             broker, "start_websocket"
         ):
+            from config.log_hygiene import install_websocket_close_filter
+
+            install_websocket_close_filter()
             from brokers.flattrade import _int as _ft_int
             from brokers.flattrade import _num as _ft_num
             from brokers.flattrade import extract_noren_depth_levels

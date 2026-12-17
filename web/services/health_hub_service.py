@@ -480,6 +480,7 @@ async def build_health_hub_response(
     flat_ws_conn = bool(flat_sock and getattr(flat_sock, "connected", False))
     flat_stream = market_streams.status("flattrade")
     flat_subs = list(getattr(flat_brk, "_subscriptions", set())) if flat_brk else []
+    flat_depth_subs = list(getattr(flat_brk, "_depth_subscriptions", set())) if flat_brk else []
     flat_rg_diag = get_flattrade_rate_gate().get_diagnostics()
 
     flat_ws_state = flat_stream.state
@@ -492,6 +493,23 @@ async def build_health_hub_response(
         except Exception as _flt_state_err:
             logger.debug(f"[HealthHub] Flattrade market-open state check skipped: {_flt_state_err}")
 
+    flat_ws_payload: dict[str, Any] = {
+        "connected": flat_ws_conn,
+        "state": flat_ws_state,
+        "subscriptions_count": len(flat_subs),
+        "depth_subscriptions_count": len(flat_depth_subs),
+        "subscriptions": flat_subs[:60],
+        "depth_subscriptions": flat_depth_subs[:60],
+        "last_event_at": flat_stream.last_event_at,
+        "dropped_events": flat_stream.dropped_events,
+    }
+    comp_ft_ws = (compute_snap or {}).get("flattrade_ws")
+    if not flat_ws_conn and isinstance(comp_ft_ws, dict):
+        flat_ws_payload = {
+            **comp_ft_ws,
+            "source": "COMPUTE_TELEMETRY",
+        }
+
     flattrade_diag = {
         "configured": _has_flattrade(),
         "authenticated": bool((broker_statuses.get("flattrade") or {}).get("authenticated", False)),
@@ -503,14 +521,7 @@ async def build_health_hub_response(
             os.environ.get("FLATTRADE_USER_ID") and os.environ.get("FLATTRADE_TOTP_SECRET")
         ),
         "rate_gate": flat_rg_diag,
-        "websocket": {
-            "connected": flat_ws_conn,
-            "state": flat_ws_state,
-            "subscriptions_count": len(flat_subs),
-            "subscriptions": flat_subs[:60],
-            "last_event_at": flat_stream.last_event_at,
-            "dropped_events": flat_stream.dropped_events,
-        },
+        "websocket": flat_ws_payload,
     }
 
     if code_prov.is_stale_in_memory:

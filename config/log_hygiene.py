@@ -72,6 +72,7 @@ def install(
 
     rewritten: list[str] = []
     with _INSTALL_LOCK:
+        install_websocket_close_filter()
         for name in names:
             if _install_one(
                 name,
@@ -118,3 +119,27 @@ def _install_one(name: str, *, log_dir: Path, max_bytes: int, backup_count: int)
         logger.addHandler(keep)
         return True
     return len(already_bounded) > 1
+
+
+_WS_FILTER_MARKER = "_chanakya_ws_code1000_filter"
+
+
+class _BenignWebSocketCloseFilter(logging.Filter):
+    """Suppress benign code-1000 normal closure errors from third-party `websocket-client`."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.ERROR:
+            msg_l = record.getMessage().lower()
+            if "code 1000" in msg_l and ("closed normally" in msg_l or "goodbye" in msg_l):
+                return False
+        return True
+
+
+def install_websocket_close_filter() -> None:
+    """Idempotently attach `_BenignWebSocketCloseFilter` to the `websocket` logger."""
+    ws_logger = logging.getLogger("websocket")
+    if any(getattr(f, _WS_FILTER_MARKER, False) for f in ws_logger.filters):
+        return
+    flt = _BenignWebSocketCloseFilter()
+    setattr(flt, _WS_FILTER_MARKER, True)
+    ws_logger.addFilter(flt)

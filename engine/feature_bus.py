@@ -37,9 +37,9 @@ from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("engine.feature_bus")
 
-_MAX_FEATURE_CACHE = 1024
+_MAX_FEATURE_CACHE = 512
 _FEATURE_CACHE: BoundedTTLCache[tuple[Any, ...], dict[str, Any]] = BoundedTTLCache(
-    ttl_seconds=None,
+    ttl_seconds=45.0,
     max_size=_MAX_FEATURE_CACHE,
     name="feature_bus",
 )

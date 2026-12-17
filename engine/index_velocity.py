@@ -118,7 +118,7 @@ class RocMomentumMetric:
 
 # ── Thread-safe TTL Cache for Velocity Metrics ─────────────────────────
 _MAX_VELOCITY_CACHE = 64
-_CACHE_TTL_SECONDS = 15.0  # 15s cache matching index polling loop
+_CACHE_TTL_SECONDS = 25.0  # 25s cache covering staggered 10s+ index polling sweeps cleanly
 _velocity_ttl_cache: BoundedTTLCache = BoundedTTLCache(
     ttl_seconds=_CACHE_TTL_SECONDS,
     max_size=_MAX_VELOCITY_CACHE,

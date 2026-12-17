@@ -3380,12 +3380,47 @@ class FyersTbtManager:
                 from config.discovery_policy import allows_context_symbol
                 from engine.index_flow_proxy import resolve_front_month_index_future
 
-                for bse_idx in ("SENSEX", "BANKEX"):
-                    bse_fut = resolve_front_month_index_future(bse_idx)
-                    if not bse_fut or not allows_context_symbol(bse_fut):
-                        continue
-                    if bse_fut not in depth_targets:
-                        depth_targets.append(bse_fut)
+                now_bse_cache = time.monotonic()
+                bse_cache = getattr(self, "_bse_depth_grid_cache", None)
+                if (
+                    not isinstance(bse_cache, tuple)
+                    or len(bse_cache) != 2
+                    or (now_bse_cache - float(bse_cache[0] or 0.0)) >= 45.0
+                ):
+                    resolved_bse: list[str] = []
+                    for bse_idx in ("SENSEX", "BANKEX"):
+                        bse_fut = resolve_front_month_index_future(bse_idx)
+                        if (
+                            bse_fut
+                            and allows_context_symbol(bse_fut)
+                            and bse_fut not in resolved_bse
+                        ):
+                            resolved_bse.append(bse_fut)
+                    # Add BFO ATM +/- 1 weekly CE/PE strikes (primarily SENSEX expiry contracts) for Flattrade task='d' 5-depth
+                    if not os.environ.get("PYTEST_CURRENT_TEST"):
+                        try:
+                            from market.contract_selection import get_subscription_option_grid
+
+                            for opt_sym in get_subscription_option_grid(
+                                "SENSEX", strikes_per_side=1, max_expiries=1
+                            ):
+                                if (
+                                    opt_sym
+                                    and allows_context_symbol(opt_sym)
+                                    and opt_sym not in resolved_bse
+                                ):
+                                    resolved_bse.append(opt_sym)
+                        except Exception as exc_bse_opt:
+                            logger.debug(
+                                f"[TbtManager] BSE SENSEX ATM option depth grid skipped: {exc_bse_opt}"
+                            )
+                    self._bse_depth_grid_cache = (now_bse_cache, resolved_bse)
+                else:
+                    resolved_bse = list(bse_cache[1])
+
+                for bse_sym in resolved_bse:
+                    if bse_sym not in depth_targets:
+                        depth_targets.append(bse_sym)
             except Exception as exc_bse_d5:
                 logger.debug(f"[TbtManager] BSE Ch-12 depth resolution note: {exc_bse_d5}")
 

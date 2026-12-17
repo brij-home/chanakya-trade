@@ -90,6 +90,39 @@ def _collect_depth_5_snapshot(*, max_age_sec: float = 30.0) -> dict[str, dict[st
         return {}
 
 
+def _collect_flattrade_ws_snapshot() -> Optional[dict[str, Any]]:
+    """Capture Compute's Flattrade WebSocket L1 + task='d' 5-depth subscription state."""
+    try:
+        from brokers.session import get_registered_brokers
+        from market.streaming import market_streams
+
+        ft_brk = get_registered_brokers().get("flattrade")
+        if ft_brk is None:
+            return None
+        ft_ws = getattr(ft_brk, "_ws", None)
+        ft_sock = getattr(ft_ws, "sock", None) if ft_ws else None
+        ft_conn = bool(ft_sock and getattr(ft_sock, "connected", False))
+        subs = sorted(getattr(ft_brk, "_subscriptions", set()) or ())
+        depth_subs = sorted(getattr(ft_brk, "_depth_subscriptions", set()) or ())
+        stream_status = market_streams.status("flattrade")
+        state = str(stream_status.state or "UNAVAILABLE")
+        if ft_conn and state == "UNAVAILABLE":
+            state = "CONNECTED"
+        return {
+            "connected": ft_conn,
+            "state": state,
+            "subscriptions_count": len(subs),
+            "depth_subscriptions_count": len(depth_subs),
+            "subscriptions": subs[:60],
+            "depth_subscriptions": depth_subs[:60],
+            "last_event_at": stream_status.last_event_at,
+            "dropped_events": int(stream_status.dropped_events or 0),
+        }
+    except Exception as exc:
+        logger.debug("[ComputeTelemetry] Flattrade WS snapshot skipped: %s", exc)
+        return None
+
+
 def collect_process_telemetry() -> dict[str, Any]:
     """Capture FyersRateGate, circuit breaker, cache_registry, VWAP, WS arbiter, and TBT state."""
     from config.runtime_profile import get_process_role
@@ -100,6 +133,7 @@ def collect_process_telemetry() -> dict[str, Any]:
 
     tbt_status, tbt_books = _collect_tbt_snapshot()
     depth_5_books = _collect_depth_5_snapshot()
+    flattrade_ws_diag = _collect_flattrade_ws_snapshot()
     ws_arbiter_diag: Optional[dict[str, Any]] = None
     try:
         from market.fyers_ws_arbiter import get_fyers_ws_arbiter
@@ -135,6 +169,7 @@ def collect_process_telemetry() -> dict[str, Any]:
         "tbt_status": tbt_status,
         "tbt_books": tbt_books,
         "depth_5_books": depth_5_books,
+        "flattrade_ws": flattrade_ws_diag,
         "ws_arbiter": ws_arbiter_diag,
         "provider_health": provider_health_diag,
         "market_dynamics": market_dynamics_diag,
