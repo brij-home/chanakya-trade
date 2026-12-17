@@ -427,3 +427,96 @@ def test_flattrade_reloads_sibling_token_on_http_401(monkeypatch):
     assert res["stat"] == "Ok"
     assert len(seen_tokens) == 2
     assert "jKey=fresh_sibling_tok" in seen_tokens[1]
+
+
+def test_compute_telemetry_collects_provider_health_and_clears_stale_overall(monkeypatch):
+    from engine.compute_telemetry import collect_process_telemetry, merge_provider_health
+
+    snap = collect_process_telemetry()
+    assert isinstance(snap.get("provider_health"), dict)
+    assert isinstance(snap.get("market_dynamics"), dict)
+
+    merged = merge_provider_health(
+        {
+            "overall_health": "DEGRADED",
+            "providers": {
+                "fyers": {
+                    "provider": "fyers",
+                    "age_seconds": 300.0,
+                    "is_stale": True,
+                    "health": "DEGRADED",
+                    "total_requests": 2,
+                    "error_count": 0,
+                }
+            },
+        },
+        {
+            "as_of": "2026-12-17T03:50:00+00:00",
+            "overall_health": "HEALTHY",
+            "providers": {
+                "fyers": {
+                    "provider": "fyers",
+                    "age_seconds": 1.0,
+                    "is_stale": False,
+                    "health": "HEALTHY",
+                    "total_requests": 25,
+                    "error_count": 0,
+                }
+            },
+        },
+    )
+    assert merged["overall_health"] == "HEALTHY"
+
+
+def test_order_book_analytics_uses_bridged_tbt_in_control_mode(monkeypatch):
+    import time as _t
+    from market.order_book import clear_depth_books
+    from market.order_book_analytics import analyze_symbol_order_book
+
+    clear_depth_books()
+    monkeypatch.setattr("config.runtime_profile.get_process_role", lambda: "control")
+    monkeypatch.setattr("market.fyers_tbt_manager.is_fresh_tbt_depth", lambda b: True)
+    bridged = {
+        "symbol": "NSE:NIFTY26DECFUT",
+        "status": "LIVE",
+        "ltp": 25580.0,
+        "timestamp": _t.time(),
+        "bids": [{"price": 25579.0 - i, "qty": 65, "orders": 1} for i in range(10)],
+        "asks": [{"price": 25581.0 + i, "qty": 130, "orders": 1} for i in range(10)],
+    }
+    monkeypatch.setattr(
+        "engine.compute_telemetry.get_bridged_tbt_depth",
+        lambda sym: bridged if "NIFTY26DECFUT" in str(sym) else None,
+    )
+    snap = analyze_symbol_order_book("NSE:NIFTY26DECFUT", allow_rest_fallback=False)
+    assert snap.provenance == "LIVE_STREAM_TBT_50"
+    assert snap.total_bid_qty == 650
+    assert snap.total_ask_qty == 1300
+    assert snap.spread == 2.0
+
+
+def test_stream_domestic_prunes_stale_impulse_history(monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+    import time as _t
+    from engine.pipeline.engine_parts.stream_domestic import EngineStreamDomesticMixin
+
+    dummy = SimpleNamespace(
+        _is_running=True,
+        _lock=__import__("threading").RLock(),
+        _alerts=[],
+        _clean_sym=lambda s: str(s).split(":")[-1].upper(),
+        _domestic_tick_history={
+            "NIFTY26DEC25500CE": deque([(_t.time() - 5000.0, 100.0)], maxlen=25)
+        },
+        _domestic_last_surge_eval={},
+        _watched_indices=("NIFTY",),
+        _fast_scan_inflight=set(),
+        _fast_scan_inflight_lock=__import__("threading").Lock(),
+    )
+    EngineStreamDomesticMixin._on_domestic_tick(
+        dummy,
+        {"symbol": "NSE:NIFTY26DEC25500CE", "ltp": 150.0, "timestamp": _t.time()},
+    )
+    assert len(dummy._domestic_tick_history["NIFTY26DEC25500CE"]) == 1
+    assert "NIFTY" not in dummy._fast_scan_inflight

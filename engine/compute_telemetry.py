@@ -98,11 +98,19 @@ def collect_process_telemetry() -> dict[str, Any]:
 
     provider_health_diag: Optional[dict[str, Any]] = None
     try:
-        from market.observability import get_registry
+        from engine.observability import get_registry
 
         provider_health_diag = get_registry().get_provider_health()
     except Exception as exc_ph:
         logger.debug("[ComputeTelemetry] Provider health snapshot skipped: %s", exc_ph)
+
+    market_dynamics_diag: Optional[dict[str, Any]] = None
+    try:
+        from engine.market_dynamics_governor import get_market_dynamics_governor
+
+        market_dynamics_diag = get_market_dynamics_governor().get_diagnostics()
+    except Exception as exc_md:
+        logger.debug("[ComputeTelemetry] Market dynamics snapshot skipped: %s", exc_md)
 
     return {
         "ts": time.time(),
@@ -116,6 +124,7 @@ def collect_process_telemetry() -> dict[str, Any]:
         "tbt_books": tbt_books,
         "ws_arbiter": ws_arbiter_diag,
         "provider_health": provider_health_diag,
+        "market_dynamics": market_dynamics_diag,
     }
 
 
@@ -466,9 +475,24 @@ def merge_provider_health(
                 + int(stale_ref.get("error_count") or 0),
             }
 
+    health_vals = {
+        str(info.get("health") or "HEALTHY").upper()
+        for info in merged_providers.values()
+        if isinstance(info, dict)
+    }
+    if "UNHEALTHY" in health_vals or "TRIPPED" in health_vals:
+        overall_health = "DEGRADED"
+    elif "DEGRADED" in health_vals or "STALE" in health_vals:
+        overall_health = "DEGRADED"
+    else:
+        overall_health = (
+            "HEALTHY" if merged_providers else control_ph.get("overall_health", "HEALTHY")
+        )
+
     return {
         **control_ph,
         "as_of": compute_ph.get("as_of") or control_ph.get("as_of"),
         "providers": merged_providers,
+        "overall_health": overall_health,
         "telemetry_source": "SPLIT_CONTROL_PLUS_COMPUTE",
     }

@@ -508,6 +508,21 @@ def analyze_symbol_order_book(
                         tbt_obj = tbt._depth_cache.get(stk_fut)
                 except Exception as e_stk:
                     logger.debug(f"[market.order_book] resolve_stock_future suppressed: {e_stk}")
+        if not tbt_obj:
+            try:
+                from config.runtime_profile import get_process_role
+
+                if get_process_role() == "control":
+                    from engine.compute_telemetry import get_bridged_tbt_depth
+                    from market.fyers_tbt_manager import is_fresh_tbt_depth
+
+                    for cand_k in (symbol, query_sym, clean_sym):
+                        bridged = get_bridged_tbt_depth(cand_k)
+                        if bridged and is_fresh_tbt_depth(bridged):
+                            tbt_obj = bridged
+                            break
+            except Exception as e_bridge:
+                logger.debug(f"[market.order_book] Bridged TBT lookup skipped: {e_bridge}")
         if tbt_obj and (tbt_obj.get("bids") or tbt_obj.get("asks")):
             raw_depth = {
                 "buy": [

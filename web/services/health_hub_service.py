@@ -430,6 +430,14 @@ async def build_health_hub_response(
     )
     obs_reg = get_registry()
     provider_health = obs_reg.get_provider_health()
+    if compute_snap and isinstance(compute_snap.get("market_dynamics"), dict):
+        comp_md = compute_snap.get("market_dynamics")
+        if (
+            isinstance(market_dynamics_diag, dict)
+            and market_dynamics_diag.get("india_vix") is None
+            and comp_md.get("india_vix") is not None
+        ):
+            market_dynamics_diag = {**comp_md, "telemetry_source": "SPLIT_COMPUTE"}
     if compute_snap and isinstance(compute_snap.get("provider_health"), dict):
         try:
             from engine.compute_telemetry import merge_provider_health
