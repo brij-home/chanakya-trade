@@ -370,6 +370,25 @@ class RiskLimits:
             )
         return True, "OK"
 
+    def get_atomic_daily_counters(
+        self,
+        *,
+        symbol: str,
+        account_id: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return today's realized loss, trade count, symbol trade count, and streak."""
+        sym = str(symbol or "").upper()
+        return {
+            "today": self._today(),
+            "daily_loss": self._daily_loss(account_id=account_id, mode=mode),
+            "trades_today": self._trades_today(account_id=account_id, mode=mode),
+            "symbol_trades_today": self._trades_today_for_symbol(
+                sym, account_id=account_id, mode=mode
+            ),
+            "consecutive_losses": self._consecutive_losses_today(account_id=account_id, mode=mode),
+        }
+
     # ── Preflight Evaluation & Guided Advisory ─────────────────
 
     def evaluate_preflight(
@@ -385,6 +404,8 @@ class RiskLimits:
         execution_mode: Optional[str] = None,
         strategy: Optional[str] = None,
         hard_caps: bool = False,
+        extra_daily_trades: int = 0,
+        record_breach: bool = True,
     ) -> RiskPreflightResult:
         """
         Evaluate an order against risk rules and non-overridable hard circuit breakers.
@@ -505,7 +526,9 @@ class RiskLimits:
             )
 
         # 3. Max Daily Trades
-        trades = self._trades_today(account_id=account_id, mode=mode)
+        trades = self._trades_today(account_id=account_id, mode=mode) + max(
+            0, int(extra_daily_trades or 0)
+        )
         if trades >= self.max_daily_trades:
             flags.append("MAX_DAILY_TRADES")
             disclaimers.append(
@@ -559,25 +582,26 @@ class RiskLimits:
         non_overridable = list(dict.fromkeys(non_overridable))
         if non_overridable:
             reason = disclaimers[0] if disclaimers else "Order blocked by hard risk limit"
-            try:
-                from engine.order_lifecycle import record_risk_breach
+            if record_breach:
+                try:
+                    from engine.order_lifecycle import record_risk_breach
 
-                record_risk_breach(
-                    tier="PREFLIGHT_HARD",
-                    rule_code=",".join(non_overridable),
-                    scope_level="ACCOUNT",
-                    scope_key=str(account_id or "DEFAULT"),
-                    action_taken="BLOCK_ORDER",
-                    reason=reason,
-                    severity="CRITICAL",
-                    metric_value=float(current_loss),
-                    threshold_value=float(self.hard_daily_loss),
-                    metadata={"symbol": sym, "mode": eff_mode, "flags": flags},
-                )
-            except Exception as exc_br:
-                logger.debug(
-                    f"[engine.risk_limits] Non-fatal risk breach persistence note: {exc_br}"
-                )
+                    record_risk_breach(
+                        tier="PREFLIGHT_HARD",
+                        rule_code=",".join(non_overridable),
+                        scope_level="ACCOUNT",
+                        scope_key=str(account_id or "DEFAULT"),
+                        action_taken="BLOCK_ORDER",
+                        reason=reason,
+                        severity="CRITICAL",
+                        metric_value=float(current_loss),
+                        threshold_value=float(self.hard_daily_loss),
+                        metadata={"symbol": sym, "mode": eff_mode, "flags": flags},
+                    )
+                except Exception as exc_br:
+                    logger.debug(
+                        f"[engine.risk_limits] Non-fatal risk breach persistence note: {exc_br}"
+                    )
             return RiskPreflightResult(
                 allowed=False,
                 requires_double_confirmation=False,
@@ -641,6 +665,8 @@ class RiskLimits:
         execution_mode: Optional[str] = None,
         strategy: Optional[str] = None,
         hard_caps: bool = False,
+        extra_daily_trades: int = 0,
+        record_breach: bool = True,
     ) -> RiskPreflightResult:
         """
         Validate an order against hard caps and advisory rules.
@@ -660,6 +686,8 @@ class RiskLimits:
             execution_mode=execution_mode,
             strategy=strategy,
             hard_caps=hard_caps,
+            extra_daily_trades=extra_daily_trades,
+            record_breach=record_breach,
         )
         if not res.allowed:
             hint = (

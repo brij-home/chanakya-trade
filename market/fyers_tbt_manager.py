@@ -1610,7 +1610,13 @@ class FyersTbtManager:
         """Start Fyers TBT WebSocket multi-connection pool in background threads."""
         if os.environ.get("DISABLE_TBT_SOCKET") == "1":
             return
-        if self.is_connected and self._access_token == access_token:
+        guardian_alive = bool(self._guardian_thread and self._guardian_thread.is_alive())
+        if (
+            (self.is_connected or guardian_alive)
+            and self._access_token == access_token
+            and self._app_id == app_id
+            and not self._stop_event.is_set()
+        ):
             return
 
         if self.is_connected and self._access_token != access_token:
@@ -1633,6 +1639,28 @@ class FyersTbtManager:
             self._guardian_thread.start()
 
         logger.info("Fyers 50-Depth TBT Socket background thread started")
+
+    def _enter_standby_mode(self, session: str = "") -> None:
+        """Close idle TBT sockets during non-EQUITY_NFO sessions so Fyers WS slots stay free."""
+        workers_snap = list(self._workers)
+        active_workers = [
+            w
+            for w in workers_snap
+            if getattr(w, "connected", False) or getattr(w, "status", "") == "CONNECTING"
+        ]
+        if not active_workers:
+            return
+        for w in active_workers:
+            try:
+                w.close()
+            except Exception as exc_close:
+                logger.debug(f"[TbtManager] Standby close worker {w.worker_id} note: {exc_close}")
+        self._connected = any(getattr(w, "connected", False) for w in workers_snap)
+        if not self._connected:
+            self._ws = None
+        logger.info(
+            f"[TbtManager] Closed {len(active_workers)} idle TBT socket(s) for standby session '{session or self._current_session}' (3/5 Fyers WS slots freed)."
+        )
 
     def update_token(self, access_token: str, app_id: Optional[str] = None) -> None:
         """Update access token and reconnect if changed."""
@@ -1919,9 +1947,9 @@ class FyersTbtManager:
                                         w_stale.last_packet_at = now_reset
                                     self.force_reconnect()
 
-                # 5. Connection Pool Sentinel: recover disconnected or backoff-expired workers during active market sessions
+                # 5. Connection Pool Sentinel: recover disconnected or backoff-expired workers strictly during EQUITY_NFO
                 active_session = get_market_session()
-                if active_session != "OFF_MARKET":
+                if active_session == "EQUITY_NFO":
                     now_w = time.time()
                     entitled = self._eval_multi_socket_entitled()
                     try:
@@ -1943,6 +1971,8 @@ class FyersTbtManager:
                                 f"[TbtManager] Pool sentinel reconnecting worker {w.worker_id} (status={w.status})"
                             )
                             break
+                else:
+                    self._enter_standby_mode(session=active_session)
 
             except Exception as e:
                 logger.debug(f"[TbtManager] Guardian loop pass error: {e}")
@@ -2926,6 +2956,8 @@ class FyersTbtManager:
 
         # Refresh TBT's own 15-slot grid immediately, then run DataSocket L1 seeding/cleanse outside _slots_lock
         self.refresh_grid(session=session_name)
+        if session_name != "EQUITY_NFO":
+            self._enter_standby_mode(session=session_name)
         if session_name == "EQUITY_NFO":
             try:
                 from market.ws_subscription_manager import get_ws_subscription_manager
@@ -3343,14 +3375,98 @@ class FyersTbtManager:
             depth_targets = (uncovered_exposures + radar_depth_candidates)[:40]
 
         # Never hold _slots_lock across ws_manager._sub_lock / socket subscribe operations
+        if getattr(self, "_current_session", "AUTO") == "EQUITY_NFO":
+            try:
+                from config.discovery_policy import allows_context_symbol
+                from engine.index_flow_proxy import resolve_front_month_index_future
+
+                now_bse_cache = time.monotonic()
+                bse_cache = getattr(self, "_bse_depth_grid_cache", None)
+                if (
+                    not isinstance(bse_cache, tuple)
+                    or len(bse_cache) != 2
+                    or (now_bse_cache - float(bse_cache[0] or 0.0)) >= 45.0
+                ):
+                    resolved_bse: list[str] = []
+                    for bse_idx in ("SENSEX", "BANKEX"):
+                        bse_fut = resolve_front_month_index_future(bse_idx)
+                        if (
+                            bse_fut
+                            and allows_context_symbol(bse_fut)
+                            and bse_fut not in resolved_bse
+                        ):
+                            resolved_bse.append(bse_fut)
+                    # Add BFO ATM +/- 1 weekly CE/PE strikes (primarily SENSEX expiry contracts) for Flattrade task='d' 5-depth
+                    if not os.environ.get("PYTEST_CURRENT_TEST"):
+                        try:
+                            from market.contract_selection import get_subscription_option_grid
+
+                            for opt_sym in get_subscription_option_grid(
+                                "SENSEX", strikes_per_side=1, max_expiries=1
+                            ):
+                                if (
+                                    opt_sym
+                                    and allows_context_symbol(opt_sym)
+                                    and opt_sym not in resolved_bse
+                                ):
+                                    resolved_bse.append(opt_sym)
+                        except Exception as exc_bse_opt:
+                            logger.debug(
+                                f"[TbtManager] BSE SENSEX ATM option depth grid skipped: {exc_bse_opt}"
+                            )
+                    self._bse_depth_grid_cache = (now_bse_cache, resolved_bse)
+                else:
+                    resolved_bse = list(bse_cache[1])
+
+                for bse_sym in resolved_bse:
+                    if bse_sym not in depth_targets:
+                        depth_targets.append(bse_sym)
+            except Exception as exc_bse_d5:
+                logger.debug(f"[TbtManager] BSE Ch-12 depth resolution note: {exc_bse_d5}")
+
         if depth_targets:
+            # Prioritize BFO/BSE contracts first (SENSEX/BANKEX futures & ATM options lack Fyers TBT)
+            prioritized_depth = sorted(
+                depth_targets,
+                key=lambda s: 0 if str(s).upper().startswith(("BSE:", "BFO:")) else 1,
+            )
             try:
                 from market.websocket import ws_manager
 
                 if getattr(ws_manager, "connected", False):
-                    ws_manager.subscribe_depth(depth_targets)
+                    ws_manager.subscribe_depth(prioritized_depth)
             except Exception as e_cov:
                 logger.debug(f"[TbtManager] Exposure/radar DepthUpdate fallback note: {e_cov}")
+
+            # Non-blocking Flattrade task='d' 5-level depth companion (0/5 Fyers WS slots; Paper + Execute)
+            try:
+                from brokers.session import get_all_brokers
+
+                ft_brk = get_all_brokers().get("flattrade")
+                if (
+                    ft_brk is not None
+                    and hasattr(ft_brk, "subscribe_depth")
+                    and callable(getattr(ft_brk, "is_authenticated", None))
+                    and ft_brk.is_authenticated()
+                ):
+                    ft_targets = list(prioritized_depth)
+
+                    def _sync_ft_depth() -> None:
+                        try:
+                            ft_brk.subscribe_depth(ft_targets)
+                        except Exception as exc_ft_d:
+                            logger.debug(f"[TbtManager] Flattrade 5-depth sync note: {exc_ft_d}")
+
+                    if os.environ.get("PYTEST_CURRENT_TEST"):
+                        _sync_ft_depth()
+                    else:
+                        threading.Thread(
+                            target=_sync_ft_depth,
+                            daemon=True,
+                            name="flattrade-depth-sync",
+                        ).start()
+            except Exception as e_ft_cov:
+                logger.debug(f"[TbtManager] Flattrade 5-depth dispatch note: {e_ft_cov}")
 
     def _schedule_async_sync(self) -> None:
         """Coalesced non-blocking TBT + DepthUpdate sync so HTTP handlers never stall on sockets."""

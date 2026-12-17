@@ -31,7 +31,7 @@ class EngineAdmissionDedupIdMixin:
         from engine.alert_preferences import alert_preferences
         # Check for existing alert with identical ID
 
-        existing_match = next((a for a in self._alerts if a.alert_id == alert.alert_id), None)
+        existing_match = self._get_alert_by_id_unlocked(alert.alert_id)
 
         if existing_match:
             # If existing alert is still live or in-flight, suppress duplicate insertion!
@@ -95,7 +95,7 @@ class EngineAdmissionDedupIdMixin:
 
                 v2_id = re.sub(r"-(\d{8})$", r"-v2-\1", alert.alert_id)
 
-                if not any(a.alert_id == v2_id for a in self._alerts):
+                if self._get_alert_by_id_unlocked(v2_id) is None:
                     logger.info(
                         f"[AutoAlertEngine] 🔄 Permitting in-session secondary re-entry for {alert.symbol} ({v2_id}) "
                         f"after previous {existing_match.stage} exit ({int(exit_age)}s elapsed)."
@@ -131,7 +131,7 @@ class EngineAdmissionDedupIdMixin:
                 recent_prior = next(
                     (
                         a
-                        for a in reversed(self._alerts)
+                        for a in reversed(self._get_alerts_by_underlying_unlocked(clean_target))
                         if (
                             self._clean_sym(a.symbol) == clean_target
                             or (getattr(a, "metrics", {}) or {}).get("underlying") == clean_target
@@ -214,7 +214,7 @@ class EngineAdmissionDedupIdMixin:
                     cluster_leader = next(
                         (
                             a
-                            for a in self._alerts
+                            for a in self._get_active_alerts_unlocked()
                             if a.is_active
                             and not getattr(a, "is_invalidated", False)
                             and a.alert_id != alert.alert_id
@@ -266,7 +266,7 @@ class EngineAdmissionDedupIdMixin:
         existing_active = next(
             (
                 a
-                for a in self._alerts
+                for a in self._get_alerts_by_symbol_unlocked(clean_target)
                 if self._clean_sym(a.symbol) == clean_target
                 and a.alert_type == alert.alert_type
                 and a.direction == alert.direction
@@ -372,6 +372,7 @@ class EngineAdmissionDedupIdMixin:
             existing_active.triggered_at = now_iso
 
             existing_active.created_at = now_iso  # Synchronize to exact ignition moment!
+            existing_active.created_epoch = aae_facade().time.time()
 
             existing_active.timestamp = now_iso
 

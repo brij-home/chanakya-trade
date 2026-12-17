@@ -282,7 +282,11 @@ class UnifiedFlattradeRateGate:
             for _, cat in self._sliding_window:
                 by_category_last_min[cat.name] += 1
 
-            utilization_pct = round((reqs_last_min / self._max_per_min) * 100.0, 1)
+            utilization_pct = (
+                round((reqs_last_min / self._max_per_min) * 100.0, 1)
+                if self._max_per_min > 0
+                else 0.0
+            )
 
             status = "NOMINAL"
             if utilization_pct >= 90.0:

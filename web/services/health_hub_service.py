@@ -8,19 +8,35 @@ aggregation services extracted from web/api.py.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from starlette.responses import Response
 
-from engine.shared_executors import get_io_executor as _get_health_hub_executor
 from market.single_flight_cache import BoundedTTLCache
+
+_HH_EXEC_LOCK = threading.Lock()
+_HH_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_health_hub_executor() -> ThreadPoolExecutor:
+    """Dedicated bounded executor so HealthHub diagnostics never queue behind scanner I/O."""
+    global _HH_EXECUTOR
+    if _HH_EXECUTOR is None or getattr(_HH_EXECUTOR, "_shutdown", False):
+        with _HH_EXEC_LOCK:
+            if _HH_EXECUTOR is None or getattr(_HH_EXECUTOR, "_shutdown", False):
+                _HH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CT-HealthHub")
+    return _HH_EXECUTOR
+
+
 from web.services.auth_oauth_service import _has_flattrade
 from web.services.portfolio_service import compute_status_sync
 
@@ -326,6 +342,28 @@ async def build_health_hub_response(
 
     cb_diag = get_fyers_circuit_breaker().get_diagnostics()
     rate_gate_diag = get_fyers_rate_gate().get_diagnostics()
+    compute_snap = None
+    try:
+        from config.runtime_profile import get_process_role
+
+        if get_process_role() == "control":
+            from engine.compute_telemetry import (
+                merge_cache_registry_stats,
+                merge_circuit_breaker_diagnostics,
+                merge_rate_gate_diagnostics,
+                read_fresh_compute_telemetry,
+            )
+
+            compute_snap = read_fresh_compute_telemetry()
+            if compute_snap:
+                cb_diag = merge_circuit_breaker_diagnostics(
+                    cb_diag, compute_snap.get("circuit_breaker")
+                )
+                rate_gate_diag = merge_rate_gate_diagnostics(
+                    rate_gate_diag, compute_snap.get("rate_gate")
+                )
+    except Exception as e_csnap:
+        logger.debug(f"[HealthHub] Compute telemetry load skipped: {e_csnap}")
 
     loop = asyncio.get_running_loop()
     _hh_timings: dict[str, float] = {}
@@ -392,6 +430,23 @@ async def build_health_hub_response(
     )
     obs_reg = get_registry()
     provider_health = obs_reg.get_provider_health()
+    if compute_snap and isinstance(compute_snap.get("market_dynamics"), dict):
+        comp_md = compute_snap.get("market_dynamics")
+        if (
+            isinstance(market_dynamics_diag, dict)
+            and market_dynamics_diag.get("india_vix") is None
+            and comp_md.get("india_vix") is not None
+        ):
+            market_dynamics_diag = {**comp_md, "telemetry_source": "SPLIT_COMPUTE"}
+    if compute_snap and isinstance(compute_snap.get("provider_health"), dict):
+        try:
+            from engine.compute_telemetry import merge_provider_health
+
+            provider_health = merge_provider_health(
+                provider_health, compute_snap.get("provider_health")
+            )
+        except Exception as e_mph:
+            logger.debug(f"[HealthHub] Provider health merge skipped: {e_mph}")
     slo_report = obs_reg.get_slo_report()
     telem_summary = get_telemetry_summary()
     code_prov_dict = code_prov.to_dict()
@@ -425,6 +480,7 @@ async def build_health_hub_response(
     flat_ws_conn = bool(flat_sock and getattr(flat_sock, "connected", False))
     flat_stream = market_streams.status("flattrade")
     flat_subs = list(getattr(flat_brk, "_subscriptions", set())) if flat_brk else []
+    flat_depth_subs = list(getattr(flat_brk, "_depth_subscriptions", set())) if flat_brk else []
     flat_rg_diag = get_flattrade_rate_gate().get_diagnostics()
 
     flat_ws_state = flat_stream.state
@@ -437,6 +493,23 @@ async def build_health_hub_response(
         except Exception as _flt_state_err:
             logger.debug(f"[HealthHub] Flattrade market-open state check skipped: {_flt_state_err}")
 
+    flat_ws_payload: dict[str, Any] = {
+        "connected": flat_ws_conn,
+        "state": flat_ws_state,
+        "subscriptions_count": len(flat_subs),
+        "depth_subscriptions_count": len(flat_depth_subs),
+        "subscriptions": flat_subs[:60],
+        "depth_subscriptions": flat_depth_subs[:60],
+        "last_event_at": flat_stream.last_event_at,
+        "dropped_events": flat_stream.dropped_events,
+    }
+    comp_ft_ws = (compute_snap or {}).get("flattrade_ws")
+    if not flat_ws_conn and isinstance(comp_ft_ws, dict):
+        flat_ws_payload = {
+            **comp_ft_ws,
+            "source": "COMPUTE_TELEMETRY",
+        }
+
     flattrade_diag = {
         "configured": _has_flattrade(),
         "authenticated": bool((broker_statuses.get("flattrade") or {}).get("authenticated", False)),
@@ -448,14 +521,7 @@ async def build_health_hub_response(
             os.environ.get("FLATTRADE_USER_ID") and os.environ.get("FLATTRADE_TOTP_SECRET")
         ),
         "rate_gate": flat_rg_diag,
-        "websocket": {
-            "connected": flat_ws_conn,
-            "state": flat_ws_state,
-            "subscriptions_count": len(flat_subs),
-            "subscriptions": flat_subs[:60],
-            "last_event_at": flat_stream.last_event_at,
-            "dropped_events": flat_stream.dropped_events,
-        },
+        "websocket": flat_ws_payload,
     }
 
     if code_prov.is_stale_in_memory:
@@ -498,6 +564,10 @@ async def build_health_hub_response(
     _exec_brk_key = get_execution_broker_key()
     _fyers_cb_state = cb_diag.get("state", "CLOSED")
     _ft_ready = bool(flattrade_diag.get("authenticated"))
+    _tbt_bridged = compute_snap.get("tbt_status") if compute_snap else None
+    if isinstance(_tbt_bridged, dict):
+        tbt_diag = dict(_tbt_bridged)
+
     _tbt_active_total = (
         int(tbt_diag.get("active_total", 0) or 0) if isinstance(tbt_diag, dict) else 0
     )
@@ -521,9 +591,66 @@ async def build_health_hub_response(
 
     fyers_cap_diag: dict[str, Any] = {}
     try:
-        fyers_brk = all_brks.get("fyers") or get_data_broker()
+        fyers_brk = all_brks.get("fyers")
+        if fyers_brk is None:
+            data_brk = get_data_broker()
+            if data_brk and hasattr(data_brk, "get_fyers_capability_status"):
+                fyers_brk = data_brk
         if fyers_brk and hasattr(fyers_brk, "get_fyers_capability_status"):
             fyers_cap_diag = fyers_brk.get_fyers_capability_status()
+            if compute_snap and isinstance(compute_snap.get("ws_arbiter"), dict):
+                ws_arb_comp = dict(compute_snap["ws_arbiter"])
+                fyers_cap_diag["ws_arbiter"] = ws_arb_comp
+                fyers_cap_diag["order_socket_paused"] = bool(
+                    ws_arb_comp.get(
+                        "order_socket_paused", fyers_cap_diag.get("order_socket_paused", True)
+                    )
+                )
+                fyers_cap_diag["order_socket_policy"] = str(
+                    ws_arb_comp.get(
+                        "order_socket_policy", fyers_cap_diag.get("order_socket_policy", "UNKNOWN")
+                    )
+                )
+            if isinstance(rate_gate_diag, dict):
+                fyers_cap_diag["rate_gate"] = {
+                    **(fyers_cap_diag.get("rate_gate") or {}),
+                    "status": rate_gate_diag.get(
+                        "status", (fyers_cap_diag.get("rate_gate") or {}).get("status")
+                    ),
+                    "congestion_tier": rate_gate_diag.get("congestion_tier"),
+                    "daily_requests": rate_gate_diag.get("daily_requests"),
+                    "daily_data_requests": rate_gate_diag.get("daily_data_requests"),
+                    "daily_tx_requests": rate_gate_diag.get("daily_tx_requests"),
+                    "daily_budget_remaining": rate_gate_diag.get("daily_budget_remaining"),
+                    "aimd_scale_data": rate_gate_diag.get("aimd_scale_data"),
+                }
+        elif bool((broker_statuses.get("fyers") or {}).get("configured")):
+            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+
+            ws_arb_status = (
+                dict(compute_snap["ws_arbiter"])
+                if (compute_snap and isinstance(compute_snap.get("ws_arbiter"), dict))
+                else get_fyers_ws_arbiter().get_status()
+            )
+            fyers_cap_diag = {
+                "authenticated": False,
+                "sdk_available": True,
+                "plan": rate_gate_diag.get("plan", "PRIME"),
+                "quotes_v2_ready": False,
+                "screeners_v3_ready": False,
+                "futures_chain_ready": False,
+                "order_socket_paused": bool(ws_arb_status.get("order_socket_paused", True)),
+                "order_socket_policy": str(ws_arb_status.get("order_socket_policy", "UNKNOWN")),
+                "ws_arbiter": ws_arb_status,
+                "rate_gate": {
+                    "status": rate_gate_diag.get("status"),
+                    "daily_requests": rate_gate_diag.get("daily_requests"),
+                    "daily_data_requests": rate_gate_diag.get("daily_data_requests"),
+                    "daily_tx_requests": rate_gate_diag.get("daily_tx_requests"),
+                    "daily_budget_remaining": rate_gate_diag.get("daily_budget_remaining"),
+                    "aimd_scale_data": rate_gate_diag.get("aimd_scale_data"),
+                },
+            }
     except Exception as e_fcap:
         logger.debug(f"[HealthHub] fyers capability diag skipped: {e_fcap}")
 
@@ -549,7 +676,22 @@ async def build_health_hub_response(
         "memory": mem_status,
         "storage": storage_bd.to_dict() if hasattr(storage_bd, "to_dict") else storage_bd,
         "code_provenance": code_prov_dict,
-        "cache_registry": get_all_cache_stats(),
+        "cache_registry": (
+            merge_cache_registry_stats(get_all_cache_stats(), compute_snap.get("cache_registry"))
+            if compute_snap
+            else get_all_cache_stats()
+        ),
+        **(
+            {
+                "compute_worker": {
+                    "active": True,
+                    "pid": compute_snap.get("pid"),
+                    "age_sec": compute_snap.get("age_sec"),
+                }
+            }
+            if compute_snap
+            else {}
+        ),
         "as_of": datetime.now(timezone.utc).isoformat(),
     }
     _hh_elapsed = time.time() - _t_hh

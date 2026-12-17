@@ -1024,36 +1024,72 @@ def verify_finalist_seconds_acceptance(
     broker: Optional[Any] = None,
     resolution: str = "15S",
     min_bars: int = 4,
+    allow_rest_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Confirm finalist breakout acceptance on Prime 15S/30S bars (fail-honest when unavailable)."""
+    """Confirm finalist breakout acceptance on RAM TickWarehouse or Prime 15S/30S bars (fail-honest)."""
     clean = canonical_alert_symbol(symbol).upper()
-    if broker is None:
-        try:
-            from brokers.session import get_data_broker
+    df = None
+    try:
+        from config.constants import BSE_INDEX_OPTION_ROOTS
+        from market.tick_warehouse import get_tick_warehouse
 
-            broker = get_data_broker()
-        except Exception as exc_brk:
-            logger.debug(
-                "[StreamingScreener] Data broker lookup skipped for %s: %s", clean, exc_brk
+        wh = get_tick_warehouse()
+        exch_wh = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
+        iv_sec = 30 if str(resolution).upper().startswith("30") else 15
+        for cand_s in (
+            f"{exch_wh}:{clean}",
+            f"{exch_wh}:{clean}-INDEX",
+            f"{exch_wh}:{clean}-EQ",
+            clean,
+        ):
+            cand_df = wh.build_seconds_bars(cand_s, interval_sec=iv_sec)
+            if cand_df is not None and len(cand_df) >= min_bars:
+                df = cand_df
+                break
+    except Exception as exc_wh:
+        logger.debug(
+            "[StreamingScreener] TickWarehouse 15S check skipped for %s: %s", clean, exc_wh
+        )
+
+    if df is None or len(df) < min_bars:
+        if not allow_rest_fallback:
+            return {"symbol": clean, "status": "UNAVAILABLE", "accepted": None}
+        if broker is None:
+            try:
+                from brokers.session import get_data_broker
+
+                broker = get_data_broker()
+            except Exception as exc_brk:
+                logger.debug(
+                    "[StreamingScreener] Data broker lookup skipped for %s: %s", clean, exc_brk
+                )
+                broker = None
+        if broker is None or not hasattr(broker, "get_historical"):
+            return {"symbol": clean, "status": "UNAVAILABLE", "accepted": None}
+
+        try:
+            from datetime import timedelta
+
+            now_ist = datetime.now(IST)
+            exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+            df = broker.get_historical(
+                clean,
+                exchange=exch,
+                interval=resolution,
+                from_date=now_ist - timedelta(minutes=20),
+                to_date=now_ist,
             )
-            broker = None
-    if broker is None or not hasattr(broker, "get_historical"):
-        return {"symbol": clean, "status": "UNAVAILABLE", "accepted": None}
+            if df is None or len(df) < min_bars:
+                return {"symbol": clean, "status": "UNAVAILABLE", "accepted": None}
+        except Exception as exc_hist:
+            logger.debug(
+                "[StreamingScreener] Seconds acceptance REST fetch skipped for %s: %s",
+                clean,
+                exc_hist,
+            )
+            return {"symbol": clean, "status": "UNAVAILABLE", "accepted": None}
 
     try:
-        from datetime import timedelta
-
-        now_ist = datetime.now(IST)
-        exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
-        df = broker.get_historical(
-            clean,
-            exchange=exch,
-            interval=resolution,
-            from_date=now_ist - timedelta(minutes=20),
-            to_date=now_ist,
-        )
-        if df is None or len(df) < min_bars:
-            return {"symbol": clean, "status": "UNAVAILABLE", "accepted": None}
         cols = {str(c).lower(): c for c in df.columns}
         c_col = cols.get("close")
         h_col = cols.get("high")

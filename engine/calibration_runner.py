@@ -241,10 +241,28 @@ class CalibrationRunner:
 
             alpha_meta_info: dict[str, Any] = {}
             try:
-                from alpha.meta_model import save_calibration_artifact, train_lgbm_purged_meta_model
+                from alpha.meta_model import (
+                    load_persisted_meta_artifact,
+                    save_calibration_artifact,
+                    train_lgbm_purged_meta_model,
+                )
 
                 lgbm_art = train_lgbm_purged_meta_model(meta_samples)
-                save_calibration_artifact(lgbm_art)
+                existing_art = load_persisted_meta_artifact()
+                existing_has_tco_replay = bool(
+                    existing_art is not None
+                    and existing_art.profit_factor_after_tco is not None
+                    and existing_art.beats_baseline
+                )
+                if existing_has_tco_replay and (
+                    lgbm_art.profit_factor_after_tco is None or not lgbm_art.beats_baseline
+                ):
+                    logger.info(
+                        "[CalibrationRunner] Preserving existing TCO-calibrated alpha artifact (pf_tco=%s) instead of overwriting with generic tournament fit.",
+                        existing_art.profit_factor_after_tco,
+                    )
+                else:
+                    save_calibration_artifact(lgbm_art)
                 alpha_meta_info = {
                     "status": lgbm_art.status,
                     "oos_brier_lgbm": lgbm_art.oos_brier_lgbm,

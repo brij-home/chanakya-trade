@@ -69,7 +69,7 @@ _SNAPSHOT_CACHE: dict[
     str, tuple[float, tuple[list[OptionsContract], Optional[float], list[str], dict[str, Any]]]
 ] = make_lru_store()
 _SNAPSHOT_LOCK = threading.RLock()
-_SNAPSHOT_TTL = 45.0  # 45.0-second snapshot cache aligned with OCM refresh cadence
+_SNAPSHOT_TTL = 12.0  # 12.0s snapshot cache stays within 15s F&O enrichment freshness SLA
 _SNAPSHOT_CACHE_ADAPTER = ObservableCacheAdapter(
     name="options_snapshot",
     kind="ObservableLRUCache",
@@ -935,6 +935,7 @@ def get_options_chain(
     *,
     bypass_cache: bool = False,
     strikecount: int = 20,
+    allow_rest_fallback: bool = True,
 ) -> list[OptionsContract]:
     """
     Full options chain for an underlying index, stock, or MCX commodity.
@@ -953,6 +954,7 @@ def get_options_chain(
     Returns:
         List of OptionsContract sorted by strike then type (CE/PE).
     """
+    from market.calendar import is_market_open
     from market.instruments import (
         COMMODITY_SYMBOLS,
         is_derivative_eligible,
@@ -996,9 +998,22 @@ def get_options_chain(
                     _CHAIN_CACHE.move_to_end(cache_key)
                     _CHAIN_CACHE_ADAPTER.record_hit()
                     hit_chain = _clone_options_chain(cached_chain)
-                # Non-blocking background SWR in live production between soft TTL and hard TTL
-                elif (
-                    cached_chain and not _is_test_runner() and age_sec < max(ttl * 2.5, ttl + 60.0)
+                # Non-blocking background SWR in live production bounded tightly so stale OI/IV never drives setups
+                elif cached_chain and (
+                    (
+                        not allow_rest_fallback
+                        and age_sec
+                        < (
+                            ttl * 2.0
+                            if is_market_open(
+                                "MCX"
+                                if is_commodity
+                                else ("BSE" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
+                            )
+                            else max(ttl * 4.0, ttl + 180.0)
+                        )
+                    )
+                    or (not _is_test_runner() and age_sec < max(ttl * 1.5, ttl + 30.0))
                 ):
                     _CHAIN_CACHE.move_to_end(cache_key)
                     _CHAIN_CACHE_ADAPTER.record_swr_hit()
@@ -1164,6 +1179,14 @@ def get_options_chain(
                 )
                 return cloned_chain
             return None
+
+        if not allow_rest_fallback:
+            swr_ram = _serve_swr_if_available()
+            if swr_ram is not None:
+                chain_result = swr_ram
+                return swr_ram
+            _budget_shed = True
+            return []
 
         if (
             _rate_dl_now is not None
@@ -1748,6 +1771,8 @@ def get_expiries(underlying: str, allow_chain_fallback: bool = False) -> list[st
 def get_options_snapshot(
     underlying: str,
     expiry: Optional[str] = None,
+    *,
+    allow_rest_fallback: bool = True,
 ) -> tuple[list[OptionsContract], Optional[float], list[str], dict[str, Any]]:
     """
     Unified options snapshot returning (contracts, live_spot_price, available_expiries, source_info).
@@ -1795,16 +1820,22 @@ def get_options_snapshot(
         broker = get_data_broker()
         broker_name = get_data_broker_key() or getattr(broker, "name", "broker")
         if broker:
-            chain = _resolve_chain_for_analytics(underlying, expiry)
+            chain = _resolve_chain_for_analytics(
+                underlying, expiry, allow_rest_fallback=allow_rest_fallback
+            )
             if chain and any(float(getattr(c, "last_price", 0.0) or 0.0) > 0 for c in chain):
                 spot = 0.0
                 try:
-                    from market.quotes import get_ltp as _mkt_ltp
+                    from market.quotes import get_ltp as _mkt_ltp, get_quote as _mkt_quote
 
-                    spot = float(_mkt_ltp(underlying) or 0.0)
+                    _q_spot = _mkt_quote([underlying], ws_only=not allow_rest_fallback) or {}
+                    _q_obj = _q_spot.get(underlying)
+                    spot = float(getattr(_q_obj, "last_price", 0.0) or 0.0) if _q_obj else 0.0
+                    if spot <= 0 and allow_rest_fallback:
+                        spot = float(_mkt_ltp(underlying) or 0.0)
                 except Exception:
                     spot = 0.0
-                if not spot or spot <= 0:
+                if (not spot or spot <= 0) and allow_rest_fallback:
                     try:
                         spot_fn = getattr(broker, "get_ltp", None)
                         if callable(spot_fn):
@@ -1814,7 +1845,7 @@ def get_options_snapshot(
                             f"[market.options] Non-fatal exception suppressed: {e_suppressed}"
                         )
                 expiries = sorted({c.expiry for c in chain if getattr(c, "expiry", None)})
-                if not expiries:
+                if not expiries and allow_rest_fallback:
                     expiries = get_expiries(underlying)
                 from market.source_tracker import get_last_source as _get_last_opt_source
 
@@ -1835,6 +1866,17 @@ def get_options_snapshot(
                     _snap_state = "LIVE"
                     _snap_realtime = True
                 _eff_provider = _opt_src if _opt_src not in ("none", "broker") else broker_name
+                obs_utc = now_utc
+                try:
+                    with _CHAIN_CACHE_LOCK:
+                        _ck = f"{clean_u}:{expiry or 'nearest'}"
+                        _ce = _CHAIN_CACHE.get(_ck) or _CHAIN_CACHE.get(f"{clean_u}:nearest")
+                        if _ce and _ce[0] > 0:
+                            obs_utc = datetime.fromtimestamp(
+                                float(_ce[0]), timezone.utc
+                            ).isoformat()
+                except Exception as exc_obs:
+                    logger.debug(f"[market.options] Cache observation timestamp skipped: {exc_obs}")
                 source_info = {
                     "provider": _eff_provider,
                     "source": "BROKER_REST"
@@ -1843,9 +1885,9 @@ def get_options_snapshot(
                     "data_state": _snap_state,
                     "is_realtime": _snap_realtime,
                     "is_market_open": market_open,
-                    "as_of": now_utc,
+                    "as_of": obs_utc,
                     "as_of_display": now_ist,
-                    "observation_time": now_utc,
+                    "observation_time": obs_utc,
                     "receipt_time": now_utc,
                     "source_label": (
                         f"{_eff_provider.upper()} {_snap_state.replace('_', ' ').title()} Feed"
@@ -1872,28 +1914,29 @@ def get_options_snapshot(
             logger.warning("[market.options] Tier 1 primary broker options fetch failed: %s", exc)
 
     # Tier 2: Upgraded NSE Scraper v3 (Delayed Fallback)
-    try:
-        from market.nse_scraper import nse_fetch_full_snapshot
+    if allow_rest_fallback:
+        try:
+            from market.nse_scraper import nse_fetch_full_snapshot
 
-        contracts, spot, expiries = nse_fetch_full_snapshot(underlying, expiry)
-        if contracts:
-            source_info = {
-                "provider": "nse_scraper",
-                "source": "SCRAPER_FALLBACK",
-                "data_state": "DELAYED" if market_open else "OFF_MARKET",
-                "is_realtime": False,
-                "is_market_open": market_open,
-                "as_of": now_utc,
-                "as_of_display": now_ist,
-                "source_label": (
-                    "NSE Public Scraper (~15m Delayed Fallback)"
-                    if market_open
-                    else "NSE Public Settled Previous EOD (Market Closed)"
-                ),
-            }
-            return contracts, spot, expiries, source_info
-    except Exception as e_suppressed:
-        logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
+            contracts, spot, expiries = nse_fetch_full_snapshot(underlying, expiry)
+            if contracts:
+                source_info = {
+                    "provider": "nse_scraper",
+                    "source": "SCRAPER_FALLBACK",
+                    "data_state": "DELAYED" if market_open else "OFF_MARKET",
+                    "is_realtime": False,
+                    "is_market_open": market_open,
+                    "as_of": now_utc,
+                    "as_of_display": now_ist,
+                    "source_label": (
+                        "NSE Public Scraper (~15m Delayed Fallback)"
+                        if market_open
+                        else "NSE Public Settled Previous EOD (Market Closed)"
+                    ),
+                }
+                return contracts, spot, expiries, source_info
+        except Exception as e_suppressed:
+            logger.debug(f"[market.options] Non-fatal exception suppressed: {e_suppressed}")
 
     # Tier 3: Honest Disconnected / Broker Required
     source_info = {
@@ -2127,7 +2170,10 @@ def get_atm_strike(underlying: str, spot: float) -> float:
 
 
 def _resolve_chain_for_analytics(
-    underlying: str, expiry: Optional[str] = None
+    underlying: str,
+    expiry: Optional[str] = None,
+    *,
+    allow_rest_fallback: bool = True,
 ) -> list[OptionsContract]:
     """Read options chain from OCManager RAM before falling back to get_options_chain."""
     try:
@@ -2140,7 +2186,10 @@ def _resolve_chain_for_analytics(
         logger.debug(
             f"[market.options] OCM analytics chain lookup skipped for {underlying}: {exc_ocm}"
         )
-    return get_options_chain(underlying, expiry)
+    try:
+        return get_options_chain(underlying, expiry, allow_rest_fallback=allow_rest_fallback)
+    except TypeError:
+        return get_options_chain(underlying, expiry) if allow_rest_fallback else []
 
 
 def get_pcr(underlying: str, expiry: Optional[str] = None) -> Optional[float]:
@@ -2663,7 +2712,6 @@ def compute_chain_gex(
         analyzed_count += 1
 
     net_gex = total_call_gex - total_put_gex
-    regime = "POSITIVE_GAMMA_PIN" if net_gex >= 0 else "NEGATIVE_GAMMA_ACCELERATION"
 
     # Call Wall (Maximum positive Call GEX — strong dealer selling resistance)
     call_wall = max(strike_call_gex.items(), key=lambda x: x[1])[0] if strike_call_gex else spot
@@ -2681,6 +2729,7 @@ def compute_chain_gex(
             break
 
     is_acceleration = net_gex < 0 or (net_gex >= 0 and spot < flip_strike)
+    regime = "NEGATIVE_GAMMA_ACCELERATION" if is_acceleration else "POSITIVE_GAMMA_PIN"
 
     net_dex = total_call_dex + total_put_dex
     dex_regime = (
@@ -2792,10 +2841,11 @@ def compute_options_iv_skew(
     exp_str = _field(atm_c or atm_p, "expiry", None)
     if exp_str:
         try:
-            from datetime import date
+            from datetime import date, datetime
+            from config.constants import IST
 
             exp_d = date.fromisoformat(str(exp_str)[:10])
-            dte_val = max(1, (exp_d - date.today()).days)
+            dte_val = max(1, (exp_d - datetime.now(IST).date()).days)
         except Exception:
             dte_val = 7
 

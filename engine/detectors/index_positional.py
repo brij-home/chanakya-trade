@@ -42,10 +42,10 @@ def _norm_df_cols(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     req = {"open", "high", "low", "close"}
     if not req.issubset(col_map.keys()):
         return None
+    from market.ohlcv_utils import ensure_tz_naive_index
+
     renamed = out.rename(columns={col_map[k]: k for k in req})
-    if isinstance(renamed.index, pd.DatetimeIndex) and renamed.index.tz is not None:
-        renamed.index = renamed.index.tz_localize(None)
-    return renamed
+    return ensure_tz_naive_index(renamed, tz_convert="Asia/Kolkata")
 
 
 def _resolve_positional_expiry(clean_sym: str, ref_dt: datetime) -> tuple[str, int]:

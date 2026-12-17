@@ -23,6 +23,8 @@ import SystemHealthPill from './components/Common/SystemHealthPill'
 import OpsDrawer from './components/Common/OpsDrawer'
 import BrokerPanel from './components/Sidebar/BrokerPanel'
 import { createVisibilityInterval } from './utils/visibilityPoll'
+import { isMultiplexWebSocketSupported, subscribeMultiplexChannel } from './utils/multiplexStream'
+import { syncTradingHolidaysFromBackend } from './components/Views/alerts/alertHorizon'
 
 // ── Lazy-loaded Workspace Views (Code-Split Chunks) ─────────────────────────
 const TerminalView = lazy(() => import('./components/Views/TerminalView'))
@@ -294,6 +296,14 @@ export default function App() {
       if (payload.broker_statuses) setBrokerStatuses(payload.broker_statuses)
       if (payload.mode) setAppMode(payload.mode)
       if (payload.pilot !== undefined) setPilotSafety(payload.pilot)
+      if (Array.isArray(payload.trading_holidays)) {
+        syncTradingHolidaysFromBackend(payload.trading_holidays)
+      }
+      return
+    }
+
+    if (payload.type === 'alert_scrutiny_update') {
+      window.dispatchEvent(new CustomEvent('alert-scrutiny-update', { detail: payload }))
       return
     }
 
@@ -337,10 +347,12 @@ export default function App() {
   }, [setBrokerStatuses, setAppMode])
 
 
+  const useWsMultiplex = isMultiplexWebSocketSupported()
+
   useSSEStream(systemStreamUrl, {
     onMessage: handleSystemMessage,
     onOpen: () => setModeLoading(false),
-    enabled: !!(port || port === 0) && setupPhase === 'ready',
+    enabled: !useWsMultiplex && !!(port || port === 0) && setupPhase === 'ready',
   })
 
   // Real-time Auto-Alert stream reconnect catch-up
@@ -501,10 +513,33 @@ export default function App() {
     })
   }, [activeView])
 
+  const handleSystemMsgRef = useRef(handleSystemMessage)
+  const handleAlertMsgRef = useRef(handleAlertMessage)
+  const handleAlertOpenRef = useRef(handleAlertStreamOpen)
+  handleSystemMsgRef.current = handleSystemMessage
+  handleAlertMsgRef.current = handleAlertMessage
+  handleAlertOpenRef.current = handleAlertStreamOpen
+
+  useEffect(() => {
+    if (!useWsMultiplex || (!(port || port === 0)) || setupPhase !== 'ready') return
+    const unsubSys = subscribeMultiplexChannel('system', port, {
+      onOpen: () => setModeLoading(false),
+      onMessage: (payload) => handleSystemMsgRef.current?.(payload),
+    })
+    const unsubAlerts = subscribeMultiplexChannel('alerts', port, {
+      onOpen: () => handleAlertOpenRef.current?.(),
+      onMessage: (payload) => handleAlertMsgRef.current?.(payload),
+    })
+    return () => {
+      unsubSys()
+      unsubAlerts()
+    }
+  }, [useWsMultiplex, port, setupPhase]) // eslint-disable-line
+
   useSSEStream(alertStreamUrl, {
     onMessage: handleAlertMessage,
     onOpen: handleAlertStreamOpen,
-    enabled: !!(port || port === 0) && setupPhase === 'ready',
+    enabled: !useWsMultiplex && !!(port || port === 0) && setupPhase === 'ready',
   })
 
   // Clear unread count when user views the alerts manager

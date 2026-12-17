@@ -239,7 +239,14 @@ class MarketDynamicsGovernor:
         now_ts = time.time()
         with self._lock:
             ts, val = self._vix_cache
-            if val is not None and val > 0.0 and ts > 0.0 and (now_ts - ts) <= self._vix_max_age:
+            age = (now_ts - ts) if ts > 0.0 else 9e9
+            if val is not None and val > 0.0 and ts > 0.0 and age <= self._vix_max_age:
+                # Proactively warm in background after 60% of TTL so live reads stay continuously fresh
+                if age >= (self._vix_max_age * 0.6) and not self._vix_fetching:
+                    self._vix_fetching = True
+                    from engine.shared_executors import get_io_executor
+
+                    get_io_executor().submit(self._bg_refresh_vix)
                 return float(val)
             if not self._vix_fetching:
                 self._vix_fetching = True
@@ -269,18 +276,22 @@ class MarketDynamicsGovernor:
     def _bg_refresh_vix(self) -> None:
         """Background thread worker to update India VIX without stalling callers."""
         try:
+            from analysis.regime_governor import _fresh_live_vix
             from market.quotes import get_quote
             from market.indices import INDEX_INSTRUMENTS, get_vix
 
-            vix_inst = INDEX_INSTRUMENTS.get("VIX", "NSE:INDIA VIX")
-            ws_res = get_quote([vix_inst], ws_only=True)
-            vix_quote = (
-                ws_res.get(vix_inst)
-                or ws_res.get("INDIA VIX")
-                or ws_res.get("INDIAVIX-INDEX")
-                or ws_res.get("NSE:INDIAVIX-INDEX")
-            )
-            vix_val = float(getattr(vix_quote, "last_price", 0.0) or 0.0)
+            vix_val = float(_fresh_live_vix(max_age_seconds=self._vix_max_age) or 0.0)
+            if vix_val <= 0.0:
+                vix_inst = INDEX_INSTRUMENTS.get("VIX", "NSE:INDIA VIX")
+                ws_res = get_quote([vix_inst], ws_only=True) or {}
+                vix_quote = (
+                    ws_res.get(vix_inst)
+                    or ws_res.get("INDIA VIX")
+                    or ws_res.get("INDIAVIX")
+                    or ws_res.get("INDIAVIX-INDEX")
+                    or ws_res.get("NSE:INDIAVIX-INDEX")
+                )
+                vix_val = float(getattr(vix_quote, "last_price", 0.0) or 0.0)
             if vix_val <= 0.0:
                 raw_vix = get_vix()
                 vix_val = float(raw_vix) if raw_vix and float(raw_vix) > 0.0 else 0.0

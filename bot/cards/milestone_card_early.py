@@ -8,6 +8,7 @@ import logging
 import re
 from typing import Any, Optional
 
+from config.taxonomy import classify_instrument_profile
 from bot.cards._facade import templates_facade
 
 logger = logging.getLogger("bot.alert_templates")
@@ -17,6 +18,7 @@ def _render_milestone_early(state: Any) -> Optional[str]:
     data = state.data
     in_market = state.in_market
     compact_reply = state.compact_reply
+    compute_display_cost_be = state.compute_display_cost_be
     if isinstance(data, dict):
         _raw_contract = str(data.get("contract") or data.get("contract_symbol") or "").upper()
         _is_opt_event = bool(
@@ -179,35 +181,23 @@ def _render_milestone_early(state: Any) -> Optional[str]:
     comps = templates_facade().parse_contract_components(
         contract=d.contract or "", underlying=d.symbol
     )
-    is_option = bool(
-        comps["is_option"]
-        or (d.contract and any(k in d.contract.upper() for k in (" CE", " PE", "CE", "PE")))
-        or "OPTION" in (d.alert_type or "").upper()
-        or "GAMMA" in (d.alert_type or "").upper()
-    )
-    is_futures = bool(comps["is_futures"] or (d.contract and "FUT" in d.contract.upper()))
+    profile = classify_instrument_profile(d)
+    is_option = bool(comps["is_option"] or profile.is_option)
+    is_futures = bool(comps["is_futures"] or profile.is_futures)
     _d_seg = str(getattr(d, "segment", None) or "").upper()
     _d_exch = str(getattr(d, "exchange", None) or "").upper()
     is_fno = bool(
         is_option
         or is_futures
+        or profile.is_spread
         or _d_seg in ("FNO", "NFO", "BFO", "FNO_INDEX", "FNO_STOCK", "MCX", "COMMODITY")
         or _d_exch in ("NFO", "BFO", "MCX")
         or (d.symbol and any(k in d.symbol.upper() for k in ("CE", "PE", "FUT")))
     )
     cmp_label = "Opt CMP" if is_option else "Spot CMP"
 
-    is_crypto = bool(
-        getattr(d, "segment", "") == "CRYPTO"
-        or "CRYPTO" in str(getattr(d, "alert_type", "")).upper()
-        or str(getattr(d, "contract", "")).upper().startswith("CRYPTO:")
-        or str(getattr(d, "symbol", "")).upper().startswith("CRYPTO:")
-        or str(getattr(d, "symbol", "")).upper().endswith("USDT")
-        or str(getattr(d, "symbol", "")).upper().endswith("USDC")
-        or str(getattr(d, "symbol", "")).upper().endswith("BTC")
-        or getattr(d, "exchange", "") in ("CRYPTO", "BINANCE", "DERIBIT", "COINBASE")
-    )
-    cs = "$" if is_crypto else "₹"
+    is_crypto = profile.is_crypto
+    cs = profile.currency_symbol
     if is_crypto:
         if d.rationale:
             d.rationale = d.rationale.replace("₹", "$")
@@ -235,28 +225,16 @@ def _render_milestone_early(state: Any) -> Optional[str]:
         else (f"📞 <b>Call Given:</b> {call_time_fmt}{elapsed_fmt}" if call_time_fmt else "")
     )
     footer_line = f"\n{ref_line}" if ref_line else ""
-    if "cmp_label" in locals():
-        state.cmp_label = locals()["cmp_label"]
-    if "color_icon" in locals():
-        state.color_icon = locals()["color_icon"]
-    if "compute_display_cost_be" in locals():
-        state.compute_display_cost_be = locals()["compute_display_cost_be"]
-    if "contract_title" in locals():
-        state.contract_title = locals()["contract_title"]
-    if "cs" in locals():
-        state.cs = locals()["cs"]
-    if "d" in locals():
-        state.d = locals()["d"]
-    if "env_tag" in locals():
-        state.env_tag = locals()["env_tag"]
-    if "footer_line" in locals():
-        state.footer_line = locals()["footer_line"]
-    if "is_crypto" in locals():
-        state.is_crypto = locals()["is_crypto"]
-    if "is_fno" in locals():
-        state.is_fno = locals()["is_fno"]
-    if "opt_spec_line" in locals():
-        state.opt_spec_line = locals()["opt_spec_line"]
-    if "update_prefix" in locals():
-        state.update_prefix = locals()["update_prefix"]
+    state.cmp_label = cmp_label
+    state.color_icon = color_icon
+    state.compute_display_cost_be = compute_display_cost_be
+    state.contract_title = contract_title
+    state.cs = cs
+    state.d = d
+    state.env_tag = env_tag
+    state.footer_line = footer_line
+    state.is_crypto = is_crypto
+    state.is_fno = is_fno
+    state.opt_spec_line = opt_spec_line
+    state.update_prefix = update_prefix
     return None

@@ -403,13 +403,15 @@ class EngineStreamDomesticMixin:
         history = self._domestic_tick_history[clean_sym]
 
         history.append((now_ts, ltp))
+        while len(history) > 1 and (now_ts - float(history[0][0] or 0.0)) > 90.0:
+            history.popleft()
 
-        if history:
+        if len(history) >= 2:
             oldest_ts, oldest_price = history[0]
 
             elapsed = now_ts - oldest_ts
 
-            if elapsed >= 3.0 and oldest_price > 0:
+            if 3.0 <= elapsed <= 90.0 and oldest_price > 0:
                 price_delta_pct = abs(ltp - oldest_price) / oldest_price * 100.0
 
                 from engine.position_sizer import extract_underlying_symbol
@@ -575,6 +577,7 @@ class EngineStreamDomesticMixin:
                 scalp_alerts = self.scan_index_micro_scalp(
                     quotes_map=warm_quotes,
                     chains_map=warm_chains or None,
+                    ohlcv_map=warm_ohlcv or None,
                     target_symbols=[sym],
                 )
                 found.extend(

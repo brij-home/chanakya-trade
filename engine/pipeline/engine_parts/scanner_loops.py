@@ -26,6 +26,7 @@ class EngineScannerLoopsMixin:
         if self._is_running:
             return
         self._is_running = True
+        self._shutdown_flushed = False
         self._stop_event.clear()
         self._init_crypto_stream_listener()
         self._init_domestic_stream_listener()
@@ -178,6 +179,7 @@ class EngineScannerLoopsMixin:
 
         try:
             self._save(sync=True)
+            self._shutdown_flushed = True
 
         except Exception as e_flush:
             logger.debug(f"[AutoAlertEngine] Shutdown save flush notice: {e_flush}")
@@ -391,6 +393,52 @@ class EngineScannerLoopsMixin:
             f"[AutoAlertEngine] High-Frequency Index Options Scanner thread active (interval={interval:.1f}s)"
         )
 
+        # Bounded cold-boot readiness barrier (up to 10s) so initial live scan waits for
+        # OCM chains & MarketMatrix backfill rather than hitting 10-12s detector timeouts.
+        is_test_runner_boot = bool(
+            os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+        )
+        if not is_test_runner_boot and self._is_running and not self._stop_event.is_set():
+            try:
+                import threading
+                import time
+
+                from engine.market_matrix import get_market_matrix
+                from engine.session_rehydrator import (
+                    ensure_session_rehydrated,
+                    is_session_rehydrated,
+                )
+                from market.oc_manager import get_oc_manager
+
+                if not is_session_rehydrated():
+                    threading.Thread(
+                        target=lambda: ensure_session_rehydrated(allow_rest_gap_fill=True),
+                        daemon=True,
+                        name="IndexLoop-SessionRehydrate",
+                    ).start()
+
+                ocm_boot = get_oc_manager()
+                mm_boot = get_market_matrix()
+                deadline_boot = time.monotonic() + 15.0
+                while (
+                    self._is_running
+                    and not self._stop_event.is_set()
+                    and time.monotonic() < deadline_boot
+                ):
+                    has_chain = any(
+                        bool(ocm_boot.get_cached_chain(s)) for s in ("NIFTY", "BANKNIFTY", "SENSEX")
+                    )
+                    rehydrated = is_session_rehydrated()
+                    has_bars = (
+                        mm_boot.get_completed_bar_count("NIFTY", "5m") >= 5
+                        or mm_boot.get_completed_bar_count("BANKNIFTY", "5m") >= 5
+                    ) and (mm_boot.get_completed_bar_count("NIFTY", "1m") >= 5 or rehydrated)
+                    if has_chain and has_bars and rehydrated:
+                        break
+                    self._stop_event.wait(0.5)
+            except Exception as exc_boot:
+                logger.debug(f"[AutoAlertEngine] Index scanner warmup barrier skipped: {exc_boot}")
+
         while self._is_running and not self._stop_event.is_set():
             try:
                 now_ist = aae_facade().datetime.now(IST)
@@ -497,9 +545,12 @@ class EngineScannerLoopsMixin:
                         _idx_tasks = [
                             (
                                 "index_micro_scalp",
-                                lambda qm=quotes_map, cm=dict(chains_map), ts=list(index_targets): (
+                                lambda qm=quotes_map, cm=dict(chains_map), om=dict(ohlcv_map), ts=list(index_targets): (
                                     self.scan_index_micro_scalp(
-                                        quotes_map=qm, chains_map=cm, target_symbols=ts
+                                        quotes_map=qm,
+                                        chains_map=cm,
+                                        ohlcv_map=om,
+                                        target_symbols=ts,
                                     )
                                 ),
                             ),

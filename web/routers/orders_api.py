@@ -236,6 +236,9 @@ async def api_order_execute(req: OrderExecuteRequest, request: Request):
                 "broker_order_id": order.broker_order_id,
             },
         )
+        from web.services.portfolio_service import invalidate_portfolio_cache
+
+        invalidate_portfolio_cache()
         return JSONResponse(order.to_dict())
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
@@ -264,6 +267,9 @@ async def api_order_cancel(req: OrderCancelRequest, request: Request):
             actor=actor,
             details=result,
         )
+        from web.services.portfolio_service import invalidate_portfolio_cache
+
+        invalidate_portfolio_cache()
         return JSONResponse(result)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc

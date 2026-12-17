@@ -160,7 +160,7 @@ class AdaptiveIndexDecision:
 # ── Thread-safe TTL Cache for Regime Decisions ────────────────────────────────
 
 _MAX_INDEX_REGIME_CACHE = 64
-_REGIME_CACHE_TTL = 15.0  # 15s refresh interval
+_REGIME_CACHE_TTL = 25.0  # 25s cache covering staggered 10s+ index scan sweeps cleanly
 _REGIME_CACHE: BoundedTTLCache[str, AdaptiveIndexDecision] = BoundedTTLCache(
     ttl_seconds=_REGIME_CACHE_TTL,
     max_size=_MAX_INDEX_REGIME_CACHE,

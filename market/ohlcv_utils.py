@@ -10,11 +10,14 @@ across analysis/ and engine/.
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger("market.ohlcv_utils")
 
 _INTRADAY_INTERVAL_SECONDS: dict[str, int] = {
     "5s": 5,
@@ -103,12 +106,13 @@ def is_intraday_ohlcv_fresh(
     try:
         from zoneinfo import ZoneInfo
         from market.calendar import is_market_open
+        from market.clock_sync import exchange_now_utc
 
         ist_zone = ZoneInfo("Asia/Kolkata")
         now_ist = (
             ref_dt.astimezone(ist_zone)
             if (ref_dt is not None and getattr(ref_dt, "tzinfo", None) is not None)
-            else (ref_dt if ref_dt is not None else datetime.now(ist_zone))
+            else (ref_dt if ref_dt is not None else exchange_now_utc().astimezone(ist_zone))
         )
         if not is_market_open(exchange=exchange, ref_dt=now_ist if ref_dt is not None else None):
             return True
@@ -128,8 +132,9 @@ def is_intraday_ohlcv_fresh(
         )
         age_sec = (now_naive - last_ts).total_seconds()
         return age_sec <= eff_max_age
-    except Exception:
-        return True
+    except Exception as exc_fresh:
+        logger.debug(f"[ohlcv_utils] Freshness verification error: {exc_fresh}")
+        return False
 
 
 def get_fresh_ram_candles(

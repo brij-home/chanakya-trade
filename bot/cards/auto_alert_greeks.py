@@ -12,6 +12,7 @@ from typing import Any, Optional
 from config.constants import IST
 from market.instruments import format_strike
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import dedupe_headline_option_verb
 
 logger = logging.getLogger("bot.alert_templates")
 
@@ -30,7 +31,6 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
     lot_sz = state.lot_sz
     ls = state.ls
     opt_cmp = state.opt_cmp
-    opt_tok = state.opt_tok
     plan_str = state.plan_str
     spot_ref = state.spot_ref
     if is_options_alert:
@@ -132,26 +132,7 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
             else:
                 clean_hl = inst
 
-        # Deduplicate redundant CE/PE tokens if present in clean_hl
-        for opt_tok in ("CE", "PE"):
-            if re.search(
-                rf"\b(?:BUY|SELL)[_\s]+{opt_tok}\b.*?\b{opt_tok}\b", clean_hl, flags=re.IGNORECASE
-            ):
-                clean_hl = re.sub(
-                    rf"\b(BUY|SELL)[_\s]+{opt_tok}\s*[·\-]?\s*",
-                    r"\1 ",
-                    clean_hl,
-                    flags=re.IGNORECASE,
-                )
-                clean_hl = re.sub(r"\s+", " ", clean_hl).strip()
-            if re.search(
-                rf"\b{opt_tok}\b.*?[·\-]\s*(?:BUY|SELL)[_\s]+{opt_tok}\b",
-                clean_hl,
-                flags=re.IGNORECASE,
-            ):
-                clean_hl = re.sub(
-                    rf"\s*[·\-]\s*(?:BUY|SELL)[_\s]+{opt_tok}\b", "", clean_hl, flags=re.IGNORECASE
-                ).strip()
+        clean_hl = dedupe_headline_option_verb(clean_hl)
 
         hl_lot_sz = (
             getattr(alert, "lot_size", None)
@@ -175,6 +156,12 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
             direction=getattr(alert, "direction", ""),
         )
         hl_line = f"<b>{clean_hl}</b>{spot_bar}{opt_bar}" if clean_hl else f"<b>{alert.symbol}</b>"
+        if plan_str:
+            m_exp_top = re.match(r"^(•\s*<b>Expiry:</b>\s*⏳\s*[^\n]+)\n", plan_str)
+            if m_exp_top:
+                exp_badge_inline = m_exp_top.group(1).replace("• ", "").strip()
+                plan_str = plan_str[m_exp_top.end() :]
+                hl_line = f"{hl_line} · {exp_badge_inline}"
     else:
         is_curr = (
             getattr(alert, "exchange", "") == "CDS"
@@ -261,7 +248,7 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
 
     # Compact horizon / ETA / style / confidence — goes at the bottom as a light footer tag
     horizon_val = getattr(alert, "time_horizon", None) or "INTRADAY"
-    setup_style_val = getattr(alert, "setup_style", None) or "MOMENTUM_BREAKOUT"
+    setup_style_val = getattr(alert, "setup_style", None) or ""
     horizon_icons = {
         "SCALP": "⚡ SCALP (15–45m)",
         "INTRADAY_SCALP_ONLY": "⚡ SCALP (15–45m)",
@@ -353,15 +340,20 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
     elif c_tier == "HIGH_CONVICTION":
         tier_tag = " [⚡ HIGH]"
     elif c_tier == "DEFINED_RISK_ONLY":
-        tier_tag = " [🛡️ SPREAD]"
-    conf_badge = f" | 🧠 <b>Confidence:</b> <b>{conf_val or 85}%</b>{tier_tag}"
-    style_short = setup_style_val.replace("_", " ")
+        _rhp = getattr(state, "resolved_hp", None)
+        if isinstance(_rhp, dict) and _rhp.get("is_poor_rr"):
+            tier_tag = " [⚡ HIGH]"
+        else:
+            tier_tag = " [🛡️ SPREAD]"
+    conf_badge = (
+        f" | 🧠 <b>Confidence:</b> <b>{conf_val}%</b>{tier_tag}" if conf_val is not None else ""
+    )
+    style_short = setup_style_val.replace("_", " ").strip()
+    style_part = f" | <b>Style:</b> <i>{style_short}</i>" if style_short else ""
     if is_crypto:
-        horizon_line = (
-            f"• <b>Horizon:</b> 🪙 24h Rolling | <b>Style:</b> <i>{style_short}</i>{conf_badge}"
-        )
+        horizon_line = f"• <b>Horizon:</b> 🪙 24h Rolling{style_part}{conf_badge}"
     else:
-        horizon_line = f"• <b>Horizon:</b> {horizon_display} | 🎯 <b>ETA:</b> <b>{eta_val}</b> | <b>Style:</b> <i>{style_short}</i>{conf_badge}"
+        horizon_line = f"• <b>Horizon:</b> {horizon_display} | 🎯 <b>ETA:</b> <b>{eta_val}</b>{style_part}{conf_badge}"
 
     # Order flow / broker depth provenance
     order_flow = getattr(alert, "order_flow_signals", None) or {}
@@ -409,22 +401,13 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
     # ── Compact sector + key metrics (single line) ─────────────────────────────
     sector_line_str = ""
     signals_line_str = ""
-    if "actionable_plan" in locals():
-        state.actionable_plan = locals()["actionable_plan"]
-    if "c_tier" in locals():
-        state.c_tier = locals()["c_tier"]
-    if "clean_hl" in locals():
-        state.clean_hl = locals()["clean_hl"]
-    if "depth_badge" in locals():
-        state.depth_badge = locals()["depth_badge"]
-    if "hl_line" in locals():
-        state.hl_line = locals()["hl_line"]
-    if "horizon_line" in locals():
-        state.horizon_line = locals()["horizon_line"]
-    if "plan_str" in locals():
-        state.plan_str = locals()["plan_str"]
-    if "sector_line_str" in locals():
-        state.sector_line_str = locals()["sector_line_str"]
-    if "signals_line_str" in locals():
-        state.signals_line_str = locals()["signals_line_str"]
+    state.actionable_plan = actionable_plan
+    state.c_tier = c_tier
+    state.clean_hl = clean_hl
+    state.depth_badge = depth_badge
+    state.hl_line = hl_line
+    state.horizon_line = horizon_line
+    state.plan_str = plan_str
+    state.sector_line_str = sector_line_str
+    state.signals_line_str = signals_line_str
     return None

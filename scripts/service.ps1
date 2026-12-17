@@ -22,7 +22,9 @@ param (
     [int]$VitePort = 5173,
     [int]$TimeoutSeconds = 90,
     [switch]$Reload,
-    [switch]$Calibrate
+    [switch]$Calibrate,
+    [switch]$SplitWorker,
+    [switch]$Monolith
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,6 +56,9 @@ function Stop-ChanakyaServices {
             if ($pData.backend_pid) {
                 Stop-Process -Id $pData.backend_pid -Force -ErrorAction SilentlyContinue
             }
+            if ($pData.worker_pid) {
+                Stop-Process -Id $pData.worker_pid -Force -ErrorAction SilentlyContinue
+            }
             if ($pData.frontend_pid) {
                 Stop-Process -Id $pData.frontend_pid -Force -ErrorAction SilentlyContinue
             }
@@ -72,6 +77,16 @@ function Stop-ChanakyaServices {
             }
         } catch {}
     }
+
+    # 2b. Stop any detached standalone compute worker processes
+    try {
+        $workerProcs = Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%engine.worker_runner%'" -ErrorAction SilentlyContinue
+        foreach ($wp in $workerProcs) {
+            if ($wp.ProcessId -and $wp.ProcessId -ne $PID) {
+                Stop-Process -Id $wp.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
 
     # 3. Always run quick_cleanup to safely purge orphaned Electron/node/uvicorn processes
     try {
@@ -113,6 +128,22 @@ function Get-ServiceStatus {
     } catch {
         Write-Host " [-] Backend (FastAPI):  UNKNOWN" -ForegroundColor DarkGray
     }
+
+    try {
+        $pInfo = if (Test-Path $PidFile) { Get-Content -Path $PidFile -Raw | ConvertFrom-Json } else { $null }
+        $workerMatch = Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%engine.worker_runner%'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "python*" } | Sort-Object WorkingSetSize -Descending | Select-Object -First 1
+        $wPid = if ($workerMatch) { $workerMatch.ProcessId } elseif ($pInfo) { $pInfo.worker_pid } else { $null }
+        $wAlive = $wPid -and (Get-Process -Id $wPid -ErrorAction SilentlyContinue)
+        if ($wAlive) {
+            Write-Host " [+] Compute Worker:     RUNNING (CHANAKYA_PROCESS_ROLE=compute, PID: $wPid)" -ForegroundColor Green
+        } elseif ($pInfo -and $pInfo.process_role -eq "split") {
+            Write-Host " [-] Compute Worker:     STOPPED (expected split PID: $wPid)" -ForegroundColor Yellow
+        } else {
+            $inlineRole = if ($pInfo -and $pInfo.process_role) { $pInfo.process_role } else { 'all' }
+            Write-Host " [i] Compute Worker:     INLINE (CHANAKYA_PROCESS_ROLE=$inlineRole)" -ForegroundColor DarkGray
+        }
+    } catch {}
 
     try {
         $fPort = Get-NetTCPConnection -LocalPort $VitePort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -213,9 +244,11 @@ $startupInfo = $startupClass.CreateInstance()
 $startupInfo.ShowWindow = 0  # SW_HIDE (0): zero black console window
 
 $processClass = [wmiclass]"Win32_Process"
+$UseSplitWorker = ($SplitWorker -or (-not $Monolith))
 $reloadFlag = if ($Reload) { "--reload" } else { "" }
 $userProf = [System.Environment]::GetFolderPath('UserProfile')
-$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
+$processRoleEnv = if ($UseSplitWorker) { "control" } else { "all" }
+$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
 $bRes = $processClass.Create($backendCmd, $RootDir, $startupInfo)
 $backendPid = $bRes.ProcessId
 
@@ -268,7 +301,29 @@ try {
     }
 } catch {}
 
-# 4. Launch Frontend (if requested)
+# 4. Launch Standalone Compute Worker (default Control/Compute split unless -Monolith)
+$workerPid = $null
+if ($UseSplitWorker) {
+    $workerOut = Join-Path $LogDir "worker.log"
+    $workerErr = Join-Path $LogDir "worker_err.log"
+    Write-Host "[*] Launching detached Compute Worker (CHANAKYA_PROCESS_ROLE=compute) ..." -ForegroundColor Cyan
+    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
+    $wRes = $processClass.Create($workerCmd, $RootDir, $startupInfo)
+    $workerPid = $wRes.ProcessId
+    Start-Sleep -Milliseconds 500
+    try {
+        $pyWorker = Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%engine.worker_runner%'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "python*" } | Sort-Object WorkingSetSize -Descending | Select-Object -First 1
+        if ($pyWorker) { $workerPid = $pyWorker.ProcessId }
+    } catch {}
+    if ($workerPid -and (Get-Process -Id $workerPid -ErrorAction SilentlyContinue)) {
+        Write-Host " [+] Compute Worker started (PID: $workerPid, logs: $workerOut)" -ForegroundColor Green
+    } else {
+        Write-Warning "Compute Worker failed to stay running; check $workerErr"
+    }
+}
+
+# 5. Launch Frontend (if requested)
 $frontendPid = $null
 if (-not $NoFrontend -and (Test-Path $FrontendDir)) {
     $frontendOut = Join-Path $LogDir "frontend.log"
@@ -308,8 +363,11 @@ if (-not $NoFrontend -and (Test-Path $FrontendDir)) {
 }
 
 # Save PID info
+$recordedRole = if ($UseSplitWorker) { "split" } else { "all" }
 $pids = @{
     backend_pid = $backendPid
+    worker_pid = $workerPid
+    process_role = $recordedRole
     frontend_pid = $frontendPid
     started_at = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 }

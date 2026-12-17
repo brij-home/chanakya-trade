@@ -108,11 +108,41 @@ function loadStoredNotifications() {
   }
 }
 
-// Safe localStorage saver
-function saveNotifications(items) {
+// Safe debounced persistence — avoids synchronous JSON.stringify/localStorage stalls on hot SSE/poll updates
+let _saveTimer = null
+let _pendingSaveItems = null
+
+function _flushSaveNotifications() {
+  if (_pendingSaveItems === null) return
+  const snapshot = _pendingSaveItems
+  _pendingSaveItems = null
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items.slice(0, MAX_NOTIFICATIONS)))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot.slice(0, MAX_NOTIFICATIONS)))
   } catch (_) {}
+}
+
+function saveNotifications(items, { immediate = false } = {}) {
+  _pendingSaveItems = Array.isArray(items) ? items : []
+  if (_saveTimer !== null) {
+    clearTimeout(_saveTimer)
+    _saveTimer = null
+  }
+  if (immediate || typeof window === 'undefined') {
+    _flushSaveNotifications()
+    return
+  }
+  _saveTimer = setTimeout(() => {
+    _saveTimer = null
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(() => _flushSaveNotifications(), { timeout: 500 })
+    } else {
+      _flushSaveNotifications()
+    }
+  }, 400)
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', _flushSaveNotifications)
 }
 
 /**
@@ -485,7 +515,7 @@ export const useNotificationStore = create((set, get) => ({
   },
 
   clearAll: () => {
-    saveNotifications([])
+    saveNotifications([], { immediate: true })
     set({
       notifications: [],
       unreadCount: 0,

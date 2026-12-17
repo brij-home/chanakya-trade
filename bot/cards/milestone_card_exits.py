@@ -29,6 +29,15 @@ def _render_milestone_exits(state: Any) -> Optional[str]:
     is_fno = state.is_fno
     opt_spec_line = state.opt_spec_line
     update_prefix = state.update_prefix
+    decisive_act = state.decisive_act
+    details_block = state.details_block
+    diag = state.diag
+    move_str = state.move_str
+    orig_plan_line = state.orig_plan_line
+    r_str = state.r_str
+    sign = state.sign
+    sub_title = state.sub_title
+    title_badge = state.title_badge
 
     if d.milestone_type in (
         "TIME_STOP_EXIT",
@@ -469,42 +478,23 @@ def _render_milestone_exits(state: Any) -> Optional[str]:
                 f"LTP={d.ltp} vs T2={d.target_2} (downward={is_t2_downward})."
             )
             d.milestone_type = "TARGET_1"
-    if "cmp_label" in locals():
-        state.cmp_label = locals()["cmp_label"]
-    if "color_icon" in locals():
-        state.color_icon = locals()["color_icon"]
-    if "contract_title" in locals():
-        state.contract_title = locals()["contract_title"]
-    if "cs" in locals():
-        state.cs = locals()["cs"]
-    if "d" in locals():
-        state.d = locals()["d"]
-    if "decisive_act" in locals():
-        state.decisive_act = locals()["decisive_act"]
-    if "details_block" in locals():
-        state.details_block = locals()["details_block"]
-    if "diag" in locals():
-        state.diag = locals()["diag"]
-    if "env_tag" in locals():
-        state.env_tag = locals()["env_tag"]
-    if "footer_line" in locals():
-        state.footer_line = locals()["footer_line"]
-    if "is_fno" in locals():
-        state.is_fno = locals()["is_fno"]
-    if "move_str" in locals():
-        state.move_str = locals()["move_str"]
-    if "opt_spec_line" in locals():
-        state.opt_spec_line = locals()["opt_spec_line"]
-    if "orig_plan_line" in locals():
-        state.orig_plan_line = locals()["orig_plan_line"]
-    if "r_str" in locals():
-        state.r_str = locals()["r_str"]
-    if "sign" in locals():
-        state.sign = locals()["sign"]
-    if "sub_title" in locals():
-        state.sub_title = locals()["sub_title"]
-    if "title_badge" in locals():
-        state.title_badge = locals()["title_badge"]
-    if "update_prefix" in locals():
-        state.update_prefix = locals()["update_prefix"]
+    state.cmp_label = cmp_label
+    state.color_icon = color_icon
+    state.contract_title = contract_title
+    state.cs = cs
+    state.d = d
+    state.decisive_act = decisive_act
+    state.details_block = details_block
+    state.diag = diag
+    state.env_tag = env_tag
+    state.footer_line = footer_line
+    state.is_fno = is_fno
+    state.move_str = move_str
+    state.opt_spec_line = opt_spec_line
+    state.orig_plan_line = orig_plan_line
+    state.r_str = r_str
+    state.sign = sign
+    state.sub_title = sub_title
+    state.title_badge = title_badge
+    state.update_prefix = update_prefix
     return None

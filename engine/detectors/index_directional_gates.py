@@ -174,6 +174,14 @@ def isolate_and_validate_today_5m_ohlcv(
                     fallback_to_input=False,
                 )
                 if filtered is not None and len(filtered) >= 1:
+                    if (
+                        not is_test_runner
+                        and exch_sched in ("NSE", "BSE")
+                        and hasattr(filtered.index, "time")
+                    ):
+                        cont_mask = filtered.index.time >= dtime(9, 15)
+                        if bool(cont_mask.any()):
+                            filtered = filtered.loc[cont_mask]
                     df_today_5m = filtered
                 elif is_test_runner or ignore_time_gate:
                     df_today_5m = ohlcv_5m
@@ -181,6 +189,28 @@ def isolate_and_validate_today_5m_ohlcv(
                 df_today_5m = ohlcv_5m
         except Exception:
             df_today_5m = ohlcv_5m
+
+    if (
+        df_today_5m is None
+        and ohlcv_5m is not None
+        and hasattr(ohlcv_5m, "index")
+        and hasattr(ohlcv_5m.index, "strftime")
+        and not is_test_runner
+        and not ignore_time_gate
+    ):
+        try:
+            from market.calendar import is_market_open
+
+            if is_market_open(exchange=exch_sched):
+                logger.warning(
+                    f"{tag} No current-session 5m bars available yet for {clean_sym}; "
+                    "refusing cross-session fallback to prevent stale-bar trap signals."
+                )
+                return df_today_5m, ohlcv_5m.iloc[0:0], False
+        except Exception as exc_cal:
+            logger.debug(
+                f"{tag} Session calendar freshness check skipped for {clean_sym}: {exc_cal}"
+            )
 
     active_ohlcv = df_today_5m if df_today_5m is not None else ohlcv_5m
     if active_ohlcv is not None and len(active_ohlcv) >= 1 and not is_test_runner:

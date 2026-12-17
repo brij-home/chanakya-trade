@@ -625,7 +625,17 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
         t2_val = t2_disp
 
     # Risk-to-Reward and Lot Size
-    rr_val = actionable_plan.get("risk_reward", "1:2.5")
+    from bot.cards.primitives import compute_rr_from_levels, parse_numeric_price
+
+    rr_val = (
+        actionable_plan.get("risk_reward")
+        or compute_rr_from_levels(
+            entry_val_num,
+            parse_numeric_price(sl_val, 0.0) or None,
+            parse_numeric_price(t1_val, 0.0) or None,
+        )
+        or "N/A"
+    )
     lot_sz = getattr(alert, "lot_size", None) or actionable_plan.get("lot_size")
     if not lot_sz:
         try:
@@ -737,7 +747,7 @@ def render_free_index_alert(alert: Any, in_market: bool = True) -> str:
 
         spread_line = format_spread_summary_line(hp_dict)
 
-    hdr_call_word = "ADVANCE RADAR" if _is_watch else "NEW CALL"
+    hdr_call_word = "ADVANCE RADAR" if _is_watch else "NEW SETUP"
     extra_block = wrap_expandable_blockquote([spread_line, f"• <b>Bias:</b> <i>{confluence}</i>"])
     lines = [
         f"{icon} <b>{env_tag} {hdr_call_word} · {setup_label} · {alert_tag}</b>",

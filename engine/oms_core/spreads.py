@@ -131,13 +131,19 @@ def update_spread_order_status(
         conn.commit()
 
 
-def _hydrate_spread_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+def _hydrate_spread_row(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    children: Optional[list[Any]] = None,
+) -> dict[str, Any]:
     d = dict(row)
     try:
         legs = json.loads(d.get("legs_json") or "[]")
     except (json.JSONDecodeError, TypeError, ValueError):
         legs = []
-    children = ol_facade().get_child_orders(str(d["spread_id"]))
+    eff_children = (
+        children if children is not None else ol_facade().get_child_orders(str(d["spread_id"]))
+    )
     return {
         "spread_id": d["spread_id"],
         "strategy_name": d["strategy_name"],
@@ -150,7 +156,7 @@ def _hydrate_spread_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "unwind_performed": bool(d.get("unwind_performed", 0)),
         "rejection_reason": d.get("rejection_reason") or "",
         "legs": legs,
-        "child_orders": [c.to_dict() for c in children],
+        "child_orders": [c.to_dict() for c in eff_children],
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
     }
@@ -169,7 +175,7 @@ def get_spread_order(spread_id: str) -> Optional[dict[str, Any]]:
 
 
 def get_spread_orders(limit: int = 50) -> list[dict[str, Any]]:
-    """List recent multi-leg spread execution envelopes with hydrated child intents."""
+    """List recent multi-leg spread execution envelopes with batched child-leg hydration (<=2 queries)."""
     ol_facade()._init_orders_db()
     lim = max(1, min(200, int(limit)))
     with ol_facade()._get_orders_db() as conn:
@@ -178,7 +184,25 @@ def get_spread_orders(limit: int = 50) -> list[dict[str, Any]]:
             "SELECT * FROM multi_leg_spreads ORDER BY updated_at DESC LIMIT ?",
             (lim,),
         ).fetchall()
-    return [_hydrate_spread_row(r) for r in rows]
+        if not rows:
+            return []
+        spread_ids = [str(r["spread_id"]) for r in rows if r["spread_id"]]
+        children_by_parent: dict[str, list[Any]] = {}
+        if spread_ids:
+            placeholders = ",".join("?" for _ in spread_ids)
+            child_rows = conn.execute(
+                f"SELECT * FROM orders_ledger WHERE parent_order_id IN ({placeholders}) ORDER BY slice_index ASC",
+                spread_ids,
+            ).fetchall()
+            row_to_intent = ol_facade()._row_to_intent
+            for cr in child_rows:
+                pid = str(cr["parent_order_id"] or "")
+                if pid:
+                    children_by_parent.setdefault(pid, []).append(row_to_intent(dict(cr)))
+    return [
+        _hydrate_spread_row(r, children=children_by_parent.get(str(r["spread_id"]), []))
+        for r in rows
+    ]
 
 
 def reconcile_spread_orders() -> list[dict[str, Any]]:
@@ -186,6 +210,7 @@ def reconcile_spread_orders() -> list[dict[str, Any]]:
     ol_facade()._init_orders_db()
     now_iso = datetime.now(timezone.utc).isoformat()
     reconciled: list[dict[str, Any]] = []
+    audit_events: list[tuple[str, str, dict[str, Any]]] = []
     with ol_facade()._get_orders_pool().transaction() as conn:
         conn.row_factory = sqlite3.Row
         pending_spreads = conn.execute(
@@ -194,6 +219,21 @@ def reconcile_spread_orders() -> list[dict[str, Any]]:
             WHERE status IN ('PENDING', 'SUBMITTING_HEDGES', 'SUBMITTING_SHORTS', 'UNKNOWN_FREEZE', 'PARTIALLY_FILLED')
             """
         ).fetchall()
+        if not pending_spreads:
+            return []
+
+        spread_ids = [str(sp["spread_id"]) for sp in pending_spreads if sp["spread_id"]]
+        children_by_parent: dict[str, list[sqlite3.Row]] = {}
+        if spread_ids:
+            placeholders = ",".join("?" for _ in spread_ids)
+            all_children = conn.execute(
+                f"SELECT * FROM orders_ledger WHERE parent_order_id IN ({placeholders}) ORDER BY slice_index ASC",
+                spread_ids,
+            ).fetchall()
+            for child in all_children:
+                pid = str(child["parent_order_id"] or "")
+                if pid:
+                    children_by_parent.setdefault(pid, []).append(child)
 
         for sp in pending_spreads:
             spread_id = str(sp["spread_id"])
@@ -203,10 +243,7 @@ def reconcile_spread_orders() -> list[dict[str, Any]]:
                 planned_legs = []
             planned_count = len(planned_legs)
 
-            children = conn.execute(
-                "SELECT * FROM orders_ledger WHERE parent_order_id = ? ORDER BY slice_index ASC",
-                (spread_id,),
-            ).fetchall()
+            children = children_by_parent.get(spread_id, [])
             if not children:
                 continue
 
@@ -276,16 +313,17 @@ def reconcile_spread_orders() -> list[dict[str, Any]]:
                     """,
                     (new_status, round(net_val, 2), unwind_flag, rej_msg, now_iso, spread_id),
                 )
-                ol_facade().record_audit_event(
-                    event_type="SPREAD_RECONCILED",
-                    mode=str(sp["mode"]),
-                    actor="RECOVERY_WORKER",
-                    details={
-                        "spread_id": spread_id,
-                        "previous_status": sp["status"],
-                        "reconciled_status": new_status,
-                        "net_fill_price": round(net_val, 2),
-                    },
+                audit_events.append(
+                    (
+                        str(sp["mode"]),
+                        spread_id,
+                        {
+                            "spread_id": spread_id,
+                            "previous_status": sp["status"],
+                            "reconciled_status": new_status,
+                            "net_fill_price": round(net_val, 2),
+                        },
+                    )
                 )
                 reconciled.append(
                     {
@@ -295,4 +333,11 @@ def reconcile_spread_orders() -> list[dict[str, Any]]:
                         "net_fill_price": round(net_val, 2),
                     }
                 )
+    for mode_val, _, details in audit_events:
+        ol_facade().record_audit_event(
+            event_type="SPREAD_RECONCILED",
+            mode=mode_val,
+            actor="RECOVERY_WORKER",
+            details=details,
+        )
     return reconciled

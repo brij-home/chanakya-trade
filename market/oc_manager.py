@@ -71,6 +71,7 @@ class OptionsChainManager:
         self._thread: Optional[threading.Thread] = None
         self._last_refresh_ts: dict[str, float] = {}
         self._last_spot_at_refresh: dict[str, float] = {}
+        self._ws_warmed_strikes: dict[str, tuple[float, ...]] = {}
         self._chain_metrics: dict[str, dict[str, Any]] = {}
 
     def subscribe(self, underlying: str, *, allow_out_of_scope: bool = False) -> None:
@@ -138,6 +139,53 @@ class OptionsChainManager:
         except Exception as exc_spot:
             logger.debug(f"[OCM] WS spot read skipped for {clean_sym}: {exc_spot}")
         return 0.0
+
+    def _warm_ws_atm_strikes(
+        self,
+        clean_sym: str,
+        chain: list[Any],
+        spot: float,
+        wing_count: int = 5,
+    ) -> int:
+        """Subscribe ATM +/- wing_count CE/PE strikes for active indices to L1 WS for <100ms overlays."""
+        if clean_sym not in _DEFAULT_INDEX_SUBSCRIPTIONS or spot <= 0 or not chain:
+            return 0
+        try:
+            from market.websocket import ws_manager
+
+            if not getattr(ws_manager, "connected", False):
+                return 0
+            strikes = sorted(
+                {float(getattr(c, "strike", 0.0) or 0.0) for c in chain if getattr(c, "strike", 0)}
+            )
+            if not strikes:
+                return 0
+            atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
+            lo = max(0, atm_idx - wing_count)
+            hi = min(len(strikes), atm_idx + wing_count + 1)
+            band = set(strikes[lo:hi])
+            contract_syms = tuple(
+                sorted(
+                    {
+                        str(getattr(c, "symbol", "")).strip()
+                        for c in chain
+                        if getattr(c, "strike", None) is not None
+                        and float(getattr(c, "strike", 0.0) or 0.0) in band
+                        and getattr(c, "symbol", None)
+                    }
+                )
+            )
+            if not contract_syms:
+                return 0
+            with self._lock:
+                if self._ws_warmed_strikes.get(clean_sym) == contract_syms:
+                    return 0
+                self._ws_warmed_strikes[clean_sym] = contract_syms
+            ws_manager.subscribe(list(contract_syms))
+            return len(contract_syms)
+        except Exception as exc_ws:
+            logger.debug(f"[OCM] ATM strike WS warmup skipped for {clean_sym}: {exc_ws}")
+            return 0
 
     def _compute_and_store_chain_metrics(
         self,
@@ -349,30 +397,46 @@ class OptionsChainManager:
         self,
         underlying: str,
         expiry: Optional[str] = None,
-        max_age_sec: float = 600.0,
+        max_age_sec: Optional[float] = None,
     ) -> list[Any]:
         """Read directly from memory cache with live quote overlay. Never triggers synchronous broker REST calls."""
         from market.options import (
             _CHAIN_CACHE,
+            _CHAIN_CACHE_ADAPTER,
             _CHAIN_CACHE_LOCK,
             _clone_options_chain,
             _overlay_live_quotes_on_chain,
-            get_chain_cache_ttl,
         )
-        from market.instruments import resolve_corporate_alias
+        from config.constants import FNO_INDEX_ROOTS
+        from market.calendar import is_market_open
+        from market.instruments import COMMODITY_SYMBOLS, resolve_corporate_alias
 
         clean_sym = resolve_corporate_alias(_clean_ocm_symbol(underlying))
         cache_key = f"{clean_sym}:{expiry or 'nearest'}"
+        if max_age_sec is not None:
+            eff_max_age = float(max_age_sec)
+        else:
+            is_comm = clean_sym in COMMODITY_SYMBOLS or str(underlying).upper().startswith("MCX:")
+            exch = "MCX" if is_comm else ("BSE" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
+            try:
+                mkt_open = bool(is_market_open(exch))
+            except Exception:
+                mkt_open = True
+            if not mkt_open:
+                eff_max_age = 600.0
+            elif clean_sym in FNO_INDEX_ROOTS:
+                eff_max_age = 120.0
+            else:
+                eff_max_age = 240.0
+
         now = time.time()
         snap_chain: Optional[list[Any]] = None
         with _CHAIN_CACHE_LOCK:
             prior = _CHAIN_CACHE.get(cache_key) or _CHAIN_CACHE.get(f"{clean_sym}:nearest")
             if prior and prior[1]:
                 cached_at, cached_chain = prior
-                ttl = get_chain_cache_ttl(
-                    is_broker=True, is_empty=not bool(cached_chain), symbol=clean_sym
-                )
-                if (now - cached_at) < max(ttl, max_age_sec):
+                if (now - cached_at) < eff_max_age:
+                    _CHAIN_CACHE_ADAPTER.record_hit()
                     snap_chain = _clone_options_chain(cached_chain)
         if snap_chain is not None:
             _overlay_live_quotes_on_chain(snap_chain)
@@ -425,6 +489,7 @@ class OptionsChainManager:
                         )
                 if spot_now > 0:
                     self._last_spot_at_refresh[clean] = spot_now
+                self._warm_ws_atm_strikes(clean, chain, spot_now)
                 self._compute_and_store_chain_metrics(clean, chain, spot=spot_now)
             return bool(chain)
         except Exception as exc:
@@ -548,6 +613,7 @@ class OptionsChainManager:
                 except Exception as exc_ocm_scope:
                     logger.debug(f"[OCM] INDEX_GG4_DESK scope check skipped: {exc_ocm_scope}")
 
+                due_refreshes: list[tuple[str, int]] = []
                 for sym in symbols_to_refresh:
                     if not self._running:
                         break
@@ -584,11 +650,26 @@ class OptionsChainManager:
                     last_ts = self._last_refresh_ts.get(sym, 0.0)
                     if market_open:
                         if is_index_bench:
-                            interval = (
-                                self._refresh_interval_live
-                                if clean_sym in _PRIMARY_WEEKLY_INDICES
-                                else max(105.0, self._refresh_interval_live * 2.2)
-                            )
+                            if clean_sym in _PRIMARY_WEEKLY_INDICES:
+                                exp_today = False
+                                ws_conn = False
+                                try:
+                                    from market.calendar import is_expiry_day
+                                    from market.websocket import ws_manager
+
+                                    exp_today = bool(is_expiry_day(clean_sym))
+                                    ws_conn = bool(getattr(ws_manager, "connected", False))
+                                except Exception:
+                                    exp_today = False
+                                    ws_conn = False
+                                base_idx_iv = (
+                                    14.0
+                                    if (exp_today or not ws_conn)
+                                    else max(28.0, float(self._refresh_interval_live))
+                                )
+                                interval = min(max(self._refresh_interval_live, base_idx_iv), 30.0)
+                            else:
+                                interval = max(105.0, self._refresh_interval_live * 2.2)
                         else:
                             interval = self._equity_refresh_interval_live
                         if strikes_data >= 1:
@@ -632,11 +713,12 @@ class OptionsChainManager:
                         skip_for_low_drift = False
                         if (
                             not breakout_trigger
+                            and not is_index_bench
                             and market_open
                             and last_ts > 0.0
                             and not is_commodity
                         ):
-                            hard_ceiling = max(interval, 90.0 if is_index_bench else 240.0)
+                            hard_ceiling = max(interval, 240.0)
                             if (
                                 spot_now_chk > 0.0
                                 and last_spot_ref > 0.0
@@ -672,9 +754,34 @@ class OptionsChainManager:
                                     )
                         if not skip_for_low_drift:
                             eff_sc = 20 if clean_sym in _PRIMARY_WEEKLY_INDICES else 12
-                            self.refresh_symbol(sym, bypass_cache=True, strikecount=eff_sc)
-                            # Micro-pacing between consecutive options chains (0.5s)
-                            time.sleep(0.5)
+                            due_refreshes.append((sym, eff_sc))
+
+                if due_refreshes:
+                    if len(due_refreshes) == 1:
+                        sym_0, sc_0 = due_refreshes[0]
+                        self.refresh_symbol(sym_0, bypass_cache=True, strikecount=sc_0)
+                    else:
+                        import concurrent.futures as _cf_ocm
+
+                        with _cf_ocm.ThreadPoolExecutor(
+                            max_workers=min(3, len(due_refreshes)),
+                            thread_name_prefix="OCM-Batch",
+                        ) as _ocm_pool:
+                            futs = []
+                            for idx_i, (due_sym, due_sc) in enumerate(due_refreshes):
+                                if not self._running:
+                                    break
+                                futs.append(
+                                    _ocm_pool.submit(
+                                        self.refresh_symbol,
+                                        due_sym,
+                                        bypass_cache=True,
+                                        strikecount=due_sc,
+                                    )
+                                )
+                                if idx_i + 1 < len(due_refreshes):
+                                    time.sleep(0.08)
+                            _cf_ocm.wait(futs, timeout=20.0)
 
             except Exception as e:
                 logger.warning(f"[OCM] Refresh loop error: {e}", exc_info=True)

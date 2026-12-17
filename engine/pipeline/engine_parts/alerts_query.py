@@ -33,6 +33,7 @@ class EngineAlertsQueryMixin:
         is_archived: Optional[bool] = None,
         segment: Optional[str | list[str]] = None,
         horizon: Optional[str] = None,
+        vehicle: Optional[str | list[str]] = None,
     ) -> list[AutoAlert]:
         """Returns buffered alerts with optional filtering and active/archived partitioning."""
 
@@ -80,21 +81,33 @@ class EngineAlertsQueryMixin:
             res = [a for a in res if (a.created_at or "").startswith(today_str)]
 
         if segment:
-            from engine.alert_preferences import classify_alert_segment, normalize_segment_list
+            from config.taxonomy import (
+                CANONICAL_SEGMENTS,
+                classify_alert_segment,
+                normalize_segment_list,
+            )
 
             allowed_segs = set(normalize_segment_list(segment))
-
             raw_tokens = (
                 [segment.upper()] if isinstance(segment, str) else [str(s).upper() for s in segment]
             )
-
             if "ALL" not in raw_tokens:
-                res = [
-                    a
-                    for a in res
-                    if (getattr(a, "segment", None) or classify_alert_segment(a)).upper()
-                    in allowed_segs
-                ]
+
+                def _canonical_seg(al: Any) -> str:
+                    raw = str(getattr(al, "segment", None) or "").upper()
+                    return raw if raw in CANONICAL_SEGMENTS else classify_alert_segment(al)
+
+                res = [a for a in res if _canonical_seg(a) in allowed_segs]
+
+        if vehicle:
+            from config.taxonomy import classify_execution_vehicle, normalize_vehicle_list
+
+            allowed_vehs = set(normalize_vehicle_list(vehicle))
+            raw_vtokens = (
+                [vehicle.upper()] if isinstance(vehicle, str) else [str(v).upper() for v in vehicle]
+            )
+            if "ALL" not in raw_vtokens:
+                res = [a for a in res if classify_execution_vehicle(a) in allowed_vehs]
 
         if horizon:
             h_upper = horizon.upper()
@@ -174,14 +187,10 @@ class EngineAlertsQueryMixin:
         return res[:limit]
 
     def get_alert_by_id(self, alert_id: str) -> Optional[AutoAlert]:
-        """Returns a single alert by ID from buffer, or None if not found."""
+        """Returns a single alert by ID from O(1) index, or None if not found."""
 
         with self._lock:
-            for a in self._alerts:
-                if a.alert_id == alert_id:
-                    return a
-
-        return None
+            return self._get_alert_by_id_unlocked(alert_id)
 
     def get_audit_trail(
         self,
@@ -366,6 +375,7 @@ class EngineAlertsQueryMixin:
 
         if purged > 0:
             self._alerts = surviving
+            self._rebuild_alert_indexes_unlocked()
 
             self._save()
 
@@ -389,6 +399,7 @@ class EngineAlertsQueryMixin:
 
         if count > 0:
             self._alerts = surviving
+            self._rebuild_alert_indexes_unlocked()
 
             self._save()
 
@@ -436,6 +447,7 @@ class EngineAlertsQueryMixin:
 
             if purged > 0:
                 self._alerts = surviving
+                self._rebuild_alert_indexes_unlocked()
 
                 self._save()
 
@@ -457,6 +469,7 @@ class EngineAlertsQueryMixin:
 
             if purged > 0 or len(surviving) != len(self._alerts):
                 self._alerts = surviving
+                self._rebuild_alert_indexes_unlocked()
 
                 self._save()
 
@@ -496,7 +509,7 @@ class EngineAlertsQueryMixin:
     def apply_manual_rescrutiny(self, alert_id: str, scrutiny: Any) -> Optional[dict[str, Any]]:
         """Public thread-safe helper to apply manual rescrutiny verdict & probation scaling."""
         with self._lock:
-            target = next((a for a in self._alerts if a.alert_id == alert_id), None)
+            target = self._get_alert_by_id_unlocked(alert_id)
             if not target:
                 return None
             if not isinstance(target.metrics, dict):
@@ -535,7 +548,7 @@ class EngineAlertsQueryMixin:
     ) -> bool:
         """Public thread-safe helper to record manual UI Telegram dispatch state and audit entry."""
         with self._lock:
-            target = next((a for a in self._alerts if a.alert_id == alert_id), None)
+            target = self._get_alert_by_id_unlocked(alert_id)
             if not target:
                 return False
             target.telegram_dispatched = True
@@ -563,6 +576,7 @@ class EngineAlertsQueryMixin:
 
         with self._lock:
             self._alerts.clear()
+            self._rebuild_alert_indexes_unlocked()
 
             self._cooldowns.clear()
 

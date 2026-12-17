@@ -8,6 +8,7 @@ import logging
 import re
 from typing import Any, Optional
 
+from config.taxonomy import is_crypto_alert
 from bot.cards._facade import templates_facade
 
 logger = logging.getLogger("bot.alert_templates")
@@ -240,7 +241,6 @@ def _aa_route_special_cards(state: Any) -> Optional[str]:
                 )
 
         alert_type_raw = str(getattr(alert, "alert_type", "") or "").upper()
-        act_str = str((getattr(alert, "actionable_plan", {}) or {}).get("action", "")).upper()
         is_opt = bool(
             getattr(alert, "option_type", None)
             or getattr(alert, "strike", None)
@@ -253,16 +253,6 @@ def _aa_route_special_cards(state: Any) -> Optional[str]:
             from engine.alert_expiry import is_option_seller
 
             is_option_seller = is_option_seller(alert)
-            is_downward = is_option_seller
-        else:
-            if t1_num and entry_p and entry_p > 0:
-                is_downward = t1_num < entry_p
-            else:
-                is_downward = str(getattr(alert, "direction", "BULLISH")).upper() in (
-                    "BEARISH",
-                    "SHORT",
-                    "SELL",
-                )
 
         from engine.alert_view_model import verify_milestone_physical_reach
 
@@ -477,34 +467,13 @@ def _aa_route_special_cards(state: Any) -> Optional[str]:
         d = alert.to_dict() if hasattr(alert, "to_dict") else vars(alert)
         return templates_facade().render_asymmetric_alert(d, in_market=in_market)
 
-    is_crypto = (
-        getattr(alert, "exchange", "") in ("CRYPTO", "BINANCE", "DERIBIT", "COINBASE")
-        or getattr(alert, "segment", "") == "CRYPTO"
-        or str(getattr(alert, "symbol", "")).upper().startswith("CRYPTO:")
-        or str(getattr(alert, "symbol", "")).upper().endswith("USDT")
-        or str(getattr(alert, "symbol", "")).upper().endswith("USDC")
-        or str(getattr(alert, "symbol", "")).upper().endswith("BTC")
-    )
+    is_crypto = is_crypto_alert(alert)
     is_primed = (
         getattr(alert, "stage", "") == "PRIMED"
         or "PRIMED" in str(getattr(alert, "headline", "")).upper()
     )
-    if "entry_p" in locals():
-        state.entry_p = locals()["entry_p"]
-    if "env_tag" in locals():
-        state.env_tag = locals()["env_tag"]
-    if "is_crypto" in locals():
-        state.is_crypto = locals()["is_crypto"]
-    if "is_primed" in locals():
-        state.is_primed = locals()["is_primed"]
-    if "is_test" in locals():
-        state.is_test = locals()["is_test"]
-    if "m_e" in locals():
-        state.m_e = locals()["m_e"]
-    if "sl_val" in locals():
-        state.sl_val = locals()["sl_val"]
-    if "t1_num" in locals():
-        state.t1_num = locals()["t1_num"]
-    if "t1_raw" in locals():
-        state.t1_raw = locals()["t1_raw"]
+    state.env_tag = env_tag
+    state.is_crypto = is_crypto
+    state.is_primed = is_primed
+    state.is_test = is_test
     return None

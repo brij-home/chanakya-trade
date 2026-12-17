@@ -62,13 +62,20 @@ def run_vix_and_options_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             req_rr = max(active_min_rr, 1.8)
         elif vix_val < 11.5:
             req_rr = min(active_min_rr, 1.3)
-    if (
+    plan_vix_d = getattr(alert, "actionable_plan", None) or {}
+    if not isinstance(plan_vix_d, dict):
+        plan_vix_d = {}
+    is_spread_vehicle_rr = bool(
         getattr(alert, "derivative_type", "") == "SPREAD"
+        or getattr(ctx, "is_defined_risk_spread", False)
         or atype
         in ("DEFINED_RISK_NEUTRAL", "IRON_CONDOR", "CREDIT_SPREAD", "CREDIT_VERTICAL_SPREAD")
         or "SPREAD" in str(getattr(alert, "alert_type", ""))
         or direction in ("NEUTRAL", "IRON_CONDOR")
-    ):
+        or str(plan_vix_d.get("instrument_type", "")).upper() == "OPTION_SPREAD"
+        or str(plan_vix_d.get("preferred_vehicle", "")).upper() == "SPREAD_ONLY"
+    )
+    if is_spread_vehicle_rr:
         _strat_u = str((metrics_d or {}).get("strategy") or "").upper()
         _spread_nc = float(
             (metrics_d or {}).get("net_cashflow_rupees")
@@ -89,7 +96,7 @@ def run_vix_and_options_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             or float((metrics_d or {}).get("net_credit", 0.0) or 0.0) > 0.0
             or _spread_nc < 0.0
         )
-        req_rr = 0.25 if is_credit_like else min(req_rr, 1.3)
+        req_rr = 0.25 if is_credit_like else min(req_rr, 1.0)
 
     # Extreme Tail Risk Gate: If VIX > 25.0, naked option buying carries extreme IV crush hazard
     if vix_val and vix_val > 25.0 and is_option_premium_levels:

@@ -42,7 +42,17 @@ class FreeIndexRouter:
         self._lock = threading.Lock()
         self._dispatched_free_milestones: set[str] = set()
         self._dispatch_cooldowns: dict[str, float] = {}
+        self._suppress_warn_ts: dict[str, float] = {}
         self.last_skip_reason: str = ""
+
+    def _should_log_suppression(self, key: str, *, cooldown_sec: float = 600.0) -> bool:
+        now_m = time.monotonic()
+        with self._lock:
+            last = self._suppress_warn_ts.get(key)
+            if last is not None and (now_m - last) < cooldown_sec:
+                return False
+            self._suppress_warn_ts[key] = now_m
+            return True
 
     def get_chat_id(self) -> Optional[str]:
         """
@@ -179,7 +189,12 @@ class FreeIndexRouter:
             )
 
             if is_opt:
-                # 1. Option coordinate frame: validate derivative premium risk proportionally (<= 45% of premium, floor 20 pts)
+                # 1. Option coordinate frame: validate derivative premium risk proportionally.
+                #    SPREAD_ONLY vertical spreads carry defined net-debit risk hedged by the short leg,
+                #    so evaluate spread max loss rather than gross naked Leg-1 SL distance.
+                from engine.options_hedging import resolve_spread_only_plan
+
+                spread_plan = resolve_spread_only_plan(alert)
                 prem_e = (
                     opt_p.get("entry_premium")
                     or getattr(alert, "option_premium", None)
@@ -192,24 +207,50 @@ class FreeIndexRouter:
                     or getattr(alert, "tactical_sl", None)
                     or (getattr(alert, "stop_loss", None) if is_opt else None)
                 )
-                if prem_e is not None and prem_sl is not None:
+                if prem_e is not None and (prem_sl is not None or spread_plan is not None):
                     try:
                         p_e = float(str(prem_e).replace("₹", "").replace(",", "").strip())
-                        p_sl = float(str(prem_sl).replace("₹", "").replace(",", "").strip())
-                        if p_e > 0 and p_sl > 0:
-                            # Proportional intraday SL cap: major high-nominal indices (BANKNIFTY, SENSEX, BANKEX)
-                            # scale at max(35, 30% of premium); NIFTY/FINNIFTY/MIDCPNIFTY stay capped tightly (<=35 pts).
-                            _is_major_high_prem = symbol in ("BANKNIFTY", "SENSEX", "BANKEX")
+                        p_sl = (
+                            float(str(prem_sl).replace("₹", "").replace(",", "").strip())
+                            if prem_sl is not None
+                            else 0.0
+                        )
+                        _is_major_high_prem = symbol in ("BANKNIFTY", "SENSEX", "BANKEX")
+                        aid_key = str(getattr(alert, "alert_id", "") or symbol)
+                        if spread_plan and spread_plan.get("max_loss_pts", 0.0) > 0 and p_e > 0:
+                            spread_risk = float(spread_plan["max_loss_pts"])
+                            if _is_major_high_prem:
+                                max_spread_sl_pts = max(45.0, round(p_e * 0.35, 1))
+                            else:
+                                max_spread_sl_pts = max(25.0, min(round(p_e * 0.32, 1), 85.0))
+                            if spread_risk > max_spread_sl_pts:
+                                msg = (
+                                    f"[FreeIndexRouter] Suppressed {aid_key} for {symbol}: "
+                                    f"Spread max loss ({spread_risk:.1f} pts) exceeds defined-risk intraday ceiling ({max_spread_sl_pts:.1f} pts)"
+                                )
+                                if self._should_log_suppression(f"{aid_key}:spread_sl"):
+                                    logger.warning(msg)
+                                else:
+                                    logger.debug(msg)
+                                return False
+                        elif p_e > 0 and p_sl > 0:
+                            # Proportional intraday SL cap for naked single-leg options:
+                            # major high-nominal indices (BANKNIFTY, SENSEX, BANKEX) scale at max(35, 30% of premium);
+                            # NIFTY/FINNIFTY/MIDCPNIFTY stay capped tightly (<=35 pts).
                             if _is_major_high_prem:
                                 max_opt_sl_pts = max(35.0, round(p_e * 0.30, 1))
                             else:
                                 max_opt_sl_pts = max(18.0, min(round(p_e * 0.28, 1), 35.0))
                             opt_risk = abs(p_e - p_sl)
                             if opt_risk > max_opt_sl_pts:
-                                logger.warning(
-                                    f"[FreeIndexRouter] Suppressed {getattr(alert, 'alert_id', '')} for {symbol}: "
+                                msg = (
+                                    f"[FreeIndexRouter] Suppressed {aid_key} for {symbol}: "
                                     f"Option SL distance ({opt_risk:.1f} pts) exceeds proportional intraday ceiling ({max_opt_sl_pts:.1f} pts)"
                                 )
+                                if self._should_log_suppression(f"{aid_key}:opt_sl"):
+                                    logger.warning(msg)
+                                else:
+                                    logger.debug(msg)
                                 return False
                     except (ValueError, TypeError) as e_suppressed:
                         logger.debug(

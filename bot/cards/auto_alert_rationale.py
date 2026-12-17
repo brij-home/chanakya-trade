@@ -22,6 +22,7 @@ def _aa_render_rationale(state: Any) -> Optional[str]:
     now_ts_str = state.now_ts_str
     opt_type_val = state.opt_type_val
     plan_str = state.plan_str
+    metrics = state.metrics
     if plan_str and clean_summary:
         # Strip preliminary trade execution actions that duplicate plan_str and carry stale SL/targets
         clean_summary = re.sub(
@@ -137,7 +138,6 @@ def _aa_render_rationale(state: Any) -> Optional[str]:
         parts = [p.strip() for p in clean_summary.split("|") if p.strip()]
         clean_parts = []
         seen_stems = set()
-        alert_sym = getattr(alert, "symbol", "")
         for p in parts:
             if re.search(r"^(?:Risk|Max Loss|Capped Risk|Reward|R:R)\s*:", p, flags=re.IGNORECASE):
                 continue
@@ -336,24 +336,14 @@ def _aa_render_rationale(state: Any) -> Optional[str]:
             alert.signal_ref = sig_ref
         except Exception as e:
             logger.debug(f"[bot.alert_templates] Failed to set alert.signal_ref: {e}")
-    if "clean_hl" in locals():
-        state.clean_hl = locals()["clean_hl"]
-    if "clean_summary" in locals():
-        state.clean_summary = locals()["clean_summary"]
-    if "inst" in locals():
-        state.inst = locals()["inst"]
-    if "inst_contract" in locals():
-        state.inst_contract = locals()["inst_contract"]
-    if "is_options_alert" in locals():
-        state.is_options_alert = locals()["is_options_alert"]
-    if "metrics" in locals():
-        state.metrics = locals()["metrics"]
-    if "now_ts_str" in locals():
-        state.now_ts_str = locals()["now_ts_str"]
-    if "plan_str" in locals():
-        state.plan_str = locals()["plan_str"]
-    if "reason_line" in locals():
-        state.reason_line = locals()["reason_line"]
-    if "sig_ref" in locals():
-        state.sig_ref = locals()["sig_ref"]
+    state.clean_hl = clean_hl
+    state.clean_summary = clean_summary
+    state.inst = inst
+    state.inst_contract = inst_contract
+    state.is_options_alert = is_options_alert
+    state.metrics = metrics
+    state.now_ts_str = now_ts_str
+    state.plan_str = plan_str
+    state.reason_line = reason_line
+    state.sig_ref = sig_ref
     return None

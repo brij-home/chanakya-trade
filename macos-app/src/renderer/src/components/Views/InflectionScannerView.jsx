@@ -1,7 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useMarketMeta, useMarketStore } from '../../hooks/useRealtimeMarket'
 import { formatINR, formatPct } from '../../utils/formatINR'
 import UnavailableState from '../Common/UnavailableState'
 import MultiSelectDropdown from '../Common/MultiSelectDropdown'
@@ -10,6 +10,7 @@ import { parseSearchQuery, matchesSmartSearchCandidate } from '../../utils/smart
 import Badge from '../Common/Badge'
 import Tooltip, { HelpHint } from '../UI/Tooltip'
 import SmtDivergenceRadar from '../Cards/SmtDivergenceRadar'
+import VirtualizedCardList from '../UI/VirtualizedCardList'
 
 import {
   isAllOrEmpty,
@@ -30,7 +31,8 @@ export default function InflectionScannerView({
   const setActiveView = useChatStore((s) => s.setActiveView)
   const startActivity = useChatStore((s) => s.startActivity)
   const stopActivity = useChatStore((s) => s.stopActivity)
-  const { getTicker, connectionState } = useRealtimeMarket()
+  const { connectionState } = useMarketMeta()
+  const getTicker = useCallback((sym) => useMarketStore.getState().getTicker(sym), [])
   const isLiveConnected = connectionState === 'live' || connectionState === 'connected'
 
   // Scanner State
@@ -2044,8 +2046,14 @@ export default function InflectionScannerView({
           </div>
         ) : (
           /* ── CARDS MATRIX VIEW ────────────────────────────────────────── */
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {filteredCandidates.map((c) => (
+          <VirtualizedCardList
+            items={filteredCandidates}
+            columns={3}
+            threshold={24}
+            estimateSize={320}
+            className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
+            getItemKey={(c) => c.symbol}
+            renderItem={(c) => (
               <div
                 key={c.symbol}
                 onClick={() => openDecisionDrawer(c)}
@@ -2326,8 +2334,8 @@ export default function InflectionScannerView({
                   </div>
                 </div>
               </div>
-            ))}
-          </div>
+            )}
+          />
         )}
       </div>
 

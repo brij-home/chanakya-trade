@@ -87,8 +87,7 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
         )
     else:
         st.is_reversal_escape = bool(
-            (st.curr_time >= dtime(9, 30) or st.is_test_runner)
-            and st.day_high
+            st.day_high
             and st.day_high > 0
             and excursion >= min_excursion
             and eff_vwap > 0
@@ -97,17 +96,7 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
 
     if st.quotes_map:
         try:
-            from engine.smt_divergence import evaluate_smt_divergence
-
-            smt_res = evaluate_smt_divergence(
-                primary_symbol=st.clean_sym,
-                direction=spec.direction,
-                primary_spot=spot,
-                primary_day_high=st.day_high,
-                primary_day_low=st.day_low,
-                primary_vwap=st.vwap if spec.is_bullish else eff_vwap,
-                quotes_map=st.quotes_map,
-            )
+            smt_res = st.get_or_eval_smt(spec.direction, st.vwap if spec.is_bullish else eff_vwap)
             if smt_res and (
                 smt_res.divergence_type in (spec.smt_trap_type, "CONFIRMED_HARMONY")
                 or smt_res.is_trap
@@ -118,25 +107,41 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
                 "%s SMT divergence check skipped for %s: %s", spec.log_tag, st.clean_sym, e_smt
             )
 
+    is_gap_down_bear_regime = bool(
+        st.prev_close and st.prev_close > 0 and spot < st.prev_close * 0.996
+    )
     if spec.is_bullish:
+        pdl_reclaimed = bool(
+            st.prev_day_low
+            and st.prev_day_low > 0
+            and st.day_low
+            and st.day_low <= st.prev_day_low * 1.002
+            and spot > st.day_low * 1.001
+            and (not is_gap_down_bear_regime or spot >= st.prev_day_low)
+        )
+        pwl_reclaimed = bool(
+            st.prev_week_level
+            and st.prev_week_level > 0
+            and st.day_low
+            and st.day_low <= st.prev_week_level * 1.002
+            and spot > st.day_low * 1.001
+            and (not is_gap_down_bear_regime or spot >= st.prev_week_level)
+        )
+        # In a gap-down regime (spot <= -0.4% vs prev_close), session VWAP resets near the
+        # gap-down open; do not bypass broad-market breadth vetoes on a tiny 0.10%-0.15% wiggle.
+        vwap_excursion_rev = (
+            (excursion >= 0.35 and (st.curr_time >= dtime(9, 30) or st.is_test_runner))
+            if is_gap_down_bear_regime
+            else (
+                (st.is_reversal_escape)
+                or (st.vwap and st.vwap > 0 and spot >= st.vwap and excursion >= 0.10)
+            )
+        )
         struct_rev = bool(
-            st.is_reversal_escape
-            or st.has_smt_reversal
-            or (
-                st.prev_day_low
-                and st.prev_day_low > 0
-                and st.day_low
-                and st.day_low <= st.prev_day_low * 1.002
-                and spot > st.day_low * 1.001
-            )
-            or (
-                st.prev_week_level
-                and st.prev_week_level > 0
-                and st.day_low
-                and st.day_low <= st.prev_week_level * 1.002
-                and spot > st.day_low * 1.001
-            )
-            or (st.vwap and st.vwap > 0 and spot >= st.vwap and excursion >= 0.10)
+            st.has_smt_reversal
+            or pdl_reclaimed
+            or pwl_reclaimed
+            or vwap_excursion_rev
             or (
                 st.vwap
                 and st.vwap > 0
@@ -322,12 +327,8 @@ def _eval_timing_roc_and_cvd(spec: DirectionSpec, st: DirectionalEvalState) -> b
         return False
 
     try:
-        from engine.detectors.order_flow import compute_order_flow_cvd_divergence
-
         if st.active_ohlcv is not None and len(st.active_ohlcv) >= 6 and not st.is_reversal_escape:
-            of_div = compute_order_flow_cvd_divergence(
-                st.active_ohlcv, st.spot, symbol=st.clean_sym
-            )
+            of_div = st.get_or_eval_cvd(st.active_ohlcv)
             veto_key = "is_bearish_exhaustion" if spec.is_bullish else "is_bullish_absorption"
             if of_div.get(veto_key):
                 logger.info(

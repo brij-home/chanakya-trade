@@ -406,6 +406,7 @@ def analyze_symbol_order_book(
     symbol: str,
     *,
     allow_rest_fallback: bool = False,
+    auto_subscribe: Optional[bool] = None,
 ) -> OrderBookSnapshot:
     """Resolve real-time L2/L3 order-book snapshot from RAM first, with optional REST fallback."""
     from market.order_book import get_depth_book
@@ -443,7 +444,11 @@ def analyze_symbol_order_book(
 
                 fut_sym = resolve_active_future(clean_sym, exch="BSE")
             if fut_sym and fut_sym != symbol and fut_sym != clean_sym:
-                snap = analyze_symbol_order_book(fut_sym, allow_rest_fallback=allow_rest_fallback)
+                snap = analyze_symbol_order_book(
+                    fut_sym,
+                    allow_rest_fallback=allow_rest_fallback,
+                    **({"auto_subscribe": auto_subscribe} if auto_subscribe is not None else {}),
+                )
                 snap.symbol = clean_sym
                 return snap
         except Exception as e_idx_proxy:
@@ -503,6 +508,21 @@ def analyze_symbol_order_book(
                         tbt_obj = tbt._depth_cache.get(stk_fut)
                 except Exception as e_stk:
                     logger.debug(f"[market.order_book] resolve_stock_future suppressed: {e_stk}")
+        if not tbt_obj:
+            try:
+                from config.runtime_profile import get_process_role
+
+                if get_process_role() == "control":
+                    from engine.compute_telemetry import get_bridged_tbt_depth
+                    from market.fyers_tbt_manager import is_fresh_tbt_depth
+
+                    for cand_k in (symbol, query_sym, clean_sym):
+                        bridged = get_bridged_tbt_depth(cand_k)
+                        if bridged and is_fresh_tbt_depth(bridged):
+                            tbt_obj = bridged
+                            break
+            except Exception as e_bridge:
+                logger.debug(f"[market.order_book] Bridged TBT lookup skipped: {e_bridge}")
         if tbt_obj and (tbt_obj.get("bids") or tbt_obj.get("asks")):
             raw_depth = {
                 "buy": [
@@ -523,6 +543,52 @@ def analyze_symbol_order_book(
             )
     except Exception as e_tbt:
         logger.debug(f"[market.order_book] TBT depth lookup suppressed: {e_tbt}")
+
+    # Channel-12 5-level DepthUpdate WebSocket stream (for BFO SENSEX/BANKEX & non-TBT symbols)
+    try:
+        from config.runtime_profile import get_process_role
+        from market.websocket import ws_manager
+
+        d5_obj = None
+        for cand_d5 in (symbol, query_sym, clean_sym):
+            d5_obj = ws_manager.get_l2_depth(cand_d5, max_age_seconds=30.0)
+            if d5_obj:
+                break
+        if not d5_obj and get_process_role() == "control":
+            from engine.compute_telemetry import get_bridged_depth_5
+
+            for cand_d5 in (symbol, query_sym, clean_sym):
+                d5_obj = get_bridged_depth_5(cand_d5, max_age_sec=30.0)
+                if d5_obj:
+                    break
+        if d5_obj and (d5_obj.get("bids") or d5_obj.get("asks")):
+            raw_depth = {
+                "buy": [
+                    {
+                        "price": b["price"],
+                        "quantity": b.get("quantity", b.get("qty", 0)),
+                        "orders": b.get("orders", 1),
+                    }
+                    for b in d5_obj.get("bids", [])
+                ],
+                "sell": [
+                    {
+                        "price": a["price"],
+                        "quantity": a.get("quantity", a.get("qty", 0)),
+                        "orders": a.get("orders", 1),
+                    }
+                    for a in d5_obj.get("asks", [])
+                ],
+            }
+            return compute_order_book_metrics(
+                sym_to_report,
+                raw_depth,
+                float(d5_obj.get("ltp") or 0.0),
+                live_broker_connected=True,
+                provenance="LIVE_WS_DEPTH_5",
+            )
+    except Exception as e_d5:
+        logger.debug(f"[market.order_book] Ch-12 depth5 lookup suppressed: {e_d5}")
 
     try:
         from brokers.session import get_data_broker, get_execution_broker
@@ -590,7 +656,12 @@ def analyze_symbol_order_book(
         from market.quotes import get_quote
 
         q_sym = symbol if is_mcx else (f"BSE:{clean_sym}" if is_bse else f"NSE:{clean_sym}")
-        q_dict = get_quote([q_sym], ws_only=(not allow_rest_fallback))
+        eff_auto_sub = allow_rest_fallback if auto_subscribe is None else bool(auto_subscribe)
+        q_dict = get_quote(
+            [q_sym],
+            ws_only=(not allow_rest_fallback),
+            auto_subscribe=eff_auto_sub,
+        )
         q = q_dict.get(q_sym) or q_dict.get(clean_sym)
         if q:
             ltp = float(getattr(q, "last_price", 0.0) or 0.0)

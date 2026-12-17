@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from engine.oms_core._facade import ol_facade, ol_paper_broker
 
@@ -283,11 +284,18 @@ def sync_execution_orders() -> dict[str, Any]:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             try:
+                cur_rows_by_id: dict[str, sqlite3.Row] = {}
+                if pending_status_updates:
+                    upd_oids = [str(r["order_id"]) for r, _, _, _ in pending_status_updates]
+                    placeholders = ",".join("?" for _ in upd_oids)
+                    for cr in conn.execute(
+                        f"SELECT order_id, status, filled_quantity, symbol FROM orders_ledger WHERE order_id IN ({placeholders})",
+                        upd_oids,
+                    ).fetchall():
+                        cur_rows_by_id[str(cr["order_id"])] = cr
+
                 for row, new_status, b_filled_qty, b_avg_price in pending_status_updates:
-                    cur_row = conn.execute(
-                        "SELECT status, filled_quantity, symbol FROM orders_ledger WHERE order_id = ? LIMIT 1",
-                        (row["order_id"],),
-                    ).fetchone()
+                    cur_row = cur_rows_by_id.get(str(row["order_id"]))
                     if cur_row is None:
                         continue
                     cur_status = str(cur_row["status"] or "").upper()
@@ -362,6 +370,10 @@ def sync_execution_orders() -> dict[str, Any]:
         )
     for b_oid in replayed_broker_ids:
         ol_facade()._replay_early_fyers_trades(b_oid)
+    try:
+        ol_facade().replay_all_pending_early_broker_fills()
+    except Exception as exc_early_drain:
+        logger.debug("[order_lifecycle] Early fills drain note: %s", exc_early_drain)
     return {
         "provider": provider,
         "broker_orders_seen": len(by_id),
@@ -581,4 +593,240 @@ def emergency_flatten_all_positions(
         "positions_verified": positions_verified,
         "lockout_until": lockout_until,
         "message": msg,
+    }
+
+
+def escalate_unprotected_live_fill(
+    *,
+    order_id: str,
+    symbol: str,
+    exchange: str,
+    exit_side: str,
+    quantity: int,
+    product: str,
+    stop_loss: float,
+    target: Optional[float] = None,
+    live_broker: Any = None,
+    pretrade_correlation_id: Optional[str] = None,
+    execution_provider: str = "fyers",
+    ref_ltp: Optional[float] = None,
+    retry_delays: Sequence[float] = (0.5, 1.5, 3.0),
+) -> dict[str, Any]:
+    """Protection Escalation Worker for failed post-fill GTT placement (P0-2).
+
+    Retries `place_gtt()` with bounded exponential backoff (up to 3 attempts within 10s).
+    If GTT remains unconfirmed in EXECUTE mode, automatically dispatches a protective
+    marketable-limit exit via smart_order_router and activates `KillSwitchLevel.SYMBOL`.
+    """
+    from brokers.base import GTTLeg, GTTRequest, OrderRequest
+    from engine.kill_switch import KillSwitchLevel, get_kill_switch_registry
+    from market.compliance import canonical_broker_order_tag
+
+    ol_facade()._init_orders_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    qty_i = max(1, int(quantity or 0))
+    sl_f = float(stop_loss or 0.0)
+    sl_limit = round(sl_f * 0.995, 2) if exit_side == "SELL" else round(sl_f * 1.005, 2)
+    leg1 = GTTLeg(price=sl_limit, trigger_price=sl_f, quantity=qty_i)
+    leg2 = (
+        GTTLeg(price=float(target), trigger_price=float(target), quantity=qty_i)
+        if target is not None and float(target) > 0
+        else None
+    )
+    trigger_type = "OCO" if leg2 is not None else "SINGLE"
+    gtt_req = GTTRequest(
+        symbol=symbol,
+        exchange=exchange,
+        transaction_type=exit_side,
+        trigger_type=trigger_type,
+        product=product,
+        leg1=leg1,
+        leg2=leg2,
+    )
+
+    last_error: str = ""
+    attempts = 0
+    if live_broker is not None and hasattr(live_broker, "place_gtt"):
+        for delay in list(retry_delays)[:3]:
+            attempts += 1
+            try:
+                gtt_res = live_broker.place_gtt(gtt_req)
+                if getattr(gtt_res, "status", None) == "ACTIVE" and getattr(
+                    gtt_res, "gtt_id", None
+                ):
+                    gtt_id = str(gtt_res.gtt_id)
+                    with ol_facade()._get_orders_pool().transaction() as conn:
+                        conn.execute(
+                            """
+                            UPDATE orders_ledger
+                            SET gtt_order_id = ?, protection_status = 'ACTIVE',
+                                protected_quantity = ?, updated_at = ?
+                            WHERE order_id = ?
+                            """,
+                            (gtt_id, qty_i, datetime.now(timezone.utc).isoformat(), order_id),
+                        )
+                    ol_facade()._record_order_event(
+                        order_id,
+                        "GTT_ARMED",
+                        correlation_id=pretrade_correlation_id,
+                        broker_name=execution_provider,
+                        broker_order_id=gtt_id,
+                        payload={
+                            "gtt_id": gtt_id,
+                            "trigger_type": trigger_type,
+                            "stop_loss": sl_f,
+                            "target": target,
+                            "escalation_retry_attempt": attempts,
+                        },
+                    )
+                    return {
+                        "status": "GTT_ARMED",
+                        "order_id": order_id,
+                        "gtt_order_id": gtt_id,
+                        "attempts": attempts,
+                        "kill_switch_activated": False,
+                    }
+                last_error = f"GTT status={getattr(gtt_res, 'status', None)!r}"
+            except Exception as exc_gtt:
+                last_error = f"{type(exc_gtt).__name__}: {exc_gtt}"
+            if float(delay) > 0:
+                time.sleep(min(float(delay), 3.5))
+    else:
+        last_error = "Live broker lacks place_gtt capability"
+
+    # All GTT retries exhausted -> mark DEGRADED and escalate in EXECUTE mode
+    with ol_facade()._get_orders_pool().transaction() as conn:
+        conn.execute(
+            "UPDATE orders_ledger SET protection_status = 'DEGRADED', updated_at = ? WHERE order_id = ?",
+            (now_iso, order_id),
+        )
+
+    mode_info = ol_facade().get_trading_mode()
+    if not mode_info.is_execute:
+        return {
+            "status": "DEGRADED",
+            "order_id": order_id,
+            "attempts": attempts,
+            "error": last_error,
+            "kill_switch_activated": False,
+        }
+
+    # Activate SYMBOL kill switch immediately to prevent new entries while unwinding
+    clean_sym = str(symbol or "").upper().split(":", 1)[-1].strip()
+    kill_reason = (
+        f"Post-fill GTT protection failed after {attempts} attempts for {order_id} ({last_error})"
+    )
+    try:
+        get_kill_switch_registry().activate(
+            KillSwitchLevel.SYMBOL,
+            clean_sym,
+            kill_reason,
+            "PROTECTION_ESCALATION_WORKER",
+        )
+        kill_switch_activated = True
+    except Exception as exc_ks:
+        logger.error(
+            "[ProtectionEscalation] Failed activating SYMBOL kill switch for %s: %s",
+            clean_sym,
+            exc_ks,
+        )
+        kill_switch_activated = False
+
+    exit_order_id: Optional[str] = None
+    exit_status = "ESCALATION_FAILED"
+    exit_error: Optional[str] = None
+    px_ref = float(ref_ltp or 0.0)
+    if px_ref <= 0:
+        try:
+            from market.quotes import get_quote
+
+            inst = f"{exchange}:{clean_sym}"
+            qmap = get_quote([inst]) or {}
+            q_obj = qmap.get(inst) or qmap.get(clean_sym)
+            px_ref = float(getattr(q_obj, "last_price", 0.0) or 0.0) if q_obj else 0.0
+        except Exception as exc_q:
+            logger.debug("[ProtectionEscalation] Quote lookup note for %s: %s", clean_sym, exc_q)
+
+    exit_tag = canonical_broker_order_tag(f"{order_id}-PEX")
+    try:
+        if live_broker is None:
+            raise RuntimeError("No authenticated live broker for protective exit.")
+        if px_ref > 0 and ol_facade()._smart_router_chase_enabled():
+            exit_res, _ = ol_facade()._execute_via_marketable_limit_chase(
+                broker_obj=live_broker,
+                symbol=symbol,
+                exchange=exchange,
+                side=exit_side,
+                product=product,
+                quantity=qty_i,
+                ltp=px_ref,
+                tag=exit_tag,
+                enable_multi_step=callable(getattr(live_broker, "get_order_status", None)),
+            )
+        else:
+            exit_req = OrderRequest(
+                symbol=symbol,
+                exchange=exchange,
+                transaction_type=exit_side,
+                order_type="MARKET",
+                product=product,
+                quantity=qty_i,
+                price=px_ref if px_ref > 0 else sl_f,
+                tag=exit_tag,
+            )
+            exit_res = live_broker.place_order(exit_req)
+        exit_order_id = str(getattr(exit_res, "order_id", "") or "") or None
+        exit_status = "EMERGENCY_EXIT_DISPATCHED"
+    except Exception as exc_exit:
+        exit_error = f"{type(exc_exit).__name__}: {exc_exit}"
+        logger.error(
+            "[ProtectionEscalation] Protective exit failed for %s (%s): %s",
+            order_id,
+            clean_sym,
+            exit_error,
+        )
+
+    with ol_facade()._get_orders_pool().transaction() as conn:
+        conn.execute(
+            "UPDATE orders_ledger SET protection_status = ?, updated_at = ? WHERE order_id = ?",
+            (exit_status, datetime.now(timezone.utc).isoformat(), order_id),
+        )
+
+    ol_facade()._record_order_event(
+        order_id,
+        "PROTECTION_ESCALATION_TRIGGERED",
+        correlation_id=pretrade_correlation_id,
+        broker_name=execution_provider,
+        broker_order_id=exit_order_id,
+        payload={
+            "gtt_attempts": attempts,
+            "gtt_error": last_error,
+            "exit_status": exit_status,
+            "exit_order_id": exit_order_id,
+            "exit_error": exit_error,
+            "kill_switch_activated": kill_switch_activated,
+        },
+    )
+    ol_facade().record_audit_event(
+        event_type="PROTECTION_ESCALATION_TRIGGERED",
+        mode=mode_info.mode.name,
+        details={
+            "order_id": order_id,
+            "symbol": clean_sym,
+            "gtt_attempts": attempts,
+            "gtt_error": last_error,
+            "exit_status": exit_status,
+            "exit_order_id": exit_order_id,
+            "exit_error": exit_error,
+            "kill_switch_activated": kill_switch_activated,
+        },
+    )
+    return {
+        "status": exit_status,
+        "order_id": order_id,
+        "attempts": attempts,
+        "gtt_error": last_error,
+        "exit_order_id": exit_order_id,
+        "exit_error": exit_error,
+        "kill_switch_activated": kill_switch_activated,
     }

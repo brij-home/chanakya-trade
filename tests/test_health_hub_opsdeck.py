@@ -272,3 +272,58 @@ def test_latency_slo_requires_minimum_statistical_sample_size():
     assert report["overall_status"] == "OK"
 
     obs.clear_metrics()
+
+
+def test_gg4_decision_trace_excluded_from_opsdeck_incidents():
+    """Verify routine GG4_DECISION_TRACE audits stay out of OpsDeck incident counts/snapshots."""
+    from engine.telemetry import (
+        clear_telemetry,
+        get_health_incidents_snapshot,
+        get_incident_counts,
+        get_prioritized_incidents,
+        get_recent_events,
+        record_event,
+    )
+
+    clear_telemetry()
+    record_event(
+        event_type="GG4_DECISION_TRACE",
+        component="gg4.s2_pm_pb_cr",
+        action_taken="SKIP_TRACED",
+        reason="[S2_PM_PB_CR] NIFTY skipped: DTE=1",
+        severity="INFO",
+        priority="P3",
+    )
+    record_event(
+        event_type=EVENT_API_RETRY,
+        component="DATA_FEED",
+        action_taken="Retrying connection",
+        reason="Temporary connection reset",
+        severity="WARNING",
+    )
+
+    total_c, active_c, incs = get_health_incidents_snapshot(limit=50)
+    assert total_c["P3"] == 0
+    assert total_c["P2"] == 1
+    assert active_c["P2"] == 1
+    assert all(i.get("event_type") != "GG4_DECISION_TRACE" for i in incs)
+    assert get_incident_counts()["P3"] == 0
+    assert all(i.get("event_type") != "GG4_DECISION_TRACE" for i in get_prioritized_incidents())
+    assert any(e.get("event_type") == "GG4_DECISION_TRACE" for e in get_recent_events(limit=10))
+    clear_telemetry()
+
+
+def test_tick_warehouse_duckdb_arrow_dedupe_succeeds_without_fallback(tmp_path, caplog):
+    """Verify TickWarehouse.query_ticks deduplicates via DuckDB Arrow on DuckDB 2.x cleanly."""
+    import logging
+    from engine.tick_warehouse import TickRecord, TickWarehouse
+
+    wh = TickWarehouse(base_dir=tmp_path, auto_flush_threshold=10)
+    rec = TickRecord(timestamp=1797300000000, symbol="BSE:SENSEX26DECFUT", ltp=84500.0)
+    wh.record_ticks_batch([rec, rec])  # duplicate row
+
+    with caplog.at_level(logging.WARNING, logger="engine.tick_warehouse"):
+        df = wh.query_ticks("BSE:SENSEX26DECFUT")
+
+    assert len(df) == 1
+    assert not any("DuckDB Arrow dedupe failed" in r.message for r in caplog.records)

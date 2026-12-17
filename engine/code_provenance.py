@@ -161,6 +161,7 @@ class CodeProvenanceSentinel:
         self._cached_report: Optional[CodeProvenanceReport] = None
         self._cache_time: float = 0.0
         self._last_telemetry_emit_time: float = 0.0
+        self._last_emitted_stale_signature: Optional[tuple[int, float]] = None
 
     def _resolve_git_metadata(self) -> tuple[str, str, bool]:
         """Safely extract git commit, branch, and dirty status without blocking."""
@@ -319,11 +320,18 @@ class CodeProvenanceSentinel:
         )
 
         emit_telemetry = False
+        stale_sig = (len(stale_files), max(f["mtime"] for f in stale_files)) if is_stale else None
         with self._lock:
             self._cached_report = report
             self._cache_time = now
-            if is_stale and (now - self._last_telemetry_emit_time) > 300.0:
+            if not is_stale:
+                self._last_emitted_stale_signature = None
+            elif (
+                stale_sig != self._last_emitted_stale_signature
+                and (now - self._last_telemetry_emit_time) > 300.0
+            ):
                 self._last_telemetry_emit_time = now
+                self._last_emitted_stale_signature = stale_sig
                 emit_telemetry = True
 
         if emit_telemetry:

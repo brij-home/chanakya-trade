@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import format_compact_cpr_line, normalize_signal_tags
 
 logger = logging.getLogger("bot.alert_templates")
 
@@ -310,14 +311,16 @@ def _aa_render_footer(state: Any) -> str:
                         sigs.append(f"AI: {c_excerpt}")
 
         if sigs:
-            signals_line_str = "• Signals: " + ", ".join(sigs[:6])  # max 6 for mobile
+            signals_line_str = "• Signals: " + ", ".join(normalize_signal_tags(sigs, max_items=5))
     except Exception as e_suppressed:
         logger.debug(f"[bot.alert_templates] Non-fatal exception suppressed: {e_suppressed}")
 
     # ── Final message assembly: action first, context next, meta at bottom ─────
     # Surface APEX Confluence header badge without wiping out NEW CALL / UPDATE lifecycle state
     if getattr(alert, "is_apex_confluence", False) or c_tier == "APEX_CONFLUENCE":
-        if "NEW CALL" in tg_header:
+        if "NEW SETUP" in tg_header:
+            tg_header = tg_header.replace("NEW SETUP", "NEW SETUP · 💎 APEX CONFLUENCE")
+        elif "NEW CALL" in tg_header:
             tg_header = tg_header.replace("NEW CALL", "NEW CALL · 💎 APEX CONFLUENCE")
         elif re.search(r"\bUPDATE\s*#?\d+\b", tg_header):
             tg_header = re.sub(r"\b(UPDATE\s*#?\d+)\b", r"\1 · 💎 APEX CONFLUENCE", tg_header)
@@ -391,66 +394,16 @@ def _aa_render_footer(state: Any) -> str:
             except Exception:
                 cpr_dict = None
 
-        if isinstance(cpr_dict, dict) and (
-            cpr_dict.get("pivot") or cpr_dict.get("tc") or cpr_dict.get("bc")
-        ):
-            c_piv = float(cpr_dict.get("pivot", 0.0) or 0.0)
-            c_tc = float(cpr_dict.get("tc", 0.0) or cpr_dict.get("top_central", 0.0) or 0.0)
-            c_bc = float(cpr_dict.get("bc", 0.0) or cpr_dict.get("bottom_central", 0.0) or 0.0)
-            c_top = float(cpr_dict.get("top", 0.0) or max(c_tc, c_bc) or 0.0)
-            c_btm = float(cpr_dict.get("bottom", 0.0) or min(c_tc, c_bc) or 0.0)
-            c_width = float(
-                cpr_dict.get("width_pct", 0.0) or cpr_dict.get("cpr_width_pct", 0.0) or 0.0
-            )
-            c_type = str(metrics_d.get("cpr_type") or cpr_dict.get("cpr_type") or "").upper()
-            if not c_type or c_type == "UNKNOWN":
-                c_type = (
-                    "NARROW"
-                    if cpr_dict.get("is_narrow")
-                    else ("WIDE" if cpr_dict.get("is_wide") else "AVERAGE")
-                )
-
-            # Spot proximity/position vs CPR
+        if isinstance(cpr_dict, dict):
             spot_px = float(
                 getattr(alert, "underlying_spot", 0.0) or getattr(alert, "ltp", 0.0) or 0.0
             )
-            # Divergence sanity guard: reject stale CPR where pivot diverges by >5% from live spot
-            if spot_px > 0 and c_piv > 0 and abs(spot_px - c_piv) / spot_px > 0.05:
-                badge = ""
-            elif spot_px > 0 and c_top > 0 and c_btm > 0:
-                if spot_px > c_top:
-                    _cpr_dist_pct = ((spot_px - c_top) / spot_px) * 100.0
-                    pos_tag = (
-                        f"Above CPR (+{_cpr_dist_pct:.2f}%)"
-                        if _cpr_dist_pct >= 0.35
-                        else "Above CPR (Support)"
-                    )
-                elif spot_px < c_btm:
-                    _cpr_dist_pct = ((c_btm - spot_px) / spot_px) * 100.0
-                    pos_tag = (
-                        f"Below CPR (-{_cpr_dist_pct:.2f}%)"
-                        if _cpr_dist_pct >= 0.35
-                        else "Below CPR (Resistance)"
-                    )
-                else:
-                    pos_tag = "Inside CPR (Trap Zone)"
-            else:
-                pos_tag = ""
-
-            _pos_sfx = f" · <i>{pos_tag}</i>" if pos_tag else ""
-            if c_type == "NARROW":
-                badge = f"🎯 <b>CPR:</b> NARROW ({c_width:.2f}%) | Pivot: <code>₹{c_piv:,.1f}</code> [BC: ₹{c_btm:,.1f} / TC: ₹{c_top:,.1f}] · <i>Trend Expansion</i>{_pos_sfx}"
-            elif c_type == "WIDE":
-                badge = f"⚠️ <b>CPR:</b> WIDE ({c_width:.2f}%) | Pivot: <code>₹{c_piv:,.1f}</code> [Btm: ₹{c_btm:,.1f} / Top: ₹{c_top:,.1f}] · <i>Chop Containment</i>{_pos_sfx}"
-            else:
-                badge = f"📍 <b>CPR:</b> Pivot: <code>₹{c_piv:,.1f}</code> [BC: ₹{c_btm:,.1f} / TC: ₹{c_top:,.1f}] ({c_width:.2f}%){_pos_sfx}"
-
-            # Append ADR exhaustion if available
-            adr_exh = metrics_d.get("adr_exhaustion_pct")
-            if adr_exh is not None and float(adr_exh) > 0:
-                badge += f" · ADR: {float(adr_exh):.0f}%"
-
-            cpr_line_str = "• " + badge if not badge.startswith("•") else badge
+            cpr_line_str = format_compact_cpr_line(
+                cpr_dict,
+                spot_px,
+                symbol=getattr(alert, "symbol", "") or "",
+                metrics_d=metrics_d,
+            )
     except Exception as e_cpr_tpl:
         logger.debug(f"[bot.alert_templates] CPR rendering error non-fatal: {e_cpr_tpl}")
 
@@ -519,7 +472,7 @@ def _aa_render_footer(state: Any) -> str:
         or ((fr_str is not None) and fr_str)
     )
     if secondary_parts:
-        sep = "\n\n" if has_heavy_payload else "\n"
+        sep = "\n"
         lines.append(
             templates_facade().wrap_expandable_blockquote(
                 secondary_parts,

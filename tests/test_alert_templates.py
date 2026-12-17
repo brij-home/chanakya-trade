@@ -1943,7 +1943,7 @@ def test_fno_and_auto_alerts_color_coding_and_lot_size():
         "lot_size": 1250,
     }
     rendered_fno_pe = render_fno_alert(pe_alert)
-    assert "🔴 <b>[LIVE] NEW CALL · GAMMA BLAST SURGE</b>" in rendered_fno_pe
+    assert "🔴 <b>[LIVE] NEW SETUP · GAMMA BLAST SURGE</b>" in rendered_fno_pe
     assert "🔴 <b>CONCOR 485 PE</b> @ <code>₹7.20</code> (Lot: 1250)" in rendered_fno_pe
     assert "• <b>Entry Zone:</b> <code>₹7.00 – ₹7.40</code>" in rendered_fno_pe
 
@@ -1961,7 +1961,7 @@ def test_fno_and_auto_alerts_color_coding_and_lot_size():
         "lot_size": 1250,
     }
     rendered_fno_ce = render_fno_alert(ce_alert)
-    assert "🟢 <b>[LIVE] NEW CALL · GAMMA BLAST SURGE</b>" in rendered_fno_ce
+    assert "🟢 <b>[LIVE] NEW SETUP · GAMMA BLAST SURGE</b>" in rendered_fno_ce
     assert "🟢 <b>CONCOR 485 CE</b> @ <code>₹8.50</code> (Lot: 1250)" in rendered_fno_ce
 
     # 3. render_auto_alert with Options Momentum Put Alert
@@ -1992,7 +1992,7 @@ def test_fno_and_auto_alerts_color_coding_and_lot_size():
         confidence=91,
     )
     rendered_auto_pe = render_auto_alert(auto_pe, in_market=True)
-    assert "🔴 <b>[LIVE] NEW CALL · OPTIONS PUT SURGE</b>" in rendered_auto_pe
+    assert "🔴 <b>[LIVE] NEW SETUP · OPTIONS PUT SURGE</b>" in rendered_auto_pe
     assert "🔴 CONCOR 485 PE @ ₹7.2 (Lot: 1250)" in rendered_auto_pe
     assert (
         "OPTIONS MOMENTUM" not in rendered_auto_pe.split("━━━━━━━━━━━━━━━━━━━━")[1].split("\n")[0]
@@ -2429,7 +2429,7 @@ def test_render_crypto_alert_holistic_sanitization():
     assert "24h Rolling" in rendered
 
     # 4. Runner (T3) rendered in trade plan
-    assert "Runner:" in rendered
+    assert "T3 (Runner):" in rendered
     assert "$94,967.59" in rendered
 
     # 5. Crypto Quant Scrutiny fallback formats in USD ($) and zero Rs.

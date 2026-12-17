@@ -14,6 +14,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useEffect, useRef, useMemo, useCallback } from 'react'
 import { useChatStore, getBaseUrl } from '../store/chatStore'
 import { createVisibilityInterval } from '../utils/visibilityPoll'
+import { isMultiplexWebSocketSupported, subscribeMultiplexChannel } from '../utils/multiplexStream'
 
 // Canonical symbol normalization for fast O(1) matching
 function cleanSymbol(sym) {
@@ -108,6 +109,7 @@ export const useMarketStore = create((set, get) => ({
 
 // Singleton connection controller
 let activeEventSource = null
+let activeMultiplexUnsub = null
 let subscriberCount = 0
 let retryTimer = null
 let fallbackTimer = null
@@ -165,11 +167,50 @@ async function fetchRestTickers(port) {
 
 function startRealtimeStream(port) {
   if (!port && port !== 0) return
-  if (activeEventSource) return
+  if (activeEventSource || activeMultiplexUnsub) return
 
   const store = useMarketStore.getState()
   store.setConnectionState('connecting')
 
+  // Primary: shared multiplexed WebSocket (/ws/stream -> tickers channel)
+  if (isMultiplexWebSocketSupported()) {
+    let settled = false
+    activeMultiplexUnsub = subscribeMultiplexChannel('tickers', port, {
+      onOpen: () => {
+        settled = true
+        currentRetryDelay = 1000
+        useMarketStore.getState().setConnectionState('live')
+        if (fallbackTimer) {
+          fallbackTimer()
+          fallbackTimer = null
+        }
+      },
+      onMessage: (payload) => {
+        settled = true
+        const tickers = _extractRibbonList(payload)
+        if (Array.isArray(tickers) && tickers.length > 0) {
+          useMarketStore.getState().setTickers(tickers, 'WS')
+        }
+      },
+      onError: () => {
+        if (!settled && activeMultiplexUnsub) {
+          const unsub = activeMultiplexUnsub
+          activeMultiplexUnsub = null
+          unsub()
+          _startLegacyEventSource(port)
+        } else {
+          useMarketStore.getState().setConnectionState('reconnecting')
+        }
+      },
+    })
+    return
+  }
+
+  _startLegacyEventSource(port)
+}
+
+function _startLegacyEventSource(port) {
+  if (activeEventSource) return
   const streamUrl = `${getBaseUrl(port)}/api/ticker/stream`
 
   try {
@@ -180,7 +221,7 @@ function startRealtimeStream(port) {
       currentRetryDelay = 1000
       useMarketStore.getState().setConnectionState('live')
       if (fallbackTimer) {
-        clearInterval(fallbackTimer)
+        fallbackTimer()
         fallbackTimer = null
       }
     }
@@ -235,6 +276,12 @@ function stopRealtimeStream() {
   if (fallbackTimer) {
     fallbackTimer()
     fallbackTimer = null
+  }
+  if (activeMultiplexUnsub) {
+    try {
+      activeMultiplexUnsub()
+    } catch {}
+    activeMultiplexUnsub = null
   }
   if (activeEventSource) {
     try {
@@ -319,12 +366,35 @@ export function useRealtimeMarket(symbol = null) {
   }
 }
 
+export function useEnsureMarketStream() {
+  const port = useChatStore((s) => s.port)
+  useEffect(() => {
+    subscriberCount++
+    if (subscriberCount === 1) {
+      fetchRestTickers(port)
+      startRealtimeStream(port)
+    }
+    return () => {
+      subscriberCount = Math.max(0, subscriberCount - 1)
+      if (subscriberCount === 0) {
+        stopRealtimeStream()
+      }
+    }
+  }, [port])
+}
+
 export function useSymbolTicker(symbol) {
+  useEnsureMarketStream()
   const key = symbol ? cleanSymbol(symbol) : ''
   return useMarketStore((s) => (key ? s.tickerMap[key] || null : null))
 }
 
+export function useSymbolFlash(symbol) {
+  return useMarketStore((s) => (symbol ? s.flashMap[symbol] || null : null))
+}
+
 export function useMarketMeta() {
+  useEnsureMarketStream()
   return useMarketStore(
     useShallow((s) => ({
       connectionState: s.connectionState,

@@ -530,6 +530,13 @@ def _ws_quotes(
                                 )
                         ws_bid = float(getattr(tick, "bid", 0.0) or 0.0) or None
                         ws_ask = float(getattr(tick, "ask", 0.0) or 0.0) or None
+                        if getattr(tick, "timestamp", 0) and tick.timestamp > 0:
+                            try:
+                                from market.clock_sync import record_exchange_timestamp_ms
+
+                                record_exchange_timestamp_ms(tick.timestamp)
+                            except Exception as e_clk:
+                                logger.debug(f"[Quotes] Clock sync note: {e_clk}")
                         enriched = _enrich_quote(
                             Quote(
                                 symbol=tick.symbol.split(":")[-1].split("-")[0]
@@ -629,6 +636,13 @@ def _ws_quotes(
                             )
                             or None
                         )
+                        if getattr(tick, "timestamp", 0) and tick.timestamp > 0:
+                            try:
+                                from market.clock_sync import record_exchange_timestamp_ms
+
+                                record_exchange_timestamp_ms(tick.timestamp)
+                            except Exception as e_clk:
+                                logger.debug(f"[Quotes] Clock sync note: {e_clk}")
                         enriched = _enrich_quote(
                             Quote(
                                 symbol=clean,
@@ -725,6 +739,13 @@ def _ws_quotes(
                             )
                             or None
                         )
+                        if getattr(tick, "timestamp", 0) and tick.timestamp > 0:
+                            try:
+                                from market.clock_sync import record_exchange_timestamp_ms
+
+                                record_exchange_timestamp_ms(tick.timestamp)
+                            except Exception as e_clk:
+                                logger.debug(f"[Quotes] Clock sync note: {e_clk}")
                         enriched = _enrich_quote(
                             Quote(
                                 symbol=clean,
@@ -1360,7 +1381,7 @@ def get_quote(
                         _QUOTE_CACHE_ADAPTER.record_hit()
 
         missing = [i for i in canonical_instruments if i not in result]
-        if missing:
+        if missing and not ws_only:
             _QUOTE_CACHE_ADAPTER.record_miss(len(missing))
 
     # 2.5. Try 24x7 Crypto Stream (instant in-memory Binance ticks)
@@ -1779,19 +1800,44 @@ def get_ohlc(instrument: str) -> dict:
     Returns:
         Dict with keys: open, high, low, close, last_price, volume
     """
-    clean = str(instrument or "").split(":", 1)[-1].strip()
-    cands = [instrument]
-    if clean:
-        for pref_sym in (
-            clean,
-            f"NFO:{clean}",
-            f"NSE:{clean}",
-            f"BFO:{clean}",
-            f"BSE:{clean}",
-            f"MCX:{clean}",
-        ):
-            if pref_sym not in cands:
-                cands.append(pref_sym)
+    raw = str(instrument or "").strip()
+    if not raw:
+        return {
+            "open": 0,
+            "high": 0,
+            "low": 0,
+            "close": 0,
+            "last_price": 0,
+            "volume": 0,
+            "change": 0,
+            "change_pct": 0,
+        }
+    cands: list[str] = []
+    if ":" in raw:
+        exch_part, body_part = raw.split(":", 1)
+        exch_u = exch_part.strip().upper()
+        body = body_part.strip()
+        cands.append(raw)
+        if body:
+            if exch_u in ("NSE", "NFO"):
+                for pfx in ("NFO", "NSE"):
+                    cand = f"{pfx}:{body}"
+                    if cand not in cands:
+                        cands.append(cand)
+            elif exch_u in ("BSE", "BFO"):
+                for pfx in ("BFO", "BSE"):
+                    cand = f"{pfx}:{body}"
+                    if cand not in cands:
+                        cands.append(cand)
+            else:
+                cand = f"{exch_u}:{body}"
+                if cand not in cands:
+                    cands.append(cand)
+    else:
+        norm = normalize_instrument(raw)
+        for cand in (norm, raw):
+            if cand and cand not in cands:
+                cands.append(cand)
     quotes = get_quote(cands)
     q = None
     if isinstance(quotes, dict):

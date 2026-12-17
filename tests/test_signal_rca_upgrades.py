@@ -965,7 +965,7 @@ def test_neutral_not_blocked_by_unignited_stalk_watch(monkeypatch):
     )
     called_syms: list[str] = []
 
-    def _fake_neutral(ctx):
+    def _fake_neutral(ctx, **_kwargs):
         called_syms.append(ctx.canonical_symbol)
         return None
 

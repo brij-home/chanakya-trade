@@ -10,6 +10,7 @@ import re
 from typing import Any, Optional
 
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import compute_rr_from_levels, parse_numeric_price
 
 logger = logging.getLogger("bot.alert_templates")
 from bot.cards.alert_data import EquityAlertData, FNOAlertData
@@ -21,6 +22,9 @@ def render_asymmetric_alert(
 ) -> str:
     """Render Asymmetric Opportunity (Directional & Neutral Spread) Telegram alert card."""
     from bot.cards.asymmetric_neutral import _render_asymmetric_body_section
+    from bot.cards.auto_alert_state import resolve_alert_in_market
+
+    in_market = resolve_alert_in_market(data, in_market)
 
     sym = data.get("symbol", "STOCK")
     raw_seg = data.get("segment", "EQUITY")
@@ -44,28 +48,19 @@ def render_asymmetric_alert(
     # Resolution order: metrics (most authoritative for asymmetric setups,
     # directly from _enforce_monotonic_trade_levels) → actionable_plan → data root.
     # data["stop_loss"] at root is always Spot after Bug 1 fix.
-    def _parse_price(val: Any) -> float:
-        """Parse a price that may be a float, int, or ₹-prefixed string."""
-        if val is None:
-            return 0.0
-        if isinstance(val, (int, float)):
-            return float(val)
-        try:
-            return float(str(val).replace("₹", "").replace(",", "").strip())
-        except (ValueError, TypeError):
-            return 0.0
-
-    sl = _parse_price(
+    sl = parse_numeric_price(
         data.get("stop_loss") or metrics.get("stop_loss") or act_plan.get("stop_loss")
     )
-    t1 = _parse_price(
+    t1 = parse_numeric_price(
         metrics.get("target_1")
         or act_plan.get("target_1")
         or data.get("target_1")
         or data.get("target_level")
     )
-    t2 = _parse_price(metrics.get("target_2") or act_plan.get("target_2") or data.get("target_2"))
-    moonshot = _parse_price(
+    t2 = parse_numeric_price(
+        metrics.get("target_2") or act_plan.get("target_2") or data.get("target_2")
+    )
+    moonshot = parse_numeric_price(
         metrics.get("target_moonshot")
         or metrics.get("moonshot_target")
         or act_plan.get("target_moonshot")
@@ -94,7 +89,7 @@ def render_asymmetric_alert(
     except Exception:
         _is_opt_prem_alert = False
 
-    raw_opt_ltp = _parse_price(
+    raw_opt_ltp = parse_numeric_price(
         data.get("option_premium")
         or data.get("trigger_level")
         or data.get("ltp")
@@ -137,23 +132,25 @@ def render_asymmetric_alert(
         # Dimensional consistency guard: If spot LTP is high (> 100) and entry_range looks like an option premium
         # (< 0.5 * spot_ltp), fall back to spot range
         if spot_ltp > 100:
-            first_num = _parse_price(re.split(r"[–-]", str(entry_range))[0])
+            first_num = parse_numeric_price(re.split(r"[–-]", str(entry_range))[0])
             if first_num > 0 and first_num < (0.5 * spot_ltp):
                 entry_range = (
                     f"₹{round(spot_ltp * 0.998, 1):,.1f} – ₹{round(spot_ltp * 1.002, 1):,.1f}"
                 )
 
     # ── R:R Display ───────────────────────────────────────────────────────────
+    entry_for_rr = parse_numeric_price(re.split(r"[–-]", str(entry_range))[0]) or spot_ltp
     raw_rr = (
         data.get("risk_reward_ratio")
         or metrics.get("risk_reward_ratio")
         or data.get("risk_reward")
         or metrics.get("risk_reward")
         or act_plan.get("risk_reward")
-        or 3.0
+        or compute_rr_from_levels(entry_for_rr, sl, t1)
+        or "N/A"
     )
     rr_str = str(raw_rr)
-    rr_display = rr_str if rr_str.startswith("1:") else f"1:{rr_str}"
+    rr_display = rr_str if (rr_str.startswith("1:") or rr_str == "N/A") else f"1:{rr_str}"
 
     env_tag = templates_facade().normalize_env_tag(data.get("environment", "LIVE"), in_market)
     confluences = (
@@ -205,19 +202,21 @@ def render_asymmetric_alert(
     if not in_market:
         if is_neutral:
             header_line = (
-                f"🌙 <b>{env_tag} NEW CALL · POST-MARKET EOD WATCHLIST — {setup_title_tag}</b>"
+                f"🌙 <b>{env_tag} NEW SETUP · POST-MARKET EOD WATCHLIST — {setup_title_tag}</b>"
             )
         else:
-            header_line = f"🌙 <b>{env_tag} NEW CALL · POST-MARKET EOD WATCHLIST — {setup_title_tag} [{rr_display} R:R]</b>"
+            header_line = f"🌙 <b>{env_tag} NEW SETUP · POST-MARKET EOD WATCHLIST — {setup_title_tag} [{rr_display} R:R]</b>"
         off_note = (
             "\n\n⏸️ <i>Market is closed. Setup calibrated for tomorrow's opening gameplan.</i>"
         )
     else:
         if is_neutral:
-            header_line = f"🦅 <b>{env_tag} NEW CALL · {setup_title_tag}</b>"
+            header_line = f"🦅 <b>{env_tag} NEW SETUP · {setup_title_tag}</b>"
         else:
             icon = "🔴" if is_bearish else "🟢"
-            header_line = f"{icon} <b>{env_tag} NEW CALL · {setup_title_tag} [{rr_display} R:R]</b>"
+            header_line = (
+                f"{icon} <b>{env_tag} NEW SETUP · {setup_title_tag} [{rr_display} R:R]</b>"
+            )
         off_note = ""
 
     # ── Segment classification ────────────────────────────────────────────────
@@ -494,14 +493,15 @@ def render_asymmetric_alert(
         t2=t2,
         verdict=verdict,
     )
+    _rr_num = (
+        float(str(raw_rr).replace("1:", "").strip() or 0)
+        if raw_rr not in (None, "", "N/A")
+        else 0.0
+    )
     is_dnm = bool(
         data.get("is_do_not_miss")
         or metrics.get("is_do_not_miss")
-        or (
-            not is_neutral
-            and float(score or 0) >= 85
-            and float(str(raw_rr).replace("1:", "").strip() or 0) >= 2.5
-        )
+        or (not is_neutral and float(score or 0) >= 85 and _rr_num >= 2.5)
     )
     if is_dnm:
         msg = f"🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n{msg}"

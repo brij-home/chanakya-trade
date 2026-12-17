@@ -37,9 +37,9 @@ from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger("engine.feature_bus")
 
-_MAX_FEATURE_CACHE = 1024
+_MAX_FEATURE_CACHE = 512
 _FEATURE_CACHE: BoundedTTLCache[tuple[Any, ...], dict[str, Any]] = BoundedTTLCache(
-    ttl_seconds=None,
+    ttl_seconds=45.0,
     max_size=_MAX_FEATURE_CACHE,
     name="feature_bus",
 )
@@ -241,13 +241,14 @@ def compute_shared_features(
     )
 
     if use_cache:
-        cached = store.get_exact(exact_key) or _FEATURE_CACHE.get(exact_key)
+        cached = _FEATURE_CACHE.get(exact_key)
         if cached is not None:
             return dict(cached)
         inc = store.try_incremental_forming_update(
             prefix_key, last_close, last_high, last_low, last_vol, exact_key
         )
         if inc is not None:
+            _FEATURE_CACHE.set(exact_key, dict(inc))
             return inc
 
     c_arr = close.to_numpy(dtype=np.float64)

@@ -69,43 +69,47 @@ class EnginePreDispatchGatesMixin:
             )
         )
         if is_live_prod and not is_milestone:
-            created_str = (
-                str(getattr(alert, "created_at", "") or "").replace(" IST", "").strip()[:19]
-            )
-            if created_str:
-                created_dt = None
-                for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-                    try:
-                        created_dt = (
-                            aae_facade().datetime.strptime(created_str, _fmt).replace(tzinfo=IST)
-                        )
-                        break
-                    except ValueError:
-                        continue
-                if created_dt is not None:
-                    sig_age_s = (aae_facade().datetime.now(IST) - created_dt).total_seconds()
-                    horizon_u = str(getattr(alert, "time_horizon", "") or "").upper()
-                    atype_u = str(getattr(alert, "alert_type", "") or "").upper()
-                    max_age_s: Optional[float] = None
-                    if horizon_u == "SCALP" or atype_u in (
-                        "INDEX_MICRO_SCALP",
-                        "MTF_OTE_STOCH_SCALP",
-                        "FNO_STOCK_MICRO_SCALP",
-                    ):
-                        max_age_s = 75.0
-                    elif atype_u in (
-                        "OPTIONS_MOMENTUM",
-                        "GAMMA_BLAST",
-                        "OPENING_DRIVE_IGNITION",
-                        "INDEX_CALL_SETUP",
-                        "INDEX_PUT_SETUP",
-                    ):
-                        max_age_s = 150.0
-                    if max_age_s is not None and sig_age_s > max_age_s:
-                        return (
-                            False,
-                            f"Stale {atype_u or horizon_u} signal aged {sig_age_s:.0f}s exceeds {max_age_s:.0f}s pre-dispatch SLA",
-                        )
+            created_epoch = float(getattr(alert, "created_epoch", 0.0) or 0.0)
+            if created_epoch <= 0.0:
+                created_str = (
+                    str(getattr(alert, "created_at", "") or "").replace(" IST", "").strip()[:19]
+                )
+                if created_str:
+                    for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+                        try:
+                            created_epoch = (
+                                aae_facade()
+                                .datetime.strptime(created_str, _fmt)
+                                .replace(tzinfo=IST)
+                                .timestamp()
+                            )
+                            break
+                        except ValueError:
+                            continue
+            if created_epoch > 0.0:
+                sig_age_s = aae_facade().datetime.now(IST).timestamp() - created_epoch
+                horizon_u = str(getattr(alert, "time_horizon", "") or "").upper()
+                atype_u = str(getattr(alert, "alert_type", "") or "").upper()
+                max_age_s: Optional[float] = None
+                if horizon_u == "SCALP" or atype_u in (
+                    "INDEX_MICRO_SCALP",
+                    "MTF_OTE_STOCH_SCALP",
+                    "FNO_STOCK_MICRO_SCALP",
+                ):
+                    max_age_s = 75.0
+                elif atype_u in (
+                    "OPTIONS_MOMENTUM",
+                    "GAMMA_BLAST",
+                    "OPENING_DRIVE_IGNITION",
+                    "INDEX_CALL_SETUP",
+                    "INDEX_PUT_SETUP",
+                ):
+                    max_age_s = 150.0
+                if max_age_s is not None and sig_age_s > max_age_s:
+                    return (
+                        False,
+                        f"Stale {atype_u or horizon_u} signal aged {sig_age_s:.0f}s exceeds {max_age_s:.0f}s pre-dispatch SLA",
+                    )
 
         if current_quote is None:
             if require_quote:
@@ -452,6 +456,6 @@ class EnginePreDispatchGatesMixin:
         self.record_alert(alert)
 
         with self._lock:
-            existing = next((a for a in self._alerts if a.alert_id == aid), None)
+            existing = self._get_alert_by_id_unlocked(aid)
 
             return existing or alert

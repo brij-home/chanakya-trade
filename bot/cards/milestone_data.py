@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from config.constants import IST
+from config.taxonomy import is_crypto_alert
 from bot.cards._facade import templates_facade
 
 logger = logging.getLogger("bot.alert_templates")
@@ -76,16 +77,7 @@ class MilestoneAlertData:
 
     @property
     def currency(self) -> str:
-        sec_sym = (self.symbol or "").upper()
-        if (
-            str(self.exchange or "").upper() == "CRYPTO"
-            or str(self.segment or "").upper() == "CRYPTO"
-            or sec_sym.endswith("USDT")
-            or sec_sym.endswith("USD")
-            or sec_sym.endswith("BTC")
-        ):
-            return "$"
-        return "₹"
+        return "$" if is_crypto_alert(self) else "₹"
 
     @classmethod
     def from_alert(

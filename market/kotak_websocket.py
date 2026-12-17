@@ -105,8 +105,50 @@ class KotakWebSocketManager:
         # Subscribed tokens
         self._subscribed_tokens: set[str] = set()
 
-        # Callbacks
+        # Callbacks dispatched asynchronously via bounded conflation queue (off ws.recv thread)
         self._callbacks: list[Callable[[KotakTick], None]] = []
+        self._notify_max_queue: int = 4096
+        self._notify_pending: dict[str, KotakTick] = {}
+        self._notify_cond = threading.Condition()
+        self._notify_running: bool = False
+        self._dispatcher_thread: Optional[threading.Thread] = None
+
+    def _ensure_dispatcher_running(self) -> None:
+        with self._notify_cond:
+            if self._dispatcher_thread is not None and self._dispatcher_thread.is_alive():
+                return
+            self._notify_running = True
+            self._dispatcher_thread = threading.Thread(
+                target=self._dispatch_loop,
+                daemon=True,
+                name="kotak_ws_dispatcher",
+            )
+            self._dispatcher_thread.start()
+
+    def _dispatch_loop(self) -> None:
+        while True:
+            with self._notify_cond:
+                while self._notify_running and not self._notify_pending:
+                    self._notify_cond.wait(timeout=0.5)
+                if not self._notify_running and not self._notify_pending:
+                    return
+                first_key = next(iter(self._notify_pending))
+                tick = self._notify_pending.pop(first_key)
+            self._notify(tick)
+
+    def _enqueue_notify(self, tick: KotakTick) -> None:
+        self._ensure_dispatcher_running()
+        sym_key = str(getattr(tick, "symbol", "") or "")
+        with self._notify_cond:
+            if (
+                sym_key not in self._notify_pending
+                and len(self._notify_pending) >= self._notify_max_queue
+            ):
+                oldest_key = next(iter(self._notify_pending))
+                self._notify_pending.pop(oldest_key, None)
+            # Conflate: latest tick per symbol overwrites queued unconsumed tick
+            self._notify_pending[sym_key] = tick
+            self._notify_cond.notify()
 
     def is_connected(self) -> bool:
         return self._connected
@@ -128,15 +170,20 @@ class KotakWebSocketManager:
             self._sid = sid
             self._running = True
 
+        self._ensure_dispatcher_running()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="kotak_ws_thread")
         self._thread.start()
         logger.info("Kotak Neo WebSocket client started.")
 
     def stop(self) -> None:
-        """Stop streaming thread."""
+        """Stop streaming and dispatcher threads."""
         with self._lock:
             self._running = False
             self._connected = False
+        with self._notify_cond:
+            self._notify_running = False
+            self._notify_pending.clear()
+            self._notify_cond.notify_all()
         logger.info("Kotak Neo WebSocket client stopped.")
 
     def subscribe(self, instruments: list[str]) -> None:
@@ -188,13 +235,15 @@ class KotakWebSocketManager:
                 logger.error(f"Error in Kotak tick callback: {e}")
 
     def update_tick(self, tick: KotakTick) -> None:
-        """Directly insert/update a tick in cache (used by external feed or parser)."""
+        """Directly insert/update a tick in cache (non-blocking dispatch to registered callbacks)."""
         with self._lock:
             self._ticks[tick.symbol] = tick
             clean = tick.symbol.split(":")[-1]
             self._ticks[clean] = tick
             self._ticks[clean.replace(" ", "")] = tick
-        self._notify(tick)
+            has_cbs = bool(self._callbacks)
+        if has_cbs:
+            self._enqueue_notify(tick)
 
     def _parse_packet(self, data: Any) -> None:
         """Parse JSON or binary packet from Kotak WebSocket."""

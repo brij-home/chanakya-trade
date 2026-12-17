@@ -160,7 +160,45 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             opt_risk = max(0.5, abs(entry_anchor - sl))
             t1 = round(entry_anchor + 2.0 * opt_risk, 1)
 
-    if is_option_premium_levels or direction in ("BULLISH", "LONG", "BUY"):
+    plan_d = getattr(alert, "actionable_plan", None) or {}
+    if not isinstance(plan_d, dict):
+        plan_d = {}
+    pref_veh = str(
+        plan_d.get("preferred_vehicle")
+        or getattr(alert, "preferred_vehicle", None)
+        or (metrics_d.get("preferred_vehicle") if isinstance(metrics_d, dict) else None)
+        or ""
+    ).upper()
+    inst_type = str(
+        plan_d.get("instrument_type") or getattr(alert, "instrument_type", None) or ""
+    ).upper()
+    hp_primary = plan_d.get("hedge_plan") or (
+        metrics_d.get("hedge_plan") if isinstance(metrics_d, dict) else None
+    )
+    is_explicit_spread_vehicle = bool(
+        getattr(alert, "derivative_type", "") == "SPREAD"
+        or atype == "DEFINED_RISK_NEUTRAL"
+        or "SPREAD" in atype
+        or inst_type == "OPTION_SPREAD"
+        or pref_veh == "SPREAD_ONLY"
+    )
+    hp_d = (
+        hp_primary
+        if hp_primary is not None
+        else (plan_d.get("hedged_spread") if is_explicit_spread_vehicle else None)
+    )
+    is_defined_risk_spread = bool(
+        isinstance(hp_d, dict)
+        and not hp_d.get("is_poor_rr")
+        and (
+            is_explicit_spread_vehicle
+            or getattr(alert, "execution_style_mandate", "") == "HEDGED_SPREAD_MANDATORY"
+        )
+    )
+
+    if (not is_defined_risk_spread) and (
+        is_option_premium_levels or direction in ("BULLISH", "LONG", "BUY")
+    ):
         # For equity long OR long option premium (Call or Put buyer):
         if sl >= entry_anchor:
             return (
@@ -191,7 +229,7 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         risk_pts = entry_anchor - sl
         reward_pts = t1 - entry_anchor
 
-    elif direction in ("BEARISH", "SHORT", "SELL"):
+    elif (not is_defined_risk_spread) and direction in ("BEARISH", "SHORT", "SELL"):
         # For cash equity short or futures short:
         if sl <= entry_anchor:
             return (
@@ -208,13 +246,21 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         risk_pts = sl - entry_anchor
         reward_pts = entry_anchor - t1
     elif (
-        getattr(alert, "derivative_type", "") == "SPREAD"
+        is_defined_risk_spread
+        or getattr(alert, "derivative_type", "") == "SPREAD"
         or atype == "DEFINED_RISK_NEUTRAL"
         or "SPREAD" in atype
     ):
-        spread_rr = float((metrics_d or {}).get("risk_reward_ratio", 0.0) or 0.0)
+        spread_rr = float(
+            (metrics_d or {}).get("risk_reward_ratio", 0.0)
+            or ((hp_d or {}).get("risk_reward_ratio", 0.0) if isinstance(hp_d, dict) else 0.0)
+            or 0.0
+        )
         if spread_rr <= 0.0:
-            plan_rr = str((getattr(alert, "actionable_plan", None) or {}).get("risk_reward", ""))
+            plan_rr = str(
+                (hp_d.get("risk_reward") if isinstance(hp_d, dict) else "")
+                or plan_d.get("risk_reward", "")
+            )
             m_rr = re.findall(r"[\d.]+", plan_rr)
             if m_rr:
                 spread_rr = float(m_rr[-1])
@@ -236,7 +282,25 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
     # Multibaggers & long-term compounders ride out multi-quarter corrections with wide structural trailing floors (up to 30%)
     # For OPTIONS_MOMENTUM, enforce disciplined risk stop (capped at 32% max to align with trade_plan 30% drawdown ceiling)
     time_horizon = str(getattr(alert, "time_horizon", "") or "").upper()
-    if (
+    if is_defined_risk_spread:
+        net_debit_sp = (
+            float((hp_d or {}).get("net_debit_per_share", 0.0) or 0.0)
+            if isinstance(hp_d, dict)
+            else 0.0
+        )
+        sp_sl = (
+            float((hp_d or {}).get("spread_stop_loss", 0.0) or 0.0)
+            if isinstance(hp_d, dict)
+            else 0.0
+        )
+        max_risk = 55.0
+        if net_debit_sp > 0.0 and sp_sl > 0.0 and sp_sl < net_debit_sp:
+            risk_pct = ((net_debit_sp - sp_sl) / net_debit_sp) * 100.0
+        else:
+            # Never reuse synthetic `risk_pts = 100.0` (R:R placeholder) as a point loss.
+            actual_risk_pts = abs(entry_anchor - sl) if sl > 0 else 0.0
+            risk_pct = (actual_risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
+    elif (
         is_option_premium_levels
         or getattr(alert, "derivative_type", "") == "SPREAD"
         or atype == "DEFINED_RISK_NEUTRAL"
@@ -246,19 +310,23 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             if atype == "OPTIONS_MOMENTUM"
             else (25.0 if time_horizon in ("SCALP", "INTRADAY_SCALP_ONLY") else 45.0)
         )
+        risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
     elif time_horizon in ("MULTIBAGGER", "LONG_TERM") or atype in (
         "STAGE_1_TO_2_EXPANSION",
         "MULTIBAGGER",
         "SUPERPERFORMER",
     ):
         max_risk = 30.0
+        risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
     elif time_horizon in ("SWING_SHORT", "SWING_MID", "SWING", "POSITIONAL"):
         max_risk = 14.0
+        risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
     elif time_horizon in ("SCALP", "INTRADAY_SCALP_ONLY"):
         max_risk = 3.5
+        risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
     else:
         max_risk = self.max_intraday_risk_pct
-    risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
+        risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
     if risk_pct > max_risk:
         return (
             False,
@@ -505,6 +573,7 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         )
     if "_is_neutral_spread" in locals():
         ctx._is_neutral_spread = locals()["_is_neutral_spread"]
+    ctx.is_defined_risk_spread = is_defined_risk_spread
     if "atype" in locals():
         ctx.atype = locals()["atype"]
     if "clean_sym" in locals():

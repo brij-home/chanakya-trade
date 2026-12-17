@@ -1882,6 +1882,7 @@ async def skill_auto_alerts_list(req: Optional[AutoAlertsListRequest] = None):
         is_archived = req.is_archived if req else None
         segment = req.segment if req else None
         horizon = req.horizon if req else None
+        vehicle = getattr(req, "vehicle", None) if req else None
 
         # In-memory filtered slice (< 1ms). Avoid thread pool queue starvation.
         alerts = auto_alert_engine.get_alerts(
@@ -1895,6 +1896,7 @@ async def skill_auto_alerts_list(req: Optional[AutoAlertsListRequest] = None):
             is_archived=is_archived,
             segment=segment,
             horizon=horizon,
+            vehicle=vehicle,
         )
         counts = auto_alert_engine.get_counts()
 

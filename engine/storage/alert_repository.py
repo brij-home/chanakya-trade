@@ -60,6 +60,10 @@ AUTO_ALERTS_FILE = get_auto_alerts_file()
 
 def alert_recency_epoch(alert: Any) -> float:
     """Return effective Unix epoch timestamp for deterministic newest-first alert ordering."""
+    if not getattr(alert, "invalidated_at", None):
+        ce = getattr(alert, "created_epoch", 0.0)
+        if ce and float(ce) > 0.0:
+            return float(ce)
     raw = (
         getattr(alert, "created_at", None)
         or getattr(alert, "timestamp", None)
@@ -148,7 +152,12 @@ class AlertRepository:
 
                         alert_sqlite_store.save_alerts_batch(alerts_snapshot)
                     except Exception as e_sql:
-                        logger.warning(f"[AlertRepository] SQLite store save error: {e_sql}")
+                        if "is closed" in str(e_sql):
+                            logger.debug(
+                                f"[AlertRepository] SQLite pool already closed during shutdown: {e_sql}"
+                            )
+                        else:
+                            logger.warning(f"[AlertRepository] SQLite store save error: {e_sql}")
 
                 # In production with canonical path, SQLite WAL (chanakya_ledger.db) is sole SSOT;
                 # skip redundant full-array JSON rewrites unless explicitly requested or running under custom/test target.

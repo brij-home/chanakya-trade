@@ -518,11 +518,14 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
     def _clear_loaded_runtime_caches() -> None:
         # Modules exposing uniform `reset_all()` lifecycle hook:
         _uniform_reset_modules = (
+            "market.clock_sync",
             "market.quotes",
             "market.history",
             "market.options",
             "market.order_book",
             "market.universe_depth_radar",
+            "market.feed_watchdog",
+            "web.services.portfolio_service",
             "market.fyers_tbt_manager",
             "market.fyers_screener_funnel",
             "market.websocket",
@@ -885,6 +888,10 @@ def reset_auto_alert_engine_pacing():
                         "_dispatch_cooldowns",
                         "_dispatched_milestones",
                         "_alert_index",
+                        "_active_by_id",
+                        "_active_by_symbol",
+                        "_active_by_underlying",
+                        "_active_alerts_cache",
                         "_recent_pacing",
                         "_sector_daily_telegram",
                         "_daily_index_telegram",
@@ -900,6 +907,8 @@ def reset_auto_alert_engine_pacing():
                     if isinstance(_htd, dict):
                         for k in _htd:
                             _htd[k].clear()
+                    if hasattr(auto_alert_engine, "_invalidate_alert_indexes_unlocked"):
+                        auto_alert_engine._invalidate_alert_indexes_unlocked()
             except Exception as _exc_aae:
                 print(f"[conftest] AutoAlertEngine reset note: {_exc_aae}", file=sys.stderr)
             if "engine.sqlite_store" in sys.modules:

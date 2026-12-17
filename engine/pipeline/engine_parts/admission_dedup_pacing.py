@@ -57,7 +57,7 @@ class EngineAdmissionDedupPacingMixin:
 
                     active_sec_count = 0
 
-                    for a in self._alerts:
+                    for a in self._get_active_alerts_unlocked():
                         if a.alert_id != alert.alert_id and a.is_active and not a.is_invalidated:
                             if a.stage in (
                                 "IGNITED",

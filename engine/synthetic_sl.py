@@ -673,14 +673,39 @@ def evaluate_synthetic_spot_sl(
 
     # Case 4: Nominal Option SL Hit while spot is holding
     has_compressed_sl = ("DE_RISK_0_5R" in achieved_m) or (curr_stage == "DE_RISK_0_5R")
+    _is_spread_only = False
+    try:
+        from engine.options_hedging import resolve_spread_only_plan
+
+        _is_spread_only = resolve_spread_only_plan(alert) is not None
+    except (ImportError, AttributeError, TypeError, ValueError) as e_sp:
+        logger.debug(f"[engine.synthetic_sl] Spread vehicle check skipped: {e_sp}")
+        _is_spread_only = (
+            str(_safe_get(alert, "preferred_vehicle", "") or "").upper() == "SPREAD_ONLY"
+        )
+    _init_sl_val = 0.0
+    try:
+        if init_sl_raw is not None:
+            _init_sl_val = float(init_sl_raw)
+    except (TypeError, ValueError):
+        _init_sl_val = 0.0
+    _compressed_hard_breach = bool(
+        has_compressed_sl
+        and (
+            current_option_ltp < (nominal_sl * 0.96)
+            or (_init_sl_val > 0 and current_option_ltp < _init_sl_val)
+        )
+    )
     if option_sl_hit and spot_is_holding:
         # Strict Trailed / De-risked SL Gate: NEVER freak-wick-shield a trailed profit,
-        # breakeven, or explicit DE_RISK_0_5R stop! Also never freak-wick-shield 1m SCALP setups
-        # once premium drops >= 1.5% past nominal SL. Defer cleanly to AlertEvaluator.
-        if (
+        # breakeven, or deep breakdown past compressed/SCALP stop!
+        # Sub-entry DE_RISK_0_5R stays spot-shielded against <4% micro-wicks while original
+        # initial SL and spot anchor remain intact; SPREAD_ONLY verticals stay spot-shielded
+        # against single-leg fluctuations while spot holds and drawdown < catastrophic floor.
+        if not _is_spread_only and (
             has_derisked
             or is_trailed_sl
-            or has_compressed_sl
+            or _compressed_hard_breach
             or (is_scalp and current_option_ltp < (nominal_sl * 0.985))
         ):
             return SyntheticSLEvaluation(

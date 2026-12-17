@@ -408,9 +408,18 @@ def _resolve_renderable_hedge_plan(
     )
     min_delta_hp = 0.22 if is_scalp_hp else 0.15
     low_delta_hp = bool(net_deb > 0 and net_d_hp is not None and abs(net_d_hp) < min_delta_hp)
+    zero_runway_hp = bool(
+        spot_hp > 0
+        and s_strk > 0
+        and (
+            (opt_t_hp == "PE" and s_strk >= spot_hp * 0.9985)
+            or (opt_t_hp == "CE" and s_strk <= spot_hp * 1.0015)
+        )
+    )
     is_poor_rr_hp = bool(
-        (net_deb > 0 and rr_num_hp < 0.85)
-        or (is_scalp_hp and low_delta_hp and dte_hp >= 8)
+        (net_deb > 0 and rr_num_hp < 1.0)
+        or (is_scalp_hp and low_delta_hp)
+        or zero_runway_hp
         or (
             dte_hp >= 10
             and net_deb > 0

@@ -1,3 +1,23 @@
+x-chanakya-env: &chanakya-env
+  DEPLOY_MODE: self-hosted
+  TRADING_PLATFORM_HOME: /data
+  TRADING_PLATFORM_DATA: /data
+  TRADING_PLATFORM_PDF_DIR: /data/exports
+  SESSION_SECRET: ${SESSION_SECRET:-change-me-in-production}
+  CSRF_SECRET: ${CSRF_SECRET:-}
+  AI_PROVIDER: ${AI_PROVIDER:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  NEWSAPI_KEY: ${NEWSAPI_KEY:-}
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+  TRADING_CAPITAL: ${TRADING_CAPITAL:-100000}
+  TRADING_MODE: ${TRADING_MODE:-paper}
+
+# Default single-process mode: docker compose -f docker/docker-compose.yml up -d
+# Optional control/compute split via SQLite WAL:
+#   docker compose -f docker/docker-compose.yml --profile split up -d control compute
 services:
   app:
     build:
@@ -10,21 +30,8 @@ services:
     volumes:
       - chanakya-trade-data:/data
     environment:
-      - DEPLOY_MODE=self-hosted
-      - TRADING_PLATFORM_HOME=/data
-      - TRADING_PLATFORM_DATA=/data
-      - TRADING_PLATFORM_PDF_DIR=/data/exports
-      - SESSION_SECRET=${SESSION_SECRET:-change-me-in-production}
-      - CSRF_SECRET=${CSRF_SECRET:-}
-      - AI_PROVIDER=${AI_PROVIDER:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - NEWSAPI_KEY=${NEWSAPI_KEY:-}
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
-      - TRADING_CAPITAL=${TRADING_CAPITAL:-100000}
-      - TRADING_MODE=${TRADING_MODE:-paper}
+      <<: *chanakya-env
+      CHANAKYA_PROCESS_ROLE: all
     env_file:
       - path: .env
         required: false
@@ -42,6 +49,76 @@ services:
           memory: 2G
         reservations:
           memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  control:
+    profiles: ["split"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: chanakya-trade:latest
+    container_name: chanakya-trade-control
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - chanakya-trade-data:/data
+    environment:
+      <<: *chanakya-env
+      CHANAKYA_PROCESS_ROLE: control
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.75'
+          memory: 640M
+        reservations:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  compute:
+    profiles: ["split"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: chanakya-trade:latest
+    container_name: chanakya-trade-compute
+    command: ["python", "-u", "-m", "engine.worker_runner"]
+    volumes:
+      - chanakya-trade-data:/data
+    environment:
+      <<: *chanakya-env
+      CHANAKYA_PROCESS_ROLE: compute
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      control:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.5'
+          memory: 1536M
+        reservations:
+          memory: 384M
     logging:
       driver: json-file
       options:

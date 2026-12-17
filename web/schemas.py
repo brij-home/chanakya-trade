@@ -120,6 +120,7 @@ class AutoAlertsListRequest(BaseModel):
     is_archived: Optional[bool] = None
     segment: Optional[Any] = None  # str or list[str]
     horizon: Optional[str] = None
+    vehicle: Optional[Any] = None  # str or list[str]
 
 
 class AlertPreferencesUpdateRequest(BaseModel):

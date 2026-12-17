@@ -26,11 +26,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
 
+from config.constants import FNO_INDEX_ROOTS
 from market.instruments import format_strike
 
 logger = logging.getLogger("chanakya.engine.option_resolver")
 
-INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
+INDEX_SYMBOLS = FNO_INDEX_ROOTS
 
 
 @dataclass

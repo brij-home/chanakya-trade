@@ -642,6 +642,36 @@ def test_cusum_drift_ops_brief_and_telemetry_red_integration(monkeypatch):
     assert red_payload["cusum_drift"]["overall_state"] == "ALARM_THROTTLED"
 
 
+def test_ops_telemetry_snapshot_persists_options_chain_p99_and_slo_report():
+    from engine.observability import get_registry
+    from engine.ops_telemetry_brief import (
+        collect_readonly_fyers_ops_snapshot,
+        format_eod_ops_appendix,
+    )
+
+    reg = get_registry()
+    reg.clear_metrics()
+    try:
+        for lat in (120.0, 240.0, 380.0, 910.0):
+            reg.record_metric(
+                "options_chain",
+                latency_ms=lat,
+                success=True,
+                provider="fyers",
+                metadata={"symbol": "NIFTY"},
+            )
+        snap = collect_readonly_fyers_ops_snapshot()
+        assert snap["red_status"] in ("HEALTHY", "DEGRADED")
+        assert "options_chain" in snap["red_session_by_journey"]
+        assert snap["options_chain_p99_ms"] is not None
+        assert float(snap["options_chain_p99_ms"]) >= 380.0
+        assert "options_chain" in (snap["slo_report"].get("journeys") or {})
+        footer = format_eod_ops_appendix(snap)
+        assert "OC p99" in footer
+    finally:
+        reg.clear_metrics()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 5B. Fyers Dec 7, 2026 CAS Operational Parity Audit Tests
 # ─────────────────────────────────────────────────────────────────────────────

@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import concurrent.futures as _cf
 import logging
+import os
 from typing import Optional
 
 from config.paths import app_data_path
 from engine.shared_executors import get_io_executor as _get_health_hub_executor
+from market.single_flight_cache import SingleFlightCache
 from web.services.auth_oauth_service import (
     _angelone_auth,
     _env,
@@ -38,6 +40,24 @@ from web.services.auth_oauth_service import (
 )
 
 logger = logging.getLogger("chanakya.web.portfolio")
+
+_PORTFOLIO_SF_CACHE: SingleFlightCache[Optional[dict]] = SingleFlightCache(
+    soft_ttl=2.0,
+    hard_ttl=2.0,
+    max_size=8,
+    name="portfolio_summary",
+    flight_timeout=15.0,
+    negative_ttl=0.5,
+    is_negative_fn=lambda v: v is None,
+)
+
+
+def invalidate_portfolio_cache() -> int:
+    """Clear short-TTL portfolio summary cache (call after order/position mutations)."""
+    return _PORTFOLIO_SF_CACHE.clear()
+
+
+reset_all = invalidate_portfolio_cache
 
 _BROKER_SESSION_FILES = {
     "zerodha": app_data_path("zerodha.json"),
@@ -110,14 +130,33 @@ def compute_status_sync() -> dict:
     }
 
 
-def compute_portfolio_sync(source: str = "auto") -> Optional[dict]:
+def compute_portfolio_sync(
+    source: str = "auto",
+    *,
+    force_refresh: bool = False,
+    use_cache: Optional[bool] = None,
+) -> Optional[dict]:
     """Aggregate holdings, positions, and funds across connected brokers or paper simulator."""
+    src = (source or "auto").strip().lower()
+    is_test_env = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    should_cache = (not is_test_env) if use_cache is None else bool(use_cache)
+    if not should_cache:
+        return _compute_portfolio_uncached(src)
+    return _PORTFOLIO_SF_CACHE.get_or_fetch_sync(
+        src,
+        lambda: _compute_portfolio_uncached(src),
+        force_refresh=force_refresh,
+    )
+
+
+def _compute_portfolio_uncached(src: str = "auto") -> Optional[dict]:
     holdings: list[dict] = []
     positions: list[dict] = []
     total_cash = total_margin = total_balance = 0.0
     active_brokers: list[str] = []
 
-    src = (source or "auto").strip().lower()
     _BROKER_TIMEOUT = 8.0
 
     def _try(name: str, factory):

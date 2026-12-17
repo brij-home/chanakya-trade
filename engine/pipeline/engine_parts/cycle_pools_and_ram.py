@@ -48,8 +48,12 @@ class EngineCyclePoolsMixin:
             det_lock.release()
 
     def _pool_has_budget(self, min_remaining_sec: float = 0.75) -> bool:
-        """Return True unless the current worker pool deadline has nearly expired."""
+        """Return True unless the current worker pool was cancelled or deadline nearly expired."""
         tls = getattr(self, "_pool_tls", None)
+        if tls is not None:
+            cancel_ev = getattr(tls, "cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                return False
         deadline = getattr(tls, "deadline", None) if tls is not None else None
         if deadline is None:
             return True
@@ -88,7 +92,7 @@ class EngineCyclePoolsMixin:
             timeframe=tf_label,
             limit=80,
             exchange=exchange,
-            max_age_sec=720.0 if tf_label == "5m" else None,
+            max_age_sec=600.0 if tf_label == "5m" else None,
             min_bars=min_bars,
             allow_stale=is_test_env,
         )
@@ -129,18 +133,46 @@ class EngineCyclePoolsMixin:
             try:
                 from engine.market_data_bus import get_ohlcv_cached_first
 
+                _tls_dl = getattr(getattr(self, "_pool_tls", None), "deadline", None)
+                _in_hot_pool = _tls_dl is not None
+                _cycle_map = getattr(self, "_last_cycle_ohlcv_map", None)
+                _cycle_ts = getattr(self, "_last_cycle_ohlcv_map_ts", None)
+                if (
+                    _cycle_ts is not None
+                    and (aae_facade().time.monotonic() - float(_cycle_ts)) > 90.0
+                ):
+                    _cycle_map = None
                 fetched = get_ohlcv_cached_first(
                     clean_sym,
                     exchange=exchange,
                     interval=interval,
                     days=days,
                     min_bars=min_bars,
-                    ohlcv_map=getattr(self, "_last_cycle_ohlcv_map", None),
-                    allow_rest_fallback=True,
+                    ohlcv_map=_cycle_map,
+                    allow_rest_fallback=not _in_hot_pool,
                 )
                 is_empty_miss = fetched is None or (
                     hasattr(fetched, "empty") and bool(fetched.empty)
                 )
+                if is_empty_miss and _in_hot_pool and not is_test_env:
+                    try:
+                        from engine.shared_executors import get_io_executor
+
+                        get_io_executor().submit(
+                            get_ohlcv_cached_first,
+                            clean_sym,
+                            exchange=exchange,
+                            interval=interval,
+                            days=days,
+                            min_bars=min_bars,
+                            allow_rest_fallback=True,
+                        )
+                    except Exception as exc_bg_ohlcv:
+                        logger.debug(
+                            "[AutoAlertEngine] Background OHLCV backfill skipped for %s: %s",
+                            clean_sym,
+                            exc_bg_ohlcv,
+                        )
                 if cache_map is not None and cache_lock is not None:
                     now_store = aae_facade().time.monotonic()
                     # Short 15s negative miss memo prevents Fyers->Flattrade->yfinance retry storms under congestion.
@@ -310,7 +342,10 @@ class EngineCyclePoolsMixin:
                 if isinstance(v, tuple) and len(v) == 5 and v[0] == today_slug
             }
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(snap), encoding="utf-8")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(snap))
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)
         except Exception as e_orb_sv:
             logger.debug(f"[AutoAlertEngine] ORB disk save skipped: {e_orb_sv}")
@@ -372,11 +407,13 @@ class EngineCyclePoolsMixin:
                 0.5, min(effective_timeout, outer_deadline - aae_facade().time.monotonic() - 1.5)
             )
         deadline = aae_facade().time.monotonic() + effective_timeout
+        cancel_event = threading.Event()
 
         def _bounded_eval(sym: str) -> Any:
-            if aae_facade().time.monotonic() >= deadline:
+            if cancel_event.is_set() or aae_facade().time.monotonic() >= deadline:
                 return []
             prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+            prev_cancel = getattr(pool_tls, "cancel_event", None) if pool_tls is not None else None
             prev_rate_dl = None
             set_rate_dl = None
             try:
@@ -388,11 +425,15 @@ class EngineCyclePoolsMixin:
                 set_rate_dl = None
             if pool_tls is not None:
                 pool_tls.deadline = deadline
+                pool_tls.cancel_event = cancel_event
             try:
+                if cancel_event.is_set():
+                    return []
                 return eval_fn(sym)
             finally:
                 if pool_tls is not None:
                     pool_tls.deadline = prev_dl
+                    pool_tls.cancel_event = prev_cancel
                 if set_rate_dl is not None:
                     set_rate_dl(prev_rate_dl)
 
@@ -423,11 +464,13 @@ class EngineCyclePoolsMixin:
                         sym = future_to_sym.get(fut, "?")
                         logger.debug(f"[AutoAlertEngine] {label} worker error on {sym}: {e_fut}")
             except concurrent.futures.TimeoutError:
+                cancel_event.set()
                 aae_facade()._cancel_pending_futures(future_to_sym.keys(), owner=self)
                 logger.info(
                     f"[AutoAlertEngine] {label} timeout ({effective_timeout:.1f}s) reached. Proceeding with {len(candidates)} candidate alerts."
                 )
         finally:
+            cancel_event.set()
             if not is_persistent:
                 aae_facade()._shutdown_executor_nonblocking(executor)
 
@@ -464,11 +507,13 @@ class EngineCyclePoolsMixin:
                 0.5, min(effective_timeout, outer_deadline - aae_facade().time.monotonic() - 1.5)
             )
         map_deadline = aae_facade().time.monotonic() + effective_timeout
+        cancel_event = threading.Event()
 
         def _bounded_map_fn(item: Any) -> Any:
-            if aae_facade().time.monotonic() >= map_deadline:
+            if cancel_event.is_set() or aae_facade().time.monotonic() >= map_deadline:
                 return None
             prev_dl = getattr(pool_tls, "deadline", None) if pool_tls is not None else None
+            prev_cancel = getattr(pool_tls, "cancel_event", None) if pool_tls is not None else None
             prev_rate_dl = None
             set_rate_dl = None
             try:
@@ -480,11 +525,15 @@ class EngineCyclePoolsMixin:
                 set_rate_dl = None
             if pool_tls is not None:
                 pool_tls.deadline = map_deadline
+                pool_tls.cancel_event = cancel_event
             try:
+                if cancel_event.is_set():
+                    return None
                 return fn(item)
             finally:
                 if pool_tls is not None:
                     pool_tls.deadline = prev_dl
+                    pool_tls.cancel_event = prev_cancel
                 if set_rate_dl is not None:
                     set_rate_dl(prev_rate_dl)
 
@@ -506,11 +555,13 @@ class EngineCyclePoolsMixin:
                 except Exception as exc:
                     logger.debug(f"[AutoAlertEngine] {label} worker error: {exc}")
         except concurrent.futures.TimeoutError:
+            cancel_event.set()
             aae_facade()._cancel_pending_futures(future_to_item.keys(), owner=self)
             logger.info(
                 f"[AutoAlertEngine] {label} timeout ({effective_timeout:.1f}s) reached; proceeding with {len(outputs)} completed items."
             )
         finally:
+            cancel_event.set()
             if not is_persistent:
                 aae_facade()._shutdown_executor_nonblocking(executor)
         return outputs

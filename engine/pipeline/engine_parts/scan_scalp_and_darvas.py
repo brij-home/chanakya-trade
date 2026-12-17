@@ -373,7 +373,7 @@ class EngineScanScalpDarvasMixin:
                         from engine.market_data_bus import get_chain_cached_first
 
                         chain = get_chain_cached_first(
-                            clean, chains_map=chains_map, allow_rest_fallback=not is_test_env
+                            clean, chains_map=chains_map, allow_rest_fallback=False
                         )
                     except Exception as exc_ch:
                         logger.debug(

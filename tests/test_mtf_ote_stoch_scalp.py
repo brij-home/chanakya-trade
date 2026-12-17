@@ -976,4 +976,4 @@ def test_mtf_ote_stoch_end_to_end_telegram_apex_gate_and_render(monkeypatch):
 
     rendered = render_auto_alert(al, in_market=True)
     assert "MTF OTE STOCH SCALP" in rendered
-    assert "NEW CALL" in rendered
+    assert "NEW SETUP" in rendered

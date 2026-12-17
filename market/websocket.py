@@ -1131,8 +1131,14 @@ class WebSocketManager:
             return False
         try:
             from market.fyers_sdk_hardening import install_fyers_sdk_hardening
-            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
+            from market.fyers_ws_arbiter import (
+                get_fyers_ws_arbiter,
+                should_run_fyers_order_socket,
+            )
             from fyers_apiv3.FyersWebsocket import data_ws
+
+            if should_run_fyers_order_socket():
+                return False
 
             install_fyers_sdk_hardening()
             arbiter = get_fyers_ws_arbiter()
@@ -1206,6 +1212,124 @@ class WebSocketManager:
         if age < 0 or age > max_age_seconds:
             return None
         return dict(snap)
+
+    def get_fresh_l2_depth_snapshots(self, max_age_seconds: float = 30.0) -> dict[str, dict]:
+        """Return shallow copies of all fresh Channel-12 DepthUpdate books safely under lock."""
+        now_ts = time.time()
+        fresh: dict[str, dict] = {}
+        with self._lock:
+            items = list(self._depth_5_cache.items())
+        for k, snap in items:
+            if not isinstance(snap, dict):
+                continue
+            recv = float(snap.get("received_at", 0.0) or 0.0)
+            if recv > 0.0 and (now_ts - recv) <= max_age_seconds:
+                fresh[str(k)] = dict(snap)
+        return fresh
+
+    def ingest_external_l2_depth(
+        self,
+        symbol: str,
+        bids: list[dict[str, Any]],
+        asks: list[dict[str, Any]],
+        *,
+        ltp: Optional[float] = None,
+        atp: Optional[float] = None,
+        volume: int = 0,
+        oi: int = 0,
+        provider: str = "flattrade_ws_depth_5",
+    ) -> bool:
+        """Ingest external 5-level depth snapshot (e.g. Flattrade task='d') into _depth_5_cache & BisectDepthBook."""
+        sym = str(symbol or "").strip()
+        if not sym or (not bids and not asks):
+            return False
+
+        norm_bids = [
+            {
+                "price": float(b["price"]),
+                "qty": int(b.get("qty", b.get("quantity", 0)) or 0),
+                "quantity": int(b.get("qty", b.get("quantity", 0)) or 0),
+                "orders": max(1, int(b.get("orders", 1) or 1)),
+            }
+            for b in bids[:5]
+            if float(b.get("price", 0.0) or 0.0) > 0
+            and int(b.get("qty", b.get("quantity", 0)) or 0) > 0
+        ]
+        norm_asks = [
+            {
+                "price": float(a["price"]),
+                "qty": int(a.get("qty", a.get("quantity", 0)) or 0),
+                "quantity": int(a.get("qty", a.get("quantity", 0)) or 0),
+                "orders": max(1, int(a.get("orders", 1) or 1)),
+            }
+            for a in asks[:5]
+            if float(a.get("price", 0.0) or 0.0) > 0
+            and int(a.get("qty", a.get("quantity", 0)) or 0) > 0
+        ]
+        if not norm_bids and not norm_asks:
+            return False
+
+        now_ts = time.time()
+        tot_b5 = sum(int(x["qty"]) for x in norm_bids)
+        tot_a5 = sum(int(x["qty"]) for x in norm_asks)
+        ratio5 = round(tot_b5 / max(tot_a5, 1), 3) if tot_a5 > 0 else 1.0
+        best_bid = float(norm_bids[0]["price"]) if norm_bids else 0.0
+        best_ask = float(norm_asks[0]["price"]) if norm_asks else 0.0
+        eff_ltp = float(ltp) if ltp and float(ltp) > 0 else 0.0
+        if eff_ltp <= 0 and best_bid > 0 and best_ask > 0:
+            eff_ltp = round((best_bid + best_ask) / 2.0, 2)
+
+        depth_snap = {
+            "status": "ok",
+            "market_data_state": "LIVE",
+            "depth_level": 5,
+            "provider": provider,
+            "symbol": sym,
+            "bids": norm_bids,
+            "asks": norm_asks,
+            "total_buy_qty": tot_b5,
+            "total_sell_qty": tot_a5,
+            "bid_ask_ratio": ratio5,
+            "order_book_imbalance_ratio": ratio5,
+            "ltp": eff_ltp if eff_ltp > 0 else None,
+            "atp": float(atp) if atp and float(atp) > 0 else None,
+            "volume": int(volume or 0),
+            "oi": int(oi or 0),
+            "received_at": now_ts,
+        }
+        with self._lock:
+            self._depth_5_cache[sym] = depth_snap
+            if ":" in sym:
+                self._depth_5_cache[sym.split(":", 1)[1]] = depth_snap
+            self._cap_caches_locked()
+
+        clean_sym = sym.split(":", 1)[1] if ":" in sym else sym
+        if "-" in clean_sym:
+            clean_sym = clean_sym.split("-", 1)[0]
+        clean_sym = clean_sym.strip().upper()
+        tick_obj = Tick(
+            symbol=sym,
+            ltp=eff_ltp,
+            volume=int(volume or 0),
+            bid=best_bid,
+            ask=best_ask,
+            bid_qty=int(norm_bids[0]["qty"]) if norm_bids else 0,
+            ask_qty=int(norm_asks[0]["qty"]) if norm_asks else 0,
+            oi=int(oi or 0),
+            atp=float(atp or 0.0),
+            received_at=now_ts,
+        )
+        if self._depth_thread is not None and self._depth_thread.is_alive():
+            try:
+                enq_m = time.monotonic()
+                if self._depth_head_ts is None:
+                    self._depth_head_ts = enq_m
+                self._depth_queue.put_nowait((enq_m, (clean_sym, norm_bids, norm_asks, tick_obj)))
+            except queue.Full:
+                self._apply_depth_book_update(clean_sym, norm_bids, norm_asks, tick_obj)
+        else:
+            self._apply_depth_book_update(clean_sym, norm_bids, norm_asks, tick_obj)
+        return True
 
     def _sanitize_sdk_subscription_state(self) -> tuple[int, int, set[str]]:
         """
@@ -1439,6 +1563,9 @@ class WebSocketManager:
         self._connected_ws_id = cur_ws_id
         with self._lock:
             self._subscribed.clear()
+            pending_depth = sorted(self._depth_subscribed)
+            if pending_depth:
+                self._depth_subscribed.clear()
         logger.info("WebSocket: connected")
         try:
             from market.ws_subscription_manager import get_ws_subscription_manager
@@ -1449,6 +1576,11 @@ class WebSocketManager:
                 f"[WebSocket] Failed to restore subscriptions on connect: {exc}",
                 exc_info=True,
             )
+        if pending_depth:
+            try:
+                self.subscribe_depth(pending_depth)
+            except Exception as exc_d:
+                logger.debug(f"[WebSocket] Pending depth subscription replay note: {exc_d}")
 
     def _schedule_proactive_reconnect(self, delay_sec: Optional[float] = None) -> None:
         """Schedules proactive reconnect with single-flight thread safety and market-aware cadence."""

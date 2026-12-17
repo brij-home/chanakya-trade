@@ -1307,6 +1307,17 @@ def _start_websocket(broker: BrokerAPI) -> None:
     ):
         return
     try:
+        from config.runtime_profile import get_process_role
+
+        process_role = get_process_role()
+    except Exception:
+        process_role = "all"
+    if process_role == "control":
+        logger.info(
+            "[Session] Control-plane role active (CHANAKYA_PROCESS_ROLE=control); broker WebSocket/TBT ownership delegated to compute worker."
+        )
+        return
+    try:
         broker_name = getattr(broker, "name", "").lower()
         broker_cls_name = broker.__class__.__name__
 
@@ -1338,16 +1349,20 @@ def _start_websocket(broker: BrokerAPI) -> None:
         if (broker_name == "flattrade" or broker_cls_name == "FlattradeAPI") and hasattr(
             broker, "start_websocket"
         ):
+            from config.log_hygiene import install_websocket_close_filter
+
+            install_websocket_close_filter()
+            from brokers.flattrade import _int as _ft_int
+            from brokers.flattrade import _num as _ft_num
+            from brokers.flattrade import extract_noren_depth_levels
             from engine.market_matrix import get_market_matrix
-            from market.streaming import normalize_flattrade_tick
+            from market.streaming import market_streams, normalize_flattrade_tick
+            from market.websocket import Tick, ws_manager
 
             def _on_flattrade_tick(raw: dict) -> None:
                 try:
                     event = normalize_flattrade_tick(raw)
                     if event and event.last_price > 0:
-                        from market.streaming import market_streams
-                        from market.websocket import Tick, ws_manager
-
                         market_streams.publish(event)
                         get_market_matrix().on_tick(event)
 
@@ -1375,6 +1390,45 @@ def _start_websocket(broker: BrokerAPI) -> None:
                         if event.provider_symbol:
                             tick_updates[event.provider_symbol] = c_tick
                         ws_manager.update_ticks(tick_updates)
+
+                    bids, asks = extract_noren_depth_levels(raw)
+                    if bids or asks:
+                        canon_depth_sym = str(
+                            raw.get("canonical_symbol")
+                            or (event.canonical_instrument_id if event else "")
+                            or raw.get("ts")
+                            or ""
+                        ).strip()
+                        if canon_depth_sym and ":" not in canon_depth_sym:
+                            ex_raw = str(raw.get("e") or raw.get("exch") or "NSE").upper()
+                            canon_depth_sym = f"{ex_raw}:{canon_depth_sym}"
+                        if canon_depth_sym:
+                            ws_manager.ingest_external_l2_depth(
+                                canon_depth_sym,
+                                bids,
+                                asks,
+                                ltp=(
+                                    event.last_price
+                                    if event and event.last_price > 0
+                                    else _ft_num(raw.get("lp") or raw.get("ltp")) or None
+                                ),
+                                atp=(
+                                    event.atp
+                                    if event and event.atp
+                                    else _ft_num(raw.get("ap") or raw.get("atp")) or None
+                                ),
+                                volume=(
+                                    int(event.volume)
+                                    if event and event.volume is not None
+                                    else _ft_int(raw.get("v"))
+                                ),
+                                oi=(
+                                    int(event.oi)
+                                    if event and event.oi is not None
+                                    else _ft_int(raw.get("oi"))
+                                ),
+                                provider="flattrade_ws_depth_5",
+                            )
                 except Exception as e_tick:
                     logger.debug(f"[flattrade_ws] Tick handling error: {e_tick}")
 
@@ -1385,6 +1439,11 @@ def _start_websocket(broker: BrokerAPI) -> None:
                 # Subscribe Flattrade strictly to known index registry symbols to avoid 1380-symbol REST search storm
                 index_subs = list(_FLATTRADE_INDEX_REGISTRY.keys())
                 broker.subscribe(index_subs)
+                if process_role == "compute" or process_role == "all":
+                    from market.fyers_tbt_manager import fyers_tbt_manager
+
+                    if getattr(fyers_tbt_manager, "_started", False):
+                        fyers_tbt_manager._schedule_async_sync()
             except Exception as e_sub:
                 logger.debug(f"[brokers.session] Flattrade ws subscription seed notice: {e_sub}")
             return
@@ -1407,7 +1466,8 @@ def _start_websocket(broker: BrokerAPI) -> None:
 
                 _skip_dup_tbt = False
                 if (
-                    "uvicorn" not in sys.modules
+                    process_role == "all"
+                    and "uvicorn" not in sys.modules
                     and "web.api" not in sys.modules
                     and not os.getenv("PYTEST_CURRENT_TEST")
                     and os.getenv("FORCE_STANDALONE_TBT") != "1"

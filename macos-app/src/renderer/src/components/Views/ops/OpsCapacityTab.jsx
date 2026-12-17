@@ -104,8 +104,8 @@ export default function OpsCapacityTab({
             <div className="p-2 rounded bg-elevated border border-border/50">
               <span className="text-muted block text-[10px]">Minute / Sec Rate</span>
               <strong className="text-text">
-                {rg.requests_last_min ?? 0}/{Math.round(rg.max_per_min || 500)} rpm • {rg.requests_last_sec ?? 0}/
-                {Math.round(rg.max_per_sec || 10)} rps
+                {rg.requests_last_min ?? 0}/{Math.round(rg.max_per_min || 360)} rpm • {rg.requests_last_sec ?? 0}/
+                {Math.round(rg.max_per_sec || 8)} rps
               </strong>
             </div>
             <div className="p-2 rounded bg-elevated border border-border/50">

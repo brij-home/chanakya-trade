@@ -312,6 +312,7 @@ def test_reconcile_and_prune_out_of_scope_preserves_exposures_and_fails_closed_o
     path = tmp_path / "subscriptions.json"
     monkeypatch.setattr(module, "_get_cache_path", lambda: path)
     monkeypatch.setattr(module, "CORE_BASE_SYMBOLS", ["NSE:NIFTY50-INDEX", "NSE:SBIN-EQ"])
+    monkeypatch.setattr(module, "is_contract_expired", lambda *a, **kw: False)
     path.write_text(
         json.dumps(
             {

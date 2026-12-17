@@ -192,10 +192,14 @@ class EngineCycleQuotesOhlcvMixin:
                     )
                     if mm_df is not None and len(mm_df) > 0:
                         if df is not None and len(df) > 0:
-                            import pandas as _pd
+                            df_last = df.index[-1]
+                            mm_last = mm_df.index[-1]
+                            if mm_last > df_last:
+                                mm_tail = mm_df[mm_df.index > df_last]
+                                if len(mm_tail) > 0:
+                                    import pandas as _pd
 
-                            df = _pd.concat([df, mm_df])
-                            df = df[~df.index.duplicated(keep="last")].sort_index()
+                                    df = _pd.concat([df, mm_tail])
                         else:
                             df = mm_df
 
@@ -282,6 +286,22 @@ class EngineCycleQuotesOhlcvMixin:
             if isinstance(m, dict) and m:
                 evicted += len(m)
                 m.clear()
+        with getattr(self, "_lock", threading.Lock()):
+            now_ep = aae_facade().time.time()
+            ttl_cd = float(getattr(self, "_cooldown_ttl", 600.0) or 600.0)
+            for cd_attr in ("_cooldowns", "_dispatch_cooldowns"):
+                cd = getattr(self, cd_attr, None)
+                if isinstance(cd, dict) and cd:
+                    expired = [k for k, ts in cd.items() if (now_ep - float(ts or 0.0)) > ttl_cd]
+                    for k in expired:
+                        cd.pop(k, None)
+                    evicted += len(expired)
+        try:
+            from engine.detectors.mtf_ote_stoch_payload import trim_session_baseline_oi
+
+            evicted += int(trim_session_baseline_oi() or 0)
+        except Exception as exc_trim_oi:
+            logger.debug(f"[AutoAlertEngine] Baseline OI trim skipped: {exc_trim_oi}")
         return evicted
 
     def _get_cycle_quotes(self, symbols: Optional[list[str]] = None) -> dict[str, Any]:

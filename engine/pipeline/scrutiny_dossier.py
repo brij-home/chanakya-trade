@@ -54,11 +54,33 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
     risk_pts = abs(ltp - sl) if sl > 0 else 1.0
     reward_pts = abs(t1 - ltp) if t1 > 0 else 2.5
 
-    # Coordinate Consistency: When an executable option plan is attached, compute
-    # Sniper R:R and Expected Value (EV) in option premium space so EV matches
-    # the executable option ticket (never Spot R:R paired with Option R:R).
+    # Coordinate Consistency: When an executable spread or option plan is attached,
+    # compute Sniper R:R and Expected Value (EV) in that exact ticket's payoff space
+    # so EV never mismatches the displayed vehicle R:R.
     act_p = getattr(alert, "actionable_plan", None) or (
         alert.get("actionable_plan") if isinstance(alert, dict) else None
+    )
+    hedge_p = (act_p.get("hedge_plan") if isinstance(act_p, dict) else None) or metrics.get(
+        "hedge_plan"
+    )
+    inst_type = str((act_p.get("instrument_type") if isinstance(act_p, dict) else "") or "").upper()
+    pref_veh = str(
+        (
+            (hedge_p.get("preferred_vehicle") if isinstance(hedge_p, dict) else None)
+            or (act_p.get("preferred_vehicle") if isinstance(act_p, dict) else None)
+            or getattr(alert, "preferred_vehicle", None)
+            or ""
+        )
+    ).upper()
+    is_spread_ticket = bool(
+        isinstance(hedge_p, dict)
+        and float(hedge_p.get("net_debit_per_share", 0.0) or 0.0) > 0.0
+        and float(hedge_p.get("max_profit", 0.0) or 0.0) > 0.0
+        and (
+            inst_type == "OPTION_SPREAD"
+            or pref_veh == "SPREAD_ONLY"
+            or getattr(alert, "execution_style_mandate", "") == "HEDGED_SPREAD_MANDATORY"
+        )
     )
     opt_p = act_p.get("option_plan") if isinstance(act_p, dict) else None
     opt_e = float(
@@ -76,7 +98,19 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
         or (opt_p.get("t1_premium", 0.0) if isinstance(opt_p, dict) else 0.0)
         or 0.0
     )
-    if opt_e > 0 and opt_s > 0 and opt_t > opt_e > opt_s:
+    if is_spread_ticket:
+        sp_max_l = float(hedge_p.get("max_loss", 0.0) or 0.0)
+        sp_max_p = float(hedge_p.get("max_profit", 0.0) or 0.0)
+        if sp_max_l > 0 and sp_max_p > 0:
+            risk_pts = sp_max_l
+            reward_pts = sp_max_p
+        else:
+            sp_deb = float(hedge_p.get("net_debit_per_share", 0.0) or 0.0)
+            sp_width = float(hedge_p.get("strike_width", 0.0) or 0.0)
+            if sp_deb > 0 and sp_width > sp_deb:
+                risk_pts = sp_deb
+                reward_pts = sp_width - sp_deb
+    elif opt_e > 0 and opt_s > 0 and opt_t > opt_e > opt_s:
         risk_pts = abs(opt_e - opt_s)
         reward_pts = abs(opt_t - opt_e)
 
@@ -437,8 +471,39 @@ def build_scrutiny_prompt(auditor: Any, alert: Any) -> str:
         if t1 > ltp * 4.0 or (u_spot and abs(t1 - float(u_spot)) / float(u_spot) < 0.35):
             t1 = round(ltp + 2.0 * max(0.5, abs(ltp - sl)), 1)
 
-    risk_pts = abs(ltp - sl)
-    reward_pts = abs(t1 - ltp)
+    # Coordinate Payoff Parity: when SPREAD_ONLY / OPTION_SPREAD is active, show the
+    # executable spread's net debit, spread SL, 70% target, and spread R:R to Tier-2 LLM.
+    hedge_p = (act_plan.get("hedge_plan") if isinstance(act_plan, dict) else None) or (
+        metrics.get("hedge_plan") if isinstance(metrics, dict) else None
+    )
+    inst_type_u = str(
+        (act_plan.get("instrument_type") if isinstance(act_plan, dict) else "") or ""
+    ).upper()
+    pref_veh_u = str(
+        (
+            (hedge_p.get("preferred_vehicle") if isinstance(hedge_p, dict) else None)
+            or (act_plan.get("preferred_vehicle") if isinstance(act_plan, dict) else None)
+            or getattr(alert, "preferred_vehicle", None)
+            or ""
+        )
+    ).upper()
+    is_spread_prompt = bool(
+        isinstance(hedge_p, dict)
+        and float(hedge_p.get("net_debit_per_share", 0.0) or 0.0) > 0.0
+        and float(hedge_p.get("max_profit", 0.0) or 0.0) > 0.0
+        and (inst_type_u == "OPTION_SPREAD" or pref_veh_u == "SPREAD_ONLY")
+    )
+    if is_spread_prompt:
+        ltp = float(hedge_p.get("net_debit_per_share", ltp) or ltp)
+        sl = float(hedge_p.get("spread_stop_loss", sl) or sl)
+        t1 = float(hedge_p.get("booking_target_70", t1) or t1)
+        sp_max_l = float(hedge_p.get("max_loss", 0.0) or 0.0)
+        sp_max_p = float(hedge_p.get("max_profit", 0.0) or 0.0)
+        risk_pts = sp_max_l if sp_max_l > 0 else max(0.01, abs(ltp - sl))
+        reward_pts = sp_max_p if sp_max_p > 0 else abs(t1 - ltp)
+    else:
+        risk_pts = abs(ltp - sl)
+        reward_pts = abs(t1 - ltp)
     rr_str = f"1:{reward_pts / risk_pts:.2f}" if risk_pts > 0 else "N/A"
 
     # ── Macro-Aware Prompt for Commodity and Currency Alerts ──────────────
@@ -545,10 +610,32 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
             smc_features.append("PDH_LIQUIDITY_SWEEP")
         if metrics.get("pdl_sweep"):
             smc_features.append("PDL_LIQUIDITY_SWEEP")
+        if metrics.get("day_high_sweep"):
+            smc_features.append("DAY_HIGH_LIQUIDITY_SWEEP")
+        if metrics.get("day_low_sweep"):
+            smc_features.append("DAY_LOW_LIQUIDITY_SWEEP")
         if metrics.get("choch"):
             smc_features.append("CHOCH_REVERSAL")
         if metrics.get("mss"):
             smc_features.append("MSS_STRUCTURE_SHIFT")
+        cpr_d = metrics.get("cpr_data") or metrics.get("cpr")
+        u_spot_m = float(metrics.get("spot") or getattr(alert, "underlying_spot", 0.0) or 0.0)
+        if isinstance(cpr_d, dict) and u_spot_m > 0 and cpr_d.get("bc") and cpr_d.get("tc"):
+            bc_v = float(cpr_d["bc"])
+            tc_v = float(cpr_d["tc"])
+            cpr_pos = (
+                "ABOVE_CPR"
+                if u_spot_m > tc_v
+                else ("BELOW_CPR" if u_spot_m < bc_v else "INSIDE_CPR")
+            )
+            cpr_pct = (
+                ((u_spot_m - bc_v) / bc_v * 100.0)
+                if u_spot_m < bc_v
+                else (((u_spot_m - tc_v) / tc_v * 100.0) if u_spot_m > tc_v else 0.0)
+            )
+            smc_features.append(
+                f"CPR_{metrics.get('cpr_type', 'NORMAL')}: {cpr_pos} ({cpr_pct:+.2f}%)"
+            )
         if metrics.get("order_block"):
             smc_features.append(f"OB: {metrics['order_block']}")
         if metrics.get("fvg"):
@@ -575,7 +662,14 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
         )
         ivp = metrics.get("iv_percentile") or metrics.get("iv") or "N/A"
         delta = metrics.get("delta") or "N/A"
-        deriv_summary = f"Structure: {mandate} | Delta: {delta} | IV: {ivp}"
+        gex_cw = metrics.get("gex_call_wall")
+        gex_pw = metrics.get("gex_put_wall")
+        gex_note = (
+            f" | GEX Walls: Put ₹{float(gex_pw):,.0f} / Call ₹{float(gex_cw):,.0f} ({metrics.get('gamma_regime', '')})"
+            if (gex_cw and gex_pw)
+            else ""
+        )
+        deriv_summary = f"Structure: {mandate} | Delta: {delta} | IV: {ivp}{gex_note}"
     else:
         deriv_summary = "Cash Equity / Futures Order Flow"
 

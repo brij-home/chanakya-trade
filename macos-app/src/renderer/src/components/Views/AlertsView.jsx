@@ -61,6 +61,7 @@ import { isAllOrEmpty, normalizeToSet, mergeAlertsInPlace } from './alerts/alert
 import AutoAlertCard from './alerts/AutoAlertCard'
 import InstitutionalTradeInspector from './alerts/InstitutionalTradeInspector'
 import { ManualAlertCard, CreateAlertPanel } from './alerts/ManualAlertComponents'
+import VirtualizedCardList from '../UI/VirtualizedCardList'
 
 // Institutional active validation check re-exported from canonical alertHelpers
 export { isAlertActive }
@@ -574,10 +575,30 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     const handleSyncEvent = () => {
       loadAutoAlerts(false)
     }
+    const handleScrutinyUpdate = (e) => {
+      const detail = e?.detail
+      const aid = detail?.alert_id
+      if (!aid || !detail?.scrutiny) return
+      setAutoAlerts((prev) =>
+        prev.map((a) => {
+          if ((a.alert_id || a.id) !== aid) return a
+          const nextConf =
+            typeof detail.confidence === 'number'
+              ? Math.max(Number(a.confidence || 0), detail.confidence)
+              : a.confidence
+          return {
+            ...a,
+            confidence: nextConf,
+            metrics: { ...(a.metrics || {}), scrutiny: detail.scrutiny },
+          }
+        })
+      )
+    }
     window.addEventListener('new-market-alert', handleLiveAlert)
     window.addEventListener('auto-alert-archived', handleAlertArchived)
     window.addEventListener('auto-alerts-bulk-archived', handleBulkArchived)
     window.addEventListener('auto-alerts-sync', handleSyncEvent)
+    window.addEventListener('alert-scrutiny-update', handleScrutinyUpdate)
 
     // Clear event dispatched from SSE auto_alerts_cleared broadcast
     const handleClearEvent = (e) => {
@@ -604,6 +625,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       window.removeEventListener('auto-alert-archived', handleAlertArchived)
       window.removeEventListener('auto-alerts-bulk-archived', handleBulkArchived)
       window.removeEventListener('auto-alerts-sync', handleSyncEvent)
+      window.removeEventListener('alert-scrutiny-update', handleScrutinyUpdate)
       stopSyncPoll()
     }
   }, [loadAlerts, loadAutoAlerts, chimeEnabled])
@@ -1721,8 +1743,13 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     }
 
     return (
-      <div className={densityMode === 'compact' ? 'space-y-1.5' : densityMode === 'split' ? 'space-y-2' : 'space-y-3'}>
-        {items.map(({ alert: alt, history }) => {
+      <VirtualizedCardList
+        items={items}
+        threshold={24}
+        estimateSize={densityMode === 'compact' ? 76 : densityMode === 'split' ? 165 : 290}
+        className={densityMode === 'compact' ? 'space-y-1.5' : densityMode === 'split' ? 'space-y-2' : 'space-y-3'}
+        getItemKey={({ alert: alt }) => alt.alert_id || alt.id || alt.symbol}
+        renderItem={({ alert: alt, history }) => {
           const alertKey = alt.alert_id || alt.id || alt.symbol
           const isRowExpanded = expandedRows.has(alertKey)
           const isSelected = (activeSelectedAlert?.alert_id || activeSelectedAlert?.id || activeSelectedAlert?.symbol) === alertKey
@@ -1791,8 +1818,8 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
               />
             </div>
           )
-        })}
-      </div>
+        }}
+      />
     )
   }
 

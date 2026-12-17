@@ -511,20 +511,21 @@ class FyersCircuitBreaker:
                         bool(count_rate_gate_strike) and not is_non_quota_throttle
                     )
                     if rate_gate_ref is not None:
-                        gate_cooldown = (
-                            bounded_retry
-                            if bounded_retry > 0
-                            else (None if self._cooldown_sec >= 60.0 else self._cooldown_sec)
-                        )
-                        gate_action = (
-                            "rate_limited",
-                            {
-                                "cooldown_sec": gate_cooldown,
-                                "count_strike": effective_count_strike,
-                                "bucket": "TX" if target == CircuitPlane.EXECUTION else "DATA",
-                                "source_reason": (error_message or "")[:120],
-                            },
-                        )
+                        if not is_non_quota_throttle:
+                            gate_cooldown = (
+                                bounded_retry
+                                if bounded_retry > 0
+                                else (None if self._cooldown_sec >= 60.0 else self._cooldown_sec)
+                            )
+                            gate_action = (
+                                "rate_limited",
+                                {
+                                    "cooldown_sec": gate_cooldown,
+                                    "count_strike": effective_count_strike,
+                                    "bucket": "TX" if target == CircuitPlane.EXECUTION else "DATA",
+                                    "source_reason": (error_message or "")[:120],
+                                },
+                            )
                         if (
                             effective_count_strike
                             and plan_name == "PRIME"

@@ -323,9 +323,9 @@ def detect_multibagger_breakouts(
             if al:
                 alerts.append(al)
     else:
-        from engine.shared_executors import get_scan_executor
+        from engine.shared_executors import get_io_executor
 
-        executor = get_scan_executor()
+        executor = get_io_executor()
         futures = [executor.submit(_eval_single, s) for s in target_symbols]
         for fut in concurrent.futures.as_completed(futures):
             try:

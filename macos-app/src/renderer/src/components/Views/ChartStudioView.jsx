@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, memo } from 'react'
 import CandlestickChart from '../Charts/CandlestickChart'
 import SmartTypeahead from '../Common/SmartTypeahead'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useRealtimeMarket, useSymbolTicker } from '../../hooks/useRealtimeMarket'
 import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
 import { formatLivePrice, formatLiveChange } from '../../utils/marketDataUtils'
@@ -20,11 +20,11 @@ function ChartStudioView({
   initialTimeframe = '15m',
 }) {
   const { call } = useAPI()
-  const { getTicker } = useRealtimeMarket()
   const activeView = useChatStore((s) => s.activeView)
   const setActiveView = useChatStore((s) => s.setActiveView)
 
   const [symbol, setSymbol] = useState(initialSymbol)
+  const liveTick = useSymbolTicker(symbol)
   const [timeframe, setTimeframe] = useState(initialTimeframe)
   const [layoutMode, setLayoutMode] = useState('single') // 'single' | 'dual'
   const [isSidecarOpen, setIsSidecarOpen] = useState(true)
@@ -43,7 +43,6 @@ function ChartStudioView({
   }
 
   const resolvedExchange = useMemo(() => getSymbolExchange(symbol), [symbol])
-  const liveTick = getTicker(symbol)
   const curLtp = liveTick?.ltp != null && Number(liveTick.ltp) > 0
     ? Number(liveTick.ltp)
     : (liveTick?.price != null && Number(liveTick.price) > 0 ? Number(liveTick.price) : null)

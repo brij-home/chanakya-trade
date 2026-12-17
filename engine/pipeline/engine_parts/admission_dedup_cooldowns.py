@@ -62,26 +62,23 @@ class EngineAdmissionDedupCooldownsMixin:
                 ):
                     return False
 
-                try:
-                    c_str = (cand_a.created_at or "").replace(" IST", "").strip()
-
-                    cand_dt = aae_facade().datetime.fromisoformat(c_str)
-                    if cand_dt.tzinfo is None:
-                        cand_dt = cand_dt.replace(tzinfo=IST)
-
-                    cand_ts = cand_dt.timestamp()
-
-                    # 25-minute lock for index options, 45 minutes for equities
-
+                cand_ts = float(getattr(cand_a, "created_epoch", 0.0) or 0.0)
+                if cand_ts <= 0.0:
+                    try:
+                        c_str = (cand_a.created_at or "").replace(" IST", "").strip()
+                        cand_dt = aae_facade().datetime.fromisoformat(c_str)
+                        if cand_dt.tzinfo is None:
+                            cand_dt = cand_dt.replace(tzinfo=IST)
+                        cand_ts = cand_dt.timestamp()
+                    except Exception as e_suppressed:
+                        logger.debug(
+                            f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
+                        )
+                        cand_ts = 0.0
+                if cand_ts > 0.0:
                     max_lock = 1500.0 if clean_target in aae_facade()._INDEX_SYMS_SET else 2700.0
-
                     if (now - cand_ts) >= max_lock:
                         return False
-
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
-                    )
 
                 return True
 
@@ -94,14 +91,8 @@ class EngineAdmissionDedupCooldownsMixin:
                 active_diff_detector = next(
                     (
                         a
-                        for a in self._alerts
-                        if a.symbol.replace("NSE:", "")
-                        .replace("BSE:", "")
-                        .replace("MCX:", "")
-                        .replace("NFO:", "")
-                        .strip()
-                        .upper()
-                        == clean_target
+                        for a in self._get_alerts_by_symbol_unlocked(clean_target)
+                        if self._clean_sym(a.symbol) == clean_target
                         and a.direction == alert.direction
                         and a.alert_type != alert.alert_type
                         and a.is_active
@@ -280,18 +271,12 @@ class EngineAdmissionDedupCooldownsMixin:
 
                 if (now - last_sym_time) < self._cooldown_ttl:
                     has_active_today = any(
-                        a.symbol.replace("NSE:", "")
-                        .replace("BSE:", "")
-                        .replace("MCX:", "")
-                        .replace("NFO:", "")
-                        .strip()
-                        .upper()
-                        == clean_target
+                        self._clean_sym(a.symbol) == clean_target
                         and a.direction == alert.direction
                         and a.is_active
                         and a.alert_id != alert.alert_id
                         and _is_same_session(a, alert_dt_date)
-                        for a in self._alerts
+                        for a in self._get_alerts_by_symbol_unlocked(clean_target)
                     )
 
                     if has_active_today:
@@ -327,7 +312,7 @@ class EngineAdmissionDedupCooldownsMixin:
                 and a.is_active
                 and not a.is_invalidated
                 and a.stage not in ("INVALIDATED", "COMPLETED", "EXPIRED", "TARGET_ACHIEVED")
-                for a in self._alerts
+                for a in self._get_alerts_by_symbol_unlocked(root_comm)
             )
 
             last_root_t = self._cooldowns.get(f"{root_comm}:{alert.direction}", 0.0)
@@ -357,7 +342,7 @@ class EngineAdmissionDedupCooldownsMixin:
         ):
             existing_active_indices = [
                 a
-                for a in self._alerts
+                for a in self._get_active_alerts_unlocked()
                 if a.alert_id != alert.alert_id
                 and (
                     a.symbol.replace("NSE:", "")

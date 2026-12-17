@@ -426,6 +426,14 @@ MANIFEST: dict = {
                         "type": "string",
                         "description": "Filter by EARLY_WARNING or IGNITED",
                     },
+                    "segment": {
+                        "type": "string",
+                        "description": "Filter by FNO_INDEX, FNO_STOCK, EQUITY, COMMODITY, CURRENCY, or CRYPTO",
+                    },
+                    "vehicle": {
+                        "type": "string",
+                        "description": "Filter by NAKED_CALL, NAKED_PUT, HEDGED_SPREAD, RATIO_SPREAD, FUTURES, SPOT_CASH, or CRYPTO_SPOT",
+                    },
                 },
             },
             "output_description": "List of AutoAlert objects with quantitative proof metrics and actionable trade plans.",

@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
+import { useEnsureMarketStream, useMarketStore } from '../../hooks/useRealtimeMarket'
 import { getSymbolExchange } from '../../data/universeData'
 
 export default function TopOpportunitiesModal({ isOpen, onClose, onOpenOrderTicket }) {
@@ -11,7 +11,8 @@ export default function TopOpportunitiesModal({ isOpen, onClose, onOpenOrderTick
   const [categories, setCategories] = useState([])
   const [tgNotification, setTgNotification] = useState(null)
   const { call } = useAPI()
-  const { getTicker } = useRealtimeMarket()
+  useEnsureMarketStream()
+  const getTicker = useCallback((sym) => useMarketStore.getState().getTicker(sym), [])
   const sendDraft = useChatStore((s) => s.sendDraft)
 
   // Fetch taxonomy categories on mount

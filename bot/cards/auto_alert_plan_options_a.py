@@ -8,8 +8,10 @@ import logging
 import re
 from typing import Any, Optional
 
+from engine.alert_identity import canonical_alert_symbol
 from market.instruments import format_strike
 from bot.cards._facade import templates_facade
+from bot.cards.primitives import compute_rr_from_levels, dedupe_option_action_and_contract
 
 logger = logging.getLogger("bot.alert_templates")
 
@@ -37,19 +39,8 @@ def _aa_render_option_plan_a(state: Any) -> Optional[str]:
             else alert.symbol
         )
     )
-    # Deduplicate option type from action verb if contract display already has it
-    # e.g., act="BUY PE", inst="BSE 3200 PE" -> act="BUY", inst="BSE 3200 PE"
     inst_u = inst.upper()
-    if any(tok in inst_u for tok in (" CE", " PE", "CE", "PE")) and any(
-        tok in act.upper() for tok in (" CE", " PE")
-    ):
-        act = re.sub(r"\b(CE|PE)\b", "", act, flags=re.IGNORECASE).strip()
-        act = re.sub(r"\s+", " ", act)
-    if "SPREAD" in inst_u and "SPREAD" in act.upper():
-        act = re.sub(
-            r"\b(?:BEAR|BULL)?\s*(?:PUT|CALL)?\s*SPREAD\b", "", act, flags=re.IGNORECASE
-        ).strip()
-        act = "BUY" if not act else act
+    act = dedupe_option_action_and_contract(act, inst)
 
     # If action is labelled as SPREAD but a hedge plan box is rendered below,
     # the primary top ticket represents the single option contract (Naked Leg).
@@ -91,7 +82,7 @@ def _aa_render_option_plan_a(state: Any) -> Optional[str]:
                 pref_veh = "NAKED_OPTION_OR_SPREAD"
         if pref_veh == "SPREAD_ONLY" and not is_primed:
             act = "EXECUTE HEDGED SPREAD"
-            spread_ref_inline = " <b>[🛡️ HEDGED SPREAD MANDATED 👇 — DO NOT BUY NAKED]</b>"
+            spread_ref_inline = ""
         elif is_primed:
             act = "📡 RADAR WATCH"
             spread_ref_inline = " <b>[⚠️ WATCHLIST RADAR — DO NOT ENTER PREMATURELY]</b>"
@@ -148,7 +139,6 @@ def _aa_render_option_plan_a(state: Any) -> Optional[str]:
         if (not prem_entry or float(prem_entry) <= 0) and spot_val > 0:
             try:
                 from engine.option_resolver import resolve_option_contract
-                from engine.alert_identity import canonical_alert_symbol
 
                 clean_s = canonical_alert_symbol(getattr(alert, "symbol", ""))
                 dyn_sl = None
@@ -249,7 +239,12 @@ def _aa_render_option_plan_a(state: Any) -> Optional[str]:
     except Exception:
         calc_rr = None
 
-    rr = calc_rr or actionable_plan.get("risk_reward", "1:3.0")
+    rr = (
+        calc_rr
+        or actionable_plan.get("risk_reward")
+        or compute_rr_from_levels(entry_val, None, None)
+        or "N/A"
+    )
 
     ev_val = None
     if isinstance(getattr(alert, "metrics", None), dict):
@@ -272,6 +267,7 @@ def _aa_render_option_plan_a(state: Any) -> Optional[str]:
     # Validate Scale Separation Invariant: opt_cmp MUST NOT be the spot price
     if opt_cmp is not None and spot_val > 0 and opt_cmp >= (spot_val * 0.35):
         opt_cmp = None
+    cand_ltp = getattr(state, "cand_ltp", None)
     if opt_cmp is None:
         cand_ltp = getattr(alert, "ltp", None)
         if (
@@ -325,74 +321,39 @@ def _aa_render_option_plan_a(state: Any) -> Optional[str]:
     warn_str = f"\n• {friday_warn}" if friday_warn else ""
 
     # Late session clock warning (between canonical square-off cutoff and segment close)
-    if "act" in locals():
-        state.act = locals()["act"]
-    if "act_raw" in locals():
-        state.act_raw = locals()["act_raw"]
-    if "actionable_plan" in locals():
-        state.actionable_plan = locals()["actionable_plan"]
-    if "cand_ltp" in locals():
-        state.cand_ltp = locals()["cand_ltp"]
-    if "canonical_alert_symbol" in locals():
-        state.canonical_alert_symbol = locals()["canonical_alert_symbol"]
-    if "entry" in locals():
-        state.entry = locals()["entry"]
-    if "entry_val" in locals():
-        state.entry_val = locals()["entry_val"]
-    if "ev_str" in locals():
-        state.ev_str = locals()["ev_str"]
-    if "exp_date" in locals():
-        state.exp_date = locals()["exp_date"]
-    if "exp_line" in locals():
-        state.exp_line = locals()["exp_line"]
-    if "has_hedge_box" in locals():
-        state.has_hedge_box = locals()["has_hedge_box"]
-    if "inst" in locals():
-        state.inst = locals()["inst"]
-    if "inst_u" in locals():
-        state.inst_u = locals()["inst_u"]
-    if "is_primed" in locals():
-        state.is_primed = locals()["is_primed"]
-    if "m_t" in locals():
-        state.m_t = locals()["m_t"]
-    if "opt_cmp" in locals():
-        state.opt_cmp = locals()["opt_cmp"]
-    if "opt_cmp_str" in locals():
-        state.opt_cmp_str = locals()["opt_cmp_str"]
-    if "pref_veh" in locals():
-        state.pref_veh = locals()["pref_veh"]
-    if "raw_contract" in locals():
-        state.raw_contract = locals()["raw_contract"]
-    if "resolved_hp" in locals():
-        state.resolved_hp = locals()["resolved_hp"]
-    if "rr" in locals():
-        state.rr = locals()["rr"]
-    if "sl" in locals():
-        state.sl = locals()["sl"]
-    if "spot_ref" in locals():
-        state.spot_ref = locals()["spot_ref"]
-    if "spread_ref_inline" in locals():
-        state.spread_ref_inline = locals()["spread_ref_inline"]
-    if "t1_disp" in locals():
-        state.t1_disp = locals()["t1_disp"]
-    if "t2_disp" in locals():
-        state.t2_disp = locals()["t2_disp"]
-    if "t3_disp" in locals():
-        state.t3_disp = locals()["t3_disp"]
-    if "tgt" in locals():
-        state.tgt = locals()["tgt"]
-    if "tgt2" in locals():
-        state.tgt2 = locals()["tgt2"]
-    if "tgt2_str" in locals():
-        state.tgt2_str = locals()["tgt2_str"]
-    if "tgt3" in locals():
-        state.tgt3 = locals()["tgt3"]
-    if "tgt3_str" in locals():
-        state.tgt3_str = locals()["tgt3_str"]
-    if "vt" in locals():
-        state.vt = locals()["vt"]
-    if "wait_rule" in locals():
-        state.wait_rule = locals()["wait_rule"]
-    if "warn_str" in locals():
-        state.warn_str = locals()["warn_str"]
+    state.act = act
+    state.act_raw = act_raw
+    state.actionable_plan = actionable_plan
+    state.cand_ltp = cand_ltp
+    state.canonical_alert_symbol = canonical_alert_symbol
+    state.entry = entry
+    state.entry_val = entry_val
+    state.ev_str = ev_str
+    state.exp_date = exp_date
+    state.exp_line = exp_line
+    state.has_hedge_box = has_hedge_box
+    state.inst = inst
+    state.inst_u = inst_u
+    state.is_primed = is_primed
+    state.m_t = m_t
+    state.opt_cmp = opt_cmp
+    state.opt_cmp_str = opt_cmp_str
+    state.pref_veh = pref_veh
+    state.raw_contract = raw_contract
+    state.resolved_hp = resolved_hp
+    state.rr = rr
+    state.sl = sl
+    state.spot_ref = spot_ref
+    state.spread_ref_inline = spread_ref_inline
+    state.t1_disp = t1_disp
+    state.t2_disp = t2_disp
+    state.t3_disp = t3_disp
+    state.tgt = tgt
+    state.tgt2 = tgt2
+    state.tgt2_str = tgt2_str
+    state.tgt3 = tgt3
+    state.tgt3_str = tgt3_str
+    state.vt = vt
+    state.wait_rule = wait_rule
+    state.warn_str = warn_str
     return None

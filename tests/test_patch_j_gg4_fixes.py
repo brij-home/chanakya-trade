@@ -483,3 +483,192 @@ def test_paper_shadow_executor_unconditionally_blocks_biocon_and_non_gg4(tmp_pat
     finally:
         ol.close_orders_db()
         cw_mod._DEFAULT_WATCHDOG = None
+
+
+def test_s4_0dte_condor_steps_inward_when_006d_wings_illiquid_lt_4():
+    from engine.detection_context import DetectionContext
+    from engine.detectors.defined_risk_neutral import detect_defined_risk_neutral
+
+    reset_gg4_trace_cache()
+    ts = pd.date_range("2026-12-15 09:15", "2026-12-15 10:25", freq="5min", tz=IST)
+    df_5m = pd.DataFrame(
+        {"open": 25940.0, "high": 26055.0, "low": 25810.0, "close": 25945.0, "volume": 100_000.0},
+        index=ts,
+    )
+    daily_idx = pd.date_range("2026-11-10", "2026-12-14", freq="B", tz=IST)
+    closes_d = [25900.0 + ((-1) ** i) * 35.0 for i in range(len(daily_idx))]
+    df_daily = pd.DataFrame(
+        {
+            "open": closes_d,
+            "high": [c + 60.0 for c in closes_d],
+            "low": [c - 60.0 for c in closes_d],
+            "close": closes_d,
+            "volume": 1_000_000.0,
+        },
+        index=daily_idx,
+    )
+
+    # 0.06d wings (25750 PE / 26150 CE) are < Rs 4.0; 0.09d wings (25800 PE / 26100 CE) are >= Rs 4.0
+    chain = [
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D1525750PE",
+            underlying="NIFTY",
+            strike=25750.0,
+            expiry="2026-12-15",
+            option_type="PE",
+            last_price=1.5,
+            best_bid=1.45,
+            best_ask=1.55,
+            delta=-0.06,
+            gamma=0.0001,
+            oi=500_000,
+            iv=22.0,
+        ),
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D1525800PE",
+            underlying="NIFTY",
+            strike=25800.0,
+            expiry="2026-12-15",
+            option_type="PE",
+            last_price=5.5,
+            best_bid=5.4,
+            best_ask=5.6,
+            delta=-0.09,
+            gamma=0.0002,
+            oi=700_000,
+            iv=22.0,
+        ),
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D1525850PE",
+            underlying="NIFTY",
+            strike=25850.0,
+            expiry="2026-12-15",
+            option_type="PE",
+            last_price=28.0,
+            best_bid=27.8,
+            best_ask=28.2,
+            delta=-0.20,
+            gamma=0.0004,
+            oi=900_000,
+            iv=22.0,
+        ),
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D1526050CE",
+            underlying="NIFTY",
+            strike=26050.0,
+            expiry="2026-12-15",
+            option_type="CE",
+            last_price=29.0,
+            best_bid=28.8,
+            best_ask=29.2,
+            delta=0.20,
+            gamma=0.0004,
+            oi=950_000,
+            iv=22.0,
+        ),
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D1526100CE",
+            underlying="NIFTY",
+            strike=26100.0,
+            expiry="2026-12-15",
+            option_type="CE",
+            last_price=5.8,
+            best_bid=5.7,
+            best_ask=5.9,
+            delta=0.09,
+            gamma=0.0002,
+            oi=650_000,
+            iv=22.0,
+        ),
+        SimpleNamespace(
+            symbol="NFO:NIFTY26D1526150CE",
+            underlying="NIFTY",
+            strike=26150.0,
+            expiry="2026-12-15",
+            option_type="CE",
+            last_price=1.4,
+            best_bid=1.35,
+            best_ask=1.45,
+            delta=0.06,
+            gamma=0.0001,
+            oi=450_000,
+            iv=22.0,
+        ),
+    ]
+    ctx = DetectionContext(
+        symbol="NFO:NIFTY",
+        canonical_symbol="NIFTY",
+        exchange="NFO",
+        segment="FNO_INDEX",
+        ltp=25945.0,
+        prev_close=25962.0,
+        candles_5m=df_5m,
+        candles_15m=df_5m,
+        candles_daily=df_daily,
+        option_chain=chain,
+        vix=14.0,
+        timestamp=datetime(2026, 12, 15, 10, 27, tzinfo=IST),
+    )
+    alert = detect_defined_risk_neutral(ctx, ref_time=ctx.timestamp, trinity_only=True)
+    assert alert is not None
+    assert alert.metrics["golden_goose_sleeve"] == "S4_0DTE_CONDOR_COMB"
+    assert alert.metrics["hedged_spread"]["wing_delta"] == 0.09
+    assert alert.metrics["hedged_spread"]["buy_wings_l2_clean"] is True
+    assert all(leg["premium"] >= 4.0 for leg in alert.metrics["hedged_spread"]["legs"])
+
+    # Outside 10:15-10:35 window, trinity_only=True must suppress legacy non-GG4 condors
+    assert (
+        detect_defined_risk_neutral(
+            ctx, ref_time=datetime(2026, 12, 15, 11, 0, tzinfo=IST), trinity_only=True
+        )
+        is None
+    )
+
+
+def test_get_ohlc_never_sprays_bse_prefix_for_nse_derivative():
+    import market.quotes as mq
+
+    seen_batches = []
+
+    def _fake_get_quote(instruments, **kwargs):
+        seen_batches.append(list(instruments))
+        return {
+            instruments[0]: mq.Quote(
+                symbol=instruments[0],
+                last_price=134.5,
+                open=130.0,
+                high=136.0,
+                low=129.0,
+                close=131.0,
+                volume=1000,
+            )
+        }
+
+    with patch("market.quotes.get_quote", side_effect=_fake_get_quote):
+        res = mq.get_ohlc("NSE:HEROMOTOCO26DEC5300CE")
+    assert res["last_price"] == 134.5
+    assert seen_batches
+    assert not any(s.startswith(("BSE:", "BFO:", "MCX:")) for batch in seen_batches for s in batch)
+
+
+def test_warm_index_cycle_context_respects_wall_budget():
+    import time as _t
+    from engine.pipeline.universe_scheduler import warm_index_cycle_context
+
+    def _slow_ohlcv(sym, **kwargs):
+        _t.sleep(1.2)
+        return None
+
+    chains_map = {}
+    ohlcv_map = {}
+    t0 = _t.monotonic()
+    warm_index_cycle_context(
+        ["NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"],
+        chains_map=chains_map,
+        ohlcv_map=ohlcv_map,
+        resolve_exchange_fn=lambda s: "BSE" if s == "SENSEX" else "NSE",
+        get_index_ohlcv_fn=_slow_ohlcv,
+        wall_budget_sec=0.5,
+    )
+    elapsed = _t.monotonic() - t0
+    assert elapsed < 1.5

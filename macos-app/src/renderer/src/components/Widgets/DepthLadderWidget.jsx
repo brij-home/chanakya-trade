@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { getBaseUrl, useChatStore } from '../../store/chatStore'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
+import { isMultiplexWebSocketSupported, subscribeMultiplexChannel } from '../../utils/multiplexStream'
 
 /**
  * DepthLadderWidget — Institutional DOM (Depth of Market) Ladder Widget
@@ -105,12 +106,30 @@ export default function DepthLadderWidget({
     setLoading(true)
     fetchDepth()
 
-    // 1. Attempt sub-100ms real-time SSE stream with polling fallback
+    // 1. Attempt multiplexed WebSocket dom:<symbol>, falling back to SSE/polling
     let eventSource = null
+    let unsubMultiplex = null
     let stopPoll = null
     const baseUrl = getBaseUrl(sidecarPort)
 
-    if (typeof EventSource !== 'undefined' && cleanSymbol) {
+    if (isMultiplexWebSocketSupported() && cleanSymbol) {
+      unsubMultiplex = subscribeMultiplexChannel(`dom:${cleanSymbol}`, sidecarPort, {
+        onMessage: (parsed) => {
+          if (!isMountedRef.current) return
+          const payload = parsed?.data || parsed
+          if (payload && (payload.bids || payload.asks || payload.best_bid != null)) {
+            setData(payload)
+            setError(null)
+            setLoading(false)
+          }
+        },
+        onError: () => {
+          if (!stopPoll && isMountedRef.current) {
+            stopPoll = createVisibilityInterval(fetchDepth, refreshIntervalMs, { immediateOnVisible: true })
+          }
+        },
+      })
+    } else if (typeof EventSource !== 'undefined' && cleanSymbol) {
       try {
         const streamUrl = `${baseUrl}/api/market/order-book/${encodeURIComponent(cleanSymbol)}/stream`
         eventSource = new EventSource(streamUrl)
@@ -151,6 +170,7 @@ export default function DepthLadderWidget({
         abortControllerRef.current.abort()
         abortControllerRef.current = null
       }
+      if (unsubMultiplex) unsubMultiplex()
       if (eventSource) eventSource.close()
       if (stopPoll) stopPoll()
     }

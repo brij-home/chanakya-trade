@@ -39,6 +39,39 @@ from brokers.base import (
 logger = logging.getLogger("brokers.flattrade")
 log = logger
 
+
+def _log_flattrade_ws_notice(error: Any) -> None:
+    """Log WebSocket transport errors cleanly, downgrading off-market transient resets to INFO."""
+    err_str = str(error)
+    err_lower = err_str.lower()
+    if "1000" in err_str or "normally" in err_lower:
+        log.info(f"[Flattrade] WebSocket notice: {error}")
+        return
+    is_transient_sock = any(
+        sig in err_lower
+        for sig in (
+            "10054",
+            "10060",
+            "10061",
+            "timed out",
+            "forcibly closed",
+            "connection is already closed",
+        )
+    )
+    is_off_market = False
+    if is_transient_sock:
+        try:
+            from market.calendar import is_market_open as _ft_mkt_open
+
+            is_off_market = not _ft_mkt_open("NSE") and not _ft_mkt_open("MCX")
+        except Exception as e_cal:
+            log.debug(f"[Flattrade] Market-open check skipped: {e_cal}")
+    if is_off_market:
+        log.info(f"[Flattrade] WebSocket off-market notice: {error}")
+    else:
+        log.warning(f"[Flattrade] WebSocket notice: {error}")
+
+
 from config.paths import app_data_path
 from market.single_flight_cache import BoundedTTLCache
 
@@ -322,6 +355,27 @@ def _canonical_symbol(value: Any) -> str:
     return symbol[:-3] if symbol.upper().endswith("-EQ") else symbol
 
 
+def extract_noren_depth_levels(
+    raw: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse 5-level PiConnect/Noren depth keys (bp1..5, sp1..5) into canonical book levels."""
+    bids: list[dict[str, Any]] = []
+    asks: list[dict[str, Any]] = []
+    for level in range(1, 6):
+        bp = _num(raw.get(f"bp{level}"))
+        bq = _int(raw.get(f"bq{level}"))
+        bo = max(1, _int(raw.get(f"bo{level}"), 1))
+        if bp > 0 and bq > 0:
+            bids.append({"price": bp, "qty": bq, "quantity": bq, "orders": bo})
+
+        sp = _num(raw.get(f"sp{level}"))
+        sq = _int(raw.get(f"sq{level}"))
+        so = max(1, _int(raw.get(f"so{level}"), 1))
+        if sp > 0 and sq > 0:
+            asks.append({"price": sp, "qty": sq, "quantity": sq, "orders": so})
+    return bids, asks
+
+
 class FlattradeAPI(BrokerAPI):
     """Flattrade Pi Connect REST adapter with headless TOTP auto-login."""
 
@@ -429,6 +483,7 @@ class FlattradeAPI(BrokerAPI):
         self._ws_stop = threading.Event()
         self._ws_wake = threading.Event()
         self._subscriptions: set[str] = set()
+        self._depth_subscriptions: set[str] = set()
         self._sub_lock = threading.Lock()
         self._ws_lock = threading.RLock()
         self._rest_executor = None
@@ -879,6 +934,43 @@ class FlattradeAPI(BrokerAPI):
             gate.notify_rate_limited(2.0)
         if endpoint == "SearchScrip" and response.status_code == 404:
             return {"stat": "Ok", "values": []}
+
+        def _retry_after_reauth(reason: str) -> dict[str, Any]:
+            log.info(
+                f"[Flattrade] Session expired during {endpoint} ({reason}). Reloading/re-authenticating and retrying once..."
+            )
+            with _GLOBAL_FT_AUTH_LOCK:
+                if not self._token or self._token == used_token:
+                    self._token = ""
+                    if not (self._load_token() and self._token != used_token):
+                        self.complete_login()
+            body["uid"] = self.user_id
+            retry_raw = f"jData={json.dumps(body, separators=(',', ':'))}&jKey={self._token}"
+            r2 = self._client.post(
+                f"{self.api_url}{endpoint}",
+                content=retry_raw,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            r2.raise_for_status()
+            res2 = r2.json()
+            if isinstance(res2, dict) and str(res2.get("stat", "")).lower() in ("ok", "success"):
+                return res2
+            msg2 = (
+                res2.get("emsg") or res2.get("error")
+                if isinstance(res2, dict)
+                else type(res2).__name__
+            )
+            raise RuntimeError(f"Flattrade {endpoint} retry failed: {msg2}")
+
+        if response.status_code == 401 and authenticated:
+            if (
+                self.user_id
+                and self._password
+                and self._totp_secret
+                and self._api_key
+                and self._api_secret
+            ):
+                return _retry_after_reauth("HTTP 401")
         response.raise_for_status()
         try:
             result = response.json()
@@ -912,31 +1004,7 @@ class FlattradeAPI(BrokerAPI):
                     and self._api_secret
                 ):
                     try:
-                        log.info(
-                            f"[Flattrade] Session expired during {endpoint}. Auto-reauthenticating and retrying once..."
-                        )
-                        with _GLOBAL_FT_AUTH_LOCK:
-                            # Only clear/relogin if another thread has not already replaced `used_token`
-                            if not self._token or self._token == used_token:
-                                self._token = ""
-                                if not (self._load_token() and self._token != used_token):
-                                    self.complete_login()
-                        body["uid"] = self.user_id
-                        retry_raw = (
-                            f"jData={json.dumps(body, separators=(',', ':'))}&jKey={self._token}"
-                        )
-                        r2 = self._client.post(
-                            f"{self.api_url}{endpoint}",
-                            content=retry_raw,
-                            headers={"Content-Type": "application/x-www-form-urlencoded"},
-                        )
-                        r2.raise_for_status()
-                        res2 = r2.json()
-                        if isinstance(res2, dict) and str(res2.get("stat", "")).lower() in (
-                            "ok",
-                            "success",
-                        ):
-                            return res2
+                        return _retry_after_reauth(str(message))
                     except Exception as e_retry:
                         log.warning(
                             f"[Flattrade] Auto-retry after re-auth failed for {endpoint}: {e_retry}"
@@ -2078,10 +2146,16 @@ class FlattradeAPI(BrokerAPI):
                         if sub_lock is not None:
                             with sub_lock:
                                 subs_snap = sorted(self._subscriptions)
+                                depth_subs_snap = sorted(
+                                    getattr(self, "_depth_subscriptions", set())
+                                )
                         else:
                             subs_snap = sorted(self._subscriptions)
+                            depth_subs_snap = sorted(getattr(self, "_depth_subscriptions", set()))
                         if subs_snap:
                             self._send_subscription_batches(ws, subs_snap, task="t")
+                        if depth_subs_snap:
+                            self._send_subscription_batches(ws, depth_subs_snap, task="d")
                     else:
                         log.warning(
                             f"[Flattrade] WebSocket authentication rejected ({msg}). "
@@ -2133,10 +2207,7 @@ class FlattradeAPI(BrokerAPI):
                 )
             ):
                 ws_attempt_state["gateway_err"] = True
-            if "1000" in err_str or "normally" in err_lower:
-                log.info(f"[Flattrade] WebSocket notice: {error}")
-            else:
-                log.warning(f"[Flattrade] WebSocket notice: {error}")
+            _log_flattrade_ws_notice(error)
 
         _hb_stop = threading.Event()
         _hb_lock = threading.Lock()
@@ -2194,9 +2265,13 @@ class FlattradeAPI(BrokerAPI):
                 sub_lock = getattr(self, "_sub_lock", None)
                 if sub_lock is not None:
                     with sub_lock:
-                        has_subs = bool(self._subscriptions)
+                        has_subs = bool(
+                            self._subscriptions or getattr(self, "_depth_subscriptions", None)
+                        )
                 else:
-                    has_subs = bool(self._subscriptions)
+                    has_subs = bool(
+                        self._subscriptions or getattr(self, "_depth_subscriptions", None)
+                    )
                 if not has_subs and on_order is None and os.environ.get("CHANAKYA_TESTING") != "1":
                     if wake_evt is not None:
                         wake_evt.clear()
@@ -2324,6 +2399,59 @@ class FlattradeAPI(BrokerAPI):
                     )
             if tokens:
                 self._send_subscription_batches(ws_obj, tokens, task="u")
+
+    def subscribe_depth(self, instruments: list[str], max_symbols: int = 80) -> list[str]:
+        """Subscribe to 5-level Noren depth updates (task='d') without consuming Fyers WS slots."""
+        if not instruments:
+            return []
+        depth_subs = getattr(self, "_depth_subscriptions", None)
+        if depth_subs is None:
+            depth_subs = set()
+            self._depth_subscriptions = depth_subs
+
+        sub_lock = getattr(self, "_sub_lock", None)
+        if sub_lock is not None:
+            with sub_lock:
+                already = set(depth_subs)
+        else:
+            already = set(depth_subs)
+
+        remaining_cap = max(0, int(max_symbols) - len(already))
+        if remaining_cap <= 0:
+            return []
+
+        new_tokens: list[str] = []
+        subscribed_instruments: list[str] = []
+        for instrument in dict.fromkeys(str(i).strip() for i in instruments if str(i).strip()):
+            if len(new_tokens) >= remaining_cap:
+                break
+            try:
+                resolved = self._resolve_instrument(instrument)
+                token = f"{resolved['exch']}|{resolved['token']}"
+                if token in already or token in new_tokens:
+                    continue
+                new_tokens.append(token)
+                subscribed_instruments.append(instrument)
+            except Exception as e_dsub:
+                log.debug(f"[Flattrade] Resolve failed for depth sub {instrument}: {e_dsub}")
+
+        if not new_tokens:
+            return []
+
+        if sub_lock is not None:
+            with sub_lock:
+                depth_subs.update(new_tokens)
+        else:
+            depth_subs.update(new_tokens)
+
+        ws_obj = self._ws
+        if ws_obj:
+            self._send_subscription_batches(ws_obj, new_tokens, task="d")
+        wake_evt = getattr(self, "_ws_wake", None)
+        if wake_evt is not None:
+            wake_evt.set()
+        log.info(f"[Flattrade] Subscribed {len(new_tokens)} symbol(s) to 5-level Depth (task='d')")
+        return subscribed_instruments
 
     def subscribe_websocket(self, instruments: list[str], on_tick: Optional[Any] = None) -> None:
         """Canonical streaming interface matching primary adapters: ensures WS started and subscribes."""

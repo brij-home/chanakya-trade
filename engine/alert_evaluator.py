@@ -2630,6 +2630,21 @@ def evaluate_alert_targets_and_trailing(
 
         de_risk_thresh = 0.50 if is_option else 0.65
         be_lock_thresh = 1.15 if (is_option and is_bullish) else 0.80
+        _is_spread_only = False
+        if is_option:
+            try:
+                from engine.options_hedging import resolve_spread_only_plan
+
+                _is_spread_only = resolve_spread_only_plan(alert) is not None
+            except (ImportError, AttributeError, TypeError, ValueError) as e_sp:
+                logger.debug(f"[alert_evaluator] Spread vehicle check skipped: {e_sp}")
+                _is_spread_only = (
+                    str(getattr(alert, "preferred_vehicle", "") or "").upper() == "SPREAD_ONLY"
+                )
+        _initial_risk_ratio = (initial_risk / entry) if entry > 0 else 0.0
+        _allow_half_r_de_risk = not _is_spread_only and (
+            not is_option or _initial_risk_ratio >= 0.12
+        )
         if (
             be_lock_thresh <= r_multiple < 1.5
             and "BREAKEVEN_LOCKED" not in achieved
@@ -2676,7 +2691,8 @@ def evaluate_alert_targets_and_trailing(
                 )
 
         elif (
-            de_risk_thresh <= r_multiple < be_lock_thresh
+            _allow_half_r_de_risk
+            and de_risk_thresh <= r_multiple < be_lock_thresh
             and "DE_RISK_0_5R" not in achieved
             and "BREAKEVEN_LOCKED" not in achieved
             and "T0_5_ACHIEVED" not in achieved

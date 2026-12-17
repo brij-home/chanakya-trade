@@ -134,6 +134,7 @@ def derive_priority(event_type: str, component: str, severity: str, reason: str)
                 "IN-FLIGHT WARNING",
                 "NO PRICE DATA FOUND",
                 "POSSIBLY DELISTED",
+                "QUOTE NOT FOUND FOR SYMBOL",
                 "FAILOVER TO FALLBACK",
                 "THROTTLED OR HIGH DEMAND",
                 "UNRESPONSIVE SECTOR SCOUT",
@@ -263,6 +264,7 @@ def _load_recent_events_from_disk(limit: int = 250) -> None:
         if not target_file.exists():
             return
         loaded: list[TelemetryEvent] = []
+        seen_code_stale_boots: set[str] = set()
         with target_file.open("r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
@@ -274,6 +276,11 @@ def _load_recent_events_from_disk(limit: int = 250) -> None:
                     comp = data.get("component", "SYSTEM")
                     sev = data.get("severity", "INFO")
                     rsn = data.get("reason", "")
+                    if ev_type == EVENT_CODE_STALE:
+                        boot_key = str((data.get("details") or {}).get("boot_timestamp") or "")
+                        if boot_key in seen_code_stale_boots:
+                            continue
+                        seen_code_stale_boots.add(boot_key)
                     # Suppress spurious Starlette SSE client disconnect, Windows teardown, or test-harness socket artifacts
                     if any(
                         s in rsn
@@ -694,6 +701,8 @@ def get_health_incidents_snapshot(
     active_cutoff_sec = float(active_window_minutes) * 60.0
 
     for ev in reversed(events):
+        if getattr(ev, "event_type", "") == "GG4_DECISION_TRACE":
+            continue
         ts_str = getattr(ev, "timestamp", None)
         if since_str is not None and ts_str and str(ts_str) < since_str:
             continue
@@ -738,6 +747,8 @@ def get_prioritized_incidents(
     target_comp = component.lower() if component else None
 
     for ev in events:
+        if getattr(ev, "event_type", "") == "GG4_DECISION_TRACE":
+            continue
         if since_timestamp is not None:
             ts_str = getattr(ev, "timestamp", None)
             if ts_str and str(ts_str) < str(since_timestamp):
@@ -772,6 +783,8 @@ def get_incident_counts(
     now = datetime.now(timezone.utc)
 
     for ev in events:
+        if getattr(ev, "event_type", "") == "GG4_DECISION_TRACE":
+            continue
         ts_str = getattr(ev, "timestamp", None)
         if since_timestamp is not None:
             if ts_str and str(ts_str) < str(since_timestamp):
@@ -983,6 +996,7 @@ class TelemetryLogHandler(logging.Handler):
                             "FORCIBLY CLOSED BY THE REMOTE HOST",
                             "REMOTE DISCONNECTED",
                             "RESET BY PEER",
+                            "QUOTE NOT FOUND FOR SYMBOL",
                         )
                     )
                     or prio == "P3"
