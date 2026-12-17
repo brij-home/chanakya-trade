@@ -163,20 +163,35 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
     plan_d = getattr(alert, "actionable_plan", None) or {}
     if not isinstance(plan_d, dict):
         plan_d = {}
+    pref_veh = str(
+        plan_d.get("preferred_vehicle")
+        or getattr(alert, "preferred_vehicle", None)
+        or (metrics_d.get("preferred_vehicle") if isinstance(metrics_d, dict) else None)
+        or ""
+    ).upper()
+    inst_type = str(
+        plan_d.get("instrument_type") or getattr(alert, "instrument_type", None) or ""
+    ).upper()
+    hp_primary = plan_d.get("hedge_plan") or (
+        metrics_d.get("hedge_plan") if isinstance(metrics_d, dict) else None
+    )
+    is_explicit_spread_vehicle = bool(
+        getattr(alert, "derivative_type", "") == "SPREAD"
+        or atype == "DEFINED_RISK_NEUTRAL"
+        or "SPREAD" in atype
+        or inst_type == "OPTION_SPREAD"
+        or pref_veh == "SPREAD_ONLY"
+    )
     hp_d = (
-        plan_d.get("hedge_plan")
-        or (metrics_d.get("hedge_plan") if isinstance(metrics_d, dict) else None)
-        or plan_d.get("hedged_spread")
+        hp_primary
+        if hp_primary is not None
+        else (plan_d.get("hedged_spread") if is_explicit_spread_vehicle else None)
     )
     is_defined_risk_spread = bool(
         isinstance(hp_d, dict)
         and not hp_d.get("is_poor_rr")
         and (
-            getattr(alert, "derivative_type", "") == "SPREAD"
-            or atype == "DEFINED_RISK_NEUTRAL"
-            or "SPREAD" in atype
-            or plan_d.get("instrument_type") == "OPTION_SPREAD"
-            or plan_d.get("preferred_vehicle") == "SPREAD_ONLY"
+            is_explicit_spread_vehicle
             or getattr(alert, "execution_style_mandate", "") == "HEDGED_SPREAD_MANDATORY"
         )
     )
@@ -282,7 +297,9 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         if net_debit_sp > 0.0 and sp_sl > 0.0 and sp_sl < net_debit_sp:
             risk_pct = ((net_debit_sp - sp_sl) / net_debit_sp) * 100.0
         else:
-            risk_pct = (risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
+            # Never reuse synthetic `risk_pts = 100.0` (R:R placeholder) as a point loss.
+            actual_risk_pts = abs(entry_anchor - sl) if sl > 0 else 0.0
+            risk_pct = (actual_risk_pts / entry_anchor) * 100.0 if entry_anchor > 0 else 0.0
     elif (
         is_option_premium_levels
         or getattr(alert, "derivative_type", "") == "SPREAD"
@@ -556,6 +573,7 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         )
     if "_is_neutral_spread" in locals():
         ctx._is_neutral_spread = locals()["_is_neutral_spread"]
+    ctx.is_defined_risk_spread = is_defined_risk_spread
     if "atype" in locals():
         ctx.atype = locals()["atype"]
     if "clean_sym" in locals():

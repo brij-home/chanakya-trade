@@ -420,11 +420,12 @@ class ObservabilityRegistry:
         return collected
 
     def clear_metrics(self) -> None:
-        """Clear recorded journey metrics and queue samples."""
+        """Clear recorded journey metrics, queue samples, and provider freshness state."""
         with self._lock:
             self._metrics.clear()
             self._journey_metrics.clear()
             self._queue_samples.clear()
+            self._provider_freshness.clear()
 
     @contextmanager
     def trace_span(

@@ -810,3 +810,52 @@ def test_compute_telemetry_bridges_flattrade_ws_and_filters_code1000(monkeypatch
     )
     assert all(f.filter(rec_normal) for f in ws_log.filters) is False
     assert all(f.filter(rec_real) for f in ws_log.filters) is True
+
+
+def test_geometry_spread_without_debit_uses_actual_sl_not_synthetic_100():
+    from types import SimpleNamespace
+    from engine.pipeline.gates.context import Tier1Context
+    from engine.pipeline.gates.geometry_and_sl import run_geometry_and_sl_gates
+
+    # Low premium option (LTP=22.10, SL=16.60 => 24.9% actual risk), wrapped as SPREAD without net_debit_per_share
+    alert = SimpleNamespace(
+        alert_id="aa-optmom-ce-HDFCBANK-680-ignite",
+        alert_type="OPTIONS_MOMENTUM",
+        symbol="HDFCBANK",
+        exchange="NFO",
+        direction="BULLISH",
+        derivative_type="OPTION",
+        option_type="CE",
+        strike=680.0,
+        contract_symbol="HDFCBANK680CE",
+        ltp=22.10,
+        trigger_level=22.10,
+        stop_loss=16.60,
+        target_level=33.20,
+        time_horizon="INTRADAY",
+        metrics={"hedge_plan": {"risk_reward": "1:2.0", "is_poor_rr": False}},
+        actionable_plan={"instrument_type": "OPTION_SPREAD", "risk_reward": "1:2.0"},
+    )
+    auditor = SimpleNamespace(
+        max_intraday_risk_pct=8.0,
+        min_risk_reward=1.5,
+        _resolve_index_exchange=lambda s: "NSE",
+        _extract_quote_val=lambda *a, **kw: 0.0,
+    )
+    ctx = Tier1Context(
+        auditor=auditor,
+        alert=alert,
+        clean_sym="HDFCBANK",
+        direction="BULLISH",
+        flags={"level_coherence": False, "risk_within_bounds": False, "min_rr_met": False},
+        is_index_sym=False,
+        is_test_runner=True,
+        ltp=22.10,
+        metrics_d=alert.metrics,
+        raw_atype="OPTIONS_MOMENTUM",
+        sl=16.60,
+        t1=33.20,
+        underlying_idx="",
+    )
+    ok, reason, _ = run_geometry_and_sl_gates(ctx)
+    assert ok is True, f"Synthetic 100.0 risk leaked into spread risk_pct: {reason}"
