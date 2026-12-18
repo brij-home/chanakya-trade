@@ -219,7 +219,11 @@ def _compute_trinity_0dte_neutral_context(
         )
         return None
 
-    from engine.defined_risk_spreads import schedule_wing_ws_subscriptions, verify_spread_l2_quotes
+    from engine.defined_risk_spreads import (
+        enrich_chain_bbo_from_quotes,
+        schedule_wing_ws_subscriptions,
+        verify_spread_l2_quotes,
+    )
 
     lot_size = get_fno_lot_size(symbol)
     iv_dec = max(0.10, min(0.45, eff_atm_iv / 100.0))
@@ -232,6 +236,7 @@ def _compute_trinity_0dte_neutral_context(
     selected_wing_delta = wing_delta_candidates[0]
     last_fail_kind = "SPREAD_BUILD_FAILED"
     last_fail_reason = ""
+    working_chain = chain_contracts
     for cand_wd in wing_delta_candidates:
         cand_spread = build_defined_risk_spread(
             underlying=symbol,
@@ -243,7 +248,7 @@ def _compute_trinity_0dte_neutral_context(
             num_lots=num_lots,
             short_delta=None if is_s3_fly else 0.20,
             wing_delta=cand_wd,
-            chain_contracts=chain_contracts if chain_contracts else None,
+            chain_contracts=working_chain if working_chain else None,
         )
         if (
             not cand_spread.legs
@@ -254,13 +259,30 @@ def _compute_trinity_0dte_neutral_context(
             last_fail_kind = "SPREAD_BUILD_FAILED"
             last_fail_reason = ""
             continue
+        if cand_spread.pricing_provenance == "LIVE_CHAIN" and not cand_spread.buy_wings_l2_clean:
+            if all(float(l.premium or 0.0) >= 4.0 for l in cand_spread.legs):
+                enriched_chain = enrich_chain_bbo_from_quotes(cand_spread, working_chain)
+                if enriched_chain is not working_chain:
+                    working_chain = enriched_chain
+                    cand_spread = build_defined_risk_spread(
+                        underlying=symbol,
+                        spot_price=ltp,
+                        strategy=strat_choice,
+                        iv=iv_dec,
+                        dte=0,
+                        lot_size=lot_size,
+                        num_lots=num_lots,
+                        short_delta=None if is_s3_fly else 0.20,
+                        wing_delta=cand_wd,
+                        chain_contracts=working_chain if working_chain else None,
+                    )
         if cand_spread.pricing_provenance != "LIVE_CHAIN" or not cand_spread.buy_wings_l2_clean:
             last_fail_kind = "BUY_WINGS_L2_UNCLEAN"
             last_fail_reason = str(cand_spread.pricing_provenance)
             continue
         all_clean, clean_reason = verify_spread_l2_quotes(
             cand_spread,
-            chain_contracts,
+            working_chain,
             legs_filter="ALL",
             max_spread_pct=0.12,
             min_leg_premium=4.0,

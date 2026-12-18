@@ -439,3 +439,118 @@ export function resolveSpreadClassification(alert) {
     isPureDebitSpread,
   }
 }
+
+export const CANONICAL_VEHICLES = [
+  'NAKED_CALL',
+  'NAKED_PUT',
+  'HEDGED_SPREAD',
+  'RATIO_SPREAD',
+  'FUTURES',
+  'SPOT_CASH',
+  'CRYPTO_SPOT',
+]
+
+const DEFINED_RISK_SPREAD_ALERT_TYPES = new Set([
+  'DEFINED_RISK_NEUTRAL',
+  'IRON_CONDOR',
+  'CREDIT_SPREAD',
+])
+
+export function classifyExecutionVehicle(alert) {
+  if (!alert) return 'SPOT_CASH'
+  const direct = String(alert.execution_vehicle || '').toUpperCase()
+  if (CANONICAL_VEHICLES.includes(direct)) return direct
+
+  const plan = alert.actionable_plan || {}
+  const metrics = alert.metrics || {}
+  const prefVeh = String(plan.preferred_vehicle || alert.preferred_vehicle || '').toUpperCase()
+  const mandate = String(
+    plan.execution_style_mandate || alert.execution_style_mandate || metrics.execution_style_mandate || ''
+  ).toUpperCase()
+  const instType = String(plan.instrument_type || alert.instrument_type || '').toUpperCase()
+  const contract = String(alert.contract_symbol || alert.contract || plan.contract || '').toUpperCase()
+  const symU = String(alert.symbol || '').toUpperCase()
+  const action = String(plan.action || alert.action || '').toUpperCase()
+  const altType = String(alert.alert_type || '').toUpperCase()
+  const derivType = String(alert.derivative_type || '').toUpperCase()
+  const opType = String(alert.option_type || plan.option_type || '').toUpperCase()
+  const dir = String(alert.direction || '').toUpperCase()
+
+  const hp = plan.hedge_plan || plan.hedged_spread || alert.hedge_plan || metrics.hedge_plan
+  const hpObj = hp && typeof hp === 'object' ? hp : null
+  const hpStrat = String(hpObj?.strategy || '').toUpperCase()
+  const hpPref = String(hpObj?.preferred_vehicle || '').toUpperCase()
+  if (prefVeh === 'RATIO_SPREAD_1X2' || hpPref === 'RATIO_SPREAD_1X2' || hpStrat.includes('RATIO')) {
+    return 'RATIO_SPREAD'
+  }
+
+  const hpPoorRr = Boolean(hpObj?.is_poor_rr)
+  const sp = resolveSpreadClassification(alert)
+  if (
+    (!hpPoorRr &&
+      (prefVeh === 'SPREAD_ONLY' ||
+        prefVeh === 'HEDGED_SPREAD' ||
+        prefVeh === 'CREDIT_SPREAD' ||
+        hpPref === 'SPREAD_ONLY' ||
+        mandate === 'HEDGED_SPREAD_MANDATORY')) ||
+    sp.isNeutralSpread ||
+    sp.isPureDebitSpread ||
+    instType === 'OPTION_SPREAD' ||
+    instType === 'SPREAD' ||
+    DEFINED_RISK_SPREAD_ALERT_TYPES.has(altType) ||
+    action.includes('SPREAD') ||
+    contract.includes('SPREAD') ||
+    contract.includes('/')
+  ) {
+    return 'HEDGED_SPREAD'
+  }
+
+  if (
+    contract.includes('FUT') ||
+    symU.includes('FUT') ||
+    derivType === 'FUT' ||
+    prefVeh === 'FUTURES' ||
+    ['FUT', 'FUTURE', 'FUTURES'].includes(instType) ||
+    ['FUTURES', 'STOCK_FUTURES', 'INDEX_FUTURES', 'CURRENCY_BREAKOUT', 'CURRENCY_BREAKDOWN'].includes(altType) ||
+    ['BUY_FUT', 'SELL_SHORT_FUT', 'BUY FUT', 'SHORT FUT'].some((tok) => action.includes(tok))
+  ) {
+    return 'FUTURES'
+  }
+
+  const hasOpt =
+    opType === 'CE' ||
+    opType === 'PE' ||
+    /\b(?:CE|PE)\b|\d+(?:CE|PE)$/.test(contract) ||
+    ['GAMMA_BLAST', 'OPTIONS_MOMENTUM', 'INDEX_CALL_SETUP', 'INDEX_PUT_SETUP'].includes(altType) ||
+    prefVeh === 'DEFINED_RISK_OPTION' ||
+    derivType === 'OPT' ||
+    ['BUY_CALL', 'BUY_PUT', 'BUY CE', 'BUY PE', 'SELL_CALL', 'SELL_PUT'].some((tok) =>
+      action.includes(tok)
+    )
+  if (hasOpt) {
+    if (
+      opType === 'PE' ||
+      contract.endsWith('PE') ||
+      /\bPE\b|\d+PE$/.test(contract) ||
+      altType.includes('PUT') ||
+      action.includes('PUT')
+    ) {
+      return 'NAKED_PUT'
+    }
+    if (
+      opType === 'CE' ||
+      contract.endsWith('CE') ||
+      /\bCE\b|\d+CE$/.test(contract) ||
+      altType.includes('CALL') ||
+      action.includes('CALL')
+    ) {
+      return 'NAKED_CALL'
+    }
+    return ['BEARISH', 'SHORT', 'SELL'].includes(dir) ? 'NAKED_PUT' : 'NAKED_CALL'
+  }
+
+  const seg = classifyAlertSegment(alert)
+  if (seg === 'CRYPTO') return 'CRYPTO_SPOT'
+  if (seg === 'COMMODITY' || seg === 'CURRENCY') return 'FUTURES'
+  return 'SPOT_CASH'
+}

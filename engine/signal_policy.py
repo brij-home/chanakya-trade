@@ -1758,45 +1758,48 @@ def evaluate_candidate_policy(
     # ─────────────────────────────────────────────────────────────────────────
 
     if not skip_empirical_filters:
-        ltp_val = ctx.feature_snapshot.get("ltp") or getattr(alert, "ltp", 0.0)
+        from engine.learning_engine import is_alert_exempt_from_symbol_lockout
 
-        vwap_val = ctx.feature_snapshot.get("vwap")
+        if not is_alert_exempt_from_symbol_lockout(alert):
+            ltp_val = ctx.feature_snapshot.get("ltp") or getattr(alert, "ltp", 0.0)
 
-        is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
-            ctx.canonical_symbol,
-            direction=ctx.direction,
-            ltp=ltp_val,
-            vwap=vwap_val,
-            session_id=ctx.session_id,
-        )
+            vwap_val = ctx.feature_snapshot.get("vwap")
 
-        if is_locked:
-            blocking = GateVerdict(
-                gate_name="LEARNING_LOCKOUT_GATE",
-                category="STRATEGY_FILTER",
-                status="REJECT",
-                reason=f"Learning lockout active: {lock_reason}",
-                evidence={"lock_reason": lock_reason},
-                is_safety_gate=False,
-                veto_code=PolicyVetoCode.LEARNING_LOCKOUT.value,
+            is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
+                ctx.canonical_symbol,
+                direction=ctx.direction,
+                ltp=ltp_val,
+                vwap=vwap_val,
+                session_id=ctx.session_id,
             )
 
-            gate_verdicts.append(blocking)
+            if is_locked:
+                blocking = GateVerdict(
+                    gate_name="LEARNING_LOCKOUT_GATE",
+                    category="STRATEGY_FILTER",
+                    status="REJECT",
+                    reason=f"Learning lockout active: {lock_reason}",
+                    evidence={"lock_reason": lock_reason},
+                    is_safety_gate=False,
+                    veto_code=PolicyVetoCode.LEARNING_LOCKOUT.value,
+                )
 
-            latency = (time.perf_counter() - t0) * 1000.0
+                gate_verdicts.append(blocking)
 
-            return _build_result(
-                "HOLD",
-                "SHADOW_ONLY",
-                q_verdict.conviction_tier,
-                q_verdict.execution_mandate,
-                gate_verdicts,
-                blocking,
-                ctx,
-                now_str,
-                latency,
-                cache_key,
-            )
+                latency = (time.perf_counter() - t0) * 1000.0
+
+                return _build_result(
+                    "HOLD",
+                    "SHADOW_ONLY",
+                    q_verdict.conviction_tier,
+                    q_verdict.execution_mandate,
+                    gate_verdicts,
+                    blocking,
+                    ctx,
+                    now_str,
+                    latency,
+                    cache_key,
+                )
 
     gate_verdicts.append(
         GateVerdict(

@@ -628,22 +628,26 @@ class EngineAdmissionPrefilterMixin:
                     underlying_sym = clean_target
 
             try:
-                from engine.learning_engine import pattern_learning_engine
+                from engine.learning_engine import (
+                    is_alert_exempt_from_symbol_lockout,
+                    pattern_learning_engine,
+                )
 
-                for candidate_sym in set([clean_target, underlying_sym, alert.symbol]):
-                    if not candidate_sym:
-                        continue
+                if not is_alert_exempt_from_symbol_lockout(alert):
+                    for candidate_sym in set([clean_target, underlying_sym, alert.symbol]):
+                        if not candidate_sym:
+                            continue
 
-                    is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
-                        candidate_sym, direction=alert.direction, ltp=alert.ltp
-                    )
-
-                    if is_locked:
-                        logger.info(
-                            f"[AutoAlertEngine] 🛑 Suppressed alert insertion for locked-out {candidate_sym} ({alert.alert_type}): {lock_reason}"
+                        is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
+                            candidate_sym, direction=alert.direction, ltp=alert.ltp
                         )
 
-                        return False
+                        if is_locked:
+                            logger.info(
+                                f"[AutoAlertEngine] 🛑 Suppressed alert insertion for locked-out {candidate_sym} ({alert.alert_type}): {lock_reason}"
+                            )
+
+                            return False
 
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] Lockout check exception: {e}")

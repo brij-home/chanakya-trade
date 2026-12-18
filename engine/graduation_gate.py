@@ -184,6 +184,9 @@ def evaluate_live_graduation_scorecard(
     tco_details: dict[str, Any] = {}
     try:
         from config.discovery_policy import get_discovery_policy
+        from config.runtime_profile import get_process_role
+        from engine.compute_telemetry import read_fresh_compute_telemetry
+        from engine.gg4_trace import get_gg4_trace_summary
         from engine.paper_shadow_executor import paper_shadow_executor
         from storage.state_db import get_execution_tco_breakdown, summarize_execution_tco
 
@@ -196,6 +199,29 @@ def evaluate_live_graduation_scorecard(
         tco_breakdown = get_execution_tco_breakdown(account_id=acct_filter)
         shadow_stat = paper_shadow_executor.get_status_summary()
         focus_prof = get_discovery_policy().profile
+        gg4_trace_summary = get_gg4_trace_summary()
+        compute_shadow_telemetry_available = False
+        compute_env_mismatch = False
+
+        if get_process_role() == "control":
+            comp_tel = read_fresh_compute_telemetry(max_age_sec=60.0)
+            if isinstance(comp_tel, dict):
+                comp_ps = comp_tel.get("paper_shadow")
+                comp_prof = comp_tel.get("discovery_profile")
+                comp_gg4 = comp_tel.get("gg4_trace_summary")
+                if isinstance(comp_ps, dict):
+                    compute_shadow_telemetry_available = True
+                    compute_enabled = bool(comp_ps.get("enabled", False))
+                    if compute_enabled != bool(shadow_stat.get("enabled", False)):
+                        compute_env_mismatch = True
+                    shadow_stat = dict(comp_ps)
+                if isinstance(comp_prof, str) and comp_prof.strip():
+                    if comp_prof.strip() != focus_prof:
+                        compute_env_mismatch = True
+                    focus_prof = comp_prof.strip()
+                if isinstance(comp_gg4, dict):
+                    gg4_trace_summary = dict(comp_gg4)
+
         n_trades = int(tco.get("trade_count", 0))
         avg_slip = float(tco.get("avg_slippage_bps", 0.0))
         avg_tco = float(tco.get("avg_total_tco_bps", 0.0))
@@ -216,6 +242,9 @@ def evaluate_live_graduation_scorecard(
             "allow_non_gg4_shadow": bool(shadow_stat.get("allow_non_gg4", False)),
             "open_shadow_positions": int(shadow_stat.get("open_positions_count", 0)),
             "focus_profile": focus_prof,
+            "compute_shadow_telemetry_available": compute_shadow_telemetry_available,
+            "compute_env_mismatch": compute_env_mismatch,
+            "gg4_trace_summary": gg4_trace_summary,
             "replay_gg4_trade_count": int(tco_breakdown.get("gg4_replay", 0)),
             "legacy_non_gg4_trade_count": int(tco_breakdown.get("legacy_non_gg4", 0)),
             "non_gg4_paper_trade_count": int(tco_breakdown.get("non_gg4_live_paper", 0)),
@@ -225,6 +254,10 @@ def evaluate_live_graduation_scorecard(
                 "and S2 on DTE in {0,2,3,4} with VRP > 0; non-0DTE negative-VRP sessions stand down cleanly."
             ),
         }
+        if compute_env_mismatch:
+            blockers.append(
+                "Control/Compute env mismatch detected (check compute worker AUTO_PAPER_SHADOW_EXECUTE / SESSION_FOCUS_MODE)"
+            )
         if not tco_ok:
             blockers.append(
                 f"Shadow TCO parity unmet: trades={n_trades}/{min_shadow_trades}, "

@@ -418,6 +418,85 @@ def schedule_wing_ws_subscriptions(spread: Optional[DefinedRiskSpread]) -> list[
         return []
 
 
+def enrich_chain_bbo_from_quotes(
+    spread: DefinedRiskSpread,
+    chain_contracts: list[Any],
+) -> list[Any]:
+    """
+    Return a shallow-copied chain list with missing leg `bid`/`ask` hydrated from
+    live `get_quote()` (WS-first, REST fallback) when `/options-chain-v3` omits BBO.
+    """
+    if not spread.legs or not chain_contracts:
+        return list(chain_contracts or [])
+    import os
+
+    if (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or os.environ.get("DEPLOY_MODE") == "test"
+        or "PYTEST_CURRENT_TEST" in os.environ
+    ):
+        return list(chain_contracts)
+    leg_syms = [
+        str(leg.symbol).strip()
+        for leg in spread.legs
+        if str(getattr(leg, "symbol", "") or "").strip().upper().endswith(("CE", "PE"))
+    ]
+    if not leg_syms:
+        return list(chain_contracts)
+    try:
+        from market.quotes import get_quote
+
+        q_map = get_quote(leg_syms, ws_only=True) or {}
+        missing = [s for s in leg_syms if s not in q_map and s.split(":", 1)[-1] not in q_map]
+        if missing:
+            q_map.update(get_quote(missing) or {})
+        if not q_map:
+            return list(chain_contracts)
+        by_sym: dict[str, Any] = {}
+        for k, v in q_map.items():
+            by_sym[str(k)] = v
+            by_sym[str(k).split(":", 1)[-1]] = v
+        out: list[Any] = []
+        for c in chain_contracts:
+            csym = str(_c_attr(c, "symbol", "") or "").strip()
+            q = by_sym.get(csym) or by_sym.get(csym.split(":", 1)[-1])
+            if q is None:
+                out.append(c)
+                continue
+            q_bid = float(getattr(q, "bid", 0.0) or 0.0)
+            q_ask = float(getattr(q, "ask", 0.0) or 0.0)
+            if q_bid > 0 and q_ask > q_bid:
+                if isinstance(c, dict):
+                    c_new = dict(c)
+                    c_new.setdefault("bid", q_bid)
+                    c_new.setdefault("ask", q_ask)
+                    if not float(c_new.get("best_bid") or 0.0):
+                        c_new["best_bid"] = q_bid
+                    if not float(c_new.get("best_ask") or 0.0):
+                        c_new["best_ask"] = q_ask
+                    out.append(c_new)
+                else:
+                    from types import SimpleNamespace
+
+                    c_ns = SimpleNamespace(**vars(c)) if hasattr(c, "__dict__") else c
+                    if hasattr(c_ns, "__dict__"):
+                        if not float(getattr(c_ns, "bid", 0.0) or 0.0):
+                            c_ns.bid = q_bid
+                        if not float(getattr(c_ns, "ask", 0.0) or 0.0):
+                            c_ns.ask = q_ask
+                        if not float(getattr(c_ns, "best_bid", 0.0) or 0.0):
+                            c_ns.best_bid = q_bid
+                        if not float(getattr(c_ns, "best_ask", 0.0) or 0.0):
+                            c_ns.best_ask = q_ask
+                    out.append(c_ns)
+            else:
+                out.append(c)
+        return out
+    except Exception as exc_q:
+        logger.debug("[defined_risk_spreads] Wing BBO quote enrich skipped: %s", exc_q)
+        return list(chain_contracts)
+
+
 def verify_spread_l2_quotes(
     spread: DefinedRiskSpread,
     chain_contracts: Optional[list[Any]] = None,

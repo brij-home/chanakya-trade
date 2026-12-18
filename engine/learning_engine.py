@@ -794,7 +794,7 @@ class PatternLearningEngine:
 
         with self._lock:
             candidates_to_check: list[tuple[str, dict[str, Any]]] = []
-            if dir_clean in ("BULLISH", "BEARISH"):
+            if dir_clean in ("BULLISH", "BEARISH", "NEUTRAL"):
                 k = f"{clean_sym}:{dir_clean}"
                 if k in self._lockouts:
                     candidates_to_check.append((k, self._lockouts[k]))
@@ -2349,3 +2349,40 @@ class PatternLearningEngine:
 
 # Global singleton instance
 pattern_learning_engine = PatternLearningEngine()
+
+
+def is_alert_exempt_from_symbol_lockout(alert: Any) -> bool:
+    """
+    Return True for verified GG4_INDEX sleeves (S1-S4).
+
+    GG4 sleeves enforce their own strict 1-trade-per-(sleeve, underlying, session_date)
+    budget via `RiskLimits.check_gg4_session_budget()` and must not be silenced by
+    unrelated naked-scalp Two-Strike Lockouts on the same index underlying.
+    """
+    if alert is None:
+        return False
+    from config.constants import GG4_INDEX_SLEEVES
+
+    metrics = (
+        getattr(alert, "metrics", None) if not isinstance(alert, dict) else alert.get("metrics")
+    )
+    plan = (
+        getattr(alert, "actionable_plan", None)
+        if not isinstance(alert, dict)
+        else alert.get("actionable_plan")
+    )
+    metrics_d = metrics if isinstance(metrics, dict) else {}
+    plan_d = plan if isinstance(plan, dict) else {}
+    spread_d = plan_d.get("hedged_spread") or metrics_d.get("hedged_spread")
+    spread_slv = spread_d.get("golden_goose_sleeve") if isinstance(spread_d, dict) else None
+    sleeve = (
+        str(
+            metrics_d.get("golden_goose_sleeve")
+            or plan_d.get("golden_goose_sleeve")
+            or spread_slv
+            or ""
+        )
+        .upper()
+        .strip()
+    )
+    return sleeve in GG4_INDEX_SLEEVES

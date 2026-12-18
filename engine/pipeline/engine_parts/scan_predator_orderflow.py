@@ -319,6 +319,7 @@ class EngineScanPredatorOrderflowMixin:
         quotes_map: Optional[dict[str, Any]] = None,
         ohlcv_map: Optional[dict[str, Any]] = None,
         chains_map: Optional[dict[str, Any]] = None,
+        indices_only: bool = False,
     ) -> list[AutoAlert]:
         """
 
@@ -341,7 +342,7 @@ class EngineScanPredatorOrderflowMixin:
         base_indices = list(
             aae_facade().resolve_desk_index_roots(policy_ib, aae_facade().DEFAULT_SCAN_INDEX_ROOTS)
         )
-        if policy_ib.allows("FNO_STOCK"):
+        if not indices_only and policy_ib.allows("FNO_STOCK"):
             all_targets = self._select_staggered_focused(
                 base_indices,
                 quotes_map,
@@ -355,7 +356,11 @@ class EngineScanPredatorOrderflowMixin:
             all_targets = list(base_indices)
         idx_set_ib = set(base_indices)
         index_targets = [s for s in all_targets if self._clean_sym(s) in idx_set_ib]
-        equity_targets = [s for s in all_targets if self._clean_sym(s) not in idx_set_ib][:10]
+        equity_targets = (
+            []
+            if indices_only
+            else [s for s in all_targets if self._clean_sym(s) not in idx_set_ib][:10]
+        )
 
         def _evaluate_sym(sym: str) -> list[AutoAlert]:
             try:

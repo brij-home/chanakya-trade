@@ -144,12 +144,15 @@ def _try_s1_0dte_afternoon_breakout(
         return None
 
     prev_close = float(closes[-2]) if len(closes) >= 2 else ltp
-    is_bull = bool(
-        ltp > noon_hi and prev_close <= noon_hi * 1.0015 and ltp > eff_vwap and ema_cur > ema_ref
+    prev2_close = float(closes[-3]) if len(closes) >= 3 else prev_close
+    bull_fresh_cross = prev_close <= noon_hi * 1.0015 or (
+        prev2_close <= noon_hi * 1.0015 and ltp <= noon_hi * 1.0035
     )
-    is_bear = bool(
-        ltp < noon_lo and prev_close >= noon_lo * 0.9985 and ltp < eff_vwap and ema_cur < ema_ref
+    bear_fresh_cross = prev_close >= noon_lo * 0.9985 or (
+        prev2_close >= noon_lo * 0.9985 and ltp >= noon_lo * 0.9965
     )
+    is_bull = bool(ltp > noon_hi and bull_fresh_cross and ltp > eff_vwap and ema_cur > ema_ref)
+    is_bear = bool(ltp < noon_lo and bear_fresh_cross and ltp < eff_vwap and ema_cur < ema_ref)
     if not is_bull and not is_bear:
         _trace_s1("NO_BREAKOUT_OR_EMA_SLOPE")
         return None

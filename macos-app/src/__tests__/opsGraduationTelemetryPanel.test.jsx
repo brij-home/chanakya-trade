@@ -193,4 +193,57 @@ describe('Phase D OpsDeck Graduation & RED Telemetry Panel', () => {
       expect(screen.getByText('OK')).toBeInTheDocument()
     })
   })
+
+  it('renders GG4 skip telemetry and compute/control env mismatch warning when present', async () => {
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (String(url).includes('/api/system/graduation')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              zero_futures_policy_active: true,
+              checks: [
+                {
+                  check_id: 'execution_tco_slippage_parity',
+                  passed: false,
+                  summary: 'Shadow TCO bounds',
+                  details: {
+                    trade_count: 0,
+                    required_trades: 30,
+                    avg_slippage_bps: 0,
+                    avg_total_tco_bps: 0,
+                    sleeve_scope: 'GG4_INDEX',
+                    auto_paper_shadow_enabled: false,
+                    compute_env_mismatch: true,
+                    open_shadow_positions: 0,
+                    replay_gg4_trade_count: 1519,
+                    legacy_non_gg4_trade_count: 60,
+                    non_gg4_paper_trade_count: 2,
+                    gg4_trace_summary: {
+                      total_skips: 12,
+                      top_reasons: [
+                        { sleeve: 'S2_PM_PB_CR', underlying: 'NIFTY', reason: 'VRP_NON_POSITIVE', count: 10 },
+                        { sleeve: 'S1_0DTE_BO_EMA', underlying: 'SENSEX', reason: 'NO_BREAKOUT_OR_EMA_SLOPE', count: 2 },
+                      ],
+                    },
+                  },
+                },
+              ],
+            }),
+        })
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ memory_pressure: {}, red: { queue_age_alerts: [], queues: {} } }),
+      })
+    })
+
+    render(<OpsGraduationTelemetryPanel />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('grad-tco-mismatch')).toHaveTextContent('Compute/Control env mismatch')
+      expect(screen.getByTestId('grad-tco-gg4-skips')).toHaveTextContent('Today GG4 Skips (12)')
+      expect(screen.getByTestId('grad-tco-gg4-skips')).toHaveTextContent('S2 NIFTY VRP_NON_POSITIVE (10)')
+    })
+  })
 })

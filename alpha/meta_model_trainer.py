@@ -282,13 +282,41 @@ def _fit_fold_calibrated_bundle(
 
     n_tr = len(y_tr)
     min_cls = min(int(y_tr.sum()), int((1 - y_tr).sum()))
-    k_skf = min(5, min_cls)
     oof_pl = np.full(n_tr, p_glob, dtype=np.float64)
     oof_pg = np.full(n_tr, p_glob, dtype=np.float64)
     oof_pp = np.array([priors.get(s, p_glob) for s in sleeves_tr], dtype=np.float64)
+    oof_mask = np.zeros(n_tr, dtype=bool)
 
-    if k_skf >= 2 and n_tr >= 20:
-        skf = StratifiedKFold(n_splits=k_skf, shuffle=False)
+    if n_tr >= 120 and min_cls >= 4:
+        in_splits = purged_walk_forward_splits(
+            n_tr,
+            n_splits=min(4, max(2, n_tr // 35)),
+            purge_gap=2,
+            embargo=2,
+        )
+        for itr, ival in in_splits:
+            if len(itr) < 15 or len(ival) < 3 or len(np.unique(y_tr[itr])) < 2:
+                continue
+            y_in = y_tr[itr]
+            sv_in = [sleeves_tr[k] for k in itr]
+            sv_val = [sleeves_tr[k] for k in ival]
+            pg_in = float(_clip_prob(np.mean(y_in)))
+            priors_in = _compute_sleeve_priors(y_in, sv_in, pg_in, prior_strength)
+            m_in = _fit_stratified_ensemble(
+                X_tr[itr],
+                y_in,
+                sv_in,
+                priors_in,
+                pg_in,
+                runtime_profile,
+            )
+            pl_i, pg_i, pp_i = _predict_stratified_raw(X_tr[ival], sv_val, m_in)
+            oof_pl[ival] = pl_i
+            oof_pg[ival] = pg_i
+            oof_pp[ival] = pp_i
+            oof_mask[ival] = True
+    elif min(5, min_cls) >= 2 and n_tr >= 20:
+        skf = StratifiedKFold(n_splits=min(5, min_cls), shuffle=False)
         for itr, ival in skf.split(X_tr, y_tr):
             y_in = y_tr[itr]
             sv_in = [sleeves_tr[k] for k in itr]
@@ -307,6 +335,7 @@ def _fit_fold_calibrated_bundle(
             oof_pl[ival] = pl_i
             oof_pg[ival] = pg_i
             oof_pp[ival] = pp_i
+            oof_mask[ival] = True
 
     full_ensemble = _fit_stratified_ensemble(
         X_tr, y_tr, sleeves_tr, priors, p_glob, runtime_profile
@@ -319,6 +348,7 @@ def _fit_fold_calibrated_bundle(
         yt: np.ndarray,
         *,
         min_gain: float = 6e-3,
+        max_sum: float = 1.25,
     ) -> tuple[float, float]:
         best_w = (0.0, 0.0)
         best_b = float(np.mean((_clip_prob(_logit_to_prob(zp)) - yt) ** 2))
@@ -326,7 +356,7 @@ def _fit_fold_calibrated_bundle(
         thirds = np.array_split(np.arange(len(yt)), 3) if len(yt) >= 30 else []
         for wl in (0.0, 0.20, 0.40, 0.65, 0.90, 1.15):
             for wg in (0.0, 0.20, 0.40, 0.65, 0.90):
-                if (wl == 0.0 and wg == 0.0) or (wl + wg) > 1.25:
+                if (wl == 0.0 and wg == 0.0) or (wl + wg) > max_sum:
                     continue
                 pt = _clip_prob(_logit_to_prob(zp + wl * (zl - zp) + wg * (zg - zp)))
                 bt = float(np.mean((pt - yt) ** 2))
@@ -348,32 +378,40 @@ def _fit_fold_calibrated_bundle(
     global_weights = (0.0, 0.0)
     global_platt: Optional[LogisticRegression] = None
     sleeve_weights: dict[str, tuple[float, float]] = {}
-    if n_tr >= 20 and len(np.unique(y_tr)) >= 2 and k_skf >= 2:
-        zl_oof = _prob_to_logit(oof_pl)
-        zg_oof = _prob_to_logit(oof_pg)
-        zp_oof = _prob_to_logit(oof_pp)
-        global_weights = _fit_shrinkage(zl_oof, zg_oof, zp_oof, y_tr)
+    n_oof = int(oof_mask.sum())
+    if n_oof >= 20 and len(np.unique(y_tr[oof_mask])) >= 2:
+        zl_oof = _prob_to_logit(oof_pl[oof_mask])
+        zg_oof = _prob_to_logit(oof_pg[oof_mask])
+        zp_oof = _prob_to_logit(oof_pp[oof_mask])
+        y_oof = y_tr[oof_mask]
+        sv_oof = [sleeves_tr[k] for k in np.flatnonzero(oof_mask)]
+        global_weights = _fit_shrinkage(zl_oof, zg_oof, zp_oof, y_oof)
         if (global_weights[0] + global_weights[1]) > 0.0:
             z_ens_oof = (
                 zp_oof
                 + global_weights[0] * (zl_oof - zp_oof)
                 + global_weights[1] * (zg_oof - zp_oof)
             )
-            b_pre = float(np.mean((_clip_prob(_logit_to_prob(z_ens_oof)) - y_tr) ** 2))
+            b_pre = float(np.mean((_clip_prob(_logit_to_prob(z_ens_oof)) - y_oof) ** 2))
             platt_try = LogisticRegression(C=1.0, max_iter=200, random_state=42)
-            platt_try.fit(z_ens_oof.reshape(-1, 1), y_tr)
+            platt_try.fit(z_ens_oof.reshape(-1, 1), y_oof)
             if float(platt_try.coef_[0, 0]) > 0.0:
                 p_platt_oof = _clip_prob(platt_try.predict_proba(z_ens_oof.reshape(-1, 1))[:, 1])
-                b_post = float(np.mean((p_platt_oof - y_tr) ** 2))
+                b_post = float(np.mean((p_platt_oof - y_oof) ** 2))
                 if b_post < b_pre - 1e-4:
                     global_platt = platt_try
         for s in sorted(set(sleeves_tr)):
-            ms = np.array([sv == s for sv in sleeves_tr])
-            n_s = int(ms.sum())
-            if s != "GLOBAL" and n_s >= 65 and len(np.unique(y_tr[ms])) >= 2:
-                req_gain = 1.2e-2 if n_s < 100 else 6e-3
+            ms_oof = np.array([sv == s for sv in sv_oof])
+            n_s_oof = int(ms_oof.sum())
+            if s != "GLOBAL" and n_s_oof >= 75 and len(np.unique(y_oof[ms_oof])) >= 2:
+                req_gain = 1.2e-2 if n_s_oof < 110 else 6e-3
                 sleeve_weights[s] = _fit_shrinkage(
-                    zl_oof[ms], zg_oof[ms], zp_oof[ms], y_tr[ms], min_gain=req_gain
+                    zl_oof[ms_oof],
+                    zg_oof[ms_oof],
+                    zp_oof[ms_oof],
+                    y_oof[ms_oof],
+                    min_gain=req_gain,
+                    max_sum=0.80,
                 )
             else:
                 sleeve_weights[s] = global_weights if s == "GLOBAL" else (0.0, 0.0)
@@ -428,6 +466,7 @@ def train_lgbm_purged_meta_model(
     provenance: str = "RESEARCH_ONLY_LGBM_PURGED_WF",
     runtime_mode: Literal["LIVE", "RESEARCH"] = "RESEARCH",
     outcomes_already_net_of_cost: bool = False,
+    initial_capital_inr: float = 500_000.0,
 ) -> LGBMPurgedMetaArtifact:
     """Train purged walk-forward stratified LightGBM meta-labeler with regularized Platt calibration."""
     ref_now = (now_dt or datetime.now(IST)).isoformat()
@@ -628,6 +667,34 @@ def train_lgbm_purged_meta_model(
             bin_errs[chunk] = np.sqrt(0.5 * ((y_m - p_m) ** 2 + se**2) + (0.35 * ep) ** 2)
         conformal_q = round(float(np.clip(np.quantile(bin_errs, 0.80), 0.06, 0.28)), 4)
 
+    pf_after_tco: Optional[float] = None
+    mdd_pct_val: Optional[float] = None
+    sharpe_val: Optional[float] = None
+    if outcomes_already_net_of_cost and all(
+        r.get("net_pnl_inr") is not None and not isinstance(r.get("net_pnl_inr"), bool)
+        for r in ordered
+    ):
+        try:
+            pnl_arr = np.array([float(r["net_pnl_inr"]) for r in ordered], dtype=np.float64)
+            if len(pnl_arr) > 0 and np.all(np.isfinite(pnl_arr)):
+                w_sum = float(np.sum(pnl_arr[pnl_arr > 0]))
+                l_abs = float(abs(np.sum(pnl_arr[pnl_arr <= 0])))
+                pf_after_tco = round(
+                    w_sum / l_abs if l_abs > 1e-6 else (99.0 if w_sum > 0 else 0.0), 3
+                )
+                cap = max(1.0, float(initial_capital_inr))
+                eq = cap + np.cumsum(pnl_arr)
+                pks = np.maximum.accumulate(np.insert(eq, 0, cap))[1:]
+                dds = np.where(pks > 0, ((pks - eq) / pks) * 100.0, 0.0)
+                mdd_pct_val = round(float(np.max(dds)) if len(dds) else 0.0, 2)
+                rets = pnl_arr / cap
+                sd = float(np.std(rets, ddof=1)) if len(rets) > 1 else 0.0
+                sharpe_val = round(
+                    float((np.mean(rets) / sd) * np.sqrt(52.0)) if sd > 1e-9 else 0.0, 3
+                )
+        except (TypeError, ValueError):
+            pass
+
     final_bundle = _fit_fold_calibrated_bundle(X, y, sleeves, runtime_profile)
     return LGBMPurgedMetaArtifact(
         status="CALIBRATED",
@@ -640,6 +707,9 @@ def train_lgbm_purged_meta_model(
         oos_brier_lgbm=round(brier_lgbm, 4),
         oos_brier_baseline=round(brier_baseline, 4),
         beats_baseline=(brier_lgbm <= brier_log and brier_lgbm <= brier_const_causal),
+        profit_factor_after_tco=pf_after_tco,
+        max_drawdown_pct=mdd_pct_val,
+        sharpe=sharpe_val,
         oos_brier_constant=round(brier_const_oos, 4),
         brier_skill_score=round(bss_oos, 4),
         brier_skill_score_causal=round(bss_causal, 4),

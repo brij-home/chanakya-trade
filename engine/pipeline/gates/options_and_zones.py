@@ -176,17 +176,21 @@ def run_options_and_zones_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str,
     # 7. Closed-Loop Learning Engine Lockout:
     # Reject signals on assets that failed twice or are under active post-mortem lockout
     try:
-        from engine.learning_engine import pattern_learning_engine
-
-        is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
-            clean_sym, direction=direction, ltp=ltp
+        from engine.learning_engine import (
+            is_alert_exempt_from_symbol_lockout,
+            pattern_learning_engine,
         )
-        if is_locked:
-            return (
-                False,
-                f"Learning Engine Lockout Active: {lock_reason}",
-                flags,
+
+        if not is_alert_exempt_from_symbol_lockout(alert):
+            is_locked, lock_reason = pattern_learning_engine.is_symbol_locked_out(
+                clean_sym, direction=direction, ltp=ltp
             )
+            if is_locked:
+                return (
+                    False,
+                    f"Learning Engine Lockout Active: {lock_reason}",
+                    flags,
+                )
     except Exception as e_suppressed:
         logger.debug(f"[engine.alert_scrutiny] Non-fatal exception suppressed: {e_suppressed}")
 

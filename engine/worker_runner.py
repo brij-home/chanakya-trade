@@ -79,8 +79,25 @@ class ComputeWorkerRunner:
         except Exception as e_bridge:
             logger.debug(f"[worker_runner] WAL bridge sink detach skipped: {e_bridge}")
 
+    @staticmethod
+    def _load_worker_env() -> None:
+        """Load repo/user .env and keychain credentials before worker services initialize."""
+        if (
+            os.environ.get("CHANAKYA_TESTING") == "1"
+            or os.environ.get("DEPLOY_MODE") == "test"
+            or "PYTEST_CURRENT_TEST" in os.environ
+        ):
+            return
+        try:
+            from config.credentials import load_all as _load_credentials
+
+            _load_credentials()
+        except Exception as exc_env:
+            logger.debug(f"[worker_runner] Credential/env load skipped: {exc_env}")
+
     def start(self) -> dict[str, bool]:
         """Start all compute-plane services and attach WAL SSE IPC sink."""
+        self._load_worker_env()
         from config.paths import assert_single_data_root
         from config.runtime_profile import get_process_role
 
