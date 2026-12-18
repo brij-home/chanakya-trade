@@ -190,21 +190,6 @@ def _cors_origins() -> list[str]:
     return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins(),
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=[
-        "Content-Type",
-        "X-CSRF-Token",
-        "If-None-Match",
-        "X-Sidecar-Token",
-        "X-Correlation-ID",
-    ],
-    expose_headers=["ETag", "X-Correlation-ID"],
-)
-
 # ── GZip compression (50-80% bandwidth reduction on JSON payloads) ────────────
 from fastapi.middleware.gzip import GZipMiddleware
 
@@ -461,6 +446,25 @@ async def auth_middleware(request: _Request, call_next):
                 )
 
         return await call_next(request)
+
+
+# Register CORSMiddleware AFTER auth/body-limit/global-exception so LIFO order runs:
+# CorrID -> CORS -> Auth -> BodyLimit -> GlobalException -> GZip -> Route.
+# Ensures 401/403/413/500 responses always include proper CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=[
+        "Content-Type",
+        "X-CSRF-Token",
+        "If-None-Match",
+        "X-Sidecar-Token",
+        "X-Correlation-ID",
+    ],
+    expose_headers=["ETag", "X-Correlation-ID"],
+)
 
 
 # ── OpenClaw Skills ───────────────────────────────────────────

@@ -158,3 +158,63 @@ jobs:
 
       - name: Format check
         run: ruff format --check .
+
+  security-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Audit Python dependencies (advisory)
+        run: |
+          pip install pip-audit
+          pip-audit || true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: macos-app/package-lock.json
+
+      - name: Audit production npm dependencies (fail on high/critical)
+        working-directory: macos-app
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run Windows safety & IPC smoke tests
+        env:
+          PYTHONPATH: .
+          KEYRING_DISABLE: "1"
+          PYTHONKEYRING_BACKEND: keyring.backends.null.Keyring
+          TRADING_PLATFORM_HOME: ${{ runner.temp }}\pytest_platform
+          TRADING_PLATFORM_DATA: ${{ runner.temp }}\pytest_platform
+          CHANAKYA_TESTING: "1"
+        run: |
+          pytest tests/test_verified_market_safety.py tests/test_system_invariants_guard.py tests/test_wave3_p1_hardening.py -q

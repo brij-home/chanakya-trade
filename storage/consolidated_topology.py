@@ -12,6 +12,7 @@ Provides safe read-only audit and online table-copy helpers used by ``scripts/co
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -67,6 +68,63 @@ LAKE_SOURCE_DBS: tuple[str, ...] = ("market_data.db", "iv_history.db")
 def get_target_db_path(store_key: str) -> Path:
     spec = CONSOLIDATED_STORES[store_key]
     return app_data_path(spec.filename)
+
+
+def resolve_store_path(store_key: str, legacy_filename: str) -> Path:
+    """Resolve DB path: legacy file by default, consolidated 4-DB store when opted in.
+
+    Requires ``CHANAKYA_USE_CONSOLIDATED_DBS=1`` AND a pre-built consolidated target file
+    (use ``scripts/consolidate_dbs.py --execute && --verify`` first).
+    """
+    use_cons = os.environ.get("CHANAKYA_USE_CONSOLIDATED_DBS", "").strip() == "1"
+    if use_cons and store_key in CONSOLIDATED_STORES:
+        target = get_target_db_path(store_key)
+        if target.exists():
+            return target
+    return app_data_path(legacy_filename)
+
+
+def apply_component_migrations(
+    conn: object,
+    *,
+    component: str,
+    migrations: dict[int, object],
+) -> int:
+    """Apply collision-free per-component schema migrations inside a shared consolidated DB.
+
+    Because SQLite ``PRAGMA user_version`` is database-wide (e.g. both ``chanakya_ledger`` and
+    ``learning_memory`` start at v1 inside ``alerts.db``), consolidated stores MUST track versions
+    per component in ``_schema_migrations(component TEXT PRIMARY KEY, version INTEGER)``.
+    """
+    conn.execute(  # type: ignore[attr-defined]
+        """
+        CREATE TABLE IF NOT EXISTS _schema_migrations (
+            component TEXT PRIMARY KEY,
+            version INTEGER NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+    row = conn.execute(  # type: ignore[attr-defined]
+        "SELECT version FROM _schema_migrations WHERE component = ?",
+        (component,),
+    ).fetchone()
+    current = int(row[0]) if row else 0
+    for target_ver in sorted(v for v in migrations if v > current):
+        fn = migrations[target_ver]
+        fn(conn)  # type: ignore[operator]
+        conn.execute(  # type: ignore[attr-defined]
+            """
+            INSERT INTO _schema_migrations (component, version, updated_at)
+            VALUES (?, ?, datetime('now'))
+            ON CONFLICT(component) DO UPDATE SET
+                version = excluded.version,
+                updated_at = excluded.updated_at
+            """,
+            (component, int(target_ver)),
+        )
+        current = int(target_ver)
+    return current
 
 
 def inspect_topology_footprint() -> dict[str, object]:

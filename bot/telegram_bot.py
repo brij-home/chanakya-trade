@@ -4525,9 +4525,9 @@ def send_push(
                     )
             return False
         except Exception as e:
+            safe_err = re.sub(r"bot\d+:[A-Za-z0-9_-]{20,}", "bot<REDACTED>", str(e))
             logger.warning(
-                f"[TelegramPush] Exception delivering push to Telegram chat {target_chat_id}: {e}",
-                exc_info=True,
+                f"[TelegramPush] Exception delivering push to Telegram chat {target_chat_id}: {safe_err}",
             )
             return False
 

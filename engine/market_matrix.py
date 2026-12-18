@@ -837,6 +837,16 @@ class MarketMatrix:
 
         clean = canonical_alert_symbol(raw_symbol)
 
+        # Future-tick poison guard: drop timestamps >60s ahead of wall clock so skewed
+        # feed packets can never trigger _reset_daily_session_locked() and wipe intraday state.
+        if ts > time.time() + 60.0:
+            logger.debug(
+                "[MarketMatrix] Dropped future-dated tick for %s (ts=%.1f > now+60s)",
+                raw_symbol,
+                ts,
+            )
+            return
+
         # Check session date rollover safely: isolate 24/7 crypto rollovers and drop stale prior-session ticks
         tick_dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST)
         tick_date_str = tick_dt.strftime("%Y-%m-%d")

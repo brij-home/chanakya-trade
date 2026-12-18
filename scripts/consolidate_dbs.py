@@ -125,6 +125,89 @@ def execute_consolidation() -> dict[str, object]:
     return results
 
 
+def verify_consolidation_parity() -> dict[str, object]:
+    """Read-only parity check comparing every legacy DB table row count vs consolidated target."""
+    shadow_suffixes = ("_data", "_idx", "_content", "_docsize", "_config")
+    report: dict[str, object] = {"ok": True, "stores": {}}
+    stores_out: dict[str, object] = {}
+
+    for key, spec in CONSOLIDATED_STORES.items():
+        dst_path = app_data_path(spec.filename)
+        if not dst_path.exists():
+            report["ok"] = False
+            stores_out[key] = {"ok": False, "reason": f"Missing {dst_path}"}
+            continue
+        dst_conn = open_sqlite_connection(
+            dst_path, timeout_sec=10.0, read_only=True, row_factory=None
+        )
+        try:
+            chk = dst_conn.execute("PRAGMA quick_check").fetchone()
+            quick_ok = bool(chk and chk[0] == "ok")
+            dst_tables = {
+                r[0]
+                for r in dst_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            mismatches: list[dict[str, object]] = []
+            checked = 0
+            for rel in spec.source_dbs:
+                src_path = app_data_path(rel)
+                if not src_path.exists() or src_path.stat().st_size == 0:
+                    continue
+                src_conn = open_sqlite_connection(
+                    src_path, timeout_sec=10.0, read_only=True, row_factory=None
+                )
+                try:
+                    raw_tbls = src_conn.execute(
+                        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
+                    ).fetchall()
+                    fts_bases = {
+                        t
+                        for t, ddl in raw_tbls
+                        if "VIRTUAL TABLE" in ddl.upper() and "FTS5" in ddl.upper()
+                    }
+                    for tname, _ in raw_tbls:
+                        if any(
+                            tname.startswith(b) and tname.endswith(shadow_suffixes)
+                            for b in fts_bases
+                            if tname != b
+                        ):
+                            continue
+                        checked += 1
+                        src_cnt = int(
+                            src_conn.execute(f'SELECT COUNT(*) FROM "{tname}"').fetchone()[0]
+                        )
+                        if tname not in dst_tables:
+                            mismatches.append(
+                                {"source_db": rel, "table": tname, "src": src_cnt, "dst": None}
+                            )
+                            continue
+                        dst_cnt = int(
+                            dst_conn.execute(f'SELECT COUNT(*) FROM "{tname}"').fetchone()[0]
+                        )
+                        if dst_cnt < src_cnt:
+                            mismatches.append(
+                                {"source_db": rel, "table": tname, "src": src_cnt, "dst": dst_cnt}
+                            )
+                finally:
+                    src_conn.close()
+            store_ok = quick_ok and len(mismatches) == 0
+            if not store_ok:
+                report["ok"] = False
+            stores_out[key] = {
+                "ok": store_ok,
+                "target": str(dst_path),
+                "quick_check": "ok" if quick_ok else str(chk),
+                "tables_checked": checked,
+                "mismatches": mismatches,
+            }
+        finally:
+            dst_conn.close()
+    report["stores"] = stores_out
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Consolidate ChanakyaTrade SQLite DBs safely")
     parser.add_argument(
@@ -132,8 +215,18 @@ def main() -> None:
         action="store_true",
         help="Backup and build oms.db, alerts.db, platform.db (non-destructive)",
     )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Read-only row-count parity check between legacy DBs and consolidated targets",
+    )
     args = parser.parse_args()
-    if args.execute:
+    if args.verify:
+        out = verify_consolidation_parity()
+        print(json.dumps(out, indent=2))
+        if not out["ok"]:
+            sys.exit(1)
+    elif args.execute:
         out = execute_consolidation()
         print(json.dumps(out, indent=2))
     else:
