@@ -22,7 +22,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Generator, Optional
 
-from config.paths import app_data_path
 from engine.charges import calculate_transaction_charges  # noqa: F401
 from engine.db_pool import SQLiteConnectionPool
 from engine.modes import get_trading_mode  # noqa: F401
@@ -229,7 +228,9 @@ def reset_all() -> int:
 
 
 def _get_db_path() -> Path:
-    p = app_data_path("orders.db")
+    from storage.consolidated_topology import resolve_store_path
+
+    p = resolve_store_path("oms", "orders.db")
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

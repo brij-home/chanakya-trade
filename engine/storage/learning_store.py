@@ -18,7 +18,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from config.paths import app_data_path
 from engine.db_pool import SQLiteConnectionPool, apply_sqlite_migrations
 
 logger = logging.getLogger("engine.storage.learning_store")
@@ -46,7 +45,11 @@ class LearningSQLiteStore:
     """Thread-safe consolidated SQLite store for pattern learning, memory & journal state."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
-        self.db_path = Path(db_path) if db_path else app_data_path("learning_memory.db")
+        from storage.consolidated_topology import resolve_store_path
+
+        self.db_path = (
+            Path(db_path) if db_path else resolve_store_path("alerts", "learning_memory.db")
+        )
         self._lock = threading.RLock()
         self._pool: Optional[SQLiteConnectionPool] = None
         self._init_db()
@@ -101,7 +104,14 @@ class LearningSQLiteStore:
                     "ON pattern_outcomes(symbol, archetype)"
                 )
 
-            apply_sqlite_migrations(conn, {1: _mig_v1})
+            if self.db_path.name == "alerts.db":
+                from storage.consolidated_topology import apply_component_migrations
+
+                apply_component_migrations(
+                    conn, component="learning_memory", migrations={1: _mig_v1}
+                )
+            else:
+                apply_sqlite_migrations(conn, {1: _mig_v1})
 
     def load_kv_dict(
         self, namespace: str, legacy_json_path: Optional[Path] = None

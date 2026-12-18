@@ -31,8 +31,13 @@ DB_PATH = Path(os.environ.get("AUTH_DB_PATH", app_data_path("users.db")))
 
 
 def _db_path() -> Path:
-    """Return the active auth DB path, allowing tests/containers to override it."""
-    return Path(os.environ.get("AUTH_DB_PATH", DB_PATH))
+    """Return the active auth DB path, allowing tests/containers/4-DB opt-in to override it."""
+    env_override = os.environ.get("AUTH_DB_PATH")
+    if env_override:
+        return Path(env_override)
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("platform", "users.db")
 
 
 def init_db() -> None:

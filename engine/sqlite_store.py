@@ -56,10 +56,10 @@ def _decode_payload(row: Any) -> Any:
 
 
 def get_default_db_path() -> Path:
-    """Returns canonical path to Chanakya ledger SQLite database."""
-    from config.paths import app_data_path
+    """Returns canonical path to Chanakya ledger SQLite database (or alerts.db when opted in)."""
+    from storage.consolidated_topology import resolve_store_path
 
-    p = app_data_path("chanakya_ledger.db")
+    p = resolve_store_path("alerts", "chanakya_ledger.db")
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
