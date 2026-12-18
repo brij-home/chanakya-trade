@@ -1610,6 +1610,16 @@ class FyersTbtManager:
         """Start Fyers TBT WebSocket multi-connection pool in background threads."""
         if os.environ.get("DISABLE_TBT_SOCKET") == "1":
             return
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            if is_broker_ws_delegated_to_compute():
+                logger.info(
+                    "[TbtManager] Control-plane role active; delegating TBT pool to compute worker."
+                )
+                return
+        except Exception as exc_role:
+            logger.debug(f"[TbtManager] Process role check note: {exc_role}")
         guardian_alive = bool(self._guardian_thread and self._guardian_thread.is_alive())
         if (
             (self.is_connected or guardian_alive)
@@ -1920,10 +1930,28 @@ class FyersTbtManager:
                                     )
                                 except Exception:
                                     ws_l2_alive = False
+                                is_post_cash_close = False
+                                try:
+                                    from datetime import datetime as _dt_wd
+                                    from config.constants import IST as _IST_WD
+                                    from market.rule_schedule import cash_continuous_close
+
+                                    _now_ist = _dt_wd.now(_IST_WD)
+                                    is_post_cash_close = _now_ist.time() >= cash_continuous_close(
+                                        _now_ist.date(), cas_eligible=False
+                                    )
+                                except Exception as exc_pcc:
+                                    logger.debug(
+                                        f"[TbtManager] Post-cash-close check skipped: {exc_pcc}"
+                                    )
+                                    is_post_cash_close = False
                                 if (
                                     ws_l2_alive
                                     and not stale_workers
-                                    and getattr(self, "_consecutive_silence_reconnects", 0) >= 1
+                                    and (
+                                        is_post_cash_close
+                                        or getattr(self, "_consecutive_silence_reconnects", 0) >= 1
+                                    )
                                 ):
                                     self._last_heartbeat_at = now_reset
                                     self._last_force_reconnect_at = now_reset

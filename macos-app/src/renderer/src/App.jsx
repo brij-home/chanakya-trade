@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef, lazy, Suspense } from 'react'
-import { useChatStore, getBaseUrl } from './store/chatStore'
+import { DEFAULT_SIDECAR_PORT, useChatStore, getBaseUrl } from './store/chatStore'
 import { useSSEStream } from './hooks/useSSEStream'
 import { useMarketClock } from './hooks/useMarketClock'
 import ActivityBar from './components/Shell/ActivityBar'
@@ -193,8 +193,8 @@ export default function App() {
     if (isWeb) {
       const checkReady = async () => {
         const currentPort = parseInt(window.location.port, 10) === 5173
-          ? 8765
-          : parseInt(window.location.port, 10) || 8765
+          ? DEFAULT_SIDECAR_PORT
+          : parseInt(window.location.port, 10) || DEFAULT_SIDECAR_PORT
         setPort(currentPort)
         try {
           const res = await fetch(`${getBaseUrl(currentPort)}/api/onboarding/status`, {

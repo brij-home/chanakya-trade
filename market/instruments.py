@@ -481,7 +481,6 @@ def strip_exchange_prefix(raw_symbol: str, *, replace_slash: bool = False) -> st
     return s.strip()
 
 
-@lru_cache(maxsize=4096)
 def canonical_symbol(raw_symbol: str) -> str:
     """
     Universal Institutional Symbol Normalizer (SSOT).
@@ -493,13 +492,9 @@ def canonical_symbol(raw_symbol: str) -> str:
       5. Resolves corporate actions via CORPORATE_ALIASES (e.g. TATAMOTORS -> TMPV, ZOMATO -> ETERNAL).
       6. Maps standard index aliases to canonical identifiers (e.g. NIFTY 50 -> NIFTY).
     """
-    if not raw_symbol:
+    s = strip_exchange_prefix(raw_symbol)
+    if not s:
         return ""
-    s = str(raw_symbol).strip().upper()
-    for pfx in _KNOWN_VENUE_PREFIXES:
-        if s.startswith(pfx):
-            s = s[len(pfx) :]
-            break
     if s.endswith(".NS"):
         s = s[:-3]
     elif s.endswith(".BO"):
@@ -861,7 +856,9 @@ def is_contract_expired(symbol: str, ref_dt: Optional[datetime] = None) -> bool:
     # Today is expiry date: verify session close cutoff
     exch = parsed.exchange
     if exch == "MCX":
-        close_cutoff = dtime(23, 30)
+        from market.rule_schedule import mcx_close
+
+        close_cutoff = mcx_close(today)
     elif exch in ("CDS", "CURRENCY"):
         close_cutoff = dtime(17, 0)
     else:

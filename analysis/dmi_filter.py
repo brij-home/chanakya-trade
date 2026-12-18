@@ -242,6 +242,23 @@ def compute_adx(
         return None
 
 
+def compute_vix_regime_scalar(
+    vix: Any,
+    *,
+    baseline: float = 15.0,
+    min_scale: float = 0.75,
+    max_scale: float = 2.0,
+) -> float:
+    """Canonical sqrt VIX volatility regime scalar (1.0 neutral fallback when VIX unavailable)."""
+    try:
+        v = float(vix) if vix is not None else 0.0
+    except (TypeError, ValueError):
+        return 1.0
+    if v <= 0 or baseline <= 0:
+        return 1.0
+    return max(min_scale, min(max_scale, (v / baseline) ** 0.5))
+
+
 def evaluate_triple_dmi(
     df: pd.DataFrame,
     symbol: str = "UNKNOWN",

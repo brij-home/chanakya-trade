@@ -87,9 +87,21 @@ def _collect_telemetry_health_sync() -> dict[str, Any]:
 
     fyers_ws_connected = False
     try:
+        from config.runtime_profile import is_broker_ws_delegated_to_compute
         from market.websocket import ws_manager
 
-        fyers_ws_connected = bool(ws_manager.connected)
+        if is_broker_ws_delegated_to_compute():
+            from engine.compute_telemetry import read_fresh_compute_telemetry
+
+            comp_tel = read_fresh_compute_telemetry()
+            comp_slots = (
+                ((comp_tel or {}).get("ws_arbiter") or {}).get("active_slots")
+                if isinstance(comp_tel, dict)
+                else None
+            )
+            fyers_ws_connected = bool(isinstance(comp_slots, list) and "L1_DATA" in comp_slots)
+        else:
+            fyers_ws_connected = bool(ws_manager.connected)
     except Exception as e_suppressed:
         logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -207,32 +219,17 @@ async def api_fyers_recalibrate(plan: str = "PRIME", reset_exhaustion: bool = Tr
     """Recalibrate Fyers rate gate and circuit breaker to PRIME or STANDARD."""
 
     def _do():
-        from market.fyers_circuit_breaker import get_fyers_circuit_breaker
-        from market.fyers_rate_gate import get_fyers_rate_gate
+        from engine.compute_telemetry import (
+            enqueue_compute_command_if_delegated,
+            execute_fyers_recalibrate,
+        )
 
-        gate = get_fyers_rate_gate()
-        gate.recalibrate(plan=plan)
-        if reset_exhaustion:
-            gate.reset_daily_quota(requests=0)
-            get_fyers_circuit_breaker().reset()
-        try:
-            from market.ws_subscription_manager import get_ws_subscription_manager
-
-            get_ws_subscription_manager().recalibrate_capacity()
-        except Exception as exc_wsm:
-            logger.debug(f"[FyersRecalibrate] WS capacity sync skipped: {exc_wsm}")
-
-        return {
-            "status": "SUCCESS",
-            "plan": gate.plan,
-            "max_per_sec": gate._max_per_sec,
-            "max_per_min": gate._max_per_min,
-            "max_per_day": gate._max_per_day,
-            "quotes_chunk_size": gate.quotes_chunk_size,
-            "data_socket_symbols": gate.data_socket_symbols,
-            "tbt_socket_symbols": gate.tbt_socket_symbols,
-            "circuit_breaker_state": get_fyers_circuit_breaker().state.value,
-        }
+        payload = execute_fyers_recalibrate(plan=plan, reset_exhaustion=reset_exhaustion)
+        payload["delegated_to_compute"] = enqueue_compute_command_if_delegated(
+            "fyers_recalibrate",
+            {"plan": plan, "reset_exhaustion": reset_exhaustion},
+        )
+        return payload
 
     return JSONResponse(await asyncio.to_thread(_do))
 
@@ -242,21 +239,14 @@ async def api_market_subscriptions_cleanse():
     """Sanitize WebSocket subscription registry and RAM tick cache."""
 
     def _do():
-        from market.websocket import ws_manager
-        from market.ws_subscription_manager import get_ws_subscription_manager
+        from engine.compute_telemetry import (
+            enqueue_compute_command_if_delegated,
+            execute_ws_cleanse,
+        )
 
-        sub_mgr = get_ws_subscription_manager()
-        purged_contracts = sub_mgr.cleanse_expired_derivatives(ws_client=ws_manager)
-        purged_stale_ticks = ws_manager.cleanse_stale_ticks()
-        diag = sub_mgr.get_diagnostics()
-        return {
-            "status": "SUCCESS",
-            "purged_contracts_count": len(purged_contracts),
-            "purged_contracts": purged_contracts,
-            "purged_stale_ticks_count": purged_stale_ticks,
-            "current_total_subscribed": diag["total_subscribed"],
-            "utilization_pct": diag["utilization_pct"],
-        }
+        payload = execute_ws_cleanse()
+        payload["delegated_to_compute"] = enqueue_compute_command_if_delegated("ws_cleanse")
+        return payload
 
     return JSONResponse(await asyncio.to_thread(_do))
 
@@ -266,14 +256,16 @@ async def api_market_subscriptions_revolve(drift_pct: float = 1.0):
     """Revolve active Index Options grid around current spot levels."""
 
     def _do():
-        from market.websocket import ws_manager
-        from market.ws_subscription_manager import get_ws_subscription_manager
-
-        sub_mgr = get_ws_subscription_manager()
-        result = sub_mgr.revolve_active_derivatives(
-            ws_client=ws_manager, drift_pct_threshold=drift_pct
+        from engine.compute_telemetry import (
+            enqueue_compute_command_if_delegated,
+            execute_ws_revolve,
         )
-        return {"status": "SUCCESS", **result}
+
+        payload = execute_ws_revolve(drift_pct=drift_pct)
+        payload["delegated_to_compute"] = enqueue_compute_command_if_delegated(
+            "ws_revolve", {"drift_pct": drift_pct}
+        )
+        return payload
 
     return JSONResponse(await asyncio.to_thread(_do))
 
@@ -488,6 +480,7 @@ async def get_system_health_hub(
     component: Optional[str] = None,
     limit: int = 100,
     since_boot: bool = False,
+    since_today: bool = False,
 ):
     """Unified Operations & Maintenance Health Hub (OpsDeck) API."""
     return await build_health_hub_response(
@@ -496,6 +489,7 @@ async def get_system_health_hub(
         component=component,
         limit=limit,
         since_boot=since_boot,
+        since_today=since_today,
     )
 
 

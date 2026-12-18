@@ -415,3 +415,55 @@ class EngineStoragePersistMixin:
             if rehab_count > 0:
                 self._save()
             return rehab_count
+
+    def sync_from_wal_if_stale(self, *, min_interval_sec: float = 0.75) -> bool:
+        """Refresh Control-plane alert buffer from SQLite WAL when Compute updates alerts."""
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            if not is_broker_ws_delegated_to_compute():
+                return False
+        except Exception:
+            return False
+
+        is_test_env = (
+            "PYTEST_CURRENT_TEST" in os.environ
+            or "pytest" in sys.modules
+            or os.environ.get("CHANAKYA_TESTING") == "1"
+        )
+        if is_test_env and os.environ.get("CHANAKYA_FORCE_WAL_SYNC_TEST") != "1":
+            return False
+
+        sync_lock = getattr(self, "_wal_sync_lock", None)
+        if sync_lock is None:
+            sync_lock = threading.Lock()
+            self._wal_sync_lock = sync_lock
+
+        with sync_lock:
+            now_m = aae_facade().time.monotonic()
+            last_chk = float(getattr(self, "_last_wal_sync_check_mono", 0.0) or 0.0)
+            if min_interval_sec > 0.0 and (now_m - last_chk) < min_interval_sec:
+                return False
+            self._last_wal_sync_check_mono = now_m
+            try:
+                from engine.sqlite_store import alert_sqlite_store
+
+                wm = alert_sqlite_store.get_alerts_watermark()
+            except Exception as exc_wm:
+                logger.debug(f"[AutoAlertEngine] WAL watermark check skipped: {exc_wm}")
+                return False
+
+            if wm == getattr(self, "_last_wal_watermark", None):
+                return False
+
+            try:
+                alerts = self._repository.load()
+                max_buf = int(getattr(self, "_max_buffer", 1000) or 1000)
+                with self._lock:
+                    self._alerts = list(alerts[:max_buf])
+                    self._rebuild_alert_indexes_unlocked()
+                self._last_wal_watermark = wm
+                return True
+            except Exception as exc_sync:
+                logger.debug(f"[AutoAlertEngine] Control WAL sync skipped: {exc_sync}")
+                return False

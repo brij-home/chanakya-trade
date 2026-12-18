@@ -215,13 +215,11 @@ def calibrate_index_option_risk_and_targets(
             "passes_net_rr": False,
         }
 
+    from analysis.dmi_filter import compute_vix_regime_scalar
+
     eff_delta = abs(float(opt_delta)) if (opt_delta and abs(float(opt_delta)) > 0) else 0.50
     eff_delta = max(0.25, min(0.85, eff_delta))
-    vix_scalar = (
-        max(0.80, min(1.85, (float(vix_val) / 14.5) ** 0.5))
-        if (vix_val and float(vix_val) > 0)
-        else 1.0
-    )
+    vix_scalar = compute_vix_regime_scalar(vix_val)
 
     raw_risk = max(1.0, opt_ltp - float(sl_premium or 0.0))
     if preserve_raw_risk:

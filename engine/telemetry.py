@@ -25,199 +25,64 @@ import time
 import traceback
 import uuid
 from collections import Counter, deque
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from config.paths import app_data_path
-
-# ── Event Types ─────────────────────────────────────────────────────────────
-
-EVENT_LLM_FAILOVER = "LLM_FAILOVER"
-EVENT_LLM_COOLDOWN = "LLM_COOLDOWN"
-EVENT_QUANT_FALLBACK = "QUANT_FALLBACK"
-EVENT_DATA_FALLBACK = "DATA_FALLBACK"
-EVENT_BROKER_FAILOVER = "BROKER_FAILOVER"
-EVENT_EXCEPTION = "EXCEPTION"
-EVENT_API_RETRY = "API_RETRY"
-EVENT_CODE_STALE = "CODE_STALE"
-
-VALID_EVENT_TYPES = {
-    EVENT_LLM_FAILOVER,
-    EVENT_LLM_COOLDOWN,
-    EVENT_QUANT_FALLBACK,
-    EVENT_DATA_FALLBACK,
-    EVENT_BROKER_FAILOVER,
-    EVENT_EXCEPTION,
+from engine.telemetry_rules import (
     EVENT_API_RETRY,
+    EVENT_BROKER_FAILOVER,
     EVENT_CODE_STALE,
-}
+    EVENT_DATA_FALLBACK,
+    EVENT_EXCEPTION,
+    EVENT_LLM_COOLDOWN,
+    EVENT_LLM_FAILOVER,
+    EVENT_QUANT_FALLBACK,
+    MAX_BACKUP_FILES,
+    MAX_LOG_SIZE_BYTES,
+    VALID_EVENT_TYPES,
+    TelemetryEvent,
+    TelemetryLogHandler,
+    _format_incident_dict,
+    _make_event_sig,
+    _parse_telemetry_event_dict,
+    _resolve_event_priority,
+    derive_priority,
+    query_historical_events,
+    sanitize_sensitive_data,
+)
 
-MAX_LOG_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB per rotated log
-MAX_BACKUP_FILES = 5
-
-
-@dataclass
-class TelemetryEvent:
-    event_type: str
-    component: str
-    action_taken: str
-    reason: str
-    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    details: dict[str, Any] = field(default_factory=dict)
-    severity: str = "INFO"  # "INFO", "WARNING", "ERROR", "CRITICAL"
-    incident_id: Optional[str] = None
-    priority: str = "P3"  # "P0", "P1", "P2", "P3"
-
-    def to_dict(self) -> dict[str, Any]:
-        for attempt in range(5):
-            try:
-                details_copy = (
-                    dict(self.details) if isinstance(self.details, dict) else self.details
-                )
-                return {
-                    "event_type": self.event_type,
-                    "component": self.component,
-                    "action_taken": self.action_taken,
-                    "reason": self.reason,
-                    "timestamp": self.timestamp,
-                    "details": details_copy,
-                    "severity": self.severity,
-                    "incident_id": self.incident_id,
-                    "priority": self.priority,
-                }
-            except RuntimeError:
-                if attempt == 4:
-                    return {
-                        "event_type": self.event_type,
-                        "component": self.component,
-                        "action_taken": self.action_taken,
-                        "reason": self.reason,
-                        "timestamp": self.timestamp,
-                        "details": {},
-                        "severity": self.severity,
-                        "incident_id": self.incident_id,
-                        "priority": self.priority,
-                    }
-                time.sleep(0.005)
-
-
-def derive_priority(event_type: str, component: str, severity: str, reason: str) -> str:
-    """Classify incident into institutional priority levels P0 (Critical) to P3 (Info)."""
-    sev = (severity or "INFO").upper()
-    comp = (component or "").upper()
-    rsn = (reason or "").upper()
-
-    # Multi-key LLM failover, Guardian screening vetoes, risk suppressions, delisted/expired symbols,
-    # in-flight trade coaching/warnings, self-healing rewrites, and routine scout rotation are informational audits (P3)
-    if (
-        event_type == EVENT_LLM_FAILOVER
-        or any(
-            k in rsn
-            for k in (
-                "VETO",
-                "MILESTONE",
-                "INTEGRITY GATE",
-                "CODE -300",
-                "-300",
-                "CODE: -300",
-                "INVALID_SYMBOLS",
-                "INVALID SYMBOL",
-                "INVALID SYMBOL PROVIDED",
-                "PLEASE PROVIDE A VALID SYMBOL",
-                "DELISTED",
-                "EXPIRED",
-                "SUPPRESS",
-                "POLARIZATION",
-                "REWRITING",
-                "IN-FLIGHT WARNING",
-                "NO PRICE DATA FOUND",
-                "POSSIBLY DELISTED",
-                "QUOTE NOT FOUND FOR SYMBOL",
-                "FAILOVER TO FALLBACK",
-                "THROTTLED OR HIGH DEMAND",
-                "UNRESPONSIVE SECTOR SCOUT",
-                "ZERO PACKETS RECEIVED",
-                "DEAD TBT SCOUT",
-                "REVOLVING IDLE",
-                "EVICTING UNRESPONSIVE",
-                "CONNECTION TO REMOTE HOST WAS LOST",
-                "REMOTE HOST WAS LOST",
-                "GOODBYE",
-                "JSONDECODEERROR",
-                "OPTIONS-CHAIN-V3",
-                "PROTOCOLERROR",
-                "REMOTE DISCONNECTED",
-                "PROVIDER CALL EXCEEDED",
-                "DEADLINE (ALERT-SCRUTINY)",
-                "LLM CALL EXCEEDED",
-                "FAST-LLM UNAVAILABLE",
-                "SCAN CYCLE TIMEOUT",
-                "SKIPPING HEDGE SPREAD",
-                "EXACT CONTRACT HAS NO VALID ACTIVE LISTED MASTER LOT",
-                "STRIKE CLOCK DISPATCH FAILED",
-                "COULD NOT FIND LIQUID OTM HEDGE",
-                "CAPACITY EXHAUSTED",
-                "DISCARDED PHANTOM DIRTY TICK",
-                "PHANTOM DIRTY TICK",
-                "SILENCE WATCHDOG",
-                "PACKET FREEZE DETECTED",
-                "PROACTIVELY DROPPED INVALID SYMBOL",
-                "EXECUTING FORCED MULTI-SOCKET POOL RECONNECT",
-                "CONNECTION CLOSED NORMALLY",
-                "CODE 1000",
-                "CODE 1001",
-                "CLOUDFLARE WEBSOCKET PROXY RESTARTING",
-                "^TNX",
-                "PING/PONG TIMED OUT",
-                "WINERROR 10053",
-                "WINERROR 10054",
-                "FORCIBLY CLOSED BY THE REMOTE HOST",
-                "RESET BY PEER",
-                "RATE GATE DENIED PERMIT",
-                "RATE GATE DENIED",
-                "DENIED PERMIT",
-                "EVALUATION TIMEOUT",
-                "FILE LOCKED BEYOND RETRY BUDGET",
-                "_PROACTORBASEPIPETRANSPORT._CALL_CONNECTION_LOST",
-                "SYSTEM_MAINTENANCE",
-                "DERIBIT OPTIONS API RETURNED 503",
-                "COMPACTION SKIPPED",
-            )
-        )
-        or ("[AUTOALERTENGINE]" in rsn and "TIMEOUT (" in rsn and "PROCEEDING WITH" in rsn)
-    ):
-        return "P3"
-
-    if (
-        sev == "CRITICAL"
-        or "ORDER" in comp
-        or "EXECUTION" in comp
-        or "FREEZE" in rsn
-        or "CIRCUIT BREAKER" in rsn
-        or "LOCKOUT" in rsn
-    ):
-        return "P0"
-    if (
-        event_type == EVENT_CODE_STALE
-        or "CODE STALE" in rsn
-        or "STALE BYTECODE" in rsn
-        or "STALE IN-MEMORY BYTECODE" in rsn
-    ):
-        return "P3"
-    if sev in ("ERROR", "WARNING") and (
-        sev == "ERROR"
-        or event_type in (EVENT_LLM_COOLDOWN, EVENT_DATA_FALLBACK, EVENT_QUANT_FALLBACK)
-        or "RATE LIMIT" in rsn
-        or "429" in rsn
-        or "TIMEOUT" in rsn
-        or "-360" in rsn
-    ):
-        return "P1"
-    if sev == "WARNING" or event_type == EVENT_API_RETRY or "LATENCY" in rsn or "DEGRADED" in rsn:
-        return "P2"
-    return "P3"
+__all__ = [
+    "EVENT_API_RETRY",
+    "EVENT_BROKER_FAILOVER",
+    "EVENT_CODE_STALE",
+    "EVENT_DATA_FALLBACK",
+    "EVENT_EXCEPTION",
+    "EVENT_LLM_COOLDOWN",
+    "EVENT_LLM_FAILOVER",
+    "EVENT_QUANT_FALLBACK",
+    "MAX_BACKUP_FILES",
+    "MAX_LOG_SIZE_BYTES",
+    "VALID_EVENT_TYPES",
+    "TelemetryEvent",
+    "TelemetryLogHandler",
+    "clear_telemetry",
+    "derive_priority",
+    "get_error_incidents",
+    "get_health_incidents_snapshot",
+    "get_incident_counts",
+    "get_prioritized_incidents",
+    "get_recent_events",
+    "get_telemetry_summary",
+    "install_telemetry_log_handler",
+    "query_historical_events",
+    "record_event",
+    "record_exception",
+    "record_throttled_incident",
+    "sanitize_sensitive_data",
+    "sync_events_from_disk",
+]
 
 
 # ── In-Memory Ring Buffer & File Persistence ────────────────────────────────
@@ -225,6 +90,12 @@ def derive_priority(event_type: str, component: str, severity: str, reason: str)
 _MAX_IN_MEMORY_EVENTS = 500
 _events_buffer: deque[TelemetryEvent] = deque(maxlen=_MAX_IN_MEMORY_EVENTS)
 _lock = threading.Lock()
+_seen_event_sigs: deque[tuple[str, str, str, str]] = deque(maxlen=_MAX_IN_MEMORY_EVENTS * 2)
+_seen_event_sig_set: set[tuple[str, str, str, str]] = set()
+_seen_code_stale_boots: set[str] = set()
+_disk_sync_offset: int = 0
+_disk_sync_inode: Optional[tuple[int, int]] = None
+_last_disk_sync_check_mono: float = 0.0
 
 
 def _is_test_telemetry_isolation() -> bool:
@@ -252,11 +123,25 @@ def _get_telemetry_file() -> Path:
     return telemetry_dir / "events.jsonl"
 
 
+def _remember_event_sig_unlocked(ev: TelemetryEvent) -> bool:
+    """Register event signature under _lock; return False if already present."""
+    sig = _make_event_sig(ev)
+    if sig in _seen_event_sig_set:
+        return False
+    if len(_seen_event_sigs) == _seen_event_sigs.maxlen:
+        oldest = _seen_event_sigs.popleft()
+        _seen_event_sig_set.discard(oldest)
+    _seen_event_sigs.append(sig)
+    _seen_event_sig_set.add(sig)
+    return True
+
+
 def _load_recent_events_from_disk(limit: int = 250) -> None:
     """
     Safely pre-populate in-memory ring buffer with recent incidents from disk on startup.
     Guarantees zero operational amnesia across process restarts while keeping startup fast and bounded.
     """
+    global _disk_sync_offset, _disk_sync_inode
     try:
         if _is_test_telemetry_isolation():
             return
@@ -265,6 +150,7 @@ def _load_recent_events_from_disk(limit: int = 250) -> None:
             return
         loaded: list[TelemetryEvent] = []
         seen_code_stale_boots: set[str] = set()
+        st = target_file.stat()
         with target_file.open("r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
@@ -272,40 +158,11 @@ def _load_recent_events_from_disk(limit: int = 250) -> None:
                     continue
                 try:
                     data = json.loads(line)
-                    ev_type = data.get("event_type", "INCIDENT")
-                    comp = data.get("component", "SYSTEM")
-                    sev = data.get("severity", "INFO")
-                    rsn = data.get("reason", "")
-                    if ev_type == EVENT_CODE_STALE:
-                        boot_key = str((data.get("details") or {}).get("boot_timestamp") or "")
-                        if boot_key in seen_code_stale_boots:
-                            continue
-                        seen_code_stale_boots.add(boot_key)
-                    # Suppress spurious Starlette SSE client disconnect, Windows teardown, or test-harness socket artifacts
-                    if any(
-                        s in rsn
-                        for s in (
-                            "RuntimeError: No response returned.",
-                            "Accept failed on a socket",
-                            "IocpProactor.accept",
-                            "Task exception was never retrieved",
-                            "Outbound network connection blocked during test",
-                            "_ProactorBasePipeTransport._call_connection_lost",
-                        )
-                    ):
+                    if not isinstance(data, dict):
                         continue
-                    prio = data.get("priority") or derive_priority(ev_type, comp, sev, rsn)
-                    ev = TelemetryEvent(
-                        event_type=ev_type,
-                        component=comp,
-                        action_taken=data.get("action_taken", ""),
-                        reason=rsn,
-                        timestamp=data.get("timestamp") or datetime.now(timezone.utc).isoformat(),
-                        details=data.get("details", {}),
-                        severity=sev,
-                        incident_id=data.get("incident_id"),
-                        priority=prio,
-                    )
+                    ev = _parse_telemetry_event_dict(data, seen_code_stale_boots)
+                    if ev is None:
+                        continue
                     loaded.append(ev)
                     if len(loaded) > limit * 2:
                         loaded = loaded[-limit:]
@@ -313,43 +170,96 @@ def _load_recent_events_from_disk(limit: int = 250) -> None:
                     continue
         with _lock:
             _events_buffer.clear()
+            _seen_event_sigs.clear()
+            _seen_event_sig_set.clear()
+            _seen_code_stale_boots.clear()
+            _seen_code_stale_boots.update(seen_code_stale_boots)
             for ev in loaded[-limit:]:
+                _remember_event_sig_unlocked(ev)
                 _events_buffer.append(ev)
+            _disk_sync_offset = int(st.st_size)
+            _disk_sync_inode = (int(st.st_dev), int(st.st_ino))
     except Exception as e_suppressed:
         logger.debug(f"[engine.telemetry] Non-fatal exception suppressed: {e_suppressed}")
 
 
+def sync_events_from_disk(*, min_interval_sec: float = 0.75) -> int:
+    """Incrementally tail events.jsonl written by peer processes (e.g., Compute -> Control)."""
+    import os
+
+    global _disk_sync_offset, _disk_sync_inode, _last_disk_sync_check_mono
+    if (
+        _is_test_telemetry_isolation()
+        and os.environ.get("CHANAKYA_FORCE_TELEMETRY_DISK_SYNC_TEST") != "1"
+    ):
+        return 0
+    now_m = time.monotonic()
+    if min_interval_sec > 0.0 and (now_m - _last_disk_sync_check_mono) < min_interval_sec:
+        return 0
+    _last_disk_sync_check_mono = now_m
+
+    try:
+        target_file = _get_telemetry_file()
+        if not target_file.exists():
+            with _lock:
+                _disk_sync_offset = 0
+                _disk_sync_inode = None
+            return 0
+        st = target_file.stat()
+        cur_inode = (int(st.st_dev), int(st.st_ino))
+        cur_size = int(st.st_size)
+    except Exception as exc_stat:
+        logger.debug(f"[engine.telemetry] Telemetry disk stat skipped: {exc_stat}")
+        return 0
+
+    with _lock:
+        if _disk_sync_inode == cur_inode and cur_size == _disk_sync_offset:
+            return 0
+        start_offset = (
+            _disk_sync_offset
+            if (_disk_sync_inode == cur_inode and cur_size > _disk_sync_offset)
+            else 0
+        )
+        added = 0
+        try:
+            with target_file.open("rb") as fb:
+                fb.seek(start_offset)
+                chunk = fb.read()
+            if not chunk:
+                _disk_sync_inode = cur_inode
+                _disk_sync_offset = cur_size
+                return 0
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                return 0
+            complete = chunk[: last_nl + 1]
+            new_offset = start_offset + len(complete)
+            for raw_line in complete.decode("utf-8", errors="ignore").splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    data = json.loads(raw_line)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                ev = _parse_telemetry_event_dict(data, _seen_code_stale_boots)
+                if ev is None:
+                    continue
+                if _remember_event_sig_unlocked(ev):
+                    _events_buffer.append(ev)
+                    added += 1
+            _disk_sync_inode = cur_inode
+            _disk_sync_offset = new_offset
+        except Exception as exc_tail:
+            logger.debug(f"[engine.telemetry] Telemetry tail sync skipped: {exc_tail}")
+            return 0
+        return added
+
+
 # Pre-warm buffer from disk
 _load_recent_events_from_disk(limit=250)
-
-
-def sanitize_sensitive_data(obj: Any) -> Any:
-    """Recursively scrub tokens, passwords, and secret keys from logs and payloads."""
-    sensitive_substrings = {
-        "password",
-        "secret",
-        "token",
-        "totp",
-        "api_key",
-        "key",
-        "auth",
-        "credential",
-        "pin",
-    }
-    if isinstance(obj, dict):
-        cleaned = {}
-        for k, v in obj.items():
-            k_lower = str(k).lower()
-            if any(s in k_lower for s in sensitive_substrings):
-                cleaned[k] = "***REDACTED***"
-            else:
-                cleaned[k] = sanitize_sensitive_data(v)
-        return cleaned
-    elif isinstance(obj, list):
-        return [sanitize_sensitive_data(item) for item in obj]
-    elif isinstance(obj, tuple):
-        return tuple(sanitize_sensitive_data(item) for item in obj)
-    return obj
 
 
 def _rotate_logs_if_needed(target_file: Path) -> None:
@@ -403,6 +313,7 @@ def record_event(
 
     test_isolated = _is_test_telemetry_isolation()
     with _lock:
+        _remember_event_sig_unlocked(event)
         _events_buffer.append(event)
         if not test_isolated:
             try:
@@ -554,6 +465,7 @@ def record_throttled_incident(
 
 def get_error_incidents(limit: int = 50) -> list[dict[str, Any]]:
     """Return recent error and exception incidents formatted for review and fixing."""
+    sync_events_from_disk()
     with _lock:
         events = list(_events_buffer)
 
@@ -573,6 +485,7 @@ def get_recent_events(
     severity: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Return the most recent telemetry events matching optional filters."""
+    sync_events_from_disk()
     with _lock:
         events = list(_events_buffer)
 
@@ -597,6 +510,7 @@ def get_telemetry_summary() -> dict[str, Any]:
     Generate an institutional telemetry summary with failure pattern diagnosis
     and actionable engineering recommendations.
     """
+    sync_events_from_disk()
     with _lock:
         events = list(_events_buffer)
 
@@ -647,35 +561,6 @@ def get_telemetry_summary() -> dict[str, Any]:
     }
 
 
-def _compact_details(d: Any, max_str_len: int = 250) -> Any:
-    """Recursively truncate long strings in incident details to keep telemetry payload lightweight (<50 KB)."""
-    if isinstance(d, dict):
-        return {k: _compact_details(v, max_str_len) for k, v in d.items()}
-    if isinstance(d, list):
-        return [_compact_details(v, max_str_len) for v in d[:10]]
-    if isinstance(d, str) and len(d) > max_str_len:
-        return d[:max_str_len] + "... [truncated]"
-    return d
-
-
-def _resolve_event_priority(ev: Any) -> str:
-    ev_type = getattr(ev, "event_type", "INCIDENT")
-    comp = getattr(ev, "component", "SYSTEM")
-    sev = getattr(ev, "severity", "INFO")
-    rsn = getattr(ev, "reason", "")
-    ev_prio = getattr(ev, "priority", None) or derive_priority(ev_type, comp, sev, rsn)
-    ev.priority = ev_prio
-    return ev_prio
-
-
-def _format_incident_dict(ev: Any, ev_prio: str) -> dict[str, Any]:
-    ev_dict = ev.to_dict()
-    ev_dict["priority"] = ev_prio
-    if isinstance(ev_dict.get("details"), dict):
-        ev_dict["details"] = _compact_details(ev_dict["details"])
-    return ev_dict
-
-
 def get_health_incidents_snapshot(
     limit: int = 100,
     priority: Optional[str] = None,
@@ -687,6 +572,7 @@ def get_health_incidents_snapshot(
     Single-pass snapshot returning (total_counts, active_counts, prioritized_incidents).
     Replaces 3 separate rolling-buffer scans on /api/system/health-hub.
     """
+    sync_events_from_disk()
     with _lock:
         events = list(_events_buffer)
 
@@ -738,6 +624,7 @@ def get_prioritized_incidents(
     since_timestamp: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Return incidents matching priority, component, and since_timestamp filters, sorted newest first."""
+    sync_events_from_disk()
     with _lock:
         events = list(_events_buffer)
 
@@ -777,6 +664,7 @@ def get_incident_counts(
         since_timestamp: If specified, counts only events occurring at or after
             this ISO timestamp.
     """
+    sync_events_from_disk()
     with _lock:
         events = list(_events_buffer)
     counts = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
@@ -804,72 +692,17 @@ def get_incident_counts(
     return counts
 
 
-def query_historical_events(
-    limit: int = 100,
-    priority: Optional[str] = None,
-    component: Optional[str] = None,
-    event_type: Optional[str] = None,
-) -> list[dict[str, Any]]:
-    """
-    Query historical telemetry events directly from disk archives.
-    Reads newest-to-oldest across events.jsonl and rotated events.1.jsonl ... events.5.jsonl.
-    """
-    results: list[dict[str, Any]] = []
-    target_prio = priority.upper() if priority else None
-    target_comp = component.lower() if component else None
-    target_type = event_type.upper() if event_type else None
-
-    telemetry_dir = app_data_path("telemetry")
-    files_to_check = [telemetry_dir / "events.jsonl"]
-    for i in range(1, MAX_BACKUP_FILES + 1):
-        f = telemetry_dir / f"events.{i}.jsonl"
-        if f.exists():
-            files_to_check.append(f)
-
-    for fpath in files_to_check:
-        if not fpath.exists():
-            continue
-        try:
-            lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
-            for line in reversed(lines):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except Exception:
-                    continue
-
-                ev_prio = data.get("priority")
-                if not ev_prio or ev_prio not in ("P0", "P1", "P2", "P3"):
-                    ev_prio = derive_priority(
-                        data.get("event_type", "INCIDENT"),
-                        data.get("component", "SYSTEM"),
-                        data.get("severity", "INFO"),
-                        data.get("reason", ""),
-                    )
-                    data["priority"] = ev_prio
-
-                if target_prio and ev_prio != target_prio:
-                    continue
-                if target_comp and target_comp not in (data.get("component") or "").lower():
-                    continue
-                if target_type and (data.get("event_type") or "").upper() != target_type:
-                    continue
-
-                results.append(data)
-                if len(results) >= limit:
-                    return results
-        except Exception as e_suppressed:
-            logger.debug(f"[engine.telemetry] Non-fatal exception suppressed: {e_suppressed}")
-
-    return results
-
-
 def clear_telemetry() -> None:
     """Clear in-memory and disk telemetry logs."""
+    global _disk_sync_offset, _disk_sync_inode, _last_disk_sync_check_mono
     with _lock:
         _events_buffer.clear()
+        _seen_event_sigs.clear()
+        _seen_event_sig_set.clear()
+        _seen_code_stale_boots.clear()
+        _disk_sync_offset = 0
+        _disk_sync_inode = None
+        _last_disk_sync_check_mono = 0.0
         TelemetryLogHandler._seen_hashes.clear()
         try:
             telemetry_dir = app_data_path("telemetry")
@@ -884,211 +717,6 @@ def clear_telemetry() -> None:
             logger.debug(f"[engine.telemetry] Non-fatal exception suppressed: {e_suppressed}")
 
 
-class TelemetryLogHandler(logging.Handler):
-    """
-    Automatic logging bridge: Captures application ERROR/CRITICAL logs (and important warnings)
-    and records them as prioritized incidents in engine.telemetry for OpsDeck visibility.
-    """
-
-    _seen_hashes: dict[str, float] = {}
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            # Prevent infinite recursion if logging comes from telemetry itself
-            if record.name.startswith("engine.telemetry"):
-                return
-
-            if record.levelno < logging.WARNING:
-                return
-
-            msg = str(record.getMessage())
-            rec_name = str(record.name or "")
-            exc_msg = ""
-            if record.exc_info and len(record.exc_info) >= 2 and record.exc_info[1] is not None:
-                exc_obj = record.exc_info[1]
-                exc_msg = f"{type(exc_obj).__name__}: {exc_obj}"
-            elif getattr(record, "exc_text", None):
-                exc_msg = str(record.exc_text)
-            combined_msg = f"{msg}\n{exc_msg}".strip() if exc_msg else msg
-            combined_upper = combined_msg.upper()
-
-            # Deduplicate frequent identical log messages within 60 seconds
-            import hashlib
-
-            h = hashlib.md5(f"{record.name}:{msg}".encode("utf-8")).hexdigest()
-            now_ts = time.time()
-            last_ts = self._seen_hashes.get(h, 0.0)
-            if now_ts - last_ts < 60.0:
-                return
-            self._seen_hashes[h] = now_ts
-            if len(self._seen_hashes) > 500:
-                cutoff = now_ts - 300.0
-                self._seen_hashes = {k: v for k, v in self._seen_hashes.items() if v > cutoff}
-
-            # Ignore routine process shutdown, test-harness socket blocks, or Windows Proactor client-disconnect socket teardowns
-            if any(
-                s in msg
-                for s in (
-                    "Accept failed on a socket",
-                    "IocpProactor.accept",
-                    "RuntimeError: No response returned.",
-                    "Outbound network connection blocked during test",
-                )
-            ) or (
-                "_ProactorBasePipeTransport._call_connection_lost" in msg
-                and any(
-                    k in combined_upper
-                    for k in (
-                        "WINERROR 10054",
-                        "WINERROR 10053",
-                        "CONNECTIONRESETERROR",
-                        "CONNECTIONABORTEDERROR",
-                        "FORCIBLY CLOSED BY THE REMOTE HOST",
-                    )
-                )
-            ):
-                return
-
-            # Benign external scraper noise or normal socket closures should not trigger P1 critical alert
-            is_external_noise = any(
-                ign in rec_name.lower()
-                for ign in (
-                    "yfinance",
-                    "urllib3",
-                    "websocket",
-                    "httpcore",
-                    "starlette",
-                    "fyerswebsocket",
-                    "fyersdatasocket",
-                    "fyerstbtsocket",
-                )
-            )
-            is_rate_limit = (
-                "429" in combined_msg
-                or "RATE LIMIT" in combined_upper
-                or "TOO MANY REQUESTS" in combined_upper
-            )
-
-            prio = derive_priority("SYSTEM_LOG", record.name, record.levelname, combined_msg)
-
-            if is_external_noise:
-                # Scraper ticker misses or normal code 1000 closures are P3 operational diagnostics
-                # Fyers broker socket invalid_symbols feedback is P3 informational audit
-                # Remote teardowns, peer disconnects, and off-market host socket closures are routine P3 diagnostics
-                if (
-                    any(
-                        k in combined_upper
-                        for k in (
-                            "CODE -300",
-                            "-300",
-                            "CODE: -300",
-                            "INVALID_SYMBOLS",
-                            "INVALID SYMBOL",
-                            "INVALID SYMBOL PROVIDED",
-                            "PLEASE PROVIDE A VALID SYMBOL",
-                            "CONNECTION CLOSED NORMALLY",
-                            "CODE 1000",
-                            "GOODBYE",
-                            "CONNECTION TO REMOTE HOST WAS LOST",
-                            "REMOTE HOST WAS LOST",
-                            "WINERROR 10054",
-                            "WINERROR 10053",
-                            "FORCIBLY CLOSED BY THE REMOTE HOST",
-                            "REMOTE DISCONNECTED",
-                            "RESET BY PEER",
-                            "QUOTE NOT FOUND FOR SYMBOL",
-                        )
-                    )
-                    or prio == "P3"
-                ):
-                    severity = "INFO"
-                    priority = "P3"
-                elif is_rate_limit:
-                    # External socket/scraper rate throttle with active backoff is P2 Warning (degraded rate gate)
-                    severity = "WARNING"
-                    priority = "P2"
-                else:
-                    severity = (
-                        "INFO" if (record.levelno < logging.ERROR or prio == "P3") else "WARNING"
-                    )
-                    priority = "P3" if (record.levelno < logging.ERROR or prio == "P3") else "P2"
-            else:
-                if (
-                    any(
-                        k in combined_upper
-                        for k in (
-                            "VETO",
-                            "MILESTONE",
-                            "INTEGRITY GATE",
-                            "CODE -300",
-                            "-300",
-                            "CODE: -300",
-                            "INVALID_SYMBOLS",
-                            "INVALID SYMBOL",
-                            "INVALID SYMBOL PROVIDED",
-                            "PLEASE PROVIDE A VALID SYMBOL",
-                            "DELISTED",
-                            "EXPIRED",
-                            "SUPPRESS",
-                            "POLARIZATION",
-                            "REWRITING",
-                            "IN-FLIGHT WARNING",
-                            "THROTTLED OR HIGH DEMAND",
-                            "CONNECTION TO REMOTE HOST WAS LOST",
-                            "REMOTE HOST WAS LOST",
-                            "GOODBYE",
-                            "JSONDECODEERROR",
-                            "OPTIONS-CHAIN-V3",
-                            "PROTOCOLERROR",
-                            "REMOTE DISCONNECTED",
-                            "DISCARDED PHANTOM DIRTY TICK",
-                            "PHANTOM DIRTY TICK",
-                            "SILENCE WATCHDOG",
-                            "PACKET FREEZE DETECTED",
-                            "PROACTIVELY DROPPED INVALID SYMBOL",
-                            "EXECUTING FORCED MULTI-SOCKET POOL RECONNECT",
-                            "RATE GATE DENIED PERMIT",
-                            "RATE GATE DENIED",
-                            "DENIED PERMIT",
-                            "WINERROR 10054",
-                            "WINERROR 10053",
-                            "FORCIBLY CLOSED BY THE REMOTE HOST",
-                            "RESET BY PEER",
-                            "SYSTEM_MAINTENANCE",
-                            "DERIBIT OPTIONS API RETURNED 503",
-                            "COMPACTION SKIPPED",
-                        )
-                    )
-                    or prio == "P3"
-                ):
-                    severity = "INFO"
-                    priority = "P3"
-                elif record.levelno >= logging.ERROR:
-                    severity = "ERROR"
-                    priority = prio if prio in ("P0", "P1") else "P1"
-                else:
-                    severity = "WARNING"
-                    priority = prio if prio in ("P2", "P3") else "P2"
-
-            record_event(
-                event_type="SYSTEM_LOG",
-                component=record.name,
-                action_taken="LOG_RECORDED",
-                reason=msg[:140],
-                severity=severity,
-                priority=priority,
-                details={
-                    "logger": record.name,
-                    "level": record.levelname,
-                    "message": msg,
-                    "pathname": record.pathname,
-                    "lineno": record.lineno,
-                },
-            )
-        except Exception:
-            self.handleError(record)
-
-
 _telemetry_handler_installed = False
 
 
@@ -1098,7 +726,7 @@ def install_telemetry_log_handler() -> None:
     if _telemetry_handler_installed:
         return
     try:
-        handler = TelemetryLogHandler()
+        handler = TelemetryLogHandler(record_fn=record_event)
         handler.setLevel(logging.WARNING)
         logging.getLogger().addHandler(handler)
         _telemetry_handler_installed = True

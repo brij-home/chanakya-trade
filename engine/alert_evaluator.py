@@ -114,6 +114,48 @@ def evaluate_alert_invalidation(
             if cutoff_reached:
                 return f"Intraday session expired ({cutoff_time} IST cutoff reached). Trade closed."
 
+    # 0a-2. Expired Derivative Contract / Spread Leg Guard (applies across all horizons)
+    if not is_test_runner or getattr(alert, "_force_test_expiry", False):
+        try:
+            from engine.alert_expiry import get_expiry_metadata
+
+            _metrics = (
+                getattr(alert, "metrics", None)
+                if isinstance(getattr(alert, "metrics", None), dict)
+                else {}
+            )
+            _plan = (
+                getattr(alert, "actionable_plan", None)
+                if isinstance(getattr(alert, "actionable_plan", None), dict)
+                else {}
+            )
+            _spread = (
+                getattr(alert, "hedged_spread", None)
+                or _plan.get("hedged_spread")
+                or _metrics.get("hedged_spread")
+                or {}
+            )
+            _candidates: list[tuple[Optional[str], Optional[str]]] = [
+                (
+                    getattr(alert, "expiry_date", None) or _metrics.get("expiry"),
+                    getattr(alert, "contract_symbol", None),
+                )
+            ]
+            if isinstance(_spread, dict):
+                for _leg in _spread.get("legs") or []:
+                    if isinstance(_leg, dict):
+                        _candidates.append((_leg.get("expiry"), _leg.get("symbol")))
+            _sym_base = getattr(alert, "symbol", None)
+            for _exp_s, _csym in _candidates:
+                if not _exp_s and not _csym:
+                    continue
+                _meta = get_expiry_metadata(_exp_s, symbol=_sym_base, contract_symbol=_csym)
+                _dte = _meta.get("dte")
+                if _dte is not None and int(_dte) < 0:
+                    return f"Derivative contract expired ({_meta.get('raw_date') or _csym or _exp_s}). Trade closed."
+        except Exception as e_exp_chk:
+            logger.debug(f"[engine.alert_evaluator] Contract expiry guard note: {e_exp_chk}")
+
     is_option = is_alert_option_premium_level(alert)
 
     session_low: Optional[float] = None

@@ -285,9 +285,16 @@ class EngineExitInvalidationMixin:
         return closed_alerts
 
     def invalidate_alert_by_id(
-        self, alert_id: str, reason: str = "Manually invalidated by user"
+        self,
+        alert_id: str,
+        reason: str = "Manually invalidated by user",
+        *,
+        dispatch: bool = True,
     ) -> Optional[AutoAlert]:
         """Manually invalidates an alert and broadcasts the invalidation warning."""
+
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.0)
 
         now_iso = aae_facade().datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
@@ -306,14 +313,9 @@ class EngineExitInvalidationMixin:
 
                     alert.target_status = "INVALIDATED"
 
-                    clean_sym = (
-                        alert.symbol.replace("NSE:", "")
-                        .replace("BSE:", "")
-                        .replace("MCX:", "")
-                        .replace("NFO:", "")
-                        .strip()
-                        .upper()
-                    )
+                    from market.instruments import strip_exchange_prefix
+
+                    clean_sym = strip_exchange_prefix(alert.symbol)
 
                     self._directional_quarantine[clean_sym] = (
                         aae_facade().time.time(),
@@ -424,7 +426,14 @@ class EngineExitInvalidationMixin:
                 self._save()
 
         if target_alert:
-            self._dispatch(target_alert)
+            from engine.compute_telemetry import enqueue_compute_command_if_delegated
+
+            enqueue_compute_command_if_delegated(
+                "alert_invalidate",
+                {"alert_id": alert_id, "reason": reason},
+            )
+            if dispatch:
+                self._dispatch(target_alert)
 
         return target_alert
 
@@ -435,6 +444,7 @@ class EngineExitInvalidationMixin:
         *,
         expected_episode_id: Optional[str] = None,
         expected_decision_version: Optional[int] = None,
+        dispatch: bool = True,
     ) -> Optional[AutoAlert]:
         """
 
@@ -534,6 +544,18 @@ class EngineExitInvalidationMixin:
                 self._save()
 
         if target_alert:
-            self._dispatch(target_alert)
+            from engine.compute_telemetry import enqueue_compute_command_if_delegated
+
+            enqueue_compute_command_if_delegated(
+                "alert_disqualify",
+                {
+                    "alert_id": alert_id,
+                    "reason": reason,
+                    "expected_episode_id": expected_episode_id,
+                    "expected_decision_version": expected_decision_version,
+                },
+            )
+            if dispatch:
+                self._dispatch(target_alert)
 
         return target_alert

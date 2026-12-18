@@ -45,6 +45,7 @@ import os
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
+from config.constants import IST
 from typing import Any, Optional
 
 from rich.console import Console
@@ -158,7 +159,7 @@ class TradeMemory:
         """Store a new analysis/recommendation."""
         record = TradeRecord(
             id=str(uuid.uuid4())[:8],
-            timestamp=datetime.now().isoformat(timespec="seconds"),
+            timestamp=datetime.now(IST).replace(tzinfo=None).isoformat(timespec="seconds"),
             symbol=symbol.upper(),
             exchange=exchange.upper(),
             verdict=verdict,
@@ -242,7 +243,7 @@ class TradeMemory:
 
         # Build analysis snapshot — compact dict of key metrics (#122)
         snapshot: dict = {
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "timestamp": datetime.now(IST).replace(tzinfo=None).isoformat(timespec="seconds"),
             "verdict": verdict,
             "confidence": confidence,
         }
@@ -290,7 +291,7 @@ class TradeMemory:
         record.outcome = outcome.upper()
         record.actual_pnl = actual_pnl
         record.exit_price = exit_price
-        record.exit_date = datetime.now().isoformat(timespec="seconds")
+        record.exit_date = datetime.now(IST).replace(tzinfo=None).isoformat(timespec="seconds")
         record.outcome_notes = notes
 
         if record.timestamp and record.exit_date:
@@ -429,11 +430,11 @@ class TradeMemory:
             results = [r for r in results if r.outcome == outcome.upper()]
 
         if days_back:
-            cutoff = datetime.now().isoformat(timespec="seconds")
+            cutoff = datetime.now(IST).replace(tzinfo=None).isoformat(timespec="seconds")
             try:
                 from datetime import timedelta
 
-                cutoff_dt = datetime.now() - timedelta(days=days_back)
+                cutoff_dt = datetime.now(IST).replace(tzinfo=None) - timedelta(days=days_back)
                 cutoff = cutoff_dt.isoformat(timespec="seconds")
                 results = [r for r in results if r.timestamp >= cutoff]
             except Exception as e_suppressed:

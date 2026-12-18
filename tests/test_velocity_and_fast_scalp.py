@@ -559,7 +559,10 @@ def test_stagnation_time_stop_negative_5pct_not_called_scratch(monkeypatch):
     )
     alert._force_test_expiry = True
 
-    reason = evaluate_alert_invalidation(alert, current_ltp=370.0)
+    from unittest.mock import patch
+
+    with patch("engine.alert_expiry.get_expiry_metadata", return_value={"dte": 5}):
+        reason = evaluate_alert_invalidation(alert, current_ltp=370.0)
     assert reason is not None
     assert "Velocity Stagnation Time-Stop" in reason
     assert "scratch level" not in reason.lower()

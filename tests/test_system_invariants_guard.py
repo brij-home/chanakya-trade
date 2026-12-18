@@ -1004,6 +1004,11 @@ def test_detector_feature_store_ssot_no_inline_ewm_rolling() -> None:
         "agent/providers_openai.py",
         "agent/symbol_extractor.py",
         "agent/trading_agent.py",
+        "engine/telemetry.py",
+        "engine/telemetry_rules.py",
+        "engine/compute_telemetry.py",
+        "engine/preflight.py",
+        "engine/worker_runner.py",
     ):
         line_cnt = len((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines())
         assert line_cnt < 800, f"{rel} exceeded 800-line ceiling ({line_cnt}L)"
@@ -1064,3 +1069,51 @@ def test_phase4_ai_and_ui_architectural_invariants():
     ).read_text(encoding="utf-8")
     assert "function normalCDF" not in opts_view
     assert "const CANONICAL_INDEX_LOTS" not in opts_view
+
+
+def test_ssot_standardization_no_regressed_antipatterns():
+    """Phase B ratchet: guard cleaned modules against silent pass, drifted VIX scalar, naive datetime, and port literals."""
+    for rel in (
+        "alpha/meta_model_trainer.py",
+        "data/fyers_expired_ingestor.py",
+        "market/feed_watchdog.py",
+        "web/services/health_hub_service.py",
+        "engine/telemetry.py",
+        "engine/telemetry_rules.py",
+        "engine/compute_telemetry.py",
+    ):
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)), (
+                    f"Silent except pass must stay removed from {rel}:{node.lineno}"
+                )
+
+    idx_opt = (REPO_ROOT / "engine" / "detectors" / "index_option_common.py").read_text(
+        encoding="utf-8"
+    )
+    assert "14.5" not in idx_opt
+    assert "compute_vix_regime_scalar" in idx_opt
+
+    for rel_tz in (
+        "engine/memory.py",
+        "engine/paper.py",
+        "engine/output.py",
+        "engine/historical_warehouse.py",
+        "engine/conviction_score.py",
+    ):
+        src = (REPO_ROOT / rel_tz).read_text(encoding="utf-8")
+        assert "datetime.now()" not in src, f"Naive datetime.now() must use IST SSOT in {rel_tz}"
+
+    use_api = (
+        REPO_ROOT / "macos-app" / "src" / "renderer" / "src" / "hooks" / "useAPI.js"
+    ).read_text(encoding="utf-8")
+    assert "DEFAULT_SIDECAR_PORT" in use_api
+    assert "'http://127.0.0.1:8765'" not in use_api
+
+    app_jsx = (REPO_ROOT / "macos-app" / "src" / "renderer" / "src" / "App.jsx").read_text(
+        encoding="utf-8"
+    )
+    assert "DEFAULT_SIDECAR_PORT" in app_jsx
+    assert "? 8765" not in app_jsx
+    assert "|| 8765" not in app_jsx

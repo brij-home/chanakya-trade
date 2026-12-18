@@ -30,6 +30,7 @@ logger = logging.getLogger("engine.output")
 import os
 import re
 from datetime import datetime
+from config.constants import IST
 from typing import Optional
 
 from rich.console import Console
@@ -73,7 +74,7 @@ def _build_pdf(content: str, title: str) -> object:
     pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "", 8)
     pdf.set_text_color(120, 120, 120)
-    pdf.multi_cell(w, 5, f"Generated: {datetime.now().strftime('%d %b %Y, %I:%M %p IST')}")
+    pdf.multi_cell(w, 5, f"Generated: {datetime.now(IST).strftime('%d %b %Y, %I:%M %p IST')}")
     pdf.set_x(pdf.l_margin)
     pdf.set_text_color(0, 0, 0)
     pdf.ln(5)
@@ -107,7 +108,7 @@ def _archive_filename(title: str) -> str:
         "Backtest INFY rsi"       -> "INFY_backtest_rsi_2026-04-01_11-00-42.pdf"
         "AI Chat"                 -> "ai_chat_2026-04-01_16-22-10.pdf"
     """
-    ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    ts = datetime.now(IST).strftime("%Y-%m-%d_%H-%M-%S")
     parts = title.strip().split()
 
     # Try to extract symbol and report type
@@ -183,7 +184,7 @@ def export_to_pdf(
 
     # Generate desktop filename
     if not filename:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
         safe_title = re.sub(r"[^\w\-]", "_", title)[:30]
         filename = f"trade_{safe_title}_{ts}.pdf"
 
@@ -265,7 +266,7 @@ def clear_exports(older_than_days: int = 30) -> int:
     if not EXPORTS_DIR.exists():
         return 0
 
-    cutoff = datetime.now().timestamp() - (older_than_days * 86400)
+    cutoff = datetime.now(IST).timestamp() - (older_than_days * 86400)
     deleted = 0
     for f in EXPORTS_DIR.glob("*.pdf"):
         if f.stat().st_mtime < cutoff:

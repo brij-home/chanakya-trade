@@ -48,6 +48,9 @@ class EngineStorageInitMixin:
         self._indexed_alerts_count: int = 0
         self._pending_dirty_alerts: dict[str, AutoAlert] = {}
         self._pending_dirty_lock = threading.Lock()
+        self._wal_sync_lock = threading.Lock()
+        self._last_wal_sync_check_mono: float = 0.0
+        self._last_wal_watermark: Optional[tuple[int, str]] = None
 
         self._exiting_alert_ids: set[str] = set()
 

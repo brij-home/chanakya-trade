@@ -729,3 +729,8 @@ def should_run_control_plane() -> bool:
 def should_run_compute_plane() -> bool:
     """Return True when this process executes scanner, backfill, and OMS worker duties."""
     return get_process_role() in ("all", "compute")
+
+
+def is_broker_ws_delegated_to_compute() -> bool:
+    """Return True when control plane delegates broker WebSocket/TBT ownership to compute."""
+    return get_process_role() == "control"

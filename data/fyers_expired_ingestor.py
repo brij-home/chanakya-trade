@@ -292,8 +292,8 @@ def _extract_strike_from_symbol(upper_sym: str, underlying: str, expiry_date: st
             if core.startswith(pfx):
                 core = core[len(pfx) :]
                 break
-    except ValueError:
-        pass
+    except ValueError as exc_exp:
+        logger.debug("[fyers_expired_ingestor] Date prefix parse skipped for %s: %s", core, exc_exp)
 
     m = re.search(r"(\d+(?:\.\d+)?)$", core)
     if m:

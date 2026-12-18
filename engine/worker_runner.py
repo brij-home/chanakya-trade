@@ -116,10 +116,18 @@ class ComputeWorkerRunner:
         self._install_wal_bridge()
 
         try:
-            from web.services.broker_restore_service import _restore_primary_brokers_sync
+            from web.services.broker_restore_service import (
+                _restore_flattrade_sync,
+                _restore_primary_brokers_sync,
+            )
 
             _restore_primary_brokers_sync()
             status["broker_restore"] = True
+            try:
+                status["flattrade_restore"] = bool(_restore_flattrade_sync())
+            except Exception as e_ft:
+                logger.debug(f"[worker_runner] Flattrade standby restore skipped: {e_ft}")
+                status["flattrade_restore"] = False
         except Exception as e_brk:
             logger.debug(f"[worker_runner] Broker restore skipped: {e_brk}")
             status["broker_restore"] = False
@@ -195,10 +203,53 @@ class ComputeWorkerRunner:
 
             publish_compute_telemetry_snapshot()
 
+            last_wal_ckpt_date: Optional[str] = None
+
+            def _maybe_eod_wal_checkpoint() -> None:
+                nonlocal last_wal_ckpt_date
+                from datetime import datetime, time as dt_time
+                from config.constants import IST
+
+                now_ist = datetime.now(IST)
+                today_str = now_ist.strftime("%Y-%m-%d")
+                if last_wal_ckpt_date == today_str or now_ist.time() < dt_time(15, 50):
+                    return
+                last_wal_ckpt_date = today_str
+                try:
+                    from config.paths import app_data_path
+                    from engine.db_pool import open_sqlite_connection
+
+                    for db_name in (
+                        "instrument_master.db",
+                        "learning_memory.db",
+                        "chanakya_ledger.db",
+                        "market_data.db",
+                        "analysis_cache.db",
+                        "orders.db",
+                    ):
+                        db_p = app_data_path(db_name)
+                        if not db_p.exists():
+                            continue
+                        with open_sqlite_connection(db_p, timeout_sec=5.0) as conn:
+                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    logger.info(
+                        "[worker_runner] Completed daily EOD SQLite WAL TRUNCATE checkpoint (%s)",
+                        today_str,
+                    )
+                except Exception as exc_wal:
+                    logger.debug("[worker_runner] EOD WAL checkpoint skipped: %s", exc_wal)
+
             def _telemetry_loop() -> None:
                 while not self._stop_event.wait(timeout=2.0):
-                    drain_and_execute_compute_commands()
-                    publish_compute_telemetry_snapshot()
+                    try:
+                        drain_and_execute_compute_commands()
+                        publish_compute_telemetry_snapshot()
+                        _maybe_eod_wal_checkpoint()
+                    except Exception as exc_loop:
+                        logger.warning(
+                            "[worker_runner] Telemetry loop iteration error: %s",
+                            exc_loop,
+                        )
 
             t_tel = threading.Thread(
                 target=_telemetry_loop,

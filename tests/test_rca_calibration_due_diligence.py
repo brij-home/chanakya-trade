@@ -105,6 +105,7 @@ def test_early_warning_time_stop_due_diligence_missing_quotes():
         patch("market.calendar.is_market_open", return_value=True),
         patch("market.quotes.get_quote", return_value={}),
         patch("market.quotes.get_ltp", return_value=None),
+        patch("engine.alert_expiry.get_expiry_metadata", return_value={"dte": 5}),
     ):
         reason = evaluate_alert_invalidation(alert, current_ltp=0.0)
         assert reason is None, "Missing quotes must NOT trigger false Time-Stop expiry"
@@ -136,7 +137,10 @@ def test_early_warning_time_stop_due_diligence_ignited_or_hit_targets():
     )
     alert._force_test_expiry = True
 
-    with patch("market.calendar.is_market_open", return_value=True):
+    with (
+        patch("market.calendar.is_market_open", return_value=True),
+        patch("engine.alert_expiry.get_expiry_metadata", return_value={"dte": 5}),
+    ):
         # Case 2: Market price is ₹460.85 (far above trigger ₹308.15, and above T1 ₹388.8 & T2 ₹439.3)
         reason = evaluate_alert_invalidation(alert, current_ltp=460.85)
         assert reason is None, (

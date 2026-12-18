@@ -332,14 +332,24 @@ def run_preflight(
         ):
             corrupt_dbs = list(_last_db_integrity_check[1])
         else:
+            deferred_large_dbs = False
             for db_p in dbs_to_check:
                 if db_p.exists():
                     conn = None
                     try:
                         conn = open_sqlite_connection(db_p, timeout_sec=5.0)
-                        row = conn.execute("PRAGMA quick_check").fetchone()
-                        if not row or row[0] != "ok":
-                            corrupt_dbs.append(f"{db_p.name}: {row[0] if row else 'empty'}")
+                        is_large_stale_ok = bool(
+                            stale_ok
+                            and not force_db_check
+                            and db_p.stat().st_size > 20 * 1024 * 1024
+                        )
+                        if is_large_stale_ok:
+                            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                            deferred_large_dbs = True
+                        else:
+                            row = conn.execute("PRAGMA quick_check").fetchone()
+                            if not row or row[0] != "ok":
+                                corrupt_dbs.append(f"{db_p.name}: {row[0] if row else 'empty'}")
                     except Exception as err:
                         corrupt_dbs.append(f"{db_p.name}: {err}")
                     finally:
@@ -350,7 +360,38 @@ def run_preflight(
                                 logger.debug(
                                     f"[engine.preflight] Non-fatal exception suppressed: {e_suppressed}"
                                 )
-            _last_db_integrity_check = (now_ts, list(corrupt_dbs))
+            if not deferred_large_dbs:
+                _last_db_integrity_check = (now_ts, list(corrupt_dbs))
+            else:
+
+                def _bg_full_db_check() -> None:
+                    global _last_db_integrity_check
+                    bg_issues: list[str] = []
+                    for _p in dbs_to_check:
+                        if _p.exists():
+                            _c = None
+                            try:
+                                _c = open_sqlite_connection(_p, timeout_sec=5.0)
+                                _r = _c.execute("PRAGMA quick_check").fetchone()
+                                if not _r or _r[0] != "ok":
+                                    bg_issues.append(f"{_p.name}: {_r[0] if _r else 'empty'}")
+                            except Exception as _err:
+                                bg_issues.append(f"{_p.name}: {_err}")
+                            finally:
+                                if _c is not None:
+                                    try:
+                                        _c.close()
+                                    except Exception as _e_close:
+                                        logger.debug(
+                                            f"[engine.preflight] BG quickcheck close note: {_e_close}"
+                                        )
+                    _last_db_integrity_check = (time.time(), bg_issues)
+
+                threading.Thread(
+                    target=_bg_full_db_check,
+                    daemon=True,
+                    name="preflight-db-quickcheck",
+                ).start()
 
         if corrupt_dbs:
             checks.append(

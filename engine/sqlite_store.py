@@ -1189,6 +1189,16 @@ class SQLiteAlertStore:
                 return _decode_payload(row)
             return None
 
+    def get_alerts_watermark(self) -> tuple[int, str]:
+        """Return (row_count, max_updated_at) from alerts table for split-plane sync."""
+        with self._pool.acquire() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_ts FROM alerts;"
+            ).fetchone()
+            if not row:
+                return 0, ""
+            return int(row["cnt"] or 0), str(row["max_ts"] or "")
+
     def get_alerts(
         self,
         session_date: Optional[str] = None,

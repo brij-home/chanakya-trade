@@ -1038,11 +1038,12 @@ def _score_event_calendar() -> FactorScore:
             return cached_score
 
     try:
+        from config.constants import IST
         from market.events import get_upcoming_events
         from datetime import datetime, timedelta
 
         upcoming = get_upcoming_events()
-        now = datetime.now()
+        now = datetime.now(IST).replace(tzinfo=None)
         window_end = now + timedelta(hours=36)
 
         high_impact = []
@@ -1372,6 +1373,8 @@ def get_conviction_score(
     except Exception as _tpe:
         logger.debug("Failed computing trade plan: %s", _tpe)
 
+    from config.constants import IST
+
     res = ConvictionScore(
         total_score=total_normalized,
         verdict=verdict,
@@ -1384,7 +1387,7 @@ def get_conviction_score(
         recommended_position_size=pos_size,
         veto=veto,
         trade_plan=trade_plan,
-        as_of=datetime.now().strftime("%H:%M:%S IST"),
+        as_of=datetime.now(IST).strftime("%H:%M:%S IST"),
         directional_score=dir_normalized,
         directional_bias=dir_bias,
     )

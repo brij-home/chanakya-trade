@@ -308,6 +308,13 @@ def _relay_wal_alert_events_once(last_rowid: int) -> int:
             }
         channel = "system" if event_type == "BUS:system" else "alert"
         event_bus.publish_sync(channel, payload)
+    if rows:
+        try:
+            from engine.auto_alert_engine import auto_alert_engine
+
+            auto_alert_engine.sync_from_wal_if_stale(min_interval_sec=0.0)
+        except Exception as exc_sync:
+            logger.debug(f"[WalSseRelay] Alert cache sync skipped: {exc_sync}")
     return max_rowid
 
 
@@ -551,10 +558,9 @@ async def lifespan(app: Any):
             logger.info(
                 "[lifespan] HEADLESS_DESK_MODE=1 active (low-memory FastAPI + browser desk)"
             )
-        if compute_enabled:
-            _mbus = get_market_event_bus()
-            _mbus.start()
-            _mbus.emit_queue_telemetry(force=True)
+        _mbus = get_market_event_bus()
+        _mbus.start()
+        _mbus.emit_queue_telemetry(force=True)
         ws_manager.emit_queue_telemetry(force=True)
     except Exception as e_qt:
         logger.debug(f"[lifespan] Initial queue telemetry emission skipped: {e_qt}")
@@ -573,13 +579,14 @@ async def lifespan(app: Any):
         if _bg_task is not None and not _bg_task.done():
             _bg_task.cancel()
 
-    if compute_enabled:
-        try:
-            from market.event_bus import get_market_event_bus
+    try:
+        from market.event_bus import get_market_event_bus
 
-            get_market_event_bus().stop()
-        except Exception as e_suppressed:
-            logger.debug(f"[web.api] MarketEventBus stop skipped: {e_suppressed}")
+        get_market_event_bus().stop()
+    except Exception as e_suppressed:
+        logger.debug(f"[web.api] MarketEventBus stop skipped: {e_suppressed}")
+
+    if compute_enabled:
         try:
             from engine.recovery_worker import stop_recovery_worker
 

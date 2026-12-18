@@ -361,6 +361,8 @@ class WebSocketManager:
         self._dispatch_head_ts: Optional[float] = None
         self._depth_head_ts: Optional[float] = None
         self._last_queue_telemetry_ts: float = 0.0
+        self._consecutive_net_failures: int = 0
+        self._last_net_error_at: float = 0.0
 
     @staticmethod
     def _get_data_socket_cap() -> int:
@@ -570,10 +572,21 @@ class WebSocketManager:
 
         now = time.time()
         silence_sec = now - self._last_packet_at if self._last_packet_at > 0 else 0.0
-        # Adaptive zombie threshold: 15s during active market (high-subscription risk),
-        # 30s outside market hours (lower tick frequency expected).
-        # RCA: INC-003 2026-10-30 -- 33.7s zombie with 1,166 subscriptions missed ~3 scan cycles.
-        _zombie_threshold = 15.0 if mkt_open else 30.0
+        # Adaptive zombie threshold: 15s during active NSE/BSE/F&O peak session,
+        # 30s during sparse evening MCX-only or off-market hours.
+        eq_active = False
+        try:
+            from market.calendar import is_market_open
+
+            eq_active = (
+                is_market_open("NSE")
+                or is_market_open("BSE")
+                or is_market_open("NFO")
+                or is_market_open("BFO")
+            )
+        except Exception as exc_eq:
+            logger.debug(f"[WebSocket] Equity market-open check skipped: {exc_eq}")
+        _zombie_threshold = 15.0 if (mkt_open and eq_active) else 30.0
         if self._last_packet_at > 0 and silence_sec > _zombie_threshold:
             logger.warning(
                 f"[WebSocket] 🚨 Zombie WebSocket detected: 0 packets received for {silence_sec:.1f}s "
@@ -733,6 +746,17 @@ class WebSocketManager:
         Start the WebSocket connection in a background thread.
         Call this after successful broker login.
         """
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            if is_broker_ws_delegated_to_compute():
+                logger.info(
+                    "[WebSocket] Control-plane role active; delegating L1_DATA socket to compute worker."
+                )
+                return
+        except Exception as exc_role:
+            logger.debug(f"[WebSocket] Process role check note: {exc_role}")
+
         if self._connected and self._access_token == access_token:
             logger.info("WebSocket already connected")
             return
@@ -1548,6 +1572,7 @@ class WebSocketManager:
 
     def _on_connect(self) -> None:
         self._connected = True
+        self._consecutive_net_failures = 0
         self._last_packet_at = time.time()
         cur_ws_id = id(self._ws) if self._ws is not None else None
         prev_ws_id = getattr(self, "_connected_ws_id", None)
@@ -1592,10 +1617,16 @@ class WebSocketManager:
                 return
             self._is_reconnecting = True
 
-            # Adaptive delay: back off to 60.0s during off-market hours to avoid thread/socket storms
+            # Adaptive delay: back off to 60.0s during off-market hours or repeated DNS/network outages
             if delay_sec is None:
                 market_open = self._is_any_market_or_preopen_active()
-                effective_delay = 3.0 if market_open else 60.0
+                if not market_open:
+                    effective_delay = 60.0
+                elif int(getattr(self, "_consecutive_net_failures", 0) or 0) > 0:
+                    exp = min(int(self._consecutive_net_failures), 4)
+                    effective_delay = min(60.0, 3.0 * (2**exp))
+                else:
+                    effective_delay = 3.0
             else:
                 effective_delay = delay_sec
 
@@ -1742,6 +1773,21 @@ class WebSocketManager:
                     )
 
             err_str = str(err).lower()
+            if any(
+                tok in err_str
+                for tok in (
+                    "11001",
+                    "getaddrinfo failed",
+                    "name or service not known",
+                    "network is unreachable",
+                    "connection refused",
+                    "timed out",
+                )
+            ):
+                self._consecutive_net_failures = (
+                    int(getattr(self, "_consecutive_net_failures", 0) or 0) + 1
+                )
+                self._last_net_error_at = time.time()
             if (
                 ("mode change failed" in err_str or "channel" in err_str or "depth" in err_str)
                 and self._depth_subscribed
@@ -1777,6 +1823,7 @@ class WebSocketManager:
         """Process incoming tick data."""
         now_ts = time.time()
         self._last_packet_at = now_ts
+        self._consecutive_net_failures = 0
         if now_ts - getattr(self, "_last_provider_success_at", 0.0) > 10.0:
             self._last_provider_success_at = now_ts
             try:

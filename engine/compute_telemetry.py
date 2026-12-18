@@ -50,29 +50,34 @@ def _collect_tbt_snapshot() -> tuple[Optional[dict[str, Any]], dict[str, dict[st
 
         tbt_status = fyers_tbt_manager.get_active_slots_status()
         tbt_books: dict[str, dict[str, Any]] = {}
-        with fyers_tbt_manager._depth_lock:
-            for k, snap in list(fyers_tbt_manager._depth_cache.items()):
-                if not isinstance(snap, dict):
-                    continue
-                book_copy = dict(snap)
-                if book_copy.get("ltp") is None:
-                    try:
-                        from market.quotes import get_quote as _gq_tbt
+        raw_items: list[tuple[str, dict[str, Any]]] = []
+        if fyers_tbt_manager._depth_lock.acquire(timeout=0.15):
+            try:
+                for k, snap in list(fyers_tbt_manager._depth_cache.items()):
+                    if isinstance(snap, dict):
+                        raw_items.append((str(k), dict(snap)))
+            finally:
+                fyers_tbt_manager._depth_lock.release()
+        else:
+            logger.debug("[ComputeTelemetry] Skipped TBT depth snapshot: _depth_lock busy")
 
-                        _qm_tbt = _gq_tbt([str(k)], ws_only=True, auto_subscribe=False) or {}
-                        _q_tbt = _qm_tbt.get(str(k)) or _qm_tbt.get(str(k).split(":")[-1])
-                        _lp_tbt = (
-                            float(getattr(_q_tbt, "last_price", 0.0) or 0.0) if _q_tbt else 0.0
-                        )
-                        if _lp_tbt > 0:
-                            book_copy["ltp"] = _lp_tbt
-                    except Exception as exc_lp:
-                        logger.debug("[ComputeTelemetry] TBT book LTP lookup note: %s", exc_lp)
-                if "bids" in book_copy and isinstance(book_copy["bids"], list):
-                    book_copy["bids"] = list(book_copy["bids"][:50])
-                if "asks" in book_copy and isinstance(book_copy["asks"], list):
-                    book_copy["asks"] = list(book_copy["asks"][:50])
-                tbt_books[str(k)] = book_copy
+        for k_str, book_copy in raw_items:
+            if book_copy.get("ltp") is None:
+                try:
+                    from market.quotes import get_quote as _gq_tbt
+
+                    _qm_tbt = _gq_tbt([k_str], ws_only=True, auto_subscribe=False) or {}
+                    _q_tbt = _qm_tbt.get(k_str) or _qm_tbt.get(k_str.split(":")[-1])
+                    _lp_tbt = float(getattr(_q_tbt, "last_price", 0.0) or 0.0) if _q_tbt else 0.0
+                    if _lp_tbt > 0:
+                        book_copy["ltp"] = _lp_tbt
+                except Exception as exc_lp:
+                    logger.debug("[ComputeTelemetry] TBT book LTP lookup note: %s", exc_lp)
+            if "bids" in book_copy and isinstance(book_copy["bids"], list):
+                book_copy["bids"] = list(book_copy["bids"][:50])
+            if "asks" in book_copy and isinstance(book_copy["asks"], list):
+                book_copy["asks"] = list(book_copy["asks"][:50])
+            tbt_books[k_str] = book_copy
         return tbt_status, tbt_books
     except Exception as exc:
         logger.debug("[ComputeTelemetry] TBT snapshot skipped: %s", exc)
@@ -90,6 +95,22 @@ def _collect_depth_5_snapshot(*, max_age_sec: float = 30.0) -> dict[str, dict[st
         return {}
 
 
+def normalize_flattrade_ws_state(connected: bool, state: Optional[str]) -> str:
+    """Normalize EOD Flattrade WS stream state from DEGRADED to STANDBY_EOD when NSE/BSE are closed."""
+    resolved = str(state or "UNAVAILABLE")
+    if connected and resolved == "UNAVAILABLE":
+        return "CONNECTED"
+    if connected and resolved == "DEGRADED":
+        try:
+            from market.calendar import is_market_open as _is_mkt_open
+
+            if not _is_mkt_open("NSE") and not _is_mkt_open("BSE"):
+                return "STANDBY_EOD"
+        except Exception as exc_eod:
+            logger.debug("[ComputeTelemetry] Flattrade EOD check skipped: %s", exc_eod)
+    return resolved
+
+
 def _collect_flattrade_ws_snapshot() -> Optional[dict[str, Any]]:
     """Capture Compute's Flattrade WebSocket L1 + task='d' 5-depth subscription state."""
     try:
@@ -105,9 +126,7 @@ def _collect_flattrade_ws_snapshot() -> Optional[dict[str, Any]]:
         subs = sorted(getattr(ft_brk, "_subscriptions", set()) or ())
         depth_subs = sorted(getattr(ft_brk, "_depth_subscriptions", set()) or ())
         stream_status = market_streams.status("flattrade")
-        state = str(stream_status.state or "UNAVAILABLE")
-        if ft_conn and state == "UNAVAILABLE":
-            state = "CONNECTED"
+        state = normalize_flattrade_ws_state(ft_conn, stream_status.state)
         return {
             "connected": ft_conn,
             "state": state,
@@ -182,6 +201,14 @@ def collect_process_telemetry() -> dict[str, Any]:
     except Exception as exc_gg4:
         logger.debug("[ComputeTelemetry] GG4 trace summary skipped: %s", exc_gg4)
 
+    ws_diagnostics: Optional[dict[str, Any]] = None
+    try:
+        from market.ws_subscription_manager import get_ws_subscription_manager
+
+        ws_diagnostics = get_ws_subscription_manager().get_diagnostics()
+    except Exception as exc_wsd:
+        logger.debug("[ComputeTelemetry] WS subscription diagnostics skipped: %s", exc_wsd)
+
     return {
         "ts": time.time(),
         "pid": os.getpid(),
@@ -200,6 +227,7 @@ def collect_process_telemetry() -> dict[str, Any]:
         "paper_shadow": paper_shadow_diag,
         "discovery_profile": discovery_prof,
         "gg4_trace_summary": gg4_trace_diag,
+        "ws_diagnostics": ws_diagnostics,
     }
 
 
@@ -336,6 +364,81 @@ def enqueue_compute_command(action: str, payload: Optional[dict[str, Any]] = Non
         return False
 
 
+def execute_ws_cleanse() -> dict[str, Any]:
+    """Shared WS subscription cleanse + stale-tick purge handler."""
+    from market.websocket import ws_manager
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    sub_mgr = get_ws_subscription_manager()
+    purged_contracts = sub_mgr.cleanse_expired_derivatives(ws_client=ws_manager)
+    purged_stale_ticks = ws_manager.cleanse_stale_ticks()
+    diag = sub_mgr.get_diagnostics()
+    return {
+        "status": "SUCCESS",
+        "purged_contracts_count": len(purged_contracts),
+        "purged_contracts": purged_contracts,
+        "purged_stale_ticks_count": purged_stale_ticks,
+        "current_total_subscribed": diag["total_subscribed"],
+        "utilization_pct": diag["utilization_pct"],
+    }
+
+
+def execute_ws_revolve(drift_pct: float = 1.0) -> dict[str, Any]:
+    """Shared WS index-option strike-grid revolution handler."""
+    from market.websocket import ws_manager
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    result = get_ws_subscription_manager().revolve_active_derivatives(
+        ws_client=ws_manager,
+        drift_pct_threshold=float(drift_pct),
+    )
+    return {"status": "SUCCESS", **result}
+
+
+def execute_fyers_recalibrate(plan: str = "PRIME", reset_exhaustion: bool = True) -> dict[str, Any]:
+    """Shared Fyers rate-gate + circuit-breaker + WS-capacity recalibration handler."""
+    from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+    from market.fyers_rate_gate import get_fyers_rate_gate
+
+    gate = get_fyers_rate_gate()
+    gate.recalibrate(plan=plan)
+    if reset_exhaustion:
+        gate.reset_daily_quota(requests=0)
+        get_fyers_circuit_breaker().reset()
+    try:
+        from market.ws_subscription_manager import get_ws_subscription_manager
+
+        get_ws_subscription_manager().recalibrate_capacity()
+    except Exception as exc_wsm:
+        logger.debug("[ComputeTelemetry] WS capacity sync skipped: %s", exc_wsm)
+    return {
+        "status": "SUCCESS",
+        "plan": gate.plan,
+        "max_per_sec": gate._max_per_sec,
+        "max_per_min": gate._max_per_min,
+        "max_per_day": gate._max_per_day,
+        "quotes_chunk_size": gate.quotes_chunk_size,
+        "data_socket_symbols": gate.data_socket_symbols,
+        "tbt_socket_symbols": gate.tbt_socket_symbols,
+        "circuit_breaker_state": get_fyers_circuit_breaker().state.value,
+    }
+
+
+def enqueue_compute_command_if_delegated(
+    action: str, payload: Optional[dict[str, Any]] = None
+) -> bool:
+    """Enqueue a Compute command strictly when running in the delegated Control role."""
+    try:
+        from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+        if not is_broker_ws_delegated_to_compute():
+            return False
+    except Exception as exc_role:
+        logger.debug("[ComputeTelemetry] Role check failed (%s): %s", action, exc_role)
+        return False
+    return enqueue_compute_command(action, payload)
+
+
 def drain_and_execute_compute_commands() -> int:
     """Execute pending UI TBT commands inside the Compute worker owning TBT sockets."""
     cmd_path = compute_commands_path()
@@ -384,6 +487,67 @@ def drain_and_execute_compute_commands() -> int:
                     fyers_tbt_manager.rebalance_grid_now(session=payload.get("session"))
                 elif action == "tbt_focus":
                     fyers_tbt_manager.set_primary_focus(index_name=payload.get("focus"))
+                elif action == "ws_cleanse":
+                    execute_ws_cleanse()
+                elif action == "ws_revolve":
+                    execute_ws_revolve(drift_pct=float(payload.get("drift_pct", 1.0)))
+                elif action == "fyers_recalibrate":
+                    execute_fyers_recalibrate(
+                        plan=str(payload.get("plan") or "PRIME"),
+                        reset_exhaustion=bool(payload.get("reset_exhaustion", True)),
+                    )
+                elif action == "alert_invalidate":
+                    aid = str(payload.get("alert_id") or "")
+                    if aid:
+                        from engine.auto_alert_engine import auto_alert_engine
+
+                        auto_alert_engine.invalidate_alert_by_id(
+                            aid,
+                            reason=str(payload.get("reason") or "Manually invalidated by user"),
+                            dispatch=False,
+                        )
+                elif action == "alert_disqualify":
+                    aid = str(payload.get("alert_id") or "")
+                    if aid:
+                        from engine.auto_alert_engine import auto_alert_engine
+
+                        auto_alert_engine.disqualify_alert_by_id(
+                            aid,
+                            reason=str(payload.get("reason") or "Pre-trade AI Scrutiny Veto"),
+                            expected_episode_id=payload.get("expected_episode_id"),
+                            expected_decision_version=payload.get("expected_decision_version"),
+                            dispatch=False,
+                        )
+                elif action == "alert_archive":
+                    aid = str(payload.get("alert_id") or "")
+                    if aid:
+                        from engine.auto_alert_engine import auto_alert_engine
+
+                        auto_alert_engine.archive_alert_by_id(
+                            aid,
+                            archive=bool(payload.get("archive", True)),
+                            reason=payload.get("reason"),
+                        )
+                elif action == "alert_rescrutiny":
+                    aid = str(payload.get("alert_id") or "")
+                    if aid:
+                        from engine.auto_alert_engine import auto_alert_engine
+
+                        auto_alert_engine.apply_rescrutiny_result(
+                            aid,
+                            scrutiny=payload.get("scrutiny")
+                            if isinstance(payload.get("scrutiny"), dict)
+                            else None,
+                            confidence=payload.get("confidence"),
+                        )
+                elif action == "alert_telegram_sent":
+                    aid = str(payload.get("alert_id") or "")
+                    if aid:
+                        from engine.auto_alert_engine import auto_alert_engine
+
+                        auto_alert_engine.record_manual_telegram_dispatch(
+                            aid, chat_id=payload.get("chat_id")
+                        )
                 executed += 1
             except Exception as exc_act:
                 logger.debug("[ComputeTelemetry] Command '%s' execution error: %s", action, exc_act)
