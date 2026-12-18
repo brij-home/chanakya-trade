@@ -175,13 +175,13 @@ class TestOnboardingComplete:
 
         r = client.post(
             "/api/onboarding/complete",
-            json={"capital": 500000, "risk_pct": 3, "trading_mode": "LIVE"},
+            json={"capital": 500000, "risk_pct": 3, "trading_mode": "PAPER"},
         )
         assert r.status_code == 200
         assert r.json()["ok"] is True
         assert os.environ.get("TOTAL_CAPITAL") == "500000"
         assert os.environ.get("DEFAULT_RISK_PCT") in ("3", "3.0")
-        assert os.environ.get("TRADING_MODE") == "LIVE"
+        assert os.environ.get("TRADING_MODE") == "PAPER"
         assert os.environ.get("ONBOARDING_COMPLETE") == "1"
 
     def test_default_values(self, client, monkeypatch):

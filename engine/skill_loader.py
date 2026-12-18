@@ -72,16 +72,32 @@ def discover_skills(extra_dirs: Optional[list[Path]] = None) -> list[Path]:
     return found
 
 
+def _external_skills_enabled() -> bool:
+    import os
+
+    deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
+    if deploy_mode not in ("", "desktop", "local", "test"):
+        return False
+    return os.environ.get("ENABLE_EXTERNAL_SKILLS", "").strip() == "1"
+
+
 def load_skill(path: Path) -> Optional[dict]:
     """
     Import a skill file and return its SKILL dict.
 
     Returns None (and prints a warning) if:
+    - External skills are disabled (requires ENABLE_EXTERNAL_SKILLS=1 in non-hosted mode)
     - The file cannot be imported
     - The SKILL dict is missing or malformed
     - Required keys ('name', 'description', 'parameters', 'fn') are absent
     """
-    module_name = f"_skill_{path.stem}"
+    if not _external_skills_enabled():
+        _warn(f"External skills disabled (set ENABLE_EXTERNAL_SKILLS=1 to load {path.name})")
+        return None
+    import hashlib
+
+    path_hash = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
+    module_name = f"_skill_{path.stem}_{path_hash}"
     try:
         spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:

@@ -251,7 +251,9 @@ def _dispatch_live_single_order(
                 if esc_res.get("gtt_order_id"):
                     d["gtt_order_id"] = esc_res["gtt_order_id"]
 
-    elif broker_res.status == "REJECTED":
+    elif (
+        broker_res.status == "REJECTED" and int(getattr(broker_res, "filled_quantity", 0) or 0) <= 0
+    ):
         rej_reason = broker_res.message or "Rejected by live broker"
         updated, latest_row = ol_facade()._update_order_status_monotonic(
             order_id,

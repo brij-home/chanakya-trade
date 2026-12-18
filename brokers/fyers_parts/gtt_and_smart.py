@@ -40,9 +40,13 @@ class FyersGttAndSmartMixin:
         fyers_sym = _to_fyers_symbol(symbol)
         if not end_time:
             from config.constants import IST
+            from market.rule_schedule import intraday_squareoff_cutoff
 
             now = datetime.now(IST)
-            close_time = now.replace(hour=15, minute=20, second=0, microsecond=0)
+            sq_t = intraday_squareoff_cutoff(
+                now.date(), is_derivative=fyers_sym.startswith(("NFO:", "BFO:"))
+            )
+            close_time = now.replace(hour=sq_t.hour, minute=sq_t.minute, second=0, microsecond=0)
             end_time = int(close_time.timestamp())
         payload = {
             "symbol": fyers_sym,
@@ -97,9 +101,13 @@ class FyersGttAndSmartMixin:
             start_time = now_ts
         if not end_time:
             from config.constants import IST
+            from market.rule_schedule import intraday_squareoff_cutoff
 
             now = datetime.now(IST)
-            close_time = now.replace(hour=15, minute=25, second=0, microsecond=0)
+            sq_t = intraday_squareoff_cutoff(
+                now.date(), is_derivative=fyers_sym.startswith(("NFO:", "BFO:"))
+            )
+            close_time = now.replace(hour=sq_t.hour, minute=sq_t.minute, second=0, microsecond=0)
             end_time = int(close_time.timestamp())
         payload = {
             "symbol": fyers_sym,
@@ -428,9 +436,16 @@ class FyersGttAndSmartMixin:
             res = _tr._record_sdk_outcome(
                 fyers.place_gtt_order(payload), plane=CircuitPlane.EXECUTION
             )
-            if isinstance(res, dict) and (res.get("s") == "ok" or "id" in res):
-                gtt_id = str(res.get("id") or res.get("order_id") or "FYERS-GTT")
-                return GTTResponse(gtt_id=gtt_id, status="ACTIVE", raw=res)
+            if isinstance(res, dict) and res.get("s") == "ok":
+                raw_id = str(res.get("id") or res.get("order_id") or "").strip()
+                if raw_id:
+                    return GTTResponse(gtt_id=raw_id, status="ACTIVE", raw=res)
+                return GTTResponse(
+                    gtt_id="",
+                    status="UNKNOWN",
+                    message="Broker returned s=ok without a GTT ID",
+                    raw=res,
+                )
             msg = res.get("message", "GTT placement failed") if isinstance(res, dict) else str(res)
             return GTTResponse(
                 gtt_id="",

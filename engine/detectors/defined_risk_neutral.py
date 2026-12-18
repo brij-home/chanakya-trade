@@ -666,7 +666,12 @@ def detect_defined_risk_neutral(
             # 1. OBV is neutral / compressing
             # 2. DMI shows weak momentum below threshold
             # 3. AVWAP is compressed inside anchors
-            if dmi_status in ("WEAK_MOMENTUM_BELOW_25", "CHOP_WHIPSAW", "NEUTRAL"):
+            if dmi_status in (
+                "WEAK_OR_CHOPPY",
+                "WEAK_MOMENTUM_BELOW_25",
+                "CHOP_WHIPSAW",
+                "NEUTRAL",
+            ):
                 is_flow_choppy = True
             if avwap_status in ("COMPRESSION_INSIDE", "NEUTRAL"):
                 is_flow_choppy = True

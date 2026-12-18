@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import sys
 import uuid
 from typing import Any, Optional
@@ -493,23 +494,25 @@ async def get_mcp_metadata(request: Request):
     require_localhost(request)
     accept = (request.headers.get("accept") or "").lower()
     if "text/event-stream" in accept:
-        session_id = request.headers.get("mcp-session-id") or str(uuid.uuid4())
+        if len(mcp_server.sse_sessions) >= 100:
+            raise HTTPException(status_code=503, detail="MCP session capacity reached")
+        # Always generate server-side session IDs to prevent client-supplied hijacking
+        session_id = str(uuid.uuid4())
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
         mcp_server.sse_sessions[session_id] = queue
-        mcp_server.streamable_sessions.setdefault(
-            session_id, {"created_at": asyncio.get_event_loop().time()}
-        )
+        mcp_server.streamable_sessions[session_id] = {"created_at": time.monotonic()}
 
         async def streamable_events():
             try:
                 while True:
                     try:
                         data = await asyncio.wait_for(queue.get(), timeout=15.0)
-                        yield f"event: message\ndata: {json.dumps(data)}\n\n"
+                        yield f"event: message\ndata: {json.dumps(data, default=str)}\n\n"
                     except asyncio.TimeoutError:
                         yield ": ping\n\n"
             finally:
                 mcp_server.sse_sessions.pop(session_id, None)
+                mcp_server.streamable_sessions.pop(session_id, None)
 
         return StreamingResponse(
             streamable_events(),

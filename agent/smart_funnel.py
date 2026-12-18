@@ -419,6 +419,7 @@ class SmartFunnel:
         # Live quote inspection for intraday impulse & volume surge
         chg_pct = 0.0
         live_vol = 0
+        q = None
         try:
             from market.quotes import get_quote
 

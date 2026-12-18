@@ -185,9 +185,20 @@ class FyersMarketDataMixin:
             if len(sym_chunk) > SAFE_HTTP_MAX_CHUNK_SIZE:
                 merged_d: list[Any] = []
                 last_resp: dict[str, Any] = {"s": "ok", "d": merged_d}
-                for sub_chunk in chunk_symbols_for_quotes(
-                    sym_chunk, max_symbols=SAFE_HTTP_MAX_CHUNK_SIZE, max_chars=SAFE_URL_MAX_CHARS
+                for idx_sub, sub_chunk in enumerate(
+                    chunk_symbols_for_quotes(
+                        sym_chunk,
+                        max_symbols=SAFE_HTTP_MAX_CHUNK_SIZE,
+                        max_chars=SAFE_URL_MAX_CHARS,
+                    )
                 ):
+                    if idx_sub > 0:
+                        if not _tr._facade_rate_limiter().acquire(category=FyersCallCategory.QUOTE):
+                            last_resp = {
+                                "s": "error",
+                                "message": "Rate gate denied sub-chunk fallback permit",
+                            }
+                            break
                     sub_resp = client_obj.quotes({"symbols": ",".join(sub_chunk)})
                     if isinstance(sub_resp, dict) and sub_resp.get("s") == "ok":
                         merged_d.extend(sub_resp.get("d", []))

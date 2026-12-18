@@ -435,11 +435,15 @@ async def api_reconciliation(broker: Optional[str] = None):
             if isinstance(p, dict):
                 return {
                     "symbol": p.get("symbol") or p.get("tradingsymbol", ""),
+                    "exchange": p.get("exchange", ""),
+                    "product": p.get("product") or p.get("productType", ""),
                     "qty": int(p.get("quantity", p.get("qty", 0))),
                     "avg_price": float(p.get("average_price", p.get("avg_price", 0.0))),
                 }
             return {
                 "symbol": getattr(p, "symbol", ""),
+                "exchange": getattr(p, "exchange", ""),
+                "product": getattr(p, "product", ""),
                 "qty": int(getattr(p, "quantity", 0)),
                 "avg_price": float(getattr(p, "avg_price", 0.0)),
             }
@@ -481,13 +485,16 @@ async def api_reconciliation(broker: Optional[str] = None):
     else:
         ledger_reason = ""
 
-    if internal is None:
+    if internal is None or internal.get("status") == "UNAVAILABLE":
+        _unavail_reason = (
+            internal.get("reason", "") if isinstance(internal, dict) else ledger_reason
+        )
         return JSONResponse(
             {
                 "status": "UNAVAILABLE",
                 "reason": (
                     "Reconciliation requires an explicit local opening-cash baseline and persisted "
-                    f"execution ledger for account {broker_account_id}. {ledger_reason}"
+                    f"execution ledger for account {broker_account_id}. {_unavail_reason}"
                 ).strip(),
                 "broker_positions": broker_positions,
                 "broker_cash": broker_cash,
@@ -508,6 +515,11 @@ async def api_reconciliation(broker: Optional[str] = None):
         broker_name=broker_account_id,
     )
     result = report.to_dict()
+    if internal.get("data_quality_status") not in (None, "AVAILABLE"):
+        result["data_quality_status"] = internal.get("data_quality_status")
+        result["status"] = "DEGRADED"
+        result["is_reconciled"] = False
+        result["allow_trading"] = False
     result["broker_name"] = broker or getattr(live_broker, "name", "execution_broker")
     result["broker_account_id"] = broker_account_id
     result["broker_snapshot_at"] = snapshot_at
@@ -525,7 +537,7 @@ async def api_reconciliation(broker: Optional[str] = None):
             broker_cash=float(broker_cash) if broker_cash is not None else None,
             internal_cash=float(internal["cash"]),
             cash_diff=float(result.get("cash_diff", 0.0) or 0.0),
-            mismatches_count=len(result.get("mismatches", []) or []),
+            mismatches_count=len(result.get("discrepancies", []) or []),
             broker_snapshot_at=str(snapshot_at),
             payload=result,
         )
@@ -546,6 +558,21 @@ async def api_reconciliation_baseline(req: ReconciliationBaselineRequest):
             account_id=req.account_id,
             actor="USER_API",
         )
+        try:
+            from engine.security_audit import record_audit_event
+
+            await asyncio.to_thread(
+                record_audit_event,
+                event_type="RECONCILIATION_BASELINE_RESET",
+                mode="ADMIN",
+                details={
+                    "account_id": req.account_id,
+                    "opening_cash": float(req.opening_cash),
+                    "actor": "USER_API",
+                },
+            )
+        except Exception as exc_aud:
+            logger.warning("[orders_api] Baseline audit log note: %s", exc_aud)
     except RuntimeError as exc_rt:
         raise HTTPException(status_code=503, detail=str(exc_rt)) from exc_rt
     return {

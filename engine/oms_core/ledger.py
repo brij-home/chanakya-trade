@@ -203,7 +203,9 @@ def _reconcile_parent_order_in_conn(
         return
 
     statuses = [c["status"] for c in children]
-    if any(s in ("SUBMITTING", "UNKNOWN_FREEZE") for s in statuses):
+    if any(s == "PARTIAL_UNWIND_REQUIRED" for s in statuses):
+        new_parent_status = "PARTIAL_UNWIND_REQUIRED"
+    elif any(s in ("SUBMITTING", "UNKNOWN_FREEZE") for s in statuses):
         new_parent_status = "UNKNOWN_FREEZE"
     elif any(s in ("OPEN", "PARTIALLY_FILLED") for s in statuses):
         new_parent_status = "OPEN"

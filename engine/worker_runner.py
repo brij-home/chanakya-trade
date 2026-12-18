@@ -98,11 +98,26 @@ class ComputeWorkerRunner:
     def start(self) -> dict[str, bool]:
         """Start all compute-plane services and attach WAL SSE IPC sink."""
         self._load_worker_env()
-        from config.paths import assert_single_data_root
+        from config.paths import app_data_path, assert_single_data_root
         from config.runtime_profile import get_process_role
+        from engine.file_lock import file_lock
 
         role = get_process_role()
         logger.info("[worker_runner] Starting compute worker (CHANAKYA_PROCESS_ROLE=%s)", role)
+
+        # Single-leader persistent lock prevents dual compute workers (5-WS cap / duplicate scans)
+        self._leader_lock_ctx = file_lock(app_data_path("compute_worker.lock"), timeout_s=0.5)
+        try:
+            self._leader_lock_ctx.__enter__()
+        except Exception as exc_lock:
+            self._leader_lock_ctx = None
+            logger.critical(
+                "[worker_runner] Refusing to start duplicate ComputeWorkerRunner (leader lock held): %s",
+                exc_lock,
+            )
+            raise RuntimeError(
+                f"ComputeWorkerRunner leader lock already held: {exc_lock}"
+            ) from exc_lock
 
         report = assert_single_data_root(raise_on_shadow=False)
         if not report.get("ok", True):
@@ -201,9 +216,46 @@ class ComputeWorkerRunner:
                 publish_compute_telemetry_snapshot,
             )
 
-            publish_compute_telemetry_snapshot()
+            publish_compute_telemetry_snapshot(force_disk=True)
+
+            try:
+                from engine.compute_telemetry import get_latest_published_telemetry
+                from engine.telemetry_ipc import TelemetryIPCServer
+
+                self._ipc_server = TelemetryIPCServer(get_latest_published_telemetry)
+                status["telemetry_ipc"] = bool(self._ipc_server.start())
+            except Exception as e_ipc:
+                self._ipc_server = None
+                logger.debug("[worker_runner] Telemetry IPC server skipped: %s", e_ipc)
+                status["telemetry_ipc"] = False
 
             last_wal_ckpt_date: Optional[str] = None
+            last_maint_ts: float = 0.0
+            last_mem_trim_ts: float = 0.0
+
+            def _maybe_periodic_maintenance() -> None:
+                nonlocal last_maint_ts, last_mem_trim_ts
+                import time as _t_m
+
+                now_m = _t_m.monotonic()
+                if now_m - last_mem_trim_ts >= 300.0:
+                    last_mem_trim_ts = now_m
+                    try:
+                        from engine.memory_guard import trim_memory_if_needed
+
+                        trim_memory_if_needed()
+                    except Exception as exc_tm:
+                        logger.debug("[worker_runner] Memory trim skipped: %s", exc_tm)
+                if now_m - last_maint_ts >= 3600.0:
+                    last_maint_ts = now_m
+                    try:
+                        from engine.maintenance import run_maintenance_purge
+
+                        run_maintenance_purge()
+                    except Exception as exc_mp:
+                        logger.warning(
+                            "[worker_runner] Scheduled maintenance purge error: %s", exc_mp
+                        )
 
             def _maybe_eod_wal_checkpoint() -> None:
                 nonlocal last_wal_ckpt_date
@@ -217,7 +269,7 @@ class ComputeWorkerRunner:
                 last_wal_ckpt_date = today_str
                 try:
                     from config.paths import app_data_path
-                    from engine.db_pool import open_sqlite_connection
+                    from engine.db_pool import managed_sqlite_connection
 
                     for db_name in (
                         "instrument_master.db",
@@ -225,25 +277,33 @@ class ComputeWorkerRunner:
                         "chanakya_ledger.db",
                         "market_data.db",
                         "analysis_cache.db",
+                        "analysis_search.db",
+                        "iv_history.db",
+                        "audit.db",
+                        "users.db",
                         "orders.db",
+                        "oms.db",
+                        "alerts.db",
+                        "platform.db",
                     ):
                         db_p = app_data_path(db_name)
                         if not db_p.exists():
                             continue
-                        with open_sqlite_connection(db_p, timeout_sec=5.0) as conn:
+                        with managed_sqlite_connection(db_p, timeout_sec=5.0) as conn:
                             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     logger.info(
                         "[worker_runner] Completed daily EOD SQLite WAL TRUNCATE checkpoint (%s)",
                         today_str,
                     )
                 except Exception as exc_wal:
-                    logger.debug("[worker_runner] EOD WAL checkpoint skipped: %s", exc_wal)
+                    logger.warning("[worker_runner] EOD WAL checkpoint skipped: %s", exc_wal)
 
             def _telemetry_loop() -> None:
                 while not self._stop_event.wait(timeout=2.0):
                     try:
                         drain_and_execute_compute_commands()
                         publish_compute_telemetry_snapshot()
+                        _maybe_periodic_maintenance()
                         _maybe_eod_wal_checkpoint()
                     except Exception as exc_loop:
                         logger.warning(
@@ -271,9 +331,15 @@ class ComputeWorkerRunner:
         try:
             from engine.compute_telemetry import publish_compute_telemetry_snapshot
 
-            publish_compute_telemetry_snapshot()
+            publish_compute_telemetry_snapshot(force_disk=True)
         except Exception as e_tel_stop:
             logger.debug(f"[worker_runner] Final telemetry flush note: {e_tel_stop}")
+        if getattr(self, "_ipc_server", None) is not None:
+            try:
+                self._ipc_server.stop()
+            except Exception as e_ipc_stop:
+                logger.debug(f"[worker_runner] IPC server stop note: {e_ipc_stop}")
+            self._ipc_server = None
         self._uninstall_wal_bridge()
 
         steps: list[tuple[str, Any]] = [
@@ -358,6 +424,12 @@ class ComputeWorkerRunner:
             except Exception as exc:
                 logger.debug(f"[worker_runner] Stop {label} note: {exc}")
 
+        if getattr(self, "_leader_lock_ctx", None) is not None:
+            try:
+                self._leader_lock_ctx.__exit__(None, None, None)
+            except Exception as exc_ul:
+                logger.debug(f"[worker_runner] Leader lock release note: {exc_ul}")
+            self._leader_lock_ctx = None
         self._started = False
         logger.info("[worker_runner] Compute worker stopped cleanly")
 

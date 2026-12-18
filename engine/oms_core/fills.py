@@ -410,18 +410,17 @@ def ingest_broker_executions(
         return []
 
     clean_account = str(account_id).strip()
-    provider = (
-        str(
-            d.get("broker")
-            or (
-                live_broker.__class__.__name__.replace("Broker", "").upper()
-                if live_broker
-                else "LIVE"
-            )
-        )
-        .upper()
-        .strip()
+    from brokers.session import get_execution_broker_key
+
+    _exec_key = str(get_execution_broker_key() or "").strip().upper()
+    _fallback_prov = _exec_key or (
+        live_broker.__class__.__name__.replace("API", "").replace("Broker", "").upper()
+        if live_broker
+        else "LIVE"
     )
+    provider = str(d.get("broker") or _fallback_prov).upper().strip()
+    if provider == "FYERSAPI":
+        provider = "FYERS"
 
     trade_items: list[dict[str, Any]] = []
 
@@ -464,7 +463,12 @@ def ingest_broker_executions(
                 if isinstance(res_trades, list):
                     trade_items.extend(res_trades)
             except Exception as e_gt:
-                logger.debug(f"[order_lifecycle] live_broker.get_trades error: {e_gt}")
+                logger.warning(
+                    f"[order_lifecycle] live_broker.get_trades error for {broker_order_id}: {e_gt}"
+                )
+                raise RuntimeError(
+                    f"Broker tradebook query failed for {broker_order_id}: {e_gt}"
+                ) from e_gt
         elif hasattr(live_broker, "get_trade_history"):
             try:
                 all_trades = live_broker.get_trade_history()
@@ -536,9 +540,15 @@ def ingest_broker_executions(
                 or item.get("trade_time")
                 or datetime.now(timezone.utc).isoformat()
             )
-            t_str = str(raw_time)
+            t_str = str(raw_time).strip()
             if "Z" not in t_str and "+" not in t_str and "-" not in t_str[10:]:
-                t_str = f"{t_str}+00:00"
+                from config.constants import IST as _IST_FILL
+
+                try:
+                    _dt_naive = datetime.fromisoformat(t_str.replace(" ", "T"))
+                    t_str = _dt_naive.replace(tzinfo=_IST_FILL).astimezone(timezone.utc).isoformat()
+                except ValueError:
+                    t_str = f"{t_str}+05:30"
 
             # Calculate charges
             chg_breakdown = ol_facade().calculate_transaction_charges(

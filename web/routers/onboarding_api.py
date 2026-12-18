@@ -26,31 +26,61 @@ logger = logging.getLogger("chanakya.web.onboarding")
 router = APIRouter(tags=["Onboarding"])
 
 
+_ALLOWED_ONBOARDING_CREDENTIALS = frozenset(
+    {
+        "AI_PROVIDER",
+        "AI_MODEL",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "NVIDIA_API_KEY",
+        "NEWSAPI_KEY",
+        "EXA_API_KEY",
+        "TAVILY_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "TOTAL_CAPITAL",
+        "DEFAULT_RISK_PCT",
+        "ONBOARDING_COMPLETE",
+    }
+)
+
+
 def _validate_safe_provider_url(url_str: str) -> str:
-    """Validate AI provider URL against SSRF attacks (SEC-08)."""
+    """Validate AI provider URL against SSRF attacks including DNS resolution."""
+    import socket
+
     parsed = urllib.parse.urlparse(url_str)
+    deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
+    is_hosted = deploy_mode not in ("", "desktop", "local", "test")
     if parsed.scheme != "https":
-        deploy_mode = os.environ.get("DEPLOY_MODE", "")
-        is_hosted = deploy_mode not in ("", "desktop", "local", "test")
         if is_hosted or parsed.hostname not in ("localhost", "127.0.0.1"):
             raise ValueError(f"Insecure scheme '{parsed.scheme}'. Only HTTPS is permitted.")
     hostname = (parsed.hostname or "").lower()
     if not hostname:
         raise ValueError("Invalid URL: missing hostname.")
+    if hostname in ("instance-data", "metadata.google.internal") or hostname.endswith(".internal"):
+        raise ValueError(f"Access to cloud metadata endpoint {hostname} is blocked.")
+    sidecar_port = int(os.environ.get("PORT", "8765") or "8765")
+    if parsed.port == sidecar_port and hostname in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("Self-referencing sidecar URL is blocked.")
     try:
-        ip = ipaddress.ip_address(hostname)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            deploy_mode = os.environ.get("DEPLOY_MODE", "")
-            is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+        infos = socket.getaddrinfo(
+            hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+        )
+    except socket.gaierror as exc:
+        raise ValueError(f"Unable to resolve provider hostname '{hostname}'.") from exc
+    for info in infos:
+        ip_str = info[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
             if is_hosted or not ip.is_loopback:
-                raise ValueError(f"Access to private/internal IP {hostname} is blocked.")
-    except ValueError as val_err:
-        if "is blocked" in str(val_err):
-            raise
-        if hostname in ("instance-data", "metadata.google.internal") or hostname.endswith(
-            ".internal"
-        ):
-            raise ValueError(f"Access to cloud metadata endpoint {hostname} is blocked.")
+                raise ValueError(f"Access to private/internal IP {ip_str} is blocked.")
     return url_str
 
 
@@ -101,8 +131,19 @@ class CredentialRequest(BaseModel):
 async def onboarding_set_credential(req: CredentialRequest):
     from config.credentials import set_credential
 
-    set_credential(req.key, req.value)
-    return {"ok": True, "key": req.key}
+    key_u = req.key.strip().upper()
+    if key_u not in _ALLOWED_ONBOARDING_CREDENTIALS:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Credential key '{key_u}' is not permitted via onboarding.",
+        )
+    if key_u == "OPENAI_BASE_URL" and req.value.strip():
+        try:
+            _validate_safe_provider_url(req.value.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    set_credential(key_u, req.value.replace("\r", "").replace("\n", ""))
+    return {"ok": True, "key": key_u}
 
 
 class TestProviderRequest(BaseModel):
@@ -182,9 +223,9 @@ class SetupProviderRequest(BaseModel):
 @router.post("/api/onboarding/setup-provider")
 async def onboarding_setup_provider(req: SetupProviderRequest):
     """Run setup commands for Ollama or Claude subscription (desktop only)."""
-    deploy_mode = os.environ.get("DEPLOY_MODE", "")
+    deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
     is_hosted = deploy_mode not in ("", "desktop", "local", "test")
-    if is_hosted and user_count() > 0:
+    if is_hosted:
         raise HTTPException(
             status_code=403,
             detail="Software installation/setup is strictly prohibited in hosted environments.",
@@ -373,10 +414,18 @@ async def onboarding_complete(req: OnboardingCompleteRequest):
         raise HTTPException(status_code=422, detail="Risk percentage must be between 0 and 10%.")
 
     clean_mode = req.trading_mode.strip().upper()
-    if clean_mode not in ("PAPER", "SIMULATE", "DEMO", "OBSERVE", "LIVE"):
+    if clean_mode in ("LIVE", "EXECUTE"):
         raise HTTPException(
             status_code=422,
-            detail=f"Invalid trading mode '{clean_mode}' for onboarding. Allowed: PAPER, SIMULATE, DEMO, OBSERVE, LIVE.",
+            detail=(
+                "Onboarding cannot activate LIVE/EXECUTE real-money mode directly. "
+                "Complete onboarding in PAPER, SIMULATE, DEMO, or OBSERVE mode first."
+            ),
+        )
+    if clean_mode not in ("PAPER", "SIMULATE", "DEMO", "OBSERVE"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid trading mode '{clean_mode}' for onboarding. Allowed: PAPER, SIMULATE, DEMO, OBSERVE.",
         )
 
     set_credential("TOTAL_CAPITAL", str(req.capital))
@@ -385,31 +434,39 @@ async def onboarding_complete(req: OnboardingCompleteRequest):
     set_credential("ONBOARDING_COMPLETE", "1")
     os.environ["TRADING_MODE"] = clean_mode
 
+    def _sanitize_env_val(v: str) -> str:
+        return str(v).replace("\r", "").replace("\n", "")
+
     env_path = app_data_path(".env")
     env_path.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     if env_path.exists():
-        lines = env_path.read_text().splitlines()
+        lines = env_path.read_text(encoding="utf-8").splitlines()
 
     for key, val in [
         ("TOTAL_CAPITAL", str(req.capital)),
         ("DEFAULT_RISK_PCT", str(req.risk_pct)),
-        ("TRADING_MODE", req.trading_mode),
+        ("TRADING_MODE", clean_mode),
         ("ONBOARDING_COMPLETE", "1"),
         ("AI_PROVIDER", os.environ.get("AI_PROVIDER", "")),
         ("NEWSAPI_KEY", os.environ.get("NEWSAPI_KEY", "")),
     ]:
-        if not val:
+        clean_val = _sanitize_env_val(val)
+        if not clean_val:
             continue
         found = False
         for i, line in enumerate(lines):
             if line.startswith(f"{key}="):
-                lines[i] = f"{key}={val}"
+                lines[i] = f"{key}={clean_val}"
                 found = True
                 break
         if not found:
-            lines.append(f"{key}={val}")
+            lines.append(f"{key}={clean_val}")
 
-    env_path.write_text("\n".join(lines) + "\n")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError as exc_perm:
+        logger.debug(f"[web.onboarding] chmod 0600 skipped: {exc_perm}")
 
     return {"ok": True}

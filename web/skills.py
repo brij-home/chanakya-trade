@@ -3531,7 +3531,7 @@ _SETTINGS_READABLE: list[tuple[str, bool]] = [
     ("ALERT_ALLOWED_SEGMENTS", False),
 ]
 
-_SETTINGS_ALLOWED_WRITE: set[str] = {k for k, _ in _SETTINGS_READABLE}
+_SETTINGS_ALLOWED_WRITE: set[str] = {k for k, _ in _SETTINGS_READABLE} - {"TRADING_MODE"}
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -3566,11 +3566,18 @@ def skill_settings_post(req: SettingsUpdateRequest):
         )
 
     from config.credentials import set_credential
+    from web.routers.onboarding_api import _validate_safe_provider_url
 
     updated = []
     for key, value in req.settings.items():
-        set_credential(key, value)
-        os.environ[key] = value
+        clean_val = str(value).replace("\r", "").replace("\n", "")
+        if key == "OPENAI_BASE_URL" and clean_val.strip():
+            try:
+                _validate_safe_provider_url(clean_val.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        set_credential(key, clean_val)
+        os.environ[key] = clean_val
         if key == "ALERT_ALLOWED_SEGMENTS":
             try:
                 from engine.alert_preferences import alert_preferences

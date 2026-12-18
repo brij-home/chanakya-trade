@@ -419,14 +419,16 @@ def _is_whitelisted_tbt_master_segment(symbol: str) -> bool:
             cached = _TBT_SEG_WHITELIST_CACHE.get(sym_key)
             if cached is not None:
                 return cached
+    if sym_key.startswith(("BSE:", "BFO:", "MCX:", "CDS:")):
+        return False
     try:
         from market.symbol_master import get_symbol_info
 
         info = get_symbol_info(symbol)
     except Exception:
-        return True
+        return sym_key.startswith(("NSE:", "NFO:"))
     if not info or not isinstance(info, dict):
-        return True
+        return sym_key.startswith(("NSE:", "NFO:"))
     res = True
     fy_tok = str(info.get("fyToken") or "").strip()
     if (
@@ -594,9 +596,15 @@ def get_market_session() -> str:
     nse_holiday = bool(is_trading_holiday and is_trading_holiday(d, "NSE", ref_time=t))
     mcx_holiday = bool(is_trading_holiday and is_trading_holiday(d, "MCX", ref_time=t))
 
+    try:
+        from market.rule_schedule import mcx_close
+
+        mcx_close_t = mcx_close(d)
+    except Exception:
+        mcx_close_t = dtime(23, 55)
     if not nse_holiday and dtime(9, 15) <= t < deriv_close_t:
         return "EQUITY_NFO"
-    if not mcx_holiday and dtime(9, 0) <= t <= dtime(23, 30) and t >= deriv_close_t:
+    if not mcx_holiday and dtime(9, 0) <= t <= mcx_close_t and t >= deriv_close_t:
         return "COMMODITY_CDS"
     return "OFF_MARKET"
 
@@ -2971,15 +2979,14 @@ class FyersTbtManager:
                 self._primary_focus_index = None
 
             elif session_name == "COMMODITY_CDS":
-                # Evening Handover (15:30 IST): Flush closed daytime equity/NFO scouts & in-flight positions
-                evicted_count = len(self._scout) + len(self._in_flight)
+                # Evening Handover: Flush daytime equity/NFO scouts ONLY; preserve active/overnight exposures in _in_flight
+                evicted_count = len(self._scout)
                 self._scout.clear()
-                self._in_flight.clear()
                 self._last_atm_strikes.clear()
                 self._primary_focus_index = None
                 if evicted_count > 0:
                     logger.info(
-                        f"[TbtManager] Evicted {evicted_count} closed daytime equity/NFO slots for evening commodity session"
+                        f"[TbtManager] Evicted {evicted_count} closed daytime equity/NFO scouts for evening commodity session (retained {len(self._in_flight)} active exposures)"
                     )
 
         # Refresh TBT's own 15-slot grid immediately, then run DataSocket L1 seeding/cleanse outside _slots_lock

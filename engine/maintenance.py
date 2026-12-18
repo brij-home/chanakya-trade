@@ -423,27 +423,22 @@ def run_maintenance_purge(
     except Exception as e:
         logger.warning(f"Error pruning exports: {e}")
 
-    # 4b. Tier D: Purge orphaned temporary and legacy backup files
+    # 4b. Tier D: Purge orphaned temporary files (NEVER delete backups/ archive directory!)
     try:
         app_dir = app_data_dir()
+        backups_root = (app_dir / "backups").resolve()
         cutoff_tmp = (now - timedelta(hours=24)).timestamp()
         deleted_tmp = 0
         for f in app_dir.glob("*"):
-            if f.is_file():
+            if f.is_file() and f.resolve().parent != backups_root:
                 name = f.name
-                is_obsolete = (
-                    name.endswith((".bak", ".tmp"))
-                    or ".bak." in name
-                    or ".bak_" in name
-                    or ".remediated." in name
-                    or ".tmp." in name
-                )
+                is_obsolete = name.endswith(".tmp") or ".remediated." in name or ".tmp." in name
                 if is_obsolete and f.stat().st_mtime < cutoff_tmp:
                     f.unlink(missing_ok=True)
                     deleted_tmp += 1
         if deleted_tmp > 0:
             actions.append(
-                f"Purged {deleted_tmp} orphaned backup and temporary files older than 24 hours."
+                f"Purged {deleted_tmp} orphaned temporary files older than 24 hours (operator .bak/backups preserved)."
             )
             items_deleted += deleted_tmp
     except Exception as e:

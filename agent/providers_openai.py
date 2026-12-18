@@ -334,6 +334,7 @@ class OpenAIProvider(LLMProvider):
             return None
         low = (model_name or "").lower()
         if any(tag in low for tag in ("gpt-oss", "o1", "o3", "o4-mini", "deepseek-r1")):
+            # Reasoning models consume internal CoT tokens before emitting JSON; 1600 floor prevents truncation
             return max(int(max_tokens), 1600)
         return max_tokens
 

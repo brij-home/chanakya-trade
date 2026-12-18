@@ -425,8 +425,12 @@ async def api_calculate_charges(req: CalculateChargesRequest):
 
 @router.get("/api/csrf-token", tags=["Security"])
 async def api_csrf_token(request: Request):
-    """Issue a CSRF token for the current session."""
-    session_id = request.cookies.get("session_id", "")
+    """Issue a CSRF token for the current session (reads __Host-session_id first)."""
+    session_id = request.cookies.get("__Host-session_id") or request.cookies.get("session_id") or ""
+    deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
+    is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+    if is_hosted and not session_id:
+        raise HTTPException(status_code=401, detail="Authentication required for CSRF token")
     api_mod = sys.modules.get("web.api")
     get_secret = getattr(api_mod, "get_csrf_secret", None) if api_mod else None
     if get_secret is None:

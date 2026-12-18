@@ -1008,7 +1008,7 @@ def get_options_chain(
                             if is_market_open(
                                 "MCX"
                                 if is_commodity
-                                else ("BSE" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
+                                else ("BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
                             )
                             else max(ttl * 4.0, ttl + 180.0)
                         )

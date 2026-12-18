@@ -116,18 +116,27 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
 
     rr_val = round(reward_pts / risk_pts, 2) if risk_pts > 0 else 2.5
 
-    # 1. 🦅 EAGLE
+    # 1. 🦅 EAGLE (direction-symmetric macro alignment)
     nifty_c = flags.get("nifty_change_pct")
     if nifty_c is None:
         nifty_c = metrics.get("nifty_change_pct")
+    raw_dir = str(
+        getattr(alert, "direction", "")
+        or (alert.get("direction", "") if isinstance(alert, dict) else "")
+        or ""
+    ).upper()
+    is_bearish_dir = raw_dir in ("BEARISH", "SELL", "SHORT", "PUT", "PE")
+    is_bullish_dir = raw_dir in ("BULLISH", "BUY", "LONG", "CALL", "CE") or (
+        not is_bearish_dir and raw_dir not in ("NEUTRAL", "SIDEWAYS", "IRON_CONDOR", "IRON_FLY")
+    )
     sec_phase = flags.get("sector_rrg_phase") or metrics.get("sector_rrg_phase") or "ALIGNED"
     is_eagle_aligned = True
-    if (
-        nifty_c is not None
-        and float(nifty_c) <= -0.50
-        and flags.get("decoupler_status") != "VERIFIED_DECOUPLER"
-    ):
-        is_eagle_aligned = False
+    if nifty_c is not None and flags.get("decoupler_status") != "VERIFIED_DECOUPLER":
+        nc_f = float(nifty_c)
+        if is_bullish_dir and nc_f <= -0.50:
+            is_eagle_aligned = False
+        elif is_bearish_dir and nc_f >= 0.50:
+            is_eagle_aligned = False
 
     # Macro Lead-Lag Cross-Asset Fast-Pulse Check
     lead_lag_shock = None

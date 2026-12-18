@@ -165,6 +165,7 @@ def test_smart_order_router_preserves_live_unknown_freeze_on_timeout(tmp_path: P
     ol.close_orders_db()
     try:
         monkeypatch.setattr("brokers.session.get_execution_broker", lambda: _TimeoutBroker())
+        monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
         monkeypatch.setattr(
             "engine.pretrade.validate_pretrade",
             lambda *a, **k: SimpleNamespace(

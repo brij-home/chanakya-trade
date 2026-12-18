@@ -9,6 +9,7 @@ asyncio.to_thread() so the FastAPI event loop never stalls during authentication
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 
@@ -99,7 +100,7 @@ async def zerodha_callback(request: Request, request_token: str = "", status: st
 
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return HTMLResponse(
@@ -169,7 +170,7 @@ async def groww_callback(request: Request, code: str = "", error: str = ""):
 
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return HTMLResponse(
@@ -224,7 +225,7 @@ async def angelone_login():
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
         body = f"""<div class="card"><div class="err-box">
-          ❌ Angel One login failed: {e}<br><br>
+          ❌ Angel One login failed: {html.escape(str(e), quote=True)}<br><br>
           Check ANGEL_CLIENT_CODE, ANGEL_PASSWORD, and ANGEL_TOTP_SECRET.
         </div><a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
@@ -295,7 +296,7 @@ async def upstox_callback(request: Request, code: str = "", error: str = ""):
 
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return HTMLResponse(
@@ -333,7 +334,7 @@ async def fyers_login():
         state = generate_oauth_state("fyers")
         url = await asyncio.to_thread(b.get_login_url, state=state)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ Could not generate login URL: {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ Could not generate login URL: {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Back</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return RedirectResponse(url)
@@ -348,7 +349,7 @@ async def fyers_callback(request: Request, auth_code: str = "", state: str = "",
     code = auth_code
     error = "" if code else "no auth_code received"
     if error:
-        body = f"""<div class="card"><div class="err-box">❌ Fyers login failed: {error}.</div>
+        body = f"""<div class="card"><div class="err-box">❌ Fyers login failed: {html.escape(str(error), quote=True)}.</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Failed", body), status_code=400)
     try:
@@ -375,7 +376,7 @@ async def fyers_callback(request: Request, auth_code: str = "", state: str = "",
 
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return HTMLResponse(
@@ -428,7 +429,7 @@ async def stoxkart_login():
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
         body = f"""<div class="card"><div class="err-box">
-          ❌ Stoxkart login failed: {e}<br><br>
+          ❌ Stoxkart login failed: {html.escape(str(e), quote=True)}<br><br>
           Check STOXKART_API_KEY, STOXKART_CLIENT_CODE, and STOXKART_PASSWORD.
         </div><a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
@@ -476,7 +477,7 @@ async def shoonya_login():
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
         body = f"""<div class="card"><div class="err-box">
-          ❌ Shoonya login failed: {e}<br><br>
+          ❌ Shoonya login failed: {html.escape(str(e), quote=True)}<br><br>
           Check SHOONYA_USER_ID, SHOONYA_PASSWORD, SHOONYA_API_KEY,
           SHOONYA_VENDOR_CODE, and SHOONYA_TOTP_SECRET.
         </div><a href="/" class="btn btn-back">← Try again</a></div>"""
@@ -525,7 +526,7 @@ async def mstock_login():
         state = generate_oauth_state("mstock")
         url = await asyncio.to_thread(b.get_login_url, state=state)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ Could not generate m.Stock login URL: {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ Could not generate m.Stock login URL: {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Back</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return RedirectResponse(url)
@@ -552,7 +553,7 @@ async def mstock_callback(request: Request):
         "" if token else "No authentication token received from m.Stock callback"
     )
     if error:
-        body = f"""<div class="card"><div class="err-box">❌ m.Stock login failed: {error}.<br><br>
+        body = f"""<div class="card"><div class="err-box">❌ m.Stock login failed: {html.escape(str(error), quote=True)}.<br><br>
         Check MSTOCK_API_KEY, MSTOCK_API_SECRET, and whitelisted IP.
         </div><a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Failed", body), status_code=400)
@@ -585,7 +586,7 @@ async def mstock_callback(request: Request):
 
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
-        body = f"""<div class="card"><div class="err-box">❌ {e}</div>
+        body = f"""<div class="card"><div class="err-box">❌ {html.escape(str(e), quote=True)}</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Error", body), status_code=500)
     return HTMLResponse(
@@ -633,7 +634,7 @@ async def kotak_login():
         profile, funds = await asyncio.to_thread(_complete)
     except Exception as e:
         body = f"""<div class="card"><div class="err-box">
-          ❌ Kotak Neo login failed: {e}<br><br>
+          ❌ Kotak Neo login failed: {html.escape(str(e), quote=True)}<br><br>
           Check KOTAK_CONSUMER_KEY, KOTAK_CONSUMER_SECRET, KOTAK_MOBILE_NUMBER,
           KOTAK_UCC, KOTAK_PASSWORD, KOTAK_TOTP_SECRET, and KOTAK_MPIN.
         </div><a href="/" class="btn btn-back">← Try again</a></div>"""
@@ -695,7 +696,7 @@ async def flattrade_login():
         profile, funds = await asyncio.to_thread(_do_ft_login)
     except Exception as e:
         body = f"""<div class="card"><div class="err-box">
-          ❌ Flattrade login failed: {e}<br><br>
+          ❌ Flattrade login failed: {html.escape(str(e), quote=True)}<br><br>
           Check FLATTRADE_USER_ID, FLATTRADE_PASSWORD, FLATTRADE_TOTP_SECRET,
           FLATTRADE_API_KEY, and FLATTRADE_API_SECRET.
         </div><a href="/" class="btn btn-back">← Try again</a></div>"""

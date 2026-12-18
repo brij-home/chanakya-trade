@@ -1153,23 +1153,52 @@ def execute_marketable_limit_chase(
                 avg_fill_px = m_ap
         else:
             if cancel_fn and oid:
-                cancel_fn(oid)
+                c_ok = cancel_fn(oid)
+                if c_ok is False:
+                    return LimitChaseResult(
+                        symbol=symbol,
+                        side=norm_side,
+                        requested_qty=qty_req,
+                        filled_qty=filled_qty,
+                        avg_fill_price=avg_fill_px,
+                        initial_limit_price=init_px,
+                        final_limit_price=curr_px,
+                        mpp_cap_price=mpp_cap,
+                        steps_used=steps_used,
+                        status="PARTIAL_ABORTED" if filled_qty > 0 else "CANCEL_UNCONFIRMED",
+                        order_ids=order_ids,
+                        reason=f"Cancel unconfirmed for {oid} on limit-chase step {steps_used}; aborting replace to avoid duplicate order.",
+                        arrival_price=arrival_px,
+                        implementation_shortfall_bps=_compute_is_bps(
+                            norm_side, arrival_px, avg_fill_px or curr_px
+                        ),
+                    )
             r_res = place_fn(curr_px, rem_qty)
             n_oid, st, r_fq, r_ap = _extract(r_res)
             if n_oid:
                 oid = n_oid
                 order_ids.append(n_oid)
-            filled_qty += r_fq
-            if r_ap > 0:
+            if r_fq > 0:
+                prev_fq = filled_qty
+                filled_qty += r_fq
+                if r_ap > 0:
+                    avg_fill_px = (
+                        ((prev_fq * avg_fill_px) + (r_fq * r_ap)) / filled_qty
+                        if prev_fq > 0 and avg_fill_px > 0
+                        else r_ap
+                    )
+            elif r_ap > 0 and filled_qty == 0:
                 avg_fill_px = r_ap
 
-        if st in ("FILLED", "COMPLETE", "FILLED_PAPER") or filled_qty >= qty_req:
+        if filled_qty >= qty_req or (
+            st in ("FILLED", "COMPLETE", "FILLED_PAPER") and filled_qty > 0
+        ):
             eff_fill_px = avg_fill_px or curr_px
             return LimitChaseResult(
                 symbol=symbol,
                 side=norm_side,
                 requested_qty=qty_req,
-                filled_qty=qty_req if st in ("FILLED", "COMPLETE", "FILLED_PAPER") else filled_qty,
+                filled_qty=filled_qty,
                 avg_fill_price=eff_fill_px,
                 initial_limit_price=init_px,
                 final_limit_price=curr_px,

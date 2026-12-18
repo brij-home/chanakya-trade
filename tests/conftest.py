@@ -463,7 +463,7 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
     if not _CALIBRATION_SEEDED:
         _CALIBRATION_SEEDED = True
         try:
-            home_cal = Path.home() / ".trading_platform" / "calibration" / "index_calibration.json"
+            home_cal = _TEST_DATA_DIR / "calibration" / "index_calibration.json"
             repo_cal = (
                 Path(__file__).resolve().parent.parent
                 / "data"

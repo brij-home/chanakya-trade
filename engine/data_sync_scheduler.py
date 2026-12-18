@@ -109,20 +109,21 @@ class DataSyncScheduler:
             logger.warning(f"[DataSync] Fyers automated token refresh failed: {e_f}")
             errors.append(f"fyers: {e_f}")
 
-        # 2. Shoonya Headless TOTP Refresh
-        try:
-            if os.environ.get("SHOONYA_USER") and os.environ.get("SHOONYA_TOTP_SECRET"):
-                from brokers.shoonya import ShoonyaAPI
+        # 2. Shoonya Headless TOTP Refresh (disabled unless explicitly opted in via ENABLE_SHOONYA=1)
+        if os.environ.get("ENABLE_SHOONYA") == "1":
+            try:
+                if os.environ.get("SHOONYA_USER") and os.environ.get("SHOONYA_TOTP_SECRET"):
+                    from brokers.shoonya import ShoonyaAPI
 
-                s = ShoonyaAPI()
-                if not s.is_authenticated() or force:
-                    s.login()
-                    refreshed.append("shoonya")
-                else:
-                    refreshed.append("shoonya (valid)")
-        except Exception as e_s:
-            logger.warning(f"[DataSync] Shoonya automated token refresh failed: {e_s}")
-            errors.append(f"shoonya: {e_s}")
+                    s = ShoonyaAPI()
+                    if not s.is_authenticated() or force:
+                        s.login()
+                        refreshed.append("shoonya")
+                    else:
+                        refreshed.append("shoonya (valid)")
+            except Exception as e_s:
+                logger.warning(f"[DataSync] Shoonya automated token refresh failed: {e_s}")
+                errors.append(f"shoonya: {e_s}")
 
         # 3. Flattrade Headless TOTP Refresh (hot standby auto-recovery across daily date rollover)
         try:

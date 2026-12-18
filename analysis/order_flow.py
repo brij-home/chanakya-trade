@@ -335,8 +335,9 @@ def analyze_order_flow(
                 layer_obi = live_book.multi_layer_obi()
                 if layer_obi.get("weighted_micro_price"):
                     micro_price = float(layer_obi["weighted_micro_price"])
-            if live_book.rolling_tick_vwap > 0:
-                ltp = live_book.rolling_tick_vwap
+            # Never overwrite traded LTP with rolling_tick_vwap (breaks spot vs VWAP integrity)
+            if ltp <= 0 and live_book.best_bid > 0 and live_book.best_ask > 0:
+                ltp = (live_book.best_bid + live_book.best_ask) / 2.0
     except Exception as e_mem:
         logger.debug(f"Failed querying in-memory depth book for {clean_sym}: {e_mem}")
 

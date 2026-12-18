@@ -146,8 +146,13 @@ class FyersMarginMixin:
         for p in parsed_orders:
             sym = p["raw_symbol"]
             sym_upper = sym.upper()
-            is_opt = any(x in sym_upper for x in ("CE", "PE"))
-            is_fut = "FUT" in sym_upper
+            import re as _re_seg
+
+            is_opt = bool(_re_seg.search(r"\d(?:CE|PE)$", sym_upper))
+            is_fut = sym_upper.endswith("FUT") and (
+                sym_upper.startswith(("NFO:", "BFO:", "MCX:", "CDS:"))
+                or bool(_re_seg.search(r"\d[A-Z]*FUT$", sym_upper))
+            )
             is_delivery = p["product_type"] == "CNC"
 
             if is_opt:
@@ -203,17 +208,25 @@ class FyersMarginMixin:
             + (net_charges_float if any(p["side"] == "BUY" for p in parsed_orders) else 0.0),
             2,
         )
-        is_sufficient = (margin_avail >= total_cash_required) if margin_avail > 0 else True
-        shortfall = (
-            max(0.0, round(total_cash_required - margin_avail, 2))
-            if margin_avail > 0 and not is_sufficient
-            else 0.0
-        )
+        if margin_avail <= 0 or fyers_err:
+            is_sufficient = False
+            shortfall = (
+                round(total_cash_required, 2)
+                if margin_avail <= 0
+                else max(0.0, round(total_cash_required - margin_avail, 2))
+            )
+            preflight_verdict = "UNAVAILABLE" if margin_avail <= 0 else "DEGRADED"
+        else:
+            is_sufficient = margin_avail >= total_cash_required
+            shortfall = (
+                max(0.0, round(total_cash_required - margin_avail, 2)) if not is_sufficient else 0.0
+            )
+            preflight_verdict = "CLEARED" if is_sufficient else "INSUFFICIENT_MARGIN"
 
         return {
             "status": "ok" if not fyers_err else "DEGRADED",
             "fyers_error": fyers_err,
-            "preflight_verdict": "CLEARED" if is_sufficient else "INSUFFICIENT_MARGIN",
+            "preflight_verdict": preflight_verdict,
             "required_margin": round(margin_total, 2),
             "available_margin": round(margin_avail, 2),
             "is_sufficient": is_sufficient,

@@ -27,10 +27,11 @@ export const NSE_TRADING_HOLIDAYS = new Set([
  */
 export function syncTradingHolidaysFromBackend(holidays) {
   if (!Array.isArray(holidays) || holidays.length === 0) return
-  for (const iso of holidays) {
-    if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) {
-      NSE_TRADING_HOLIDAYS.add(iso)
-    }
+  const valid = holidays.filter((iso) => typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso))
+  if (valid.length === 0) return
+  NSE_TRADING_HOLIDAYS.clear()
+  for (const iso of valid) {
+    NSE_TRADING_HOLIDAYS.add(iso)
   }
 }
 

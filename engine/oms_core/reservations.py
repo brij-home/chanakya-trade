@@ -299,13 +299,13 @@ def claim_order_submission_and_reserve(
 
             if mode_name == "EXECUTE":
                 freeze_row = conn.execute(
-                    "SELECT 1 FROM orders_ledger WHERE status = 'UNKNOWN_FREEZE' AND account_id = ? LIMIT 1",
+                    "SELECT 1 FROM orders_ledger WHERE status IN ('UNKNOWN_FREEZE', 'PARTIAL_UNWIND_REQUIRED') AND account_id = ? LIMIT 1",
                     (clean_acc,),
                 ).fetchone()
                 if freeze_row is not None:
                     conn.rollback()
                     raise PermissionError(
-                        f"Live order submission blocked: Account {clean_acc} has active UNKNOWN_FREEZE "
+                        f"Live order submission blocked: Account {clean_acc} has active UNKNOWN_FREEZE / PARTIAL_UNWIND_REQUIRED "
                         "orders requiring reconciliation."
                     )
 

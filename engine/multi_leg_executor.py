@@ -680,6 +680,11 @@ def _assess_short_exposure(sell_legs: list[ChildLegExecution]) -> tuple[int, lis
             q = int(sl.filled_quantity or sl.quantity or 0)
             net_short += q
             blocking.append(f"{sl.symbol}:{sl.status}")
+        elif int(sl.filled_quantity or 0) > 0:
+            # Cancelled/rejected after partial fill still carries live short exposure!
+            q = int(sl.filled_quantity)
+            net_short += q
+            blocking.append(f"{sl.symbol}:{sl.status}_PARTIAL_EXPOSED({q})")
     return net_short, blocking
 
 
@@ -694,7 +699,10 @@ def _close_filled_short_legs(
     """Close already-filled SHORT legs FIRST (BUY to cover) before touching BUY hedges."""
     all_closed = True
     for s_idx, leg in enumerate(sell_legs):
-        if leg.short_closed or leg.status not in ("FILLED", "FILLED_PAPER", "PARTIALLY_FILLED"):
+        if leg.short_closed or (
+            leg.status not in ("FILLED", "FILLED_PAPER", "PARTIALLY_FILLED")
+            and int(leg.filled_quantity or 0) <= 0
+        ):
             continue
         cover_qty = int(leg.filled_quantity or leg.quantity or 0)
         if cover_qty <= 0:

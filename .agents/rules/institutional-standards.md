@@ -116,7 +116,7 @@ description: "Apply when modifying backend/frontend code, APIs, UI aesthetics, m
 ## 11. Detector Circuit Breaker & Scrutiny Conviction Integrity
 
 - **Mathematical Degradation Gate**: Detectors are governed by `engine/detector_circuit_breaker.py`. Tripped detectors (`HALTED`) are suppressed; degraded detectors (`PROBATION`) receive a mandatory 25% confidence discount (`0.75x`).
-- **Conviction Integrity**: Downstream AI Scrutiny or asynchronous enrichment MUST NEVER overwrite or remove the probation discount. The final confidence score must preserve the penalty: `target.confidence = max(target.confidence, int(round(scrutiny.score * cb_multiplier)))`.
+- **Conviction Integrity**: Downstream AI Scrutiny or asynchronous enrichment MUST NEVER overwrite or remove the probation discount. Apply the circuit-breaker multiplier to the winning score: `target.confidence = int(round(max(raw_base_confidence, scrutiny.score) * cb_multiplier))`.
 - **Realized Outcome Loop**: Milestone targets (T1, T2), runner trailing stops, and invalidations must immediately record empirical WIN/LOSS outcomes into `detector_circuit_breaker.record_outcome(...)`.
 
 ---
@@ -157,7 +157,7 @@ description: "Apply when modifying backend/frontend code, APIs, UI aesthetics, m
 ## 16. Temporal Anchoring & Knowledge Currency Standard
 
 - **Explicit Temporal Anchoring**: All analytical reasoning, quant strategy evaluations, macro commentaries, and backtest evaluations MUST be explicitly anchored to the current calendar date (`datetime.now(IST)` / current session, e.g. `2026-12-02`, noting Dec 7, 2026 CAS 2.0 rollout).
-- **Zero Stale Regulatory / Structural Assumptions**: Never rely on stale pre-trained LLM memory for Indian market regulatory parameters (e.g. lot sizes, Dec 7 CAS & derivative close split, Sensex Jan 25, 2027 `20→25` lot transition, Apr 2026 STT rates, FutEq MWPL). Always resolve them from `market.rule_schedule`, `market.instruments`, `market.symbol_master`, `engine.charges`, or verify via live web search (`search_web`).
+- **Zero Stale Regulatory / Structural Assumptions**: Never rely on stale pre-trained LLM memory for Indian market regulatory parameters (e.g. lot sizes, Dec 7 CAS & derivative close split, Sensex Jan 2027+ `20→25` lot transition, Apr 2026 STT rates, FutEq MWPL). Always resolve them from `market.rule_schedule`, `market.instruments`, `market.symbol_master`, `engine.charges`, or verify via live web search (`search_web`).
 - **Data Provenance Currency**: All market quotes, fundamentals, and forensic scores must carry verifiable timestamped provenance (`REAL/LIVE`, `OFF-MARKET/EOD as of YYYY-MM-DD`). If data is older than the staleness threshold, mark it explicitly as `DEGRADED` rather than presenting stale numbers as current.
 
 ## 17. No-FOMO, Pre-Edit Signature & Boundary Honesty Invariants

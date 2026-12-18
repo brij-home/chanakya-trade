@@ -339,10 +339,8 @@ def record_terminal_forward_outcome(
 
             p_lo_iv, p_hi_iv = float(conformal_iv[0]), float(conformal_iv[1])
             y_obs = 1.0 if result == "WIN" else 0.0
-            # Conformal coverage check around calibrated win-rate probability band
-            covered = (p_lo_iv <= y_obs <= p_hi_iv) or (
-                (result == "WIN" and p_hi_iv >= 0.50) or (result == "LOSS" and p_lo_iv <= 0.50)
-            )
+            # Strict empirical conformal band coverage without degenerate 0.50 escape clause
+            covered = p_lo_iv <= y_obs <= p_hi_iv
             update_aci_coverage(
                 covered,
                 regime=str(

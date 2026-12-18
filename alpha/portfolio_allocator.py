@@ -26,6 +26,14 @@ from config.constants import IST_ZONE
 logger = logging.getLogger("alpha.portfolio_allocator")
 
 REGIME_HEAT_SCALAR: dict[str, float] = {
+    # Canonical regime_governor / regime_hmm labels
+    "TREND_EXPANSION": 1.00,
+    "INSTITUTIONAL_ACCUMULATION": 0.95,
+    "INSTITUTIONAL_DISTRIBUTION": 0.90,
+    "BALANCED_CHOP": 0.70,
+    "VOLATILITY_EXPANSION_EXPIRY": 0.45,
+    "MACRO_SHOCK": 0.20,
+    # Backwards-compatible legacy aliases
     "TRENDING_UP": 1.00,
     "TRENDING_DOWN": 0.90,
     "RANGE_LOW_VOL": 0.85,

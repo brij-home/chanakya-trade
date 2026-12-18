@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -32,7 +33,7 @@ logger = logging.getLogger("market.fno_ban")
 
 _CACHE_DIR = app_data_path("cache")
 _BAN_CACHE_FILE = _CACHE_DIR / "fno_ban_latest.json"
-_BAN_LOCK = threading.Lock()
+_BAN_LOCK = threading.RLock()
 
 
 @dataclass
@@ -168,7 +169,6 @@ def is_in_fno_ban(symbol: str) -> bool:
             return False
 
     # Strip standard month codes and option strikes if symbol has contract structure
-    import re
 
     match = re.match(r"^([A-Z0-9]+?)(?:\d{2}[A-Z]{3}|\d{2}[0-9A-Z]{3})", clean)
     if match:
@@ -445,7 +445,6 @@ def evaluate_index_position_limit_status(
 
 def _parse_nse_secban_csv(raw_text: str) -> tuple[Optional[str], list[str]]:
     """Parse NSE official fo_secban.csv into (YYYY-MM-DD, [symbols])."""
-    import re
 
     if not raw_text or not raw_text.strip():
         return None, []
@@ -472,7 +471,11 @@ def _parse_nse_secban_csv(raw_text: str) -> tuple[Optional[str], list[str]]:
         if not parts:
             continue
         candidate = parts[-1] if parts[0].isdigit() and len(parts) >= 2 else parts[0]
-        if candidate and candidate.isalnum() and candidate not in ("SYMBOL", "NIL", "NONE"):
+        if (
+            candidate
+            and re.fullmatch(r"[A-Z0-9&-]+", candidate)
+            and candidate not in ("SYMBOL", "NIL", "NONE")
+        ):
             symbols.append(canonical_symbol(candidate).upper())
 
     return parsed_date, sorted(set(symbols))

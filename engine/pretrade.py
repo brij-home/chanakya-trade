@@ -363,7 +363,7 @@ def _gate_cas_window_transition(
 
         # Dec 7, 2026+ live Fyers/NSE CAS operational controls (15:30-15:40 IST)
         if now_ist.date() >= dt_date(2026, 12, 7) and in_cas:
-            if ot in ("SL", "SL-M", "SLM"):
+            if ot in ("SL", "SL-M", "SLM", "SL_MARKET", "SL_LIMIT"):
                 return GateResult(
                     gate="cas_transition",
                     passed=False,
@@ -691,10 +691,25 @@ def _gate_tick_size(
         return GateResult(
             gate="tick_size", passed=True, reason="Market order — no price to validate"
         )
-    # Allow ±0.01 tolerance for floating-point
-    remainder = round(price % tick_size, 4)
-    if remainder < 0.01 or remainder > (tick_size - 0.01):
-        return GateResult(gate="tick_size", passed=True)
+    from decimal import Decimal, InvalidOperation
+
+    try:
+        px_d = Decimal(str(price))
+        tick_d = Decimal(str(tick_size))
+        if tick_d <= 0:
+            return GateResult(
+                gate="tick_size", passed=False, reason=f"Invalid tick size ₹{tick_size}"
+            )
+        rem_d = px_d % tick_d
+        if rem_d == 0 or abs(tick_d - rem_d) < Decimal("0.00001") or rem_d < Decimal("0.00001"):
+            return GateResult(gate="tick_size", passed=True)
+        remainder = float(rem_d)
+    except (InvalidOperation, ValueError, TypeError):
+        return GateResult(
+            gate="tick_size",
+            passed=False,
+            reason=f"Invalid numeric price ₹{price} or tick size ₹{tick_size}",
+        )
     return GateResult(
         gate="tick_size",
         passed=False,
@@ -2033,7 +2048,7 @@ def validate_spread_pretrade(
             px = getattr(lg, "premium", 0.0)
         px_f = float(px or 0.0)
         lsym = str(getattr(lg, "symbol", "") or "")
-        if min_leg_premium > 0 and 0.0 < px_f < min_leg_premium:
+        if min_leg_premium > 0 and px_f < min_leg_premium:
             return GateResult(
                 gate="spread_wing_liquidity",
                 passed=False,

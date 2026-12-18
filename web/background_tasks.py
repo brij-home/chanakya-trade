@@ -297,6 +297,13 @@ def _relay_wal_alert_events_once(last_rowid: int) -> int:
         last_rowid=last_rowid,
         limit=200,
     )
+    if max_rowid < last_rowid:
+        # Table truncated/recreated — reset cursor immediately so relay never stalls permanently
+        last_rowid = 0
+        max_rowid, rows = alert_sqlite_store.get_alert_events_since_rowid(
+            last_rowid=0,
+            limit=200,
+        )
     for row in rows:
         event_type = str(row.get("event_type") or "")
         payload = row.get("payload")
@@ -306,7 +313,11 @@ def _relay_wal_alert_events_once(last_rowid: int) -> int:
                 "event_type": event_type,
                 "occurred_at": row.get("occurred_at"),
             }
-        channel = "system" if event_type == "BUS:system" else "alert"
+        channel = (
+            event_type[4:].strip().lower()
+            if event_type.startswith("BUS:") and len(event_type) > 4
+            else "alert"
+        )
         event_bus.publish_sync(channel, payload)
     if rows:
         try:

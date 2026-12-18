@@ -777,6 +777,7 @@ def test_execute_order_calls_pretrade_and_blocks_stale_data(tmp_path, monkeypatc
         data_state="LIVE",
     )
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: _ContextOnlyBroker())
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr("market.quotes.get_quote", lambda instruments: {instruments[0]: quote})
 
     # Stub validate_pretrade to block due to stale/missing quote
@@ -860,6 +861,7 @@ def test_execute_order_broker_timeout_transitions_to_unknown_freeze(tmp_path, mo
         data_state="LIVE",
     )
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: _TimeoutBroker())
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr("market.quotes.get_quote", lambda instruments: {instruments[0]: quote})
 
     confirm_lifecycle_order(order)

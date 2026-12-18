@@ -215,9 +215,11 @@ def query_parquet_with_duckdb(
 ) -> pd.DataFrame:
     """Execute SQL directly over Parquet datasets via installed DuckDB (`hive_partitioning=true`)."""
     import duckdb
+    from config.runtime_profile import apply_duckdb_runtime_pragmas
 
     con = duckdb.connect(database=":memory:")
     try:
+        apply_duckdb_runtime_pragmas(con)
         if parquet_glob:
             safe_glob = str(parquet_glob).replace("\\", "/").replace("'", "''")
             con.execute(

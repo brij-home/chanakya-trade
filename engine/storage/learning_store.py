@@ -52,11 +52,18 @@ class LearningSQLiteStore:
         self._init_db()
 
     def _get_pool(self) -> SQLiteConnectionPool:
+        from engine.db_pool import get_sqlite_pool
+
         with self._lock:
             if self._pool is None or self._pool._closed:
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                self._pool = SQLiteConnectionPool(str(self.db_path), max_conns=4, timeout=20.0)
+                self._pool = get_sqlite_pool(self.db_path, max_conns=4, timeout=20.0)
             return self._pool
+
+    def reset_all(self) -> None:
+        """Hermetic reset helper for tests (drops cached pool handle)."""
+        with self._lock:
+            self._pool = None
 
     def _init_db(self) -> None:
         with self._get_pool().transaction() as conn:

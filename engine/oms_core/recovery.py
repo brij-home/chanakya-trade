@@ -287,12 +287,14 @@ def sync_execution_orders() -> dict[str, Any]:
                 cur_rows_by_id: dict[str, sqlite3.Row] = {}
                 if pending_status_updates:
                     upd_oids = [str(r["order_id"]) for r, _, _, _ in pending_status_updates]
-                    placeholders = ",".join("?" for _ in upd_oids)
-                    for cr in conn.execute(
-                        f"SELECT order_id, status, filled_quantity, symbol FROM orders_ledger WHERE order_id IN ({placeholders})",
-                        upd_oids,
-                    ).fetchall():
-                        cur_rows_by_id[str(cr["order_id"])] = cr
+                    for chunk_start in range(0, len(upd_oids), 500):
+                        chunk = upd_oids[chunk_start : chunk_start + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for cr in conn.execute(
+                            f"SELECT order_id, status, filled_quantity, symbol FROM orders_ledger WHERE order_id IN ({placeholders})",
+                            chunk,
+                        ).fetchall():
+                            cur_rows_by_id[str(cr["order_id"])] = cr
 
                 for row, new_status, b_filled_qty, b_avg_price in pending_status_updates:
                     cur_row = cur_rows_by_id.get(str(row["order_id"]))
@@ -466,7 +468,7 @@ def emergency_flatten_all_positions(
                 or (o.get("order_id") if isinstance(o, dict) else None)
                 or getattr(o, "id", None)
             )
-            if oid and norm_st in ("OPEN", "SUBMITTED"):
+            if oid and norm_st in ("OPEN", "SUBMITTED", "PARTIALLY_FILLED"):
                 try:
                     c_res = broker.cancel_order(str(oid))
                     if c_res is True:
@@ -484,9 +486,14 @@ def emergency_flatten_all_positions(
     if broker and hasattr(broker, "exit_all_positions"):
         try:
             res = broker.exit_all_positions(segment=segment)
-            native_exit_requested = True
+            is_ok = isinstance(res, dict) and str(res.get("s") or "").lower() == "ok"
+            native_exit_requested = is_ok
             flattened_positions.append(
-                {"method": "native_exit_all_positions", "response": str(res)}
+                {
+                    "method": "native_exit_all_positions",
+                    "ok": is_ok,
+                    "response": str(res),
+                }
             )
         except Exception as e_exit_all:
             logger.warning(f"[EmergencyFlatten] native exit_all_positions failed: {e_exit_all}")
@@ -511,9 +518,14 @@ def emergency_flatten_all_positions(
         )
         for p in pos_list:
             qty = (
-                getattr(p, "net_qty", None)
-                or (p.get("net_qty") if isinstance(p, dict) else None)
-                or (p.get("qty") if isinstance(p, dict) else 0)
+                getattr(p, "quantity", None)
+                if getattr(p, "quantity", None) is not None
+                else (
+                    getattr(p, "net_qty", None)
+                    or (p.get("quantity") if isinstance(p, dict) else None)
+                    or (p.get("net_qty") if isinstance(p, dict) else None)
+                    or (p.get("qty") if isinstance(p, dict) else 0)
+                )
             )
             sym = getattr(p, "symbol", None) or (p.get("symbol") if isinstance(p, dict) else None)
             if sym and qty and int(qty) != 0:
@@ -561,8 +573,19 @@ def emergency_flatten_all_positions(
         logger.warning(f"[EmergencyFlatten] Position liquidation iteration failed: {e_pos}")
         positions_verified = False
 
-    # 3. Activate 60-Minute Circuit Breaker Lockout
+    # 3. Activate 60-Minute Circuit Breaker Lockout + Persistent Kill Switch
     lockout_until = ol_facade().set_emergency_lockout(3600.0)
+    try:
+        from engine.kill_switch import KillSwitchLevel, get_kill_switch_registry
+
+        get_kill_switch_registry().activate(
+            KillSwitchLevel.SYSTEM,
+            "GLOBAL",
+            f"Emergency flatten executed ({mode})",
+            "emergency_flatten",
+        )
+    except Exception as exc_ks:
+        logger.warning(f"[EmergencyFlatten] Persistent KillSwitch activation note: {exc_ks}")
 
     # 4. Security Audit Log
     record_audit_event(

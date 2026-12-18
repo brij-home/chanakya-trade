@@ -124,11 +124,13 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
   const degradedTag = getCompactDegradedTag(statusDiagnostics)
   const overall =
     healthData?.overall_status ||
-    (isCbTripped || activeP0 > 0
-      ? 'CRITICAL'
-      : activeP1 > 0 || fetchError
-        ? 'DEGRADED'
-        : 'HEALTHY')
+    (!healthData && !fetchError
+      ? 'CHECKING'
+      : isCbTripped || activeP0 > 0
+        ? 'CRITICAL'
+        : activeP1 > 0 || fetchError
+          ? 'DEGRADED'
+          : 'HEALTHY')
 
   let badgeColor = 'var(--color-emerald)'
   let badgeBg = 'rgba(0, 214, 143, 0.12)'
@@ -144,12 +146,17 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
     subText = 'FT STBY'
   }
 
-  if (overall === 'CRITICAL' || isCbTripped || activeP0 > 0) {
+  if (overall === 'CHECKING') {
+    badgeColor = 'var(--color-muted, #94a3b8)'
+    badgeBg = 'rgba(148, 163, 184, 0.12)'
+    badgeBorder = 'rgba(148, 163, 184, 0.35)'
+    label = 'CHECKING'
+  } else if (overall === 'CRITICAL' || isCbTripped || activeP0 > 0) {
     badgeColor = 'var(--color-rose)'
     badgeBg = 'rgba(255, 79, 123, 0.18)'
     badgeBorder = 'var(--color-rose)'
     if (isDailyExhausted) {
-      label = 'DAILY LIMIT (5K)'
+      label = 'DAILY LIMIT'
     } else if (isCbTripped) {
       label = cooldownRemaining > 0 ? `BREAKER (${cooldownRemaining}s)` : 'BREAKER OPEN'
     } else {

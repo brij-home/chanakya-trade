@@ -1056,7 +1056,7 @@ def test_phase4_ai_and_ui_architectural_invariants():
     fno_meta = (
         REPO_ROOT / "macos-app" / "src" / "renderer" / "src" / "data" / "fnoMetadata.js"
     ).read_text(encoding="utf-8")
-    assert "2027-01-25" in fno_meta
+    assert "2027-01-01" in fno_meta
     opts_view = (
         REPO_ROOT
         / "macos-app"

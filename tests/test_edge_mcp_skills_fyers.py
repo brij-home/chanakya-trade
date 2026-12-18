@@ -80,6 +80,7 @@ SKILL = {
     )
 
     with (
+        patch.dict("os.environ", {"ENABLE_EXTERNAL_SKILLS": "1"}),
         patch("engine.skill_loader._PROJECT_SKILLS_DIR", skills_dir),
         patch("engine.skill_loader._USER_SKILLS_DIR", tmp_path / "missing_user_skills"),
     ):

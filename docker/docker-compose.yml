@@ -3,7 +3,7 @@ x-chanakya-env: &chanakya-env
   TRADING_PLATFORM_HOME: /data
   TRADING_PLATFORM_DATA: /data
   TRADING_PLATFORM_PDF_DIR: /data/exports
-  SESSION_SECRET: ${SESSION_SECRET:-change-me-in-production}
+  SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set}
   CSRF_SECRET: ${CSRF_SECRET:-}
   AI_PROVIDER: ${AI_PROVIDER:-}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -111,6 +111,13 @@ services:
     depends_on:
       control:
         condition: service_healthy
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,os,time,pathlib; p=pathlib.Path(os.environ.get('TRADING_PLATFORM_DATA','/data'))/'telemetry'/'compute_telemetry.json'; assert p.exists() and (time.time()-p.stat().st_mtime)<60"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     restart: unless-stopped
     deploy:
       resources:

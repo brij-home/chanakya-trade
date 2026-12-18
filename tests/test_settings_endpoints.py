@@ -84,14 +84,21 @@ class TestPostSettings:
 
         resp = client.post(
             "/skills/settings",
-            json={"settings": {"AI_PROVIDER": "gemini", "TRADING_MODE": "paper"}},
+            json={"settings": {"AI_PROVIDER": "gemini", "TRADING_CAPITAL": "250000"}},
         )
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ok"
-        assert set(data["data"]["updated"]) == {"AI_PROVIDER", "TRADING_MODE"}
+        assert set(data["data"]["updated"]) == {"AI_PROVIDER", "TRADING_CAPITAL"}
         # set_credential should have been called for each key
         assert mock_set.call_count == 2
+
+    def test_trading_mode_blocked_via_settings(self, client):
+        resp = client.post(
+            "/skills/settings",
+            json={"settings": {"TRADING_MODE": "execute"}},
+        )
+        assert resp.status_code == 400
 
     def test_empty_settings_returns_empty_updated(self, client):
         resp = client.post("/skills/settings", json={"settings": {}})

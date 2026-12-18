@@ -370,7 +370,7 @@ def test_stock_fno_catalysts_pead_delivery_mwpl_and_signal_policy_ban_gate(monke
         "market.fno_ban.get_mwpl_utilization", lambda sym: 96.4 if sym.upper() == "SAIL" else 40.0
     )
     monkeypatch.setattr(
-        "engine.signal_policy.alert_scrutiny_auditor.verify_tier1_sanity",
+        "engine.alert_scrutiny.alert_scrutiny_auditor.verify_tier1_sanity",
         lambda *a, **k: (True, "", []),
     )
     monkeypatch.setattr(

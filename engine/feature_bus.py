@@ -568,9 +568,15 @@ def compute_shared_features(
                 if (last_sess_d is not None and isinstance(df_norm.index, pd.DatetimeIndex))
                 else df_norm
             )
+            prior_dates = (
+                sorted({d for d in df_norm.index.date if d < last_sess_d})
+                if (has_multi_session and last_sess_d is not None)
+                else []
+            )
+            prev_sess_d = prior_dates[-1] if prior_dates else None
             prior_bars = (
-                df_norm[df_norm.index.date < last_sess_d]
-                if has_multi_session
+                df_norm[df_norm.index.date == prev_sess_d]
+                if prev_sess_d is not None
                 else df_norm.iloc[0:0]
             )
 
@@ -580,6 +586,7 @@ def compute_shared_features(
 
             poc_mig = "NONE"
             rule80_sig = None
+            prior_poc = prior_vah = prior_val = 0.0
             if has_multi_session and len(prior_bars) >= 6 and len(today_bars) >= 1:
                 prior_poc, prior_vah, prior_val = _unpack_vp(compute_volume_profile(prior_bars))
                 if prior_poc > 0 and poc_val > 0:
@@ -617,8 +624,8 @@ def compute_shared_features(
                     pdh=float(prior_bars["high"].max()),
                     pdl=float(prior_bars["low"].min()),
                     pdc=float(prior_bars["close"].iloc[-1]),
-                    vah=vah_val,
-                    val=val_val,
+                    vah=prior_vah if prior_vah > 0 else None,
+                    val=prior_val if prior_val > 0 else None,
                 )
 
             features["amt_day_type"] = getattr(amt, "day_type", None)

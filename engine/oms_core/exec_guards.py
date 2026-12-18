@@ -136,31 +136,20 @@ def _validate_pre_execution_invariants(
             is_broker_route_qualified,
         )
 
-        assert_live_execution_allowed()
+        import inspect as _inspect
+
+        _acct_guard = str(d.get("account_id") or "") or None
+        _sig_params = _inspect.signature(assert_live_execution_allowed).parameters
+        if "account_id" in _sig_params or any(
+            p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig_params.values()
+        ):
+            assert_live_execution_allowed(account_id=_acct_guard)
+        else:
+            assert_live_execution_allowed()
         if not d.get("preview_hash"):
             raise ValueError(
                 f"Order {order_id} missing server preview_hash; live execution requires a verified preview intent."
             )
-
-        # Check effective-dated broker/venue/order-type qualification before SUBMITTING.
-        broker_key = str(get_execution_broker_key() or "").strip().upper()
-        matrix = get_broker_venue_qualification_matrix(as_of=datetime.now(IST_ZONE).date())
-        if broker_key in (matrix.get("brokers") or {}):
-            is_gtt_route = bool(d.get("stop_loss") and bool(d.get("auto_gtt_oco", 1)))
-            qual_res = is_broker_route_qualified(
-                broker=broker_key,
-                exchange=canonical_exchange,
-                segment=canonical_segment,
-                order_type=str(d.get("order_type") or "LIMIT"),
-                is_gtt=is_gtt_route,
-                as_of=datetime.now(IST_ZONE).date(),
-            )
-            if not qual_res.get("qualified", False):
-                raise PermissionError(
-                    f"Broker/venue route blocked ({qual_res.get('reason')}): "
-                    f"{broker_key} {canonical_exchange}:{canonical_segment} {d.get('order_type')}. "
-                    "The order remains CONFIRMED and was not sent to the broker."
-                )
 
         # Freeze-limit tranche submits require durable parent/child order IDs,
         # per-child fill reconciliation, and crash-safe partial-fill recovery.
@@ -196,6 +185,30 @@ def _validate_pre_execution_invariants(
                 "order activation, rejection, cancellation, and fill events are "
                 "durably monitored. The order remains CONFIRMED and was not sent "
                 "to the broker."
+            )
+
+        # Check effective-dated broker/venue/order-type qualification before SUBMITTING.
+        broker_key = str(get_execution_broker_key() or "").strip().upper()
+        matrix = get_broker_venue_qualification_matrix(as_of=datetime.now(IST_ZONE).date())
+        brokers_map = matrix.get("brokers") or {}
+        if broker_key not in brokers_map:
+            raise PermissionError(
+                f"Broker '{broker_key or 'UNKNOWN'}' is missing from deployment qualification matrix; live execution fail-closed."
+            )
+        is_gtt_route = bool(d.get("stop_loss") and bool(d.get("auto_gtt_oco", 1)))
+        qual_res = is_broker_route_qualified(
+            broker=broker_key,
+            exchange=canonical_exchange,
+            segment=canonical_segment,
+            order_type=str(d.get("order_type") or "LIMIT"),
+            is_gtt=is_gtt_route,
+            as_of=datetime.now(IST_ZONE).date(),
+        )
+        if not qual_res.get("qualified", False):
+            raise PermissionError(
+                f"Broker/venue route blocked ({qual_res.get('reason')}): "
+                f"{broker_key} {canonical_exchange}:{canonical_segment} {d.get('order_type')}. "
+                "The order remains CONFIRMED and was not sent to the broker."
             )
     return mode_info, now_iso, sl_val, tgt_val, canonical_exchange, charges_d
 
@@ -316,14 +329,47 @@ def _prepare_live_pretrade_context(
             else None
         )
         try:
-            from engine.risk_limits import get_pnl_tracker
+            from engine.risk_limits import get_atomic_daily_counters
 
-            _daily_pnl = get_pnl_tracker().get_daily_pnl(account_id=_account, mode="EXECUTE")
+            _counters = get_atomic_daily_counters(account_id=_account, mode="EXECUTE")
+            _daily_pnl = (
+                float(_counters.get("daily_pnl", 0.0))
+                if isinstance(_counters, dict) and "daily_pnl" in _counters
+                else None
+            )
         except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc_pnl:
             logger.warning(
-                f"[order_lifecycle] Daily PnL tracker unavailable for {_account}: {exc_pnl}"
+                f"[order_lifecycle] Daily PnL counters unavailable for {_account}: {exc_pnl}"
             )
             _daily_pnl = None
+        if _daily_pnl is None:
+            # Derive realized daily PnL from verified execution_fills/orders_ledger if risk_limits has no PnL entry
+            try:
+                from config.constants import IST as _IST_PNL
+
+                _today_ist = datetime.now(_IST_PNL).strftime("%Y-%m-%d")
+                with ol_facade()._get_orders_db() as _pnl_conn:
+                    _pnl_row = _pnl_conn.execute(
+                        """
+                        SELECT COALESCE(SUM(
+                            CASE WHEN UPPER(o.side) = 'SELL' THEN f.fill_price * f.fill_quantity
+                                 WHEN UPPER(o.side) = 'BUY' THEN -f.fill_price * f.fill_quantity
+                                 ELSE 0.0 END
+                            - COALESCE(f.total_charges, 0.0)
+                        ), 0.0), COUNT(*)
+                        FROM execution_fills f
+                        INNER JOIN orders_ledger o ON o.order_id = f.order_id
+                        WHERE o.account_id = ? AND o.mode = 'EXECUTE'
+                          AND substr(f.fill_timestamp, 1, 10) = ?
+                        """,
+                        (_account, _today_ist),
+                    ).fetchone()
+                    _daily_pnl = float(_pnl_row[0]) if _pnl_row else 0.0
+            except Exception as exc_fill_pnl:
+                logger.warning(
+                    f"[order_lifecycle] Fail-closed: live daily PnL ledger query failed for {_account}: {exc_fill_pnl}"
+                )
+                _daily_pnl = None
 
         _held_qty: int | None = None
         _open_positions: list[dict[str, Any]] | None = None
@@ -422,8 +468,9 @@ def _prepare_live_pretrade_context(
         d["status"] = "REJECTED"
         d["rejection_code"] = "LOCAL_PRETRADE_REJECTED"
         d["rejection_reason"] = f"Pre-trade validation blocked: {reasons}"
+        rejected_cas = False
         with ol_facade()._get_orders_pool().transaction() as conn:
-            conn.execute(
+            cur_rej = conn.execute(
                 "UPDATE orders_ledger SET status = ?, rejection_reason = ?, rejection_code = ?, updated_at = ? WHERE order_id = ? AND status = 'CONFIRMED'",
                 (
                     d["status"],
@@ -433,9 +480,15 @@ def _prepare_live_pretrade_context(
                     order_id,
                 ),
             )
-            conn.execute(
-                "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
-                (now_iso, order_id),
+            if cur_rej.rowcount == 1:
+                rejected_cas = True
+                conn.execute(
+                    "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                    (now_iso, order_id),
+                )
+        if not rejected_cas:
+            raise ValueError(
+                f"Order {order_id} changed state concurrently before LOCAL_PRETRADE_REJECTED could be applied; active reservation preserved."
             )
         ol_facade()._record_order_event(
             order_id,

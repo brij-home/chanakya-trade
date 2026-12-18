@@ -345,9 +345,9 @@ CORPORATE_ALIASES: dict[str, str] = {
     "IBULHSGFIN": "SAMMAANCAP",  # Sammaan Capital (formerly Indiabulls Housing Finance)
     "MOTHERSUMI": "MOTHERSON",  # Samvardhana Motherson International
     "CADILAHC": "ZYDUSLIFE",  # Zydus Lifesciences
-    "LTI": "LTIM",  # LTIMindtree
-    "MINDTREE": "LTIM",
-    "LTM": "LTIM",
+    "LTI": "LTM",  # LTIMindtree renamed ticker to LTM in NSE_FO
+    "MINDTREE": "LTM",
+    "LTIM": "LTM",
     "PVR": "PVRINOX",  # PVR INOX Ltd
     "INOXLEISUR": "PVRINOX",
     "SRTRANSFIN": "SHRIRAMFIN",  # Shriram Finance (merged with Shriram Transport)
@@ -361,8 +361,7 @@ CORPORATE_ALIASES: dict[str, str] = {
     "BAJAJAUTO": "BAJAJ-AUTO",  # Bajaj Auto
     "BAJAJ_AUTO": "BAJAJ-AUTO",
     "TATASTEELBSL": "TATASTEEL",  # Tata Steel BSL merged into Tata Steel
-    "NSLNISP": "NMDCSTEEL",  # NMDC Steel
-    "NMDCSTEEL": "NSLNISP",  # NMDC Steel listed on NSE/Fyers as NSLNISP
+    "NMDCSTEEL": "NSLNISP",  # NMDC Steel listed on NSE/Fyers as NSLNISP (avoid cycle)
     "ICICIPRULI": "ICICILIFE",  # ICICI Prudential Life Insurance -> ICICILIFE on Fyers / derivatives
     "HEG": "HEGAM",  # HEG Ltd demerger into HEGAM
     "SILLYMONKS": "CRESTO",  # Silly Monks Entertainment renamed to Cresto
@@ -864,7 +863,11 @@ def is_contract_expired(symbol: str, ref_dt: Optional[datetime] = None) -> bool:
     else:
         from market.rule_schedule import derivative_close
 
-        close_cutoff = derivative_close(today, expiring_index=True)
+        _raw_body = parsed.raw_symbol.split(":")[-1].upper()
+        _is_exp_idx = parsed.underlying in INDEX_SYMBOLS or _raw_body.startswith(
+            tuple(INDEX_SYMBOLS)
+        )
+        close_cutoff = derivative_close(today, expiring_index=_is_exp_idx)
 
     return current_time >= close_cutoff
 
@@ -1072,7 +1075,8 @@ def resolve_canonical_instrument(query: str, price: Optional[float] = None) -> C
             if match:
                 und = match.group(1).upper()
             else:
-                und = re.split(r"\d", clean_sym)[0].upper().rstrip("FUT")
+                _head = re.split(r"\d", clean_sym)[0].upper()
+                und = _head.removesuffix("FUTURES").removesuffix("FUT")
         lot = STANDARD_LOT_SIZES.get(clean_sym, STANDARD_LOT_SIZES.get(und, 1))
         seg = "FNO"
         itype = "OPTION" if is_option else "FUTURE"

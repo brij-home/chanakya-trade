@@ -6,9 +6,15 @@ __pycache__
 .pytest_trading_platform
 .ruff_cache
 .mypy_cache
+.logs
 .DS_Store
 *.pyc
-
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+fyers*.log
 .env
 .env.*
 !.env.example
@@ -17,6 +23,7 @@ node_modules
 macos-app/node_modules
 macos-app/release
 macos-app/dist
+macos-app/build
 macos-app/out
 macos-app/.vite
 web/static/assets

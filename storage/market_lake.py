@@ -686,19 +686,46 @@ class DuckDBMarketLake:
         if interval:
             clauses.append("lower(interval) = ?")
             params.append(str(interval).lower().strip())
+
+        def _to_naive_ist_dt(val: Any) -> datetime:
+            ts = pd.Timestamp(val)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert("Asia/Kolkata").tz_localize(None)
+            return ts.to_pydatetime()
+
         if start_ts is not None:
             clauses.append("ts >= ?")
-            params.append(pd.Timestamp(start_ts).tz_localize(None).to_pydatetime())
+            params.append(_to_naive_ist_dt(start_ts))
         if end_ts is not None:
             clauses.append("ts <= ?")
-            params.append(pd.Timestamp(end_ts).tz_localize(None).to_pydatetime())
+            params.append(_to_naive_ist_dt(end_ts))
         if as_of_ts is not None:
             clauses.append("ts <= ?")
-            params.append(pd.Timestamp(as_of_ts).tz_localize(None).to_pydatetime())
+            params.append(_to_naive_ist_dt(as_of_ts))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_glob = glob_str.replace("'", "''")
-        sel_cols = ", ".join(columns) if columns else "*"
+        if columns:
+            _allowed = set(LAKE_BAR_COLUMNS) | {
+                "symbol",
+                "exchange",
+                "instrument",
+                "interval",
+                "ingest_seq",
+                "source",
+                "provenance",
+            }
+            safe_cols = []
+            for c in columns:
+                c_clean = str(c).strip()
+                if c_clean not in _allowed:
+                    raise ValueError(
+                        f"Disallowed column '{c_clean}' in DuckDBMarketLake.query_bars()"
+                    )
+                safe_cols.append(f'"{c_clean}"')
+            sel_cols = ", ".join(safe_cols)
+        else:
+            sel_cols = "*"
 
         sql = f"""
             WITH ranked AS (

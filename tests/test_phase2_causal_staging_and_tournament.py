@@ -154,7 +154,7 @@ def test_head_fake_divergence_vetoes_index_breakout_in_state_machine_and_policy(
     ctx = build_policy_context_from_alert(alert)
     with (
         patch(
-            "engine.signal_policy.alert_scrutiny_auditor.verify_tier1_sanity",
+            "engine.alert_scrutiny.alert_scrutiny_auditor.verify_tier1_sanity",
             return_value=(True, "", []),
         ),
         patch(

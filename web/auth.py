@@ -419,7 +419,9 @@ async def signup(body: AuthBody, response: Response, request: Request):
         raise HTTPException(400, "Password must be at least 8 characters")
 
     try:
-        if os.environ.get("DEPLOY_MODE", "") == "self-hosted":
+        deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
+        is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+        if is_hosted:
             user = create_initial_user(body.email, body.password)
         else:
             user = create_user(body.email, body.password)
@@ -467,7 +469,8 @@ async def login(body: AuthBody, response: Response, request: Request):
     client_ip = request.client.host if request.client else "unknown"
     rate_key = f"{client_ip}:{body.email.strip().lower()}"
 
-    if not check_rate_limit(rate_key):
+    ip_rate_key = f"ip:{client_ip}"
+    if not check_rate_limit(rate_key, ip=client_ip) or not check_rate_limit(ip_rate_key):
         raise HTTPException(
             429,
             f"Too many failed login attempts. Please wait {int(LOGIN_WINDOW_SECONDS)} seconds before retrying.",
@@ -476,9 +479,11 @@ async def login(body: AuthBody, response: Response, request: Request):
     user = verify_user(body.email, body.password)
     if not user:
         record_login_failure(rate_key)
+        record_login_failure(ip_rate_key)
         raise HTTPException(401, "Invalid email or password")
 
     reset_login_failures(rate_key)
+    reset_login_failures(ip_rate_key)
     session_id = create_session(user["id"], user["email"])
     deploy_mode = os.environ.get("DEPLOY_MODE", "")
     is_test = bool(

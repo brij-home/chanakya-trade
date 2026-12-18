@@ -378,7 +378,11 @@ def get_current_ist_session(
     else:
         now = now.astimezone(IST)
 
-    if now.weekday() >= 5:
+    if (
+        now.weekday() >= 5
+        and not is_market_open("NSE", ref_dt=now)
+        and not is_market_open("NFO", ref_dt=now)
+    ):
         return {
             "equity_nfo": False,
             "currency": False,

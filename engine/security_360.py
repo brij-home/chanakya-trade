@@ -210,7 +210,15 @@ def build_security_360_dossier(
             from analysis.dcf import dcf_for_symbol
 
             dcf_res = dcf_for_symbol(canon.symbol)
-            fair_val = getattr(dcf_res, "fair_value", None) if dcf_res is not None else None
+            fair_val = (
+                dcf_res.get("fair_value")
+                or dcf_res.get("intrinsic_value")
+                or dcf_res.get("fair_value_per_share")
+                if isinstance(dcf_res, dict)
+                else getattr(dcf_res, "fair_value", None)
+                if dcf_res is not None
+                else None
+            )
             if isinstance(fair_val, (int, float)) and fair_val > 0:
                 valuation_fair_value = round(float(fair_val), 2)
                 margin_pct = (valuation_fair_value - price) / price
@@ -293,8 +301,18 @@ def build_security_360_dossier(
                 close_s = df_day["close"].astype(float)
                 ema20 = float(close_s.ewm(span=20, adjust=False).mean().iloc[-1])
                 ema50 = float(close_s.ewm(span=50, adjust=False).mean().iloc[-1])
-                atr14 = float(
-                    (df_day["high"].astype(float) - df_day["low"].astype(float)).tail(14).mean()
+                from analysis.technical import atr_array
+
+                _atr_vals = atr_array(
+                    df_day["high"].astype(float).values,
+                    df_day["low"].astype(float).values,
+                    close_s.values,
+                    period=14,
+                )
+                atr14 = (
+                    float(_atr_vals[-1])
+                    if len(_atr_vals) and _atr_vals[-1] == _atr_vals[-1]
+                    else 0.0
                 )
                 if price > ema20 > ema50:
                     market_structure_trend = "BULLISH_EXPANSION"
@@ -333,9 +351,7 @@ def build_security_360_dossier(
                         t1 = round(price + 2.0 * risk, 2)
                         t2 = round(price + 3.5 * risk, 2)
                         decision = DecisionSummary(
-                            action_eligibility=ActionEligibility.ELIGIBLE
-                            if hasattr(ActionEligibility, "ELIGIBLE")
-                            else list(ActionEligibility)[0],
+                            action_eligibility="ELIGIBLE",
                             primary_thesis=f"Multi-lens bullish alignment ({bull_votes}/{len(lenses)} quantitative lenses) above rising daily EMAs.",
                             counter_thesis=f"Invalidate below EMA20/ATR anchor ₹{sl:,.2f}.",
                             invalidation_level=sl,
@@ -343,6 +359,22 @@ def build_security_360_dossier(
                             target_1=t1,
                             target_2=t2,
                             risk_reward_ratio=round((t1 - price) / risk, 2),
+                            suggested_position_sizing_pct=1.0,
+                        )
+                    elif bear_votes >= 2 and bull_votes == 0:
+                        sl = round(min(ema20 * 1.01, price + 1.5 * atr14), 2)
+                        risk = max(0.05, sl - price)
+                        t1 = round(max(0.05, price - 2.0 * risk), 2)
+                        t2 = round(max(0.05, price - 3.5 * risk), 2)
+                        decision = DecisionSummary(
+                            action_eligibility="ELIGIBLE",
+                            primary_thesis=f"Multi-lens bearish alignment ({bear_votes}/{len(lenses)} quantitative lenses) below falling daily EMAs.",
+                            counter_thesis=f"Invalidate above EMA20/ATR anchor ₹{sl:,.2f}.",
+                            invalidation_level=sl,
+                            max_planned_loss=round(risk, 2),
+                            target_1=t1,
+                            target_2=t2,
+                            risk_reward_ratio=round((price - t1) / risk, 2),
                             suggested_position_sizing_pct=1.0,
                         )
         except Exception:
