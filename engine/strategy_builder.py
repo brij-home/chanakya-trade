@@ -12,6 +12,8 @@ Components:
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("engine.strategy_builder")
@@ -153,7 +155,7 @@ class StrategyStore:
         from engine.storage.atomic_json import atomic_write_json
 
         metadata.setdefault("name", name)
-        metadata.setdefault("created", datetime.now().isoformat())
+        metadata.setdefault("created", datetime.now(IST_ZONE).isoformat())
         atomic_write_json(meta_file, metadata, indent=2, default=str, fsync=False)
 
         return py_file
@@ -201,7 +203,7 @@ class StrategyStore:
             "description": meta.get("description", ""),
             "author": meta.get("author", ""),
             "created_at": meta.get(
-                "created", meta.get("created_at", datetime.now().isoformat()[:10])
+                "created", meta.get("created_at", datetime.now(IST_ZONE).isoformat()[:10])
             ),
             "code": code,
             "backtest": meta.get("backtest", {}),

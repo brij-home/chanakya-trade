@@ -35,6 +35,8 @@ Install:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 from datetime import datetime
 from typing import Optional
 
@@ -817,7 +819,7 @@ def yf_get_ohlcv(
     }
     yf_interval = interval_map.get(interval, interval)
 
-    now = datetime.now()
+    now = datetime.now(IST_ZONE).replace(tzinfo=None)
     try:
         t = yf.Ticker(ticker)
 

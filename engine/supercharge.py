@@ -21,6 +21,8 @@ Features:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -163,7 +165,7 @@ class EvolutionLog:
 
     def log_entry(self, entry_type: str, data: dict[str, Any]) -> None:
         payload = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(IST_ZONE).isoformat(),
             "entry_type": entry_type,
             **data,
         }

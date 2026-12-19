@@ -224,7 +224,9 @@ def isolate_and_validate_today_5m_ohlcv(
                 if getattr(last_bar_dt, "tzinfo", None) is not None:
                     last_bar_dt = last_bar_dt.astimezone(IST).replace(tzinfo=None)
                 now_loc = (
-                    now_dt.replace(tzinfo=None) if hasattr(now_dt, "replace") else datetime.now()
+                    now_dt.replace(tzinfo=None)
+                    if hasattr(now_dt, "replace")
+                    else datetime.now(IST).replace(tzinfo=None)
                 )
                 age_minutes = (now_loc - last_bar_dt).total_seconds() / 60.0
                 if age_minutes > 15.0:

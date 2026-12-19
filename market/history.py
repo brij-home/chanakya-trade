@@ -21,6 +21,8 @@ from typing import Any, Optional
 
 import pandas as pd
 
+from config.constants import IST_ZONE
+
 
 # ── Interval aliases ─────────────────────────────────────────
 
@@ -323,7 +325,7 @@ def get_ohlcv(
                 )
             return swr_candidate
 
-    to_date = effective_to or datetime.now()
+    to_date = effective_to or datetime.now(IST_ZONE).replace(tzinfo=None)
     from_date = from_date or (to_date - timedelta(days=days))
     wh_prefix_df: Optional[pd.DataFrame] = None
     wh_delta_from: Optional[datetime] = None

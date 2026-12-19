@@ -24,6 +24,7 @@ import pandas as pd
 
 from brokers.base import OptionsContract
 from brokers.session import get_data_broker
+from config.constants import IST_ZONE
 from engine import alert_expiry
 from market.nse_scraper import nse_get_options_chain
 from market.single_flight_cache import BoundedTTLCache, ObservableCacheAdapter, make_lru_store
@@ -1788,7 +1789,7 @@ def get_options_snapshot(
     is_bse = clean_u in ("SENSEX", "BANKEX")
     market_open = is_market_open("BSE" if is_bse else "NSE")
     now_utc = datetime.now(timezone.utc).isoformat()
-    now_ist = datetime.now().strftime("%I:%M:%S %p IST")
+    now_ist = datetime.now(IST_ZONE).strftime("%I:%M:%S %p IST")
 
     if not is_derivative_eligible(clean_u):
         source_info = {

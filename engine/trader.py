@@ -30,6 +30,8 @@ Usage:
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("engine.trader")
@@ -441,7 +443,7 @@ class TraderAgent:
         return TradePlan(
             symbol=symbol,
             exchange=exchange,
-            timestamp=datetime.now().isoformat(timespec="seconds"),
+            timestamp=datetime.now(IST_ZONE).isoformat(timespec="seconds"),
             strategy_name=strategy["name"],
             direction=strategy["direction"],
             instrument_type=strategy["instrument"],

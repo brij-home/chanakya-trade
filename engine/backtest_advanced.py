@@ -24,6 +24,8 @@ Usage:
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("engine.backtest_advanced")
@@ -435,7 +437,7 @@ class WalkForward:
         }
         total_days = period_days.get(period, 1095)
 
-        end_date = datetime.now()
+        end_date = datetime.now(IST_ZONE).replace(tzinfo=None)
         start_date = end_date - timedelta(days=total_days)
 
         train_days = self.train_months * 30

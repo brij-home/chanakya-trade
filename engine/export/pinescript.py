@@ -19,6 +19,8 @@ Usage:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -168,7 +170,7 @@ def strategy_to_pinescript(
     """
     meta = metadata or {}
     description = meta.get("description", "Converted from Python strategy")
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(IST_ZONE).strftime("%Y-%m-%d")
 
     # Detect indicator from Python code
     logic_block = _detect_indicator_block(python_code, name)
@@ -203,7 +205,7 @@ def export_backtest_result_to_pinescript(result: Any) -> str:
     max_dd = getattr(result, "max_drawdown", 0.0)
     trades = getattr(result, "trades", [])
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(IST_ZONE).strftime("%Y-%m-%d")
 
     pine = _PINE_HEADER.format(
         name=name,

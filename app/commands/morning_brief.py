@@ -17,6 +17,8 @@ when called with use_agent=False — useful for testing without API keys.
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("app.commands.morning_brief")
@@ -284,7 +286,7 @@ def _print_memory_watchlist() -> None:
 
     console.print("[bold cyan]🔭  Your Watchlist (from memory)[/bold cyan]")
 
-    now = datetime.now()
+    now = datetime.now(IST_ZONE).replace(tzinfo=None)
     for sym, rec in list(seen.items())[:8]:  # show max 8 symbols
         verdict = rec.verdict or "—"
         verdict_color = (

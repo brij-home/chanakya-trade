@@ -42,6 +42,8 @@ REPL command:
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("agent.harness")
@@ -300,7 +302,7 @@ def _register_execute_tool(registry, broker) -> None:
         plan = TradePlan(
             symbol=symbol,
             exchange=exchange,
-            timestamp=datetime.now().isoformat(),
+            timestamp=datetime.now(IST_ZONE).isoformat(),
             strategy_name="Harness Trade",
             direction="LONG" if action.upper() == "BUY" else "SHORT",
             instrument_type="EQUITY",

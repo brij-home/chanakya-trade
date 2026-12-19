@@ -26,6 +26,8 @@ AGENTS.md Invariants:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import concurrent.futures
 import logging
 import time
@@ -136,7 +138,7 @@ class SymbolBacktestResult:
     end_date: str = ""
     error: str = ""
     ranked_position: int = 0
-    run_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    run_at: str = field(default_factory=lambda: datetime.now(IST_ZONE).isoformat())
 
 
 @dataclass
@@ -163,7 +165,7 @@ class BatchBacktestReport:
     failed: int
     results: list[SymbolBacktestResult] = field(default_factory=list)
     leaderboard: list[SymbolBacktestResult] = field(default_factory=list)
-    run_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    run_at: str = field(default_factory=lambda: datetime.now(IST_ZONE).isoformat())
     elapsed_seconds: float = 0.0
 
     def print_leaderboard(self, top_n: int = 20) -> None:
