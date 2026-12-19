@@ -240,7 +240,14 @@ def configure_sqlite_connection(
         if mmap_size > 0:
             conn.execute(f"PRAGMA mmap_size = {mmap_size}")
     except Exception as exc:
-        logger.debug(f"[engine.db_pool] PRAGMA configuration note: {exc}")
+        try:
+            _dl = conn.execute("PRAGMA database_list").fetchone()
+            _db_label = str(_dl[2]) if _dl and len(_dl) >= 3 and _dl[2] else "<memory>"
+        except Exception:
+            _db_label = "<unknown>"
+        logger.warning(f"[engine.db_pool] PRAGMA configuration failed for {_db_label}: {exc}")
+        if _db_label.endswith(("orders.db", "oms.db", "alerts.db")):
+            raise
     return conn
 
 
@@ -344,9 +351,21 @@ def open_sqlite_connection(
     synchronous: str = "NORMAL",
     foreign_keys: Optional[bool] = True,
     incremental_vacuum: bool = True,
+    read_only: bool = False,
 ) -> sqlite3.Connection:
     """Single canonical helper to open a SQLite connection with institutional WAL + FK PRAGMAs."""
     target = Path(db_path)
+    if read_only:
+        conn = sqlite3.connect(
+            f"file:{target}?mode=ro",
+            uri=True,
+            timeout=max(5.0, float(timeout_sec)),
+            check_same_thread=check_same_thread,
+        )
+        if row_factory is not None:
+            conn.row_factory = row_factory
+        conn.execute(f"PRAGMA busy_timeout = {max(5000, int(float(timeout_sec) * 1000))}")
+        return conn
     target.parent.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, Any] = {
         "timeout": max(5.0, float(timeout_sec)),

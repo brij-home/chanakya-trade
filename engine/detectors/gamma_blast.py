@@ -1037,11 +1037,9 @@ def detect_gamma_blast(
                         vix_val = float(_reg_gb.vix)
                 except Exception:
                     vix_val = None
-            vix_scale = (
-                max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
-                if vix_val and float(vix_val) > 0
-                else 1.0
-            )
+            from analysis.dmi_filter import compute_vix_regime_scalar
+
+            vix_scale = compute_vix_regime_scalar(vix_val)
             dyn_spot_risk = max(5.0, round(spot * 0.0020 * vix_scale, 1))
 
             structural_spot_sl_ce = (
@@ -1974,11 +1972,9 @@ def detect_gamma_blast(
                         vix_val = float(_reg_gb.vix)
                 except Exception:
                     vix_val = None
-            vix_scale = (
-                max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
-                if vix_val and float(vix_val) > 0
-                else 1.0
-            )
+            from analysis.dmi_filter import compute_vix_regime_scalar
+
+            vix_scale = compute_vix_regime_scalar(vix_val)
             dyn_spot_risk = max(5.0, round(spot * 0.0020 * vix_scale, 1))
 
             structural_spot_sl_pe = (

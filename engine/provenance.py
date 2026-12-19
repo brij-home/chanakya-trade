@@ -11,11 +11,10 @@ and disclosure of proxy approximations.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-# Canonical Asia/Kolkata timezone offset (+05:30)
-IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
+from config.constants import IST as IST_OFFSET
 
 ProvenanceSource = Literal[
     "LIVE_BROKER",  # Real-time WebSocket or REST tick from connected broker (Fyers, Zerodha, etc.)

@@ -14,12 +14,11 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from engine.alert_identity import canonical_alert_symbol
 
 logger = logging.getLogger("chanakya.strategic_horizon")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 @dataclass

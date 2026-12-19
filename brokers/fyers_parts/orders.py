@@ -164,9 +164,11 @@ class FyersOrdersMixin:
                 status="REJECTED",
                 message="Fyers circuit breaker is OPEN. Live order placement blocked to prevent uncoordinated submission.",
             )
+        raw_tag_u = raw_tag.upper()
         order_prio = (
             OrderActionPriority.EXIT
-            if any(k in fyers_tag for k in ("EXIT", "FLATTEN", "UNWIND", "SL"))
+            if any(k in raw_tag_u for k in ("EXIT", "FLATTEN", "UNWIND", "PEX", "SL"))
+            or any(k in fyers_tag for k in ("EXIT", "FLATTEN", "UNWIND", "SL"))
             else OrderActionPriority.ENTRY
         )
         _fyers_rate_limiter = _tr._facade_rate_limiter()
@@ -187,11 +189,15 @@ class FyersOrdersMixin:
             if self._handle_auth_failure(failed_ts=req_token_ts):
                 fyers = self._get_order_fyers()
                 already_placed = False
+                orderbook_verified = False
                 _fyers_rate_limiter = _tr._facade_rate_limiter()
-                if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+                if fyers and _fyers_rate_limiter.acquire(
+                    category=FyersCallCategory.ORDER, action_priority=order_prio
+                ):
                     try:
                         ob_check = fyers.orderbook()
                         if isinstance(ob_check, dict) and ob_check.get("s") == "ok":
+                            orderbook_verified = True
                             for ob_item in ob_check.get("orderBook", []) or []:
                                 ob_tag = canonical_broker_order_tag(ob_item.get("orderTag"))
                                 if fyers_tag:
@@ -218,13 +224,24 @@ class FyersOrdersMixin:
                                     already_placed = True
                                     break
                     except Exception as e_ob:
-                        logger.debug(f"[FyersAPI] Pre-retry orderbook lookup failed: {e_ob}")
+                        logger.warning(
+                            f"[FyersAPI] Pre-retry orderbook lookup failed (aborting retry to avoid duplicates): {e_ob}"
+                        )
                 if (
                     not already_placed
+                    and orderbook_verified
                     and fyers
-                    and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER)
+                    and _fyers_rate_limiter.acquire(
+                        category=FyersCallCategory.ORDER, action_priority=order_prio
+                    )
                 ):
                     data = fyers.place_order(payload)
+                elif not already_placed and not orderbook_verified:
+                    return OrderResponse(
+                        order_id="",
+                        status="UNKNOWN",
+                        message="Auth retry aborted because orderbook reconciliation failed; manual verification required.",
+                    )
             if _tr._is_fyers_auth_error(data):
                 err_msg = (
                     data.get("message", "Auth failure") if isinstance(data, dict) else str(data)
@@ -235,14 +252,33 @@ class FyersOrdersMixin:
         elif not isinstance(data, dict) or data.get("s") != "ok":
             _tr._record_fyers_failure_if_applicable(data, plane=CircuitPlane.EXECUTION)
 
-        if isinstance(data, dict) and data.get("s") == "ok":
+        if not isinstance(data, dict):
+            return OrderResponse(
+                order_id="",
+                status="UNKNOWN",
+                message=f"Ambiguous non-dict broker response: {type(data).__name__}",
+            )
+
+        if data.get("s") == "ok":
             _tr._facade_circuit_breaker().record_success(CircuitPlane.EXECUTION)
             self.invalidate_portfolio_caches()
+            return OrderResponse(
+                order_id=str(data.get("id", "")),
+                status="OPEN",
+                message=data.get("message", "Order placed"),
+            )
+
+        if data.get("code") == -99:
+            return OrderResponse(
+                order_id=str(data.get("id", "") or ""),
+                status="UNKNOWN",
+                message=str(data.get("message", "Ambiguous transport timeout (-99)")),
+            )
 
         return OrderResponse(
             order_id=str(data.get("id", "")),
-            status="OPEN" if data.get("s") == "ok" else "REJECTED",
-            message=data.get("message", "Order placed"),
+            status="REJECTED",
+            message=data.get("message", "Order rejected"),
         )
 
     def place_basket_orders(self, orders: list[OrderRequest]) -> list[OrderResponse]:
@@ -292,7 +328,9 @@ class FyersOrdersMixin:
                 )
             )
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+        ):
             return [
                 OrderResponse(
                     order_id="",
@@ -331,7 +369,9 @@ class FyersOrdersMixin:
         if not fyers or not orders:
             return []
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+        ):
             return [{"s": "error", "message": "Fyers rate gate denied permit"}]
         data = fyers.modify_basket_orders(orders)
         if isinstance(data, dict):
@@ -344,7 +384,9 @@ class FyersOrdersMixin:
         if not fyers or not order_ids:
             return []
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+        ):
             return [{"s": "error", "message": "Fyers rate gate denied permit"}]
         payload = [{"id": str(x)} if isinstance(x, str) else x for x in order_ids]
         data = fyers.cancel_basket_orders(payload)
@@ -405,7 +447,9 @@ class FyersOrdersMixin:
             }
         )
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+        ):
             return OrderResponse(
                 order_id="",
                 status="REJECTED",
@@ -436,7 +480,9 @@ class FyersOrdersMixin:
     def exit_all_positions(self, segment: Optional[str] = None) -> dict[str, Any]:
         """1-Click Emergency Square-Off across all open positions or by segment."""
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(
+            category=FyersCallCategory.ORDER, action_priority=OrderActionPriority.EXIT
+        ):
             return {
                 "s": "error",
                 "message": "Fyers rate gate denied permit for exit_all_positions.",
@@ -519,7 +565,7 @@ class FyersOrdersMixin:
         if not fyers:
             return []
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             _tr._log_rate_gate_denied("orderbook query", default_level=logging.WARNING)
             return []
         req_token_ts = getattr(self, "_token_ts", 0.0)
@@ -555,7 +601,7 @@ class FyersOrdersMixin:
         if not fyers:
             return None
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             return None
         req_token_ts = getattr(self, "_token_ts", 0.0)
         data = fyers.orderbook({"id": target})
@@ -747,7 +793,7 @@ class FyersOrdersMixin:
         if _tr._facade_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return []
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             _tr._log_rate_gate_denied("tradebook", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()

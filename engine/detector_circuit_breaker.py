@@ -234,9 +234,23 @@ class DetectorCircuitBreaker:
         with self._lock:
             raw_hist = list(self._history.get(clean_type, []))
             epoch_info = dict(self._requalification_epochs.get(clean_type) or {})
+            cutoff_ts = str(epoch_info.get("activated_at") or "").strip()
+            cutoff_alert_ids = set(epoch_info.get("cutoff_alert_ids") or [])
             cutoff_idx = int(epoch_info.get("cutoff_index", 0) or 0)
             epoch_id = epoch_info.get("epoch_id")
-            epoch_slice = raw_hist[cutoff_idx:] if cutoff_idx > 0 else raw_hist
+            if epoch_id:
+                if "cutoff_alert_ids" in epoch_info:
+                    epoch_slice = [r for r in raw_hist if str(r.alert_id) not in cutoff_alert_ids]
+                elif cutoff_ts:
+                    epoch_slice = [
+                        r for r in raw_hist if str(getattr(r, "timestamp", "") or "") > cutoff_ts
+                    ]
+                elif cutoff_idx < len(raw_hist):
+                    epoch_slice = raw_hist[cutoff_idx:]
+                else:
+                    epoch_slice = []
+            else:
+                epoch_slice = raw_hist
             records = [record for record in epoch_slice if _is_calibratable_record(record)]
 
         count = len(records)
@@ -511,10 +525,12 @@ class DetectorCircuitBreaker:
                 )
             else:
                 reason_detail = f"E={metrics.expectancy:.2f}"
+            prob_mult = float(getattr(metrics, "confidence_multiplier", 0.75) or 0.75)
+            discount_pct = int(round((1.0 - prob_mult) * 100))
             return (
                 True,
-                0.75,
-                f"Detector '{alert_type}' in probation ({reason_detail}). 25% confidence discount applied.",
+                prob_mult,
+                f"Detector '{alert_type}' in probation ({reason_detail}). {discount_pct}% confidence discount applied.",
             )
         if metrics.status == "HEALTHY":
             return (
@@ -555,11 +571,13 @@ class DetectorCircuitBreaker:
         if not clean_type:
             raise ValueError("alert_type is required for requalification")
         with self._lock:
-            hist_len = len(self._history.get(clean_type, []))
+            hist_list = list(self._history.get(clean_type, []))
+            hist_len = len(hist_list)
             epoch_id = f"epoch-{datetime.now(IST).strftime('%Y%m%d%H%M%S')}-{hist_len}"
             self._requalification_epochs[clean_type] = {
                 "epoch_id": epoch_id,
                 "cutoff_index": hist_len,
+                "cutoff_alert_ids": [str(r.alert_id) for r in hist_list],
                 "activated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
                 "reviewer": str(reviewer or "operator").strip(),
                 "reason": str(reason or "Audited requalification").strip(),
@@ -577,11 +595,13 @@ class DetectorCircuitBreaker:
         with self._lock:
             keys = sorted(set(self._history.keys()) | set(self._requalification_epochs.keys()))
             for k in keys:
-                hist_len = len(self._history.get(k, []))
+                hist_list = list(self._history.get(k, []))
+                hist_len = len(hist_list)
                 epoch_id = f"epoch-{datetime.now(IST).strftime('%Y%m%d%H%M%S')}-{hist_len}"
                 self._requalification_epochs[k] = {
                     "epoch_id": epoch_id,
                     "cutoff_index": hist_len,
+                    "cutoff_alert_ids": [str(r.alert_id) for r in hist_list],
                     "activated_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
                     "reviewer": str(reviewer or "operator").strip(),
                     "reason": str(reason or "Audited desk requalification").strip(),

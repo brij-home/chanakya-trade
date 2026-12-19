@@ -2,9 +2,9 @@ import { resolveInstrument } from './universeData'
 
 /**
  * Effective-dated BSE SENSEX lot size revision date (BSE Circular 20260930-58).
- * Contracts expiring before 2027-01-25 carry 20 units/lot; 2027-01-25+ carry 25 units/lot.
+ * Nov/Dec 2026 expiries carry 20 units/lot; all Jan 2027+ expiries carry 25 units/lot.
  */
-export const SENSEX_LOT_CUTOFF_DATE = '2027-01-25'
+export const SENSEX_LOT_CUTOFF_DATE = '2027-01-01'
 
 /**
  * Canonical NSE/BSE/MCX/CDS contract lot sizes (SSOT mirror of market.instruments.STANDARD_LOT_SIZES).
@@ -48,7 +48,11 @@ function normalizeExpiryIso(expiryDate) {
   if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10)
   const parsed = Date.parse(s)
   if (!Number.isNaN(parsed)) {
-    return new Date(parsed).toISOString().slice(0, 10)
+    const dt = new Date(parsed)
+    const y = dt.getFullYear()
+    const m = String(dt.getMonth() + 1).padStart(2, '0')
+    const d = String(dt.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
   }
   return ''
 }

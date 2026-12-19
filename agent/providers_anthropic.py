@@ -151,18 +151,20 @@ class AnthropicProvider(LLMProvider):
             self._client.messages.create,
             model=self.model,
             max_tokens=max_tokens or 4096,
+            timeout=18.0,
             system=cached_system,
             tools=cached_tools,
             messages=trimmed_messages,
         )
         record_prompt_cache_telemetry("anthropic", self.model, r)
-        text, tcs = "", []
+        text_parts: list[str] = []
+        tcs: list[dict] = []
         for blk in r.content:
             if blk.type == "text":
-                text = blk.text
+                text_parts.append(blk.text)
             elif blk.type == "tool_use":
                 tcs.append({"id": blk.id, "name": blk.name, "input": blk.input})
-        return text, tcs
+        return "".join(text_parts), tcs
 
     def _stream_round(self, messages, tools, max_tokens: int | None = None):
         text = ""

@@ -221,7 +221,11 @@ def _collect_active_alerts_by_symbol() -> dict[str, list[dict[str, Any]]]:
     try:
         import engine.auto_alert_engine as aae_mod
 
-        eng = getattr(aae_mod, "_engine", None)
+        eng = (
+            aae_mod.get_auto_alert_engine()
+            if hasattr(aae_mod, "get_auto_alert_engine")
+            else getattr(aae_mod, "auto_alert_engine", None)
+        )
         if eng is None:
             return out
         for al in eng.get_alerts(limit=100):

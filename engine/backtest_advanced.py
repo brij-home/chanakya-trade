@@ -24,6 +24,8 @@ Usage:
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("engine.backtest_advanced")
@@ -222,17 +224,22 @@ def _cagr_from_equity(curve: list[float], years: float) -> float:
     return ((curve[-1] / curve[0]) ** (1 / years) - 1) * 100
 
 
-def _sharpe_from_equity(curve: list[float]) -> float:
-    """Compute annualised Sharpe from an equity curve (252-day convention)."""
+def _sharpe_from_equity(curve: list[float], years: float | None = None) -> float:
+    """Compute annualised Sharpe from an equity curve (annualizes by actual observation rate when years supplied)."""
     if len(curve) < 2:
         return 0.0
     import pandas as pd
 
     eq = pd.Series(curve)
-    daily_ret = eq.pct_change(fill_method=None).dropna()
-    if len(daily_ret) < 2 or daily_ret.std() == 0:
+    ret = eq.pct_change(fill_method=None).dropna()
+    if len(ret) < 2 or ret.std() == 0:
         return 0.0
-    return float((daily_ret.mean() / daily_ret.std()) * math.sqrt(252))
+    ann_factor = (
+        max(1.0, len(ret) / max(float(years), 1.0 / 365.25))
+        if years is not None and years > 0
+        else 252.0
+    )
+    return float((ret.mean() / ret.std()) * math.sqrt(ann_factor))
 
 
 def _max_drawdown_from_equity(curve: list[float]) -> float:
@@ -289,10 +296,11 @@ class MonteCarlo:
         equity_curves: list[list[float]] = []
 
         for _ in range(self.n_simulations):
-            shuffled = rng.permutation(pnl_pcts).tolist()
-            curve = _equity_curve_from_pnl_pcts(shuffled, initial)
+            # Bootstrap WITH replacement so CAGR/Sharpe distributions reflect return uncertainty (not identical permutations)
+            sampled = rng.choice(pnl_pcts, size=len(pnl_pcts), replace=True).tolist()
+            curve = _equity_curve_from_pnl_pcts(sampled, initial)
             cagr = _cagr_from_equity(curve, years)
-            sharpe = _sharpe_from_equity(curve)
+            sharpe = _sharpe_from_equity(curve, years=years)
             max_dd = _max_drawdown_from_equity(curve)
 
             sim_cagrs.append(cagr)
@@ -429,7 +437,7 @@ class WalkForward:
         }
         total_days = period_days.get(period, 1095)
 
-        end_date = datetime.now()
+        end_date = datetime.now(IST_ZONE).replace(tzinfo=None)
         start_date = end_date - timedelta(days=total_days)
 
         train_days = self.train_months * 30

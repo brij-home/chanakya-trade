@@ -23,10 +23,9 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, time as dtime
 from typing import Any, Literal, Optional
-from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("engine.session_runway")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 SessionPhase = Literal[
     "PRE_MARKET",

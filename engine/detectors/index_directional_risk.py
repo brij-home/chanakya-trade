@@ -437,11 +437,9 @@ def compute_synthetic_spot_anchored_stop(
         except Exception as e_vix:
             logger.debug(f"{tag} Regime VIX fallback: {e_vix}")
             vix_val = None
-    vix_scalar = (
-        max(0.75, min(2.0, (float(vix_val) / 15.0) ** 0.5))
-        if (vix_val and float(vix_val) > 0)
-        else 1.0
-    )
+    from analysis.dmi_filter import compute_vix_regime_scalar
+
+    vix_scalar = compute_vix_regime_scalar(vix_val)
     effective_atr_5m = atr_14_local if (atr_14_local and atr_14_local > 0) else 0.0
     if effective_atr_5m <= 0 and daily_levels and getattr(daily_levels, "atr_14", None):
         effective_atr_5m = float(daily_levels.atr_14) * 0.12

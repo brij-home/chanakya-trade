@@ -48,12 +48,12 @@ FRONTEND_DIR = ROOT_DIR / "macos-app"
 PID_FILE = LOG_DIR / "services.json"
 
 # Setup UTF-8 console output for Windows
-if IS_WINDOWS and sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 
 def get_python_exe() -> str:

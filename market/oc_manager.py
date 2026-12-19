@@ -763,10 +763,11 @@ class OptionsChainManager:
                     else:
                         import concurrent.futures as _cf_ocm
 
-                        with _cf_ocm.ThreadPoolExecutor(
+                        _ocm_pool = _cf_ocm.ThreadPoolExecutor(
                             max_workers=min(3, len(due_refreshes)),
                             thread_name_prefix="OCM-Batch",
-                        ) as _ocm_pool:
+                        )
+                        try:
                             futs = []
                             for idx_i, (due_sym, due_sc) in enumerate(due_refreshes):
                                 if not self._running:
@@ -781,7 +782,14 @@ class OptionsChainManager:
                                 )
                                 if idx_i + 1 < len(due_refreshes):
                                     time.sleep(0.08)
-                            _cf_ocm.wait(futs, timeout=20.0)
+                            _done, _pending = _cf_ocm.wait(futs, timeout=20.0)
+                            if _pending:
+                                logger.warning(
+                                    "[OCM] Batch refresh timed out with %d pending task(s); releasing loop without blocking",
+                                    len(_pending),
+                                )
+                        finally:
+                            _ocm_pool.shutdown(wait=False, cancel_futures=True)
 
             except Exception as e:
                 logger.warning(f"[OCM] Refresh loop error: {e}", exc_info=True)

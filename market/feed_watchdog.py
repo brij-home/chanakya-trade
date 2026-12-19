@@ -162,13 +162,15 @@ def _compute_feed_watchdog_uncached(
     pri_key = get_data_broker_key() or "fyers"
     try:
         pri_broker = get_data_broker()
-    except Exception:
+    except Exception as exc_pri:
+        logger.debug("[FeedWatchdog] Primary broker lookup skipped: %s", exc_pri)
         pri_broker = None
 
     all_brokers = {}
     try:
         all_brokers = get_all_brokers() or {}
-    except Exception:
+    except Exception as exc_all:
+        logger.debug("[FeedWatchdog] Registered brokers lookup skipped: %s", exc_all)
         all_brokers = {}
 
     sec_key: Optional[str] = None
@@ -181,7 +183,8 @@ def _compute_feed_watchdog_uncached(
                 sec_key = k
                 sec_broker = b
                 break
-        except Exception:
+        except Exception as exc_auth_chk:
+            logger.debug("[FeedWatchdog] Standby auth probe skipped for %s: %s", k, exc_auth_chk)
             continue
 
     pri_quotes = _fetch_broker_quotes_direct(pri_broker, targets)
@@ -348,13 +351,15 @@ def is_standby_healthy_for_offload(
     if sec_norm == "flattrade":
         try:
             from contextlib import nullcontext
-            from datetime import datetime, time as dtime
+            from datetime import datetime
             from config.constants import IST
             from market.flattrade_rate_gate import get_flattrade_rate_gate
+            from market.rule_schedule import derivative_close
 
+            now_ist = datetime.now(IST)
             if (
                 sec_broker is not None
-                and datetime.now(IST).time() >= dtime(15, 30)
+                and now_ist.time() >= derivative_close(now_ist.date())
                 and not getattr(sec_broker, "_ws_connected", True)
             ):
                 return False

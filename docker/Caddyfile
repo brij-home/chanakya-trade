@@ -1,11 +1,17 @@
 {$DOMAIN} {
-    reverse_proxy app:8765 {
+    encode gzip zstd
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+    reverse_proxy {$CHANAKYA_UPSTREAM:control:8765} {
         flush_interval -1
     }
 }
 
 :80 {
-    reverse_proxy app:8765 {
-        flush_interval -1
-    }
+    redir https://{$DOMAIN}{uri} permanent
 }

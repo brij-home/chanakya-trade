@@ -19,6 +19,8 @@ Compaction (auto at COMPACT_AFTER entries):
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import textwrap
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,7 +38,7 @@ class _Entry:
 
     tool: str
     summary: str
-    timestamp: str = field(default_factory=lambda: datetime.now().isoformat()[:19])
+    timestamp: str = field(default_factory=lambda: datetime.now(IST_ZONE).isoformat()[:19])
 
 
 class AnalysisScratchpad:

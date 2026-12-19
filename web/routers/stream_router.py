@@ -135,9 +135,29 @@ async def stream_ticker():
 
 
 async def _authorize_ws_if_hosted(ws: WebSocket) -> bool:
-    """Enforce session authentication on WebSocket endpoints in hosted mode."""
-    deploy_mode = os.environ.get("DEPLOY_MODE", "")
+    """Enforce Origin/Host checks (CSWSH defense) and session auth on WebSocket endpoints."""
+    deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
     is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+    origin = (ws.headers.get("origin") or "").strip().lower()
+    if origin:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        if not is_hosted and origin not in ("null", ""):
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                await ws.close(code=1008, reason="Forbidden Origin")
+                return False
+        elif is_hosted:
+            req_host = (ws.headers.get("host") or "").split(":", 1)[0].strip().lower()
+            allowed_origins = {
+                o.strip().lower().rstrip("/")
+                for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
+                if o.strip()
+            }
+            if origin.rstrip("/") not in allowed_origins and host != req_host:
+                await ws.close(code=1008, reason="Forbidden Origin")
+                return False
     if not is_hosted:
         return True
     session_id = ws.cookies.get("__Host-session_id") or ws.cookies.get("session_id")
@@ -361,7 +381,7 @@ async def websocket_multiplex_stream(
         while True:
             try:
                 snap = await asyncio.to_thread(
-                    analyze_symbol_order_book, sym, allow_rest_fallback=True
+                    analyze_symbol_order_book, sym, allow_rest_fallback=False
                 )
                 d = snap.to_dict() if hasattr(snap, "to_dict") else snap
                 sig = (
@@ -398,6 +418,17 @@ async def websocket_multiplex_stream(
         elif clean_ch == "system":
             channel_tasks[clean_ch] = asyncio.create_task(_pump_system())
         elif clean_ch.startswith("dom:") and len(clean_ch) > 4:
+            active_dom_count = sum(1 for k in channel_tasks if k.startswith("dom:"))
+            if active_dom_count >= 5:
+                _enqueue(
+                    "system",
+                    {
+                        "type": "subscription_rejected",
+                        "channel": clean_ch,
+                        "reason": "MAX_DOM_CHANNELS_EXCEEDED (5)",
+                    },
+                )
+                return
             sym = clean_ch.split(":", 1)[1].strip()
             if sym:
                 channel_tasks[clean_ch] = asyncio.create_task(_pump_dom(clean_ch, sym))

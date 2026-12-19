@@ -120,12 +120,56 @@ def _get_process_rss_mb() -> float:
         except Exception as e_suppressed:
             logger.debug(f"[engine.memory_guard] Non-fatal exception suppressed: {e_suppressed}")
 
+    # 2b. Linux/Docker /proc/self/status VmRSS fallback (zero external deps)
+    if sys.platform != "win32":
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        kb = float(line.split()[1])
+                        return kb / 1024.0
+        except OSError as exc_proc:
+            logger.debug(f"[engine.memory_guard] /proc/self/status unavailable: {exc_proc}")
+
     return 0.0
 
 
+def _read_cgroup_memory_mb() -> Optional[tuple[float, float, float]]:
+    """Read container memory (limit_mb, avail_mb, used_pct) from cgroup v2 or v1 if present."""
+    if sys.platform == "win32":
+        return None
+    for max_p, cur_p in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ),
+    ):
+        try:
+            raw_max = open(max_p, "r", encoding="utf-8").read().strip()
+            if not raw_max or raw_max == "max":
+                continue
+            lim_bytes = int(raw_max)
+            # Ignore uncapped huge sentinel values (> 1 TiB)
+            if lim_bytes <= 0 or lim_bytes > (1 << 40):
+                continue
+            cur_bytes = int(open(cur_p, "r", encoding="utf-8").read().strip())
+            total_mb = lim_bytes / (1024 * 1024)
+            used_mb = cur_bytes / (1024 * 1024)
+            avail_mb = max(0.0, total_mb - used_mb)
+            used_pct = min(100.0, max(0.0, (used_mb / total_mb) * 100.0)) if total_mb > 0 else 0.0
+            return total_mb, avail_mb, used_pct
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _get_system_ram_mb() -> tuple[float, float, float]:
-    """Return (total_mb, available_mb, used_pct)."""
+    """Return (total_mb, available_mb, used_pct), honoring Docker cgroup memory limits first."""
     global _has_psutil
+    cg = _read_cgroup_memory_mb()
+    if cg is not None:
+        return cg
     # 1. Try psutil if available
     if _has_psutil is not False:
         try:

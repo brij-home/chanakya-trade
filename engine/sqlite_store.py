@@ -56,10 +56,10 @@ def _decode_payload(row: Any) -> Any:
 
 
 def get_default_db_path() -> Path:
-    """Returns canonical path to Chanakya ledger SQLite database."""
-    from config.paths import app_data_path
+    """Returns canonical path to Chanakya ledger SQLite database (or alerts.db when opted in)."""
+    from storage.consolidated_topology import resolve_store_path
 
-    p = app_data_path("chanakya_ledger.db")
+    p = resolve_store_path("alerts", "chanakya_ledger.db")
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -319,6 +319,11 @@ class SQLiteAlertStore:
                 ON CONFLICT(alert_id) DO UPDATE SET
                     stage = excluded.stage,
                     ltp = excluded.ltp,
+                    trigger_level = excluded.trigger_level,
+                    target_level = excluded.target_level,
+                    stop_loss = excluded.stop_loss,
+                    confidence = excluded.confidence,
+                    direction = excluded.direction,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
                     payload_json = excluded.payload_json,
@@ -443,6 +448,11 @@ class SQLiteAlertStore:
                 ON CONFLICT(alert_id) DO UPDATE SET
                     stage = excluded.stage,
                     ltp = excluded.ltp,
+                    trigger_level = excluded.trigger_level,
+                    target_level = excluded.target_level,
+                    stop_loss = excluded.stop_loss,
+                    confidence = excluded.confidence,
+                    direction = excluded.direction,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
                     payload_json = excluded.payload_json,
@@ -534,6 +544,11 @@ class SQLiteAlertStore:
                 ON CONFLICT(alert_id) DO UPDATE SET
                     stage = excluded.stage,
                     ltp = excluded.ltp,
+                    trigger_level = excluded.trigger_level,
+                    target_level = excluded.target_level,
+                    stop_loss = excluded.stop_loss,
+                    confidence = excluded.confidence,
+                    direction = excluded.direction,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
                     payload_json = excluded.payload_json,
@@ -573,14 +588,20 @@ class SQLiteAlertStore:
                 item_payload = item.get("payload") if item.get("payload") is not None else d
                 entry_payload_json, entry_payload_z = _encode_payload(item_payload)
                 max_attempts = int(item.get("max_attempts") or 3)
+                import hashlib as _hl
+
+                _dest_suffix = (
+                    f"-{_hl.sha256(item_dest.encode('utf-8')).hexdigest()[:8]}" if item_dest else ""
+                )
                 outbox_id = str(
-                    item.get("outbox_id") or f"outbox-{alert_id}-v{entry_version}-{channel.lower()}"
+                    item.get("outbox_id")
+                    or f"outbox-{alert_id}-v{entry_version}-{channel.lower()}{_dest_suffix}"
                 )
 
-                # Check if entry already exists
+                # Check if entry already exists (include destination to match UNIQUE constraint)
                 existing = conn.execute(
-                    "SELECT outbox_id, payload_json, payload_z, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ?;",
-                    (alert_id, entry_version, channel),
+                    "SELECT outbox_id, payload_json, payload_z, status FROM alert_outbox WHERE alert_id = ? AND event_version = ? AND channel = ? AND destination = ?;",
+                    (alert_id, entry_version, channel, item_dest),
                 ).fetchone()
 
                 if existing:
@@ -1097,16 +1118,22 @@ class SQLiteAlertStore:
         These are ambiguous deliveries needing reconciliation.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
+        from datetime import timedelta as _td
+
+        cutoff_dt = datetime.now(timezone.utc) - _td(seconds=max(0.0, float(older_than_seconds)))
+        cutoff_iso = cutoff_dt.isoformat()
         with self._pool.acquire() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM alert_outbox
                 WHERE status IN ('CLAIMED', 'DISPATCHED')
-                  AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at < ?
-                  AND archived = 0;
+                  AND archived = 0
+                  AND (
+                    (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+                    OR (lease_expires_at IS NULL AND updated_at <= ?)
+                  );
                 """,
-                (now_iso,),
+                (now_iso, cutoff_iso),
             ).fetchall()
             results = []
             for r in rows:
@@ -1188,6 +1215,16 @@ class SQLiteAlertStore:
             if row:
                 return _decode_payload(row)
             return None
+
+    def get_alerts_watermark(self) -> tuple[int, str]:
+        """Return (row_count, max_updated_at) from alerts table for split-plane sync."""
+        with self._pool.acquire() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_ts FROM alerts;"
+            ).fetchone()
+            if not row:
+                return 0, ""
+            return int(row["cnt"] or 0), str(row["max_ts"] or "")
 
     def get_alerts(
         self,

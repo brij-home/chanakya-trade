@@ -269,26 +269,30 @@ def run_vix_and_options_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         if not alert_dt:
             alert_dt = scrutiny_facade().datetime.now(IST)
 
+        from zoneinfo import ZoneInfo
+
+        et_now = alert_dt.astimezone(ZoneInfo("America/New_York"))
+        et_mins = et_now.hour * 60 + et_now.minute
+        et_wday = et_now.weekday()
+        # EIA releases at 10:30 AM US Eastern (20:00 IST during US DST, 21:00 IST during US winter standard time)
+        in_eia_window = (10 * 60 + 25) <= et_mins <= (10 * 60 + 45)
         hh, mm = alert_dt.hour, alert_dt.minute
-        wday = alert_dt.weekday()
 
-        # Wednesday EIA Weekly Petroleum Status Report (Crude): 19:55 - 20:15 IST (release at 20:00 IST)
-        if clean_sym in ("CRUDEOIL", "CRUDEOILM") and wday == 2:
-            if (hh == 19 and mm >= 55) or (hh == 20 and mm <= 15):
-                return (
-                    False,
-                    f"EIA Crude Inventory Blackout: High-impact US weekly petroleum status report release active ({hh:02d}:{mm:02d} IST). Disallow fresh breakout entries.",
-                    flags,
-                )
+        # Wednesday EIA Weekly Petroleum Status Report (Crude)
+        if clean_sym in ("CRUDEOIL", "CRUDEOILM") and et_wday == 2 and in_eia_window:
+            return (
+                False,
+                f"EIA Crude Inventory Blackout: High-impact US weekly petroleum status report release active ({hh:02d}:{mm:02d} IST). Disallow fresh breakout entries.",
+                flags,
+            )
 
-        # Thursday EIA Natural Gas Storage Report: 19:55 - 20:15 IST (release at 20:00 IST)
-        if clean_sym in ("NATURALGAS", "NATGASMINI") and wday == 3:
-            if (hh == 19 and mm >= 55) or (hh == 20 and mm <= 15):
-                return (
-                    False,
-                    f"EIA Natural Gas Storage Blackout: High-impact US gas storage report release active ({hh:02d}:{mm:02d} IST). Disallow fresh breakout entries.",
-                    flags,
-                )
+        # Thursday EIA Natural Gas Storage Report
+        if clean_sym in ("NATURALGAS", "NATGASMINI") and et_wday == 3 and in_eia_window:
+            return (
+                False,
+                f"EIA Natural Gas Storage Blackout: High-impact US gas storage report release active ({hh:02d}:{mm:02d} IST). Disallow fresh breakout entries.",
+                flags,
+            )
 
     # 4e. Global Macro Divergence Gate for MCX Bullion & Energy (Futures)
     if not is_option_premium_levels and clean_sym in (

@@ -105,12 +105,11 @@ def get_dynamic_index_min_sl_floor(
     Computes dynamic minimum stop loss floor for index futures or underlying spot
     scaled by verified India VIX (neutral 1.0x when unavailable) and live 5m ATR.
     """
+    from analysis.dmi_filter import compute_vix_regime_scalar
+
     clean = canonical_alert_symbol(symbol).upper()
     base_floor = INDEX_MIN_SL_FLOORS.get(clean, 25.0)
-    if vix is not None and float(vix) > 0:
-        vix_scalar = max(0.75, min(2.0, (float(vix) / 15.0) ** 0.5))
-    else:
-        vix_scalar = 1.0
+    vix_scalar = compute_vix_regime_scalar(vix)
 
     tf_clean = str(atr_timeframe or "").strip().lower()
     use_atr = float(atr_14 or 0.0)

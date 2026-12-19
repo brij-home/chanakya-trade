@@ -23,13 +23,14 @@ from importlib import import_module
 import logging
 import math
 import os
-import re
 import threading
 import time
 from typing import Any, Callable, Optional, Set
 
 from engine.ring_buffer import RollingTickBuffer
+from config.constants import IST_ZONE
 from config.discovery_policy import get_discovery_policy
+from market.rule_schedule import derivative_close, mcx_close
 
 logger = logging.getLogger("market.fyers_tbt")
 
@@ -186,12 +187,7 @@ def _tbt_symbol_priority(
         if is_cds:
             if ref_time is not None:
                 return 62 if ref_time < dtime(17, 0) else 5
-            try:
-                from config.constants import IST_ZONE as IST
-
-                now_t = datetime.now(IST).time()
-            except Exception:
-                now_t = datetime.now().time()
+            now_t = datetime.now(IST_ZONE).time()
             return 62 if now_t < dtime(17, 0) else 5
 
     # ── Primary Focus Dynamic Elevation ────────────────────────────────
@@ -419,14 +415,16 @@ def _is_whitelisted_tbt_master_segment(symbol: str) -> bool:
             cached = _TBT_SEG_WHITELIST_CACHE.get(sym_key)
             if cached is not None:
                 return cached
+    if sym_key.startswith(("BSE:", "BFO:", "MCX:", "CDS:")):
+        return False
     try:
         from market.symbol_master import get_symbol_info
 
         info = get_symbol_info(symbol)
     except Exception:
-        return True
+        return sym_key.startswith(("NSE:", "NFO:"))
     if not info or not isinstance(info, dict):
-        return True
+        return sym_key.startswith(("NSE:", "NFO:"))
     res = True
     fy_tok = str(info.get("fyToken") or "").strip()
     if (
@@ -574,29 +572,23 @@ def get_market_session() -> str:
       - 'COMMODITY_CDS': post-derivative-close - 23:30 IST (non-holiday MCX weekdays)
       - 'OFF_MARKET'   : Nights / Weekends / Holidays
     """
-    try:
-        from config.constants import IST_ZONE as IST
-        from market.calendar import is_trading_holiday
-        from market.rule_schedule import derivative_close
+    from market.calendar import is_trading_holiday
 
-        now = datetime.now(IST)
-    except Exception:
-        now = datetime.now()
-        is_trading_holiday = None
-        derivative_close = None
+    now = datetime.now(IST_ZONE)
 
     if now.weekday() >= 5:
         return "OFF_MARKET"
 
     t = now.time()
     d = now.date()
-    deriv_close_t = derivative_close(d) if derivative_close is not None else dtime(15, 30)
+    deriv_close_t = derivative_close(d)
     nse_holiday = bool(is_trading_holiday and is_trading_holiday(d, "NSE", ref_time=t))
     mcx_holiday = bool(is_trading_holiday and is_trading_holiday(d, "MCX", ref_time=t))
 
+    mcx_close_t = mcx_close(d)
     if not nse_holiday and dtime(9, 15) <= t < deriv_close_t:
         return "EQUITY_NFO"
-    if not mcx_holiday and dtime(9, 0) <= t <= dtime(23, 30) and t >= deriv_close_t:
+    if not mcx_holiday and dtime(9, 0) <= t <= mcx_close_t and t >= deriv_close_t:
         return "COMMODITY_CDS"
     return "OFF_MARKET"
 
@@ -692,12 +684,7 @@ def get_default_core_grid(
         # Currency derivatives (CDS) trade 09:00 - 17:00 IST.
         # After 17:00 IST, CDS is CLOSED. Never keep reserve for closed currency!
         # Allocate 100% of evening slots to active MCX base metals (COPPER, ZINC, ALUMINIUM).
-        try:
-            from config.constants import IST_ZONE as IST
-
-            check_t = ref_time or datetime.now(IST).time()
-        except Exception:
-            check_t = ref_time or now.time()
+        check_t = ref_time or datetime.now(IST_ZONE).time()
 
         if check_t < dtime(17, 0):
             todays_exp = [
@@ -714,755 +701,11 @@ def get_default_core_grid(
         return core[:MAX_CORE_GRID_SLOTS], todays_exp[:MAX_TODAYS_EXPIRY_SLOTS]
 
 
-class TbtSocketWorker:
-    """
-    Worker managing a single concurrent Fyers TBT WebSocket connection.
-    Fyers Prime allows up to 3 concurrent connections, each holding up to 5 symbols (total 15).
-    """
-
-    def __init__(
-        self,
-        worker_id: int,
-        auth_token_getter: Callable[[], str],
-        on_depth: Callable[[str, Any], None],
-        on_status: Callable[[int, str], None],
-        on_heartbeat: Optional[Callable[[], None]] = None,
-    ) -> None:
-        self.worker_id = worker_id
-        self._auth_token_getter = auth_token_getter
-        self._on_depth = on_depth
-        self._on_status = on_status
-        self._on_heartbeat = on_heartbeat
-        self.ws: Any = None
-        self.connected: bool = False
-        self.status: str = "DISCONNECTED"  # DISCONNECTED, CONNECTING, CONNECTED, DEGRADED_429
-        self.subscribed: set[str] = set()
-        self.desired: list[str] = []
-        self._channel_symbols: dict[str, set[str]] = {"1": set()}
-        self._channel_resumed: bool = False
-        self.last_connected_at: float = 0.0
-        self.last_packet_at: float = 0.0
-        self.last_heartbeat_at: float = 0.0
-        self.degraded_until: float = 0.0
-        self._consecutive_429: int = 0
-        self._thread: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
-
-    def connect(self) -> None:
-        with self._lock:
-            if self.connected or self.status == "CONNECTING":
-                return
-            if time.time() < self.degraded_until:
-                logger.debug(
-                    f"[TbtWorker-{self.worker_id}] In backoff cooldown until {self.degraded_until:.0f}"
-                )
-                return
-            self.status = "CONNECTING"
-            self._thread = threading.Thread(
-                target=self._do_connect, daemon=True, name=f"tbt-worker-{self.worker_id}"
-            )
-            self._thread.start()
-
-    def _close_ws_instance_sync(self, ws_to_close: Any) -> None:
-        if not ws_to_close:
-            return
-        try:
-            setattr(ws_to_close, "restart_flag", False)
-            if hasattr(ws_to_close, "close_connection"):
-                ws_to_close.close_connection()
-            elif hasattr(ws_to_close, "close"):
-                ws_to_close.close()
-        except Exception as e_close:
-            logger.debug(f"[TbtWorker-{self.worker_id}] Close helper suppressed: {e_close}")
-
-    def _do_connect(self) -> None:
-        acquired_slot = False
-        slot_name = f"TBT_{self.worker_id}"
-        try:
-            import market.fyers_socket_patch  # noqa: F401 - ensure patches are applied
-            from market.fyers_sdk_hardening import install_fyers_sdk_hardening
-            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-            from fyers_apiv3.FyersWebsocket.tbt_ws import FyersTbtSocket
-
-            install_fyers_sdk_hardening()
-            token = self._auth_token_getter()
-            if not token:
-                with self._lock:
-                    self.status = "DISCONNECTED"
-                return
-
-            with self._lock:
-                prev_ws = self.ws
-                self.ws = None
-                self.connected = False
-
-            arbiter = get_fyers_ws_arbiter()
-            if not arbiter.acquire_slot(
-                slot_name,
-                close_prev_fn=(
-                    (lambda: self._close_ws_instance_sync(prev_ws)) if prev_ws is not None else None
-                ),
-                meta={"worker_id": self.worker_id},
-            ):
-                with self._lock:
-                    self.status = "DISCONNECTED"
-                    self.connected = False
-                return
-            acquired_slot = True
-
-            self.ws = FyersTbtSocket(
-                access_token=token,
-                on_depth_update=self._handle_depth,
-                on_error_message=self._on_server_error,
-                on_connect=self._on_connect,
-                on_open=self._on_connect,
-                on_close=self._on_close,
-                on_error=self._on_error,
-                reconnect=False,  # Autonomous control: prevent Fyers SDK uncontrolled 5s hammer loops
-            )
-            setattr(self.ws, "_chanakya_on_pong", self._handle_pong)
-            try:
-                from config.log_hygiene import install as _install_bounded_sdk_logs
-
-                _install_bounded_sdk_logs()
-            except Exception as exc:
-                logger.warning(f"[TbtWorker-{self.worker_id}] SDK log rotation unavailable: {exc}")
-            self.ws.onopen = self._on_connect
-            self.ws.background_flag = True
-            self.ws.connect()
-        except ImportError:
-            if acquired_slot:
-                try:
-                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-                    get_fyers_ws_arbiter().release_slot(slot_name)
-                except Exception as exc:
-                    logger.debug(
-                        f"[TbtWorker-{self.worker_id}] Arbiter release on ImportError skipped: {exc}"
-                    )
-            with self._lock:
-                self.status = "UNAVAILABLE"
-            # SDK absence logged once per session by _is_fyers_sdk_available().
-            # Suppress per-worker repeats -- INC-001 RCA 2026-10-30.
-            logger.debug(f"[TbtWorker-{self.worker_id}] fyers_apiv3 unavailable (already logged)")
-        except Exception as e:
-            if acquired_slot:
-                try:
-                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-                    get_fyers_ws_arbiter().release_slot(slot_name)
-                except Exception as exc:
-                    logger.debug(
-                        f"[TbtWorker-{self.worker_id}] Arbiter release on connect error skipped: {exc}"
-                    )
-            logger.warning(f"[TbtWorker-{self.worker_id}] Connect exception: {e}")
-            with self._lock:
-                self.status = "DISCONNECTED"
-                self.connected = False
-
-    def _handle_depth(self, symbol: str, depth_obj: Any) -> None:
-        now_t = time.time()
-        self.last_packet_at = now_t
-        self.last_heartbeat_at = now_t
-        self._on_depth(symbol, depth_obj)
-
-    def _handle_pong(self) -> None:
-        self.last_heartbeat_at = time.time()
-        if callable(self._on_heartbeat):
-            self._on_heartbeat()
-
-    def _on_connect(self, *args, **kwargs) -> None:
-        with self._lock:
-            self.connected = True
-            self.status = "CONNECTED"
-            self.last_connected_at = time.time()
-            self._consecutive_429 = 0
-        logger.info(
-            f"[TbtWorker-{self.worker_id}] Connection confirmed. Synchronizing {len(self.desired)} symbols..."
-        )
-        self.sync()
-        self._on_status(self.worker_id, "CONNECTED")
-
-    def _on_server_error(self, message: str) -> None:
-        logger.warning(f"[TbtWorker-{self.worker_id}] Fyers server error: {message}")
-        msg_lower = str(message).lower()
-        if (
-            "token is expired" in msg_lower
-            or "-99" in msg_lower
-            or "-16" in msg_lower
-            or "401" in msg_lower
-            or "403" in msg_lower
-            or "unauthorized" in msg_lower
-        ):
-            logger.warning(
-                f"[TbtWorker-{self.worker_id}] Token expiration/auth failure detected from Fyers server ({message}). Triggering re-authentication..."
-            )
-            with self._lock:
-                ws_to_close = self.ws
-                self.ws = None
-                self.connected = False
-                self.status = "DEGRADED_AUTH"
-                self._channel_symbols = {"1": set()}
-            if ws_to_close:
-                try:
-                    setattr(ws_to_close, "restart_flag", False)
-                    if hasattr(ws_to_close, "close_connection"):
-                        ws_to_close.close_connection()
-                    elif hasattr(ws_to_close, "close"):
-                        ws_to_close.close()
-                except Exception as e_close:
-                    logger.debug(f"[TbtWorker-{self.worker_id}] Socket teardown error: {e_close}")
-            self._on_status(self.worker_id, "DEGRADED_AUTH")
-
-            def _trigger_reauth():
-                try:
-                    from brokers.session import get_data_broker
-
-                    b = get_data_broker()
-                    if hasattr(b, "_handle_auth_failure"):
-                        b._handle_auth_failure()
-                except Exception as e_supp:
-                    logger.debug(
-                        f"[TbtWorker-{self.worker_id}] Auth recovery dispatch notice: {e_supp}"
-                    )
-
-            threading.Thread(target=_trigger_reauth, daemon=True, name="TbtReauth").start()
-            return
-
-        if (
-            "invalid symbol" in msg_lower
-            or "-300" in msg_lower
-            or "not supported" in msg_lower
-            or "does not exist" in msg_lower
-        ):
-            bad_syms = re.findall(r"(?:NSE|BSE|MCX|CDS):[A-Z0-9_&-]+", str(message).upper())
-            for bad_sym in bad_syms:
-                blacklist_tbt_symbol(bad_sym, reason=str(message))
-                with self._lock:
-                    self.subscribed.discard(bad_sym)
-                    self.desired = [s for s in self.desired if s != bad_sym]
-                    self._channel_symbols.get("1", set()).discard(bad_sym)
-            if bad_syms:
-                logger.warning(
-                    f"[TbtWorker-{self.worker_id}] Blacklisted unsupported/invalid TBT symbol(s): {bad_syms}"
-                )
-
-        if "symbol count exceeds limit" in str(message).lower():
-            logger.info(
-                f"[TbtWorker-{self.worker_id}] Server symbol limit exceeded; closing socket to clear server-side channels cleanly..."
-            )
-            with self._lock:
-                ws_to_close = self.ws
-                self.ws = None
-                self.connected = False
-                self.status = "DISCONNECTED"
-                self._channel_symbols = {"1": set()}
-                self.degraded_until = time.time() + 5.0
-            if ws_to_close:
-                self._close_ws_instance_sync(ws_to_close)
-            try:
-                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-                get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
-            except Exception as exc:
-                logger.debug(f"[TbtWorker-{self.worker_id}] Arbiter release skipped: {exc}")
-
-    def _on_close(self, *args, **kwargs) -> None:
-        with self._lock:
-            self.connected = False
-            self._channel_symbols = {"1": set()}
-            self._channel_resumed = False
-            if self.status != "DEGRADED_429":
-                self.status = "DISCONNECTED"
-        try:
-            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-            get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
-        except Exception as exc:
-            logger.debug(f"[TbtWorker-{self.worker_id}] Arbiter release skipped: {exc}")
-        logger.info(f"[TbtWorker-{self.worker_id}] Disconnected")
-        self._on_status(self.worker_id, self.status)
-
-    def _on_error(self, err: Any, *args, **kwargs) -> None:
-        err_msg = str(err)
-        err_lower = err_msg.lower()
-        if (
-            "token is expired" in err_lower
-            or "-99" in err_lower
-            or "-16" in err_lower
-            or "401" in err_lower
-            or "403" in err_lower
-            or "unauthorized" in err_lower
-        ):
-            self._on_server_error(err_msg)
-            return
-
-        if "429" in err_msg or "Too Many Requests" in err_msg:
-            with self._lock:
-                self._consecutive_429 += 1
-                # Standard exponential backoff (60s, 120s, 240s, max 300s)
-                cooldown = min(60.0 * (2 ** (self._consecutive_429 - 1)), 300.0)
-                self.status = "DEGRADED_429"
-                self.degraded_until = time.time() + cooldown
-                self.connected = False
-                ws_to_close = self.ws
-                self.ws = None
-
-            if ws_to_close:
-                try:
-                    setattr(ws_to_close, "restart_flag", False)
-                    if hasattr(ws_to_close, "close_connection"):
-                        ws_to_close.close_connection()
-                    elif hasattr(ws_to_close, "close"):
-                        ws_to_close.close()
-                except Exception as e_close:
-                    logger.debug(
-                        f"[TbtWorker-{self.worker_id}] Error socket close suppressed: {e_close}"
-                    )
-            try:
-                from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-                get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
-            except Exception as exc_rel:
-                logger.debug(f"[TbtWorker-{self.worker_id}] 429 arbiter release skipped: {exc_rel}")
-
-            if self.worker_id > 0:
-                logger.info(
-                    f"[TbtWorker-{self.worker_id}] Fyers single-user account limit active (429 connection cap). "
-                    "Secondary worker quiescent; primary worker (Worker-0) retains top 5 priority slots "
-                    "and overflow exposures route to 5-level DepthUpdate/REST."
-                )
-            elif self._consecutive_429 <= 2:
-                logger.warning(
-                    f"[TbtWorker-{self.worker_id}] Handshake 429 Too Many Requests (Fyers connection cap/throttle). "
-                    f"Backing off for {cooldown:.0f}s (strike {self._consecutive_429})."
-                )
-            else:
-                logger.info(
-                    f"[TbtWorker-{self.worker_id}] Connection cap active (429 rate limit). Cooldown: {cooldown:.0f}s (strike {self._consecutive_429})."
-                )
-            self._on_status(self.worker_id, "DEGRADED_429")
-        else:
-            logger.debug(f"[TbtWorker-{self.worker_id}] Socket message: {err}")
-            with self._lock:
-                should_reset = (not self.connected) and (self.status == "CONNECTING")
-                if should_reset:
-                    self.status = "DISCONNECTED"
-                    ws_to_close = self.ws
-                    self.ws = None
-                else:
-                    ws_to_close = None
-            if ws_to_close is not None:
-                self._close_ws_instance_sync(ws_to_close)
-                try:
-                    from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-                    get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
-                except Exception as exc_sym:
-                    logger.debug("[TbtManager] Symbol normalization skipped: %s", exc_sym)
-                self._on_status(self.worker_id, "DISCONNECTED")
-
-    def sync(self) -> None:
-        with self._lock:
-            if not self.connected or not self.ws:
-                return
-            # Strict per-connection invariant: Never attempt > 5 symbols on a single WebSocket connection!
-            desired_list = [
-                s for s in self.desired[:MAX_SYMBOLS_PER_WORKER] if is_tbt_eligible_symbol(s)
-            ]
-            desired_set = set(desired_list)
-
-            try:
-                from fyers_apiv3.FyersWebsocket.tbt_ws import SubscriptionModes
-            except ImportError:
-
-                class SubscriptionModes:
-                    DEPTH = "DEPTH"
-
-            ch = "1"
-            target_syms = desired_set
-            current_syms = set(self._channel_symbols.get(ch, set()))
-
-            to_unsub = current_syms - target_syms
-            to_sub = target_syms - current_syms
-            if not to_unsub and not to_sub and getattr(self, "_channel_resumed", False):
-                return
-
-            new_ch_syms = set(current_syms)
-            if to_unsub:
-                try:
-                    self.ws.unsubscribe(
-                        symbol_tickers=set(to_unsub),
-                        channelNo=ch,
-                        mode=SubscriptionModes.DEPTH,
-                    )
-                    new_ch_syms.difference_update(to_unsub)
-                    logger.info(
-                        f"[TbtWorker-{self.worker_id}] Unsubscribed {len(to_unsub)} symbols from ch {ch}: {to_unsub}"
-                    )
-                except Exception as e:
-                    logger.debug(f"[TbtWorker-{self.worker_id}] Unsubscribe failed on ch {ch}: {e}")
-
-            sub_sent = False
-            if to_sub:
-                try:
-                    self.ws.subscribe(
-                        symbol_tickers=set(to_sub),
-                        channelNo=ch,
-                        mode=SubscriptionModes.DEPTH,
-                    )
-                    new_ch_syms.update(to_sub)
-                    sub_sent = True
-                    logger.info(
-                        f"[TbtWorker-{self.worker_id}] Subscribed {len(to_sub)} symbols to ch {ch}: {to_sub}"
-                    )
-                except Exception as e:
-                    logger.debug(f"[TbtWorker-{self.worker_id}] Subscribe failed on ch {ch}: {e}")
-
-            self._channel_symbols[ch] = new_ch_syms
-            self.subscribed = set(new_ch_syms)
-
-            if (
-                (sub_sent or not getattr(self, "_channel_resumed", False))
-                and hasattr(self.ws, "switchChannel")
-                and self.subscribed
-            ):
-                try:
-                    self.ws.switchChannel(resume_channels={"1"}, pause_channels=set())
-                    self._channel_resumed = True
-                except Exception as e:
-                    logger.debug(f"[TbtWorker-{self.worker_id}] switchChannel failed: {e}")
-
-    def switch_channels(
-        self,
-        resume_channels: Optional[set[str]] = None,
-        pause_channels: Optional[set[str]] = None,
-    ) -> bool:
-        """Pause or resume warm TBT channels (1..50) without tearing down the WebSocket."""
-        with self._lock:
-            if not self.connected or not self.ws or not hasattr(self.ws, "switchChannel"):
-                return False
-            resume_set = {str(c) for c in (resume_channels or set())}
-            pause_set = {str(c) for c in (pause_channels or set())}
-            try:
-                self.ws.switchChannel(resume_channels=resume_set, pause_channels=pause_set)
-                return True
-            except Exception as exc:
-                logger.debug(f"[TbtWorker-{self.worker_id}] switch_channels failed: {exc}")
-                return False
-
-    def unsubscribe(self, symbols: set[str] | list[str]) -> None:
-        with self._lock:
-            sym_set = set(symbols)
-            to_remove = self.subscribed.intersection(sym_set)
-            if to_remove:
-                self.subscribed.difference_update(to_remove)
-                self.desired = [s for s in self.desired if s not in to_remove]
-                to_remove_tbt = {s for s in to_remove if is_tbt_eligible_symbol(s)}
-                if self.connected and self.ws and to_remove_tbt:
-                    try:
-                        from fyers_apiv3.FyersWebsocket.tbt_ws import SubscriptionModes
-                    except ImportError:
-
-                        class SubscriptionModes:
-                            DEPTH = "DEPTH"
-
-                    try:
-                        ch = "1"
-                        in_ch = self._channel_symbols.get(ch, set()).intersection(to_remove_tbt)
-                        if in_ch:
-                            self._channel_symbols[ch].difference_update(in_ch)
-                            self.ws.unsubscribe(
-                                symbol_tickers=set(in_ch),
-                                channelNo=ch,
-                                mode=SubscriptionModes.DEPTH,
-                            )
-                    except Exception as e:
-                        logger.debug(f"[TbtWorker-{self.worker_id}] Unsubscribe error: {e}")
-
-    def close(self) -> None:
-        with self._lock:
-            self.connected = False
-            self.status = "DISCONNECTED"
-            self.desired = []
-            self.subscribed.clear()
-            ws_to_close = self.ws
-            self.ws = None
-            conn_thread = self._thread
-            self._thread = None
-
-        if ws_to_close:
-            self._close_ws_instance_sync(ws_to_close)
-        if conn_thread and conn_thread.is_alive():
-            try:
-                conn_thread.join(timeout=1.5)
-            except Exception as e_suppressed:
-                logger.debug(f"[fyers_tbt_manager] Non-fatal exception suppressed: {e_suppressed}")
-        try:
-            from market.fyers_ws_arbiter import get_fyers_ws_arbiter
-
-            get_fyers_ws_arbiter().release_slot(f"TBT_{self.worker_id}")
-        except Exception as exc:
-            logger.debug(f"[TbtWorker-{self.worker_id}] Arbiter release skipped: {exc}")
-
-    def get_status(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "worker_id": self.worker_id,
-                "status": self.status,
-                "connected": self.connected,
-                "subscribed_count": len(self.subscribed),
-                "subscribed_symbols": sorted(self.subscribed),
-                "desired_count": len(self.desired),
-                "last_connected_at": self.last_connected_at,
-                "last_packet_at": self.last_packet_at,
-                "degraded_until": self.degraded_until,
-            }
-
-
-def build_sentinel_decision_intel(depth_data: dict[str, Any]) -> dict[str, Any]:
-    """
-    Translates raw Level-3 market depth signals (Fortress Walls, Spoof Traps, OBI-50)
-    into plain, decisive institutional trading intelligence.
-    Explains the exact microstructure event and gives concrete trading rules (Bull / Bear / Neutral).
-    """
-    if not isinstance(depth_data, dict):
-        depth_data = {}
-
-    fortress_bid = bool(depth_data.get("fortress_bid_wall_confirmed", False))
-    fortress_ask = bool(depth_data.get("fortress_ask_wall_confirmed", False))
-    spoof_warning = depth_data.get("spoof_trap_warning")
-    bid_spoof = bool(depth_data.get("fleeing_bid_wall_detected", False)) or (
-        bool(spoof_warning and "BID_SPOOF" in str(spoof_warning))
-    )
-    ask_spoof = bool(depth_data.get("fleeing_ask_wall_detected", False)) or (
-        bool(spoof_warning and "ASK_SPOOF" in str(spoof_warning))
-    )
-
-    strongest_bid = (
-        depth_data.get("strongest_bid_wall") or depth_data.get("active_fortress_bid") or {}
-    )
-    strongest_ask = (
-        depth_data.get("strongest_ask_wall") or depth_data.get("active_fortress_ask") or {}
-    )
-    flee_evt = depth_data.get("recent_fleeing_event") or {}
-
-    obi = float(depth_data.get("obi_50", 0.0) or 0.0)
-    density = float(depth_data.get("density_score", 0.0) or 0.0)
-    depth_status = str(depth_data.get("status") or "").upper()
-
-    if depth_status in ("PENDING_TBT", "WS_L1", "UNAVAILABLE"):
-        return {
-            "bias": "PENDING",
-            "badge": "⏳ AWAITING L3 TBT",
-            "tag": "PENDING TBT",
-            "color": "slate",
-            "headline": "Awaiting First 50-Depth TBT Packet",
-            "meaning": "Slot subscription is active or warm in L1 quotes, but no L3 50-level market depth packet has arrived yet.",
-            "decision": "WAIT FOR FIRST TBT SNAPSHOT: Price (LTP) may stream from L1 while L3 depth and OBI-50 initialize.",
-            "wall_price": None,
-            "wall_qty": None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    if depth_data.get("is_stale"):
-        age_s = float(depth_data.get("last_packet_age_seconds") or 0.0)
-        return {
-            "bias": "STALE",
-            "badge": "⏸️ STALE TBT FEED",
-            "tag": "STALE TBT",
-            "color": "slate",
-            "headline": f"TBT Feed Stale ({age_s:.0f}s)" if age_s > 0 else "TBT Feed Stale",
-            "meaning": "No fresh L3 50-depth tick packets received within the freshness window; cached resting order-book features are frozen and muted.",
-            "decision": "HOLD / AWAIT RE-SYNC: Do not act on stale depth metrics until the TBT worker stream resumes fresh packets.",
-            "wall_price": None,
-            "wall_qty": None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    if depth_status == "DATA_SOCKET_5L":
-        return {
-            "bias": "L2_PROXY",
-            "badge": "📡 L2 5-DEPTH PROXY",
-            "tag": "5L FALLBACK",
-            "color": "amber",
-            "headline": "Using L2 5-Level WS Proxy (Awaiting 50-Depth TBT)",
-            "meaning": "50-level TBT packets have not arrived for this slot yet. Displayed depth imbalance is computed from 5-level DataSocket quotes, not full institutional L3 depth.",
-            "decision": "AWAIT L3 CONFIRMATION: Treat 5-level OBI as a short-range proxy only; spoof and fortress-wall checks require live 50-depth TBT packets.",
-            "wall_price": None,
-            "wall_qty": None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    # 1. Bid Spoof Detected (Bull Trap / Rugpull Risk)
-    if bid_spoof:
-        f_p = flee_evt.get("price") or strongest_bid.get("price")
-        f_q = flee_evt.get("qty") or strongest_bid.get("qty")
-        price_txt = f" near ₹{float(f_p):,.2f}" if f_p else ""
-        qty_txt = f" ({int(f_q):,} lots)" if f_q else ""
-        return {
-            "bias": "CAUTION_BEAR",
-            "badge": "⚠️ BULL TRAP / RUGPULL RISK",
-            "tag": "BID SPOOF",
-            "color": "rose",
-            "headline": f"Fake Bids Pulled{price_txt}",
-            "meaning": f"A massive resting buy wall{qty_txt} vanished the moment price approached{price_txt}. This was deceptive liquidity intended to lure retail buyers into long positions.",
-            "decision": "DO NOT CHASE LONGS. High probability of a swift downward dump now that fake support is gone. Wait for real absorption or look for put entries.",
-            "wall_price": float(f_p) if f_p else None,
-            "wall_qty": int(f_q) if f_q else None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    # 2. Ask Spoof Detected (Bear Trap / Short Squeeze Fuel)
-    if ask_spoof and obi > -0.25:
-        f_p = flee_evt.get("price") or strongest_ask.get("price")
-        f_q = flee_evt.get("qty") or strongest_ask.get("qty")
-        price_txt = f" near ₹{float(f_p):,.2f}" if f_p else ""
-        qty_txt = f" ({int(f_q):,} lots)" if f_q else ""
-        return {
-            "bias": "BULLISH",
-            "badge": "🚀 BEAR TRAP / SHORT SQUEEZE",
-            "tag": "ASK SPOOF",
-            "color": "emerald",
-            "headline": f"Fake Asks Pulled{price_txt}",
-            "meaning": f"A large resting sell wall{qty_txt} vanished as price approached{price_txt}. Bluffing short sellers cancelled, removing overhead resistance.",
-            "decision": "FAVOR LONGS / CALLS. The overhead ceiling was an illusion. Expect accelerated upward breakout as trapped shorts are forced to cover.",
-            "wall_price": float(f_p) if f_p else None,
-            "wall_qty": int(f_q) if f_q else None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    # 3. Fortress Bid Wall Confirmed (Institutional Demand Floor)
-    if fortress_bid and strongest_bid:
-        p = float(strongest_bid.get("price", 0.0))
-        q = int(strongest_bid.get("qty", 0))
-        sh = float(strongest_bid.get("book_share_pct", 0.0))
-        mult = float(strongest_bid.get("multiple_of_avg", 0.0))
-        dur = float(strongest_bid.get("duration", 15.0))
-        p_txt = f" @ ₹{p:,.2f}" if p > 0 else ""
-        if obi <= -0.25:
-            return {
-                "bias": "CAUTION",
-                "badge": "⚠️ FRAGILE BID FLOOR / SUPPLY",
-                "tag": "FRAGILE BID",
-                "color": "amber",
-                "headline": f"Bid Wall Tested Under Supply{p_txt} (OBI {obi:+.2f})",
-                "meaning": f"A resting buy block{p_txt} ({q:,} lots, {sh:.1f}% book share) is absorbing active sell-side pressure (OBI-50: {obi:+.2f}).",
-                "decision": f"AWAIT DEFENSE HOLD: Do not blindly buy calls into negative OBI-50 until buyers reclaim control above ₹{p:,.2f}."
-                if p > 0
-                else "AWAIT DEFENSE HOLD: Resting floor is currently under heavy selling pressure.",
-                "wall_price": p if p > 0 else None,
-                "wall_qty": q if q > 0 else None,
-                "book_share_pct": sh,
-                "duration_seconds": dur,
-            }
-        return {
-            "bias": "BULLISH",
-            "badge": "🛡️ BULLISH DEMAND FLOOR",
-            "tag": "FORTRESS BID",
-            "color": "emerald",
-            "headline": f"Buyer Fortress{p_txt} ({q:,} lots)",
-            "meaning": f"Institutions have committed a massive resting buy block ({q:,} contracts, {sh:.1f}% of entire book, {mult:.1f}x avg depth) holding stubbornly for {dur:.0f}s+ without cancelling.",
-            "decision": f"FAVOR CALLS / LONGS: Dips into ₹{p:,.2f} are high-probability bounce zones. Anchor your Invalidation Stop-Loss just below ₹{p:,.2f}."
-            if p > 0
-            else "FAVOR CALLS / LONGS: Institutional floor confirmed.",
-            "wall_price": p if p > 0 else None,
-            "wall_qty": q if q > 0 else None,
-            "book_share_pct": sh,
-            "duration_seconds": dur,
-        }
-
-    # 4. Fortress Ask Wall Confirmed (Institutional Supply Ceiling)
-    if fortress_ask and strongest_ask:
-        p = float(strongest_ask.get("price", 0.0))
-        q = int(strongest_ask.get("qty", 0))
-        sh = float(strongest_ask.get("book_share_pct", 0.0))
-        mult = float(strongest_ask.get("multiple_of_avg", 0.0))
-        dur = float(strongest_ask.get("duration", 15.0))
-        p_txt = f" @ ₹{p:,.2f}" if p > 0 else ""
-        if obi >= 0.25:
-            return {
-                "bias": "CAUTION",
-                "badge": "⚠️ FRAGILE ASK WALL / SQUEEZE",
-                "tag": "FRAGILE ASK",
-                "color": "amber",
-                "headline": f"Ask Wall Absorbed By Buyers{p_txt} (OBI {obi:+.2f})",
-                "meaning": f"A resting sell wall{p_txt} ({q:,} lots, {sh:.1f}% book share) is facing heavy buy-side depth (OBI-50: {obi:+.2f}).",
-                "decision": f"SQUEEZE WATCH: Do not short blindly while OBI-50 is +{obi:.2f}. If ₹{p:,.2f} clears, expect rapid short covering."
-                if p > 0
-                else "SQUEEZE WATCH: Overhead ask wall is being pressured by strong bid depth.",
-                "wall_price": p if p > 0 else None,
-                "wall_qty": q if q > 0 else None,
-                "book_share_pct": sh,
-                "duration_seconds": dur,
-            }
-        return {
-            "bias": "BEARISH",
-            "badge": "🏰 BEARISH SUPPLY CEILING",
-            "tag": "FORTRESS ASK",
-            "color": "rose",
-            "headline": f"Seller Fortress{p_txt} ({q:,} lots)",
-            "meaning": f"Institutions have erected an immovable sell wall ({q:,} contracts, {sh:.1f}% of entire book, {mult:.1f}x avg depth) capping the upside for {dur:.0f}s+ without cancelling.",
-            "decision": f"FAVOR PUTS / SHORTS: Take profit on calls approaching ₹{p:,.2f}. DO NOT buy breakouts until this wall is completely swept and cleared."
-            if p > 0
-            else "FAVOR PUTS / SHORTS: Overhead institutional ceiling confirmed.",
-            "wall_price": p if p > 0 else None,
-            "wall_qty": q if q > 0 else None,
-            "book_share_pct": sh,
-            "duration_seconds": dur,
-        }
-
-    # 5. Strong Order Book Imbalance (> +0.25)
-    if obi >= 0.25:
-        return {
-            "bias": "BULLISH",
-            "badge": "📈 NET BUY PRESSURE",
-            "tag": f"OBI +{int(obi * 100)}%",
-            "color": "emerald",
-            "headline": f"Deep Bid Absorption (OBI: +{obi:.2f})",
-            "meaning": f"Buyers command {round((1 + obi) / 2 * 100)}% of total 50-level liquidity depth. Consistent bid layering indicates institutional accumulation.",
-            "decision": "BULLISH ACCUMULATION: Order flow supports upward drift. Favorable backdrop for trend continuation long trades.",
-            "wall_price": None,
-            "wall_qty": None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    # 6. Strong Order Book Imbalance (< -0.25)
-    if obi <= -0.25:
-        return {
-            "bias": "BEARISH",
-            "badge": "📉 NET SELL PRESSURE",
-            "tag": f"OBI {int(obi * 100)}%",
-            "color": "rose",
-            "headline": f"Heavy Ask Distribution (OBI: {obi:.2f})",
-            "meaning": f"Sellers command {round((1 - obi) / 2 * 100)}% of total 50-level liquidity depth. Persistent ask stacking indicates institutional distribution.",
-            "decision": "BEARISH DISTRIBUTION: Heavy overhead supply. Favorable backdrop for put setups; exercise extreme caution on long positions.",
-            "wall_price": None,
-            "wall_qty": None,
-            "book_share_pct": None,
-            "duration_seconds": None,
-        }
-
-    # 7. Balanced Auction / Neutral
-    return {
-        "bias": "NEUTRAL",
-        "badge": "⚖️ BALANCED AUCTION",
-        "tag": f"DENSITY {density:.0f}%",
-        "color": "muted",
-        "headline": "Symmetric Two-Sided Depth",
-        "meaning": "Bids and asks are evenly matched across the 50 depth levels with no predatory resting walls or fleeing orders.",
-        "decision": "TRADE PRICE ACTION: No order book distortion detected. Rely on standard VWAP, Camarilla pivots, and candlestick price action.",
-        "wall_price": None,
-        "wall_qty": None,
-        "book_share_pct": None,
-        "duration_seconds": None,
-    }
+from market.tbt_socket_worker import TbtSocketWorker as TbtSocketWorker
+from market.tbt_intel import (
+    build_sentinel_decision_intel as build_sentinel_decision_intel,
+    get_realtime_orderbook_greeks as get_realtime_orderbook_greeks,
+)
 
 
 class FyersTbtManager:
@@ -1610,6 +853,16 @@ class FyersTbtManager:
         """Start Fyers TBT WebSocket multi-connection pool in background threads."""
         if os.environ.get("DISABLE_TBT_SOCKET") == "1":
             return
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            if is_broker_ws_delegated_to_compute():
+                logger.info(
+                    "[TbtManager] Control-plane role active; delegating TBT pool to compute worker."
+                )
+                return
+        except Exception as exc_role:
+            logger.debug(f"[TbtManager] Process role check note: {exc_role}")
         guardian_alive = bool(self._guardian_thread and self._guardian_thread.is_alive())
         if (
             (self.is_connected or guardian_alive)
@@ -1727,12 +980,7 @@ class FyersTbtManager:
                 # 1b. Currency CDS Session Retirement Sentinel at 17:00 IST:
                 # When in COMMODITY_CDS, check if clock crossed 17:00 IST and retire USDINR immediately
                 if self._current_session == "COMMODITY_CDS":
-                    try:
-                        from config.constants import IST_ZONE as IST
-
-                        now_t = datetime.now(IST).time()
-                    except Exception:
-                        now_t = datetime.now().time()
+                    now_t = datetime.now(IST_ZONE).time()
                     if now_t >= dtime(17, 0):
                         with self._slots_lock:
                             has_cds = any("USDINR" in s for s in self._todays_expiry) or any(
@@ -1920,10 +1168,28 @@ class FyersTbtManager:
                                     )
                                 except Exception:
                                     ws_l2_alive = False
+                                is_post_cash_close = False
+                                try:
+                                    from datetime import datetime as _dt_wd
+                                    from config.constants import IST as _IST_WD
+                                    from market.rule_schedule import cash_continuous_close
+
+                                    _now_ist = _dt_wd.now(_IST_WD)
+                                    is_post_cash_close = _now_ist.time() >= cash_continuous_close(
+                                        _now_ist.date(), cas_eligible=False
+                                    )
+                                except Exception as exc_pcc:
+                                    logger.debug(
+                                        f"[TbtManager] Post-cash-close check skipped: {exc_pcc}"
+                                    )
+                                    is_post_cash_close = False
                                 if (
                                     ws_l2_alive
                                     and not stale_workers
-                                    and getattr(self, "_consecutive_silence_reconnects", 0) >= 1
+                                    and (
+                                        is_post_cash_close
+                                        or getattr(self, "_consecutive_silence_reconnects", 0) >= 1
+                                    )
                                 ):
                                     self._last_heartbeat_at = now_reset
                                     self._last_force_reconnect_at = now_reset
@@ -2943,15 +2209,14 @@ class FyersTbtManager:
                 self._primary_focus_index = None
 
             elif session_name == "COMMODITY_CDS":
-                # Evening Handover (15:30 IST): Flush closed daytime equity/NFO scouts & in-flight positions
-                evicted_count = len(self._scout) + len(self._in_flight)
+                # Evening Handover: Flush daytime equity/NFO scouts ONLY; preserve active/overnight exposures in _in_flight
+                evicted_count = len(self._scout)
                 self._scout.clear()
-                self._in_flight.clear()
                 self._last_atm_strikes.clear()
                 self._primary_focus_index = None
                 if evicted_count > 0:
                     logger.info(
-                        f"[TbtManager] Evicted {evicted_count} closed daytime equity/NFO slots for evening commodity session"
+                        f"[TbtManager] Evicted {evicted_count} closed daytime equity/NFO scouts for evening commodity session (retained {len(self._in_flight)} active exposures)"
                     )
 
         # Refresh TBT's own 15-slot grid immediately, then run DataSocket L1 seeding/cleanse outside _slots_lock
@@ -4849,176 +4114,6 @@ def promote_jit_tbt_scout(
 ) -> bool:
     """Convenience helper to promote a symbol to Fyers TBT 50-depth stream."""
     return fyers_tbt_manager.promote_jit_scout(symbol, duration_sec=duration_sec, reason=reason)
-
-
-def get_realtime_orderbook_greeks(
-    symbol: str,
-    spot: Optional[float] = None,
-    allow_rest_fallback: bool = False,
-) -> dict[str, Any]:
-    """
-    Fuses real-time Fyers 50-level Level-3 Depth (DOM) with Gamma Exposure (GEX)
-    and Dealer Delta Exposure (DEX) to compute Institutional Microstructure Wall Conviction.
-
-    Cross-correlates:
-      1. DOM Resting Bid Walls vs GEX Put Walls (Support Confluence).
-      2. DOM Resting Ask Walls vs GEX Call Walls (Resistance Confluence).
-      3. OBI-50 Order Book Imbalance vs DEX Net Delta Regime (Short-covering / Cascade risk).
-    """
-    from engine.alert_identity import canonical_alert_symbol
-
-    clean_sym = canonical_alert_symbol(symbol)
-    spot_val = float(spot or 0.0)
-
-    # Resolve spot if not supplied
-    if spot_val <= 0:
-        try:
-            from market.quotes import get_quote
-
-            q = get_quote([clean_sym])
-            q_obj = q.get(clean_sym) or (list(q.values())[0] if q else None)
-            if q_obj:
-                spot_val = float(
-                    getattr(q_obj, "ltp", 0.0) or getattr(q_obj, "last_price", 0.0) or 0.0
-                )
-        except Exception as e_spot:
-            logger.debug(f"[get_realtime_orderbook_greeks] Spot lookup note: {e_spot}")
-
-    # Step 1: Query DOM 50-Depth
-    depth_data = fyers_tbt_manager.get_50_depth(clean_sym, allow_rest_fallback=allow_rest_fallback)
-    if (
-        not depth_data or depth_data.get("status") == "UNAVAILABLE" or not depth_data.get("bids")
-    ) and clean_sym in ("NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"):
-        fut_sym = resolve_tradable_tbt_symbol(clean_sym)
-        if fut_sym:
-            depth_data = fyers_tbt_manager.get_50_depth(
-                fut_sym, allow_rest_fallback=allow_rest_fallback
-            )
-
-    bids = depth_data.get("bids", []) or []
-    asks = depth_data.get("asks", []) or []
-
-    # Extract dominant resting walls
-    bid_wall = None
-    ask_wall = None
-    if bids:
-        bid_wall = max(bids, key=lambda b: (int(b.get("qty", 0)), int(b.get("orders", 1))))
-    if asks:
-        ask_wall = max(asks, key=lambda a: (int(a.get("qty", 0)), int(a.get("orders", 1))))
-
-    obi_50 = float(depth_data.get("obi_50", 0.0) or 0.0)
-    density_score = float(depth_data.get("density_score", 0.0) or 0.0)
-    fortress_bid = bool(depth_data.get("fortress_bid_wall_confirmed", False))
-    fortress_ask = bool(depth_data.get("fortress_ask_wall_confirmed", False))
-
-    # Step 2: Query GEX & DEX Analysis
-    call_wall = 0.0
-    put_wall = 0.0
-    gamma_flip = 0.0
-    dex_regime = "BALANCED"
-    dex_neutral = 0.0
-    net_gex_cr = 0.0
-    net_dex_cr = 0.0
-
-    try:
-        from analysis.gex import get_gex_analysis
-
-        gex_res = get_gex_analysis(clean_sym, spot=spot_val if spot_val > 0 else None)
-        if gex_res:
-            call_wall = float(gex_res.call_wall or 0.0)
-            put_wall = float(gex_res.put_wall or 0.0)
-            gamma_flip = float(gex_res.gamma_flip or 0.0)
-            dex_regime = str(getattr(gex_res, "dex_regime", "BALANCED"))
-            dex_neutral = float(getattr(gex_res, "dex_neutral_level", 0.0) or 0.0)
-            net_gex_cr = float(gex_res.total_net_gex_cr or 0.0)
-            net_dex_cr = float(getattr(gex_res, "total_net_dex_cr", 0.0) or 0.0)
-    except Exception as e_gex:
-        logger.debug(f"[get_realtime_orderbook_greeks] GEX lookup note: {e_gex}")
-
-    # Step 3: Compute Confluence between DOM walls and GEX walls
-    bid_confluence = False
-    ask_confluence = False
-    step = 100.0 if clean_sym in ("BANKNIFTY", "SENSEX", "BANKEX") else 50.0
-
-    if bid_wall and put_wall > 0:
-        bid_p = float(bid_wall.get("price", 0.0))
-        if abs(bid_p - put_wall) <= step * 1.2:
-            bid_confluence = True
-
-    if ask_wall and call_wall > 0:
-        ask_p = float(ask_wall.get("price", 0.0))
-        if abs(ask_p - call_wall) <= step * 1.2:
-            ask_confluence = True
-
-    # Step 4: Microstructure Wall Conviction Score (0 to 100)
-    conviction = 50
-    if bid_confluence:
-        conviction += 20
-    if ask_confluence:
-        conviction += 20
-    if fortress_bid or fortress_ask:
-        conviction += 10
-    if obi_50 > 0.25 and "SHORT_DELTA" in dex_regime:
-        conviction += 12
-    elif obi_50 < -0.25 and "LONG_DELTA" in dex_regime:
-        conviction += 12
-    conviction = max(10, min(98, conviction))
-
-    # Step 5: Wall Bias & Actionable plain Synthesis
-    if bid_confluence and obi_50 >= 0:
-        wall_bias = "STRONG_SUPPORT_CONFIRMED"
-        synthesis = (
-            f"CONFLUENCE: Resting DOM Bid Wall at ₹{bid_wall.get('price', 0):,.1f} reinforces GEX Put Wall ₹{put_wall:,.0f}. "
-            f"Institutional buyers provide solid double-layer cushion against downside."
-        )
-    elif ask_confluence and obi_50 <= 0:
-        wall_bias = "STRONG_RESISTANCE_CONFIRMED"
-        synthesis = (
-            f"CONFLUENCE: Resting DOM Ask Wall at ₹{ask_wall.get('price', 0):,.1f} reinforces GEX Call Wall ₹{call_wall:,.0f}. "
-            f"Heavy institutional sell supply acts as overhead ceiling."
-        )
-    elif obi_50 > 0.20 and "SHORT_DELTA" in dex_regime:
-        wall_bias = "SQUEEZE_ALERT"
-        synthesis = (
-            f"SQUEEZE FUEL: Order book heavily bid (OBI {obi_50:+.2f}) with Dealer Short Delta ({net_dex_cr:+.1f} Cr). "
-            f"Short covering squeeze likely on push above Call Wall ₹{call_wall:,.0f}."
-        )
-    elif obi_50 < -0.20 and "LONG_DELTA" in dex_regime:
-        wall_bias = "CASCADE_ALERT"
-        synthesis = (
-            f"CASCADE RISK: Order book heavily offered (OBI {obi_50:+.2f}) with Dealer Long Delta ({net_dex_cr:+.1f} Cr). "
-            f"Long liquidation cascade likely on breakdown below Put Wall ₹{put_wall:,.0f}."
-        )
-    else:
-        wall_bias = "BALANCED_RANGE"
-        synthesis = (
-            f"BALANCED MICROSTRUCTURE: OBI {obi_50:+.2f} | Put Wall: ₹{put_wall:,.0f} | "
-            f"Call Wall: ₹{call_wall:,.0f} | Gamma Flip: ₹{gamma_flip:,.0f}."
-        )
-
-    return {
-        "symbol": clean_sym,
-        "spot": spot_val,
-        "dom_status": depth_data.get("status", "OK"),
-        "obi_50": round(obi_50, 4),
-        "density_score": round(density_score, 1),
-        "dom_bid_wall": bid_wall,
-        "dom_ask_wall": ask_wall,
-        "fortress_bid_wall": fortress_bid,
-        "fortress_ask_wall": fortress_ask,
-        "gex_call_wall": call_wall,
-        "gex_put_wall": put_wall,
-        "gex_gamma_flip": gamma_flip,
-        "dex_regime": dex_regime,
-        "dex_neutral_level": dex_neutral,
-        "total_net_gex_cr": round(net_gex_cr, 2),
-        "total_net_dex_cr": round(net_dex_cr, 2),
-        "bid_confluence": bid_confluence,
-        "ask_confluence": ask_confluence,
-        "microstructure_wall_conviction": conviction,
-        "wall_bias": wall_bias,
-        "synthesis": synthesis,
-    }
 
 
 def get_exchange_depth_capability(symbol: str) -> dict[str, Any]:

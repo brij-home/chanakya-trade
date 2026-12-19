@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from starlette.responses import Response
 
+from config.constants import IST
 from market.single_flight_cache import BoundedTTLCache
 
 _HH_EXEC_LOCK = threading.Lock()
@@ -48,7 +49,7 @@ _TELEMETRY_RED_TTL_CACHE: BoundedTTLCache[int, dict[str, Any]] = BoundedTTLCache
 _GRADUATION_TTL_CACHE: BoundedTTLCache[tuple[Optional[str], int], dict[str, Any]] = BoundedTTLCache(
     ttl_seconds=5.0, max_size=32, name="diag_graduation"
 )
-_HEALTH_HUB_TTL_CACHE: BoundedTTLCache[tuple[bool, int, str, str], dict[str, Any]] = (
+_HEALTH_HUB_TTL_CACHE: BoundedTTLCache[tuple[bool, bool, int, str, str], dict[str, Any]] = (
     BoundedTTLCache(ttl_seconds=2.0, max_size=24, name="diag_health_hub")
 )
 _DIAG_CACHE_LOCK = _HEALTH_HUB_TTL_CACHE.lock
@@ -110,6 +111,10 @@ def _build_status_diagnostics(
     provider_health: dict[str, Any],
     rate_gate_diag: dict[str, Any],
     slo_report: dict[str, Any],
+    *,
+    queue_alerts: Optional[list[dict[str, Any]]] = None,
+    compute_stale: bool = False,
+    tbt_diag: Optional[dict[str, Any]] = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     """Evaluate prioritized OpsDeck diagnostics and derive unified overall_status."""
     status_diagnostics: list[dict[str, Any]] = []
@@ -247,6 +252,53 @@ def _build_status_diagnostics(
             }
         )
 
+    if compute_stale:
+        status_diagnostics.append(
+            {
+                "code": "COMPUTE_TELEMETRY_STALE",
+                "severity": "DEGRADED",
+                "title": "Compute worker telemetry stale or offline",
+                "detail": "Split compute worker has not published a fresh telemetry snapshot within 30s.",
+                "target_tab": "feeds",
+                "action": "check_compute_worker",
+            }
+        )
+
+    breached_queues = [q for q in (queue_alerts or []) if q.get("queue_age_breach")]
+    if breached_queues:
+        q_names = ", ".join(str(q.get("queue_name") or "queue") for q in breached_queues)
+        q_detail = "; ".join(
+            f"{q.get('queue_name')} ({q.get('depth')}/{q.get('capacity')}, {q.get('utilization_pct')}%)"
+            for q in breached_queues
+        )
+        status_diagnostics.append(
+            {
+                "code": "QUEUE_AGE_BREACH",
+                "severity": "DEGRADED",
+                "title": f"Queue saturation / age breach ({q_names})",
+                "detail": q_detail,
+                "target_tab": "capacity",
+                "action": "check_capacity",
+            }
+        )
+
+    tbt_429_workers = [
+        w.get("worker_id")
+        for w in ((tbt_diag or {}).get("pool_status") or [])
+        if isinstance(w, dict) and w.get("status") == "DEGRADED_429"
+    ]
+    if tbt_429_workers:
+        status_diagnostics.append(
+            {
+                "code": "TBT_429_DEGRADED",
+                "severity": "DEGRADED",
+                "title": f"Fyers TBT worker(s) {tbt_429_workers} in 429 backoff",
+                "detail": "WebSocket handshake 429 cap triggered; check split-process socket ownership.",
+                "target_tab": "feeds",
+                "action": "check_tbt",
+            }
+        )
+
     status_reasons = [d["title"] for d in status_diagnostics]
     if (
         active_counts.get("P0", 0) > 0
@@ -261,6 +313,9 @@ def _build_status_diagnostics(
         or prov_overall == "DEGRADED"
         or slo_report.get("overall_status") == "BREACHED"
         or rg_status == "SATURATED"
+        or compute_stale
+        or bool(breached_queues)
+        or bool(tbt_429_workers)
     ):
         overall_status = "DEGRADED"
     else:
@@ -269,12 +324,48 @@ def _build_status_diagnostics(
     return overall_status, status_diagnostics, status_reasons
 
 
+def _build_health_hub_etag_response(
+    payload: dict[str, Any],
+    *,
+    eff_limit: int,
+    request: Any,
+    elapsed_sec: Optional[float] = None,
+) -> Response:
+    """Serialize sliced Health Hub payload with ETag/304 negotiation."""
+    incidents = payload.get("incidents") or []
+    out_payload = (
+        {**payload, "incidents": list(incidents[:eff_limit])}
+        if eff_limit < len(incidents)
+        else payload
+    )
+    body_bytes = json.dumps(out_payload, default=str).encode("utf-8")
+    etag = f'W/"{hashlib.blake2b(body_bytes, digest_size=8).hexdigest()}"'
+    if elapsed_sec is not None:
+        logger.info(
+            f"[HealthHub] Completed and serialized {len(body_bytes)} bytes in {elapsed_sec:.3f}s"
+        )
+    inm = (request.headers.get("if-none-match") or "").strip() if request else ""
+    if inm and inm == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return Response(
+        content=body_bytes,
+        media_type="application/json",
+        status_code=200,
+        headers={
+            "content-length": str(len(body_bytes)),
+            "ETag": etag,
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
 async def build_health_hub_response(
     request: Any,
     priority: Optional[str] = None,
     component: Optional[str] = None,
     limit: int = 100,
     since_boot: bool = False,
+    since_today: bool = False,
 ) -> Response:
     """Aggregate OpsDeck Health Hub telemetry with ETag caching and parallel thread execution."""
     from brokers.session import (
@@ -303,6 +394,7 @@ async def build_health_hub_response(
     base_hh_limit = max(150, eff_limit)
     hh_cache_key = (
         bool(since_boot),
+        bool(since_today),
         base_hh_limit,
         (priority or "").strip().upper(),
         (component or "").strip().lower(),
@@ -310,31 +402,8 @@ async def build_health_hub_response(
     if not is_test:
         cached_payload = _HEALTH_HUB_TTL_CACHE.get(hh_cache_key)
         if cached_payload is not None:
-            sliced_payload = (
-                {
-                    **cached_payload,
-                    "incidents": list(cached_payload.get("incidents", [])[:eff_limit]),
-                }
-                if eff_limit < base_hh_limit
-                else cached_payload
-            )
-            body_bytes = json.dumps(sliced_payload, default=str).encode("utf-8")
-            etag = f'W/"{hashlib.blake2b(body_bytes, digest_size=8).hexdigest()}"'
-            inm = (request.headers.get("if-none-match") or "").strip() if request else ""
-            if inm and inm == etag:
-                return Response(
-                    status_code=304,
-                    headers={"ETag": etag, "Cache-Control": "no-cache"},
-                )
-            return Response(
-                content=body_bytes,
-                media_type="application/json",
-                status_code=200,
-                headers={
-                    "content-length": str(len(body_bytes)),
-                    "ETag": etag,
-                    "Cache-Control": "no-cache",
-                },
+            return _build_health_hub_etag_response(
+                cached_payload, eff_limit=eff_limit, request=request
             )
 
     _t_hh = time.time()
@@ -450,7 +519,17 @@ async def build_health_hub_response(
     slo_report = obs_reg.get_slo_report()
     telem_summary = get_telemetry_summary()
     code_prov_dict = code_prov.to_dict()
-    since_ts = code_prov.boot_timestamp if since_boot else None
+    if since_boot:
+        since_ts = code_prov.boot_timestamp
+    elif since_today:
+        since_ts = (
+            datetime.now(IST)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(timezone.utc)
+            .isoformat()
+        )
+    else:
+        since_ts = None
 
     incident_counts, active_counts, incidents = await loop.run_in_executor(
         _hub_exec,
@@ -483,19 +562,11 @@ async def build_health_hub_response(
     flat_depth_subs = list(getattr(flat_brk, "_depth_subscriptions", set())) if flat_brk else []
     flat_rg_diag = get_flattrade_rate_gate().get_diagnostics()
 
-    flat_ws_state = flat_stream.state
-    if flat_ws_conn and flat_ws_state == "DEGRADED":
-        try:
-            from market.calendar import is_market_open as _is_mkt_open
-
-            if not _is_mkt_open("NSE") and not _is_mkt_open("BSE"):
-                flat_ws_state = "STANDBY_EOD"
-        except Exception as _flt_state_err:
-            logger.debug(f"[HealthHub] Flattrade market-open state check skipped: {_flt_state_err}")
+    from engine.compute_telemetry import normalize_flattrade_ws_state
 
     flat_ws_payload: dict[str, Any] = {
         "connected": flat_ws_conn,
-        "state": flat_ws_state,
+        "state": normalize_flattrade_ws_state(flat_ws_conn, flat_stream.state),
         "subscriptions_count": len(flat_subs),
         "depth_subscriptions_count": len(flat_depth_subs),
         "subscriptions": flat_subs[:60],
@@ -507,6 +578,9 @@ async def build_health_hub_response(
     if not flat_ws_conn and isinstance(comp_ft_ws, dict):
         flat_ws_payload = {
             **comp_ft_ws,
+            "state": normalize_flattrade_ws_state(
+                bool(comp_ft_ws.get("connected")), comp_ft_ws.get("state")
+            ),
             "source": "COMPUTE_TELEMETRY",
         }
 
@@ -551,6 +625,23 @@ async def build_health_hub_response(
         active_counts["P3"] = active_counts.get("P3", 0) + 1
         incident_counts["P3"] = incident_counts.get("P3", 0) + 1
 
+    if compute_snap and isinstance(compute_snap.get("ws_diagnostics"), dict):
+        ws_diag = {**compute_snap["ws_diagnostics"], "telemetry_source": "SPLIT_COMPUTE"}
+
+    _tbt_bridged = compute_snap.get("tbt_status") if compute_snap else None
+    if isinstance(_tbt_bridged, dict):
+        tbt_diag = dict(_tbt_bridged)
+
+    _is_control_role = False
+    try:
+        from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+        _is_control_role = is_broker_ws_delegated_to_compute()
+    except Exception as exc_role:
+        logger.debug(f"[HealthHub] Role delegation check skipped: {exc_role}")
+        _is_control_role = False
+
+    _red_queues = list((obs_reg.get_red_metrics_report().get("queues") or {}).values())
     overall_status, status_diagnostics, status_reasons = _build_status_diagnostics(
         incidents=incidents,
         active_counts=active_counts,
@@ -558,15 +649,15 @@ async def build_health_hub_response(
         provider_health=provider_health,
         rate_gate_diag=rate_gate_diag,
         slo_report=slo_report,
+        queue_alerts=_red_queues,
+        compute_stale=(_is_control_role and compute_snap is None),
+        tbt_diag=tbt_diag if isinstance(tbt_diag, dict) else None,
     )
 
     _primary_data_key = get_data_broker_key()
     _exec_brk_key = get_execution_broker_key()
     _fyers_cb_state = cb_diag.get("state", "CLOSED")
     _ft_ready = bool(flattrade_diag.get("authenticated"))
-    _tbt_bridged = compute_snap.get("tbt_status") if compute_snap else None
-    if isinstance(_tbt_bridged, dict):
-        tbt_diag = dict(_tbt_bridged)
 
     _tbt_active_total = (
         int(tbt_diag.get("active_total", 0) or 0) if isinstance(tbt_diag, dict) else 0
@@ -697,29 +788,6 @@ async def build_health_hub_response(
     _hh_elapsed = time.time() - _t_hh
     if not is_test:
         _HEALTH_HUB_TTL_CACHE.set(hh_cache_key, payload)
-    out_payload = (
-        {**payload, "incidents": list(incidents[:eff_limit])}
-        if eff_limit < len(incidents)
-        else payload
-    )
-    body_bytes = json.dumps(out_payload, default=str).encode("utf-8")
-    etag = f'W/"{hashlib.blake2b(body_bytes, digest_size=8).hexdigest()}"'
-    inm = (request.headers.get("if-none-match") or "").strip() if request else ""
-    logger.info(
-        f"[HealthHub] Completed and serialized {len(body_bytes)} bytes in {_hh_elapsed:.3f}s"
-    )
-    if inm and inm == etag:
-        return Response(
-            status_code=304,
-            headers={"ETag": etag, "Cache-Control": "no-cache"},
-        )
-    return Response(
-        content=body_bytes,
-        media_type="application/json",
-        status_code=200,
-        headers={
-            "content-length": str(len(body_bytes)),
-            "ETag": etag,
-            "Cache-Control": "no-cache",
-        },
+    return _build_health_hub_etag_response(
+        payload, eff_limit=eff_limit, request=request, elapsed_sec=_hh_elapsed
     )

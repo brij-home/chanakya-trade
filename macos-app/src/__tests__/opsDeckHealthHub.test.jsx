@@ -504,4 +504,49 @@ describe('OpsDeck & System Health Hub UI Tests', () => {
       expect(screen.getByText(/2 consecutive error\(s\)/i)).toBeInTheDocument()
     })
   })
+
+  it('OpsDeckView defaults to Today (IST) scope and toggles Current Session / All Logs', async () => {
+    const fetchUrls = []
+    global.fetch = vi.fn().mockImplementation((url) => {
+      fetchUrls.push(String(url))
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            overall_status: 'HEALTHY',
+            incident_counts: { P0: 0, P1: 0, P2: 0, P3: 0 },
+            incidents: [],
+            telemetry_summary: {},
+          }),
+      })
+    })
+
+    render(<OpsDeckView />)
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Today \(IST\)/i })).toBeInTheDocument()
+      expect(fetchUrls.some((u) => u.includes('/api/system/health-hub?limit=150&since_today=true'))).toBe(true)
+    })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Current Session/i }))
+    })
+    await waitFor(() => {
+      expect(fetchUrls.some((u) => u.includes('/api/system/health-hub?limit=150&since_boot=true'))).toBe(true)
+    })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /All Logs/i }))
+    })
+    await waitFor(() => {
+      expect(
+        fetchUrls.some(
+          (u) =>
+            u.endsWith('/api/system/health-hub?limit=150') &&
+            !u.includes('since_today') &&
+            !u.includes('since_boot')
+        )
+      ).toBe(true)
+    })
+  })
 })

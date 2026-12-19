@@ -94,6 +94,8 @@ def compute_beneish_m_score(
     Compute Beneish 8-variable M-Score.
     M-Score > -1.78 indicates high probability of earnings manipulation.
     """
+    # Published Beneish (1999) 8-variable M-Score coefficients:
+    # +4.679*TATA - 0.327*LVGI (previously mis-entered as +4.037*TATA + 0.0327*LVGI)
     m = (
         -4.84
         + 0.920 * dsri
@@ -102,8 +104,8 @@ def compute_beneish_m_score(
         + 0.892 * sgi
         + 0.115 * depi
         - 0.172 * sgai
-        + 4.037 * tata
-        + 0.0327 * lvgi
+        + 4.679 * tata
+        - 0.327 * lvgi
     )
     return m
 

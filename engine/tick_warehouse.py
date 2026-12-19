@@ -1265,7 +1265,8 @@ class TickWarehouse:
         sec = max(1, int(interval_sec))
         freq = f"{sec}s"
         ohlc = valid["ltp"].resample(freq).ohlc()
-        vol = valid["volume"].fillna(0.0).resample(freq).sum()
+        # TickWarehouse stores per-tick delta_volume (see market/websocket.py:722); sum directly per bucket.
+        vol = valid["volume"].fillna(0.0).astype(float).resample(freq).sum().rename("volume")
         bars = ohlc.join(vol).dropna(subset=["open", "high", "low", "close"])
         bars.index.name = "date"
         return bars[["open", "high", "low", "close", "volume"]].astype(float)

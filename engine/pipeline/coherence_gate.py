@@ -227,7 +227,8 @@ class CoherenceGate:
             or "SPREAD" in str(getattr(alert, "headline", "")).upper()
         )
         if same_dir_indices and not is_hedged_spread:
-            from datetime import datetime, timezone
+            from datetime import datetime
+            from config.constants import IST
 
             for ext in same_dir_indices:
                 ext_milestones = getattr(ext, "achieved_milestones", []) or []
@@ -248,11 +249,13 @@ class CoherenceGate:
                     ext_created_str = getattr(ext, "created_at", None)
                     if ext_created_str:
                         try:
-                            clean_ts = ext_created_str.replace("Z", "+00:00").split(" IST")[0]
+                            clean_ts = (
+                                ext_created_str.replace("Z", "+00:00").split(" IST")[0].strip()
+                            )
                             dt_ext = datetime.fromisoformat(clean_ts)
                             if dt_ext.tzinfo is None:
-                                dt_ext = dt_ext.replace(tzinfo=timezone.utc)
-                            dt_now = datetime.now(timezone.utc)
+                                dt_ext = dt_ext.replace(tzinfo=IST)
+                            dt_now = datetime.now(IST)
                             age_sec = (dt_now - dt_ext).total_seconds()
                             if 0 <= age_sec < 300:  # within 5 minutes
                                 msg = (

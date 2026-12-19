@@ -22,6 +22,8 @@ Usage:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import json
 from datetime import datetime
 from pathlib import Path
@@ -71,7 +73,7 @@ def generate_html_report(
         path = Path(output_path)
     else:
         symbol = results[0].symbol
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(IST_ZONE).strftime("%Y%m%d_%H%M%S")
         REPORT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         path = REPORT_OUTPUT_DIR / f"backtest_{symbol}_{ts}.html"
 
@@ -182,7 +184,7 @@ def _build_html(results: list["BacktestResult"]) -> str:
           </table>
         </details>"""
 
-    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    generated_at = datetime.now(IST_ZONE).strftime("%Y-%m-%d %H:%M IST")
 
     return f"""<!DOCTYPE html>
 <html lang="en">

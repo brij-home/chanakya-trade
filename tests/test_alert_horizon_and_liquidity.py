@@ -157,7 +157,10 @@ def test_velocity_stagnation_time_stop_intraday_option():
     )
     alert._force_test_expiry = True
 
-    with patch("engine.alert_evaluator.datetime") as mock_dt:
+    with (
+        patch("engine.alert_evaluator.datetime") as mock_dt,
+        patch("engine.alert_expiry.get_expiry_metadata", return_value={"dte": 5}),
+    ):
         mock_dt.now.return_value = simulated_now
         mock_dt.strptime.side_effect = datetime.strptime
         reason = evaluate_alert_invalidation(alert, current_ltp=99.0)

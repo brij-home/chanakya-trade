@@ -193,10 +193,16 @@ def effective_lot_size(
     expiry_date: Optional[date] = None,
     default_lot: int = 1,
 ) -> int:
-    """Effective-dated contract lot size transitions (e.g. BSE Notice 20260930-58: SENSEX 20 -> 25)."""
+    """Effective-dated contract lot size transitions (BSE Notice 20260930-58: SENSEX 20 -> 25 for Jan 2027+ expiries)."""
     clean = (symbol or "").upper().split(":", 1)[-1].strip()
-    if clean in ("SENSEX", "BSESN", "^BSESN", "BSE SENSEX"):
-        if expiry_date is not None and expiry_date >= date(2027, 1, 25):
+    is_sensex = clean in ("SENSEX", "BSESN", "^BSESN", "BSE SENSEX") or (
+        clean.startswith("SENSEX")
+        and not clean.startswith("SENSEX50")
+        and len(clean) > 6
+        and clean[6].isdigit()
+    )
+    if is_sensex:
+        if expiry_date is not None and expiry_date >= date(2027, 1, 1):
             return 25
         return 20
     return int(default_lot or 1)

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Generator
 
-from config.paths import app_data_path
+from storage.consolidated_topology import resolve_store_path
 
 MINIMUM_RESOLVED_CALLS_FOR_WEIGHTING = 30
 MINIMUM_RESOLVED_CALLS_FOR_CONTEXT = 10
@@ -47,7 +47,7 @@ class PersonaTrackerEngine:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         if db_path is None:
-            self.db_path = app_data_path("persona_track_records.db")
+            self.db_path = resolve_store_path("alerts", "persona_track_records.db")
         else:
             self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)

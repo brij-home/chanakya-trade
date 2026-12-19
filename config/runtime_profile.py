@@ -551,7 +551,7 @@ def set_new_entries_paused(
 
 
 def is_new_entries_paused() -> tuple[bool, str, str]:
-    """Return `(paused, reason, actor)` from disk without masking read failures."""
+    """Return `(paused, reason, actor)` from disk, failing closed on read/parse errors."""
     target = _entry_pause_state_file()
     if not target.exists():
         return False, "", ""
@@ -562,11 +562,11 @@ def is_new_entries_paused() -> tuple[bool, str, str]:
             str(raw.get("reason") or ""),
             str(raw.get("actor") or ""),
         )
-    except Exception as exc:
-        logger.warning(
-            "[runtime_profile] Failed reading entry pause state (fail-safe allow): %s", exc
-        )
+    except FileNotFoundError:
         return False, "", ""
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.error("[runtime_profile] Failed reading entry pause state (FAIL-CLOSED): %s", exc)
+        return True, f"ENTRY_PAUSE_STATE_UNREADABLE: {exc}", "FAIL_CLOSED"
 
 
 def is_headless_desk_mode(mode: RuntimeMode = "LIVE") -> bool:
@@ -729,3 +729,8 @@ def should_run_control_plane() -> bool:
 def should_run_compute_plane() -> bool:
     """Return True when this process executes scanner, backfill, and OMS worker duties."""
     return get_process_role() in ("all", "compute")
+
+
+def is_broker_ws_delegated_to_compute() -> bool:
+    """Return True when control plane delegates broker WebSocket/TBT ownership to compute."""
+    return get_process_role() == "control"

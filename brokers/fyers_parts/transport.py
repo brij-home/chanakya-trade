@@ -262,23 +262,43 @@ def _attach_safe_json_hook(session: Any) -> None:
             return resp
 
         def _guarded_json(**jkw: Any) -> Any:
+            resp_headers = getattr(resp, "headers", {}) or {}
+            status = int(getattr(resp, "status_code", 0) or -99)
             try:
-                return orig_json(**jkw)
+                parsed = orig_json(**jkw)
+                if isinstance(parsed, dict) and (
+                    status in (429, 503)
+                    or parsed.get("code") in (-429, 429, -360)
+                    or parsed.get("s") == "error"
+                ):
+                    for hk in (
+                        "Retry-After",
+                        "X-Retry-After-Ms",
+                        "retry-after",
+                        "x-retry-after-ms",
+                    ):
+                        hv = resp_headers.get(hk)
+                        if hv is not None and str(hv).strip():
+                            parsed.setdefault(hk, str(hv).strip())
+                return parsed
             except ValueError as json_err:
-                status = int(getattr(resp, "status_code", 0) or -99)
-                resp_headers = getattr(resp, "headers", {}) or {}
                 ctype = str(resp_headers.get("content-type", "") or "").split(";")[0].strip()
                 raw_text = str(getattr(resp, "text", "") or "")
                 snippet = " ".join(raw_text[:120].split())
                 msg = f"HTTP {status} non-JSON response ({ctype or 'empty'})"
                 if snippet and not snippet.lstrip().startswith("<"):
                     msg = f"{msg}: {snippet}"
-                return {
+                err_payload = {
                     "s": "error",
                     "code": status,
                     "message": msg,
                     "_non_json_error": str(json_err),
                 }
+                for hk in ("Retry-After", "X-Retry-After-Ms", "retry-after", "x-retry-after-ms"):
+                    hv = resp_headers.get(hk)
+                    if hv is not None and str(hv).strip():
+                        err_payload[hk] = str(hv).strip()
+                return err_payload
 
         setattr(_guarded_json, "_chanakya_guarded_json", True)
         resp.json = _guarded_json

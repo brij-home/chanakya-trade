@@ -95,7 +95,10 @@ def test_fyers_sdk_all_rest_calls_and_retries_are_rate_gated() -> None:
             if any(p in stripped for p in sdk_prefixes):
                 # Look back up to 35 lines within the enclosing method for _fyers_rate_limiter.acquire
                 window = "\n".join(lines[max(0, lineno - 36) : lineno])
-                if "_fyers_rate_limiter.acquire" not in window:
+                if (
+                    "_fyers_rate_limiter.acquire" not in window
+                    and "_facade_rate_limiter().acquire" not in window
+                ):
                     missing.append((fyers_path.name, lineno, stripped))
 
     assert missing == [], f"Un-gated Fyers SDK calls found: {missing}"

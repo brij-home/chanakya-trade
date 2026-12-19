@@ -37,6 +37,9 @@ class EngineAlertsQueryMixin:
     ) -> list[AutoAlert]:
         """Returns buffered alerts with optional filtering and active/archived partitioning."""
 
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.75)
+
         with self._lock:
             alerts_snapshot = list(self._alerts)
 
@@ -189,6 +192,9 @@ class EngineAlertsQueryMixin:
     def get_alert_by_id(self, alert_id: str) -> Optional[AutoAlert]:
         """Returns a single alert by ID from O(1) index, or None if not found."""
 
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.75)
+
         with self._lock:
             return self._get_alert_by_id_unlocked(alert_id)
 
@@ -200,6 +206,9 @@ class EngineAlertsQueryMixin:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """Returns chronological audit trail events across one or all alerts."""
+
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.75)
 
         with self._lock:
             alerts = list(self._alerts)
@@ -233,6 +242,9 @@ class EngineAlertsQueryMixin:
 
     def get_counts(self) -> dict[str, int]:
         """Returns accurate thread-safe counts of active, archived, today, and total buffered alerts."""
+
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.75)
 
         with self._lock:
             alerts_copy = list(self._alerts)
@@ -292,6 +304,9 @@ class EngineAlertsQueryMixin:
     ) -> Optional[AutoAlert]:
         """Manually archives or unarchives an alert by ID."""
 
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.0)
+
         now_iso = aae_facade().datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
         target_alert: Optional[AutoAlert] = None
@@ -330,6 +345,14 @@ class EngineAlertsQueryMixin:
 
             if target_alert:
                 self._save()
+
+        if target_alert:
+            from engine.compute_telemetry import enqueue_compute_command_if_delegated
+
+            enqueue_compute_command_if_delegated(
+                "alert_archive",
+                {"alert_id": alert_id, "archive": archive, "reason": reason},
+            )
 
         return target_alert
 
@@ -508,6 +531,8 @@ class EngineAlertsQueryMixin:
 
     def apply_manual_rescrutiny(self, alert_id: str, scrutiny: Any) -> Optional[dict[str, Any]]:
         """Public thread-safe helper to apply manual rescrutiny verdict & probation scaling."""
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.0)
         with self._lock:
             target = self._get_alert_by_id_unlocked(alert_id)
             if not target:
@@ -541,12 +566,24 @@ class EngineAlertsQueryMixin:
                     )
                 )
             self._save()
+            from engine.compute_telemetry import enqueue_compute_command_if_delegated
+
+            enqueue_compute_command_if_delegated(
+                "alert_rescrutiny",
+                {
+                    "alert_id": alert_id,
+                    "scrutiny": target.metrics.get("scrutiny"),
+                    "confidence": target.confidence,
+                },
+            )
             return target.to_dict()
 
     def record_manual_telegram_dispatch(
         self, alert_id: str, *, chat_id: Optional[str] = None
     ) -> bool:
         """Public thread-safe helper to record manual UI Telegram dispatch state and audit entry."""
+        if hasattr(self, "sync_from_wal_if_stale"):
+            self.sync_from_wal_if_stale(min_interval_sec=0.0)
         with self._lock:
             target = self._get_alert_by_id_unlocked(alert_id)
             if not target:
@@ -569,6 +606,32 @@ class EngineAlertsQueryMixin:
                     },
                 )
             self._save()
+            from engine.compute_telemetry import enqueue_compute_command_if_delegated
+
+            enqueue_compute_command_if_delegated(
+                "alert_telegram_sent",
+                {"alert_id": alert_id, "chat_id": chat_id},
+            )
+            return True
+
+    def apply_rescrutiny_result(
+        self,
+        alert_id: str,
+        *,
+        scrutiny: Optional[dict[str, Any]] = None,
+        confidence: Optional[int] = None,
+    ) -> bool:
+        """Public thread-safe helper to apply a remote re-scrutiny update without exposing _lock."""
+        with self._lock:
+            target = self._get_alert_by_id_unlocked(alert_id)
+            if target is None:
+                return False
+            if not isinstance(target.metrics, dict):
+                target.metrics = {}
+            if isinstance(scrutiny, dict):
+                target.metrics["scrutiny"] = dict(scrutiny)
+            if confidence is not None:
+                target.confidence = int(confidence)
             return True
 
     def clear_alerts(self) -> None:

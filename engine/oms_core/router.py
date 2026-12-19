@@ -423,7 +423,11 @@ def _execute_via_marketable_limit_chase(
     return (
         OrderResponse(
             order_id=chase_res.order_ids[-1] if chase_res.order_ids else "",
-            status="COMPLETE" if chase_res.status == "FILLED" else "REJECTED",
+            status=(
+                "COMPLETE"
+                if chase_res.status == "FILLED"
+                else ("PARTIALLY_FILLED" if int(chase_res.filled_qty or 0) > 0 else "REJECTED")
+            ),
             message=chase_res.reason,
             filled_quantity=chase_res.filled_qty,
             average_price=chase_res.avg_fill_price,

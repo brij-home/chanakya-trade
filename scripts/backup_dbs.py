@@ -1,0 +1,172 @@
+"""
+scripts/backup_dbs.py
+─────────────────────
+Online SQLite backup, SHA-256 manifest verification, retention, and restore drill
+for ChanakyaTrade (covers both current DBs and target 4-DB topology).
+
+Usage:
+  python scripts/backup_dbs.py backup [--retain 14]
+  python scripts/backup_dbs.py verify <backup_dir>
+  python scripts/backup_dbs.py restore <backup_dir> --target-dir <dir> [--force]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from config.paths import app_data_dir  # noqa: E402
+from engine.db_pool import open_sqlite_connection  # noqa: E402
+
+MANAGED_DBS = (
+    # Target 4-DB consolidated names
+    "oms.db",
+    "alerts.db",
+    "platform.db",
+    # Current active DB names
+    "orders.db",
+    "risk_limits.db",
+    "audit.db",
+    "chanakya_ledger.db",
+    "learning_memory.db",
+    "persona_track_records.db",
+    "incubation_pipeline.db",
+    "stage1_rollout.db",
+    "users.db",
+    "analysis_cache.db",
+    "analysis_search.db",
+    "backtest_results.db",
+    "iv_history.db",
+    "instrument_master.db",
+)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_backup(*, retain: int = 14) -> Path:
+    data_root = app_data_dir()
+    backups_root = data_root / "backups"
+    backups_root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest_dir = backups_root / f"snap-{stamp}"
+    dest_dir.mkdir(parents=True, exist_ok=False)
+
+    manifest: dict[str, object] = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_root": str(data_root),
+        "databases": {},
+    }
+    db_entries: dict[str, dict[str, object]] = {}
+
+    for name in MANAGED_DBS:
+        src = data_root / name
+        if not src.exists() or src.stat().st_size == 0:
+            continue
+        dst = dest_dir / name
+        src_conn = open_sqlite_connection(src, timeout_sec=10.0, read_only=True, row_factory=None)
+        dst_conn = open_sqlite_connection(dst, timeout_sec=10.0, row_factory=None)
+        try:
+            src_conn.backup(dst_conn)
+            chk = dst_conn.execute("PRAGMA quick_check").fetchone()
+            ok = bool(chk and chk[0] == "ok")
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        if not ok:
+            raise RuntimeError(f"Backup integrity check failed for {name}")
+        db_entries[name] = {
+            "bytes": dst.stat().st_size,
+            "sha256": _sha256_file(dst),
+            "quick_check": "ok",
+        }
+
+    manifest["databases"] = db_entries
+    (dest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # Retention pruning (never prune below retain count)
+    snaps = sorted([p for p in backups_root.glob("snap-*") if p.is_dir()], reverse=True)
+    for old_snap in snaps[max(1, retain) :]:
+        shutil.rmtree(old_snap, ignore_errors=True)
+
+    print(f"Backed up {len(db_entries)} databases -> {dest_dir}")
+    return dest_dir
+
+
+def verify_backup(backup_dir: Path) -> bool:
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Missing manifest.json in {backup_dir}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = manifest.get("databases") or {}
+    for name, meta in entries.items():
+        fp = backup_dir / name
+        if not fp.exists():
+            raise FileNotFoundError(f"Missing backup file {fp}")
+        actual = _sha256_file(fp)
+        if actual != meta["sha256"]:
+            raise ValueError(f"SHA-256 mismatch for {name}: {actual} != {meta['sha256']}")
+        conn = open_sqlite_connection(fp, timeout_sec=10.0, read_only=True, row_factory=None)
+        try:
+            res = conn.execute("PRAGMA quick_check").fetchone()
+            if not res or res[0] != "ok":
+                raise RuntimeError(f"quick_check failed for {name}: {res}")
+        finally:
+            conn.close()
+    print(f"Verified {len(entries)} databases in {backup_dir}: OK")
+    return True
+
+
+def restore_backup(backup_dir: Path, target_dir: Path, *, force: bool = False) -> None:
+    verify_backup(backup_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    for name in (manifest.get("databases") or {}).keys():
+        src = backup_dir / name
+        dst = target_dir / name
+        if dst.exists() and not force:
+            raise FileExistsError(f"{dst} exists; pass --force to overwrite")
+        shutil.copy2(src, dst)
+        for wal_ext in ("-wal", "-shm"):
+            stale = target_dir / f"{name}{wal_ext}"
+            if stale.exists():
+                stale.unlink()
+    print(f"Restored backup from {backup_dir} -> {target_dir}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ChanakyaTrade online SQLite backup & DR tool")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_bak = sub.add_parser("backup")
+    p_bak.add_argument("--retain", type=int, default=14)
+    p_ver = sub.add_parser("verify")
+    p_ver.add_argument("backup_dir", type=Path)
+    p_res = sub.add_parser("restore")
+    p_res.add_argument("backup_dir", type=Path)
+    p_res.add_argument("--target-dir", type=Path, required=True)
+    p_res.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+    if args.cmd == "backup":
+        run_backup(retain=args.retain)
+    elif args.cmd == "verify":
+        verify_backup(args.backup_dir)
+    elif args.cmd == "restore":
+        restore_backup(args.backup_dir, args.target_dir, force=args.force)
+
+
+if __name__ == "__main__":
+    main()

@@ -31,6 +31,7 @@ from copy import deepcopy
 
 _PAPER_LOCK = threading.RLock()
 from datetime import datetime, date
+from config.constants import IST
 from pathlib import Path
 from typing import Any, Optional
 
@@ -541,7 +542,7 @@ class PaperBroker(BrokerAPI):
                 "order_type": req.order_type,
                 "product": req.product,
                 "status": status,
-                "placed_at": datetime.now().isoformat(),
+                "placed_at": datetime.now(IST).isoformat(),
                 # 'message' not in Order dataclass — kept in raw state only
             }
         )
@@ -566,7 +567,7 @@ class PaperBroker(BrokerAPI):
                 "trigger_price": float(req.leg1.trigger_price),
                 "quantity": int(req.leg1.quantity),
             },
-            "created_at": datetime.now().isoformat(),
+            "created_at": datetime.now(IST).isoformat(),
         }
         if str(req.trigger_type).upper() == "OCO" and req.leg2:
             gtt_record["leg2"] = {
@@ -589,7 +590,7 @@ class PaperBroker(BrokerAPI):
         for g in self._state.get("gtts", []):
             if g.get("gtt_id") == gtt_id and g.get("status") == "ACTIVE":
                 g["status"] = "CANCELLED"
-                g["cancelled_at"] = datetime.now().isoformat()
+                g["cancelled_at"] = datetime.now(IST).isoformat()
                 self._save()
                 return True
         return False
@@ -649,7 +650,7 @@ class PaperBroker(BrokerAPI):
                     if g.get("gtt_id") == gtt_id:
                         g["status"] = "TRIGGERED"
                         g["triggered_leg"] = leg_name
-                        g["triggered_at"] = datetime.now().isoformat()
+                        g["triggered_at"] = datetime.now(IST).isoformat()
                         g["triggered_price"] = ltp
                 self._save()
 
@@ -674,7 +675,7 @@ class PaperBroker(BrokerAPI):
                     if g.get("gtt_id") == gtt_id:
                         g["status"] = "TRIGGERED"
                         g["triggered_leg"] = leg_name
-                        g["triggered_at"] = datetime.now().isoformat()
+                        g["triggered_at"] = datetime.now(IST).isoformat()
                         g["triggered_price"] = ltp
                 self._save()
 

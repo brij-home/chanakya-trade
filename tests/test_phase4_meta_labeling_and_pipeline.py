@@ -228,7 +228,7 @@ def test_pipeline_universe_scheduler_dispatch_and_gate_evaluator(monkeypatch, tm
     assert disp.is_target is True
 
     monkeypatch.setattr(
-        "engine.signal_policy.alert_scrutiny_auditor.verify_tier1_sanity",
+        "engine.alert_scrutiny.alert_scrutiny_auditor.verify_tier1_sanity",
         lambda *a, **k: (True, "", []),
     )
     monkeypatch.setattr(

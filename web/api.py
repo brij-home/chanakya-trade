@@ -190,15 +190,6 @@ def _cors_origins() -> list[str]:
     return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins(),
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "X-CSRF-Token", "If-None-Match"],
-    expose_headers=["ETag"],
-)
-
 # ── GZip compression (50-80% bandwidth reduction on JSON payloads) ────────────
 from fastapi.middleware.gzip import GZipMiddleware
 
@@ -234,15 +225,15 @@ def get_csrf_secret() -> str:
 async def global_exception_middleware(request: _Request, call_next):
     try:
         return await call_next(request)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         err_msg = str(exc)
         # Starlette BaseHTTPMiddleware limitation: when a client disconnects, times out,
         # or cancels a request before a response starts sending, the underlying anyio stream
         # closes, causing BaseHTTPMiddleware to raise RuntimeError("No response returned.").
         # This is a normal transport disconnect / client cancellation, NOT an unhandled application failure.
-        is_disconnect = (
-            isinstance(exc, RuntimeError) and "No response returned" in err_msg
-        ) or isinstance(exc, asyncio.CancelledError)
+        is_disconnect = isinstance(exc, RuntimeError) and "No response returned" in err_msg
         if is_disconnect:
             is_stream_req = (
                 "stream" in request.url.path
@@ -336,30 +327,44 @@ async def auth_middleware(request: _Request, call_next):
     method = request.method.upper()
 
     # Public paths — no auth required (health, read-only mode, CSRF token, OAuth callbacks)
+    deploy_mode_raw = os.environ.get("DEPLOY_MODE", "").strip().lower()
+    is_local_mode = deploy_mode_raw in ("", "desktop", "local", "test")
+    _OAUTH_CALLBACK_SUFFIXES = ("/callback", "/postback")
+    _BROKER_PREFIXES = (
+        "/fyers/",
+        "/zerodha/",
+        "/groww/",
+        "/upstox/",
+        "/angelone/",
+        "/shoonya/",
+        "/mstock/",
+        "/flattrade/",
+        "/kotak/",
+        "/stoxkart/",
+    )
+    is_broker_callback = path.startswith(_BROKER_PREFIXES) and (
+        is_local_mode or path.endswith(_OAUTH_CALLBACK_SUFFIXES)
+    )
     is_public = (
         path.startswith("/auth/")
         or path in ("/health", "/health/live", "/health/ready")
         or (path == "/api/mode" and method == "GET")
         or (path == "/api/csrf-token" and method == "GET")
         or (path == "/api/onboarding/status" and method == "GET")
-        or (
-            path.startswith("/api/onboarding/")
-            and os.environ.get("DEPLOY_MODE", "") in ("", "desktop", "local", "test")
-        )
+        or (path.startswith("/api/onboarding/") and is_local_mode)
         or path.startswith("/.well-known/")
-        or path.startswith("/fyers/")  # OAuth callbacks
-        or path.startswith("/zerodha/")  # OAuth callbacks
-        or path.startswith("/groww/")
-        or path.startswith("/upstox/")
-        or path.startswith("/angelone/")
-        or path.startswith("/shoonya/")
-        or path.startswith("/mstock/")
-        or not (
-            path.startswith("/api/")
-            or path.startswith("/skills/")
-            or path.startswith("/stream/")
-            or path.startswith("/ws/")
+        or is_broker_callback
+        or (
+            is_local_mode
+            and not (
+                path.startswith("/api/")
+                or path.startswith("/skills/")
+                or path.startswith("/stream/")
+                or path.startswith("/ws/")
+            )
         )
+        or (not is_local_mode and path in ("/", "/favicon.ico", "/robots.txt"))
+        or (not is_local_mode and path.startswith("/assets/"))
     )
     if is_public:
         return await call_next(request)
@@ -441,6 +446,25 @@ async def auth_middleware(request: _Request, call_next):
                 )
 
         return await call_next(request)
+
+
+# Register CORSMiddleware AFTER auth/body-limit/global-exception so LIFO order runs:
+# CorrID -> CORS -> Auth -> BodyLimit -> GlobalException -> GZip -> Route.
+# Ensures 401/403/413/500 responses always include proper CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=[
+        "Content-Type",
+        "X-CSRF-Token",
+        "If-None-Match",
+        "X-Sidecar-Token",
+        "X-Correlation-ID",
+    ],
+    expose_headers=["ETag", "X-Correlation-ID"],
+)
 
 
 # ── OpenClaw Skills ───────────────────────────────────────────
@@ -665,7 +689,14 @@ async def correlation_id_middleware(request: _Request, call_next):
         clear_correlation_context,
     )
 
-    cid = request.headers.get("X-Correlation-ID") or new_correlation_id("req")
+    import re as _re_cid
+
+    raw_cid = (request.headers.get("X-Correlation-ID") or "").strip()
+    cid = (
+        raw_cid
+        if _re_cid.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_cid)
+        else new_correlation_id("req")
+    )
     request.state.correlation_id = cid
     get_registry().register_correlation_id(cid)
     set_correlation_context(correlation_id=cid)

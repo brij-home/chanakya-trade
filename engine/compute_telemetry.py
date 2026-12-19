@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -50,29 +51,34 @@ def _collect_tbt_snapshot() -> tuple[Optional[dict[str, Any]], dict[str, dict[st
 
         tbt_status = fyers_tbt_manager.get_active_slots_status()
         tbt_books: dict[str, dict[str, Any]] = {}
-        with fyers_tbt_manager._depth_lock:
-            for k, snap in list(fyers_tbt_manager._depth_cache.items()):
-                if not isinstance(snap, dict):
-                    continue
-                book_copy = dict(snap)
-                if book_copy.get("ltp") is None:
-                    try:
-                        from market.quotes import get_quote as _gq_tbt
+        raw_items: list[tuple[str, dict[str, Any]]] = []
+        if fyers_tbt_manager._depth_lock.acquire(timeout=0.15):
+            try:
+                for k, snap in list(fyers_tbt_manager._depth_cache.items()):
+                    if isinstance(snap, dict):
+                        raw_items.append((str(k), dict(snap)))
+            finally:
+                fyers_tbt_manager._depth_lock.release()
+        else:
+            logger.debug("[ComputeTelemetry] Skipped TBT depth snapshot: _depth_lock busy")
 
-                        _qm_tbt = _gq_tbt([str(k)], ws_only=True, auto_subscribe=False) or {}
-                        _q_tbt = _qm_tbt.get(str(k)) or _qm_tbt.get(str(k).split(":")[-1])
-                        _lp_tbt = (
-                            float(getattr(_q_tbt, "last_price", 0.0) or 0.0) if _q_tbt else 0.0
-                        )
-                        if _lp_tbt > 0:
-                            book_copy["ltp"] = _lp_tbt
-                    except Exception as exc_lp:
-                        logger.debug("[ComputeTelemetry] TBT book LTP lookup note: %s", exc_lp)
-                if "bids" in book_copy and isinstance(book_copy["bids"], list):
-                    book_copy["bids"] = list(book_copy["bids"][:50])
-                if "asks" in book_copy and isinstance(book_copy["asks"], list):
-                    book_copy["asks"] = list(book_copy["asks"][:50])
-                tbt_books[str(k)] = book_copy
+        for k_str, book_copy in raw_items:
+            if book_copy.get("ltp") is None:
+                try:
+                    from market.quotes import get_quote as _gq_tbt
+
+                    _qm_tbt = _gq_tbt([k_str], ws_only=True, auto_subscribe=False) or {}
+                    _q_tbt = _qm_tbt.get(k_str) or _qm_tbt.get(k_str.split(":")[-1])
+                    _lp_tbt = float(getattr(_q_tbt, "last_price", 0.0) or 0.0) if _q_tbt else 0.0
+                    if _lp_tbt > 0:
+                        book_copy["ltp"] = _lp_tbt
+                except Exception as exc_lp:
+                    logger.debug("[ComputeTelemetry] TBT book LTP lookup note: %s", exc_lp)
+            if "bids" in book_copy and isinstance(book_copy["bids"], list):
+                book_copy["bids"] = list(book_copy["bids"][:50])
+            if "asks" in book_copy and isinstance(book_copy["asks"], list):
+                book_copy["asks"] = list(book_copy["asks"][:50])
+            tbt_books[k_str] = book_copy
         return tbt_status, tbt_books
     except Exception as exc:
         logger.debug("[ComputeTelemetry] TBT snapshot skipped: %s", exc)
@@ -90,6 +96,22 @@ def _collect_depth_5_snapshot(*, max_age_sec: float = 30.0) -> dict[str, dict[st
         return {}
 
 
+def normalize_flattrade_ws_state(connected: bool, state: Optional[str]) -> str:
+    """Normalize EOD Flattrade WS stream state from DEGRADED to STANDBY_EOD when NSE/BSE are closed."""
+    resolved = str(state or "UNAVAILABLE")
+    if connected and resolved == "UNAVAILABLE":
+        return "CONNECTED"
+    if connected and resolved == "DEGRADED":
+        try:
+            from market.calendar import is_market_open as _is_mkt_open
+
+            if not _is_mkt_open("NSE") and not _is_mkt_open("BSE"):
+                return "STANDBY_EOD"
+        except Exception as exc_eod:
+            logger.debug("[ComputeTelemetry] Flattrade EOD check skipped: %s", exc_eod)
+    return resolved
+
+
 def _collect_flattrade_ws_snapshot() -> Optional[dict[str, Any]]:
     """Capture Compute's Flattrade WebSocket L1 + task='d' 5-depth subscription state."""
     try:
@@ -105,9 +127,7 @@ def _collect_flattrade_ws_snapshot() -> Optional[dict[str, Any]]:
         subs = sorted(getattr(ft_brk, "_subscriptions", set()) or ())
         depth_subs = sorted(getattr(ft_brk, "_depth_subscriptions", set()) or ())
         stream_status = market_streams.status("flattrade")
-        state = str(stream_status.state or "UNAVAILABLE")
-        if ft_conn and state == "UNAVAILABLE":
-            state = "CONNECTED"
+        state = normalize_flattrade_ws_state(ft_conn, stream_status.state)
         return {
             "connected": ft_conn,
             "state": state,
@@ -182,6 +202,14 @@ def collect_process_telemetry() -> dict[str, Any]:
     except Exception as exc_gg4:
         logger.debug("[ComputeTelemetry] GG4 trace summary skipped: %s", exc_gg4)
 
+    ws_diagnostics: Optional[dict[str, Any]] = None
+    try:
+        from market.ws_subscription_manager import get_ws_subscription_manager
+
+        ws_diagnostics = get_ws_subscription_manager().get_diagnostics()
+    except Exception as exc_wsd:
+        logger.debug("[ComputeTelemetry] WS subscription diagnostics skipped: %s", exc_wsd)
+
     return {
         "ts": time.time(),
         "pid": os.getpid(),
@@ -200,16 +228,38 @@ def collect_process_telemetry() -> dict[str, Any]:
         "paper_shadow": paper_shadow_diag,
         "discovery_profile": discovery_prof,
         "gg4_trace_summary": gg4_trace_diag,
+        "ws_diagnostics": ws_diagnostics,
     }
 
 
-def publish_compute_telemetry_snapshot() -> Optional[dict[str, Any]]:
-    """Persist compute worker telemetry atomically for the control API."""
-    try:
-        from engine.storage.atomic_json import atomic_write_json
+_LAST_PUBLISH_DISK_MONO: float = 0.0
+_LATEST_PUBLISHED_SNAP: Optional[dict[str, Any]] = None
+_PUBLISHED_SNAP_LOCK = threading.Lock()
+_LAST_READ_LOCK = threading.Lock()
 
+
+def get_latest_published_telemetry() -> dict[str, Any]:
+    """Return latest in-RAM telemetry snapshot for zero-disk Named Pipe / UDS IPC."""
+    with _PUBLISHED_SNAP_LOCK:
+        if _LATEST_PUBLISHED_SNAP is not None:
+            return dict(_LATEST_PUBLISHED_SNAP)
+    return collect_process_telemetry()
+
+
+def publish_compute_telemetry_snapshot(*, force_disk: bool = False) -> Optional[dict[str, Any]]:
+    """Update RAM telemetry immediately for IPC; throttle diagnostic disk fsync writes to >= 10s."""
+    global _LAST_PUBLISH_DISK_MONO, _LATEST_PUBLISHED_SNAP
+    try:
         snap = collect_process_telemetry()
-        atomic_write_json(compute_telemetry_path(), snap, compact=True)
+        with _PUBLISHED_SNAP_LOCK:
+            _LATEST_PUBLISHED_SNAP = snap
+        now_m = time.monotonic()
+        target_p = compute_telemetry_path()
+        if force_disk or not target_p.exists() or (now_m - _LAST_PUBLISH_DISK_MONO) >= 10.0:
+            from engine.storage.atomic_json import atomic_write_json
+
+            atomic_write_json(target_p, snap, compact=True)
+            _LAST_PUBLISH_DISK_MONO = now_m
         return snap
     except Exception as exc:
         logger.debug("[ComputeTelemetry] Publish skipped: %s", exc)
@@ -220,7 +270,22 @@ _LAST_READ_CACHE: dict[str, Any] = {"key": None, "loaded_at": 0.0, "data": None}
 
 
 def read_fresh_compute_telemetry(*, max_age_sec: float = 30.0) -> Optional[dict[str, Any]]:
-    """Load latest compute telemetry snapshot if present and younger than max_age_sec."""
+    """Read latest compute telemetry via zero-disk Named Pipe / UDS IPC first, then diagnostic JSON."""
+    try:
+        from engine.telemetry_ipc import fetch_telemetry_via_ipc
+
+        ipc_snap = fetch_telemetry_via_ipc(timeout_sec=0.15)
+        if isinstance(ipc_snap, dict):
+            ts_ipc = float(ipc_snap.get("ts") or 0.0)
+            age_ipc = time.time() - ts_ipc
+            if ts_ipc > 0.0 and -5.0 <= age_ipc <= max(1.0, float(max_age_sec)):
+                ipc_out = dict(ipc_snap)
+                ipc_out["age_sec"] = round(max(0.0, age_ipc), 2)
+                ipc_out["transport"] = "IPC"
+                return ipc_out
+    except Exception as exc_ipc:
+        logger.debug("[ComputeTelemetry] IPC read fallback to disk: %s", exc_ipc)
+
     try:
         path = compute_telemetry_path()
         if not path.exists():
@@ -228,14 +293,15 @@ def read_fresh_compute_telemetry(*, max_age_sec: float = 30.0) -> Optional[dict[
         st = path.stat()
         cache_k = (str(path), st.st_mtime_ns, st.st_size)
         now_m = time.monotonic()
-        if (
-            _LAST_READ_CACHE.get("key") == cache_k
-            and _LAST_READ_CACHE.get("data") is not None
-            and (now_m - float(_LAST_READ_CACHE.get("loaded_at") or 0.0)) < 1.0
-        ):
-            cached = _LAST_READ_CACHE["data"]
-            if (time.time() - float(cached.get("ts") or 0.0)) <= max(1.0, float(max_age_sec)):
-                return cached
+        with _LAST_READ_LOCK:
+            if (
+                _LAST_READ_CACHE.get("key") == cache_k
+                and _LAST_READ_CACHE.get("data") is not None
+                and (now_m - float(_LAST_READ_CACHE.get("loaded_at") or 0.0)) < 1.0
+            ):
+                cached = _LAST_READ_CACHE["data"]
+                if (time.time() - float(cached.get("ts") or 0.0)) <= max(1.0, float(max_age_sec)):
+                    return cached
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return None
@@ -245,9 +311,10 @@ def read_fresh_compute_telemetry(*, max_age_sec: float = 30.0) -> Optional[dict[
             return None
         raw_out = dict(raw)
         raw_out["age_sec"] = round(max(0.0, age), 2)
-        _LAST_READ_CACHE["key"] = cache_k
-        _LAST_READ_CACHE["loaded_at"] = now_m
-        _LAST_READ_CACHE["data"] = raw_out
+        with _LAST_READ_LOCK:
+            _LAST_READ_CACHE["key"] = cache_k
+            _LAST_READ_CACHE["loaded_at"] = now_m
+            _LAST_READ_CACHE["data"] = raw_out
         return raw_out
     except Exception as exc:
         logger.debug("[ComputeTelemetry] Read skipped: %s", exc)
@@ -307,7 +374,16 @@ def get_bridged_depth_5(symbol: str, *, max_age_sec: float = 30.0) -> Optional[d
 
 
 def enqueue_compute_command(action: str, payload: Optional[dict[str, Any]] = None) -> bool:
-    """Queue a TBT control command from Control API to Compute worker."""
+    """Persist a control->compute command durably in SQLite WAL (with JSON fallback only if DB unavailable)."""
+    try:
+        from engine.storage.commands_queue import enqueue_command
+
+        enqueue_command(str(action), dict(payload or {}))
+        return True
+    except Exception as exc_sql:
+        logger.warning(
+            "[ComputeTelemetry] Durable SQLite command enqueue failed (%s): %s", action, exc_sql
+        )
     try:
         from engine.file_lock import file_lock
         from engine.storage.atomic_json import atomic_write_json
@@ -336,59 +412,190 @@ def enqueue_compute_command(action: str, payload: Optional[dict[str, Any]] = Non
         return False
 
 
+def execute_ws_cleanse() -> dict[str, Any]:
+    """Shared WS subscription cleanse + stale-tick purge handler."""
+    from market.websocket import ws_manager
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    sub_mgr = get_ws_subscription_manager()
+    purged_contracts = sub_mgr.cleanse_expired_derivatives(ws_client=ws_manager)
+    purged_stale_ticks = ws_manager.cleanse_stale_ticks()
+    diag = sub_mgr.get_diagnostics()
+    return {
+        "status": "SUCCESS",
+        "purged_contracts_count": len(purged_contracts),
+        "purged_contracts": purged_contracts,
+        "purged_stale_ticks_count": purged_stale_ticks,
+        "current_total_subscribed": diag["total_subscribed"],
+        "utilization_pct": diag["utilization_pct"],
+    }
+
+
+def execute_ws_revolve(drift_pct: float = 1.0) -> dict[str, Any]:
+    """Shared WS index-option strike-grid revolution handler."""
+    from market.websocket import ws_manager
+    from market.ws_subscription_manager import get_ws_subscription_manager
+
+    result = get_ws_subscription_manager().revolve_active_derivatives(
+        ws_client=ws_manager,
+        drift_pct_threshold=float(drift_pct),
+    )
+    return {"status": "SUCCESS", **result}
+
+
+def execute_fyers_recalibrate(plan: str = "PRIME", reset_exhaustion: bool = True) -> dict[str, Any]:
+    """Shared Fyers rate-gate + circuit-breaker + WS-capacity recalibration handler."""
+    from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+    from market.fyers_rate_gate import get_fyers_rate_gate
+
+    gate = get_fyers_rate_gate()
+    gate.recalibrate(plan=plan)
+    if reset_exhaustion:
+        gate.reset_daily_quota(requests=0)
+        get_fyers_circuit_breaker().reset()
+    try:
+        from market.ws_subscription_manager import get_ws_subscription_manager
+
+        get_ws_subscription_manager().recalibrate_capacity()
+    except Exception as exc_wsm:
+        logger.debug("[ComputeTelemetry] WS capacity sync skipped: %s", exc_wsm)
+    return {
+        "status": "SUCCESS",
+        "plan": gate.plan,
+        "max_per_sec": gate._max_per_sec,
+        "max_per_min": gate._max_per_min,
+        "max_per_day": gate._max_per_day,
+        "quotes_chunk_size": gate.quotes_chunk_size,
+        "data_socket_symbols": gate.data_socket_symbols,
+        "tbt_socket_symbols": gate.tbt_socket_symbols,
+        "circuit_breaker_state": get_fyers_circuit_breaker().state.value,
+    }
+
+
+def enqueue_compute_command_if_delegated(
+    action: str, payload: Optional[dict[str, Any]] = None
+) -> bool:
+    """Enqueue a Compute command strictly when running in the delegated Control role."""
+    try:
+        from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+        if not is_broker_ws_delegated_to_compute():
+            return False
+    except Exception as exc_role:
+        logger.debug("[ComputeTelemetry] Role check failed (%s): %s", action, exc_role)
+        return False
+    return enqueue_compute_command(action, payload)
+
+
 def drain_and_execute_compute_commands() -> int:
-    """Execute pending UI TBT commands inside the Compute worker owning TBT sockets."""
-    cmd_path = compute_commands_path()
-    if not cmd_path.exists():
-        return 0
-    commands: list[dict[str, Any]] = []
-    try:
-        from engine.file_lock import file_lock
-        from engine.storage.atomic_json import atomic_write_json
-
-        with file_lock(cmd_path, timeout_s=1.0):
-            if not cmd_path.exists():
-                return 0
-            raw = json.loads(cmd_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list) and raw:
-                commands = list(raw)
-                atomic_write_json(cmd_path, [], compact=True)
-    except Exception as exc_q:
-        logger.debug("[ComputeTelemetry] Command drain skipped: %s", exc_q)
-        return 0
-
-    if not commands:
-        return 0
-
+    """Execute pending commands from durable SQLite WAL queue (plus any legacy JSON entries)."""
     executed = 0
-    try:
+
+    def _exec_one(action: str, payload: dict[str, Any]) -> None:
         from market.fyers_tbt_manager import fyers_tbt_manager
 
-        for cmd in commands:
-            action = str(cmd.get("action") or "")
-            payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
-            try:
-                if action == "tbt_subscribe":
-                    syms = list(payload.get("symbols") or [])
-                    if syms:
-                        fyers_tbt_manager.subscribe(syms, async_sync=True)
-                elif action == "tbt_evict":
-                    sym = str(payload.get("symbol") or "")
-                    if sym:
-                        fyers_tbt_manager.evict_symbol(
-                            sym, cooldown_sec=float(payload.get("cooldown_seconds", 60.0))
-                        )
-                elif action == "tbt_clear_cooldowns":
-                    fyers_tbt_manager.clear_eviction_cooldowns(symbol=payload.get("symbol"))
-                elif action == "tbt_rebalance":
-                    fyers_tbt_manager.rebalance_grid_now(session=payload.get("session"))
-                elif action == "tbt_focus":
-                    fyers_tbt_manager.set_primary_focus(index_name=payload.get("focus"))
-                executed += 1
-            except Exception as exc_act:
-                logger.debug("[ComputeTelemetry] Command '%s' execution error: %s", action, exc_act)
-    except Exception as exc_mgr:
-        logger.debug("[ComputeTelemetry] TBT command manager unavailable: %s", exc_mgr)
+        if action == "tbt_subscribe":
+            syms = list(payload.get("symbols") or [])
+            if syms:
+                fyers_tbt_manager.subscribe(syms, async_sync=True)
+        elif action == "tbt_evict":
+            sym = str(payload.get("symbol") or "")
+            if sym:
+                fyers_tbt_manager.evict_symbol(
+                    sym, cooldown_sec=float(payload.get("cooldown_seconds", 60.0))
+                )
+        elif action == "tbt_clear_cooldowns":
+            fyers_tbt_manager.clear_eviction_cooldowns(symbol=payload.get("symbol"))
+        elif action == "tbt_rebalance":
+            fyers_tbt_manager.rebalance_grid_now(session=payload.get("session"))
+        elif action == "tbt_focus":
+            fyers_tbt_manager.set_primary_focus(index_name=payload.get("focus"))
+        elif action == "ws_cleanse":
+            execute_ws_cleanse()
+        elif action == "ws_revolve":
+            execute_ws_revolve(drift_pct=float(payload.get("drift_pct", 1.0)))
+        elif action == "fyers_recalibrate":
+            execute_fyers_recalibrate(
+                plan=str(payload.get("plan") or "PRIME"),
+                reset_exhaustion=bool(payload.get("reset_exhaustion", True)),
+            )
+        elif action == "alert_invalidate":
+            aid = str(payload.get("alert_id") or "")
+            if aid:
+                from engine.auto_alert_engine import auto_alert_engine
+
+                auto_alert_engine.invalidate_alert_by_id(
+                    aid,
+                    reason=str(payload.get("reason") or "Manually invalidated by user"),
+                    dispatch=False,
+                )
+        elif action == "alert_disqualify":
+            aid = str(payload.get("alert_id") or "")
+            if aid:
+                from engine.auto_alert_engine import auto_alert_engine
+
+                auto_alert_engine.disqualify_alert_by_id(
+                    aid,
+                    reason=str(payload.get("reason") or "Pre-trade AI Scrutiny Veto"),
+                    expected_episode_id=payload.get("expected_episode_id"),
+                    expected_decision_version=payload.get("expected_decision_version"),
+                    dispatch=False,
+                )
+        elif action == "alert_archive":
+            aid = str(payload.get("alert_id") or "")
+            if aid:
+                from engine.auto_alert_engine import auto_alert_engine
+
+                auto_alert_engine.archive_alert_by_id(
+                    aid,
+                    archive=bool(payload.get("archive", True)),
+                    reason=payload.get("reason"),
+                )
+        elif action == "alert_rescrutiny":
+            aid = str(payload.get("alert_id") or "")
+            if aid:
+                from engine.auto_alert_engine import auto_alert_engine
+
+                auto_alert_engine.apply_rescrutiny_result(
+                    aid,
+                    scrutiny=payload.get("scrutiny")
+                    if isinstance(payload.get("scrutiny"), dict)
+                    else None,
+                    confidence=payload.get("confidence"),
+                )
+                # Persist updated scrutiny/confidence to SQLite so worker restart cannot drop it
+                if hasattr(auto_alert_engine, "_save"):
+                    auto_alert_engine._save()
+        elif action == "alert_telegram_sent":
+            aid = str(payload.get("alert_id") or "")
+            if aid:
+                from engine.auto_alert_engine import auto_alert_engine
+
+                auto_alert_engine.record_manual_telegram_dispatch(
+                    aid, chat_id=payload.get("chat_id")
+                )
+
+    try:
+        from engine.storage.commands_queue import drain_commands
+
+        stats = drain_commands(_exec_one, limit=32)
+        executed += int(stats.get("done", 0))
+    except Exception as exc_sql_drain:
+        logger.debug("[ComputeTelemetry] SQLite command drain skipped: %s", exc_sql_drain)
+
+    # Backwards-compat drain for any legacy JSON queue entries
+    cmd_path = compute_commands_path()
+    if cmd_path.exists():
+        try:
+            raw = json.loads(cmd_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list) and raw:
+                cmd_path.write_text("[]", encoding="utf-8")
+                for cmd in raw:
+                    if isinstance(cmd, dict):
+                        _exec_one(str(cmd.get("action") or ""), dict(cmd.get("payload") or {}))
+                        executed += 1
+        except Exception as exc_q:
+            logger.debug("[ComputeTelemetry] Legacy command drain skipped: %s", exc_q)
     return executed
 
 

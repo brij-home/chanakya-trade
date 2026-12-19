@@ -934,12 +934,16 @@ def extract_contract_expiry_date(contract_symbol: str) -> Optional[date]:
 
 
 def is_contract_expired(contract_symbol: str, current_date: Optional[date] = None) -> bool:
-    """Return True if contract has an expiry date strictly before current_date (defaults to today IST)."""
-    exp_date = extract_contract_expiry_date(contract_symbol)
-    if not exp_date:
-        return False
+    """Return True if contract is expired (delegates to market.instruments.is_contract_expired SSOT)."""
+    from datetime import time as dtime
+    from market.instruments import is_contract_expired as _ssot_is_contract_expired
+
     today = current_date or datetime.now(IST).date()
-    return exp_date < today
+    ref_dt = datetime.combine(today, dtime(0, 0), tzinfo=IST) if current_date is not None else None
+    if _ssot_is_contract_expired(contract_symbol, ref_dt=ref_dt):
+        return True
+    exp_date = extract_contract_expiry_date(contract_symbol)
+    return bool(exp_date and exp_date < today)
 
 
 def purge_expired_option_contracts(

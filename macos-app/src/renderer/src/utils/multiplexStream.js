@@ -113,7 +113,10 @@ function _connectIfNeeded(baseUrl) {
       if (!channel) return
       if (typeof frame.seq === 'number' && frame.seq > 0) {
         const prev = _lastSeqByChannel.get(channel) || 0
-        if (frame.seq > prev) _lastSeqByChannel.set(channel, frame.seq)
+        // Reset sequence cursor when backend restarts with a lower monotonic counter
+        if (frame.seq > prev || frame.seq < prev - 50) {
+          _lastSeqByChannel.set(channel, frame.seq)
+        }
       }
       if (frame?.data?.type === 'ping') return
 
@@ -141,13 +144,21 @@ function _connectIfNeeded(baseUrl) {
       if (_socket === ws) _socket = null
       if (_channelListeners.size === 0 || !isMultiplexWebSocketSupported()) return
       if (_retryTimer) clearTimeout(_retryTimer)
+      // Bounded negative jitter (75%-100% of delay) avoids thundering herd without exceeding base retry deadline
+      const delayMs = Math.max(100, Math.floor(_retryDelay * (0.75 + Math.random() * 0.25)))
       _retryTimer = setTimeout(() => {
         _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_MS)
         _connectIfNeeded(_activeBaseUrl)
-      }, _retryDelay)
+      }, delayMs)
     }
-  } catch (_) {
-    _wsDisabled = true
+  } catch (err) {
+    // Do not permanently disable WS on transient constructor/network errors; retry with backoff
+    if (_retryTimer) clearTimeout(_retryTimer)
+    const delayMs = Math.max(100, Math.floor(_retryDelay * (0.75 + Math.random() * 0.25)))
+    _retryTimer = setTimeout(() => {
+      _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_MS)
+      _connectIfNeeded(_activeBaseUrl)
+    }, delayMs)
   }
 }
 

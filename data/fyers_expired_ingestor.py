@@ -31,11 +31,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
+from config.constants import IST_ZONE as _IST_ZONE
 from config.paths import app_data_path
 from storage.market_lake import (
     DuckDBMarketLake,
@@ -44,7 +44,6 @@ from storage.market_lake import (
 )
 
 logger = logging.getLogger("data.fyers_expired_ingestor")
-_IST_ZONE = ZoneInfo("Asia/Kolkata")
 
 DEFAULT_EXPIRED_UNDERLYINGS: tuple[str, ...] = (
     "NIFTY",
@@ -292,8 +291,8 @@ def _extract_strike_from_symbol(upper_sym: str, underlying: str, expiry_date: st
             if core.startswith(pfx):
                 core = core[len(pfx) :]
                 break
-    except ValueError:
-        pass
+    except ValueError as exc_exp:
+        logger.debug("[fyers_expired_ingestor] Date prefix parse skipped for %s: %s", core, exc_exp)
 
     m = re.search(r"(\d+(?:\.\d+)?)$", core)
     if m:

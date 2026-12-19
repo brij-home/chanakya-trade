@@ -18,6 +18,8 @@ Features:
 """
 
 from __future__ import annotations
+
+from config.constants import IST_ZONE
 import logging
 
 logger = logging.getLogger("engine.quantstats_report")
@@ -74,7 +76,9 @@ def daily_returns(data: Any, freq: str = "auto") -> pd.Series:
             s.index = s.index.tz_localize(None)
     else:
         # Stamp a synthetic daily index ending today if non-datetime
-        s.index = pd.date_range(end=datetime.now(), periods=len(s), freq="D")
+        s.index = pd.date_range(
+            end=datetime.now(IST_ZONE).replace(tzinfo=None), periods=len(s), freq="D"
+        )
 
     if freq == "auto":
         # Check if intraday (multiple timestamps on the same calendar day)
@@ -254,7 +258,7 @@ def generate_html_tear_sheet(
 
         out_file = app_data_path(
             "reports",
-            f"tear_sheet_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html",
+            f"tear_sheet_{datetime.now(IST_ZONE).strftime('%Y%m%d_%H%M%S')}.html",
         )
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -304,7 +308,7 @@ def generate_html_tear_sheet(
   <div class="container">
     <div class="header">
       <h1>{title}</h1>
-      <span class="badge">PROVENANCE: REAL/QUANT</span> &bull; <span style="color:#64748B;font-size:12px">Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")}</span>
+      <span class="badge">PROVENANCE: REAL/QUANT</span> &bull; <span style="color:#64748B;font-size:12px">Generated: {datetime.now(IST_ZONE).strftime("%Y-%m-%d %H:%M:%S IST")}</span>
     </div>
 
     <div class="grid">

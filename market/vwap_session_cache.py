@@ -152,11 +152,13 @@ class VwapSessionCache:
         if exch_u == "CRYPTO" or clean_u.endswith(("USDT", "USDC", "BUSD")):
             return self._ttl_seconds if val > 0 else 30.0
 
+        from market.rule_schedule import mcx_close
+
         is_mcx = exch_u == "MCX" or any(clean_u.startswith(root) for root in _MCX_ROOTS)
         now_ist = datetime.now(IST)
         is_weekday = now_ist.weekday() < 5
         open_t = dtime(9, 0) if is_mcx else dtime(9, 15)
-        close_t = dtime(23, 55) if is_mcx else derivative_close(now_ist.date())
+        close_t = mcx_close(now_ist.date()) if is_mcx else derivative_close(now_ist.date())
         is_market_hours = is_weekday and (open_t <= now_ist.time() <= close_t)
 
         if not is_market_hours:

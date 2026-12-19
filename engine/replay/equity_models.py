@@ -32,7 +32,6 @@ logger = logging.getLogger("engine.backtest")
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -41,7 +40,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 console = Console()
-_IST_ZONE = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as _IST_ZONE
 
 
 def _coerce_naive_ts(value: Any) -> Optional[pd.Timestamp]:

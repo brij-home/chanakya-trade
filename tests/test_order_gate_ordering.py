@@ -37,6 +37,7 @@ def test_pilot_gate_block_leaves_order_confirmed(tmp_path, monkeypatch):
     db_path = tmp_path / "orders.db"
     monkeypatch.setattr("engine.order_lifecycle._get_db_path", lambda: db_path)
     monkeypatch.setattr("engine.modes.assert_live_execution_allowed", lambda: None)
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
 
     # Force pilot safety gate to reject
     def _mock_pilot(**kwargs):
@@ -74,6 +75,7 @@ def test_pretrade_context_fetch_failure_leaves_order_confirmed(tmp_path, monkeyp
 
     # Broker session returns None for context fetch
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: None)
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
 
     order = preview_order_intent(
         symbol="INFY",
@@ -125,6 +127,7 @@ def test_pretrade_validation_block_sets_rejected_not_submitting(tmp_path, monkey
     )
 
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: _MockBroker())
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr("market.quotes.get_quote", lambda instruments: {instruments[0]: quote})
 
     class _BlockedPretrade:

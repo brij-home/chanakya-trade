@@ -593,33 +593,32 @@ class DailyLevelsStore:
                 elif "Volume" in df_resample.columns:
                     col_map["Volume"] = "sum"
 
-                # 3a. Weekly OHLCV (Friday-ending weeks)
+                # 3a. Weekly OHLCV (Friday-ending weeks) — select strictly completed prior week
                 df_wk = df_resample.resample("W-FRI").agg(col_map).dropna()
-                if len(df_wk) >= 2:
-                    pwh = float(df_wk[col_h].iloc[-2])
-                    pwl = float(df_wk[col_l].iloc[-2])
-                    pwc = float(df_wk[col_c].iloc[-2])
-                elif len(df_wk) == 1:
-                    pwh = float(df_wk[col_h].iloc[-1])
-                    pwl = float(df_wk[col_l].iloc[-1])
-                    pwc = float(df_wk[col_c].iloc[-1])
+                if len(df_wk) >= 1:
+                    _ref_d = df_resample.index[-1].date()
+                    _wk_idx = -2 if (len(df_wk) >= 2 and df_wk.index[-1].date() >= _ref_d) else -1
+                    # If df_resample already ends on Friday/prior completed week, take the last completed bucket
+                    if _wk_idx == -2 and _ref_d.weekday() == 4:
+                        _wk_idx = -1
+                    pwh = float(df_wk[col_h].iloc[_wk_idx])
+                    pwl = float(df_wk[col_l].iloc[_wk_idx])
+                    pwc = float(df_wk[col_c].iloc[_wk_idx])
 
-                # 3b. Monthly OHLCV (Month-End)
-                # Handle pandas version compatibility ('ME' for >= 2.2, 'M' for older)
+                # 3b. Monthly OHLCV (Month-End) — select strictly completed prior month
                 freq_month = "ME"
                 try:
                     df_mo = df_resample.resample(freq_month).agg(col_map).dropna()
                 except ValueError:
                     df_mo = df_resample.resample("M").agg(col_map).dropna()
 
-                if len(df_mo) >= 2:
-                    pmh = float(df_mo[col_h].iloc[-2])
-                    pml = float(df_mo[col_l].iloc[-2])
-                    pmc = float(df_mo[col_c].iloc[-2])
-                elif len(df_mo) == 1:
-                    pmh = float(df_mo[col_h].iloc[-1])
-                    pml = float(df_mo[col_l].iloc[-1])
-                    pmc = float(df_mo[col_c].iloc[-1])
+                if len(df_mo) >= 1:
+                    _ref_ym = (df_resample.index[-1].year, df_resample.index[-1].month)
+                    _today_ym = (datetime.now(IST).year, datetime.now(IST).month)
+                    _mo_idx = -2 if (len(df_mo) >= 2 and _ref_ym == _today_ym) else -1
+                    pmh = float(df_mo[col_h].iloc[_mo_idx])
+                    pml = float(df_mo[col_l].iloc[_mo_idx])
+                    pmc = float(df_mo[col_c].iloc[_mo_idx])
             except Exception as e_resample:
                 logger.debug(f"[DailyLevels] Resampling error for {clean}: {e_resample}")
 

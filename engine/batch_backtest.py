@@ -26,6 +26,8 @@ AGENTS.md Invariants:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import concurrent.futures
 import logging
 import time
@@ -45,6 +47,13 @@ logger = logging.getLogger(__name__)
 
 # -- Results DB ---------------------------------------------------------------
 
+
+def get_default_results_db() -> Path:
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("platform", "backtest_results.db")
+
+
 DEFAULT_RESULTS_DB = app_data_path("backtest_results.db")
 
 
@@ -52,30 +61,11 @@ DEFAULT_RESULTS_DB = app_data_path("backtest_results.db")
 
 
 class NSECharges:
+    """Thin adapter delegating round-trip equity charge calculations to ``engine.charges`` (SSOT).
+
+    All statutory rates (Apr 2026 STT, NSE/BSE txn fee, SEBI fee, stamp duty, GST) are owned
+    exclusively by ``engine.charges.calculate_transaction_charges`` — zero duplicated schedules.
     """
-    Real NSE/BSE transaction cost model for equity delivery and intraday.
-
-    Rates (as of FY2025):
-      - STT:             0.1% on sell-side (delivery); 0.025% per-side (intraday)
-      - Exchange txn:    0.00297% (NSE)
-      - SEBI fee:        0.0001%
-      - Stamp duty:      0.015% on buy (delivery); 0.003% (intraday)
-      - GST:             18% on (brokerage + exchange fee + SEBI fee)
-      - Brokerage:       flat Rs.20/order (Zerodha/discount broker model)
-
-    Usage:
-        charges = NSECharges.delivery_charges(entry_price=500, quantity=100, exit_price=550)
-        net_pnl = gross_pnl - charges
-    """
-
-    BROKERAGE_PER_ORDER = 20.0  # Rs per order (discount broker flat)
-    STT_DELIVERY_SELL_PCT = 0.001  # 0.1% on sell value (delivery)
-    STT_INTRADAY_PCT = 0.00025  # 0.025% on sell value (intraday)
-    EXCHANGE_TXN_PCT = 0.0000297  # NSE exchange transaction charge
-    SEBI_PCT = 0.000001  # SEBI turnover fee
-    STAMP_DELIVERY_BUY_PCT = 0.00015  # 0.015% on buy (delivery)
-    STAMP_INTRADAY_BUY_PCT = 0.00003  # 0.003% on buy (intraday)
-    GST_RATE = 0.18  # 18% on statutory charges
 
     @classmethod
     def delivery_charges(
@@ -148,7 +138,7 @@ class SymbolBacktestResult:
     end_date: str = ""
     error: str = ""
     ranked_position: int = 0
-    run_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    run_at: str = field(default_factory=lambda: datetime.now(IST_ZONE).isoformat())
 
 
 @dataclass
@@ -175,7 +165,7 @@ class BatchBacktestReport:
     failed: int
     results: list[SymbolBacktestResult] = field(default_factory=list)
     leaderboard: list[SymbolBacktestResult] = field(default_factory=list)
-    run_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    run_at: str = field(default_factory=lambda: datetime.now(IST_ZONE).isoformat())
     elapsed_seconds: float = 0.0
 
     def print_leaderboard(self, top_n: int = 20) -> None:
@@ -280,7 +270,7 @@ class BatchBacktester:
         self.include_charges = include_charges
         self.trade_type = trade_type
         self.persist_results = persist_results
-        self.results_db_path = results_db_path or DEFAULT_RESULTS_DB
+        self.results_db_path = results_db_path or get_default_results_db()
 
     def run(
         self,

@@ -46,7 +46,7 @@ def test_corporate_alias_resolution():
     assert resolve_corporate_alias("NAMINDIA") == "NAM-INDIA"
     assert resolve_corporate_alias("BAJAJAUTO") == "BAJAJ-AUTO"
     assert resolve_corporate_alias("TATASTEELBSL") == "TATASTEEL"
-    assert resolve_corporate_alias("NSLNISP") == "NMDCSTEEL"
+    assert resolve_corporate_alias("NMDCSTEEL") == "NSLNISP"
     assert resolve_corporate_alias("ICICIPRULI") == "ICICILIFE"
     assert resolve_corporate_alias("NSE:ICICIPRULI-EQ") == "NSE:ICICILIFE-EQ"
     assert resolve_corporate_alias("NSE:ZOMATO-EQ") == "NSE:ETERNAL-EQ"

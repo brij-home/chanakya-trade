@@ -18,6 +18,8 @@ Key Quantitative Metrics Extracted:
 
 from __future__ import annotations
 
+import time
+
 import csv
 import io
 import json
@@ -309,7 +311,7 @@ def get_latest_participant_oi(force_refresh: bool = False) -> ParticipantOISumma
             if not force_refresh and CACHE_FILE.exists():
                 try:
                     mtime = CACHE_FILE.stat().st_mtime
-                    age_seconds = datetime.now().timestamp() - mtime
+                    age_seconds = time.time() - mtime
                     # Use cache if updated within the last 6 hours
                     if age_seconds < 21600:
                         with open(CACHE_FILE, "r", encoding="utf-8") as f:

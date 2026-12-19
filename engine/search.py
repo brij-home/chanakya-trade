@@ -27,11 +27,12 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from config.paths import app_data_path
 
 
 def get_search_db() -> Path:
-    return app_data_path("analysis_search.db")
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("platform", "analysis_search.db")
 
 
 SEARCH_DB = get_search_db()
@@ -60,7 +61,7 @@ class AnalysisSearch:
     """
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
-        self._db_path = db_path or SEARCH_DB
+        self._db_path = db_path or get_search_db()
         self._conn: Optional[sqlite3.Connection] = None
         self._lock = threading.Lock()
 

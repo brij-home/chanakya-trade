@@ -24,6 +24,7 @@ import pandas as pd
 
 from brokers.base import OptionsContract
 from brokers.session import get_data_broker
+from config.constants import IST_ZONE
 from engine import alert_expiry
 from market.nse_scraper import nse_get_options_chain
 from market.single_flight_cache import BoundedTTLCache, ObservableCacheAdapter, make_lru_store
@@ -1008,7 +1009,7 @@ def get_options_chain(
                             if is_market_open(
                                 "MCX"
                                 if is_commodity
-                                else ("BSE" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
+                                else ("BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
                             )
                             else max(ttl * 4.0, ttl + 180.0)
                         )
@@ -1613,12 +1614,12 @@ def build_index_synthetic_option_chain(
     Generates strikes around ATM with realistic pricing, volume, and OI.
     """
     from datetime import datetime
-    from zoneinfo import ZoneInfo
 
     from market.instruments import canonical_symbol, get_fno_lot_size
     from market.symbol_master import get_strike_step
 
-    _ist = ZoneInfo("Asia/Kolkata")
+    from config.constants import IST_ZONE as _ist
+
     clean_sym = canonical_symbol(symbol)
     is_bse = clean_sym in ("SENSEX", "BANKEX")
     exch = "BFO" if is_bse else "NFO"
@@ -1788,7 +1789,7 @@ def get_options_snapshot(
     is_bse = clean_u in ("SENSEX", "BANKEX")
     market_open = is_market_open("BSE" if is_bse else "NSE")
     now_utc = datetime.now(timezone.utc).isoformat()
-    now_ist = datetime.now().strftime("%I:%M:%S %p IST")
+    now_ist = datetime.now(IST_ZONE).strftime("%I:%M:%S %p IST")
 
     if not is_derivative_eligible(clean_u):
         source_info = {
@@ -2967,10 +2968,10 @@ def get_iv_surface_snapshot(underlying: str, spot: float = 0.0) -> Any:
     - Fails closed to status='UNAVAILABLE' if live options data is unreachable (Safety Contract #26)
     """
     from datetime import date, datetime
-    from zoneinfo import ZoneInfo
     from engine.iv_surface import build_iv_surface_snapshot
 
-    _ist = ZoneInfo("Asia/Kolkata")
+    from config.constants import IST_ZONE as _ist
+
     clean_u = underlying.replace("NSE:", "").replace("BSE:", "").replace("NFO:", "").strip().upper()
     expiries = get_expiries(clean_u)
     if not expiries:

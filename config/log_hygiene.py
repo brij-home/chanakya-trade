@@ -27,12 +27,20 @@ SDK_LOGGER_NAMES: tuple[str, ...] = (
     "fyersDataSocket",
     "fyersOrderSocket",
     "fyersTBTSocket",
+    "FyersTbtSocket",
 )
 
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
 _MARKER = "_chanakya_bounded_handler"
 _INSTALL_LOCK = threading.Lock()
+
+
+def sdk_log_dir() -> str:
+    """Return canonical app-owned log directory string for Fyers SDK constructors."""
+    target = app_data_path("logs")
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
 
 
 def _bounded_handler(

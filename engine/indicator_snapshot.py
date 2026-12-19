@@ -238,6 +238,11 @@ def bootstrap_market_matrix_for_symbol(symbol: str, min_bars: int = 15) -> bool:
             )
             return False
 
+        # Bound startup hydration to operational MarketMatrix window (avoids copying multi-year history)
+        _boot_cap = max(int(min_bars) + 25, 300)
+        if len(df_5m) > _boot_cap:
+            df_5m = df_5m.tail(_boot_cap)
+
         bars_fed = mm.seed_historical_candles(sym, "5m", df_5m, merge=True)
         if bars_fed == 0:
             bars_fed = len(df_5m)

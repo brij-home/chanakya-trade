@@ -32,19 +32,13 @@ import logging
 logger = logging.getLogger("analysis.execution_gate")
 
 
-import sys
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 # UTF-8 console output for Windows
-if sys.platform == "win32":
-    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[analysis.execution_gate] Non-fatal exception suppressed: {e_suppressed}"
-            )
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 import pandas as pd
 

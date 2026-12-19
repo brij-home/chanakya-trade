@@ -49,7 +49,10 @@ async function startSidecar(venvBin, sourceRoot) {
   }
 
   uvicornProcess.stderr.on('data', d => process.stdout.write(`[uvicorn] ${d}`))
-  uvicornProcess.on('error', e => { throw new Error(e.message) })
+  uvicornProcess.on('error', e => {
+    console.error('[uvicorn] spawn error:', e?.message || e)
+    uvicornProcess = null
+  })
   uvicornProcess.on('exit', code => { console.log('[uvicorn] exit', code); uvicornProcess = null })
 
   if (!await waitForReady(PORT)) throw new Error(`FastAPI server did not start within 15s on port ${PORT}`)
@@ -175,6 +178,15 @@ function createWindow() {
   })
 
   mainWindow.on('closed', () => { mainWindow = null })
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowed = !app.isPackaged
+      ? targetUrl.startsWith('http://localhost:5173')
+      : targetUrl.startsWith('file://')
+    if (!allowed) {
+      event.preventDefault()
+      try { shell.openExternal(validateExternalUrl(targetUrl)) } catch (_) {}
+    }
+  })
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try { shell.openExternal(validateExternalUrl(url)) } catch (_) {}
     return { action: 'deny' }

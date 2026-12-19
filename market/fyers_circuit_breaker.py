@@ -53,7 +53,12 @@ class CircuitPlane(str, Enum):
 
 
 _DATA_PLANES = frozenset(
-    {CircuitPlane.DATA_QUOTES, CircuitPlane.DATA_CHAIN, CircuitPlane.DATA_HISTORICAL}
+    {
+        CircuitPlane.DATA_QUOTES,
+        CircuitPlane.DATA_CHAIN,
+        CircuitPlane.DATA_HISTORICAL,
+        CircuitPlane.SCREENERS,
+    }
 )
 
 
@@ -426,7 +431,8 @@ class FyersCircuitBreaker:
                 midnight_sec = _seconds_until_midnight_ist()
                 if rate_gate_ref is not None:
                     reason = f"Fyers REST Daily Quota Limit Exceeded ({max_day:,} req/day {plan_name} Plan): {error_message}"
-                    gate_action = ("exhaustion", {})
+                    exh_bucket = "TX" if target == CircuitPlane.EXECUTION else "DATA"
+                    gate_action = ("exhaustion", {"bucket": exh_bucket})
                 else:
                     reason = f"Fyers REST Daily Quota Limit Exceeded: {error_message}"
 
@@ -642,7 +648,10 @@ class FyersCircuitBreaker:
             act_kind, act_kwargs = gate_action
             try:
                 if act_kind == "exhaustion":
-                    rate_gate_ref.record_external_exhaustion()
+                    try:
+                        rate_gate_ref.record_external_exhaustion(**act_kwargs)
+                    except TypeError:
+                        rate_gate_ref.record_external_exhaustion()
                 elif act_kind == "rate_limited":
                     rate_gate_ref.notify_rate_limited(**act_kwargs)
             except Exception as exc_gate:

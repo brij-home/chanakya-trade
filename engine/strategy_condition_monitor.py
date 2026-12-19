@@ -36,6 +36,7 @@ import pandas as pd
 
 from analysis.technical import TechnicalSnapshot, analyse
 
+from config.constants import IST_ZONE
 from config.paths import app_data_path
 
 STRATEGY_ALERTS_FILE = app_data_path("strategy_alerts.json")
@@ -197,7 +198,7 @@ class StrategyConditionMonitor:
             exchange=exchange.upper(),
             strategy_name=strategy_name,
             conditions=list(conditions),
-            created_at=datetime.now().isoformat(timespec="seconds"),
+            created_at=datetime.now(IST_ZONE).isoformat(timespec="seconds"),
         )
         self._alerts.append(alert)
         self._save()
@@ -242,7 +243,8 @@ class StrategyConditionMonitor:
             try:
                 snap = analyse(sym, exch)
                 symbols[(sym, exch)] = snap
-            except Exception:
+            except Exception as e_snap:
+                logger.debug(f"[strategy_condition_monitor] analyse({sym}) failed: {e_snap}")
                 symbols[(sym, exch)] = None
 
         # Fetch ADX lazily for symbols that need it
@@ -264,12 +266,15 @@ class StrategyConditionMonitor:
             # Evaluate all conditions (AND logic)
             try:
                 all_met = all(cond.evaluate(snap) for cond in alert.conditions)
-            except Exception:
+            except Exception as e_eval:
+                logger.debug(
+                    f"[strategy_condition_monitor] condition eval failed for {alert.symbol}: {e_eval}"
+                )
                 all_met = False
 
             if all_met:
                 alert.triggered = True
-                alert.triggered_at = datetime.now().isoformat(timespec="seconds")
+                alert.triggered_at = datetime.now(IST_ZONE).isoformat(timespec="seconds")
                 just_triggered.append(alert)
 
         if just_triggered:

@@ -34,26 +34,13 @@ import concurrent.futures
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import os
-import sys
 import time
 from typing import Any, Optional
 
 # UTF-8 console output for Windows
-if sys.platform == "win32":
-    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[analysis.inflection_scanner] Non-fatal exception suppressed: {e_suppressed}"
-            )
-    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
-        try:
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(
-                f"[analysis.inflection_scanner] Non-fatal exception suppressed: {e_suppressed}"
-            )
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 import numpy as np
 import pandas as pd

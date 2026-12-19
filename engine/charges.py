@@ -167,7 +167,9 @@ def calculate_transaction_charges(
     q = Decimal(str(abs(quantity)))
     turnover = p * q
 
-    if turnover <= Decimal("0"):
+    if turnover <= Decimal("0") and not (
+        option_exercised and intrinsic_value and intrinsic_value > 0
+    ):
         return TransactionCostBreakdown(
             segment=segment,
             side=side,

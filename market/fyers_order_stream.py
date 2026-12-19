@@ -46,6 +46,17 @@ class FyersOrderStreamManager:
 
     def start(self, access_token: str, app_id: str = "") -> None:
         """Start the Fyers Order WebSocket in a background daemon thread."""
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            if is_broker_ws_delegated_to_compute():
+                logger.info(
+                    "[OrderStream] Control-plane role active; delegating OrderSocket to compute worker."
+                )
+                return
+        except Exception as exc_role:
+            logger.debug(f"[OrderStream] Process role check note: {exc_role}")
+
         target_token = (
             f"{app_id}:{access_token}" if app_id and ":" not in access_token else access_token
         )
@@ -231,10 +242,12 @@ class FyersOrderStreamManager:
                 return
             acquired_slot = True
 
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._ws = order_ws.FyersOrderSocket(
                 access_token=self._access_token,
                 write_to_file=True,
-                log_path="",
+                log_path=_sdk_log_dir(),
                 on_orders=self._handle_orders,
                 on_trades=self._handle_trades,
                 on_positions=self._handle_positions,

@@ -29,16 +29,16 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
+from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Optional
 
-from config.paths import app_data_path
+from storage.consolidated_topology import resolve_store_path
 
 logger = logging.getLogger("engine.incubation_radar")
 
 _DB_LOCK = threading.RLock()
-_DEFAULT_DB_PATH = str(app_data_path("incubation_pipeline.db"))
 
 
 @dataclass
@@ -71,44 +71,52 @@ class IncubatedCandidate:
         return asdict(self)
 
 
+_INITIALIZED_DB_PATHS: set[str] = set()
+
+
 def _get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    path = db_path or str(app_data_path("incubation_pipeline.db"))
+    path = db_path or str(resolve_store_path("alerts", "incubation_pipeline.db"))
     from engine.db_pool import open_sqlite_connection
 
     conn = open_sqlite_connection(path, timeout_sec=15.0)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS incubation_pipeline (
-            symbol TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            sector TEXT NOT NULL,
-            horizon TEXT NOT NULL,
-            cycle_state TEXT NOT NULL,
-            eta_days INTEGER NOT NULL,
-            eta_label TEXT NOT NULL,
-            entry_pivot REAL NOT NULL,
-            current_price REAL NOT NULL,
-            stop_loss REAL NOT NULL,
-            target_1 REAL NOT NULL,
-            target_2 REAL NOT NULL,
-            target_moonshot REAL NOT NULL,
-            risk_reward_ratio REAL NOT NULL,
-            conviction_score INTEGER NOT NULL,
-            primary_archetype TEXT NOT NULL,
-            catalyst_badges_json TEXT NOT NULL,
-            catalyst_summary TEXT,
-            added_at TEXT NOT NULL,
-            last_evaluated_at TEXT NOT NULL,
-            days_in_incubation INTEGER DEFAULT 0,
-            user_notes TEXT DEFAULT '',
-            is_archived INTEGER DEFAULT 0
-        )
-        """
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_incubation_state ON incubation_pipeline (cycle_state, horizon)"
-    )
-    conn.commit()
+    resolved = str(Path(path).resolve())
+    if resolved not in _INITIALIZED_DB_PATHS:
+        with _DB_LOCK:
+            if resolved not in _INITIALIZED_DB_PATHS:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS incubation_pipeline (
+                        symbol TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        sector TEXT NOT NULL,
+                        horizon TEXT NOT NULL,
+                        cycle_state TEXT NOT NULL,
+                        eta_days INTEGER NOT NULL,
+                        eta_label TEXT NOT NULL,
+                        entry_pivot REAL NOT NULL,
+                        current_price REAL NOT NULL,
+                        stop_loss REAL NOT NULL,
+                        target_1 REAL NOT NULL,
+                        target_2 REAL NOT NULL,
+                        target_moonshot REAL NOT NULL,
+                        risk_reward_ratio REAL NOT NULL,
+                        conviction_score INTEGER NOT NULL,
+                        primary_archetype TEXT NOT NULL,
+                        catalyst_badges_json TEXT NOT NULL,
+                        catalyst_summary TEXT,
+                        added_at TEXT NOT NULL,
+                        last_evaluated_at TEXT NOT NULL,
+                        days_in_incubation INTEGER DEFAULT 0,
+                        user_notes TEXT DEFAULT '',
+                        is_archived INTEGER DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_incubation_state ON incubation_pipeline (cycle_state, horizon)"
+                )
+                conn.commit()
+                _INITIALIZED_DB_PATHS.add(resolved)
     return conn
 
 

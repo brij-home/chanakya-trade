@@ -623,7 +623,8 @@ def evaluate_commodity_adaptive_regime(
     if callable(ref_time):
         try:
             ref_time = ref_time()
-        except Exception:
+        except Exception as exc_rt:
+            logger.debug("[CommodityAdaptiveRegime] ref_time callable skipped: %s", exc_rt)
             ref_time = None
     now_dt = ref_time or datetime.now(IST)
     if hasattr(now_dt, "strftime"):

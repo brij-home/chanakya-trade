@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef, lazy, Suspense } from 'react'
-import { useChatStore, getBaseUrl } from './store/chatStore'
+import { DEFAULT_SIDECAR_PORT, useChatStore, getBaseUrl } from './store/chatStore'
 import { useSSEStream } from './hooks/useSSEStream'
 import { useMarketClock } from './hooks/useMarketClock'
 import ActivityBar from './components/Shell/ActivityBar'
@@ -88,11 +88,16 @@ function useTheme() {
 }
 
 /* ── Web Audio Chime (Institutional 2-tone chime) ────────────────────────── */
+let _sharedAudioCtx = null
 function playAlertChime() {
   try {
-    const AudioContext = window.AudioContext || window.webkitAudioContext
-    if (!AudioContext) return
-    const ctx = new AudioContext()
+    const AudioContextCtor = window.AudioContext || window.webkitAudioContext
+    if (!AudioContextCtor) return
+    if (!_sharedAudioCtx || _sharedAudioCtx.state === 'closed') {
+      _sharedAudioCtx = new AudioContextCtor()
+    }
+    const ctx = _sharedAudioCtx
+    if (ctx.state === 'suspended' && ctx.resume) ctx.resume().catch(() => {})
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
     osc.type = 'sine'
@@ -193,8 +198,8 @@ export default function App() {
     if (isWeb) {
       const checkReady = async () => {
         const currentPort = parseInt(window.location.port, 10) === 5173
-          ? 8765
-          : parseInt(window.location.port, 10) || 8765
+          ? DEFAULT_SIDECAR_PORT
+          : parseInt(window.location.port, 10) || DEFAULT_SIDECAR_PORT
         setPort(currentPort)
         try {
           const res = await fetch(`${getBaseUrl(currentPort)}/api/onboarding/status`, {
@@ -848,7 +853,7 @@ export default function App() {
 
         {/* View Container */}
         <div className="workspace-content flex flex-col flex-1 min-h-0 overflow-hidden">
-          <ErrorBoundary title="Workspace View">
+          <ErrorBoundary key={activeView} title="Workspace View">
             <Suspense fallback={<ViewLoader label={`Loading ${activeView}...`} />}>
               {activeView === 'terminal' && (
                 <TerminalView

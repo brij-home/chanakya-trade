@@ -33,6 +33,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
+
+from config.constants import IST_ZONE
 from typing import Generator, Optional
 
 logger = logging.getLogger("engine.risk_limits")
@@ -73,12 +75,12 @@ class RiskLimitError(Exception):
 
 
 def _db_path() -> Path:
-    from config.paths import app_data_path
-
     path = os.environ.get("RISK_DB_PATH")
     if path:
         return Path(path)
-    return app_data_path("risk_limits.db")
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("oms", "risk_limits.db")
 
 
 class RiskLimits:
@@ -738,7 +740,7 @@ class RiskLimits:
                     quantity,
                     price,
                     pnl,
-                    datetime.now().isoformat(),
+                    datetime.now(IST_ZONE).isoformat(),
                     acc,
                     md,
                     slv,

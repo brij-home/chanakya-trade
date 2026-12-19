@@ -390,6 +390,15 @@ def register_market_tools(reg: "ToolRegistry") -> None:
         fn=_get_iv_rank_payload,
     )
 
+    def _compute_rv_rank_payload(symbol: str) -> dict[str, Any]:
+        from analysis.options import compute_realized_volatility_rank_from_history
+
+        return {
+            "realized_volatility_rank": compute_realized_volatility_rank_from_history(symbol),
+            "status": "AVAILABLE_WITH_REALIZED_VOLATILITY_ONLY",
+            "method": "30-day rolling annualized historical volatility rank",
+        }
+
     reg.register(
         name="get_realized_volatility_rank",
         description=(
@@ -402,13 +411,7 @@ def register_market_tools(reg: "ToolRegistry") -> None:
             "properties": {"symbol": {"type": "string"}},
             "required": ["symbol"],
         },
-        fn=lambda symbol: {
-            "realized_volatility_rank": __import__(
-                "analysis.options", fromlist=["compute_realized_volatility_rank_from_history"]
-            ).compute_realized_volatility_rank_from_history(symbol),
-            "status": "AVAILABLE_WITH_REALIZED_VOLATILITY_ONLY",
-            "method": "30-day rolling annualized historical volatility rank",
-        },
+        fn=_compute_rv_rank_payload,
     )
 
     reg.register(

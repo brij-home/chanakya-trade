@@ -575,6 +575,7 @@ class UnifiedFyersRateGate:
             self._daily_requests = requests
             self._daily_data_requests = requests
             self._daily_tx_requests = 0
+            self._daily_by_category = {c: 0 for c in FyersCallCategory}
             self._daily_429_strikes = 0
             self._daily_429_strikes_data = 0
             self._daily_429_strikes_tx = 0
@@ -583,6 +584,9 @@ class UnifiedFyersRateGate:
             self._minute_shield_active_tx = False
             self._cooldown_until = 0.0
             self._cooldown_until_tx = 0.0
+            self._gcra_tat_data = 0.0
+            self._gcra_tat_tx = 0.0
+            self._last_429_ts = 0.0
             self._aimd_scale_data = 1.0
             self._aimd_scale_tx = 1.0
             self._quota_dirty = False
@@ -752,10 +756,11 @@ class UnifiedFyersRateGate:
     def record_external_exhaustion(self, bucket: str = "DATA") -> None:
         """Explicitly record that Fyers returned 429 daily limit reached."""
         with self._lock:
-            target_val = int(self._max_per_day) + 500
             if (bucket or "DATA").strip().upper() == "TX":
+                target_val = int(self._tx_max_per_day) + 500
                 self._daily_tx_requests = max(self._daily_tx_requests, target_val)
             else:
+                target_val = int(self._max_per_day) + 500
                 self._daily_data_requests = max(self._daily_data_requests, target_val)
             self._daily_requests = max(
                 self._daily_requests, self._daily_data_requests + self._daily_tx_requests
@@ -1052,6 +1057,7 @@ class UnifiedFyersRateGate:
         category: Optional[FyersCallCategory] = None,
         *,
         include_waiters: bool = True,
+        action_priority: Optional[int] = None,
     ) -> float:
         """Calculate minimum sleep needed across independent DATA vs TX buckets with AIMD scaling."""
         is_tx = _is_tx_category(category)
@@ -1098,7 +1104,13 @@ class UnifiedFyersRateGate:
             if gcra_wait > sleep_sec:
                 sleep_sec = gcra_wait
 
-        if is_tx and self._cooldown_until_tx > now and category != FyersCallCategory.ORDER:
+        _eff_order_prio = (
+            int(action_priority) if action_priority is not None else int(OrderActionPriority.ENTRY)
+        )
+        _is_urgent_order_action = category == FyersCallCategory.ORDER and _eff_order_prio < int(
+            OrderActionPriority.ENTRY
+        )
+        if is_tx and self._cooldown_until_tx > now and not _is_urgent_order_action:
             sleep_sec = max(sleep_sec, self._cooldown_until_tx - now)
         elif not is_tx and self._cooldown_until > now:
             sleep_sec = max(sleep_sec, self._cooldown_until - now)
@@ -1388,7 +1400,9 @@ class UnifiedFyersRateGate:
             elif shed_reason is None:
                 bucket_heap = self._waiters_tx if is_tx else self._waiters_data
                 # Immediate fast-path grant when target bucket queue is empty and no delay needed
-                sleep_needed = self._calculate_sleep_needed(now, category=category)
+                sleep_needed = self._calculate_sleep_needed(
+                    now, category=category, action_priority=sub_prio
+                )
                 if (
                     not bucket_heap
                     and not any(
@@ -1463,8 +1477,17 @@ class UnifiedFyersRateGate:
 
                     if bucket_heap and bucket_heap[0][1] == tie_breaker:
                         waiter_cat = bucket_heap[0][2]
+                        waiter_prio = bucket_heap[0][0]
+                        _w_sub_prio = (
+                            int(waiter_prio[1])
+                            if isinstance(waiter_prio, tuple) and len(waiter_prio) >= 2
+                            else None
+                        )
                         sleep_needed = self._calculate_sleep_needed(
-                            now, category=waiter_cat, include_waiters=False
+                            now,
+                            category=waiter_cat,
+                            include_waiters=False,
+                            action_priority=_w_sub_prio,
                         )
                         if sleep_needed <= 0.0:
                             heapq.heappop(bucket_heap)
@@ -1476,8 +1499,17 @@ class UnifiedFyersRateGate:
                         sleep_to_use = sleep_needed
                     else:
                         head_cat = bucket_heap[0][2] if bucket_heap else category
+                        head_prio = bucket_heap[0][0] if bucket_heap else None
+                        _h_sub_prio = (
+                            int(head_prio[1])
+                            if isinstance(head_prio, tuple) and len(head_prio) >= 2
+                            else None
+                        )
                         head_sleep = self._calculate_sleep_needed(
-                            now, category=head_cat, include_waiters=False
+                            now,
+                            category=head_cat,
+                            include_waiters=False,
+                            action_priority=_h_sub_prio,
                         )
                         sleep_to_use = max(0.02, min(0.25, head_sleep + 0.02))
 

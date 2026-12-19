@@ -93,16 +93,16 @@ export default function DeltaHedgeCard({ data, onOpenOrderTicket }) {
     },
     {
       id: 'RATIO',
-      title: 'Dynamic Ratio Spread',
-      badge: 'Vega/Theta Harvest',
+      title: 'Dynamic Ratio Spread (UNLIMITED TAIL RISK)',
+      badge: 'Naked Tail Risk • Not Defined-Risk',
       action: 'SPREAD',
       instrument: `BUY ${optionStrike} ${optionType} + SELL 2x ${otmStrike} ${optionType}`,
       lots: baseLots,
       quantity: baseLots * lotSize,
       deltaImpact: `${gapQty > 0 ? '-' : '+'}${(baseLots * lotSize * 0.70).toFixed(0)} shares`,
       estMargin: Math.round(baseLots * lotSize * (spotPrice * 0.004)),
-      desc: `Neutralizes delta while monetizing implied volatility decay across strikes.`,
-      icon: '⚖️',
+      desc: `WARNING: Unhedged extra short option carries unlimited upside/downside tail risk. Add a protective wing before treating as defined-risk.`,
+      icon: '⚠️',
     },
   ]
 
@@ -114,7 +114,7 @@ export default function DeltaHedgeCard({ data, onOpenOrderTicket }) {
 
   // Dynamic Why, When, How narratives
   const whyNarrative = d.why || `Your active ${posMultiplier}-lot position carries a net ${totalUnitDelta >= 0 ? 'Long' : 'Short'} Delta of ${totalUnitDelta >= 0 ? '+' : ''}${totalUnitDelta.toFixed(2)} (${currentDeltaQty >= 0 ? '+' : ''}${currentDeltaQty.toFixed(0)} delta shares). For every 1% move (~₹${pointMove1Pct.toFixed(0)} pts) in ${underlying}, your book experiences an immediate ₹${Math.abs(cashSensitivity1Pct).toLocaleString('en-IN')} directional P&L swing. Hedging isolates your pure Theta time-decay edge from directional whipsaws.`
-  const whenNarrative = d.when || `1. Spot Drift: Rebalance when ${underlying} moves > ±0.75% (±${Math.round(spotPrice * 0.0075)} pts) from current spot ₹${spotPrice.toLocaleString('en-IN')}.\n2. Delta Tolerance: Rebalance when Net Delta drifts beyond ±0.15 from your target.\n3. End-of-Day Window: Execute at 03:15 PM IST to neutralize overnight gap risk before market close.`
+  const whenNarrative = d.when || `1. Spot Drift: Rebalance when ${underlying} moves > ±0.75% (±${Math.round(spotPrice * 0.0075)} pts) from current spot ₹${spotPrice.toLocaleString('en-IN')}.\n2. Delta Tolerance: Rebalance when Net Delta drifts beyond ±0.15 from your target.\n3. End-of-Day Window: Rebalance ahead of the active broker/exchange square-off cutoff (check market schedule for expiring index vs non-expiring derivatives).`
   const howNarrative = d.how || `Route a LIMIT order to ${activeRecipe.action} ${activeRecipe.lots} Lot${activeRecipe.lots > 1 ? 's' : ''} (${activeRecipe.quantity} Qty) of ${activeRecipe.instrument} at ₹${spotPrice.toLocaleString('en-IN')} (Est. Margin: ₹${activeRecipe.estMargin.toLocaleString('en-IN')}). Place a protective invalidation stop ±${Math.round(spotPrice * 0.005)} pts away.`
 
   const handleStageOrder = (recipe) => {

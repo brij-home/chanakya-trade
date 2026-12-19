@@ -30,7 +30,6 @@ import logging
 import os
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -44,7 +43,7 @@ from engine.option_resolver import (
 from engine.position_sizer import get_lot_size
 
 logger = logging.getLogger("chanakya.detectors.breakout_retest")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def _compute_atr(df: pd.DataFrame, period: int = 14) -> float:

@@ -20,13 +20,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
-from config.paths import app_data_path
+from storage.consolidated_topology import resolve_store_path
 import numpy as np
 
 logger = logging.getLogger("chanakya.engine.episodic_memory")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 @dataclass
@@ -88,9 +87,8 @@ class EpisodicTradeMemoryStore:
         if db_path:
             self._db_path = Path(db_path)
         else:
-            base_dir = app_data_path("memory")
-            base_dir.mkdir(parents=True, exist_ok=True)
-            self._db_path = base_dir / "trade_episodes.db"
+            self._db_path = resolve_store_path("alerts", "memory/trade_episodes.db")
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._init_db()
 

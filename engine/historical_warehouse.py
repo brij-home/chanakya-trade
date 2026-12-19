@@ -576,7 +576,7 @@ class HistoricalWarehouse:
                 )
                 return 0
 
-            to_dt = to_date or datetime.now()
+            to_dt = to_date or datetime.now(IST).replace(tzinfo=None)
             from_dt = from_date or (to_dt - timedelta(days=days))
 
             fetch_fn = getattr(broker, "get_historical_data", None)
@@ -670,7 +670,7 @@ class HistoricalWarehouse:
 
         targets = list(symbols or ["NIFTY", "BANKNIFTY", "SENSEX", "MIDCPNIFTY"])
         seconds_saved: dict[str, int] = {}
-        to_dt = datetime.now()
+        to_dt = datetime.now(IST).replace(tzinfo=None)
         from_dt = to_dt - timedelta(days=5)
         for sym in targets:
             try:
@@ -758,7 +758,10 @@ class HistoricalWarehouse:
                                 contracts = []
                             try:
                                 _exp_dt = datetime.strptime(exp_str[:10], "%Y-%m-%d")
-                                _exp_to = min(datetime.now(), _exp_dt + timedelta(hours=16))
+                                _exp_to = min(
+                                    datetime.now(IST).replace(tzinfo=None),
+                                    _exp_dt + timedelta(hours=16),
+                                )
                                 _exp_from = _exp_dt - timedelta(days=5)
                             except ValueError:
                                 _exp_from, _exp_to = None, None

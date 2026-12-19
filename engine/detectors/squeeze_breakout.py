@@ -8,7 +8,6 @@ import logging
 import os
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -23,7 +22,7 @@ from engine.dynamic_risk import resolve_price_tier
 from market.instruments import format_strike
 
 logger = logging.getLogger(__name__)
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def compute_adx(df: Any, period: int = 14) -> tuple[float, float]:

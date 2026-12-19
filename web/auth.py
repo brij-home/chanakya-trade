@@ -12,6 +12,7 @@ import logging
 logger = logging.getLogger("web.auth")
 
 
+import asyncio
 import os
 import re
 import secrets
@@ -30,8 +31,13 @@ DB_PATH = Path(os.environ.get("AUTH_DB_PATH", app_data_path("users.db")))
 
 
 def _db_path() -> Path:
-    """Return the active auth DB path, allowing tests/containers to override it."""
-    return Path(os.environ.get("AUTH_DB_PATH", DB_PATH))
+    """Return the active auth DB path, allowing tests/containers/4-DB opt-in to override it."""
+    env_override = os.environ.get("AUTH_DB_PATH")
+    if env_override:
+        return Path(env_override)
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("platform", "users.db")
 
 
 def init_db() -> None:
@@ -419,16 +425,18 @@ async def signup(body: AuthBody, response: Response, request: Request):
         raise HTTPException(400, "Password must be at least 8 characters")
 
     try:
-        if os.environ.get("DEPLOY_MODE", "") == "self-hosted":
-            user = create_initial_user(body.email, body.password)
+        deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
+        is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+        if is_hosted:
+            user = await asyncio.to_thread(create_initial_user, body.email, body.password)
         else:
-            user = create_user(body.email, body.password)
+            user = await asyncio.to_thread(create_user, body.email, body.password)
     except PermissionError as e:
         raise HTTPException(403, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    session_id = create_session(user["id"], user["email"])
+    session_id = await asyncio.to_thread(create_session, user["id"], user["email"])
     deploy_mode = os.environ.get("DEPLOY_MODE", "")
     is_test = bool(
         ("PYTEST_CURRENT_TEST" in os.environ)
@@ -447,17 +455,9 @@ async def signup(body: AuthBody, response: Response, request: Request):
         httponly=True,
         secure=secure_cookie,
         samesite="lax",
+        path="/",
         max_age=SESSION_TTL_SECONDS,
     )
-    if cookie_name != "session_id":
-        response.set_cookie(
-            key="session_id",
-            value=session_id,
-            httponly=True,
-            secure=secure_cookie,
-            samesite="lax",
-            max_age=SESSION_TTL_SECONDS,
-        )
     return {"ok": True, "email": user["email"]}
 
 
@@ -467,19 +467,22 @@ async def login(body: AuthBody, response: Response, request: Request):
     client_ip = request.client.host if request.client else "unknown"
     rate_key = f"{client_ip}:{body.email.strip().lower()}"
 
-    if not check_rate_limit(rate_key):
+    ip_rate_key = f"ip:{client_ip}"
+    if not check_rate_limit(rate_key, ip=client_ip) or not check_rate_limit(ip_rate_key):
         raise HTTPException(
             429,
             f"Too many failed login attempts. Please wait {int(LOGIN_WINDOW_SECONDS)} seconds before retrying.",
         )
 
-    user = verify_user(body.email, body.password)
+    user = await asyncio.to_thread(verify_user, body.email, body.password)
     if not user:
         record_login_failure(rate_key)
+        record_login_failure(ip_rate_key)
         raise HTTPException(401, "Invalid email or password")
 
     reset_login_failures(rate_key)
-    session_id = create_session(user["id"], user["email"])
+    reset_login_failures(ip_rate_key)
+    session_id = await asyncio.to_thread(create_session, user["id"], user["email"])
     deploy_mode = os.environ.get("DEPLOY_MODE", "")
     is_test = bool(
         ("PYTEST_CURRENT_TEST" in os.environ)
@@ -498,17 +501,9 @@ async def login(body: AuthBody, response: Response, request: Request):
         httponly=True,
         secure=secure_cookie,
         samesite="lax",
+        path="/",
         max_age=SESSION_TTL_SECONDS,
     )
-    if cookie_name != "session_id":
-        response.set_cookie(
-            key="session_id",
-            value=session_id,
-            httponly=True,
-            secure=secure_cookie,
-            samesite="lax",
-            max_age=SESSION_TTL_SECONDS,
-        )
     return {"ok": True, "email": user["email"]}
 
 
@@ -517,9 +512,9 @@ async def logout(request: Request, response: Response):
     """Delete session and clear cookie."""
     session_id = request.cookies.get("__Host-session_id") or request.cookies.get("session_id")
     if session_id:
-        delete_session(session_id)
-    response.delete_cookie("session_id")
-    response.delete_cookie("__Host-session_id")
+        await asyncio.to_thread(delete_session, session_id)
+    response.delete_cookie("session_id", path="/")
+    response.delete_cookie("__Host-session_id", path="/")
     return {"ok": True}
 
 
@@ -529,7 +524,7 @@ async def me(request: Request):
     session_id = request.cookies.get("__Host-session_id") or request.cookies.get("session_id")
     if not session_id:
         raise HTTPException(401, "Not authenticated")
-    session = get_session(session_id)
+    session = await asyncio.to_thread(get_session, session_id)
     if not session:
         raise HTTPException(401, "Session expired")
     return {"email": session["email"], "user_id": session["user_id"]}
@@ -543,7 +538,7 @@ async def require_auth(request: Request) -> dict:
     session_id = request.cookies.get("__Host-session_id") or request.cookies.get("session_id")
     if not session_id:
         raise HTTPException(401, "Not authenticated")
-    session = get_session(session_id)
+    session = await asyncio.to_thread(get_session, session_id)
     if not session:
         raise HTTPException(401, "Session expired")
     return session

@@ -307,6 +307,7 @@ def test_active_unknown_freeze_blocks_new_live_order(tmp_path, monkeypatch):
 
     mock_b = _MockBroker(account_id)
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_b)
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr("market.quotes.get_quote", lambda instruments: {instruments[0]: quote})
 
     class _PassPretrade:

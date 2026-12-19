@@ -692,8 +692,8 @@ def train_lgbm_purged_meta_model(
                 sharpe_val = round(
                     float((np.mean(rets) / sd) * np.sqrt(52.0)) if sd > 1e-9 else 0.0, 3
                 )
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc_pnl:
+            logger.debug("[alpha.meta_model] Optional OOS PnL summary skipped: %s", exc_pnl)
 
     final_bundle = _fit_fold_calibrated_bundle(X, y, sleeves, runtime_profile)
     return LGBMPurgedMetaArtifact(

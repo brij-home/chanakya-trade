@@ -23,7 +23,6 @@ import os
 import sys
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
-from zoneinfo import ZoneInfo
 import pandas as pd
 
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -33,13 +32,13 @@ if repo_root not in sys.path:
 os.environ["CHANAKYA_TESTING"] = "1"
 os.environ["TRADING_MODE"] = "PAPER"
 
+from config.constants import IST_ZONE as IST
 from engine.alert_model import AutoAlert
 from engine.auto_alert_engine import AutoAlertEngine
 from engine.detectors.index_call_setup import detect_index_call_setup
 from engine.telemetry import record_event, get_recent_events
 from tests.test_v_reversal_and_ord_setups import MockOptionContract, _make_reversal_ohlcv
 
-IST = ZoneInfo("Asia/Kolkata")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("telemetry_harness")
 

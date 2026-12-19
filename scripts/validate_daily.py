@@ -22,12 +22,15 @@ import sys
 import subprocess
 import time
 
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception as e_suppressed:
-        logger.debug(f"[scripts.validate_daily] Non-fatal exception suppressed: {e_suppressed}")
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 
 def run_step(title: str, cmd: str, cwd: str | None = None) -> bool:

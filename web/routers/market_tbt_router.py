@@ -87,16 +87,22 @@ async def get_fyers_50_depth_endpoint(symbol: str):
     Retrieve real-time 50-level Depth of Market (DOM) from Fyers TBT feed.
     Includes OBI-50, resting iceberg walls, and density score.
     """
-    from config.runtime_profile import get_process_role
+    from config.runtime_profile import is_broker_ws_delegated_to_compute
+    from engine.compute_telemetry import (
+        enqueue_compute_command_if_delegated,
+        get_bridged_tbt_depth,
+    )
     from market.fyers_tbt_manager import fyers_tbt_manager
 
-    if get_process_role() == "control":
-        from engine.compute_telemetry import enqueue_compute_command, get_bridged_tbt_depth
-
+    if is_broker_ws_delegated_to_compute():
         bridged = await asyncio.to_thread(get_bridged_tbt_depth, symbol)
         if bridged:
             return {"status": "ok", "data": bridged}
-        enqueue_compute_command("tbt_subscribe", {"symbols": [symbol]})
+        await asyncio.to_thread(
+            enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": [symbol]}
+        )
+        data = await asyncio.to_thread(fyers_tbt_manager.get_50_depth, symbol)
+        return {"status": "ok", "data": data}
     # Auto-subscribe so subsequent queries stay warm
     fyers_tbt_manager.subscribe([symbol])
     data = await asyncio.to_thread(fyers_tbt_manager.get_50_depth, symbol)
@@ -127,7 +133,7 @@ async def post_fyers_tbt_audit_endpoint(req: dict[str, Any]):
 @router.post("/api/fyers/tbt-subscribe", tags=["Fyers 50-Depth TBT"])
 async def post_fyers_tbt_subscribe_endpoint(req: dict[str, Any]):
     """Dynamically register active symbol for 50-depth streaming."""
-    from config.runtime_profile import get_process_role
+    from engine.compute_telemetry import enqueue_compute_command_if_delegated
     from market.fyers_tbt_manager import fyers_tbt_manager
 
     symbols = req.get("symbols", [])
@@ -136,10 +142,9 @@ async def post_fyers_tbt_subscribe_endpoint(req: dict[str, Any]):
     if "symbol" in req and req["symbol"] not in symbols:
         symbols.append(req["symbol"])
 
-    if get_process_role() == "control":
-        from engine.compute_telemetry import enqueue_compute_command
-
-        await asyncio.to_thread(enqueue_compute_command, "tbt_subscribe", {"symbols": symbols})
+    if await asyncio.to_thread(
+        enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": symbols}
+    ):
         return {"status": "ok", "subscribed": symbols, "delegated_to_compute": True}
 
     await asyncio.to_thread(fyers_tbt_manager.subscribe, symbols)
@@ -149,10 +154,10 @@ async def post_fyers_tbt_subscribe_endpoint(req: dict[str, Any]):
 @router.get("/api/fyers/tbt-status", tags=["Fyers 50-Depth TBT"])
 async def get_fyers_tbt_status_endpoint():
     """Returns real-time 15-slot allocation and status of Fyers TBT depth engine."""
-    from config.runtime_profile import get_process_role
+    from config.runtime_profile import is_broker_ws_delegated_to_compute
     from market.fyers_tbt_manager import fyers_tbt_manager
 
-    if get_process_role() == "control":
+    if is_broker_ws_delegated_to_compute():
         from engine.compute_telemetry import get_bridged_tbt_status
 
         bridged = await asyncio.to_thread(get_bridged_tbt_status)
@@ -173,7 +178,7 @@ async def post_fyers_tbt_evict_endpoint(
     Manually evict a symbol/strike from 15-slot TBT market depth.
     Unsubscribes from WebSocket and applies an eviction cooldown.
     """
-    from config.runtime_profile import get_process_role
+    from engine.compute_telemetry import enqueue_compute_command_if_delegated
     from market.fyers_tbt_manager import fyers_tbt_manager
 
     target = symbol or (req.get("symbol") if req else None) or ""
@@ -183,14 +188,11 @@ async def post_fyers_tbt_evict_endpoint(
     cd = float(
         req.get("cooldown_seconds") if req and "cooldown_seconds" in req else cooldown_seconds
     )
-    if get_process_role() == "control":
-        from engine.compute_telemetry import enqueue_compute_command
-
-        await asyncio.to_thread(
-            enqueue_compute_command,
-            "tbt_evict",
-            {"symbol": target, "cooldown_seconds": cd},
-        )
+    if await asyncio.to_thread(
+        enqueue_compute_command_if_delegated,
+        "tbt_evict",
+        {"symbol": target, "cooldown_seconds": cd},
+    ):
         return {"status": "ok", "evicted": target, "delegated_to_compute": True}
 
     res = await asyncio.to_thread(fyers_tbt_manager.evict_symbol, target, cooldown_sec=cd)
@@ -202,14 +204,13 @@ async def post_fyers_tbt_clear_cooldowns_endpoint(req: Optional[dict[str, Any]] 
     """
     Manually clear all eviction cooldowns (or for a specific symbol) to instantly liberate slots.
     """
-    from config.runtime_profile import get_process_role
+    from engine.compute_telemetry import enqueue_compute_command_if_delegated
     from market.fyers_tbt_manager import fyers_tbt_manager
 
     target = (req.get("symbol") if req else None) or None
-    if get_process_role() == "control":
-        from engine.compute_telemetry import enqueue_compute_command
-
-        await asyncio.to_thread(enqueue_compute_command, "tbt_clear_cooldowns", {"symbol": target})
+    if await asyncio.to_thread(
+        enqueue_compute_command_if_delegated, "tbt_clear_cooldowns", {"symbol": target}
+    ):
         return {"status": "ok", "cleared": target or "ALL", "delegated_to_compute": True}
 
     res = await asyncio.to_thread(fyers_tbt_manager.clear_eviction_cooldowns, symbol=target)
@@ -219,14 +220,13 @@ async def post_fyers_tbt_clear_cooldowns_endpoint(req: Optional[dict[str, Any]] 
 @router.post("/api/fyers/tbt-rebalance", tags=["Fyers 50-Depth TBT"])
 async def post_fyers_tbt_rebalance_endpoint(req: Optional[dict[str, Any]] = None):
     """Manually rebalance the 15-slot TBT grid and cleanse stale scouts."""
-    from config.runtime_profile import get_process_role
+    from engine.compute_telemetry import enqueue_compute_command_if_delegated
     from market.fyers_tbt_manager import fyers_tbt_manager
 
     session = req.get("session") if req else None
-    if get_process_role() == "control":
-        from engine.compute_telemetry import enqueue_compute_command
-
-        await asyncio.to_thread(enqueue_compute_command, "tbt_rebalance", {"session": session})
+    if await asyncio.to_thread(
+        enqueue_compute_command_if_delegated, "tbt_rebalance", {"session": session}
+    ):
         return {"status": "ok", "delegated_to_compute": True}
 
     res = await asyncio.to_thread(fyers_tbt_manager.rebalance_grid_now, session=session)
@@ -236,14 +236,14 @@ async def post_fyers_tbt_rebalance_endpoint(req: Optional[dict[str, Any]] = None
 @router.post("/api/fyers/tbt-focus", tags=["Fyers 50-Depth TBT"])
 async def post_fyers_tbt_focus_endpoint(req: dict[str, Any]):
     """Set primary focus index for TBT depth ('NIFTY', 'BANKNIFTY', 'SENSEX', or null/balanced)."""
-    from config.runtime_profile import get_process_role
+    from engine.compute_telemetry import (
+        enqueue_compute_command_if_delegated,
+        get_bridged_tbt_status,
+    )
     from market.fyers_tbt_manager import fyers_tbt_manager
 
     focus = req.get("focus") or req.get("index") or None
-    if get_process_role() == "control":
-        from engine.compute_telemetry import enqueue_compute_command, get_bridged_tbt_status
-
-        await asyncio.to_thread(enqueue_compute_command, "tbt_focus", {"focus": focus})
+    if await asyncio.to_thread(enqueue_compute_command_if_delegated, "tbt_focus", {"focus": focus}):
         status = await asyncio.to_thread(get_bridged_tbt_status) or {}
         return {
             "status": "ok",

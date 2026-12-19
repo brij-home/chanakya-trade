@@ -137,7 +137,7 @@ def test_order_socket_paused_in_data_mode_and_5ws_arbiter(monkeypatch):
     assert arb.acquire_slot("L2_DEPTH") is True
 
 
-def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch):
+def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch, tmp_path):
     from market.fyers_sdk_hardening import _O1MessageDeque, install_fyers_sdk_hardening
 
     q = _O1MessageDeque(["a", "b", "c"])
@@ -155,7 +155,7 @@ def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch):
 
     get_fyers_ws_arbiter().reset_multiplex_depth_support()
     sock = data_ws.FyersDataSocket(
-        access_token="APP:TOK", log_path="", litemode=False, write_to_file=False
+        access_token="APP:TOK", log_path=str(tmp_path), litemode=False, write_to_file=False
     )
     sent_msgs = []
     sock.add_message = lambda m: sent_msgs.append(m)
@@ -169,7 +169,7 @@ def test_sdk_hardening_channel_nonpause_deque_and_local_hsm(monkeypatch):
     assert b"RESUME-12" in sent_msgs
 
     # Local SymbolConversion via symbol_master fyToken without network POST
-    sc = data_ws.SymbolConversion("APP:TOK", "SymbolUpdate", "")
+    sc = data_ws.SymbolConversion("APP:TOK", "SymbolUpdate", str(tmp_path))
     fake_info = {"fyToken": "101126031900012345"}
     with patch("market.symbol_master.get_symbol_info", return_value=fake_info):
         res_map, wrong, idx_dp, err = sc.symbol_to_hsmtoken(["NFO:NIFTY26DECFUT"])

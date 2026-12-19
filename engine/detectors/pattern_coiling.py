@@ -7,13 +7,12 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 from engine.alert_identity import generate_alert_id
 from engine.alert_model import AutoAlert
 
 logger = logging.getLogger(__name__)
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def detect_learned_pattern_coiling(

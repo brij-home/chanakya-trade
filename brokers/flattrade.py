@@ -18,7 +18,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, quote, urlparse
-from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -260,7 +259,8 @@ _EXCHANGE_MAP = {
 _PRODUCT_MAP = {"CNC": "C", "MIS": "I", "NRML": "M", "CO": "H", "BO": "B"}
 _REV_PRODUCT_MAP = {v: k for k, v in _PRODUCT_MAP.items()}
 _ORDER_TYPE_MAP = {"MARKET": "MKT", "LIMIT": "LMT", "SL": "SL-LMT", "SL-M": "SL-MKT"}
-_IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as _IST
+
 _FLATTRADE_RESOLVED_CACHE: BoundedTTLCache[str, Any] = BoundedTTLCache(
     ttl_seconds=None,
     max_size=4096,

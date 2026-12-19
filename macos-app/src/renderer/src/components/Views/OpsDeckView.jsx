@@ -26,7 +26,7 @@ export default function OpsDeckView() {
   const [data, setData] = useState(null)
   const [dedicatedTbt, setDedicatedTbt] = useState(null)
   const [loading, setLoading] = useState(false)
-  const [scopeFilter, setScopeFilter] = useState('SESSION')
+  const [scopeFilter, setScopeFilter] = useState('TODAY')
   const [actionInProgress, setActionInProgress] = useState('')
   const [hubFetchError, setHubFetchError] = useState(null)
   const lastAppliedUrlRef = useRef(null)
@@ -49,7 +49,12 @@ export default function OpsDeckView() {
     if (!port) return
     try {
       setLoading(true)
-      const sinceParam = scopeFilter === 'SESSION' ? '&since_boot=true' : ''
+      const sinceParam =
+        scopeFilter === 'SESSION'
+          ? '&since_boot=true'
+          : scopeFilter === 'TODAY'
+            ? '&since_today=true'
+            : ''
       const url = `${getBaseUrl(port)}/api/system/health-hub?limit=150${sinceParam}`
       const res = await fetchJsonWithEtag(url, {
         signal: AbortSignal.timeout(20000),

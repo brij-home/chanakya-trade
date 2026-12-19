@@ -35,16 +35,13 @@ import threading
 import time
 from pathlib import Path
 
-# Ensure UTF-8 console output
-if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
-    except Exception as e_suppressed:
-        logger.debug(f"[scripts.shift_left_check] Non-fatal exception suppressed: {e_suppressed}")
-
-
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 
 def get_optimal_workers(file_count: int | None = None, max_cap: int = 8) -> int:

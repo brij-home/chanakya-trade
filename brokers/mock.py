@@ -12,6 +12,8 @@ Principles:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import os
 from datetime import datetime
 from typing import Optional
@@ -147,7 +149,7 @@ class MockBrokerAPI(BrokerAPI):
                 price=order.price,
                 average_price=order.price or 0.0,
                 filled_quantity=order.quantity,
-                placed_at=datetime.now().strftime("%H:%M:%S"),
+                placed_at=datetime.now(IST_ZONE).strftime("%H:%M:%S"),
             )
         )
         return OrderResponse(

@@ -9,7 +9,7 @@ export default function OpsIncidentsTab({
   incidents = [],
   counts = { P0: 0, P1: 0, P2: 0, P3: 0 },
   telem = {},
-  scopeFilter = 'ALL',
+  scopeFilter = 'TODAY',
   onScopeChange,
   onClearIncidents,
   actionInProgress = '',
@@ -249,14 +249,15 @@ export default function OpsIncidentsTab({
           <div className="h-3 w-px bg-border mx-1" />
           <button
             type="button"
-            onClick={() => onScopeChange?.('ALL')}
+            onClick={() => onScopeChange?.('TODAY')}
             className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer border ${
-              scopeFilter === 'ALL'
-                ? 'bg-elevated border-gold text-gold font-bold'
+              scopeFilter === 'TODAY'
+                ? 'bg-elevated border-sapphire text-sapphire font-bold'
                 : 'border-transparent text-muted hover:text-text'
             }`}
+            title="Show all incidents recorded today (00:00 IST onward), across restarts"
           >
-            All Logs
+            Today (IST)
           </button>
           <button
             type="button"
@@ -268,6 +269,17 @@ export default function OpsIncidentsTab({
             }`}
           >
             Current Session
+          </button>
+          <button
+            type="button"
+            onClick={() => onScopeChange?.('ALL')}
+            className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer border ${
+              scopeFilter === 'ALL'
+                ? 'bg-elevated border-gold text-gold font-bold'
+                : 'border-transparent text-muted hover:text-text'
+            }`}
+          >
+            All Logs
           </button>
 
           <button
@@ -283,14 +295,14 @@ export default function OpsIncidentsTab({
             {groupSimilar ? '✓ Grouped' : 'Ungrouped'}
           </button>
 
-          {(!isAllOrEmpty(selectedPriority) || !isAllOrEmpty(selectedComponent) || searchQuery || scopeFilter !== 'ALL') && (
+          {(!isAllOrEmpty(selectedPriority) || !isAllOrEmpty(selectedComponent) || searchQuery || scopeFilter !== 'TODAY') && (
             <button
               type="button"
               onClick={() => {
                 setSelectedPriority(new Set())
                 setSelectedComponent(new Set())
                 setSearchQuery('')
-                onScopeChange?.('ALL')
+                onScopeChange?.('TODAY')
               }}
               className="px-2 py-0.5 rounded text-[11px] font-mono font-bold text-gold border border-gold/30 hover:bg-gold/10 cursor-pointer"
             >

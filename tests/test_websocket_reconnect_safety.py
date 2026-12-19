@@ -185,7 +185,7 @@ def test_index_setup_effective_dated_cutoff_transition():
     )
 
 
-def test_tbt_sdk_hardening_interruptible_ping_isolated_datastore_and_dedup_on_open():
+def test_tbt_sdk_hardening_interruptible_ping_isolated_datastore_and_dedup_on_open(tmp_path):
     """
     Verify SDK hardening on FyersTbtSocket:
     1. Instances are NOT singletons and own separate DataStore.depth dicts.
@@ -200,7 +200,7 @@ def test_tbt_sdk_hardening_interruptible_ping_isolated_datastore_and_dedup_on_op
     ws1 = tbt_ws.FyersTbtSocket(
         access_token="APP:TOK",
         write_to_file=False,
-        log_path=None,
+        log_path=str(tmp_path),
         on_depth_update=lambda *_a: None,
         on_error=lambda *_a: None,
         on_open=lambda *_a: None,
@@ -209,7 +209,7 @@ def test_tbt_sdk_hardening_interruptible_ping_isolated_datastore_and_dedup_on_op
     ws2 = tbt_ws.FyersTbtSocket(
         access_token="APP:TOK",
         write_to_file=False,
-        log_path=None,
+        log_path=str(tmp_path),
         on_depth_update=lambda *_a: None,
         on_error=lambda *_a: None,
         on_open=lambda *_a: None,

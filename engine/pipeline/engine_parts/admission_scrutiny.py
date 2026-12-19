@@ -445,8 +445,9 @@ class EngineAdmissionScrutinyMixin:
                     )
                     return False
 
-                adj_sync = int(round(scrutiny.score * cb_m)) if cb_m < 1.0 else scrutiny.score
-                alert.confidence = max(alert.confidence, adj_sync)
+                raw_base_sync = int(alert.confidence) if alert.confidence is not None else 0
+                best_sync = max(raw_base_sync, int(scrutiny.score))
+                alert.confidence = int(round(best_sync * cb_m)) if cb_m < 1.0 else best_sync
 
             else:
                 # Urgent signals (Gamma Blast, Circuit Warning): attach initial verified status and trigger async AI enrichment

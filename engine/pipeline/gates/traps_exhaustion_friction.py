@@ -304,16 +304,28 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                         except (TypeError, ValueError):
                             _cand_pb = 0.0
                     if _cand_pb <= 0:
+                        _base_px = entry_anchor if _is_opt else eval_entry
+                        _base_sl_chk = sl if _is_opt else eval_sl
+                        _base_t1_chk = t1 if _is_opt else eval_t1
                         _cand_pb = round(
-                            (eval_entry * (0.94 if _is_opt else 0.996))
+                            (_base_px * (0.94 if _is_opt else 0.996))
                             if _payoff_up
-                            else (eval_entry * 1.004),
+                            else (_base_px * 1.004),
                             2 if not _is_opt else 1,
                         )
+                    else:
+                        _base_sl_chk = sl if _is_opt else eval_sl
+                        _base_t1_chk = t1 if _is_opt else eval_t1
                     _safe_room = (
-                        (_cand_pb > eval_sl * 1.03 and (eval_t1 <= 0 or eval_t1 > _cand_pb))
+                        (
+                            _cand_pb > _base_sl_chk * 1.03
+                            and (_base_t1_chk <= 0 or _base_t1_chk > _cand_pb)
+                        )
                         if _payoff_up
-                        else (_cand_pb < eval_sl * 0.97 and (eval_t1 <= 0 or eval_t1 < _cand_pb))
+                        else (
+                            _cand_pb < _base_sl_chk * 0.97
+                            and (_base_t1_chk <= 0 or _base_t1_chk < _cand_pb)
+                        )
                     )
                     if _cand_pb > 0 and _safe_room:
                         alert.stage = "PRIMED"
@@ -461,7 +473,7 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                     f"Institutional Exhaustion Radar Veto: {exhaustion_verdict.rationale}",
                     flags,
                 )
-        elif exhaustion_verdict.is_exhausted:
+        elif exhaustion_verdict is not None and exhaustion_verdict.is_exhausted:
             flags["exhaustion_warning"] = True
     except Exception as e_exh:
         logger.debug(f"[AlertScrutiny] Exhaustion radar check non-fatal: {e_exh}")

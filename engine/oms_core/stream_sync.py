@@ -270,12 +270,12 @@ def _replay_early_fyers_trades(broker_order_id: str) -> list[dict[str, Any]]:
     except Exception as exc_db:
         logger.debug("[order_lifecycle] Early fill WAL read note for %s: %s", bid, exc_db)
 
-    combined: list[dict[str, Any]] = []
+    combined: list[tuple[str, dict[str, Any]]] = []
     seen_trade_ids: set[str] = set()
     for tid, p in db_pending:
         if tid not in seen_trade_ids and p:
             seen_trade_ids.add(tid)
-            combined.append(p)
+            combined.append((tid, p))
     for p in ram_pending:
         if not isinstance(p, dict):
             continue
@@ -283,24 +283,39 @@ def _replay_early_fyers_trades(broker_order_id: str) -> list[dict[str, Any]]:
         tid = _derive_early_trade_id(bid, p, pj)
         if tid not in seen_trade_ids:
             seen_trade_ids.add(tid)
-            combined.append(p)
+            combined.append((tid, p))
 
     replayed: list[dict[str, Any]] = []
-    for p in combined:
+    succeeded_tids: list[str] = []
+    for tid, p in combined:
         try:
-            replayed.append(ol_facade().apply_fyers_stream_trade_fill({"trades": p}))
+            res = ol_facade().apply_fyers_stream_trade_fill({"trades": p})
+            replayed.append(res)
+            if isinstance(res, dict) and (
+                res.get("recorded") is True
+                or res.get("updated") is True
+                or res.get("duplicate") is True
+                or res.get("reason") in ("DUPLICATE_FILL", "ALREADY_RECORDED")
+            ):
+                succeeded_tids.append(tid)
         except Exception as exc:
-            logger.debug("[order_lifecycle] Early fill replay skipped for %s: %s", bid, exc)
+            logger.warning(
+                "[order_lifecycle] Early fill replay failed (retained in WAL) for %s/%s: %s",
+                bid,
+                tid,
+                exc,
+            )
 
-    if db_pending:
+    if db_pending and succeeded_tids:
         try:
             with ol_facade()._get_orders_pool().transaction() as conn:
-                conn.execute(
-                    "DELETE FROM early_broker_fills WHERE broker_name = 'fyers' AND broker_order_id = ?",
-                    (bid,),
-                )
+                for tid in succeeded_tids:
+                    conn.execute(
+                        "DELETE FROM early_broker_fills WHERE broker_name = 'fyers' AND broker_order_id = ? AND broker_trade_id = ?",
+                        (bid, tid),
+                    )
         except Exception as exc_del:
-            logger.debug("[order_lifecycle] Early fill WAL cleanup note for %s: %s", bid, exc_del)
+            logger.warning("[order_lifecycle] Early fill WAL cleanup note for %s: %s", bid, exc_del)
     return replayed
 
 
@@ -412,6 +427,11 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
                             (cand["order_id"],),
                         ).fetchone()
                         break
+    if row is not None:
+        row_acct = str(row["account_id"] or "").strip()
+        msg_acct = str(payload.get("clientId") or payload.get("fyId") or "").strip()
+        if row_acct and msg_acct and row_acct.upper() != msg_acct.upper():
+            return {"recorded": False, "reason": "ACCOUNT_MISMATCH"}
     if row is None:
         ol_facade()._buffer_early_fyers_trade(broker_order_id, payload)
         return {"recorded": False, "buffered": True, "reason": "ORDER_NOT_IN_LEDGER"}
@@ -558,6 +578,8 @@ def reconcile_fill_driven_protection(
         gtt_id = row["gtt_order_id"] if "gtt_order_id" in row.keys() else None
         needs_live_escalation = False
         esc_params: Optional[dict[str, Any]] = None
+        protected_qty_val = prev_prot_qty
+        deferred_paper_gtt: Optional[dict[str, Any]] = None
         if mode_val in ("PAPER", "SIMULATE"):
             prot_status = (
                 "ACTIVE"
@@ -565,46 +587,22 @@ def reconcile_fill_driven_protection(
                 else "PARTIAL_ACTIVE"
             )
             if verified_qty != prev_prot_qty:
-                try:
-                    from brokers.base import GTTLeg, GTTRequest
-
-                    PaperBroker = ol_paper_broker()
-
-                    paper_broker = PaperBroker()
-                    if gtt_id and hasattr(paper_broker, "cancel_gtt"):
-                        try:
-                            paper_broker.cancel_gtt(str(gtt_id))
-                        except Exception as e_c_gtt:
-                            logger.debug(
-                                f"[order_lifecycle] Paper GTT replace cancel note: {e_c_gtt}"
-                            )
-                    exit_side = "SELL" if str(row["side"]).upper() == "BUY" else "BUY"
-                    leg1 = GTTLeg(price=sl_val, trigger_price=sl_val, quantity=verified_qty)
-                    leg2 = (
-                        GTTLeg(price=tgt_val, trigger_price=tgt_val, quantity=verified_qty)
-                        if tgt_val > 0
-                        else None
-                    )
-                    gtt_res = paper_broker.place_gtt(
-                        GTTRequest(
-                            symbol=str(row["symbol"]),
-                            exchange=str(row["exchange"] or "NSE"),
-                            transaction_type=exit_side,
-                            trigger_type="OCO" if leg2 else "SINGLE",
-                            product=str(row["product"] or "MIS"),
-                            leg1=leg1,
-                            leg2=leg2,
-                        )
-                    )
-                    if getattr(gtt_res, "gtt_id", None):
-                        gtt_id = gtt_res.gtt_id
-                except Exception as e_gtt:
-                    logger.debug(f"[order_lifecycle] Paper fill GTT staging note: {e_gtt}")
-                    prot_status = "DEGRADED"
+                deferred_paper_gtt = {
+                    "old_gtt_id": gtt_id,
+                    "symbol": str(row["symbol"]),
+                    "exchange": str(row["exchange"] or "NSE"),
+                    "exit_side": "SELL" if str(row["side"]).upper() == "BUY" else "BUY",
+                    "product": str(row["product"] or "MIS"),
+                    "sl_val": sl_val,
+                    "tgt_val": tgt_val,
+                    "verified_qty": verified_qty,
+                }
+                prot_status = "PENDING_PROTECTION"
         else:
             if allow_live_gtt and live_broker is not None:
                 exit_side = "SELL" if str(row["side"]).upper() == "BUY" else "BUY"
                 prot_status = "PENDING_PROTECTION"
+                protected_qty_val = 0
                 needs_live_escalation = True
                 esc_params = {
                     "order_id": order_id,
@@ -621,6 +619,7 @@ def reconcile_fill_driven_protection(
             else:
                 # SAFETY_CONTRACTS: Live automatic protective GTT submission remains blocked
                 prot_status = "BLOCKED_LIVE_SAFETY"
+                protected_qty_val = 0
 
         conn.execute(
             """
@@ -639,7 +638,7 @@ def reconcile_fill_driven_protection(
                 verified_qty,
                 avg_fill_px,
                 prot_status,
-                verified_qty,
+                protected_qty_val,
                 gtt_id,
                 now_iso,
                 order_id,
@@ -651,6 +650,67 @@ def reconcile_fill_driven_protection(
             conn.execute(
                 "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
                 (now_iso, order_id),
+            )
+
+    # Execute PaperBroker disk I/O strictly outside orders.db BEGIN IMMEDIATE lock
+    if deferred_paper_gtt is not None:
+        try:
+            from brokers.base import GTTLeg, GTTRequest
+
+            PaperBroker = ol_paper_broker()
+            paper_broker = PaperBroker()
+            if deferred_paper_gtt["old_gtt_id"] and hasattr(paper_broker, "cancel_gtt"):
+                try:
+                    paper_broker.cancel_gtt(str(deferred_paper_gtt["old_gtt_id"]))
+                except Exception as e_c_gtt:
+                    logger.debug(f"[order_lifecycle] Paper GTT replace cancel note: {e_c_gtt}")
+            vqty = deferred_paper_gtt["verified_qty"]
+            leg1 = GTTLeg(
+                price=deferred_paper_gtt["sl_val"],
+                trigger_price=deferred_paper_gtt["sl_val"],
+                quantity=vqty,
+            )
+            leg2 = (
+                GTTLeg(
+                    price=deferred_paper_gtt["tgt_val"],
+                    trigger_price=deferred_paper_gtt["tgt_val"],
+                    quantity=vqty,
+                )
+                if deferred_paper_gtt["tgt_val"] > 0
+                else None
+            )
+            gtt_res = paper_broker.place_gtt(
+                GTTRequest(
+                    symbol=deferred_paper_gtt["symbol"],
+                    exchange=deferred_paper_gtt["exchange"],
+                    transaction_type=deferred_paper_gtt["exit_side"],
+                    trigger_type="OCO" if leg2 else "SINGLE",
+                    product=deferred_paper_gtt["product"],
+                    leg1=leg1,
+                    leg2=leg2,
+                )
+            )
+            if getattr(gtt_res, "gtt_id", None):
+                gtt_id = str(gtt_res.gtt_id)
+                prot_status = "ACTIVE" if vqty >= int(row["quantity"] or vqty) else "PARTIAL_ACTIVE"
+                protected_qty_val = vqty
+            else:
+                prot_status = "DEGRADED"
+                protected_qty_val = 0
+        except Exception as e_gtt:
+            logger.warning(f"[order_lifecycle] Paper fill GTT staging failed: {e_gtt}")
+            prot_status = "DEGRADED"
+            protected_qty_val = 0
+        with ol_facade()._get_orders_pool().transaction() as conn_p:
+            conn_p.execute(
+                "UPDATE orders_ledger SET protection_status = ?, protected_quantity = ?, gtt_order_id = COALESCE(?, gtt_order_id), updated_at = ? WHERE order_id = ?",
+                (
+                    prot_status,
+                    protected_qty_val,
+                    gtt_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                ),
             )
 
     if needs_live_escalation and esc_params is not None:

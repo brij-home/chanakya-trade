@@ -315,8 +315,9 @@ def optimize_option_contract(
 
     if not expiry_code:
         from datetime import datetime
+        from config.constants import IST_ZONE
 
-        expiry_code = datetime.now().strftime("%y%b").upper()
+        expiry_code = datetime.now(IST_ZONE).strftime("%y%b").upper()
 
     contract_sym = f"{exch}:{clean_sym}{expiry_code}{int(best_strike)}{opt_type}"
 

@@ -15,6 +15,146 @@ logger = logging.getLogger("agent.tools.alpha")
 
 def register_alpha_tools(reg: "ToolRegistry") -> None:
     """Register sizing, SMC, VPA, persona council, tax, and screener tools."""
+
+    def _calc_position_size(
+        symbol: str,
+        entry_price: float,
+        stop_loss: float,
+        capital: float = 100000.0,
+        target_price: Optional[float] = None,
+        max_risk_pct: float = 1.5,
+        sizing_model: str = "atr_volatility",
+    ) -> dict[str, Any]:
+        from engine.position_sizer import calculate_position_size
+
+        return calculate_position_size(
+            symbol=symbol,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            capital=capital,
+            target_price=target_price,
+            max_risk_pct=max_risk_pct,
+            sizing_model=sizing_model,
+        ).as_dict()
+
+    def _analyze_ms(symbol: str, exchange: str = "NSE", timeframe: str = "day") -> dict[str, Any]:
+        from analysis.market_structure import analyze_market_structure
+
+        return analyze_market_structure(
+            symbol=symbol, exchange=exchange, timeframe=timeframe
+        ).to_dict()
+
+    def _analyze_vp(symbol: str, exchange: str = "NSE", timeframe: str = "day") -> dict[str, Any]:
+        from analysis.volume_profile import analyze_volume_profile
+
+        return analyze_volume_profile(
+            symbol=symbol, exchange=exchange, timeframe=timeframe
+        ).to_dict()
+
+    def _scan_mb(symbol: str, exchange: str = "NSE") -> dict[str, Any]:
+        from analysis.multibagger import scan_multibagger_opportunity
+
+        return scan_multibagger_opportunity(symbol=symbol, exchange=exchange).to_dict()
+
+    def _audit_lifecycle(
+        symbol: str,
+        entry_price: float,
+        initial_stop_loss: float,
+        current_ltp: Optional[float] = None,
+        position_type: str = "LONG",
+    ) -> dict[str, Any]:
+        from engine.trade_lifecycle import audit_position_lifecycle
+
+        return audit_position_lifecycle(
+            symbol=symbol,
+            entry_price=entry_price,
+            initial_stop_loss=initial_stop_loss,
+            current_ltp=current_ltp,
+            position_type=position_type,
+        ).to_dict()
+
+    def _scan_top_conviction(
+        universe: str = "auto_market_aware", top_n: int = 10
+    ) -> dict[str, Any]:
+        from analysis.high_conviction import scan_high_conviction_opportunities
+
+        return scan_high_conviction_opportunities(universe=universe, top_n=top_n).to_dict()
+
+    def _predict_big_move(symbol: str, exchange: str = "NSE") -> dict[str, Any]:
+        from analysis.big_move import predict_large_move
+
+        return predict_large_move(symbol=symbol, exchange=exchange).to_dict()
+
+    def _eval_exec_gate(
+        symbol: str, exchange: str = "NSE", notify_telegram: bool = False
+    ) -> dict[str, Any]:
+        from analysis.execution_gate import evaluate_execution_gate
+
+        return evaluate_execution_gate(
+            symbol=symbol, exchange=exchange, notify_telegram=notify_telegram
+        ).to_dict()
+
+    def _scan_and_alert(
+        universe: str = "auto_market_aware", top_n: int = 5, notify_telegram: bool = True
+    ) -> list[dict[str, Any]]:
+        from analysis.execution_gate import scan_and_alert_execution_candidates
+
+        return [
+            c.to_dict()
+            for c in scan_and_alert_execution_candidates(
+                universe=universe, top_n=top_n, notify_telegram=notify_telegram
+            )
+        ]
+
+    def _audit_portfolio() -> dict[str, Any]:
+        from engine.portfolio import audit_portfolio_health
+
+        return audit_portfolio_health().to_dict()
+
+    def _calc_tax(
+        gross_pnl: float,
+        holding_period_days: int = 30,
+        segment: str = "EQUITY_DELIVERY",
+        prior_accumulated_ltcg: float = 0.0,
+    ) -> dict[str, Any]:
+        from engine.charges import calculate_capital_gains_tax
+
+        return calculate_capital_gains_tax(
+            gross_pnl=gross_pnl,
+            holding_period_days=holding_period_days,
+            segment=segment,
+            prior_accumulated_ltcg=prior_accumulated_ltcg,
+        ).to_dict()
+
+    def _tax_loss_harvest() -> Any:
+        from engine.charges import suggest_tax_loss_harvesting
+        from engine.portfolio import get_portfolio_summary
+
+        return suggest_tax_loss_harvesting(
+            [
+                {
+                    "symbol": getattr(h, "symbol", ""),
+                    "qty": getattr(h, "qty", 0),
+                    "ltp": getattr(h, "ltp", 0.0),
+                    "pnl": getattr(h, "pnl", 0.0),
+                    "days_held": getattr(h, "days_held", None),
+                }
+                for h in get_portfolio_summary().holdings
+            ]
+        )
+
+    def _run_council(symbol: str, council: str = "breakout", exchange: str = "NSE") -> Any:
+        from agent.persona_agent import run_council
+
+        return run_council(council_name=council, symbol=symbol, exchange=exchange, registry=reg)
+
+    def _run_persona(symbol: str, persona_id: str, exchange: str = "NSE") -> dict[str, Any]:
+        from agent.persona_agent import run_persona_analysis
+
+        return run_persona_analysis(
+            persona_id=persona_id, symbol=symbol, exchange=exchange, registry=reg
+        ).to_dict()
+
     # ── Position Sizing & Risk-Parity ─────────────────────────
 
     reg.register(
@@ -49,19 +189,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol", "entry_price", "stop_loss"],
         },
-        fn=lambda symbol, entry_price, stop_loss, capital=100000.0, target_price=None, max_risk_pct=1.5, sizing_model="atr_volatility": (
-            __import__("engine.position_sizer", fromlist=["calculate_position_size"])
-            .calculate_position_size(
-                symbol=symbol,
-                entry_price=entry_price,
-                stop_loss=stop_loss,
-                capital=capital,
-                target_price=target_price,
-                max_risk_pct=max_risk_pct,
-                sizing_model=sizing_model,
-            )
-            .as_dict()
-        ),
+        fn=_calc_position_size,
     )
 
     # ── Market Structure & Smart Money Concepts (SMC) ─────────
@@ -82,11 +210,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, exchange="NSE", timeframe="day": (
-            __import__("analysis.market_structure", fromlist=["analyze_market_structure"])
-            .analyze_market_structure(symbol=symbol, exchange=exchange, timeframe=timeframe)
-            .to_dict()
-        ),
+        fn=_analyze_ms,
     )
 
     # ── Volume Profile & VPA ──────────────────────────────────
@@ -106,11 +230,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, exchange="NSE", timeframe="day": (
-            __import__("analysis.volume_profile", fromlist=["analyze_volume_profile"])
-            .analyze_volume_profile(symbol=symbol, exchange=exchange, timeframe=timeframe)
-            .to_dict()
-        ),
+        fn=_analyze_vp,
     )
 
     # ── Multibagger & Trend Template Screener ─────────────────
@@ -129,11 +249,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, exchange="NSE": (
-            __import__("analysis.multibagger", fromlist=["scan_multibagger_opportunity"])
-            .scan_multibagger_opportunity(symbol=symbol, exchange=exchange)
-            .to_dict()
-        ),
+        fn=_scan_mb,
     )
 
     # ── Active Trade Lifecycle & Trailing Stop ────────────────
@@ -155,17 +271,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol", "entry_price", "initial_stop_loss"],
         },
-        fn=lambda symbol, entry_price, initial_stop_loss, current_ltp=None, position_type="LONG": (
-            __import__("engine.trade_lifecycle", fromlist=["audit_position_lifecycle"])
-            .audit_position_lifecycle(
-                symbol=symbol,
-                entry_price=entry_price,
-                initial_stop_loss=initial_stop_loss,
-                current_ltp=current_ltp,
-                position_type=position_type,
-            )
-            .to_dict()
-        ),
+        fn=_audit_lifecycle,
     )
 
     # ── High-Conviction Opportunity Screener ──────────────────
@@ -192,11 +298,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
                 },
             },
         },
-        fn=lambda universe="auto_market_aware", top_n=10: (
-            __import__("analysis.high_conviction", fromlist=["scan_high_conviction_opportunities"])
-            .scan_high_conviction_opportunities(universe=universe, top_n=top_n)
-            .to_dict()
-        ),
+        fn=_scan_top_conviction,
     )
 
     # ── High-Probability Big Move & Squeeze Direction ──────────
@@ -222,11 +324,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, exchange="NSE": (
-            __import__("analysis.big_move", fromlist=["predict_large_move"])
-            .predict_large_move(symbol=symbol, exchange=exchange)
-            .to_dict()
-        ),
+        fn=_predict_big_move,
     )
 
     # ── Two-Tier Execution Gate & Telegram Alerts ──────────────
@@ -246,13 +344,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, exchange="NSE", notify_telegram=False: (
-            __import__("analysis.execution_gate", fromlist=["evaluate_execution_gate"])
-            .evaluate_execution_gate(
-                symbol=symbol, exchange=exchange, notify_telegram=notify_telegram
-            )
-            .to_dict()
-        ),
+        fn=_eval_exec_gate,
     )
 
     reg.register(
@@ -268,14 +360,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
                 "notify_telegram": {"type": "boolean", "default": True},
             },
         },
-        fn=lambda universe="auto_market_aware", top_n=5, notify_telegram=True: [
-            c.to_dict()
-            for c in __import__(
-                "analysis.execution_gate", fromlist=["scan_and_alert_execution_candidates"]
-            ).scan_and_alert_execution_candidates(
-                universe=universe, top_n=top_n, notify_telegram=notify_telegram
-            )
-        ],
+        fn=_scan_and_alert,
     )
 
     # ── Retail Protection & Wealth Enablement Tools ───────────
@@ -290,11 +375,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             "type": "object",
             "properties": {},
         },
-        fn=lambda: (
-            __import__("engine.portfolio", fromlist=["audit_portfolio_health"])
-            .audit_portfolio_health()
-            .to_dict()
-        ),
+        fn=_audit_portfolio,
     )
 
     reg.register(
@@ -325,16 +406,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["gross_pnl"],
         },
-        fn=lambda gross_pnl, holding_period_days=30, segment="EQUITY_DELIVERY", prior_accumulated_ltcg=0.0: (
-            __import__("engine.charges", fromlist=["calculate_capital_gains_tax"])
-            .calculate_capital_gains_tax(
-                gross_pnl=gross_pnl,
-                holding_period_days=holding_period_days,
-                segment=segment,
-                prior_accumulated_ltcg=prior_accumulated_ltcg,
-            )
-            .to_dict()
-        ),
+        fn=_calc_tax,
     )
 
     reg.register(
@@ -347,22 +419,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             "type": "object",
             "properties": {},
         },
-        fn=lambda: __import__(
-            "engine.charges", fromlist=["suggest_tax_loss_harvesting"]
-        ).suggest_tax_loss_harvesting(
-            [
-                {
-                    "symbol": getattr(h, "symbol", ""),
-                    "qty": getattr(h, "qty", 0),
-                    "ltp": getattr(h, "ltp", 0.0),
-                    "pnl": getattr(h, "pnl", 0.0),
-                    "days_held": getattr(h, "days_held", None),
-                }
-                for h in __import__("engine.portfolio", fromlist=["get_portfolio_summary"])
-                .get_portfolio_summary()
-                .holdings
-            ]
-        ),
+        fn=_tax_loss_harvest,
     )
 
     def _build_defined_risk_spread_tool(
@@ -455,14 +512,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, council="breakout", exchange="NSE": __import__(
-            "agent.persona_agent", fromlist=["run_council"]
-        ).run_council(
-            council_name=council,
-            symbol=symbol,
-            exchange=exchange,
-            registry=reg,
-        ),
+        fn=_run_council,
     )
 
     reg.register(
@@ -483,16 +533,7 @@ def register_alpha_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol", "persona_id"],
         },
-        fn=lambda symbol, persona_id, exchange="NSE": (
-            __import__("agent.persona_agent", fromlist=["run_persona_analysis"])
-            .run_persona_analysis(
-                persona_id=persona_id,
-                symbol=symbol,
-                exchange=exchange,
-                registry=reg,
-            )
-            .to_dict()
-        ),
+        fn=_run_persona,
     )
 
     # ── Fyers Native Algorithmic & Candlestick Screeners ────────

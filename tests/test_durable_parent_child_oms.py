@@ -153,6 +153,7 @@ def _setup_live_environment(monkeypatch):
     monkeypatch.setenv("PILOT_ALLOWED_PRODUCTS", "MIS")
     monkeypatch.setenv("PILOT_MAX_ORDER_NOTIONAL", "10000000")
     monkeypatch.setattr("engine.modes.assert_live_execution_allowed", lambda: None)
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr(
         "engine.pretrade.validate_pretrade",
         lambda *args, **kwargs: MagicMock(passed=True, errors=[]),
@@ -253,7 +254,7 @@ def test_live_sliced_tranche_network_exception_freezes_child_and_parent(monkeypa
             return _orig_val(order_id, d, allow_override=allow_override)
 
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_broker)
-    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "mockbroker")
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr(_eg, "_validate_pre_execution_invariants", _val_allow_test_slice)
 
     executed = execute_order_intent(intent.order_id)
@@ -311,7 +312,7 @@ def test_recovery_worker_reconciles_stuck_child_and_rolls_up_parent(monkeypatch)
             return _orig_val2(order_id, d, allow_override=allow_override)
 
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_broker)
-    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "mockbroker")
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr(_eg2, "_validate_pre_execution_invariants", _val_allow_test_slice2)
 
     execute_order_intent(intent.order_id)

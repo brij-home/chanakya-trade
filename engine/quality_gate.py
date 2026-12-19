@@ -114,13 +114,15 @@ def is_mcx_active_session_window(dt: Optional[datetime] = None) -> bool:
     Encompasses the London/European open (15:30–17:30) and the US Golden Hours (17:30–22:30/23:30),
     ensuring trend pullbacks and European session volatility surges are active.
     """
+    from market.rule_schedule import mcx_close
+
     now = dt or datetime.now(IST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=IST)
     if now.weekday() >= 5:
         return False
     t = now.time()
-    return dtime(15, 30) <= t <= dtime(23, 30)
+    return dtime(15, 30) <= t <= mcx_close(now.date())
 
 
 def is_mcx_midday_lull_window(dt: Optional[datetime] = None) -> bool:

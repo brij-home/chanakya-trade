@@ -437,7 +437,9 @@ class FyersAuthMixin:
                 ("market.fyers_tbt_manager", "fyers_tbt_manager"),
             ):
                 try:
-                    mod = __import__(mod_name, fromlist=[attr_name])
+                    import importlib
+
+                    mod = importlib.import_module(mod_name)
                     getattr(mod, attr_name).stop()
                 except Exception as e_suppressed:
                     logger.debug(

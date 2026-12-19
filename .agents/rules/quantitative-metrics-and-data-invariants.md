@@ -83,7 +83,7 @@ All lot sizes, tick sizes, freeze limits, and multipliers **MUST** resolve stric
 - **`BANKNIFTY`**: **30** (strictly 30. BANNED: legacy 35, 25, 15).
 - **`FINNIFTY`**: **60** (strictly 60. BANNED: legacy 65, 40, 25).
 - **`MIDCPNIFTY`**: **120** (strictly 120. BANNED: legacy 140, 75, 50).
-- **`SENSEX`**: **20** (for active Nov/Dec 2026 expiries) / **25** (for Jan 2027+ expiries per BSE Notice 20260930-58; BANNED: legacy 10 or hedging with "10/20").
+- **`SENSEX`**: **20** (for active Nov/Dec 2026 expiries) / **25** (for all Jan 2027+ expiries per BSE Notice 20260930-58 and live `BSE_FO.json`; BANNED: legacy 10 or hedging with "10/20").
 - **`BANKEX`**: **30** (strictly 30. BANNED: legacy 15).
 
 ### Mandatory Rule for AI Agents & Developers:

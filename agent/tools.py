@@ -331,17 +331,134 @@ def build_registry() -> ToolRegistry:
             "scan_and_alert_execution_candidates",
         }
     )
+    # Explicit default-deny allowlist: only verified read-only core tools are
+    # auto-approved and exposed over read-only MCP unless explicitly registered
+    # with is_read_only=True (and never is_destructive=True / permission="ask").
+    _VERIFIED_READ_ONLY_TOOLS = frozenset(
+        {
+            "analyze_auction_profile",
+            "analyze_darvas_box",
+            "analyze_game_theory_traps",
+            "analyze_market_structure",
+            "analyze_mtf_three_candle",
+            "analyze_multi_bar_cvd",
+            "analyze_participant_positioning",
+            "analyze_persona",
+            "analyze_volume_profile",
+            "audit_forensics",
+            "audit_portfolio_health",
+            "audit_position_lifecycle",
+            "backtest_options",
+            "backtest_user_strategy",
+            "build_defined_risk_spread",
+            "calculate_capital_gains_tax",
+            "calculate_position_size",
+            "calculate_span_margin",
+            "check_feed_watchdog",
+            "check_order_margin",
+            "compute_dcf",
+            "compute_greeks",
+            "find_similar_strategies",
+            "fundamental_analyse",
+            "fyers_market_status",
+            "fyers_standard_screener",
+            "get_bulk_block_deals",
+            "get_daily_reference_levels",
+            "get_delivery_accumulation",
+            "get_deployment_qualification",
+            "get_earnings_calendar",
+            "get_event_risk_shield",
+            "get_event_strategies",
+            "get_execution_tco_summary",
+            "get_expired_fno_contracts",
+            "get_expired_fno_history",
+            "get_fii_dii_data",
+            "get_flow_intelligence",
+            "get_fno_desk_edge_brief",
+            "get_funds",
+            "get_futures_chain",
+            "get_fyers_depth_50",
+            "get_fyers_gtt_orders",
+            "get_fyers_killswitch_status",
+            "get_fyers_screener_config",
+            "get_fyers_smart_orders",
+            "get_fyers_smartexit_triggers",
+            "get_fyers_telemetry",
+            "get_gex_analysis",
+            "get_gift_nifty",
+            "get_greeks_dashboard",
+            "get_holdings",
+            "get_incubation_radar",
+            "get_institutional_catalysts",
+            "get_iv_rank",
+            "get_iv_surface_snapshot",
+            "get_live_graduation_scorecard",
+            "get_macro_snapshot",
+            "get_market_breadth",
+            "get_market_news",
+            "get_market_snapshot",
+            "get_max_pain",
+            "get_most_active_stocks",
+            "get_oi_profile",
+            "get_options_chain",
+            "get_orders",
+            "get_pcr",
+            "get_portfolio_greeks",
+            "get_portfolio_sleeve_allocation",
+            "get_positions",
+            "get_pre_earnings_iv",
+            "get_quote",
+            "get_realized_volatility_rank",
+            "get_sector_rotation_matrix",
+            "get_sector_snapshot",
+            "get_sentiment",
+            "get_shareholding_pattern",
+            "get_stock_macro_linkages",
+            "get_stock_news",
+            "get_stock_sector_alignment",
+            "get_telemetry_red_report",
+            "get_upcoming_events",
+            "get_vix",
+            "list_alerts",
+            "list_user_strategies",
+            "payoff_calculate",
+            "predict_large_move_direction",
+            "run_backtest",
+            "run_persona_council",
+            "scan_multibagger_template",
+            "scan_options",
+            "scan_top_conviction_opportunities",
+            "score_fundamentals",
+            "signal_ensemble",
+            "simulate_order_book_sweep",
+            "suggest_delta_hedge",
+            "suggest_tax_loss_harvesting",
+            "technical_analyse",
+            "web_search",
+            "whatif_market_move",
+            "whatif_stock_move",
+        }
+    )
     for name, tool in reg._tools.items():
         if name in _MUTATING_OR_DISPATCH_TOOLS:
             tool["is_read_only"] = False
             tool["is_concurrency_safe"] = False
-            tool["is_destructive"] = False
+            tool["is_destructive"] = bool(tool.get("is_destructive", False))
             tool["permission"] = "ask"
-        else:
+        elif tool.get("is_destructive") is True or tool.get("permission") == "ask":
+            tool["is_read_only"] = False
+            tool["is_concurrency_safe"] = False
+            tool["permission"] = "ask"
+        elif tool.get("is_read_only") is True or name in _VERIFIED_READ_ONLY_TOOLS:
             tool["is_read_only"] = True
             tool["is_concurrency_safe"] = True
             tool["is_destructive"] = False
             tool["permission"] = "auto"
+        else:
+            # Unknown/new tool without explicit read-only opt-in fails closed.
+            tool["is_read_only"] = False
+            tool["is_concurrency_safe"] = False
+            tool["permission"] = "ask"
 
     # Auto-discover drop-in Python skills (skills/*.py & ~/.trading_platform/skills/)
     # after core permission tagging so external skills retain explicit safety flags.

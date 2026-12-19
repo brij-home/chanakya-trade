@@ -1525,11 +1525,26 @@ class AutoAlert:
             except Exception as e_suppressed:
                 logger.debug(f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}")
 
-        # Record data invariant audit only for non-terminal alerts (avoid reload spam on INVALIDATED)
-        if not self.is_invalidated and str(self.stage or "").upper() not in (
-            "INVALIDATED",
-            "EXPIRED",
-            "CANCELLED",
+        # Record data invariant audit only for non-terminal alerts (avoid reload spam on closed/historical alerts)
+        if (
+            not self.is_invalidated
+            and not self.is_archived
+            and str(self.stage or "").upper()
+            not in (
+                "INVALIDATED",
+                "EXPIRED",
+                "CANCELLED",
+                "COMPLETED",
+                "RUNNER_EXIT",
+                "TARGET_ACHIEVED",
+                "TIME_STOP_EXIT",
+                "TIME_STOP_SCRATCH",
+                "STAGNATION_SCRATCH",
+                "SESSION_EXPIRED",
+                "SESSION_CLOSE_EXIT",
+                "PROFIT_SECURED",
+                "BREAKEVEN_EXIT",
+            )
         ):
             is_data_valid, val_reason = self.validate_data_integrity()
             if not is_data_valid:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
-from zoneinfo import ZoneInfo
 from typing import Any, Optional
 
 from engine.alert_identity import generate_alert_id, canonical_alert_symbol
@@ -13,7 +12,8 @@ from market.instruments import format_strike
 from engine.daily_levels import get_daily_levels, detect_virgin_cpr
 
 logger = logging.getLogger(__name__)
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
+
 _BIAS_THRESHOLD_PCT = 0.30
 _STRONG_BIAS_PCT = 0.60
 _INDEX_UNIVERSE = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"})

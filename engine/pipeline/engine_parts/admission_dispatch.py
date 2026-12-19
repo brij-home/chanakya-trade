@@ -63,8 +63,9 @@ class EngineAdmissionDispatchMixin:
                         )
                         return
 
-                    adj_score = int(round(scrutiny.score * cb_m)) if cb_m < 1.0 else scrutiny.score
-                    final_sse_confidence = max(alert.confidence, adj_score)
+                    best_async = max(int(alert.confidence or 0), int(scrutiny.score))
+                    adj_score = int(round(best_async * cb_m)) if cb_m < 1.0 else best_async
+                    final_sse_confidence = adj_score
                     applied_to_target = False
 
                     with self._lock:
@@ -87,7 +88,8 @@ class EngineAdmissionDispatchMixin:
                                 target.metrics = {}
 
                             target.metrics["scrutiny"] = scrutiny.to_dict()
-                            target.confidence = max(target.confidence, adj_score)
+                            best_t = max(int(target.confidence or 0), int(scrutiny.score))
+                            target.confidence = int(round(best_t * cb_m)) if cb_m < 1.0 else best_t
                             final_sse_confidence = target.confidence
                             applied_to_target = True
 

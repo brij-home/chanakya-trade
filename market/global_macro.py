@@ -19,6 +19,8 @@ plausible-looking static prices.
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -189,7 +191,7 @@ def fetch_global_macro_report(
     Evaluates real-time global macro indicators, computes correlation transmission,
     and returns a structured GlobalMacroReport with sector impact attribution.
     """
-    now = datetime.now()
+    now = datetime.now(IST_ZONE)
     cache_key = "global_macro_report"
 
     if use_cache:

@@ -129,12 +129,18 @@ def test_thematic_sympathy_follower_low_rvol_rejection(monkeypatch):
         }
     }
 
-    candidates = engine.evaluate_peer_sympathy(quotes_map=mock_quotes)
-    # Must reject IRFC due to low relative volume
-    irfc_alerts = [c for c in candidates if "IRFC" in c.symbol]
-    assert len(irfc_alerts) == 0, (
-        "Thin follower was incorrectly qualified without volume confirmation!"
-    )
+    from datetime import datetime
+    from config.constants import IST_ZONE
+
+    # Test both at opening bell (09:17 IST, where tod_rvol inflates 0.10x -> 2.41x)
+    # and midday (13:30 IST): thin 10k/100k follower must always be rejected.
+    for hh, mm in ((9, 17), (13, 30)):
+        ref = datetime(2026, 12, 18, hh, mm, tzinfo=IST_ZONE)
+        candidates = engine.evaluate_peer_sympathy(quotes_map=mock_quotes, ref_dt=ref)
+        irfc_alerts = [c for c in candidates if "IRFC" in c.symbol]
+        assert len(irfc_alerts) == 0, (
+            f"Thin follower was incorrectly qualified at {hh:02d}:{mm:02d} IST without volume confirmation!"
+        )
 
 
 def test_option_derivative_lockout_propagates_to_underlying():

@@ -171,6 +171,7 @@ def test_execute_order_intent_open_with_fills_ingests_immediately(tmp_path, monk
 
     mock_b = _MockBroker(account_id)
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: mock_b)
+    monkeypatch.setattr("brokers.session.get_execution_broker_key", lambda: "FYERS")
     monkeypatch.setattr("market.quotes.get_quote", lambda instruments: {instruments[0]: quote})
 
     class _PassPretrade:

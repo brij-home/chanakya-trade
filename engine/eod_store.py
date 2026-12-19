@@ -1900,7 +1900,9 @@ def _download_chunk_fyers_prime(
         logger.debug("[eod_store] Fyers Prime EOD precheck skipped: %s", exc)
         return out
 
-    to_dt = datetime.now()
+    from config.constants import IST_ZONE
+
+    to_dt = datetime.now(IST_ZONE)
     from_dt = to_dt - timedelta(days=max(30, int(days)))
     for sym in symbols:
         clean = _clean_eod_symbol(sym)

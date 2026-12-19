@@ -183,10 +183,12 @@ class FyersSessionClientMixin:
         """Get or create the FyersModel SDK instance."""
         if self._fyers is None and self._access_token:
             fyersModel = _sdk()
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._fyers = fyersModel.FyersModel(
                 token=self._access_token,
                 client_id=self._app_id,
-                log_path="",
+                log_path=_sdk_log_dir(),
             )
             _patch_fyers_rest_service(self._fyers)
             try:
@@ -210,11 +212,13 @@ class FyersSessionClientMixin:
             or self._order_fyers_proxy != proxy_url
         ):
             fyersModel = _sdk()
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._order_fyers = fyersModel.FyersModel(
                 is_async=False,
                 token=self._access_token,
                 client_id=self._app_id,
-                log_path="",
+                log_path=_sdk_log_dir(),
             )
             _patch_fyers_rest_service(self._order_fyers, proxy_url=proxy_url)
             self._order_fyers_token = self._access_token
@@ -280,6 +284,22 @@ class FyersSessionClientMixin:
                 reason_prefix="notify_tbt_cache",
             )
         try:
+            _facade_circuit_breaker().record_auth_success()
+        except Exception as exc:
+            logger.debug(f"[brokers.fyers] Error recording auth success: {exc}")
+
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            if is_broker_ws_delegated_to_compute():
+                logger.debug(
+                    "[brokers.fyers] Control-plane role active; delegating socket token propagation to compute worker."
+                )
+                return
+        except Exception as exc_role:
+            logger.debug(f"[brokers.fyers] Process role check note: {exc_role}")
+
+        try:
             from market.fyers_tbt_manager import fyers_tbt_manager
 
             fyers_tbt_manager.update_token(access_token=token, app_id=self._app_id)
@@ -322,11 +342,6 @@ class FyersSessionClientMixin:
                 action_taken="OrderSocket token sync failed",
                 reason_prefix="notify_order_stream",
             )
-
-        try:
-            _facade_circuit_breaker().record_auth_success()
-        except Exception as exc:
-            logger.debug(f"[brokers.fyers] Error recording auth success: {exc}")
 
     def _load_token(self) -> None:
         tok_path = _token_file()

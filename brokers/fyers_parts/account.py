@@ -33,8 +33,8 @@ class FyersAccountMixin:
             )
 
         if not _tr._facade_rate_limiter().acquire(
-            category=FyersCallCategory.ORDER
-        ):  # _fyers_rate_limiter.acquire
+            category=FyersCallCategory.TX_AUX
+        ):  # read-only positions query uses TX_AUX
             raise PermissionError("Fyers rate gate denied permit for profile.")
         fyers = self._get_fyers()
         if not fyers:
@@ -92,8 +92,8 @@ class FyersAccountMixin:
         if not self.is_authenticated():
             raise PermissionError("Fyers session is expired or unauthenticated.")
         if not _tr._facade_rate_limiter().acquire(
-            category=FyersCallCategory.ORDER
-        ):  # _fyers_rate_limiter.acquire
+            category=FyersCallCategory.TX_AUX
+        ):  # read-only positions query uses TX_AUX
             raise PermissionError("Fyers rate gate denied permit for funds.")
         fyers = self._get_fyers()
         if not fyers:
@@ -174,13 +174,19 @@ class FyersAccountMixin:
             avg_px = float(item.get("costPrice", 0))
             ltp = float(item.get("ltp", avg_px))
             symbol = item.get("symbol", "")
-            ticker = symbol.split(":")[-1].split("-")[0] if ":" in symbol else symbol
+            raw_body = symbol.split(":", 1)[-1] if ":" in symbol else symbol
+            ticker = (
+                raw_body.rsplit("-", 1)[0]
+                if raw_body.endswith(("-EQ", "-BE", "-BZ", "-SM", "-ST", "-BL", "-INDEX"))
+                else raw_body
+            )
             pnl = float(item.get("pl", 0))
             pnl_pct = ((ltp - avg_px) / avg_px * 100) if avg_px else 0.0
+            exch_out = symbol.split(":", 1)[0].upper() if ":" in symbol else "NSE"
             holdings.append(
                 Holding(
                     symbol=ticker,
-                    exchange="NSE",
+                    exchange=exch_out,
                     quantity=qty,
                     avg_price=avg_px,
                     last_price=ltp,
@@ -204,8 +210,8 @@ class FyersAccountMixin:
         if not self.is_authenticated():
             return []
         if not _tr._facade_rate_limiter().acquire(
-            category=FyersCallCategory.ORDER
-        ):  # _fyers_rate_limiter.acquire
+            category=FyersCallCategory.TX_AUX
+        ):  # read-only positions query uses TX_AUX
             _tr._log_rate_gate_denied("positions query", default_level=logging.WARNING)
             return []
         fyers = self._get_fyers()
@@ -239,17 +245,32 @@ class FyersAccountMixin:
             avg = float(item.get("avgPrice", 0))
             ltp = float(item.get("ltp", avg))
             symbol = item.get("symbol", "")
-            ticker = symbol.split(":")[-1].split("-")[0] if ":" in symbol else symbol
+            raw_body = symbol.split(":", 1)[-1] if ":" in symbol else symbol
+            ticker = (
+                raw_body.rsplit("-", 1)[0]
+                if raw_body.endswith(("-EQ", "-BE", "-BZ", "-SM", "-ST", "-BL", "-INDEX"))
+                else raw_body
+            )
+            exch_pos = str(
+                item.get("exchange") or (symbol.split(":", 1)[0] if ":" in symbol else "NSE")
+            ).upper()
+            inst_type = (
+                "OPT"
+                if ticker.endswith(("CE", "PE")) and any(ch.isdigit() for ch in ticker)
+                else (
+                    "FUT" if ticker.endswith("FUT") and any(ch.isdigit() for ch in ticker) else "EQ"
+                )
+            )
             positions.append(
                 Position(
                     symbol=ticker,
-                    exchange=item.get("exchange", "NSE"),
+                    exchange=exch_pos,
                     product=item.get("productType", "CNC"),
                     quantity=qty,
                     avg_price=avg,
                     last_price=ltp,
                     pnl=float(item.get("pl", 0)),
-                    instrument_type="EQ",
+                    instrument_type=inst_type,
                 )
             )
         with self._portfolio_cache_lock:
@@ -261,8 +282,8 @@ class FyersAccountMixin:
         if _tr._facade_circuit_breaker().is_tripped(CircuitPlane.EXECUTION):
             return {"status": "UNAVAILABLE", "message": "Fyers circuit breaker OPEN"}
         if not _tr._facade_rate_limiter().acquire(
-            category=FyersCallCategory.ORDER
-        ):  # _fyers_rate_limiter.acquire
+            category=FyersCallCategory.TX_AUX
+        ):  # read-only positions query uses TX_AUX
             return {"status": "UNAVAILABLE", "message": "Fyers rate gate denied permit"}
         fyers = self._get_fyers()
         if not fyers or not _tr._is_real_sdk_method(fyers, "get_killswitch_status"):

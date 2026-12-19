@@ -200,7 +200,9 @@ def append_jsonl_record(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, default=default, ensure_ascii=False, separators=(",", ":")) + "\n"
     path_lock = _get_jsonl_lock(target_path)
-    with path_lock:
+    from engine.file_lock import file_lock
+
+    with path_lock, file_lock(target_path, timeout_s=2.0):
         if max_bytes is not None and max_bytes > 0:
             _rotate_jsonl_if_needed(target_path, max_bytes, max_backups)
 

@@ -237,8 +237,8 @@ export const useChatStore = create((set, get) => ({
   // PAPER: real data, simulated execution (default for new installs)
   // DEMO:  synthetic fixtures, isolated from paper/live stores
   // LIVE:  real data + real execution (requires explicit activation)
-  appMode:     'PAPER',   // 'PAPER' | 'DEMO' | 'LIVE'
-  modeLoading: false,     // true while fetching mode from /api/mode
+  appMode:     'UNKNOWN', // 'PAPER' | 'DEMO' | 'LIVE' | 'UNKNOWN'
+  modeLoading: true,      // true while fetching mode from /api/mode
 
   setPort:         (port)   => {
     try { if (port) localStorage.setItem('chanakya_sidecar_port', String(port)) } catch (_) {}
@@ -250,7 +250,7 @@ export const useChatStore = create((set, get) => ({
     // also derive the simple brokerStatus from the full response
     const connected = Object.values(statuses).some(b => b.authenticated)
     const broker    = Object.entries(statuses).find(([, b]) => b.authenticated)?.[0] ?? null
-    const name      = broker ? ({ zerodha: 'Zerodha', groww: 'Groww', angel_one: 'Angel One', upstox: 'Upstox', fyers: 'Fyers', mstock: 'm.Stock', stoxkart: 'Stoxkart', shoonya: 'Shoonya' }[broker] ?? broker) : null
+    const name      = broker ? ({ fyers: 'Fyers', flattrade: 'Flattrade', zerodha: 'Zerodha', groww: 'Groww', angel_one: 'Angel One', upstox: 'Upstox', mstock: 'm.Stock', stoxkart: 'Stoxkart', shoonya: 'Shoonya' }[broker] ?? broker) : null
     set({ brokerStatuses: statuses, brokerStatus: { connected, broker: name }, brokerStatusReady: true })
   },
 
@@ -294,7 +294,7 @@ export const useChatStore = create((set, get) => ({
       // Create a fresh default session
       const newId = uuid()
       updated[newId] = { id: newId, title: 'New Session', messages: [], createdAt: Date.now() }
-      set({ sessions: updated, activeSessionId: newId, messages: [], _msgIndex: {} })
+      set({ sessions: updated, activeSessionId: newId, messages: [], _msgIndex: new Map() })
       return
     }
     if (id === activeSessionId) {

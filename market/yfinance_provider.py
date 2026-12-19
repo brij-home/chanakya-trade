@@ -35,6 +35,8 @@ Install:
 
 from __future__ import annotations
 
+from config.constants import IST_ZONE
+
 from datetime import datetime
 from typing import Optional
 
@@ -413,8 +415,9 @@ def _load_dead_ticker_cache_from_disk() -> None:
         return
     try:
         import json
+        from pathlib import Path
 
-        p = path if hasattr(path, "read_text") else __import__("pathlib").Path(path)
+        p = path if hasattr(path, "read_text") else Path(path)
         if not p.exists():
             return
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -816,7 +819,7 @@ def yf_get_ohlcv(
     }
     yf_interval = interval_map.get(interval, interval)
 
-    now = datetime.now()
+    now = datetime.now(IST_ZONE).replace(tzinfo=None)
     try:
         t = yf.Ticker(ticker)
 

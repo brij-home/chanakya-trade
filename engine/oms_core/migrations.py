@@ -366,14 +366,17 @@ def _init_orders_db():
         if current_path in _INITIALIZED_ORDER_DB_PATHS and db_file.exists():
             return
         with ol_facade()._get_orders_db() as conn:
-            apply_sqlite_migrations(
-                conn,
-                {
-                    1: _migrate_orders_v1,
-                    2: _migrate_orders_v2,
-                    3: _migrate_orders_v3,
-                },
-            )
+            order_migs = {
+                1: _migrate_orders_v1,
+                2: _migrate_orders_v2,
+                3: _migrate_orders_v3,
+            }
+            if db_file.name == "oms.db":
+                from storage.consolidated_topology import apply_component_migrations
+
+                apply_component_migrations(conn, component="orders", migrations=order_migs)
+            else:
+                apply_sqlite_migrations(conn, order_migs)
             _ensure_tco_mode_column(conn)
             _INITIALIZED_ORDER_DB_PATHS.add(current_path)
 

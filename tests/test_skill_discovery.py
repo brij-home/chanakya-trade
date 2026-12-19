@@ -91,6 +91,17 @@ class TestDiscoverSkills:
 
 
 class TestLoadSkill:
+    @pytest.fixture(autouse=True)
+    def _enable_external_skills(self, monkeypatch):
+        monkeypatch.setenv("ENABLE_EXTERNAL_SKILLS", "1")
+
+    def test_disabled_by_default_without_opt_in(self, skills_dir, monkeypatch):
+        from engine.skill_loader import load_skill
+
+        monkeypatch.delenv("ENABLE_EXTERNAL_SKILLS", raising=False)
+        path = _write_skill(skills_dir, "blocked_skill.py", VALID_SKILL_CODE)
+        assert load_skill(path) is None
+
     def test_loads_valid_skill(self, skills_dir):
         from engine.skill_loader import load_skill
 
@@ -159,6 +170,10 @@ SKILL = {
 
 
 class TestAutoRegisterSkills:
+    @pytest.fixture(autouse=True)
+    def _enable_external_skills(self, monkeypatch):
+        monkeypatch.setenv("ENABLE_EXTERNAL_SKILLS", "1")
+
     def _make_registry(self):
         """Create a real ToolRegistry for testing."""
         from agent.tools import ToolRegistry
@@ -221,9 +236,11 @@ class TestExampleSkillFile:
         names = [p.name for p in found]
         assert "example_skill.py" not in names
 
-    def test_example_skill_loads_as_valid_skill(self, tmp_path):
-        """example_skill.py is a valid skill file when loaded directly."""
+    def test_example_skill_loads_as_valid_skill(self, tmp_path, monkeypatch):
+        """example_skill.py is a valid skill file when loaded directly with opt-in."""
         from engine.skill_loader import load_skill
+
+        monkeypatch.setenv("ENABLE_EXTERNAL_SKILLS", "1")
 
         example_path = Path(__file__).parent.parent / "skills" / "example_skill.py"
         if not example_path.exists():

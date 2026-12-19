@@ -425,8 +425,12 @@ async def api_calculate_charges(req: CalculateChargesRequest):
 
 @router.get("/api/csrf-token", tags=["Security"])
 async def api_csrf_token(request: Request):
-    """Issue a CSRF token for the current session."""
-    session_id = request.cookies.get("session_id", "")
+    """Issue a CSRF token for the current session (reads __Host-session_id first)."""
+    session_id = request.cookies.get("__Host-session_id") or request.cookies.get("session_id") or ""
+    deploy_mode = os.environ.get("DEPLOY_MODE", "").strip().lower()
+    is_hosted = deploy_mode not in ("", "desktop", "local", "test")
+    if is_hosted and not session_id:
+        raise HTTPException(status_code=401, detail="Authentication required for CSRF token")
     api_mod = sys.modules.get("web.api")
     get_secret = getattr(api_mod, "get_csrf_secret", None) if api_mod else None
     if get_secret is None:
@@ -505,14 +509,21 @@ async def get_compounder_lifecycle(
     is_0dte: bool = False,
 ):
     """Audit position health with multi-mode lifecycle rules."""
-    from zoneinfo import ZoneInfo
+    from config.constants import IST_ZONE
     from engine.alert_identity import canonical_alert_symbol
     from engine.trade_lifecycle import audit_position_lifecycle
 
+    from fastapi import HTTPException
+
     clean_sym = canonical_alert_symbol(symbol)
-    entry_p = float(entry) if entry > 0 else 100.0
-    sl_p = float(sl) if sl > 0 else (entry_p * 0.93)
-    curr_hour = datetime.now(ZoneInfo("Asia/Kolkata")).hour
+    if entry <= 0 or sl <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Both 'entry' and 'sl' must be strictly positive real trade levels.",
+        )
+    entry_p = float(entry)
+    sl_p = float(sl)
+    curr_hour = datetime.now(IST_ZONE).hour
 
     report = await asyncio.to_thread(
         audit_position_lifecycle,

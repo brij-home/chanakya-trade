@@ -18,7 +18,6 @@ import logging
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
-from zoneinfo import ZoneInfo
 
 from config.paths import app_data_path
 from engine.charges import calculate_transaction_charges
@@ -26,7 +25,7 @@ from engine.stage1_live_guard import get_stage1_rollout_status, record_stage1_li
 from storage.state_db import summarize_execution_tco
 
 logger = logging.getLogger("engine.contract_note_reconciler")
-_IST_ZONE = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as _IST_ZONE
 
 
 def _extract_attr_or_key(obj: Any, *keys: str, default: Any = None) -> Any:

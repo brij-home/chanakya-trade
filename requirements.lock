@@ -10,7 +10,6 @@ aws-lambda-powertools==3.41.0
 beautifulsoup4==4.15.0
 certifi==2026.11.20
 cffi==2.1.1
--e file:///C:/Users/brije/.gemini/antigravity/scratch/chanakya-trade
 charset-normalizer==3.5.3
 click==8.5.1
 cloudpickle==3.1.3

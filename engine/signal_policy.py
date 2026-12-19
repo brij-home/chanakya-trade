@@ -72,8 +72,6 @@ from config.constants import IST
 
 from engine.alert_identity import canonical_alert_symbol
 
-from engine.alert_scrutiny import alert_scrutiny_auditor
-
 from engine.detector_circuit_breaker import detector_circuit_breaker
 
 from engine.learning_engine import pattern_learning_engine
@@ -862,6 +860,8 @@ def evaluate_candidate_policy(
     )
 
     # A2. Tier-1 Mathematical Sanity Gate (Non-negotiable math check across all environments)
+
+    from engine.alert_scrutiny import alert_scrutiny_auditor
 
     sanity_passed, sanity_reason, _ = alert_scrutiny_auditor.verify_tier1_sanity(alert)
 

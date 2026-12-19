@@ -1,5 +1,5 @@
 import { useCallback, useMemo } from 'react'
-import { useChatStore } from '../store/chatStore'
+import { DEFAULT_SIDECAR_PORT, useChatStore } from '../store/chatStore'
 
 let cachedCsrfToken = null
 let lastAuthRedirect = 0
@@ -49,7 +49,7 @@ export function resolveSidecarBaseUrl(port = null) {
       if (savedPort) return `http://127.0.0.1:${savedPort}`
     } catch {}
   }
-  return 'http://127.0.0.1:8765'
+  return `http://127.0.0.1:${DEFAULT_SIDECAR_PORT}`
 }
 
 const LONG_ENDPOINT_TIMEOUTS_MS = [
@@ -258,7 +258,7 @@ export function useAPI() {
 
     if (!res.ok) {
       if (res.status === 401 && window.__CHANAKYA_TRADE_WEB__) {
-        window.location.href = '/'
+        handleUnauthorizedRedirect()
         return
       }
       const err = await res.text()
@@ -319,7 +319,7 @@ export function useAPI() {
     }
     if (!res.ok) {
       if (res.status === 401 && window.__CHANAKYA_TRADE_WEB__) {
-        window.location.href = '/'
+        handleUnauthorizedRedirect()
         return
       }
       throw new Error(`API ${res.status}`)

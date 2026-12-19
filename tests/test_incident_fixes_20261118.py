@@ -184,6 +184,7 @@ def test_alert_evaluator_velocity_stagnation_only_when_sl_not_breached(monkeypat
         entry_price=45.0,
     )
 
+    monkeypatch.setattr("engine.alert_expiry.get_expiry_metadata", lambda *a, **kw: {"dte": 5})
     reason = evaluate_alert_invalidation(alert, current_ltp=44.0)
     assert reason is not None, "Should trigger velocity stagnation time-stop"
     assert "velocity stagnation" in reason.lower()

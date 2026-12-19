@@ -28,15 +28,14 @@ from typing import Any
 
 import pandas as pd
 
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from config.encoding import fix_windows_console  # noqa: E402
 from engine.historical_warehouse import historical_warehouse  # noqa: E402
+
+fix_windows_console()
 
 logger = logging.getLogger("chanakya.scripts.backfill_expired_option_tape")
 

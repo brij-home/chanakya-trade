@@ -25,7 +25,6 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time
 from typing import Any, Callable, Optional, Sequence
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -41,20 +40,18 @@ from alpha.vrp import compute_realized_vol_20d, evaluate_vrp_sleeve
 from analysis.ml_analyst import purged_walk_forward_splits
 from engine.charges import calculate_transaction_charges
 from engine.order_lifecycle import record_execution_tco
+from config.constants import IST_ZONE as _IST_ZONE
 from market.event_bus import BarEvent, MarketEventBus, OptionChainEvent
+from market.instruments import STANDARD_LOT_SIZES, get_fno_lot_size
 from market.rule_schedule import is_cas_window
 from storage.market_lake import DuckDBMarketLake, get_market_lake
 
 logger = logging.getLogger("research.accelerated_replay")
-_IST_ZONE = ZoneInfo("Asia/Kolkata")
 
 DEFAULT_REPLAY_LOT_SIZES: dict[str, int] = {
-    "NIFTY": 75,
-    "BANKNIFTY": 30,
-    "FINNIFTY": 65,
-    "MIDCPNIFTY": 120,
-    "SENSEX": 20,
-    "BANKEX": 30,
+    sym: int(STANDARD_LOT_SIZES[sym])
+    for sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+    if sym in STANDARD_LOT_SIZES
 }
 
 DEFAULT_CONSTITUENTS: tuple[str, ...] = (
@@ -772,7 +769,7 @@ def run_accelerated_replay(
             mpp_impact_bps=cfg.mpp_impact_bps,
             stress_mult=1.0,
         )
-        lot = int(DEFAULT_REPLAY_LOT_SIZES.get(und, 50))
+        lot = int(get_fno_lot_size(und, expiry_date=exp_d))
         entry_iso = trigger_ts.tz_localize(_IST_ZONE).isoformat()
         exit_iso = pd.Timestamp(ctx["exit_ts"]).tz_localize(_IST_ZONE).isoformat()
         dte = max(0, (exp_d - trigger_ts.date()).days)

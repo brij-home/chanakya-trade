@@ -141,18 +141,36 @@ class ShadowCandidateEvaluator:
         self._seen_episodes: set[str] = set()
         self._latency_records: list[LatencyTelemetrySnapshot] = []
         self._lock = threading.RLock()
+        self._loaded_file_sig: Optional[tuple[int, int]] = None
         self._load()
 
     def _load(self) -> None:
         if self._storage_path.exists():
             try:
+                st = self._storage_path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
                 data = json.loads(self._storage_path.read_text(encoding="utf-8"))
                 with self._lock:
                     self._candidates = [ShadowCandidate(**d) for d in data if isinstance(d, dict)]
                     self._seen_episodes = {c.episode_id for c in self._candidates if c.episode_id}
+                    self._loaded_file_sig = sig
             except Exception as e:
                 logger.debug(f"[ShadowCandidateEvaluator] Load error: {e}")
                 self._candidates = []
+
+    def reload_if_changed_on_disk(self) -> bool:
+        """Refresh in-memory candidates when Compute writes shadow_candidates.json on disk."""
+        if not self._storage_path.exists():
+            return False
+        try:
+            st = self._storage_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return False
+        if sig == getattr(self, "_loaded_file_sig", None):
+            return False
+        self._load()
+        return True
 
     def _save(self) -> None:
         from engine.storage.atomic_json import atomic_write_json
@@ -161,6 +179,9 @@ class ShadowCandidateEvaluator:
             with self._lock:
                 data = [c.to_dict() for c in self._candidates[-500:]]  # Retain last 500
             atomic_write_json(self._storage_path, data, indent=2, fsync=False)
+            with self._lock:
+                st = self._storage_path.stat()
+                self._loaded_file_sig = (st.st_mtime_ns, st.st_size)
         except Exception as e:
             logger.debug(f"[ShadowCandidateEvaluator] Save error: {e}")
 
@@ -528,6 +549,7 @@ class ShadowCandidateEvaluator:
         Generates suppressor efficacy analytics.
         Compares avoided adverse moves against missed favorable moves per gate.
         """
+        self.reload_if_changed_on_disk()
         with self._lock:
             by_gate: dict[str, dict[str, Any]] = {}
             for cand in self._candidates:
@@ -624,6 +646,7 @@ class ShadowCandidateEvaluator:
 
     def get_shadow_regime_attribution(self) -> dict[str, Any]:
         """Attribute suppressed-candidate MFE/MAE outcomes by (veto_gate, 6-state directional_regime)."""
+        self.reload_if_changed_on_disk()
         with self._lock:
             by_pair: dict[tuple[str, str], dict[str, Any]] = {}
             by_regime: dict[str, dict[str, Any]] = {}

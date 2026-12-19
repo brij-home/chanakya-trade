@@ -477,12 +477,11 @@ def get_atm_data(symbol: str, spot: float) -> tuple[float, float, float, int]:
 
 def _default_lot(symbol: str) -> int:
     try:
-        from engine.position_sizer import get_lot_size
+        from market.instruments import get_fno_lot_size
 
-        ls = get_lot_size(symbol)
+        ls = get_fno_lot_size(symbol)
         if ls and ls > 1:
             return ls
     except Exception as e_suppressed:
         logger.debug(f"[engine.strategy] Non-fatal exception suppressed: {e_suppressed}")
-    lots = {"NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120}
-    return lots.get(symbol.upper(), 1)
+    return 1
