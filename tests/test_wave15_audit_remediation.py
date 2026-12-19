@@ -41,13 +41,16 @@ def test_telemetry_ipc_json_roundtrip_and_auth_error_resilience(tmp_path, monkey
 
     from engine.telemetry_ipc import TelemetryIPCServer, fetch_telemetry_via_ipc
 
+    import tempfile
+
     monkeypatch.setenv("CHANAKYA_IPC_SECRET", f"test-secret-{uuid.uuid4().hex}")
+    is_win = __import__("sys").platform == "win32"
     pipe_addr = (
         rf"\\.\pipe\chanakya_test_{uuid.uuid4().hex[:12]}"
-        if __import__("sys").platform == "win32"
-        else str(tmp_path / "test_ipc.sock")
+        if is_win
+        else str(pathlib.Path(tempfile.gettempdir()) / f"ct_ipc_{uuid.uuid4().hex[:10]}.sock")
     )
-    fam = "AF_PIPE" if pipe_addr.startswith("\\\\.\\pipe\\") else "AF_UNIX"
+    fam = "AF_PIPE" if is_win else "AF_UNIX"
     srv = TelemetryIPCServer(
         lambda: {"status": "ok", "count": 42},
         address=pipe_addr,
@@ -63,6 +66,8 @@ def test_telemetry_ipc_json_roundtrip_and_auth_error_resilience(tmp_path, monkey
         assert snap == {"status": "ok", "count": 42}
     finally:
         srv.stop()
+        if not is_win:
+            pathlib.Path(pipe_addr).unlink(missing_ok=True)
 
 
 def test_oauth_callbacks_escape_error_query_param():
