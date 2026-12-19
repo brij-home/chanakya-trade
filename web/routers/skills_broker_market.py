@@ -34,6 +34,38 @@ _DEMO_FUNDS = {
 }
 
 
+@router.post("/holdings")
+async def skill_holdings():
+    """Return current broker holdings as structured JSON."""
+    try:
+        from brokers.session import get_broker
+
+        try:
+            broker = get_broker()
+        except RuntimeError:
+            return {"status": "ok", "data": {"holdings": [], "demo": True}}
+        holdings = await asyncio.to_thread(broker.get_holdings)
+        return {"status": "ok", "data": {"holdings": _serialise(holdings)}}
+    except Exception as e:
+        raise _err(str(e))
+
+
+@router.post("/positions")
+async def skill_positions():
+    """Return current broker positions as structured JSON."""
+    try:
+        from brokers.session import get_broker
+
+        try:
+            broker = get_broker()
+        except RuntimeError:
+            return {"status": "ok", "data": {"positions": [], "demo": True}}
+        positions = await asyncio.to_thread(broker.get_positions)
+        return {"status": "ok", "data": {"positions": _serialise(positions)}}
+    except Exception as e:
+        raise _err(str(e))
+
+
 @router.post("/profile")
 async def skill_profile():
     """Return the connected broker's user profile (name, client_id, email, broker)."""
