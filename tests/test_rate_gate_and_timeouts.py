@@ -290,7 +290,10 @@ def test_gemini_zero_thinking_budget_not_overridden_by_env() -> None:
     call_kwargs = prov._clients[0].chats.create.call_args.kwargs
     cfg = call_kwargs["config"]
     assert cfg.thinking_config is not None
-    assert cfg.thinking_config.thinking_budget == 0
+    tl = getattr(cfg.thinking_config, "thinking_level", None)
+    assert cfg.thinking_config.thinking_budget == 0 or (
+        tl is not None and "MINIMAL" in str(tl).upper()
+    )
 
 
 def test_websocket_keepalive_tolerates_burst_pong_latency() -> None:

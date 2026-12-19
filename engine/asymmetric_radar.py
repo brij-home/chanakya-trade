@@ -1443,18 +1443,23 @@ class AsymmetricOpportunityRadar:
                     f"[engine.asymmetric_radar] Non-fatal exception suppressed: {e_suppressed}"
                 )
 
-        # 2. VIX Volatility Regime Detection:
-        vix = 14.0
+        # 2. VIX Volatility Regime Detection (fail closed when unavailable — never fabricate 14.0):
+        vix: Optional[float] = None
         try:
             from market.indices import get_vix
 
             vix_val = get_vix()
-            if vix_val > 0:
-                vix = vix_val
+            if vix_val and vix_val > 0:
+                vix = float(vix_val)
         except Exception as e_suppressed:
             logger.debug(
                 f"[engine.asymmetric_radar] Non-fatal exception suppressed: {e_suppressed}"
             )
+        if vix is None:
+            logger.warning(
+                f"[AsymmetricRadar] Skipping 0DTE Gamma breakout for {clean_sym}: live VIX unavailable"
+            )
+            return None
 
         is_low_vix = vix < 12.0
         direction = "BULLISH" if is_bullish_unpin else "BEARISH"

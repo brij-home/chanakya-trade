@@ -135,9 +135,11 @@ def create_regime_shift_event(
     correlation_id: Optional[str] = None,
 ) -> AlertDomainEvent:
     """Factory helper creating a strongly-typed REGIME_SHIFT domain event."""
+    from engine.alert_identity import generate_alert_id
+
     return AlertDomainEvent(
         event_type="REGIME_SHIFT",
-        alert_id=f"regime-{to_regime.lower()}-{datetime.now(IST).strftime('%Y%m%d%H%M')}",
+        alert_id=generate_alert_id("REGIME_SHIFT", "INDIA_VIX", variant=to_regime),
         symbol="INDIA_VIX",
         exchange="NSE",
         stage="ACTIVE",

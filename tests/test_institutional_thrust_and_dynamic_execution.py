@@ -288,7 +288,7 @@ def test_non_expiry_weekday_does_not_create_false_expiry_theta_veto():
         summary="Intraday scalp only",
         ltp=65.0,
         trigger_level=65.0,
-        target_level=85.0,
+        target_level=95.0,
         stop_loss=50.0,
         strike=13200.0,
         option_type="CE",
@@ -310,7 +310,7 @@ def test_non_expiry_weekday_does_not_create_false_expiry_theta_veto():
             "action": "BUY CE",
             "time_horizon": "INTRADAY_SCALP_ONLY",
             "mandatory_exit": "15:15 IST (Strict Zero-Overnight)",
-            "target_1": "₹85.0",
+            "target_1": "₹95.0",
             "stop_loss": "₹50.0",
         },
     )

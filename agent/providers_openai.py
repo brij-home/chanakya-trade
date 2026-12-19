@@ -16,6 +16,11 @@ import threading
 import time
 from typing import Any
 
+from agent.llm_policy import (
+    apply_openai_host_opts,
+    normalize_service_tier,
+    trim_messages_for_round,
+)
 from agent.providers_base import (
     GROQ_CORE_TOOLS,
     MAX_TOOL_ROUNDS,
@@ -27,7 +32,8 @@ from agent.providers_base import (
     console,
 )
 from agent.token_efficiency import (
-    mask_stale_tool_observations,
+    compact_json_dumps,
+    compact_tool_result_for_insert,
     record_prompt_cache_telemetry,
     resolve_scoped_tools,
 )
@@ -193,18 +199,31 @@ class OpenAIProvider(LLMProvider):
         final = ""
         effective_max_tokens = max_tokens or kwargs.get("max_tokens")
         response_schema = kwargs.get("response_schema")
+        req_service_tier = normalize_service_tier(kwargs.get("service_tier"), provider="openai")
+        prompt_cache_key = kwargs.get("prompt_cache_key")
+        round_kw = {"service_tier": req_service_tier, "prompt_cache_key": prompt_cache_key}
 
         for _ in range(MAX_TOOL_ROUNDS):
             if stream:
                 try:
-                    text, tcs = self._stream_round(oai, tools, max_tokens=effective_max_tokens)
+                    text, tcs = self._stream_round(
+                        oai, tools, max_tokens=effective_max_tokens, **round_kw
+                    )
                 except Exception:
                     text, tcs = self._call_round(
-                        oai, tools, max_tokens=effective_max_tokens, response_schema=response_schema
+                        oai,
+                        tools,
+                        max_tokens=effective_max_tokens,
+                        response_schema=response_schema,
+                        **round_kw,
                     )
             else:
                 text, tcs = self._call_round(
-                    oai, tools, max_tokens=effective_max_tokens, response_schema=response_schema
+                    oai,
+                    tools,
+                    max_tokens=effective_max_tokens,
+                    response_schema=response_schema,
+                    **round_kw,
                 )
 
             if tcs:
@@ -233,16 +252,18 @@ class OpenAIProvider(LLMProvider):
                     ]
                     results = self.registry.execute_parallel(parallel_calls)
                     for tc, res_item in zip(tcs, results):
-                        content_str = (
+                        raw_str = (
                             res_item["content"]
                             if isinstance(res_item, dict) and "content" in res_item
-                            else json.dumps(res_item)
+                            else compact_json_dumps(res_item)
                         )
                         oai.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": tc["id"],
-                                "content": content_str,
+                                "content": compact_tool_result_for_insert(
+                                    raw_str, tool_name=tc["name"]
+                                ),
                             }
                         )
                 else:
@@ -253,7 +274,12 @@ class OpenAIProvider(LLMProvider):
                             {
                                 "role": "tool",
                                 "tool_call_id": tc["id"],
-                                "content": json.dumps(result),
+                                "content": compact_tool_result_for_insert(
+                                    result
+                                    if isinstance(result, str)
+                                    else compact_json_dumps(result),
+                                    tool_name=tc["name"],
+                                ),
                             }
                         )
             else:
@@ -334,8 +360,8 @@ class OpenAIProvider(LLMProvider):
             return None
         low = (model_name or "").lower()
         if any(tag in low for tag in ("gpt-oss", "o1", "o3", "o4-mini", "deepseek-r1")):
-            # Reasoning models consume internal CoT tokens before emitting JSON; 1600 floor prevents truncation
-            return max(int(max_tokens), 1600)
+            # Reasoning models consume internal CoT tokens before emitting JSON; cap floor at <= 1.5k budget
+            return max(int(max_tokens), 1500)
         return max_tokens
 
     def _classify_round_error(
@@ -463,6 +489,8 @@ class OpenAIProvider(LLMProvider):
         tools,
         max_tokens: int | None = None,
         response_schema: Any = None,
+        service_tier: str | None = None,
+        prompt_cache_key: str | None = None,
     ):
         candidates = self._get_model_candidates()
         is_openrouter = "openrouter.ai" in (self._base_url or "").lower()
@@ -493,36 +521,40 @@ class OpenAIProvider(LLMProvider):
                 client_idx, client = self._get_active_client()
                 try:
                     eff_tokens = self._effective_max_tokens(current_model, max_tokens)
-                    trimmed_messages = mask_stale_tool_observations(messages)
                     kwargs = {
                         "model": current_model,
-                        "messages": trimmed_messages,
+                        "messages": trim_messages_for_round(messages),
                         "tools": tools if tools else None,
                         "timeout": req_timeout,
                     }
+                    is_openai_host = apply_openai_host_opts(
+                        kwargs, self._base_url, service_tier, prompt_cache_key
+                    )
                     if eff_tokens is not None:
                         kwargs["max_tokens"] = eff_tokens
                     if (
                         response_schema is not None
                         and not tools
                         and hasattr(response_schema, "model_json_schema")
+                        and is_openai_host
                     ):
-                        is_openai_host = (not self._base_url) or (
-                            "api.openai.com" in (self._base_url or "").lower()
-                        )
-                        if is_openai_host:
-                            kwargs["response_format"] = {
-                                "type": "json_schema",
-                                "json_schema": {
-                                    "name": getattr(response_schema, "__name__", "ResponseSchema"),
-                                    "schema": response_schema.model_json_schema(),
-                                },
-                            }
+                        kwargs["response_format"] = {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": getattr(response_schema, "__name__", "ResponseSchema"),
+                                "schema": response_schema.model_json_schema(),
+                            },
+                        }
                     if extra_body:
                         kwargs["extra_body"] = extra_body
                     self._pace_request()
                     r = client.chat.completions.create(**kwargs)
-                    record_prompt_cache_telemetry("openai", current_model, r)
+                    record_prompt_cache_telemetry(
+                        "openai",
+                        current_model,
+                        r,
+                        service_tier=service_tier or "standard",
+                    )
                     choice = r.choices[0]
                     if getattr(choice, "finish_reason", None) == "length":
                         logger.warning(
@@ -585,7 +617,14 @@ class OpenAIProvider(LLMProvider):
             raise last_exc
         return "", []
 
-    def _stream_round(self, messages, tools, max_tokens: int | None = None):
+    def _stream_round(
+        self,
+        messages,
+        tools,
+        max_tokens: int | None = None,
+        service_tier: str | None = None,
+        prompt_cache_key: str | None = None,
+    ):
         candidates = self._get_model_candidates()
         is_openrouter = "openrouter.ai" in (self._base_url or "").lower()
         last_exc = None
@@ -615,15 +654,15 @@ class OpenAIProvider(LLMProvider):
                 client_idx, client = self._get_active_client()
                 try:
                     eff_tokens = self._effective_max_tokens(current_model, max_tokens)
-                    trimmed_messages = mask_stale_tool_observations(messages)
                     kwargs = {
                         "model": current_model,
-                        "messages": trimmed_messages,
+                        "messages": trim_messages_for_round(messages),
                         "tools": tools if tools else None,
                         "stream": True,
                         "timeout": req_timeout,
                     }
                     base_lower = (self._base_url or "").lower()
+                    apply_openai_host_opts(kwargs, self._base_url, service_tier, prompt_cache_key)
                     if not base_lower or any(
                         host in base_lower
                         for host in (
@@ -692,7 +731,12 @@ class OpenAIProvider(LLMProvider):
                         )
                         break
                     if usage_holder is not None:
-                        record_prompt_cache_telemetry("openai", current_model, usage_holder)
+                        record_prompt_cache_telemetry(
+                            "openai",
+                            current_model,
+                            usage_holder,
+                            service_tier=service_tier or "standard",
+                        )
                     return text, tcs
                 except Exception as e:
                     disp = self._classify_round_error(e, client_idx, current_model, streaming=True)

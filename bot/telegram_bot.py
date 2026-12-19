@@ -2532,7 +2532,7 @@ def send_push(
                 logger.debug(
                     f"[TelegramPush] Suppressed duplicate push notification (hash={digest[:8]})"
                 )
-                return
+                return True if wait else None
 
             if sig_root_key:
                 last_sig_root = _recent_push_digests.get(sig_root_key, 0.0)
@@ -2540,7 +2540,7 @@ def send_push(
                     logger.info(
                         f"[TelegramPush] Suppressed duplicate root signal #{resolved_sig} for chat {target_chat_id}"
                     )
-                    return
+                    return True if wait else None
                 _recent_push_digests[sig_root_key] = now
 
             if sig_upd_key:
@@ -2549,7 +2549,7 @@ def send_push(
                     logger.info(
                         f"[TelegramPush] Suppressed duplicate milestone update for #{resolved_sig} in chat {target_chat_id}"
                     )
-                    return
+                    return True if wait else None
                 _recent_push_digests[sig_upd_key] = now
 
             _recent_push_digests[digest] = now

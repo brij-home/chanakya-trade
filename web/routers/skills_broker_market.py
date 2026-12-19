@@ -8,6 +8,7 @@ Extracted cleanly from ``web/skills.py`` (re-exported there for backward compati
 from __future__ import annotations
 
 import asyncio
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -162,7 +163,7 @@ async def skill_patterns(req: PatternsRequest):
 
 
 class GreeksRequest(BaseModel):
-    symbol: str
+    symbol: Optional[str] = None
     exchange: str = "NSE"
 
 

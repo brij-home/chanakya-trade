@@ -224,12 +224,34 @@ class OutboxWorker:
             if self._telegram_dispatcher:
                 return bool(self._telegram_dispatcher(payload))
             try:
+                _metrics_p = (
+                    payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+                )
+                _bad_sources = {"SYNTHETIC", "MOCK", "TEST", "PAPER_SIM"}
+                _src_vals = {
+                    str(payload.get("provenance", "") or "").upper(),
+                    str(payload.get("data_source", "") or "").upper(),
+                    str(_metrics_p.get("source", "") or "").upper(),
+                    str(_metrics_p.get("provenance", "") or "").upper(),
+                }
+                _env_u = str(payload.get("environment", "") or "").upper()
                 is_test = (
-                    payload.get("environment") == "TEST"
+                    _env_u in ("TEST", "SIMULATION", "PAPER")
                     or not payload.get("is_live", True)
                     or str(payload.get("alert_id", "")).startswith(("test-", "mock-"))
+                    or bool(payload.get("is_mock") or _metrics_p.get("is_mock"))
+                    or bool(_src_vals & _bad_sources)
                 )
                 if is_test:
+                    if _env_u == "LIVE" and (
+                        _src_vals & _bad_sources
+                        or payload.get("is_mock")
+                        or _metrics_p.get("is_mock")
+                    ):
+                        logger.warning(
+                            "[OutboxWorker] Blocked synthetic/test evidence claiming LIVE for alert_id=%s",
+                            payload.get("alert_id"),
+                        )
                     return True
 
                 alert_id_kw = payload.get("alert_id") or None

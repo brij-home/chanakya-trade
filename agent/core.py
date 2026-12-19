@@ -170,9 +170,9 @@ def _build_custom_openai_provider(
         mdl = model or os.environ.get("GROQ_MODEL", GROQ_DEFAULT_MODEL)
         # Ensure active Groq candidate models are in the fallback chain (Speed + Reasoning + Tools)
         fallbacks = [
-            "openai/gpt-oss-120b",
             "qwen/qwen3.8-27b",
             "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
         ]
         models_list = [m.strip() for m in mdl.split(",") if m.strip()]
         for fb in fallbacks:

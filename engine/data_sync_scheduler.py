@@ -281,12 +281,15 @@ class DataSyncScheduler:
         today_str = now_ist.strftime("%Y-%m-%d")
 
         if not force:
+            from market.rule_schedule import derivative_close as _sched_deriv_close
+
             if not is_trading_day(now_ist.date(), exchange="NSE"):
                 return {"status": "SKIPPED", "reason": f"{today_str} is not an NSE trading day"}
-            if now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute < 45):
+            _eod_cutoff = _sched_deriv_close(now_ist.date())
+            if now_ist.time() < _eod_cutoff:
                 return {
                     "status": "SKIPPED",
-                    "reason": "Market is still active (EOD sync runs post 15:45 IST)",
+                    "reason": f"Market is still active (EOD sync runs post {_eod_cutoff.strftime('%H:%M')} IST)",
                 }
 
         logger.info(f"[DataSync] Starting post-market EOD sync for universe '{universe}'...")
@@ -872,14 +875,21 @@ class DataSyncScheduler:
         except Exception:
             eod_db = app_data_path("eod_bars.db")
 
-        db_targets = [
-            eod_db,
-            app_data_path("instrument_master.db"),
-            app_data_path("iv_history.db"),
-            app_data_path("market_data.db"),
-            app_data_path("chanakya_ledger.db"),
-            app_data_path("analysis_cache.db"),
-        ]
+        from storage.consolidated_topology import resolve_store_path
+
+        db_targets = list(
+            dict.fromkeys(
+                [
+                    eod_db,
+                    app_data_path("instrument_master.db"),
+                    app_data_path("iv_history.db"),
+                    app_data_path("market_data.db"),
+                    resolve_store_path("alerts", "chanakya_ledger.db"),
+                    resolve_store_path("platform", "analysis_cache.db"),
+                    resolve_store_path("oms", "orders.db"),
+                ]
+            )
+        )
         for db_path in db_targets:
             if not db_path.exists():
                 continue

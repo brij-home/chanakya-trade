@@ -287,13 +287,22 @@ class QuickScanner:
             fundamental=fund_text,
         )
 
-        # Single LLM call
+        # Single LLM call (bounded by 18.0s deadline cooldown & 500-token budget)
         try:
+            from engine.llm_deadline import run_with_deadline_cooled
+
             provider = self._get_provider()
-            response = provider.chat(
-                messages=[{"role": "user", "content": prompt}],
-                stream=False,
-                max_tokens=1500,
+            response = run_with_deadline_cooled(
+                lambda: provider.chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    stream=False,
+                    max_tokens=500,
+                    thinking_level="minimal",
+                    thinking_budget=0,
+                    cache_mode="off",
+                ),
+                timeout=18.0,
+                label="quick-scan",
             )
         except Exception as e:
             elapsed = int((time.time() - t0) * 1000)

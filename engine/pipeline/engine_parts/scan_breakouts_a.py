@@ -28,12 +28,14 @@ class EngineScanBreakoutsAMixin:
 
         from market.quotes import get_ltp
 
-        # Adaptive Market Dynamics: Query Governor VIX
-        vix_val = 14.0
+        # Adaptive Market Dynamics: Query Governor VIX (fail closed if unavailable outside tests)
+        vix_val: Optional[float] = None
         try:
             from engine.market_dynamics_governor import get_market_dynamics_governor
 
-            vix_val = get_market_dynamics_governor()._fetch_live_vix()
+            _cand_vix = get_market_dynamics_governor()._fetch_live_vix()
+            if _cand_vix and _cand_vix > 0:
+                vix_val = float(_cand_vix)
         except Exception:
             try:
                 from market.indices import get_vix
@@ -45,12 +47,8 @@ class EngineScanBreakoutsAMixin:
                 logger.debug(f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}")
 
         # Low VIX Regime Filter (VIX < 12.5):
-
-        # Under ultra-low volatility, daily Bollinger compressions fail due to whipsaw chop (0% win rate).
-
-        # Daily squeeze is suppressed when VIX < 12.5; 15m squeezes require strict RVOL >= 1.8x and conf >= 85.
-
-        is_low_vix = vix_val < 12.5
+        # Never fabricate a synthetic 14.0 baseline when live VIX is missing.
+        is_low_vix = bool(vix_val is not None and vix_val < 12.5)
 
         session = aae_facade().get_current_ist_session()
 

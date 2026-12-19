@@ -173,6 +173,9 @@ def _row_to_intent(d: dict) -> OrderIntent:
         parent_order_id=d.get("parent_order_id"),
         slice_index=d.get("slice_index"),
         total_slices=d.get("total_slices"),
+        rejection_code=d.get("rejection_code"),
+        episode_id=d.get("episode_id"),
+        decision_version=int(d.get("decision_version", 1) or 1),
     )
 
 

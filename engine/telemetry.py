@@ -110,9 +110,9 @@ def _is_test_telemetry_isolation() -> bool:
     if not is_test:
         return False
     try:
-        from config.paths import app_data_dir
+        from config.paths import DEFAULT_APP_DATA_DIR, app_data_dir
 
-        return app_data_dir().resolve() == (Path.home() / ".trading_platform").resolve()
+        return app_data_dir().resolve() == DEFAULT_APP_DATA_DIR.resolve()
     except Exception:
         return True
 

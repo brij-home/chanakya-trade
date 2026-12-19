@@ -569,7 +569,7 @@ def test_hbcm_contradiction_veto_blocks_counter_heavyweight_reversals():
         ltp=548.0,
         trigger_level=548.0,
         stop_loss=438.0,
-        target_level=712.0,
+        target_level=725.0,
         is_live=True,
         environment="LIVE",
         metrics={

@@ -180,9 +180,9 @@ def evaluate_symbol_event_shield(
     except Exception as exc:
         logger.debug("[EventShield] Expiry check skipped for %s: %s", clean, exc)
 
-    # 5. Scheduled Sovereign Monetary Policy Event Awareness (RBI MPC Dec 2-4, 2026)
-    is_macro_mpc = date(2026, 12, 2) <= today_d <= date(2026, 12, 4)
-    if is_macro_mpc:
+    # 5. Historical/Scheduled Sovereign Monetary Policy Event Window (RBI MPC Dec 2-4, 2026)
+    # Preserved strictly date-bounded for historical replay accuracy; zero impact after Dec 4, 2026.
+    if date(2026, 12, 2) <= today_d <= date(2026, 12, 4):
         reasons.append("RBI_MPC_DEC2026_WINDOW")
 
     if block_fresh:

@@ -160,6 +160,20 @@ def get_equity_holiday_iso_list() -> list[str]:
     return sorted(d.isoformat() for d, rule in _HOLIDAYS_CATALOG.items() if rule.is_equity_closed)
 
 
+def get_holiday_calendar_status(year: int) -> dict[str, Any]:
+    """Return provenance status for a given year's exchange holiday calendar."""
+    verified_years = {2025, 2026}
+    entries = [d for d in _HOLIDAYS_CATALOG if d.year == year]
+    return {
+        "year": year,
+        "status": "OFFICIAL"
+        if year in verified_years
+        else ("PROVISIONAL_AWAITING_EXCHANGE_CIRCULAR" if entries else "UNAVAILABLE"),
+        "entry_count": len(entries),
+        "verified": year in verified_years,
+    }
+
+
 def _load_custom_holidays() -> dict[date, HolidayRule]:
     """Loads optional user custom holidays from ~/.trading_platform/holidays.json."""
     custom = {}

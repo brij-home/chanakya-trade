@@ -110,10 +110,15 @@ def resolve_index_flow_dataframe(
 
         if clean in INDEX_CONSTITUENT_WEIGHTS:
             lead = compute_constituent_lead_lag(clean, quotes_map=quotes_map)
-            if isinstance(lead, dict) and lead.get("status") == "AVAILABLE":
-                meta["constituent_imbalance_score"] = lead.get("weighted_move_pct")
-                meta["constituent_direction"] = str(lead.get("direction") or "NEUTRAL").upper()
-                meta["constituent_breadth_pct"] = lead.get("advancing_weight_pct")
+            if isinstance(lead, dict) and lead.get("status") == "CAS_FROZEN":
+                meta["constituent_status"] = "CAS_FROZEN"
+                meta["constituent_cas_frozen"] = True
+                meta["constituent_direction"] = "NEUTRAL"
+            elif isinstance(lead, dict) and lead.get("status") == "AVAILABLE":
+                meta["constituent_status"] = "AVAILABLE"
+                meta["constituent_imbalance_score"] = lead.get("weighted_impulse_pct")
+                meta["constituent_direction"] = str(lead.get("lead_bias") or "NEUTRAL").upper()
+                meta["constituent_breadth_pct"] = lead.get("bullish_vwap_weight_pct")
     except Exception as e_ll:
         logger.debug(f"[IndexFlowProxy] Constituent lead-lag note for {clean}: {e_ll}")
 

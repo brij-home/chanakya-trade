@@ -128,7 +128,7 @@ def is_intraday_ohlcv_fresh(
         eff_max_age = (
             float(max_age_sec)
             if max_age_sec is not None
-            else max(intv_sec * 1.8, 15.0 if intv_sec < 60 else 90.0)
+            else max(intv_sec * 1.5, 15.0 if intv_sec < 60 else 90.0)
         )
         age_sec = (now_naive - last_ts).total_seconds()
         return age_sec <= eff_max_age

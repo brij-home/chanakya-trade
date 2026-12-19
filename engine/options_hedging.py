@@ -156,9 +156,21 @@ def classify_vix_strategy_regime(vix: Optional[float] = None) -> VIXStrategyRegi
         try:
             from market.indices import get_vix
 
-            current_vix = float(get_vix() or 14.0)
-        except Exception:
-            current_vix = 14.0
+            _live_vix = get_vix()
+            current_vix = float(_live_vix) if (_live_vix and _live_vix > 0) else 0.0
+        except Exception as exc_vix:
+            logger.debug("[options_hedging] Live VIX unavailable: %s", exc_vix)
+            current_vix = 0.0
+
+    if current_vix <= 0.0:
+        return VIXStrategyRegime(
+            regime="VIX_UNAVAILABLE",
+            vix=0.0,
+            mandate_spread=False,
+            preferred_moneyness="ATM_OR_1ITM",
+            delta_target_long=0.55,
+            description="India VIX unavailable: neutral posture with zero synthetic VIX baseline.",
+        )
 
     if current_vix < 12.0:
         return VIXStrategyRegime(
@@ -748,22 +760,24 @@ def build_defined_risk_hedge_plan(
         or any(x in clean_sym for x in ("NIFTY", "SENSEX", "BANKEX"))
     )
 
-    # 2. Volatility & Midday Regime
+    # 2. Volatility & Midday Regime (never fabricate 14.0 when VIX is unavailable)
     current_vix = vix
-    if current_vix is None:
+    if current_vix is None or current_vix <= 0:
         try:
             from market.indices import get_vix
 
-            current_vix = get_vix() or 14.0
-        except Exception:
-            current_vix = 14.0
+            _live_vix = get_vix()
+            current_vix = float(_live_vix) if (_live_vix and _live_vix > 0) else None
+        except Exception as exc_vix:
+            logger.debug("[options_hedging] Spread planner live VIX unavailable: %s", exc_vix)
+            current_vix = None
 
     vix_strategy = classify_vix_strategy_regime(current_vix)
-    is_low_vix_range = current_vix < 13.0
+    is_low_vix_range = bool(current_vix is not None and current_vix < 13.0)
     is_midday_chop = (dtime(11, 30) <= now_time <= dtime(14, 0)) and (vel_score < 65)
     is_chop_regime = is_midday_chop or is_low_vix_range or (vel_score < 55)
     is_explosive = vel_score >= 75
-    is_high_iv = vix_strategy.mandate_spread or current_vix > 16.5
+    is_high_iv = vix_strategy.mandate_spread or bool(current_vix is not None and current_vix > 16.5)
 
     # 3. Determine strike interval & calibrated spread width
     if is_sensex:

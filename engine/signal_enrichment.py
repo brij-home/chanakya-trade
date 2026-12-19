@@ -290,7 +290,7 @@ def enrich_alert_with_feature_bus(
         clean = canonical_alert_symbol(sym).upper()
         if clean in INDEX_CONSTITUENT_WEIGHTS:
             lead = compute_constituent_lead_lag(clean, quotes_map=quotes_map)
-            if isinstance(lead, dict) and lead.get("status") == "AVAILABLE":
+            if isinstance(lead, dict) and lead.get("status") in ("AVAILABLE", "CAS_FROZEN"):
                 alert.details["constituent_lead_lag"] = lead
                 enriched["constituent_lead_lag"] = lead
     except Exception as exc_lead:

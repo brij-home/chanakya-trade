@@ -143,6 +143,8 @@ function Get-ServiceStatus {
             $inlineRole = if ($pInfo -and $pInfo.process_role) { $pInfo.process_role } else { 'all' }
             Write-Host " [i] Compute Worker:     INLINE (CHANAKYA_PROCESS_ROLE=$inlineRole)" -ForegroundColor DarkGray
         }
+        $dbTopo = if ($pInfo -and $pInfo.consolidated_dbs -eq $true) { "CONSOLIDATED (oms.db / alerts.db / platform.db)" } else { "LEGACY" }
+        Write-Host " [i] SQLite Topology:    $dbTopo" -ForegroundColor DarkGray
     } catch {}
 
     try {
@@ -222,9 +224,13 @@ if (-not $NoFrontend -and -not $SkipBuildWeb -and (Test-Path "$FrontendDir\packa
         Push-Location $FrontendDir
         try {
             & cmd.exe /c "npm.cmd run build:web:fast" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Fast web build failed with exit code $LASTEXITCODE"
+            }
             Write-Host " [+] Web bundle synchronized to web/static/" -ForegroundColor Green
         } catch {
-            Write-Warning "Fast web build encountered warning. Continuing..."
+            Write-Error "Fast web build failed: $_"
+            exit 1
         } finally {
             Pop-Location
         }
@@ -247,8 +253,19 @@ $processClass = [wmiclass]"Win32_Process"
 $UseSplitWorker = ($SplitWorker -or (-not $Monolith))
 $reloadFlag = if ($Reload) { "--reload" } else { "" }
 $userProf = [System.Environment]::GetFolderPath('UserProfile')
+$UseConsolidatedDbs = "1"
+$DotEnvPath = Join-Path $RootDir ".env"
+if (Test-Path $DotEnvPath) {
+    try {
+        $dbFlagLine = Get-Content -Path $DotEnvPath -ErrorAction SilentlyContinue |
+            Where-Object { $_ -match '^\s*CHANAKYA_USE_CONSOLIDATED_DBS\s*=' } | Select-Object -Last 1
+        if ($dbFlagLine) {
+            $UseConsolidatedDbs = ($dbFlagLine -split '=', 2)[1].Trim().Trim('"').Trim("'")
+        }
+    } catch {}
+}
 $processRoleEnv = if ($UseSplitWorker) { "control" } else { "all" }
-$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
+$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set CHANAKYA_USE_CONSOLIDATED_DBS=$UseConsolidatedDbs&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
 $bRes = $processClass.Create($backendCmd, $RootDir, $startupInfo)
 $backendPid = $bRes.ProcessId
 
@@ -307,7 +324,7 @@ if ($UseSplitWorker) {
     $workerOut = Join-Path $LogDir "worker.log"
     $workerErr = Join-Path $LogDir "worker_err.log"
     Write-Host "[*] Launching detached Compute Worker (CHANAKYA_PROCESS_ROLE=compute) ..." -ForegroundColor Cyan
-    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
+    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set CHANAKYA_USE_CONSOLIDATED_DBS=$UseConsolidatedDbs&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
     $wRes = $processClass.Create($workerCmd, $RootDir, $startupInfo)
     $workerPid = $wRes.ProcessId
     Start-Sleep -Milliseconds 500
@@ -368,6 +385,7 @@ $pids = @{
     backend_pid = $backendPid
     worker_pid = $workerPid
     process_role = $recordedRole
+    consolidated_dbs = ($UseConsolidatedDbs -eq "1")
     frontend_pid = $frontendPid
     started_at = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 }

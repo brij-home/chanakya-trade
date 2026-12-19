@@ -50,6 +50,11 @@ MANAGED_DBS = (
     "iv_history.db",
     "instrument_master.db",
     "eod_bars.db",
+    "market_data.db",
+    "telemetry.db",
+    "risk_state.db",
+    "calibration/cusum_watchdog.db",
+    "memory/trade_episodes.db",
 )
 
 

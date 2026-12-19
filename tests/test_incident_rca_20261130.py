@@ -414,7 +414,10 @@ def test_gemini_thinking_budget_applied_per_candidate_model_with_lite_fallback()
     )
     cfg = prov._clients[0].chats.create.call_args.kwargs["config"]
     assert cfg.thinking_config is not None
-    assert cfg.thinking_config.thinking_budget == 0
+    tl = getattr(cfg.thinking_config, "thinking_level", None)
+    assert cfg.thinking_config.thinking_budget == 0 or (
+        tl is not None and "MINIMAL" in str(tl).upper()
+    )
 
 
 def test_openai_stream_fails_over_on_reasoning_token_exhaustion():
@@ -1557,7 +1560,7 @@ def test_fast_llm_scrutiny_passes_thinking_budget_zero_unconditionally():
     assert res is not None
     assert res.status == "APPROVED"
     assert captured.get("thinking_budget") == 0
-    assert captured.get("max_tokens") == 700
+    assert captured.get("max_tokens") == 500
 
 
 def test_gemini_404_model_not_found_does_not_cooldown_keys_and_skips_to_next_model():

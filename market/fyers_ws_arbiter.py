@@ -40,8 +40,6 @@ def should_run_fyers_order_socket() -> bool:
     """
     if _env_truthy("DISABLE_ORDER_SOCKET", "0"):
         return False
-    if _env_truthy("FYERS_ORDER_SOCKET_ENABLED", "0"):
-        return True
     try:
         from engine.modes import is_execute_mode
 

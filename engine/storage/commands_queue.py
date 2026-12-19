@@ -17,8 +17,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from config.paths import app_data_path
 from engine.db_pool import get_sqlite_pool
+from storage.consolidated_topology import resolve_store_path
 
 logger = logging.getLogger("engine.storage.commands_queue")
 
@@ -27,7 +27,7 @@ _MAX_ATTEMPTS = 3
 
 
 def _get_pool():
-    return get_sqlite_pool(app_data_path(_DB_NAME))
+    return get_sqlite_pool(resolve_store_path("alerts", _DB_NAME))
 
 
 def ensure_commands_table() -> None:

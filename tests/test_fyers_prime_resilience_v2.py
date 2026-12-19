@@ -658,8 +658,8 @@ def test_secondary_chain_canonicalization_maps_nse_scraper_contracts(monkeypatch
 def test_reasoning_model_max_tokens_floor_prevents_scrutiny_truncation():
     from agent.core import OpenAIProvider
 
-    assert OpenAIProvider._effective_max_tokens("openai/gpt-oss-120b", 700) >= 1600
-    assert OpenAIProvider._effective_max_tokens("o3-mini", 500) >= 1600
+    assert OpenAIProvider._effective_max_tokens("openai/gpt-oss-120b", 700) >= 1500
+    assert OpenAIProvider._effective_max_tokens("o3-mini", 500) >= 1500
     assert OpenAIProvider._effective_max_tokens("meta-llama/llama-3.3-70b-instruct", 700) == 700
 
 

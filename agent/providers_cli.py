@@ -613,13 +613,13 @@ class OpenAISubscriptionProvider(LLMProvider):
     Option A — OpenAI API key (pay-as-you-go):
       AI_PROVIDER=openai
       OPENAI_API_KEY=sk-...            (from platform.openai.com)
-      OPENAI_MODEL=gpt-4o
+      OPENAI_MODEL=gpt-6-luna
 
     Option B — OpenRouter (free tier available, full tool calling):
       AI_PROVIDER=openai
       OPENAI_BASE_URL=https://openrouter.ai/api/v1
       OPENAI_API_KEY=sk-or-...         (from openrouter.ai)
-      OPENAI_MODEL=openai/gpt-4o
+      OPENAI_MODEL=openai/gpt-6-luna
 
     Option C — Groq (free tier, very fast, tool calling):
       AI_PROVIDER=openai
@@ -638,7 +638,7 @@ class OpenAISubscriptionProvider(LLMProvider):
         "      AI_PROVIDER=openai\n"
         "      OPENAI_BASE_URL=https://openrouter.ai/api/v1\n"
         "      OPENAI_API_KEY=<key from openrouter.ai>\n"
-        "      OPENAI_MODEL=openai/gpt-4o\n\n"
+        "      OPENAI_MODEL=openai/gpt-6-luna\n\n"
         "  • Groq (free, fast):\n"
         "      AI_PROVIDER=openai\n"
         "      OPENAI_BASE_URL=https://api.groq.com/openai/v1\n"
@@ -717,7 +717,7 @@ class OpenAISubscriptionProvider(LLMProvider):
                     "content": {"content_type": "text", "parts": [combined]},
                 }
             ],
-            "model": self.model or "gpt-4o",
+            "model": self.model or "gpt-6-luna",
             "parent_message_id": "00000000-0000-0000-0000-000000000000",
         }
 

@@ -153,7 +153,7 @@ class SSEEventBus:
                 f"(channel={channel_count}/{self.MAX_SUBSCRIBERS_PER_CHANNEL}, "
                 f"total={total_subs}/{self.MAX_TOTAL_SUBSCRIBERS})"
             )
-            yield f"event: error\ndata: {json.dumps({'error': 'Channel subscriber capacity reached'})}\n\n"
+            yield f"event: error\ndata: {_dumps_compact({'error': 'Channel subscriber capacity reached'})}\n\n"
             return
 
         logger.info(
@@ -165,7 +165,7 @@ class SSEEventBus:
             if last_event_id is not None:
                 for seq, missed_data in replay_snapshot:
                     if seq > last_event_id:
-                        yield f"id: {seq}\ndata: {json.dumps(missed_data, default=str)}\n\n"
+                        yield f"id: {seq}\ndata: {_dumps_compact(missed_data)}\n\n"
 
             while True:
                 try:
@@ -173,9 +173,9 @@ class SSEEventBus:
                     if isinstance(item, dict) and "_sse_frame" in item:
                         yield item["_sse_frame"]
                     elif isinstance(item, dict) and "_sse_seq" in item and "payload" in item:
-                        yield f"id: {item['_sse_seq']}\ndata: {json.dumps(item['payload'], default=str)}\n\n"
+                        yield f"id: {item['_sse_seq']}\ndata: {_dumps_compact(item['payload'])}\n\n"
                     else:
-                        yield f"data: {json.dumps(item, default=str)}\n\n"
+                        yield f"data: {_dumps_compact(item)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": heartbeat\n\n"
         finally:

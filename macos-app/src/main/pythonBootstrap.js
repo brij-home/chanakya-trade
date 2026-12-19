@@ -8,7 +8,7 @@
  * Subsequent:   detect → venv exists + version matches → ~1 sec
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
 import { spawn, execFileSync } from 'child_process'
@@ -147,8 +147,6 @@ async function createVenv(pythonPath, onProgress) {
 }
 
 function findWheelPath() {
-  const { readdirSync } = require('fs')
-
   // Packaged mode: extraResources/python-pkg/
   if (app.isPackaged) {
     const resourceDir = join(process.resourcesPath, 'python-pkg')

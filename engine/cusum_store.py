@@ -20,6 +20,18 @@ logger = logging.getLogger("engine.cusum_watchdog")
 
 
 def _sqlite_path_for(json_target: Path) -> Path:
+    if json_target.name == "cusum_watchdog.json":
+        try:
+            from config.paths import app_data_path
+            from storage.consolidated_topology import resolve_store_path
+
+            if (
+                json_target.resolve()
+                == app_data_path("calibration", "cusum_watchdog.json").resolve()
+            ):
+                return resolve_store_path("alerts", "calibration/cusum_watchdog.db")
+        except Exception as exc_cusum:
+            logger.debug("[cusum_store] Consolidated path check fallback: %s", exc_cusum)
     return json_target.with_suffix(".db")
 
 

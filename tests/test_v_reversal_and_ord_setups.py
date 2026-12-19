@@ -1287,7 +1287,7 @@ def test_scrutiny_opposing_barrier_catches_naked_strike_wall_collision():
             self.alert_type = "INDEX_CALL_SETUP"
             self.ltp = 120.0
             self.trigger_level = 120.0
-            self.target_level = 160.0
+            self.target_level = 180.0
             self.stop_loss = 90.0
             self.strike = 24950.0
             self.underlying_spot = 24985.0
@@ -1296,7 +1296,7 @@ def test_scrutiny_opposing_barrier_catches_naked_strike_wall_collision():
             self.actionable_plan = {
                 "instrument_type": "OPTION_SPREAD" if is_spread else "OPTION",
                 "recommended_entry": "120.0",
-                "target_1": "160.0",
+                "target_1": "180.0",
                 "stop_loss": "90.0",
             }
             self.metrics = {

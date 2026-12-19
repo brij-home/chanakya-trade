@@ -429,7 +429,21 @@ async def api_reconciliation(broker: Optional[str] = None):
                 )
             except Exception:
                 broker_account_id = None
-        broker_account_id = str(broker_account_id or "UNKNOWN").strip() or "UNKNOWN"
+        broker_account_id = str(broker_account_id or "").strip()
+        if not broker_account_id:
+            return JSONResponse(
+                {
+                    "status": "UNAVAILABLE",
+                    "reason": "Broker snapshot missing verified account identity.",
+                    "broker_positions": None,
+                    "broker_cash": None,
+                    "internal_positions": None,
+                    "internal_cash": None,
+                    "broker_account_id": None,
+                    "broker_snapshot_at": snapshot_at,
+                    "correlation_id": correlation_id,
+                }
+            )
 
         def _pos_to_dict(p) -> dict:
             if isinstance(p, dict):
@@ -487,7 +501,9 @@ async def api_reconciliation(broker: Optional[str] = None):
 
     if internal is None or internal.get("status") == "UNAVAILABLE":
         _unavail_reason = (
-            internal.get("reason", "") if isinstance(internal, dict) else ledger_reason
+            (internal.get("reason") or internal.get("rejection_reason") or "")
+            if isinstance(internal, dict)
+            else ledger_reason
         )
         return JSONResponse(
             {
@@ -591,6 +607,8 @@ async def api_get_gtts():
     from brokers.session import get_execution_broker
 
     mode = get_trading_mode()
+    if mode.is_observe:
+        return {"status": "ok", "mode": "DEMO", "gtts": []}
     if mode.is_execute:
         broker = get_execution_broker()
         if broker is None or not hasattr(broker, "get_gtts"):
@@ -618,6 +636,11 @@ async def api_cancel_gtt(gtt_id: str):
     from engine.paper import PaperBroker
 
     mode = get_trading_mode()
+    if mode.is_observe:
+        raise HTTPException(
+            403,
+            "GTT cancellation is disabled in OBSERVE (DEMO) mode.",
+        )
     if mode.is_execute:
         raise HTTPException(
             409,

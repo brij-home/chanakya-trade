@@ -10,17 +10,25 @@ import { getBaseUrl } from '../store/chatStore'
 
 const MIN_RETRY_MS = 1000
 const MAX_RETRY_MS = 30000
+const CB_MAX_FAILURES = 5
+const CB_COOLDOWN_MS = 10 * 60 * 1000 // 10 minutes per institutional WebSocket circuit-breaker standard
 
-const _channelListeners = new Map() // channel -> Set<{ onMessage, onOpen, onError }>
+const _channelListeners = new Map() // channel -> Set<{ onMessage, onOpen, onError, onDegraded }>
 const _lastSeqByChannel = new Map() // channel -> number
 let _socket = null
 let _activeBaseUrl = null
 let _retryTimer = null
 let _retryDelay = MIN_RETRY_MS
 let _wsDisabled = false
+let _consecutiveFailures = 0
+let _circuitOpenUntil = 0
+
+export function isMultiplexCircuitOpen() {
+  return Date.now() < _circuitOpenUntil
+}
 
 export function isMultiplexWebSocketSupported() {
-  return typeof WebSocket !== 'undefined' && !_wsDisabled
+  return typeof WebSocket !== 'undefined' && !_wsDisabled && !isMultiplexCircuitOpen()
 }
 
 function _toWsUrl(baseUrl, channels, lastSeqObj = null) {
@@ -40,8 +48,47 @@ function _sendControl(payload) {
   if (_socket && _socket.readyState === WebSocket.OPEN) {
     try {
       _socket.send(JSON.stringify(payload))
-    } catch (_) {}
+    } catch (err) {
+      console.debug('[multiplexStream] control send error:', err)
+    }
   }
+}
+
+function _notifyDegraded(reason) {
+  console.warn(`[multiplexStream] Circuit OPEN (DEGRADED) for ${CB_COOLDOWN_MS / 60000}m: ${reason}`)
+  for (const set of _channelListeners.values()) {
+    for (const sub of set) {
+      try {
+        sub.onDegraded?.(reason)
+        sub.onError?.(new Error(reason))
+      } catch (err) {
+        console.debug('[multiplexStream] listener degraded callback error:', err)
+      }
+    }
+  }
+}
+
+function _scheduleReconnectOrTrip(reason) {
+  if (_channelListeners.size === 0 || _wsDisabled) return
+  if (_retryTimer) clearTimeout(_retryTimer)
+  _consecutiveFailures += 1
+  if (_consecutiveFailures >= CB_MAX_FAILURES) {
+    _circuitOpenUntil = Date.now() + CB_COOLDOWN_MS
+    _retryDelay = MIN_RETRY_MS
+    _notifyDegraded(reason || '5 consecutive WebSocket failures')
+    _retryTimer = setTimeout(() => {
+      _circuitOpenUntil = 0
+      _consecutiveFailures = 0
+      _connectIfNeeded(_activeBaseUrl)
+    }, CB_COOLDOWN_MS)
+    return
+  }
+  // Bounded negative jitter (75%-100% of delay) avoids thundering herd without exceeding base retry deadline
+  const delayMs = Math.max(100, Math.floor(_retryDelay * (0.75 + Math.random() * 0.25)))
+  _retryTimer = setTimeout(() => {
+    _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_MS)
+    _connectIfNeeded(_activeBaseUrl)
+  }, delayMs)
 }
 
 function _cleanupSocket() {
@@ -83,6 +130,8 @@ function _connectIfNeeded(baseUrl) {
 
     ws.onopen = () => {
       _retryDelay = MIN_RETRY_MS
+      _consecutiveFailures = 0
+      _circuitOpenUntil = 0
       const lastSeqObj = {}
       for (const ch of _channelListeners.keys()) {
         if (_lastSeqByChannel.has(ch)) {
@@ -96,7 +145,9 @@ function _connectIfNeeded(baseUrl) {
         for (const sub of set) {
           try {
             sub.onOpen?.()
-          } catch (_) {}
+          } catch (err) {
+            console.debug('[multiplexStream] listener onOpen error:', err)
+          }
         }
       }
     }
@@ -106,16 +157,19 @@ function _connectIfNeeded(baseUrl) {
       let frame
       try {
         frame = JSON.parse(event.data)
-      } catch (_) {
+      } catch (err) {
+        console.debug('[multiplexStream] malformed JSON frame:', err)
         return
       }
       const channel = frame?.channel
       if (!channel) return
       if (typeof frame.seq === 'number' && frame.seq > 0) {
         const prev = _lastSeqByChannel.get(channel) || 0
-        // Reset sequence cursor when backend restarts with a lower monotonic counter
-        if (frame.seq > prev || frame.seq < prev - 50) {
-          _lastSeqByChannel.set(channel, frame.seq)
+        // Reset sequence cursor on backend restart (any lower monotonic counter)
+        if (frame.seq !== prev) {
+          if (frame.seq > prev || frame.seq < prev) {
+            _lastSeqByChannel.set(channel, frame.seq)
+          }
         }
       }
       if (frame?.data?.type === 'ping') return
@@ -126,7 +180,9 @@ function _connectIfNeeded(baseUrl) {
       for (const sub of listeners) {
         try {
           sub.onMessage?.(payload, frame)
-        } catch (_) {}
+        } catch (err) {
+          console.debug('[multiplexStream] listener onMessage error:', err)
+        }
       }
     }
 
@@ -135,30 +191,19 @@ function _connectIfNeeded(baseUrl) {
         for (const sub of set) {
           try {
             sub.onError?.(err)
-          } catch (_) {}
+          } catch (cbErr) {
+            console.debug('[multiplexStream] listener onError error:', cbErr)
+          }
         }
       }
     }
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (_socket === ws) _socket = null
-      if (_channelListeners.size === 0 || !isMultiplexWebSocketSupported()) return
-      if (_retryTimer) clearTimeout(_retryTimer)
-      // Bounded negative jitter (75%-100% of delay) avoids thundering herd without exceeding base retry deadline
-      const delayMs = Math.max(100, Math.floor(_retryDelay * (0.75 + Math.random() * 0.25)))
-      _retryTimer = setTimeout(() => {
-        _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_MS)
-        _connectIfNeeded(_activeBaseUrl)
-      }, delayMs)
+      _scheduleReconnectOrTrip(ev?.reason || `WebSocket closed (${ev?.code ?? 'unknown'})`)
     }
   } catch (err) {
-    // Do not permanently disable WS on transient constructor/network errors; retry with backoff
-    if (_retryTimer) clearTimeout(_retryTimer)
-    const delayMs = Math.max(100, Math.floor(_retryDelay * (0.75 + Math.random() * 0.25)))
-    _retryTimer = setTimeout(() => {
-      _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_MS)
-      _connectIfNeeded(_activeBaseUrl)
-    }, delayMs)
+    _scheduleReconnectOrTrip(err?.message || 'WebSocket constructor error')
   }
 }
 
@@ -175,6 +220,7 @@ export function subscribeMultiplexChannel(channel, port, callbacks = {}) {
     onMessage: callbacks.onMessage,
     onOpen: callbacks.onOpen,
     onError: callbacks.onError,
+    onDegraded: callbacks.onDegraded,
   }
   let set = _channelListeners.get(channel)
   const isNewChannel = !set
@@ -218,6 +264,8 @@ export function resetMultiplexStreamForTests() {
   _channelListeners.clear()
   _lastSeqByChannel.clear()
   _wsDisabled = false
+  _consecutiveFailures = 0
+  _circuitOpenUntil = 0
   _retryDelay = MIN_RETRY_MS
   _cleanupSocket()
 }

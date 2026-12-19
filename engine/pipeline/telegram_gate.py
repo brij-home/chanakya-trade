@@ -997,7 +997,7 @@ def evaluate_telegram_apex_gate(
 
             # Check staged Target 2 if present (e.g. Target 1 de-risking milestone, Target 2 swing expansion)
 
-            if rr_ratio < min_rr:
+            if rr_ratio + 1e-6 < min_rr:
                 t2_val = None
 
                 plan = getattr(alert, "actionable_plan", {}) or {}
@@ -1032,7 +1032,7 @@ def evaluate_telegram_apex_gate(
                     if t2_reward > 0 and rr_ratio >= 1.0:
                         rr_ratio = max(rr_ratio, t2_reward / risk_pts)
 
-            if rr_ratio < min_rr:
+            if rr_ratio + 1e-6 < min_rr:
                 return False, f"R:R 1:{rr_ratio:.1f} below minimum 1:{min_rr:.1f} threshold"
 
     # 6b. Option Executable R:R Gate (when spot-anchored alert carries option_plan)

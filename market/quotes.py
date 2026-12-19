@@ -14,7 +14,7 @@ import time
 import threading
 from collections import OrderedDict
 from dataclasses import replace
-from datetime import datetime, time as dtime, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from brokers.base import Quote
@@ -1553,11 +1553,15 @@ def get_quote(
                                         with getattr(ft_rg, "_lock", None) or nullcontext():
                                             if len(getattr(ft_rg, "_waiters", ())) >= 2:
                                                 continue
-                                        # Post-15:30 IST: skip Flattrade scanner fallback if its WS dropped
-                                        now_ist_t = datetime.now(IST).time()
-                                        if now_ist_t >= dtime(15, 30) and not getattr(
-                                            sec_broker, "_ws_connected", True
-                                        ):
+                                        # Post derivative close IST: skip Flattrade scanner fallback if its WS dropped
+                                        from market.rule_schedule import (
+                                            derivative_close as _sched_dc,
+                                        )
+
+                                        _now_ist_dt = datetime.now(IST)
+                                        if _now_ist_dt.time() >= _sched_dc(
+                                            _now_ist_dt.date()
+                                        ) and not getattr(sec_broker, "_ws_connected", True):
                                             continue
                                     except Exception as exc_ft_g:
                                         logger.debug(

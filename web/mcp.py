@@ -576,7 +576,10 @@ async def post_mcp_jsonrpc(request: Request):
 
     resp_headers: dict[str, str] = {}
     if is_initialize:
-        new_sid = req_session_id or str(uuid.uuid4())
+        if len(mcp_server.streamable_sessions) >= 100:
+            raise HTTPException(status_code=503, detail="Too many active MCP sessions")
+        # Always mint a server-generated CSPRNG session ID (never trust client-supplied IDs).
+        new_sid = str(uuid.uuid4())
         mcp_server.streamable_sessions[new_sid] = {"protocolVersion": mcp_server.protocol_version}
         resp_headers["Mcp-Session-Id"] = new_sid
     elif req_session_id:
@@ -612,6 +615,8 @@ async def delete_mcp_session(request: Request):
 async def mcp_sse_endpoint(request: Request):
     """MCP SSE Transport connection establishing bidirectional session."""
     require_localhost(request)
+    if len(mcp_server.sse_sessions) >= 100:
+        raise HTTPException(status_code=503, detail="Too many active MCP SSE sessions")
     session_id = str(uuid.uuid4())
     queue: asyncio.Queue = asyncio.Queue(maxsize=100)
     mcp_server.sse_sessions[session_id] = queue

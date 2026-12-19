@@ -253,7 +253,9 @@ class EODReportGenerator:
                     seen_ids.add(aid)
                 matched.append(alert)
 
-        ledger_path = app_data_path("chanakya_ledger.db")
+        from storage.consolidated_topology import resolve_store_path
+
+        ledger_path = resolve_store_path("alerts", "chanakya_ledger.db")
         if not self._explicit_data_file and ledger_path.exists():
             try:
                 from contextlib import closing
@@ -279,7 +281,7 @@ class EODReportGenerator:
                         )
                         continue
                 if matched:
-                    self._last_ssot_source = "chanakya_ledger.db"
+                    self._last_ssot_source = ledger_path.name
                     return matched
             except Exception as e_db:
                 logger.warning(f"[EODReportGenerator] SQLite ledger query error: {e_db}")
@@ -303,8 +305,10 @@ class EODReportGenerator:
         return matched
 
     def _load_execution_tco_summary(self, target_date: str) -> dict[str, Any]:
-        """Summarize authoritative execution_tco_logs from orders.db for target_date (IST)."""
-        orders_db = app_data_path("orders.db")
+        """Summarize authoritative execution_tco_logs from oms.db/orders.db for target_date (IST)."""
+        from storage.consolidated_topology import resolve_store_path
+
+        orders_db = resolve_store_path("oms", "orders.db")
         empty_bucket = {
             "trade_count": 0,
             "avg_slippage_bps": 0.0,
@@ -313,7 +317,7 @@ class EODReportGenerator:
         }
         summary: dict[str, Any] = {
             "date": target_date,
-            "source": "orders.db:execution_tco_logs",
+            "source": f"{orders_db.name}:execution_tco_logs",
             "total_live_paper_legs": 0,
             "gg4_index": dict(empty_bucket),
             "legacy_non_gg4": dict(empty_bucket),
@@ -546,6 +550,10 @@ class EODReportGenerator:
                         {"role": "user", "content": user_prompt},
                     ],
                     enable_tools=False,
+                    max_tokens=1200,
+                    service_tier="flex",
+                    thinking_level="low",
+                    cache_mode="off",
                 )
 
             from engine.llm_deadline import run_with_deadline
