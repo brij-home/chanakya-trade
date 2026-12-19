@@ -73,6 +73,7 @@ def test_opening_drive_bullish_decoupler_bypasses_benchmark_gravity_veto(
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
 
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
@@ -122,6 +123,7 @@ def test_opening_drive_bearish_decoupler_bypasses_benchmark_gravity_veto(
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
 
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
@@ -166,6 +168,7 @@ def test_non_decoupler_counter_trend_is_properly_vetoed(auditor: AlertScrutinyAu
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
 
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
@@ -227,6 +230,7 @@ def test_sub_100_low_ticket_orb_risk_sizing_and_rr(auditor: AlertScrutinyAuditor
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
 
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
