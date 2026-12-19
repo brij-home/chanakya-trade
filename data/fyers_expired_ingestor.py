@@ -31,11 +31,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
+from config.constants import IST_ZONE as _IST_ZONE
 from config.paths import app_data_path
 from storage.market_lake import (
     DuckDBMarketLake,
@@ -44,7 +44,6 @@ from storage.market_lake import (
 )
 
 logger = logging.getLogger("data.fyers_expired_ingestor")
-_IST_ZONE = ZoneInfo("Asia/Kolkata")
 
 DEFAULT_EXPIRED_UNDERLYINGS: tuple[str, ...] = (
     "NIFTY",

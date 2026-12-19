@@ -403,6 +403,26 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
         fn=_get_shareholding,
     )
 
+    def _get_institutional_catalysts(symbol: str):
+        from analysis.institutional_catalysts import get_institutional_catalysts
+
+        return get_institutional_catalysts(symbol).to_dict()
+
+    def _get_delivery_accumulation(symbol: str):
+        from analysis.delivery_accumulation import compute_cfai
+
+        return compute_cfai(symbol).to_dict()
+
+    def _get_incubation_radar(horizon=None, cycle_state=None):
+        from engine.incubation_radar import get_incubated_candidates
+
+        return [
+            c.to_dict()
+            for c in get_incubated_candidates(
+                horizon_filter=horizon, cycle_state_filter=cycle_state
+            )
+        ]
+
     reg.register(
         name="get_institutional_catalysts",
         description=(
@@ -419,11 +439,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol: (
-            __import__("analysis.institutional_catalysts", fromlist=["get_institutional_catalysts"])
-            .get_institutional_catalysts(symbol)
-            .to_dict()
-        ),
+        fn=_get_institutional_catalysts,
     )
 
     reg.register(
@@ -442,11 +458,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol: (
-            __import__("analysis.delivery_accumulation", fromlist=["compute_cfai"])
-            .compute_cfai(symbol)
-            .to_dict()
-        ),
+        fn=_get_delivery_accumulation,
     )
 
     reg.register(
@@ -468,13 +480,61 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
                 },
             },
         },
-        fn=lambda horizon=None, cycle_state=None: [
-            c.to_dict()
-            for c in __import__(
-                "engine.incubation_radar", fromlist=["get_incubated_candidates"]
-            ).get_incubated_candidates(horizon_filter=horizon, cycle_state_filter=cycle_state)
-        ],
+        fn=_get_incubation_radar,
     )
+
+    def _get_oi_profile(underlying: str):
+        from market.oi_profile import get_oi_profile
+
+        return get_oi_profile(underlying)
+
+    def _get_gex_analysis(underlying: str):
+        from analysis.gex import get_gex_analysis
+
+        return get_gex_analysis(underlying)
+
+    def _scan_options(quick: bool = True):
+        from market.options_scanner import scan_options
+
+        return scan_options(quick=quick)
+
+    def _get_bulk_block_deals(symbol=None):
+        from market.bulk_deals import get_block_deals, get_bulk_deals
+
+        return {
+            "block": [d.__dict__ for d in get_block_deals()],
+            "bulk": [d.__dict__ for d in get_bulk_deals(symbol=symbol)],
+        }
+
+    def _compute_dcf(symbol: str, growth_rate=None, wacc=None):
+        from analysis.dcf import dcf_for_symbol
+
+        return dcf_for_symbol(symbol, growth_rate, wacc)
+
+    def _get_sector_rrg():
+        from analysis.sector_rotation import get_sector_rrg_matrix
+
+        return [p.as_dict() for p in get_sector_rrg_matrix()]
+
+    def _get_stock_sector_alignment(symbol: str):
+        from analysis.sector_rotation import get_stock_sector_alignment
+
+        return get_stock_sector_alignment(symbol)
+
+    def _audit_forensics(symbol: str):
+        from analysis.forensic import audit_forensics
+
+        return audit_forensics(symbol).as_dict()
+
+    def _get_macro_snapshot():
+        from market.macro import get_macro_snapshot
+
+        return get_macro_snapshot().__dict__
+
+    def _get_stock_macro_linkages(symbol: str):
+        from market.macro import get_stock_macro_linkages
+
+        return get_stock_macro_linkages(symbol)
 
     def _get_most_active(by: str = "volume") -> list:
         from market.active_stocks import get_most_active
@@ -513,9 +573,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             "properties": {"underlying": {"type": "string"}},
             "required": ["underlying"],
         },
-        fn=lambda underlying: __import__(
-            "market.oi_profile", fromlist=["get_oi_profile"]
-        ).get_oi_profile(underlying),
+        fn=_get_oi_profile,
     )
 
     reg.register(
@@ -526,9 +584,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             "properties": {"underlying": {"type": "string"}},
             "required": ["underlying"],
         },
-        fn=lambda underlying: __import__(
-            "analysis.gex", fromlist=["get_gex_analysis"]
-        ).get_gex_analysis(underlying),
+        fn=_get_gex_analysis,
     )
 
     reg.register(
@@ -540,9 +596,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
                 "quick": {"type": "boolean", "description": "Quick scan (NIFTY+BANKNIFTY only)"}
             },
         },
-        fn=lambda quick=True: __import__(
-            "market.options_scanner", fromlist=["scan_options"]
-        ).scan_options(quick=quick),
+        fn=_scan_options,
     )
 
     reg.register(
@@ -554,20 +608,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
                 "symbol": {"type": "string", "description": "Filter by symbol (optional)"}
             },
         },
-        fn=lambda symbol=None: {
-            "block": [
-                d.__dict__
-                for d in __import__(
-                    "market.bulk_deals", fromlist=["get_block_deals"]
-                ).get_block_deals()
-            ],
-            "bulk": [
-                d.__dict__
-                for d in __import__(
-                    "market.bulk_deals", fromlist=["get_bulk_deals"]
-                ).get_bulk_deals(symbol=symbol)
-            ],
-        },
+        fn=_get_bulk_block_deals,
     )
 
     # ── DCF Valuation ────────────────────────────────────────
@@ -595,9 +636,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol, growth_rate=None, wacc=None: __import__(
-            "analysis.dcf", fromlist=["dcf_for_symbol"]
-        ).dcf_for_symbol(symbol, growth_rate, wacc),
+        fn=_compute_dcf,
     )
 
     # ── Sector Rotation & Relative Strength (RRG) ────────────
@@ -611,12 +650,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             "(LEADING, WEAKENING, LAGGING, IMPROVING) vs NIFTY 50 benchmark."
         ),
         parameters={"type": "object", "properties": {}},
-        fn=lambda: [
-            p.as_dict()
-            for p in __import__(
-                "analysis.sector_rotation", fromlist=["get_sector_rrg_matrix"]
-            ).get_sector_rrg_matrix()
-        ],
+        fn=_get_sector_rrg,
     )
 
     reg.register(
@@ -635,9 +669,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol: __import__(
-            "analysis.sector_rotation", fromlist=["get_stock_sector_alignment"]
-        ).get_stock_sector_alignment(symbol),
+        fn=_get_stock_sector_alignment,
     )
 
     # ── Forensic Accounting & Quality Audit ───────────────────
@@ -656,11 +688,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol: (
-            __import__("analysis.forensic", fromlist=["audit_forensics"])
-            .audit_forensics(symbol)
-            .as_dict()
-        ),
+        fn=_audit_forensics,
     )
 
     # ── Macro Snapshots & Linkages ────────────────────────────
@@ -672,11 +700,7 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             "Gold spot price (USD/oz), US 10-Year Treasury Yield (^TNX), and US Dollar Index (DXY)."
         ),
         parameters={"type": "object", "properties": {}},
-        fn=lambda: (
-            __import__("market.macro", fromlist=["get_macro_snapshot"])
-            .get_macro_snapshot()
-            .__dict__
-        ),
+        fn=_get_macro_snapshot,
     )
 
     reg.register(
@@ -695,7 +719,5 @@ def register_quant_tools(reg: "ToolRegistry") -> None:
             },
             "required": ["symbol"],
         },
-        fn=lambda symbol: __import__(
-            "market.macro", fromlist=["get_stock_macro_linkages"]
-        ).get_stock_macro_linkages(symbol),
+        fn=_get_stock_macro_linkages,
     )

@@ -87,12 +87,13 @@ class DetectionContext:
             now_dt = (
                 self.timestamp.replace(tzinfo=None)
                 if hasattr(self.timestamp, "replace")
-                else datetime.now()
+                else datetime.now(IST).replace(tzinfo=None)
             )
             age_min = (now_dt - last_dt).total_seconds() / 60.0
             return age_min <= 15.0
-        except Exception:
-            return True
+        except Exception as e_fresh:
+            logger.debug(f"[detection_context] Bar freshness check failed closed: {e_fresh}")
+            return False
 
     @property
     def day_change_pct(self) -> float:

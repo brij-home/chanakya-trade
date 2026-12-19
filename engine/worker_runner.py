@@ -342,79 +342,72 @@ class ComputeWorkerRunner:
             self._ipc_server = None
         self._uninstall_wal_bridge()
 
+        def _stop_recovery_worker() -> None:
+            from engine.recovery_worker import stop_recovery_worker
+
+            stop_recovery_worker()
+
+        def _stop_outbox_worker() -> None:
+            from engine.outbox_worker import get_outbox_worker
+
+            get_outbox_worker().stop()
+
+        def _stop_auto_alert_engine() -> None:
+            from engine.auto_alert_engine import auto_alert_engine
+
+            auto_alert_engine.stop_polling()
+
+        def _stop_data_sync_scheduler() -> None:
+            from engine.data_sync_scheduler import data_sync_scheduler
+
+            data_sync_scheduler.stop()
+
+        def _stop_oc_manager() -> None:
+            from market.oc_manager import get_oc_manager
+
+            get_oc_manager().stop()
+
+        def _stop_market_event_bus() -> None:
+            from market.event_bus import get_market_event_bus
+
+            get_market_event_bus().stop()
+
+        def _flush_fyers_rate_gate() -> None:
+            from market.fyers_rate_gate import get_fyers_rate_gate
+
+            get_fyers_rate_gate().flush_quota()
+
         steps: list[tuple[str, Any]] = [
-            (
-                "recovery_worker",
-                lambda: __import__(
-                    "engine.recovery_worker", fromlist=["stop_recovery_worker"]
-                ).stop_recovery_worker(),
-            ),
-            (
-                "outbox_worker",
-                lambda: (
-                    __import__("engine.outbox_worker", fromlist=["get_outbox_worker"])
-                    .get_outbox_worker()
-                    .stop()
-                ),
-            ),
-            (
-                "auto_alert_engine",
-                lambda: __import__(
-                    "engine.auto_alert_engine", fromlist=["auto_alert_engine"]
-                ).auto_alert_engine.stop_polling(),
-            ),
-            (
-                "data_sync_scheduler",
-                lambda: __import__(
-                    "engine.data_sync_scheduler", fromlist=["data_sync_scheduler"]
-                ).data_sync_scheduler.stop(),
-            ),
-            (
-                "oc_manager",
-                lambda: (
-                    __import__("market.oc_manager", fromlist=["get_oc_manager"])
-                    .get_oc_manager()
-                    .stop()
-                ),
-            ),
-            (
-                "market_event_bus",
-                lambda: (
-                    __import__("market.event_bus", fromlist=["get_market_event_bus"])
-                    .get_market_event_bus()
-                    .stop()
-                ),
-            ),
-            (
-                "fyers_rate_gate",
-                lambda: (
-                    __import__("market.fyers_rate_gate", fromlist=["get_fyers_rate_gate"])
-                    .get_fyers_rate_gate()
-                    .flush_quota()
-                ),
-            ),
+            ("recovery_worker", _stop_recovery_worker),
+            ("outbox_worker", _stop_outbox_worker),
+            ("auto_alert_engine", _stop_auto_alert_engine),
+            ("data_sync_scheduler", _stop_data_sync_scheduler),
+            ("oc_manager", _stop_oc_manager),
+            ("market_event_bus", _stop_market_event_bus),
+            ("fyers_rate_gate", _flush_fyers_rate_gate),
         ]
         if close_pools:
+
+            def _shutdown_executors() -> None:
+                from engine.shared_executors import shutdown_shared_executors
+
+                shutdown_shared_executors(wait=False)
+
+            def _close_orders() -> None:
+                from engine.order_lifecycle import close_orders_db
+
+                close_orders_db()
+
+            def _close_pools() -> None:
+                from engine.db_pool import close_all_sqlite_pools
+
+                close_all_sqlite_pools()
+
             steps.extend(
                 [
-                    (
-                        "shared_executors",
-                        lambda: __import__(
-                            "engine.shared_executors", fromlist=["shutdown_shared_executors"]
-                        ).shutdown_shared_executors(wait=False),
-                    ),
-                    (
-                        "orders_db",
-                        lambda: __import__(
-                            "engine.order_lifecycle", fromlist=["close_orders_db"]
-                        ).close_orders_db(),
-                    ),
-                    (
-                        "sqlite_pools",
-                        lambda: __import__(
-                            "engine.db_pool", fromlist=["close_all_sqlite_pools"]
-                        ).close_all_sqlite_pools(),
-                    ),
+                    ("shared_executors", _shutdown_executors),
+                    ("orders_db", _close_orders),
+                    ("sqlite_pools", _close_pools),
                 ]
             )
 

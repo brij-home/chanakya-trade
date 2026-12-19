@@ -413,8 +413,9 @@ def _load_dead_ticker_cache_from_disk() -> None:
         return
     try:
         import json
+        from pathlib import Path
 
-        p = path if hasattr(path, "read_text") else __import__("pathlib").Path(path)
+        p = path if hasattr(path, "read_text") else Path(path)
         if not p.exists():
             return
         data = json.loads(p.read_text(encoding="utf-8"))
