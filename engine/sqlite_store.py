@@ -247,7 +247,16 @@ class SQLiteAlertStore:
                     if "payload_z" not in cols:
                         c.execute(f"ALTER TABLE {tbl} ADD COLUMN payload_z BLOB;")
 
-            apply_sqlite_migrations(conn, {1: _migrate_v1_payload_compression})
+            if self.db_path.name == "alerts.db":
+                from storage.consolidated_topology import apply_component_migrations
+
+                apply_component_migrations(
+                    conn,
+                    component="alerts_ledger",
+                    migrations={1: _migrate_v1_payload_compression},
+                )
+            else:
+                apply_sqlite_migrations(conn, {1: _migrate_v1_payload_compression})
 
     def save_alert(self, alert_or_dict: Any) -> None:
         """

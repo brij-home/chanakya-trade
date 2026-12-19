@@ -162,7 +162,7 @@ KNOWN_CREDENTIALS: list[tuple[str, str, bool]] = [
     ),
     (
         "AI_DEEP_MODEL",
-        "Deep model for reasoning/synthesis (e.g. gemini-3.7-flash, claude-opus-4-5)",
+        "Deep model for reasoning/synthesis (e.g. gemini-3.8-flash, claude-opus-5-5)",
         False,
     ),
     (
@@ -172,7 +172,7 @@ KNOWN_CREDENTIALS: list[tuple[str, str, bool]] = [
     ),
     (
         "AI_FAST_MODEL",
-        "Fast model for extraction/classification (e.g. gemini-3.7-flash, claude-haiku-3-5)",
+        "Fast model for extraction/classification (e.g. gemini-3.5-flash-lite, claude-haiku-5-5)",
         False,
     ),
     # ── Notifications ─────────────────────────────────────────
@@ -595,7 +595,7 @@ def _wizard_ai_provider(items: list[tuple[str, str, bool]]) -> None:
         "\n  How do you want to use AI?\n\n"
         "  [cyan][1][/cyan] [bold]Claude (Anthropic)[/bold] — API key  [dim](pay per token)[/dim]\n"
         "  [cyan][2][/cyan] [bold]Claude Pro / Max subscription[/bold]  [dim](use `claude` CLI, no key needed)[/dim]\n"
-        "  [cyan][3][/cyan] [bold]OpenAI (GPT-4o)[/bold]  — API key  [dim](pay per token)[/dim]\n"
+        "  [cyan][3][/cyan] [bold]OpenAI (GPT-6 Luna)[/bold]  — API key  [dim](pay per token)[/dim]\n"
         "  [cyan][4][/cyan] [bold]ChatGPT Plus / Team subscription[/bold]  [red][DEPRECATED — use option 7 with OpenRouter][/red]\n"
         "  [cyan][5][/cyan] [bold]Google Gemini[/bold] — API key  [dim](free tier at aistudio.google.com)[/dim]\n"
         "  [cyan][6][/cyan] [bold]Gemini Advanced subscription[/bold]  [dim](Vertex AI via gcloud, GCP project needed)[/dim]\n"
@@ -634,7 +634,7 @@ def _wizard_ai_provider(items: list[tuple[str, str, bool]]) -> None:
             "    AI_PROVIDER=openai\n"
             "    OPENAI_BASE_URL=https://openrouter.ai/api/v1\n"
             "    OPENAI_API_KEY=<key from openrouter.ai>\n"
-            "    OPENAI_MODEL=openai/gpt-4o\n\n"
+            "    OPENAI_MODEL=openai/gpt-6-luna\n\n"
             "  [cyan]Option B — Groq[/cyan] (free, fast):\n"
             "    AI_PROVIDER=openai\n"
             "    OPENAI_BASE_URL=https://api.groq.com/openai/v1\n"
@@ -675,10 +675,10 @@ def _wizard_ai_provider(items: list[tuple[str, str, bool]]) -> None:
         _prompt_and_save("OPENAI_API_KEY", "API Key for this provider", secret=True)
         console.print(
             "\n  [dim]Model name depends on your provider. Examples:[/dim]\n"
-            "    OpenRouter:   [cyan]anthropic/claude-sonnet-4[/cyan]  or  [cyan]google/gemini-3.8-flash[/cyan]\n"
+            "    OpenRouter:   [cyan]anthropic/claude-sonnet-5-5[/cyan]  or  [cyan]google/gemini-3.8-flash[/cyan]\n"
             "    Groq:         [cyan]qwen/qwen3.8-27b[/cyan]\n"
             "    PaleDotBlue:  check your provider's model list\n"
-            "    [dim]Default: gpt-4o (only works with OpenAI itself)[/dim]\n"
+            "    [dim]Default: gpt-6-luna (only works with OpenAI itself)[/dim]\n"
         )
         _prompt_and_save("OPENAI_MODEL", "Model name", secret=False)
 

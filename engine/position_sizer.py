@@ -1825,11 +1825,11 @@ def calculate_episodic_kelly_position_size(
     norm_dir = "BULLISH" if direction.upper() in ("BULLISH", "BUY", "LONG", "CE") else "BEARISH"
 
     sample_size = 0
-    win_rate = 55.0
-    avg_mfe = 2.0
-    avg_mae = 0.8
-    calib = "NEUTRAL_CALIBRATION"
-    heuristic = "Standard baseline volatility risk-parity allocation."
+    win_rate = 0.0
+    avg_mfe = 0.0
+    avg_mae = 0.0
+    calib = "UNCALIBRATED"
+    heuristic = "Uncalibrated (<3 analogous episodes); baseline volatility risk-parity allocation (no assumed win rate)."
 
     try:
         from engine.episodic_memory import get_episodic_memory_store
@@ -1853,25 +1853,25 @@ def calculate_episodic_kelly_position_size(
     except Exception as e_mem:
         logger.debug(f"[PositionSizer] Episodic memory query bypassed: {e_mem}")
 
-    p = win_rate / 100.0
-    b = avg_mfe / avg_mae if avg_mae > 0 else 1.8
-
-    # Raw Kelly Fraction: f* = (p * b - (1 - p)) / b
-    if b > 0:
-        raw_kelly = (p * b - (1.0 - p)) / b
-    else:
-        raw_kelly = 0.10
-
-    # Institutional Quarter-Kelly dampener
-    if sample_size >= 3:
+    if sample_size >= 3 and avg_mae > 0:
+        p = win_rate / 100.0
+        b = avg_mfe / avg_mae
+        # Raw Kelly Fraction: f* = (p * b - (1 - p)) / b
+        raw_kelly = (p * b - (1.0 - p)) / b if b > 0 else 0.0
+        # Institutional Quarter-Kelly dampener
         if raw_kelly <= 0 or p < 0.40 or calib == "HIGH_MAE_DRAWDOWN_PRONE":
             quarter_kelly = 0.35  # Capital preservation throttle
         elif p >= 0.75 and avg_mfe >= 2.0:
             quarter_kelly = min(1.50, max(1.15, raw_kelly * 2.0))  # Conviction scale-up
         else:
             quarter_kelly = max(0.50, min(1.20, raw_kelly * 1.5))
+        _base_wr: Optional[float] = p
+        _base_pf: Optional[float] = round(b, 2)
     else:
-        quarter_kelly = 1.0  # Neutral baseline when sample size < 3
+        raw_kelly = 0.0
+        quarter_kelly = 1.0  # Neutral volatility risk-parity baseline when sample_size < 3
+        _base_wr = None
+        _base_pf = None
 
     base = calculate_position_size_for_alert(
         alert_type=alert_type,
@@ -1881,8 +1881,8 @@ def calculate_episodic_kelly_position_size(
         capital=capital,
         target_price=target_price,
         max_risk_pct=max_risk_pct,
-        win_rate=p,
-        profit_factor=round(b, 2),
+        win_rate=_base_wr,
+        profit_factor=_base_pf,
         is_fno=is_fno,
     )
 

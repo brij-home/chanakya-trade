@@ -21,6 +21,8 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 
 const MIN_RETRY_MS = 1_000
 const MAX_RETRY_MS = 30_000
+const CB_MAX_FAILURES = 5
+const CB_COOLDOWN_MS = 10 * 60 * 1000
 
 export function useSSEStream(url, options = {}) {
   const {
@@ -40,6 +42,8 @@ export function useSSEStream(url, options = {}) {
   const esRef = useRef(null)
   const retryMsRef = useRef(MIN_RETRY_MS)
   const retryTimerRef = useRef(null)
+  const failureCountRef = useRef(0)
+  const circuitOpenUntilRef = useRef(0)
   const listenerCleanupRef = useRef([])
   const mountedRef = useRef(true)
   const onMessageRef = useRef(onMessage)
@@ -85,6 +89,8 @@ export function useSSEStream(url, options = {}) {
       es.onopen = () => {
         if (!mountedRef.current) return
         retryMsRef.current = MIN_RETRY_MS // Reset backoff on successful connect
+        failureCountRef.current = 0
+        circuitOpenUntilRef.current = 0
         setConnectionState('live')
         setLastUpdated(new Date())
         onOpenRef.current?.()
@@ -116,28 +122,58 @@ export function useSSEStream(url, options = {}) {
 
       es.onerror = (event) => {
         if (!mountedRef.current) return
-        setConnectionState('reconnecting')
         onErrorRef.current?.(event)
         // Preserve browser native Last-Event-ID replay when EventSource is auto-reconnecting.
         // Only recreate a new EventSource when the native stream is definitively CLOSED.
         if (es.readyState === EventSource.CLOSED) {
           cleanup()
+          failureCountRef.current += 1
+          if (failureCountRef.current >= CB_MAX_FAILURES) {
+            circuitOpenUntilRef.current = Date.now() + CB_COOLDOWN_MS
+            retryMsRef.current = MIN_RETRY_MS
+            setConnectionState('degraded')
+            console.warn('[useSSEStream] Circuit OPEN (DEGRADED) for 10m after 5 consecutive failures')
+            retryTimerRef.current = setTimeout(() => {
+              if (!mountedRef.current) return
+              circuitOpenUntilRef.current = 0
+              failureCountRef.current = 0
+              connect()
+            }, CB_COOLDOWN_MS)
+            return
+          }
+          setConnectionState('reconnecting')
+          retryTimerRef.current = setTimeout(() => {
+            if (!mountedRef.current) return
+            retryMsRef.current = Math.min(retryMsRef.current * 2, MAX_RETRY_MS)
+            connect()
+          }, retryMsRef.current)
+        } else {
+          setConnectionState('reconnecting')
+        }
+      }
+    } catch (err) {
+      console.debug('[useSSEStream] EventSource error:', err)
+      if (mountedRef.current) {
+        cleanup()
+        failureCountRef.current += 1
+        if (failureCountRef.current >= CB_MAX_FAILURES) {
+          circuitOpenUntilRef.current = Date.now() + CB_COOLDOWN_MS
+          retryMsRef.current = MIN_RETRY_MS
+          setConnectionState('degraded')
+          retryTimerRef.current = setTimeout(() => {
+            if (!mountedRef.current) return
+            circuitOpenUntilRef.current = 0
+            failureCountRef.current = 0
+            connect()
+          }, CB_COOLDOWN_MS)
+        } else {
+          setConnectionState('error')
           retryTimerRef.current = setTimeout(() => {
             if (!mountedRef.current) return
             retryMsRef.current = Math.min(retryMsRef.current * 2, MAX_RETRY_MS)
             connect()
           }, retryMsRef.current)
         }
-      }
-    } catch {
-      if (mountedRef.current) {
-        setConnectionState('error')
-        cleanup()
-        retryTimerRef.current = setTimeout(() => {
-          if (!mountedRef.current) return
-          retryMsRef.current = Math.min(retryMsRef.current * 2, MAX_RETRY_MS)
-          connect()
-        }, retryMsRef.current)
       }
     }
   }, [cleanup, parseJson, eventTypes]) // stable — refs handle the rest
@@ -158,6 +194,8 @@ export function useSSEStream(url, options = {}) {
   // Manual reconnect trigger
   const reconnect = useCallback(() => {
     retryMsRef.current = MIN_RETRY_MS
+    failureCountRef.current = 0
+    circuitOpenUntilRef.current = 0
     connect()
   }, [connect])
 

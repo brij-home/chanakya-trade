@@ -63,8 +63,15 @@ class EngineAdmissionDispatchMixin:
                         )
                         return
 
-                    best_async = max(int(alert.confidence or 0), int(scrutiny.score))
-                    adj_score = int(round(best_async * cb_m)) if cb_m < 1.0 else best_async
+                    raw_base_async = int(
+                        (getattr(alert, "details", None) or {}).get(
+                            "_raw_base_confidence", alert.confidence or 0
+                        )
+                    )
+                    best_async = max(raw_base_async, int(scrutiny.score))
+                    adj_score = (
+                        max(1, min(92, int(round(best_async * cb_m)))) if cb_m < 1.0 else best_async
+                    )
                     final_sse_confidence = adj_score
                     applied_to_target = False
 
@@ -88,8 +95,13 @@ class EngineAdmissionDispatchMixin:
                                 target.metrics = {}
 
                             target.metrics["scrutiny"] = scrutiny.to_dict()
-                            best_t = max(int(target.confidence or 0), int(scrutiny.score))
-                            target.confidence = int(round(best_t * cb_m)) if cb_m < 1.0 else best_t
+                            raw_base_t = int(
+                                t_details.get("_raw_base_confidence", target.confidence or 0)
+                            )
+                            best_t = max(raw_base_t, int(scrutiny.score))
+                            target.confidence = (
+                                max(1, min(92, int(round(best_t * cb_m)))) if cb_m < 1.0 else best_t
+                            )
                             final_sse_confidence = target.confidence
                             applied_to_target = True
 

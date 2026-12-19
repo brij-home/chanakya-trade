@@ -112,4 +112,9 @@ tbt_slots.json
 # Repomix context bundles generated locally
 *-bundle.txt
 
+# SQLite WAL/SHM & local backups
+*.db-wal
+*.db-shm
+backups/
+
 .system_generated/

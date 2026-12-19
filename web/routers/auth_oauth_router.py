@@ -147,7 +147,8 @@ async def groww_callback(request: Request, code: str = "", error: str = ""):
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Failed", body), status_code=400)
     if error or not code:
-        body = f"""<div class="card"><div class="err-box">❌ Groww login failed: {error or "no code"}.</div>
+        safe_err = html.escape(error) if error else "no code"
+        body = f"""<div class="card"><div class="err-box">❌ Groww login failed: {safe_err}.</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Failed", body), status_code=400)
     try:
@@ -273,7 +274,8 @@ async def upstox_callback(request: Request, code: str = "", error: str = ""):
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Failed", body), status_code=400)
     if error or not code:
-        body = f"""<div class="card"><div class="err-box">❌ Upstox login failed: {error or "no code"}.</div>
+        safe_err = html.escape(error) if error else "no code"
+        body = f"""<div class="card"><div class="err-box">❌ Upstox login failed: {safe_err}.</div>
         <a href="/" class="btn btn-back">← Try again</a></div>"""
         return HTMLResponse(_page("Failed", body), status_code=400)
     try:

@@ -36,10 +36,22 @@ def classify_alert_dispatch(alert: Any, *, in_market: bool) -> DispatchClassific
     """Classify provenance tag and lifecycle milestone flags deterministically."""
     aid = str(getattr(alert, "alert_id", "") or "")
     id_prefix_is_test = aid.startswith("test-") or aid.startswith("mock-")
+    _metrics_a = getattr(alert, "metrics", None)
+    _metrics_dict = _metrics_a if isinstance(_metrics_a, dict) else {}
+    _bad_sources = {"SYNTHETIC", "MOCK", "TEST", "PAPER_SIM"}
+    _src_vals = {
+        str(getattr(alert, "provenance", "") or "").upper(),
+        str(getattr(alert, "data_source", "") or "").upper(),
+        str(_metrics_dict.get("source", "") or "").upper(),
+        str(_metrics_dict.get("provenance", "") or "").upper(),
+    }
+    _env_u = str(getattr(alert, "environment", "") or "").upper()
     is_test = (
-        getattr(alert, "environment", "") == "TEST"
+        _env_u in ("TEST", "SIMULATION", "PAPER")
         or (not getattr(alert, "is_live", False))
         or id_prefix_is_test
+        or bool(getattr(alert, "is_mock", False) or _metrics_dict.get("is_mock"))
+        or bool(_src_vals & _bad_sources)
     )
     if is_test:
         env_tag = "[TEST]"

@@ -773,16 +773,19 @@ class MoverAutopsyEngine:
             all_movers, control_raw, rrg_matrix=rrg_matrix
         )
 
-        # Market regime assessment
-        market_regime = "NORMAL_TRENDING"
+        # Market regime assessment (never fabricate 14.0 when VIX is unavailable)
+        market_regime = "VIX_UNAVAILABLE"
         try:
             from market.quotes import get_ltp
 
-            vix = get_ltp("NSE:INDIA VIX") or 14.0
-            if vix > 19.0:
-                market_regime = "HIGH_VIX_CHOPPY"
-            elif vix < 12.5:
-                market_regime = "LOW_VIX_EXPANSION"
+            vix = get_ltp("NSE:INDIA VIX")
+            if vix and vix > 0:
+                if vix > 19.0:
+                    market_regime = "HIGH_VIX_CHOPPY"
+                elif vix < 12.5:
+                    market_regime = "LOW_VIX_EXPANSION"
+                else:
+                    market_regime = "NORMAL_TRENDING"
         except Exception as e_suppressed:
             logger.debug(f"[engine.mover_autopsy] Non-fatal exception suppressed: {e_suppressed}")
 

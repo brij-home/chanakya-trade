@@ -194,7 +194,7 @@ class AlertScrutinyAuditor:
     and Tier-2 AI Chief Risk Officer scrutiny.
     """
 
-    def __init__(self, min_rr_ratio: float = 1.3, max_intraday_risk_pct: float = 8.0) -> None:
+    def __init__(self, min_rr_ratio: float = 1.5, max_intraday_risk_pct: float = 8.0) -> None:
         drift_rr = _active_drift_min_rr_override()
         self.min_rr_ratio = max(min_rr_ratio, drift_rr) if drift_rr > 0 else min_rr_ratio
         self.max_intraday_risk_pct = max_intraday_risk_pct
@@ -746,9 +746,11 @@ class AlertScrutinyAuditor:
                 ],
                 "stream": False,
                 "enable_tools": False,
-                "max_tokens": 700,
+                "max_tokens": 500,
                 "response_mime_type": "application/json",
+                "thinking_level": "minimal",
                 "thinking_budget": 0,
+                "cache_mode": "off",
             }
             resp = provider.chat(**chat_kwargs)
             return str(resp or "").strip()

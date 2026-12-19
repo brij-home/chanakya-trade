@@ -15,13 +15,26 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 
 from web.services.portfolio_service import compute_status_sync
+from web.sse import _dumps_compact as _dumps_fast
 from web.sse import event_bus as _event_bus
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None  # type: ignore[assignment]
+
+
+def _loads_fast(raw: str | bytes) -> Any:
+    if _orjson is not None:
+        return _orjson.loads(raw)
+    return json.loads(raw)
+
 
 logger = logging.getLogger("chanakya.web.stream")
 
@@ -119,7 +132,7 @@ async def stream_ticker():
             except Exception as e_suppressed:
                 logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
-        yield f"data: {json.dumps({'type': 'ticker_snapshot', 'data': snap, 'tickers': tickers})}\n\n"
+        yield f"data: {_dumps_fast({'type': 'ticker_snapshot', 'data': snap, 'tickers': tickers})}\n\n"
 
         async for chunk in _event_bus.subscribe("ticker"):
             yield chunk
@@ -150,10 +163,11 @@ async def _authorize_ws_if_hosted(ws: WebSocket) -> bool:
                 return False
         elif is_hosted:
             req_host = (ws.headers.get("host") or "").split(":", 1)[0].strip().lower()
+            raw_cors = os.environ.get("CORS_ALLOWED_ORIGINS") or os.environ.get(
+                "ALLOWED_ORIGINS", ""
+            )
             allowed_origins = {
-                o.strip().lower().rstrip("/")
-                for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
-                if o.strip()
+                o.strip().lower().rstrip("/") for o in raw_cors.split(",") if o.strip()
             }
             if origin.rstrip("/") not in allowed_origins and host != req_host:
                 await ws.close(code=1008, reason="Forbidden Origin")
@@ -179,7 +193,7 @@ def _build_system_status_snapshot() -> dict:
     broker_statuses = compute_status_sync()
     mode_info = get_trading_mode()
     _UI_MODE_MAP = {"OBSERVE": "DEMO", "SIMULATE": "PAPER", "EXECUTE": "LIVE"}
-    ui_mode = _UI_MODE_MAP.get(mode_info.mode.value, "PAPER")
+    ui_mode = _UI_MODE_MAP.get(mode_info.mode.value, "UNKNOWN")
 
     pilot = None
     try:
@@ -247,7 +261,7 @@ async def websocket_ticker(ws: WebSocket):
     ticker_stream.start(poll_interval_seconds=3.0)
     snap = ticker_stream.get_snapshot()
     tickers = snap.get("tickers", [])
-    await ws.send_text(json.dumps({"type": "ticker_snapshot", "data": snap, "tickers": tickers}))
+    await ws.send_text(_dumps_fast({"type": "ticker_snapshot", "data": snap, "tickers": tickers}))
 
     try:
         async for chunk in _event_bus.subscribe("ticker"):
@@ -290,7 +304,7 @@ async def websocket_multiplex_stream(
         raw_ls = last_seq.strip()
         if raw_ls.startswith("{"):
             try:
-                parsed_ls = json.loads(raw_ls)
+                parsed_ls = _loads_fast(raw_ls)
                 if isinstance(parsed_ls, dict):
                     for k, v in parsed_ls.items():
                         try:
@@ -312,7 +326,7 @@ async def websocket_multiplex_stream(
         nonlocal conn_seq
         conn_seq += 1
         seq = seq_override if seq_override is not None else conn_seq
-        msg = json.dumps({"channel": channel_name, "seq": seq, "data": payload}, default=str)
+        msg = _dumps_fast({"channel": channel_name, "seq": seq, "data": payload})
         try:
             out_q.put_nowait(msg)
         except asyncio.QueueFull:
@@ -333,7 +347,7 @@ async def websocket_multiplex_stream(
                     logger.debug("[ws/stream] non-integer SSE seq ignored: %s", e_seq)
             elif line.startswith("data: "):
                 try:
-                    data_obj = json.loads(line[6:].strip())
+                    data_obj = _loads_fast(line[6:].strip())
                 except Exception as e_json:
                     logger.debug("[ws/stream] non-JSON SSE frame ignored: %s", e_json)
         return seq_val, data_obj
@@ -451,7 +465,7 @@ async def websocket_multiplex_stream(
                 await ws.send_text(raw_msg)
             except asyncio.TimeoutError:
                 await ws.send_text(
-                    json.dumps(
+                    _dumps_fast(
                         {
                             "channel": "system",
                             "seq": 0,
@@ -465,7 +479,7 @@ async def websocket_multiplex_stream(
         while True:
             raw_in = await ws.receive_text()
             try:
-                cmd = json.loads(raw_in)
+                cmd = _loads_fast(raw_in)
             except Exception:
                 continue
             action = str(cmd.get("action") or "").lower().strip()
@@ -496,7 +510,7 @@ async def stream_system_status():
     async def _system_generator():
         try:
             snapshot = await asyncio.to_thread(_build_system_status_snapshot)
-            yield f"data: {json.dumps(snapshot)}\n\n"
+            yield f"data: {_dumps_fast(snapshot)}\n\n"
         except Exception:
             yield ": system_stream_ready\n\n"
 
@@ -541,7 +555,7 @@ async def stream_dashboard_snapshot(symbol: str = "NIFTY", exchange: str = ""):
                 snap["type"] = "dashboard_snapshot"
                 last_ltp = snap.get("ltp")
                 last_push_ts = time.time()
-                yield f"data: {json.dumps(snap)}\n\n"
+                yield f"data: {_dumps_fast(snap)}\n\n"
             else:
                 yield f": dashboard_stream_ready symbol={symbol}\n\n"
         except Exception:
@@ -551,7 +565,7 @@ async def stream_dashboard_snapshot(symbol: str = "NIFTY", exchange: str = ""):
             async for raw_chunk in _event_bus.subscribe("ticker"):
                 if raw_chunk.startswith("data: "):
                     try:
-                        payload = json.loads(raw_chunk[6:])
+                        payload = _loads_fast(raw_chunk[6:])
                         tickers = payload.get("tickers", payload.get("data", {}).get("tickers", []))
                         target = next(
                             (t for t in tickers if t.get("symbol", "").upper() == symbol.upper()),
@@ -579,7 +593,7 @@ async def stream_dashboard_snapshot(symbol: str = "NIFTY", exchange: str = ""):
                                         snap["type"] = "dashboard_snapshot"
                                         last_ltp = snap.get("ltp", new_ltp)
                                         last_push_ts = now
-                                        yield f"data: {json.dumps(snap)}\n\n"
+                                        yield f"data: {_dumps_fast(snap)}\n\n"
                                 except Exception as e_suppressed:
                                     logger.debug(
                                         f"[web.api] Non-fatal exception suppressed: {e_suppressed}"

@@ -17,7 +17,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from config.constants import IST
@@ -202,7 +202,25 @@ def _compute_feed_watchdog_uncached(
         s_px, s_prov, s_ts = s_meta["price"], s_meta["provenance"], s_meta["timestamp"]
 
         bps_diff: Optional[float] = None
-        if p_px is not None and s_px is not None and p_px > 0:
+        ts_skew_sec: Optional[float] = None
+        if p_ts and s_ts:
+            try:
+                _p_dt = datetime.fromisoformat(str(p_ts).replace("Z", "+00:00"))
+                _s_dt = datetime.fromisoformat(str(s_ts).replace("Z", "+00:00"))
+                if _p_dt.tzinfo is None:
+                    _p_dt = _p_dt.replace(tzinfo=timezone.utc)
+                if _s_dt.tzinfo is None:
+                    _s_dt = _s_dt.replace(tzinfo=timezone.utc)
+                ts_skew_sec = round(abs((_p_dt - _s_dt).total_seconds()), 2)
+            except (TypeError, ValueError):
+                ts_skew_sec = None
+
+        if (
+            p_px is not None
+            and s_px is not None
+            and p_px > 0
+            and (ts_skew_sec is None or ts_skew_sec <= 30.0)
+        ):
             bps_diff = round(abs(p_px - s_px) / p_px * 10_000.0, 2)
 
         if p_px is not None:
@@ -215,6 +233,8 @@ def _compute_feed_watchdog_uncached(
             sym_status = "BOTH_UNAVAILABLE"
         elif s_px is None:
             sym_status = "PRIMARY_ONLY_STANDBY_UNAVAILABLE"
+        elif ts_skew_sec is not None and ts_skew_sec > 30.0:
+            sym_status = "TIMESTAMP_SKEW"
         elif bps_diff is not None and bps_diff > float(divergence_bps_threshold):
             sym_status = "DIVERGENCE_WARNING"
             divergence_alerts += 1
@@ -242,6 +262,7 @@ def _compute_feed_watchdog_uncached(
                     "age_seconds": s_meta["age_seconds"] if sec_key else None,
                 },
                 "divergence_bps": bps_diff,
+                "timestamp_skew_seconds": ts_skew_sec,
             }
         )
 

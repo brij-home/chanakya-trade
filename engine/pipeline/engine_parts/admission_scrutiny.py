@@ -445,9 +445,20 @@ class EngineAdmissionScrutinyMixin:
                     )
                     return False
 
-                raw_base_sync = int(alert.confidence) if alert.confidence is not None else 0
+                if not isinstance(alert.details, dict):
+                    alert.details = {}
+                raw_base_sync = int(
+                    alert.details.get(
+                        "_raw_base_confidence",
+                        alert.confidence if alert.confidence is not None else 0,
+                    )
+                )
+                if "_raw_base_confidence" not in alert.details:
+                    alert.details["_raw_base_confidence"] = raw_base_sync
                 best_sync = max(raw_base_sync, int(scrutiny.score))
-                alert.confidence = int(round(best_sync * cb_m)) if cb_m < 1.0 else best_sync
+                alert.confidence = (
+                    max(1, min(92, int(round(best_sync * cb_m)))) if cb_m < 1.0 else best_sync
+                )
 
             else:
                 # Urgent signals (Gamma Blast, Circuit Warning): attach initial verified status and trigger async AI enrichment

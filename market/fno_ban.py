@@ -198,7 +198,7 @@ def get_fno_ban_status(
     if snap.provenance == "EMPTY_DEFAULT":
         return "UNKNOWN"
     target_date = session_date or datetime.now(IST).strftime("%Y-%m-%d")
-    if snap.as_of_date and snap.as_of_date != target_date and snap.provenance != "NSE_OFFICIAL":
+    if snap.as_of_date and snap.as_of_date != target_date:
         return "UNKNOWN"
 
     return "BANNED" if is_in_fno_ban(symbol) else "NOT_BANNED"

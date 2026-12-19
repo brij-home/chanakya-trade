@@ -319,10 +319,15 @@ class EngineAdmissionPrefilterMixin:
 
                     return False
 
-                if multiplier != 1.0:
-                    orig_conf = alert.confidence
+                if not isinstance(alert.details, dict):
+                    alert.details = {}
+                if "_raw_base_confidence" not in alert.details and alert.confidence is not None:
+                    alert.details["_raw_base_confidence"] = int(alert.confidence)
 
-                    discounted = int(round(alert.confidence * multiplier))
+                if multiplier != 1.0:
+                    orig_conf = int(alert.details.get("_raw_base_confidence", alert.confidence))
+
+                    discounted = int(round(orig_conf * multiplier))
                     alert.confidence = max(1, min(92, discounted))
 
                     if multiplier < 1.0 and hasattr(alert, "record_audit"):

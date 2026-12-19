@@ -575,7 +575,9 @@ def evaluate_symbol_stage(
     lead_info = {"status": "UNAVAILABLE", "lead_bias": "NEUTRAL"}
     if is_idx and constituent_quotes is not None:
         lead_info = compute_constituent_lead_lag(clean, quotes_map=constituent_quotes)
-        if lead_info.get("status") == "AVAILABLE":
+        if lead_info.get("status") == "CAS_FROZEN":
+            confirmations.append("CONSTITUENT_CAS_FROZEN")
+        elif lead_info.get("status") == "AVAILABLE":
             lb = str(lead_info.get("lead_bias") or "NEUTRAL")
             if (direction == "BULLISH" and lb == "BULLISH_LEAD") or (
                 direction == "BEARISH" and lb == "BEARISH_LEAD"

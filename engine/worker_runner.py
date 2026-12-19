@@ -340,7 +340,6 @@ class ComputeWorkerRunner:
             except Exception as e_ipc_stop:
                 logger.debug(f"[worker_runner] IPC server stop note: {e_ipc_stop}")
             self._ipc_server = None
-        self._uninstall_wal_bridge()
 
         def _stop_recovery_worker() -> None:
             from engine.recovery_worker import stop_recovery_worker
@@ -384,6 +383,7 @@ class ComputeWorkerRunner:
             ("data_sync_scheduler", _stop_data_sync_scheduler),
             ("oc_manager", _stop_oc_manager),
             ("market_event_bus", _stop_market_event_bus),
+            ("wal_bridge", self._uninstall_wal_bridge),
             ("fyers_rate_gate", _flush_fyers_rate_gate),
         ]
         if close_pools:

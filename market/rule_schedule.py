@@ -4,7 +4,7 @@ NSE FAOP/68685 (2025-06-23); BSE 20250617-11;
 NSE FAOP/70382 (2025-09-23, stock option tick size eff. 2025-11-03);
 NSE FAOP/74970 (2026-07-01, F&O pre-open session eff. 2026-09-07);
 NSE CAS modalities (2026-08-12); SEBI 23843/2026 / CAS 2.0 (effective 2026-12-07 & 2027-02-08);
-BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-25+ expiries).
+BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-01+ / all Jan 2027+ expiries).
 """
 
 from calendar import monthrange

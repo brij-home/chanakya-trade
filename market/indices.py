@@ -425,7 +425,20 @@ def get_vix() -> float:
         if isinstance(q, dict)
         else None
     )
-    return vix_quote.last_price if vix_quote else 0.0
+    if not vix_quote or float(getattr(vix_quote, "last_price", 0.0) or 0.0) <= 0.0:
+        return 0.0
+    _ds = str(getattr(vix_quote, "data_state", "") or "").upper()
+    if _ds in ("DEGRADED", "STALE", "UNAVAILABLE"):
+        return 0.0
+    _age = getattr(vix_quote, "age_seconds", None)
+    if _age is not None:
+        try:
+            _age_f = float(_age)
+            if _age_f < 0.0 or _age_f > 30.0:
+                return 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    return float(vix_quote.last_price)
 
 
 # ── Index Futures Snapshot ───────────────────────────────────────────────────

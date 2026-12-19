@@ -110,11 +110,11 @@ class ToolRegistry:
         return [
             {
                 "name": name,
-                "description": t["description"],
-                "input_schema": t["parameters"],
+                "description": self._tools[name]["description"],
+                "input_schema": self._tools[name]["parameters"],
             }
-            for name, t in self._tools.items()
-            if t.get("permission") != "deny" and (inc is None or name in inc)
+            for name in sorted(self._tools)
+            if self._tools[name].get("permission") != "deny" and (inc is None or name in inc)
         ]
 
     def openai_schema(self, include: list[str] | set[str] | None = None) -> list[dict]:
@@ -124,13 +124,78 @@ class ToolRegistry:
                 "type": "function",
                 "function": {
                     "name": name,
-                    "description": t["description"],
-                    "parameters": t["parameters"],
+                    "description": self._tools[name]["description"],
+                    "parameters": self._tools[name]["parameters"],
                 },
             }
-            for name, t in self._tools.items()
-            if t.get("permission") != "deny" and (inc is None or name in inc)
+            for name in sorted(self._tools)
+            if self._tools[name].get("permission") != "deny" and (inc is None or name in inc)
         ]
+
+    def search_tools(
+        self,
+        query: str,
+        *,
+        limit: int = 8,
+        include_schema: bool = False,
+        read_only_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """
+        Progressive tool discovery: rank matching tools without injecting all schemas
+        into every LLM turn. Full ``parameters`` schema is returned only when requested.
+        """
+        import re as _re
+
+        q_raw = str(query or "").strip().lower()
+        tokens = [tok for tok in _re.split(r"[^a-z0-9_]+", q_raw) if tok]
+        max_items = max(1, min(25, int(limit or 8)))
+        ranked: list[tuple[int, str, dict[str, Any]]] = []
+
+        for name in sorted(self._tools):
+            meta = self._tools[name]
+            if meta.get("permission") == "deny":
+                continue
+            if read_only_only and not meta.get("is_read_only", False):
+                continue
+            name_l = name.lower()
+            desc_l = str(meta.get("description") or "").lower()
+            score = 0
+            if not tokens:
+                score = 1
+            else:
+                if q_raw == name_l:
+                    score += 100
+                elif q_raw and q_raw in name_l:
+                    score += 40
+                for tok in tokens:
+                    if tok in name_l:
+                        score += 12
+                    elif tok in desc_l:
+                        score += 4
+            if score <= 0:
+                continue
+            desc_raw = str(meta.get("description") or "").strip()
+            entry: dict[str, Any] = {
+                "name": name,
+                "description": (desc_raw[:120] + "...") if len(desc_raw) > 123 else desc_raw,
+                "is_read_only": bool(meta.get("is_read_only", False)),
+                "permission": meta.get("permission", "auto"),
+            }
+            if include_schema:
+                entry["parameters"] = meta.get("parameters", {})
+            ranked.append((score, name, entry))
+
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [item[2] for item in ranked[:max_items]]
+
+    def invoke_tool(
+        self,
+        name: str,
+        arguments: dict | None = None,
+        approval_callback: Optional[Callable[[str, dict], bool]] = None,
+    ) -> Any:
+        """Execute a tool discovered via ``search_tools`` through the standard permission gate."""
+        return self.execute(name, arguments or {}, approval_callback=approval_callback)
 
     def get_fn(self, name: str) -> Any:
         """Return the underlying callable for a tool if registered."""
@@ -212,7 +277,6 @@ class ToolRegistry:
         Returns:
             List of tool_result dicts (Anthropic format) in original call order.
         """
-        import json
         from concurrent.futures import as_completed
         from engine.shared_executors import get_io_executor
 
@@ -243,12 +307,14 @@ class ToolRegistry:
                 tc["name"], tc["input"], approval_callback=approval_callback
             )
 
-        # Rebuild in original order
+        from agent.token_efficiency import compact_json_dumps
+
+        # Rebuild in original order with compact JSON (orjson when available).
         return [
             {
                 "type": "tool_result",
                 "tool_use_id": tc["id"],
-                "content": json.dumps(results[tc["id"]]),
+                "content": compact_json_dumps(results[tc["id"]]),
             }
             for tc in tool_calls
         ]
@@ -317,6 +383,42 @@ def build_registry() -> ToolRegistry:
     register_alpha_tools(reg)
     register_fyers_ops_tools(reg)
     register_execution_tools(reg)
+
+    # Reversible observation memo reader (read-only, bounded LRU slice lookup).
+    def _read_tool_memo(memo_id: str, offset: int = 0, max_chars: int = 4000) -> dict[str, Any]:
+        from agent.token_efficiency import get_observation_memo_store
+
+        return get_observation_memo_store().get(memo_id, offset=offset, max_chars=max_chars)
+
+    reg.register(
+        name="read_tool_memo",
+        description=(
+            "Read a slice of a previously compacted verbose tool output using its memo_id "
+            "(e.g. memo_0001) without bloating earlier conversation turns."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "memo_id": {"type": "string", "description": "Memo handle such as memo_0001"},
+                "offset": {
+                    "type": "integer",
+                    "description": "Start character offset",
+                    "default": 0,
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Slice size (200-16000)",
+                    "default": 4000,
+                },
+            },
+            "required": ["memo_id"],
+        },
+        fn=_read_tool_memo,
+        is_read_only=True,
+        is_destructive=False,
+        is_concurrency_safe=True,
+        permission="auto",
+    )
 
     # ── Tag tools with explicit read-only vs mutating/notification permissions ──
     # Pure analysis tools default to read-only + auto; stateful alert/Telegram
@@ -423,6 +525,7 @@ def build_registry() -> ToolRegistry:
             "list_user_strategies",
             "payoff_calculate",
             "predict_large_move_direction",
+            "read_tool_memo",
             "run_backtest",
             "run_persona_council",
             "scan_multibagger_template",

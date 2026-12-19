@@ -1180,22 +1180,22 @@ def detect_single_crypto_symbol(sym: str) -> list[AutoAlert]:
                     no_chase = plan.no_chase
 
                     if is_bullish:
-                        headline = f"🌊 DERIBIT OPTIONS GRAVITY: {clean_sym} Max Pain Magnet at ${max_pain:,.0f}"
+                        headline = f"DERIBIT POSITIONING WATCH (RESEARCH): {clean_sym} Spot {abs(dist_pct):.1f}% Below Max Pain ${max_pain:,.0f}"
                         summary = (
-                            f"Spot (${ltp:,.2f}) is {abs(dist_pct):.1f}% below Deribit Max Pain (${max_pain:,.0f}). "
-                            f"Options dealer gamma position exerts strong upward gravitational pull into expiry."
+                            f"Descriptive positioning context only (not guaranteed pinning): Spot (${ltp:,.2f}) is "
+                            f"{abs(dist_pct):.1f}% below Deribit Max Pain (${max_pain:,.0f}) with {gamma_regime} regime."
                         )
-                        action = "BUY_SPOT / LONG"
+                        action = "WATCH_RESEARCH_ONLY"
                     else:
-                        headline = f"🌊 DERIBIT OPTIONS GRAVITY: {clean_sym} Overextended Above Max Pain (${max_pain:,.0f})"
+                        headline = f"DERIBIT POSITIONING WATCH (RESEARCH): {clean_sym} Spot +{abs(dist_pct):.1f}% Above Max Pain ${max_pain:,.0f}"
                         summary = (
-                            f"Spot (${ltp:,.2f}) is +{abs(dist_pct):.1f}% extended above Deribit Max Pain (${max_pain:,.0f}). "
-                            f"Dealer gamma pull indicates mean-reversion pull down towards ${max_pain:,.0f}."
+                            f"Descriptive positioning context only (not guaranteed pinning): Spot (${ltp:,.2f}) is "
+                            f"+{abs(dist_pct):.1f}% above Deribit Max Pain (${max_pain:,.0f}) with {gamma_regime} regime."
                         )
-                        action = "SELL_SHORT_FUTURES / SHORT"
+                        action = "WATCH_RESEARCH_ONLY"
 
                     conf = (
-                        f"Deribit {base_curr} Max Pain Gravitational Magnet (${max_pain:,.0f} | "
+                        f"Deribit {base_curr} Max Pain descriptive positioning (${max_pain:,.0f} | "
                         f"PCR: {pcr_oi:.2f} | {gamma_regime} Net GEX: ${net_gex:+,.0f})"
                     )
 

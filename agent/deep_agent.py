@@ -30,7 +30,6 @@ import logging
 logger = logging.getLogger("agent.deep_agent")
 
 
-import json
 import time
 from typing import Any
 
@@ -477,9 +476,9 @@ class DeepAnalyzer:
                         args["instruments"] = [f"{exchange}:{symbol}"]
 
                     result = self.registry.execute(tool_name, args)
-                    tool_data_parts.append(
-                        f"[{tool_name}]\n{json.dumps(result, indent=2, default=str)}"
-                    )
+                    from agent.token_efficiency import compact_json_dumps
+
+                    tool_data_parts.append(f"[{tool_name}]\n{compact_json_dumps(result)}")
 
                 tool_data = "\n\n".join(tool_data_parts)
 
@@ -492,6 +491,10 @@ class DeepAnalyzer:
                 response = self.llm.chat(
                     messages=[{"role": "user", "content": prompt}],
                     stream=False,
+                    enable_tools=False,
+                    max_tokens=650,
+                    thinking_level="low",
+                    cache_mode="off",
                 )
                 return self._parse_llm_report(name, response)
 

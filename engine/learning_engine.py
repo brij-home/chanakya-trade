@@ -435,6 +435,8 @@ class PatternLearningEngine:
             "TEST",
         ):
             raise ValueError("Unsupported alert outcome provenance.")
+        if provenance == "TEST" and "PYTEST_CURRENT_TEST" not in os.environ:
+            raise ValueError("TEST alert outcome provenance is permitted only during pytest.")
         clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
         canonical_archetype = archetype.replace("INVALIDATED_", "").strip()
         rec = PatternTradeOutcome(

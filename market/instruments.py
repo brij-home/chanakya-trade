@@ -1077,7 +1077,11 @@ def resolve_canonical_instrument(query: str, price: Optional[float] = None) -> C
             else:
                 _head = re.split(r"\d", clean_sym)[0].upper()
                 und = _head.removesuffix("FUTURES").removesuffix("FUT")
-        lot = STANDARD_LOT_SIZES.get(clean_sym, STANDARD_LOT_SIZES.get(und, 1))
+        lot = (
+            get_fno_lot_size(clean_sym)
+            if clean_sym in STANDARD_LOT_SIZES
+            else get_fno_lot_size(und)
+        )
         seg = "FNO"
         itype = "OPTION" if is_option else "FUTURE"
         return CanonicalInstrument(
@@ -1220,8 +1224,11 @@ def get_market_session_state(
             )
 
     elif exchange == "MCX":
+        from market.rule_schedule import mcx_close as _sched_mcx_close
+
         mcx_open = dtime(9, 0)
-        mcx_close = dtime(23, 30)
+        mcx_close = _sched_mcx_close(ist_now.date())
+        mcx_close_str = mcx_close.strftime("%H:%M:%S IST")
 
         if mcx_open <= current_t <= mcx_close:
             return MarketSessionState(
@@ -1231,7 +1238,7 @@ def get_market_session_state(
                 as_of_ist=as_of_str,
                 current_time_ist=formatted_time,
                 session_open_ist="09:00:00 IST",
-                session_close_ist="23:30:00 IST",
+                session_close_ist=mcx_close_str,
             )
         else:
             return MarketSessionState(
@@ -1241,7 +1248,7 @@ def get_market_session_state(
                 as_of_ist=as_of_str,
                 current_time_ist=formatted_time,
                 session_open_ist="09:00:00 IST",
-                session_close_ist="23:30:00 IST",
+                session_close_ist=mcx_close_str,
                 reason="MCX evening session closed",
             )
 

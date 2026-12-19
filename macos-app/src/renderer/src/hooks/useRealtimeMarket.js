@@ -14,7 +14,12 @@ import { useShallow } from 'zustand/react/shallow'
 import { useEffect, useRef, useMemo, useCallback } from 'react'
 import { useChatStore, getBaseUrl } from '../store/chatStore'
 import { createVisibilityInterval } from '../utils/visibilityPoll'
-import { isMultiplexWebSocketSupported, subscribeMultiplexChannel } from '../utils/multiplexStream'
+import { isMultiplexCircuitOpen, isMultiplexWebSocketSupported, subscribeMultiplexChannel } from '../utils/multiplexStream'
+
+const SSE_CB_MAX_FAILURES = 5
+const SSE_CB_COOLDOWN_MS = 10 * 60 * 1000
+let _sseConsecutiveFailures = 0
+let _sseCircuitOpenUntil = 0
 
 // Canonical symbol normalization for fast O(1) matching
 function cleanSymbol(sym) {
@@ -162,10 +167,12 @@ async function fetchRestTickers(port) {
         useMarketStore.getState().setTickers(list, 'REST')
       }
     }
-  } catch {}
+  } catch (err) {
+    console.debug('[useRealtimeMarket] REST ticker fetch error:', err)
+  }
 }
 
-function startRealtimeStream(port) {
+function startRealtimeStream(port, { preferSse = false } = {}) {
   if (!port && port !== 0) return
   if (activeEventSource || activeMultiplexUnsub) return
 
@@ -173,12 +180,14 @@ function startRealtimeStream(port) {
   store.setConnectionState('connecting')
 
   // Primary: shared multiplexed WebSocket (/ws/stream -> tickers channel)
-  if (isMultiplexWebSocketSupported()) {
+  if (!preferSse && isMultiplexWebSocketSupported()) {
     let settled = false
     activeMultiplexUnsub = subscribeMultiplexChannel('tickers', port, {
       onOpen: () => {
         settled = true
         currentRetryDelay = 1000
+        _sseConsecutiveFailures = 0
+        _sseCircuitOpenUntil = 0
         useMarketStore.getState().setConnectionState('live')
         if (fallbackTimer) {
           fallbackTimer()
@@ -192,6 +201,13 @@ function startRealtimeStream(port) {
           useMarketStore.getState().setTickers(tickers, 'WS')
         }
       },
+      onDegraded: () => {
+        useMarketStore.getState().setConnectionState('degraded')
+        if (!fallbackTimer) {
+          fetchRestTickers(port)
+          fallbackTimer = createVisibilityInterval(() => fetchRestTickers(port), 6000, { immediateOnVisible: true })
+        }
+      },
       onError: () => {
         if (!settled && activeMultiplexUnsub) {
           const unsub = activeMultiplexUnsub
@@ -199,7 +215,7 @@ function startRealtimeStream(port) {
           unsub()
           _startLegacyEventSource(port)
         } else {
-          useMarketStore.getState().setConnectionState('reconnecting')
+          useMarketStore.getState().setConnectionState(isMultiplexCircuitOpen() ? 'degraded' : 'reconnecting')
         }
       },
     })
@@ -211,6 +227,14 @@ function startRealtimeStream(port) {
 
 function _startLegacyEventSource(port) {
   if (activeEventSource) return
+  if (Date.now() < _sseCircuitOpenUntil) {
+    useMarketStore.getState().setConnectionState('degraded')
+    if (!fallbackTimer) {
+      fetchRestTickers(port)
+      fallbackTimer = createVisibilityInterval(() => fetchRestTickers(port), 6000, { immediateOnVisible: true })
+    }
+    return
+  }
   const streamUrl = `${getBaseUrl(port)}/api/ticker/stream`
 
   try {
@@ -219,6 +243,8 @@ function _startLegacyEventSource(port) {
 
     es.onopen = () => {
       currentRetryDelay = 1000
+      _sseConsecutiveFailures = 0
+      _sseCircuitOpenUntil = 0
       useMarketStore.getState().setConnectionState('live')
       if (fallbackTimer) {
         fallbackTimer()
@@ -234,15 +260,19 @@ function _startLegacyEventSource(port) {
         if (Array.isArray(tickers) && tickers.length > 0) {
           useMarketStore.getState().setTickers(tickers, 'SSE')
         }
-      } catch {}
+      } catch (err) {
+        console.debug('[useRealtimeMarket] malformed SSE ticker frame:', err)
+      }
     }
 
     es.onerror = () => {
-      useMarketStore.getState().setConnectionState('reconnecting')
       try {
         es.close()
-      } catch {}
+      } catch (err) {
+        console.debug('[useRealtimeMarket] SSE close note:', err)
+      }
       activeEventSource = null
+      _sseConsecutiveFailures += 1
 
       // Start resilient quiet fallback polling if not already started
       if (!fallbackTimer) {
@@ -250,16 +280,31 @@ function _startLegacyEventSource(port) {
         fallbackTimer = createVisibilityInterval(() => fetchRestTickers(port), 6000, { immediateOnVisible: true })
       }
 
-      // Exponential backoff reconnect for SSE
       if (retryTimer) clearTimeout(retryTimer)
+      if (_sseConsecutiveFailures >= SSE_CB_MAX_FAILURES) {
+        _sseCircuitOpenUntil = Date.now() + SSE_CB_COOLDOWN_MS
+        currentRetryDelay = 1000
+        useMarketStore.getState().setConnectionState('degraded')
+        console.warn('[useRealtimeMarket] SSE circuit OPEN (DEGRADED) for 10m after 5 consecutive failures')
+        retryTimer = setTimeout(() => {
+          _sseCircuitOpenUntil = 0
+          _sseConsecutiveFailures = 0
+          if (subscriberCount > 0) startRealtimeStream(port, { preferSse: true })
+        }, SSE_CB_COOLDOWN_MS)
+        return
+      }
+
+      useMarketStore.getState().setConnectionState('reconnecting')
+      // Stay on SSE retry (avoid WS <-> SSE ping-pong loop when WS is blocked/down)
       retryTimer = setTimeout(() => {
         if (subscriberCount > 0) {
           currentRetryDelay = Math.min(currentRetryDelay * 2, 30000)
-          startRealtimeStream(port)
+          startRealtimeStream(port, { preferSse: true })
         }
       }, currentRetryDelay)
     }
-  } catch {
+  } catch (err) {
+    console.debug('[useRealtimeMarket] SSE constructor error:', err)
     useMarketStore.getState().setConnectionState('error')
     if (!fallbackTimer) {
       fetchRestTickers(port)

@@ -312,19 +312,25 @@ def run_preflight(
             eod_db_path = _get_eod_db_path()
         except Exception:
             eod_db_path = app_data_path("eod_bars.db")
-        dbs_to_check = [
-            app_data_path("users.db"),
-            app_data_path("orders.db"),
-            app_data_path("audit.db"),
-            app_data_path("market_data.db"),
-            app_data_path("analysis_cache.db"),
-            app_data_path("analysis_search.db"),
-            app_data_path("chanakya_ledger.db"),
-            app_data_path("risk_limits.db"),
-            app_data_path("instrument_master.db"),
-            app_data_path("iv_history.db"),
-            eod_db_path,
-        ]
+        from storage.consolidated_topology import resolve_store_path
+
+        dbs_to_check = list(
+            dict.fromkeys(
+                [
+                    resolve_store_path("platform", "users.db"),
+                    resolve_store_path("oms", "orders.db"),
+                    resolve_store_path("oms", "audit.db"),
+                    resolve_store_path("oms", "risk_limits.db"),
+                    resolve_store_path("alerts", "chanakya_ledger.db"),
+                    resolve_store_path("platform", "analysis_cache.db"),
+                    resolve_store_path("platform", "analysis_search.db"),
+                    app_data_path("market_data.db"),
+                    app_data_path("instrument_master.db"),
+                    app_data_path("iv_history.db"),
+                    eod_db_path,
+                ]
+            )
+        )
         if (
             not force_db_check
             and _last_db_integrity_check[0] > 0

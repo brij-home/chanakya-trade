@@ -185,16 +185,42 @@ def audit_trade_for_traps(
         curr_c = float(df_bars[col_c].iloc[-1])
         curr_o = float(df_bars[col_o].iloc[-1])
         bar_range = max(0.1, curr_h - curr_l)
+        prior_window = df_bars.iloc[-11:-1] if len(df_bars) >= 4 else None
+        prev_swing_h = (
+            float(prior_window[col_h].max())
+            if prior_window is not None and len(prior_window) >= 2
+            else None
+        )
+        prev_swing_l = (
+            float(prior_window[col_l].min())
+            if prior_window is not None and len(prior_window) >= 2
+            else None
+        )
 
         if is_long:
             upper_wick = curr_h - max(curr_c, curr_o)
             wick_ratio = upper_wick / bar_range
+            swept_pivot_h = bool(
+                prev_swing_h is not None
+                and prev_swing_h > 0
+                and curr_h > prev_swing_h
+                and curr_c <= prev_swing_h
+                and ((curr_h - prev_swing_h) / prev_swing_h) <= 0.004
+            )
             if wick_ratio >= 0.50 and curr_c < curr_h:
                 trap_score += 45
                 flags.append("LONG_EXHAUSTION_REJECTION_WICK")
+                if swept_pivot_h:
+                    trap_score += 15
+                    flags.append("SFP_PIVOT_SWEEP_DETECTED")
                 evidence_points.append(
-                    f"Bearish SFP wick: {wick_ratio:.0%} upper rejection wick at ₹{curr_h:,.1f}. "
-                    f"Aggressive buyers were absorbed into institutional limit asks."
+                    f"Bearish SFP wick: {wick_ratio:.0%} upper rejection wick at ₹{curr_h:,.1f}"
+                    + (
+                        f" (swept prior swing high ₹{prev_swing_h:,.1f} & closed back below)."
+                        if swept_pivot_h
+                        else "."
+                    )
+                    + " Aggressive buyers were absorbed into institutional limit asks."
                 )
                 primary_trap_type = "SWING_FAILURE_WICK"
                 severity = "CRITICAL_INVALIDATION"
@@ -202,12 +228,27 @@ def audit_trade_for_traps(
         else:
             lower_wick = min(curr_c, curr_o) - curr_l
             wick_ratio = lower_wick / bar_range
+            swept_pivot_l = bool(
+                prev_swing_l is not None
+                and prev_swing_l > 0
+                and curr_l < prev_swing_l
+                and curr_c >= prev_swing_l
+                and ((prev_swing_l - curr_l) / prev_swing_l) <= 0.004
+            )
             if wick_ratio >= 0.50 and curr_c > curr_l:
                 trap_score += 45
                 flags.append("SHORT_EXHAUSTION_REJECTION_WICK")
+                if swept_pivot_l:
+                    trap_score += 15
+                    flags.append("SFP_PIVOT_SWEEP_DETECTED")
                 evidence_points.append(
-                    f"Bullish SFP wick: {wick_ratio:.0%} lower absorption wick at ₹{curr_l:,.1f}. "
-                    f"Aggressive sellers were absorbed into institutional limit bids."
+                    f"Bullish SFP wick: {wick_ratio:.0%} lower absorption wick at ₹{curr_l:,.1f}"
+                    + (
+                        f" (swept prior swing low ₹{prev_swing_l:,.1f} & closed back above)."
+                        if swept_pivot_l
+                        else "."
+                    )
+                    + " Aggressive sellers were absorbed into institutional limit bids."
                 )
                 primary_trap_type = "SWING_FAILURE_WICK"
                 severity = "CRITICAL_INVALIDATION"

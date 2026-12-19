@@ -8,7 +8,10 @@ from typing import Any, Optional
 
 _BOOLEAN_ENV_SENTINELS = {"0", "1", "true", "false", "yes", "no", "on", "off"}
 CANONICAL_DATA_ROOT_ENV_VARS = ("TRADING_PLATFORM_DATA", "TRADING_PLATFORM_HOME")
+DEFAULT_APP_DATA_DIR = Path.home() / ".trading_platform"
 SHADOW_OP_DB_NAMES = (
+    "oms.db",
+    "platform.db",
     "orders.db",
     "chanakya_ledger.db",
     "risk_limits.db",
@@ -36,7 +39,7 @@ def app_data_dir() -> Path:
         cleaned = raw.strip()
         if cleaned and cleaned.lower() not in _BOOLEAN_ENV_SENTINELS:
             return Path(cleaned).expanduser()
-    return Path.home() / ".trading_platform"
+    return DEFAULT_APP_DATA_DIR
 
 
 def app_data_path(*parts: str) -> Path:

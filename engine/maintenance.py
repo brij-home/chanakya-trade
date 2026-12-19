@@ -134,16 +134,22 @@ def _compute_storage_breakdown_sync() -> StorageBreakdown:
     now = time.time()
     root = app_data_dir()
 
+    from storage.consolidated_topology import resolve_store_path
+
     # Business files
-    business_files = [
-        root / "orders.db",
-        root / "audit.db",
-        root / "users.db",
-        root / "risk_limits.db",
-        root / "paper_portfolio.json",
-        root / "trade_journal.json",
-        root / "trade_memory.json",
-    ]
+    business_files = list(
+        dict.fromkeys(
+            [
+                resolve_store_path("oms", "orders.db"),
+                resolve_store_path("oms", "audit.db"),
+                resolve_store_path("oms", "risk_limits.db"),
+                resolve_store_path("platform", "users.db"),
+                root / "paper_portfolio.json",
+                root / "trade_journal.json",
+                root / "trade_memory.json",
+            ]
+        )
+    )
     b_bytes = sum(_file_or_dir_size_bytes(f) for f in business_files)
 
     # Market data
@@ -160,9 +166,13 @@ def _compute_storage_breakdown_sync() -> StorageBreakdown:
     )
 
     # Analysis Cache
-    ac_bytes = _file_or_dir_size_bytes(root / "analysis_cache.db") + _file_or_dir_size_bytes(
-        root / "analysis_search.db"
+    ac_paths = dict.fromkeys(
+        [
+            resolve_store_path("platform", "analysis_cache.db"),
+            resolve_store_path("platform", "analysis_search.db"),
+        ]
     )
+    ac_bytes = sum(_file_or_dir_size_bytes(p) for p in ac_paths)
 
     # Disk Cache JSON files
     dc_bytes = _file_or_dir_size_bytes(root / "cache")
@@ -461,24 +471,31 @@ def run_maintenance_purge(
         _eod_db_path = _get_eod_db_path()
     except Exception:
         _eod_db_path = Path("data/eod_bars.db")
-    databases = [
-        app_data_path("orders.db"),
-        app_data_path("audit.db"),
-        app_data_path("users.db"),
-        app_data_path("market_data.db"),
-        app_data_path("analysis_cache.db"),
-        app_data_path("analysis_search.db"),
-        app_data_path("chanakya_ledger.db"),
-        app_data_path("risk_limits.db"),
-        app_data_path("instrument_master.db"),
-        app_data_path("iv_history.db"),
-        app_data_path("learning_memory.db"),
-        app_data_path("persona_track_records.db"),
-        app_data_path("memory", "trade_episodes.db"),
-        app_data_path("incubation_pipeline.db"),
-        app_data_path("backtest_results.db"),
-        _eod_db_path,
-    ]
+    from storage.consolidated_topology import resolve_store_path
+
+    databases = list(
+        dict.fromkeys(
+            [
+                resolve_store_path("oms", "orders.db"),
+                resolve_store_path("oms", "audit.db"),
+                resolve_store_path("oms", "risk_limits.db"),
+                resolve_store_path("platform", "users.db"),
+                resolve_store_path("platform", "analysis_cache.db"),
+                resolve_store_path("platform", "analysis_search.db"),
+                resolve_store_path("platform", "backtest_results.db"),
+                resolve_store_path("alerts", "chanakya_ledger.db"),
+                resolve_store_path("alerts", "learning_memory.db"),
+                resolve_store_path("alerts", "persona_track_records.db"),
+                resolve_store_path("alerts", "memory/trade_episodes.db"),
+                resolve_store_path("alerts", "incubation_pipeline.db"),
+                resolve_store_path("alerts", "stage1_rollout.db"),
+                app_data_path("market_data.db"),
+                app_data_path("instrument_master.db"),
+                app_data_path("iv_history.db"),
+                _eod_db_path,
+            ]
+        )
+    )
 
     from engine.db_pool import vacuum_sqlite_db
 

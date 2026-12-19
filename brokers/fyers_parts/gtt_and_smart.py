@@ -214,7 +214,7 @@ class FyersGttAndSmartMixin:
                 "orders": [],
             }
         _fyers_rate_limiter = _tr._facade_rate_limiter()
-        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+        if not _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
             _tr._log_rate_gate_denied("smart orderbook query", default_level=logging.WARNING)
             return {
                 "status": "UNAVAILABLE",
@@ -233,7 +233,7 @@ class FyersGttAndSmartMixin:
                 if self._handle_auth_failure(failed_ts=req_token_ts):
                     fyers = self._get_fyers()
                     _fyers_rate_limiter = _tr._facade_rate_limiter()
-                    if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.ORDER):
+                    if fyers and _fyers_rate_limiter.acquire(category=FyersCallCategory.TX_AUX):
                         res = (
                             fyers.smart_orderbook_with_filter(payload)
                             if payload is not None
@@ -278,9 +278,9 @@ class FyersGttAndSmartMixin:
             ):
                 return True
         try:
-            from market.instruments import resolve_instrument
+            from market.instruments import resolve_canonical_instrument
 
-            inst = resolve_instrument(raw_upper, exchange=exch_upper or None)
+            inst = resolve_canonical_instrument(raw_upper, exchange=exch_upper or None)
             if inst is not None and str(getattr(inst, "segment", "")).upper() == "BFO":
                 return True
         except Exception as exc:

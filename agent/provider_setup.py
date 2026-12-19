@@ -116,8 +116,8 @@ def _first_time_provider_setup() -> str:
             "  [cyan][2][/cyan] [bold]Claude API key[/bold]  [dim](console.anthropic.com)[/dim]\n"
             "       Pay-per-use. Claude Haiku is very cheap for trading analysis.\n\n"
             "  [cyan][3][/cyan] [bold]Gemini (Google)[/bold]  [dim][green]Free tier available — aistudio.google.com[/green][/dim]\n"
-            "       Gemini 2.5 Pro is free with generous rate limits.\n\n"
-            "  [cyan][4][/cyan] [bold]OpenAI (GPT-4o)[/bold]  [dim](platform.openai.com)[/dim]\n"
+            "       Gemini 3.8 Flash / 3.5 Flash-Lite with generous rate limits.\n\n"
+            "  [cyan][4][/cyan] [bold]OpenAI (GPT-6 Luna)[/bold]  [dim](platform.openai.com)[/dim]\n"
             "       Pay-per-use API key.\n\n"
             "  [cyan][5][/cyan] ChatGPT Plus subscription  "
             "[dim](session token, unofficial)[/dim]\n\n"
@@ -189,7 +189,7 @@ def _first_time_provider_setup() -> str:
         api_key = get_credential("OPENAI_API_KEY", "OpenAI API Key", secret=True, required=False)
         if api_key:
             _save("AI_PROVIDER", PROVIDER_OPENAI)
-            _c.print("  [green]✓ Using OpenAI GPT-4o[/green]\n")
+            _c.print("  [green]✓ Using OpenAI GPT-6 Luna[/green]\n")
             return PROVIDER_OPENAI
         _c.print("  [yellow]No key entered — skipping AI.[/yellow]\n")
         _save("AI_PROVIDER", "none")

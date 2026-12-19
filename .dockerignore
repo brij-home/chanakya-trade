@@ -31,3 +31,23 @@ web/static/index.html
 
 *.dmg
 *.zip
+.venv.broken-*/
+*-bundle.txt
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.secret
+*.token
+*_credentials.json
+credentials.json
+backups/
+*.csv
+*.parquet
+uvicorn.err
+dist/
+chanakya_trade.egg-info/
+.vscode/
+.github/
+.agents/
+docs/

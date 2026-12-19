@@ -343,28 +343,63 @@ def _prepare_live_pretrade_context(
             )
             _daily_pnl = None
         if _daily_pnl is None:
-            # Derive realized daily PnL from verified execution_fills/orders_ledger if risk_limits has no PnL entry
+            # Derive FIFO lot-matched realized daily PnL from verified execution_fills/orders_ledger.
+            # Never treat unclosed BUY/SELL notional cashflow as realized loss.
             try:
+                from collections import deque
                 from config.constants import IST as _IST_PNL
 
                 _today_ist = datetime.now(_IST_PNL).strftime("%Y-%m-%d")
                 with ol_facade()._get_orders_db() as _pnl_conn:
-                    _pnl_row = _pnl_conn.execute(
+                    _fill_rows = _pnl_conn.execute(
                         """
-                        SELECT COALESCE(SUM(
-                            CASE WHEN UPPER(o.side) = 'SELL' THEN f.fill_price * f.fill_quantity
-                                 WHEN UPPER(o.side) = 'BUY' THEN -f.fill_price * f.fill_quantity
-                                 ELSE 0.0 END
-                            - COALESCE(f.total_charges, 0.0)
-                        ), 0.0), COUNT(*)
+                        SELECT f.symbol, f.exchange, f.segment, f.product,
+                               UPPER(f.side), f.quantity, f.fill_price, COALESCE(f.charges, 0.0)
                         FROM execution_fills f
                         INNER JOIN orders_ledger o ON o.order_id = f.order_id
                         WHERE o.account_id = ? AND o.mode = 'EXECUTE'
-                          AND substr(f.fill_timestamp, 1, 10) = ?
+                          AND substr(f.fill_time, 1, 10) = ?
+                        ORDER BY f.fill_time ASC, f.sequence_num ASC
                         """,
                         (_account, _today_ist),
-                    ).fetchone()
-                    _daily_pnl = float(_pnl_row[0]) if _pnl_row else 0.0
+                    ).fetchall()
+                _lots: dict[tuple[str, str, str, str], deque[tuple[int, float]]] = {}
+                _realized = 0.0
+                _total_charges = 0.0
+                for _sym, _exch, _seg, _prod, _side, _qty, _px, _chg in _fill_rows:
+                    _q = int(_qty or 0)
+                    _p = float(_px or 0.0)
+                    _total_charges += float(_chg or 0.0)
+                    if _q <= 0 or _p <= 0.0 or _side not in ("BUY", "SELL"):
+                        continue
+                    _key = (str(_sym), str(_exch), str(_seg), str(_prod))
+                    _dq = _lots.setdefault(_key, deque())
+                    _signed = _q if _side == "BUY" else -_q
+                    while _signed != 0 and _dq and (_dq[0][0] > 0) != (_signed > 0):
+                        _lot_q, _lot_p = _dq[0]
+                        _match = min(abs(_lot_q), abs(_signed))
+                        if _lot_q > 0:  # Closing long
+                            _realized += (_p - _lot_p) * _match
+                            _new_lot = _lot_q - _match
+                            _signed += _match
+                        else:  # Closing short
+                            _realized += (_lot_p - _p) * _match
+                            _new_lot = _lot_q + _match
+                            _signed -= _match
+                        if _new_lot == 0:
+                            _dq.popleft()
+                        else:
+                            _dq[0] = (_new_lot, _lot_p)
+                    if _signed != 0:
+                        _dq.append((_signed, _p))
+                _has_open_intraday = any(bool(dq) for dq in _lots.values())
+                if _fill_rows and _has_open_intraday:
+                    logger.warning(
+                        f"[order_lifecycle] Fail-closed: open intraday fills without broker MTM for {_account}; daily_pnl unavailable"
+                    )
+                    _daily_pnl = None
+                else:
+                    _daily_pnl = _realized - _total_charges
             except Exception as exc_fill_pnl:
                 logger.warning(
                     f"[order_lifecycle] Fail-closed: live daily PnL ledger query failed for {_account}: {exc_fill_pnl}"

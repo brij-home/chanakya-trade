@@ -55,8 +55,14 @@ def _latest_antigravity_transcript_stats() -> dict | None:
 
 def collect_report() -> dict:
     from agent.core import GROQ_CORE_TOOLS
+    from agent.llm_policy import get_model_deadline_warnings
     from agent.prompts import build_runtime_context_block, build_static_system_prompt
-    from agent.token_efficiency import get_cache_telemetry_summary
+    from agent.token_efficiency import (
+        _orjson,
+        get_cache_cost_summary,
+        get_cache_telemetry_summary,
+        load_cache_telemetry_history,
+    )
     from agent.tools import build_registry
 
     agents_path = ROOT / "AGENTS.md"
@@ -82,6 +88,10 @@ def collect_report() -> dict:
     all_tools = reg.openai_schema()
     core_tools = reg.openai_schema(include=GROQ_CORE_TOOLS)
 
+    import os
+    from agent.token_efficiency import compact_json_dumps
+
+    history_rows = load_cache_telemetry_history(limit=20)
     return {
         "antigravity_workspace": {
             "agents_md_bytes": agents_bytes,
@@ -101,10 +111,17 @@ def collect_report() -> dict:
             ),
             "all_tools_count": len(all_tools),
             "all_tools_est_tokens": len(json.dumps(all_tools)) // 4,
+            "all_tools_compact_est_tokens": len(compact_json_dumps(all_tools)) // 4,
             "core_tools_count": len(core_tools),
             "core_tools_est_tokens": len(json.dumps(core_tools)) // 4,
+            "core_tools_compact_est_tokens": len(compact_json_dumps(core_tools)) // 4,
+            "orjson_available": _orjson is not None,
+            "prefix_mutation_default_off": os.environ.get("LLM_LEGACY_MIDLOOP_MASK", "") != "1",
             "runtime_cache_telemetry": get_cache_telemetry_summary(),
+            "runtime_cost_summary": get_cache_cost_summary(),
+            "platform_db_persisted_rows": len(history_rows),
         },
+        "pricing_cliff_warnings": get_model_deadline_warnings(),
         "latest_antigravity_session": _latest_antigravity_transcript_stats(),
     }
 

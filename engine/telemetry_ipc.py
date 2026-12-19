@@ -6,16 +6,19 @@ FastAPI Control Plane (client):
   - Windows: Native Win32 Named Pipe (``\\\\.\\pipe\\chanakya_telemetry_<hash>``)
   - Linux / macOS / Docker: Unix Domain Socket (``<data_root>/run/telemetry.sock``)
 
-Replaces the 2-second full 50-depth JSON fsync loop (1,800 disk writes/hr) for
-live ephemeral telemetry while keeping durable events/commands in SQLite WAL.
-Uses Python stdlib ``multiprocessing.connection`` with HMAC authkey (zero new deps).
+Uses length-prefixed JSON bytes (``send_bytes`` / ``recv_bytes``) over stdlib
+``multiprocessing.connection`` with HMAC authkey — zero pickle deserialization,
+bounded payloads, per-client receive timeouts, and resilient auth-error handling.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import multiprocessing
 import os
+import secrets
 import sys
 import threading
 import time
@@ -25,10 +28,17 @@ from typing import Any, Callable, Optional
 
 from config.paths import app_data_path
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None  # type: ignore[assignment]
+
 logger = logging.getLogger("engine.telemetry_ipc")
 
 _ENV_PIPE_OVERRIDE = "CHANAKYA_TELEMETRY_IPC_PATH"
 _ENV_IPC_SECRET = "CHANAKYA_IPC_SECRET"
+_MAX_IPC_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB cap
+_SERVER_RECV_TIMEOUT_SEC = 1.0
 
 
 def get_ipc_endpoint() -> tuple[str, str]:
@@ -37,7 +47,7 @@ def get_ipc_endpoint() -> tuple[str, str]:
     if override:
         fam = (
             "AF_PIPE"
-            if override.startswith(r"\\.\pipe\\") or sys.platform == "win32"
+            if override.startswith("\\\\.\\pipe\\") or sys.platform == "win32"
             else "AF_UNIX"
         )
         return override, fam
@@ -52,19 +62,63 @@ def get_ipc_endpoint() -> tuple[str, str]:
     return str(sock_dir / f"telemetry_{data_root_tag}.sock"), "AF_UNIX"
 
 
+def _load_or_create_local_ipc_secret() -> str:
+    """Persist a CSPRNG secret under ``<data_root>/run/telemetry_ipc.key`` (0600)."""
+    run_dir = app_data_path("run")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    key_path = run_dir / "telemetry_ipc.key"
+    try:
+        if key_path.exists():
+            existing = key_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                return existing
+        token = secrets.token_hex(32)
+        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError as exc_chmod:
+            logger.debug("[telemetry_ipc] Key chmod note: %s", exc_chmod)
+        return token
+    except OSError as exc:
+        logger.warning(
+            "[telemetry_ipc] Local keyfile unavailable (%s); using process-ephemeral key", exc
+        )
+        return secrets.token_hex(32)
+
+
 def get_ipc_authkey() -> bytes:
     """Derive a deterministic 32-byte HMAC authkey for local IPC peers."""
     secret = (
         os.environ.get(_ENV_IPC_SECRET)
         or os.environ.get("SIDECAR_TOKEN")
         or os.environ.get("SESSION_SECRET")
-        or str(app_data_path(".").resolve())
+        or _load_or_create_local_ipc_secret()
     )
     return hashlib.sha256(f"chanakya-ipc-v1:{secret}".encode("utf-8")).digest()
 
 
+def _encode_json_frame(payload: dict[str, Any]) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(payload, default=str)
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode(
+        "utf-8"
+    )
+
+
+def _decode_json_frame(raw: bytes) -> Optional[dict[str, Any]]:
+    if not raw or len(raw) > _MAX_IPC_PAYLOAD_BYTES:
+        return None
+    if _orjson is not None:
+        obj = _orjson.loads(raw)
+    else:
+        obj = json.loads(raw.decode("utf-8"))
+    return obj if isinstance(obj, dict) else None
+
+
 class TelemetryIPCServer:
-    """Lightweight background server serving in-memory telemetry snapshots over Named Pipe / UDS."""
+    """Lightweight background server serving in-memory JSON telemetry over Named Pipe / UDS."""
 
     def __init__(
         self,
@@ -119,20 +173,36 @@ class TelemetryIPCServer:
         while not self._stop_event.is_set() and self._listener is not None:
             try:
                 conn = self._listener.accept()
-            except (OSError, EOFError):
+            except (multiprocessing.AuthenticationError, OSError, EOFError) as exc_acc:
                 if self._stop_event.is_set():
                     break
+                logger.warning("[telemetry_ipc] Rejected/failed IPC accept: %s", exc_acc)
                 time.sleep(0.05)
                 continue
             try:
                 with conn:
-                    req = conn.recv()
-                    if isinstance(req, dict) and req.get("op") == "ping":
-                        conn.send({"ok": True, "ts": time.time(), "pid": os.getpid()})
+                    if not conn.poll(_SERVER_RECV_TIMEOUT_SEC):
+                        logger.debug("[telemetry_ipc] Client request timed out")
+                        continue
+                    req = _decode_json_frame(conn.recv_bytes(_MAX_IPC_PAYLOAD_BYTES))
+                    if req is None:
+                        conn.send_bytes(
+                            _encode_json_frame({"ok": False, "error": "invalid_request"})
+                        )
+                    elif req.get("op") == "ping":
+                        conn.send_bytes(
+                            _encode_json_frame({"ok": True, "ts": time.time(), "pid": os.getpid()})
+                        )
                     else:
                         snap = self._snapshot_provider()
-                        conn.send({"ok": True, "snapshot": snap})
-            except Exception as exc_cli:
+                        conn.send_bytes(_encode_json_frame({"ok": True, "snapshot": snap}))
+            except (
+                multiprocessing.AuthenticationError,
+                OSError,
+                EOFError,
+                ValueError,
+                json.JSONDecodeError,
+            ) as exc_cli:
                 logger.debug("[telemetry_ipc] Client exchange note: %s", exc_cli)
 
     def stop(self) -> None:
@@ -156,7 +226,7 @@ def fetch_telemetry_via_ipc(
     address: Optional[str] = None,
     family: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Fetch latest telemetry snapshot over Named Pipe / UDS without touching disk."""
+    """Fetch latest JSON telemetry snapshot over Named Pipe / UDS without touching disk."""
     default_addr, default_fam = get_ipc_endpoint()
     addr = address or default_addr
     fam = family or default_fam
@@ -165,9 +235,9 @@ def fetch_telemetry_via_ipc(
     try:
         conn = Client(addr, family=fam, authkey=get_ipc_authkey())
         try:
-            conn.send({"op": "snapshot"})
+            conn.send_bytes(_encode_json_frame({"op": "snapshot"}))
             if conn.poll(timeout_sec):
-                resp = conn.recv()
+                resp = _decode_json_frame(conn.recv_bytes(_MAX_IPC_PAYLOAD_BYTES))
                 if (
                     isinstance(resp, dict)
                     and resp.get("ok")
@@ -176,6 +246,12 @@ def fetch_telemetry_via_ipc(
                     return resp["snapshot"]
         finally:
             conn.close()
-    except (OSError, EOFError, ValueError) as exc:
+    except (
+        multiprocessing.AuthenticationError,
+        OSError,
+        EOFError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
         logger.debug("[telemetry_ipc] IPC fetch unavailable (%s): %s", addr, exc)
     return None

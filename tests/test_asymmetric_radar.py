@@ -180,6 +180,7 @@ def test_0dte_gamma_breakout_detection(scanner):
     with (
         patch("market.quotes.get_quote", return_value={"NSE:NIFTY": mock_quote}),
         patch("market.options.get_options_chain", return_value=mock_opt_chain),
+        patch("market.indices.get_vix", return_value=14.2),
     ):
         opp = scanner.detect_0dte_gamma_breakout(
             "NIFTY", spot=25150.0, chain=mock_opt_chain, expiry_date="TODAY"

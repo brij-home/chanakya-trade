@@ -485,7 +485,7 @@ export const METRIC_ENCYCLOPEDIA = {
       { condition: 'Price near Max Pain on Expiry', label: 'PINNING EFFECT', color: 'amber', desc: 'High probability of sideways pin near strike.' },
     ],
     explanation: 'Option sellers (big institutions and market makers) write the vast majority of options. At expiration, the market tends to gravitate towards the strike price where the highest percentage of call and put options expire completely worthless.',
-    institutionalGuide: 'On weekly and monthly expiry days (Thursdays), spot prices often get pinned near the Max Pain strike between 2:00 PM and 3:30 PM IST. Avoid buying OTM options close to expiry — theta decay and the Max Pain magnet will wipe them out.',
+    institutionalGuide: 'Descriptive positioning context only — not a standalone directional trigger or guaranteed pinning target. NSE weekly/monthly expiries fall on Tuesdays and BSE SENSEX/BANKEX expiries on Thursdays (preponed on exchange holidays). Avoid distant OTM options into expiry afternoons due to theta decay and spread friction.',
   },
 
   pcr: {

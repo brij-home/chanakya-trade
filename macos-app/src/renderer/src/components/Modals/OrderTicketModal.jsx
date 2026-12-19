@@ -29,7 +29,7 @@ function createOrderIntentKey() {
  *   - Modal NEVER shows success if preview was not server-confirmed
  *   - Mode-aware copy: Paper OMS vs Live OMS with distinct styling
  */
-export default function OrderTicketModal({ isOpen, onClose, initialData = {}, appMode = 'PAPER' }) {
+export default function OrderTicketModal({ isOpen, onClose, initialData = {}, appMode = 'UNKNOWN' }) {
   const isLiveMode = appMode === 'LIVE'
   const { call } = useAPI()
   const modalRef = useRef(null)
@@ -261,7 +261,7 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
     }
     setIsValidatingRisk(true)
 
-    const requestSignature = [symbol, action, qty, price, orderType, product, triggerPrice].join('|')
+    const requestSignature = [symbol, action, qty, price, orderType, product, triggerPrice, noChaseLimit ?? ''].join('|')
     if (pendingPreviewRef.current?.signature !== requestSignature) {
       pendingPreviewRef.current = {
         signature: requestSignature,
@@ -288,10 +288,10 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
           product,
           trigger_price: orderType === 'SL_LIMIT' && Number(triggerPrice) > 0 ? Number(triggerPrice) : null,
           idempotency_key: pendingPreviewRef.current.key,
+          no_chase_boundary: noChaseLimit > 0 ? noChaseLimit : null,
           stop_loss: Number(stopLoss) > 0 ? Number(stopLoss) : null,
           target: Number(target) > 0 ? Number(target) : null,
           auto_gtt_oco: true,
-          auto_ratchet_breakeven: autoRatchetBreakeven,
         }),
       ])
 
@@ -677,23 +677,23 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
                 </div>
               </div>
 
-              {/* Auto-Ratchet Breakeven Bracket Toggle */}
+              {/* Auto-Ratchet Breakeven Advisory (Not yet server-automated in OMS) */}
               {Number(stopLoss) > 0 && Number(target) > 0 && (
                 <div
-                  className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-emerald-950/25 border border-emerald-500/30 text-[10.5px] font-mono"
-                  title="Automatically moves your stop loss to entry price (breakeven) when Target 1 (+2R) is filled, locking in a risk-free runner."
+                  className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-panel/60 border border-border/50 text-[10.5px] font-mono"
+                  title="Advisory reminder only: server-side automatic breakeven ratcheting is not yet enabled in OMS. Manage SL manually upon T1 hit."
                 >
-                  <label className="flex items-center gap-2 cursor-pointer text-emerald-300 font-semibold select-none">
+                  <label className="flex items-center gap-2 cursor-pointer text-muted font-semibold select-none">
                     <input
                       type="checkbox"
                       checked={autoRatchetBreakeven}
                       onChange={(e) => setAutoRatchetBreakeven(e.target.checked)}
-                      className="rounded border-emerald-500/50 text-emerald-500 focus:ring-0 cursor-pointer"
+                      className="rounded border-border text-emerald-500 focus:ring-0 cursor-pointer"
                     />
-                    <span>🛡️ Auto-Ratchet Breakeven at T1 (+2R)</span>
+                    <span>Breakeven at T1 Reminder (+2R)</span>
                   </label>
-                  <span className="text-[11px] text-emerald-400/80 hidden sm:inline">
-                    {autoRatchetBreakeven ? 'SL moves to Entry upon T1 fill' : 'Manual SL management'}
+                  <span className="text-[11px] text-amber/80 hidden sm:inline">
+                    {autoRatchetBreakeven ? 'Manual SL move reminder (not auto-submitted)' : 'Manual SL management'}
                   </span>
                 </div>
               )}
@@ -1085,7 +1085,7 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
                         <span>🛡️</span> Broker-Side GTT OCO Bracket:
                       </span>
                       <span className="bg-emerald-500/20 px-1.5 py-0.5 rounded text-[11px] font-bold">
-                        AUTO-ARM ON FILL (SL: ₹{stopLoss}{Number(target) > 0 ? ` | TGT: ₹${target}` : ''}{autoRatchetBreakeven ? ' | 🛡️ BE @ T1' : ''})
+                        AUTO-ARM ON FILL (SL: ₹{stopLoss}{Number(target) > 0 ? ` | TGT: ₹${target}` : ''}{autoRatchetBreakeven ? ' | BE @ T1 reminder' : ''})
                       </span>
                     </div>
                   )}

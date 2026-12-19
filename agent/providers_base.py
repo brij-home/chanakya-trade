@@ -21,8 +21,8 @@ from agent.tools import ToolRegistry
 logger = logging.getLogger(__name__)
 console = Console(legacy_windows=False)
 
-ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-7"
-OPENAI_DEFAULT_MODEL = "gpt-4o"
+ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
+OPENAI_DEFAULT_MODEL = "gpt-6-luna"
 GEMINI_DEFAULT_MODEL = (
     "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest"
 )
@@ -60,7 +60,7 @@ DEEPSEEK_DEFAULT_MODEL = "deepseek-chat"
 OPENROUTER_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free"
 CEREBRAS_DEFAULT_MODEL = "gpt-oss-120b,qwen-3.8-27b"
 SAMBANOVA_DEFAULT_MODEL = "gpt-oss-120b,gemma-4-31B-it,GLM-5.3"
-GITHUB_DEFAULT_MODEL = "gpt-4o"
+GITHUB_DEFAULT_MODEL = "gpt-6-luna"
 DEEPINFRA_DEFAULT_MODEL = "meta-llama/Meta-Llama-3.3-70B-Instruct"
 TOGETHER_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
 CLOUDFLARE_DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct"

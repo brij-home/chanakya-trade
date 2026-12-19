@@ -28,7 +28,7 @@ export default function LiveRadarView({ onOpenOrderTicket }) {
   const [focusData, setFocusData] = useState(null)
   const [focusLoading, setFocusLoading] = useState(false)
   const [tbtStatus, setTbtStatus] = useState({})
-  const [modeMeta, setModeMeta] = useState({ mode: 'PAPER', discovery_profile: 'FNO_ONLY' })
+  const [modeMeta, setModeMeta] = useState({ mode: 'UNKNOWN', discovery_profile: 'UNKNOWN' })
   const [vixBanner, setVixBanner] = useState({ vix: null, regime: 'UNAVAILABLE', phase: '' })
   const [depthInspectRequest, setDepthInspectRequest] = useState({ symbol: null, key: 0 })
 
@@ -45,9 +45,11 @@ export default function LiveRadarView({ onOpenOrderTicket }) {
       if (m) {
         setModeMeta({
           mode: m.mode || 'UNKNOWN',
-          discovery_profile: m.discovery_policy?.profile || m.discovery_profile || 'FNO_ONLY',
+          discovery_profile: m.discovery_policy?.profile || m.discovery_profile || 'UNKNOWN',
         })
       }
+    } else {
+      setModeMeta({ mode: 'UNKNOWN', discovery_profile: 'UNKNOWN' })
     }
     if (resTbt.status === 'fulfilled' && resTbt.value.ok) {
       const t = await resTbt.value.json().catch(() => null)

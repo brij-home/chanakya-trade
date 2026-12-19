@@ -107,10 +107,12 @@ def _collect_telemetry_health_sync() -> dict[str, Any]:
 
     mode_info = get_trading_mode()
     llm_cache = {}
+    llm_cost = {}
     try:
-        from agent.token_efficiency import get_cache_telemetry_summary
+        from agent.token_efficiency import get_cache_cost_summary, get_cache_telemetry_summary
 
         llm_cache = get_cache_telemetry_summary()
+        llm_cost = get_cache_cost_summary()
     except Exception as e_suppressed:
         logger.debug(f"[web.api] LLM cache telemetry skipped: {e_suppressed}")
 
@@ -137,6 +139,7 @@ def _collect_telemetry_health_sync() -> dict[str, Any]:
             "description": mode_info.description,
         },
         "llm_cache": llm_cache,
+        "llm_cost": llm_cost,
     }
 
 

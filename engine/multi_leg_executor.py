@@ -245,7 +245,12 @@ def execute_defined_risk_spread(
                 result.total_duration_ms = (time.monotonic() - start_t) * 1000.0
                 return result
         except Exception as exc_mg:
-            logger.debug("[multi_leg_executor] Spread margin evaluation skipped: %s", exc_mg)
+            logger.error("[multi_leg_executor] Spread margin evaluation failed closed: %s", exc_mg)
+            result.status = "REJECTED"
+            result.rejection_reason = f"Spread margin validation error (fail-closed): {exc_mg}"
+            result.execution_end_time = datetime.now(timezone.utc).isoformat()
+            result.total_duration_ms = (time.monotonic() - start_t) * 1000.0
+            return result
 
     def _legs_snapshot() -> list[dict[str, Any]]:
         return [

@@ -7,13 +7,13 @@ Extracted from agent/core.py.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
 import time
 from typing import Any
 
+from agent.llm_policy import normalize_gemini_config_kwargs
 from agent.providers_base import (
     GEMINI_DEFAULT_MODEL,
     MAX_TOOL_ROUNDS,
@@ -23,6 +23,9 @@ from agent.providers_base import (
     console,
 )
 from agent.token_efficiency import (
+    compact_json_dumps,
+    compact_tool_result_for_insert,
+    estimate_messages_tokens,
     record_prompt_cache_telemetry,
     resolve_scoped_tools,
 )
@@ -42,8 +45,8 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
     Dynamically discover active Gemini models from Google's live Generative Language API.
     Caches results for 6 hours so overhead is negligible.
     Prioritizes active modern flash / fast models:
-      1. gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.5-flash
-      2. gemini-flash-latest, gemini-flash-lite-latest
+      1. gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite
+      2. gemini-flash-lite-latest
       3. Other discovered active flash models
     Falls back gracefully to modern defaults if offline or isolated.
     """
@@ -57,7 +60,7 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
     )
     key = raw_key.split(",")[0].strip() if raw_key else ""
     if not key or _is_placeholder(key):
-        return ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"]
+        return ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
     try:
         from google import genai
@@ -72,9 +75,7 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
 
         if discovered:
             preferred_order = [
-                "gemini-3.6-flash",
-                "gemini-3.7-flash",
-                "gemini-3.5-flash",
+                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
@@ -94,7 +95,7 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
         logger.debug(f"[GeminiProvider] Dynamic model discovery failed: {e}; using modern defaults")
 
     fallback = [
-        "gemini-3.6-flash",
+        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-flash-lite-latest",
@@ -112,7 +113,7 @@ class GeminiProvider(LLMProvider):
       - Free / paid API key from Google AI Studio (aistudio.google.com)
       - GEMINI_API_KEY in .env (supports multiple comma-separated keys for pool rotation)
 
-    Models: gemini-3.6-flash, gemini-3.5-flash-lite, dynamically evaluated from live API.
+    Models: gemini-3.8-flash, gemini-3.5-flash-lite, dynamically evaluated from live API.
 
     Tool calling: uses Gemini's native function calling protocol.
 
@@ -317,10 +318,15 @@ class GeminiProvider(LLMProvider):
             if kwargs.get("thinking_level") is not None
             else os.environ.get("GEMINI_THINKING_LEVEL")
         )
+        req_service_tier = kwargs.get("service_tier")
+        req_cache_mode = kwargs.get("cache_mode")
+        est_prompt_tokens = (len(sys_inst or "") // 4) + estimate_messages_tokens(messages)
         if kwargs.get("response_mime_type"):
             config_kwargs["response_mime_type"] = kwargs.get("response_mime_type")
         if kwargs.get("response_schema"):
             config_kwargs["response_schema"] = kwargs.get("response_schema")
+        if kwargs.get("temperature") is not None:
+            config_kwargs["temperature"] = kwargs.get("temperature")
 
         # Convert history to Gemini format (filtering out system messages handled via system_instruction)
         non_system_msgs = [m for m in messages if m.get("role") != "system"]
@@ -343,36 +349,31 @@ class GeminiProvider(LLMProvider):
             candidate_models = list(discovered_live_models)
         if not candidate_models:
             candidate_models = [
-                "gemini-3.6-flash",
+                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
             ]
         active_model = candidate_models[0]
 
+        active_service_tier = "standard"
+
         def _build_model_config(model_name: str):
-            per_model_kwargs = dict(config_kwargs)
-            if hasattr(types, "ThinkingConfig") and "lite" not in str(model_name or "").lower():
-                # Apply per candidate model so a lite fallback never disables thinking on primary models
-                if thinking_budget is not None:
-                    try:
-                        per_model_kwargs["thinking_config"] = types.ThinkingConfig(
-                            thinking_budget=int(thinking_budget)
-                        )
-                    except Exception as e_tb:
-                        logger.debug(
-                            f"[AgentCore] Failed setting thinking_budget={thinking_budget}: {e_tb}"
-                        )
-                elif thinking_level:
-                    try:
-                        per_model_kwargs["thinking_config"] = types.ThinkingConfig(
-                            thinking_level=str(thinking_level).lower()
-                        )
-                    except Exception as e_tl:
-                        logger.debug(
-                            f"[AgentCore] Failed setting thinking_level={thinking_level}: {e_tl}"
-                        )
-            return types.GenerateContentConfig(**per_model_kwargs)
+            nonlocal active_service_tier
+            norm_kwargs, meta = normalize_gemini_config_kwargs(
+                model_name,
+                config_kwargs,
+                types,
+                thinking_level=thinking_level,
+                thinking_budget=thinking_budget,
+                service_tier=req_service_tier,
+                cache_mode=req_cache_mode,
+                est_prompt_tokens=est_prompt_tokens,
+                is_single_turn=(not enable_tools and len(non_system_msgs) <= 1),
+            )
+            if meta.get("service_tier"):
+                active_service_tier = str(meta["service_tier"])
+            return types.GenerateContentConfig(**norm_kwargs)
 
         def _create_session(client_obj, model_name):
             return client_obj.chats.create(
@@ -401,7 +402,12 @@ class GeminiProvider(LLMProvider):
             try:
                 self._pace_request()
                 response = _retry_api_call(chat_session.send_message, current_input)
-                record_prompt_cache_telemetry("gemini", active_model, response)
+                record_prompt_cache_telemetry(
+                    "gemini",
+                    active_model,
+                    response,
+                    service_tier=active_service_tier,
+                )
             except Exception as e:
                 err_str = str(e).lower()
                 is_auth_error = any(
@@ -629,17 +635,17 @@ class GeminiProvider(LLMProvider):
                     ]
                     results = self.registry.execute_parallel(parallel_calls)
                     for tc, res_item in zip(tool_calls, results):
-                        unwrapped = res_item
-                        if isinstance(res_item, dict) and "content" in res_item:
-                            try:
-                                unwrapped = json.loads(res_item["content"])
-                            except (TypeError, json.JSONDecodeError):
-                                unwrapped = res_item["content"]
+                        raw_res = (
+                            res_item["content"]
+                            if isinstance(res_item, dict) and "content" in res_item
+                            else res_item
+                        )
+                        compacted = compact_tool_result_for_insert(raw_res, tool_name=tc["name"])
                         fn_responses.append(
                             types.Part(
                                 function_response=types.FunctionResponse(
                                     name=tc["name"],
-                                    response={"result": unwrapped},
+                                    response={"result": compacted},
                                 )
                             )
                         )
@@ -647,11 +653,15 @@ class GeminiProvider(LLMProvider):
                     for tc in tool_calls:
                         _print_tool_call(tc["name"], tc["input"])
                         result = self.registry.execute(tc["name"], tc["input"])
+                        compacted = compact_tool_result_for_insert(
+                            result if isinstance(result, str) else compact_json_dumps(result),
+                            tool_name=tc["name"],
+                        )
                         fn_responses.append(
                             types.Part(
                                 function_response=types.FunctionResponse(
                                     name=tc["name"],
-                                    response={"result": result},
+                                    response={"result": compacted},
                                 )
                             )
                         )

@@ -21,6 +21,7 @@ from agent.providers_base import (
     console,
 )
 from agent.token_efficiency import (
+    compact_tool_result_for_insert,
     mask_stale_tool_observations,
     record_prompt_cache_telemetry,
     resolve_scoped_tools,
@@ -108,7 +109,17 @@ class AnthropicProvider(LLMProvider):
                 for tc in tool_calls:
                     _print_tool_call(tc["name"], tc["input"])
                 results = self.registry.execute_parallel(tool_calls)
-                local.append({"role": "user", "content": results})
+                compacted_results = []
+                for tc, item in zip(tool_calls, results):
+                    if isinstance(item, dict) and "content" in item:
+                        copied_item = dict(item)
+                        copied_item["content"] = compact_tool_result_for_insert(
+                            item["content"], tool_name=tc["name"]
+                        )
+                        compacted_results.append(copied_item)
+                    else:
+                        compacted_results.append(item)
+                local.append({"role": "user", "content": compacted_results})
             else:
                 final = text
                 break
@@ -146,7 +157,10 @@ class AnthropicProvider(LLMProvider):
         cached_system, cached_tools = self._build_anthropic_cached_payload(
             self.system_prompt, tools
         )
-        trimmed_messages = mask_stale_tool_observations(messages)
+        # Preserve byte-stable KV/prompt-cache prefixes by default; legacy mid-loop
+        # rewriting requires explicit opt-in via LLM_LEGACY_MIDLOOP_MASK=1.
+        use_legacy_mask = os.environ.get("LLM_LEGACY_MIDLOOP_MASK", "").strip() == "1"
+        trimmed_messages = mask_stale_tool_observations(messages) if use_legacy_mask else messages
         r = _retry_api_call(
             self._client.messages.create,
             model=self.model,
@@ -175,7 +189,10 @@ class AnthropicProvider(LLMProvider):
         cached_system, cached_tools = self._build_anthropic_cached_payload(
             self.system_prompt, tools
         )
-        trimmed_messages = mask_stale_tool_observations(messages)
+        # Preserve byte-stable KV/prompt-cache prefixes by default; legacy mid-loop
+        # rewriting requires explicit opt-in via LLM_LEGACY_MIDLOOP_MASK=1.
+        use_legacy_mask = os.environ.get("LLM_LEGACY_MIDLOOP_MASK", "").strip() == "1"
+        trimmed_messages = mask_stale_tool_observations(messages) if use_legacy_mask else messages
 
         with self._client.messages.stream(
             model=self.model,

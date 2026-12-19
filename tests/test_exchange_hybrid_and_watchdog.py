@@ -304,12 +304,11 @@ def test_fno_edge_synthesis_blocks_banned_stock_and_scheduler_syncs_poi(monkeypa
     from engine.data_sync_scheduler import DataSyncScheduler
     from engine.fno_edge_synthesis import synthesize_fno_desk_edge
 
+    today_iso = datetime.now(IST).strftime("%Y-%m-%d")
     monkeypatch.setattr(
         fb,
         "_LATEST_SNAPSHOT",
-        fb.FnoBanSnapshot(
-            as_of_date="2026-12-02", banned_symbols=["SAIL"], provenance="NSE_OFFICIAL"
-        ),
+        fb.FnoBanSnapshot(as_of_date=today_iso, banned_symbols=["SAIL"], provenance="NSE_OFFICIAL"),
     )
     with (
         patch("engine.fno_edge_synthesis._read_live_vix_honest") as mock_vix,
