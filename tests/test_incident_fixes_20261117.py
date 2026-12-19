@@ -377,6 +377,7 @@ def test_speculative_pre_scrutiny_family_cache_hit():
         stage="PRIMED",
         environment="LIVE",
         is_live=True,
+        created_at="2026-11-17 10:15:00 IST",
     )
 
     # 1. Speculative pre-scrutiny runs ahead of time while in PRIMED stage
@@ -401,6 +402,7 @@ def test_speculative_pre_scrutiny_family_cache_hit():
         environment="LIVE",
         is_live=True,
         metrics={"rvol": 1.8},
+        created_at="2026-11-17 10:15:00 IST",
     )
 
     # Scrutiny on breakout setup must hit the speculative family cache instantaneously (<5ms)

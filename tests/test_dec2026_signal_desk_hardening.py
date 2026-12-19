@@ -1479,6 +1479,7 @@ def test_phase0_amt_feature_bus_and_speculative_cache_and_cas_failclosed(monkeyp
         stage="PRIMED",
         environment="LIVE",
         is_live=True,
+        created_at="2026-12-02 10:15:00 IST",
     )
     spec = auditor.speculative_pre_scrutinize(primed)
     assert spec is not None and spec.status in ("APPROVED", "QUANT_VERIFIED")
@@ -1498,6 +1499,7 @@ def test_phase0_amt_feature_bus_and_speculative_cache_and_cas_failclosed(monkeyp
         stage="IGNITED",
         environment="LIVE",
         is_live=True,
+        created_at="2026-12-02 10:15:00 IST",
     )
     broken_res = auditor.scrutinize_alert(broken_ignited)
     assert broken_res.status == "REJECTED"

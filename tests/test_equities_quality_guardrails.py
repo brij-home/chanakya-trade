@@ -898,6 +898,7 @@ def test_circuit_ceiling_veto_rejects_target_exceeding_upper_circuit():
             "lower_circuit": 225.0,
             "rvol": 2.2,
         },
+        created_at="2026-10-12 10:15:00 IST",
     )
 
     scrutiny = auditor.scrutinize_alert(alert)
@@ -929,6 +930,7 @@ def test_circuit_floor_veto_rejects_target_below_lower_circuit():
             "lower_circuit": 235.0,
             "rvol": 2.2,
         },
+        created_at="2026-10-12 10:15:00 IST",
     )
 
     scrutiny = auditor.scrutinize_alert(alert)
