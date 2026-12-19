@@ -168,9 +168,8 @@ def is_in_fno_ban(symbol: str) -> bool:
         if clean.startswith(idx):
             return False
 
-    # Strip standard month codes and option strikes if symbol has contract structure
-
-    match = re.match(r"^([A-Z0-9]+?)(?:\d{2}[A-Z]{3}|\d{2}[0-9A-Z]{3})", clean)
+    # Strip standard month codes and option strikes (support tickers with '&' or '-' like M&M, BAJAJ-AUTO)
+    match = re.match(r"^([A-Z0-9&-]+?)(?:\d{2}[A-Z]{3}|\d{2}[0-9A-Z]{3})", clean)
     if match:
         underlying = match.group(1)
 

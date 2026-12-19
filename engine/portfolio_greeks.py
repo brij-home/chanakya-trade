@@ -371,12 +371,15 @@ def calculate_portfolio_greeks(
     hedge_rec: Optional[dict[str, Any]] = None
     if delta_posture in ("EXTREME_LONG", "EXTREME_SHORT"):
         is_long = delta_posture == "EXTREME_LONG"
+        from market.instruments import get_fno_lot_size
+
+        _nifty_lot = max(1, int(get_fno_lot_size("NIFTY") or 65))
         hedge_lots = max(1, int(abs(net_delta_nifty_eq)))
         hedge_rec = {
             "underlying": "NIFTY",
             "action": "BUY_BEAR_PUT_SPREAD" if is_long else "BUY_BULL_CALL_SPREAD",
             "lots": hedge_lots,
-            "shares": hedge_lots * 25,
+            "shares": hedge_lots * _nifty_lot,
             "target_delta_neutralization": -net_delta_nifty_eq,
             "urgency": "HIGH",
             "rationale": (

@@ -339,8 +339,35 @@ class AlertScrutinyAuditor:
         )
 
         canonical_sym = canonical_alert_symbol(sym)
-        cache_key = f"{canonical_sym}:{atype}:{direction}:{contract or 'SPOT'}:{strike or '0'}"
-        family_key = f"SPEC:{canonical_sym}:{direction}:{contract or 'SPOT'}:{strike or '0'}"
+        # Include price bucket (0.25%), VIX band, and 15-minute slot so verdicts never go stale across regimes
+        _px_raw = float(
+            getattr(alert, "ltp", 0.0)
+            or (alert.get("ltp", 0.0) if isinstance(alert, dict) else 0.0)
+            or 0.0
+        )
+        _px_bucket = int(round(_px_raw / max(0.05, _px_raw * 0.0025))) if _px_raw > 0 else 0
+        _metrics_ck = (
+            getattr(alert, "metrics", None)
+            or (alert.get("metrics", None) if isinstance(alert, dict) else None)
+            or {}
+        )
+        _vix_ck = (
+            _metrics_ck.get("india_vix") or _metrics_ck.get("vix")
+            if isinstance(_metrics_ck, dict)
+            else None
+        )
+        from config.quant_policy import classify_vix_regime
+
+        _vix_band = classify_vix_regime(float(_vix_ck) if _vix_ck else None)
+        _slot_15m = int(time.time() // 900)
+        cache_key = (
+            f"{canonical_sym}:{atype}:{direction}:{contract or 'SPOT'}:{strike or '0'}"
+            f":px{_px_bucket}:{_vix_band}:s{_slot_15m}"
+        )
+        family_key = (
+            f"SPEC:{canonical_sym}:{direction}:{contract or 'SPOT'}:{strike or '0'}"
+            f":px{_px_bucket}:{_vix_band}"
+        )
         alert_id_val = str(
             getattr(alert, "alert_id", "")
             or (alert.get("alert_id", "") if isinstance(alert, dict) else "")

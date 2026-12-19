@@ -350,8 +350,13 @@ def evaluate_commodity_eagle_regime(
                 evt = create_regime_shift_event(
                     from_regime=prev_env,
                     to_regime=env,
-                    vix_level=float(chop_val or 0.0),
-                    reason=f"MCX Commodity {clean_sym} shifted from {prev_env} to {env}: {summary}",
+                    vix_level=None,
+                    reason=(
+                        f"MCX Commodity {clean_sym} shifted from {prev_env} to {env} "
+                        f"(CHOP: {float(chop_val):.1f}): {summary}"
+                        if chop_val is not None
+                        else f"MCX Commodity {clean_sym} shifted from {prev_env} to {env}: {summary}"
+                    ),
                 )
                 event_bus.publish_domain_event(evt)
                 event_bus.publish_sync(

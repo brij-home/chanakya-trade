@@ -1,0 +1,163 @@
+"""config/quant_policy.py — Effective-dated Quantitative, Macro & Liquidity Policy SSOT.
+
+Single authoritative owner for cross-module thresholds so detectors, gates,
+risk sizing, options pricing, and regime classification share identical definitions.
+
+All regulatory and macro entries carry explicit effective dates and primary sources:
+  - RBI MPC (Dec 2–4, 2026): Repo 6.00%, SDF 5.75%, MSF 6.25%, 91d T-bill ~6.12%,
+    10Y G-Sec ~7.22% (rbi.org.in).
+  - SEBI CAS Overhaul (Oct 15, 2026; eff. Dec 7, 2026; Phase 2 eff. Feb 8, 2027).
+  - BSE Notice 20260930-58 / NSE 134/2026 (SENSEX 20->25 Jan 2027+).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Optional
+
+from config.constants import IST
+
+
+@dataclass(frozen=True)
+class MacroRateSnapshot:
+    effective_date: date
+    repo_rate: float
+    tbill_91d: float
+    gsec_10y_pct: float
+    source: str
+
+
+_MACRO_RATE_SCHEDULE: tuple[MacroRateSnapshot, ...] = (
+    MacroRateSnapshot(
+        effective_date=date(2026, 12, 4),
+        repo_rate=0.0600,
+        tbill_91d=0.0612,
+        gsec_10y_pct=7.22,
+        source="RBI MPC Dec 2-4, 2026 (rbi.org.in)",
+    ),
+    MacroRateSnapshot(
+        effective_date=date(2026, 1, 1),
+        repo_rate=0.0550,
+        tbill_91d=0.0565,
+        gsec_10y_pct=6.95,
+        source="Historical pre-Dec-2026 baseline",
+    ),
+)
+
+
+def get_macro_rates(as_of: Optional[date] = None) -> MacroRateSnapshot:
+    """Return effective-dated RBI benchmark rates as of ``as_of`` (IST today by default)."""
+    ref = as_of or datetime.now(IST).date()
+    for snap in _MACRO_RATE_SCHEDULE:
+        if ref >= snap.effective_date:
+            return snap
+    return _MACRO_RATE_SCHEDULE[-1]
+
+
+def get_risk_free_rate(as_of: Optional[date] = None) -> float:
+    """Return annualized decimal risk-free rate (91-day T-bill proxy) for option pricing."""
+    return get_macro_rates(as_of).tbill_91d
+
+
+# ── Unified Regime Bands (Single Source across Policy, Gates & Sizing) ────────
+
+VIX_COMPRESSED_MAX: float = 12.5
+VIX_NORMAL_MAX: float = 17.5
+VIX_ELEVATED_MAX: float = 24.0
+VIX_SPIKE_PCT_INTRADAY: float = 5.0
+
+ADX_CHOP_MAX: float = 18.0
+ADX_STRONG_TREND_MIN: float = 25.0
+CHOP_TRENDING_MAX: float = 38.2
+CHOP_SEVERE_MIN: float = 61.8
+
+# ── Option Liquidity, Microstructure & Expectancy Policy ─────────────────────
+
+MIN_OPTION_TURNOVER_CR_INDEX: float = 10.0
+MIN_OPTION_TURNOVER_CR_STOCK: float = 2.0
+MIN_OPTION_VOL_OI_RATIO: float = 1.0
+
+MAX_OPTION_SPREAD_PCT_INDEX: float = 2.5
+MAX_OPTION_SPREAD_PCT_STOCK: float = 4.5
+
+VPIN_TOXIC_VETO: float = 0.70
+ADR_EXHAUSTION_PCT: float = 85.0
+WIDE_CPR_PCT_FALLBACK: float = 0.40
+WIDE_CPR_PERCENTILE_MIN: float = 75.0
+MIN_NET_RR_ASYMMETRIC: float = 3.0
+MIN_NET_RR_INTRADAY_FLOOR: float = 1.50
+MAX_OPTION_RISK_PCT_OF_PREMIUM: float = 28.0
+MAX_SPOT_RISK_FRAC_EXPECTED_MOVE: float = 0.35
+
+# ── MWPL FutEq Ban-Approach Tiers (market/fno_ban.py SSOT) ───────────────────
+
+MWPL_WATCH_PCT: float = 60.0
+MWPL_ELEVATED_PCT: float = 75.0
+MWPL_IMMINENT_PCT: float = 85.0
+MWPL_BAN_ENTRY_PCT: float = 95.0
+MWPL_BAN_EXIT_PCT: float = 80.0
+
+# ── Canonical Intraday Regime Windows (HHMM IST; close cutoffs via rule_schedule) ─
+
+OPENING_STABILIZATION_END_HHMM: int = 925
+MIDDAY_LULL_START_HHMM: int = 1130
+MIDDAY_LULL_END_HHMM: int = 1315
+
+
+def classify_vix_regime(vix: Optional[float]) -> str:
+    """Classify India VIX using the single canonical policy table (fail-closed on missing)."""
+    if vix is None or vix <= 0:
+        return "UNAVAILABLE"
+    if vix < VIX_COMPRESSED_MAX:
+        return "LOW_VOL_COMPRESSED"
+    if vix <= VIX_NORMAL_MAX:
+        return "NORMAL"
+    if vix <= VIX_ELEVATED_MAX:
+        return "ELEVATED"
+    return "EXTREME_TAIL"
+
+
+def compute_spread_mandate_spot_limit(
+    spot: float,
+    *,
+    daily_iv_decimal: Optional[float] = None,
+    atr_daily: Optional[float] = None,
+) -> Optional[float]:
+    """Volatility-normalized max spot SL distance before mandating a defined-risk spread.
+
+    Replaces static 55/125 pt literals with 0.35x expected daily move across all indices/stocks.
+    Returns None when neither IV nor ATR is available (caller must fail safe / check premium risk).
+    """
+    if spot <= 0:
+        return None
+    expected_move: Optional[float] = None
+    if daily_iv_decimal is not None and daily_iv_decimal > 0:
+        expected_move = spot * daily_iv_decimal
+    elif atr_daily is not None and atr_daily > 0:
+        expected_move = atr_daily
+    if expected_move is None or expected_move <= 0:
+        return None
+    return round(expected_move * MAX_SPOT_RISK_FRAC_EXPECTED_MOVE, 2)
+
+
+def is_option_spread_acceptable(
+    bid: float,
+    ask: float,
+    *,
+    is_index: bool,
+    expected_move_to_t1: Optional[float] = None,
+) -> bool:
+    """Validate two-sided bid/ask spread against policy cap and (optionally) target reward."""
+    if bid <= 0 or ask < bid:
+        return False
+    mid = 0.5 * (bid + ask)
+    if mid <= 0:
+        return False
+    spread_pct = ((ask - bid) / mid) * 100.0
+    cap = MAX_OPTION_SPREAD_PCT_INDEX if is_index else MAX_OPTION_SPREAD_PCT_STOCK
+    if spread_pct > cap:
+        return False
+    if expected_move_to_t1 is not None and expected_move_to_t1 > 0:
+        return (ask - bid) <= (0.08 * expected_move_to_t1)
+    return True

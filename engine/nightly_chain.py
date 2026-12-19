@@ -159,6 +159,18 @@ def run_nightly_post_market_chain(
     except Exception as exc:
         logger.error("[NightlyChain] Stage 3 (drift check) failed: %s", exc)
 
+    # ── Stage 3c: CUSUM Watchdog Execution TCO Ingestion (read-only logs, no env mutation) ──
+    try:
+        from engine.cusum_watchdog import cusum_watchdog
+
+        tco_ingested = cusum_watchdog.ingest_execution_tco_logs()
+        result["stage3c_cusum_tco_ingested"] = int(tco_ingested)
+        logger.info(
+            "[NightlyChain] Stage 3c complete — %d TCO logs ingested into CUSUM", tco_ingested
+        )
+    except Exception as exc:
+        logger.error("[NightlyChain] Stage 3c (CUSUM TCO ingestion) failed: %s", exc)
+
     # ── Stage 3b: Historical Parquet Warehouse EOD & Intraday Ingestion ──
     try:
         from engine.historical_warehouse import historical_warehouse

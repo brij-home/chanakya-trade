@@ -50,6 +50,21 @@ _CANONICAL_INDEX_ALIASES: dict[str, str] = {
 
 
 @lru_cache(maxsize=1)
+def get_index_gg4_constituents() -> frozenset[str]:
+    """Return read-only heavyweight equity constituent roots for INDEX_GG4_DESK_ROOTS (SSOT).
+
+    Used strictly for L1 context lead-lag and post-Dec-7 expiry 15:00-15:30 VWAP tracking;
+    never permits cash-equity or stock-F&O alerts under INDEX_GG4_DESK.
+    """
+    from engine.constituent_lead_lag import INDEX_CONSTITUENT_WEIGHTS
+
+    roots: set[str] = set()
+    for idx in INDEX_GG4_DESK_ROOTS:
+        roots.update(INDEX_CONSTITUENT_WEIGHTS.get(idx, {}).keys())
+    return frozenset(roots)
+
+
+@lru_cache(maxsize=1)
 def get_index_screener_constituents() -> frozenset[str]:
     """Return heavyweight equity constituent roots for INDEX_SCREENER_DESK_ROOTS (SSOT)."""
     from engine.feature_bus import INDEX_CONSTITUENT_WEIGHTS
@@ -352,6 +367,10 @@ def allows_context_symbol(symbol: str) -> bool:
         if ticker.endswith("-INDEX"):
             return any(ticker.startswith(r) for r in ctx_roots)
         if policy.index_gg4_desk:
+            if os.environ.get("GG4_CONSTITUENT_CONTEXT", "").strip() == "1":
+                eq_root = ticker[:-3] if ticker.endswith("-EQ") else ticker
+                if venue == "NSE" and eq_root in get_index_gg4_constituents():
+                    return True
             return False
     if ticker.endswith("-INDEX"):
         return True

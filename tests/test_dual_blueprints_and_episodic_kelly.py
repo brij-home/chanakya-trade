@@ -57,13 +57,13 @@ def test_auto_alert_dual_execution_blueprints():
 
 
 def test_episodic_kelly_sizing_scaling_up(tmp_path, monkeypatch):
-    """When analogous historical win rate is high (>=75%), Quarter-Kelly scales up capital allocation."""
+    """When analogous historical sample meets N >= 50 with high win rate, Quarter-Kelly caps at <= 0.25x."""
     db_file = tmp_path / "test_kelly_up.db"
     store = EpisodicTradeMemoryStore(db_path=db_file)
     monkeypatch.setattr("engine.episodic_memory.get_episodic_memory_store", lambda: store)
 
-    # Ingest 4 winning episodes
-    for i in range(4):
+    # Ingest 55 winning episodes (meets N >= 50 empirical Kelly significance gate)
+    for i in range(55):
         store.record_episode(
             TradeEpisode(
                 episode_id=f"ep-win-{i}",
@@ -102,20 +102,20 @@ def test_episodic_kelly_sizing_scaling_up(tmp_path, monkeypatch):
     )
 
     assert isinstance(res, EpisodicKellySizingResult)
-    assert res.sample_size >= 4
+    assert res.sample_size >= 50
     assert res.empirical_win_rate_pct == 100.0
-    assert res.quarter_kelly_multiplier >= 1.20  # High conviction scale-up
-    assert res.allocated_shares > 0
+    assert 0.0 < res.quarter_kelly_multiplier <= 0.25  # True Quarter-Kelly cap (never >1.0x)
+    assert res.allocated_shares >= 0
 
 
 def test_episodic_kelly_sizing_defensive_throttle(tmp_path, monkeypatch):
-    """When analogous historical drawdowns are high or win rate is low, Quarter-Kelly throttles down."""
+    """When analogous historical drawdowns are high or win rate is low (N >= 50), Quarter-Kelly throttles to 0.0."""
     db_file = tmp_path / "test_kelly_down.db"
     store = EpisodicTradeMemoryStore(db_path=db_file)
     monkeypatch.setattr("engine.episodic_memory.get_episodic_memory_store", lambda: store)
 
-    # Ingest 4 losing/high MAE episodes
-    for i in range(4):
+    # Ingest 55 losing/high MAE episodes (meets N >= 50 empirical Kelly significance gate)
+    for i in range(55):
         store.record_episode(
             TradeEpisode(
                 episode_id=f"ep-loss-{i}",
@@ -154,9 +154,9 @@ def test_episodic_kelly_sizing_defensive_throttle(tmp_path, monkeypatch):
     )
 
     assert isinstance(res, EpisodicKellySizingResult)
-    assert res.sample_size >= 4
+    assert res.sample_size >= 50
     assert res.empirical_win_rate_pct == 0.0
-    assert res.quarter_kelly_multiplier <= 0.50  # Defensive capital preservation
+    assert res.quarter_kelly_multiplier == 0.0  # Zero allocation on negative empirical edge
     assert res.confidence_calibration == "HIGH_MAE_DRAWDOWN_PRONE"
 
 

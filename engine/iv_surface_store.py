@@ -436,27 +436,56 @@ def fit_sabr_smile_for_surface(
 ) -> Optional[dict[str, Any]]:
     """Calibrate an arbitrage-free Hagan SABR smile via ``analysis.vol_surface``."""
     try:
-        from analysis.vol_surface import calibrate_sabr_smile
+        from analysis.vol_surface import calibrate_sabr
 
-        fit = calibrate_sabr_smile(
-            chain, spot=spot, dte_days=max(0.25, float(dte_days)), underlying=underlying
-        )
-        if fit is None:
+        if spot <= 0 or not chain:
             return None
+        eff_dte = max(0.05, float(dte_days))
+        t_years = eff_dte / 365.0
+        strike_data: dict[float, float] = {}
+        for row in chain:
+            raw_k = getattr(row, "strike", None)
+            raw_iv = getattr(row, "iv", None)
+            if raw_k is None or raw_iv is None:
+                continue
+            k = float(raw_k)
+            iv = float(raw_iv)
+            if k <= 0 or iv <= 0:
+                continue
+            opt_t = str(getattr(row, "option_type", "") or "").upper()
+            if (
+                (k <= spot and opt_t == "PE")
+                or (k > spot and opt_t == "CE")
+                or k not in strike_data
+            ):
+                strike_data[k] = iv
+        if len(strike_data) < 3:
+            return None
+        strikes = sorted(strike_data.keys())
+        market_ivs = [strike_data[k] for k in strikes]
+        params = calibrate_sabr(
+            forward_price=float(spot),
+            strikes=strikes,
+            market_ivs=market_ivs,
+            t_years=t_years,
+            beta=0.7,
+        )
+        atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
         return {
-            "alpha": fit.alpha,
-            "beta": fit.beta,
-            "rho": fit.rho,
-            "nu": fit.nu,
-            "forward": fit.forward,
-            "atm_vol": fit.atm_vol,
-            "rmse_vol_pts": fit.rmse_vol_pts,
-            "butterfly_arbitrage_free": fit.butterfly_arbitrage_free,
-            "strikes_used": fit.strikes_used,
-            "provenance": fit.provenance,
+            "alpha": float(params.alpha),
+            "beta": float(params.beta),
+            "rho": float(params.rho),
+            "nu": float(params.nu),
+            "forward": float(spot),
+            "atm_vol": float(market_ivs[atm_idx]),
+            "rmse_vol_pts": float(params.rmse),
+            "converged": bool(params.converged),
+            "butterfly_arbitrage_free": None,
+            "strikes_used": len(strikes),
+            "provenance": "HAGAN_SABR_2002",
         }
     except Exception as exc:
-        logger.debug(f"[iv_surface] SABR fit skipped for {underlying}: {exc}")
+        logger.warning(f"[iv_surface] SABR fit skipped for {underlying}: {exc}")
         return None
 
 

@@ -189,7 +189,7 @@ def black76_greeks_raw(
         delta = -discount * cdf_neg_d1
 
     price = max(0.0, discount * undisc)
-    theta_annual = -(discount * F * sig * pdf_d1) / (2.0 * sqrt_T) - r * discount * undisc
+    theta_annual = -(discount * F * sig * pdf_d1) / (2.0 * sqrt_T) + r * discount * undisc
     gamma = (discount * pdf_d1) / (F * sig_sqrt_T)
     vega = (discount * F * sqrt_T * pdf_d1) / 100.0
     theta_daily = theta_annual / theta_days_basis
@@ -227,11 +227,13 @@ def solve_implied_vol_black76(
         or market_price <= 0.0
         or forward <= 0.0
         or strike <= 0.0
-        or dte_days < 1.0
+        or dte_days <= 0.0
     ):
         return None
 
-    t_years = float(dte_days) / 365.0
+    # Allow intraday 0DTE inversion down to ~5 minutes (0.0035 days) without blowing up
+    eff_dte_days = max(5.0 / (24.0 * 60.0), float(dte_days))
+    t_years = eff_dte_days / 365.0
     df = math.exp(-risk_free_rate * t_years)
     is_call = is_call_type(option_type)
     disc_intrinsic = df * (max(0.0, forward - strike) if is_call else max(0.0, strike - forward))
@@ -322,3 +324,56 @@ def solve_implied_vol_spot(
             return round(sigma, 4)
 
     return round(sigma, 4) if (0.01 <= sigma <= 3.5) else None
+
+
+def black76_higher_order_greeks(
+    forward: float,
+    strike: float,
+    t_years: float,
+    sigma: float,
+    *,
+    rate: float = RISK_FREE_RATE,
+    option_type: str = "CE",
+) -> dict[str, float]:
+    """Closed-form Black-76 second/third-order Greeks: Vanna, Charm (daily), Vomma, Zomma.
+
+    Conventions:
+      - vanna: d(delta)/d(sigma) (decimal sigma)
+      - charm_daily: -d(delta)/d(T) / 365.0 (daily delta drift toward expiry)
+      - vomma: d(vega)/d(sigma) where vega is per 1.0 decimal sigma
+      - zomma: d(gamma)/d(sigma)
+    """
+    F = max(1e-6, float(forward))
+    K = max(1e-6, float(strike))
+    T = max(1e-6, float(t_years))
+    sig = max(1e-4, float(sigma))
+    r = float(rate)
+
+    sqrt_T = math.sqrt(T)
+    sig_sqrt_T = sig * sqrt_T
+    d1 = (math.log(F / K) + 0.5 * sig * sig * T) / sig_sqrt_T
+    d2 = d1 - sig_sqrt_T
+    pdf_d1 = std_norm_pdf(d1)
+    disc = math.exp(-r * T)
+    is_call = is_call_type(option_type)
+
+    vega_raw = disc * F * sqrt_T * pdf_d1
+    gamma = (disc * pdf_d1) / (F * sig_sqrt_T)
+    vanna = -disc * pdf_d1 * (d2 / sig)
+    vomma = vega_raw * ((d1 * d2) / sig)
+    zomma = gamma * ((d1 * d2 - 1.0) / sig)
+
+    cdf_d1 = std_norm_cdf(d1) if is_call else std_norm_cdf(-d1)
+    dd1_dT = -math.log(F / K) / (2.0 * sig * T * sqrt_T) + sig / (4.0 * sqrt_T)
+    if is_call:
+        ddelta_dT = -r * disc * cdf_d1 + disc * pdf_d1 * dd1_dT
+    else:
+        ddelta_dT = r * disc * cdf_d1 + disc * pdf_d1 * dd1_dT
+    charm_daily = -ddelta_dT / 365.0
+
+    return {
+        "vanna": vanna,
+        "charm_daily": charm_daily,
+        "vomma": vomma,
+        "zomma": zomma,
+    }

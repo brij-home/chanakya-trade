@@ -129,15 +129,11 @@ def detect_pre_inflection_dryup(
         sma50 = float(np.mean(closes[-50:])) if n >= 50 else None
         rsi14 = 50.0
         if n >= 15:
-            diffs = np.diff(closes[-15:].astype(float))
-            gains = float(np.mean(np.where(diffs > 0, diffs, 0.0)))
-            losses = float(np.mean(np.where(diffs < 0, -diffs, 0.0)))
-            if gains == 0.0 and losses == 0.0:
-                rsi14 = 50.0
-            elif losses == 0.0:
-                rsi14 = 100.0
-            else:
-                rsi14 = 100.0 - (100.0 / (1.0 + gains / losses))
+            from analysis.technical import compute_rsi_value
+
+            _rsi_val = compute_rsi_value(df, period=14, default=None)
+            if _rsi_val is not None:
+                rsi14 = float(_rsi_val)
 
         bull_trend_ok = bool(
             ltp >= sma20 * 0.992

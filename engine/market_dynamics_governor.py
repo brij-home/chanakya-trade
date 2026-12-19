@@ -60,7 +60,7 @@ TOP_25_LIQUID_LEADERS = frozenset(
         "ITC",
         "BAJFINANCE",
         "MARUTI",
-        "TATAMOTORS",
+        "TMPV",
         "M&M",
         "SUNPHARMA",
         "TATASTEEL",

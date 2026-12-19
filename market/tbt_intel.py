@@ -332,17 +332,19 @@ def get_realtime_orderbook_greeks(
     try:
         from analysis.gex import get_gex_analysis
 
-        gex_res = get_gex_analysis(clean_sym, spot=spot_val if spot_val > 0 else None)
-        if gex_res:
-            call_wall = float(gex_res.call_wall or 0.0)
-            put_wall = float(gex_res.put_wall or 0.0)
-            gamma_flip = float(gex_res.gamma_flip or 0.0)
-            dex_regime = str(getattr(gex_res, "dex_regime", "BALANCED"))
-            dex_neutral = float(getattr(gex_res, "dex_neutral_level", 0.0) or 0.0)
-            net_gex_cr = float(gex_res.total_net_gex_cr or 0.0)
-            net_dex_cr = float(getattr(gex_res, "total_net_dex_cr", 0.0) or 0.0)
+        gex_res = get_gex_analysis(clean_sym)
+        if isinstance(gex_res, dict) and gex_res.get("status") not in ("UNAVAILABLE", "error"):
+            call_wall = float(gex_res.get("call_wall") or 0.0)
+            put_wall = float(gex_res.get("put_wall") or 0.0)
+            gamma_flip = float(gex_res.get("gamma_flip") or gex_res.get("zero_gamma_level") or 0.0)
+            dex_regime = str(gex_res.get("dex_regime") or "BALANCED")
+            dex_neutral = float(gex_res.get("dex_neutral_level") or 0.0)
+            net_gex_cr = float(gex_res.get("total_net_gex_cr") or 0.0)
+            net_dex_cr = float(gex_res.get("total_net_dex_cr") or 0.0)
     except Exception as e_gex:
-        logger.debug(f"[get_realtime_orderbook_greeks] GEX lookup note: {e_gex}")
+        logger.warning(
+            f"[get_realtime_orderbook_greeks] GEX lookup failed for {clean_sym}: {e_gex}"
+        )
 
     # Step 3: Compute Confluence between DOM walls and GEX walls
     bid_confluence = False

@@ -82,19 +82,20 @@ def detect_learned_pattern_coiling(
             )
             summary = f"Pre-blast footprint match: {factor_summary}. Asymmetric coiling detected with minimum risk anchor."
 
+            atr20 = ltp * 0.015
+            if df is not None and len(df) >= 14:
+                from analysis.technical import compute_atr_value
+
+                calc_atr = compute_atr_value(df, period=14, smoothing="wilder", default=None)
+                if calc_atr is not None and calc_atr > 0:
+                    atr20 = float(calc_atr)
+
             if tp and tp.is_asymmetry_viable and tp.target_1 > ltp and tp.invalidation_stop < ltp:
                 t1 = tp.target_1
                 sl = tp.invalidation_stop
                 rr_str = f"1:{tp.rr_t1}"
                 tp_dict = tp.as_dict()
             else:
-                atr20 = ltp * 0.015
-                if df is not None and len(df) >= 14:
-                    from analysis.technical import compute_atr_value
-
-                    calc_atr = compute_atr_value(df, period=14, smoothing="sma", default=None)
-                    if calc_atr is not None and calc_atr > 0:
-                        atr20 = float(calc_atr)
                 from engine.dynamic_risk import resolve_price_tier
 
                 abs_risk_floor = resolve_price_tier(ltp).abs_min_risk_pts
@@ -134,7 +135,6 @@ def detect_learned_pattern_coiling(
                 rec_entry = f"₹{ltp:.1f} (Stop-Limit Pivot)"
                 effective_trigger = ltp
                 effective_action = "BUY_ON_PIVOT_RUNNER"
-                effective_headline = headline
             else:
                 rec_entry = entry_rg
                 effective_trigger = ltp

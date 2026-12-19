@@ -455,6 +455,7 @@ class EngineAdmissionScrutinyMixin:
                 )
                 if "_raw_base_confidence" not in alert.details:
                     alert.details["_raw_base_confidence"] = raw_base_sync
+                alert.details["_cb_multiplier"] = float(cb_m)
                 best_sync = max(raw_base_sync, int(scrutiny.score))
                 alert.confidence = (
                     max(1, min(92, int(round(best_sync * cb_m)))) if cb_m < 1.0 else best_sync
@@ -666,7 +667,10 @@ class EngineAdmissionScrutinyMixin:
                                 "POLICY_POST_ENRICHMENT_REFRESH",
                                 f"Post-enrichment unified gate blocked candidate: {ug.reason}",
                                 actor="UNIFIED_GATE",
-                                details={"reason": ug.reason, "decision": ug.decision},
+                                details={
+                                    "reason": ug.reason,
+                                    "decision": ug.policy_result.decision,
+                                },
                             )
                     alert.details["unified_gate"] = ug.to_dict()
                     if isinstance(alert.metrics, dict):
@@ -678,6 +682,11 @@ class EngineAdmissionScrutinyMixin:
                         if ug.shadow_quarantined:
                             alert.metrics["shadow_only"] = True
                             alert.metrics["shadow_quarantine_reason"] = ug.quarantine_reason
+                        elif not ug.accepted:
+                            alert.metrics["shadow_only"] = True
+                            alert.metrics["shadow_quarantine_reason"] = str(
+                                ug.reason or "UNIFIED_GATE_REJECTED"
+                            )
                     from engine.cusum_watchdog import apply_cusum_to_candidate_alert
 
                     _cusum_gov = apply_cusum_to_candidate_alert(alert)
@@ -709,6 +718,17 @@ class EngineAdmissionScrutinyMixin:
                             logger.debug(
                                 f"[AutoAlertEngine] Shadow capture on unified gate skipped: {e_shadow_ug}"
                             )
+                    if not ug.accepted and not ug.shadow_quarantined:
+                        logger.info(
+                            f"[AutoAlertEngine] Unified gate rejected {alert.symbol} ({alert.alert_type}): {ug.reason}"
+                        )
+                        return False
+                try:
+                    from engine.quant_shadow_telemetry import attach_quant_shadow_telemetry
+
+                    attach_quant_shadow_telemetry(alert)
+                except Exception as e_qsv2:
+                    logger.debug(f"[AutoAlertEngine] quant_shadow_v2 telemetry skipped: {e_qsv2}")
             except Exception as e_enrich:
                 logger.debug(f"[AutoAlertEngine] Signal enrichment non-fatal note: {e_enrich}")
         if "is_sim" in locals():

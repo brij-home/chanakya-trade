@@ -420,13 +420,17 @@ def run_liquidity_and_mtf_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str,
     # 12b. Implied Volatility (IV) Percentile / Vega Crush Guard (Priority 4)
     # Option buyers into extreme IV Percentile (> 75%) face severe vega/theta crush
     # even with favorable directional movement.
+    # Never conflate raw IV% with IV Percentile / IV Rank
     ivp_val = None
     if isinstance(metrics_dict, dict):
         ivp_val = (
             metrics_dict.get("iv_percentile")
-            or metrics_dict.get("iv_rank")
-            or metrics_dict.get("ivp")
-            or metrics_dict.get("iv")
+            if metrics_dict.get("iv_percentile") is not None
+            else (
+                metrics_dict.get("iv_rank")
+                if metrics_dict.get("iv_rank") is not None
+                else metrics_dict.get("ivp")
+            )
         )
     if ivp_val is None and hasattr(alert, "iv_percentile"):
         ivp_val = getattr(alert, "iv_percentile", None)

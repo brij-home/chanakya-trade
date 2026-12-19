@@ -70,8 +70,10 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                     "asks": asks_list,
                     "tbq": book.total_bid_qty(),
                     "tsq": book.total_ask_qty(),
-                    "obi_50": book.obi(5),
-                    "density_score": 50.0,
+                    "obi_5": book.obi(5),
+                    "obi_50": book.obi(50) if len(bids_list) >= 10 else None,
+                    "density_score": None,
+                    "provenance": "LIVE_L2_DEPTH_FALLBACK",
                 }
         except Exception as e_book:
             logger.debug(f"[order_book_thrust] Fallback depth book error: {e_book}")
@@ -123,9 +125,9 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
         atp = float(ctx.extra_metrics["atp"])
     else:
         try:
-            from engine.market_matrix import MarketMatrix
+            from engine.market_matrix import get_market_matrix
 
-            matrix_atp = MarketMatrix().get_atp(canonical_sym)
+            matrix_atp = get_market_matrix().get_atp(canonical_sym)
             if matrix_atp and matrix_atp > 0:
                 atp = matrix_atp
         except Exception as e_suppressed:
@@ -229,7 +231,9 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                     alert_type="ORDER_BOOK_THRUST",
                 )
 
-                alert_id = generate_alert_id("ob-thrust", canonical_sym, variant="bull-thrust")
+                alert_id = generate_alert_id(
+                    canonical_sym, "ORDER_BOOK_THRUST", variant="bull-thrust"
+                )
                 alerts.append(
                     AutoAlert(
                         alert_id=alert_id,
@@ -341,7 +345,9 @@ def detect_order_book_thrust(ctx: DetectionContext) -> list[AutoAlert]:
                     alert_type="ORDER_BOOK_THRUST",
                 )
 
-                alert_id = generate_alert_id("ob-thrust", canonical_sym, variant="bear-exhaust")
+                alert_id = generate_alert_id(
+                    canonical_sym, "ORDER_BOOK_THRUST", variant="bear-exhaust"
+                )
                 alerts.append(
                     AutoAlert(
                         alert_id=alert_id,

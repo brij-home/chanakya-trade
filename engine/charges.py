@@ -382,14 +382,23 @@ def calculate_net_expectancy(
     quantity: int = 1,
     segment: SegmentType = "OPTIONS",
     entry_side: OrderSide = "BUY",
-    half_spread_pct: float = 0.0005,
+    half_spread_pct: float | None = None,
     trade_date=None,
+    exchange: str = "NSE",
+    broker: str | None = None,
+    broker_plan: str | None = None,
 ) -> dict[str, float]:
     """
     Calculate net profit, net loss, net Risk:Reward, and friction drag.
     Accounts for statutory transaction costs (0.15% STT on options sales, 0.05% on futures sales,
     brokerage, exchange turnover, stamp duty, GST) and bid-ask spread friction.
     """
+    # Conservative segment-appropriate half-spread default when live BBO is unavailable
+    eff_half_spread = (
+        float(half_spread_pct)
+        if half_spread_pct is not None
+        else (0.005 if str(segment).upper() == "OPTIONS" else 0.0005)
+    )
     if entry_side == "BUY":
         gross_reward = (target_price - entry_price) * quantity
         gross_risk = (entry_price - stop_price) * quantity
@@ -397,9 +406,9 @@ def calculate_net_expectancy(
         gross_reward = (entry_price - target_price) * quantity
         gross_risk = (stop_price - entry_price) * quantity
 
-    slippage_entry = entry_price * quantity * half_spread_pct
-    slippage_exit = target_price * quantity * half_spread_pct
-    slippage_stop = stop_price * quantity * half_spread_pct
+    slippage_entry = entry_price * quantity * eff_half_spread
+    slippage_exit = target_price * quantity * eff_half_spread
+    slippage_stop = stop_price * quantity * eff_half_spread
 
     _, _, fees_target = calculate_roundtrip_charges(
         entry_price,
@@ -408,6 +417,9 @@ def calculate_net_expectancy(
         segment=segment,
         entry_side=entry_side,
         trade_date=trade_date,
+        exchange=exchange,
+        broker=broker,
+        broker_plan=broker_plan,
     )
     _, _, fees_stop = calculate_roundtrip_charges(
         entry_price,
@@ -416,6 +428,9 @@ def calculate_net_expectancy(
         segment=segment,
         entry_side=entry_side,
         trade_date=trade_date,
+        exchange=exchange,
+        broker=broker,
+        broker_plan=broker_plan,
     )
 
     net_reward = gross_reward - float(fees_target) - slippage_entry - slippage_exit

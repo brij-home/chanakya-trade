@@ -136,11 +136,9 @@ def _format_swing_inflection_alert(
     if tgt_moon <= tgt2:
         tgt_moon = round(entry_anchor + risk_pts * 6.0, 2)
 
-    # Defensive boundary calculations
-    reward_pts = max(0.1, abs(tgt1 - entry_anchor))
-    rr_ratio = round(reward_pts / risk_pts, 1) if risk_pts > 0 else 3.0
-    if rr_ratio < 2.0:
-        rr_ratio = 2.5
+    # Honest R:R reporting: never overwrite unfavorable R:R without changing target geometry
+    reward_pts = max(0.0, abs(tgt1 - entry_anchor))
+    rr_ratio = round(reward_pts / risk_pts, 2) if risk_pts > 0 else 0.0
 
     # Exact Entry Range (±0.8% of entry anchor)
     e_min = round(max(sl + 0.1, entry_anchor * 0.995), 1)

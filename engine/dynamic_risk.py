@@ -611,10 +611,10 @@ def calculate_hierarchical_position_size(
         eff_lot_size = scale.lot_size
 
     # Step 2: Volatility Risk Parity budget adjustment
-    # Beta normalization: High-beta assets (beta > 1.5) receive a risk reduction
-    # so their portfolio variance contribution equals standard assets.
-    beta = scale.sector_beta
-    beta_adjusted_risk_pct = round(target_risk_pct / max(0.65, beta * 0.8), 2)
+    # Beta normalization: never inflate risk budget above target_risk_pct for beta <= 1.0;
+    # high-beta assets (beta > 1.0) receive a proportional reduction so variance stays bounded.
+    beta = float(scale.sector_beta or 1.0)
+    beta_adjusted_risk_pct = round(target_risk_pct / max(1.0, beta), 2)
     effective_risk_pct = round(beta_adjusted_risk_pct * scale.vix_multiplier, 2)
 
     # Circuit Headroom Haircut: If Upper/Lower circuit is closer than 1.5R, haircut size by 50%
@@ -625,38 +625,43 @@ def calculate_hierarchical_position_size(
             effective_risk_pct = round(effective_risk_pct * 0.50, 2)
             circuit_warning = f" [CIRCUIT HEADROOM WARNING: Only {circuit_distance_pct:.1f}% to circuit band; size halved]"
 
-    # Step 3: Compute Rupee Risk Budget
-    risk_budget_inr = capital * (effective_risk_pct / 100.0)
-
-    # Step 4: Share & Lot Quantization
-    raw_shares = int(risk_budget_inr / max(0.05, scale.risk_points))
-
-    # Apply capital allocation ceiling
-    max_capital_inr = capital * (max_capital_pct / 100.0)
-    cap_limited_shares = int(max_capital_inr / max(0.05, scale.entry_price))
-    allowed_shares = min(raw_shares, cap_limited_shares)
-
-    if use_fno and eff_lot_size > 1:
-        lots = allowed_shares // eff_lot_size
-        shares = lots * eff_lot_size
+    # Step 3: Compute Rupee Risk Budget (fail-closed if capital is missing/non-positive)
+    if capital is None or float(capital) <= 0:
+        risk_budget_inr = 0.0
+        allowed_shares = 0
+        lots = 0
+        shares = 0
     else:
-        shares = max(0, allowed_shares)
-        lots = shares
+        risk_budget_inr = float(capital) * (effective_risk_pct / 100.0)
+        # Step 4: Share & Lot Quantization
+        raw_shares = int(risk_budget_inr / max(0.05, scale.risk_points))
+        # Apply capital allocation ceiling
+        max_capital_inr = float(capital) * (max_capital_pct / 100.0)
+        cap_limited_shares = int(max_capital_inr / max(0.05, scale.entry_price))
+        allowed_shares = min(raw_shares, cap_limited_shares)
+
+        if use_fno and eff_lot_size > 1:
+            lots = allowed_shares // eff_lot_size
+            shares = lots * eff_lot_size
+        else:
+            shares = max(0, allowed_shares)
+            lots = shares
 
     # Step 5: SEBI Physical Delivery check for single-stock F&O in expiry week
+    eff_capital = float(capital) if capital is not None and float(capital) > 0 else 0.0
     physical_warning = ""
     if scale.segment == "STOCK_FNO" and dte is not None and dte <= 4:
         min_delivery_val = max(shares, eff_lot_size) * scale.entry_price
-        if capital < min_delivery_val:
+        if eff_capital < min_delivery_val:
             physical_warning = (
                 f" [SEBI PHYSICAL SETTLEMENT NOTICE: Single-stock F&O in final expiry week (DTE={dte}). "
-                f"Conservative full-delivery-value check is ₹{min_delivery_val:,.1f} vs Capital (₹{capital:,.1f})]"
+                f"Conservative full-delivery-value check is ₹{min_delivery_val:,.1f} vs Capital (₹{eff_capital:,.1f})]"
             )
 
     allocated_capital = round(shares * scale.entry_price, 2)
-    capital_pct = round((allocated_capital / capital) * 100.0, 2) if capital > 0 else 0.0
+    capital_pct = round((allocated_capital / eff_capital) * 100.0, 2) if eff_capital > 0 else 0.0
     actual_risk_inr = round(shares * scale.risk_points, 2)
-    actual_risk_pct = round((actual_risk_inr / capital) * 100.0, 2) if capital > 0 else 0.0
+    actual_risk_pct = round((actual_risk_inr / eff_capital) * 100.0, 2) if eff_capital > 0 else 0.0
 
     final_notes = f"{scale.notes}{circuit_warning}{physical_warning}"
 
