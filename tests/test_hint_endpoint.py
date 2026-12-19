@@ -60,7 +60,9 @@ class TestHintEndpoint:
         """Hint should be queued when stream is active."""
         analyzer = _mock_analyzer()
 
-        with patch("web.skills._active_streams", {"INFY_NSE_abc123": analyzer}):
+        with patch(
+            "web.routers.skills_analysis_chat._active_streams", {"INFY_NSE_abc123": analyzer}
+        ):
             resp = client.post(
                 "/skills/analyze/hint",
                 json={"stream_id": "INFY_NSE_abc123", "hint": "Focus on AI deals"},
@@ -74,7 +76,7 @@ class TestHintEndpoint:
 
     def test_hint_expired_stream(self, client):
         """Hint should return expired when stream doesn't exist."""
-        with patch("web.skills._active_streams", {}):
+        with patch("web.routers.skills_analysis_chat._active_streams", {}):
             resp = client.post(
                 "/skills/analyze/hint",
                 json={"stream_id": "INFY_NSE_gone", "hint": "Focus on AI deals"},
@@ -88,7 +90,9 @@ class TestHintEndpoint:
         """Hint should return expired when synthesis has already started."""
         analyzer = _mock_analyzer(synthesis_started=True)
 
-        with patch("web.skills._active_streams", {"INFY_NSE_abc123": analyzer}):
+        with patch(
+            "web.routers.skills_analysis_chat._active_streams", {"INFY_NSE_abc123": analyzer}
+        ):
             resp = client.post(
                 "/skills/analyze/hint",
                 json={"stream_id": "INFY_NSE_abc123", "hint": "Focus on AI deals"},
@@ -104,7 +108,9 @@ class TestHintEndpoint:
         """progress_callback should emit hint_ack when hint is queued."""
         analyzer = _mock_analyzer()
 
-        with patch("web.skills._active_streams", {"INFY_NSE_abc123": analyzer}):
+        with patch(
+            "web.routers.skills_analysis_chat._active_streams", {"INFY_NSE_abc123": analyzer}
+        ):
             client.post(
                 "/skills/analyze/hint",
                 json={"stream_id": "INFY_NSE_abc123", "hint": "Focus on AI deals"},
@@ -118,7 +124,9 @@ class TestHintEndpoint:
         """Empty or whitespace-only hint should not be queued."""
         analyzer = _mock_analyzer()
 
-        with patch("web.skills._active_streams", {"INFY_NSE_abc123": analyzer}):
+        with patch(
+            "web.routers.skills_analysis_chat._active_streams", {"INFY_NSE_abc123": analyzer}
+        ):
             resp = client.post(
                 "/skills/analyze/hint",
                 json={"stream_id": "INFY_NSE_abc123", "hint": "   "},
