@@ -153,13 +153,15 @@ class ThematicPeerSympathyEngine:
             )
 
     def evaluate_peer_sympathy(
-        self, quotes_map: Optional[dict[str, Any]] = None
+        self,
+        quotes_map: Optional[dict[str, Any]] = None,
+        ref_dt: Optional[datetime] = None,
     ) -> list[AutoAlert]:
         """
         Evaluates active sector peers for sympathy breakout / breakdown continuation.
         """
+        now_dt = ref_dt if ref_dt is not None else datetime.now(IST)
         now = time.time()
-        now_dt = datetime.now(IST)
 
         is_test_env = (
             os.environ.get("CHANAKYA_TESTING") == "1"
@@ -261,13 +263,18 @@ class ThematicPeerSympathyEngine:
                     except Exception:
                         avg_vol = 0.0
 
+                raw_rvol = 0.0
                 if vol > 0 and avg_vol > 0:
+                    raw_rvol = round(vol / max(1.0, avg_vol), 4)
                     try:
                         from engine.detectors.intraday_spark import compute_time_of_day_rvol
 
                         dyn_rvol = compute_time_of_day_rvol(vol, avg_vol, ref_dt=now_dt)
-                    except Exception:
-                        dyn_rvol = round(vol / max(1.0, avg_vol), 2)
+                    except Exception as e_rvol:
+                        logger.debug(
+                            f"[ThematicPeerSympathy] tod_rvol fallback to raw ratio for {peer}: {e_rvol}"
+                        )
+                        dyn_rvol = round(raw_rvol, 2)
                 else:
                     dyn_rvol = 1.0
 
@@ -303,11 +310,13 @@ class ThematicPeerSympathyEngine:
                         f"[ThematicPeerSympathy] Index tide check skipped for {peer}: {e_tide}"
                     )
 
-                # Sympathy Validation Rules: Strict VWAP alignment, proven momentum & institutional volume confirmation
+                # Sympathy Validation Rules: Strict VWAP alignment, proven momentum & institutional volume confirmation.
+                # Opening-minute noise floor prevents thin prints (e.g. 0.10x raw at 09:17 IST) from exploding via tod_rvol.
                 min_rvol_req = 1.40 if is_test_env else 2.20
-                is_volume_confirmed = (dyn_rvol >= min_rvol_req) or (
-                    vol >= (2000000 if is_test_env else 3500000)
-                )
+                min_raw_rvol_floor = 0.25
+                is_volume_confirmed = (
+                    (dyn_rvol >= min_rvol_req) and (raw_rvol >= min_raw_rvol_floor)
+                ) or (vol >= (2000000 if is_test_env else 3500000))
 
                 # Sector RRG Confluence: Secondary peers must be in active directional quadrants
                 if not is_test_env:

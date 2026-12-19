@@ -55,7 +55,7 @@
     "source-map-js": ">=1.3.0",
     "tar": ">=8.1.10",
     "undici": ">=7.30.5",
-    "vite": ">=7.3.8"
+    "vite": "^7.3.8"
   },
   "build": {
     "appId": "ai.chanakya.trade",
