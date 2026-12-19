@@ -19,22 +19,15 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Optional
 
-from config.constants import (
-    BANKNIFTY_LOT_SIZE,
-    FINNIFTY_LOT_SIZE,
-    IST,
-    MIDCPNIFTY_LOT_SIZE,
-    NIFTY_LOT_SIZE,
-    SENSEX_LOT_SIZE,
-)
+from config.constants import IST
+from market.instruments import get_fno_lot_size
+from market.rule_schedule import intraday_squareoff_cutoff
 
-INDEX_LOT_SIZES: dict[str, int] = {
-    "NIFTY": NIFTY_LOT_SIZE,
-    "BANKNIFTY": BANKNIFTY_LOT_SIZE,
-    "FINNIFTY": FINNIFTY_LOT_SIZE,
-    "MIDCPNIFTY": MIDCPNIFTY_LOT_SIZE,
-    "SENSEX": SENSEX_LOT_SIZE,
-}
+
+def get_index_lot_size(symbol: str, expiry_date=None) -> int:
+    """Resolve effective-dated canonical index lot size via market.instruments SSOT."""
+    return int(get_fno_lot_size(symbol, expiry_date=expiry_date) or 1)
+
 
 logger = logging.getLogger(__name__)
 
@@ -308,11 +301,16 @@ def run_moc_guardian_audit(
     Identifies pending intraday (MIS) orders and critical physical delivery risks.
     """
     now = datetime.now(IST)
-    hhmm = now.hour * 100 + now.minute
+    t_now = now.time()
+    sq_cutoff = intraday_squareoff_cutoff(now.date(), is_derivative=True)
+    # MOC warning begins 15 minutes before effective-dated derivative square-off cutoff
+    moc_start_mins = max(0, sq_cutoff.hour * 60 + sq_cutoff.minute - 15)
+    now_mins = t_now.hour * 60 + t_now.minute
+    sq_mins = sq_cutoff.hour * 60 + sq_cutoff.minute
 
-    if hhmm < 1515:
+    if now_mins < moc_start_mins:
         session_st = "PRE_MOC"
-    elif 1515 <= hhmm <= 1530:
+    elif moc_start_mins <= now_mins <= sq_mins:
         session_st = "MOC_ACTIVE"
     else:
         session_st = "POST_MOC"
@@ -322,8 +320,9 @@ def run_moc_guardian_audit(
 
     actions: list[str] = []
     if session_st == "MOC_ACTIVE":
+        moc_h, moc_m = divmod(moc_start_mins, 60)
         actions.append(
-            "Session is in MOC window (15:15-15:30 IST). Square off all MIS intraday positions."
+            f"Session is in MOC window ({moc_h:02d}:{moc_m:02d}-{sq_cutoff.strftime('%H:%M')} IST). Square off all MIS intraday positions."
         )
     if critical_risks:
         actions.append(

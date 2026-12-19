@@ -76,6 +76,10 @@ class DefinedRiskSpread:
     l2_clean_legs_count: int = 0
     buy_wings_l2_clean: bool = False
 
+    @property
+    def flow_type(self) -> Literal["NET_DEBIT", "NET_CREDIT"]:
+        return "NET_DEBIT" if self.net_debit_or_credit > 0 else "NET_CREDIT"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "strategy_name": self.strategy_name,

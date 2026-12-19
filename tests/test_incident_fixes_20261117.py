@@ -444,16 +444,16 @@ def test_speculative_pre_scrutiny_async_populates_cache():
     # Trigger background pre-scrutiny with fast timeout (0.1s)
     auditor.speculative_pre_scrutinize_async(primed_alert, timeout=0.1)
 
-    # Wait up to 1.5s for daemon thread to complete
-    family_key = "SPEC:INFY:BULLISH:SPOT:0"
+    # Wait up to 1.5s for daemon thread to complete (match bucketed family_key prefix)
+    family_prefix = "SPEC:INFY:BULLISH:SPOT:0:"
     for _ in range(75):
         with auditor._cache_lock:
-            if family_key in auditor._cache:
+            if any(k.startswith(family_prefix) for k in auditor._cache):
                 break
         time.sleep(0.02)
 
     with auditor._cache_lock:
-        assert family_key in auditor._cache, (
+        assert any(k.startswith(family_prefix) for k in auditor._cache), (
             "Speculative cache key was not populated by async worker"
         )
 

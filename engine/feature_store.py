@@ -303,6 +303,21 @@ class BarFeatureStore:
         feat["tod_rvol"] = round(tod_rvol, 3)
         feat["ema20_dist_atr"] = round(ema_dist_atr, 3)
         feat["pre_breakout_stage"] = stage
+        # Explicitly tag closed-bar-anchored fields during forming-bar incremental updates
+        feat["bar_is_forming"] = True
+        feat["forming_bar_stale_fields"] = [
+            "rsi_14",
+            "adx_14",
+            "er_12",
+            "htf_ema_diff_atr",
+            "rv_20",
+            "ofi_bar",
+            "vpin_bar",
+            "chop_14",
+            "normalized_roc",
+            "roc_acceleration",
+            "bb_width_slope_pct",
+        ]
         atr_tf = {
             "1m": "atr_1m",
             "3m": "atr_3m",

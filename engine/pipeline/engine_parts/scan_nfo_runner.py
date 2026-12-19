@@ -546,8 +546,8 @@ class EngineScanNfoRunnerMixin:
                 _cb_task_map = {
                     "options_momentum": "OPTIONS_MOMENTUM",
                     "gamma_blasts": "GAMMA_BLAST",
-                    "index_call_setup": "INDEX_CALL_SETUP",
-                    "index_put_setup": "INDEX_PUT_SETUP",
+                    "index_calls": "INDEX_CALL_SETUP",
+                    "index_puts": "INDEX_PUT_SETUP",
                     "index_micro_scalp": "INDEX_MICRO_SCALP",
                     "mtf_ote_stoch_scalp": "MTF_OTE_STOCH_SCALP",
                 }

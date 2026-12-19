@@ -21,7 +21,7 @@ If any gate fails, the chain is marked UNAVAILABLE and action eligibility is RES
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Optional
 
 # Institutional integrity thresholds
@@ -133,12 +133,26 @@ def validate_options_chain(
     gate_results: dict[str, bool] = {}
     strike_checks: list[OptionStrikeIntegrityCheck] = []
 
-    # Gate 1: Expiry validity
+    # Gate 1: Expiry validity (use IST effective derivative close so 0DTE intraday chains stay valid)
     try:
-        expiry_dt = datetime.strptime(expiry, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        gate_results["expiry_in_future"] = expiry_dt >= now_utc
+        from config.constants import IST
+        from market.rule_schedule import derivative_close
+
+        exp_date = datetime.strptime(expiry, "%Y-%m-%d").date()
+        close_t = derivative_close(
+            exp_date,
+            expiring_index=(
+                symbol.upper().strip()
+                in {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
+            ),
+        )
+        expiry_close_ist = datetime.combine(exp_date, close_t, tzinfo=IST)
+        now_ist = now_utc.astimezone(IST)
+        gate_results["expiry_in_future"] = expiry_close_ist >= now_ist
         if not gate_results["expiry_in_future"]:
-            issues.append(f"EXPIRED: expiry {expiry} is in the past")
+            issues.append(
+                f"EXPIRED: expiry {expiry} closed at {expiry_close_ist.strftime('%Y-%m-%d %H:%M IST')}"
+            )
     except ValueError:
         gate_results["expiry_in_future"] = False
         issues.append(f"INVALID_EXPIRY_FORMAT: {expiry}")

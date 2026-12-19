@@ -49,7 +49,7 @@ CRUDE_SENSITIVITY: dict[str, float] = {
     "SPICEJET": -0.85,
     # Auto & Logistics
     "MARUTI": -0.45,
-    "TATAMOTORS": -0.40,
+    "TMPV": -0.40,
     "M&M": -0.40,
     # Upstream Oil & Gas (strong positive beta)
     "ONGC": +0.85,
@@ -74,7 +74,7 @@ USDINR_SENSITIVITY: dict[str, float] = {
     "HCLTECH": +0.75,
     "WIPRO": +0.75,
     "TECHM": +0.75,
-    "LTIM": +0.70,
+    "LTM": +0.70,
     "PERSISTENT": +0.70,
     "COFORGE": +0.70,
 }

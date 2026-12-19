@@ -129,7 +129,7 @@ def create_alert_domain_event(
 def create_regime_shift_event(
     from_regime: str,
     to_regime: str,
-    vix_level: float,
+    vix_level: Optional[float] = None,
     *,
     reason: str = "",
     correlation_id: Optional[str] = None,
@@ -137,22 +137,30 @@ def create_regime_shift_event(
     """Factory helper creating a strongly-typed REGIME_SHIFT domain event."""
     from engine.alert_identity import generate_alert_id
 
+    vix_valid = vix_level is not None and float(vix_level) > 0
+    vix_num = float(vix_level) if vix_valid else 0.0
+    vix_txt = f"VIX: {vix_num:.2f}" if vix_valid else "VIX: UNAVAILABLE"
+
     return AlertDomainEvent(
         event_type="REGIME_SHIFT",
-        alert_id=generate_alert_id("REGIME_SHIFT", "INDIA_VIX", variant=to_regime),
+        alert_id=generate_alert_id("INDIA_VIX", "REGIME_SHIFT", variant=to_regime),
         symbol="INDIA_VIX",
         exchange="NSE",
         stage="ACTIVE",
-        headline=f"Market Regime Shift: {from_regime} ➔ {to_regime} (VIX: {vix_level:.2f})",
+        headline=f"Market Regime Shift: {from_regime} ➔ {to_regime} ({vix_txt})",
         summary=reason or f"Adaptive market regime transitioned from {from_regime} to {to_regime}",
-        ltp=float(vix_level),
-        trigger_level=float(vix_level),
+        ltp=vix_num,
+        trigger_level=vix_num,
         target_level=0.0,
         stop_loss=0.0,
         correlation_id=correlation_id or f"evt-{uuid.uuid4().hex[:8]}",
         timestamp_iso=datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         environment="LIVE",
-        metrics={"from_regime": from_regime, "to_regime": to_regime, "vix": vix_level},
+        metrics={
+            "from_regime": from_regime,
+            "to_regime": to_regime,
+            "vix": vix_num if vix_valid else None,
+        },
         actionable_plan={
             "adaptation": f"Adjust factor weights and risk parameters for {to_regime}"
         },

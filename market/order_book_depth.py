@@ -78,12 +78,14 @@ class BisectDepthBook:
         max_depth: int = 50,
         tick_buffer_capacity: int = 1000,
         *,
+        symbol: str = "",
         hawkes_mu: float = 0.25,
         hawkes_alpha: float = 0.60,
         hawkes_beta: float = 1.00,
         hawkes_surge_threshold: float = 2.25,
         clamp_hawkes: bool = True,
     ) -> None:
+        self.symbol = str(symbol or "")
         self.max_depth = int(max_depth)
         self._lock = threading.RLock()
         self._bids: list[tuple[float, float, int, int]] = []
@@ -275,10 +277,21 @@ class BisectDepthBook:
                 )
             self._hawkes_last_ts = now_ts
 
+            # True volume-scaled Hawkes excitation weighted by log1p(|OFI| / median_top_depth)
+            med_d = (
+                sorted(self._top_depth_window)[len(self._top_depth_window) // 2]
+                if self._top_depth_window
+                else top_depth
+            )
+            hawkes_jump = (
+                max(0.5, min(3.0, math.log1p(abs(ofi_raw) / max(1.0, float(med_d)))))
+                if ofi_raw != 0
+                else 0.0
+            )
             if ofi_raw > 0:
-                self._hawkes_r_buy = min(100.0, self._hawkes_r_buy + 1.0)
+                self._hawkes_r_buy = min(100.0, self._hawkes_r_buy + hawkes_jump)
             elif ofi_raw < 0:
-                self._hawkes_r_sell = min(100.0, self._hawkes_r_sell + 1.0)
+                self._hawkes_r_sell = min(100.0, self._hawkes_r_sell + hawkes_jump)
 
             self._hawkes_buy = self._hawkes_alpha * self._hawkes_r_buy
             self._hawkes_sell = self._hawkes_alpha * self._hawkes_r_sell
@@ -373,6 +386,54 @@ class BisectDepthBook:
                 "hawkes_ignition": hawkes_ignition,
                 "hawkes_exhaustion_divergence": hawkes_exhaustion_divergence,
                 "sample_count": n_obs,
+            }
+
+    def compute_mlofi_bands(self) -> dict[str, Any]:
+        """Compute 5-band Multi-Level Order Book Imbalance (Cont-Cucuringu-Zhang bands) & micro-price drift."""
+        bands = (
+            ("L1", 0, 1),
+            ("L2_5", 1, 5),
+            ("L6_15", 5, 15),
+            ("L16_30", 15, 30),
+            ("L31_50", 30, 50),
+        )
+        # Empirically decaying weights emphasizing near-touch depth without ignoring deeper walls
+        band_weights = {"L1": 0.40, "L2_5": 0.28, "L6_15": 0.16, "L16_30": 0.10, "L31_50": 0.06}
+        with self._lock:
+            band_obi: dict[str, Optional[float]] = {}
+            weighted_sum = 0.0
+            weight_used = 0.0
+            for label, start, end in bands:
+                b_slice = self._bids[start:end]
+                a_slice = self._asks[start:end]
+                if not b_slice and not a_slice:
+                    band_obi[label] = None
+                    continue
+                bq = float(sum(int(row[2]) for row in b_slice))
+                aq = float(sum(int(row[1]) for row in a_slice))
+                tot = bq + aq
+                val = round((bq - aq) / tot, 4) if tot > 0 else 0.0
+                band_obi[label] = val
+                w = band_weights[label]
+                weighted_sum += w * val
+                weight_used += w
+
+            composite = round(weighted_sum / weight_used, 4) if weight_used > 0 else None
+            micro_drift_bps: Optional[float] = None
+            if self._bids and self._asks:
+                bb, bq1 = float(self._bids[0][1]), float(self._bids[0][2])
+                ba, aq1 = float(self._asks[0][0]), float(self._asks[0][1])
+                mid = 0.5 * (bb + ba)
+                if mid > 0 and (bq1 + aq1) > 0:
+                    micro = (bb * aq1 + ba * bq1) / (bq1 + aq1)
+                    micro_drift_bps = round(((micro - mid) / mid) * 10000.0, 2)
+
+            return {
+                "bands": band_obi,
+                "mlofi_composite": composite,
+                "micro_price_drift_bps": micro_drift_bps,
+                "bid_levels": len(self._bids),
+                "ask_levels": len(self._asks),
             }
 
     @property

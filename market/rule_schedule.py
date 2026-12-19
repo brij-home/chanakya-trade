@@ -168,6 +168,15 @@ def is_cas_window(ref_dt: datetime) -> bool:
     return time(15, 15) <= t < time(15, 25)
 
 
+def is_cas_full_window(ref_dt: datetime) -> bool:
+    """True throughout CAS order entry AND matching (15:30-15:45 IST from 2026-12-07)."""
+    d = ref_dt.date()
+    t = ref_dt.time()
+    if d >= date(2026, 12, 7):
+        return time(15, 30) <= t < time(15, 45)
+    return time(15, 15) <= t < time(15, 30)
+
+
 def is_cas_derivative_dispersion_window(ref_dt: datetime) -> bool:
     """
     True during post-Dec 7, 2026 CAS overlap/post-cash derivative tail (15:25-15:45 IST),

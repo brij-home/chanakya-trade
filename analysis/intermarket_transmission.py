@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 SECTOR_TRANSMISSION_MAP: dict[str, tuple[str, str, float, Optional[str], float]] = {
     # Downstream OMCs (Severe negative crude sensitivity)
     "BPCL": ("OMC", "brent", -0.85, "usdinr", -0.30),
-    "HPCL": ("OMC", "brent", -0.88, "usdinr", -0.35),
+    "HINDPETRO": ("OMC", "brent", -0.88, "usdinr", -0.35),
     "IOC": ("OMC", "brent", -0.80, "usdinr", -0.25),
     # Paints & Specialty Chemicals (Petrochemical input cost)
     "ASIANPAINT": ("PAINTS", "brent", -0.75, "dxy", -0.20),
@@ -57,7 +57,7 @@ SECTOR_TRANSMISSION_MAP: dict[str, tuple[str, str, float, Optional[str], float]]
     "HCLTECH": ("IT", "us10y", -0.60, "usdinr", 0.52),
     "WIPRO": ("IT", "us10y", -0.62, "usdinr", 0.50),
     "TECHM": ("IT", "us10y", -0.60, "usdinr", 0.50),
-    "LTIM": ("IT", "us10y", -0.70, "usdinr", 0.55),
+    "LTM": ("IT", "us10y", -0.70, "usdinr", 0.55),
     "COFORGE": ("IT", "us10y", -0.72, "usdinr", 0.55),
     "PERSISTENT": ("IT", "us10y", -0.70, "usdinr", 0.52),
     # Metals (Global commodity dollar pricing)

@@ -545,6 +545,20 @@ def analyze_order_flow(
     else:
         recommendation = f"Balanced order flow on {clean_sym}. Bid/Ask depth and Cumulative Volume Delta show equilibrium."
 
+    # Compute causal BVC VPIN from available bars instead of leaving static 0.50 default
+    vpin_val: Optional[float] = None
+    vpin_regime = "UNAVAILABLE"
+    if df is not None and len(df) >= 5:
+        try:
+            _vpin_res = compute_vpin(clean_sym, df_bars=df)
+            if _vpin_res and _vpin_res.num_buckets > 0:
+                vpin_val = float(_vpin_res.vpin)
+                vpin_regime = str(_vpin_res.toxicity_regime)
+        except Exception as _e_vpin:
+            logger.debug(
+                f"[analysis.order_flow] VPIN calculation skipped for {clean_sym}: {_e_vpin}"
+            )
+
     return OrderFlowSnapshot(
         symbol=clean_sym,
         ltp=ltp,
@@ -564,6 +578,8 @@ def analyze_order_flow(
         absorption_detected=absorption_detected,
         conviction_score=conviction,
         recommendation=recommendation,
+        vpin=vpin_val if vpin_val is not None else float("nan"),
+        toxicity_regime=vpin_regime,
         multi_layer_obi=layer_obi,
         cvd_series=cvd_series,
         hawkes_lambda_buy=float(hawkes_metrics.get("hawkes_lambda_buy", 0.0) or 0.0),

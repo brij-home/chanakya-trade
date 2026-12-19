@@ -596,26 +596,18 @@ class EngineAdmissionDedupLockoutMixin:
                     else:
                         logger.info(
                             f"[AutoAlertEngine] ⚡ Structural Reversal (CHoCH) detected on {clean_target}! "
-                            f"Superseding older {existing_opp.direction} alert with new {alert.direction} alert."
+                            f"Deferring supersession of older {existing_opp.direction} alert until new {alert.direction} alert passes all gates."
                         )
-
-                        existing_opp.is_invalidated = True
-
-                        existing_opp.stage = "INVALIDATED"
-
-                        existing_opp.invalidation_reason = f"Superseded by structural {alert.direction} reversal ({alert.alert_type})"
-
-                        self._directional_quarantine[clean_target] = (
-                            aae_facade().time.time(),
-                            existing_opp.direction,
+                        _deferred_supremacy_targets.append(
+                            (
+                                existing_opp,
+                                False,
+                                str(getattr(alert, "direction", "") or "").upper(),
+                                float(getattr(alert, "confidence", 0) or 0.0),
+                                float(getattr(existing_opp, "confidence", 0) or 0.0),
+                                [str(getattr(alert, "alert_type", "") or "CHoCH_REVERSAL")],
+                            )
                         )
-
-                        self._alerts = [
-                            a for a in self._alerts if a.alert_id != existing_opp.alert_id
-                        ]
-                        self._index_remove_alert_unlocked(existing_opp)
-
-                        self._save()
 
         # 1d. Post-Target Winner Fatigue Cooldown Gate:
 

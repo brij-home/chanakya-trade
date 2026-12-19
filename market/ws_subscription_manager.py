@@ -121,7 +121,17 @@ try:
     _init_policy = _get_dp()
 
     if _init_policy.index_gg4_desk:
-        CORE_BASE_SYMBOLS[:] = list(INDEX_GG4_DESK_WS_SYMBOLS)
+        import os as _os_ws
+
+        _gg4_base: list[str] = list(INDEX_GG4_DESK_WS_SYMBOLS)
+        if _os_ws.environ.get("GG4_CONSTITUENT_CONTEXT", "").strip() == "1":
+            from config.discovery_policy import get_index_gg4_constituents as _get_gg4_const
+
+            for _cs in sorted(_get_gg4_const()):
+                _eq_sym = resolve_fyers_equity_symbol(resolve_corporate_alias(_cs), exch="NSE")
+                if _eq_sym and _eq_sym not in _gg4_base:
+                    _gg4_base.append(_eq_sym)
+        CORE_BASE_SYMBOLS[:] = _gg4_base
     elif _init_policy.index_screener_desk:
         _scr_base: list[str] = list(INDEX_SCREENER_DESK_WS_SYMBOLS)
         for _s in _get_scr_eq(

@@ -92,13 +92,13 @@ def detect_preopen_bias(
         if chain:
             from market.options import compute_chain_gex
 
-            gex_data = compute_chain_gex(clean_sym, chain) or {}
+            gex_data = compute_chain_gex(chain, gift_futures_price, underlying=clean_sym) or {}
         if not gex_data:
             from analysis.gex import get_gex_analysis
 
-            gex_res = get_gex_analysis(clean_sym, spot=gift_futures_price)
-            if gex_res:
-                gex_data = gex_res.to_dict()
+            gex_res = get_gex_analysis(clean_sym)
+            if isinstance(gex_res, dict) and gex_res.get("status") not in ("UNAVAILABLE", "error"):
+                gex_data = gex_res
     except Exception as e_gex:
         logger.debug(f"[PreopenBias] GEX lookup note: {e_gex}")
 
@@ -225,16 +225,24 @@ def detect_preopen_bias(
         f"Strength: {strength} ({abs_gap:.2f}%)"
     )
 
+    from config.constants import BSE_INDEX_OPTION_ROOTS
+
+    _opt_exchange = "BFO" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NFO"
+    _est_rr = (
+        f"1:{round((t1_prem - chosen_ltp) / max(0.05, chosen_ltp - sl_prem), 2)}"
+        if (chosen_ltp > 0 and t1_prem > chosen_ltp > sl_prem)
+        else "UNAVAILABLE"
+    )
     a = AutoAlert(
         alert_id=generate_alert_id(
             clean_sym,
             "PREOPEN_BIAS",
             variant=f"{option_type.lower()}-{format_strike(atm_strike).replace('.', 'p')}",
         ),
-        alert_type="GAMMA_BLAST",
+        alert_type="PREOPEN_BIAS",
         stage="EARLY_WARNING",
         symbol=clean_sym,
-        exchange="NFO",
+        exchange=_opt_exchange,
         direction=direction,
         headline=headline,
         summary=f"{summary} | No Chase>Rs{no_chase:.1f}",
@@ -299,7 +307,7 @@ def detect_preopen_bias(
             "target_1": f"Rs{t1_prem:.2f}",
             "target_2": f"Rs{t2_prem:.2f}",
             "stop_loss": f"Rs{sl_prem:.2f}",
-            "risk_reward": "1:2.0 (estimated)",
+            "risk_reward": _est_rr,
             "session_context": f"PRE-OPEN | GIFT {gap_pct:+.2f}% | Archetype: {day_archetype} | Opens 09:15 IST",
         },
     )

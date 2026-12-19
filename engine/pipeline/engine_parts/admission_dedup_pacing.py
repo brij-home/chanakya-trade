@@ -177,6 +177,24 @@ class EngineAdmissionDedupPacingMixin:
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] Error checking learning lockout: {e}")
 
+        if "clean_target" in locals():
+            state.clean_target = locals()["clean_target"]
+        if "is_plan_opt" in locals():
+            state.is_plan_opt = locals()["is_plan_opt"]
+        if "is_sim" in locals():
+            state.is_sim = locals()["is_sim"]
+        if "to_dispatch" in locals():
+            state.to_dispatch = locals()["to_dispatch"]
+        return None
+
+    def _adm_quality_and_hierarchy(self, state: Any) -> Optional[bool]:
+        """Run heavy Quality Gate & Hierarchical Pipeline evaluations outside self._lock."""
+        alert = state.alert
+        clean_target = state.clean_target
+        is_sim = state.is_sim
+        if state.to_dispatch:
+            return None
+
         # 2bg. Institutional Quality Gate & Hard Veto Matrix:
 
         # Enforces zero-noise institutional filtering:

@@ -201,6 +201,7 @@ class EngineAdmissionCommitMixin:
                     ):
                         aligned_horizons.add(existing.time_horizon)
 
+                _cb_m_final = float(alert.details.get("_cb_multiplier", 1.0) or 1.0)
                 if (
                     "INTRADAY" in aligned_horizons
                     and "SWING_MID" in aligned_horizons
@@ -208,7 +209,18 @@ class EngineAdmissionCommitMixin:
                 ):
                     alert.details["confluence_alignment"] = "TRIPLE_HORIZON"
 
-                    alert.confidence = min(99, max(alert.confidence or 75, 88) + 5)
+                    _raw_c = int(
+                        alert.details.get(
+                            "_raw_base_confidence",
+                            alert.confidence if alert.confidence is not None else 75,
+                        )
+                    )
+                    _boosted_c = min(99, max(_raw_c, int(alert.confidence or 75)) + 5)
+                    alert.confidence = (
+                        max(1, min(92, int(round(_boosted_c * _cb_m_final))))
+                        if _cb_m_final < 1.0
+                        else _boosted_c
+                    )
 
                     alert.record_audit(
                         "CONFLUENCE_BOOST",
@@ -218,7 +230,18 @@ class EngineAdmissionCommitMixin:
                 elif len(aligned_horizons) >= 2:
                     alert.details["confluence_alignment"] = "DUAL_HORIZON"
 
-                    alert.confidence = min(98, max(alert.confidence or 75, 82) + 3)
+                    _raw_c = int(
+                        alert.details.get(
+                            "_raw_base_confidence",
+                            alert.confidence if alert.confidence is not None else 75,
+                        )
+                    )
+                    _boosted_c = min(98, max(_raw_c, int(alert.confidence or 75)) + 3)
+                    alert.confidence = (
+                        max(1, min(92, int(round(_boosted_c * _cb_m_final))))
+                        if _cb_m_final < 1.0
+                        else _boosted_c
+                    )
 
                     alert.record_audit(
                         "CONFLUENCE_BOOST",
@@ -584,6 +607,9 @@ class EngineAdmissionCommitMixin:
                     if outcome is not None:
                         return bool(outcome)
 
+        outcome = self._adm_quality_and_hierarchy(state)
+        if outcome is not None:
+            return bool(outcome)
         outcome = self._adm_scrutiny_pre(state)
         if outcome is not None:
             return bool(outcome)

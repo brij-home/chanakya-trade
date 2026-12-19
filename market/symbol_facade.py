@@ -133,7 +133,7 @@ class SymbolMasterFacade:
             return "MIDCPNIFTY"
         if clean in ("INDIAVIX", "INDIA VIX", "VIX"):
             return "INDIAVIX"
-        if clean in ("BSE SENSEX", "SENSEX50"):
+        if clean in ("BSE SENSEX",):
             return "SENSEX"
         if clean in ("BSE BANKEX",):
             return "BANKEX"
@@ -333,10 +333,12 @@ class SymbolMasterFacade:
         can = self.to_canonical(symbol)
         return can in ALL_FNO_SYMBOLS or can in STANDARD_LOT_SIZES
 
-    def get_lot_size(self, symbol: str) -> int:
-        """Returns official lot size or 1 for cash equities."""
+    def get_lot_size(self, symbol: str, expiry_date: Optional[Any] = None) -> int:
+        """Returns effective-dated canonical lot size or 1 for cash equities."""
+        from market.instruments import get_fno_lot_size
+
         can = self.to_canonical(symbol)
-        return STANDARD_LOT_SIZES.get(can, 1)
+        return int(get_fno_lot_size(can, expiry_date=expiry_date) or 1)
 
     def get_tick_size(self, symbol: str) -> float:
         """Returns official tick size (0.05 default for Indian F&O)."""

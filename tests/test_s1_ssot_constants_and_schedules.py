@@ -20,8 +20,9 @@ def test_risk_free_rate_ssot_imported_everywhere():
     import engine.options_optimizer as opt_opt
     import inspect
 
-    assert RISK_FREE_RATE == pytest.approx(0.065)
-    assert RBI_GSEC_YIELD_10Y_PCT == pytest.approx(7.0)
+    # Dec 4, 2026 RBI MPC baseline: 91d T-bill ~6.12% (Repo 6.00%), 10Y G-Sec ~7.22%
+    assert RISK_FREE_RATE == pytest.approx(0.0612)
+    assert RBI_GSEC_YIELD_10Y_PCT == pytest.approx(7.22)
     assert gex.RISK_FREE_RATE == RISK_FREE_RATE
     assert a_opt.RISK_FREE_RATE == RISK_FREE_RATE
     assert opt_bt.RISK_FREE_RATE == RISK_FREE_RATE

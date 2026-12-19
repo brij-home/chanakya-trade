@@ -70,11 +70,12 @@ def test_gex_second_order_vanna_and_charm_math():
     assert isinstance(charm_ce, float)
     assert isinstance(charm_pe, float)
 
-    # Rupee VEX calculation
-    call_vex = compute_vex_at_strike(oi=50000, vanna=0.0002, spot=spot, lot_size=25, is_call=True)
-    put_vex = compute_vex_at_strike(oi=50000, vanna=0.0002, spot=spot, lot_size=25, is_call=False)
-    assert call_vex < 0  # Short call dealer exposure is -vanna
-    assert put_vex > 0  # Short put dealer exposure is +vanna
+    # Rupee VEX calculation (with q=0, call vanna == put vanna; dealers short both carry -vanna)
+    call_vex = compute_vex_at_strike(oi=50000, vanna=0.0002, spot=spot, lot_size=65, is_call=True)
+    put_vex = compute_vex_at_strike(oi=50000, vanna=0.0002, spot=spot, lot_size=65, is_call=False)
+    assert call_vex < 0
+    assert put_vex < 0
+    assert call_vex == put_vex
 
 
 def test_gex_full_analysis():

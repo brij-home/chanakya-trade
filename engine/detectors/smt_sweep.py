@@ -567,10 +567,14 @@ def detect_smt_sweep(
 
                                 f_res = coordinate_fractal_entry(
                                     symbol=clean_sym,
-                                    htf_zone_high=max(spot, day_low or spot),
-                                    htf_zone_low=min(spot, day_low or spot),
                                     direction="BULLISH",
+                                    htf_zone=(
+                                        max(spot, day_low or spot),
+                                        min(spot, day_low or spot),
+                                    ),
+                                    htf_target=t1_spot,
                                     df_ltf=ohlcv_5m,
+                                    ltp=spot,
                                 )
                                 if f_res:
                                     a.metrics["fractal_blueprint"] = f_res.to_dict()

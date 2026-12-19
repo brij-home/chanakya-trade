@@ -349,9 +349,12 @@ def build_dashboard(
             f"High delta exposure: {net_delta:+.0f} ({direction}) — "
             f"portfolio is directionally exposed"
         )
+        from market.instruments import get_fno_lot_size
+
+        _nifty_lot = max(1, int(get_fno_lot_size("NIFTY") or 65))
         actions.append(
             f"Delta-hedge: {'sell' if net_delta > 0 else 'buy'} "
-            f"~{abs(net_delta) / 25:.0f} NIFTY lots to neutralize"
+            f"~{abs(net_delta) / _nifty_lot:.0f} NIFTY lots to neutralize"
         )
         risk_score += 2
 
