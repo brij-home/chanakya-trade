@@ -198,9 +198,9 @@ def test_fyers_expiry_dates_futures_chain_and_rategate_guards(monkeypatch):
 
     expired = api.get_expired_expiries("NIFTY")
     assert expired == ["2026-10-29"]
-    from datetime import date
+    from config.constants import now_ist
 
-    assert sdk.last_exp_dates_req["range_to"] < date.today().isoformat()
+    assert sdk.last_exp_dates_req["range_to"] < now_ist().date().isoformat()
 
     fc = api.get_futures_chain("NIFTY")
     assert fc["status"] == "ok"
