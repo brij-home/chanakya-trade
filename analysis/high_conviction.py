@@ -23,6 +23,7 @@ import concurrent.futures
 import datetime
 import math
 import sys
+from config.constants import IST
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Optional
 
@@ -358,7 +359,7 @@ def _evaluate_single_stock(
         )
 
         # Determine data provenance & timeline
-        now_dt = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+        now_dt = datetime.datetime.now(IST)
 
         if data_override is not None and not data_override.empty:
             idx = data_override.index[-1]
@@ -447,8 +448,16 @@ def _evaluate_single_stock(
             else ms.regime,
             "forensic_grade": f"Grade {forensic.quality_rating}",
             "sector_quadrant": sector_quadrant,
-            "piotroski_f": int(getattr(forensic, "piotroski_f_score", 7) or 7),
-            "altman_z": round(float(getattr(forensic, "altman_z_score", 3.2) or 3.2), 2),
+            "piotroski_f": (
+                int(getattr(forensic, "piotroski_f_score"))
+                if getattr(forensic, "piotroski_f_score", None) is not None
+                else None
+            ),
+            "altman_z": (
+                round(float(getattr(forensic, "altman_z_score")), 2)
+                if getattr(forensic, "altman_z_score", None) is not None
+                else None
+            ),
         }
 
         return HighConvictionOpportunity(
@@ -493,10 +502,8 @@ def _evaluate_single_stock(
             tags=tags[:4],
         )
 
-    except Exception:
-        import traceback
-
-        traceback.print_exc()
+    except Exception as exc:
+        logger.warning(f"[HighConviction] Evaluation failed for {symbol}: {exc}", exc_info=True)
         return None
 
 
@@ -509,7 +516,7 @@ def scan_high_conviction_opportunities(
     """
     Scans a market-aware dynamic universe of liquid stocks and returns Top N High-Conviction trading opportunities.
     """
-    now_ist = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+    now_ist = datetime.datetime.now(IST)
     cache_key = (
         f"high_conviction_{universe if isinstance(universe, str) else len(universe)}_{top_n}"
     )

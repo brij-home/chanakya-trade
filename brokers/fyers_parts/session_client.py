@@ -183,10 +183,12 @@ class FyersSessionClientMixin:
         """Get or create the FyersModel SDK instance."""
         if self._fyers is None and self._access_token:
             fyersModel = _sdk()
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._fyers = fyersModel.FyersModel(
                 token=self._access_token,
                 client_id=self._app_id,
-                log_path="",
+                log_path=_sdk_log_dir(),
             )
             _patch_fyers_rest_service(self._fyers)
             try:
@@ -210,11 +212,13 @@ class FyersSessionClientMixin:
             or self._order_fyers_proxy != proxy_url
         ):
             fyersModel = _sdk()
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._order_fyers = fyersModel.FyersModel(
                 is_async=False,
                 token=self._access_token,
                 client_id=self._app_id,
-                log_path="",
+                log_path=_sdk_log_dir(),
             )
             _patch_fyers_rest_service(self._order_fyers, proxy_url=proxy_url)
             self._order_fyers_token = self._access_token

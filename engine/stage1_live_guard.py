@@ -23,7 +23,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Generator, Optional
 
-from config.paths import app_data_path
 from engine.db_pool import get_sqlite_pool
 
 logger = logging.getLogger("engine.stage1_live_guard")
@@ -34,7 +33,9 @@ _STAGE1_INIT_PATHS: set[str] = set()
 
 
 def _stage1_db_path() -> Path:
-    return app_data_path("stage1_rollout.db")
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("alerts", "stage1_rollout.db")
 
 
 @contextmanager

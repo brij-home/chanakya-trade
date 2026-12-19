@@ -73,12 +73,12 @@ class RiskLimitError(Exception):
 
 
 def _db_path() -> Path:
-    from config.paths import app_data_path
-
     path = os.environ.get("RISK_DB_PATH")
     if path:
         return Path(path)
-    return app_data_path("risk_limits.db")
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("oms", "risk_limits.db")
 
 
 class RiskLimits:

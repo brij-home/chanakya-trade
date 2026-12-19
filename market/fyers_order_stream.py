@@ -242,10 +242,12 @@ class FyersOrderStreamManager:
                 return
             acquired_slot = True
 
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._ws = order_ws.FyersOrderSocket(
                 access_token=self._access_token,
                 write_to_file=True,
-                log_path="",
+                log_path=_sdk_log_dir(),
                 on_orders=self._handle_orders,
                 on_trades=self._handle_trades,
                 on_positions=self._handle_positions,

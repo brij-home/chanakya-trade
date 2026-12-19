@@ -11,10 +11,12 @@ import asyncio
 import concurrent.futures
 import json
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Response
+
+from config.constants import IST
 
 logger = logging.getLogger("chanakya.web.routers.alerts")
 router = APIRouter(tags=["Alerts"])
@@ -394,7 +396,7 @@ async def send_alert_to_telegram(payload: dict):
     if not target:
         raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found")
 
-    now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    now = datetime.now(IST)
     in_market = is_market_open("NSE", ref_dt=now)
 
     try:
@@ -586,7 +588,7 @@ async def get_eod_session_scorecard():
     from engine.alert_postmortem_runner import generate_session_scorecard
 
     alerts = await asyncio.to_thread(auto_alert_engine.get_alerts, limit=500)
-    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    now_ist = datetime.now(IST)
     today_date = now_ist.strftime("%Y-%m-%d")
 
     today_alerts = [

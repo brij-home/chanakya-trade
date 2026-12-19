@@ -31,6 +31,13 @@ from config.constants import IST
 from config.paths import app_data_path
 from engine.db_pool import SQLiteConnectionPool
 
+
+def _default_db_path() -> Path:
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("platform", "analysis_cache.db")
+
+
 DEFAULT_DB_PATH = app_data_path("analysis_cache.db")
 DEFAULT_TTL_MINUTES = 15
 DEFAULT_MAX_PRICE_DRIFT_PCT = 1.0
@@ -51,7 +58,7 @@ class AnalysisCache:
     """Persistent SQLite store for Multi-Agent AI analyses and market synthesis."""
 
     def __init__(self, db_path: Path | None = None, max_records: int = DEFAULT_MAX_RECORDS):
-        self.db_path = db_path or DEFAULT_DB_PATH
+        self.db_path = db_path or _default_db_path()
         self.max_records = max_records
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._pool = SQLiteConnectionPool(str(self.db_path), max_conns=5)

@@ -818,8 +818,11 @@ class TbtSocketWorker:
                 return
             acquired_slot = True
 
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self.ws = FyersTbtSocket(
                 access_token=token,
+                log_path=_sdk_log_dir(),
                 on_depth_update=self._handle_depth,
                 on_error_message=self._on_server_error,
                 on_connect=self._on_connect,

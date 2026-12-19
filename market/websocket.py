@@ -1194,9 +1194,11 @@ class WebSocketManager:
                     self._depth_connected = False
                     arbiter.release_slot("L2_DEPTH")
 
+                from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
                 self._depth_ws = data_ws.FyersDataSocket(
                     access_token=f"{self._app_id}:{self._access_token}",
-                    log_path="",
+                    log_path=_sdk_log_dir(),
                     litemode=False,
                     write_to_file=True,
                     reconnect=False,
@@ -1534,9 +1536,11 @@ class WebSocketManager:
                 logger.warning("[WebSocket] Aborting L1_DATA connect: 5-WS arbiter capacity full")
                 return
 
+            from config.log_hygiene import sdk_log_dir as _sdk_log_dir
+
             self._ws = data_ws.FyersDataSocket(
                 access_token=f"{self._app_id}:{self._access_token}",
-                log_path="",
+                log_path=_sdk_log_dir(),
                 litemode=bool(self._lite_mode),
                 write_to_file=True,
                 reconnect=False,  # Autonomous control: ensures on_close triggers our self-healing reconnect and resubscription

@@ -45,6 +45,13 @@ logger = logging.getLogger(__name__)
 
 # -- Results DB ---------------------------------------------------------------
 
+
+def get_default_results_db() -> Path:
+    from storage.consolidated_topology import resolve_store_path
+
+    return resolve_store_path("platform", "backtest_results.db")
+
+
 DEFAULT_RESULTS_DB = app_data_path("backtest_results.db")
 
 
@@ -280,7 +287,7 @@ class BatchBacktester:
         self.include_charges = include_charges
         self.trade_type = trade_type
         self.persist_results = persist_results
-        self.results_db_path = results_db_path or DEFAULT_RESULTS_DB
+        self.results_db_path = results_db_path or get_default_results_db()
 
     def run(
         self,

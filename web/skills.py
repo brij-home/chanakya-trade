@@ -55,18 +55,9 @@ logger = logging.getLogger("chanakya.web.skills")
 
 from engine.shared_executors import get_io_executor
 
-# Fix Windows charmap / cp1252 codec errors for unicode console prints
-if sys.platform == "win32":
-    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
-    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
-        try:
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
@@ -300,10 +291,8 @@ async def skill_history(req: HistoryRequest):
         )
         vol_sma20 = df["volume"].rolling(20, min_periods=5).mean().fillna(df["volume"])
 
-        from zoneinfo import ZoneInfo
         from datetime import timezone
-
-        ist_zone = ZoneInfo("Asia/Kolkata")
+        from config.constants import IST_ZONE as ist_zone
 
         def _format_time(ts) -> int | str:
             if not is_intraday:
@@ -2426,606 +2415,50 @@ async def skill_positions():
         raise _err(str(e))
 
 
-# ── Broker account skills ─────────────────────────────────────
-
-
-_DEMO_PROFILE = {
-    "name": "Demo User",
-    "user_id": "DEMO",
-    "email": "",
-    "broker": "demo",
-    "demo": True,
-    "note": "No broker connected — connect one via the Broker panel.",
-}
-_DEMO_FUNDS = {
-    "available_cash": 0.0,
-    "used_margin": 0.0,
-    "total_balance": 0.0,
-    "demo": True,
-    "note": "No broker connected.",
-}
-
-
-@router.post("/profile")
-async def skill_profile():
-    """Return the connected broker's user profile (name, client_id, email, broker)."""
-    try:
-        from brokers.session import get_broker
-
-        try:
-            broker = get_broker()
-        except RuntimeError:
-            return {"status": "ok", "data": _DEMO_PROFILE}
-        prof = await asyncio.to_thread(broker.get_profile)
-        return {"status": "ok", "data": _serialise(prof)}
-    except Exception as e:
-        raise _err(str(e))
-
-
-@router.post("/funds")
-async def skill_funds():
-    """Return available cash, used margin, and total balance from the connected broker."""
-    try:
-        from brokers.session import get_broker
-
-        try:
-            broker = get_broker()
-        except RuntimeError:
-            return {"status": "ok", "data": _DEMO_FUNDS}
-        funds = await asyncio.to_thread(broker.get_funds)
-        return {"status": "ok", "data": _serialise(funds)}
-    except Exception as e:
-        raise _err(str(e))
-
-
-@router.post("/orders")
-async def skill_orders():
-    """Return today's orders from the connected broker."""
-    try:
-        from brokers.session import get_broker
-
-        try:
-            broker = get_broker()
-        except RuntimeError:
-            return {
-                "status": "ok",
-                "data": {"orders": [], "demo": True, "note": "No broker connected."},
-            }
-        orders = await asyncio.to_thread(broker.get_orders)
-        return {"status": "ok", "data": {"orders": _serialise(orders)}}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Market data skills ────────────────────────────────────────
-
-
-class OIProfileRequest(BaseModel):
-    symbol: str
-    exchange: str = "NSE"
-
-
-@router.post("/oi_profile")
-async def skill_oi_profile(req: OIProfileRequest):
-    """
-    OI profile for an underlying: per-strike call/put OI, PCR, max pain,
-    resistance (max call OI strike) and support (max put OI strike).
-    """
-    try:
-        from market.oi_profile import get_oi_profile
-
-        data = await asyncio.to_thread(get_oi_profile, req.symbol.upper())
-        if "error" in data:
-            raise _err(data["error"], 502)
-        return _ok(data)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise _err(str(e))
-
-
-class PatternsRequest(BaseModel):
-    symbol: Optional[str] = None  # reserved for future per-symbol filtering
-
-
-@router.post("/patterns")
-async def skill_patterns(req: PatternsRequest):
-    """
-    Active India-specific market patterns (seasonal, calendar, event-driven).
-    Each pattern includes name, impact (BULLISH/BEARISH/VOLATILE/NEUTRAL),
-    confidence %, description, and suggested action.
-    """
-    try:
-        from engine.patterns import get_active_patterns
-
-        patterns = await asyncio.to_thread(get_active_patterns)
-        return _ok([_serialise(p) for p in patterns])
-    except Exception as e:
-        raise _err(str(e))
-
-
-class GreeksRequest(BaseModel):
-    symbol: str
-    exchange: str = "NSE"
-
-
-@router.post("/greeks")
-async def skill_greeks(req: GreeksRequest):
-    """
-    Portfolio Greeks aggregated from all open options positions
-    (net delta, theta, vega, gamma) plus per-position breakdown.
-
-    Note: Greeks are computed from the live positions of the connected broker.
-    Returns demo zeros when no broker is connected.
-    """
-    try:
-        from brokers.session import get_broker
-
-        try:
-            get_broker()  # just validate connection; greeks uses positions internally
-        except RuntimeError:
-            return {
-                "status": "ok",
-                "data": {
-                    "net": {"delta": 0.0, "theta": 0.0, "vega": 0.0, "gamma": 0.0},
-                    "positions": [],
-                    "warnings": [],
-                    "demo": True,
-                },
-            }
-        from engine.portfolio import get_position_greeks
-        from engine.greeks_manager import build_dashboard
-
-        pg = await asyncio.to_thread(get_position_greeks)
-        dash = build_dashboard(pg.net_delta, pg.net_theta, pg.net_vega, pg.net_gamma)
-        return {
-            "status": "ok",
-            "data": {
-                "net_delta": pg.net_delta,
-                "net_theta": pg.net_theta,
-                "net_vega": pg.net_vega,
-                "net_gamma": pg.net_gamma,
-                "positions_with_greeks": _serialise(pg.positions_with_greeks),
-                "by_underlying": _serialise(pg.by_underlying),
-                "warnings": _serialise(dash.warnings),
-            },
-        }
-    except Exception as e:
-        raise _err(str(e))
-
-
-class ScanRequest(BaseModel):
-    scan_type: str = "options"  # "options" is currently the supported type
-    filters: dict = {}  # reserved for future filter expressions
-
-
-@router.post("/scan")
-async def skill_scan(req: ScanRequest):
-    """
-    Options market scan across the F&O universe.
-
-    Returns:
-      high_iv      — stocks with IV rank > 60
-      unusual_oi   — strikes with OI change > 100%
-      high_put_writing — stocks with PCR > 1.0
-      summary      — plain-text summary line
-
-    Pass filters.symbols (list[str]) to narrow the scan to specific tickers.
-    Pass filters.quick = true for a faster scan over a smaller universe.
-    """
-    try:
-        from market.options_scanner import scan_options
-
-        symbols = req.filters.get("symbols") or None
-        if isinstance(symbols, list):
-            symbols = [s.upper() for s in symbols]
-        quick = bool(req.filters.get("quick", False))
-
-        results = await asyncio.to_thread(scan_options, symbols=symbols, quick=quick)
-        return _ok(results)
-    except Exception as e:
-        raise _err(str(e))
-
-
-@router.post("/alerts/check")
-def skill_alerts_check():
-    """
-    Manually evaluate all active alerts right now.
-    Returns any alerts that just triggered during this check.
-    Useful for polling-based agents that don't use webhooks.
-    """
-    try:
-        from engine.alerts import alert_manager
-
-        triggered = alert_manager.check_alerts()
-        return {
-            "status": "ok",
-            "data": {
-                "triggered": _serialise(triggered),
-                "active_remaining": alert_manager.active_count(),
-            },
-        }
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── IV Smile ──────────────────────────────────────────────────
-
-
-class IVSmileRequest(BaseModel):
-    symbol: str
-    expiry: Optional[str] = None
-
-
-@router.post("/iv_smile")
-async def skill_iv_smile(req: IVSmileRequest):
-    """IV smile across strikes for a given expiry."""
-    try:
-        from analysis.volatility_surface import compute_iv_smile
-
-        df = await asyncio.to_thread(compute_iv_smile, req.symbol.upper(), req.expiry)
-        if df is None:
-            return {
-                "status": "ok",
-                "data": {"rows": [], "symbol": req.symbol, "error": "No data available"},
-            }
-        rows = df.to_dict(orient="records")
-        return {
-            "status": "ok",
-            "data": {"rows": rows, "symbol": req.symbol.upper(), "expiry": req.expiry},
-        }
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── GEX ───────────────────────────────────────────────────────
-
-
-class GEXRequest(BaseModel):
-    symbol: str
-    expiry: Optional[str] = None
-
-
-@router.post("/gex")
-async def skill_gex(req: GEXRequest):
-    """Gamma Exposure analysis for an underlying."""
-    try:
-        from analysis.gex import get_gex_analysis
-
-        result = await asyncio.to_thread(get_gex_analysis, req.symbol.upper(), req.expiry)
-        return {"status": "ok", "data": result}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Delta Hedge ───────────────────────────────────────────────
-
-
-@router.post("/delta_hedge")
-async def skill_delta_hedge():
-    """Delta hedging suggestions based on current portfolio or institutional baseline."""
-    try:
-        from brokers.session import get_broker
-        from engine.greeks_manager import compute_delta_hedge, LOT_SIZES
-
-        broker_connected = True
-        try:
-            get_broker()
-        except RuntimeError:
-            broker_connected = False
-
-        if broker_connected:
-            from engine.portfolio import get_position_greeks
-
-            pg = await asyncio.to_thread(get_position_greeks)
-            hedge = compute_delta_hedge(
-                net_delta=pg.net_delta,
-                target_delta=0.0,
-            )
-            data_dict = _serialise(hedge)
-            data_dict["demo"] = False
-            return {"status": "ok", "data": data_dict}
-        else:
-            # Realistic baseline simulation (1 lot Long Call exposure with real lot size & live quote if available)
-            from market.instruments import get_fno_lot_size
-            from market.quotes import get_ltp
-
-            lot_size = int(get_fno_lot_size("NIFTY") or 65)
-            live_spot = 0.0
-            try:
-                live_spot = float(
-                    (await asyncio.to_thread(get_ltp, "NIFTY", exchange="NSE")) or 0.0
-                )
-            except Exception:
-                live_spot = 0.0
-            hedge = compute_delta_hedge(
-                net_delta=round(0.42 * lot_size, 2),
-                target_delta=0.0,
-                lot_size=lot_size,
-                underlying="NIFTY",
-                spot_price=live_spot if live_spot > 0 else 0.0,
-            )
-            data_dict = _serialise(hedge)
-            data_dict["demo"] = True
-            data_dict["provenance"] = "PAPER_BASELINE_SIMULATION"
-            data_dict["message"] = (
-                "Paper simulation mode: showing 1-lot institutional baseline hedge."
-            )
-            return {"status": "ok", "data": data_dict}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Risk Report ───────────────────────────────────────────────
-
-
-@router.post("/risk_report")
-async def skill_risk_report():
-    """Portfolio VaR, volatility, and concentration risk metrics."""
-    try:
-        from brokers.session import get_broker
-
-        try:
-            get_broker()
-        except RuntimeError:
-            return {
-                "status": "ok",
-                "data": {"demo": True, "message": "Connect a broker to see risk metrics"},
-            }
-        from engine.risk_metrics import compute_portfolio_risk
-
-        report = await asyncio.to_thread(compute_portfolio_risk)
-        return {"status": "ok", "data": _serialise(report)}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Broker Statement Reconciliation ───────────────────────────
-
-
-class ReconcileRequest(BaseModel):
-    internal_positions: Optional[list[dict[str, Any]]] = None
-    broker_positions: Optional[list[dict[str, Any]]] = None
-    internal_cash: Optional[float] = None
-    broker_cash: Optional[float] = None
-    broker_name: Optional[str] = None
-
-
-@router.post("/reconcile", operation_id="skill_reconcile_post")
-@router.get("/reconcile", operation_id="skill_reconcile_get")
-def skill_reconcile(req: Optional[ReconcileRequest] = None):
-    """Reconcile two explicitly supplied, independently sourced snapshots.
-
-    This skill is intentionally not a convenience self-comparison.  The normal
-    application flow is ``GET /api/reconciliation``, which uses the persisted
-    order ledger and selected execution broker.
-    """
-    try:
-        from engine.provenance import attach_provenance
-        from engine.reconciliation import reconcile_ledger
-
-        required = (
-            req is not None
-            and req.internal_positions is not None
-            and req.broker_positions is not None
-            and req.internal_cash is not None
-            and req.broker_cash is not None
-        )
-        if not required:
-            return {
-                "status": "UNAVAILABLE",
-                "reason": (
-                    "Provide independent internal_positions, broker_positions, internal_cash, and broker_cash. "
-                    "The reconciliation skill never duplicates one input as the other."
-                ),
-            }
-
-        int_positions = req.internal_positions
-        brk_positions = req.broker_positions
-        cash_val = req.internal_cash
-        brk_cash = req.broker_cash
-        broker_name = req.broker_name or "EXTERNAL_BROKER_SNAPSHOT"
-
-        report = reconcile_ledger(
-            internal_positions=int_positions,
-            broker_positions=brk_positions,
-            internal_cash=cash_val,
-            broker_cash=brk_cash,
-            broker_name=broker_name,
-        )
-        data = attach_provenance(
-            report.to_dict(),
-            source="LIVE_BROKER" if broker_name != "PAPER_SIMULATOR" else "FALLBACK_CACHE",
-        )
-        return {"status": "ok", "data": data}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Walk Forward ──────────────────────────────────────────────
-
-
-class WalkForwardRequest(BaseModel):
-    symbol: str
-    strategy: str = "rsi"
-    window_months: int = 6
-    total_period: str = "3y"
-
-
-@router.post("/walkforward")
-async def skill_walkforward(req: WalkForwardRequest):
-    """Walk-forward backtest across rolling windows to test strategy consistency."""
-    try:
-        from engine.backtest import walk_forward_test
-
-        result = await asyncio.to_thread(
-            walk_forward_test,
-            symbol=req.symbol.upper(),
-            strategy_name=req.strategy,
-            total_period=req.total_period,
-            window_months=req.window_months,
-        )
-        return {"status": "ok", "data": _serialise(result)}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── What-If ───────────────────────────────────────────────────
-
-
-class WhatIfRequest(BaseModel):
-    scenario: str = "market"  # "market", "stock", or "custom"
-    symbol: Optional[str] = None
-    nifty_change: Optional[float] = None  # % change (e.g. -5.0)
-    stock_change: Optional[float] = None  # % change for symbol
-    custom_moves: Optional[dict] = None  # {SYMBOL: change_pct}
-
-
-@router.post("/whatif")
-def skill_whatif(req: WhatIfRequest):
-    """What-if scenario analysis on your portfolio."""
-    try:
-        from brokers.session import get_broker
-
-        try:
-            get_broker()
-        except RuntimeError:
-            return {
-                "status": "ok",
-                "data": {
-                    "demo": True,
-                    "message": "Connect a broker to run what-if scenarios",
-                },
-            }
-        from engine.simulator import Simulator
-
-        sim = Simulator()
-        if req.scenario == "market" and req.nifty_change is not None:
-            result = sim.scenario_market_move(req.nifty_change)
-        elif req.scenario == "stock" and req.symbol and req.stock_change is not None:
-            result = sim.scenario_stock_move(req.symbol.upper(), req.stock_change)
-        elif req.scenario == "custom" and req.custom_moves:
-            result = sim.scenario_custom(req.custom_moves)
-        else:
-            # Run three standard scenarios: -5%, flat, +5%
-            results = [
-                sim.scenario_market_move(-5.0),
-                sim.scenario_market_move(0.0),
-                sim.scenario_market_move(5.0),
-            ]
-            return {"status": "ok", "data": {"scenarios": _serialise(results), "multi": True}}
-        return {"status": "ok", "data": _serialise(result)}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Strategy ──────────────────────────────────────────────────
-
-
-class StrategyRequest(BaseModel):
-    symbol: str
-    view: str  # BULLISH / BEARISH / NEUTRAL
-    dte: int = 30
-    capital: Optional[float] = None
-
-
-@router.post("/strategy")
-async def skill_strategy(req: StrategyRequest):
-    """Recommend ranked options strategies for a symbol and market view."""
-    try:
-        from market.quotes import get_ltp
-        from engine.strategy import recommend
-
-        spot = await asyncio.to_thread(get_ltp, f"NSE:{req.symbol.upper()}")
-        if spot <= 0:
-            raise _err(f"Could not get spot price for {req.symbol}")
-        report = await asyncio.to_thread(
-            recommend,
-            symbol=req.symbol.upper(),
-            view=req.view.upper(),
-            spot=spot,
-            dte=req.dte,
-            capital=req.capital,
-        )
-        return {"status": "ok", "data": _serialise(report)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Drift ─────────────────────────────────────────────────────
-
-
-@router.post("/drift")
-async def skill_drift():
-    """Detect model/analyst accuracy drift over time from trade memory."""
-    try:
-        from engine.drift import detect_drift
-
-        report = await asyncio.to_thread(detect_drift)
-        return {"status": "ok", "data": _serialise(report)}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Memory ────────────────────────────────────────────────────
-
-
-class MemoryQueryRequest(BaseModel):
-    symbol: Optional[str] = None
-    verdict: Optional[str] = None
-    limit: int = 20
-    days_back: Optional[int] = None
-
-
-@router.post("/memory")
-def skill_memory():
-    """Trade memory stats and recent analyses."""
-    try:
-        from engine.memory import trade_memory
-
-        stats = trade_memory.get_stats()
-        records = trade_memory.query(limit=20)
-        return {"status": "ok", "data": {"stats": stats, "records": _serialise(records)}}
-    except Exception as e:
-        raise _err(str(e))
-
-
-@router.post("/memory/query")
-def skill_memory_query(req: MemoryQueryRequest):
-    """Query trade memory with filters."""
-    try:
-        from engine.memory import trade_memory
-
-        records = trade_memory.query(
-            symbol=req.symbol.upper() if req.symbol else None,
-            verdict=req.verdict,
-            limit=req.limit,
-            days_back=req.days_back,
-        )
-        return {"status": "ok", "data": {"records": _serialise(records)}}
-    except Exception as e:
-        raise _err(str(e))
-
-
-# ── Audit ─────────────────────────────────────────────────────
-
-
-class AuditRequest(BaseModel):
-    trade_id: str
-
-
-@router.post("/audit")
-def skill_audit(req: AuditRequest):
-    """Post-mortem audit of a specific trade from memory."""
-    try:
-        from engine.audit import audit_trade
-
-        report = audit_trade(req.trade_id)
-        return {"status": "ok", "data": _serialise(report)}
-    except Exception as e:
-        raise _err(str(e))
+# ── Broker account, market data & quant/risk skills (extracted to web/routers/) ──
+from web.routers.skills_broker_market import (
+    GreeksRequest as GreeksRequest,
+    OIProfileRequest as OIProfileRequest,
+    PatternsRequest as PatternsRequest,
+    ScanRequest as ScanRequest,
+    _DEMO_FUNDS as _DEMO_FUNDS,
+    _DEMO_PROFILE as _DEMO_PROFILE,
+    router as _skills_broker_market_router,
+    skill_alerts_check as skill_alerts_check,
+    skill_funds as skill_funds,
+    skill_greeks as skill_greeks,
+    skill_oi_profile as skill_oi_profile,
+    skill_orders as skill_orders,
+    skill_patterns as skill_patterns,
+    skill_profile as skill_profile,
+    skill_scan as skill_scan,
+)
+from web.routers.skills_quant_risk import (
+    AuditRequest as AuditRequest,
+    GEXRequest as GEXRequest,
+    IVSmileRequest as IVSmileRequest,
+    MemoryQueryRequest as MemoryQueryRequest,
+    ReconcileRequest as ReconcileRequest,
+    StrategyRequest as StrategyRequest,
+    WalkForwardRequest as WalkForwardRequest,
+    WhatIfRequest as WhatIfRequest,
+    router as _skills_quant_risk_router,
+    skill_audit as skill_audit,
+    skill_delta_hedge as skill_delta_hedge,
+    skill_drift as skill_drift,
+    skill_gex as skill_gex,
+    skill_iv_smile as skill_iv_smile,
+    skill_memory as skill_memory,
+    skill_memory_query as skill_memory_query,
+    skill_reconcile as skill_reconcile,
+    skill_risk_report as skill_risk_report,
+    skill_strategy as skill_strategy,
+    skill_walkforward as skill_walkforward,
+    skill_whatif as skill_whatif,
+)
+
+router.include_router(_skills_broker_market_router)
+router.include_router(_skills_quant_risk_router)
 
 
 # ── Quick Analyze (#153) ─────────────────────────────────────

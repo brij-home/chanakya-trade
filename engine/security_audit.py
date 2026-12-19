@@ -25,7 +25,6 @@ from pathlib import Path
 import threading
 from typing import Any, Generator, Optional
 
-from config.paths import app_data_path
 from engine.db_pool import SQLiteConnectionPool
 
 
@@ -34,7 +33,9 @@ _AUDIT_POOL_LOCK = threading.Lock()
 
 
 def _get_db_path() -> Path:
-    p = app_data_path("audit.db")
+    from storage.consolidated_topology import resolve_store_path
+
+    p = resolve_store_path("oms", "audit.db")
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

@@ -33,12 +33,11 @@ import sqlite3
 import threading
 from typing import Any, Optional
 
-from config.paths import app_data_path
+from storage.consolidated_topology import resolve_store_path
 
 logger = logging.getLogger("engine.incubation_radar")
 
 _DB_LOCK = threading.RLock()
-_DEFAULT_DB_PATH = str(app_data_path("incubation_pipeline.db"))
 
 
 @dataclass
@@ -72,7 +71,7 @@ class IncubatedCandidate:
 
 
 def _get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    path = db_path or str(app_data_path("incubation_pipeline.db"))
+    path = db_path or str(resolve_store_path("alerts", "incubation_pipeline.db"))
     from engine.db_pool import open_sqlite_connection
 
     conn = open_sqlite_connection(path, timeout_sec=15.0)
