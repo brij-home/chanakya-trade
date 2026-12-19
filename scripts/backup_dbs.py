@@ -8,6 +8,7 @@ Usage:
   python scripts/backup_dbs.py backup [--retain 14]
   python scripts/backup_dbs.py verify <backup_dir>
   python scripts/backup_dbs.py restore <backup_dir> --target-dir <dir> [--force]
+  python scripts/backup_dbs.py drill [backup_dir]
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import hashlib
 import json
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,6 +49,7 @@ MANAGED_DBS = (
     "backtest_results.db",
     "iv_history.db",
     "instrument_master.db",
+    "eod_bars.db",
 )
 
 
@@ -148,6 +151,52 @@ def restore_backup(backup_dir: Path, target_dir: Path, *, force: bool = False) -
     print(f"Restored backup from {backup_dir} -> {target_dir}")
 
 
+def drill_restore(backup_dir: Path | None = None) -> dict[str, object]:
+    """Restore a backup snapshot (latest if omitted) into an ephemeral temp dir and verify integrity."""
+    data_root = app_data_dir()
+    if backup_dir is None:
+        snaps = sorted(
+            [p for p in (data_root / "backups").glob("snap-*") if p.is_dir()], reverse=True
+        )
+        if not snaps:
+            raise FileNotFoundError(
+                f"No snap-* backup directories found under {data_root / 'backups'}"
+            )
+        backup_dir = snaps[0]
+
+    with tempfile.TemporaryDirectory(prefix="chanakya-dr-drill-") as td:
+        target = Path(td)
+        restore_backup(backup_dir, target, force=True)
+        manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+        checked: dict[str, dict[str, object]] = {}
+        for name in (manifest.get("databases") or {}).keys():
+            fp = target / name
+            conn = open_sqlite_connection(fp, timeout_sec=10.0, read_only=True, row_factory=None)
+            try:
+                chk = conn.execute("PRAGMA quick_check").fetchone()
+                tables = conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchone()
+            finally:
+                conn.close()
+            if not chk or chk[0] != "ok":
+                raise RuntimeError(f"DR drill quick_check failed for {name}: {chk}")
+            checked[name] = {
+                "quick_check": "ok",
+                "tables": int(tables[0]) if tables else 0,
+                "bytes": fp.stat().st_size,
+            }
+        report = {
+            "ok": True,
+            "backup_dir": str(backup_dir),
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+            "databases_verified": len(checked),
+            "databases": checked,
+        }
+        print(json.dumps(report, indent=2))
+        return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="ChanakyaTrade online SQLite backup & DR tool")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -159,6 +208,8 @@ def main() -> None:
     p_res.add_argument("backup_dir", type=Path)
     p_res.add_argument("--target-dir", type=Path, required=True)
     p_res.add_argument("--force", action="store_true")
+    p_drl = sub.add_parser("drill")
+    p_drl.add_argument("backup_dir", type=Path, nargs="?", default=None)
     args = parser.parse_args()
     if args.cmd == "backup":
         run_backup(retain=args.retain)
@@ -166,6 +217,8 @@ def main() -> None:
         verify_backup(args.backup_dir)
     elif args.cmd == "restore":
         restore_backup(args.backup_dir, args.target_dir, force=args.force)
+    elif args.cmd == "drill":
+        drill_restore(args.backup_dir)
 
 
 if __name__ == "__main__":

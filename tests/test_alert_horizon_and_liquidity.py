@@ -48,7 +48,10 @@ def test_intraday_alert_auto_expires_at_session_cutoff():
     alert_yesterday._force_test_expiry = True
     assert alert_yesterday.is_expired is True
 
-    # 2. Alert created today with time 15:20 IST must expire if now is after 15:15
+    # 2. Alert created today must expire at or after the effective-dated derivative cutoff
+    #    (15:15 IST pre-Dec 7, 2026; 15:30 IST post-Dec 7, 2026 CAS rollout).
+    from market.rule_schedule import intraday_squareoff_cutoff
+
     alert_today = AutoAlert(
         alert_id="test-today-cutoff-002",
         alert_type="GAMMA_BLAST",
@@ -66,8 +69,8 @@ def test_intraday_alert_auto_expires_at_session_cutoff():
         created_at=now.strftime("%Y-%m-%d 10:00:00 IST"),
     )
     alert_today._force_test_expiry = True
-    if now.hour > 15 or (now.hour == 15 and now.minute >= 15):
-        assert alert_today.is_expired is True
+    sq_cutoff = intraday_squareoff_cutoff(now.date(), is_derivative=True)
+    assert alert_today.is_expired is (now.time() >= sq_cutoff)
 
 
 def test_intraday_alert_invalidation_at_cutoff():

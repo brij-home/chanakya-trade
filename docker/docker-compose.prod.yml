@@ -1,20 +1,30 @@
-# Production overlay — adds Caddy HTTPS reverse proxy
-# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Production overlay — adds Caddy HTTPS reverse proxy.
+# Single-process mode (default upstream app:8765):
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml up -d
+# Split control/compute mode:
+#   CHANAKYA_UPSTREAM=control:8765 docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml --profile split up -d control compute caddy
 #
-# Prerequisites:
-#   1. Set DOMAIN=yourdomain.com in .env
-#   2. Ensure port 80 and 443 are open
-#   3. DNS A record pointing to this server
+# Tip: For a single-owner desk, prefer Tailscale/WireGuard or Cloudflare Tunnel over
+# exposing ports 80/443 publicly.
+#
+# Prerequisites (public HTTPS):
+#   1. Set DOMAIN=yourdomain.com in docker/.env
+#   2. Ensure ports 80 and 443 are reachable and DNS A record points to this host.
 
 services:
   app:
-    # Base compose binds the app to host localhost only; Caddy is the public edge.
+    # Base compose binds app to host localhost only; Caddy is the TLS edge.
     environment:
       - DEPLOY_MODE=cloud
 
   caddy:
     image: caddy:2-alpine
     container_name: chanakya-trade-caddy
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN must be set for Caddy TLS}
+      CHANAKYA_UPSTREAM: ${CHANAKYA_UPSTREAM:-app:8765}
     ports:
       - "80:80"
       - "443:443"
@@ -22,9 +32,6 @@ services:
       - caddy-data:/data
       - caddy-config:/config
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-    depends_on:
-      app:
-        condition: service_healthy
     restart: unless-stopped
 
 volumes:

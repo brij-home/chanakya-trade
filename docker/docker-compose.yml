@@ -1,10 +1,14 @@
 x-chanakya-env: &chanakya-env
   DEPLOY_MODE: self-hosted
+  TZ: Asia/Kolkata
   TRADING_PLATFORM_HOME: /data
   TRADING_PLATFORM_DATA: /data
   TRADING_PLATFORM_PDF_DIR: /data/exports
   SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set}
   CSRF_SECRET: ${CSRF_SECRET:-}
+  CHANAKYA_IPC_SECRET: ${CHANAKYA_IPC_SECRET:-}
+  CHANAKYA_USE_CONSOLIDATED_DBS: ${CHANAKYA_USE_CONSOLIDATED_DBS:-0}
+  FYERS_PLAN: ${FYERS_PLAN:-PRIME}
   AI_PROVIDER: ${AI_PROVIDER:-}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -13,13 +17,29 @@ x-chanakya-env: &chanakya-env
   NEWSAPI_KEY: ${NEWSAPI_KEY:-}
   TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
   TRADING_CAPITAL: ${TRADING_CAPITAL:-100000}
-  TRADING_MODE: ${TRADING_MODE:-paper}
+  TRADING_MODE: ${TRADING_MODE:-PAPER}
 
-# Default single-process mode: docker compose -f docker/docker-compose.yml up -d
-# Optional control/compute split via SQLite WAL:
+x-chanakya-hardening: &chanakya-hardening
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+# Default single-process mode:
+#   docker compose -f docker/docker-compose.yml up -d
+# Split control/compute mode with zero-disk AF_UNIX IPC:
 #   docker compose -f docker/docker-compose.yml --profile split up -d control compute
+# Automated backup + restore-drill sidecar:
+#   docker compose -f docker/docker-compose.yml --profile backup up -d backup
 services:
   app:
+    <<: *chanakya-hardening
     build:
       context: ..
       dockerfile: docker/Dockerfile
@@ -36,26 +56,21 @@ services:
       - path: .env
         required: false
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8765/health/live"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 20s
-    restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: '2.0'
+          cpus: "2.0"
           memory: 2G
         reservations:
           memory: 512M
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   control:
+    <<: *chanakya-hardening
     profiles: ["split"]
     build:
       context: ..
@@ -66,33 +81,30 @@ services:
       - "127.0.0.1:8765:8765"
     volumes:
       - chanakya-trade-data:/data
+      - chanakya-trade-ipc:/run/chanakya
     environment:
       <<: *chanakya-env
       CHANAKYA_PROCESS_ROLE: control
+      CHANAKYA_TELEMETRY_IPC_PATH: /run/chanakya/telemetry.sock
     env_file:
       - path: .env
         required: false
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8765/health/live"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 20s
-    restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: '0.75'
+          cpus: "0.75"
           memory: 640M
         reservations:
           memory: 256M
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   compute:
+    <<: *chanakya-hardening
     profiles: ["split"]
     build:
       context: ..
@@ -102,9 +114,11 @@ services:
     command: ["python", "-u", "-m", "engine.worker_runner"]
     volumes:
       - chanakya-trade-data:/data
+      - chanakya-trade-ipc:/run/chanakya
     environment:
       <<: *chanakya-env
       CHANAKYA_PROCESS_ROLE: compute
+      CHANAKYA_TELEMETRY_IPC_PATH: /run/chanakya/telemetry.sock
     env_file:
       - path: .env
         required: false
@@ -113,25 +127,60 @@ services:
         condition: service_healthy
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD", "python", "-c", "import json,os,time,pathlib; p=pathlib.Path(os.environ.get('TRADING_PLATFORM_DATA','/data'))/'telemetry'/'compute_telemetry.json'; assert p.exists() and (time.time()-p.stat().st_mtime)<60"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,pathlib,time; from engine.telemetry_ipc import fetch_telemetry_via_ipc; snap=fetch_telemetry_via_ipc(); p=pathlib.Path(os.environ.get('TRADING_PLATFORM_DATA','/data'))/'telemetry'/'compute_telemetry.json'; assert snap is not None or (p.exists() and (time.time()-p.stat().st_mtime)<60)",
+        ]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
       start_period: 30s
-    restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: '1.5'
+          cpus: "1.5"
           memory: 1536M
         reservations:
           memory: 384M
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+
+  backup:
+    <<: *chanakya-hardening
+    profiles: ["backup"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: chanakya-trade:latest
+    container_name: chanakya-trade-backup
+    command:
+      [
+        "sh",
+        "-c",
+        "while true; do python scripts/backup_dbs.py backup --retain $${BACKUP_RETAIN:-14} && python scripts/backup_dbs.py drill || echo '[backup] FAILED'; sleep $$(( $${BACKUP_INTERVAL_HOURS:-24} * 3600 )); done",
+      ]
+    volumes:
+      - chanakya-trade-data:/data
+    environment:
+      <<: *chanakya-env
+      BACKUP_RETAIN: ${BACKUP_RETAIN:-14}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+    env_file:
+      - path: .env
+        required: false
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
 volumes:
   chanakya-trade-data:
     driver: local
+  chanakya-trade-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=16m,mode=0770,uid=1000,gid=1000"

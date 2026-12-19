@@ -353,6 +353,7 @@ def test_tier1_gate17_depth_imbalance_supply_trap():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
     assert passed is False
@@ -386,6 +387,7 @@ def test_tier1_gate17_depth_imbalance_absorption_trap():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
     assert passed is False
@@ -415,6 +417,7 @@ def test_tier1_gate17_depth_graceful_pass_when_balanced_or_absent():
         metrics={"rvol": 1.5, "total_buy_qty": 20000, "total_sell_qty": 22000, "atr": 15.0},
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, _, flags = auditor.verify_tier1_sanity(alert_balanced)
     assert passed is True
@@ -437,6 +440,7 @@ def test_tier1_gate17_depth_graceful_pass_when_balanced_or_absent():
         metrics={"rvol": 1.5, "atr": 15.0},
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed2, _, flags2 = auditor.verify_tier1_sanity(alert_no_depth)
     assert passed2 is True
@@ -476,6 +480,7 @@ def test_tier1_gate18_developing_poc_acceptance_rejection():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, reason, flags = auditor.verify_tier1_sanity(alert_below_val)
     assert passed is False
@@ -511,6 +516,7 @@ def test_tier1_gate18_developing_poc_acceptance_success():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, _, flags = auditor.verify_tier1_sanity(alert_accepted)
     assert passed is True
@@ -547,6 +553,7 @@ def test_tier1_gate19_divergence_exhaustion_trap_bullish():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
     assert passed is False
@@ -578,6 +585,7 @@ def test_tier1_gate19_divergence_exhaustion_trap_bearish():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, reason, flags = auditor.verify_tier1_sanity(alert)
     assert passed is False
@@ -611,6 +619,7 @@ def test_tier1_gate19_divergence_aligned_or_absent_pass():
         },
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed, _, flags = auditor.verify_tier1_sanity(alert_aligned)
     assert passed is True
@@ -633,6 +642,7 @@ def test_tier1_gate19_divergence_aligned_or_absent_pass():
         metrics={"rvol": 1.5, "atr": 15.0},
         is_live=True,
         environment="LIVE",
+        created_at="2026-09-17 10:15:00 IST",
     )
     passed2, _, flags2 = auditor.verify_tier1_sanity(alert_none)
     assert passed2 is True
