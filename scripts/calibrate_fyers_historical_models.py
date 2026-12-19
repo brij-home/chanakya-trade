@@ -27,10 +27,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-# Ensure UTF-8 output on Windows console
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
 repo_root = Path(__file__).resolve().parent.parent
 if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
@@ -39,8 +35,11 @@ import numpy as np
 import pandas as pd
 
 from config.constants import IST_ZONE as IST
+from config.encoding import fix_windows_console
 from config.paths import app_data_path
 from engine.historical_warehouse import historical_warehouse
+
+fix_windows_console()
 
 logger = logging.getLogger("chanakya.scripts.calibrate_fyers")
 

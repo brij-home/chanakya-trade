@@ -12,12 +12,16 @@ import json
 import os
 import sys
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from pathlib import Path
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 
 def remediate_auto_alerts(dry_run: bool = False) -> int:

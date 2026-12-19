@@ -17,15 +17,15 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from alpha.meta_model import save_calibration_artifact  # noqa: E402
+from config.encoding import fix_windows_console  # noqa: E402
 from research.gg4_replay import GG4ReplayConfig, run_gg4_historical_replay  # noqa: E402
+
+fix_windows_console()
 
 
 def main(argv: Optional[list[str]] = None) -> int:

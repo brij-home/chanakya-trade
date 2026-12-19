@@ -7,14 +7,15 @@ across the repository to ensure all text rendered for humans is authentic UTF-8.
 
 import sys
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 REPLACEMENTS = [
     # Emojis corrupted by UTF-8 bytes -> Windows-1252

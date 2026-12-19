@@ -22,12 +22,13 @@ import socket
 from pathlib import Path
 
 # UTF-8 stdout configuration for Windows terminals
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception as e_suppressed:
-        logger.debug(f"[scripts.cleanup] Non-fatal exception suppressed: {e_suppressed}")
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 
 def is_port_in_use(port: int = 8765) -> bool:

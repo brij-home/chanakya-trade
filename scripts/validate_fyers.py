@@ -33,15 +33,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Ensure Windows UTF-8 encoding
-if sys.platform == "win32":
-    try:
-        if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        if sys.stderr and hasattr(sys.stderr, "reconfigure"):
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception as e_suppressed:
-        logger.debug(f"[scripts.validate_fyers] Non-fatal exception suppressed: {e_suppressed}")
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 from dotenv import load_dotenv
 
