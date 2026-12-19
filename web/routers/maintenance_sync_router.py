@@ -513,9 +513,16 @@ async def get_compounder_lifecycle(
     from engine.alert_identity import canonical_alert_symbol
     from engine.trade_lifecycle import audit_position_lifecycle
 
+    from fastapi import HTTPException
+
     clean_sym = canonical_alert_symbol(symbol)
-    entry_p = float(entry) if entry > 0 else 100.0
-    sl_p = float(sl) if sl > 0 else (entry_p * 0.93)
+    if entry <= 0 or sl <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Both 'entry' and 'sl' must be strictly positive real trade levels.",
+        )
+    entry_p = float(entry)
+    sl_p = float(sl)
     curr_hour = datetime.now(IST_ZONE).hour
 
     report = await asyncio.to_thread(

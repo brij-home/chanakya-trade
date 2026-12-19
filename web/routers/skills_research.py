@@ -113,7 +113,15 @@ async def skill_position_size(req: PositionSizeSkillRequest):
                 }
             )
 
-        sl = req.stop_loss if req.stop_loss is not None else round(entry * 0.98, 2)
+        if req.stop_loss is None or req.stop_loss <= 0:
+            return _ok(
+                {
+                    "status": "UNAVAILABLE",
+                    "symbol": req.symbol,
+                    "error": f"Explicit positive stop_loss is required to size {req.symbol}.",
+                }
+            )
+        sl = float(req.stop_loss)
         res = calculate_position_size(
             symbol=req.symbol,
             entry_price=entry,
