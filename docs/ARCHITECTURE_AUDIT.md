@@ -1,6 +1,18 @@
 # ChanakyaTrade — End-to-End Architecture Audit & Remediation Blueprint
 
-**Target Audience:** Automated & human engineering execution (GPT-6.2 Astra / Sol in Codex IDE)  
+> [!NOTE]
+> **STATUS: SUPERSEDED (Pre-PR #47 Snapshot — 2026-12-19)**
+> This Repomix-era audit captured the codebase prior to PR #47 (`ad48b90`, Waves 0–13).
+> Key milestones already completed since this document was written:
+> - **OMS, security, market-rule & truthfulness hardening** (SENSEX `2027-01-01` lot `20 → 25`, post-Dec 7 CAS cutoffs, fail-closed `PREVIEW → preview_hash → CONFIRMED → SUBMITTING`, `__Host-session_id`, CORS/correlation headers, `0` critical/high/low npm vulns).
+> - **Control/Compute split with zero-disk IPC** (`engine/telemetry_ipc.py`: Windows Named Pipe / Unix Domain Socket).
+> - **Consolidated 4-DB + compacted Parquet lake ready** (`oms.db`, `alerts.db`, `platform.db`, `eod_bars.db` relocated out of repo; opt-in `CHANAKYA_USE_CONSOLIDATED_DBS=1`).
+> - **God-module decompositions & SSOT locks:** `web/skills.py` (`7,795 → 474L`), `bot/telegram_bot.py` (`5,155 → 3,517L`), `engine/eod_report_generator.py` (`3,837 → 2,242L`), `engine/alert_evaluator.py` (`4,119 → 3,012L`), `market/fyers_tbt_manager.py` (`5,092 → 4,149L`); `0` `__import__`, `0` timezone-naive clocks, and `0` multiline `except: pass` across all 12 core packages.
+> - **Obsolete `tools/remediate_*` & `scripts/remediate_*` quarantined** under `tools/archive/`.
+>
+> For current live contracts and execution rules, see [`AGENTS.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/AGENTS.md), [`docs/SAFETY_CONTRACTS.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/docs/SAFETY_CONTRACTS.md), and [`docs/FNO_DESK_ROADMAP.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/docs/FNO_DESK_ROADMAP.md).
+
+**Target Audience:** Automated & human engineering execution (historical)  
 **Scope:** Full-stack audit across `brokers/`, `market/`, `engine/`, `web/`, `docker/`, and `macos-app/` (React 19 + Electron)  
 **Visibility Note for Execution Agents:** Findings below are verified from the Repomix bundles of `macos-app/`, `engine/`, `brokers/`, `market/`, `tools/`, and `docker/`. Where high-churn infra files (`web/api.py`, `web/sse.py`, `storage/state_db.py`, `market/event_bus.py`, `market/fyers_ws_arbiter.py`, `engine/auto_alert_engine.py`, `engine/db_pool.py`, `engine/sqlite_store.py`) were truncated at bundle boundaries, agents should inspect those exact files locally before applying patches.
 

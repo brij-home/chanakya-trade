@@ -1,3 +1,6 @@
+# Reverse proxy for ChanakyaTrade HTTPS edge.
+# Default upstream matches docker-compose.yml `app` service.
+# For `--profile split`, set CHANAKYA_UPSTREAM=control:8765.
 {$DOMAIN} {
     encode gzip zstd
     header {
@@ -7,7 +10,7 @@
         Referrer-Policy "strict-origin-when-cross-origin"
         -Server
     }
-    reverse_proxy {$CHANAKYA_UPSTREAM:control:8765} {
+    reverse_proxy {$CHANAKYA_UPSTREAM:app:8765} {
         flush_interval -1
     }
 }

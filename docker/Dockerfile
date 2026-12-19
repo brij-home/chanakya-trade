@@ -1,5 +1,5 @@
 # ── Stage 1: React build ──────────────────────────────────────
-FROM node:20-slim AS web-builder
+FROM node:22-slim AS web-builder
 
 WORKDIR /build
 COPY macos-app/package*.json ./
@@ -32,12 +32,15 @@ RUN pip install --no-cache-dir -e . \
 # Electron package so the FastAPI app can serve the generated frontend.
 COPY --from=web-builder --chown=trader:trader /web/static ./web/static
 
-# Data directory for SQLite + exports & ensure backward-compatible paths route to /data
-RUN mkdir -p /data/exports && chown -R trader:trader /data \
+# Data & IPC directories; route legacy home path cleanly to /data
+RUN mkdir -p /data/exports /run/chanakya && chown -R trader:trader /data /run/chanakya \
     && ln -s /data /home/trader/.trading_platform
 ENV TRADING_PLATFORM_HOME=/data \
     TRADING_PLATFORM_DATA=/data \
-    TRADING_PLATFORM_PDF_DIR=/data/exports
+    TRADING_PLATFORM_PDF_DIR=/data/exports \
+    TZ=Asia/Kolkata \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 # Run as non-root
 USER trader
@@ -45,6 +48,6 @@ USER trader
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD curl -f http://localhost:8765/health || exit 1
+    CMD curl -fsS http://localhost:8765/health/live || exit 1
 
 CMD ["uvicorn", "web.api:app", "--host", "0.0.0.0", "--port", "8765", "--workers", "1"]
