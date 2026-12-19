@@ -201,9 +201,9 @@ def _gate_market_session(
     try:
         from datetime import time as dtime
         from datetime import date as dt_date
-        import zoneinfo
 
-        ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+        from config.constants import IST_ZONE as ist
+
         if ref_dt is not None:
             now_ist = (
                 ref_dt.replace(tzinfo=ist) if ref_dt.tzinfo is None else ref_dt.astimezone(ist)

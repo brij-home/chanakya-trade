@@ -32,7 +32,6 @@ import logging
 import os
 from datetime import datetime, time as dtime, timedelta
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 from market.rule_schedule import expiry_weekday, intraday_squareoff_cutoff
 
@@ -44,7 +43,7 @@ from engine.smt_divergence import evaluate_smt_divergence
 from market.instruments import format_strike
 
 logger = logging.getLogger("chanakya.detectors.smt_sweep")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 _INDEX_SYMBOLS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"})
 

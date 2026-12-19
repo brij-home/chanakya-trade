@@ -56,23 +56,14 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 # Fix Windows charmap / cp1252 codec errors for unicode console prints
-if sys.platform == "win32":
-    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
-    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
-        try:
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except Exception as e_suppressed:
-            logger.debug(f"[agent.core] Non-fatal exception suppressed: {e_suppressed}")
+from config.encoding import fix_windows_console
+
+fix_windows_console()
 
 from rich.console import Console
 from dotenv import load_dotenv

@@ -20,13 +20,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 from storage.consolidated_topology import resolve_store_path
 import numpy as np
 
 logger = logging.getLogger("chanakya.engine.episodic_memory")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 @dataclass

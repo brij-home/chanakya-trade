@@ -32,10 +32,9 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("engine.host_sentinel")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 # Windows Kernel32 Execution State Flags
 # Reference: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate

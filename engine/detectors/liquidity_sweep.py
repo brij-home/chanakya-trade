@@ -29,7 +29,6 @@ from __future__ import annotations
 from datetime import date, datetime
 import logging
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -38,7 +37,7 @@ from engine.alert_model import ActionableBlueprint, AutoAlert
 from engine.option_resolver import is_index_symbol, resolve_option_contract
 
 logger = logging.getLogger("chanakya.detectors.liquidity_sweep")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def _calc_atr(df: pd.DataFrame, period: int = 14) -> float:

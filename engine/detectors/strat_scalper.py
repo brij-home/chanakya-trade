@@ -19,7 +19,6 @@ import logging
 import os
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -34,7 +33,7 @@ from engine.option_resolver import (
 from engine.position_sizer import get_lot_size
 
 logger = logging.getLogger("chanakya.detectors.strat_scalper")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def detect_strat_scalp_setups(

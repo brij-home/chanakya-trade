@@ -6,12 +6,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 from engine.alert_identity import generate_alert_id
 from engine.alert_model import AutoAlert
 
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def detect_circuit_proximity(

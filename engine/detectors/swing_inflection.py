@@ -18,14 +18,13 @@ import logging
 import os
 from datetime import datetime
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 from analysis.inflection_scanner import InflectionSetup, scan_inflections_universe
 from engine.alert_identity import canonical_alert_symbol, generate_alert_id
 from engine.alert_model import AutoAlert
 
 logger = logging.getLogger(__name__)
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def _resolve_swing_horizon_and_eta(setup: InflectionSetup) -> tuple[str, str]:

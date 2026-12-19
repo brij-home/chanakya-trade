@@ -1613,12 +1613,12 @@ def build_index_synthetic_option_chain(
     Generates strikes around ATM with realistic pricing, volume, and OI.
     """
     from datetime import datetime
-    from zoneinfo import ZoneInfo
 
     from market.instruments import canonical_symbol, get_fno_lot_size
     from market.symbol_master import get_strike_step
 
-    _ist = ZoneInfo("Asia/Kolkata")
+    from config.constants import IST_ZONE as _ist
+
     clean_sym = canonical_symbol(symbol)
     is_bse = clean_sym in ("SENSEX", "BANKEX")
     exch = "BFO" if is_bse else "NFO"
@@ -2967,10 +2967,10 @@ def get_iv_surface_snapshot(underlying: str, spot: float = 0.0) -> Any:
     - Fails closed to status='UNAVAILABLE' if live options data is unreachable (Safety Contract #26)
     """
     from datetime import date, datetime
-    from zoneinfo import ZoneInfo
     from engine.iv_surface import build_iv_surface_snapshot
 
-    _ist = ZoneInfo("Asia/Kolkata")
+    from config.constants import IST_ZONE as _ist
+
     clean_u = underlying.replace("NSE:", "").replace("BSE:", "").replace("NFO:", "").strip().upper()
     expiries = get_expiries(clean_u)
     if not expiries:

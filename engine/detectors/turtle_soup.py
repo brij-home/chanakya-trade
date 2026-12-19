@@ -28,7 +28,6 @@ from __future__ import annotations
 import logging
 from datetime import datetime, date
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -38,7 +37,7 @@ from engine.option_resolver import resolve_option_contract, is_index_symbol
 from market.rule_schedule import intraday_squareoff_cutoff
 
 logger = logging.getLogger("chanakya.detectors.turtle_soup")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def _calc_atr(df: pd.DataFrame, period: int = 14) -> float:

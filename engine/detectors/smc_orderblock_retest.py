@@ -36,7 +36,6 @@ import logging
 import os
 from datetime import datetime
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -45,7 +44,7 @@ from engine.alert_model import AutoAlert
 from market.instruments import format_strike
 
 logger = logging.getLogger(__name__)
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 _TIER_PRIORITY = {
     "TIER_1_PRIME": 1,

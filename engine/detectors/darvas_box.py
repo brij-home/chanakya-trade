@@ -15,7 +15,6 @@ import logging
 import os
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional, Union
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
     from engine.detection_context import DetectionContext
 
 logger = logging.getLogger("chanakya.detectors.darvas_box")
-IST = ZoneInfo("Asia/Kolkata")
+from config.constants import IST_ZONE as IST
 
 
 def detect_darvas_box_setups(

@@ -1302,7 +1302,6 @@ def inject_live_tick(
             return df
 
         from market.quotes import get_quote
-        import zoneinfo
 
         if hasattr(df.index, "tz") and df.index.tz is not None:
             df.index = df.index.tz_localize(None)
@@ -1313,7 +1312,8 @@ def inject_live_tick(
         if not q or q.last_price <= 0:
             return df
 
-        ist_zone = zoneinfo.ZoneInfo("Asia/Kolkata")
+        from config.constants import IST_ZONE as ist_zone
+
         now = datetime.now(ist_zone).replace(tzinfo=None)
         today_date = pd.Timestamp(now.date())
 

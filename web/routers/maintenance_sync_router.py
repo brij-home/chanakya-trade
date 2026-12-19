@@ -509,14 +509,14 @@ async def get_compounder_lifecycle(
     is_0dte: bool = False,
 ):
     """Audit position health with multi-mode lifecycle rules."""
-    from zoneinfo import ZoneInfo
+    from config.constants import IST_ZONE
     from engine.alert_identity import canonical_alert_symbol
     from engine.trade_lifecycle import audit_position_lifecycle
 
     clean_sym = canonical_alert_symbol(symbol)
     entry_p = float(entry) if entry > 0 else 100.0
     sl_p = float(sl) if sl > 0 else (entry_p * 0.93)
-    curr_hour = datetime.now(ZoneInfo("Asia/Kolkata")).hour
+    curr_hour = datetime.now(IST_ZONE).hour
 
     report = await asyncio.to_thread(
         audit_position_lifecycle,
