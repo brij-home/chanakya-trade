@@ -28,6 +28,8 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+
+from config.constants import IST_ZONE
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
@@ -498,7 +500,7 @@ def get_crypto_options_snapshot(
         logger.error(f"Failed to fetch Deribit snapshot for {curr}: {e}")
 
     now_utc = datetime.now(timezone.utc).isoformat()
-    now_ist = datetime.now().strftime("%I:%M:%S %p IST")
+    now_ist = datetime.now(IST_ZONE).strftime("%I:%M:%S %p IST")
 
     if not raw_data:
         spot = 0.0

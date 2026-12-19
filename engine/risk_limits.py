@@ -33,6 +33,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
+
+from config.constants import IST_ZONE
 from typing import Generator, Optional
 
 logger = logging.getLogger("engine.risk_limits")
@@ -738,7 +740,7 @@ class RiskLimits:
                     quantity,
                     price,
                     pnl,
-                    datetime.now().isoformat(),
+                    datetime.now(IST_ZONE).isoformat(),
                     acc,
                     md,
                     slv,

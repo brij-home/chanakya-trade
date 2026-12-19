@@ -186,9 +186,7 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         console.print(f"[red]Fatal error: {e}[/red]")
-        import traceback
-
-        traceback.print_exc()
+        logger.exception("Fatal error in app.main")
         exit_code = 1
     finally:
         # Give daemon threads 2 seconds to finish, then force exit

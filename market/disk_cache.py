@@ -20,7 +20,8 @@ logger = logging.getLogger("market.disk_cache")
 
 
 import json
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -47,8 +48,7 @@ def prune_disk_cache(
         return 0
 
     deleted_count = 0
-    now = datetime.now()
-    cutoff_time = (now - timedelta(days=max_age_days)).timestamp()
+    cutoff_time = time.time() - (max_age_days * 86400)
 
     try:
         files = list(target_dir.glob("*.json"))
@@ -102,7 +102,7 @@ def save_cache(key: str, data: list, cache_dir: Optional[Path] = None) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
 
     payload = {
-        "saved_at": datetime.now().isoformat(),
+        "saved_at": datetime.now(timezone.utc).isoformat(),
         "data": data,
     }
     try:
@@ -136,8 +136,9 @@ def load_cache(key: str, cache_dir: Optional[Path] = None) -> tuple[list, Option
         return [], None
 
     try:
-        payload = json.loads(path.read_text())
+        payload = json.loads(path.read_text(encoding="utf-8"))
         cached_at = datetime.fromisoformat(payload["saved_at"])
         return payload["data"], cached_at
-    except Exception:
+    except Exception as e_suppressed:
+        logger.debug(f"[market.disk_cache] Corrupt or unreadable cache {path.name}: {e_suppressed}")
         return [], None

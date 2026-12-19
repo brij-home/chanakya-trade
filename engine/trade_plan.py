@@ -45,7 +45,6 @@ from typing import Any, Optional
 import pandas as pd
 
 logger = logging.getLogger("chanakya.trade_plan")
-from config.constants import IST_ZONE as IST
 from engine.dynamic_risk import resolve_price_tier
 from market.instruments import format_strike
 from market.single_flight_cache import BoundedTTLCache
@@ -256,7 +255,9 @@ def calculate_trade_plan(
 
     Zero hardcoded target multipliers. Zero arbitrary stop loss percentages.
     """
-    now = ref_dt or datetime.now()
+    from config.constants import IST
+
+    now = ref_dt or datetime.now(IST)
     clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
     canonical_dir = normalize_direction(direction)
     is_long = canonical_dir == "LONG"
