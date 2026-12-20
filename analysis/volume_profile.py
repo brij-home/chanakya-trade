@@ -122,30 +122,26 @@ def compute_volume_profile(
         last_close = float(closes[-1]) if len(closes) > 0 and not np.isnan(closes[-1]) else 0.0
         return last_close, last_close, last_close, []
 
-    bins_vol = np.zeros(num_bins)
-
-    # Distribute volume across candle range
-    for i in range(len(df)):
-        c_low = lows[i]
-        c_high = highs[i]
-        c_vol = vols[i]
-
-        if np.isnan(c_low) or np.isnan(c_high) or np.isnan(c_vol) or c_vol <= 0:
-            continue
-
-        # Approximate which bins this candle intersects
-        low_ratio = (c_low - min_p) / bin_size
-        high_ratio = (c_high - min_p) / bin_size
-        if np.isnan(low_ratio) or np.isnan(high_ratio):
-            continue
-
-        start_bin = int(np.clip(low_ratio, 0, num_bins - 1))
-        end_bin = int(np.clip(high_ratio, 0, num_bins - 1))
-
-        count_bins = max(1, end_bin - start_bin + 1)
-        vol_per_bin = c_vol / count_bins
-        for b in range(start_bin, end_bin + 1):
-            bins_vol[b] += vol_per_bin
+    # Vectorized O(N + B) difference-array distribution across candle ranges (exact match to loop)
+    lows_f = np.asarray(lows, dtype=np.float64)
+    highs_f = np.asarray(highs, dtype=np.float64)
+    vols_f = np.asarray(vols, dtype=np.float64)
+    valid = np.isfinite(lows_f) & np.isfinite(highs_f) & np.isfinite(vols_f) & (vols_f > 0.0)
+    diff = np.zeros(num_bins + 1, dtype=np.float64)
+    if np.any(valid):
+        lo_r = (lows_f[valid] - min_p) / bin_size
+        hi_r = (highs_f[valid] - min_p) / bin_size
+        s_bin = np.clip(lo_r, 0, num_bins - 1).astype(np.intp)
+        e_bin = np.clip(hi_r, 0, num_bins - 1).astype(np.intp)
+        ok_ord = e_bin >= s_bin
+        if np.any(ok_ord):
+            s_bin = s_bin[ok_ord]
+            e_bin = e_bin[ok_ord]
+            v_ok = vols_f[valid][ok_ord]
+            vol_per_bin = v_ok / np.maximum(1, e_bin - s_bin + 1)
+            np.add.at(diff, s_bin, vol_per_bin)
+            np.add.at(diff, e_bin + 1, -vol_per_bin)
+    bins_vol = np.cumsum(diff[:num_bins])
 
     total_vol = np.sum(bins_vol)
     if total_vol <= 0:

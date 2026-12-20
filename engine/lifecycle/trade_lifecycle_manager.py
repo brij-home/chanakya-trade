@@ -856,6 +856,105 @@ class TradeLifecycleManager:
                 alert.headline = f"⏱️ {env_tag} VELOCITY TIME-STOP EXIT: {inst_label} (Close at CMP)"
         alert.summary = eval_res.trailing_rationale
 
+        # Attach pure, side-effect-safe Smart Exit Advisories (wall, IV-crush, 0DTE expiry VWAP^3)
+        try:
+            self._attach_smart_exit_advisories(
+                alert, cur_quote_ltp=cur_quote_ltp, eval_res=eval_res
+            )
+        except Exception as exc_se:
+            logger.debug("[TradeLifecycleManager] Smart exit advisory note: %s", exc_se)
+
+    def _attach_smart_exit_advisories(
+        self, alert: AutoAlert, *, cur_quote_ltp: float, eval_res: Any
+    ) -> None:
+        """Evaluate regime-aware wall exit, IV-crush erosion, and 0DTE cubic VWAP pin tightening."""
+        from engine.smart_exit_policy import (
+            evaluate_expiry_vwap_exit_tightening,
+            evaluate_iv_crush_deterioration,
+            evaluate_regime_aware_wall_exit,
+        )
+
+        metrics = alert.metrics if isinstance(alert.metrics, dict) else {}
+        if alert.metrics is None or not isinstance(alert.metrics, dict):
+            alert.metrics = metrics
+        plan = alert.actionable_plan if isinstance(alert.actionable_plan, dict) else {}
+        advisories: dict[str, Any] = {}
+
+        # 1. Regime-conditional opposing OI/structural wall exit (when live inputs exist)
+        spot_val = float(getattr(alert, "underlying_spot", 0.0) or cur_quote_ltp or 0.0)
+        wall_px = metrics.get("opposing_oi_wall") or plan.get("opposing_oi_wall")
+        atr_15m = metrics.get("atr_15m") or metrics.get("atr_14")
+        if wall_px and atr_15m and spot_val > 0:
+            uni_reg = metrics.get("unified_regime") or {}
+            gex_reg = str(
+                metrics.get("net_gex_regime")
+                or (uni_reg.get("net_gex_regime") if isinstance(uni_reg, dict) else None)
+                or "UNAVAILABLE"
+            )
+            wall_dec = evaluate_regime_aware_wall_exit(
+                direction=str(getattr(alert, "direction", "BULLISH")),
+                spot=spot_val,
+                wall_price=float(wall_px),
+                atr_15m=float(atr_15m),
+                net_gex_regime=gex_reg,
+                wall_oi_change=metrics.get("opposing_wall_oi_change"),
+                mlofi_aligned=metrics.get("mlofi_aligned"),
+            )
+            if wall_dec.action != "UNAVAILABLE":
+                advisories["wall_exit"] = wall_dec.to_dict()
+
+        # 2. IV-crush deterioration check for long option positions
+        is_opt = is_alert_option_premium_level(alert)
+        if is_opt and not is_option_seller(alert):
+            entry_iv = metrics.get("entry_iv") or (plan.get("option_plan") or {}).get("iv")
+            curr_iv = metrics.get("current_iv") or getattr(alert, "iv", None)
+            if entry_iv and curr_iv:
+                iv_dec = evaluate_iv_crush_deterioration(
+                    entry_iv=float(entry_iv),
+                    current_iv=float(curr_iv),
+                    pnl_pct=float(getattr(eval_res, "pnl_pct", 0.0) or 0.0),
+                    is_option_buyer=True,
+                )
+                if iv_dec.get("status") != "UNAVAILABLE":
+                    advisories["iv_crush"] = iv_dec
+
+        # 3. Post-Dec-7 0DTE 15:00-15:30 IST expiry VWAP^3 convergence tightening
+        is_0dte = bool(
+            metrics.get("is_0dte")
+            or str(getattr(alert, "expiry_type", "") or "").upper() in ("0DTE", "EXPIRY_DAY")
+        )
+        if is_0dte and spot_val > 0:
+            exp_dec = evaluate_expiry_vwap_exit_tightening(
+                str(getattr(alert, "symbol", "") or ""),
+                live_spot=spot_val,
+                is_expiry=True,
+                in_profit=float(getattr(eval_res, "pnl_pct", 0.0) or 0.0) > 0.0,
+            )
+            if exp_dec.get("action") != "NONE":
+                advisories["expiry_vwap"] = exp_dec
+
+        if not advisories:
+            return
+
+        prev_adv = metrics.get("smart_exit_advisory") or {}
+        metrics["smart_exit_advisory"] = advisories
+        # Emit immutable audit trail only on actionable state transitions
+        if hasattr(alert, "record_audit"):
+            for k, payload in advisories.items():
+                cur_act = payload.get("action") or payload.get("status")
+                prev_act = (
+                    (prev_adv.get(k) or {}).get("action") or (prev_adv.get(k) or {}).get("status")
+                    if isinstance(prev_adv, dict)
+                    else None
+                )
+                if cur_act and cur_act not in ("HOLD", "OK", "NONE") and cur_act != prev_act:
+                    alert.record_audit(
+                        f"SMART_EXIT_{k.upper()}_{cur_act}",
+                        str(payload.get("reason") or f"Smart exit advisory: {cur_act}"),
+                        actor="SmartExitPolicy",
+                        details=payload,
+                    )
+
 
 # Global singleton instance
 trade_lifecycle_manager = TradeLifecycleManager()

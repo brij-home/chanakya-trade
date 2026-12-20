@@ -141,10 +141,13 @@ def extract_structural_levels(
     *,
     daily_levels: Optional[Any] = None,
     gex_snapshot: Optional[Any] = None,
+    session_bars: Optional[pd.DataFrame] = None,
+    precomputed_dpoc: Optional[float] = None,
+    compute_dpoc: bool = True,
 ) -> list[StructuralLevel]:
     """Extract strictly causal structural levels from session prefix + prior-day/GEX context."""
     levels: list[StructuralLevel] = []
-    sess = _latest_session_bars(bars_5m)
+    sess = session_bars if session_bars is not None else _latest_session_bars(bars_5m)
 
     # 1. Session VWAP & Initial Balance (first 12 x 5m bars = 60 mins)
     if not sess.empty:
@@ -244,8 +247,12 @@ def extract_structural_levels(
                 if s_val > 0:
                     levels.append(StructuralLevel(s_name, round(s_val, 2), s_role, "STRADDLE_BAND"))
 
-    # 2b. Session Developing POC (causal from current session prefix bars)
-    if not sess.empty and len(sess) >= 4:
+    # 2b. Session Developing POC (reuse precomputed value to avoid duplicate AMT profile builds)
+    if precomputed_dpoc is not None and precomputed_dpoc > 0:
+        levels.append(
+            StructuralLevel("DPOC", round(float(precomputed_dpoc), 2), "PIVOT", "AMT_DPOC")
+        )
+    elif compute_dpoc and not sess.empty and len(sess) >= 4:
         try:
             from analysis.volume_profile import compute_developing_poc_migration
 
@@ -473,8 +480,28 @@ def evaluate_symbol_stage(
     if spot <= 0 or atr_14 <= 0:
         return None
 
+    # Compute session slice and developing POC ONCE per evaluation (avoids 2x duplicate AMT work)
+    sess_bars_cur = _latest_session_bars(norm_5m)
+    _amt_mig: Optional[dict[str, Any]] = None
+    _dpoc_val: Optional[float] = None
+    if sess_bars_cur is not None and len(sess_bars_cur) >= 4:
+        try:
+            from analysis.volume_profile import compute_developing_poc_migration
+
+            _amt_mig = compute_developing_poc_migration(sess_bars_cur)
+            _cand_dpoc = float(_amt_mig.get("developing_poc") or 0.0)
+            if _cand_dpoc > 0:
+                _dpoc_val = _cand_dpoc
+        except Exception as exc_dpoc:
+            logger.debug(f"[LevelStateMachine] dPOC precompute note for {clean}: {exc_dpoc}")
+
     levels = extract_structural_levels(
-        norm_5m, daily_levels=daily_levels, gex_snapshot=gex_snapshot
+        norm_5m,
+        daily_levels=daily_levels,
+        gex_snapshot=gex_snapshot,
+        session_bars=sess_bars_cur,
+        precomputed_dpoc=_dpoc_val,
+        compute_dpoc=False,
     )
     if not levels:
         return None
@@ -733,7 +760,6 @@ def evaluate_symbol_stage(
     )
 
     # Pullback volume dry-up & Hawkes/OFI retest confirmation
-    sess_bars_cur = _latest_session_bars(norm_5m)
     vol_dryup_retest = False
     if len(sess_bars_cur) >= 5 and "volume" in sess_bars_cur.columns:
         v_s = sess_bars_cur["volume"].astype(float)
@@ -773,7 +799,7 @@ def evaluate_symbol_stage(
         o_now = float(norm_5m["open"].iloc[-1]) if "open" in norm_5m.columns else prev_close_5m
         hawkes_ofi_confirmed = (c_now > o_now) if direction == "BULLISH" else (c_now < o_now)
 
-    # Check AMT value context (dPOC migration, VA relationship, Virgin POC proximity)
+    # Check AMT value context (reuse single _amt_mig computed above — zero duplicate histogram build)
     amt_evidence: dict[str, Any] = {
         "poc_migration": None,
         "developing_poc": None,
@@ -782,10 +808,9 @@ def evaluate_symbol_stage(
     }
     try:
         from analysis.auction_market_profile import evaluate_value_area_relationship
-        from analysis.volume_profile import compute_developing_poc_migration
 
-        if len(sess_bars_cur) >= 4:
-            mig = compute_developing_poc_migration(sess_bars_cur)
+        if isinstance(_amt_mig, dict):
+            mig = _amt_mig
             amt_evidence["poc_migration"] = mig.get("poc_migration")
             amt_evidence["developing_poc"] = mig.get("developing_poc")
             d_vah = float(mig.get("developing_vah") or 0.0)

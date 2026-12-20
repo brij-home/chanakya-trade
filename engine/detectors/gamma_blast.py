@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import datetime
 from typing import Any, Optional
 
+from config.constants import FNO_INDEX_ROOTS, IST
 from engine.alert_expiry import classify_expiry_type
 from engine.alert_identity import (
     generate_alert_id,
@@ -17,14 +19,49 @@ from engine.alert_identity import (
 )
 from engine.alert_model import AutoAlert
 from market.instruments import format_strike
-
-import time
+from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
-from config.constants import FNO_INDEX_ROOTS, IST
 
-# Short-term strike snapshot cache: contract_key -> (timestamp, oi, volume)
-_STRIKE_OI_SNAPSHOTS: dict[str, tuple[float, int, int]] = {}
+
+class _BoundedStrikeSnapshotCache:
+    """Thread-safe, LRU-bounded strike OI snapshot store backed by BoundedTTLCache (SSOT)."""
+
+    def __init__(self, max_size: int = 4096) -> None:
+        # Freshness window (<=300s) is checked against caller timestamp (supports mocked clocks).
+        self._cache: BoundedTTLCache[str, tuple[float, int, int]] = BoundedTTLCache(
+            ttl_seconds=None, max_size=max_size, name="gamma_blast_oi_snapshots"
+        )
+
+    def get(
+        self, key: str, default: Optional[tuple[float, int, int]] = None
+    ) -> Optional[tuple[float, int, int]]:
+        val = self._cache.get(key)
+        return val if val is not None else default
+
+    def __getitem__(self, key: str) -> tuple[float, int, int]:
+        val = self._cache.get(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __setitem__(self, key: str, value: tuple[float, int, int]) -> None:
+        self._cache.set(key, value, timestamp=float(value[0]))
+
+    def clear(self) -> int:
+        return self._cache.clear()
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+
+# Bounded strike snapshot cache: contract_key -> (timestamp, oi, volume)
+_STRIKE_OI_SNAPSHOTS = _BoundedStrikeSnapshotCache(max_size=4096)
+
+
+def reset_all() -> None:
+    """Reset module-level strike OI snapshot cache (session/test reset hook)."""
+    _STRIKE_OI_SNAPSHOTS.clear()
 
 
 def compute_gamma_conviction(

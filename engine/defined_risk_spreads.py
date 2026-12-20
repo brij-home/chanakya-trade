@@ -75,6 +75,7 @@ class DefinedRiskSpread:
     quoted_legs_count: int = 0
     l2_clean_legs_count: int = 0
     buy_wings_l2_clean: bool = False
+    credit_safety: Optional[dict[str, Any]] = None
 
     @property
     def flow_type(self) -> Literal["NET_DEBIT", "NET_CREDIT"]:
@@ -106,6 +107,7 @@ class DefinedRiskSpread:
             "quoted_legs_count": self.quoted_legs_count,
             "l2_clean_legs_count": self.l2_clean_legs_count,
             "buy_wings_l2_clean": self.buy_wings_l2_clean,
+            "credit_safety": self.credit_safety,
             "legs": [
                 {
                     "symbol": leg.symbol,
@@ -1407,6 +1409,34 @@ def build_defined_risk_spread(
         quoted_legs = 0
         prov_label = "BS_SYNTHETIC_ESTIMATE"
 
+    credit_safety_info: Optional[dict[str, Any]] = None
+    if strategy in ("IRON_CONDOR", "IRON_FLY", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD") and legs:
+        _leg_dicts: list[dict[str, Any]] = []
+        for leg in legs:
+            c_match = _match_chain_contract(
+                chain_cache, leg.strike, leg.option_type, expiry_date=leg.expiry
+            )
+            bid_val = (
+                float(_c_attr(c_match, "bid", 0.0) or _c_attr(c_match, "bid_price", 0.0) or 0.0)
+                if c_match is not None
+                else 0.0
+            )
+            ask_val = (
+                float(_c_attr(c_match, "ask", 0.0) or _c_attr(c_match, "ask_price", 0.0) or 0.0)
+                if c_match is not None
+                else 0.0
+            )
+            _leg_dicts.append(
+                {
+                    "side": leg.side,
+                    "option_type": leg.option_type,
+                    "bid": bid_val,
+                    "ask": ask_val,
+                    "lots": max(1, int(leg.quantity // max(1, leg.lot_size))),
+                }
+            )
+        credit_safety_info = verify_multileg_credit_safety(_leg_dicts)
+
     return DefinedRiskSpread(
         strategy_name=strategy,
         underlying=sym,
@@ -1425,6 +1455,7 @@ def build_defined_risk_spread(
         quoted_legs_count=quoted_legs,
         l2_clean_legs_count=l2_clean_legs,
         buy_wings_l2_clean=buy_wings_l2_clean,
+        credit_safety=credit_safety_info,
     )
 
 
