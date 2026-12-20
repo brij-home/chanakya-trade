@@ -426,12 +426,8 @@ def run_orderflow_and_adr_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str,
     # 20. ADR (Average Daily Range) Exhaustion Gate:
     # Prevent buying the high of the day when asset has already exhausted >= 80% of its ADR/ATR,
     # or shorting the low of the day when >= 80% of ADR is exhausted.
-    adr_val = (
-        metrics_dict.get("adr")
-        or metrics_dict.get("atr")
-        or getattr(alert, "adr", None)
-        or getattr(alert, "atr", None)
-    )
+    # Use daily ADR strictly — never conflate intraday ATR with Average Daily Range (ADR)
+    adr_val = metrics_dict.get("adr") or getattr(alert, "adr", None)
     dh = float(metrics_dict.get("day_high") or getattr(alert, "day_high", 0.0) or 0.0)
     dl = float(metrics_dict.get("day_low") or getattr(alert, "day_low", 0.0) or 0.0)
     consumed_pct = metrics_dict.get("adr_consumed_pct")

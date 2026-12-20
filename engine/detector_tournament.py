@@ -800,9 +800,22 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             np.sqrt((alpha * beta_p) / (((alpha + beta_p) ** 2) * (alpha + beta_p + 1.0)))
         )
         ucb = wr_post + float(np.sqrt(0.5 * log_total / max(1, trades + 2)))
-        # Approximate Sharpe-like t-stat vs multiple-testing selection hurdle
-        t_stat = net_e * float(np.sqrt(max(1, trades)))
-        dsr_z = round(t_stat - z_max_exp, 4)
+        # True Bailey-Lopez de Prado DSR when per-trade return series exists; else t-stat hurdle
+        _ret_series = stats.get("returns")
+        if isinstance(_ret_series, (list, tuple)) and len(_ret_series) >= 20:
+            from engine.statistical_governance import compute_deflated_sharpe_ratio
+
+            _dsr_res = compute_deflated_sharpe_ratio(_ret_series, n_trials=n_trials)
+            dsr_z = (
+                round(float(_dsr_res.dsr_probability), 4)
+                if _dsr_res.dsr_probability is not None
+                else round((net_e * float(np.sqrt(max(1, trades)))) - z_max_exp, 4)
+            )
+            dsr_method = "BAILEY_LDP_DSR"
+        else:
+            t_stat = net_e * float(np.sqrt(max(1, trades)))
+            dsr_z = round(t_stat - z_max_exp, 4)
+            dsr_method = "APPROX_TSTAT_HURDLE"
 
         if gov == "SHADOW_QUARANTINE":
             weight = 0.0
@@ -826,6 +839,7 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             "thompson_posterior_mean": round(wr_post, 4),
             "thompson_posterior_std": round(post_std, 4),
             "deflated_sharpe_z": dsr_z,
+            "dsr_method": dsr_method,
         }
     return out
 
@@ -1228,11 +1242,6 @@ def run_detector_tournament(
                         )
 
                 outcomes = oos_outcomes
-                for b_k, b_val in sess_map.items():
-                    if b_val["trades"] > 0:
-                        per_session.setdefault(b_k, []).extend(
-                            [float(b_val["net_expectancy_r"])] * int(b_val["trades"])
-                        )
 
                 if collect_meta_samples and outcomes:
                     high_arr = df["high"].to_numpy(dtype=float)

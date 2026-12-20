@@ -371,7 +371,7 @@ def _compute_trinity_0dte_neutral_context(
 
     alert = AutoAlert(
         alert_id=generate_alert_id(
-            symbol, "DEFINED_RISK_NEUTRAL", variant="fly" if is_s3_fly else "condor"
+            symbol, "DEFINED_RISK_NEUTRAL", variant="fly" if is_s3_fly else "s4-condor"
         ),
         alert_type="DEFINED_RISK_NEUTRAL",
         stage="ACTIONABLE",

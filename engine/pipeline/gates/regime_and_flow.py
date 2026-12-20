@@ -326,9 +326,23 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
     metrics_d = getattr(alert, "metrics", {}) or {}
     if isinstance(metrics_d, dict):
         cvd_bias = str(metrics_d.get("cvd_bias") or metrics_d.get("cvd_divergence") or "").upper()
-        depth_ratio = float(
-            metrics_d.get("depth_imbalance") or metrics_d.get("order_book_depth_imbalance") or 1.0
+        # Separate bid/ask quantity ratio (>1x) from bounded [-1, +1] OBI
+        _raw_ratio = metrics_d.get("bid_ask_ratio") or metrics_d.get("depth_ratio")
+        _raw_obi = (
+            metrics_d.get("obi_50")
+            if metrics_d.get("obi_50") is not None
+            else (
+                metrics_d.get("depth_imbalance")
+                if metrics_d.get("depth_imbalance") is not None
+                else metrics_d.get("order_book_depth_imbalance")
+            )
         )
+        depth_ratio = float(_raw_ratio) if _raw_ratio is not None else 1.0
+        obi_val = (
+            float(_raw_obi) if (_raw_obi is not None and -1.0 <= float(_raw_obi) <= 1.0) else None
+        )
+        if _raw_ratio is None and _raw_obi is not None and abs(float(_raw_obi)) > 1.0:
+            depth_ratio = float(_raw_obi)
         depth_skew = str(metrics_d.get("depth_skew") or "").upper()
 
         is_breakout_type = any(
@@ -350,11 +364,13 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
                         f"Order Flow CVD Exhaustion Veto / Bull Trap Veto: Passive institutional distribution / CVD divergence detected at resistance on {clean_sym} ({cvd_bias}).",
                         flags,
                     )
-                if depth_ratio > 3.0 and depth_skew == "SELLER_HEAVY":
+                if (depth_ratio > 3.0 and depth_skew == "SELLER_HEAVY") or (
+                    obi_val is not None and obi_val <= -0.50
+                ):
                     flags["order_book_sanctity_valid"] = False
                     return (
                         False,
-                        f"Order Book Wall Trap: Massive ask depth overhang ({depth_ratio:.1f}x seller skew) at breakout resistance on {clean_sym}.",
+                        f"Order Book Wall Trap: Massive ask depth overhang (ratio={depth_ratio:.1f}x, obi={obi_val}) at breakout resistance on {clean_sym}.",
                         flags,
                     )
             # Bear Trap: Price breaking down, but CVD indicates accumulation or massive bid floor
@@ -371,11 +387,13 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
                         f"Order Flow CVD Absorption Veto: Passive institutional accumulation / CVD divergence detected at support on {clean_sym} ({cvd_bias}). Aggressive sellers are being absorbed by passive institutional limit bids at the lows.",
                         flags,
                     )
-                if depth_ratio > 3.0 and depth_skew == "BUYER_HEAVY":
+                if (depth_ratio > 3.0 and depth_skew == "BUYER_HEAVY") or (
+                    obi_val is not None and obi_val >= 0.50
+                ):
                     flags["order_book_sanctity_valid"] = False
                     return (
                         False,
-                        f"Order Book Floor Trap: Massive bid depth floor ({depth_ratio:.1f}x buyer skew) at breakdown support on {clean_sym}.",
+                        f"Order Book Floor Trap: Massive bid depth floor (ratio={depth_ratio:.1f}x, obi={obi_val}) at breakdown support on {clean_sym}.",
                         flags,
                     )
 

@@ -285,12 +285,17 @@ def detect_liquidity_inversion(
         conf_score += 3
     conf_score = min(88, conf_score)
 
+    from config.constants import BSE_INDEX_OPTION_ROOTS
+
+    _exch_li = (
+        ("BFO" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NFO") if (is_idx or has_opt) else "NSE"
+    )
     alert = AutoAlert(
         alert_id=alert_id,
         alert_type="LIQUIDITY_INVERSION",
         stage=alert_stage,
         symbol=clean_sym,
-        exchange="NFO" if (is_idx or has_opt) else "NSE",
+        exchange=_exch_li,
         direction=direction,
         headline=headline,
         summary=summary,

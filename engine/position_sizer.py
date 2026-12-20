@@ -1497,6 +1497,7 @@ def generate_execution_ticket(
     bid: Optional[float] = None,
     ask: Optional[float] = None,
     segment: str | None = None,
+    expiry_date: Optional[Any] = None,
 ) -> dict[str, Any]:
     """
     Builds a capital-calibrated order draft. It is executable only when the risk
@@ -1539,6 +1540,10 @@ def generate_execution_ticket(
         if canonical_lot_size <= 0:
             raise RuntimeError(f"Current contract lot size is unavailable for {raw_symbol}")
 
+    _resolved_expiry = expiry_date
+    if _resolved_expiry is None and contract_like and isinstance(contract_info, dict):
+        _resolved_expiry = contract_info.get("expiryDate") or contract_info.get("expiry")
+
     if alert_type:
         res = calculate_position_size_for_alert(
             symbol=raw_symbol,
@@ -1550,6 +1555,7 @@ def generate_execution_ticket(
             max_risk_pct=max_risk_pct,
             is_fno=is_fno or contract_like,
             conviction_tier=conviction_tier,
+            expiry_date=_resolved_expiry,
         )
     else:
         res = calculate_position_size(
@@ -1841,7 +1847,7 @@ def calculate_episodic_kelly_position_size(
             vix_regime=vix_regime,
             day_archetype=day_archetype,
             vpin_regime=vpin_regime,
-            top_k=8,
+            top_k=60,
         )
         sample_size = analogies.sample_size
         if sample_size >= 3:
@@ -1853,23 +1859,23 @@ def calculate_episodic_kelly_position_size(
     except Exception as e_mem:
         logger.debug(f"[PositionSizer] Episodic memory query bypassed: {e_mem}")
 
-    if sample_size >= 3 and avg_mae > 0:
+    # Require statistically meaningful sample (N >= 50) before applying empirical Kelly.
+    # Below threshold, remain UNCALIBRATED at neutral 1.0x volatility risk-parity baseline.
+    if sample_size >= 50 and avg_mae > 0:
         p = win_rate / 100.0
         b = avg_mfe / avg_mae
         # Raw Kelly Fraction: f* = (p * b - (1 - p)) / b
         raw_kelly = (p * b - (1.0 - p)) / b if b > 0 else 0.0
-        # Institutional Quarter-Kelly dampener
-        if raw_kelly <= 0 or p < 0.40 or calib == "HIGH_MAE_DRAWDOWN_PRONE":
-            quarter_kelly = 0.35  # Capital preservation throttle
-        elif p >= 0.75 and avg_mfe >= 2.0:
-            quarter_kelly = min(1.50, max(1.15, raw_kelly * 2.0))  # Conviction scale-up
+        # True Quarter-Kelly dampener (strictly <= 1.0x, zero leverage amplification)
+        if raw_kelly <= 0 or calib == "HIGH_MAE_DRAWDOWN_PRONE":
+            quarter_kelly = 0.0
         else:
-            quarter_kelly = max(0.50, min(1.20, raw_kelly * 1.5))
+            quarter_kelly = max(0.0, min(1.0, round(raw_kelly * 0.25, 4)))
         _base_wr: Optional[float] = p
         _base_pf: Optional[float] = round(b, 2)
     else:
         raw_kelly = 0.0
-        quarter_kelly = 1.0  # Neutral volatility risk-parity baseline when sample_size < 3
+        quarter_kelly = 1.0  # Neutral volatility risk-parity baseline when sample_size < 50
         _base_wr = None
         _base_pf = None
 

@@ -180,14 +180,25 @@ def test_hawkes_recursive_kernel_stationarity_decay_and_exhaustion():
         asks=[{"price": 24001.0, "quantity": 100, "orders": 2}],
         timestamp=100.0,
     )
-    # 3 rapid buy-side OFI events separated by 0.2s
+    # 3 rapid buy-side OFI events separated by 0.2s (volume-scaled Hawkes jump)
     ts_list = [100.2, 100.4, 100.6]
+    top_depths = [100.0]
+    p_bb, p_bq, p_ba, p_aq = 24000.0, 100.0, 24001.0, 100.0
     expected_r = 0.0
     for idx, ts in enumerate(ts_list, start=1):
-        expected_r = expected_r * math.exp(-1.0 * 0.2) + 1.0
+        bb, bq = 24000.0 + idx * 0.5, float(120 + idx * 10)
+        ba, aq = 24001.0 + idx * 0.5, 100.0
+        top_depths.append(max(1.0, 0.5 * (bq + aq)))
+        med_d = sorted(top_depths)[len(top_depths) // 2]
+        delta_b = bq if bb > p_bb else (bq - p_bq if bb == p_bb else -p_bq)
+        delta_a = -p_aq if ba > p_ba else (aq - p_aq if ba == p_ba else aq)
+        ofi_r = delta_b - delta_a
+        jump = max(0.5, min(3.0, math.log1p(abs(ofi_r) / max(1.0, med_d))))
+        expected_r = expected_r * math.exp(-1.0 * 0.2) + jump
+        p_bb, p_bq, p_ba, p_aq = bb, bq, ba, aq
         book.batch_update(
-            bids=[{"price": 24000.0 + idx * 0.5, "quantity": 120 + idx * 10, "orders": 2}],
-            asks=[{"price": 24001.0 + idx * 0.5, "quantity": 100, "orders": 2}],
+            bids=[{"price": bb, "quantity": int(bq), "orders": 2}],
+            asks=[{"price": ba, "quantity": int(aq), "orders": 2}],
             timestamp=ts,
         )
 

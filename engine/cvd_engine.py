@@ -295,8 +295,11 @@ class SymbolCVDTracker:
         with self._lock:
             self._cum_delta = 0.0
             self._total_volume = 0.0
+            self._unclassified_volume = 0.0
             self._last_price = 0.0
             self._history.clear()
+            if hasattr(self, "_tick_sides"):
+                self._tick_sides.clear()
 
 
 # ── Global CVD Registry ──

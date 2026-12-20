@@ -237,7 +237,6 @@ def _fit_gbdt_isotonic_bundle(
         return None
     try:
         from sklearn.ensemble import GradientBoostingClassifier
-        from sklearn.isotonic import IsotonicRegression
     except Exception:
         return None
 
@@ -269,13 +268,15 @@ def _fit_gbdt_isotonic_bundle(
     iso_y: list[float] = [0.0, 1.0]
     conformal_q_by_regime: dict[str, float] = {"GLOBAL": 0.14}
 
+    cal_method = "IDENTITY"
     if fit_end < n_tr:
+        from engine.statistical_governance import fit_monotone_calibrator
+
         p1_cal = gb1.predict_proba(X_imp[fit_end:])[:, 1]
         p2_cal = gb2.predict_proba(X_imp[fit_end:])[:, 1]
-        iso = IsotonicRegression(out_of_bounds="clip")
-        iso.fit(p1_cal, y_tr[fit_end:])
-        iso_x = [round(float(v), 6) for v in iso.X_thresholds_.tolist()]
-        iso_y = [round(float(v), 6) for v in iso.y_thresholds_.tolist()]
+        iso_x, iso_y, cal_method = fit_monotone_calibrator(
+            p1_cal, y_tr[fit_end:], isotonic_min_samples=250
+        )
         p_cal = 0.7 * np.interp(p1_cal, iso_x, iso_y) + 0.3 * p2_cal
         # Nonconformity residual combines calibration residual + epistemic disagreement
         nonconf = np.abs(y_tr[fit_end:] - p_cal) * 0.35 + np.abs(p1_cal - p2_cal) * 0.65
@@ -294,6 +295,7 @@ def _fit_gbdt_isotonic_bundle(
         "gb2": _export_gbdt_model(gb2),
         "iso_x": iso_x,
         "iso_y": iso_y,
+        "cal_method": cal_method,
         "means_ext": [round(float(v), 6) for v in means_ext.tolist()],
         "conformal_q_by_regime": conformal_q_by_regime,
     }

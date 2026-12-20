@@ -1804,6 +1804,7 @@ class FyersTbtManager:
         ask_walls: list[dict[str, Any]],
         bids: Optional[list[dict[str, Any]]] = None,
         asks: Optional[list[dict[str, Any]]] = None,
+        executed_qty_since_last: Optional[int] = None,
     ) -> dict[str, Any]:
         """
         Audits wall duration, resting absorption, and fleeing/spoof behavior.
@@ -1826,12 +1827,13 @@ class FyersTbtManager:
         )
         lot_floor = 1000
         try:
-            from market.instruments import get_lot_size
+            from market.instruments import get_fno_lot_size
 
-            lot_sz = int(get_lot_size(sym_u) or 0)
+            lot_sz = int(get_fno_lot_size(sym_u) or 0)
             if lot_sz > 1:
                 lot_floor = lot_sz * (35 if "FUT" in sym_u else 15)
-        except Exception:
+        except Exception as exc_lot:
+            logger.debug("[TBT] Lot size fallback for %s: %s", sym_u, exc_lot)
             lot_floor = 2500 if "FUT" in sym_u else 1500
         if level_qtys:
             med_q = level_qtys[len(level_qtys) // 2]
@@ -1924,23 +1926,48 @@ class FyersTbtManager:
             promoted_to_top2 = (
                 w_side == "BID" and top2_bid_floor is not None and w_price >= top2_bid_floor
             ) or (w_side == "ASK" and top2_ask_ceil is not None and w_price <= top2_ask_ceil)
-            # If the disappeared wall had substantial institutional size and was near spot (<= 0.15%), it's a fleeing wall
+            # Cancel-vs-fill wall durability attribution (never tag genuine absorption as spoofing)
             if (
                 not promoted_to_top2
                 and rec["peak_qty"] >= spoof_min_qty
                 and rec.get("distance_pct", 1.0) <= 0.15
             ):
-                flee_evt = {
-                    "side": rec["side"],
-                    "price": rec["price"],
-                    "qty": rec["peak_qty"],
-                    "timestamp": now,
-                    "duration": rec.get("duration", 0.0),
-                }
-                state["recent_fleeing"].append(flee_evt)
-                logger.info(
-                    f"[TbtManager] SPOOF DETECTED on {symbol}: {rec['side']} wall of {rec['peak_qty']:,} @ ₹{rec['price']} fled at distance {rec.get('distance_pct', 0):.2f}%"
-                )
+                peak_q = int(rec["peak_qty"])
+                if executed_qty_since_last is not None and executed_qty_since_last >= 0:
+                    consumed_q = min(peak_q, int(executed_qty_since_last))
+                    canceled_q = max(0, peak_q - consumed_q)
+                    cancel_ratio: Optional[float] = round(canceled_q / max(1, peak_q), 4)
+                    event_kind = (
+                        "ABSORBED_BY_FILL" if cancel_ratio < 0.65 else "LIQUIDITY_WITHDRAWN"
+                    )
+                else:
+                    consumed_q = None
+                    canceled_q = None
+                    cancel_ratio = None
+                    event_kind = "LIQUIDITY_WITHDRAWN"
+
+                if event_kind == "LIQUIDITY_WITHDRAWN":
+                    flee_evt = {
+                        "side": rec["side"],
+                        "price": rec["price"],
+                        "qty": peak_q,
+                        "consumed_qty": consumed_q,
+                        "canceled_qty": canceled_q,
+                        "cancel_ratio": cancel_ratio,
+                        "event_type": event_kind,
+                        "timestamp": now,
+                        "duration": rec.get("duration", 0.0),
+                    }
+                    state["recent_fleeing"].append(flee_evt)
+                    logger.info(
+                        f"[TbtManager] LIQUIDITY_WITHDRAWN on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
+                        f"(cancel_ratio={cancel_ratio}) at distance {rec.get('distance_pct', 0):.2f}%"
+                    )
+                else:
+                    logger.debug(
+                        f"[TbtManager] ABSORBED_BY_FILL on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
+                        f"(consumed={consumed_q:,}, cancel_ratio={cancel_ratio})"
+                    )
             del active[k]
 
         # Prune events older than 45s

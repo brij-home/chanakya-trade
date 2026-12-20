@@ -10,7 +10,7 @@ Comprehensive unit tests for:
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -113,20 +113,17 @@ def test_detect_preopen_bias_trend_expansion_archetype(monkeypatch):
 
     with patch("engine.detectors.preopen_bias.get_daily_levels", return_value=mock_dl):
         with patch("analysis.gex.get_gex_analysis") as mock_gex:
-            mock_gex.return_value = MagicMock(
-                call_wall=24600.0,
-                put_wall=24300.0,
-                gamma_flip=24450.0,
-                dex_regime="DEALER_NET_SHORT_DELTA",
-                dex_neutral_level=24480.0,
-                total_net_gex_cr=120.0,
-                total_net_dex_cr=-350.0,
-                to_dict=lambda: {
-                    "call_wall": 24600.0,
-                    "put_wall": 24300.0,
-                    "dex_regime": "DEALER_NET_SHORT_DELTA",
-                },
-            )
+            mock_gex.return_value = {
+                "status": "ok",
+                "call_wall": 24600.0,
+                "put_wall": 24300.0,
+                "gamma_flip": 24450.0,
+                "zero_gamma_level": 24450.0,
+                "dex_regime": "DEALER_NET_SHORT_DELTA",
+                "dex_neutral_level": 24480.0,
+                "total_net_gex_cr": 120.0,
+                "total_net_dex_cr": -350.0,
+            }
 
             alerts = detect_preopen_bias(
                 underlying="NIFTY",
@@ -367,18 +364,20 @@ def test_get_realtime_orderbook_greeks_confluence():
         "fortress_ask_wall_confirmed": False,
     }
 
-    mock_gex_obj = MagicMock(
-        call_wall=24500.0,
-        put_wall=24400.0,  # Aligns with DOM Bid Wall at 24400!
-        gamma_flip=24420.0,
-        dex_regime="DEALER_NET_SHORT_DELTA",
-        dex_neutral_level=24440.0,
-        total_net_gex_cr=210.0,
-        total_net_dex_cr=-450.0,
-    )
+    mock_gex_dict = {
+        "status": "ok",
+        "call_wall": 24500.0,
+        "put_wall": 24400.0,  # Aligns with DOM Bid Wall at 24400!
+        "gamma_flip": 24420.0,
+        "zero_gamma_level": 24420.0,
+        "dex_regime": "DEALER_NET_SHORT_DELTA",
+        "dex_neutral_level": 24440.0,
+        "total_net_gex_cr": 210.0,
+        "total_net_dex_cr": -450.0,
+    }
 
     with patch("market.fyers_tbt_manager.fyers_tbt_manager.get_50_depth", return_value=mock_depth):
-        with patch("analysis.gex.get_gex_analysis", return_value=mock_gex_obj):
+        with patch("analysis.gex.get_gex_analysis", return_value=mock_gex_dict):
             res = get_realtime_orderbook_greeks("NIFTY", spot=24410.0)
 
     assert res["symbol"] == "NIFTY"

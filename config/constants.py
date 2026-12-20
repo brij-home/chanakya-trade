@@ -160,13 +160,13 @@ INDEX_SCREENER_DESK_DETECTORS: frozenset[str] = INDEX_GG4_DESK_DETECTORS | froze
 #: Default analysis cache TTL in seconds (15 minutes)
 ANALYSIS_CACHE_TTL_SECONDS: int = 900
 
-# ── Interest Rate & Macro Valuation Benchmarks (SSOT) ─────────────────────────
+# ── Interest Rate & Macro Valuation Benchmarks (SSOT — updated Dec 4, 2026 RBI MPC) ────
 
-#: Canonical RBI risk-free rate in decimal form (6.50% repo / 91-day T-bill baseline)
-RISK_FREE_RATE: float = 0.065
+#: Canonical risk-free rate in decimal form (6.12% 91-day T-bill; RBI Repo 6.00% eff. 2026-12-04)
+RISK_FREE_RATE: float = 0.0612
 
-#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF)
-RBI_GSEC_YIELD_10Y_PCT: float = 7.0
+#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF; Dec 2026 ~7.22%)
+RBI_GSEC_YIELD_10Y_PCT: float = 7.22
 
 #: Alert dedup/cooldown window in seconds
 ALERT_DEDUP_TTL_SECONDS: int = 90

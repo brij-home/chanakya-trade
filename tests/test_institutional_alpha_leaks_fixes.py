@@ -759,16 +759,14 @@ def test_preopen_bias_zero_gamma_cascade_and_squeeze_archetypes(monkeypatch):
 
     with patch("engine.detectors.preopen_bias.get_daily_levels", return_value=mock_dl_normal):
         with patch("analysis.gex.get_gex_analysis") as mock_gex:
-            mock_gex.return_value = MagicMock(
-                call_wall=24600.0,
-                put_wall=24200.0,
-                to_dict=lambda: {
-                    "call_wall": 24600.0,
-                    "put_wall": 24200.0,
-                    "zero_gamma_level": 24400.0,
-                    "dex_regime": "DEALER_NET_LONG_DELTA",
-                },
-            )
+            mock_gex.return_value = {
+                "status": "ok",
+                "call_wall": 24600.0,
+                "put_wall": 24200.0,
+                "zero_gamma_level": 24400.0,
+                "gamma_flip": 24400.0,
+                "dex_regime": "DEALER_NET_LONG_DELTA",
+            }
 
             # Spot opens at 24350 (-0.41%), which is below zero-gamma flip 24400.0
             cascade_alerts = detect_preopen_bias(
@@ -786,16 +784,14 @@ def test_preopen_bias_zero_gamma_cascade_and_squeeze_archetypes(monkeypatch):
     # 2. Bullish gap opening above Call Wall -> GAMMA_SQUEEZE_BREAKOUT
     with patch("engine.detectors.preopen_bias.get_daily_levels", return_value=mock_dl_normal):
         with patch("analysis.gex.get_gex_analysis") as mock_gex:
-            mock_gex.return_value = MagicMock(
-                call_wall=24500.0,
-                put_wall=24200.0,
-                to_dict=lambda: {
-                    "call_wall": 24500.0,
-                    "put_wall": 24200.0,
-                    "zero_gamma_level": 24300.0,
-                    "dex_regime": "DEALER_NET_SHORT_DELTA",
-                },
-            )
+            mock_gex.return_value = {
+                "status": "ok",
+                "call_wall": 24500.0,
+                "put_wall": 24200.0,
+                "zero_gamma_level": 24300.0,
+                "gamma_flip": 24300.0,
+                "dex_regime": "DEALER_NET_SHORT_DELTA",
+            }
 
             # Spot opens at 24550 (+0.41%), which is above Call Wall 24500.0
             squeeze_alerts = detect_preopen_bias(

@@ -136,12 +136,12 @@ def compute_dex_at_strike(
     Dealers take the opposing side of client positions:
       - Call: Client is long call (+delta), dealer is short call (-delta).
         Dealer DEX (Cr) = -delta * spot * oi * lot_size / 1e7
-      - Put: Client is long put (-delta), dealer is short put (+delta = -(delta - 1) = 1 - delta).
-        Dealer DEX (Cr) = (1.0 - delta) * spot * oi * lot_size / 1e7
+      - Put: Client is long put (negative delta), dealer is short put (-delta > 0).
+        Dealer DEX (Cr) = -delta * spot * oi * lot_size / 1e7
     """
     if oi <= 0 or spot <= 0 or lot_size <= 0:
         return 0.0
-    dealer_delta = -delta if is_call else (1.0 - delta)
+    dealer_delta = -delta
     dex_cr = dealer_delta * spot * oi * lot_size / 1e7
     return round(dex_cr, 2)
 
@@ -177,11 +177,15 @@ def compute_gex_at_strike(
     lot_size: int,
     is_call: bool,
 ) -> float:
-    """Compute Rupee GEX in Crores for a single strike option contract."""
+    """Compute Rupee GEX in Crores per 1% spot move for a single strike option contract.
+
+    Aligned with ``market.vectorized_greeks``: gamma * spot^2 * 0.01 * oi * lot_size / 1e7.
+    Dealer short-call/long-put proxy uses +1 for calls and -1 for puts.
+    """
     if oi <= 0 or gamma <= 0 or spot <= 0 or lot_size <= 0:
         return 0.0
-    # Rupee GEX in Crores (1e7)
-    gex_cr = 0.5 * gamma * (spot**2) * oi * lot_size / 1e7
+    # Rupee GEX in Crores (1e7) per 1% underlying move
+    gex_cr = gamma * (spot**2) * 0.01 * oi * lot_size / 1e7
     return round(gex_cr, 2) if is_call else round(-gex_cr, 2)
 
 
@@ -192,13 +196,14 @@ def compute_vex_at_strike(
     lot_size: int,
     is_call: bool,
 ) -> float:
-    """Compute Rupee Vanna Exposure (VEX) in Crores per 1 vol point move."""
+    """Compute Rupee Vanna Exposure (VEX) in Crores per 1 vol point move.
+
+    With zero dividend yield, call vanna == put vanna (d(delta)/d(sigma));
+    dealers short both calls and puts carry -vanna on both sides.
+    """
     if oi <= 0 or abs(vanna) <= 0 or spot <= 0 or lot_size <= 0:
         return 0.0
-    # Net dealer delta sensitivity per 1% change in sigma
-    # Calls: dealer short calls has -vanna exposure
-    # Puts: dealer short puts has +vanna exposure
-    vex_cr = ((-vanna if is_call else vanna) * spot * oi * lot_size * 0.01) / 1e7
+    vex_cr = (-vanna * spot * oi * lot_size * 0.01) / 1e7
     return round(vex_cr, 2)
 
 
@@ -209,10 +214,14 @@ def compute_cex_at_strike(
     lot_size: int,
     is_call: bool,
 ) -> float:
-    """Compute Rupee Charm Exposure (CEX) in Crores of daily dealer delta bleed."""
+    """Compute Rupee Charm Exposure (CEX) in Crores of daily dealer delta bleed.
+
+    With zero dividend yield, call charm == put charm (d(delta)/d(t));
+    dealers short both calls and puts carry -charm_daily on both sides.
+    """
     if oi <= 0 or abs(charm_daily) <= 0 or spot <= 0 or lot_size <= 0:
         return 0.0
-    cex_cr = ((-charm_daily if is_call else charm_daily) * spot * oi * lot_size) / 1e7
+    cex_cr = (-charm_daily * spot * oi * lot_size) / 1e7
     return round(cex_cr, 2)
 
 
