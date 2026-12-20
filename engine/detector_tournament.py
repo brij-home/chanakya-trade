@@ -40,7 +40,7 @@ def _compute_atr14(bars: pd.DataFrame) -> pd.Series:
 
     h, l, c = extract_hlc_arrays(bars)
     # Strictly causal expanding rolling ATR (never bfill from future bars)
-    arr = atr_array(h, l, c, period=14, smoothing="sma", min_periods=1)
+    arr = atr_array(h, l, c, period=14, smoothing="wilder", min_periods=1)
     return pd.Series(arr, index=bars.index, dtype=np.float64).clip(lower=1e-6)
 
 

@@ -540,6 +540,8 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
             "engine.market_dynamics_governor",
             "engine.order_lifecycle",
             "engine.detectors.intraday_spark",
+            "engine.detectors.gamma_blast",
+            "engine.unified_regime_state",
             "engine.pipeline.universe_scheduler",
             "analysis.fundamental",
             "agent.token_efficiency",

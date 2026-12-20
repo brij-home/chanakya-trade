@@ -117,12 +117,19 @@ RESEARCH_BACKTEST_TOOLS: set[str] = {
     "get_event_risk_shield",
 }
 
+DISCOVERY_MINIMAL_TOOLS: set[str] = {
+    "discover_tools",
+    "get_quote",
+    "read_tool_memo",
+}
+
 DOMAIN_TOOL_SCOPES: dict[str, set[str]] = {
     "analysis": ANALYSIS_CORE_TOOLS,
     "options": OPTIONS_DESK_TOOLS,
     "scanner": SCANNER_FLOW_TOOLS,
     "execution": EXECUTION_OMS_TOOLS,
     "research": RESEARCH_BACKTEST_TOOLS,
+    "discovery": DISCOVERY_MINIMAL_TOOLS,
 }
 
 _TELEMETRY_LOCK = threading.Lock()

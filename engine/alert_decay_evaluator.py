@@ -510,18 +510,30 @@ def evaluate_alert_in_flight_decay(
                 else (spot_ref_val <= vwap_ref_val * 1.002)
             )
 
-        if is_afternoon_0dte:
-            stagnation_threshold_secs = 480.0  # 8 minutes
-            decay_profile = "0DTE_AFTERNOON_THETA_CLIFF"
-        elif is_0dte:
-            stagnation_threshold_secs = 600.0  # 10 minutes
-            decay_profile = "0DTE_INTRADAY_DECAY"
-        elif spot_struct_ok:
-            stagnation_threshold_secs = 2100.0  # 35 minutes (grant coiling base runway)
-            decay_profile = "THETA_STAGNATION"
-        else:
-            stagnation_threshold_secs = 900.0  # 15 minutes
-            decay_profile = "THETA_STAGNATION"
+        from engine.smart_exit_policy import compute_theta_scaled_time_stop_secs
+
+        _metrics_d = getattr(alert, "metrics", None)
+        _metrics_d = _metrics_d if isinstance(_metrics_d, dict) else {}
+        _is_spread_pos = bool(
+            str(getattr(alert, "derivative_type", "") or "").upper() == "SPREAD"
+            or "SPREAD" in str(getattr(alert, "alert_type", "") or "").upper()
+        )
+        _entry_f = float(entry or 0.0)
+        _stop_f = float(stop or 0.0)
+        _risk_pts_d = abs(_entry_f - _stop_f) if (_entry_f > 0 and _stop_f > 0) else None
+        _theta_day_raw = _metrics_d.get("theta")
+        _dte_raw = getattr(alert, "dte", None)
+        stagnation_threshold_secs, decay_profile = compute_theta_scaled_time_stop_secs(
+            is_0dte=is_0dte,
+            is_afternoon_0dte=is_afternoon_0dte,
+            is_spread=_is_spread_pos,
+            spot_struct_ok=spot_struct_ok,
+            dte_days=int(_dte_raw) if isinstance(_dte_raw, (int, float)) else None,
+            theta_per_day=(
+                float(_theta_day_raw) if isinstance(_theta_day_raw, (int, float)) else None
+            ),
+            unit_risk_pts=_risk_pts_d,
+        )
 
         max_gain = float(getattr(alert, "max_potential_gain_pct", 0.0) or 0.0)
         pnl_stagnant = (pnl_pct <= 0.0) if is_0dte else (pnl_pct <= -2.0)

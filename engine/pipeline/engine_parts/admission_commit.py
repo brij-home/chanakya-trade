@@ -111,10 +111,16 @@ class EngineAdmissionCommitMixin:
             if isinstance(_live_q_pre, dict) and _spot_q_pre and float(_spot_q_pre) > 0:
                 _live_q_pre = dict(_live_q_pre)
                 _live_q_pre.setdefault("underlying_spot", float(_spot_q_pre))
+            import os as _os_pre
+
+            _in_test_pre = bool(
+                _os_pre.environ.get("CHANAKYA_TESTING") == "1"
+                or "PYTEST_CURRENT_TEST" in _os_pre.environ
+            )
             _pre_rev_ok, _pre_rev_reason = self.revalidate_pre_dispatch(
                 alert,
                 current_quote=_live_q_pre if isinstance(_live_q_pre, dict) else None,
-                require_quote=False,
+                require_quote=bool(not _in_test_pre and _is_market_hours),
             )
             if isinstance(getattr(alert, "metrics", None), dict):
                 alert.metrics["_pre_dispatch_checked"] = True

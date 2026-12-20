@@ -489,6 +489,153 @@ def fit_sabr_smile_for_surface(
         return None
 
 
+def fit_ssvi_surface_for_chain(
+    chain: list[Any],
+    spot: float,
+    dte_days: Optional[float] = None,
+    *,
+    underlying: str = "",
+    as_of_dt: Optional[datetime] = None,
+) -> Optional[dict[str, Any]]:
+    """Fit global arbitrage-free Gatheral-Jacquier SSVI surface via ``analysis.ssvi_surface``."""
+    try:
+        from analysis.ssvi_surface import (
+            calibrate_ssvi,
+            compute_25d_risk_reversal_and_butterfly,
+            compute_parity_forward,
+        )
+        from config.quant_policy import get_risk_free_rate
+
+        if spot <= 0 or not chain:
+            return None
+
+        ref_dt = as_of_dt or datetime.now(IST)
+        rate = get_risk_free_rate(ref_dt.date())
+
+        # Extract parity pairs & OTM/near-ATM IV quotes grouped by expiry
+        by_exp_pairs: dict[str, dict[float, dict[str, float]]] = {}
+        raw_quotes: list[tuple[str, float, float, float]] = []  # (exp_key, k_strike, t_y, iv_dec)
+        near_dte_fallback = max(0.05, float(dte_days if dte_days is not None else 7.0))
+
+        for row in chain:
+            if isinstance(row, dict):
+                raw_k = row.get("strike")
+                raw_iv = row.get("iv")
+                opt_t = str(row.get("option_type") or row.get("type") or "").upper()
+                exp_k = str(row.get("expiry") or row.get("expiry_date") or "NEAR")
+                raw_dte = row.get("dte") or row.get("dte_days")
+                bid = row.get("bid")
+                ask = row.get("ask")
+                ltp = row.get("ltp")
+            else:
+                raw_k = getattr(row, "strike", None)
+                raw_iv = getattr(row, "iv", None)
+                opt_t = str(getattr(row, "option_type", "") or "").upper()
+                exp_k = str(getattr(row, "expiry", "") or "NEAR")
+                raw_dte = getattr(row, "dte", None)
+                bid = getattr(row, "bid", None)
+                ask = getattr(row, "ask", None)
+                ltp = getattr(row, "ltp", None)
+
+            if raw_k is None:
+                continue
+            k_strike = float(raw_k)
+            if k_strike <= 0:
+                continue
+
+            mid_px: Optional[float] = None
+            if bid is not None and ask is not None and float(bid) > 0 and float(ask) > 0:
+                mid_px = 0.5 * (float(bid) + float(ask))
+            elif ltp is not None and float(ltp) > 0:
+                mid_px = float(ltp)
+            if mid_px is not None and opt_t in ("CE", "PE"):
+                by_exp_pairs.setdefault(exp_k, {}).setdefault(k_strike, {})[opt_t] = mid_px
+
+            if raw_iv is None:
+                continue
+            iv_val = float(raw_iv)
+            if iv_val <= 0:
+                continue
+            iv_dec = iv_val / 100.0 if iv_val > 2.5 else iv_val
+            dte_i = max(0.05, float(raw_dte)) if raw_dte is not None else near_dte_fallback
+            t_y = dte_i / 365.0
+            if (
+                (k_strike <= spot and opt_t == "PE")
+                or (k_strike >= spot and opt_t == "CE")
+                or opt_t not in ("CE", "PE")
+            ):
+                raw_quotes.append((exp_k, k_strike, t_y, iv_dec))
+
+        if len(raw_quotes) < 4:
+            return None
+
+        # Derive parity-implied forward from nearest ATM CE/PE pair if available
+        fwd_price = float(spot)
+        if by_exp_pairs:
+            first_exp = next(iter(by_exp_pairs.values()))
+            pair_list = [
+                (k_s, d["CE"], d["PE"]) for k_s, d in first_exp.items() if "CE" in d and "PE" in d
+            ]
+            if pair_list:
+                best_k, best_c, best_p = min(pair_list, key=lambda x: abs(x[0] - spot))
+                fwd_inferred = compute_parity_forward(
+                    best_c, best_p, best_k, near_dte_fallback / 365.0, risk_free_rate=rate
+                )
+                if fwd_inferred is not None and fwd_inferred > 0:
+                    fwd_price = fwd_inferred
+
+        # Compute per-expiry ATM total variance theta = atm_iv^2 * T and transform to (k, t, theta, w)
+        atm_iv_by_exp: dict[str, float] = {}
+        for exp_k, k_s, t_y, iv_dec in raw_quotes:
+            prev = atm_iv_by_exp.get(exp_k)
+            if prev is None:
+                atm_iv_by_exp[exp_k] = iv_dec
+        for exp_k in list(atm_iv_by_exp.keys()):
+            sub_q = [q for q in raw_quotes if q[0] == exp_k]
+            atm_iv_by_exp[exp_k] = min(sub_q, key=lambda q: abs(q[1] - fwd_price))[3]
+
+        ssvi_obs: list[tuple[float, float, float, float]] = []
+        for exp_k, k_s, t_y, iv_dec in raw_quotes:
+            log_m = math.log(k_s / fwd_price)
+            atm_iv_e = atm_iv_by_exp.get(exp_k, iv_dec)
+            theta_e = (atm_iv_e**2) * t_y
+            w_obs = (iv_dec**2) * t_y
+            ssvi_obs.append((log_m, t_y, theta_e, w_obs))
+
+        params = calibrate_ssvi(ssvi_obs)
+        if params is None:
+            return None
+
+        near_t = min(q[2] for q in raw_quotes)
+        near_q = sorted((q for q in raw_quotes if abs(q[2] - near_t) < 1e-4), key=lambda x: x[1])
+        atm_iv = min(near_q, key=lambda q: abs(q[1] - fwd_price))[3] if near_q else None
+        put_wing = [q[3] for q in near_q if q[1] <= 0.98 * fwd_price]
+        call_wing = [q[3] for q in near_q if q[1] >= 1.02 * fwd_price]
+        skew_metrics = compute_25d_risk_reversal_and_butterfly(
+            call_wing[0] if call_wing else None,
+            put_wing[-1] if put_wing else None,
+            atm_iv,
+        )
+        return {
+            "status": "AVAILABLE",
+            "rho": params.rho,
+            "eta": params.eta,
+            "gamma": params.gamma,
+            "rmse_total_var": params.rmse_total_var,
+            "butterfly_arbitrage_free": params.butterfly_arbitrage_free,
+            "calendar_arbitrage_free": params.calendar_arbitrage_free,
+            "converged": params.converged,
+            "forward": round(fwd_price, 2),
+            "atm_iv_near_pct": round(atm_iv * 100.0, 2) if atm_iv else None,
+            **skew_metrics,
+            "strikes_used": len(raw_quotes),
+            "provenance": "SSVI_GATHERAL_JACQUIER_2014",
+        }
+    except Exception as exc:
+        logger.warning(f"[iv_surface] SSVI fit skipped for {underlying}: {exc}")
+        return None
+
+
 def _load_today_iv_surface_from_db(clean: str, session_date: str) -> Optional[IVSurfaceSnapshot]:
     """Read an already-persisted today IVSurfaceSnapshot from SQLite without scanning Parquet."""
     db_path = _iv_facade_attr("_get_iv_db_path", _get_iv_db_path)()

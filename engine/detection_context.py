@@ -227,7 +227,9 @@ class DetectionContext:
         from analysis.technical import compute_atr_value
 
         df = self.candles_5m if self.candles_5m is not None else self.candles_daily
-        return compute_atr_value(df, period=period, smoothing="sma", round_digits=2, default=None)
+        return compute_atr_value(
+            df, period=period, smoothing="wilder", round_digits=2, default=None
+        )
 
     def get_dynamic_stop_loss(self, direction: str = "BULLISH", multiplier: float = 1.5) -> float:
         """

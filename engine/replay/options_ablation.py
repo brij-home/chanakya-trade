@@ -254,11 +254,24 @@ def run_staged_detector_ablation(
         net_exp = tb_res.get("net_expectancy_r")
         oos_exp = pwf_res.get("heldout_expectancy_r")
         cal = tb_res.get("status") == DataAvailabilityStatus.CALIBRATED.value
-        dsr_z = (
-            round(float(net_exp) * float(np.sqrt(max(1, trades))) - z_max_exp, 4)
-            if (cal and net_exp is not None)
-            else None
-        )
+        r_list = [
+            float(o["net_r"])
+            for o in (tb_res.get("outcomes") or [])
+            if isinstance(o, dict) and o.get("net_r") is not None
+        ]
+        dsr_prob: Optional[float] = None
+        dsr_passes: bool = False
+        dsr_z: Optional[float] = None
+        if cal and net_exp is not None:
+            try:
+                from engine.statistical_governance import compute_deflated_sharpe_ratio
+
+                dsr_eval = compute_deflated_sharpe_ratio(r_list, n_trials=n_trials, min_obs=20)
+                dsr_prob = dsr_eval.dsr_probability
+                dsr_passes = bool(dsr_eval.passes_p05)
+                dsr_z = round(float(net_exp) * float(np.sqrt(max(1, trades))) - z_max_exp, 4)
+            except Exception:
+                dsr_z = round(float(net_exp) * float(np.sqrt(max(1, trades))) - z_max_exp, 4)
         if stage_name == AblationStage.PRICE_BASELINE.value:
             base_exp_r = net_exp
             base_oos_r = oos_exp
@@ -287,6 +300,8 @@ def run_staged_detector_ablation(
             "heldout_expectancy_r": oos_exp,
             "profit_factor": tb_res.get("profit_factor"),
             "deflated_sharpe_z": dsr_z,
+            "dsr_probability": dsr_prob,
+            "dsr_passes_p05": dsr_passes,
             "expectancy_delta_vs_baseline_r": exp_delta,
             "heldout_delta_vs_baseline_r": oos_delta,
         }
@@ -421,7 +436,7 @@ def evaluate_option_greek_barrier_outcomes(
     low_arr = spot_bars[cols["low"]].to_numpy(dtype=np.float64)
     n_bars = len(close_arr)
 
-    atr_arr = atr_array(high_arr, low_arr, close_arr, period=14, smoothing="sma", min_periods=1)
+    atr_arr = atr_array(high_arr, low_arr, close_arr, period=14, smoothing="wilder", min_periods=1)
     risk_arr = np.maximum(atr_arr * 2.2, close_arr * 0.0018)
 
     is_short = str(direction).upper() in ("BEARISH", "SHORT", "SELL")

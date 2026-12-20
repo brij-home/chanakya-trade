@@ -724,6 +724,56 @@ class EngineAdmissionScrutinyMixin:
                         )
                         return False
                 try:
+                    from engine.unified_regime_state import update_unified_regime_state
+
+                    _fb = (
+                        (alert.details.get("feature_bus") or {})
+                        if isinstance(alert.details, dict)
+                        else {}
+                    )
+                    _m = alert.metrics if isinstance(alert.metrics, dict) else {}
+                    _uni_snap = update_unified_regime_state(
+                        str(getattr(alert, "symbol", "") or ""),
+                        day_archetype=_m.get("day_archetype") or _fb.get("day_archetype"),
+                        cpr_type=_m.get("cpr_type") or _fb.get("cpr_type"),
+                        adx_14=_fb.get("adx_14")
+                        if _fb.get("adx_14") is not None
+                        else _m.get("adx_14"),
+                        chop_index=_fb.get("chop_index")
+                        if _fb.get("chop_index") is not None
+                        else _m.get("chop_index"),
+                        adr_exhaustion_pct=_fb.get("adr_exhaustion_pct")
+                        if _fb.get("adr_exhaustion_pct") is not None
+                        else _m.get("adr_exhaustion_pct"),
+                        net_gex_regime=_m.get("net_gex_regime") or _fb.get("net_gex_regime"),
+                        live_vix=_m.get("live_vix"),
+                        bocpd_break=bool(_m.get("bocpd_break") or _fb.get("bocpd_break")),
+                        event_shield_active=bool(_m.get("event_shield_active")),
+                    )
+                    if isinstance(alert.metrics, dict):
+                        alert.metrics["unified_regime"] = _uni_snap.to_dict()
+                except Exception as e_ur:
+                    logger.debug(f"[AutoAlertEngine] Unified regime state skipped: {e_ur}")
+                try:
+                    from engine.dynamic_risk import evaluate_intraday_drawdown_throttle
+
+                    _m_dd = alert.metrics if isinstance(alert.metrics, dict) else {}
+                    if (
+                        "realized_r_today" in _m_dd
+                        or "consecutive_losses_today" in _m_dd
+                        or "same_strike_stops" in _m_dd
+                    ):
+                        _dd_res = evaluate_intraday_drawdown_throttle(
+                            realized_r_today=float(_m_dd.get("realized_r_today") or 0.0),
+                            consecutive_losses_today=int(
+                                _m_dd.get("consecutive_losses_today") or 0
+                            ),
+                            same_strike_stops=int(_m_dd.get("same_strike_stops") or 0),
+                        )
+                        _m_dd["drawdown_throttle"] = _dd_res
+                except Exception as e_dd:
+                    logger.debug(f"[AutoAlertEngine] Drawdown throttle check skipped: {e_dd}")
+                try:
                     from engine.quant_shadow_telemetry import attach_quant_shadow_telemetry
 
                     attach_quant_shadow_telemetry(alert)

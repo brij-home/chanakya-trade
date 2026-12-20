@@ -265,7 +265,8 @@ if (Test-Path $DotEnvPath) {
     } catch {}
 }
 $processRoleEnv = if ($UseSplitWorker) { "control" } else { "all" }
-$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set CHANAKYA_USE_CONSOLIDATED_DBS=$UseConsolidatedDbs&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
+$Gg4ConstituentCtx = if ($env:GG4_CONSTITUENT_CONTEXT) { $env:GG4_CONSTITUENT_CONTEXT } else { "1" }
+$backendCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=$processRoleEnv&& set CHANAKYA_USE_CONSOLIDATED_DBS=$UseConsolidatedDbs&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set GG4_CONSTITUENT_CONTEXT=$Gg4ConstituentCtx&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m uvicorn web.api:app --host $ApiHost --port $ApiPort $reloadFlag > `"$backendOut`" 2> `"$backendErr`"`""
 $bRes = $processClass.Create($backendCmd, $RootDir, $startupInfo)
 $backendPid = $bRes.ProcessId
 
@@ -324,7 +325,7 @@ if ($UseSplitWorker) {
     $workerOut = Join-Path $LogDir "worker.log"
     $workerErr = Join-Path $LogDir "worker_err.log"
     Write-Host "[*] Launching detached Compute Worker (CHANAKYA_PROCESS_ROLE=compute) ..." -ForegroundColor Cyan
-    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set CHANAKYA_USE_CONSOLIDATED_DBS=$UseConsolidatedDbs&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
+    $workerCmd = "cmd.exe /c `"set USERPROFILE=$userProf&& set TRADING_PLATFORM_DATA=$userProf\.trading_platform&& set CHANAKYA_PROCESS_ROLE=compute&& set CHANAKYA_USE_CONSOLIDATED_DBS=$UseConsolidatedDbs&& set CHANAKYA_ASYNC_TIER2_SCRUTINY=1&& set GG4_CONSTITUENT_CONTEXT=$Gg4ConstituentCtx&& set PYTHONUNBUFFERED=1&& set PYTHONIOENCODING=utf-8&& `"$PythonExe`" -u -m engine.worker_runner > `"$workerOut`" 2> `"$workerErr`"`""
     $wRes = $processClass.Create($workerCmd, $RootDir, $startupInfo)
     $workerPid = $wRes.ProcessId
     Start-Sleep -Milliseconds 500

@@ -420,6 +420,49 @@ def build_registry() -> ToolRegistry:
         permission="auto",
     )
 
+    def _discover_tools(
+        query: str, limit: int = 8, include_schema: bool = False
+    ) -> list[dict[str, Any]]:
+        return reg.search_tools(
+            query,
+            limit=limit,
+            include_schema=include_schema,
+            read_only_only=False,
+        )
+
+    reg.register(
+        name="discover_tools",
+        description=(
+            "Search registered tools by intent/keyword for progressive schema disclosure "
+            "instead of loading all tool schemas on every turn."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keyword or intent (e.g. 'options gamma')",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max tools to return (1-25)",
+                    "default": 8,
+                },
+                "include_schema": {
+                    "type": "boolean",
+                    "description": "Include parameter schema",
+                    "default": False,
+                },
+            },
+            "required": ["query"],
+        },
+        fn=_discover_tools,
+        is_read_only=True,
+        is_destructive=False,
+        is_concurrency_safe=True,
+        permission="auto",
+    )
+
     # ── Tag tools with explicit read-only vs mutating/notification permissions ──
     # Pure analysis tools default to read-only + auto; stateful alert/Telegram
     # dispatch tools require confirmation so MCP read-only boundaries hold.
@@ -460,6 +503,7 @@ def build_registry() -> ToolRegistry:
             "check_order_margin",
             "compute_dcf",
             "compute_greeks",
+            "discover_tools",
             "find_similar_strategies",
             "fundamental_analyse",
             "fyers_market_status",

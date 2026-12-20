@@ -140,7 +140,7 @@ def detect_0dte_gamma_unpin(ctx: DetectionContext) -> list[AutoAlert]:
         atr_val = compute_atr_value(
             ctx.candles_5m,
             period=14,
-            smoothing="sma",
+            smoothing="wilder",
             min_bars=5,
             min_periods=1,
             default=0.0,

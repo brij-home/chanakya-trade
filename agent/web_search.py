@@ -216,10 +216,10 @@ def _exa_search(query: str, n: int) -> list[WebSearchResult]:
         raise ImportError("exa-py not installed. Run: pip install exa-py") from e
 
     exa = Exa(api_key=key)
-    response = exa.search_and_contents(
+    response = exa.search(
         query,
         num_results=n,
-        text={"max_characters": 500},
+        contents={"text": {"max_characters": 500}},
         type="neural",
     )
 

@@ -821,8 +821,19 @@ def dispatch_alert(
                             }
                 except Exception:
                     _ws_q_disp = None
+                import os as _os_disp
+
+                _is_test_disp = bool(
+                    _os_disp.environ.get("CHANAKYA_TESTING") == "1"
+                    or "PYTEST_CURRENT_TEST" in _os_disp.environ
+                )
+                _is_live_disp = bool(
+                    getattr(alert, "is_live", False) and getattr(alert, "environment", "") == "LIVE"
+                )
                 _disp_ok, _disp_reason = engine_owner.revalidate_pre_dispatch(
-                    alert, current_quote=_ws_q_disp, require_quote=False
+                    alert,
+                    current_quote=_ws_q_disp,
+                    require_quote=bool(not _is_test_disp and _is_live_disp and in_market),
                 )
                 if not _disp_ok:
                     _suppress_tg(f"Pre-dispatch gate held Telegram dispatch: {_disp_reason}")

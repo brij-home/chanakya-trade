@@ -973,12 +973,13 @@ def resolve_option_contract(
                 horizon=h_spec.horizon,
                 iv_crush_pct=-0.10 if is_elevated_vix else 0.0,
             )
-            theta_drag_pct = scen.theta_drag_pct
-            scenario_rr = scen.scenario_rr
-            if scen.scenario_t1_premium > opt_ltp:
-                opt_t1 = round(min(t1_ceiling, max(opt_t1, scen.scenario_t1_premium)), 2)
-            if scen.scenario_t2_premium > opt_t1:
-                opt_t2 = round(min(t2_ceiling, max(opt_t2, scen.scenario_t2_premium)), 2)
+            if scen is not None:
+                theta_drag_pct = scen.theta_drag_pct
+                scenario_rr = scen.scenario_rr
+                if scen.scenario_t1_premium > opt_ltp:
+                    opt_t1 = round(min(t1_ceiling, max(opt_t1, scen.scenario_t1_premium)), 2)
+                if scen.scenario_t2_premium > opt_t1:
+                    opt_t2 = round(min(t2_ceiling, max(opt_t2, scen.scenario_t2_premium)), 2)
         except (TypeError, ValueError, AttributeError) as exc_scen:
             logger.debug(f"[option_resolver] Scenario grid refinement skipped: {exc_scen}")
 

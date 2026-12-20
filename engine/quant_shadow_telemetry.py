@@ -122,10 +122,57 @@ def build_quant_shadow_snapshot(
         "rv_suite": None,
         "bocpd": None,
         "spot_shifted_gex": None,
+        "ssvi": None,
         "expiry_vwap": None,
         "mlofi": None,
         "orthogonal_shadow": None,
     }
+
+    # Resolve non-blocking in-memory caches when live pipeline omits explicit raw frames
+    exch = str(
+        getattr(alert, "exchange", "") or ("BSE" if sym in ("SENSEX", "BANKEX") else "NSE")
+    ).upper()
+    if df_bars is None and sym:
+        try:
+            from engine.market_data_bus import get_ohlcv_cached_first
+
+            cached_df = get_ohlcv_cached_first(
+                sym,
+                exchange="NSE" if exch == "NFO" else ("BSE" if exch == "BFO" else exch),
+                interval="5m",
+                days=3,
+                min_bars=8,
+                allow_rest_fallback=False,
+            )
+            if cached_df is not None and len(cached_df) >= 3:
+                df_bars = cached_df
+        except Exception as exc_df_ram:
+            logger.debug("[quant_shadow_v2] RAM bar lookup skipped for %s: %s", sym, exc_df_ram)
+
+    if chain is None and sym:
+        try:
+            from market.oc_manager import get_oc_manager
+
+            cached_chain = get_oc_manager().get_cached_chain(sym)
+            if cached_chain:
+                chain = cached_chain
+        except Exception as exc_ch_ram:
+            logger.debug("[quant_shadow_v2] RAM chain lookup skipped for %s: %s", sym, exc_ch_ram)
+
+    if depth_book is None and sym:
+        try:
+            from market.order_book import get_depth_book
+
+            contract_sym = str(getattr(alert, "contract_symbol", "") or "").upper().strip()
+            for cand_bk in [contract_sym, sym] if contract_sym else [sym]:
+                bk = get_depth_book(cand_bk)
+                if bk is not None and getattr(bk, "bids", None) and getattr(bk, "asks", None):
+                    depth_book = bk
+                    break
+        except Exception as exc_bk_ram:
+            logger.debug(
+                "[quant_shadow_v2] RAM depth book lookup skipped for %s: %s", sym, exc_bk_ram
+            )
 
     # 1. Range-based RV suite + causal BOCPD on supplied bars
     if df_bars is not None and len(df_bars) >= 3:
@@ -154,16 +201,75 @@ def build_quant_shadow_snapshot(
         except Exception as exc_bars:
             logger.debug("[quant_shadow_v2] Bars analytics skipped for %s: %s", sym, exc_bars)
 
-    # 2. Vectorized spot-shifted Zero-Gamma flip
+    # 2. Vectorized spot-shifted Zero-Gamma flip + Arbitrage-free SSVI fit
     if chain and spot > 0:
         try:
             from analysis.spot_shifted_gex import compute_spot_shifted_zero_gamma
+            from market.instruments import get_fno_lot_size
 
-            gex_res = compute_spot_shifted_zero_gamma(chain, spot=spot)
+            default_lot = int(get_fno_lot_size(sym) or 1) if sym else 1
+            default_t_y = max(0.05, float(dte if dte is not None else 7.0)) / 365.0
+            norm_contracts: list[dict[str, Any]] = []
+            for row in chain:
+                if isinstance(row, dict):
+                    if row.get("iv_decimal") and row.get("t_years") and row.get("lot_size"):
+                        norm_contracts.append(row)
+                        continue
+                    rk = row.get("strike")
+                    rot = row.get("option_type") or row.get("type")
+                    roi = row.get("oi")
+                    riv = row.get("iv_decimal") or row.get("iv")
+                    rt = row.get("t_years")
+                    rdte = row.get("dte") or row.get("dte_days")
+                    rlot = row.get("lot_size")
+                else:
+                    rk = getattr(row, "strike", None)
+                    rot = getattr(row, "option_type", None)
+                    roi = getattr(row, "oi", None)
+                    riv = getattr(row, "iv_decimal", None) or getattr(row, "iv", None)
+                    rt = getattr(row, "t_years", None)
+                    rdte = getattr(row, "dte", None)
+                    rlot = getattr(row, "lot_size", None)
+                if rk is None or roi is None or riv is None:
+                    continue
+                iv_f = float(riv)
+                iv_dec = iv_f / 100.0 if iv_f > 2.5 else iv_f
+                t_y = (
+                    float(rt)
+                    if rt
+                    else (max(0.05, float(rdte)) / 365.0 if rdte is not None else default_t_y)
+                )
+                norm_contracts.append(
+                    {
+                        "strike": float(rk),
+                        "option_type": str(rot or "").upper(),
+                        "oi": float(roi),
+                        "iv_decimal": iv_dec,
+                        "t_years": t_y,
+                        "lot_size": float(rlot or default_lot),
+                    }
+                )
+
+            gex_res = (
+                compute_spot_shifted_zero_gamma(norm_contracts, spot=spot)
+                if norm_contracts
+                else None
+            )
             if gex_res is not None:
                 snap["spot_shifted_gex"] = gex_res.to_dict()
         except Exception as exc_gex:
             logger.debug("[quant_shadow_v2] Spot-shifted GEX skipped for %s: %s", sym, exc_gex)
+
+        try:
+            from engine.iv_surface_store import fit_ssvi_surface_for_chain
+
+            ssvi_res = fit_ssvi_surface_for_chain(
+                list(chain), spot=spot, dte_days=dte, underlying=sym, as_of_dt=ref_dt
+            )
+            if ssvi_res is not None:
+                snap["ssvi"] = ssvi_res
+        except Exception as exc_ssvi:
+            logger.debug("[quant_shadow_v2] SSVI fit skipped for %s: %s", sym, exc_ssvi)
 
     # 3. Indicative 15:00-15:30 expiry VWAP tracker (expiry or CAS windows)
     if dte == 0 or expiry_samples:

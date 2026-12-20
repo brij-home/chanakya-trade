@@ -302,6 +302,23 @@ class CrossAssetLeadLagSentinel:
                         f"(USD/INR {usdinr_delta:+.2f}%). FII distribution pressure accelerates downside."
                     ),
                 )
+            elif not is_bullish and expected_stock_impact > +0.10:
+                # Symmetric counter-branch: Shorting IT exporters during INR depreciation
+                # (or shorting Banks during strong INR rally) faces adverse macro flow -> HEADWIND!
+                return LeadLagShock(
+                    symbol=clean_sym,
+                    proposed_direction=direction,
+                    status="HEADWIND_VETO",
+                    is_headwind=True,
+                    veto_recommended=True,
+                    conviction_adj=-12,
+                    macro_factor="USDINR",
+                    factor_pulse_pct=usdinr_delta,
+                    rationale=(
+                        f"🛑 Currency Tailwind VETO: Short setup on {clean_sym} conflicts with favorable "
+                        f"USD/INR flow ({usdinr_delta:+.2f}% fast pulse)."
+                    ),
+                )
 
         # Clear / Neutral
         return LeadLagShock(

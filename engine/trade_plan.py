@@ -2011,14 +2011,20 @@ def calculate_option_execution_plan(
     }
 
     # ── Spot-to-Option Delta Parity & Wide Spot Risk Audit ──────────
+    from config.quant_policy import compute_spread_mandate_spot_limit
+
     spot_sl_distance = abs(entry_spot - spot_sl) if (spot_sl and entry_spot) else 0.0
     delta_risk_pts = round(spot_sl_distance * abs(delta), 1) if spot_sl_distance > 0 else 0.0
-    if any(idx in clean_contract for idx in ("BANKNIFTY", "SENSEX", "BANKEX")):
-        max_naked_spot_distance = 130.0
-    elif is_index_contract:
-        max_naked_spot_distance = 55.0
-    else:
-        max_naked_spot_distance = round(entry_spot * 0.015, 1)
+    vix_live: Optional[float] = None
+    try:
+        from market.indices import get_vix
+
+        vix_live = get_vix()
+    except Exception:
+        vix_live = None
+    max_naked_spot_distance = compute_spread_mandate_spot_limit(entry_spot, live_vix=vix_live)
+    if max_naked_spot_distance is None:
+        max_naked_spot_distance = round(entry_spot * (0.0025 if is_index_contract else 0.015), 1)
 
     is_wide_spot_risk = bool(
         (spot_sl_distance > max_naked_spot_distance)

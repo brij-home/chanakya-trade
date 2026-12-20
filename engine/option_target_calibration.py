@@ -47,7 +47,7 @@ class OptionTargetCalibrationResult:
     was_adr_capped: bool
     viable_rr: bool
     horizon: str = "INTRADAY"
-    theta_drag_pct: float = 0.0
+    theta_drag_pct: Optional[float] = None
     theta_viable: bool = True
 
 
@@ -64,10 +64,15 @@ def price_option_scenario_grid(
     horizon: Optional[str] = None,
     iv_crush_pct: float = 0.0,
     rate: Optional[float] = None,
-) -> OptionScenarioResult:
-    """Evaluate Black-76 option premium across SL/T1/T2 with holding-period theta & IV shock."""
+) -> Optional[OptionScenarioResult]:
+    """Evaluate Black-76 option premium across SL/T1/T2 with holding-period theta & IV shock.
+
+    Fail-closed honesty: returns None when live IV is missing/non-positive (zero fabricated IV).
+    """
     from config.constants import RISK_FREE_RATE
 
+    if iv is None or float(iv) <= 0 or not math.isfinite(float(iv)):
+        return None
     rate = RISK_FREE_RATE if rate is None else float(rate)
     spec = resolve_horizon_spec(horizon=horizon)
     clean_type = (
@@ -77,8 +82,8 @@ def price_option_scenario_grid(
     if dte_days == 0:
         eff_dte = 0.50
 
-    iv_assumed = bool(iv is None or float(iv) <= 0)
-    eff_iv = float(iv) if not iv_assumed else 0.16
+    iv_assumed = False
+    eff_iv = float(iv)
     if eff_iv > 3.0:
         eff_iv = eff_iv / 100.0
     eff_iv = max(0.05, min(2.5, eff_iv))
@@ -157,7 +162,9 @@ def _compute_remaining_session_factor(
         microsecond=0,
     )
     mins_left = max(15.0, (close_dt - dt).total_seconds() / 60.0)
-    total_mins = 855.0 if is_commodity else 375.0
+    open_t = time(9, 0) if is_commodity else time(9, 15)
+    open_dt = dt.replace(hour=open_t.hour, minute=open_t.minute, second=0, microsecond=0)
+    total_mins = max(60.0, (close_dt - open_dt).total_seconds() / 60.0)
     ratio = min(1.0, max(0.03, mins_left / total_mins))
     return min(1.0, max(0.22, math.sqrt(ratio) * 1.15))
 
@@ -169,21 +176,21 @@ def _resolve_option_greeks(
     iv: Optional[float],
     option_type: str,
 ) -> tuple[float, float]:
-    """Compute finite |delta| and gamma with defensive fallback for sparse quotes."""
+    """Compute finite |delta| and gamma when IV is known; moneyness delta fallback otherwise."""
     clean_type = (
         "PE" if str(option_type).upper().strip() in ("PE", "PUT", "BEARISH", "BEAR") else "CE"
     )
     eff_dte = 1 if dte_days is None else max(0, int(dte_days))
-    eff_iv = float(iv) if (iv is not None and iv > 0) else 0.22
-    if eff_iv > 3.0:
-        eff_iv = eff_iv / 100.0
-    eff_iv = max(0.05, min(2.5, eff_iv))
-
-    if spot > 0 and strike > 0:
-        delta = abs(float(bs_delta(spot, strike, eff_dte, eff_iv, clean_type)))
-        gamma = max(0.0, float(bs_gamma(spot, strike, max(0.5, float(eff_dte or 0.5)), eff_iv)))
-        if math.isfinite(delta) and delta > 0.01:
-            return min(0.98, max(0.15, delta)), gamma if math.isfinite(gamma) else 0.0
+    if iv is not None and float(iv) > 0 and math.isfinite(float(iv)):
+        eff_iv = float(iv)
+        if eff_iv > 3.0:
+            eff_iv = eff_iv / 100.0
+        eff_iv = max(0.05, min(2.5, eff_iv))
+        if spot > 0 and strike > 0:
+            delta = abs(float(bs_delta(spot, strike, eff_dte, eff_iv, clean_type)))
+            gamma = max(0.0, float(bs_gamma(spot, strike, max(0.5, float(eff_dte or 0.5)), eff_iv)))
+            if math.isfinite(delta) and delta > 0.01:
+                return min(0.98, max(0.15, delta)), gamma if math.isfinite(gamma) else 0.0
 
     # Conservative moneyness fallback when IV/strike is missing
     if spot > 0 and strike > 0:
@@ -226,15 +233,18 @@ def compute_option_adr_headroom_targets(
         else max(1.0, math.sqrt(spec.holding_days_est))
     )
 
-    eff_iv = float(iv) if (iv is not None and iv > 0) else 0.22
-    if eff_iv > 3.0:
-        eff_iv = eff_iv / 100.0
-    eff_iv = max(0.06, min(2.0, eff_iv))
-
     if spot_atr is not None and spot_atr > 0:
         base_adr = float(spot_atr)
-    else:
+    elif iv is not None and float(iv) > 0 and math.isfinite(float(iv)):
+        eff_iv = float(iv)
+        if eff_iv > 3.0:
+            eff_iv = eff_iv / 100.0
+        eff_iv = max(0.06, min(2.0, eff_iv))
         base_adr = max(1.0, spot * (eff_iv / math.sqrt(252.0)) * 1.15)
+    else:
+        base_adr = max(
+            1.0, abs(spot - (spot * 0.99))
+        )  # Minimal 1% structural envelope only when both ATR & IV absent
 
     used_range = 0.0
     if spec.is_intraday and day_high is not None and day_low is not None and day_high > day_low > 0:
@@ -292,8 +302,8 @@ def compute_option_adr_headroom_targets(
         was_adr_capped=was_adr_capped,
         viable_rr=cal_rr >= min_rr,
         horizon=spec.horizon,
-        theta_drag_pct=scen.theta_drag_pct,
-        theta_viable=scen.theta_viable,
+        theta_drag_pct=scen.theta_drag_pct if scen is not None else None,
+        theta_viable=scen.theta_viable if scen is not None else True,
     )
 
 
