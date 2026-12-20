@@ -165,6 +165,36 @@ def _eval_family(
     return row, all_r
 
 
+def discover_expired_option_contracts(
+    *,
+    interval: str = "5m",
+    root_prefix: str = "",
+    min_bars: int = 80,
+) -> tuple[str, ...]:
+    """Discover real archived expired option directories matching `<ROOT>...<STRIKE><CE|PE>`."""
+    import re
+
+    from config.paths import app_data_path
+
+    wh_dir = app_data_path("warehouse", interval)
+    if not wh_dir.exists():
+        return ()
+    pat = re.compile(r"\d+(CE|PE)$")
+    pfx = root_prefix.upper().strip()
+    found: list[str] = []
+    for p in sorted(wh_dir.iterdir()):
+        if not p.is_dir():
+            continue
+        name = p.name.upper()
+        if not pat.search(name):
+            continue
+        if pfx and not name.startswith(pfx):
+            continue
+        if any(p.glob("*.parquet")):
+            found.append(p.name)
+    return tuple(found)
+
+
 def run_warehouse_ablation_audit(
     *,
     symbols: tuple[str, ...] = DEFAULT_AUDIT_SYMBOLS,
@@ -176,6 +206,7 @@ def run_warehouse_ablation_audit(
     segment: str = "FUTURES",
     slippage_bps: float = 1.5,
     max_workers: int = 4,
+    provenance: str = "OFF-MARKET/WAREHOUSE",
 ) -> dict[str, Any]:
     """Run parallel honest Stage 0->3 ablation + CPCV/PBO + DSR + cost-BE A/B over warehouse bars."""
     hw = HistoricalWarehouse()
@@ -237,6 +268,7 @@ def run_warehouse_ablation_audit(
     )
 
     return {
+        "provenance": provenance,
         "interval": interval,
         "segment": segment,
         "slippage_bps": slippage_bps,
@@ -262,10 +294,29 @@ def main() -> int:
     parser.add_argument("--sl-r", type=float, default=1.0)
     parser.add_argument("--horizon-bars", type=int, default=18)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--expired-options",
+        action="store_true",
+        help="Auto-discover archived expired option parquets (tagged RESEARCH_ONLY_EXPIRED_FNO).",
+    )
+    parser.add_argument(
+        "--option-root",
+        default="",
+        help="Optional root prefix filter when --expired-options is set (e.g. BANKNIFTY26NOV).",
+    )
     parser.add_argument("--out", default="")
     args = parser.parse_args()
 
-    syms = tuple(s.strip().upper() for s in args.symbols.split(",") if s.strip())
+    if args.expired_options:
+        syms = discover_expired_option_contracts(
+            interval=args.interval, root_prefix=args.option_root
+        )
+        eff_seg = "OPTIONS"
+        eff_prov = "RESEARCH_ONLY_EXPIRED_FNO"
+    else:
+        syms = tuple(s.strip().upper() for s in args.symbols.split(",") if s.strip())
+        eff_seg = args.segment
+        eff_prov = "OFF-MARKET/WAREHOUSE"
     report = run_warehouse_ablation_audit(
         symbols=syms,
         interval=args.interval,
@@ -273,12 +324,14 @@ def main() -> int:
         horizon_bars=args.horizon_bars,
         pt_r=args.pt_r,
         sl_r=args.sl_r,
-        segment=args.segment,
+        segment=eff_seg,
         slippage_bps=args.slippage_bps,
         max_workers=args.workers,
+        provenance=eff_prov,
     )
+    print(f"Provenance: {report['provenance']}")
     print(
-        f"Loaded symbols ({args.interval}, {args.segment}, slip={args.slippage_bps}bps): {report['symbols_loaded']} vol={report['symbol_has_volume']}"
+        f"Loaded symbols ({args.interval}, {report['segment']}, slip={args.slippage_bps}bps): {report['symbols_loaded']} vol={report['symbol_has_volume']}"
     )
     print(f"CPCV PBO Summary: {report['cpcv_pbo']}")
     print(
