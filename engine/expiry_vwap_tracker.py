@@ -4,7 +4,8 @@ Implements post-Dec 7, 2026 SEBI Closing Auction Session (CAS) & expiry settleme
   - Expiring index & stock F&O settle on the 30-minute continuous cash VWAP (15:00-15:30 IST),
     NOT the 15:40 CAS equilibrium close.
   - Each elapsed minute in [15:00, 15:30] locks in a growing fraction of the final settlement
-    price, shrinking the remaining effective settlement variance proportionally to (T_rem / 30)^2.
+    price; for arithmetic time-average VWAP settlement under Brownian motion, remaining effective
+    variance scales proportionally to (T_rem / 30)^3 (weight squared times remaining duration).
   - Non-expiring index/stock derivatives continue trading until 15:45 IST, creating a measurable
     dispersion basis against the 15:30 expiry VWAP and 15:40 CAS auction close.
 
@@ -94,7 +95,9 @@ def compute_indicative_expiry_vwap(
         locked_frac = round((cur_sec - start_sec) / 1800.0, 4)
         rem_mins = round((end_sec - cur_sec) / 60.0, 2)
 
-    eff_var_scale = round((rem_mins / 30.0) ** 2, 4)
+    # Arithmetic 30m VWAP settlement under Brownian motion:
+    # remaining variance = ((T_rem / 30)^2) * (T_rem / 30) = (T_rem / 30)^3.
+    eff_var_scale = round((rem_mins / 30.0) ** 3, 4)
 
     spot_val = float(live_spot) if (live_spot is not None and float(live_spot) > 0) else None
     valid_pairs = [

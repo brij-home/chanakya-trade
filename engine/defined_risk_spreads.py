@@ -1583,3 +1583,78 @@ def annotate_spread_net_delta_and_scalp_viability(
     except Exception as exc:
         logger.debug("[defined_risk_spreads] Spread net-delta annotation skipped: %s", exc)
         return None
+
+
+def verify_multileg_credit_safety(
+    legs: list[dict[str, Any]],
+    *,
+    max_leg_spread_pct: float = 4.5,
+    broker_margin_available: Optional[float] = None,
+    required_margin: Optional[float] = None,
+) -> dict[str, Any]:
+    """Fail-closed safety check for Iron Fly / Iron Condor / credit spreads (S3/S4).
+
+    Enforces:
+      1. Every leg carries valid live two-sided bid/ask quotes within ``max_leg_spread_pct``.
+      2. Defined-risk catastrophe wings: short CE count <= long CE count and short PE <= long PE.
+      3. Broker margin sufficiency when margin figures are supplied.
+    """
+    if not legs or len(legs) < 2:
+        return {"approved": False, "reason": "Insufficient legs for defined-risk credit spread."}
+
+    short_ce = long_ce = short_pe = long_pe = 0
+    for idx, leg in enumerate(legs):
+        side = str(leg.get("side") or leg.get("action") or "").upper()
+        opt_t = str(leg.get("option_type") or "").upper()
+        bid = float(leg.get("bid") or 0.0)
+        ask = float(leg.get("ask") or 0.0)
+        qty = max(1, int(leg.get("lots") or leg.get("quantity") or 1))
+        if bid <= 0 or ask < bid:
+            return {
+                "approved": False,
+                "reason": f"Leg {idx + 1} missing live two-sided BBO (bid={bid}, ask={ask}).",
+            }
+        mid = 0.5 * (bid + ask)
+        spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else 999.0
+        if spread_pct > float(max_leg_spread_pct):
+            return {
+                "approved": False,
+                "reason": f"Leg {idx + 1} spread {spread_pct:.2f}% exceeds {max_leg_spread_pct:.2f}% cap.",
+            }
+        if opt_t == "CE":
+            if side in ("SELL", "SHORT"):
+                short_ce += qty
+            else:
+                long_ce += qty
+        elif opt_t == "PE":
+            if side in ("SELL", "SHORT"):
+                short_pe += qty
+            else:
+                long_pe += qty
+
+    if short_ce > long_ce or short_pe > long_pe:
+        return {
+            "approved": False,
+            "reason": (
+                f"Naked short gamma rejected (CE {short_ce}>{long_ce} or PE {short_pe}>{long_pe}). "
+                "Protective wings mandatory."
+            ),
+        }
+
+    if broker_margin_available is not None and required_margin is not None:
+        if float(broker_margin_available) < float(required_margin):
+            return {
+                "approved": False,
+                "reason": (
+                    f"Insufficient broker margin (avail={broker_margin_available:.0f} < req={required_margin:.0f})."
+                ),
+            }
+
+    return {
+        "approved": True,
+        "short_ce": short_ce,
+        "long_ce": long_ce,
+        "short_pe": short_pe,
+        "long_pe": long_pe,
+        "reason": "All legs BBO-verified, wing-protected, and margin-cleared.",
+    }

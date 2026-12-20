@@ -687,3 +687,56 @@ def calculate_hierarchical_position_size(
         "timeframe": scale.timeframe,
         "notes": final_notes,
     }
+
+
+def evaluate_intraday_drawdown_throttle(
+    *,
+    realized_r_today: float,
+    consecutive_losses_today: int,
+    same_strike_stops: int = 0,
+    half_size_r: float = -1.5,
+    stand_down_r: float = -2.5,
+    max_consecutive_losses: int = 3,
+    max_same_strike_stops: int = 2,
+) -> dict[str, Any]:
+    """Enforce behavioral tilt protection & intraday drawdown step-down cleanly."""
+    r_day = float(realized_r_today or 0.0)
+    consec = int(consecutive_losses_today or 0)
+    strike_stops = int(same_strike_stops or 0)
+
+    if strike_stops >= max_same_strike_stops:
+        return {
+            "action": "BLOCK_REENTRY",
+            "size_multiplier": 0.0,
+            "coaching_lockout": True,
+            "reason": (
+                f"Same-strike stop count ({strike_stops}) hit cap ({max_same_strike_stops}): "
+                "revenge re-entry blocked on broken strike."
+            ),
+        }
+    if r_day <= stand_down_r or consec >= max_consecutive_losses:
+        return {
+            "action": "STAND_DOWN",
+            "size_multiplier": 0.0,
+            "coaching_lockout": True,
+            "reason": (
+                f"Daily drawdown {r_day:+.2f}R / {consec} consecutive losses hit safety floor; "
+                "mindful stand-down active."
+            ),
+        }
+    if r_day <= half_size_r or consec == (max_consecutive_losses - 1):
+        return {
+            "action": "HALF_SIZE",
+            "size_multiplier": 0.50,
+            "coaching_lockout": False,
+            "reason": (
+                f"Caution step-down: daily P&L {r_day:+.2f}R / {consec} consecutive losses; "
+                "size halved to 0.50x."
+            ),
+        }
+    return {
+        "action": "NORMAL",
+        "size_multiplier": 1.0,
+        "coaching_lockout": False,
+        "reason": "Intraday drawdown within normal tolerances.",
+    }

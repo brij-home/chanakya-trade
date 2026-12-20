@@ -221,6 +221,28 @@ def extract_structural_levels(
                 c_val = float(cpr.get(c_key, 0.0) or 0.0)
                 if c_val > 0:
                     levels.append(StructuralLevel(c_name, round(c_val, 2), "PIVOT", "CPR"))
+        # Prior session Value Area (VAH / VAL) when provided on daily_levels
+        for va_name, va_attr, va_role in (
+            ("PD_VAH", "vah", "RESISTANCE"),
+            ("PD_VAL", "val", "SUPPORT"),
+        ):
+            va_val = _dl_get(va_attr)
+            if va_val > 0:
+                levels.append(StructuralLevel(va_name, round(va_val, 2), va_role, "VALUE_AREA"))
+        # ATM Straddle daily expected move boundaries (market-implied intraday range)
+        straddle_d = (
+            daily_levels.get("straddle")
+            if isinstance(daily_levels, dict)
+            else getattr(daily_levels, "straddle", None)
+        )
+        if isinstance(straddle_d, dict):
+            for s_name, s_key, s_role in (
+                ("STRADDLE_HIGH", "expected_high", "RESISTANCE"),
+                ("STRADDLE_LOW", "expected_low", "SUPPORT"),
+            ):
+                s_val = float(straddle_d.get(s_key, 0.0) or 0.0)
+                if s_val > 0:
+                    levels.append(StructuralLevel(s_name, round(s_val, 2), s_role, "STRADDLE_BAND"))
 
     # 2b. Session Developing POC (causal from current session prefix bars)
     if not sess.empty and len(sess) >= 4:

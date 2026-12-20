@@ -184,8 +184,8 @@ def fit_monotone_calibrator(
 def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path: Any = None) -> int:
     """Incrementally feed resolved terminal trade outcomes from alerts.db into Adaptive Conformal (ACI)."""
     import json
-    import sqlite3
     from config.paths import app_data_path
+    from engine.db_pool import managed_sqlite_connection
     from engine.meta_labeler import update_aci_coverage
     from engine.storage.atomic_json import atomic_write_json
 
@@ -210,7 +210,7 @@ def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path:
             seen_ids = set()
 
     rows: list[tuple[str, str, float, str]] = []
-    with sqlite3.connect(str(db_p), timeout=5.0) as conn:
+    with managed_sqlite_connection(db_p, timeout_sec=5.0) as conn:
         tbls = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

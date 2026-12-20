@@ -464,9 +464,41 @@ class TradeLifecycleManager:
                         alert.trigger_level or getattr(alert, "entry_price", None) or 0.0
                     )
                 if ref_entry > 0:
+                    # Apr 2026 STT + Prime/Exchange cost-aware breakeven offset (never bare entry)
+                    cost_offset = 0.0
+                    try:
+                        from engine.charges import calculate_roundtrip_charges
+
+                        qty_be = max(1, int(getattr(alert, "lot_size", 1) or 1))
+                        seg_be = "OPTIONS" if _is_opt_rec else "FUTURES"
+                        exch_be = (
+                            "BFO"
+                            if any(
+                                k in str(getattr(alert, "symbol", "") or "").upper()
+                                for k in ("SENSEX", "BANKEX")
+                            )
+                            else "NFO"
+                        )
+                        rt_chg = float(
+                            calculate_roundtrip_charges(
+                                entry_price=ref_entry,
+                                exit_price=ref_entry,
+                                quantity=qty_be,
+                                segment=seg_be,
+                                exchange=exch_be,
+                            ).total_charges
+                        )
+                        cost_offset = round((rt_chg / qty_be) + 0.05, 2)
+                    except Exception as exc_be_chg:
+                        logger.debug(
+                            "[TradeLifecycleManager] Cost-aware BE offset skipped: %s", exc_be_chg
+                        )
+                        cost_offset = 0.0
+
                     dir_str = str(getattr(alert, "direction", "BULLISH")).upper()
                     if dir_str == "BEARISH" and not _is_opt_rec:
-                        clamped = min(rec_stop, ref_entry)
+                        be_floor = round(ref_entry - cost_offset, 2)
+                        clamped = min(rec_stop, be_floor)
                         if not (
                             eval_res.new_milestone == "DEAD_MONEY_BREAKEVEN"
                             and cur_quote_ltp > 0
@@ -474,7 +506,14 @@ class TradeLifecycleManager:
                         ):
                             rec_stop = clamped
                     else:
-                        clamped = max(rec_stop, ref_entry)
+                        be_floor = round(ref_entry + cost_offset, 2)
+                        # Only lock cost+charges floor when current LTP safely clears it
+                        eff_floor = (
+                            be_floor
+                            if (cur_quote_ltp <= 0 or cur_quote_ltp > be_floor)
+                            else ref_entry
+                        )
+                        clamped = max(rec_stop, eff_floor)
                         if not (
                             eval_res.new_milestone == "DEAD_MONEY_BREAKEVEN"
                             and cur_quote_ltp > 0

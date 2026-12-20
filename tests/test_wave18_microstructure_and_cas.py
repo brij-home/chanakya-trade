@@ -42,10 +42,10 @@ def test_volatility_estimators_suite_and_empirical_tod_curve():
 
 
 def test_indicative_expiry_vwap_tracker_post_dec7():
-    """Post-Dec-7 expiry VWAP locks in variance proportionally to (T_rem/30)^2 and fails closed without samples."""
+    """Post-Dec-7 expiry VWAP locks in variance proportionally to (T_rem/30)^3 and fails closed without samples."""
     from engine.expiry_vwap_tracker import compute_indicative_expiry_vwap
 
-    # 15:15 IST on Dec 15, 2026 (expiry day): half locked, effective variance scale = 0.25
+    # 15:15 IST on Dec 15, 2026 (expiry day): half locked, effective variance scale = (0.5)^3 = 0.125
     dt_mid = datetime(2026, 12, 15, 15, 15, tzinfo=IST)
     snap = compute_indicative_expiry_vwap(
         "NIFTY",
@@ -58,7 +58,7 @@ def test_indicative_expiry_vwap_tracker_post_dec7():
     assert snap.indicative_30m_vwap == 24515.0
     assert snap.spot_minus_vwap_pts == 15.0
     assert abs(snap.locked_fraction - 0.5) < 0.01
-    assert abs(snap.effective_variance_scale - 0.25) < 0.01
+    assert abs(snap.effective_variance_scale - 0.125) < 0.005
     assert snap.cas_phase2_iceberg_carryover is False
 
     # Missing samples fail closed UNAVAILABLE

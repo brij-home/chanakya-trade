@@ -245,7 +245,7 @@ class DetectorCircuitBreaker:
         db_path: Optional[Path] = None,
     ) -> DetectorMetrics:
         """Internal ledger writer: verify persisted order & execution fill rows before recording VERIFIED_BROKER_FILL."""
-        import sqlite3
+        from engine.db_pool import managed_sqlite_connection
 
         clean_type = str(alert_type or "").upper().strip()
         clean_alert = str(alert_id or "").strip()
@@ -269,7 +269,7 @@ class DetectorCircuitBreaker:
         for p_db in candidate_dbs:
             if not p_db.exists():
                 continue
-            with sqlite3.connect(str(p_db), timeout=5.0) as conn:
+            with managed_sqlite_connection(p_db, timeout_sec=5.0) as conn:
                 ord_row = conn.execute(
                     """
                     SELECT symbol, status, filled_quantity, account_id
