@@ -86,7 +86,7 @@ class TestSearchExa:
         from agent.web_search import _search_exa
 
         mock_instance = MagicMock()
-        mock_instance.search_and_contents.return_value = MagicMock(
+        mock_instance.search.return_value = MagicMock(
             results=[
                 _exa_result("NIFTY update", "https://a.com", "Markets up 1%", "2025-05-01"),
                 _exa_result("BANKNIFTY analysis", "https://b.com", "Bank stocks rally"),
@@ -123,21 +123,22 @@ class TestSearchExa:
         from agent.web_search import _search_exa
 
         mock_instance = MagicMock()
-        mock_instance.search_and_contents.return_value = MagicMock(results=[])
+        mock_instance.search.return_value = MagicMock(results=[])
 
         with patch.dict("sys.modules", {"exa_py": _mock_exa_module(mock_instance)}):
             with patch.dict("os.environ", {"EXA_API_KEY": "test-key"}):
                 _search_exa("NIFTY", n=5)
 
-        call_kwargs = mock_instance.search_and_contents.call_args
+        call_kwargs = mock_instance.search.call_args
         assert call_kwargs.kwargs.get("type") == "neural" or "neural" in str(call_kwargs)
+        assert call_kwargs.kwargs.get("contents") == {"text": {"max_characters": 500}}
 
     def test_snippet_truncated_at_500(self):
         from agent.web_search import _search_exa
 
         long_text = "x" * 1000
         mock_instance = MagicMock()
-        mock_instance.search_and_contents.return_value = MagicMock(
+        mock_instance.search.return_value = MagicMock(
             results=[_exa_result("T", "https://x.com", long_text)]
         )
 
@@ -151,9 +152,7 @@ class TestSearchExa:
         from agent.web_search import _search_exa
 
         mock_instance = MagicMock()
-        mock_instance.search_and_contents.return_value = MagicMock(
-            results=[_exa_result(None, "https://x.com")]
-        )
+        mock_instance.search.return_value = MagicMock(results=[_exa_result(None, "https://x.com")])
 
         with patch.dict("sys.modules", {"exa_py": _mock_exa_module(mock_instance)}):
             with patch.dict("os.environ", {"EXA_API_KEY": "test-key"}):

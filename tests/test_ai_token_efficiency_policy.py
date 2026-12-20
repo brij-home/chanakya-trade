@@ -499,3 +499,30 @@ class TestInteractionsAdapterAndHotPaths:
         da_src = Path("agent/deep_agent.py").read_text(encoding="utf-8")
         assert "compact_json_dumps(result)" in da_src
         assert 'thinking_level="low"' in da_src
+
+
+class TestWave16HygieneAndDiscovery:
+    def test_discover_tools_meta_tool_and_minimal_scope(self):
+        from agent.token_efficiency import DOMAIN_TOOL_SCOPES, resolve_scoped_tools
+
+        scoped = resolve_scoped_tools(True, None, domain="discovery")
+        assert scoped == {"discover_tools", "get_quote", "read_tool_memo"}
+        assert "discovery" in DOMAIN_TOOL_SCOPES
+
+        full_reg = build_registry()
+        assert len(full_reg.scoped_names("discovery")) == 3
+        hits = full_reg.invoke_tool("discover_tools", {"query": "options gamma", "limit": 5})
+        assert isinstance(hits, list) and len(hits) >= 1
+        assert all("name" in h and "parameters" not in h for h in hits)
+
+    def test_logistic_regression_helper_and_exa_modern_api(self):
+        from pathlib import Path
+
+        from alpha.meta_model_trainer import _make_logistic_regression
+
+        clf = _make_logistic_regression(0.25, max_iter=50, random_state=42)
+        assert clf.max_iter == 50
+        ws_src = Path("agent/web_search.py").read_text(encoding="utf-8")
+        assert "exa.search_and_contents(" not in ws_src
+        assert "exa.search(" in ws_src
+        assert 'contents={"text": {"max_characters": 500}}' in ws_src

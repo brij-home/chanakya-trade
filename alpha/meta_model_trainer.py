@@ -7,6 +7,7 @@ Split out from ``alpha/meta_model.py`` to satisfy strict <800L modular disciplin
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import sys
@@ -36,6 +37,14 @@ logger = logging.getLogger("alpha.meta_model")
 
 _PROB_CLIP_LO = 0.05
 _PROB_CLIP_HI = 0.95
+_LR_USES_ALPHA = "alpha" in inspect.signature(LogisticRegression.__init__).parameters
+
+
+def _make_logistic_regression(c_val: float, **kwargs: Any) -> LogisticRegression:
+    """Instantiate LogisticRegression using `alpha=1/C` on sklearn 1.10+ (zero FutureWarning)."""
+    if _LR_USES_ALPHA:
+        return LogisticRegression(alpha=1.0 / float(c_val), **kwargs)
+    return LogisticRegression(C=float(c_val), **kwargs)
 
 
 @dataclass
@@ -174,7 +183,7 @@ def _fit_stratified_ensemble(
     aug_means = np.mean(X_aug, axis=0)
     aug_stds = np.std(X_aug, axis=0)
     aug_stds = np.where(aug_stds > 1e-6, aug_stds, 1.0)
-    pool_log = LogisticRegression(C=0.10, max_iter=300, random_state=42)
+    pool_log = _make_logistic_regression(0.10, max_iter=300, random_state=42)
     pool_log.fit((X_aug - aug_means) / aug_stds, y_arr)
 
     sleeve_models: dict[str, tuple[Any, Any, np.ndarray, np.ndarray]] = {}
@@ -195,7 +204,7 @@ def _fit_stratified_ensemble(
             xs = X_clean[ms]
             s_mean = np.mean(xs, axis=0)
             s_std = np.where(np.std(xs, axis=0) > 1e-6, np.std(xs, axis=0), 1.0)
-            s_log = LogisticRegression(C=0.08, max_iter=300, random_state=42)
+            s_log = _make_logistic_regression(0.08, max_iter=300, random_state=42)
             s_log.fit((xs - s_mean) / s_std, y_arr[ms])
             sleeve_models[s] = (s_lgbm, s_log, s_mean, s_std)
 
@@ -393,7 +402,7 @@ def _fit_fold_calibrated_bundle(
                 + global_weights[1] * (zg_oof - zp_oof)
             )
             b_pre = float(np.mean((_clip_prob(_logit_to_prob(z_ens_oof)) - y_oof) ** 2))
-            platt_try = LogisticRegression(C=1.0, max_iter=200, random_state=42)
+            platt_try = _make_logistic_regression(1.0, max_iter=200, random_state=42)
             platt_try.fit(z_ens_oof.reshape(-1, 1), y_oof)
             if float(platt_try.coef_[0, 0]) > 0.0:
                 p_platt_oof = _clip_prob(platt_try.predict_proba(z_ens_oof.reshape(-1, 1))[:, 1])
@@ -570,7 +579,7 @@ def train_lgbm_purged_meta_model(
         X_te_n = np.where(np.isfinite(X[test_idx]), X[test_idx], tr_means_n)
         tr_stds_n = np.std(X_tr_n, axis=0)
         tr_stds_n = np.where(tr_stds_n > 1e-6, tr_stds_n, 1.0)
-        naive_clf = LogisticRegression(C=0.5, max_iter=300, random_state=42)
+        naive_clf = _make_logistic_regression(0.5, max_iter=300, random_state=42)
         naive_clf.fit((X_tr_n - tr_means_n) / tr_stds_n, y_tr)
         p_base = naive_clf.predict_proba((X_te_n - tr_means_n) / tr_stds_n)[:, 1]
         p_const_tr = float(np.mean(y_tr))
