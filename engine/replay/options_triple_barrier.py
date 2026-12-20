@@ -347,7 +347,7 @@ def evaluate_triple_barrier_outcomes(
         from analysis.technical import atr_array
 
         risk_arr = atr_array(
-            high_arr, low_arr, close_arr, period=14, smoothing="sma", min_periods=1
+            high_arr, low_arr, close_arr, period=14, smoothing="wilder", min_periods=1
         )
 
     outcomes: list[dict[str, Any]] = []

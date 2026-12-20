@@ -81,52 +81,34 @@ def estimate_contract_delta(
     dte: int = 7,
     iv: float = 0.15,
 ) -> tuple[float, float, float, float]:
-    """
-    Computes analytical Black-Scholes Greeks approximation for an option / equity contract.
-    Returns: (delta, gamma, theta_per_share, vega_per_share)
-    """
+    """Compute European Black-Scholes Greeks via ``market.option_pricing_kernel`` SSOT."""
     norm_type = instrument_type.upper().strip()
     if norm_type in ("EQUITY", "EQ", "FUT", "FUTURES"):
-        # Linear instruments have Delta = 1.0, Gamma = 0, Theta = 0, Vega = 0
         return 1.0, 0.0, 0.0, 0.0
 
     if not strike or strike <= 0 or spot_price <= 0:
         return 0.5 if norm_type == "CE" else -0.5, 0.001, -2.5, 12.0
 
-    # Black-Scholes d1 calculation
-    t = max(0.5, float(dte)) / 365.0
-    vol = max(0.05, float(iv))
     from config.constants import RISK_FREE_RATE
-
-    r = RISK_FREE_RATE  # Canonical RBI risk-free rate SSOT
+    from market.option_pricing_kernel import black_scholes_greeks_raw
 
     try:
-        d1 = (math.log(spot_price / strike) + (r + 0.5 * vol**2) * t) / (vol * math.sqrt(t))
-        # Standard normal CDF approximation
-        nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
-        # Standard normal PDF
-        npd1 = (1.0 / math.sqrt(2.0 * math.pi)) * math.exp(-0.5 * d1**2)
-
-        gamma = npd1 / (spot_price * vol * math.sqrt(t))
-        vega_unit = (spot_price * math.sqrt(t) * npd1) / 100.0  # per 1% IV change
-
-        if norm_type == "CE":
-            delta = nd1
-            theta_annual = -(spot_price * npd1 * vol) / (
-                2.0 * math.sqrt(t)
-            ) - r * strike * math.exp(-r * t) * (
-                0.5 * (1.0 + math.erf((d1 - vol * math.sqrt(t)) / math.sqrt(2.0)))
-            )
-        else:  # PE
-            delta = nd1 - 1.0
-            theta_annual = -(spot_price * npd1 * vol) / (
-                2.0 * math.sqrt(t)
-            ) + r * strike * math.exp(-r * t) * (
-                1.0 - (0.5 * (1.0 + math.erf((d1 - vol * math.sqrt(t)) / math.sqrt(2.0))))
-            )
-
-        theta_daily = theta_annual / 365.0
-        return round(delta, 3), round(gamma, 5), round(theta_daily, 2), round(vega_unit, 2)
+        t_years = max(0.5, float(dte)) / 365.0
+        vol = max(0.05, float(iv))
+        raw = black_scholes_greeks_raw(
+            spot_price,
+            float(strike),
+            t_years,
+            vol,
+            rate=RISK_FREE_RATE,
+            option_type=norm_type,
+        )
+        return (
+            round(float(raw["delta"]), 3),
+            round(float(raw["gamma"]), 5),
+            round(float(raw["theta"]), 2),
+            round(float(raw["vega"]), 2),
+        )
     except Exception as exc_bs:
         logger.warning(f"[PortfolioGreeks] Black-Scholes calculation failed: {exc_bs}")
         return 0.0, 0.0, 0.0, 0.0
@@ -139,38 +121,26 @@ def _solve_implied_vol_bisect(
     dte: int,
     market_price: float,
 ) -> Optional[float]:
-    """Derive implied volatility from option price via Black-Scholes bisection (no fabricated VIX)."""
+    """Derive implied volatility delegating to ``market.option_pricing_kernel`` SSOT."""
     if spot_price <= 0 or strike <= 0 or market_price <= 0:
         return None
     try:
         from config.constants import RISK_FREE_RATE
+        from market.option_pricing_kernel import solve_implied_vol_black76
 
-        t = max(0.5, float(dte)) / 365.0
-        sqrt_t = math.sqrt(t)
-        r = RISK_FREE_RATE
-        df_r = math.exp(-r * t)
-        lo, hi = 0.03, 2.00
-
-        def _bs_price(sig: float) -> float:
-            d1 = (math.log(spot_price / strike) + (r + 0.5 * sig * sig) * t) / (sig * sqrt_t)
-            d2 = d1 - sig * sqrt_t
-            nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
-            nd2 = 0.5 * (1.0 + math.erf(d2 / math.sqrt(2.0)))
-            if opt_type == "CE":
-                return spot_price * nd1 - strike * df_r * nd2
-            return strike * df_r * (1.0 - nd2) - spot_price * (1.0 - nd1)
-
-        if market_price <= _bs_price(lo):
-            return lo
-        if market_price >= _bs_price(hi):
-            return hi
-        for _ in range(18):
-            mid = 0.5 * (lo + hi)
-            if _bs_price(mid) < market_price:
-                lo = mid
-            else:
-                hi = mid
-        return round(0.5 * (lo + hi), 4)
+        t_years = max(0.5, float(dte)) / 365.0
+        forward = float(spot_price) * math.exp(RISK_FREE_RATE * t_years)
+        iv = solve_implied_vol_black76(
+            market_price,
+            forward,
+            strike,
+            max(0.5, float(dte)),
+            option_type=opt_type,
+            risk_free_rate=RISK_FREE_RATE,
+            min_sigma=0.03,
+            max_sigma=2.00,
+        )
+        return round(float(iv), 4) if iv is not None else None
     except Exception:
         return None
 
@@ -404,3 +374,87 @@ def calculate_portfolio_greeks(
         vix_used=round(resolved_vix, 2) if resolved_vix is not None else None,
         vix_source=vix_source,
     )
+
+
+_CORRELATED_CLUSTER_MAP: dict[str, str] = {
+    sym: "INDEX_FINANCIAL_BETA"
+    for sym in (
+        "NIFTY",
+        "BANKNIFTY",
+        "FINNIFTY",
+        "SENSEX",
+        "BANKEX",
+        "HDFCBANK",
+        "ICICIBANK",
+        "KOTAKBANK",
+        "SBIN",
+        "AXISBANK",
+    )
+}
+
+
+def check_correlated_cluster_headroom(
+    symbol: str,
+    direction: str,
+    proposed_risk_pct: float,
+    open_positions: list[dict[str, Any]],
+    *,
+    max_cluster_risk_pct: float = 2.0,
+) -> dict[str, Any]:
+    """Enforce desk-wide correlated risk budget across index & bank beta clusters.
+
+    Prevents stacking 4-5 identical-direction NIFTY/BANKNIFTY/SENSEX/HDFCBANK positions.
+    """
+    clean = str(symbol or "").upper().strip()
+    cluster = _CORRELATED_CLUSTER_MAP.get(clean)
+    dir_sign = 1.0 if str(direction or "BULLISH").upper() in ("BULLISH", "LONG", "BUY") else -1.0
+    prop = max(0.0, float(proposed_risk_pct or 0.0))
+
+    if not cluster:
+        return {
+            "allowed": True,
+            "cluster": None,
+            "existing_directional_risk_pct": 0.0,
+            "headroom_pct": round(float(max_cluster_risk_pct), 4),
+            "adjusted_risk_pct": round(prop, 4),
+            "reason": "Symbol outside correlated index-financial cluster.",
+        }
+
+    existing_same_dir = 0.0
+    for pos in open_positions or []:
+        p_sym = str(pos.get("symbol") or "").upper().strip()
+        if _CORRELATED_CLUSTER_MAP.get(p_sym) != cluster:
+            continue
+        p_dir = str(pos.get("direction") or "").upper()
+        p_opt = str(pos.get("option_type") or "").upper()
+        if p_dir in ("BEARISH", "SHORT", "SELL") or p_opt == "PE":
+            p_sign = -1.0
+        else:
+            p_sign = 1.0
+        if p_sign == dir_sign:
+            existing_same_dir += max(0.0, float(pos.get("risk_pct", 0.5) or 0.0))
+
+    headroom = max(0.0, float(max_cluster_risk_pct) - existing_same_dir)
+    if headroom <= 1e-6:
+        return {
+            "allowed": False,
+            "cluster": cluster,
+            "existing_directional_risk_pct": round(existing_same_dir, 4),
+            "headroom_pct": 0.0,
+            "adjusted_risk_pct": 0.0,
+            "reason": (
+                f"Correlated cluster {cluster} saturated ({existing_same_dir:.2f}% >= {max_cluster_risk_pct:.2f}%)."
+            ),
+        }
+
+    adj = min(prop, headroom)
+    return {
+        "allowed": True,
+        "cluster": cluster,
+        "existing_directional_risk_pct": round(existing_same_dir, 4),
+        "headroom_pct": round(headroom, 4),
+        "adjusted_risk_pct": round(adj, 4),
+        "reason": "Cluster headroom available"
+        if adj >= prop - 1e-6
+        else f"Scaled down from {prop:.2f}% to {adj:.2f}% cluster headroom.",
+    }

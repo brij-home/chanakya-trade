@@ -8,8 +8,6 @@ import logging
 from datetime import datetime, time as dtime
 from typing import Any, Literal, Optional
 
-from config.constants import NSE_INDEX_OPTION_ROOTS
-
 Direction = Literal["BULLISH", "BEARISH"]
 logger = logging.getLogger(__name__)
 
@@ -553,9 +551,11 @@ def compute_synthetic_spot_anchored_stop(
     )
     delta_derived_opt_risk = round(actual_spot_risk * eff_delta, 1)
 
-    max_naked_spot_distance = (
-        55.0 if clean_sym in (NSE_INDEX_OPTION_ROOTS - {"BANKNIFTY"}) else 125.0
-    )
+    from config.quant_policy import compute_spread_mandate_spot_limit
+
+    max_naked_spot_distance = compute_spread_mandate_spot_limit(spot, live_vix=vix_val)
+    if max_naked_spot_distance is None:
+        max_naked_spot_distance = round(spot * 0.0025, 2)
     is_wide_spot_risk = bool(
         actual_spot_risk > max_naked_spot_distance or delta_derived_opt_risk > (opt_ltp * 0.28)
     )

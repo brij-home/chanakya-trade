@@ -115,7 +115,7 @@ def detect_chart_pattern_setups(
     for p in patterns[:2]:
         is_bullish = p.bias == "BULLISH"
         direction = "BULLISH" if is_bullish else "BEARISH"
-        stage = "CONFIRMED" if p.status == "CONFIRMED" else "EARLY_WARNING"
+        stage = "IGNITED" if p.status == "CONFIRMED" else "PRIMED"
 
         alert_type = f"CHART_{p.name}"
         alert_id = generate_alert_id(
@@ -129,7 +129,7 @@ def detect_chart_pattern_setups(
         neckline = round(p.neckline_or_pivot, 2)
         rr = round(p.risk_reward_ratio, 2)
 
-        entry_anchor = neckline if stage == "EARLY_WARNING" else ltp
+        entry_anchor = neckline if stage == "PRIMED" else ltp
         if is_bullish:
             if not (target > ltp > stop_loss and target > entry_anchor > stop_loss):
                 logger.debug(
@@ -206,7 +206,7 @@ def detect_chart_pattern_setups(
             stage=stage,
             ltp=ltp,
             underlying_spot=ltp,
-            trigger_level=neckline if stage == "EARLY_WARNING" else ltp,
+            trigger_level=neckline if stage == "PRIMED" else ltp,
             stop_loss=stop_loss,
             target_level=target,
             confidence=p.confidence,

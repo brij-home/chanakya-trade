@@ -249,14 +249,23 @@ def build_option_overlay_from_chain(
         )
         return None
 
-    wide_idx_limit = 125.0 if clean_sym in ("BANKNIFTY", "SENSEX", "BANKEX") else 55.0
+    from config.quant_policy import compute_spread_mandate_spot_limit
+
+    spot_ref = float(getattr(ev, "trigger_spot", 0.0) or 0.0)
+    wide_idx_limit = compute_spread_mandate_spot_limit(spot_ref, live_vix=vix_val)
+    if wide_idx_limit is None and spot_ref > 0:
+        wide_idx_limit = round(spot_ref * 0.0025, 2)
     elevated_vix = vix_val is not None and vix_val >= 19.0
     wide_prem_risk = (implied_opt_risk / max(1.0, entry_anchor)) > 0.28
     pref_vehicle = (
         "SPREAD_ONLY"
         if (
             elevated_vix
-            or (is_index_symbol(clean_sym) and ev.spot_risk_pts > wide_idx_limit)
+            or (
+                is_index_symbol(clean_sym)
+                and wide_idx_limit is not None
+                and ev.spot_risk_pts > wide_idx_limit
+            )
             or wide_prem_risk
         )
         else "DEFINED_RISK_OPTION"

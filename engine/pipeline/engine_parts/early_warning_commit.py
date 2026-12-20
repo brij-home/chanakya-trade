@@ -379,6 +379,29 @@ class EngineEarlyWarningCommitMixin:
                 )
                 if self._ew_eval_triggers(st) is False:
                     continue
+                if getattr(alert, "stage", "") in ("PRIMED", "EARLY_WARNING"):
+                    try:
+                        from engine.micro_acceptance_feed import evaluate_primed_micro_acceptance
+
+                        _spot_micro = float(getattr(st, "cur_ltp", 0.0) or 0.0) or None
+                        _micro = evaluate_primed_micro_acceptance(alert, spot=_spot_micro)
+                        if isinstance(getattr(alert, "metrics", None), dict):
+                            alert.metrics["micro_acceptance"] = _micro.to_dict()
+                        if _micro.status == "BLOCKED":
+                            logger.info(
+                                f"[AutoAlertEngine] MicroAcceptance toxic-flow hold on {alert.symbol}: {_micro.reason}"
+                            )
+                            continue
+                        if not getattr(st, "has_ignited", False) and _micro.promoted:
+                            st.has_ignited = True
+                            st.ignited_ltp = float(
+                                _spot_micro or getattr(alert, "trigger_level", 0.0) or 0.0
+                            )
+                            st.ignition_reason = _micro.reason
+                    except Exception as exc_micro:
+                        logger.debug(
+                            f"[AutoAlertEngine] MicroAcceptance skipped for {alert.alert_id}: {exc_micro}"
+                        )
                 if not getattr(st, "has_ignited", False):
                     if self._ew_handle_strike_clock(st) is False:
                         continue

@@ -123,11 +123,12 @@ def compute_spread_mandate_spot_limit(
     *,
     daily_iv_decimal: Optional[float] = None,
     atr_daily: Optional[float] = None,
+    live_vix: Optional[float] = None,
 ) -> Optional[float]:
     """Volatility-normalized max spot SL distance before mandating a defined-risk spread.
 
     Replaces static 55/125 pt literals with 0.35x expected daily move across all indices/stocks.
-    Returns None when neither IV nor ATR is available (caller must fail safe / check premium risk).
+    Returns None when neither IV, VIX, nor ATR is available (caller checks option risk % directly).
     """
     if spot <= 0:
         return None
@@ -136,6 +137,10 @@ def compute_spread_mandate_spot_limit(
         expected_move = spot * daily_iv_decimal
     elif atr_daily is not None and atr_daily > 0:
         expected_move = atr_daily
+    elif live_vix is not None and live_vix > 0:
+        import math
+
+        expected_move = spot * (float(live_vix) / (100.0 * math.sqrt(252.0)))
     if expected_move is None or expected_move <= 0:
         return None
     return round(expected_move * MAX_SPOT_RISK_FRAC_EXPECTED_MOVE, 2)

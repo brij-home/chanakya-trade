@@ -981,10 +981,11 @@ def evaluate_telegram_apex_gate(
                         f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
                     )
 
-            min_rr_env = os.environ.get("CHANAKYA_MIN_RR_OVERRIDE")
+            from engine.drift import get_persisted_min_rr_override
 
-            if min_rr_env and float(min_rr_env) > 0:
-                min_rr = float(min_rr_env)
+            _persisted_rr = float(get_persisted_min_rr_override() or 0.0)
+            if _persisted_rr > 0:
+                min_rr = _persisted_rr
 
             elif is_non_equity:
                 min_rr = float(os.environ.get("CHANAKYA_MIN_RR_NON_EQUITY", "1.5"))
@@ -1057,9 +1058,13 @@ def evaluate_telegram_apex_gate(
         if _oe > 0 and _os > 0 and _ot1 > 0 and _oe > _os and _ot1 > _oe:
             _opt_risk = _oe - _os
             _opt_rr = (_ot1 - _oe) / _opt_risk
+            from engine.drift import get_persisted_min_rr_override
+
+            _persisted_opt_rr = float(get_persisted_min_rr_override() or 0.0)
             _opt_min_rr = float(
-                os.environ.get("CHANAKYA_MIN_RR_OVERRIDE")
-                or (
+                _persisted_opt_rr
+                if _persisted_opt_rr > 0
+                else (
                     os.environ.get("CHANAKYA_MIN_RR_INDEX", "1.5")
                     if is_index
                     else os.environ.get("CHANAKYA_MIN_RR_EQUITY", "1.4")

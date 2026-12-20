@@ -53,6 +53,9 @@ OutcomeProvenance = Literal[
 CALIBRATABLE_OUTCOME_PROVENANCE = frozenset(
     {"ALERT_FORWARD_PATH_TERMINAL", "ALERT_FORWARD_PATH_BLENDED", "TEST"}
 )
+_ALL_LEDGER_CALIBRATABLE_PROVENANCE = CALIBRATABLE_OUTCOME_PROVENANCE | frozenset(
+    {"VERIFIED_BROKER_FILL"}
+)
 
 
 def _is_test_runtime() -> bool:
@@ -63,6 +66,10 @@ def _is_test_runtime() -> bool:
 def _is_calibratable_record(record: "TradeOutcome") -> bool:
     if record.provenance in ("ALERT_FORWARD_PATH_TERMINAL", "ALERT_FORWARD_PATH_BLENDED"):
         return True
+    if record.provenance == "VERIFIED_BROKER_FILL":
+        return bool(
+            getattr(record, "order_id", None) and getattr(record, "reconciled_digest", None)
+        )
     return record.provenance == "TEST" and _is_test_runtime()
 
 
@@ -88,6 +95,8 @@ class TradeOutcome:
     timestamp: str = field(
         default_factory=lambda: datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     )
+    order_id: Optional[str] = None
+    reconciled_digest: Optional[str] = None
 
 
 @dataclass
@@ -224,6 +233,124 @@ class DetectorCircuitBreaker:
             return False
         with self._lock:
             return f"{clean_type}:{clean_id}" in self._seen_outcomes
+
+    def record_reconciled_fill_outcome(
+        self,
+        *,
+        alert_id: str,
+        order_id: str,
+        realized_r: float,
+        alert_type: str,
+        symbol: Optional[str] = None,
+        db_path: Optional[Path] = None,
+    ) -> DetectorMetrics:
+        """Internal ledger writer: verify persisted order & execution fill rows before recording VERIFIED_BROKER_FILL."""
+        import sqlite3
+
+        clean_type = str(alert_type or "").upper().strip()
+        clean_alert = str(alert_id or "").strip()
+        clean_order = str(order_id or "").strip()
+        if (
+            not clean_type
+            or not clean_alert
+            or not clean_order
+            or not math.isfinite(float(realized_r))
+        ):
+            raise ValueError(
+                "Reconciled fill calibration requires alert_id, alert_type, order_id, and finite realized_r."
+            )
+
+        candidate_dbs = (
+            [Path(db_path)]
+            if db_path is not None
+            else [app_data_path("oms.db"), app_data_path("orders.db")]
+        )
+        verified_sym: Optional[str] = None
+        for p_db in candidate_dbs:
+            if not p_db.exists():
+                continue
+            with sqlite3.connect(str(p_db), timeout=5.0) as conn:
+                ord_row = conn.execute(
+                    """
+                    SELECT symbol, status, filled_quantity, account_id
+                    FROM orders_ledger
+                    WHERE order_id = ?
+                    LIMIT 1
+                    """,
+                    (clean_order,),
+                ).fetchone()
+                if not ord_row:
+                    continue
+                db_sym, db_status, db_qty, db_acct = ord_row
+                if str(db_status or "").upper() not in ("FILLED", "FILLED_LIVE", "COMPLETE"):
+                    raise ValueError(
+                        f"Order {clean_order} status '{db_status}' is not a filled live broker state."
+                    )
+                if float(db_qty or 0) <= 0 or not str(db_acct or "").strip():
+                    raise ValueError(
+                        f"Order {clean_order} missing positive filled_quantity or account_id."
+                    )
+                fill_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM execution_fills WHERE order_id = ? AND account_id = ?",
+                    (clean_order, str(db_acct)),
+                ).fetchone()[0]
+                if int(fill_cnt or 0) < 1:
+                    raise ValueError(
+                        f"Order {clean_order} has no reconciled execution_fills record in {p_db.name}."
+                    )
+                verified_sym = str(symbol or db_sym or "").upper().strip()
+                verified_acct = str(db_acct).strip()
+                break
+
+        if not verified_sym:
+            raise ValueError(f"Order {clean_order} not found in OMS orders_ledger.")
+
+        normalized_r = float(realized_r)
+        outcome: Literal["WIN", "LOSS", "FLAT"] = (
+            "WIN" if normalized_r > 0 else ("LOSS" if normalized_r < 0 else "FLAT")
+        )
+        reconciled_digest = hashlib.sha256(
+            f"{clean_order}:{verified_acct}:{clean_alert}:{normalized_r:.6f}".encode("utf-8")
+        ).hexdigest()
+        record = TradeOutcome(
+            alert_id=clean_alert,
+            symbol=verified_sym,
+            alert_type=clean_type,
+            outcome=outcome,
+            realized_r=normalized_r,
+            provenance="VERIFIED_BROKER_FILL",
+            order_id=clean_order,
+            reconciled_digest=reconciled_digest,
+        )
+        dedup_key = f"{clean_type}:{record.alert_id}"
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "symbol": record.symbol,
+                    "outcome": record.outcome,
+                    "realized_r": record.realized_r,
+                    "provenance": record.provenance,
+                    "order_id": clean_order,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        with self._lock:
+            existing_fp = self._seen_outcomes.get(dedup_key)
+            if existing_fp and existing_fp != fingerprint:
+                raise ValueError(
+                    f"Conflicting reconciled fill replay for alert {record.alert_id} / {clean_type}."
+                )
+            if not existing_fp:
+                self._seen_outcomes[dedup_key] = fingerprint
+                if clean_type not in self._history:
+                    self._history[clean_type] = deque(maxlen=self.rolling_window)
+                self._history[clean_type].append(record)
+                self._save_unlocked()
+
+        return self.get_metrics(clean_type)
 
     def get_metrics(self, alert_type: str) -> DetectorMetrics:
         """
@@ -404,7 +531,10 @@ class DetectorCircuitBreaker:
             half_kelly = max(0.0, 0.5 * kelly)
             cal_state = "CALIBRATED"
 
-        has_verified_performance_provenance = (
+        has_verified_broker_fills = bool(records) and all(
+            record.provenance == "VERIFIED_BROKER_FILL" for record in records
+        )
+        has_verified_performance_provenance = has_verified_broker_fills or (
             _is_test_runtime()
             and bool(records)
             and all(record.provenance == "TEST" for record in records)

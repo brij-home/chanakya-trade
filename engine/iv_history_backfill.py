@@ -110,14 +110,15 @@ def implied_volatility_bs(
     from config.constants import RISK_FREE_RATE
 
     rate_eff = RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate)
-    if spot <= 0 or dte_days < 1:
+    if spot <= 0 or dte_days <= 0:
         return None
-    forward = spot * math.exp((rate_eff - dividend_yield) * (float(dte_days) / 365.0))
+    eff_dte = max(1.0 / 365.0, float(dte_days))
+    forward = spot * math.exp((rate_eff - dividend_yield) * (eff_dte / 365.0))
     return implied_volatility_black76(
         market_price,
         forward,
         strike,
-        dte_days,
+        eff_dte,
         option_type=option_type,
         risk_free_rate=rate_eff,
     )

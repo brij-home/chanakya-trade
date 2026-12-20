@@ -570,7 +570,7 @@ def _eval_breakout_thrust_and_accumulation(spec: DirectionSpec, st: DirectionalE
                 np.asarray(lows, dtype=np.float64),
                 np.asarray(closes, dtype=np.float64),
                 period=min(14, len(ohlcv)),
-                smoothing="sma",
+                smoothing="wilder",
                 min_periods=1,
             )
             atr_14 = float(atr_arr[-1]) if len(atr_arr) else 0.0

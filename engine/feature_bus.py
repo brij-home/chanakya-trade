@@ -104,7 +104,7 @@ def compute_causal_bar_microstructure(
         atr_arr = np.maximum(
             1e-6,
             np.nan_to_num(
-                atr_array(h_arr, l_arr, c_arr, period=14, smoothing="sma", min_periods=1),
+                atr_array(h_arr, l_arr, c_arr, period=14, smoothing="wilder", min_periods=1),
                 nan=1e-6,
             ),
         )
@@ -268,7 +268,7 @@ def compute_shared_features(
         low.to_numpy(dtype=np.float64),
         close.to_numpy(dtype=np.float64),
         period=14,
-        smoothing="sma",
+        smoothing="wilder",
         min_periods=5,
     )
     atr_series = pd.Series(atr_arr, index=df_intraday.index, dtype=float)

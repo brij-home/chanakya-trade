@@ -606,7 +606,7 @@ def detect_opening_range_breakout(
         calc_atr = compute_atr_value(
             df,
             period=14,
-            smoothing="sma",
+            smoothing="wilder",
             min_bars=2,
             min_periods=1,
             round_digits=2,

@@ -414,13 +414,13 @@ def sma_atr_last(
     min_periods: int = 1,
     default: Optional[float] = None,
 ) -> Optional[float]:
-    """Compute latest SMA-smoothed ATR scalar via `analysis.technical.atr_array` SSOT."""
+    """Compute latest Wilder EWM ATR scalar via `analysis.technical.atr_array` SSOT."""
     h_arr = np.asarray(high, dtype=np.float64)
     l_arr = np.asarray(low, dtype=np.float64)
     c_arr = np.asarray(close, dtype=np.float64)
     if len(c_arr) == 0:
         return default
-    arr = atr_array(h_arr, l_arr, c_arr, period=period, smoothing="sma", min_periods=min_periods)
+    arr = atr_array(h_arr, l_arr, c_arr, period=period, smoothing="wilder", min_periods=min_periods)
     val = arr[-1] if len(arr) else np.nan
     return float(val) if np.isfinite(val) else default
 

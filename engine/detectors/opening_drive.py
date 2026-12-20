@@ -42,7 +42,7 @@ def _calculate_5m_atr(df: Any, period: int = 14) -> float:
     val = compute_atr_value(
         df,
         period=period,
-        smoothing="sma",
+        smoothing="wilder",
         min_bars=1,
         min_periods=1,
         allow_single_bar=True,

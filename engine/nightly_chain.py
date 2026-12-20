@@ -171,6 +171,18 @@ def run_nightly_post_market_chain(
     except Exception as exc:
         logger.error("[NightlyChain] Stage 3c (CUSUM TCO ingestion) failed: %s", exc)
 
+    # ── Stage 3d: Closed-Loop Adaptive Conformal (ACI) Coverage Feedback ──
+    try:
+        from engine.statistical_governance import sync_aci_from_recent_outcomes
+
+        aci_updates = sync_aci_from_recent_outcomes()
+        result["stage3d_aci_updates"] = int(aci_updates)
+        logger.info(
+            "[NightlyChain] Stage 3d complete — %d ACI conformal updates applied", aci_updates
+        )
+    except Exception as exc_aci:
+        logger.debug("[NightlyChain] Stage 3d (ACI sync) skipped: %s", exc_aci)
+
     # ── Stage 3b: Historical Parquet Warehouse EOD & Intraday Ingestion ──
     try:
         from engine.historical_warehouse import historical_warehouse

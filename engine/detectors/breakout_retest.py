@@ -53,7 +53,7 @@ def _compute_atr(df: pd.DataFrame, period: int = 14) -> float:
     val = compute_atr_value(
         df,
         period=period,
-        smoothing="sma",
+        smoothing="wilder",
         allow_positional=True,
         round_digits=4,
         default=0.0,
@@ -413,7 +413,7 @@ def detect_breakout_retest_setups(
             else:
                 confidence = min(95, score + (8 if is_confirmed else 0) + (5 if is_dryup else 0))
 
-            stage = "CONFIRMED" if is_confirmed else "EARLY_WARNING"
+            stage = "IGNITED" if is_confirmed else "PRIMED"
 
             alert_id = generate_alert_id(
                 clean_sym,
@@ -571,7 +571,7 @@ def detect_breakout_retest_setups(
             else:
                 confidence = min(95, score + (8 if is_confirmed else 0) + (5 if is_dryup else 0))
 
-            stage = "CONFIRMED" if is_confirmed else "EARLY_WARNING"
+            stage = "IGNITED" if is_confirmed else "PRIMED"
 
             alert_id = generate_alert_id(
                 clean_sym,

@@ -60,7 +60,7 @@ def _compute_atr(df: pd.DataFrame, period: int = 14) -> float:
     val = compute_atr_value(
         df,
         period=period,
-        smoothing="sma",
+        smoothing="wilder",
         allow_positional=True,
         round_digits=4,
         default=0.0,
