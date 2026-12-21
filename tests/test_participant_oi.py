@@ -54,12 +54,17 @@ Pro,55000,28000,350000,80000,120000,90000,385000,298000
 def test_get_latest_participant_oi_returns_valid_object():
     summary = get_latest_participant_oi()
     assert isinstance(summary, ParticipantOISummary)
-    assert 0.0 <= summary.fii_index_long_ratio <= 1.0
-    assert summary.to_dict()["market_bias"] in (
-        "STRONGLY_BULLISH",
-        "BULLISH",
-        "NEUTRAL",
-        "BEARISH",
-        "STRONGLY_BEARISH",
-        "SHORT_SQUEEZE_COILING",
-    )
+    if summary.status == "UNAVAILABLE":
+        assert summary.fii_index_long_ratio is None
+        assert summary.market_bias == "UNAVAILABLE"
+    else:
+        assert summary.fii_index_long_ratio is not None
+        assert 0.0 <= summary.fii_index_long_ratio <= 1.0
+        assert summary.to_dict()["market_bias"] in (
+            "STRONGLY_BULLISH",
+            "BULLISH",
+            "NEUTRAL",
+            "BEARISH",
+            "STRONGLY_BEARISH",
+            "SHORT_SQUEEZE_COILING",
+        )

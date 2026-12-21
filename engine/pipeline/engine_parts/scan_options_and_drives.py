@@ -74,29 +74,30 @@ class EngineScanOptionsDrivesMixin:
             if index_allowed:
                 targets.extend(list(self._watched_indices))
 
-            eq_list = [s for s in self.watched_equities if s not in targets]
-            if not getattr(self, "_override_watched_equities", False) and len(eq_list) > 30:
-                from engine.pipeline.universe_scheduler import identify_early_fno_movers
+            if policy.allows("FNO_STOCK"):
+                eq_list = [s for s in self.watched_equities if s not in targets]
+                if not getattr(self, "_override_watched_equities", False) and len(eq_list) > 30:
+                    from engine.pipeline.universe_scheduler import identify_early_fno_movers
 
-                ram_5m = self._get_ram_5m_ohlcv_map(eq_list) if quotes_map else None
-                eq_list = identify_early_fno_movers(
-                    eq_list,
-                    quotes_map=quotes_map,
-                    top_n=30,
-                    ohlcv_map=ram_5m,
-                    bucket="options_hot_underlyings",
-                )
-            elif quotes_map:
-                from engine.pipeline.universe_scheduler import identify_early_fno_movers
+                    ram_5m = self._get_ram_5m_ohlcv_map(eq_list) if quotes_map else None
+                    eq_list = identify_early_fno_movers(
+                        eq_list,
+                        quotes_map=quotes_map,
+                        top_n=30,
+                        ohlcv_map=ram_5m,
+                        bucket="options_hot_underlyings",
+                    )
+                elif quotes_map:
+                    from engine.pipeline.universe_scheduler import identify_early_fno_movers
 
-                eq_list = identify_early_fno_movers(
-                    eq_list,
-                    quotes_map=quotes_map,
-                    top_n=len(eq_list),
-                    ohlcv_map=self._get_ram_5m_ohlcv_map(eq_list),
-                )
+                    eq_list = identify_early_fno_movers(
+                        eq_list,
+                        quotes_map=quotes_map,
+                        top_n=len(eq_list),
+                        ohlcv_map=self._get_ram_5m_ohlcv_map(eq_list),
+                    )
 
-            targets.extend(eq_list)
+                targets.extend(eq_list)
 
         if (
             is_mcx_open

@@ -53,6 +53,9 @@ class TradeEpisode:
     exit_reason: str  # "T1_HIT" | "T2_HIT" | "RUNNER_TRAILED" | "STOPPED_OUT" | "BREAKEVEN_EXIT"
     win_loss: str  # "WIN" | "LOSS" | "BREAKEVEN"
     narrative: str = ""
+    provenance: str = "ALERT_FORWARD_PATH"
+    order_id: Optional[str] = None
+    reconciled_digest: Optional[str] = None
     created_at: str = field(
         default_factory=lambda: datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     )
@@ -125,10 +128,24 @@ class EpisodicTradeMemoryStore:
                         exit_reason TEXT NOT NULL,
                         win_loss TEXT NOT NULL,
                         narrative TEXT,
+                        provenance TEXT NOT NULL DEFAULT 'ALERT_FORWARD_PATH',
+                        order_id TEXT,
+                        reconciled_digest TEXT,
                         created_at TEXT NOT NULL
                     )
                     """
                 )
+                existing_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(trade_episodes)").fetchall()
+                }
+                if "provenance" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE trade_episodes ADD COLUMN provenance TEXT NOT NULL DEFAULT 'ALERT_FORWARD_PATH'"
+                    )
+                if "order_id" not in existing_cols:
+                    conn.execute("ALTER TABLE trade_episodes ADD COLUMN order_id TEXT")
+                if "reconciled_digest" not in existing_cols:
+                    conn.execute("ALTER TABLE trade_episodes ADD COLUMN reconciled_digest TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_episodes_sym ON trade_episodes(symbol)"
                 )
@@ -152,8 +169,9 @@ class EpisodicTradeMemoryStore:
                         episode_id, session_date, symbol, direction, entry_price, exit_price,
                         stop_loss, target_1, pnl_pts, pnl_pct, r_multiple, mfe_r, mae_r,
                         execution_efficiency, vix_regime, day_archetype, vpin_regime,
-                        holding_duration_mins, exit_reason, win_loss, narrative, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        holding_duration_mins, exit_reason, win_loss, narrative,
+                        provenance, order_id, reconciled_digest, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(episode_id) DO UPDATE SET
                         session_date = excluded.session_date,
                         symbol = excluded.symbol,
@@ -175,6 +193,9 @@ class EpisodicTradeMemoryStore:
                         exit_reason = excluded.exit_reason,
                         win_loss = excluded.win_loss,
                         narrative = excluded.narrative,
+                        provenance = excluded.provenance,
+                        order_id = excluded.order_id,
+                        reconciled_digest = excluded.reconciled_digest,
                         created_at = excluded.created_at
                     """,
                     (
@@ -199,6 +220,9 @@ class EpisodicTradeMemoryStore:
                         ep.exit_reason,
                         ep.win_loss,
                         ep.narrative,
+                        ep.provenance or "ALERT_FORWARD_PATH",
+                        ep.order_id,
+                        ep.reconciled_digest,
                         ep.created_at,
                     ),
                 )
@@ -220,18 +244,30 @@ class EpisodicTradeMemoryStore:
         day_archetype: str = "NORMAL_DAY",
         vpin_regime: str = "MODERATE_TOXICITY",
         top_k: int = 5,
+        *,
+        verified_only: bool = False,
+        min_similarity_score: float = 35.0,
     ) -> AnalogyQueryResult:
         """
         Retrieves top K most analogous historical setups and computes statistical expectations.
         """
         clean_sym = symbol.upper().replace("NSE:", "").replace(".NS", "").strip()
         norm_dir = "LONG" if direction.upper() in ("LONG", "BULLISH", "BUY", "CE") else "SHORT"
+        _index_group = frozenset(
+            {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
+        )
 
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM trade_episodes ORDER BY rowid DESC LIMIT 200"
-            ).fetchall()
+            if verified_only:
+                rows = conn.execute(
+                    "SELECT * FROM trade_episodes WHERE provenance = 'VERIFIED_BROKER_FILL' "
+                    "AND order_id IS NOT NULL ORDER BY rowid DESC LIMIT 2000"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM trade_episodes ORDER BY rowid DESC LIMIT 2000"
+                ).fetchall()
         except Exception as e:
             logger.warning(f"[EpisodicMemory] Query failed: {e}")
             rows = []
@@ -257,10 +293,10 @@ class EpisodicTradeMemoryStore:
             d = dict(r)
             score = 0.0
 
-            # 1. Exact symbol match (35 pts)
+            # 1. Exact symbol match (35 pts) or canonical index peer group (25 pts)
             if d.get("symbol") == clean_sym:
                 score += 35.0
-            elif clean_sym in ("NIFTY", "BANKNIFTY") and d.get("symbol") in ("NIFTY", "BANKNIFTY"):
+            elif clean_sym in _index_group and d.get("symbol") in _index_group:
                 score += 25.0
 
             # 2. Direction match (20 pts)
@@ -284,7 +320,8 @@ class EpisodicTradeMemoryStore:
             if d.get("vpin_regime") == vpin_regime:
                 score += 10.0
 
-            scored.append((score, d))
+            if score >= min_similarity_score:
+                scored.append((score, d))
 
         scored.sort(key=lambda x: x[0], reverse=True)
         top_matches = [ep for _, ep in scored[:top_k]]

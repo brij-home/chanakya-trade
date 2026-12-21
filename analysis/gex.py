@@ -323,12 +323,17 @@ def get_gex_analysis(underlying: str, expiry: Optional[str] = None) -> Dict[str,
                 "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
             }
 
-        # 4. Resolve official contract lot size
-        lot_size = STANDARD_LOT_SIZES.get(clean, getattr(chain[0], "lot_size", 25) or 25)
-
-        # 5. Determine continuous fractional Days to Expiry (DTE) anchored to settlement close
+        # 4. Determine continuous fractional Days to Expiry (DTE) & effective-dated lot size
         first_exp = getattr(chain[0], "expiry", None) if chain else None
         first_exp = first_exp or expiry or ""
+        from market.rule_schedule import effective_lot_size
+
+        raw_lot = STANDARD_LOT_SIZES.get(clean, getattr(chain[0], "lot_size", 0) or 0)
+        lot_size = effective_lot_size(
+            clean,
+            expiry_date=first_exp or None,
+            default_lot=int(raw_lot or 1),
+        )
         dte_days: float = 4.0  # Default near-week
         if first_exp:
             try:

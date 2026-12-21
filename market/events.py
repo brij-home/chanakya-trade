@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from config.constants import IST
 from config.paths import app_data_path
 from market.http_pool import get_nse_client
 from market.single_flight_cache import SingleFlightCache
@@ -47,7 +48,7 @@ def _events_persist_enabled() -> bool:
 
 
 def _event_cache_file(kind: str, session_date: Optional[date] = None) -> Path:
-    d_str = (session_date or date.today()).strftime("%Y%m%d")
+    d_str = (session_date or datetime.now(IST).date()).strftime("%Y%m%d")
     cache_dir = app_data_path("cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / f"events_{kind}_{d_str}.json"
@@ -202,7 +203,7 @@ def _next_thursday(from_date: date = None) -> date:
     """Compatibility name returning the next canonical NIFTY weekly expiry."""
     from market.calendar import get_nearest_weekly_expiry
 
-    return get_nearest_weekly_expiry("NIFTY", ref_date=from_date or date.today())
+    return get_nearest_weekly_expiry("NIFTY", ref_date=from_date or datetime.now(IST).date())
 
 
 def get_expiry_dates() -> ExpiryDates:
@@ -210,7 +211,7 @@ def get_expiry_dates() -> ExpiryDates:
     Calculate current week/month/next-month F&O expiry dates through the
     effective-dated exchange calendar.
     """
-    today = date.today()
+    today = datetime.now(IST).date()
     year, month = today.year, today.month
 
     # Weekly NIFTY expiry; calendar resolver applies holidays and dated rules.
@@ -320,7 +321,7 @@ def get_earnings_calendar(
             if disk_items is not None:
                 return [EarningsEvent(**row) for row in disk_items]
 
-        today = date.today()
+        today = datetime.now(IST).date()
         max_cutoff = today + timedelta(days=max(days, 30))
         all_events: list[EarningsEvent] = []
         nse_err: Optional[Exception] = None
@@ -394,7 +395,7 @@ def get_earnings_calendar(
         except Exception:
             all_events = []
 
-    today = date.today()
+    today = datetime.now(IST).date()
     cutoff_iso = (today + timedelta(days=days)).isoformat()
     today_iso = today.isoformat()
     sym_set = {s.upper() for s in symbols} if symbols else None
@@ -571,7 +572,7 @@ def get_upcoming_events(days: int = 7) -> dict:
     expiries = get_expiry_dates()
     earnings = get_earnings_calendar(days=days)
     rbi = get_rbi_calendar()
-    today = date.today()
+    today = datetime.now(IST).date()
 
     return {
         "expiries": {

@@ -90,9 +90,11 @@ class ExecutionAssumptions:
     min_lot_size: int = 1
     partial_fill_pct: float = 1.0  # Assume full fill
     volume_participation_max_pct: float = 0.05  # Max 5% of daily volume per order
-    survivorship_bias_guard: bool = True
-    look_ahead_guard: bool = True
-    corporate_action_adjusted: bool = True  # Use adjusted OHLCV for splits/bonuses
+    survivorship_bias_guard: bool = False  # Set True only when verified against PIT delisted master
+    look_ahead_guard: bool = False  # Set True only when verified against PIT fundamentals/features
+    corporate_action_adjusted: bool = (
+        False  # Set True only when verified adjusted OHLCV is supplied
+    )
 
 
 @dataclass

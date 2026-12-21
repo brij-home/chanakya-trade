@@ -116,13 +116,16 @@ def _collect_telemetry_health_sync() -> dict[str, Any]:
     except Exception as e_suppressed:
         logger.debug(f"[web.api] LLM cache telemetry skipped: {e_suppressed}")
 
+    from market.quotes import _QUOTE_TTL_SECONDS as _ACTUAL_QUOTE_TTL
+
+    _overall_status = "HEALTHY" if fyers_ws_connected else "DEGRADED"
     return {
-        "status": "HEALTHY",
+        "status": _overall_status,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "memory": mem_status,
         "quotes": {
             "cache_entries": cache_size,
-            "cache_ttl_seconds": 3.0,
+            "cache_ttl_seconds": float(_ACTUAL_QUOTE_TTL),
         },
         "streams": {
             "binance_crypto_connected": crypto_connected,

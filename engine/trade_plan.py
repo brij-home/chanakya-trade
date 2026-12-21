@@ -1600,7 +1600,9 @@ def calculate_option_execution_plan(
             expiry_d = _dt.date.fromisoformat(str(expiry)[:10])
             ref_dt_val = ref_dt or getattr(trade_plan, "ref_dt", None)
             ref_d = ref_dt_val.date() if hasattr(ref_dt_val, "date") else None
-            today = ref_d or _dt.date.today()
+            from config.constants import now_ist as _tp_now_ist
+
+            today = ref_d or _tp_now_ist().date()
             is_expiry_day = expiry_d == today
     except Exception:
         is_expiry_day = False

@@ -405,6 +405,25 @@ class EngineAdmissionScrutinyMixin:
                 "INDEX_MICRO_SCALP",
                 "MTF_OTE_STOCH_SCALP",
                 "SMT_SWEEP",
+                "FNO_STOCK_MICRO_SCALP",
+                "DEFINED_RISK_NEUTRAL",
+                "GAMMA_UNPIN",
+                "ORDER_FLOW_DIVERGENCE",
+                "ORDER_BOOK_THRUST",
+                "TREND_DAY_PULLBACK",
+                "INITIAL_BALANCE",
+                "BREAKOUT_RETEST",
+                "INSTITUTIONAL_REVERSAL",
+                "CHART_PATTERN",
+                "LIQUIDITY_INVERSION",
+                "STRAT_SCALP",
+                "DARVAS_BOX",
+                "AFTERNOON_THRUST",
+                "TURTLE_SOUP",
+                "PREDATOR_LIQUIDITY_SWEEP",
+                "SWING_INFLECTION",
+                "INDEX_POSITIONAL",
+                "PAIRS_ARBITRAGE",
                 # ── Commodity & currency: macro-aware AI scrutiny filters session noise ───
                 "COMMODITY_MOMENTUM",
                 "CURRENCY_BREAKOUT",
@@ -780,7 +799,13 @@ class EngineAdmissionScrutinyMixin:
                 except Exception as e_qsv2:
                     logger.debug(f"[AutoAlertEngine] quant_shadow_v2 telemetry skipped: {e_qsv2}")
             except Exception as e_enrich:
-                logger.debug(f"[AutoAlertEngine] Signal enrichment non-fatal note: {e_enrich}")
+                logger.warning(
+                    "[AutoAlertEngine] Signal enrichment/unified gate failed closed for %s (%s): %s",
+                    alert.symbol,
+                    alert.alert_type,
+                    e_enrich,
+                )
+                return False
         if "is_sim" in locals():
             state.is_sim = locals()["is_sim"]
         return None

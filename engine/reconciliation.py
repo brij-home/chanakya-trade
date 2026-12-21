@@ -131,22 +131,44 @@ def reconcile_ledger(
         )
 
     def _pos_key(p: dict[str, Any]) -> str:
+        ex = str(p.get("exchange") or "").upper().strip()
         s = _norm_sym(p.get("symbol"))
         prod = str(p.get("product") or "").upper().strip()
-        return f"{s}:{prod}" if prod else s
+        parts = [pt for pt in (ex, s, prod) if pt]
+        return ":".join(parts)
 
-    # Normalize mapping by canonical symbol & product
-    internal_map: dict[str, dict[str, Any]] = {}
-    for p in internal_positions:
-        k = _pos_key(p)
-        if k:
-            internal_map[k] = p
+    def _aggregate_positions(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        agg: dict[str, dict[str, Any]] = {}
+        for p in rows:
+            k = _pos_key(p)
+            if not k:
+                continue
+            q = _extract_qty(p)
+            px = _extract_avg_price(p)
+            if k not in agg:
+                copy_p = dict(p)
+                copy_p["quantity"] = q
+                copy_p["qty"] = q
+                copy_p["average_price"] = px
+                copy_p["avg_price"] = px
+                agg[k] = copy_p
+            else:
+                prev_q = _extract_qty(agg[k])
+                prev_px = _extract_avg_price(agg[k])
+                tot_q = prev_q + q
+                if abs(prev_q) + abs(q) > 0:
+                    w_px = (abs(prev_q) * prev_px + abs(q) * px) / (abs(prev_q) + abs(q))
+                else:
+                    w_px = px
+                agg[k]["quantity"] = tot_q
+                agg[k]["qty"] = tot_q
+                agg[k]["average_price"] = w_px
+                agg[k]["avg_price"] = w_px
+        return agg
 
-    broker_map: dict[str, dict[str, Any]] = {}
-    for p in broker_positions:
-        k = _pos_key(p)
-        if k:
-            broker_map[k] = p
+    # Normalize & aggregate by exchange, canonical symbol, and product (no silent overwrite)
+    internal_map = _aggregate_positions(internal_positions)
+    broker_map = _aggregate_positions(broker_positions)
 
     all_symbols = sorted(set(list(internal_map.keys()) + list(broker_map.keys())))
     discrepancies: list[PositionDiscrepancy] = []
@@ -260,8 +282,16 @@ def reconcile_ledger(
         status = "RECONCILING"
         verdict = "🔄 RECONCILING: Position sync in progress."
 
+    _hash_pos_payload = [
+        (
+            sym,
+            _extract_qty(internal_map[sym]) if sym in internal_map else 0,
+            _extract_qty(broker_map[sym]) if sym in broker_map else 0,
+        )
+        for sym in all_symbols
+    ]
     audit_hash = hashlib.sha256(
-        f"{now_str}:{status}:{len(all_symbols)}:{cash_diff}".encode()
+        f"{now_str}:{broker_name}:{status}:{cash_diff}:{_hash_pos_payload}".encode()
     ).hexdigest()[:16]
 
     is_reconciled = status == "COMPLETE"

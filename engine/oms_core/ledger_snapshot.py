@@ -74,7 +74,16 @@ def get_internal_ledger_snapshot(account_id: str) -> Optional[dict[str, Any]]:
             }
 
         # Check unsupported segments (e.g. Futures MTM without daily mark ledger)
-        unsupported_segments = {"FUTURES", "NFO_FUT", "MCX_FUT", "COMMODITY_FUT"}
+        unsupported_segments = {
+            "FUT",
+            "FUTURES",
+            "NFO_FUT",
+            "NFO_FUTURES",
+            "BFO_FUT",
+            "CDS_FUT",
+            "MCX_FUT",
+            "COMMODITY_FUT",
+        }
         for f in fills:
             seg = str(f["segment"] or "").upper().strip()
             if seg in unsupported_segments:
@@ -152,7 +161,7 @@ def get_internal_ledger_snapshot(account_id: str) -> Optional[dict[str, Any]]:
                         pos["quantity"] = rem_long
                         pos["average_cost_basis"] = price
 
-            else:  # SELL
+            elif side == "SELL":
                 cash_balance += price * qty - charges
                 cur_qty = pos["quantity"]
                 if cur_qty <= 0:
@@ -182,6 +191,19 @@ def get_internal_ledger_snapshot(account_id: str) -> Optional[dict[str, Any]]:
                         rem_short = qty - cur_long
                         pos["quantity"] = -rem_short
                         pos["average_cost_basis"] = price
+            else:
+                logger.error(
+                    "[engine.order_lifecycle] Invalid fill side %r for %s (account=%s)",
+                    side,
+                    sym,
+                    clean_account,
+                )
+                return {
+                    "status": "UNAVAILABLE",
+                    "account_id": clean_account,
+                    "rejection_reason": f"Invalid fill side {side!r} for {sym}; expected BUY or SELL.",
+                    "as_of": datetime.now(timezone.utc).isoformat(),
+                }
 
         open_positions = []
         total_realized_pnl = sum(p["realized_pnl"] for p in positions.values())

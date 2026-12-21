@@ -84,7 +84,7 @@ class EagleRegime:
     market_phase: str  # "OPENING_AUCTION" | "MORNING_EXPANSION" | "MIDDAY_THETA_CHOP" | "AFTERNOON_EXPANSION" | "POWER_HOUR"
     is_midday_chop_window: bool
     vix_val: Optional[float]
-    vix_regime: str  # "LOW_VIX_THETA_BURDEN" | "NORMAL_VIX" | "HIGH_VIX_CRUSH_RISK"
+    vix_regime: str  # "LOW_VIX_THETA_BURDEN" | "NORMAL_VIX" | "HIGH_VIX_CRUSH_RISK" | "UNAVAILABLE"
     overall_environment: (
         str  # "OPTIMAL_TREND_EXPANSION" | "WHIPSAW_CHOP_TRAP" | "SELECTIVE_FADE" | "BALANCED_RANGE"
     )
@@ -456,7 +456,7 @@ def evaluate_eagle_regime(
         else:
             vix_regime = "NORMAL_VIX"
     else:
-        vix_regime = "NORMAL_VIX"
+        vix_regime = "UNAVAILABLE"
 
     # Overall environment synthesis
     if (chop_status == "SEVERE_CHOP" or adx_status == "NON_TRENDING" or is_midday) and (

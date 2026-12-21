@@ -225,7 +225,13 @@ def _compute_trinity_0dte_neutral_context(
         verify_spread_l2_quotes,
     )
 
-    lot_size = get_fno_lot_size(symbol)
+    _exp_s34 = None
+    if chain_contracts:
+        _c0 = chain_contracts[0]
+        _exp_s34 = getattr(_c0, "expiry", None) or (
+            _c0.get("expiry") if isinstance(_c0, dict) else None
+        )
+    lot_size = get_fno_lot_size(symbol, expiry_date=_exp_s34)
     iv_dec = max(0.10, min(0.45, eff_atm_iv / 100.0))
     sleeve_name = "S3_0DTE_GEX_FLY" if is_s3_fly else "S4_0DTE_CONDOR_COMB"
     strat_choice = "IRON_FLY" if is_s3_fly else "IRON_CONDOR"
@@ -747,12 +753,9 @@ def detect_defined_risk_neutral(
     if evidence_score < 2 and not (ctx.is_index and vix <= 16.5 and is_narrow_day):
         return None
 
-    # Construct Iron Condor strategy
-    lot_size = get_fno_lot_size(symbol)
-    iv = max(0.10, min(0.35, vix / 100.0))
-
-    # Dynamic contract DTE resolution (defaults cleanly without hardcoding)
+    # Dynamic contract DTE & effective-dated expiry resolution
     dte_val = 7
+    exp_str_lot = None
     try:
         raw_chain = ctx.option_chain
         chain_contracts = (
@@ -761,11 +764,11 @@ def detect_defined_risk_neutral(
             else (raw_chain if isinstance(raw_chain, list) else [])
         )
         if chain_contracts:
-            exp_str = getattr(chain_contracts[0], "expiry", None)
-            if exp_str:
+            exp_str_lot = getattr(chain_contracts[0], "expiry", None)
+            if exp_str_lot:
                 from engine.alert_expiry import _parse_expiry_date
 
-                exp_d = _parse_expiry_date(exp_str)
+                exp_d = _parse_expiry_date(exp_str_lot)
                 if exp_d:
                     dte_val = max(0, (exp_d - now_dt.date()).days)
         if dte_val == 7:
@@ -776,9 +779,15 @@ def detect_defined_risk_neutral(
             )
             if n_exp:
                 dte_val = max(0, (n_exp - now_dt.date()).days)
+                if not exp_str_lot:
+                    exp_str_lot = n_exp.isoformat()
     except Exception as e_dte:
         logger.debug(f"[DefinedRiskNeutral] Error resolving dynamic DTE for {symbol}: {e_dte}")
         dte_val = 7
+
+    # Construct Iron Condor strategy with effective-dated lot size
+    lot_size = get_fno_lot_size(symbol, expiry_date=exp_str_lot)
+    iv = max(0.10, min(0.35, vix / 100.0))
 
     try:
         spread = build_defined_risk_spread(

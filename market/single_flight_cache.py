@@ -160,6 +160,9 @@ class SingleFlightCache(Generic[T]):
             return bool(self._is_negative_fn(value))
         if value is None:
             return True
+        if isinstance(value, dict):
+            _st = value.get("status") or value.get("_status") or value.get("data_state")
+            return str(_st or "").upper() == "UNAVAILABLE"
         return getattr(value, "status", None) == "UNAVAILABLE"
 
     def _entry_ttls(self, value: Any) -> tuple[float, float]:

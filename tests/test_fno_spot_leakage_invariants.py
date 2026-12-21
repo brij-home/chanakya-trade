@@ -382,7 +382,7 @@ def test_intraday_breakdown_option_headline_playbook_reason_and_ev_alignment():
     auditor = AlertScrutinyAuditor()
     dossier = auditor.compile_predatory_pipeline_dossier(alert, {"no_chase": True})
     assert dossier["sniper"]["rr_ratio"] < 1.2
-    assert dossier["expected_value_r"] < 0.6
+    assert dossier["expected_value_r"] is None
 
     # 5. Apex Gate must reject option R:R 1:1.1 (< 1.4) even though Spot R:R is 3.0
     engine = AutoAlertEngine()

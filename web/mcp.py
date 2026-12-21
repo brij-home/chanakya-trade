@@ -26,6 +26,7 @@ import logging
 import time
 import sys
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -159,6 +160,15 @@ class MCPServer:
                         "symbol": p.get("symbol") or p.get("tradingsymbol", "")
                         if isinstance(p, dict)
                         else getattr(p, "symbol", ""),
+                        "exchange": p.get("exchange", "NSE")
+                        if isinstance(p, dict)
+                        else getattr(p, "exchange", "NSE"),
+                        "product": p.get("product", "")
+                        if isinstance(p, dict)
+                        else getattr(p, "product", ""),
+                        "segment": p.get("segment", "")
+                        if isinstance(p, dict)
+                        else getattr(p, "segment", ""),
                         "qty": int(p.get("quantity", p.get("qty", 0)))
                         if isinstance(p, dict)
                         else int(getattr(p, "quantity", 0)),
@@ -168,18 +178,28 @@ class MCPServer:
                     }
                     for p in pos_raw
                 ]
-                broker_cash = (
-                    float(funds_raw.get("available_cash", funds_raw.get("net", 0.0)))
+                _raw_cash = (
+                    funds_raw.get("available_cash", funds_raw.get("net"))
                     if isinstance(funds_raw, dict)
-                    else float(getattr(funds_raw, "available_cash", 0.0))
+                    else getattr(funds_raw, "available_cash", None)
                 )
-                return reconcile_ledger(
+                broker_cash = float(_raw_cash) if _raw_cash is not None else None
+                _b_name = str(
+                    getattr(brk, "broker_name", None) or getattr(brk, "name", None) or "BROKER"
+                )
+                _rep = reconcile_ledger(
                     internal_positions=internal["positions"],
                     broker_positions=broker_pos,
-                    internal_cash=float(internal["cash"]),
+                    internal_cash=float(internal["cash"])
+                    if internal.get("cash") is not None
+                    else None,
                     broker_cash=broker_cash,
-                    broker_name=account_id,
+                    broker_name=_b_name,
                 ).to_dict()
+                _rep["broker_account_id"] = account_id
+                _rep["broker_snapshot_at"] = datetime.now(timezone.utc).isoformat()
+                _rep["correlation_id"] = f"mcp-recon-{uuid.uuid4().hex[:12]}"
+                return _rep
             except Exception as exc:
                 return {"status": "UNAVAILABLE", "reason": str(exc)}
         raise KeyError(f"Unknown resource URI: {uri}")

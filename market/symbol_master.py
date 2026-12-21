@@ -1121,7 +1121,7 @@ def resolve_active_future(
 
     # If a historical reference date is explicitly requested (e.g. backtesting or simulated test),
     # live exchange master only holds current/future active contracts; construct historical contract.
-    if ref_date is not None and ref_date < dt.date.today():
+    if ref_date is not None and ref_date < dt.datetime.now(IST).date():
         from market.calendar import get_nearest_monthly_expiry
 
         exp_d = get_nearest_monthly_expiry(clean, ref_date=ref_date)

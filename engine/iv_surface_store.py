@@ -126,6 +126,7 @@ def record_iv_observation(
                     next_expiry = excluded.next_expiry,
                     source_provenance = excluded.source_provenance,
                     updated_at = excluded.updated_at
+                WHERE excluded.next_dte IS NOT NULL OR iv_daily_surface.next_dte IS NULL
         """
         if overwrite_existing
         else "ON CONFLICT(symbol, session_date) DO NOTHING"

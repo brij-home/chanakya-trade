@@ -406,6 +406,8 @@ def synthesize_fno_desk_edge(
             gate_status = "OBSERVE_ONLY_VIX_UNAVAILABLE"
         elif event_shield.get("shield_level") == "ELEVATED_EVENT_RISK":
             gate_status = "ELEVATED_EVENT_RISK"
+        elif alignment == "SCREENER_VS_BOOK_DIVERGENT":
+            gate_status = "DIVERGENT_CAUTION"
         else:
             gate_status = "CONFLUENCE_READY" if available_layers >= 3 else "PARTIAL_CONTEXT"
 

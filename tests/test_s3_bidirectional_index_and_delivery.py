@@ -188,8 +188,8 @@ def test_audited_system_push_and_dynamic_risk_lot_resolver(monkeypatch):
     assert len(calls) == 1
     assert calls[0] == ("<b>Test</b>", True, "-1001")
 
-    # dynamic_risk checks canonical get_lot_size first before fallback table
-    with patch("engine.position_sizer.get_lot_size", return_value=75):
+    # dynamic_risk checks canonical get_fno_lot_size first before fallback table
+    with patch("market.instruments.get_fno_lot_size", return_value=75):
         seg, lot, is_fno = resolve_segment_profile("NIFTY")
         assert seg == "INDEX_DERIVATIVE"
         assert lot == 75

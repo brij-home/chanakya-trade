@@ -286,7 +286,6 @@ class CalibrationRunner:
 
             # Backfill constant-tenor IV surface records across archived TickWarehouse chain partitions
             iv_updated = 0
-            compacted_segments = 0
             wh = get_tick_warehouse()
             stats = wh.get_storage_stats()
             parts = stats.get("date_partitions", [])
@@ -384,7 +383,8 @@ class CalibrationRunner:
                 "alpha_meta_model": alpha_meta_info,
                 "iv_snapshots_persisted": iv_updated + fyers_iv_backfilled,
                 "fyers_iv_backfilled": fyers_iv_backfilled,
-                "tick_segments_compacted": compacted_segments,
+                "tick_segments_compacted": None,
+                "compaction_status": "SUBMITTED_ASYNC",
             }
         except Exception as exc_rep:
             logger.debug(f"[CalibrationRunner] Options replay diagnostics skipped: {exc_rep}")

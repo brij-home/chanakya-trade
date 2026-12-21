@@ -848,20 +848,22 @@ def _gate_buying_power(
 
         margin_seg = "OPTIONS" if is_option_contract else "FUTURES"
         spot = underlying_spot
-        if (spot is None or spot <= 0) and is_option_contract:
-            try:
-                from market.options import parse_option_symbol
-
-                parsed = parse_option_symbol(symbol)
-                if parsed and parsed.get("strike"):
-                    spot = float(parsed["strike"])
-            except (ImportError, ValueError, TypeError, KeyError, AttributeError) as e_sym:
-                _record_pretrade_exception("option_symbol_parse")
-                logger.debug(
-                    f"[pretrade] Error parsing option symbol {symbol} for strike fallback: {e_sym}"
-                )
+        if is_option_contract and (spot is None or spot <= 0):
+            return GateResult(
+                gate="buying_power",
+                passed=False,
+                reason="Cannot compute short option margin: verified underlying_spot is unavailable (refusing strike/LTP fallback).",
+                details={"symbol": symbol, "segment": margin_seg},
+            )
         if spot is None or spot <= 0:
             spot = ltp or effective_price
+            if spot is None or spot <= 0:
+                return GateResult(
+                    gate="buying_power",
+                    passed=False,
+                    reason="Cannot compute short futures margin: spot/LTP unavailable.",
+                    details={"symbol": symbol, "segment": margin_seg},
+                )
         margin_req = calculate_order_margin(
             symbol=symbol,
             price=effective_price,
@@ -971,6 +973,13 @@ def _gate_data_freshness(
             gate="data_freshness",
             passed=False,
             reason="Quote age unknown — cannot validate data freshness. Obtain a live quote first.",
+        )
+    if quote_age_seconds < 0:
+        return GateResult(
+            gate="data_freshness",
+            passed=False,
+            reason=f"Quote timestamp is in the future (age {quote_age_seconds:.1f}s) — rejecting clock-skewed/invalid quote.",
+            details={"quote_age_seconds": round(quote_age_seconds, 1)},
         )
     if quote_age_seconds <= MAX_QUOTE_AGE_SECONDS:
         return GateResult(
@@ -1144,6 +1153,16 @@ def _gate_portfolio_risk(
         except (ImportError, ValueError, TypeError, KeyError, RuntimeError, OSError) as exc_pg:
             _record_pretrade_exception("portfolio_greek_cap")
             logger.warning(f"[pretrade] Portfolio Greek cap check degraded: {exc_pg}")
+            if is_live or require_context:
+                return (
+                    GateResult(
+                        gate="portfolio_risk",
+                        passed=False,
+                        reason=f"Portfolio Greek cap check failed closed: {exc_pg}",
+                        details={"degraded_error": str(exc_pg)},
+                    ),
+                    warnings,
+                )
             warnings.append(f"Portfolio Greek cap degraded: {exc_pg}")
 
     return GateResult(gate="portfolio_risk", passed=True, details=details), warnings

@@ -33,9 +33,9 @@ def test_manifest_creation_and_hash_binding():
     assert manifest.universe == sorted(["RELIANCE", "TCS", "INFY"])
     assert len(manifest.manifest_hash) == 64  # SHA-256 hex
     assert len(manifest.run_id) == 36  # UUID4
-    assert manifest.bias_prevention["look_ahead_guard_active"] is True
-    assert manifest.bias_prevention["survivorship_bias_guard_active"] is True
-    assert manifest.bias_prevention["corporate_action_adjusted"] is True
+    assert manifest.bias_prevention["look_ahead_guard_active"] is False
+    assert manifest.bias_prevention["survivorship_bias_guard_active"] is False
+    assert manifest.bias_prevention["corporate_action_adjusted"] is False
     assert manifest.bias_prevention["fill_delay_bars"] is True  # fill_delay >= 1
 
 

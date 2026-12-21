@@ -259,10 +259,23 @@ async def post_fyers_tbt_focus_endpoint(req: dict[str, Any]):
 
 @router.get("/api/fyers/rate-gate-status", tags=["Fyers Prime Rate Gate"])
 async def get_fyers_rate_gate_status_endpoint():
-    """Returns real-time Fyers sliding-window rate limit consumption (req/sec, req/min, daily budget)."""
+    """Returns real-time Fyers sliding-window rate limit consumption (merged Control+Compute)."""
+    from config.runtime_profile import get_process_role
     from market.fyers_rate_gate import get_fyers_rate_gate
 
     diag = get_fyers_rate_gate().get_diagnostics()
+    if get_process_role() == "control":
+        try:
+            from engine.compute_telemetry import (
+                merge_rate_gate_diagnostics,
+                read_fresh_compute_telemetry,
+            )
+
+            comp = read_fresh_compute_telemetry()
+            if isinstance(comp, dict) and comp.get("rate_gate"):
+                diag = merge_rate_gate_diagnostics(diag, comp.get("rate_gate"))
+        except Exception as e_rg:
+            logger.debug("[RateGateStatus] Compute telemetry merge skipped: %s", e_rg)
     return {"status": "ok", "data": diag}
 
 

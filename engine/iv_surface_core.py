@@ -44,6 +44,9 @@ class IVSurfaceSnapshot:
     next_dte: Optional[int] = None
     unavailability_reason: Optional[str] = None
     source_provenance: str = "LIVE_CHAIN"
+    term_structure_status: str = (
+        "UNAVAILABLE"  # "CONSTANT_TENOR_2EXP" | "SINGLE_EXPIRY_FALLBACK" | "UNAVAILABLE"
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -358,6 +361,7 @@ def build_iv_surface_snapshot(
         near_dte=near_dte,
         next_dte=next_dte,
         source_provenance=source_provenance,
+        term_structure_status="CONSTANT_TENOR_2EXP" if has_two_tenors else "SINGLE_EXPIRY_FALLBACK",
     )
 
 

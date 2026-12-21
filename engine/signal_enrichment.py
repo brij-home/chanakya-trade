@@ -107,9 +107,7 @@ def enrich_alert_with_feature_bus(
                     metrics.setdefault("ofi_bar", feats["ofi_bar"])
                 if feats.get("vpin_bar") is not None:
                     metrics.setdefault("vpin_bar", feats["vpin_bar"])
-                    metrics.setdefault("vpin_toxicity", feats["vpin_bar"])
-                    metrics.setdefault("vpin", feats["vpin_bar"])
-                    metrics.setdefault("vpin_source", "BAR_CLV_PROXY")
+                    metrics.setdefault("vpin_bar_source", "BAR_CLV_PROXY")
                 vw_val = float(feats.get("vwap") or 0.0)
                 if vw_val > 0:
                     if float(metrics.get("vwap") or 0.0) <= 0:
@@ -268,13 +266,8 @@ def enrich_alert_with_feature_bus(
     except Exception as exc_vpin:
         logger.debug("[SignalEnrichment] Live volume-clock VPIN lookup skipped: %s", exc_vpin)
 
-    # Populate charm_decay_pressure consistently with meta_labeler / tournament convention
-    dte_val = metrics.get("dte") if metrics.get("dte") is not None else getattr(alert, "dte", None)
-    if dte_val is not None and metrics.get("charm_decay_pressure") is None:
-        try:
-            metrics["charm_decay_pressure"] = round(1.0 / max(1.0, float(dte_val)), 4)
-        except (TypeError, ValueError) as exc_charm:
-            logger.debug("[SignalEnrichment] Charm decay pressure parse skipped: %s", exc_charm)
+    # Note: Do not pre-fill charm_decay_pressure with 1/dte here;
+    # real theta/delta-based charm runs below, with 1/dte fallback only if Greeks are absent.
 
     cur_prov = str(metrics.get("data_provenance") or "").upper().strip()
     if not cur_prov or cur_prov == "UNKNOWN_PROVENANCE":
@@ -323,18 +316,24 @@ def enrich_alert_with_feature_bus(
                 if pc_raw and float(pc_raw) > 0:
                     resolved_pc = float(pc_raw)
                     break
-        if resolved_pc <= 0 and df_5m is not None and len(df_5m) >= 2 and "Close" in df_5m.columns:
-            try:
-                dates = df_5m.index.normalize() if hasattr(df_5m.index, "normalize") else None
-                if dates is not None and len(dates.unique()) >= 2:
-                    prev_day = dates.unique()[-2]
-                    prev_closes = df_5m.loc[dates == prev_day, "Close"].dropna()
-                    if len(prev_closes) > 0 and float(prev_closes.iloc[-1]) > 0:
-                        resolved_pc = float(prev_closes.iloc[-1])
-            except Exception as e_pc:
-                logger.debug(
-                    f"[engine.signal_enrichment] Prev close fallback lookup failed: {e_pc}"
-                )
+        if resolved_pc <= 0 and df_5m is not None and len(df_5m) >= 2:
+            close_col_pc = (
+                "Close"
+                if "Close" in df_5m.columns
+                else ("close" if "close" in df_5m.columns else None)
+            )
+            if close_col_pc is not None:
+                try:
+                    dates = df_5m.index.normalize() if hasattr(df_5m.index, "normalize") else None
+                    if dates is not None and len(dates.unique()) >= 2:
+                        prev_day = dates.unique()[-2]
+                        prev_closes = df_5m.loc[dates == prev_day, close_col_pc].dropna()
+                        if len(prev_closes) > 0 and float(prev_closes.iloc[-1]) > 0:
+                            resolved_pc = float(prev_closes.iloc[-1])
+                except Exception as e_pc:
+                    logger.debug(
+                        f"[engine.signal_enrichment] Prev close fallback lookup failed: {e_pc}"
+                    )
         if resolved_pc > 0:
             metrics["prev_close"] = round(resolved_pc, 2)
             enriched["prev_close"] = metrics["prev_close"]
@@ -701,8 +700,13 @@ def normalize_alert_metrics_schema(
                 if vpin_res and vpin_res.vpin is not None:
                     metrics.setdefault("vpin_toxicity", round(float(vpin_res.vpin), 4))
                     metrics.setdefault("vpin", round(float(vpin_res.vpin), 4))
+                    metrics.setdefault("vpin_source", "OHLCV_VPIN")
         except Exception as exc_vpin:
             logger.debug("[SignalEnrichment] VPIN extraction skipped: %s", exc_vpin)
+    if metrics.get("vpin_toxicity") is None and metrics.get("vpin_bar") is not None:
+        metrics["vpin_toxicity"] = metrics["vpin_bar"]
+        metrics.setdefault("vpin", metrics["vpin_bar"])
+        metrics.setdefault("vpin_source", "BAR_CLV_PROXY")
 
     if metrics.get("charm_decay_pressure") is None and bool(
         getattr(alert, "contract_symbol", None)
@@ -730,6 +734,8 @@ def normalize_alert_metrics_schema(
                 metrics["charm_decay_pressure"] = round(
                     min(1.0, (delta_v * max(0.1, 1.0 - delta_v)) / d_eff), 4
                 )
+            elif dte_val is not None:
+                metrics["charm_decay_pressure"] = round(1.0 / max(1.0, float(dte_val)), 4)
         except Exception as exc_chm:
             logger.debug("[SignalEnrichment] Charm decay pressure skipped: %s", exc_chm)
 

@@ -378,6 +378,14 @@ class ShadowCandidateEvaluator:
         with self._lock:
             pending = [c for c in self._candidates if not c.evaluated]
         for cand in pending:
+            if (
+                float(cand.entry_level or 0.0) <= 0.0
+                or float(cand.stop_loss or 0.0) <= 0.0
+                or float(cand.target_level or 0.0) <= 0.0
+                or abs(float(cand.entry_level or 0.0) - float(cand.stop_loss or 0.0)) <= 0.0
+                or abs(float(cand.target_level or 0.0) - float(cand.entry_level or 0.0)) <= 0.0
+            ):
+                continue
             key_candidates = (cand.canonical_symbol, cand.symbol)
             bars = None
             for k in key_candidates:
@@ -491,8 +499,23 @@ class ShadowCandidateEvaluator:
                 )
                 is_long_coord = coord == "LONG"
 
-                stop_dist = abs(cand.entry_level - cand.stop_loss)
-                t1_dist = abs(cand.target_level - cand.entry_level)
+                stop_dist = abs(float(cand.entry_level or 0.0) - float(cand.stop_loss or 0.0))
+                t1_dist = abs(float(cand.target_level or 0.0) - float(cand.entry_level or 0.0))
+                if (
+                    float(cand.entry_level or 0.0) <= 0.0
+                    or float(cand.stop_loss or 0.0) <= 0.0
+                    or float(cand.target_level or 0.0) <= 0.0
+                    or stop_dist <= 0.0
+                    or t1_dist <= 0.0
+                ):
+                    cand.evaluated = False
+                    cand.avoided_adverse_move = False
+                    cand.missed_favorable_move = False
+                    cand.net_outcome_r = None
+                    cand.evaluation_notes = (
+                        "Unanchored: missing positive entry/stop/target barriers (skipped)."
+                    )
+                    continue
 
                 hit_sl = False
                 hit_target = False

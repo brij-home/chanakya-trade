@@ -24,7 +24,7 @@ logger = logging.getLogger("market.bulk_deals")
 
 import io
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Optional
 
 import httpx
@@ -276,7 +276,9 @@ def _bulk_via_historical(session: httpx.Client, days: int, symbol: Optional[str]
     /api/historicalOR/bulk-block-short-deals in late 2025.
     Try the new endpoint first, fall back to the old one.
     """
-    to_dt = date.today()
+    from config.constants import now_ist
+
+    to_dt = now_ist().date()
     from_dt = to_dt - timedelta(days=days)
     from_str = from_dt.strftime("%d-%m-%Y")
     to_str = to_dt.strftime("%d-%m-%Y")

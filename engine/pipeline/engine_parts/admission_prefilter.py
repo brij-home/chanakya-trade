@@ -466,7 +466,7 @@ class EngineAdmissionPrefilterMixin:
         if (
             not is_test_runner
             and (alert.time_horizon or "").upper() == "INTRADAY"
-            and (alert.exchange or "NSE").upper() in ("NSE", "BSE", "NFO", "")
+            and (alert.exchange or "NSE").upper() in ("NSE", "BSE", "NFO", "BFO", "")
             and alert.stage in ("IGNITED", "EARLY_WARNING")
         ):
             from engine.alerts import _is_market_hours

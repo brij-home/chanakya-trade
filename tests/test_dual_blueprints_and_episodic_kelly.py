@@ -86,6 +86,8 @@ def test_episodic_kelly_sizing_scaling_up(tmp_path, monkeypatch):
                 holding_duration_mins=45.0,
                 exit_reason="T2_HIT",
                 win_loss="WIN",
+                provenance="VERIFIED_BROKER_FILL",
+                order_id=f"ORD-WIN-{i}",
             )
         )
 
@@ -138,6 +140,8 @@ def test_episodic_kelly_sizing_defensive_throttle(tmp_path, monkeypatch):
                 holding_duration_mins=30.0,
                 exit_reason="STOPPED_OUT",
                 win_loss="LOSS",
+                provenance="VERIFIED_BROKER_FILL",
+                order_id=f"ORD-LOSS-{i}",
             )
         )
 

@@ -66,7 +66,6 @@ def get_oi_profile(underlying: str, expiry: Optional[str] = None) -> dict:
     max_put_oi_strike (support), pcr, spot.
     """
     try:
-        import math
         from market.options import get_options_chain, get_pcr
         from market.quotes import get_ltp
 
@@ -81,63 +80,36 @@ def get_oi_profile(underlying: str, expiry: Optional[str] = None) -> dict:
             except Exception as e_suppressed:
                 logger.debug(f"[market.oi_profile] Non-fatal exception suppressed: {e_suppressed}")
         if not spot or spot <= 0:
-            spot = 57500.0 if "BANK" in underlying else 24800.0 if "NIFTY" in underlying else 2500.0
+            return {
+                "status": "UNAVAILABLE",
+                "symbol": underlying,
+                "underlying": underlying,
+                "spot": None,
+                "chain": [],
+                "max_call_oi_strike": None,
+                "max_put_oi_strike": None,
+                "pcr": None,
+                "resistance": None,
+                "support": None,
+                "data_source": "UNAVAILABLE",
+                "reason": f"No live spot or EOD close available for {underlying}",
+            }
 
         chain = get_options_chain(underlying, expiry)
         if not chain:
-            # Generate estimated/modeled options OI distribution around current spot
-            step = (
-                100.0
-                if "BANK" in underlying
-                else 50.0
-                if "NIFTY" in underlying
-                else max(10.0, round(spot * 0.01, 0))
-            )
-            atm_strike = round(spot / step) * step
-            chain_data = []
-            total_ce_oi = 0
-            total_pe_oi = 0
-            for i in range(-10, 11):
-                strike = float(atm_strike + i * step)
-                # Realistic bell distribution centered around OTM strikes
-                ce_oi = int(
-                    max(
-                        2000,
-                        350000
-                        * math.exp(-(((strike - (spot * 1.015)) / max(1.0, spot * 0.025)) ** 2)),
-                    )
-                )
-                pe_oi = int(
-                    max(
-                        2000,
-                        320000
-                        * math.exp(-(((strike - (spot * 0.985)) / max(1.0, spot * 0.025)) ** 2)),
-                    )
-                )
-                total_ce_oi += ce_oi
-                total_pe_oi += pe_oi
-                chain_data.append(
-                    {
-                        "strike": strike,
-                        "ce_oi": ce_oi,
-                        "pe_oi": pe_oi,
-                        "ce_oi_chg": int(ce_oi * 0.06),
-                        "pe_oi_chg": int(pe_oi * 0.04),
-                    }
-                )
-            max_call, max_put = find_max_oi_strikes(chain_data)
-            pcr = round(total_pe_oi / max(1, total_ce_oi), 2)
             return {
+                "status": "UNAVAILABLE",
                 "symbol": underlying,
                 "underlying": underlying,
                 "spot": spot,
-                "chain": chain_data,
-                "max_call_oi_strike": max_call,
-                "max_put_oi_strike": max_put,
-                "pcr": pcr,
-                "resistance": max_call,
-                "support": max_put,
-                "data_source": "ESTIMATED_MODEL",
+                "chain": [],
+                "max_call_oi_strike": None,
+                "max_put_oi_strike": None,
+                "pcr": None,
+                "resistance": None,
+                "support": None,
+                "data_source": "UNAVAILABLE",
+                "reason": f"No live option chain available for {underlying} (refusing synthetic OI distribution)",
             }
 
         # Build per-strike OI data from live chain
@@ -158,10 +130,12 @@ def get_oi_profile(underlying: str, expiry: Optional[str] = None) -> dict:
 
         try:
             pcr = get_pcr(underlying, expiry)
-        except Exception:
-            pcr = 0.0
+        except Exception as e_pcr:
+            logger.debug("[market.oi_profile] PCR unavailable for %s: %s", underlying, e_pcr)
+            pcr = None
 
         return {
+            "status": "AVAILABLE",
             "symbol": underlying,
             "underlying": underlying,
             "spot": spot,

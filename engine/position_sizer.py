@@ -1848,12 +1848,13 @@ def calculate_episodic_kelly_position_size(
             day_archetype=day_archetype,
             vpin_regime=vpin_regime,
             top_k=60,
+            verified_only=True,
         )
         sample_size = analogies.sample_size
         if sample_size >= 3:
             win_rate = analogies.win_rate_pct
-            avg_mfe = max(0.5, analogies.avg_mfe_r)
-            avg_mae = max(0.2, analogies.avg_mae_r)
+            avg_mfe = float(analogies.avg_mfe_r or 0.0)
+            avg_mae = float(analogies.avg_mae_r or 0.0)
             calib = analogies.confidence_calibration
             heuristic = analogies.heuristic_recommendation
     except Exception as e_mem:

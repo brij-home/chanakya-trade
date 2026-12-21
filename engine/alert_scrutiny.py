@@ -398,7 +398,10 @@ class AlertScrutinyAuditor:
                     self._cache[family_key] = (now, res)
                     if "_PRIMED" in atype:
                         for repl in ("_BREAKOUT", "_BREAKDOWN", ""):
-                            k_rep = f"{canonical_sym}:{atype.replace('_PRIMED', repl)}:{direction}:{contract or 'SPOT'}:{strike or '0'}"
+                            k_rep = (
+                                f"{canonical_sym}:{atype.replace('_PRIMED', repl)}:{direction}:"
+                                f"{contract or 'SPOT'}:{strike or '0'}:px{_px_bucket}:{_vix_band}:s{_slot_15m}"
+                            )
                             self._cache[k_rep] = (now, res)
                 if alert_id_key:
                     self._cache[alert_id_key] = (now, res)
@@ -608,11 +611,15 @@ class AlertScrutinyAuditor:
                 )
             )
 
-        ev_r = float(pred_dossier.get("expected_value_r") or 0.0)
-        if confidence >= 85 and ev_r >= 1.5:
+        ev_raw = pred_dossier.get("expected_value_r")
+        cb_info = pred_dossier.get("circuit_breaker") or {}
+        is_cb_calibrated = (
+            isinstance(cb_info, dict) and cb_info.get("calibration_status") == "CALIBRATED"
+        )
+        if ev_raw is not None and is_cb_calibrated and confidence >= 85 and float(ev_raw) >= 1.5:
             logger.info(
                 f"[AlertScrutiny] Zero-Token High-Conviction Fast Track: {canonical_sym} ({atype}) "
-                f"confidence {confidence:.0f} >= 85, EV {ev_r:.1f}R. Approved quantitatively."
+                f"confidence {confidence:.0f} >= 85, calibrated EV {float(ev_raw):.1f}R. Approved quantitatively."
             )
             quant_high = self._generate_quantitative_fallback(alert, flags)
             quant_high.status = "APPROVED"
@@ -795,8 +802,12 @@ class AlertScrutinyAuditor:
 
         data = self._defensive_parse_scrutiny_json(raw_text)
 
-        verdict = str(data.get("verdict", "APPROVED")).upper()
-        score = int(data.get("score", 80))
+        verdict = str(data.get("verdict") or "REJECTED").upper()
+        try:
+            score_raw = data.get("score")
+            score = int(score_raw) if score_raw is not None else 0
+        except (TypeError, ValueError):
+            score = 0
         logic = str(data.get("logic_confirmation", "")).strip()
         trap = str(data.get("trap_risk_warning", "")).strip()
         guidance = str(data.get("actionable_guidance", "")).strip()

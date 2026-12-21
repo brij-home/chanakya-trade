@@ -240,7 +240,11 @@ def test_market_matrix_and_auto_alert_engine_cache_eviction():
     eng._last_cycle_ohlcv_map = {"NIFTY:5m": [1]}
     eng._last_cycle_features_map = {"NIFTY": {"status": "AVAILABLE"}}
 
-    cleared = eng.trim_caches_for_memory_pressure()
+    with patch(
+        "engine.detectors.mtf_ote_stoch_payload.trim_session_baseline_oi",
+        return_value=0,
+    ):
+        cleared = eng.trim_caches_for_memory_pressure()
     assert cleared == 6
     assert eng._cached_index_ohlcv == {}
     assert eng._shared_intraday_cache == {}

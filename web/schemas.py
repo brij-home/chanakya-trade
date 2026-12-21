@@ -192,7 +192,7 @@ class OptionLegItem(BaseModel):
     option_type: str = "CE"  # CE | PE | STOCK
     strike: float
     premium: float
-    lot_size: int = 25
+    lot_size: int = 65  # Active NIFTY canonical lot; resolve contract-specific lot server-side
     lots: int = 1
 
 

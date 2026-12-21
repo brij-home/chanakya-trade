@@ -28,7 +28,7 @@ Architecture:
 from __future__ import annotations
 
 import concurrent.futures
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
@@ -239,13 +239,8 @@ class HistoricalWarehouse:
 
         norm_df = ensure_tz_naive_index(norm_df, tz_convert="Asia/Kolkata")
 
-        norm_inv = str(interval).lower()
-        if norm_inv not in _DAILY_INTERVALS and not norm_df.empty:
-            mask = norm_df.index.hour < 9
-            if mask.any():
-                norm_df.index = norm_df.index.where(
-                    ~mask, norm_df.index + pd.Timedelta(hours=5, minutes=30)
-                )
+        # Note: Do NOT apply an `hour < 9 -> +5:30` shift here; providers must normalize
+        # tz-aware timestamps before ingress, and shifting hours < 9 corrupts UTC & crypto bars.
 
         for req in ("open", "high", "low", "close"):
             if req not in norm_df.columns:
@@ -318,6 +313,34 @@ class HistoricalWarehouse:
         seq = self._next_seq(merged_gen)
         target = dataset_dir / f"part-{seq:020d}-p{os.getpid()}.parquet"
         self._write_frame_atomic(norm_df, target)
+        try:
+            from engine.storage.atomic_json import atomic_write_json
+
+            atomic_write_json(
+                dataset_dir / "_provenance_manifest.json",
+                {
+                    "schema_version": 2,
+                    "symbol": str(symbol).upper(),
+                    "interval": str(interval).lower(),
+                    "last_provider": str(provider or "unknown").lower(),
+                    "last_segment": target.name,
+                    "last_segment_rows": int(len(norm_df)),
+                    "min_ts": str(norm_df.index[0]),
+                    "max_ts": str(norm_df.index[-1]),
+                    "adjusted": None,
+                    "written_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=None,
+                compact=True,
+                fsync=False,
+            )
+        except Exception as e_man:
+            logger.debug(
+                "[HistoricalWarehouse] Provenance manifest write skipped for %s %s: %s",
+                symbol,
+                interval,
+                e_man,
+            )
 
         if self._count_segments(symbol, interval) >= _SEGMENT_COMPACT_THRESHOLD:
             try:

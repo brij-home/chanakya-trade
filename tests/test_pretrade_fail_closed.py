@@ -35,10 +35,30 @@ def test_naked_short_option_blocked_when_cash_insufficient():
         prev_close=140.0,
         quote_age_seconds=1.0,
         available_cash=20_000.0,  # Far below ~73.5k required
+        underlying_spot=24500.0,
         skip_session_check=True,
     )
     assert not res.is_eligible
     assert any("Insufficient margin for derivative short" in r for r in res.blocking_reasons)
+
+
+def test_short_option_blocked_when_underlying_spot_missing():
+    """Short option margin must fail closed when underlying_spot is unavailable (no strike/LTP fallback)."""
+    res = validate_pretrade(
+        symbol="NIFTY24OCT24500CE",
+        side="SELL",
+        quantity=25,
+        order_type="LIMIT",
+        price=150.0,
+        segment="OPTIONS",
+        ltp=150.0,
+        prev_close=140.0,
+        quote_age_seconds=1.0,
+        available_cash=150_000.0,
+        skip_session_check=True,
+    )
+    assert not res.is_eligible
+    assert any("underlying_spot is unavailable" in r for r in res.blocking_reasons)
 
 
 def test_short_option_allowed_when_margin_sufficient():
@@ -54,6 +74,7 @@ def test_short_option_allowed_when_margin_sufficient():
         prev_close=140.0,
         quote_age_seconds=1.0,
         available_cash=150_000.0,  # Well above ~73.5k required
+        underlying_spot=24500.0,
         skip_session_check=True,
     )
     assert res.is_eligible, f"Unexpected blocks: {res.blocking_reasons}"

@@ -857,9 +857,9 @@ def test_predatory_pipeline_6_seat_dossier_compilation(auditor: AlertScrutinyAud
     assert pipeline["chanakya"]["status"] == "DE_TRAPPED"
     assert pipeline["chanakya"]["theta_safe"] is True
 
-    # 4. 🎯 SNIPER
+    # 4. 🎯 SNIPER (honest UNCALIBRATED EV -> MODERATE_EV, never assumed 0.60 win-rate)
     assert pipeline["sniper"]["seat"] == "🎯 SNIPER"
-    assert pipeline["sniper"]["status"] == "LASER_ENTRY"
+    assert pipeline["sniper"]["status"] in ("MODERATE_EV", "LASER_ENTRY")
     assert pipeline["sniper"]["rr_ratio"] >= 2.5
     assert pipeline["sniper"]["no_chase_passed"] is True
 

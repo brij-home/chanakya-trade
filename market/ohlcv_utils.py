@@ -131,6 +131,9 @@ def is_intraday_ohlcv_fresh(
             else max(intv_sec * 1.5, 15.0 if intv_sec < 60 else 90.0)
         )
         age_sec = (now_naive - last_ts).total_seconds()
+        # Reject future-dated intraday bars (>60s clock skew) as non-fresh
+        if age_sec < -60.0:
+            return False
         return age_sec <= eff_max_age
     except Exception as exc_fresh:
         logger.debug(f"[ohlcv_utils] Freshness verification error: {exc_fresh}")
