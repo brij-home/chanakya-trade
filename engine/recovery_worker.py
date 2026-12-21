@@ -31,6 +31,7 @@ from brokers.order_types import normalize_order_status
 logger = logging.getLogger(__name__)
 
 _worker_task: Optional[asyncio.Task] = None
+_worker_thread: Optional[threading.Thread] = None
 _worker_stop_event = threading.Event()
 
 
@@ -377,23 +378,50 @@ async def _recovery_worker_loop(interval_seconds: float = 30.0):
     logger.info("[RecoveryWorker] Background recovery worker stopped.")
 
 
+def _recovery_worker_thread_loop(interval_seconds: float = 30.0) -> None:
+    """Dedicated background thread loop when started outside an asyncio event loop."""
+    logger.info(
+        "[RecoveryWorker] Background recovery worker started in thread (interval: %.1fs)",
+        interval_seconds,
+    )
+    while not _worker_stop_event.is_set():
+        try:
+            run_recovery_cycle()
+        except Exception as e:
+            logger.error("[RecoveryWorker] Error during recovery cycle: %s", e)
+        if _worker_stop_event.wait(timeout=interval_seconds):
+            break
+    logger.info("[RecoveryWorker] Background recovery worker thread stopped.")
+
+
 def start_recovery_worker(interval_seconds: float = 30.0) -> Optional[asyncio.Task]:
-    """Start background recovery worker task."""
-    global _worker_task
+    """Start background recovery worker task (asyncio task or daemon thread)."""
+    global _worker_task, _worker_thread
+    if _worker_task and not _worker_task.done():
+        return _worker_task
+    if _worker_thread and _worker_thread.is_alive():
+        return None
     _worker_stop_event.clear()
     try:
         loop = asyncio.get_running_loop()
         _worker_task = loop.create_task(_recovery_worker_loop(interval_seconds))
         return _worker_task
     except RuntimeError:
-        logger.debug("[RecoveryWorker] No running event loop to start background task.")
+        _worker_thread = threading.Thread(
+            target=_recovery_worker_thread_loop,
+            args=(interval_seconds,),
+            daemon=True,
+            name="RecoveryWorker-Loop",
+        )
+        _worker_thread.start()
         return None
 
 
 def stop_recovery_worker():
     """Signal background recovery worker to stop."""
-    global _worker_task
+    global _worker_task, _worker_thread
     _worker_stop_event.set()
     if _worker_task and not _worker_task.done():
         _worker_task.cancel()
     _worker_task = None
+    _worker_thread = None

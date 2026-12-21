@@ -362,3 +362,50 @@ def test_shield_and_watchdog_exposed_across_rest_openclaw_and_mcp(client):
     )
     assert r_read.status_code == 200
     assert "fno_ban_overview" in r_read.json()["result"]["contents"][0]["text"]
+
+
+def test_feed_watchdog_falls_back_to_received_at_on_midnight_utc_sentinel():
+    """Fyers REST returns midnight UTC (`00:00:00+00:00`) as `tt` for indices; watchdog must compare live `received_at`."""
+    from brokers.base import Quote
+    from market.feed_watchdog import check_feed_watchdog
+
+    fyers_mock = MagicMock(_is_mock=False)
+    fyers_mock.is_authenticated.return_value = True
+    ft_mock = MagicMock(_is_mock=False)
+    ft_mock.is_authenticated.return_value = True
+
+    fyers_mock.get_quote.return_value = {
+        "NSE:NIFTY 50": Quote(
+            symbol="NSE:NIFTY 50",
+            last_price=25683.45,
+            provider="fyers",
+            source="REST",
+            data_state="LIVE",
+            exchange_timestamp="2026-12-21T00:00:00+00:00",
+            received_at="2026-12-21T03:45:12.100000+00:00",
+        ),
+    }
+    ft_mock.get_quote.return_value = {
+        "NSE:NIFTY 50": Quote(
+            symbol="NSE:NIFTY 50",
+            last_price=25683.45,
+            provider="flattrade",
+            source="REST",
+            data_state="LIVE",
+            received_at="2026-12-21T03:45:12.150000+00:00",
+        ),
+    }
+    with (
+        patch("brokers.session.get_data_broker_key", return_value="fyers"),
+        patch("brokers.session.get_data_broker", return_value=fyers_mock),
+        patch(
+            "brokers.session.get_all_brokers",
+            return_value={"fyers": fyers_mock, "flattrade": ft_mock},
+        ),
+    ):
+        res = check_feed_watchdog(instruments=["NSE:NIFTY 50"])
+    comp = res["comparisons"][0]
+    assert res["status"] == "HEALTHY"
+    assert comp["status"] == "HEALTHY"
+    assert comp["divergence_bps"] == 0.0
+    assert comp["timestamp_skew_seconds"] < 1.0

@@ -207,7 +207,7 @@ class TestFyersQuoteChange:
                         "chp": 0.44,
                         "bid": 1341.5,
                         "ask": 1341.6,
-                        "tt": "1796515200",
+                        "tt": "1796535900",
                     },
                 }
             ],
@@ -220,10 +220,10 @@ class TestFyersQuoteChange:
         assert q.provider_symbol == "NSE:RELIANCE-EQ"
         assert q.bid == 1341.5
         assert q.ask == 1341.6
-        assert q.exchange_timestamp == "2026-12-06T00:00:00+00:00"
+        assert q.exchange_timestamp == "2026-12-06T05:45:00+00:00"
 
         meta = _extract_quote_price_and_meta(q)
         assert meta["price"] == 1341.6
         assert meta["provenance"] == "REST"
         assert meta["data_state"] == "LIVE"
-        assert meta["timestamp"] == "2026-12-06T00:00:00+00:00"
+        assert meta["timestamp"] == "2026-12-06T05:45:00+00:00"

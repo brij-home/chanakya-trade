@@ -1,0 +1,107 @@
+"""Shared broker diagnostic status helpers (email masking, funds shaping, split-mode WS overlay)."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+logger = logging.getLogger("chanakya.web.routers.broker_status_helpers")
+
+
+def mask_email(email: str) -> str:
+    """Mask email address (e.g. pallaviag2020@gmail.com -> pxxxxxxxxxx20@gxxxl.com)."""
+    raw = str(email or "").strip()
+    if not raw or "@" not in raw:
+        return raw
+    local, _, domain = raw.partition("@")
+    if len(local) <= 3:
+        masked_local = f"{local[:1]}***"
+    else:
+        masked_local = f"{local[0]}{'x' * max(3, len(local) - 3)}{local[-2:]}"
+    if "." in domain:
+        d_name, _, d_tld = domain.partition(".")
+        masked_domain = (
+            f"{d_name[0]}{'x' * max(2, len(d_name) - 2)}{d_name[-1]}.{d_tld}"
+            if len(d_name) > 2
+            else f"{d_name[:1]}xx.{d_tld}"
+        )
+    else:
+        masked_domain = f"{domain[:1]}***"
+    return f"{masked_local}@{masked_domain}"
+
+
+def extract_profile_field(profile: Any, attr: str, dict_key: str | None = None) -> str:
+    if hasattr(profile, attr):
+        return str(getattr(profile, attr, "") or "")
+    if isinstance(profile, dict):
+        return str(profile.get(dict_key or attr, "") or "")
+    return ""
+
+
+def extract_funds_summary(funds: Any) -> dict[str, float]:
+    def _num(key: str) -> float:
+        if hasattr(funds, key):
+            return float(getattr(funds, key, 0.0) or 0.0)
+        if isinstance(funds, dict):
+            return float(funds.get(key, 0.0) or 0.0)
+        return 0.0
+
+    return {
+        "available_cash": _num("available_cash"),
+        "used_margin": _num("used_margin"),
+        "total_balance": _num("total_balance"),
+    }
+
+
+def resolve_fyers_ws_telemetry(ws_manager: Any) -> tuple[bool, int, str]:
+    from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+    ws_connected = bool(ws_manager.connected)
+    cached_ticks_count = len(ws_manager.get_all_ticks())
+    telemetry_source = "LOCAL"
+    if is_broker_ws_delegated_to_compute():
+        try:
+            from engine.compute_telemetry import read_fresh_compute_telemetry
+
+            comp_tel = read_fresh_compute_telemetry()
+            comp_slots = (
+                ((comp_tel or {}).get("ws_arbiter") or {}).get("active_slots")
+                if isinstance(comp_tel, dict)
+                else None
+            )
+            if isinstance(comp_slots, list):
+                ws_connected = "L1_DATA" in comp_slots
+                telemetry_source = "SPLIT_COMPUTE"
+        except Exception as exc_tel:
+            logger.debug("Fyers compute telemetry overlay skipped: %s", exc_tel)
+    return ws_connected, cached_ticks_count, telemetry_source
+
+
+def resolve_flattrade_ws_telemetry(
+    flattrade: Any, stream_status: Any
+) -> tuple[dict[str, Any], str]:
+    from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+    ws_sock = getattr(getattr(flattrade, "_ws", None), "sock", None)
+    subs = list(getattr(flattrade, "_subscriptions", set()))
+    ws_payload: dict[str, Any] = {
+        "connected": bool(ws_sock and getattr(ws_sock, "connected", False)),
+        "state": stream_status.state,
+        "subscriptions_count": len(subs),
+        "last_event_at": stream_status.last_event_at,
+        "dropped_events": stream_status.dropped_events,
+        "subscriptions": subs[:50],
+    }
+    telemetry_source = "LOCAL"
+    if is_broker_ws_delegated_to_compute():
+        try:
+            from engine.compute_telemetry import read_fresh_compute_telemetry
+
+            comp_tel = read_fresh_compute_telemetry()
+            comp_ft_ws = comp_tel.get("flattrade_ws") if isinstance(comp_tel, dict) else None
+            if isinstance(comp_ft_ws, dict):
+                ws_payload = dict(comp_ft_ws)
+                telemetry_source = "SPLIT_COMPUTE"
+        except Exception as exc_ft_tel:
+            logger.debug("Flattrade compute telemetry overlay skipped: %s", exc_ft_tel)
+    return ws_payload, telemetry_source

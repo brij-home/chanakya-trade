@@ -121,3 +121,54 @@ def test_maintenance_purge_cleans_aged_temp_files(tmp_path, monkeypatch):
     # Old file must be unlinked; new file must be preserved
     assert not old_file.exists()
     assert new_file.exists()
+
+
+def test_data_sync_scheduler_and_recovery_worker_start_in_sync_thread_mode():
+    """Verify split compute-worker synchronous startup launches daemon threads instead of silent no-ops."""
+    from engine.data_sync_scheduler import DataSyncScheduler
+    from engine import recovery_worker
+
+    sched = DataSyncScheduler()
+    try:
+        sched.start()
+        assert sched._running is True
+        assert sched._thread is not None
+        assert sched._thread.is_alive()
+    finally:
+        sched.stop()
+        assert sched._running is False
+
+    try:
+        res = recovery_worker.start_recovery_worker(interval_seconds=60.0)
+        assert res is None
+        assert recovery_worker._worker_thread is not None
+        assert recovery_worker._worker_thread.is_alive()
+    finally:
+        recovery_worker.stop_recovery_worker()
+        assert recovery_worker._worker_stop_event.is_set()
+
+
+def test_sync_status_overlays_split_compute_telemetry(monkeypatch):
+    """Control-plane GET /api/maintenance/sync-status must surface split compute worker sync_status."""
+    monkeypatch.setattr("config.runtime_profile.is_broker_ws_delegated_to_compute", lambda: True)
+    monkeypatch.setattr(
+        "engine.compute_telemetry.read_fresh_compute_telemetry",
+        lambda: {
+            "sync_status": {
+                "running": True,
+                "is_syncing": False,
+                "last_eod_sync_date": None,
+                "last_fundamentals_sync_date": None,
+                "last_master_sync_date": None,
+                "last_premarket_sync_date": "2026-12-21",
+                "last_fno_ban_sync_date": "2026-12-21",
+            }
+        },
+    )
+    client = TestClient(app)
+    res = client.get("/api/maintenance/sync-status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["telemetry_source"] == "SPLIT_COMPUTE"
+    assert data["running"] is True
+    assert data["last_fno_ban_sync_date"] == "2026-12-21"

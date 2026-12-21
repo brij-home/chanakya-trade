@@ -288,9 +288,22 @@ async def purge_poisoned_century_compounders_endpoint():
 @router.get("/api/maintenance/sync-status", tags=["Maintenance"])
 async def get_data_sync_status():
     """Retrieve operational state and last run timestamps of periodic data synchronization."""
+    from config.runtime_profile import is_broker_ws_delegated_to_compute
     from engine.data_sync_scheduler import data_sync_scheduler
 
-    return JSONResponse(await asyncio.to_thread(data_sync_scheduler.get_sync_status))
+    if is_broker_ws_delegated_to_compute():
+        try:
+            from engine.compute_telemetry import read_fresh_compute_telemetry
+
+            comp_tel = read_fresh_compute_telemetry()
+            comp_sync = comp_tel.get("sync_status") if isinstance(comp_tel, dict) else None
+            if isinstance(comp_sync, dict):
+                return JSONResponse({**comp_sync, "telemetry_source": "SPLIT_COMPUTE"})
+        except Exception as exc_sync:
+            logger.debug("[MaintenanceSync] Compute telemetry sync-status fallback: %s", exc_sync)
+
+    local_sync = await asyncio.to_thread(data_sync_scheduler.get_sync_status)
+    return JSONResponse({**local_sync, "telemetry_source": "LOCAL"})
 
 
 @router.post("/api/maintenance/sync-premarket", tags=["Maintenance"])
@@ -399,11 +412,16 @@ async def openclaw_manifest(request: Request):
 
 
 @router.get("/api/preflight", tags=["System"])
-async def get_preflight_diagnostics():
+async def get_preflight_diagnostics(force_db_check: bool = False):
     """Return system readiness, port status, and masked environment report."""
     from engine.preflight import run_preflight
 
-    report = await asyncio.to_thread(run_preflight, verbose=False)
+    report = await asyncio.to_thread(
+        run_preflight,
+        verbose=False,
+        force_db_check=force_db_check,
+        stale_ok=not force_db_check,
+    )
     return JSONResponse(report.to_dict())
 
 

@@ -57,6 +57,7 @@ class FnoBanSnapshot:
 
 # In-memory singleton state
 _LATEST_SNAPSHOT: Optional[FnoBanSnapshot] = None
+_LATEST_DISK_MTIME: float = 0.0
 
 
 def _load_persisted_snapshot() -> Optional[FnoBanSnapshot]:
@@ -132,11 +133,17 @@ def record_fno_ban_update(
 
 
 def get_fno_ban_snapshot() -> FnoBanSnapshot:
-    """Returns the current active F&O ban snapshot (loading from disk if uninitialized)."""
-    global _LATEST_SNAPSHOT
+    """Returns the current active F&O ban snapshot (auto-reloading when compute worker updates disk)."""
+    global _LATEST_SNAPSHOT, _LATEST_DISK_MTIME
     with _BAN_LOCK:
         if _LATEST_SNAPSHOT is None:
             _LATEST_SNAPSHOT = _load_persisted_snapshot()
+            try:
+                _LATEST_DISK_MTIME = (
+                    _BAN_CACHE_FILE.stat().st_mtime if _BAN_CACHE_FILE.exists() else 0.0
+                )
+            except OSError:
+                _LATEST_DISK_MTIME = 0.0
             if _LATEST_SNAPSHOT is None:
                 _LATEST_SNAPSHOT = FnoBanSnapshot(
                     as_of_date=datetime.now(IST).strftime("%Y-%m-%d"),
@@ -144,6 +151,16 @@ def get_fno_ban_snapshot() -> FnoBanSnapshot:
                     mwpl_utilization={},
                     provenance="EMPTY_DEFAULT",
                 )
+        elif _LATEST_SNAPSHOT.provenance == "CACHED_EOD" and _BAN_CACHE_FILE.exists():
+            try:
+                disk_mtime = _BAN_CACHE_FILE.stat().st_mtime
+                if disk_mtime > _LATEST_DISK_MTIME:
+                    reloaded = _load_persisted_snapshot()
+                    if reloaded is not None:
+                        _LATEST_SNAPSHOT = reloaded
+                        _LATEST_DISK_MTIME = disk_mtime
+            except OSError as exc:
+                logger.debug("[FnoBan] Stat check skipped for %s: %s", _BAN_CACHE_FILE, exc)
         return _LATEST_SNAPSHOT
 
 

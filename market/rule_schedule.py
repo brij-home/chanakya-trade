@@ -244,7 +244,7 @@ JAN_2027_LOT_EFFECTIVE_DATE = date(2027, 1, 1)
 
 def effective_lot_size(
     symbol: str,
-    expiry_date: Optional[date] = None,
+    expiry_date: Optional[date | str] = None,
     default_lot: int = 1,
 ) -> int:
     """Effective-dated contract lot size transitions for Jan 2027+ expiries.
@@ -253,6 +253,17 @@ def effective_lot_size(
     (`35` single-stock F&O lot revisions, verified vs live 2026-12-21 exchange masters).
     Dec 2026 and earlier expiries retain their pre-revision `default_lot`.
     """
+    eff_exp: Optional[date] = None
+    if isinstance(expiry_date, datetime):
+        eff_exp = expiry_date.date()
+    elif isinstance(expiry_date, date):
+        eff_exp = expiry_date
+    elif isinstance(expiry_date, str) and expiry_date.strip():
+        try:
+            eff_exp = date.fromisoformat(expiry_date.strip()[:10])
+        except ValueError:
+            eff_exp = None
+
     clean = (symbol or "").upper().split(":", 1)[-1].strip()
     is_sensex = clean in ("SENSEX", "BSESN", "^BSESN", "BSE SENSEX") or (
         clean.startswith("SENSEX")
@@ -261,10 +272,10 @@ def effective_lot_size(
         and clean[6].isdigit()
     )
     if is_sensex:
-        if expiry_date is not None and expiry_date >= JAN_2027_LOT_EFFECTIVE_DATE:
+        if eff_exp is not None and eff_exp >= JAN_2027_LOT_EFFECTIVE_DATE:
             return JAN_2027_LOT_REVISIONS["SENSEX"]
         return 20
-    if expiry_date is not None and expiry_date >= JAN_2027_LOT_EFFECTIVE_DATE:
+    if eff_exp is not None and eff_exp >= JAN_2027_LOT_EFFECTIVE_DATE:
         if clean in JAN_2027_LOT_REVISIONS:
             return JAN_2027_LOT_REVISIONS[clean]
         for rev_sym, rev_lot in JAN_2027_LOT_REVISIONS.items():

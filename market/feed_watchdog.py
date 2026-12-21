@@ -53,6 +53,29 @@ def reset_watchdog_state() -> None:
 reset_all = reset_watchdog_state
 
 
+def _is_date_only_utc_midnight(ts_val: Any) -> bool:
+    """Return True if timestamp is an exact 00:00:00 UTC sentinel (e.g. Fyers REST index `tt`)."""
+    if not ts_val:
+        return False
+    try:
+        dt = (
+            ts_val
+            if isinstance(ts_val, datetime)
+            else datetime.fromisoformat(str(ts_val).replace("Z", "+00:00"))
+        )
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt_utc = dt.astimezone(timezone.utc)
+        return (
+            dt_utc.hour == 0
+            and dt_utc.minute == 0
+            and dt_utc.second == 0
+            and dt_utc.microsecond == 0
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def _extract_quote_price_and_meta(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {
@@ -66,24 +89,26 @@ def _extract_quote_price_and_meta(raw: Any) -> dict[str, Any]:
         ltp = raw.get("last_price", raw.get("ltp"))
         data_state = str(raw.get("data_state") or "UNKNOWN")
         prov = str(raw.get("provenance") or raw.get("source") or data_state)
-        ts = (
-            raw.get("exchange_timestamp")
-            or raw.get("received_at")
-            or raw.get("timestamp")
-            or raw.get("receipt_ts")
-        )
+        exch_ts = raw.get("exchange_timestamp")
+        recv_ts = raw.get("received_at") or raw.get("timestamp") or raw.get("receipt_ts")
         age_sec = raw.get("age_seconds")
     else:
         ltp = getattr(raw, "last_price", getattr(raw, "ltp", None))
         data_state = str(getattr(raw, "data_state", "UNKNOWN"))
         prov = str(getattr(raw, "provenance", None) or getattr(raw, "source", data_state))
-        ts = (
-            getattr(raw, "exchange_timestamp", None)
-            or getattr(raw, "received_at", None)
+        exch_ts = getattr(raw, "exchange_timestamp", None)
+        recv_ts = (
+            getattr(raw, "received_at", None)
             or getattr(raw, "timestamp", None)
             or getattr(raw, "receipt_ts", None)
         )
         age_sec = getattr(raw, "age_seconds", None)
+    # Fyers REST sends midnight UTC (`00:00:00+00:00`) as `tt` for index quotes; fall back
+    # to `received_at` when available so live cross-feed divergence isn't masked as TIMESTAMP_SKEW.
+    if exch_ts and recv_ts and _is_date_only_utc_midnight(exch_ts):
+        ts = recv_ts
+    else:
+        ts = exch_ts or recv_ts
     try:
         px = float(ltp) if ltp is not None else None
         if px is not None and px <= 0:

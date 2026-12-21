@@ -39,6 +39,8 @@ class DataSyncScheduler:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._task: Optional[asyncio.Task] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
         self._running = False
         self._last_eod_sync_date: Optional[str] = None
         self._last_fundamentals_sync_date: Optional[str] = None
@@ -803,26 +805,57 @@ class DataSyncScheduler:
             except Exception as e:
                 logger.error(f"[DataSync] Error in scheduler loop: {e}", exc_info=True)
 
+    def _thread_scheduler_loop(self) -> None:
+        """Dedicated background thread loop when started outside an asyncio event loop."""
+        # Stagger initial boot cadence check (12s) so live streams and auto-alert warmup settle first
+        if self._stop_event.wait(timeout=12.0):
+            return
+        while self._running and not self._stop_event.is_set():
+            try:
+                asyncio.run(self._check_cadence())
+            except Exception as e:
+                logger.error(f"[DataSync] Error in thread scheduler loop: {e}", exc_info=True)
+            now_loop = datetime.now(IST)
+            in_preopen_window = now_loop.weekday() < 5 and (
+                (now_loop.hour == 8 and now_loop.minute >= 30)
+                or (now_loop.hour == 9 and now_loop.minute <= 5)
+            )
+            if self._stop_event.wait(timeout=60.0 if in_preopen_window else 900.0):
+                break
+
     def start(self) -> None:
         """Starts background periodic synchronization scheduler."""
         with self._lock:
             if self._running:
                 return
             self._running = True
+            self._stop_event.clear()
             try:
                 loop = asyncio.get_running_loop()
                 self._task = loop.create_task(self._scheduler_loop())
-                logger.info("[DataSync] Background data synchronization scheduler started.")
+                logger.info(
+                    "[DataSync] Background data synchronization scheduler started (asyncio)."
+                )
             except RuntimeError:
-                logger.debug("[DataSync] No active asyncio loop to attach sync scheduler.")
+                self._thread = threading.Thread(
+                    target=self._thread_scheduler_loop,
+                    daemon=True,
+                    name="DataSyncScheduler-Loop",
+                )
+                self._thread.start()
+                logger.info(
+                    "[DataSync] Background data synchronization scheduler started (thread)."
+                )
 
     def stop(self) -> None:
         """Stops background periodic synchronization scheduler."""
         with self._lock:
             self._running = False
+            self._stop_event.set()
             if self._task and not self._task.done():
                 self._task.cancel()
             self._task = None
+            self._thread = None
             logger.info("[DataSync] Data synchronization scheduler stopped.")
 
     # ── Helpers ──────────────────────────────────────────────────────

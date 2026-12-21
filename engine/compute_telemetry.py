@@ -162,54 +162,34 @@ def collect_process_telemetry() -> dict[str, Any]:
     except Exception as exc_wa:
         logger.debug("[ComputeTelemetry] WS arbiter snapshot skipped: %s", exc_wa)
 
-    provider_health_diag: Optional[dict[str, Any]] = None
-    try:
-        from engine.observability import get_registry
+    def _safe(label: str, mod_fn: Any) -> Any:
+        try:
+            return mod_fn()
+        except Exception as exc:
+            logger.debug("[ComputeTelemetry] %s skipped: %s", label, exc)
+            return None
 
-        provider_health_diag = get_registry().get_provider_health()
-    except Exception as exc_ph:
-        logger.debug("[ComputeTelemetry] Provider health snapshot skipped: %s", exc_ph)
+    from config.discovery_policy import get_discovery_policy
+    from engine.data_sync_scheduler import data_sync_scheduler
+    from engine.gg4_trace import get_gg4_trace_summary
+    from engine.market_dynamics_governor import get_market_dynamics_governor
+    from engine.observability import get_registry
+    from engine.paper_shadow_executor import paper_shadow_executor
+    from market.ws_subscription_manager import get_ws_subscription_manager
 
-    market_dynamics_diag: Optional[dict[str, Any]] = None
-    try:
-        from engine.market_dynamics_governor import get_market_dynamics_governor
-
-        market_dynamics_diag = get_market_dynamics_governor().get_diagnostics()
-    except Exception as exc_md:
-        logger.debug("[ComputeTelemetry] Market dynamics snapshot skipped: %s", exc_md)
-
-    paper_shadow_diag: Optional[dict[str, Any]] = None
-    try:
-        from engine.paper_shadow_executor import paper_shadow_executor
-
-        paper_shadow_diag = paper_shadow_executor.get_status_summary()
-    except Exception as exc_pse:
-        logger.debug("[ComputeTelemetry] Paper shadow summary skipped: %s", exc_pse)
-
-    discovery_prof: Optional[str] = None
-    try:
-        from config.discovery_policy import get_discovery_policy
-
-        discovery_prof = get_discovery_policy().profile
-    except Exception as exc_dp:
-        logger.debug("[ComputeTelemetry] Discovery policy skipped: %s", exc_dp)
-
-    gg4_trace_diag: Optional[dict[str, Any]] = None
-    try:
-        from engine.gg4_trace import get_gg4_trace_summary
-
-        gg4_trace_diag = get_gg4_trace_summary()
-    except Exception as exc_gg4:
-        logger.debug("[ComputeTelemetry] GG4 trace summary skipped: %s", exc_gg4)
-
-    ws_diagnostics: Optional[dict[str, Any]] = None
-    try:
-        from market.ws_subscription_manager import get_ws_subscription_manager
-
-        ws_diagnostics = get_ws_subscription_manager().get_diagnostics()
-    except Exception as exc_wsd:
-        logger.debug("[ComputeTelemetry] WS subscription diagnostics skipped: %s", exc_wsd)
-
+    provider_health_diag = _safe(
+        "Provider health snapshot", lambda: get_registry().get_provider_health()
+    )
+    market_dynamics_diag = _safe(
+        "Market dynamics snapshot", lambda: get_market_dynamics_governor().get_diagnostics()
+    )
+    paper_shadow_diag = _safe("Paper shadow summary", paper_shadow_executor.get_status_summary)
+    discovery_prof = _safe("Discovery policy", lambda: get_discovery_policy().profile)
+    gg4_trace_diag = _safe("GG4 trace summary", get_gg4_trace_summary)
+    ws_diagnostics = _safe(
+        "WS subscription diagnostics", lambda: get_ws_subscription_manager().get_diagnostics()
+    )
+    sync_status_diag = _safe("DataSync status", data_sync_scheduler.get_sync_status)
     return {
         "ts": time.time(),
         "pid": os.getpid(),
@@ -229,6 +209,7 @@ def collect_process_telemetry() -> dict[str, Any]:
         "discovery_profile": discovery_prof,
         "gg4_trace_summary": gg4_trace_diag,
         "ws_diagnostics": ws_diagnostics,
+        "sync_status": sync_status_diag,
     }
 
 
