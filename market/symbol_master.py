@@ -67,6 +67,8 @@ _SQLITE_INDEX_IN_FLIGHT: set[str] = set()
 _SQLITE_INDEX_GUARD = threading.Lock()
 _SYMBOL_INFO_FAST_CACHE: dict[str, tuple[str, Optional[dict[str, Any]]]] = {}
 _SYMBOL_INFO_FAST_LOCK = threading.Lock()
+_EQUITY_SYM_CACHE: dict[tuple[str, str], tuple[str, str]] = {}
+_EQUITY_SYM_CACHE_LOCK = threading.Lock()
 
 
 def _maybe_evict_loaded_master_dict(master_name: str, data: dict[str, Any]) -> None:
@@ -267,6 +269,8 @@ def _load_master_snapshot(
             _UNDERLYING_ROWS_INDEX.pop(master_upper, None)
             with _SYMBOL_INFO_FAST_LOCK:
                 _SYMBOL_INFO_FAST_CACHE.clear()
+            with _EQUITY_SYM_CACHE_LOCK:
+                _EQUITY_SYM_CACHE.clear()
             _schedule_sqlite_master_index(master_upper, data, force_reindex=True)
             return data
         except Exception as e:
@@ -1030,19 +1034,90 @@ def resolve_fyers_equity_symbol(symbol: str, exch: str = "NSE") -> str:
     elif base == "SILLYMONKS":
         base = "CRESTO"
 
+    is_test_runner = bool(
+        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    )
+    use_fast_path = not is_test_runner and getattr(load_master, "__module__", "") == __name__
+    today_utc_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+    def _resolve_cm_fast(master_name: str, suffix_order: tuple[str, ...]) -> Optional[str]:
+        if not use_fast_path:
+            return None
+        cache_k = (master_name, base)
+        with _EQUITY_SYM_CACHE_LOCK:
+            hit = _EQUITY_SYM_CACHE.get(cache_k)
+            if hit is not None and hit[0] == today_utc_prefix:
+                return hit[1]
+        ram_cm = _IN_MEMORY_CACHE.get(master_name)
+        if isinstance(ram_cm, dict):
+            for sfx in suffix_order:
+                cand = f"{exch}:{base}{sfx}"
+                if cand in ram_cm:
+                    with _EQUITY_SYM_CACHE_LOCK:
+                        if len(_EQUITY_SYM_CACHE) >= 8192:
+                            _EQUITY_SYM_CACHE.clear()
+                        _EQUITY_SYM_CACHE[cache_k] = (today_utc_prefix, cand)
+                    return cand
+            return None
+        if _is_fresh(_cache_path(master_name)):
+            try:
+                from market.instrument_master import get_master_contract_by_symbol, has_fresh_master
+
+                first_cand = f"{exch}:{base}{suffix_order[0]}"
+                if (
+                    get_master_contract_by_symbol(
+                        master_name, [first_cand], fresh_date_prefix=today_utc_prefix
+                    )
+                    is not None
+                ):
+                    resolved = first_cand
+                else:
+                    resolved = None
+                    for sfx in suffix_order[1:]:
+                        cand = f"{exch}:{base}{sfx}"
+                        if (
+                            get_master_contract_by_symbol(
+                                master_name, [cand], fresh_date_prefix=today_utc_prefix
+                            )
+                            is not None
+                        ):
+                            resolved = cand
+                            break
+                    if resolved is None and has_fresh_master(
+                        master_name, fresh_date_prefix=today_utc_prefix
+                    ):
+                        # Authoritative absence in fresh SQLite index: avoid 10+ MB JSON reload
+                        resolved = ""
+                if resolved is not None:
+                    with _EQUITY_SYM_CACHE_LOCK:
+                        if len(_EQUITY_SYM_CACHE) >= 8192:
+                            _EQUITY_SYM_CACHE.clear()
+                        _EQUITY_SYM_CACHE[cache_k] = (today_utc_prefix, resolved)
+                    return resolved
+            except Exception as exc_sql_eq:
+                logger.debug("[market.symbol_master] SQLite equity lookup fallback: %s", exc_sql_eq)
+        return None
+
     if exch == "NSE":
-        try:
-            cm = load_master("NSE_CM", offline_fallback=True)
-            if f"NSE:{base}-EQ" in cm:
-                return f"NSE:{base}-EQ"
-            if f"NSE:{base}-BE" in cm:
-                return f"NSE:{base}-BE"
-            for alt_sfx in ("-SM", "-BZ", "-ST", "-E1", "-GB"):
-                if f"NSE:{base}{alt_sfx}" in cm:
-                    return f"NSE:{base}{alt_sfx}"
-        except Exception as e_suppressed:
-            logger.debug(f"[market.symbol_master] NSE CM resolution non-fatal: {e_suppressed}")
-        # Fallback to BE_SERIES_STOCKS if symbol master is unavailable
+        nse_suffixes = ("-EQ", "-BE", "-SM", "-BZ", "-ST", "-E1", "-GB")
+        fast_nse = _resolve_cm_fast("NSE_CM", nse_suffixes)
+        if fast_nse:
+            return fast_nse
+        if fast_nse is None:
+            try:
+                cm = load_master("NSE_CM", offline_fallback=True)
+                for sfx in nse_suffixes:
+                    cand = f"NSE:{base}{sfx}"
+                    if cand in cm:
+                        if use_fast_path:
+                            with _EQUITY_SYM_CACHE_LOCK:
+                                if len(_EQUITY_SYM_CACHE) >= 8192:
+                                    _EQUITY_SYM_CACHE.clear()
+                                _EQUITY_SYM_CACHE[("NSE_CM", base)] = (today_utc_prefix, cand)
+                        return cand
+            except Exception as e_suppressed:
+                logger.debug(f"[market.symbol_master] NSE CM resolution non-fatal: {e_suppressed}")
+        # Fallback to BE_SERIES_STOCKS if symbol master is unavailable or absent
         try:
             from market.instruments import BE_SERIES_STOCKS
 
@@ -1055,14 +1130,24 @@ def resolve_fyers_equity_symbol(symbol: str, exch: str = "NSE") -> str:
         return f"NSE:{base}-EQ"
 
     if exch == "BSE":
-        try:
-            bse = load_master("BSE_CM", offline_fallback=True)
-            for sfx in ("-A", "-B", "-X", "-XT", "-T", "-Z", "-EQ"):
-                cand = f"BSE:{base}{sfx}"
-                if cand in bse:
-                    return cand
-        except Exception as e_suppressed:
-            logger.debug(f"[market.symbol_master] BSE CM resolution non-fatal: {e_suppressed}")
+        bse_suffixes = ("-A", "-B", "-X", "-XT", "-T", "-Z", "-EQ")
+        fast_bse = _resolve_cm_fast("BSE_CM", bse_suffixes)
+        if fast_bse:
+            return fast_bse
+        if fast_bse is None:
+            try:
+                bse = load_master("BSE_CM", offline_fallback=True)
+                for sfx in bse_suffixes:
+                    cand = f"BSE:{base}{sfx}"
+                    if cand in bse:
+                        if use_fast_path:
+                            with _EQUITY_SYM_CACHE_LOCK:
+                                if len(_EQUITY_SYM_CACHE) >= 8192:
+                                    _EQUITY_SYM_CACHE.clear()
+                                _EQUITY_SYM_CACHE[("BSE_CM", base)] = (today_utc_prefix, cand)
+                        return cand
+            except Exception as e_suppressed:
+                logger.debug(f"[market.symbol_master] BSE CM resolution non-fatal: {e_suppressed}")
         return f"BSE:{base}-A"
 
     return f"{exch}:{s}"

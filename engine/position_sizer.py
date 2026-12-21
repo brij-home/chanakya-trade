@@ -399,12 +399,11 @@ def check_sebi_physical_settlement_risk(
     }
 
 
-def get_lot_size(symbol: str) -> int:
+def get_lot_size(symbol: str, expiry_date: Optional[Any] = None) -> int:
     """Resolve exact derivative lot size from the instrument master when available.
 
-    The static underlying map is retained for research sizing and cash instruments,
-    but an exact option/future contract must use its own active master row because
-    lot sizes can change across contract transitions.
+    Applies effective-dated Jan 2027+ revisions (`SENSEX=25` + 35 NSE stocks) when `expiry_date`
+    is supplied (or embedded in an exact dated contract symbol).
     """
     if not symbol:
         return 1
@@ -460,10 +459,21 @@ def get_lot_size(symbol: str) -> int:
     except Exception as e_suppressed:
         logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
 
-    # 2. Extract underlying and resolve from canonical lot sizes
+    # 2. Extract underlying and resolve from canonical lot sizes (+ effective-dated Jan 2027+ revisions)
     und = extract_underlying_symbol(symbol)
     if und and und in _F_AND_O_LOT_SIZES:
-        return _F_AND_O_LOT_SIZES[und]
+        try:
+            from market.rule_schedule import effective_lot_size
+
+            return int(
+                effective_lot_size(
+                    symbol if expiry_date is None else und,
+                    expiry_date=expiry_date,
+                    default_lot=_F_AND_O_LOT_SIZES[und],
+                )
+            )
+        except Exception:
+            return _F_AND_O_LOT_SIZES[und]
 
     return 1
 

@@ -72,6 +72,7 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
     hasOptionContract
 
   const isSpotSetup = !isFuture && !hasOptionContract && (
+    alert.alert_type === 'LEVEL_ARMED_TRIGGER' ||
     alert.alert_type === 'PRE_INFLECTION_DRYUP' ||
     alert.alert_type === 'ASYMMETRIC_OPPORTUNITY' ||
     alert.alert_type === 'SQUEEZE_BREAKOUT' ||
@@ -91,18 +92,22 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
     alert.alert_type === 'CRYPTO_MOMENTUM'
   )
 
-  const isDerivative = !isSpotSetup && Boolean(
-    isFuture ||
-    isPureOption ||
-    hasOptionContract ||
-    alert.exchange === 'NFO' ||
-    alert.exchange === 'BFO' ||
-    alert.derivative_type === 'SPREAD' ||
-    alert.derivative_type === 'OPTION' ||
-    alert.alert_type === 'DEFINED_RISK_NEUTRAL' ||
-    Boolean(alert.hedged_spread) ||
-    ((alert.segment === 'FNO_INDEX' || alert.segment === 'FNO_STOCK' || alert.segment === 'FNO') && (optType || strikeNum || rawContract))
-  )
+  // Bare exchange='NFO'/'BFO' on an uncontracted index/stock radar alert does NOT make it a derivative;
+  // require an actual option, future, or spread contract.
+  const _vm = alert?.vm && typeof alert.vm === 'object' ? alert.vm : null
+  const isDerivative = _vm && typeof _vm.is_derivative === 'boolean'
+    ? _vm.is_derivative
+    : (!isSpotSetup && Boolean(
+        isFuture ||
+        isPureOption ||
+        hasOptionContract ||
+        alert.derivative_type === 'SPREAD' ||
+        alert.derivative_type === 'OPTION' ||
+        alert.alert_type === 'DEFINED_RISK_NEUTRAL' ||
+        isNeutralSpread ||
+        isPureDebitSpread ||
+        Boolean(alert.hedged_spread)
+      ))
 
   const dirStr = String(alert.direction || alert.metrics?.direction || '').toUpperCase()
   const isBull = dirStr === 'BULL' || dirStr === 'BULLISH' || dirStr === 'BUY' || alert.is_bull === true
@@ -115,22 +120,32 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
     (alert.headline || '').includes('NEUTRAL')
 
   const act = String(tradePlan.action || plan.action || '').toUpperCase()
-  let isOptionSell = isDerivative && (
-    act === 'WRITE' ||
-    alert.alert_type === 'OPTION_WRITE' ||
-    (act === 'SELL' && !act.includes('BUY') && !(optType && act.includes(optType))) ||
-    (alert.stop_loss && alert.option_premium && alert.target_level && alert.stop_loss > alert.option_premium && alert.target_level < alert.option_premium)
+  const refSpotForSell = Number(alert.underlying_spot || alert.spot || alert.metrics?.spot || 0)
+  const optPremForSell = Number(alert.option_premium || 0)
+  const hasGenuineOptPrem = optPremForSell > 0 && (
+    !(refSpotForSell > 0 && Math.abs(optPremForSell - refSpotForSell) / refSpotForSell < 0.05) &&
+    !((cleanSym.includes('NIFTY') || cleanSym.includes('SENSEX') || cleanSym.includes('BANKEX')) && optPremForSell > 3000)
   )
-  if (isDerivative && alert.stop_loss && alert.option_premium && alert.target_level && alert.stop_loss < alert.option_premium && alert.target_level > alert.option_premium) {
+  const isShortOptionEligible = isDerivative && (isNeutralSpread || isPureOption || hasOptionContract || alert.alert_type === 'OPTION_WRITE')
+  let isOptionSell = (_vm && typeof _vm.is_option_sell === 'boolean')
+    ? _vm.is_option_sell
+    : (isShortOptionEligible && (
+        act === 'WRITE' ||
+        alert.alert_type === 'OPTION_WRITE' ||
+        (act === 'SELL' && !act.includes('BUY') && !(optType && act.includes(optType))) ||
+        (hasGenuineOptPrem && alert.stop_loss && alert.target_level && alert.stop_loss > optPremForSell && alert.target_level < optPremForSell)
+      ))
+  if (!(_vm && typeof _vm.is_option_sell === 'boolean') && isShortOptionEligible && hasGenuineOptPrem && alert.stop_loss && alert.target_level && alert.stop_loss < optPremForSell && alert.target_level > optPremForSell) {
     isOptionSell = false
   }
 
-  // 1. Resolve Execution Levels
+  // 1. Resolve Execution Levels (share single isDerivative & isOptionSell SSOT)
   const levels = computeExecutionLevels(
     alert,
     isDerivative,
     liveSpot?.ltp,
-    liveContract?.ltp
+    liveContract?.ltp,
+    { isOptionSell }
   )
   const entryNum = levels.entry
   const slNum = levels.sl
@@ -561,7 +576,8 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
     trajectoryStatus = { badge: '🦅 STALK', text: `Setup tracked on radar — waiting for trigger zone approach at ${isCrypto ? '$' : '₹'}${entryNum ? entryNum.toFixed(1) : ''}`, theme: 'sky' }
   } else if (isEarly) {
     stagePill = { label: '👀 RADAR', cls: 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-500/15 dark:text-amber-400 dark:border-amber-500/30', icon: '👀' }
-    trajectoryStatus = { badge: '👀 RADAR (AWAITING IGNITION)', text: `Setup forming on radar — awaiting breakout above ${isCrypto ? '$' : '₹'}${entryNum ? entryNum.toFixed(1) : ''}`, theme: 'amber' }
+    const _isUpTraj = levels?.isUpwardPayoff !== undefined ? levels.isUpwardPayoff : (isDerivative ? !isOptionSell : isBull)
+    trajectoryStatus = { badge: '👀 RADAR (AWAITING IGNITION)', text: `Setup forming on radar — awaiting ${_isUpTraj ? 'breakout above' : 'breakdown below'} ${isCrypto ? '$' : '₹'}${entryNum ? entryNum.toFixed(1) : ''}`, theme: 'amber' }
   } else if (isIgnited) {
     stagePill = { label: '🔥 IGNITED', cls: 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-500/15 dark:text-emerald-400 dark:border-emerald-500/30 animate-pulse', icon: '🔥' }
     trajectoryStatus = { badge: '🔥 IGNITED', text: 'Breakout confirmed — trade active in flight', theme: 'emerald' }
@@ -596,9 +612,10 @@ export function resolveAlertLifecycle(alert, { liveSpot = null, liveContract = n
           theme: 'amber',
         }
       } else {
+        const _isUpAg = levels?.isUpwardPayoff !== undefined ? levels.isUpwardPayoff : (isDerivative ? !isOptionSell : isBull)
         trajectoryStatus = {
           badge: `⚠️ AGAINST ENTRY (${liveReturn.pct}%)`,
-          text: 'Testing below entry level',
+          text: _isUpAg ? 'Testing below entry level' : 'Testing above entry level',
           theme: 'amber',
         }
       }

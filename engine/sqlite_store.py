@@ -928,9 +928,12 @@ class SQLiteAlertStore:
         outbox_id: str,
         error: str,
         worker_id: Optional[str] = None,
+        terminal_status: Optional[str] = None,
     ) -> bool:
         """
         Transitions entry to FAILED_RETRY (if attempts < max_attempts) or terminal FAILED.
+        When `terminal_status` is provided (e.g. 'SUPPRESSED_BY_GATE'), terminates immediately
+        without wasting retry budget or polluting dead-letter failure metrics.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -952,7 +955,10 @@ class SQLiteAlertStore:
                 current_attempts += 1
 
             max_att = int(row["max_attempts"])
-            new_status = "FAILED_RETRY" if current_attempts < max_att else "FAILED"
+            if terminal_status:
+                new_status = str(terminal_status).upper().strip()
+            else:
+                new_status = "FAILED_RETRY" if current_attempts < max_att else "FAILED"
 
             conn.execute(
                 """
@@ -1198,7 +1204,7 @@ class SQLiteAlertStore:
                 """
                 UPDATE alert_outbox
                 SET archived = 1, archived_at = ?
-                WHERE status IN ('ACKNOWLEDGED', 'FAILED')
+                WHERE status IN ('ACKNOWLEDGED', 'FAILED', 'SUPPRESSED_BY_GATE')
                   AND archived = 0
                   AND updated_at < ?;
                 """,

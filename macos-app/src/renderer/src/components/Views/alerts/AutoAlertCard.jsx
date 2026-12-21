@@ -267,7 +267,7 @@ const AutoAlertCard = memo(function AutoAlertCard({
           {/* 3 key metric chips — always visible, no wrap */}
           <div className="flex items-center gap-1 flex-shrink-0">
             <span className="text-[11px] font-mono font-bold text-gold whitespace-nowrap">
-              {alert.confidence || 85}% conf
+              {alert.confidence != null && alert.confidence > 0 ? `${alert.confidence}% conf` : '— conf'}
             </span>
             {alert.metrics?.vol_oi_ratio !== undefined && (
               <span className="text-[11px] font-mono font-bold px-1 py-px rounded bg-gold/10 text-gold border border-gold/25 whitespace-nowrap">
@@ -279,21 +279,26 @@ const AutoAlertCard = memo(function AutoAlertCard({
                 {alert.metrics.expected_rr}:1 R
               </span>
             )}
-            {alert.metrics?.scrutiny && (
+            {alert.metrics?.scrutiny && (() => {
+              const scr = alert.metrics.scrutiny
+              const isFallbackAuditor = String(scr.auditor_model || '').toUpperCase().includes('FALLBACK')
+              const isAiApproved = scr.status === 'APPROVED' && !isFallbackAuditor
+              return (
               <span
                 className={`text-[11px] font-mono font-bold px-1 py-px rounded whitespace-nowrap ${
-                  alert.metrics.scrutiny.status === 'APPROVED'
+                  isAiApproved
                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
-                    : alert.metrics.scrutiny.status === 'QUANT_VERIFIED'
+                    : (scr.status === 'QUANT_VERIFIED' || (scr.status === 'APPROVED' && isFallbackAuditor))
                     ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
                     : 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
                 }`}
-                title={`Auditor: ${alert.metrics.scrutiny.auditor_model || 'FAST_LLM'}`}
+                title={`Auditor: ${scr.auditor_model || 'FAST_LLM'}`}
               >
-                {alert.metrics.scrutiny.status === 'APPROVED' ? '🛡️ AI ' : '⚡ QNT '}
-                {alert.metrics.scrutiny.score}
+                {isAiApproved ? '🛡️ AI ' : '⚡ QNT '}
+                {scr.score}
               </span>
-            )}
+              )
+            })()}
             {(alert.entry_range || alert.optimal_entry_range) && (
               <span className="text-[11px] font-mono font-bold px-1 py-px rounded bg-amber-500/10 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-300/60 dark:border-amber-500/30 whitespace-nowrap" title="Optimal Trade Entry (OTE) Pullback Range">
                 🎯 OTE {alert.entry_range || alert.optimal_entry_range}
@@ -451,12 +456,26 @@ const AutoAlertCard = memo(function AutoAlertCard({
             <span className="font-bold text-text truncate" title={alert.headline}>
               {alert.headline}
             </span>
-            {alert.metrics?.scrutiny && (
-              <span className="font-mono font-bold px-1 py-px rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap">
-                {alert.metrics.scrutiny.status === 'APPROVED' ? '🛡️ AI ' : '⚡ QNT '}
-                {alert.metrics.scrutiny.score}
+            {alert.metrics?.scrutiny && (() => {
+              const scr = alert.metrics.scrutiny
+              const isFallbackAuditor = String(scr.auditor_model || '').toUpperCase().includes('FALLBACK')
+              const isAiApproved = scr.status === 'APPROVED' && !isFallbackAuditor
+              return (
+              <span
+                className={`font-mono font-bold px-1 py-px rounded whitespace-nowrap ${
+                  isAiApproved
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : (scr.status === 'QUANT_VERIFIED' || (scr.status === 'APPROVED' && isFallbackAuditor))
+                    ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                }`}
+                title={`Auditor: ${scr.auditor_model || 'FAST_LLM'}`}
+              >
+                {isAiApproved ? '🛡️ AI ' : '⚡ QNT '}
+                {scr.score}
               </span>
-            )}
+              )
+            })()}
             {(executionLevels?.spot_no_chase_boundary || executionLevels?.no_chase_boundary || alert.no_chase_boundary) && (
               <span className="font-mono font-bold px-1 py-px rounded bg-rose-500/10 text-rose-300 border border-rose-500/30 whitespace-nowrap">
                 🛑 {executionLevels?.spot_no_chase_boundary ? `Spot NoChase ₹${Number(executionLevels.spot_no_chase_boundary).toLocaleString('en-IN', { maximumFractionDigits: 1 })}` : `NoChase ₹${Number(executionLevels?.no_chase_boundary || alert.no_chase_boundary).toLocaleString('en-IN', { maximumFractionDigits: 1 })}`}

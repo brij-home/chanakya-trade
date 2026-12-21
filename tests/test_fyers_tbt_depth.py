@@ -691,6 +691,58 @@ def test_alert_scrutiny_tbt_microstructure_gate(monkeypatch):
         assert passed_obi is False
         assert "TBT Order Book Imbalance Veto" in reason_obi or "Severe ask pressure" in reason_obi
         assert flags_obi.get("adverse_tbt_imbalance") is True
+
+        # 3. BSE/SENSEX 5-level DataSocket fallback on option contract must report OBI-5 (not OBI-50)
+        #    and use the -0.50 5-depth option threshold instead of the tight -0.20 50-depth index limit.
+        from unittest.mock import patch as _patch_tbt
+
+        opt_sym = "BSE:SENSEX26DEC83400PE"
+        sensex_alert = AutoAlert(
+            alert_id="aa-smt-sweep-sensex-pe-20261221",
+            alert_type="SMT_SWEEP",
+            stage="PRIMED",
+            symbol="SENSEX",
+            exchange="BSE",
+            direction="BEARISH",
+            headline="SENSEX PE SMT Sweep",
+            summary="Testing 5-level DataSocket fallback threshold & label",
+            ltp=500.0,
+            trigger_level=500.0,
+            stop_loss=450.0,
+            target_level=600.0,
+            confidence=75,
+            contract_symbol=opt_sym,
+            metrics={"rvol": 2.0},
+        )
+        ds5_mild = {
+            "status": "DATA_SOCKET_5L",
+            "transport": "DATA_SOCKET_5L",
+            "depth_levels": 5,
+            "ltp": 500.0,
+            "obi_50": -0.35,  # Should pass 5L option threshold (-0.50)
+            "ask_walls": [],
+            "bid_walls": [],
+        }
+        with mgr._depth_lock:
+            mgr._depth_cache.clear()
+            mgr._depth_cache[opt_sym] = ds5_mild
+        with _patch_tbt("market.fyers_tbt_manager.resolve_tradable_tbt_symbol", return_value=""):
+            passed_5l_ok, _, flags_5l_ok = alert_scrutiny_auditor.verify_tier1_sanity(sensex_alert)
+            assert not flags_5l_ok.get("adverse_tbt_imbalance"), (
+                f"Expected -0.35 to pass 5L option gate: {passed_5l_ok}"
+            )
+            assert sensex_alert.metrics["tbt_depth_audit"]["depth_levels"] == 5
+
+            ds5_severe = {**ds5_mild, "obi_50": -0.91}
+            with mgr._depth_lock:
+                mgr._depth_cache[opt_sym] = ds5_severe
+            passed_5l_veto, reason_5l_veto, flags_5l_veto = (
+                alert_scrutiny_auditor.verify_tier1_sanity(sensex_alert)
+            )
+            assert passed_5l_veto is False
+            assert flags_5l_veto.get("adverse_tbt_imbalance") is True
+            assert "OBI-5:" in reason_5l_veto and "5-depth DataSocket book" in reason_5l_veto
+            assert "OBI-50" not in reason_5l_veto and "50-depth" not in reason_5l_veto
     finally:
         mgr._connected = False
         with mgr._depth_lock:

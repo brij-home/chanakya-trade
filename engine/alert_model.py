@@ -1474,10 +1474,19 @@ class AutoAlert:
                 except (ValueError, TypeError) as e:
                     logger.debug(f"[AlertModel] Failed to cast order_book_depth_imbalance: {e}")
             elif self.metrics and isinstance(self.metrics, dict):
-                obi_val = self.metrics.get("obi_5") or self.metrics.get("order_book_imbalance")
+                tbt_audit = self.metrics.get("tbt_depth_audit")
+                obi_val = None
+                if (
+                    isinstance(tbt_audit, dict)
+                    and str(tbt_audit.get("tbt_status") or "").upper() == "LIVE"
+                    and tbt_audit.get("obi_50") is not None
+                ):
+                    obi_val = tbt_audit.get("obi_50")
+                else:
+                    obi_val = self.metrics.get("obi_5") or self.metrics.get("order_book_imbalance")
                 if obi_val is not None:
                     try:
-                        self.order_book_depth_imbalance = float(obi_val)
+                        self.order_book_depth_imbalance = round(float(obi_val), 4)
                     except (ValueError, TypeError) as e:
                         logger.debug(f"[AlertModel] Failed to cast metric obi: {e}")
 

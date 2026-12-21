@@ -28,7 +28,7 @@ import {
   TYPE_STYLE,
   getAlertStyle,
   AUTO_TYPE_STYLE,
-  INDEX_LOT_SIZES,
+  getCanonicalLotSize,
   convictionEmoji,
   getStaleness,
   playTerminalChime,
@@ -1183,8 +1183,8 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
     }
 
     const lotSize = wantOption
-      ? (optPlan?.lot_size || alt.lot_size || alt.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || null)
-      : (seg === 'COMMODITY' || seg === 'CURRENCY' ? (alt.lot_size || INDEX_LOT_SIZES[cleanSym] || null) : null)
+      ? (alt.vm?.lot_size || getCanonicalLotSize(cleanSym, optPlan?.lot_size || alt.lot_size || alt.metrics?.lot_size, alt.expiry_date || optPlan?.expiry_date) || null)
+      : (seg === 'COMMODITY' || seg === 'CURRENCY' ? (getCanonicalLotSize(cleanSym, alt.lot_size, alt.expiry_date) || null) : null)
 
     const execTicket = actPlan.execution_ticket || null
     const isPrimed = alt.stage === 'PRIMED' || actPlan.broker_order_type === 'BUY SL-LIMIT' || actPlan.sl_limit_trigger != null

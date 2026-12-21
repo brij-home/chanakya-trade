@@ -763,9 +763,31 @@ def build_defined_risk_spread(
             used directly instead of the Black-Scholes estimate, giving realistic cashflow.
     """
     sym = underlying.upper()
-    lots = lot_size or _get_lot_size(sym)
+    if lot_size is not None and int(lot_size) > 0:
+        lots = int(lot_size)
+    else:
+        _base_lot = _get_lot_size(sym)
+        try:
+            from market.rule_schedule import effective_lot_size
+
+            lots = int(effective_lot_size(sym, expiry_date=expiry_date, default_lot=_base_lot))
+        except Exception:
+            lots = _base_lot
     total_qty = lots * num_lots
     spot = float(spot_price)
+
+    def _actual_leg_dte(resolved_exp: Optional[str], fallback_dte: int) -> int:
+        if not resolved_exp:
+            return int(fallback_dte)
+        try:
+            from datetime import datetime as _dt_cls
+            from config.constants import IST as _IST_TZ
+
+            _exp_d = _dt_cls.strptime(str(resolved_exp)[:10], "%Y-%m-%d").date()
+            _today_d = _dt_cls.now(_IST_TZ).date()
+            return max(0, (_exp_d - _today_d).days)
+        except Exception:
+            return int(fallback_dte)
 
     # Calculate canonical strike interval from exchange master
     try:
@@ -901,11 +923,29 @@ def build_defined_risk_spread(
             quoted_legs += 1
 
         legs.append(
-            SpreadLeg(buy_sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+            SpreadLeg(
+                buy_sym,
+                "CE",
+                buy_strike,
+                "BUY",
+                buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(buy_exp, dte),
+                buy_exp,
+            )
         )
         legs.append(
             SpreadLeg(
-                sell_sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+                sell_sym,
+                "CE",
+                sell_strike,
+                "SELL",
+                sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(sell_exp, dte),
+                sell_exp,
             )
         )
 
@@ -985,11 +1025,29 @@ def build_defined_risk_spread(
             quoted_legs += 1
 
         legs.append(
-            SpreadLeg(buy_sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+            SpreadLeg(
+                buy_sym,
+                "PE",
+                buy_strike,
+                "BUY",
+                buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(buy_exp, dte),
+                buy_exp,
+            )
         )
         legs.append(
             SpreadLeg(
-                sell_sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+                sell_sym,
+                "PE",
+                sell_strike,
+                "SELL",
+                sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(sell_exp, dte),
+                sell_exp,
             )
         )
 
@@ -1057,11 +1115,29 @@ def build_defined_risk_spread(
 
         legs.append(
             SpreadLeg(
-                sell_sym, "PE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+                sell_sym,
+                "PE",
+                sell_strike,
+                "SELL",
+                sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(sell_exp, dte),
+                sell_exp,
             )
         )
         legs.append(
-            SpreadLeg(buy_sym, "PE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+            SpreadLeg(
+                buy_sym,
+                "PE",
+                buy_strike,
+                "BUY",
+                buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(buy_exp, dte),
+                buy_exp,
+            )
         )
 
         net_credit_per_unit = sell_prem - buy_prem
@@ -1125,16 +1201,56 @@ def build_defined_risk_spread(
         quoted_legs = int(ps_q) + int(pb_q) + int(cs_q) + int(cb_q)
 
         legs.append(
-            SpreadLeg(ps_sym, "PE", put_sell, "SELL", p_sell_prem, lots, total_qty, dte, ps_exp)
+            SpreadLeg(
+                ps_sym,
+                "PE",
+                put_sell,
+                "SELL",
+                p_sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(ps_exp, dte),
+                ps_exp,
+            )
         )
         legs.append(
-            SpreadLeg(pb_sym, "PE", put_buy, "BUY", p_buy_prem, lots, total_qty, dte, pb_exp)
+            SpreadLeg(
+                pb_sym,
+                "PE",
+                put_buy,
+                "BUY",
+                p_buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(pb_exp, dte),
+                pb_exp,
+            )
         )
         legs.append(
-            SpreadLeg(cs_sym, "CE", call_sell, "SELL", c_sell_prem, lots, total_qty, dte, cs_exp)
+            SpreadLeg(
+                cs_sym,
+                "CE",
+                call_sell,
+                "SELL",
+                c_sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(cs_exp, dte),
+                cs_exp,
+            )
         )
         legs.append(
-            SpreadLeg(cb_sym, "CE", call_buy, "BUY", c_buy_prem, lots, total_qty, dte, cb_exp)
+            SpreadLeg(
+                cb_sym,
+                "CE",
+                call_buy,
+                "BUY",
+                c_buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(cb_exp, dte),
+                cb_exp,
+            )
         )
 
         net_credit_per_unit = (p_sell_prem - p_buy_prem) + (c_sell_prem - c_buy_prem)
@@ -1188,16 +1304,56 @@ def build_defined_risk_spread(
         quoted_legs = int(ps_q) + int(cs_q) + int(pb_q) + int(cb_q)
 
         legs.append(
-            SpreadLeg(ps_sym, "PE", atm_strike, "SELL", p_sell_prem, lots, total_qty, dte, ps_exp)
+            SpreadLeg(
+                ps_sym,
+                "PE",
+                atm_strike,
+                "SELL",
+                p_sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(ps_exp, dte),
+                ps_exp,
+            )
         )
         legs.append(
-            SpreadLeg(cs_sym, "CE", atm_strike, "SELL", c_sell_prem, lots, total_qty, dte, cs_exp)
+            SpreadLeg(
+                cs_sym,
+                "CE",
+                atm_strike,
+                "SELL",
+                c_sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(cs_exp, dte),
+                cs_exp,
+            )
         )
         legs.append(
-            SpreadLeg(pb_sym, "PE", put_buy, "BUY", p_buy_prem, lots, total_qty, dte, pb_exp)
+            SpreadLeg(
+                pb_sym,
+                "PE",
+                put_buy,
+                "BUY",
+                p_buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(pb_exp, dte),
+                pb_exp,
+            )
         )
         legs.append(
-            SpreadLeg(cb_sym, "CE", call_buy, "BUY", c_buy_prem, lots, total_qty, dte, cb_exp)
+            SpreadLeg(
+                cb_sym,
+                "CE",
+                call_buy,
+                "BUY",
+                c_buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(cb_exp, dte),
+                cb_exp,
+            )
         )
 
         net_credit_per_unit = (p_sell_prem + c_sell_prem) - (p_buy_prem + c_buy_prem)
@@ -1245,7 +1401,15 @@ def build_defined_risk_spread(
 
         legs.append(
             SpreadLeg(
-                far_sym, opt_t, anchor_strike, "BUY", far_prem, lots, total_qty, far_dte, far_exp
+                far_sym,
+                opt_t,
+                anchor_strike,
+                "BUY",
+                far_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(far_exp, far_dte),
+                far_exp,
             )
         )
         legs.append(
@@ -1257,7 +1421,7 @@ def build_defined_risk_spread(
                 near_prem,
                 lots,
                 total_qty,
-                max(1, dte),
+                _actual_leg_dte(near_exp, max(1, dte)),
                 near_exp,
             )
         )
@@ -1301,10 +1465,30 @@ def build_defined_risk_spread(
         quoted_legs = int(s_q) + int(l_q)
 
         legs.append(
-            SpreadLeg(l_sym, opt_t_rb, long_s, "BUY", l_prem, lots, total_qty * 2, dte, l_exp)
+            SpreadLeg(
+                l_sym,
+                opt_t_rb,
+                long_s,
+                "BUY",
+                l_prem,
+                lots,
+                total_qty * 2,
+                _actual_leg_dte(l_exp, dte),
+                l_exp,
+            )
         )
         legs.append(
-            SpreadLeg(s_sym, opt_t_rb, short_s, "SELL", s_prem, lots, total_qty, dte, s_exp)
+            SpreadLeg(
+                s_sym,
+                opt_t_rb,
+                short_s,
+                "SELL",
+                s_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(s_exp, dte),
+                s_exp,
+            )
         )
 
         # 2 longs minus 1 short per unit lot
@@ -1372,11 +1556,29 @@ def build_defined_risk_spread(
 
         legs.append(
             SpreadLeg(
-                sell_sym, "CE", sell_strike, "SELL", sell_prem, lots, total_qty, dte, sell_exp
+                sell_sym,
+                "CE",
+                sell_strike,
+                "SELL",
+                sell_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(sell_exp, dte),
+                sell_exp,
             )
         )
         legs.append(
-            SpreadLeg(buy_sym, "CE", buy_strike, "BUY", buy_prem, lots, total_qty, dte, buy_exp)
+            SpreadLeg(
+                buy_sym,
+                "CE",
+                buy_strike,
+                "BUY",
+                buy_prem,
+                lots,
+                total_qty,
+                _actual_leg_dte(buy_exp, dte),
+                buy_exp,
+            )
         )
 
         net_credit_per_unit = sell_prem - buy_prem

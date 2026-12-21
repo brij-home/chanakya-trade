@@ -137,7 +137,16 @@ class EngineEnrichmentMixin:
                         age_sec = (datetime.now(timezone.utc) - as_of_dt).total_seconds()
 
                         if age_sec > 15.0:
-                            if hasattr(alert, "record_audit"):
+                            _already_held = bool(
+                                isinstance(getattr(alert, "audit_trail", None), list)
+                                and any(
+                                    isinstance(e, dict)
+                                    and e.get("event_type") == "ENRICHMENT_HELD"
+                                    and (e.get("details") or {}).get("reason") == "STALE_SNAPSHOT"
+                                    for e in alert.audit_trail[-5:]
+                                )
+                            )
+                            if not _already_held and hasattr(alert, "record_audit"):
                                 alert.record_audit(
                                     "ENRICHMENT_HELD",
                                     f"F&O enrichment held: STALE_SNAPSHOT ({age_sec:.1f}s > 15s)",
@@ -165,7 +174,16 @@ class EngineEnrichmentMixin:
                 is_rt = source_info.get("is_realtime", True)
 
                 if data_state == "OFF_MARKET" or not is_mkt_open or not is_rt:
-                    if hasattr(alert, "record_audit"):
+                    _already_off_mkt = bool(
+                        isinstance(getattr(alert, "audit_trail", None), list)
+                        and any(
+                            isinstance(e, dict)
+                            and e.get("event_type") == "ENRICHMENT_HELD"
+                            and (e.get("details") or {}).get("reason") == "OFF_MARKET_SNAPSHOT"
+                            for e in alert.audit_trail[-5:]
+                        )
+                    )
+                    if not _already_off_mkt and hasattr(alert, "record_audit"):
                         alert.record_audit(
                             "ENRICHMENT_HELD",
                             "F&O enrichment held: OFF_MARKET_SNAPSHOT",

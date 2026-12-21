@@ -1111,9 +1111,41 @@ def run_eod_alert_postmortems(
                 or getattr(alert, "ltp", 0.0)
                 or 0.0
             )
-            sl_p = float(
-                getattr(alert, "initial_stop_loss", None) or getattr(alert, "stop_loss", 0.0) or 0.0
+            _plan_d = getattr(alert, "actionable_plan", None)
+            _plan_d = _plan_d if isinstance(_plan_d, dict) else {}
+            _opt_pd = (
+                _plan_d.get("option_plan") if isinstance(_plan_d.get("option_plan"), dict) else {}
             )
+            is_long = _is_payoff_long(alert)
+
+            # Resolve initial (pre-trail) SL strictly on the loss side of entry_p.
+            # Prevents trailed +0.2% BE stops from collapsing the R denominator and creating -18R/+32R outliers.
+            _sl_candidates = (
+                _opt_pd.get("initial_sl_premium"),
+                _plan_d.get("initial_invalidation_stop"),
+                getattr(alert, "initial_stop_loss", None),
+                getattr(alert, "stop_loss", None),
+            )
+            sl_p = 0.0
+            for _cand in _sl_candidates:
+                try:
+                    _cf = float(_cand or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if _cf <= 0:
+                    continue
+                _on_loss_side = (_cf < entry_p) if is_long else (_cf > entry_p)
+                _min_risk_frac = 0.03 if is_opt_ep else 0.0025
+                if _on_loss_side and abs(entry_p - _cf) >= (entry_p * _min_risk_frac):
+                    sl_p = _cf
+                    break
+            if sl_p <= 0:
+                logger.debug(
+                    f"[AlertPostMortem] Skipping episodic R-multiple for {alert_id}: "
+                    f"no valid pre-trail initial stop-loss on loss side of entry {entry_p}."
+                )
+                continue
+
             t1_p = float(
                 getattr(alert, "target_level", 0.0) or getattr(alert, "target_1", 0.0) or 0.0
             )
@@ -1129,8 +1161,7 @@ def run_eod_alert_postmortems(
             # Never clamp invalidated exits to exact sl_p — preserve real observed slippage/gap-through.
 
             direction = str(getattr(alert, "direction", "BULLISH")).upper()
-            is_long = _is_payoff_long(alert)
-            risk = abs(entry_p - sl_p) if sl_p > 0 and sl_p != entry_p else (entry_p * 0.015)
+            risk = abs(entry_p - sl_p)
             realized_r = round(
                 ((cur_p - entry_p) if is_long else (entry_p - cur_p)) / max(0.01, risk),
                 2,

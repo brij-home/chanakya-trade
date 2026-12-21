@@ -266,7 +266,9 @@ class EpisodicTradeMemoryStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM trade_episodes ORDER BY rowid DESC LIMIT 2000"
+                    "SELECT * FROM trade_episodes "
+                    "WHERE provenance != 'CORRUPTED_TRAILED_SL' "
+                    "ORDER BY rowid DESC LIMIT 2000"
                 ).fetchall()
         except Exception as e:
             logger.warning(f"[EpisodicMemory] Query failed: {e}")

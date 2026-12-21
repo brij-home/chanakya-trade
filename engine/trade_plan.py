@@ -1865,7 +1865,7 @@ def calculate_option_execution_plan(
     def _pnl(prem: float) -> float:
         return round((prem - option_ltp) * lot_size, 2)
 
-    # For short/put, SL is above (option loses value = profit for put buyer)
+    # For long options, SL is below entry (premium falls = loss for option buyer)
     sl_pnl = _pnl(sl_prem)
     t1_pnl = _pnl(t1_prem)
     t2_pnl = _pnl(t2_prem)
@@ -1878,8 +1878,35 @@ def calculate_option_execution_plan(
     option_rr = f"1:{round(opt_t1_gain / opt_risk, 2)}" if option_ltp > 0 else "1:2"
     option_rr_t2 = f"1:{round(opt_t2_gain / opt_risk, 2)}" if option_ltp > 0 else "1:3"
 
-    # Realistic Institutional Round-Trip Friction (STT 0.1%, Brokerage, Exchange Turnover, GST, Bid-Ask Slippage)
-    friction_pts = max(0.40, round(option_ltp * 0.012 + 0.35, 2)) if option_ltp > 0 else 0.50
+    # Authoritative round-trip friction via engine/charges.py (Apr 2026 STT: 0.15% opt sell/exercise)
+    if option_ltp > 0:
+        try:
+            from engine.charges import calculate_roundtrip_charges
+
+            _eff_qty = max(1, int(lot_size or 1))
+            _exch_c = (
+                "BSE"
+                if any(
+                    k in str(contract_symbol or "").upper() for k in ("SENSEX", "BANKEX", "BSE:")
+                )
+                else "NSE"
+            )
+            _, _, _rt_total = calculate_roundtrip_charges(
+                entry_price=option_ltp,
+                exit_price=option_ltp,
+                quantity=_eff_qty,
+                segment="OPTIONS",
+                entry_side="BUY",
+                exchange=_exch_c,
+            )
+            _statutory_pts = float(_rt_total) / float(_eff_qty)
+            _half_spread_pts = max(0.05, option_ltp * 0.002)
+            friction_pts = max(0.25, round(_statutory_pts + _half_spread_pts, 2))
+        except Exception as _exc_chg:
+            logger.debug(f"[TradePlan] Charges friction fallback: {_exc_chg}")
+            friction_pts = max(0.40, round(option_ltp * 0.006 + 0.35, 2))
+    else:
+        friction_pts = 0.50
     net_t1_gain = max(0.05, opt_t1_gain - friction_pts)
     net_t2_gain = max(0.05, opt_t2_gain - friction_pts)
     net_opt_risk = max(0.1, opt_risk + friction_pts)

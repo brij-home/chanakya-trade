@@ -576,7 +576,7 @@ def test_scrutinize_alert_zero_timeout_runs_tier1_without_llm_call():
     with patch.object(auditor, "_execute_fast_llm_scrutiny") as llm_spy:
         res = auditor.scrutinize_alert(alert, timeout=0.0)
     llm_spy.assert_not_called()
-    assert res.status in ("APPROVED", "REJECTED")
+    assert res.status in ("APPROVED", "QUANT_VERIFIED", "REJECTED")
 
 
 def test_fyers_rest_patch_guards_non_json_403_and_prevents_json_decode_error():
@@ -982,7 +982,9 @@ def test_adversarial_trap_short_squeeze_unwind_near_pdh_not_hard_vetoed(monkeypa
     )
 
     res = auditor.scrutinize_alert(alert, timeout=0.0)
-    assert res.status == "APPROVED", f"Unexpected rejection: {res.rejection_reason}"
+    assert res.status in ("APPROVED", "QUANT_VERIFIED"), (
+        f"Unexpected rejection: {res.rejection_reason}"
+    )
     assert "Adversarial Trap Invalidator Veto" not in (res.rejection_reason or "")
 
 

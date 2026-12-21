@@ -1,6 +1,6 @@
 import React, { memo, useMemo } from 'react'
 import { useLiveSpot } from './LiveSpotsContext'
-import { getAlertStyle, AUTO_TYPE_STYLE, INDEX_LOT_SIZES, convictionEmoji, getStaleness, formatExpiryDetails, resolveAlertLifecycle, resolveAlertProvenance, formatAlertTriggerTime } from './alertHelpers'
+import { getAlertStyle, AUTO_TYPE_STYLE, getCanonicalLotSize, convictionEmoji, getStaleness, formatExpiryDetails, resolveAlertLifecycle, resolveAlertProvenance, formatAlertTriggerTime } from './alertHelpers'
 import { RRMiniBar, MilestoneDots } from './AlertWidgets'
 
 export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTelegram, onTrade, onExpand, isExpanded, onDismiss }) {
@@ -80,7 +80,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
     slNum && entryNum && (isUpward ? slNum >= entryNum : slNum <= entryNum)
   )
 
-  const lotSize = isDerivative ? (alert.lot_size || optPlan?.lot_size || alert.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || null) : null
+  const lotSize = isDerivative ? (alert.vm?.lot_size || getCanonicalLotSize(cleanSym, alert.lot_size || optPlan?.lot_size || alert.metrics?.lot_size, alert.expiry_date || optPlan?.expiry_date) || null) : null
   const expiryInfo = useMemo(() => formatExpiryDetails(alert), [alert])
 
   const expiryShort = useMemo(() => {
@@ -207,7 +207,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
               const status = alert.liquidity_status || alert.metrics?.liquidity?.liquidity_status || 'OPTIMAL'
               const isWide = status === 'WIDE_SPREAD_CAUTION' || (spread != null && spread > 2.5)
               const isMod = status === 'MODERATE' || (spread != null && spread > 1.0)
-              const spreadLabel = spread != null ? `${spread.toFixed(1)}%` : ''
+              const spreadLabel = spread != null ? `${(spread > 0 && spread < 0.1) ? spread.toFixed(2) : spread.toFixed(1)}%` : ''
               return (
                 <span
                   className={`text-[10px] px-2 py-0.5 rounded font-black whitespace-nowrap border hidden sm:inline ${
@@ -450,7 +450,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
           }`}>
             {isNeutralSpread ? 'MaxLoss ' : isSLHit ? '🛑 SL ' : isTrailedInProfit ? '🛡️ Trail ' : 'SL '}
             {currSym}{fmtP(slNum)}
-            {levels?.sl_pct && !isNeutralSpread ? ` (-${levels.sl_pct}%)` : ''}
+            {levels?.sl_pct && !isNeutralSpread ? (isUpward ? ` (-${levels.sl_pct}%)` : ` (+${levels.sl_pct}% risk)`) : ''}
           </span>
         )}
 
@@ -576,7 +576,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
           )}
 
           {/* 1-Click Roll Strike Button */}
-          {isDerivative && (isT2Hit || isT3Hit || Boolean(alert.strike_roll_recommendation)) && (
+          {isDerivative && (optType || strikeNum || isPureDebitSpread || isNeutralSpread) && (isT2Hit || isT3Hit || Boolean(alert.strike_roll_recommendation)) && (
             <button
               onClick={(e) => {
                 e.stopPropagation()

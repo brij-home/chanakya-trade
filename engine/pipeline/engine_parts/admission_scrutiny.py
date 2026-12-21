@@ -442,7 +442,18 @@ class EngineAdmissionScrutinyMixin:
                     return False
                 if not isinstance(alert.metrics, dict):
                     alert.metrics = {}
-                alert.metrics["scrutiny"] = scrutiny.to_dict()
+                _scr_dict = scrutiny.to_dict()
+                if str(_scr_dict.get("auditor_model") or "") == "QUANT_FALLBACK":
+                    if _scrutiny_timeout <= 0.0:
+                        _fb_reason = (
+                            "ASYNC_DEFERRED_OR_BUDGET_EXHAUSTED"
+                            if _needs_async_ai
+                            else "LLM_COOLDOWN_ACTIVE"
+                        )
+                    else:
+                        _fb_reason = "LLM_TIMEOUT_OR_ERROR"
+                    _scr_dict["fallback_reason"] = _fb_reason
+                alert.metrics["scrutiny"] = _scr_dict
                 if _needs_async_ai and getattr(scrutiny, "auditor_model", "") != "FAST_LLM":
                     self._async_enrich_scrutiny(alert)
 
@@ -517,7 +528,22 @@ class EngineAdmissionScrutinyMixin:
                     alert.bid_ask_spread_pct = round((depth_book.spread / ref_px) * 100.0, 2)
 
                 if alert.order_book_depth_imbalance is None:
-                    alert.order_book_depth_imbalance = depth_book.obi(5)
+                    _tbt_audit = (
+                        (alert.metrics or {}).get("tbt_depth_audit")
+                        if isinstance(getattr(alert, "metrics", None), dict)
+                        else None
+                    )
+                    if (
+                        isinstance(_tbt_audit, dict)
+                        and str(_tbt_audit.get("tbt_status") or "").upper() == "LIVE"
+                        and _tbt_audit.get("obi_50") is not None
+                    ):
+                        try:
+                            alert.order_book_depth_imbalance = round(float(_tbt_audit["obi_50"]), 4)
+                        except (TypeError, ValueError):
+                            alert.order_book_depth_imbalance = depth_book.obi(5)
+                    else:
+                        alert.order_book_depth_imbalance = depth_book.obi(5)
 
                 if alert.estimated_slippage_bps is None:
                     sweep = depth_book.simulate_sweep(

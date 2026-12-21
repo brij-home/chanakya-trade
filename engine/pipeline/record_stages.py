@@ -91,8 +91,10 @@ def _sync_recalibrated_targets(
     """Propagate recalibrated SL/targets uniformly across alert, actionable_plan, and metrics."""
     alert.target_level = min_t1
     alert.tactical_sl = alert.stop_loss
+    if not isinstance(getattr(alert, "actionable_plan", None), dict):
+        alert.actionable_plan = {}
     plan = alert.actionable_plan
-    if plan and isinstance(plan, dict):
+    if isinstance(plan, dict):
         plan["stop_loss"] = f"₹{alert.stop_loss:,.1f}"
         plan["tactical_sl"] = f"₹{alert.stop_loss:,.1f}"
         plan["target_1"] = f"₹{min_t1:,.1f}"
@@ -155,6 +157,33 @@ def _sync_recalibrated_targets(
         alert.metrics["target_1"] = min_t1
         alert.metrics["target_2"] = min_t2
         alert.metrics["target_3"] = final_tgt
+
+
+def cap_apex_confluence_confidence(alert: Any, candidate_confidence: float) -> int:
+    """Enforce confidence_calibrator caps (HALTED/PROBATION/UNCALIBRATED <3 pillars) on APEX boosts."""
+    max_cap = 98
+    try:
+        from engine.detector_circuit_breaker import detector_circuit_breaker
+
+        atype = str(getattr(alert, "alert_type", "") or "").upper().strip()
+        metrics = getattr(alert, "metrics", None) or {}
+        if not isinstance(metrics, dict):
+            metrics = {}
+        pillars = metrics.get("confluence_pillars") or []
+        pillar_cnt = len(pillars) if isinstance(pillars, (list, tuple, set)) else 0
+        if atype:
+            dm = detector_circuit_breaker.get_metrics(atype)
+            status = str(dm.status)
+            if status == "HALTED":
+                max_cap = min(max_cap, 40)
+            elif status == "PROBATION":
+                max_cap = min(max_cap, 74)
+            elif status == "UNCALIBRATED" and pillar_cnt < 3:
+                max_cap = min(max_cap, 84)
+    except Exception as exc_cap:
+        logger.debug(f"[AutoAlertEngine] APEX confidence cap check skipped: {exc_cap}")
+    base_floor = int(round(float(getattr(alert, "confidence", 0) or 0)))
+    return int(max(min(base_floor, max_cap), min(max_cap, int(round(candidate_confidence)))))
 
 
 def check_session_runway_gate(alert: Any, *, clean_target: str, is_sim: bool) -> bool:
@@ -514,8 +543,50 @@ def capture_quant_snapshot_and_noise_floor(alert: Any) -> None:
             and str(getattr(alert, "alert_type", "") or "").upper()
             not in DEFINED_RISK_SPREAD_ALERT_TYPES
         ):
+            from engine.option_resolver import is_index_symbol
+
+            _clean_sym = str(getattr(alert, "symbol", "") or "").split(":")[-1].strip().upper()
+            _is_idx_spot = is_index_symbol(_clean_sym)
             eq_risk_pct = (abs(alert.ltp - alert.stop_loss) / alert.ltp) * 100.0
-            if eq_risk_pct < 0.60:
+            if _is_idx_spot:
+                # Index spot stops are ATR-bounded (system quality gate rejects > 0.60% index risk).
+                # Only widen sub-noise stops (< 0.15%) to a realistic intraday floor (max(0.25% spot, 1.2 * 5m ATR)).
+                if eq_risk_pct < 0.15:
+                    is_bull = is_bullish_direction(alert.direction)
+                    _metrics = getattr(alert, "metrics", None) or {}
+                    _atr_5m = 0.0
+                    try:
+                        _atr_5m = float(_metrics.get("atr_5m") or _metrics.get("atr_14") or 0.0)
+                    except (TypeError, ValueError):
+                        _atr_5m = 0.0
+                    _idx_floor = max(alert.ltp * 0.0025, 1.2 * _atr_5m)
+                    alert.stop_loss = round(
+                        alert.ltp - _idx_floor if is_bull else alert.ltp + _idx_floor, 1
+                    )
+                    new_eq_risk = abs(alert.ltp - alert.stop_loss)
+                    min_t1 = round(
+                        alert.ltp + (2.0 * new_eq_risk if is_bull else -2.0 * new_eq_risk), 1
+                    )
+                    min_t2 = round(
+                        alert.ltp + (3.5 * new_eq_risk if is_bull else -3.5 * new_eq_risk), 1
+                    )
+                    min_t3 = round(
+                        alert.ltp + (5.5 * new_eq_risk if is_bull else -5.5 * new_eq_risk), 1
+                    )
+                    final_eq_tgt = (
+                        max(alert.target_level, min_t3)
+                        if is_bull
+                        else min(alert.target_level, min_t3)
+                    )
+                    _sync_recalibrated_targets(
+                        alert,
+                        min_t1=min_t1,
+                        min_t2=min_t2,
+                        final_tgt=final_eq_tgt,
+                        risk_pts=new_eq_risk,
+                        is_option=False,
+                    )
+            elif eq_risk_pct < 0.60:
                 is_bull = is_bullish_direction(alert.direction)
                 alert.stop_loss = round(alert.ltp * (0.988 if is_bull else 1.012), 1)
                 new_eq_risk = abs(alert.ltp - alert.stop_loss)
@@ -549,7 +620,7 @@ def capture_quant_snapshot_and_noise_floor(alert: Any) -> None:
 def populate_position_sizing_and_no_chase(alert: Any, *, clean_target: str) -> None:
     """Stages 00d2 + 00d-3: Populate contract-scoped sizing and universal No-Chase boundary."""
     try:
-        from engine.position_sizer import calculate_position_size, get_lot_size, is_fno_symbol
+        from engine.position_sizer import calculate_position_size, is_fno_symbol
 
         ep_val = float(alert.trigger_level or alert.entry_price or alert.ltp or 0.0)
         sl_val = float(alert.stop_loss or 0.0)
@@ -557,9 +628,15 @@ def populate_position_sizing_and_no_chase(alert: Any, *, clean_target: str) -> N
         is_opt_flag = bool(
             alert.alert_type in ("OPTIONS_MOMENTUM", "OPTION_WRITE")
             or (alert.alert_type == "GAMMA_BLAST" and alert.option_type)
-            or (alert.exchange or "").upper() in ("NFO", "BFO")
+            or (
+                getattr(alert, "option_type", None) in ("CE", "PE")
+                and bool(getattr(alert, "contract_symbol", None) or getattr(alert, "strike", None))
+            )
             or (
                 opt_prem is not None
+                and bool(
+                    getattr(alert, "contract_symbol", None) or getattr(alert, "option_type", None)
+                )
                 and abs(ep_val - float(opt_prem)) < max(1.0, float(opt_prem) * 0.15)
             )
         )
@@ -594,7 +671,14 @@ def populate_position_sizing_and_no_chase(alert: Any, *, clean_target: str) -> N
                 and alert.actionable_plan is not None
                 and isinstance(alert.actionable_plan, dict)
             ):
-                fno_lots = get_lot_size(sizing_target) if (is_opt_flag or is_fno_sym) else 1
+                from market.instruments import get_fno_lot_size
+
+                _exp_s = getattr(alert, "expiry_date", None)
+                fno_lots = (
+                    get_fno_lot_size(sizing_target, expiry_date=_exp_s)
+                    if (is_opt_flag or is_fno_sym)
+                    else 1
+                )
                 alert.actionable_plan.setdefault("lot_size", fno_lots)
                 alert.actionable_plan.setdefault("recommended_lots", sizing_res.lots)
                 alert.actionable_plan.setdefault("recommended_shares", sizing_res.shares)
@@ -651,6 +735,37 @@ def populate_position_sizing_and_no_chase(alert: Any, *, clean_target: str) -> N
 
     if alert.no_chase_boundary and isinstance(alert.actionable_plan, dict):
         alert.actionable_plan.setdefault("no_chase_boundary", f"₹{alert.no_chase_boundary:,.1f}")
+
+    # Populate spot_no_chase_boundary on contracted option alerts (fixes 68/77 gap)
+    _has_opt_meta = bool(
+        getattr(alert, "contract_symbol", None)
+        and str(getattr(alert, "contract_symbol")).upper().endswith(("CE", "PE"))
+    ) or getattr(alert, "option_type", None) in ("CE", "PE")
+    if (
+        _has_opt_meta
+        and getattr(alert, "spot_no_chase_boundary", None) is None
+        and getattr(alert, "underlying_spot", None)
+    ):
+        try:
+            _u_spot = float(alert.underlying_spot)
+            _u_sl = float(
+                getattr(alert, "structural_spot_sl", None)
+                or getattr(alert, "underlying_sl", None)
+                or (alert.metrics or {}).get("underlying_sl")
+                or 0.0
+            )
+            if _u_spot > 0:
+                _is_bull_s = is_bullish_direction(getattr(alert, "direction", "BULLISH"))
+                _s_risk = abs(_u_spot - _u_sl) if _u_sl > 0 else (_u_spot * 0.003)
+                _s_nc_pts = min(0.35 * _s_risk, _u_spot * 0.005)
+                _spot_nc = round(_u_spot + _s_nc_pts if _is_bull_s else _u_spot - _s_nc_pts, 1)
+                alert.spot_no_chase_boundary = _spot_nc
+                if isinstance(alert.metrics, dict):
+                    alert.metrics.setdefault("spot_no_chase_boundary", _spot_nc)
+                if isinstance(alert.actionable_plan, dict):
+                    alert.actionable_plan.setdefault("spot_no_chase_boundary", _spot_nc)
+        except (TypeError, ValueError) as exc_snc:
+            logger.debug(f"[AutoAlertEngine] spot_no_chase_boundary derivation skipped: {exc_snc}")
 
 
 def run_pre_scrutiny_record_stages(
@@ -1005,7 +1120,10 @@ def evaluate_post_stop_and_quarantine_gates(
                     )
                     active_same_dir.metrics["is_apex_confluence"] = True
                     active_same_dir.metrics["conviction_tier"] = "APEX_CONFLUENCE"
-                    boosted_conf = min(98, max(active_same_dir.confidence, alert.confidence) + 10)
+                    boosted_conf = cap_apex_confluence_confidence(
+                        active_same_dir,
+                        max(active_same_dir.confidence, alert.confidence) + 10,
+                    )
                     active_same_dir.confidence = boosted_conf
                     existing_signals = set((active_same_dir.metrics or {}).get("signals") or [])
                     new_signals = set((alert.metrics or {}).get("signals") or [new_atype])

@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { INDEX_LOT_SIZES } from './alertHelpers'
+import { getCanonicalLotSize } from './alertHelpers'
 import AutoAlertCard from './AutoAlertCard'
 
 export default function InstitutionalTradeInspector({
@@ -16,7 +16,7 @@ export default function InstitutionalTradeInspector({
 }) {
   const [selectedLots, setSelectedLots] = useState(1)
   const cleanSym = alert?.symbol?.replace(/^(NSE|BSE|MCX|NFO):/, '').trim().toUpperCase()
-  const lotSize = alert?.lot_size || alert?.metrics?.lot_size || alert?.option_plan?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+  const lotSize = alert?.vm?.lot_size || getCanonicalLotSize(cleanSym, alert?.lot_size || alert?.metrics?.lot_size || alert?.option_plan?.lot_size, alert?.expiry_date || alert?.option_plan?.expiry_date) || 1
   const ltpNum = alert?.option_premium ? Number(alert.option_premium) : (alert?.ltp ? Number(alert.ltp) : 0)
   const marginEst = Math.round(selectedLots * lotSize * (ltpNum || 100))
   const isInvalidated = alert?.is_invalidated || alert?.stage === 'INVALIDATED'

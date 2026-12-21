@@ -310,6 +310,15 @@ def test_gg4_decision_trace_excluded_from_opsdeck_incidents():
     assert get_incident_counts()["P3"] == 0
     assert all(i.get("event_type") != "GG4_DECISION_TRACE" for i in get_prioritized_incidents())
     assert any(e.get("event_type") == "GG4_DECISION_TRACE" for e in get_recent_events(limit=10))
+    from engine.telemetry import query_historical_events
+
+    assert all(
+        e.get("event_type") != "GG4_DECISION_TRACE" for e in query_historical_events(limit=50)
+    )
+    assert any(
+        e.get("event_type") == "GG4_DECISION_TRACE"
+        for e in query_historical_events(limit=50, event_type="GG4_DECISION_TRACE")
+    )
     clear_telemetry()
 
 

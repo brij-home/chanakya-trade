@@ -97,7 +97,7 @@ def _compute_trinity_0dte_neutral_context(
         return None
 
     from market.ohlcv_utils import ensure_tz_naive_index, isolate_session_bars
-    from engine.daily_levels import calculate_initial_balance, get_daily_levels
+    from engine.daily_levels import calculate_initial_balance, daily_levels_store
     from alpha.vrp import compute_realized_vol_20d
 
     df_today = isolate_session_bars(
@@ -137,7 +137,9 @@ def _compute_trinity_0dte_neutral_context(
             )
 
     if pdh <= 0 or pdl <= 0:
-        dl = get_daily_levels(symbol, session_date=str(now_dt.date()))
+        dl = daily_levels_store.get_levels(
+            symbol, session_date=str(now_dt.date()), compute_if_missing=False
+        )
         if dl is not None:
             pdh = float(getattr(dl, "pdh", 0.0) or 0.0)
             pdl = float(getattr(dl, "pdl", 0.0) or 0.0)
@@ -688,9 +690,9 @@ def detect_defined_risk_neutral(
     is_inside_cpr = False
     is_inside_camarilla = False
     try:
-        from engine.daily_levels import get_daily_levels
+        from engine.daily_levels import daily_levels_store
 
-        dl = get_daily_levels(symbol)
+        dl = daily_levels_store.get_levels(symbol, compute_if_missing=False)
         if dl:
             if getattr(dl, "cpr", None):
                 cpr_dict = dl.cpr if isinstance(dl.cpr, dict) else {}

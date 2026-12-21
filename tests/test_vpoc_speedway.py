@@ -145,7 +145,7 @@ def test_check_alert_speedway_and_scrutiny_integration(monkeypatch):
 
     # Scrutinize alert
     res = auditor.scrutinize_alert(alert_obj)
-    assert res.status == "APPROVED"
+    assert res.status in ("APPROVED", "QUANT_VERIFIED")
     assert res.score >= 85
     assert "LIQUIDITY VACUUM SPEEDWAY" in res.logic_confirmation
     assert (

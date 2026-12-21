@@ -253,9 +253,9 @@ _LAST_READ_CACHE: dict[str, Any] = {"key": None, "loaded_at": 0.0, "data": None}
 def read_fresh_compute_telemetry(*, max_age_sec: float = 30.0) -> Optional[dict[str, Any]]:
     """Read latest compute telemetry via zero-disk Named Pipe / UDS IPC first, then diagnostic JSON."""
     try:
-        from engine.telemetry_ipc import fetch_telemetry_via_ipc
+        from engine.telemetry_ipc import fetch_telemetry_via_ipc_cached
 
-        ipc_snap = fetch_telemetry_via_ipc(timeout_sec=0.15)
+        ipc_snap = fetch_telemetry_via_ipc_cached(timeout_sec=0.15, ttl_sec=0.5, neg_ttl_sec=0.5)
         if isinstance(ipc_snap, dict):
             ts_ipc = float(ipc_snap.get("ts") or 0.0)
             age_ipc = time.time() - ts_ipc

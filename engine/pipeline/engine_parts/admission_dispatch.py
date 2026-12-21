@@ -39,7 +39,12 @@ class EngineAdmissionDispatchMixin:
             try:
                 from engine.alert_scrutiny import alert_scrutiny_auditor
 
-                scrutiny = alert_scrutiny_auditor.scrutinize_alert(alert, timeout=6.0)
+                try:
+                    scrutiny = alert_scrutiny_auditor.scrutinize_alert(
+                        alert, timeout=6.0, bypass_cache=True
+                    )
+                except TypeError:
+                    scrutiny = alert_scrutiny_auditor.scrutinize_alert(alert, timeout=6.0)
 
                 if scrutiny and scrutiny.status != "REJECTED":
                     try:
@@ -98,9 +103,21 @@ class EngineAdmissionDispatchMixin:
                             raw_base_t = int(
                                 t_details.get("_raw_base_confidence", target.confidence or 0)
                             )
-                            best_t = max(raw_base_t, int(scrutiny.score))
+                            _aud_u = str(getattr(scrutiny, "auditor_model", "") or "").upper()
+                            # Never let QUANT_FALLBACK silently inflate confidence upward
+                            if "FALLBACK" in _aud_u:
+                                best_t = raw_base_t
+                            else:
+                                best_t = max(raw_base_t, int(scrutiny.score))
+                            from engine.pipeline.record_stages import (
+                                cap_apex_confluence_confidence,
+                            )
+
+                            capped_t = cap_apex_confluence_confidence(target, best_t)
                             target.confidence = (
-                                max(1, min(92, int(round(best_t * cb_m)))) if cb_m < 1.0 else best_t
+                                max(1, min(92, int(round(capped_t * cb_m))))
+                                if cb_m < 1.0
+                                else capped_t
                             )
                             final_sse_confidence = target.confidence
                             applied_to_target = True

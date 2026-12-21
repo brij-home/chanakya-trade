@@ -388,6 +388,12 @@ def dispatch_alert(
             tg_pref_reason = ""
 
     alert_dict = alert.to_dict()
+    try:
+        from engine.alert_view_models.desktop_vm import build_alert_view_model
+
+        alert_dict["vm"] = build_alert_view_model(alert_dict)
+    except Exception as exc_vm_d:
+        logger.debug(f"[AlertDispatcher] VM attach skipped: {exc_vm_d}")
 
     alert_dict["segment"] = classify_alert_segment(alert)
 
@@ -706,9 +712,16 @@ def dispatch_alert(
             try:
                 from web.sse import event_bus
 
+                _upd_dict = alert.to_dict()
+                try:
+                    from engine.alert_view_models.desktop_vm import build_alert_view_model
+
+                    _upd_dict["vm"] = build_alert_view_model(_upd_dict)
+                except Exception as exc_vm_u1:
+                    logger.debug(f"[AlertDispatcher] Update VM attach skipped: {exc_vm_u1}")
                 event_bus.publish_sync(
                     "alerts",
-                    {"type": "alert_updated", "alert": alert.to_dict()},
+                    {"type": "alert_updated", "alert": _upd_dict},
                 )
 
             except Exception as e_suppressed:
@@ -1755,9 +1768,16 @@ def dispatch_alert(
         try:
             from web.sse import event_bus
 
+            _upd_dict2 = alert.to_dict()
+            try:
+                from engine.alert_view_models.desktop_vm import build_alert_view_model
+
+                _upd_dict2["vm"] = build_alert_view_model(_upd_dict2)
+            except Exception as exc_vm_u2:
+                logger.debug(f"[AlertDispatcher] Update VM2 attach skipped: {exc_vm_u2}")
             event_bus.publish_sync(
                 "alerts",
-                {"type": "alert_updated", "alert": alert.to_dict()},
+                {"type": "alert_updated", "alert": _upd_dict2},
             )
 
         except Exception as e_suppressed:

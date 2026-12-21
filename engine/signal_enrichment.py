@@ -138,6 +138,34 @@ def enrich_alert_with_feature_bus(
                         or str(metrics.get("poc_migration")).upper() == "NONE"
                     ):
                         metrics["poc_migration"] = str(poc_mig_fb).upper()
+                # Index spots carry zero cash volume; route tod_rvol/rvol to front-month future in RAM.
+                if float(metrics.get("tod_rvol") or 0.0) <= 0.0 and clean_fb_sym:
+                    try:
+                        from engine.index_flow_proxy import resolve_front_month_index_future
+                        from engine.market_matrix import get_market_matrix
+                        from engine.option_resolver import is_index_symbol
+
+                        if is_index_symbol(clean_fb_sym):
+                            fut_sym = resolve_front_month_index_future(clean_fb_sym)
+                            if fut_sym:
+                                df_fut_5m = get_market_matrix().get_candles_df(
+                                    fut_sym, timeframe="5m", limit=80, fallback_to_warehouse=False
+                                )
+                                if df_fut_5m is not None and len(df_fut_5m) >= 5:
+                                    fut_feats = compute_shared_features(
+                                        fut_sym, df_fut_5m, timeframe="5m"
+                                    )
+                                    fut_tod = float((fut_feats or {}).get("tod_rvol") or 0.0)
+                                    if fut_tod > 0.0:
+                                        metrics["tod_rvol"] = round(fut_tod, 2)
+                                        metrics["rvol_source"] = "FRONT_MONTH_FUTURE"
+                                        if float(metrics.get("rvol") or 0.0) <= 0.0:
+                                            metrics["rvol"] = round(fut_tod, 2)
+                    except Exception as exc_fr:
+                        logger.debug(
+                            "[SignalEnrichment] Front-month future RVOL fallback skipped: %s",
+                            exc_fr,
+                        )
         except Exception as exc_fb:
             logger.debug("[SignalEnrichment] SharedFeatureBus enrichment skipped: %s", exc_fb)
 
@@ -222,21 +250,35 @@ def enrich_alert_with_feature_bus(
                         metrics["ofi_bar"] if metrics.get("ofi_bar") is not None else obi_val
                     )
                     metrics.setdefault("ofi_source", "OBI_5_FALLBACK")
-                if getattr(book_cand, "best_bid", 0.0) > 0 and getattr(
-                    book_cand, "best_ask", 0.0
-                ) >= getattr(book_cand, "best_bid", 0.0):
-                    mid_b = (float(book_cand.best_bid) + float(book_cand.best_ask)) / 2.0
-                    if mid_b > 0:
-                        sp_pct = round(
-                            ((float(book_cand.best_ask) - float(book_cand.best_bid)) / mid_b)
-                            * 100.0,
-                            3,
-                        )
-                        metrics.setdefault("live_spread_pct", sp_pct)
-                        if metrics.get("spread_pct") is None:
-                            metrics["spread_pct"] = sp_pct
-                if metrics.get("tbt_verified") is None:
-                    metrics["tbt_verified"] = bool(tbt_hit)
+                    if getattr(book_cand, "best_bid", 0.0) > 0 and getattr(
+                        book_cand, "best_ask", 0.0
+                    ) >= getattr(book_cand, "best_bid", 0.0):
+                        mid_b = (float(book_cand.best_bid) + float(book_cand.best_ask)) / 2.0
+                        if mid_b > 0:
+                            sp_pct = round(
+                                ((float(book_cand.best_ask) - float(book_cand.best_bid)) / mid_b)
+                                * 100.0,
+                                3,
+                            )
+                            metrics.setdefault("live_spread_pct", sp_pct)
+                            if metrics.get("spread_pct") is None:
+                                metrics["spread_pct"] = sp_pct
+                            # Explicit domain-namespaced spread keys (contract vs underlying)
+                            _b_sym_u = str(getattr(book_cand, "symbol", "") or "").upper()
+                            if _b_sym_u.endswith(("CE", "PE")):
+                                metrics.setdefault("contract_spread_pct", sp_pct)
+                            else:
+                                metrics.setdefault("underlying_spread_pct", sp_pct)
+                # Monotonic upgrade: never freeze tbt_verified=False if live TBT depth arrived later
+                _tbt_audit_now = metrics.get("tbt_depth_audit")
+                _audit_live = (
+                    isinstance(_tbt_audit_now, dict)
+                    and str(_tbt_audit_now.get("tbt_status") or "").upper() == "LIVE"
+                )
+                if tbt_hit or _audit_live:
+                    metrics["tbt_verified"] = True
+                elif metrics.get("tbt_verified") is None:
+                    metrics["tbt_verified"] = False
         if metrics.get("obi") is not None:
             obi_rounded = round(float(metrics["obi"]), 4)
             if metrics.get("ofi_imbalance") is None:
@@ -247,6 +289,13 @@ def enrich_alert_with_feature_bus(
         elif metrics.get("ofi_imbalance") is None and metrics.get("ofi_bar") is not None:
             metrics["ofi_imbalance"] = metrics["ofi_bar"]
             metrics.setdefault("ofi_source", "BAR_CLV_PROXY")
+        # Also upgrade tbt_verified even when the book_cand block was skipped if tbt_depth_audit is LIVE
+        _tbt_audit_post = metrics.get("tbt_depth_audit")
+        if (
+            isinstance(_tbt_audit_post, dict)
+            and str(_tbt_audit_post.get("tbt_status") or "").upper() == "LIVE"
+        ):
+            metrics["tbt_verified"] = True
     except Exception as exc_obi:
         logger.debug("[SignalEnrichment] In-RAM OBI/TBT enrichment skipped: %s", exc_obi)
 
@@ -634,10 +683,24 @@ def normalize_alert_metrics_schema(
                 eod_df = get_eod_df(sym, days=60)
             except Exception:
                 eod_df = None
+            df_1m_ram = None
+            try:
+                from engine.market_matrix import get_market_matrix
+
+                cand_1m = get_market_matrix().get_candles_df(
+                    sym.split(":")[-1].strip().upper(),
+                    timeframe="1m",
+                    limit=60,
+                    fallback_to_warehouse=False,
+                )
+                if cand_1m is not None and len(cand_1m) >= 5:
+                    df_1m_ram = cand_1m
+            except Exception as exc_1m:
+                logger.debug(f"[signal_enrichment] 1m RAM lookup skipped: {exc_1m}")
             hier = evaluate_mtf_hierarchy(
                 htf_df=eod_df,
                 mtf_df=df_5m,
-                ltf_df=None,
+                ltf_df=df_1m_ram,
                 symbol=sym,
                 direction=str(getattr(alert, "direction", "AUTO") or "AUTO"),
                 ltp=float(

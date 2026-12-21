@@ -1,10 +1,49 @@
 import { resolveInstrument } from './universeData'
 
 /**
- * Effective-dated BSE SENSEX lot size revision date (BSE Circular 20260930-58).
- * Nov/Dec 2026 expiries carry 20 units/lot; all Jan 2027+ expiries carry 25 units/lot.
+ * Effective-dated Jan 2027+ F&O lot size revisions (primary sources:
+ * BSE Circular 20260930-58 & NSE/FAOP/76657 Circular 134/2026 dated 2026-09-30).
+ * Dec 2026 and earlier expiries retain pre-revision sizes; all Jan 2027+ expiries use these.
  */
 export const SENSEX_LOT_CUTOFF_DATE = '2027-01-01'
+export const JAN_2027_LOT_REVISIONS = {
+  SENSEX: 25,
+  AMBUJACEM: 1350,
+  APOLLOHOSP: 75,
+  BHEL: 1250,
+  BLUESTARCO: 350,
+  BOSCHLTD: 15,
+  CHOLAFIN: 300,
+  CROMPTON: 2325,
+  DABUR: 1375,
+  FORCEMOT: 30,
+  GODREJCP: 600,
+  HDFCBANK: 750,
+  ICICIGI: 350,
+  ICICILIFE: 1100,
+  IDEA: 36125,
+  INFY: 500,
+  IRFC: 6450,
+  ITC: 1975,
+  KPITTECH: 975,
+  NTPC: 1600,
+  NYKAA: 1575,
+  PATANJALI: 1450,
+  PAYTM: 325,
+  PFC: 1525,
+  PIIND: 225,
+  POLYCAB: 75,
+  RBLBANK: 1275,
+  RECLTD: 1675,
+  RVNL: 2525,
+  SWIGGY: 1925,
+  TATAELXSI: 175,
+  TCS: 250,
+  TMPV: 1750,
+  VEDL: 1975,
+  VOLTAS: 475,
+  WAAREEENER: 225,
+}
 
 /**
  * Canonical NSE/BSE/MCX/CDS contract lot sizes (SSOT mirror of market.instruments.STANDARD_LOT_SIZES).
@@ -67,10 +106,19 @@ export function getCanonicalLotSize(underlying, serverLotSize = null, expiryDate
     .replace(/^(NSE:|BSE:|NFO:|BFO:|MCX:|CDS:)/, '')
     .trim()
 
+  const expIso = normalizeExpiryIso(expiryDate)
   if (clean === 'SENSEX') {
-    const expIso = normalizeExpiryIso(expiryDate)
-    if (expIso && expIso >= SENSEX_LOT_CUTOFF_DATE) return 25
+    if (expIso && expIso >= SENSEX_LOT_CUTOFF_DATE) return JAN_2027_LOT_REVISIONS.SENSEX
     return 20
+  }
+  if (expIso && expIso >= SENSEX_LOT_CUTOFF_DATE) {
+    if (JAN_2027_LOT_REVISIONS[clean]) return JAN_2027_LOT_REVISIONS[clean]
+    for (const [revSym, revLot] of Object.entries(JAN_2027_LOT_REVISIONS)) {
+      if (revSym === 'SENSEX') continue
+      if (clean.startsWith(revSym) && clean.length > revSym.length && /\d/.test(clean[revSym.length])) {
+        return revLot
+      }
+    }
   }
 
   if (CANONICAL_INDEX_LOTS[clean]) return CANONICAL_INDEX_LOTS[clean]
