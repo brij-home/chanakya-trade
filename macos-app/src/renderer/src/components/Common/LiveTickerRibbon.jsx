@@ -1,33 +1,15 @@
-import { useState, useRef, useEffect } from 'react'
-import { useRealtimeMarket } from '../../hooks/useRealtimeMarket'
-import { formatLivePrice, formatLiveChange, classifyDataSource } from '../../utils/marketDataUtils'
+import { useState, useRef, useEffect, memo } from 'react'
+import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react'
+import { useChatStore } from '../../store/chatStore'
+import {
+  useMarketStore,
+  useEnsureMarketStream,
+  refreshMarketTickers,
+  useSymbolFlashRef,
+} from '../../hooks/useRealtimeMarket'
 
-/**
- * LiveTickerRibbon — High-density, institutional-grade real-time ticker ribbon
- * for Major Indian Indices (NIFTY, BANK NIFTY, SENSEX, FIN NIFTY, INDIA VIX),
- * MCX Commodities (CRUDE OIL, GOLD, SILVER), and Crypto (BITCOIN).
- *
- * Connected directly to useRealtimeMarket singleton SSOT stream.
- */
-export default function LiveTickerRibbon({
-  tickers: propTickers = null,
-  selectedSymbol = 'NIFTY',
-  onSelectSymbol = () => {},
-  className = '',
-}) {
-  const {
-    tickers: storeTickers,
-    flashMap,
-    connectionState,
-    isRealtime,
-    dataSource,
-    lastUpdated,
-    refresh,
-  } = useRealtimeMarket()
-
-  const [isRefreshing, setIsRefreshing] = useState(false)
+const StreamAgeBadge = memo(function StreamAgeBadge({ connectionState, lastUpdated }) {
   const [tickAgeSec, setTickAgeSec] = useState(0)
-  const scrollContainerRef = useRef(null)
 
   useEffect(() => {
     if (!lastUpdated) return
@@ -39,224 +21,189 @@ export default function LiveTickerRibbon({
     return () => clearInterval(timer)
   }, [lastUpdated])
 
-  const rawTickers = (propTickers && propTickers.length > 0) ? propTickers : storeTickers
-  // Filter out redundant/noise tickers (e.g. FIN NIFTY is redundant with BANK NIFTY)
-  const tickers = rawTickers.filter((t) => t.symbol !== 'FINNIFTY' && t.display_name !== 'FIN NIFTY')
-  const loading = tickers.length === 0
   const isStreaming = connectionState === 'live'
+  if (!isStreaming) {
+    return (
+      <div className="flex items-center gap-1" title="Connecting to live stream...">
+        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: 'var(--tone-warn)' }} />
+        <span className="text-[10px] font-bold tracking-wider font-mono uppercase hidden sm:inline" style={{ color: 'var(--tone-warn)' }}>
+          WAIT
+        </span>
+      </div>
+    )
+  }
+
+  if (tickAgeSec > 8) {
+    return (
+      <div className="flex items-center gap-1" title={`Stream Stale • No ticks received for ${tickAgeSec}s`}>
+        <span className="h-1.5 w-1.5 rounded-full" style={{ background: 'var(--tone-loss)' }} />
+        <span className="text-[10px] font-bold font-mono uppercase hidden sm:inline" style={{ color: 'var(--tone-loss)' }}>
+          {tickAgeSec}s
+        </span>
+      </div>
+    )
+  }
+  if (tickAgeSec > 3) {
+    return (
+      <div className="flex items-center gap-1" title={`Stream Delayed • Last tick ${tickAgeSec}s ago`}>
+        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: 'var(--tone-warn)' }} />
+        <span className="text-[10px] font-bold font-mono uppercase hidden sm:inline" style={{ color: 'var(--tone-warn)' }}>
+          {tickAgeSec}s
+        </span>
+      </div>
+    )
+  }
+  return (
+    <div className="flex items-center gap-1" title={`Stream Live • Updated ${lastUpdated ? lastUpdated.toLocaleTimeString() : 'now'}`}>
+      <span className="h-1.5 w-1.5 rounded-full" style={{ background: 'var(--tone-profit)' }} />
+      <span className="text-[10px] font-bold font-mono uppercase hidden sm:inline" style={{ color: 'var(--tone-profit)' }}>
+        LIVE
+      </span>
+    </div>
+  )
+})
+
+function formatTickerPrice(val, unit) {
+  if (val === null || val === undefined || isNaN(val)) return '—'
+  const num = Number(val)
+  if (unit === '$') {
+    return `$${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  }
+  if (unit === 'pts') {
+    return `${num.toFixed(2)}`
+  }
+  return `₹${num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+const TickerItem = memo(function TickerItem({ ticker, isSelected, onSelectSymbol }) {
+  const flashRef = useSymbolFlashRef(ticker.symbol)
+  const isUp = ticker.direction === 'up' || ticker.change_pct > 0
+  const isDown = ticker.direction === 'down' || ticker.change_pct < 0
+  const changeColor = isUp ? 'var(--tone-profit)' : isDown ? 'var(--tone-loss)' : 'var(--color-muted)'
+
+  return (
+    <button
+      ref={flashRef}
+      type="button"
+      onClick={() => onSelectSymbol(ticker.symbol)}
+      className={`tick-flash-target flex-shrink-0 flex items-center gap-1.5 px-1.5 h-5 rounded border text-left transition-colors cursor-pointer font-mono text-[10px] whitespace-nowrap ${
+        isSelected ? 'ring-2 ring-amber/80' : 'hover:bg-white/5'
+      }`}
+      style={{
+        background: isSelected ? 'var(--surface-overlay)' : 'transparent',
+        borderColor: isSelected ? 'var(--tone-warn)' : 'var(--border-hairline)',
+      }}
+      title={`${ticker.display_name} (${ticker.symbol}) — Click to switch`}
+    >
+      <span className="font-bold" style={{ color: isSelected ? 'var(--tone-warn)' : 'var(--color-text-dim)' }}>
+        {ticker.display_name}
+      </span>
+      <span className="font-bold" style={{ color: 'var(--color-text)' }}>
+        {formatTickerPrice(ticker.ltp, ticker.unit)}
+      </span>
+      <span className="font-bold" style={{ color: changeColor }}>
+        {isUp ? '+' : ''}
+        {Number(ticker.change_pct || 0).toFixed(2)}%
+      </span>
+    </button>
+  )
+})
+
+/**
+ * LiveTickerRibbon — Compact single-line institutional ticker strip (26px).
+ * Uses zero-render `useSymbolFlashRef` with anti-ghosting cleanup. Keeps FINNIFTY visible.
+ */
+export default function LiveTickerRibbon({
+  tickers: propTickers = null,
+  selectedSymbol = 'NIFTY',
+  onSelectSymbol = () => {},
+  className = '',
+}) {
+  useEnsureMarketStream()
+  const port = useChatStore((s) => s.port)
+  const storeTickers = useMarketStore((s) => s.tickers)
+  const connectionState = useMarketStore((s) => s.connectionState)
+  const lastUpdated = useMarketStore((s) => s.lastUpdated)
+
+  const [isRefreshing, setIsRefreshing] = useState(false)
+  const scrollContainerRef = useRef(null)
+
+  const tickers = propTickers && propTickers.length > 0 ? propTickers : storeTickers
+  const loading = tickers.length === 0
 
   const handleManualRefresh = () => {
     setIsRefreshing(true)
-    refresh()
+    refreshMarketTickers(port)
     setTimeout(() => setIsRefreshing(false), 500)
   }
 
-  const scrollLeft = () => {
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollBy({ left: -260, behavior: 'smooth' })
-    }
-  }
-
-  const scrollRight = () => {
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollBy({ left: 260, behavior: 'smooth' })
-    }
-  }
-
-  const formatPrice = (val, unit) => {
-    if (val === null || val === undefined || isNaN(val)) return '—'
-    const num = Number(val)
-    if (unit === '$') {
-      return `$${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-    }
-    if (unit === 'pts') {
-      return `${num.toFixed(2)}`
-    }
-    return `₹${num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-  }
-
-  const getAssetCategoryIcon = (category, symbol) => {
-    if (symbol === 'ETH') return '⟠'
-    if (symbol === 'SOL') return '◎'
-    if (category === 'CRYPTO' || symbol === 'BTC') return '₿'
-    if (category === 'COMMODITY') {
-      if (symbol === 'CRUDEOIL') return '🛢️'
-      if (symbol === 'NATURALGAS') return '🔥'
-      if (symbol === 'GOLD') return '🪙'
-      if (symbol === 'SILVER') return '🥈'
-      return '📦'
-    }
-    if (category === 'VIX') return '⚡'
-    if (symbol === 'BANKNIFTY') return '🏦'
-    return '🇮🇳'
+  const scrollBy = (delta) => {
+    scrollContainerRef.current?.scrollBy({ left: delta, behavior: 'smooth' })
   }
 
   return (
     <div
-      className={`relative z-20 flex items-center gap-1.5 px-2 py-0.5 rounded-lg select-none transition-all ${className}`}
+      className={`relative z-20 flex items-center gap-1 px-1.5 select-none border-b ${className}`}
       style={{
-        background: 'var(--color-panel)',
-        border: '1px solid var(--color-border)',
-        boxShadow: 'var(--shadow-card)',
+        height: 'var(--ticker-strip-h, 26px)',
+        background: 'var(--surface-base)',
+        borderColor: 'var(--border-hairline)',
       }}
+      data-testid="live-ticker-ribbon"
     >
-      {/* Live Streaming Indicator & Manual Refresh */}
-      <div className="flex items-center gap-1.5 pl-0.5 pr-2 py-0.5 border-r flex-shrink-0" style={{ borderColor: 'var(--color-border-subtle)' }}>
-        {isStreaming ? (
-          tickAgeSec > 8 ? (
-            <div className="flex items-center gap-1.5" title={`Stream Stale • No ticks received for ${tickAgeSec}s`}>
-              <span className="h-2 w-2 rounded-full bg-rose-500"></span>
-              <span className="text-[10px] font-extrabold tracking-wider font-mono uppercase hidden sm:inline text-rose-500">
-                STALE {tickAgeSec}s
-              </span>
-            </div>
-          ) : tickAgeSec > 3 ? (
-            <div className="flex items-center gap-1.5" title={`Stream Delayed • Last tick received ${tickAgeSec}s ago`}>
-              <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse"></span>
-              <span className="text-[10px] font-extrabold tracking-wider font-mono uppercase hidden sm:inline text-amber-400">
-                DELAYED {tickAgeSec}s
-              </span>
-            </div>
-          ) : (
-            <div className="flex items-center gap-1.5" title={`Real-time SSE Stream Connected • Updated ${lastUpdated ? lastUpdated.toLocaleTimeString() : 'now'}`}>
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
-              <span className="text-[10px] font-extrabold tracking-wider font-mono uppercase hidden sm:inline" style={{ color: 'var(--color-emerald)' }}>
-                LIVE
-              </span>
-            </div>
-          )
-        ) : (
-          <div className="flex items-center gap-1.5" title="Connecting to live SSE stream...">
-            <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse"></span>
-            <span className="text-[10px] font-bold tracking-wider font-mono uppercase hidden sm:inline text-amber-400">
-              CONNECTING
-            </span>
-          </div>
-        )}
+      <div className="flex items-center gap-1 pr-1.5 border-r flex-shrink-0" style={{ borderColor: 'var(--border-hairline)' }}>
+        <StreamAgeBadge connectionState={connectionState} lastUpdated={lastUpdated} />
         <button
+          type="button"
           onClick={handleManualRefresh}
-          className={`text-[11px] p-0.5 rounded text-muted hover:text-text transition-all cursor-pointer ${isRefreshing ? 'animate-spin text-amber' : ''}`}
+          className="p-0.5 rounded hover:text-text cursor-pointer"
+          style={{ color: 'var(--color-muted)' }}
           title="Manual refresh"
           aria-label="Refresh live tickers"
         >
-          ↻
+          <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
         </button>
       </div>
 
-      {/* Left Scroll Navigation Button */}
       <button
-        onClick={scrollLeft}
-        className="hidden md:flex items-center justify-center w-5 h-5 rounded-md text-xs font-bold text-muted hover:text-text hover:bg-elevated transition-colors flex-shrink-0 cursor-pointer"
+        type="button"
+        onClick={() => scrollBy(-240)}
+        className="hidden md:flex items-center justify-center w-4 h-4 rounded hover:bg-white/10 flex-shrink-0 cursor-pointer"
+        style={{ color: 'var(--color-muted)' }}
         aria-label="Scroll left"
       >
-        ‹
+        <ChevronLeft className="w-3 h-3" />
       </button>
 
-      {/* Scrollable Ribbon Container */}
       <div
         ref={scrollContainerRef}
-        className="flex items-center gap-1.5 overflow-x-auto no-scrollbar scroll-smooth py-0.5 flex-1"
+        className="flex items-center gap-1 overflow-x-auto no-scrollbar scroll-smooth flex-1 min-w-0"
         style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
       >
-        {loading && tickers.length === 0 ? (
-          <div className="flex items-center gap-2 py-0.5 px-2 text-xs text-muted font-mono animate-pulse">
-            <span>⚡ Connecting to live multi-asset stream (Indices, Crude, Gold, Silver, BTC)...</span>
-          </div>
+        {loading ? (
+          <span className="text-[10px] font-mono animate-pulse px-1" style={{ color: 'var(--color-muted)' }}>
+            Connecting live multi-asset stream...
+          </span>
         ) : (
-          tickers.map((t) => {
-            const isSelected = selectedSymbol && selectedSymbol.toUpperCase() === t.symbol.toUpperCase()
-            const isUp = t.direction === 'up' || t.change_pct > 0
-            const isDown = t.direction === 'down' || t.change_pct < 0
-            const icon = getAssetCategoryIcon(t.category, t.symbol)
-            const flash = flashMap[t.symbol]
-
-            const changeColor = isUp ? 'var(--color-emerald)' : isDown ? 'var(--color-rose)' : 'var(--color-muted)'
-            const badgeBg = isUp ? 'rgba(16, 185, 129, 0.12)' : isDown ? 'rgba(244, 63, 94, 0.12)' : 'rgba(255, 255, 255, 0.05)'
-            const badgeBorder = isUp ? 'rgba(16, 185, 129, 0.25)' : isDown ? 'rgba(244, 63, 94, 0.25)' : 'var(--color-border-subtle)'
-
-            // Tick flash animation classes
-            let flashStyle = {}
-            if (flash === 'up') {
-              flashStyle = { borderColor: 'var(--color-emerald)', background: 'rgba(16, 185, 129, 0.18)' }
-            } else if (flash === 'down') {
-              flashStyle = { borderColor: 'var(--color-rose)', background: 'rgba(244, 63, 94, 0.18)' }
-            }
-
-            return (
-              <button
-                key={t.symbol}
-                onClick={() => onSelectSymbol(t.symbol)}
-                className={`flex-shrink-0 flex items-center gap-2 px-2 py-0.5 rounded-md border text-left transition-all duration-150 cursor-pointer ${
-                  isSelected
-                    ? 'ring-2 ring-amber/80 shadow-xs'
-                    : 'hover:border-border hover:bg-elevated/70'
-                }`}
-                style={{
-                  background: isSelected ? 'var(--color-elevated)' : 'var(--color-surface)',
-                  borderColor: isSelected ? 'var(--color-gold)' : 'var(--color-border)',
-                  minWidth: '124px',
-                  ...flashStyle,
-                }}
-                title={`Click to switch terminal to ${t.display_name} (${t.symbol})`}
-              >
-                {/* Icon & Symbol Header */}
-                <div className="flex flex-col">
-                  <div className="flex items-center gap-1">
-                    <span className="text-[11px] leading-none">{icon}</span>
-                    <span
-                      className="text-[11px] font-bold font-mono tracking-tight"
-                      style={{ color: isSelected ? 'var(--color-gold)' : 'var(--color-text)' }}
-                    >
-                      {t.display_name}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 mt-0.5">
-                    <span className="text-[10px] font-mono px-1 rounded uppercase font-semibold text-muted" style={{ background: 'var(--color-panel)' }}>
-                      {t.category === 'COMMODITY' ? 'MCX' : t.category}
-                    </span>
-                    {t.unit && t.unit !== '₹' && (
-                      <span className="text-[10px] font-mono text-muted">
-                        {t.unit}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Price and Up/Down Pill Badge */}
-                <div className="flex flex-col items-end ml-auto">
-                  <span className="text-[11px] font-mono font-bold tabular-nums" style={{ color: 'var(--color-text)' }}>
-                    {formatPrice(t.ltp, t.unit)}
-                  </span>
-                  <div
-                    className="flex items-center gap-0.5 px-1 py-0.2 rounded text-[11px] font-mono font-bold tabular-nums mt-0.5"
-                    style={{
-                      background: badgeBg,
-                      border: `1px solid ${badgeBorder}`,
-                      color: changeColor,
-                    }}
-                  >
-                    <span>{isUp ? '▲' : isDown ? '▼' : '●'}</span>
-                    <span>
-                      {isUp ? '+' : ''}{Number(t.change_pct || 0).toFixed(2)}%
-                    </span>
-                  </div>
-                </div>
-              </button>
-            )
-          })
+          tickers.map((t) => (
+            <TickerItem
+              key={t.symbol}
+              ticker={t}
+              isSelected={Boolean(selectedSymbol && selectedSymbol.toUpperCase() === String(t.symbol || '').toUpperCase())}
+              onSelectSymbol={onSelectSymbol}
+            />
+          ))
         )}
       </div>
 
-      {/* Right Scroll Navigation Button */}
       <button
-        onClick={scrollRight}
-        className="hidden md:flex items-center justify-center w-6 h-6 rounded-lg text-xs font-bold text-muted hover:text-text hover:bg-elevated transition-colors flex-shrink-0 cursor-pointer"
+        type="button"
+        onClick={() => scrollBy(240)}
+        className="hidden md:flex items-center justify-center w-4 h-4 rounded hover:bg-white/10 flex-shrink-0 cursor-pointer"
+        style={{ color: 'var(--color-muted)' }}
         aria-label="Scroll right"
       >
-        ›
+        <ChevronRight className="w-3 h-3" />
       </button>
     </div>
   )

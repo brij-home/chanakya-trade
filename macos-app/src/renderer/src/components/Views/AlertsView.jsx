@@ -19,6 +19,7 @@ import { parseSearchQuery, matchesSmartSearchAlert } from '../../utils/smartSear
 import MoversAutopsyPanel from './MoversAutopsyPanel'
 import AlertRoutingModal from '../Modals/AlertRoutingModal'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
+import { isScheduleMarketOpen, useMarketScheduleStore } from '../../hooks/useMarketSchedule'
 
 import {
   LiveSpotsCtx,
@@ -693,13 +694,9 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       } finally {
         inFlight = false
         if (!cancelled) {
-          // Schedule NEXT request only AFTER current request completes
-          const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
-          const istNow = new Date(Date.now() + new Date().getTimezoneOffset() * 60000 + IST_OFFSET_MS)
-          const hhmm = istNow.getHours() * 100 + istNow.getMinutes()
-          const day = istNow.getDay()
-          const isMarketOpen = day >= 1 && day <= 5 && hhmm >= 915 && hhmm < 1530
-          const delayMs = isMarketOpen ? 3000 : 7000
+          const sched = useMarketScheduleStore.getState().schedule
+          const schedOpen = isScheduleMarketOpen(sched)
+          const delayMs = schedOpen ? 3000 : 7000
           timerId = setTimeout(pollQuotes, delayMs)
         }
       }

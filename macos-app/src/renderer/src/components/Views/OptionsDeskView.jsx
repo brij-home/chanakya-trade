@@ -5,7 +5,13 @@ import { useAPI } from '../../hooks/useAPI'
 import PayoffSimulatorCard from '../Cards/PayoffSimulatorCard'
 import DefinedRiskOptimizerModal from '../Cards/DefinedRiskOptimizerModal'
 import { getSymbolExchange, resolveInstrument } from '../../data/universeData'
-import { getCanonicalLotSize } from '../../data/fnoMetadata'
+import { getCanonicalLotSize, JAN_2027_LOT_REVISIONS } from '../../data/fnoMetadata'
+import {
+  isScheduleAfternoonThetaZone,
+  isScheduleCasActive,
+  isScheduleExpiryVwapActive,
+  useMarketSchedule,
+} from '../../hooks/useMarketSchedule'
 import Tooltip from '../UI/Tooltip'
 import BlastActionPopover from './optionsDesk/BlastActionPopover'
 import VolatilityModelsGrid from './optionsDesk/VolatilityModelsGrid'
@@ -23,6 +29,7 @@ export default function OptionsDeskView({
 }) {
   const { call } = useAPI()
   const sendDraft = useChatStore((s) => s.sendDraft)
+  const marketSchedule = useMarketSchedule()
   const [underlying, setUnderlying] = useState(selectedSymbol || 'NIFTY')
   const [selectedExpiry, setSelectedExpiry] = useState('')
   const [data, setData] = useState(null)
@@ -36,19 +43,32 @@ export default function OptionsDeskView({
   const [isSpreadsOptimizerOpen, setIsSpreadsOptimizerOpen] = useState(false)
   const [activeBlastPopover, setActiveBlastPopover] = useState(null)
 
-  // Auto-dismiss Blast popover on scroll or resize to prevent viewport detachment
+  const blastPopoverRef = useRef(null)
+  const supportsNativePopover =
+    typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype?.showPopover === 'function'
+
+  // Native Popover API top-layer presentation with graceful fallback if unsupported (e.g. jsdom)
   useEffect(() => {
-    if (!activeBlastPopover) return
-    const handleScrollDismiss = () => {
-      setActiveBlastPopover(null)
+    const el = blastPopoverRef.current
+    if (!activeBlastPopover || !el || !supportsNativePopover) return
+    try {
+      el.showPopover()
+    } catch {
+      // Fallback: remain visible via standard fixed positioning
     }
-    window.addEventListener('scroll', handleScrollDismiss, true)
-    window.addEventListener('resize', handleScrollDismiss)
+    const onToggle = (ev) => {
+      if (ev.newState === 'closed') setActiveBlastPopover(null)
+    }
+    el.addEventListener?.('toggle', onToggle)
     return () => {
-      window.removeEventListener('scroll', handleScrollDismiss, true)
-      window.removeEventListener('resize', handleScrollDismiss)
+      el.removeEventListener?.('toggle', onToggle)
+      try {
+        el.hidePopover?.()
+      } catch {
+        // already hidden
+      }
     }
-  }, [activeBlastPopover])
+  }, [activeBlastPopover, supportsNativePopover])
   const [telegramStatus, setTelegramStatus] = useState(null)
   const [strikeFilter, setStrikeFilter] = useState('ATM_10')
   const [chainSort, setChainSort] = useState('strike_asc')
@@ -217,26 +237,10 @@ export default function OptionsDeskView({
     const cleanSymbol = `${cleanUnderlying} ${cleanStrike} ${type}`.replace(/\s+/g, ' ').trim()
     const resolvedLotSize = getCanonicalLotSize(underlying, data?.lot_size ?? deltaHedge?.lot_size)
 
-    const validPrice = Number(price) > 0 ? Number(price) : 100.0
-    const isBuy = action === 'BUY'
-
-    let computedSL = null
-    let computedTarget = null
-
-    if (blastData?.stop_loss && Number(blastData.stop_loss) > 0) {
-      computedSL = Number(blastData.stop_loss)
-    } else {
-      computedSL = isBuy ? Number((validPrice * 0.75).toFixed(2)) : Number((validPrice * 1.25).toFixed(2))
-    }
-
-    if (blastData?.target_1 && Number(blastData.target_1) > 0) {
-      computedTarget = Number(blastData.target_1)
-    } else {
-      const unitRisk = Math.max(1.0, Math.abs(validPrice - computedSL))
-      computedTarget = isBuy
-        ? Number((validPrice + unitRisk * 3.0).toFixed(2))
-        : Number(Math.max(0.05, validPrice - unitRisk * 3.0).toFixed(2))
-    }
+    const validPrice = Number(price) > 0 ? Number(price) : ''
+    // Preserve server-sourced stop/target ONLY; never fabricate percentage defaults (SAFETY_CONTRACTS.md)
+    const computedSL = blastData?.stop_loss != null && Number(blastData.stop_loss) > 0 ? Number(blastData.stop_loss) : ''
+    const computedTarget = blastData?.target_1 != null && Number(blastData.target_1) > 0 ? Number(blastData.target_1) : ''
 
     onOpenOrderTicket({
       symbol: cleanSymbol,
@@ -302,22 +306,10 @@ export default function OptionsDeskView({
     }
   }, [selectedExpiry, dteDays])
 
-  const isAfternoonThetaZone = useMemo(() => {
-    try {
-      const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Kolkata',
-        hour: 'numeric',
-        minute: 'numeric',
-        hour12: false,
-      }).formatToParts(new Date())
-      const h = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10)
-      const m = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10)
-      const totalMinutes = h * 60 + m
-      return totalMinutes >= 810 && totalMinutes <= 930 // 13:30 to 15:30 IST
-    } catch {
-      return false
-    }
-  }, [])
+  const isAfternoonThetaZone = useMemo(
+    () => isScheduleAfternoonThetaZone(marketSchedule),
+    [marketSchedule]
+  )
 
   const isNearExpiryStock = isStockOption && (dteDays !== null ? dteDays <= 4 : false)
 
@@ -366,27 +358,23 @@ export default function OptionsDeskView({
     return null
   }, [data?.atm_straddle, data?.atm_straddle_pct, atmIdx, optionsChain, spot])
   const sessionPhaseBadge = useMemo(() => {
-    try {
-      const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Kolkata',
-        hour: 'numeric',
-        minute: 'numeric',
-        hour12: false,
-      }).formatToParts(new Date())
-      const h = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10)
-      const m = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10)
-      const mins = h * 60 + m
-      if (isMarketOpen && isTodayExpiry && mins >= 900 && mins < 930) {
-        return { label: 'EXPIRY VWAP (15:00–15:30)', tone: 'amber' }
-      }
-      if (mins >= 930 && mins < 940) {
-        return { label: 'CAS AUCTION (15:30–15:40)', tone: 'sky' }
-      }
-      return null
-    } catch {
-      return null
+    const vwapWin = marketSchedule?.windows?.expiry_settlement_vwap
+    const casWin = marketSchedule?.windows?.fno_stock_cas
+    if (isMarketOpen && isScheduleExpiryVwapActive(marketSchedule, isTodayExpiry) && vwapWin) {
+      return { label: `EXPIRY VWAP (${vwapWin.open}–${vwapWin.close})`, tone: 'amber' }
     }
-  }, [isMarketOpen, isTodayExpiry])
+    if (isScheduleCasActive(marketSchedule) && casWin) {
+      return { label: `CAS AUCTION (${casWin.open}–${casWin.close})`, tone: 'sky' }
+    }
+    return null
+  }, [marketSchedule, isMarketOpen, isTodayExpiry])
+  const headerLotRev = useMemo(() => {
+    const sym = String(underlying || '').toUpperCase().trim()
+    if (!JAN_2027_LOT_REVISIONS[sym]) return null
+    const decLot = getCanonicalLotSize(sym, null, '2026-12-31')
+    const janLot = JAN_2027_LOT_REVISIONS[sym]
+    return decLot !== janLot ? `LOT ${decLot}→${janLot} (Jan+)` : null
+  }, [underlying])
   const ivRange = Math.max(1, maxIV - minIV)
 
   const svgPoints = ivValues.length > 1 && ivRange > 0
@@ -646,6 +634,11 @@ export default function OptionsDeskView({
                   {sessionPhaseBadge.label}
                 </span>
               )}
+              {headerLotRev && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold border bg-amber/15 border-amber/40 text-amber">
+                  {headerLotRev}
+                </span>
+              )}
             </div>
           </div>
 
@@ -722,7 +715,9 @@ export default function OptionsDeskView({
         {/* Off-market informational notice when market is closed */}
         {!isMarketOpen && dataState !== 'LOADING' && isBrokerFeed && (
           <div className="bg-sky-500/10 border-l-2 border-sky-500 px-2 py-1 rounded text-[10.5px] font-mono flex items-center justify-between text-sky-400">
-            <span>🌙 Market is Closed (Trading hours: 09:15 - 15:30 IST) • Displaying official {dataSource.toUpperCase()} settled previous session EOD chain.</span>
+            <span>
+              🌙 Market is Closed (Cash: {marketSchedule?.windows?.equity_cash_continuous?.open || '09:15'}–{marketSchedule?.windows?.equity_cash_continuous?.close || '—'} • F&amp;O: {marketSchedule?.windows?.non_expiring_index_fno?.close || '—'} IST) • Displaying official {dataSource.toUpperCase()} settled previous session EOD chain.
+            </span>
             <span className="font-bold text-[11px] uppercase">EOD SETTLED</span>
           </div>
         )}
@@ -752,7 +747,7 @@ export default function OptionsDeskView({
             <span className="text-sm mt-0.5">⚠️</span>
             <div className="flex-1">
               <div className="font-bold text-amber-300 text-[11px] uppercase tracking-wide">
-                0DTE Expiry Afternoon Theta Cascade (13:30–15:30 IST)
+                0DTE Expiry Afternoon Theta Cascade (final 2h to {marketSchedule?.windows?.expiring_index_fno?.close || 'close'} IST)
               </div>
               <p className="text-[10.5px] text-amber-200/90 leading-tight mt-0.5 font-ui">
                 0DTE OTM &amp; ATM options undergo violent non-linear theta decay. Directional naked option buying carries severely negative statistical edge. Institutional best practice: switch to credit/debit spreads or scale out.
@@ -892,6 +887,8 @@ export default function OptionsDeskView({
         handleSelectSymbol={handleSelectSymbol}
         handleStageOptionOrder={handleStageOptionOrder}
         handleOpenBlastPopover={handleOpenBlastPopover}
+        blastRadar={blastRadar}
+        lastUpdated={lastUpdated}
         sendDraft={sendDraft}
       />
       {/* Interactive Payoff Strategy Simulator Modal */}
@@ -973,8 +970,7 @@ export default function OptionsDeskView({
         }}
       />
 
-      {/* Floating Actionable Blast Alert Popover */}
-      {/* Institutional Screen-Adaptive Blast Action Popover Portal */}
+      {/* Floating Actionable Blast Alert Popover (native Popover API + bounded anchor fallback) */}
       {activeBlastPopover && typeof document !== 'undefined' && createPortal(
         <>
           <div
@@ -982,10 +978,17 @@ export default function OptionsDeskView({
             onClick={() => setActiveBlastPopover(null)}
           />
           <div
+            ref={blastPopoverRef}
+            {...(supportsNativePopover ? { popover: 'auto' } : { role: 'dialog', 'aria-label': 'Blast action blueprint' })}
             style={{
               position: 'fixed',
               left: activeBlastPopover.x,
               top: activeBlastPopover.y,
+              margin: 0,
+              padding: 0,
+              border: 'none',
+              background: 'transparent',
+              overflow: 'visible',
               zIndex: 99999,
             }}
           >

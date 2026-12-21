@@ -4,6 +4,8 @@ import { useToastStore } from '../../hooks/useToast'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 import { normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
 import { fetchJsonWithEtag } from '../../utils/etagFetch'
+import { useClientErrorStore } from '../../store/clientErrorStore'
+import { useWsHealthStore } from '../../utils/multiplexStream'
 
 /**
  * OpsDrawer — Slide-out triage and operations drawer.
@@ -13,6 +15,10 @@ import { fetchJsonWithEtag } from '../../utils/etagFetch'
 export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const port = useChatStore((s) => s.port)
   const addToast = useToastStore((s) => s.addToast)
+  const clientErrors = useClientErrorStore((s) => s.errors)
+  const heartbeats = useClientErrorStore((s) => s.heartbeats)
+  const clearClientErrors = useClientErrorStore((s) => s.clearClientErrors)
+  const wsHealth = useWsHealthStore((s) => s)
 
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -121,6 +127,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const handleClearIncidents = async () => {
     try {
       setActionInProgress('clear_incidents')
+      clearClientErrors()
       const res = await fetch(`${getBaseUrl(port)}/api/maintenance/incidents/clear`, { method: 'POST' })
       if (res.ok) {
         addToast({ title: 'Incidents Cleared', message: 'In-memory and disk telemetry logs cleared.', type: 'info' })
@@ -162,7 +169,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const flattrade = data?.flattrade || {}
   const flattradeWs = flattrade.websocket || {}
   const counts = data?.incident_counts || { P0: 0, P1: 0, P2: 0, P3: 0 }
-  const incidents = data?.incidents || []
+  const incidents = [...clientErrors, ...(data?.incidents || [])]
   const statusDiagnostics = normalizeStatusDiagnostics(data, fetchError)
 
   const statusColor =
@@ -542,6 +549,30 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
               </div>
             )}
           </div>
+
+          {/* Progressive Disclosure: Raw WS Telemetry & Heartbeat Logs */}
+          <details
+            className="p-2.5 rounded-xl border text-[11px] font-mono"
+            style={{ background: 'var(--color-surface)', borderColor: 'var(--color-border)' }}
+          >
+            <summary className="cursor-pointer font-bold text-text select-none">
+              Raw WS Telemetry &amp; Heartbeats ({heartbeats.length})
+            </summary>
+            <div className="mt-2 space-y-2">
+              <pre className="p-2 rounded bg-black/40 border border-border/60 text-[10px] text-muted overflow-auto max-h-36">
+                {JSON.stringify(wsHealth, null, 2)}
+              </pre>
+              {heartbeats.length > 0 && (
+                <div className="text-[10px] text-muted max-h-24 overflow-auto space-y-0.5">
+                  {heartbeats.slice(0, 10).map((hb, i) => (
+                    <div key={`${hb.ts}-${i}`}>
+                      {hb.ts.slice(11, 19)} • {hb.channel} seq={hb.seq ?? '—'}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
 
           {/* Quick Maintenance Actions */}
           <div

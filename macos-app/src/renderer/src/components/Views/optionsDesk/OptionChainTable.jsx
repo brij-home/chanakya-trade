@@ -1,6 +1,7 @@
-import { useMemo } from 'react'
+import { useMemo, useEffect, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import OptionChainRow from './OptionChainRow'
+import { JAN_2027_LOT_REVISIONS, getCanonicalLotSize } from '../../../data/fnoMetadata'
 
 const VIRTUALIZE_THRESHOLD = 40
 const ESTIMATED_ROW_HEIGHT = 36
@@ -42,10 +43,58 @@ export default function OptionChainTable({
   brokerNote,
   fetchGex,
   handleSelectSymbol,
+  blastRadar = [],
+  lastUpdated = null,
   handleStageOptionOrder,
   handleOpenBlastPopover,
   sendDraft,
 }) {
+  const [tableHeightPx, setTableHeightPx] = useState(560)
+  const [chainAgeSec, setChainAgeSec] = useState(0)
+
+  // Track container height with ResizeObserver (cleaned up on unmount)
+  useEffect(() => {
+    const el = tableContainerRef?.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect?.height
+      if (typeof h === 'number' && h > 100) setTableHeightPx(Math.round(h))
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [tableContainerRef])
+
+  useEffect(() => {
+    if (!lastUpdated) {
+      setChainAgeSec(0)
+      return
+    }
+    const tick = () => setChainAgeSec(Math.max(0, Math.round((Date.now() - new Date(lastUpdated).getTime()) / 1000)))
+    tick()
+    const id = setInterval(tick, 1000)
+    return () => clearInterval(id)
+  }, [lastUpdated])
+
+  const isChainStale = isMarketOpen && chainAgeSec > 15
+
+  const blastByKey = useMemo(() => {
+    const map = new Map()
+    for (const b of blastRadar || []) {
+      if (b?.strike != null && b?.option_type) {
+        map.set(`${Number(b.strike)}:${String(b.option_type).toUpperCase()}`, b)
+      }
+    }
+    return map
+  }, [blastRadar])
+
+  const lotRevisionLabel = useMemo(() => {
+    const sym = String(underlying || '').toUpperCase().trim()
+    if (!JAN_2027_LOT_REVISIONS[sym]) return null
+    const decLot = getCanonicalLotSize(sym, null, '2026-12-31')
+    const janLot = JAN_2027_LOT_REVISIONS[sym]
+    if (decLot === janLot) return null
+    return `LOT ${decLot}→${janLot} (Jan+)`
+  }, [underlying])
   const { maxCallOIVal, maxPutOIVal } = useMemo(() => {
     const cMax = Math.max(
       ...optionsChain.map((r) => parseFloat(String(r.calls_oi || 0).replace(/[^0-9.-]/g, '')) || 0),
@@ -88,6 +137,27 @@ export default function OptionChainTable({
             <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-mono font-bold border border-emerald-500/30">
               Spot: {spot > 0 ? `₹${Number(spot).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : 'Fetching...'}
             </span>
+            {lotRevisionLabel && (
+              <span
+                className="text-[10px] px-1.5 py-0.5 rounded bg-amber/15 border border-amber/40 text-amber font-mono font-bold"
+                title="Effective-dated Jan 2027+ F&O lot revision (BSE 20260930-58 / NSE FAOP 76657)"
+                data-testid="lot-revision-badge"
+              >
+                {lotRevisionLabel}
+              </span>
+            )}
+            {lastUpdated && (
+              <span
+                className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold border ${
+                  isChainStale
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-400'
+                    : 'bg-surface border-border/60 text-muted'
+                }`}
+                title="Age of last options chain snapshot"
+              >
+                {isChainStale ? `STALE ${chainAgeSec}s` : `${chainAgeSec}s`}
+              </span>
+            )}
           </div>
 
           {/* Key Structural Wall Badges */}
@@ -281,7 +351,11 @@ export default function OptionChainTable({
           )}
         </div>
       ) : (
-        <div ref={tableContainerRef} className="overflow-x-auto rounded-xl border border-border/50 max-h-[620px] overflow-y-auto relative scrollbar-thin">
+        <div
+          ref={tableContainerRef}
+          className="overflow-x-auto rounded-xl border border-border/50 max-h-[620px] overflow-y-auto relative scrollbar-thin"
+          data-table-height={tableHeightPx}
+        >
           <table className="w-full text-xs font-mono text-left border-collapse">
             <thead className="sticky top-0 z-20 bg-surface shadow-xs">
               <tr className="bg-elevated/80 text-[10px] uppercase font-bold tracking-wider border-b border-border/70">
@@ -360,10 +434,13 @@ export default function OptionChainTable({
                   isMarketOpen={isMarketOpen}
                   chainViewMode={chainViewMode}
                   showVisualBars={showVisualBars}
+                  isStale={isChainStale}
                   atmRowRef={atmRowRef}
                   setIsPayoffModalOpen={setIsPayoffModalOpen}
                   handleStageOptionOrder={handleStageOptionOrder}
                   handleOpenBlastPopover={handleOpenBlastPopover}
+                  callBlastFromRadar={blastByKey.get(`${Number(row.strike)}:CE`) || null}
+                  putBlastFromRadar={blastByKey.get(`${Number(row.strike)}:PE`) || null}
                 />
               ))}
               {bottomSpacerHeight > 0 && (

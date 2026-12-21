@@ -1,9 +1,14 @@
 import { useState, useMemo, useRef, useEffect, useCallback } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import MultiSelectDropdown from '../../Common/MultiSelectDropdown'
 import { isAllOrEmpty, normalizeToSet } from '../../../utils/sentinelIntel'
+import { useClientErrorStore } from '../../../store/clientErrorStore'
+import { useWsHealthStore } from '../../../utils/multiplexStream'
 
 /**
- * OpsIncidentsTab — Prioritized Incidents (P0-P3) + Engineering Telemetry & Failure Patterns.
+ * OpsIncidentsTab — Unified Backend + Client WS/Scanner Deduplicated Incidents (P0-P3).
+ * Virtualized via `@tanstack/react-virtual` (no 40-item cap) with progressive-disclosure
+ * accordions for raw JSON payloads, heartbeat logs, and debug telemetry.
  */
 export default function OpsIncidentsTab({
   incidents = [],
@@ -15,15 +20,19 @@ export default function OpsIncidentsTab({
   actionInProgress = '',
   addToast,
 }) {
+  const clientErrors = useClientErrorStore((s) => s.errors)
+  const heartbeats = useClientErrorStore((s) => s.heartbeats)
+  const clearClientErrors = useClientErrorStore((s) => s.clearClientErrors)
+  const wsHealth = useWsHealthStore((s) => s)
+
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedPriority, setSelectedPriority] = useState(() => new Set())
   const [selectedComponent, setSelectedComponent] = useState(() => new Set())
   const [groupSimilar, setGroupSimilar] = useState(true)
-  const [showTelemetryBox, setShowTelemetryBox] = useState(false)
-  const [visibleLimit, setVisibleLimit] = useState(40)
   const [expandedTracebacks, setExpandedTracebacks] = useState({})
   const [copiedIncKey, setCopiedIncKey] = useState(null)
   const copyResetTimerRef = useRef(null)
+  const listScrollRef = useRef(null)
 
   useEffect(() => {
     return () => {
@@ -31,19 +40,33 @@ export default function OpsIncidentsTab({
     }
   }, [])
 
+  const unifiedIncidents = useMemo(
+    () => [...clientErrors, ...incidents],
+    [clientErrors, incidents]
+  )
+
+  const mergedCounts = useMemo(() => {
+    const next = { ...counts }
+    for (const ce of clientErrors) {
+      const p = ce.priority || 'P2'
+      next[p] = (next[p] || 0) + (ce._repeatCount || 1)
+    }
+    return next
+  }, [counts, clientErrors])
+
   const componentOptions = useMemo(() => {
     const map = new Map()
-    for (const inc of incidents) {
+    for (const inc of unifiedIncidents) {
       const comp = (inc.component || 'GENERAL').toUpperCase()
-      map.set(comp, (map.get(comp) || 0) + 1)
+      map.set(comp, (map.get(comp) || 0) + (inc._repeatCount || 1))
     }
     return Array.from(map.entries())
       .sort((a, b) => b[1] - a[1])
       .map(([comp, count]) => ({ value: comp, label: comp, count }))
-  }, [incidents])
+  }, [unifiedIncidents])
 
   const filteredIncidents = useMemo(() => {
-    return incidents.filter((inc) => {
+    return unifiedIncidents.filter((inc) => {
       if (!isAllOrEmpty(selectedPriority)) {
         const pSet = normalizeToSet(selectedPriority)
         if (!pSet.has(inc.priority)) return false
@@ -64,23 +87,33 @@ export default function OpsIncidentsTab({
       }
       return true
     })
-  }, [incidents, selectedPriority, selectedComponent, searchQuery])
+  }, [unifiedIncidents, selectedPriority, selectedComponent, searchQuery])
 
   const displayedIncidents = useMemo(() => {
     if (!groupSimilar) {
-      return filteredIncidents.map((inc) => ({ ...inc, _repeatCount: 1 }))
+      return filteredIncidents.map((inc) => ({ ...inc, _repeatCount: inc._repeatCount || 1 }))
     }
     const grouped = new Map()
     for (const inc of filteredIncidents) {
-      const sig = `${inc.priority || 'P2'}|${inc.component || 'SYSTEM'}|${inc.event_type || 'INCIDENT'}|${inc.reason || ''}`
+      const sig =
+        inc._sig ||
+        `${inc.priority || 'P2'}|${inc.component || 'SYSTEM'}|${inc.event_type || 'INCIDENT'}|${inc.reason || ''}`
       if (!grouped.has(sig)) {
-        grouped.set(sig, { ...inc, _repeatCount: 1 })
+        grouped.set(sig, { ...inc, _repeatCount: inc._repeatCount || 1 })
       } else {
-        grouped.get(sig)._repeatCount += 1
+        grouped.get(sig)._repeatCount += inc._repeatCount || 1
       }
     }
     return Array.from(grouped.values())
   }, [filteredIncidents, groupSimilar])
+
+  const rowVirtualizer = useVirtualizer({
+    count: displayedIncidents.length,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => 96,
+    overscan: 8,
+    initialRect: { width: 1000, height: 520 },
+  })
 
   const toggleTraceback = (id) => {
     setExpandedTracebacks((prev) => ({ ...prev, [id]: !prev[id] }))
@@ -95,104 +128,35 @@ export default function OpsIncidentsTab({
           }`.trim(),
           `Time: ${inc.timestamp ? new Date(inc.timestamp).toLocaleString('en-IN') : 'N/A'}`,
           `Error: ${inc.reason || 'Unhandled System Condition'}`,
-        ]
-        if (inc.action_taken) parts.push(`Remediation: ${inc.action_taken}`)
-        if (inc.details?.traceback) parts.push(`\nTraceback:\n${inc.details.traceback}`)
+          inc._repeatCount > 1 ? `Occurrences: ${inc._repeatCount}` : null,
+          inc.action_taken ? `Remediation: ${inc.action_taken}` : null,
+          inc.details?.traceback ? `\nTraceback:\n${inc.details.traceback}` : null,
+        ].filter(Boolean)
         navigator.clipboard.writeText(parts.join('\n'))
         setCopiedIncKey(incKey)
         if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current)
         copyResetTimerRef.current = setTimeout(() => setCopiedIncKey(null), 2000)
         addToast?.({ title: 'Copied to Clipboard', message: 'Incident error details copied.', type: 'info' })
-      } catch {}
+      } catch {
+        // ignore clipboard permission errors
+      }
     },
     [addToast]
   )
 
-  const handleCopyTraceback = useCallback(
-    (traceback, incKey) => {
-      try {
-        navigator.clipboard.writeText(traceback || '')
-        setCopiedIncKey(`${incKey}-tb`)
-        if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current)
-        copyResetTimerRef.current = setTimeout(() => setCopiedIncKey(null), 2000)
-        addToast?.({ title: 'Traceback Copied', message: 'Full traceback copied to clipboard.', type: 'info' })
-      } catch {}
-    },
-    [addToast]
-  )
+  const handleClearAll = () => {
+    clearClientErrors()
+    onClearIncidents?.()
+  }
 
   const recs = Array.isArray(telem.recommendations) ? telem.recommendations : []
   const errorPatterns = Object.entries(telem.top_error_patterns || {})
   const eventBreakdown = Object.entries(telem.event_breakdown || {})
+  const virtualItems = rowVirtualizer.getVirtualItems()
+  const useVirtual = virtualItems.length > 0
 
   return (
     <div className="space-y-3 max-w-6xl mx-auto">
-      {/* Collapsible Telemetry & Diagnosis Strip */}
-      {(recs.length > 0 || errorPatterns.length > 0 || eventBreakdown.length > 0) && (
-        <div className="rounded-xl border border-border bg-panel p-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-mono">
-              <span>🤖</span>
-              <span className="font-bold text-text uppercase tracking-wider">
-                Engineering Telemetry &amp; Diagnoses
-              </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-elevated border border-border text-muted">
-                {recs.length} advice • {errorPatterns.length} patterns
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowTelemetryBox((v) => !v)}
-              className="text-[11px] font-mono text-sapphire hover:underline cursor-pointer"
-            >
-              {showTelemetryBox ? '▲ Collapse Telemetry' : '▼ Inspect Failure Patterns & Advice'}
-            </button>
-          </div>
-          {showTelemetryBox && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-2 border-t border-border/50 text-xs font-mono">
-              <div className="p-2.5 rounded-lg bg-elevated border border-border/60 space-y-1">
-                <div className="text-[10px] uppercase text-muted font-bold">Recommendations</div>
-                {recs.length === 0 ? (
-                  <p className="text-muted">All indicators nominal.</p>
-                ) : (
-                  recs.map((rec, i) => (
-                    <div key={i} className="text-[11px] text-text leading-snug">
-                      💡 {rec}
-                    </div>
-                  ))
-                )}
-              </div>
-              <div className="p-2.5 rounded-lg bg-elevated border border-border/60 space-y-1">
-                <div className="text-[10px] uppercase text-muted font-bold">Top Failure Patterns</div>
-                {errorPatterns.length === 0 ? (
-                  <p className="text-muted">No recurring patterns.</p>
-                ) : (
-                  errorPatterns.map(([k, v]) => (
-                    <div key={k} className="flex justify-between gap-2 text-[11px]">
-                      <span className="text-muted truncate">{k}</span>
-                      <span className="font-bold text-rose shrink-0">{v}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-              <div className="p-2.5 rounded-lg bg-elevated border border-border/60 space-y-1">
-                <div className="text-[10px] uppercase text-muted font-bold">Event Breakdown</div>
-                {eventBreakdown.length === 0 ? (
-                  <p className="text-muted">No breakdown recorded.</p>
-                ) : (
-                  eventBreakdown.map(([k, v]) => (
-                    <div key={k} className="flex justify-between gap-2 text-[11px]">
-                      <span className="text-muted truncate">{k}</span>
-                      <span className="font-bold text-text shrink-0">{v}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Filter Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-border bg-panel">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -230,7 +194,7 @@ export default function OpsIncidentsTab({
                   color: isActive ? color : undefined,
                 }}
               >
-                {p === 'ALL' ? 'All' : `${p} (${counts[p] || 0})`}
+                {p === 'ALL' ? 'All' : `${p} (${mergedCounts[p] || 0})`}
               </button>
             )
           })}
@@ -247,40 +211,20 @@ export default function OpsIncidentsTab({
           />
 
           <div className="h-3 w-px bg-border mx-1" />
-          <button
-            type="button"
-            onClick={() => onScopeChange?.('TODAY')}
-            className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer border ${
-              scopeFilter === 'TODAY'
-                ? 'bg-elevated border-sapphire text-sapphire font-bold'
-                : 'border-transparent text-muted hover:text-text'
-            }`}
-            title="Show all incidents recorded today (00:00 IST onward), across restarts"
-          >
-            Today (IST)
-          </button>
-          <button
-            type="button"
-            onClick={() => onScopeChange?.('SESSION')}
-            className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer border ${
-              scopeFilter === 'SESSION'
-                ? 'bg-elevated border-emerald text-emerald font-bold'
-                : 'border-transparent text-muted hover:text-text'
-            }`}
-          >
-            Current Session
-          </button>
-          <button
-            type="button"
-            onClick={() => onScopeChange?.('ALL')}
-            className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer border ${
-              scopeFilter === 'ALL'
-                ? 'bg-elevated border-gold text-gold font-bold'
-                : 'border-transparent text-muted hover:text-text'
-            }`}
-          >
-            All Logs
-          </button>
+          {['TODAY', 'SESSION', 'ALL'].map((sc) => (
+            <button
+              key={sc}
+              type="button"
+              onClick={() => onScopeChange?.(sc)}
+              className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer border ${
+                scopeFilter === sc
+                  ? 'bg-elevated border-sapphire text-sapphire font-bold'
+                  : 'border-transparent text-muted hover:text-text'
+              }`}
+            >
+              {sc === 'TODAY' ? 'Today (IST)' : sc === 'SESSION' ? 'Current Session' : 'All Logs'}
+            </button>
+          ))}
 
           <button
             type="button"
@@ -290,25 +234,9 @@ export default function OpsIncidentsTab({
                 ? 'bg-sapphire/15 border-sapphire/40 text-sapphire font-bold'
                 : 'bg-elevated border-border text-muted'
             }`}
-            title="Group repeated identical incidents into compact entries"
           >
             {groupSimilar ? '✓ Grouped' : 'Ungrouped'}
           </button>
-
-          {(!isAllOrEmpty(selectedPriority) || !isAllOrEmpty(selectedComponent) || searchQuery || scopeFilter !== 'TODAY') && (
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedPriority(new Set())
-                setSelectedComponent(new Set())
-                setSearchQuery('')
-                onScopeChange?.('TODAY')
-              }}
-              className="px-2 py-0.5 rounded text-[11px] font-mono font-bold text-gold border border-gold/30 hover:bg-gold/10 cursor-pointer"
-            >
-              ✕ Reset
-            </button>
-          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -321,7 +249,7 @@ export default function OpsIncidentsTab({
           />
           <button
             type="button"
-            onClick={onClearIncidents}
+            onClick={handleClearAll}
             disabled={actionInProgress === 'clear_incidents'}
             className="text-[11px] font-mono text-muted hover:text-rose cursor-pointer px-2 py-1 rounded border border-border bg-elevated transition-colors"
           >
@@ -330,23 +258,34 @@ export default function OpsIncidentsTab({
         </div>
       </div>
 
-      {/* Incidents List */}
+      {/* Virtualized Incidents List */}
       {displayedIncidents.length === 0 ? (
         <div className="p-10 text-center border border-border rounded-2xl bg-panel/30">
-          <span className="text-3xl block mb-2">🎉</span>
           <h3 className="text-sm font-bold font-ui text-text">No Matching Incidents</h3>
           <p className="text-xs font-mono text-muted mt-1">
-            All systems operating within acceptable parameters for the selected filters.
+            All backend &amp; client streams nominal for the selected filters.
           </p>
         </div>
       ) : (
-        <div className="space-y-2 select-text">
-          {displayedIncidents.slice(0, visibleLimit).map((inc, idx) => {
+        <div
+          ref={listScrollRef}
+          className="max-h-[58vh] overflow-y-auto pr-1 space-y-2 select-text"
+          data-virtualized="true"
+          data-total-incidents={displayedIncidents.length}
+        >
+          {useVirtual && (
+            <div style={{ height: `${virtualItems[0].start}px` }} aria-hidden="true" />
+          )}
+          {(useVirtual
+            ? virtualItems.map((vi) => ({ inc: displayedIncidents[vi.index], idx: vi.index }))
+            : displayedIncidents.map((inc, idx) => ({ inc, idx }))
+          ).map(({ inc, idx }) => {
+            if (!inc) return null
             const isP0 = inc.priority === 'P0'
             const isP1 = inc.priority === 'P1'
             const pColor = isP0 ? 'var(--color-rose)' : isP1 ? 'var(--color-gold)' : 'var(--color-sapphire)'
             const incKey = inc.incident_id || idx
-            const isExpanded = !!expandedTracebacks[incKey]
+            const isExpanded = Boolean(expandedTracebacks[incKey])
             const isCopied = copiedIncKey === incKey
 
             return (
@@ -361,7 +300,7 @@ export default function OpsIncidentsTab({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span
-                      className="px-2 py-0.5 rounded font-black text-[10px] tracking-wider uppercase select-none"
+                      className="px-2 py-0.5 rounded font-black text-[10px] tracking-wider uppercase"
                       style={{
                         background: isP0
                           ? 'rgba(255, 79, 123, 0.2)'
@@ -373,10 +312,13 @@ export default function OpsIncidentsTab({
                     >
                       {inc.priority || 'P2'}
                     </span>
-                    <span className="text-text font-bold select-text cursor-text">
-                      {inc.component || 'SYSTEM'}
-                    </span>
-                    <span className="text-muted text-[10px] select-text">• {inc.event_type || 'INCIDENT'}</span>
+                    {inc._source === 'CLIENT' && (
+                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                        CLIENT
+                      </span>
+                    )}
+                    <span className="text-text font-bold">{inc.component || 'SYSTEM'}</span>
+                    <span className="text-muted text-[10px]">• {inc.event_type || 'INCIDENT'}</span>
                     {inc._repeatCount > 1 && (
                       <span className="px-1.5 py-0.5 rounded bg-gold/15 border border-gold/40 text-gold text-[10px] font-bold">
                         ×{inc._repeatCount} occurrences
@@ -390,20 +332,20 @@ export default function OpsIncidentsTab({
                   </div>
 
                   <div className="flex items-center gap-2 flex-shrink-0">
-                    <span className="text-muted text-[11px] select-text">
+                    <span className="text-muted text-[11px]">
                       {inc.timestamp ? new Date(inc.timestamp).toLocaleTimeString('en-IN') : 'Just now'}
                     </span>
                     <button
                       type="button"
                       onClick={() => handleCopyIncident(inc, incKey)}
-                      className="px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer flex items-center gap-1 select-none"
+                      className="px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer"
                       style={{
                         background: isCopied ? 'rgba(0,214,143,0.15)' : 'var(--color-elevated)',
                         borderColor: isCopied ? 'var(--color-emerald)' : 'var(--color-border)',
                         color: isCopied ? 'var(--color-emerald)' : 'var(--color-muted)',
                       }}
                     >
-                      {isCopied ? '✓ Copied' : '📋 Copy Error'}
+                      {isCopied ? '✓ Copied' : 'Copy Error'}
                     </button>
                   </div>
                 </div>
@@ -413,58 +355,81 @@ export default function OpsIncidentsTab({
                 </div>
 
                 {inc.action_taken && (
-                  <div className="text-[11px] text-muted flex items-start gap-1 select-text cursor-text">
-                    <span className="text-muted/60 font-semibold select-none">Action:</span>
-                    <span className="text-text select-text">{inc.action_taken}</span>
+                  <div className="text-[11px] text-muted">
+                    <span className="opacity-70">Action:</span> <span className="text-text">{inc.action_taken}</span>
                   </div>
                 )}
 
-                {inc.details?.traceback && (
+                {(inc.details?.traceback || inc.details) && (
                   <div className="pt-0.5">
-                    <div className="flex items-center justify-between">
-                      <button
-                        type="button"
-                        onClick={() => toggleTraceback(incKey)}
-                        className="text-[11px] text-sapphire hover:underline cursor-pointer flex items-center gap-1 select-none"
-                      >
-                        <span>{isExpanded ? '▲ Hide Full Traceback' : '▼ Inspect Traceback & Context'}</span>
-                      </button>
-                      {isExpanded && (
-                        <button
-                          type="button"
-                          onClick={() => handleCopyTraceback(inc.details.traceback, incKey)}
-                          className="text-[10px] text-muted hover:text-text cursor-pointer select-none font-mono"
-                        >
-                          {copiedIncKey === `${incKey}-tb` ? '✓ Copied' : '📋 Copy Traceback'}
-                        </button>
-                      )}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleTraceback(incKey)}
+                      className="text-[11px] text-sapphire hover:underline cursor-pointer"
+                    >
+                      {isExpanded ? '▲ Hide Payload / Traceback' : '▼ Inspect Payload / Traceback'}
+                    </button>
                     {isExpanded && (
-                      <div className="mt-1.5 p-2.5 rounded-lg bg-black/50 border border-border/80 text-[11px] font-mono text-muted overflow-auto max-h-56 space-y-2 select-text">
-                        <pre className="text-rose/90 select-text cursor-text font-mono whitespace-pre-wrap">
-                          {inc.details.traceback}
-                        </pre>
-                      </div>
+                      <pre className="mt-1.5 p-2.5 rounded-lg bg-black/50 border border-border/80 text-[10px] font-mono text-muted overflow-auto max-h-56 whitespace-pre-wrap">
+                        {inc.details?.traceback || JSON.stringify(inc.details, null, 2)}
+                      </pre>
                     )}
                   </div>
                 )}
               </div>
             )
           })}
-
-          {displayedIncidents.length > visibleLimit && (
-            <div className="flex items-center justify-center gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((v) => v + 50)}
-                className="px-3 py-1.5 rounded-lg text-xs font-mono font-bold bg-elevated hover:bg-highlight border border-border text-text cursor-pointer"
-              >
-                Show 50 More ({displayedIncidents.length - visibleLimit} remaining)
-              </button>
-            </div>
+          {useVirtual && (
+            <div
+              style={{
+                height: `${Math.max(0, rowVirtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end)}px`,
+              }}
+              aria-hidden="true"
+            />
           )}
         </div>
       )}
+
+      {/* Progressive Disclosure Accordions: Telemetry, Heartbeats, Raw JSON */}
+      <details className="rounded-xl border border-border bg-panel p-2.5 text-xs font-mono">
+        <summary className="cursor-pointer font-bold text-text uppercase tracking-wider select-none">
+          Debug Telemetry, Failure Patterns &amp; Advice ({recs.length} advice • {errorPatterns.length} patterns)
+        </summary>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-2.5 mt-2 border-t border-border/50">
+          <div className="p-2 rounded-lg bg-elevated border border-border/60 space-y-1">
+            <div className="text-[10px] uppercase text-muted font-bold">Recommendations</div>
+            {recs.length === 0 ? <p className="text-muted">All indicators nominal.</p> : recs.map((r, i) => <div key={i} className="text-[11px]">{r}</div>)}
+          </div>
+          <div className="p-2 rounded-lg bg-elevated border border-border/60 space-y-1">
+            <div className="text-[10px] uppercase text-muted font-bold">Top Failure Patterns</div>
+            {errorPatterns.length === 0 ? <p className="text-muted">No recurring patterns.</p> : errorPatterns.map(([k, v]) => <div key={k} className="flex justify-between text-[11px]"><span className="text-muted truncate">{k}</span><span className="font-bold text-rose">{v}</span></div>)}
+          </div>
+          <div className="p-2 rounded-lg bg-elevated border border-border/60 space-y-1">
+            <div className="text-[10px] uppercase text-muted font-bold">Event Breakdown</div>
+            {eventBreakdown.length === 0 ? <p className="text-muted">None recorded.</p> : eventBreakdown.map(([k, v]) => <div key={k} className="flex justify-between text-[11px]"><span className="text-muted truncate">{k}</span><span className="font-bold">{v}</span></div>)}
+          </div>
+        </div>
+      </details>
+
+      <details className="rounded-xl border border-border bg-panel p-2.5 text-xs font-mono">
+        <summary className="cursor-pointer font-bold text-text uppercase tracking-wider select-none">
+          WebSocket Multiplex Raw Telemetry &amp; Heartbeats ({heartbeats.length} recent pings)
+        </summary>
+        <div className="pt-2 mt-2 border-t border-border/50 space-y-2">
+          <pre className="p-2 rounded bg-black/40 border border-border/60 text-[10px] text-muted overflow-auto max-h-40">
+            {JSON.stringify(wsHealth, null, 2)}
+          </pre>
+          {heartbeats.length > 0 && (
+            <div className="text-[10px] text-muted max-h-32 overflow-auto space-y-0.5">
+              {heartbeats.slice(0, 15).map((hb, i) => (
+                <div key={`${hb.ts}-${i}`}>
+                  {hb.ts.slice(11, 19)} • ch={hb.channel} • seq={hb.seq ?? '—'}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </details>
     </div>
   )
 }

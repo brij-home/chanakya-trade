@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAPI } from '../../hooks/useAPI'
 import DepthLadderWidget from '../Widgets/DepthLadderWidget'
+import SpreadRiskPreview from './SpreadRiskPreview'
+import { useMarketSchedule } from '../../hooks/useMarketSchedule'
 import { INDIAN_UNIVERSE } from '../../data/universeData'
 import { playOrderFillSound, playWarningTone } from '../../utils/audioFeedback'
 
@@ -32,6 +34,7 @@ function createOrderIntentKey() {
 export default function OrderTicketModal({ isOpen, onClose, initialData = {}, appMode = 'UNKNOWN' }) {
   const isLiveMode = appMode === 'LIVE'
   const { call } = useAPI()
+  const marketSchedule = useMarketSchedule()
   const modalRef = useRef(null)
   const pendingPreviewRef = useRef(null)
 
@@ -61,6 +64,17 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
   const [isExtendedChase, setIsExtendedChase] = useState(false)
   const [optimalEntryZone, setOptimalEntryZone] = useState(null)
   const [showDomLadder, setShowDomLadder] = useState(false)
+
+  const misCutoffLabel = (() => {
+    const isDeriv =
+      exchange === 'NFO' ||
+      exchange === 'BFO' ||
+      symbol.includes(' CE') ||
+      symbol.includes(' PE') ||
+      symbol.endsWith('FUT')
+    const fyersMis = marketSchedule?.cutoffs_ist?.broker_mis_auto_squareoff?.fyers
+    return isDeriv ? fyersMis?.derivatives || 'broker MIS cutoff' : fyersMis?.equity_cash || 'broker MIS cutoff'
+  })()
 
   // Sync state whenever modal opens or initialData changes
   useEffect(() => {
@@ -787,9 +801,18 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
                 <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10.5px] font-mono">
                   <span className="text-sm">⚡</span>
                   <div>
-                    <span className="font-bold">INTRADAY (MIS)</span>: Auto-square-off at 15:15 IST by broker. Position cannot be carried overnight.
+                    <span className="font-bold">INTRADAY (MIS)</span>: Broker auto-square-off at {misCutoffLabel} IST. Position cannot be carried overnight.
                   </div>
                 </div>
+              )}
+
+              {/* Read-only Inline Spread Pre-Trade Risk Preview (max loss, margin, leg imbalance, Dec-Jan lot mismatch) */}
+              {Array.isArray(initialData?.legs) && initialData.legs.length >= 2 && (
+                <SpreadRiskPreview
+                  legs={initialData.legs}
+                  underlying={symbol}
+                  expiry={initialData.expiry || initialData.expiry_date || ''}
+                />
               )}
               {product === 'NRML' && (
                 <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-blue-500/10 border border-blue-500/30 text-blue-300 text-[10.5px] font-mono">

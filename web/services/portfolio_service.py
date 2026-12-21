@@ -75,6 +75,14 @@ _BROKER_SESSION_FILES = {
 def compute_status_sync() -> dict:
     """Compute configured/authenticated/role dictionary across all supported brokers."""
     from brokers.session import get_broker_role
+    from web.routers.broker_status_helpers import (
+        compute_fyers_token_expiry_meta,
+        resolve_broker_rtt_ms,
+    )
+
+    fyers_tok_meta = compute_fyers_token_expiry_meta()
+    fyers_rtt = resolve_broker_rtt_ms("fyers")
+    flattrade_rtt = resolve_broker_rtt_ms("flattrade")
 
     return {
         "zerodha": {
@@ -101,6 +109,8 @@ def compute_status_sync() -> dict:
             "configured": _has_fyers(),
             "authenticated": _fyers_auth(),
             "role": get_broker_role("fyers"),
+            "rtt_ms": fyers_rtt,
+            **fyers_tok_meta,
         },
         "stoxkart": {
             "configured": _has_stoxkart(),
@@ -126,6 +136,7 @@ def compute_status_sync() -> dict:
             "configured": _has_flattrade(),
             "authenticated": _flattrade_auth(),
             "role": get_broker_role("flattrade"),
+            "rtt_ms": flattrade_rtt,
         },
     }
 

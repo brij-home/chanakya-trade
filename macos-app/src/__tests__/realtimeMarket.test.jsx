@@ -7,7 +7,7 @@ import {
   formatMetricOrUnavailable,
 } from '../renderer/src/utils/marketDataUtils'
 import { useRealtimeMarket } from '../renderer/src/hooks/useRealtimeMarket'
-import { LiveIndexTicker } from '../renderer/src/components/Shell/ContextBar'
+import LiveTickerRibbon from '../renderer/src/components/Common/LiveTickerRibbon'
 
 describe('Market Data Utilities & SSOT Guardrails', () => {
   describe('formatLivePrice', () => {
@@ -141,7 +141,7 @@ describe('useRealtimeMarket Hook & Store', () => {
   })
 })
 
-describe('LiveIndexTicker Component', () => {
+describe('LiveTickerRibbon Integration', () => {
   beforeEach(() => {
     useRealtimeMarket.setState({
       tickers: [
@@ -154,12 +154,12 @@ describe('LiveIndexTicker Component', () => {
   })
 
   it('renders without React child object error and formats percentage changes as text', () => {
-    render(<LiveIndexTicker onSymbolChange={() => {}} />)
+    render(<LiveTickerRibbon onSelectSymbol={() => {}} />)
     expect(screen.getByText('+0.46%')).toBeInTheDocument()
     expect(screen.getByText('-0.23%')).toBeInTheDocument()
     expect(screen.getByText('-3.57%')).toBeInTheDocument()
     expect(screen.getByText('₹24,350.25')).toBeInTheDocument()
-    expect(screen.getByText('13.50 pts')).toBeInTheDocument()
+    expect(screen.getByText('13.50')).toBeInTheDocument()
   })
 })
 

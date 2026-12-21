@@ -1,83 +1,50 @@
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Bot,
+  Briefcase,
+  CandlestickChart,
+  Compass,
+  FlaskConical,
+  Globe2,
+  NotebookPen,
+  Radar,
+  Settings,
+  Swords,
+  Wrench,
+  Zap,
+} from 'lucide-react'
 import { useChatStore } from '../../store/chatStore'
 
 /**
- * ActivityBar — persistent left icon navigation rail (48px wide)
- * Always visible across all workspaces. Provides instant 1-click
- * access to all major views and utility panels.
+ * ActivityBar — persistent collapsible left icon navigation rail (44px wide).
+ * Uses lucide-react vector icons and atomic Zustand selectors.
  */
 
 const WORKSPACE_ITEMS = [
-  {
-    id: 'terminal',
-    icon: '📊',
-    label: 'Strategic Quant Terminal',
-    shortcut: '^1',
-    accentColor: 'var(--color-gold)',
-    accentBg: 'rgba(245, 166, 35, 0.15)',
-  },
-  {
-    id: 'charts',
-    icon: '📈',
-    label: 'Chart Studio (Full Viewport)',
-    shortcut: '^C',
-    accentColor: '#38bdf8',
-    accentBg: 'rgba(56, 189, 248, 0.15)',
-  },
-  {
-    id: 'live_radar',
-    icon: '🌊',
-    label: 'Live F&O Screener & Radar',
-    shortcut: '^⇧L',
-    accentColor: 'var(--color-cyan)',
-    accentBg: 'rgba(0, 223, 224, 0.15)',
-  },
-  {
-    id: 'scanner',
-    icon: '🎯',
-    label: 'Inflection & Multibagger Radar',
-    shortcut: '^0',
-    accentColor: '#f59e0b',
-    accentBg: 'rgba(245, 158, 11, 0.15)',
-  },
-  {
-    id: 'debate',
-    icon: '⚔️',
-    label: 'Multi-Agent Debate Arena',
-    shortcut: '^2',
-    accentColor: 'var(--color-emerald)',
-    accentBg: 'rgba(0, 214, 143, 0.15)',
-  },
-  {
-    id: 'options',
-    icon: '⚡',
-    label: 'Options & GEX Desk',
-    shortcut: '^3',
-    accentColor: 'var(--color-violet)',
-    accentBg: 'rgba(157, 125, 255, 0.15)',
-  },
-  {
-    id: 'copilot',
-    icon: '💬',
-    label: 'AI Copilot',
-    shortcut: '^4',
-    accentColor: 'var(--color-sapphire)',
-    accentBg: 'rgba(77, 155, 255, 0.15)',
-  },
+  { id: 'terminal', Icon: BarChart3, label: 'Strategic Quant Terminal', shortcut: '^1', accentColor: 'var(--tone-warn)', accentBg: 'rgba(245, 158, 11, 0.14)' },
+  { id: 'charts', Icon: CandlestickChart, label: 'Chart Studio (Full Viewport)', shortcut: '^C', accentColor: 'var(--tone-info)', accentBg: 'rgba(56, 189, 248, 0.14)' },
+  { id: 'live_radar', Icon: Radar, label: 'Live F&O Screener & Radar', shortcut: '^⇧L', accentColor: 'var(--color-cyan)', accentBg: 'rgba(0, 223, 224, 0.14)' },
+  { id: 'scanner', Icon: Compass, label: 'Inflection & Multibagger Radar', shortcut: '^0', accentColor: 'var(--tone-warn)', accentBg: 'rgba(245, 158, 11, 0.14)' },
+  { id: 'debate', Icon: Swords, label: 'Multi-Agent Debate Arena', shortcut: '^2', accentColor: 'var(--tone-profit)', accentBg: 'rgba(16, 185, 129, 0.14)' },
+  { id: 'options', Icon: Zap, label: 'Options & GEX Desk', shortcut: '^3', accentColor: 'var(--tone-deriv)', accentBg: 'rgba(167, 139, 250, 0.14)' },
+  { id: 'copilot', Icon: Bot, label: 'AI Copilot', shortcut: '^4', accentColor: 'var(--color-sapphire)', accentBg: 'rgba(77, 155, 255, 0.14)' },
 ]
 
 const UTILITY_ITEMS = [
-  { id: 'backtest',   icon: '🧪', label: 'Backtest Studio',       shortcut: '^9' },
-  { id: 'overview',   icon: '🌐', label: 'Market Overview',       shortcut: '^5' },
-  { id: 'portfolio',  icon: '📈', label: 'Portfolio Doctor',      shortcut: '^6' },
-  { id: 'alerts',     icon: '🔔', label: 'Alerts Manager',        shortcut: '^7' },
-  { id: 'journal',    icon: '📋', label: 'Trade Journal',         shortcut: '^8' },
-  { id: 'ops',        icon: '🛠️', label: 'OpsDeck & System Health', shortcut: '^M' },
+  { id: 'backtest', Icon: FlaskConical, label: 'Backtest Studio', shortcut: '^9' },
+  { id: 'overview', Icon: Globe2, label: 'Market Overview', shortcut: '^5' },
+  { id: 'portfolio', Icon: Briefcase, label: 'Portfolio Doctor', shortcut: '^6' },
+  { id: 'alerts', Icon: Bell, label: 'Alerts Manager', shortcut: '^7' },
+  { id: 'journal', Icon: NotebookPen, label: 'Trade Journal', shortcut: '^8' },
+  { id: 'ops', Icon: Wrench, label: 'OpsDeck & System Health', shortcut: '^M' },
 ]
 
-
 function ActivityBarIcon({ item, isActive, onClick, badge }) {
-  const accent = item.accentColor || 'var(--color-gold)'
-  const accentBg = item.accentBg || 'rgba(245, 166, 35, 0.15)'
+  const { Icon } = item
+  const accent = item.accentColor || 'var(--tone-warn)'
+  const accentBg = item.accentBg || 'rgba(245, 158, 11, 0.14)'
 
   return (
     <div className="relative group no-drag">
@@ -85,53 +52,40 @@ function ActivityBarIcon({ item, isActive, onClick, badge }) {
         type="button"
         onClick={onClick}
         className="activity-bar-icon"
-        style={
-          isActive
-            ? { background: accentBg, color: accent }
-            : {}
-        }
+        style={isActive ? { background: accentBg, color: accent } : { color: 'var(--color-muted)' }}
         title={`${item.label}  ${item.shortcut || ''}`}
         aria-label={item.label}
         aria-pressed={isActive}
       >
-        {/* Active left indicator */}
         {isActive && (
           <span
-            className="absolute left-[-4px] top-1/2 -translate-y-1/2 w-[3px] rounded-r-full"
-            style={{
-              height: '60%',
-              background: accent,
-              boxShadow: `0 0 8px ${accent}`,
-            }}
+            className="absolute left-[-4px] top-1/2 -translate-y-1/2 w-[2px] rounded-r-full"
+            style={{ height: '58%', background: accent }}
           />
         )}
 
-        <span className="text-lg leading-none select-none">{item.icon}</span>
+        <Icon className="w-4 h-4" strokeWidth={1.85} />
 
-        {/* Alert badge */}
         {badge > 0 && (
           <span
-            className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full
-              text-[11px] font-bold text-black flex items-center justify-center"
-            style={{ background: 'var(--color-rose)' }}
+            className="absolute -top-0.5 -right-0.5 min-w-[14px] h-3.5 px-1 rounded-full text-[9px] font-mono font-bold text-white flex items-center justify-center"
+            style={{ background: 'var(--tone-loss)' }}
           >
             {badge > 99 ? '99+' : badge}
           </span>
         )}
       </button>
 
-      {/* Tooltip */}
+      {/* Hover Tooltip */}
       <div
-        className="absolute left-full ml-3 top-1/2 -translate-y-1/2 pointer-events-none
-          opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-[200]
-          whitespace-nowrap"
-        style={{ transitionDelay: '0.4s' }}
+        className="absolute left-full ml-2.5 top-1/2 -translate-y-1/2 pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-[200] whitespace-nowrap"
+        style={{ transitionDelay: '0.25s' }}
       >
         <div
-          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-semibold font-ui"
+          className="flex items-center gap-2 px-2 py-1 rounded-md text-[11px] font-medium font-ui"
           style={{
-            background: 'var(--color-elevated)',
-            border: '1px solid var(--color-border)',
+            background: 'var(--surface-overlay)',
+            border: '1px solid var(--border-strong)',
             color: 'var(--color-text)',
             boxShadow: 'var(--shadow-float)',
           }}
@@ -139,37 +93,26 @@ function ActivityBarIcon({ item, isActive, onClick, badge }) {
           {item.label}
           {item.shortcut && (
             <kbd
-              className="text-[11px] px-1 py-0.5 rounded font-mono"
+              className="text-[9px] px-1 py-0.5 rounded font-mono"
               style={{
-                background: 'var(--color-highlight)',
+                background: 'var(--surface-inset)',
                 color: 'var(--color-muted)',
-                border: '1px solid var(--color-border)',
+                border: '1px solid var(--border-hairline)',
               }}
             >
               {item.shortcut}
             </kbd>
           )}
         </div>
-        {/* Arrow */}
-        <div
-          className="absolute right-full top-1/2 -translate-y-1/2 w-0 h-0"
-          style={{
-            borderTop: '5px solid transparent',
-            borderBottom: '5px solid transparent',
-            borderRight: '5px solid var(--color-border)',
-            marginRight: '-1px',
-          }}
-        />
       </div>
     </div>
   )
 }
 
 export default function ActivityBar({ alertCount = 0 }) {
-  const { activeView, setActiveView } = useChatStore()
+  const activeView = useChatStore((s) => s.activeView)
+  const setActiveView = useChatStore((s) => s.setActiveView)
 
-  // View Transitions API — smooth crossfade between workspaces.
-  // Gracefully degrades: browsers without support just switch instantly.
   const handleNav = (id) => {
     if (id === activeView) return
     if (typeof document !== 'undefined' && document.startViewTransition) {
@@ -181,43 +124,31 @@ export default function ActivityBar({ alertCount = 0 }) {
 
   return (
     <div
-      className="drag flex flex-col items-center justify-between flex-shrink-0 py-2 border-r border-border"
+      className="drag flex flex-col items-center justify-between flex-shrink-0 py-1.5 border-r"
       style={{
-        width: '48px',
-        background: 'var(--color-panel)',
+        width: '44px',
+        background: 'var(--surface-raised)',
+        borderColor: 'var(--border-hairline)',
         userSelect: 'none',
       }}
       aria-label="Primary navigation"
       role="navigation"
     >
-      {/* Top: Brand mark */}
-      <div className="no-drag flex flex-col items-center gap-1 w-full">
+      <div className="no-drag flex flex-col items-center gap-0.5 w-full">
         <button
           type="button"
-          onClick={() => setActiveView('terminal')}
-          className="activity-bar-icon animate-gold-pulse"
-          title="ChanakyaTrade — Click for Terminal"
+          onClick={() => handleNav('terminal')}
+          className="activity-bar-icon"
+          title="ChanakyaTrade — Terminal"
           aria-label="ChanakyaTrade home"
+          style={{ color: 'var(--tone-warn)' }}
         >
-          <span
-            className="text-xl select-none"
-            style={{
-              color: 'var(--color-gold)',
-              filter: 'drop-shadow(0 0 6px rgba(245,166,35,0.6))',
-            }}
-          >
-            ◆
-          </span>
+          <Activity className="w-4 h-4" strokeWidth={2.2} />
         </button>
 
-        {/* Separator */}
-        <div
-          className="w-6 h-px my-1"
-          style={{ background: 'var(--color-border)' }}
-        />
+        <div className="w-5 h-px my-1" style={{ background: 'var(--border-hairline)' }} />
 
-        {/* Primary workspaces */}
-        <div className="flex flex-col items-center gap-1 w-full px-1">
+        <div className="flex flex-col items-center gap-0.5 w-full px-1">
           {WORKSPACE_ITEMS.map((item) => (
             <ActivityBarIcon
               key={item.id}
@@ -228,14 +159,9 @@ export default function ActivityBar({ alertCount = 0 }) {
           ))}
         </div>
 
-        {/* Separator */}
-        <div
-          className="w-6 h-px my-1.5"
-          style={{ background: 'var(--color-border)' }}
-        />
+        <div className="w-5 h-px my-1" style={{ background: 'var(--border-hairline)' }} />
 
-        {/* Utility items */}
-        <div className="flex flex-col items-center gap-1 w-full px-1">
+        <div className="flex flex-col items-center gap-0.5 w-full px-1">
           {UTILITY_ITEMS.map((item) => (
             <ActivityBarIcon
               key={item.id}
@@ -248,14 +174,10 @@ export default function ActivityBar({ alertCount = 0 }) {
         </div>
       </div>
 
-      {/* Bottom: Settings */}
-      <div className="no-drag flex flex-col items-center gap-1 w-full px-1">
-        <div
-          className="w-6 h-px mb-1"
-          style={{ background: 'var(--color-border)' }}
-        />
+      <div className="no-drag flex flex-col items-center gap-0.5 w-full px-1">
+        <div className="w-5 h-px mb-1" style={{ background: 'var(--border-hairline)' }} />
         <ActivityBarIcon
-          item={{ id: 'settings', icon: '⚙️', label: 'Settings & Brokers', shortcut: '' }}
+          item={{ id: 'settings', Icon: Settings, label: 'Settings & Brokers', shortcut: '' }}
           isActive={activeView === 'settings'}
           onClick={() => handleNav('settings')}
         />
