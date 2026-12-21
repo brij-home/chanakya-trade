@@ -21,6 +21,7 @@ from typing import Any
 
 from config.constants import IST
 from config.paths import app_data_path
+from engine.db_pool import open_sqlite_connection
 
 # Mapping: superseded legacy filename -> active consolidated SSOT target
 LEGACY_DB_MAP: dict[str, str] = {
@@ -60,7 +61,7 @@ def _sha256(path: Path) -> str:
 
 
 def _db_row_summary(path: Path) -> int:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn = open_sqlite_connection(path, timeout_sec=10.0, read_only=True, row_factory=None)
     try:
         tables = [
             r[0]

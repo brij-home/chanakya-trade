@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from config.paths import app_data_path
+from engine.db_pool import open_sqlite_connection
 
 P0_DEFECTS: frozenset[str] = frozenset(
     {
@@ -156,8 +157,7 @@ def audit_db(db_path: Path | None = None, *, since_date: str | None = None) -> d
     if not target.exists():
         return {"ok": True, "total_alerts": 0, "issue_counts": {}, "p0_hits": {}}
 
-    conn = sqlite3.connect(str(target))
-    conn.row_factory = sqlite3.Row
+    conn = open_sqlite_connection(target, timeout_sec=15.0, read_only=True, row_factory=sqlite3.Row)
     try:
         query = "SELECT * FROM alerts"
         params: list[Any] = []
