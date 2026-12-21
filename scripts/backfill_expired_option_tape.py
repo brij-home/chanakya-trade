@@ -24,6 +24,7 @@ import logging
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any
 
 import pandas as pd
@@ -46,6 +47,60 @@ UNDERLYING_FYERS_MAP: dict[str, tuple[str, str]] = {
     "MIDCPNIFTY": ("NSE:MIDCPNIFTY-INDEX", "NFO"),
     "FINNIFTY": ("NSE:FINNIFTY-INDEX", "NFO"),
 }
+
+# Top 20 liquid NSE Stock F&O option underlyings verified from udiff_fo turnover/volume.
+TOP_STOCK_FNO_UNDERLYINGS: tuple[str, ...] = (
+    "HDFCBANK",
+    "RELIANCE",
+    "TCS",
+    "INFY",
+    "SBIN",
+    "ICICIBANK",
+    "BSE",
+    "BHARTIARTL",
+    "LT",
+    "AXISBANK",
+    "INDIGO",
+    "TRENT",
+    "MCX",
+    "HAL",
+    "M&M",
+    "MARUTI",
+    "DIXON",
+    "HCLTECH",
+    "ITC",
+    "BAJAJ-AUTO",
+)
+
+
+def _resolve_fyers_underlying(und: str) -> tuple[str, str]:
+    clean = str(und).upper().strip()
+    if clean in UNDERLYING_FYERS_MAP:
+        return UNDERLYING_FYERS_MAP[clean]
+    if ":" in clean:
+        exch = "BFO" if clean.startswith("BSE:") else "NFO"
+        return clean, exch
+    eq_sym = clean if clean.endswith("-EQ") else f"{clean}-EQ"
+    return f"NSE:{eq_sym}", "NFO"
+
+
+def _normalize_expired_opt_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    """Normalize Fyers expired F&O history rows to canonical lake/warehouse columns (null-honest)."""
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    rename_map = {
+        "date": "ts",
+        "open_interest": "oi",
+        "implied_volatility": "iv",
+    }
+    for src, dst in rename_map.items():
+        if src in df.columns and dst not in df.columns:
+            df = df.rename(columns={src: dst})
+    if "ts" in df.columns:
+        df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+        df = df.dropna(subset=["ts"]).set_index("ts")
+    return df
 
 
 def _extract_option_contracts(raw_res: Any) -> list[str]:
@@ -88,19 +143,59 @@ def backfill_expired_option_tape(
     lookback_days_per_expiry: int = 10,
     broker: Any = None,
     warehouse: Any = None,
+    lake: Any = None,
+    write_to_lake: bool = False,
+    pacing_ms: int = 0,
+    skip_existing: bool = False,
 ) -> dict[str, Any]:
     """Fetch & persist authentic expired 5m ATM CE/PE option bars per underlying."""
     from brokers.session import get_data_broker
 
     brk = broker or get_data_broker()
     wh = warehouse or historical_warehouse
+    active_lake = lake
+    if write_to_lake and active_lake is None:
+        from storage.market_lake import get_market_lake
+
+        active_lake = get_market_lake()
+    sleep_sec = max(0.0, float(pacing_ms) / 1000.0)
     targets = [str(s).upper().strip() for s in (symbols or ["NIFTY", "BANKNIFTY", "SENSEX"])]
+    existing_keys: set[tuple[str, str, str]] = set()
+    if skip_existing and write_to_lake and active_lake is not None:
+        try:
+            con = active_lake._open_duckdb()
+            try:
+                gp = (
+                    (
+                        active_lake.base_dir
+                        / "fno_history"
+                        / "exchange=*"
+                        / "instrument=OPT"
+                        / "year=*"
+                        / "month=*"
+                        / "*.parquet"
+                    )
+                    .as_posix()
+                    .replace("'", "''")
+                )
+                rows_ex = con.execute(
+                    f"SELECT DISTINCT upper(underlying), substr(expiry_date, 1, 10), upper(symbol) "
+                    f"FROM read_parquet('{gp}', union_by_name=true) "
+                    f"WHERE symbol IS NOT NULL AND expiry_date IS NOT NULL"
+                ).fetchall()
+                existing_keys = {(str(r[0]), str(r[1]), str(r[2])) for r in rows_ex}
+            finally:
+                con.close()
+        except Exception as exc_ex:
+            logger.debug("[backfill] Existing lake contract check skipped: %s", exc_ex)
     summary: dict[str, Any] = {
         "status": "OK",
         "broker": type(brk).__name__ if brk is not None else "NONE",
         "symbols": {},
         "total_contracts_saved": 0,
+        "total_contracts_skipped": 0,
         "total_bars_saved": 0,
+        "lake_rows_saved": 0,
     }
     if brk is None or not callable(getattr(brk, "get_expired_fno_history", None)):
         summary["status"] = "UNAVAILABLE"
@@ -116,10 +211,21 @@ def backfill_expired_option_tape(
             "expiries_checked": 0,
             "contracts_fetched": 0,
             "bars_saved": 0,
+            "lake_rows_saved": 0,
             "contracts": [],
         }
-        fyers_und, exch = UNDERLYING_FYERS_MAP.get(und, (f"NSE:{und}", "NFO"))
+        fyers_und, exch = _resolve_fyers_underlying(und)
         spot_df = wh.load_bars(und, interval="5m")
+        if (spot_df is None or spot_df.empty) and active_lake is not None:
+            try:
+                spot_exch = "BSE" if exch == "BFO" else "NSE"
+                spot_inst = "INDEX" if und in UNDERLYING_FYERS_MAP else "EQ"
+                spot_df = active_lake.query_bars(
+                    symbol=und, exchange=spot_exch, instrument=spot_inst, interval="day"
+                )
+            except Exception as exc_sp:
+                logger.debug("[backfill] Spot lake lookup skipped for %s: %s", und, exc_sp)
+                spot_df = None
         expiries = (
             brk.get_expired_expiries(fyers_und)
             if callable(getattr(brk, "get_expired_expiries", None))
@@ -139,14 +245,16 @@ def backfill_expired_option_tape(
 
             # Resolve spot around this expiry to select true near-ATM strikes
             ref_spot = 0.0
-            if (
-                spot_df is not None
-                and not spot_df.empty
-                and isinstance(spot_df.index, pd.DatetimeIndex)
-            ):
-                sub_s = spot_df.loc[spot_df.index.date <= exp_dt.date()]
-                if not sub_s.empty:
-                    ref_spot = float(sub_s["close"].iloc[-1])
+            if spot_df is not None and not spot_df.empty:
+                spot_norm = spot_df
+                if not isinstance(spot_norm.index, pd.DatetimeIndex) and "ts" in spot_norm.columns:
+                    spot_norm = spot_norm.copy()
+                    spot_norm["ts"] = pd.to_datetime(spot_norm["ts"], errors="coerce")
+                    spot_norm = spot_norm.dropna(subset=["ts"]).set_index("ts")
+                if isinstance(spot_norm.index, pd.DatetimeIndex):
+                    sub_s = spot_norm.loc[spot_norm.index.date <= exp_dt.date()]
+                    if not sub_s.empty:
+                        ref_spot = float(sub_s["close"].iloc[-1])
 
             raw_contracts = brk.get_expired_fno_contracts(fyers_und, exp_str[:10])
             opt_contracts = _extract_option_contracts(raw_contracts)
@@ -173,6 +281,13 @@ def backfill_expired_option_tape(
             for k in chosen_k:
                 for side in ("CE", "PE"):
                     c_sym = by_strike[k][side]
+                    clean_contract_key = c_sym.split(":", 1)[-1].upper()
+                    if (und, exp_str[:10], clean_contract_key) in existing_keys:
+                        sym_rep["contracts_skipped"] = sym_rep.get("contracts_skipped", 0) + 1
+                        summary["total_contracts_skipped"] += 1
+                        continue
+                    if sleep_sec > 0:
+                        time.sleep(sleep_sec)
                     rows = brk.get_expired_fno_history(
                         c_sym,
                         exchange=exch,
@@ -184,14 +299,37 @@ def backfill_expired_option_tape(
                     )
                     if not rows:
                         continue
-                    df_opt = pd.DataFrame(rows)
-                    clean_contract_key = c_sym.split(":", 1)[-1].upper()
-                    n_saved = wh.save_bars(
-                        clean_contract_key,
-                        interval="5m",
-                        df=df_opt,
-                        provider="fyers_expired",
-                    )
+                    n_saved = 0
+                    if write_to_lake and active_lake is not None:
+                        df_lake = _normalize_expired_opt_df(rows)
+                        if not df_lake.empty:
+                            n_lake = int(
+                                active_lake.upsert_expired_fno_history(
+                                    df_lake,
+                                    symbol=clean_contract_key,
+                                    underlying=und,
+                                    expiry_date=exp_str[:10],
+                                    strike=float(k),
+                                    option_type=side,
+                                    exchange=exch,
+                                    instrument="OPT",
+                                    interval="5m",
+                                    provider="fyers_expired",
+                                )
+                            )
+                            sym_rep["lake_rows_saved"] += n_lake
+                            summary["lake_rows_saved"] += n_lake
+                            n_saved = n_lake
+                    else:
+                        df_opt = pd.DataFrame(rows)
+                        n_saved = int(
+                            wh.save_bars(
+                                clean_contract_key,
+                                interval="5m",
+                                df=df_opt,
+                                provider="fyers_expired",
+                            )
+                        )
                     if n_saved > 0:
                         sym_rep["contracts_fetched"] += 1
                         sym_rep["bars_saved"] += int(n_saved)
@@ -199,8 +337,19 @@ def backfill_expired_option_tape(
                         summary["total_contracts_saved"] += 1
                         summary["total_bars_saved"] += int(n_saved)
 
-        sym_rep["status"] = "AVAILABLE" if sym_rep["bars_saved"] > 0 else "NO_BARS"
+        sym_rep["status"] = (
+            "AVAILABLE"
+            if (sym_rep["bars_saved"] > 0 or sym_rep.get("contracts_skipped", 0) > 0)
+            else "NO_BARS"
+        )
         summary["symbols"][und] = sym_rep
+        logger.info(
+            "[backfill] %s: fetched=%d skipped=%d bars=%d",
+            und,
+            sym_rep["contracts_fetched"],
+            sym_rep.get("contracts_skipped", 0),
+            sym_rep["bars_saved"],
+        )
 
     return summary
 
@@ -210,15 +359,57 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Backfill expired 5m option bars from Fyers Prime."
     )
-    parser.add_argument("--symbols", nargs="+", default=["NIFTY", "BANKNIFTY", "SENSEX"])
+    parser.add_argument("--symbols", nargs="+", default=None)
+    parser.add_argument(
+        "--preset",
+        choices=("indices", "top-stock-fno"),
+        default=None,
+        help="Optional symbol preset (overrides default indices when --symbols omitted).",
+    )
     parser.add_argument("--max-expiries", type=int, default=3)
     parser.add_argument("--strikes", type=int, default=2)
+    parser.add_argument("--lookback-days", type=int, default=10)
+    parser.add_argument(
+        "--write-lake",
+        action="store_true",
+        default=False,
+        help="Persist directly to canonical DuckDBMarketLake fno_history Parquet.",
+    )
+    parser.add_argument(
+        "--pacing-ms",
+        type=int,
+        default=150,
+        help="Polite delay between historical requests to preserve live Fyers Prime headroom.",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        default=False,
+        help="Skip (underlying, expiry, contract) tuples already present in lake fno_history.",
+    )
     args = parser.parse_args()
 
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+
+    if args.symbols:
+        picked = list(args.symbols)
+    elif args.preset == "top-stock-fno":
+        picked = list(TOP_STOCK_FNO_UNDERLYINGS)
+    else:
+        picked = ["NIFTY", "BANKNIFTY", "SENSEX"]
+
     res = backfill_expired_option_tape(
-        symbols=args.symbols,
+        symbols=picked,
         max_expiries=args.max_expiries,
         strikes_per_expiry=args.strikes,
+        lookback_days_per_expiry=args.lookback_days,
+        write_to_lake=bool(args.write_lake),
+        pacing_ms=args.pacing_ms,
+        skip_existing=bool(args.skip_existing),
     )
     print(res)
     return 0 if res.get("status") == "OK" else 1

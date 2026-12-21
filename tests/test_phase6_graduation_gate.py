@@ -771,3 +771,48 @@ def test_shadow_tco_compute_bridge_and_gg4_lockout_isolation(tmp_path, monkeypat
         pattern_learning_engine.clear_symbol_lockout("SENSEX")
         reset_gg4_trace_cache()
         ol.close_orders_db()
+
+
+def test_graduation_reads_consolidated_oms_component_migration_version(tmp_path, monkeypatch):
+    """Consolidated oms.db keeps PRAGMA user_version=0 and tracks orders v3 in _schema_migrations."""
+    from storage.consolidated_topology import get_component_schema_version
+
+    data_dir = tmp_path / "p6_cons"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    oms_path = data_dir / "oms.db"
+    oms_path.touch()
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(data_dir))
+    monkeypatch.setenv("CHANAKYA_USE_CONSOLIDATED_DBS", "1")
+    ol.close_orders_db()
+    try:
+        ol._init_orders_db()
+        with ol._get_orders_db() as conn:
+            assert int(conn.execute("PRAGMA user_version").fetchone()[0] or 0) == 0
+            assert (
+                get_component_schema_version(conn, component="orders", fallback_user_version=False)
+                == 3
+            )
+
+        card = evaluate_live_graduation_scorecard(
+            account_id="ACC-CONS",
+            verify_live_sebi_preflight=False,
+        )
+        by_id = {c.check_id: c for c in card.checks}
+        oms_chk = by_id["oms_schema_and_clean_inflight"]
+        assert oms_chk.passed is True
+        assert oms_chk.details["db_schema_version"] == 3
+        assert oms_chk.details["schema_source"] == "component_migrations"
+        assert oms_chk.details["db_file"] == "oms.db"
+
+        # Fail closed if the consolidated DB is missing its 'orders' migration row even if user_version >= 3
+        with ol._get_orders_db() as conn:
+            conn.execute("DELETE FROM _schema_migrations WHERE component = 'orders'")
+            conn.execute("PRAGMA user_version = 3")
+            conn.commit()
+            assert (
+                get_component_schema_version(conn, component="orders", fallback_user_version=False)
+                == 0
+            )
+    finally:
+        ol.close_orders_db()

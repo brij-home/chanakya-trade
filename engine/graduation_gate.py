@@ -93,11 +93,29 @@ def evaluate_live_graduation_scorecard(
     oms_ok = False
     oms_details: dict[str, Any] = {}
     try:
-        from engine.order_lifecycle import ORDER_SCHEMA_VERSION, _get_orders_db, _init_orders_db
+        from engine.order_lifecycle import (
+            ORDER_SCHEMA_VERSION,
+            _get_db_path,
+            _get_orders_db,
+            _init_orders_db,
+        )
 
         _init_orders_db()
+        db_file = _get_db_path()
+        is_consolidated = db_file.name == "oms.db"
         with _get_orders_db() as conn:
-            ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if is_consolidated:
+                from storage.consolidated_topology import get_component_schema_version
+
+                ver = get_component_schema_version(
+                    conn,
+                    component="orders",
+                    fallback_user_version=False,
+                )
+                schema_source = "component_migrations"
+            else:
+                ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+                schema_source = "user_version"
             if account_id:
                 hang = int(
                     conn.execute(
@@ -117,6 +135,8 @@ def evaluate_live_graduation_scorecard(
         oms_details = {
             "db_schema_version": ver,
             "code_schema_version": ORDER_SCHEMA_VERSION,
+            "schema_source": schema_source,
+            "db_file": db_file.name,
             "hanging_inflight_orders": hang,
         }
         if not oms_ok:
