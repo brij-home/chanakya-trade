@@ -329,9 +329,20 @@ def get_bridged_tbt_depth(symbol: str, *, max_age_sec: float = 30.0) -> Optional
             candidates.insert(1, fyers_sym)
     except Exception as exc_sym:
         logger.debug("[ComputeTelemetry] Fyers symbol normalization note: %s", exc_sym)
+    try:
+        from market.symbol_master import resolve_active_future
+
+        fut_sym = resolve_active_future(clean)
+        if fut_sym:
+            candidates.append(fut_sym)
+            candidates.append(fut_sym.split(":")[-1])
+    except Exception as exc_fut:
+        logger.debug("[ComputeTelemetry] Active future lookup note: %s", exc_fut)
     for k in candidates:
         if k in books and isinstance(books[k], dict):
-            return dict(books[k])
+            out = dict(books[k])
+            out.setdefault("resolved_symbol", k)
+            return out
     return None
 
 

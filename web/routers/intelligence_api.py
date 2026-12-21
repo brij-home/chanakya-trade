@@ -576,11 +576,15 @@ async def get_quant_tournament_report():
 
 @router.get("/quant/iv-surface/{symbol}")
 async def get_quant_iv_surface(symbol: str):
-    """Return constant-tenor 7D/30D IV surface, 25D skew & VRP from archived option chains."""
+    """Return constant-tenor 7D/30D IV surface, 25D skew & VRP via live-first SSOT."""
     try:
         from engine.iv_surface import build_iv_surface_from_warehouse
+        from market.options import get_iv_surface_snapshot
 
-        snap = await asyncio.to_thread(build_iv_surface_from_warehouse, symbol, persist=False)
+        clean = symbol.upper().replace("NSE:", "").replace("BSE:", "").replace("NFO:", "").strip()
+        snap = await asyncio.to_thread(get_iv_surface_snapshot, clean)
+        if snap is None or getattr(snap, "status", "UNAVAILABLE") != "AVAILABLE":
+            snap = await asyncio.to_thread(build_iv_surface_from_warehouse, clean, persist=False)
         return _ok(snap.to_dict())
     except Exception as e:
         raise _err(str(e))

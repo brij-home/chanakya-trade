@@ -120,6 +120,16 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
     nifty_c = flags.get("nifty_change_pct")
     if nifty_c is None:
         nifty_c = metrics.get("nifty_change_pct")
+    if nifty_c is None:
+        try:
+            from engine.market_matrix import get_market_matrix
+
+            _n_stats = get_market_matrix().get_quant_stats("NIFTY")
+            _n_pct = _n_stats.get("day_chg_pct") if isinstance(_n_stats, dict) else None
+            if _n_pct is not None:
+                nifty_c = round(float(_n_pct), 2)
+        except Exception as e_mm_n:
+            logger.debug("[scrutiny_dossier] RAM NIFTY day_chg_pct skipped: %s", e_mm_n)
     raw_dir = str(
         getattr(alert, "direction", "")
         or (alert.get("direction", "") if isinstance(alert, dict) else "")
@@ -217,21 +227,29 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
     friction_source = "ESTIMATED_DEFAULT"
     try:
         _lot = int(getattr(alert, "lot_size", 0) or metrics.get("lot_size") or 0)
+        if _lot <= 0 and is_fno:
+            from market.instruments import get_fno_lot_size
+
+            _sym_l = str(
+                getattr(alert, "symbol", "")
+                or (alert.get("symbol", "") if isinstance(alert, dict) else "")
+                or ""
+            ).upper()
+            _exp_l = getattr(alert, "expiry_date", None) or metrics.get("expiry_date")
+            if _sym_l:
+                _lot = int(get_fno_lot_size(_sym_l, expiry_date=_exp_l) or 0)
         _ent = float(opt_e if (is_fno and opt_e > 0) else (trigger or ltp or 0.0))
         _risk = float(risk_pts or 0.0)
         if _ent > 0 and _risk > 0 and _lot > 0:
-            from engine.charges import estimate_roundtrip_charges
+            from engine.charges import calculate_roundtrip_charges
 
-            _chg = estimate_roundtrip_charges(
-                buy_price=_ent,
-                sell_price=_ent,
+            _, _, _total_chg = calculate_roundtrip_charges(
+                entry_price=_ent,
+                exit_price=_ent,
                 quantity=_lot,
                 segment="OPTIONS" if is_fno else "EQUITY_INTRADAY",
             )
-            _total_inr = float(
-                getattr(_chg, "total", 0.0)
-                or (_chg.get("total", 0.0) if isinstance(_chg, dict) else 0.0)
-            )
+            _total_inr = float(_total_chg or 0.0)
             if _total_inr > 0:
                 friction_drag = round(_total_inr / (_risk * _lot), 3)
                 friction_source = "ENGINE_CHARGES"

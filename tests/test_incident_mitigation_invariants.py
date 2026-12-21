@@ -835,7 +835,7 @@ def test_get_depth_book_does_not_hold_depth_lock_across_future_resolution():
         assert release.wait(timeout=2.0)
         return "NSE:NIFTY26DECFUT"
 
-    with patch("market.fyers_tbt_manager.resolve_tradable_tbt_symbol", side_effect=_slow_resolve):
+    with patch("market.symbol_master.resolve_active_future", side_effect=_slow_resolve):
         t = threading.Thread(target=lambda: ob.get_depth_book("NIFTY"), daemon=True)
         t.start()
         assert entered.wait(timeout=1.5)

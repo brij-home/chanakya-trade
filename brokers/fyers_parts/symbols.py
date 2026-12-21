@@ -462,9 +462,14 @@ def to_fyers_symbol(instrument: str) -> str:
     if any(sym_upper.endswith(suffix) for suffix in ("FUT", "CE", "PE")) and any(
         c.isdigit() for c in sym_upper
     ):
-        if exch_upper in ("BSE", "BFO") or any(
-            sym_upper.startswith(x) for x in ("SENSEX", "BANKEX")
+        _nse_only_roots = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
+        _bse_only_roots = ("SENSEX", "BANKEX")
+        if any(
+            sym_upper.startswith(r) and len(sym_upper) > len(r) and sym_upper[len(r)].isdigit()
+            for r in _nse_only_roots
         ):
+            return f"NSE:{sym_upper}"
+        if exch_upper in ("BSE", "BFO") or any(sym_upper.startswith(x) for x in _bse_only_roots):
             return f"BSE:{sym_upper}"
         if exch_upper == "MCX":
             return f"MCX:{sym_upper}"

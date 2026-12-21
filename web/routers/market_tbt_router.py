@@ -98,9 +98,13 @@ async def get_fyers_50_depth_endpoint(symbol: str):
         bridged = await asyncio.to_thread(get_bridged_tbt_depth, symbol)
         if bridged:
             return {"status": "ok", "data": bridged}
-        await asyncio.to_thread(
-            enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": [symbol]}
-        )
+        from config.constants import FNO_INDEX_ROOTS
+
+        _clean_tbt = symbol.split(":")[-1].strip().upper()
+        if _clean_tbt not in FNO_INDEX_ROOTS:
+            await asyncio.to_thread(
+                enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": [symbol]}
+            )
         data = await asyncio.to_thread(fyers_tbt_manager.get_50_depth, symbol)
         return {"status": "ok", "data": data}
     # Auto-subscribe so subsequent queries stay warm

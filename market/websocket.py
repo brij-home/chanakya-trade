@@ -226,6 +226,22 @@ def _to_ws_symbol(instrument: str) -> str:
         if sym_upper.endswith(
             ("-EQ", "-INDEX", "-BE", "-SM", "-BZ", "-GB", "FUT", "CE", "PE")
         ) or exch_upper in ("MCX", "CDS"):
+            if (
+                exch_upper in ("BSE", "BFO")
+                and sym_upper.endswith(("FUT", "CE", "PE"))
+                and any(
+                    sym_upper.startswith(r)
+                    and len(sym_upper) > len(r)
+                    and sym_upper[len(r)].isdigit()
+                    for r in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
+                )
+            ):
+                logger.debug(
+                    "[market.websocket] Corrected misplaced %s prefix on NSE index derivative %s -> NSE:",
+                    exch_upper,
+                    sym_upper,
+                )
+                return f"NSE:{sym_upper}"
             return f"{exch_upper}:{sym_upper}"
 
         # Check full map with constructed key

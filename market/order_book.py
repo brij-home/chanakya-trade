@@ -47,20 +47,17 @@ def _resolve_index_fut_proxy_unlocked(canonical: str) -> str:
     if cached_fut is not None:
         return cached_fut
     fut_name = ""
-    if canonical in ("SENSEX", "BANKEX", "BSESN"):
+    if (
+        canonical in _BSE_PROXY_INDEX_ROOTS
+        or canonical in _NSE_PROXY_INDEX_ROOTS
+        or canonical.endswith("INDEX")
+    ):
         try:
-            from engine.index_flow_proxy import resolve_front_month_index_future
+            from market.symbol_master import resolve_active_future
 
-            fut_name = str(resolve_front_month_index_future(canonical) or "")
-        except Exception as e_fut_bse:
-            logger.debug(f"[market.order_book] BSE/BFO fallback fut book suppressed: {e_fut_bse}")
-    elif canonical in _NSE_PROXY_INDEX_ROOTS or canonical.endswith("INDEX"):
-        try:
-            from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
-
-            fut_name = str(resolve_tradable_tbt_symbol(canonical) or "")
-        except Exception as e_fut_sample:
-            logger.debug(f"[market.order_book] Fallback fut book suppressed: {e_fut_sample}")
+            fut_name = str(resolve_active_future(canonical) or "")
+        except Exception as e_fut_ssot:
+            logger.debug(f"[market.order_book] SSOT fallback fut book suppressed: {e_fut_ssot}")
     fut_clean = canonical_symbol(fut_name) if fut_name else ""
     if fut_clean == canonical:
         fut_clean = ""

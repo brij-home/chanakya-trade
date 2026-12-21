@@ -62,7 +62,7 @@ class MultiTimeframeTrend:
     trend_5m: str  # "BULLISH" | "BEARISH" | "RANGING"
     ema20_15m: float
     ema50_15m: float
-    vwap_15m: float
+    vwap_15m: Optional[float]
     summary: str
 
 
@@ -259,7 +259,7 @@ def evaluate_multi_timeframe_trend(
             trend_5m="RANGING",
             ema20_15m=spot,
             ema50_15m=spot,
-            vwap_15m=spot,
+            vwap_15m=None,
             summary="Insufficient OHLCV for Multi-TF structure",
         )
 
@@ -340,13 +340,41 @@ def evaluate_multi_timeframe_trend(
             "Neutral Multi-TF: Market consolidating inside range without clear higher-TF slope"
         )
 
+    # Genuine session-cumulative VWAP only when traded volume exists (never masquerade EMA20/spot as VWAP)
+    vwap_val: Optional[float] = None
+    try:
+        from market.ohlcv_utils import isolate_session_bars
+
+        sess_df = isolate_session_bars(df_5m)
+        if sess_df is not None and not sess_df.empty:
+            col_v = (
+                "volume"
+                if "volume" in sess_df.columns
+                else ("Volume" if "Volume" in sess_df.columns else None)
+            )
+            if col_v is not None and col_h in sess_df.columns and col_l in sess_df.columns:
+                vols = pd.to_numeric(sess_df[col_v], errors="coerce").fillna(0.0).clip(lower=0.0)
+                total_vol = float(vols.sum())
+                if total_vol > 0:
+                    tp = (
+                        pd.to_numeric(sess_df[col_h], errors="coerce")
+                        + pd.to_numeric(sess_df[col_l], errors="coerce")
+                        + pd.to_numeric(sess_df[col_c], errors="coerce")
+                    ) / 3.0
+                    vwap_raw = float((tp * vols).sum() / total_vol)
+                    if vwap_raw > 0:
+                        vwap_val = round(vwap_raw, 2)
+    except Exception as exc_vwap:
+        logger.debug("[IndexAdaptiveRegime] Session VWAP calculation skipped: %s", exc_vwap)
+        vwap_val = None
+
     return MultiTimeframeTrend(
         bias=bias,
         trend_15m=trend_15m,
         trend_5m=trend_5m,
         ema20_15m=round(ema20_15m, 2),
         ema50_15m=round(ema50_15m, 2),
-        vwap_15m=round(ema20_15m, 2),
+        vwap_15m=vwap_val,
         summary=summary,
     )
 

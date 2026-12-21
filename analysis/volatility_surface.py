@@ -325,22 +325,33 @@ def compute_25delta_skew_and_vrp(
         put_iv = float(put_ivs[0])
         call_iv = float(call_ivs[0])
 
-        # Realized volatility (None when history unavailable — never substitute synthetic 13.5)
+        # Realized volatility via SSOT (None when history unavailable — never substitute synthetic 13.5)
         rv_20: Optional[float] = None
         if realized_vol_20d is None or realized_vol_20d <= 0:
             try:
-                from market.history import get_ohlcv
+                from engine.iv_surface import compute_symbol_realized_vol_20d
 
-                df_hist = get_ohlcv(clean_sym, interval="day", days=30)
-                if df_hist is not None and len(df_hist) >= 20:
-                    rets = np.log(df_hist["close"] / df_hist["close"].shift(1)).dropna()
-                    if len(rets) >= 20:
-                        rv_20 = float(rets.iloc[-20:].std() * np.sqrt(252) * 100.0)
-            except Exception as exc_rv:
+                rv_20 = compute_symbol_realized_vol_20d(clean_sym)
+            except Exception as exc_rv_ssot:
                 logger.debug(
-                    f"[VolatilitySurface] 20d RV calculation skipped for {clean_sym}: {exc_rv}"
+                    f"[VolatilitySurface] SSOT RV20 lookup skipped for {clean_sym}: {exc_rv_ssot}"
                 )
-                rv_20 = None
+            if rv_20 is None or rv_20 <= 0:
+                try:
+                    from config.constants import BSE_INDEX_OPTION_ROOTS
+                    from market.history import get_ohlcv
+
+                    exch = "BSE" if clean_sym in BSE_INDEX_OPTION_ROOTS else "NSE"
+                    df_hist = get_ohlcv(clean_sym, exchange=exch, interval="day", days=45)
+                    if df_hist is not None and len(df_hist) >= 20:
+                        rets = np.log(df_hist["close"] / df_hist["close"].shift(1)).dropna()
+                        if len(rets) >= 20:
+                            rv_20 = float(rets.iloc[-20:].std() * np.sqrt(252) * 100.0)
+                except Exception as exc_rv:
+                    logger.debug(
+                        f"[VolatilitySurface] 20d RV calculation skipped for {clean_sym}: {exc_rv}"
+                    )
+                    rv_20 = None
         else:
             rv_20 = float(realized_vol_20d)
 
