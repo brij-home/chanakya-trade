@@ -20,6 +20,7 @@ import pandas as pd
 from alpha.meta_model import LGBMPurgedMetaArtifact
 from alpha.vrp import compute_realized_vol_20d
 from config.constants import IST_ZONE, NSE_INDEX_OPTION_ROOTS
+from config.quant_policy import S2_SL_CREDIT_MULT
 from engine.feature_store import ema_values
 from engine.order_lifecycle import record_execution_tco
 from market.instruments import get_fno_lot_size
@@ -59,6 +60,7 @@ class GG4ReplayConfig:
     purge_bars: int = 5
     embargo_bars: int = 5
     slippage_stress_multipliers: tuple[float, ...] = (1.0, 1.5, 2.0, 3.0)
+    s2_sl_credit_mult: float = S2_SL_CREDIT_MULT
 
 
 @dataclass
@@ -404,6 +406,12 @@ def evaluate_gg4_session(
     tp_arr = (highs + lows + closes) / 3.0
     eff_vols = np.where(np.sum(vols) > 0, np.clip(vols, 1.0, None), 1.0)
     vwap_arr = np.cumsum(tp_arr * eff_vols) / np.maximum(1.0, np.cumsum(eff_vols))
+    from engine.feature_bus import compute_causal_bar_microstructure
+
+    micro_arrs = compute_causal_bar_microstructure(spot_day_bars)
+    ofi_arr, vpin_arr = micro_arrs["ofi_bar"], micro_arrs["vpin_bar"]
+    htf_arr, atr_pct_arr = micro_arrs["htf_ema_diff_atr"], micro_arrs["atr_pct"]
+    open_pcr: Optional[float] = None
 
     ib_mask = (times >= dt_time(9, 15)) & (times < dt_time(10, 15))
     if int(np.sum(ib_mask)) < 6:
@@ -468,28 +476,40 @@ def evaluate_gg4_session(
             float(ema20_arr[j]),
             float(ema20_arr[max(0, j - 3)]),
         )
+        ce_oi = sum(float(c.get("oi") or 0.0) for c in snap if c.get("option_type") == "CE")
+        pe_oi = sum(float(c.get("oi") or 0.0) for c in snap if c.get("option_type") == "PE")
+        cur_pcr = (pe_oi / ce_oi) if ce_oi > 0 else 1.0
+        if open_pcr is None:
+            open_pcr = cur_pcr
+        ret3_atr = (spot - float(closes[max(0, j - 3)])) / atr_proxy
+        ofi_v = float(ofi_arr[j])
+        vpin_v = float(vpin_arr[j])
+        htf_v = float(htf_arr[j])
         feats = {
             "dist_to_level_atr": round(abs(spot - ib_high) / atr_proxy, 4),
             "extension_from_vwap_atr": round((spot - vwap_val) / atr_proxy, 4),
             "squeeze_duration_bars": 4.0 if ib_pct <= 0.85 else 1.0,
             "tod_rvol": round(max(0.5, min(3.0, rv20 / 14.0)), 4),
-            "constituent_lead_impulse": 0.0,
-            "index_ad_ratio": 1.0,
-            "pct_above_vwap": 1.0 if spot > vwap_val else 0.0,
+            "constituent_lead_impulse": round(ret3_atr, 4),
+            "index_ad_ratio": round(1.0 + 0.4 * float(np.tanh(htf_v)), 4),
+            "pct_above_vwap": round(
+                float(np.mean(closes[max(0, j - 11) : j + 1] > vwap_arr[max(0, j - 11) : j + 1])),
+                4,
+            ),
             "delta_cvd_slope": round((ema_cur - ema_ref) / atr_proxy, 4),
-            "obi_5_persistence": 0.5,
+            "obi_5_persistence": round(float(np.mean(ofi_arr[max(0, j - 2) : j + 1])), 4),
             "spread_bps": round(slip_bps, 4),
             "net_gex_regime_num": 1.0 if net_gex > 0 else -1.0,
             "dist_to_gamma_flip_pct": round(dist_flip, 4),
-            "pcr_change": 0.0,
-            "futures_basis_bps": 10.0,
+            "pcr_change": round(cur_pcr - open_pcr, 4),
+            "futures_basis_bps": round(float(atr_pct_arr[j]) * 10.0, 4),
             "dte": float(dte_trading),
             "iv_atm": round(atm_iv, 4),
             "vrp": round(vrp, 4),
             "session_bucket_num": 1.0 if cur_t < dt_time(11, 30) else 2.0,
             "is_event_window": 0.0,
-            "ofi_imbalance": 0.0,
-            "vpin_toxicity": 0.2,
+            "ofi_imbalance": round(ofi_v, 4),
+            "vpin_toxicity": round(vpin_v, 4),
             "charm_decay_pressure": round(1.0 / max(1, dte_trading + 1), 4),
             "iv_skew_25d": round(float(skew_25d or 0.0), 4),
         }
@@ -651,10 +671,11 @@ def evaluate_gg4_session(
                         ):
                             legs = [(short_leg, "SELL"), (long_leg, "BUY")]
                             qty = lot_sz * 3
+                            sl_mult = max(0.25, float(cfg.s2_sl_credit_mult))
                             ex_ts, ex_marks = _simulate_exit_walk(
                                 legs=legs,
                                 flow_type="NET_CREDIT",
-                                sl_prem=cred * 1.90,
+                                sl_prem=cred * (1.0 + sl_mult),
                                 tp_prem=cred * 0.40,
                                 entry_idx=j,
                                 spot_bars=spot_day_bars,
@@ -678,7 +699,7 @@ def evaluate_gg4_session(
                                     entry_marks={c["symbol"]: float(c["ltp"]) for c, _ in legs},
                                     exit_marks=ex_marks,
                                     quantity=qty,
-                                    risk_inr=max(1000.0, cred * 0.90 * qty),
+                                    risk_inr=max(1000.0, cred * sl_mult * qty),
                                     slippage_bps=slip_bps,
                                     features=feats,
                                     cfg=cfg,

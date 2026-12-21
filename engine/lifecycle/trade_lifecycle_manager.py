@@ -871,7 +871,9 @@ class TradeLifecycleManager:
         from engine.smart_exit_policy import (
             evaluate_expiry_vwap_exit_tightening,
             evaluate_iv_crush_deterioration,
+            evaluate_microstructure_stop_contraction,
             evaluate_regime_aware_wall_exit,
+            evaluate_vanna_charm_exit_adjustment,
         )
 
         metrics = alert.metrics if isinstance(alert.metrics, dict) else {}
@@ -932,6 +934,43 @@ class TradeLifecycleManager:
             )
             if exp_dec.get("action") != "NONE":
                 advisories["expiry_vwap"] = exp_dec
+
+        # 4. Second-order Vanna/Charm drift bias (model scenario assumption when live Greeks/IV exist)
+        opt_plan_d = plan.get("option_plan") if isinstance(plan.get("option_plan"), dict) else {}
+        strike_v = getattr(alert, "strike", None) or opt_plan_d.get("strike")
+        opt_t = getattr(alert, "option_type", None) or opt_plan_d.get("option_type")
+        curr_iv_v = (
+            metrics.get("current_iv") or metrics.get("entry_iv") or getattr(alert, "iv", None)
+        )
+        dte_v = metrics.get("dte") or metrics.get("dte_days")
+        if is_opt and spot_val > 0 and strike_v and opt_t and curr_iv_v and dte_v is not None:
+            e_iv_v = metrics.get("entry_iv") or curr_iv_v
+            vc_dec = evaluate_vanna_charm_exit_adjustment(
+                spot=spot_val,
+                strike=float(strike_v),
+                dte_days=max(0.05, float(dte_v)),
+                iv_pct=float(curr_iv_v),
+                option_type=str(opt_t),
+                direction=str(getattr(alert, "direction", "BULLISH")),
+                iv_change_pct=float(curr_iv_v) - float(e_iv_v),
+            )
+            if vc_dec.get("bias") != "UNAVAILABLE":
+                advisories["vanna_charm"] = vc_dec
+
+        # 5. Causal VPIN / OFI microstructure stop contraction (zero fabricated defaults)
+        ofi_v = metrics.get("ofi_imbalance")
+        vpin_v = (
+            metrics.get("vpin") if metrics.get("vpin") is not None else metrics.get("vpin_toxicity")
+        )
+        if ofi_v is not None or vpin_v is not None:
+            ms_dec = evaluate_microstructure_stop_contraction(
+                direction=str(getattr(alert, "direction", "BULLISH")),
+                ofi_imbalance=float(ofi_v) if ofi_v is not None else None,
+                vpin_toxicity=float(vpin_v) if vpin_v is not None else None,
+                in_profit=float(getattr(eval_res, "pnl_pct", 0.0) or 0.0) > 0.0,
+            )
+            if ms_dec.get("action") != "HOLD":
+                advisories["microstructure_stop"] = ms_dec
 
         if not advisories:
             return

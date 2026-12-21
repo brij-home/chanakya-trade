@@ -21,6 +21,7 @@ from config.market_universes import (
     CRYPTO_SYMBOLS as _BASE_CRYPTO_SYMBOLS,
     INDEX_BENCHMARKS as _BASE_INDEX_BENCHMARKS,
     MCX_COMMODITY_SYMBOLS as _BASE_MCX_SYMBOLS,
+    is_interest_rate_derivative,
 )
 
 # ── Canonical Segments & Vehicles ─────────────────────────────────────────────
@@ -94,46 +95,17 @@ VEHICLE_ALIASES: dict[str, list[str]] = {
     "CRYPTO": ["CRYPTO_SPOT"],
 }
 
-# ── Canonical Instrument Symbol Sets (SSOT) ───────────────────────────────────
+# ── Canonical Instrument Symbol Sets (SSOT — derived strictly from config.market_universes) ──
 
-MCX_COMMODITY_SYMBOLS: set[str] = set(_BASE_MCX_SYMBOLS) | {
-    "MCXBULLDEX",
-    "MENTHAOIL",
-    "NICKEL",
-    "SILMIC",
-}
+MCX_COMMODITY_SYMBOLS: frozenset[str] = _BASE_MCX_SYMBOLS
 
-CDS_CURRENCY_SYMBOLS: set[str] = {s for s in _BASE_CDS_SYMBOLS if "/" not in s} | {
-    "EURUSD",
-    "GBPUSD",
-}
+CDS_CURRENCY_SYMBOLS: frozenset[str] = frozenset(s for s in _BASE_CDS_SYMBOLS if "/" not in s)
 
-INDEX_SYMBOLS: set[str] = (
-    set(FNO_INDEX_ROOTS)
-    | {
-        "CNXAUTO",
-        "CNXIT",
-        "NIFTYAUTO",
-        "NIFTYENERGY",
-        "NIFTYIT",
-        "NIFTYMETAL",
-        "NIFTYNXT50",
-        "NIFTYPHARMA",
-        "NSEBANK",
-        "NSEI",
-    }
-    | {s for s in _BASE_INDEX_BENCHMARKS if " " not in s}
+INDEX_SYMBOLS: frozenset[str] = frozenset(
+    set(FNO_INDEX_ROOTS) | {s for s in _BASE_INDEX_BENCHMARKS if " " not in s}
 )
 
-CRYPTO_SYMBOLS: frozenset[str] = _BASE_CRYPTO_SYMBOLS | frozenset(
-    {
-        "BTC-PERP",
-        "ETH-PERP",
-        "SOL-PERP",
-        "XRP-PERP",
-        "DOGE-PERP",
-    }
-)
+CRYPTO_SYMBOLS: frozenset[str] = _BASE_CRYPTO_SYMBOLS
 
 CRYPTO_EXCHANGES: frozenset[str] = frozenset({"CRYPTO", "BINANCE", "DERIBIT", "COINBASE"})
 
@@ -435,13 +407,14 @@ def classify_alert_segment(alert: Any) -> str:
     ):
         return "COMMODITY"
 
-    # 3. Currency (CDS)
+    # 3. Currency & Interest-Rate Derivatives (CDS / NSE_CD)
     if (
         exch == "CDS"
-        or seg in ("CDS", "CURRENCY")
+        or seg in ("CDS", "CURRENCY", "INTEREST_RATE")
         or alt_type in ("CURRENCY_BREAKOUT", "CURRENCY_BREAKDOWN")
         or sym.upper().startswith("CDS:")
         or clean_sym in CDS_CURRENCY_SYMBOLS
+        or is_interest_rate_derivative(clean_sym)
     ):
         return "CURRENCY"
 

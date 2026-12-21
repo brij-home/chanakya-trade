@@ -3,6 +3,7 @@
 NSE FAOP/68685 (2025-06-23); BSE 20250617-11;
 NSE FAOP/70382 (2025-09-23, stock option tick size eff. 2025-11-03);
 NSE FAOP/74970 (2026-07-01, F&O pre-open session eff. 2026-09-07);
+NSE FAOP/76657 (Circular 134/2026, 2026-09-30, stock F&O lot revisions eff. 2027-01-01);
 NSE CAS modalities (2026-08-12); SEBI 23843/2026 / CAS 2.0 (effective 2026-12-07 & 2027-02-08);
 BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-01+ / all Jan 2027+ expiries).
 """
@@ -197,12 +198,61 @@ def closing_vwap_window(ref_dt: datetime, *, is_expiry: bool = False) -> bool:
     return time(15, 0) <= t <= time(15, 30)
 
 
+# Effective-dated Jan-2027+ lot size revisions (primary sources:
+# NSE/FAOP/76657 Circular 134/2026 dated 2026-09-30, BSE Notice 20260930-58,
+# verified verbatim against live Fyers NSE_FO/BSE_FO masters on 2026-12-21).
+JAN_2027_LOT_REVISIONS: dict[str, int] = {
+    "SENSEX": 25,
+    "AMBUJACEM": 1350,
+    "APOLLOHOSP": 75,
+    "BHEL": 1250,
+    "BLUESTARCO": 350,
+    "BOSCHLTD": 15,
+    "CHOLAFIN": 300,
+    "CROMPTON": 2325,
+    "DABUR": 1375,
+    "FORCEMOT": 30,
+    "GODREJCP": 600,
+    "HDFCBANK": 750,
+    "ICICIGI": 350,
+    "ICICILIFE": 1100,
+    "IDEA": 36125,
+    "INFY": 500,
+    "IRFC": 6450,
+    "ITC": 1975,
+    "KPITTECH": 975,
+    "NTPC": 1600,
+    "NYKAA": 1575,
+    "PATANJALI": 1450,
+    "PAYTM": 325,
+    "PFC": 1525,
+    "PIIND": 225,
+    "POLYCAB": 75,
+    "RBLBANK": 1275,
+    "RECLTD": 1675,
+    "RVNL": 2525,
+    "SWIGGY": 1925,
+    "TATAELXSI": 175,
+    "TCS": 250,
+    "TMPV": 1750,
+    "VEDL": 1975,
+    "VOLTAS": 475,
+    "WAAREEENER": 225,
+}
+JAN_2027_LOT_EFFECTIVE_DATE = date(2027, 1, 1)
+
+
 def effective_lot_size(
     symbol: str,
     expiry_date: Optional[date] = None,
     default_lot: int = 1,
 ) -> int:
-    """Effective-dated contract lot size transitions (BSE Notice 20260930-58: SENSEX 20 -> 25 for Jan 2027+ expiries)."""
+    """Effective-dated contract lot size transitions for Jan 2027+ expiries.
+
+    Covers BSE Notice 20260930-58 (`SENSEX` 20 -> 25) and NSE/FAOP/76657
+    (`35` single-stock F&O lot revisions, verified vs live 2026-12-21 exchange masters).
+    Dec 2026 and earlier expiries retain their pre-revision `default_lot`.
+    """
     clean = (symbol or "").upper().split(":", 1)[-1].strip()
     is_sensex = clean in ("SENSEX", "BSESN", "^BSESN", "BSE SENSEX") or (
         clean.startswith("SENSEX")
@@ -211,9 +261,21 @@ def effective_lot_size(
         and clean[6].isdigit()
     )
     if is_sensex:
-        if expiry_date is not None and expiry_date >= date(2027, 1, 1):
-            return 25
+        if expiry_date is not None and expiry_date >= JAN_2027_LOT_EFFECTIVE_DATE:
+            return JAN_2027_LOT_REVISIONS["SENSEX"]
         return 20
+    if expiry_date is not None and expiry_date >= JAN_2027_LOT_EFFECTIVE_DATE:
+        if clean in JAN_2027_LOT_REVISIONS:
+            return JAN_2027_LOT_REVISIONS[clean]
+        for rev_sym, rev_lot in JAN_2027_LOT_REVISIONS.items():
+            if rev_sym == "SENSEX":
+                continue
+            if (
+                clean.startswith(rev_sym)
+                and len(clean) > len(rev_sym)
+                and clean[len(rev_sym)].isdigit()
+            ):
+                return rev_lot
     return int(default_lot or 1)
 
 

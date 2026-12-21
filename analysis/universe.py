@@ -1763,6 +1763,8 @@ _INDEX_SECTOR_ALIASES = frozenset(
         "SENSEX",
         "SENSEX 50",
         "BANKEX",
+        "FOCIT",
+        "BSE FOCUSED IT",
         "NIFTYNXT50",
         "NIFTYFPI",
         "CRSLDX",

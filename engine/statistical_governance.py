@@ -39,7 +39,7 @@ def _norm_ppf(p: float) -> float:
 @dataclass(frozen=True)
 class DSRResult:
     status: str  # OK | INSUFFICIENT_SAMPLE | ZERO_VARIANCE
-    dsr_probability: float | None  # P(SR_true > SR_star) in [0, 1]
+    dsr_probability: float | None  # P(SR_true > SR_star) in [0, 1] (DSR-L, Bailey-LdP 2014)
     sr_observed: float | None
     sr_benchmark: float | None
     skewness: float | None
@@ -47,25 +47,113 @@ class DSRResult:
     n_obs: int
     n_trials: int
     passes_p05: bool
+    dsr_ls_probability: float | None = None  # DSR-LS (Location-Scale, LdP & Porcu 2026)
+    min_trl: int | None = None  # Minimum Track Record Length to clear DSR-L >= 0.95
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
+def _expected_max_z(m: float) -> float:
+    """Euler-Mascheroni GEV location approximation for E[max of M standard normals]."""
+    eff_m = max(1.0, float(m))
+    if eff_m <= 1.0 + 1e-9:
+        return 0.0
+    return float(
+        (1.0 - _EULER_GAMMA) * _norm_ppf(1.0 - 1.0 / eff_m)
+        + _EULER_GAMMA * _norm_ppf(1.0 - 1.0 / (eff_m * math.e))
+    )
+
+
+def _max_order_stat_var(m: float) -> float:
+    """Approximate GEV variance factor of max of M standard normals (scale term for DSR-LS)."""
+    eff_m = max(1.0, float(m))
+    if eff_m <= 1.0 + 1e-9:
+        return 0.0
+    # Gumbel scaling parameter a_M ≈ 1 / sqrt(2 * ln(M)); Var[max] ≈ (pi^2 / 6) * a_M^2
+    denom = max(0.5, 2.0 * math.log(eff_m))
+    return float((math.pi**2 / 6.0) / denom)
+
+
+def estimate_min_track_record_length(
+    sr_observed: float,
+    *,
+    n_trials: float = 1.0,
+    skewness: float = 0.0,
+    kurtosis_pearson: float = 3.0,
+    confidence: float = 0.95,
+) -> int | None:
+    """Estimate Minimum Track Record Length (observations) required for DSR-L >= confidence."""
+    sr = float(sr_observed)
+    if not math.isfinite(sr) or sr <= 1e-9:
+        return None
+    z_req = _norm_ppf(max(0.51, min(0.9999, float(confidence))))
+    denom_inner = max(
+        1e-9, 1.0 - float(skewness) * sr + ((float(kurtosis_pearson) - 1.0) / 4.0) * (sr**2)
+    )
+    e_max = _expected_max_z(n_trials)
+    n_req = ((z_req * math.sqrt(denom_inner) + e_max) / sr) ** 2 + 1.0
+    if not math.isfinite(n_req) or n_req > 1e8:
+        return None
+    return int(math.ceil(n_req))
+
+
+def compute_effective_num_trials(
+    returns_matrix: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    method: str = "participation_ratio",
+) -> float:
+    """Compute effective independent trial count N_eff from correlated strategy return streams.
+
+    Supports eigenvalue participation ratio ((sum λ)^2 / sum λ^2) and Shannon entropy
+    (exp(-sum p_i ln p_i)) on the empirical correlation matrix (LdP & Porcu 2026 clustering).
+    """
+    arr = np.asarray(returns_matrix, dtype=np.float64)
+    if arr.ndim != 2:
+        return 1.0
+    k_trials, t_obs = arr.shape
+    if k_trials <= 1 or t_obs < 3:
+        return float(max(1, k_trials))
+
+    arr = np.where(np.isfinite(arr), arr, 0.0)
+    stds = np.std(arr, axis=1, ddof=1)
+    active = stds > 1e-12
+    if int(np.sum(active)) <= 1:
+        return 1.0
+    sub = arr[active]
+    corr = np.corrcoef(sub)
+    if corr.ndim < 2 or not np.all(np.isfinite(corr)):
+        corr = np.where(np.isfinite(corr), corr, 0.0)
+        np.fill_diagonal(corr, 1.0)
+    eigvals = np.maximum(np.linalg.eigvalsh(corr), 0.0)
+    eig_sum = float(np.sum(eigvals))
+    if eig_sum <= 1e-12:
+        return 1.0
+
+    if str(method).lower().strip() == "entropy":
+        probs = eigvals / eig_sum
+        probs = probs[probs > 1e-12]
+        n_eff = float(np.exp(-np.sum(probs * np.log(probs))))
+    else:
+        n_eff = (eig_sum**2) / max(float(np.sum(eigvals**2)), 1e-12)
+    return round(float(max(1.0, min(float(k_trials), n_eff))), 3)
+
+
 def compute_deflated_sharpe_ratio(
     returns: Sequence[float],
     *,
-    n_trials: int = 1,
+    n_trials: float = 1,
     sr_trials_std: float | None = None,
     min_obs: int = 20,
 ) -> DSRResult:
-    """Compute exact Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (non-annualized per-period)."""
+    """Compute exact Bailey-LdP (2014) DSR-L and LdP-Porcu (2026) Location-Scale DSR-LS."""
     arr = np.asarray(
         [float(r) for r in returns if r is not None and math.isfinite(float(r))],
         dtype=np.float64,
     )
     n = int(len(arr))
-    m = max(1, int(n_trials))
+    m_float = max(1.0, float(n_trials))
+    m_int = max(1, int(round(m_float)))
     if n < max(5, int(min_obs)):
         return DSRResult(
             status="INSUFFICIENT_SAMPLE",
@@ -75,8 +163,10 @@ def compute_deflated_sharpe_ratio(
             skewness=None,
             kurtosis_pearson=None,
             n_obs=n,
-            n_trials=m,
+            n_trials=m_int,
             passes_p05=False,
+            dsr_ls_probability=None,
+            min_trl=None,
         )
 
     mu = float(np.mean(arr))
@@ -90,8 +180,10 @@ def compute_deflated_sharpe_ratio(
             skewness=None,
             kurtosis_pearson=None,
             n_obs=n,
-            n_trials=m,
+            n_trials=m_int,
             passes_p05=False,
+            dsr_ls_probability=None,
+            min_trl=None,
         )
 
     sr_obs = mu / std
@@ -99,26 +191,34 @@ def compute_deflated_sharpe_ratio(
     skew = float(np.mean(z**3))
     kurt = float(np.mean(z**4))  # Pearson kurtosis (3.0 for Gaussian)
 
-    # Expected maximum Sharpe across M independent trials
-    if m > 1:
+    # Expected maximum Sharpe across M (or effective N_eff) trials
+    if m_float > 1.0 + 1e-9:
         sr_std = (
             float(sr_trials_std)
             if (sr_trials_std is not None and sr_trials_std > 0)
             else math.sqrt(1.0 / max(1, n - 1))
         )
-        sr_star = sr_std * (
-            (1.0 - _EULER_GAMMA) * _norm_ppf(1.0 - 1.0 / m)
-            + _EULER_GAMMA * _norm_ppf(1.0 - 1.0 / (m * math.e))
-        )
+        sr_star = sr_std * _expected_max_z(m_float)
+        max_var_term = (sr_std**2) * _max_order_stat_var(m_float)
     else:
         sr_star = 0.0
+        max_var_term = 0.0
 
     # Variance adjustment for non-normality (Lo 2002 / Mertens 2002 / Bailey-LdP 2014)
     denom_inner = 1.0 - skew * sr_obs + ((kurt - 1.0) / 4.0) * (sr_obs**2)
     if denom_inner <= 1e-9:
         denom_inner = 1e-9
-    z_stat = ((sr_obs - sr_star) * math.sqrt(max(1, n - 1))) / math.sqrt(denom_inner)
+    se_sr_sq = denom_inner / max(1, n - 1)
+    z_stat = (sr_obs - sr_star) / math.sqrt(se_sr_sq)
     dsr_prob = _norm_cdf(z_stat)
+
+    # Location-Scale DSR-LS (LdP & Porcu 2026): adds GEV dispersion of the max order statistic
+    z_ls_stat = (sr_obs - sr_star) / math.sqrt(max(1e-12, se_sr_sq + max_var_term))
+    dsr_ls_prob = _norm_cdf(z_ls_stat)
+
+    min_trl = estimate_min_track_record_length(
+        sr_obs, n_trials=m_float, skewness=skew, kurtosis_pearson=kurt, confidence=0.95
+    )
 
     return DSRResult(
         status="OK",
@@ -128,8 +228,10 @@ def compute_deflated_sharpe_ratio(
         skewness=round(skew, 4),
         kurtosis_pearson=round(kurt, 4),
         n_obs=n,
-        n_trials=m,
+        n_trials=m_int,
         passes_p05=bool(dsr_prob >= 0.95),
+        dsr_ls_probability=round(dsr_ls_prob, 6),
+        min_trl=min_trl,
     )
 
 
