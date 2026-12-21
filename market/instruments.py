@@ -24,9 +24,27 @@ from config.constants import IST
 # Standard IST timezone offset (+05:30)
 IST_OFFSET = IST
 
-Venue = Literal["NSE", "BSE", "MCX", "CDS", "NSE_IFSC"]
-Segment = Literal["EQUITY", "FNO", "COMMODITY", "CURRENCY", "INDEX"]
-InstrumentType = Literal["EQUITY", "INDEX", "FUTURE", "OPTION", "ETF", "COMMODITY"]
+Venue = Literal["NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "NSE_IFSC", "CRYPTO"]
+Segment = Literal["EQUITY", "FNO", "COMMODITY", "CURRENCY", "INTEREST_RATE", "CRYPTO", "INDEX"]
+InstrumentType = Literal[
+    "EQUITY", "INDEX", "FUTURE", "OPTION", "ETF", "COMMODITY", "CRYPTO", "INTEREST_RATE"
+]
+AssetClass = Literal[
+    "INDEX",
+    "INDEX_OPTION",
+    "INDEX_FUTURE",
+    "EQUITY",
+    "STOCK_OPTION",
+    "STOCK_FUTURE",
+    "COMMODITY",
+    "COMMODITY_OPTION",
+    "COMMODITY_FUTURE",
+    "CURRENCY",
+    "CURRENCY_OPTION",
+    "CURRENCY_FUTURE",
+    "INTEREST_RATE",
+    "CRYPTO",
+]
 SessionState = Literal["PRE_OPEN", "OPEN", "POST_CLOSE", "CLOSED"]
 
 # Standard Indian F&O, Commodity & Currency Lot Sizes (Official NSE/BSE/MCX October 2026 Master: 219 NSE Derivatives + Indices + Commodities + Currencies)
@@ -50,6 +68,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "NIFTYFPI": 1100,
     "SENSEX": 20,
     "BANKEX": 30,
+    "FOCIT": 45,  # BSE Focused IT Index (verified vs live BSE_FO master 2026-12-21)
     # ── MCX Commodities ──────────────────────────────────────────────────────
     "CRUDEOIL": 100,
     "CRUDEOILM": 10,
@@ -450,6 +469,7 @@ _INDEX_CANONICAL_MAP: dict[str, str] = {
     "INDIAVIX": "INDIAVIX",
     "BSE SENSEX": "SENSEX",
     "BSE BANKEX": "BANKEX",
+    "BSE FOCUSED IT": "FOCIT",
     "NSEI": "NIFTY",
     "NSEBANK": "BANKNIFTY",
     "BSESN": "SENSEX",
@@ -882,53 +902,36 @@ STANDARD_TICK_SIZES: dict[str, float] = {
 }
 
 from config.market_universes import (
-    MCX_COMMODITY_SYMBOLS,
     CDS_CURRENCY_SYMBOLS,
+    CRYPTO_SYMBOLS as _UNIVERSE_CRYPTO_SYMBOLS,
+    EXTENDED_FNO_INDEX_SYMBOLS,
+    INDEX_BENCHMARKS as _UNIVERSE_INDEX_BENCHMARKS,
+    MCX_COMMODITY_SYMBOLS,
+    is_interest_rate_derivative,
 )
 
-COMMODITY_SYMBOLS = set(MCX_COMMODITY_SYMBOLS) | {"MCXBULLDEX"}
-
-CURRENCY_SYMBOLS = set(CDS_CURRENCY_SYMBOLS) | {
-    "EURUSD",
-    "GBPUSD",
-    "USDJPY",
-}
-
-INDEX_SYMBOLS = {
-    "NIFTY",
-    "NIFTY 50",
-    "NIFTY50",
-    "^NSEI",
-    "BANKNIFTY",
-    "NIFTY BANK",
-    "^NSEBANK",
-    "FINNIFTY",
-    "MIDCPNIFTY",
-    "NIFTYNXT50",
-    "NIFTY NEXT 50",
-    "NIFTYNEXT50",
-    "NIFTY IT",
-    "^CNXIT",
-    "NIFTY AUTO",
-    "^CNXAUTO",
-    "NIFTY PHARMA",
-    "^CNXPHARMA",
-    "NIFTY FMCG",
-    "^CNXFMCG",
-    "NIFTY METAL",
-    "^CNXMETAL",
-    "NIFTY REALTY",
-    "^CNXREALTY",
-    "NIFTY ENERGY",
-    "^CNXENERGY",
-    "SENSEX",
-    "^BSESN",
-    "BANKEX",
-    "BSE:SENSEX",
-    "BSE:BANKEX",
-    "INDIA VIX",
-    "INDIAVIX",
-}
+# Canonical sets derived strictly from config/market_universes.py (zero multi-file drift).
+COMMODITY_SYMBOLS: frozenset[str] = MCX_COMMODITY_SYMBOLS
+CURRENCY_SYMBOLS: frozenset[str] = frozenset(s for s in CDS_CURRENCY_SYMBOLS if "/" not in s)
+CRYPTO_SYMBOLS: frozenset[str] = _UNIVERSE_CRYPTO_SYMBOLS
+INDEX_SYMBOLS: frozenset[str] = _UNIVERSE_INDEX_BENCHMARKS | frozenset(
+    {
+        "^NSEI",
+        "^NSEBANK",
+        "^CNXIT",
+        "^CNXAUTO",
+        "^CNXPHARMA",
+        "^CNXFMCG",
+        "^CNXMETAL",
+        "^CNXREALTY",
+        "^CNXENERGY",
+        "^BSESN",
+        "BSE:SENSEX",
+        "BSE:BANKEX",
+        "BSE:FOCIT",
+        "NIFTYNEXT50",
+    }
+)
 
 
 @dataclass
@@ -984,38 +987,102 @@ def get_current_ist_time(now_utc: Optional[datetime] = None) -> datetime:
 def resolve_canonical_instrument(query: str, price: Optional[float] = None) -> CanonicalInstrument:
     """
     Resolve and normalize any user/symbol query into a canonical instrument master record.
-    Respects SEBI 1-paisa tick size rule for cash equities <= ₹250 when price is known.
+    Cleanly separates Indices, Equities, Stock/Index F&O, MCX Commodities (spot/fut/opt),
+    CDS Currencies (spot/fut/opt), NSE_CD Interest-Rate Derivatives, and 24x7 Crypto.
+    Respects SEBI 1-paisa tick size rule for cash equities <= ₹250 when price is known,
+    and effective-dated Jan-2027+ F&O lot sizes via ``parse_derivative_contract()``.
 
     Examples:
-        "RELIANCE"       → NSE:RELIANCE:EQUITY (Lot: 1, Tick: 0.05)
-        "NIFTY"          → NSE:NIFTY:INDEX (Lot: 65, Tick: 0.05)
-        "MCX:GOLD"       → MCX:GOLD:COMMODITY (Lot: 100, Tick: 0.05)
-        "USDINR"         → CDS:USDINR:CURRENCY (Lot: 1000, Tick: 0.0025)
-        "SENSEX"         → BSE:SENSEX:INDEX (Lot: 20, Tick: 0.05)
+        "RELIANCE"               -> NSE:RELIANCE:EQUITY (Lot: 1, Tick: 0.05)
+        "NIFTY"                  -> NSE:NIFTY:INDEX (Lot: 65, Tick: 0.05)
+        "NFO:NIFTY27JAN26000CE"  -> NFO:NIFTY27JAN26000CE:FNO (Lot: 65, OPTION)
+        "BFO:SENSEX27JAN84000CE" -> BFO:SENSEX27JAN84000CE:FNO (Lot: 25, OPTION)
+        "BSE:FOCIT"              -> BSE:FOCIT:INDEX (Lot: 45, Tick: 0.05)
+        "MCX:GOLD"               -> MCX:GOLD:COMMODITY (Lot: 100, Tick: 0.05)
+        "USDINR"                 -> CDS:USDINR:CURRENCY (Lot: 1000, Tick: 0.0025)
+        "CDS:633GS203526DECFUT"  -> CDS:633GS203526DECFUT:INTEREST_RATE
+        "BTCUSDT"                -> CRYPTO:BTCUSDT:CRYPTO (USD, 24x7)
     """
     raw = (query or "NIFTY").strip().upper()
 
-    # Split venue prefix if supplied
     venue: Venue = "NSE"
+    raw_prefix = ""
     clean_sym = raw
 
     if ":" in raw:
         parts = raw.split(":", 1)
-        prefix = parts[0].strip()
+        raw_prefix = parts[0].strip()
         clean_sym = parts[1].strip()
-        if prefix in ("BSE", "MCX", "CDS", "NSE_IFSC", "NSE"):
-            venue = prefix  # type: ignore
+        if raw_prefix in ("NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "NSE_IFSC", "CRYPTO"):
+            venue = raw_prefix  # type: ignore[assignment]
+        elif raw_prefix in ("BINANCE", "DERIBIT", "COINBASE"):
+            venue = "CRYPTO"
+
+    # 1. 24x7 Crypto (must precede corporate alias & equity default)
+    is_crypto_sym = (
+        venue == "CRYPTO"
+        or raw_prefix in ("CRYPTO", "BINANCE", "DERIBIT", "COINBASE")
+        or clean_sym in CRYPTO_SYMBOLS
+        or clean_sym.endswith(("USDT", "USDC", "-PERP"))
+        or (len(clean_sym) > 3 and clean_sym.endswith("BTC") and clean_sym not in INDEX_SYMBOLS)
+    )
+    if is_crypto_sym:
+        return CanonicalInstrument(
+            instrument_id=f"CRYPTO:{clean_sym}:CRYPTO",
+            symbol=clean_sym,
+            exchange="CRYPTO",
+            segment="CRYPTO",
+            instrument_type="CRYPTO",
+            lot_size=1,
+            tick_size=0.01,
+            currency="USD",
+            is_tradable=True,
+            status="ACTIVE",
+        )
+
+    # 2. NSE_CD Interest-Rate / G-Sec / T-Bill / MIBOR derivatives (separated from FX currencies)
+    if is_interest_rate_derivative(clean_sym):
+        parsed_ird = parse_derivative_contract(raw)
+        itype_ird: InstrumentType = (
+            "OPTION"
+            if (parsed_ird and parsed_ird.is_option)
+            else ("FUTURE" if (parsed_ird and parsed_ird.is_future) else "INTEREST_RATE")
+        )
+        return CanonicalInstrument(
+            instrument_id=f"CDS:{clean_sym}:INTEREST_RATE",
+            symbol=clean_sym,
+            exchange="CDS",
+            segment="INTEREST_RATE",
+            instrument_type=itype_ird,
+            lot_size=1,
+            tick_size=0.0025,
+            currency="INR",
+            is_tradable=True,
+            status="ACTIVE",
+            underlying=parsed_ird.underlying if parsed_ird else None,
+            expiry_date=(
+                parsed_ird.expiry_date.isoformat()
+                if (parsed_ird and parsed_ird.expiry_date)
+                else None
+            ),
+        )
 
     clean_sym = resolve_corporate_alias(clean_sym)
+    parsed = parse_derivative_contract(raw)
 
-    # Detect Indices
-    if clean_sym in INDEX_SYMBOLS or clean_sym.startswith("^"):
+    # 3. Detect Spot Indices (never expire, non-directly-tradable spot)
+    if (
+        parsed is None
+        and venue not in ("NFO", "BFO", "MCX", "CDS")
+        and (clean_sym in INDEX_SYMBOLS or clean_sym.startswith("^"))
+    ):
         exch: Venue = (
-            "BSE" if clean_sym in ("SENSEX", "^BSESN", "BANKEX") or venue == "BSE" else "NSE"
+            "BSE"
+            if clean_sym in ("SENSEX", "^BSESN", "BANKEX", "FOCIT", "BSE FOCUSED IT")
+            or venue == "BSE"
+            else "NSE"
         )
-        sym_name = clean_sym.replace("^", "").replace("NSEI", "NIFTY").replace("BSESN", "SENSEX")
-        if sym_name == "NSEBANK":
-            sym_name = "BANKNIFTY"
+        sym_name = _INDEX_CANONICAL_MAP.get(clean_sym, clean_sym.replace("^", ""))
         lot = STANDARD_LOT_SIZES.get(sym_name, 1)
         return CanonicalInstrument(
             instrument_id=f"{exch}:{sym_name}:INDEX",
@@ -1026,68 +1093,113 @@ def resolve_canonical_instrument(query: str, price: Optional[float] = None) -> C
             lot_size=lot,
             tick_size=0.05,
             currency="INR",
-            is_tradable=False,  # Spot index is not directly tradable (derivatives are)
+            is_tradable=False,
             status="ACTIVE",
         )
 
-    # Detect MCX Commodities
-    if clean_sym in COMMODITY_SYMBOLS or venue == "MCX":
-        lot = STANDARD_LOT_SIZES.get(clean_sym, 1)
+    # 4. Detect MCX Commodities (spot, futures, or options)
+    if (
+        clean_sym in COMMODITY_SYMBOLS
+        or venue == "MCX"
+        or (parsed is not None and parsed.underlying in COMMODITY_SYMBOLS)
+    ):
+        und_c = parsed.underlying if parsed is not None else clean_sym
+        lot = (
+            parsed.lot_size
+            if parsed is not None and parsed.lot_size > 0
+            else STANDARD_LOT_SIZES.get(und_c, 1)
+        )
+        itype_c: InstrumentType = (
+            "OPTION"
+            if (parsed and parsed.is_option)
+            else ("FUTURE" if (parsed and parsed.is_future) else "COMMODITY")
+        )
         return CanonicalInstrument(
             instrument_id=f"MCX:{clean_sym}:COMMODITY",
             symbol=clean_sym,
             exchange="MCX",
             segment="COMMODITY",
-            instrument_type="COMMODITY",
+            instrument_type=itype_c,
             lot_size=lot,
             tick_size=0.05,
             currency="INR",
             is_tradable=True,
             status="ACTIVE",
+            underlying=und_c if parsed is not None else None,
+            expiry_date=(
+                parsed.expiry_date.isoformat() if (parsed and parsed.expiry_date) else None
+            ),
+            strike_price=parsed.strike if parsed else None,
+            option_type=(parsed.contract_type if (parsed and parsed.is_option) else None),
         )
 
-    # Detect Currency Pairs
-    if clean_sym in CURRENCY_SYMBOLS or venue == "CDS":
-        lot = STANDARD_LOT_SIZES.get(clean_sym, 1000)
+    # 5. Detect CDS Currency Derivatives
+    if (
+        clean_sym in CURRENCY_SYMBOLS
+        or venue == "CDS"
+        or (parsed is not None and parsed.underlying in CURRENCY_SYMBOLS)
+    ):
+        und_fx = parsed.underlying if parsed is not None else clean_sym
+        lot = STANDARD_LOT_SIZES.get(und_fx, 1000)
+        itype_fx: InstrumentType = "OPTION" if (parsed and parsed.is_option) else "FUTURE"
         return CanonicalInstrument(
             instrument_id=f"CDS:{clean_sym}:CURRENCY",
             symbol=clean_sym,
             exchange="CDS",
             segment="CURRENCY",
-            instrument_type="FUTURE",
+            instrument_type=itype_fx,
             lot_size=lot,
             tick_size=0.0025,
             currency="INR",
             is_tradable=True,
             status="ACTIVE",
+            underlying=und_fx if parsed is not None else None,
+            expiry_date=(
+                parsed.expiry_date.isoformat() if (parsed and parsed.expiry_date) else None
+            ),
+            strike_price=parsed.strike if parsed else None,
+            option_type=(parsed.contract_type if (parsed and parsed.is_option) else None),
         )
 
-    # Detect F&O Derivative vs Cash Equity
-    import re
-
-    is_option = bool(re.search(r"\d+(?:CE|PE)$", clean_sym))
-    is_future = clean_sym.endswith("FUT") or clean_sym.endswith("FUTURES")
+    # 6. Detect Equity/Index F&O Derivative (effective-dated lot sizes via parse_derivative_contract)
+    is_option = bool(parsed and parsed.is_option) or bool(re.search(r"\d+(?:CE|PE)$", clean_sym))
+    is_future = bool(parsed and parsed.is_future) or clean_sym.endswith(("FUT", "FUTURES"))
     is_fno = venue in ("NFO", "BFO") or is_option or is_future
     if is_fno:
-        und = clean_sym
-        if is_option or is_future:
+        if parsed is not None:
+            und = parsed.underlying
+            lot = parsed.lot_size
+            exp_iso = parsed.expiry_date.isoformat() if parsed.expiry_date else None
+            strike_val = parsed.strike
+            opt_t = parsed.contract_type if parsed.is_option else None
+        else:
             match = re.match(r"^([A-Za-z0-9_&]+?)(?:\d{2}[A-Z]{3}|\d{5})", clean_sym)
             if match:
-                und = match.group(1).upper()
+                und = canonical_symbol(match.group(1))
             else:
                 _head = re.split(r"\d", clean_sym)[0].upper()
-                und = _head.removesuffix("FUTURES").removesuffix("FUT")
-        lot = (
-            get_fno_lot_size(clean_sym)
-            if clean_sym in STANDARD_LOT_SIZES
-            else get_fno_lot_size(und)
-        )
-        seg = "FNO"
-        itype = "OPTION" if is_option else "FUTURE"
+                und = canonical_symbol(_head.removesuffix("FUTURES").removesuffix("FUT"))
+            lot = (
+                get_fno_lot_size(clean_sym)
+                if clean_sym in STANDARD_LOT_SIZES
+                else get_fno_lot_size(und)
+            )
+            exp_iso = None
+            strike_val = None
+            opt_t = (
+                "CE" if clean_sym.endswith("CE") else ("PE" if clean_sym.endswith("PE") else None)
+            )
+        deriv_venue: Venue = venue
+        if venue in ("NSE", "BSE"):
+            deriv_venue = (
+                "BFO" if (venue == "BSE" or und in ("SENSEX", "BANKEX", "FOCIT")) else "NFO"
+            )
+        seg: Segment = "FNO"
+        itype: InstrumentType = "OPTION" if is_option else "FUTURE"
         return CanonicalInstrument(
-            instrument_id=f"{venue}:{clean_sym}:{seg}",
+            instrument_id=f"{deriv_venue}:{clean_sym}:{seg}",
             symbol=clean_sym,
-            exchange=venue,
+            exchange=deriv_venue,
             segment=seg,
             instrument_type=itype,
             lot_size=lot,
@@ -1096,9 +1208,12 @@ def resolve_canonical_instrument(query: str, price: Optional[float] = None) -> C
             is_tradable=True,
             status="ACTIVE",
             underlying=und if und != clean_sym else None,
+            expiry_date=exp_iso,
+            strike_price=strike_val,
+            option_type=opt_t,
         )
 
-    # Default: NSE/BSE Cash Equity (Always trades in units of 1 share)
+    # 7. Default: NSE/BSE Cash Equity (Always trades in units of 1 share)
     # SEBI Circular: Cash equities trading at <= ₹250 have 1-paisa (₹0.01) tick size.
     equity_tick = 0.01 if (price is not None and price <= 250.0) else 0.05
     return CanonicalInstrument(
@@ -1113,6 +1228,36 @@ def resolve_canonical_instrument(query: str, price: Optional[float] = None) -> C
         is_tradable=True,
         status="ACTIVE",
     )
+
+
+def classify_asset_class(symbol: str) -> AssetClass:
+    """Canonical fine-grained asset-class classifier (SSOT across all modules)."""
+    inst = resolve_canonical_instrument(symbol)
+    if inst.segment == "CRYPTO":
+        return "CRYPTO"
+    if inst.segment == "INTEREST_RATE":
+        return "INTEREST_RATE"
+    if inst.segment == "COMMODITY":
+        if inst.instrument_type == "OPTION":
+            return "COMMODITY_OPTION"
+        if inst.instrument_type == "FUTURE":
+            return "COMMODITY_FUTURE"
+        return "COMMODITY"
+    if inst.segment == "CURRENCY":
+        if inst.instrument_type == "OPTION":
+            return "CURRENCY_OPTION"
+        if inst.instrument_type == "FUTURE":
+            return "CURRENCY_FUTURE"
+        return "CURRENCY"
+    if inst.segment == "INDEX":
+        return "INDEX"
+    if inst.segment == "FNO":
+        und = (inst.underlying or "").upper()
+        is_idx = und in EXTENDED_FNO_INDEX_SYMBOLS or und in INDEX_SYMBOLS
+        if inst.instrument_type == "OPTION":
+            return "INDEX_OPTION" if is_idx else "STOCK_OPTION"
+        return "INDEX_FUTURE" if is_idx else "STOCK_FUTURE"
+    return "EQUITY"
 
 
 def get_market_session_state(
@@ -1330,7 +1475,7 @@ def _is_derivative_eligible_cached(clean: str, ref_date: date) -> bool:
     if not clean:
         return False
 
-    if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"):
+    if clean in EXTENDED_FNO_INDEX_SYMBOLS:
         return True
     if clean in COMMODITY_SYMBOLS:
         return True

@@ -319,6 +319,9 @@ def evaluate_triple_barrier_outcomes(
     trail_lock_r: float = 0.0,
     cost_aware_be: bool = False,
     exchange: str = "NFO",
+    skip_dead_bars: bool = False,
+    min_risk_pct: float = 0.0,
+    eod_exit: bool = False,
 ) -> dict[str, Any]:
     """Evaluate causal Triple-Barrier (+pt_r*R vs -sl_r*R vs horizon_bars) net of charges & slippage."""
     if bars is None or bars.empty or not entry_indices:
@@ -337,9 +340,13 @@ def evaluate_triple_barrier_outcomes(
     high_arr = bars[cols["high"]].to_numpy(dtype=np.float64)
     low_arr = bars[cols["low"]].to_numpy(dtype=np.float64)
     close_arr = bars[cols["close"]].to_numpy(dtype=np.float64)
+    vol_arr = bars[cols["volume"]].to_numpy(dtype=np.float64) if "volume" in cols else None
+    has_dt_idx = isinstance(bars.index, pd.DatetimeIndex)
+    date_arr = bars.index.date if has_dt_idx else None
     n_bars = len(close_arr)
     slip_frac = max(0.0, float(slippage_bps)) / 10_000.0
     is_short = str(direction).upper() in ("BEARISH", "SHORT", "SELL")
+    ch_exch = "BSE" if str(exchange).upper() in ("BSE", "BFO") else "NSE"
 
     if risk_series is not None:
         risk_arr = risk_series.to_numpy(dtype=np.float64)
@@ -349,6 +356,8 @@ def evaluate_triple_barrier_outcomes(
         risk_arr = atr_array(
             high_arr, low_arr, close_arr, period=14, smoothing="wilder", min_periods=1
         )
+    if min_risk_pct > 0.0:
+        risk_arr = np.maximum(risk_arr, close_arr * float(min_risk_pct))
 
     outcomes: list[dict[str, Any]] = []
     last_exit_bar = -1
@@ -359,6 +368,13 @@ def evaluate_triple_barrier_outcomes(
         # Non-overlapping path guard (purge overlapping signal entries inside active trade window)
         if raw_idx <= last_exit_bar:
             continue
+        if skip_dead_bars:
+            if vol_arr is not None and (
+                not np.isfinite(vol_arr[raw_idx]) or float(vol_arr[raw_idx]) <= 0.0
+            ):
+                continue
+            if float(high_arr[raw_idx]) <= float(low_arr[raw_idx]):
+                continue
 
         raw_entry = float(close_arr[raw_idx])
         unit_risk = float(risk_arr[raw_idx])
@@ -375,8 +391,14 @@ def evaluate_triple_barrier_outcomes(
         exit_bar = end_bar
         raw_exit = float(close_arr[end_bar])
         barrier_hit = "TIME_STOP"
+        entry_date = date_arr[raw_idx] if (eod_exit and date_arr is not None) else None
 
         for b in range(raw_idx + 1, end_bar + 1):
+            if entry_date is not None and date_arr[b] != entry_date:
+                exit_bar = b - 1
+                raw_exit = float(close_arr[exit_bar])
+                barrier_hit = "EOD_EXIT"
+                break
             hi = float(high_arr[b])
             lo = float(low_arr[b])
             if is_short:
@@ -425,6 +447,7 @@ def evaluate_triple_barrier_outcomes(
 
         last_exit_bar = exit_bar
         eff_exit = raw_exit * (1.0 + slip_frac if is_short else 1.0 - slip_frac)
+        raw_gross_pnl = (raw_entry - raw_exit if is_short else raw_exit - raw_entry) * quantity
         gross_pnl = (eff_entry - eff_exit if is_short else eff_exit - eff_entry) * quantity
 
         buy_px = eff_exit if is_short else eff_entry
@@ -437,25 +460,32 @@ def evaluate_triple_barrier_outcomes(
         )
         charges = float(
             calculate_transaction_charges(
-                price=buy_px, quantity=quantity, segment=charge_seg, side="BUY"
+                price=buy_px, quantity=quantity, segment=charge_seg, side="BUY", exchange=ch_exch
             ).total_charges
             + calculate_transaction_charges(
-                price=sell_px, quantity=quantity, segment=charge_seg, side="SELL"
+                price=sell_px, quantity=quantity, segment=charge_seg, side="SELL", exchange=ch_exch
             ).total_charges
         )
         net_pnl = gross_pnl - charges
-        net_r = net_pnl / max(unit_risk * quantity, 1e-9)
+        risk_denom = max(unit_risk * quantity, 1e-9)
+        gross_r = raw_gross_pnl / risk_denom
+        net_r = net_pnl / risk_denom
+        cost_r = gross_r - net_r
         outcomes.append(
             {
                 "entry_idx": raw_idx,
                 "exit_idx": exit_bar,
                 "barrier": barrier_hit,
+                "gross_r": round(float(gross_r), 4),
+                "cost_r": round(float(cost_r), 4),
                 "net_r": round(float(net_r), 4),
                 "charges": round(charges, 4),
             }
         )
 
     r_vals = [o["net_r"] for o in outcomes]
+    g_vals = [o["gross_r"] for o in outcomes]
+    c_vals = [o["cost_r"] for o in outcomes]
     n_trades = len(r_vals)
     wins = sum(1 for r in r_vals if r > 0)
     losses = sum(1 for r in r_vals if r <= 0)
@@ -472,6 +502,8 @@ def evaluate_triple_barrier_outcomes(
         "wins": wins,
         "losses": losses,
         "win_rate_pct": round((wins / n_trades) * 100.0, 2) if n_trades > 0 else None,
+        "gross_expectancy_r": round(float(np.mean(g_vals)), 4) if n_trades > 0 else None,
+        "cost_expectancy_r": round(float(np.mean(c_vals)), 4) if n_trades > 0 else None,
         "net_expectancy_r": round(float(np.mean(r_vals)), 4) if n_trades > 0 else None,
         "outcomes": outcomes,
     }
@@ -495,6 +527,9 @@ def purged_walk_forward_score(
     trail_lock_r: float = 0.0,
     cost_aware_be: bool = False,
     exchange: str = "NFO",
+    skip_dead_bars: bool = False,
+    min_risk_pct: float = 0.0,
+    eod_exit: bool = False,
 ) -> dict[str, Any]:
     """Chronological Purged & Embargoed Walk-Forward evaluation across held-out folds."""
     if bars is None or len(bars) < max(30, n_folds * 15):
@@ -540,6 +575,11 @@ def purged_walk_forward_score(
             quantity=quantity,
             breakeven_trigger_r=breakeven_trigger_r,
             trail_lock_r=trail_lock_r,
+            cost_aware_be=cost_aware_be,
+            exchange=exchange,
+            skip_dead_bars=skip_dead_bars,
+            min_risk_pct=min_risk_pct,
+            eod_exit=eod_exit,
         )
         fold_r = [o["net_r"] for o in ev["outcomes"]]
         all_oos_r.extend(fold_r)

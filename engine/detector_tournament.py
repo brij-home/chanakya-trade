@@ -646,6 +646,10 @@ DETECTOR_FAMILIES: dict[str, Callable[..., list[int]]] = {
     "GAME_THEORY_TRAP_FADE": _signals_game_theory_trap_fade,
 }
 
+from engine.tournament_live_adapters import LIVE_DETECTOR_ADAPTERS as _LIVE_DETECTOR_ADAPTERS  # noqa: E402
+
+DETECTOR_FAMILIES.update(_LIVE_DETECTOR_ADAPTERS)
+
 
 def _apply_execution_delay(indices: Sequence[int], n_bars: int, delay_bars: int = 1) -> list[int]:
     shift = max(0, int(delay_bars))
@@ -1977,6 +1981,12 @@ TOURNAMENT_FAMILY_ALIASES: dict[str, str] = {
     "LEVEL_ARMED_TRIGGER": "LEVEL_ARMED_TRIGGER",
     "INDEX_CALL_SETUP": "LEVEL_ARMED_TRIGGER",
     "INDEX_PUT_SETUP": "LEVEL_ARMED_TRIGGER",
+    "INDEX_CALL_PUT_SETUP": "INDEX_CALL_PUT_SETUP",
+    "GAMMA_UNPIN_SQUEEZER": "GAMMA_UNPIN_SQUEEZER",
+    "MTF_OTE_STOCH_SCALP": "MTF_OTE_STOCH_SCALP",
+    "PREOPEN_BIAS": "PREOPEN_BIAS",
+    "PREOPEN_CALL_BIAS": "PREOPEN_BIAS",
+    "PREOPEN_PUT_BIAS": "PREOPEN_BIAS",
     "SMC_VALID_OB_IFVG": "SMC_VALID_OB_IFVG",
     "SMC_ORDER_BLOCK_RETEST": "SMC_VALID_OB_IFVG",
     "DARVAS_BOX_BREAKOUT": "DARVAS_BOX_BREAKOUT",

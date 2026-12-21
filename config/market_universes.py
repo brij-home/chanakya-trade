@@ -12,6 +12,8 @@ Institutional Invariants:
 
 from __future__ import annotations
 
+import re
+
 # ── 1. 24x7 Crypto Universes (Binance / Spot / Perpetuals) ─────────────────────
 CRYPTO_BASE_ASSETS: frozenset[str] = frozenset(
     {
@@ -58,35 +60,59 @@ CRYPTO_SYMBOLS: frozenset[str] = frozenset(
         "DOGEUSD",
         "DOGE-USD",
         "DOGEUSDT",
+        "BTC-PERP",
+        "ETH-PERP",
+        "SOL-PERP",
+        "XRP-PERP",
+        "DOGE-PERP",
+        "BNB-PERP",
     }
 )
 
-# ── 2. MCX Commodity Universes ────────────────────────────────────────────────
+# ── 2. MCX Commodity Universes (reconciled with live MCX_COM master 2026-12-21) ──
 MCX_COMMODITY_SYMBOLS: frozenset[str] = frozenset(
     {
         "GOLD",
         "GOLDM",
+        "GOLDGUINEA",
         "GOLDPETAL",
+        "GOLDTEN",
         "SILVER",
         "SILVERM",
         "SILVERMIC",
+        "SILVER100",
+        "SILMIC",
         "CRUDEOIL",
         "CRUDEOILM",
         "CRUDE",
         "BRENT",
         "NATURALGAS",
         "NATGASMINI",
+        "NATGASLITE",
         "NATGAS",
         "COPPER",
         "ZINC",
+        "ZINCMINI",
         "ALUMINIUM",
         "ALUMINUM",
+        "ALUMINI",
         "LEAD",
+        "LEADMINI",
+        "NICKEL",
         "COTTON",
+        "COTTONOIL",
+        "CARDAMOM",
+        "ELECDMBL",
+        "KAPAS",
+        "MENTHAOIL",
+        "STEELREBAR",
+        "SUNOIL",
+        "MCXBULLDEX",
+        "MCXMETLDEX",
     }
 )
 
-# ── 3. CDS Currency Derivatives Universes ─────────────────────────────────────
+# ── 3. CDS Currency Derivatives Universes (reconciled with live NSE_CD 2026-12-21) ──
 CDS_CURRENCY_SYMBOLS: frozenset[str] = frozenset(
     {
         "USDINR",
@@ -97,16 +123,36 @@ CDS_CURRENCY_SYMBOLS: frozenset[str] = frozenset(
         "GBP/INR",
         "JPYINR",
         "JPY/INR",
+        "EURUSD",
+        "GBPUSD",
+        "USDJPY",
     }
 )
+
+# Interest-rate / G-Sec / T-Bill / MIBOR derivatives traded on NSE_CD (separated from FX).
+_IRD_GS_RE = re.compile(r"^\d{3,4}GS20\d{2}$")
+IRD_KNOWN_SYMBOLS: frozenset[str] = frozenset({"91DTB", "182DTB", "364DTB", "ONMIBOR"})
+
+
+def is_interest_rate_derivative(symbol: str) -> bool:
+    """Return True for NSE_CD Government Security, T-Bill, or MIBOR interest-rate derivatives."""
+    clean = (symbol or "").upper().split(":", 1)[-1].strip()
+    if not clean:
+        return False
+    # Strip trailing futures contract suffix if present (e.g. 633GS203526DECFUT -> 633GS2035)
+    base = re.sub(r"\d{2}[A-Z]{3}FUT$", "", clean)
+    return base in IRD_KNOWN_SYMBOLS or bool(_IRD_GS_RE.match(base))
+
 
 # ── 4. BSE Equity Benchmarks ──────────────────────────────────────────────────
 BSE_EQUITY_SYMBOLS: frozenset[str] = frozenset(
     {
         "SENSEX",
         "BANKEX",
+        "FOCIT",
         "BSE SENSEX",
         "BSE BANKEX",
+        "BSE FOCUSED IT",
     }
 )
 
@@ -158,14 +204,20 @@ INDEX_BENCHMARKS: frozenset[str] = frozenset(
         "NIFTY PVT BANK",
         "SENSEX",
         "BANKEX",
+        "FOCIT",
+        "NIFTYFPI",
+        "INDIAVIX",
+        "INDIA VIX",
         "NSEI",
         "NSEBANK",
+        "BSESN",
     }
 )
 
 # ── 6. Official Indian Derivatives (F&O) Universes (SSOT) ─────────────────────
-# Canonical active derivatives underlying list (reconciled with live Fyers cs004 master).
-# Invariant: 7 indices + 218 single-stock equities = 225 total active liquid F&O underlyings.
+# Canonical active derivatives underlying list (reconciled with live Fyers NSE_FO/BSE_FO masters 2026-12-21).
+# Core invariant: 7 primary indices + 218 single-stock equities = 225 core liquid F&O underlyings.
+# Extended exchange-listed index derivatives (`EXTENDED_FNO_INDEX_SYMBOLS`) add `NIFTYFPI` and BSE `FOCIT`.
 FNO_INDEX_SYMBOLS: frozenset[str] = frozenset(
     {
         "NIFTY",
@@ -175,6 +227,13 @@ FNO_INDEX_SYMBOLS: frozenset[str] = frozenset(
         "NIFTYNXT50",
         "SENSEX",
         "BANKEX",
+    }
+)
+
+EXTENDED_FNO_INDEX_SYMBOLS: frozenset[str] = FNO_INDEX_SYMBOLS | frozenset(
+    {
+        "NIFTYFPI",
+        "FOCIT",
     }
 )
 

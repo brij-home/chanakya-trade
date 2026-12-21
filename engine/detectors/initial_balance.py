@@ -466,7 +466,9 @@ def _evaluate_s2_pm_pullback_credit(
     schedule_wing_ws_subscriptions(spread)
     eff_qty = max(1, lot_sz * num_lots)
 
-    sl_credit_mult = 0.90
+    from config.quant_policy import S2_SL_CREDIT_MULT
+
+    sl_credit_mult = S2_SL_CREDIT_MULT
     tp_credit_frac = 0.60
     sl_prem = round(credit_per_unit * (1.0 + sl_credit_mult), 2)
     tp_prem = round(credit_per_unit * (1.0 - tp_credit_frac), 2)
@@ -494,7 +496,7 @@ def _evaluate_s2_pm_pullback_credit(
     summary = (
         f"Verified S2_PM_PB_CR ({num_lots}L, DTE={dte_val}, VRP=+{vrp_val:.1f}pts): Spot holding "
         f"{'above' if is_bull else 'below'} 5m EMA20 (₹{ema_cur:,.1f}) & VWAP (₹{vwap_cur:,.1f}) after IB breakout. "
-        f"Collects ₹{credit_per_unit:.1f}/unit; TP 60% credit / SL 0.90x credit."
+        f"Collects ₹{credit_per_unit:.1f}/unit; TP 60% credit / SL {sl_credit_mult:.2f}x credit."
     )
     is_test_env = _is_test_env()
     alert = AutoAlert(

@@ -710,6 +710,34 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
                 flags,
             )
         flags["stagnation_immunity_valid"] = True
+    # Unified Adaptive Loop Advisory (read-only SSOT: regime hysteresis, soft probs, contextual CB & skew)
+    try:
+        from engine.contextual_cb import evaluate_contextual_confidence
+        from engine.orthogonal_scoring import compute_skew_aware_wing_bias
+        from engine.unified_regime_state import update_unified_regime_state
+
+        _m_d = metrics_d if isinstance(metrics_d, dict) else {}
+        _u_snap = update_unified_regime_state(
+            clean_sym,
+            day_archetype=_m_d.get("day_archetype"),
+            cpr_type=_m_d.get("cpr_type"),
+            adx_14=_m_d.get("adx_14") or _m_d.get("adx"),
+            chop_index=_m_d.get("chop_14") or _m_d.get("choppiness_index"),
+            adr_exhaustion_pct=_m_d.get("adr_consumed_pct"),
+            net_gex_regime=str(_m_d.get("net_gex_regime") or "UNAVAILABLE"),
+            live_vix=_m_d.get("india_vix") or _m_d.get("vix"),
+            bocpd_break=bool(_m_d.get("bocpd_break", False)),
+            event_shield_active=bool(_m_d.get("event_shield_active", False)),
+        )
+        _cb_ctx = evaluate_contextual_confidence(
+            alert_type=atype, regime=_u_snap.state, dte=_m_d.get("dte") or _m_d.get("dte_days")
+        )
+        if isinstance(alert.metrics, dict):
+            alert.metrics["unified_regime"] = _u_snap.to_dict()
+            alert.metrics["contextual_cb"] = _cb_ctx.to_dict()
+            alert.metrics["skew_wing_bias"] = compute_skew_aware_wing_bias(_m_d.get("iv_skew_25d"))
+    except Exception as _exc_adapt:
+        logger.debug("[regime_and_flow] Adaptive advisory skipped: %s", _exc_adapt)
     if "act_plan" in locals():
         ctx.act_plan = locals()["act_plan"]
     if "alert_time" in locals():

@@ -1173,7 +1173,41 @@ def run_eod_alert_postmortems(
                 lesson = "Adverse excursion exceeded tolerance or trade slipped past stop boundary."
 
             dl = daily_levels_store.get_levels(clean_sym)
-            day_arch = getattr(dl, "day_archetype", "NORMAL_DAY") if dl else "NORMAL_DAY"
+            _metrics_map = getattr(alert, "metrics", None)
+            _metrics_d = _metrics_map if isinstance(_metrics_map, dict) else {}
+            _raw_arch = getattr(dl, "day_archetype", None) if dl else None
+            if not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN"):
+                _raw_arch = _metrics_d.get("day_archetype") or _metrics_d.get("regime")
+            day_arch = str(_raw_arch or "UNAVAILABLE").upper()
+
+            _raw_vix_reg = getattr(alert, "regime", None) or _metrics_d.get("vix_regime")
+            if not _raw_vix_reg:
+                _live_vix_val = _metrics_d.get("india_vix") or _metrics_d.get("vix")
+                try:
+                    if _live_vix_val is not None and float(_live_vix_val) > 0:
+                        from config.quant_policy import classify_vix_regime
+
+                        _raw_vix_reg = classify_vix_regime(float(_live_vix_val))
+                except (TypeError, ValueError):
+                    _raw_vix_reg = None
+            vix_reg_str = str(_raw_vix_reg or "UNAVAILABLE").upper()
+
+            _raw_vpin_reg = getattr(alert, "vpin_regime", None) or _metrics_d.get("vpin_regime")
+            if not _raw_vpin_reg:
+                _vpin_val = _metrics_d.get("vpin") or _metrics_d.get("vpin_toxicity")
+                try:
+                    if _vpin_val is not None:
+                        from config.quant_policy import VPIN_TOXIC_VETO
+
+                        _vf = float(_vpin_val)
+                        _raw_vpin_reg = (
+                            "HIGH_TOXICITY"
+                            if _vf >= VPIN_TOXIC_VETO
+                            else ("MODERATE_TOXICITY" if _vf >= 0.50 else "LOW_TOXICITY")
+                        )
+                except (TypeError, ValueError):
+                    _raw_vpin_reg = None
+            vpin_reg_str = str(_raw_vpin_reg or "UNAVAILABLE").upper()
 
             pnl_pts = round(cur_p - entry_p if is_long else entry_p - cur_p, 2)
             pnl_pct = round((pnl_pts / entry_p) * 100.0, 2) if entry_p > 0 else 0.0
@@ -1199,9 +1233,9 @@ def run_eod_alert_postmortems(
                 mfe_r=round(mfe_r, 2),
                 mae_r=round(mae_r, 2),
                 execution_efficiency=eer,
-                vix_regime=str(getattr(alert, "regime", "NORMAL_IV") or "NORMAL_IV"),
+                vix_regime=vix_reg_str,
                 day_archetype=day_arch,
-                vpin_regime=str(getattr(alert, "vpin_regime", "LOW_TOXICITY")),
+                vpin_regime=vpin_reg_str,
                 holding_duration_mins=float(getattr(alert, "holding_duration_mins", 45) or 45),
                 exit_reason=exit_reason,
                 win_loss=outcome_str,

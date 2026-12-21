@@ -69,6 +69,22 @@ def apply_cb_discount_last(raw_confidence: int, cb_multiplier: float) -> int:
     return max(0, min(99, int(raw_confidence)))
 
 
+def compute_skew_aware_wing_bias(iv_skew_25d: Optional[float]) -> dict[str, Any]:
+    """Derive asymmetric short-delta wing bias from 25d put-minus-call IV skew (Almeida et al.).
+
+    Steep positive skew (rich puts, cheap calls) tilts short-vol structures to sell slightly
+    wider/safer calls and harvest elevated put skew rather than blind symmetric deltas.
+    """
+    if iv_skew_25d is None or (iv_skew_25d != iv_skew_25d):
+        return {"skew_regime": "UNAVAILABLE", "call_delta_adj": 0.0, "put_delta_adj": 0.0}
+    sk = float(iv_skew_25d)
+    if sk >= 3.0:
+        return {"skew_regime": "RICH_PUT_SKEW", "call_delta_adj": -0.03, "put_delta_adj": 0.02}
+    if sk <= -1.5:
+        return {"skew_regime": "UPSIDE_CALL_SKEW", "call_delta_adj": 0.02, "put_delta_adj": -0.03}
+    return {"skew_regime": "BALANCED_SKEW", "call_delta_adj": 0.0, "put_delta_adj": 0.0}
+
+
 def route_optimal_structure(
     *,
     direction: str,
@@ -77,6 +93,10 @@ def route_optimal_structure(
     option_risk_pct: Optional[float] = None,
     live_vix: Optional[float] = None,
     vrp: Optional[float] = None,
+    vrp_percentile: Optional[float] = None,
+    edge_to_cost_ratio: Optional[float] = None,
+    min_edge_to_cost_ratio: float = 4.0,
+    is_pullback: bool = False,
     dte: Optional[int] = None,
     net_gex_regime: str = "UNAVAILABLE",
     is_wide_cpr: bool = False,
@@ -89,6 +109,11 @@ def route_optimal_structure(
         return "NO_TRADE", hard_veto_reason
     if not net_ev_positive:
         return "NO_TRADE", "NET_EV_NON_POSITIVE_AFTER_COSTS"
+    if edge_to_cost_ratio is not None and float(edge_to_cost_ratio) < float(min_edge_to_cost_ratio):
+        return (
+            "NO_TRADE",
+            f"EDGE_TO_COST_{float(edge_to_cost_ratio):.2f}X_BELOW_{float(min_edge_to_cost_ratio):.1f}X",
+        )
 
     dir_u = str(direction or "").upper().strip()
     if dir_u == "NEUTRAL":
@@ -97,6 +122,17 @@ def route_optimal_structure(
         if is_wide_cpr and not bocpd_break:
             return "DEFINED_RISK_NEUTRAL", "WIDE_CPR_PINNING_REGIME"
         return "NO_TRADE", "NEUTRAL_WITHOUT_PIN_OR_VRP_SUPPORT"
+
+    # Rich VRP directional pullback favors defined-risk CREDIT_VERTICAL (S2 archetype)
+    if (
+        is_pullback
+        and not bocpd_break
+        and (
+            (vrp_percentile is not None and vrp_percentile >= 65.0)
+            or (vrp is not None and vrp >= 2.5)
+        )
+    ):
+        return "CREDIT_VERTICAL", "RICH_VRP_PULLBACK_THETA_CARRY"
 
     # Directional spread mandate via volatility-normalized spot risk, premium risk, or VIX
     daily_iv = (

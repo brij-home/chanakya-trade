@@ -71,8 +71,11 @@ def get_regime_weights(vix: Optional[float] = None) -> dict[str, float]:
     if vix is None or vix <= 0:
         return dict(STRATEGY_WEIGHTS)  # Return copy of defaults
 
-    if vix < 15:
-        # Calm/trending regime: trend + momentum dominate
+    from config.quant_policy import classify_vix_regime
+
+    vix_band = classify_vix_regime(float(vix))
+    if vix_band == "LOW_VOL_COMPRESSED":
+        # Calm/trending regime (< VIX_COMPRESSED_MAX): trend + momentum dominate
         regime_name = "CALM_TRENDING"
         weights = {
             "trend": 0.30,
@@ -81,12 +84,12 @@ def get_regime_weights(vix: Optional[float] = None) -> dict[str, float]:
             "volatility": 0.15,
             "statistical": 0.10,
         }
-    elif vix < 22:
-        # Normal regime: balanced (default)
+    elif vix_band == "NORMAL":
+        # Normal regime (<= VIX_NORMAL_MAX): balanced (default)
         regime_name = "NORMAL"
         weights = dict(STRATEGY_WEIGHTS)
-    elif vix < 28:
-        # Elevated volatility: shift to volatility + statistical, reduce trend
+    elif vix_band == "ELEVATED":
+        # Elevated volatility (<= VIX_ELEVATED_MAX): shift to volatility + statistical
         regime_name = "ELEVATED_VOLATILITY"
         weights = {
             "trend": 0.20,
@@ -96,7 +99,7 @@ def get_regime_weights(vix: Optional[float] = None) -> dict[str, float]:
             "statistical": 0.20,
         }
     else:
-        # Extreme VIX (tail risk): mean reversion + volatility dominant, momentum unreliable
+        # Extreme VIX (> VIX_ELEVATED_MAX): mean reversion + volatility dominant
         regime_name = "EXTREME_TAIL_RISK"
         weights = {
             "trend": 0.15,

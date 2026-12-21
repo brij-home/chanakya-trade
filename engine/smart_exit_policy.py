@@ -183,3 +183,87 @@ def evaluate_expiry_vwap_exit_tightening(
             "snapshot": snap.to_dict(),
         }
     return {"action": "HOLD", "snapshot": snap.to_dict()}
+
+
+def evaluate_vanna_charm_exit_adjustment(
+    *,
+    spot: float,
+    strike: float,
+    dte_days: float,
+    iv_pct: float,
+    option_type: str,
+    direction: str,
+    iv_change_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Estimate second-order dealer Vanna & Charm drift bias (model assumption, not raw flow).
+
+    Reuses ``analysis.gex._bs_vanna`` / ``_bs_charm`` directly (zero formula duplication).
+    """
+    if spot <= 0 or strike <= 0 or iv_pct <= 0:
+        return {"bias": "UNAVAILABLE", "vanna": None, "charm_daily": None, "dealer_pressure": 0.0}
+    from analysis.gex import _bs_charm, _bs_vanna
+
+    is_call = str(option_type or "CE").upper().strip() in ("CE", "CALL", "C")
+    is_bull = str(direction or "BULLISH").upper() in ("BULLISH", "LONG", "BUY")
+    vanna = _bs_vanna(spot, strike, max(0.05, dte_days), iv_pct)
+    charm = _bs_charm(spot, strike, max(0.05, dte_days), iv_pct, is_call=is_call)
+    # Positive charm/vanna flow relative to position side supports holding/trailing
+    d_sigma = float(iv_change_pct) / 100.0
+    vanna_delta_shift = vanna * d_sigma
+    net_delta_drift = vanna_delta_shift + charm
+    aligned = (net_delta_drift >= 0.0) if is_bull else (net_delta_drift <= 0.0)
+    bias = (
+        "TAILWIND_HOLD"
+        if (aligned and abs(net_delta_drift) >= 0.005)
+        else ("HEADWIND_TIGHTEN" if ((not aligned) and abs(net_delta_drift) >= 0.01) else "NEUTRAL")
+    )
+    return {
+        "bias": bias,
+        "vanna": round(float(vanna), 5),
+        "charm_daily": round(float(charm), 5),
+        "dealer_pressure": round(float(net_delta_drift), 5),
+        "provenance": "MODEL_SCENARIO_ASSUMPTION",
+    }
+
+
+def evaluate_microstructure_stop_contraction(
+    *,
+    direction: str,
+    ofi_imbalance: Optional[float],
+    vpin_toxicity: Optional[float],
+    in_profit: bool = False,
+    ofi_flip_threshold: float = 0.25,
+) -> dict[str, Any]:
+    """Contract stopping boundary when live causal VPIN breaches toxic veto or OFI reverses."""
+    from config.quant_policy import VPIN_TOXIC_VETO
+
+    is_bull = str(direction or "BULLISH").upper() in ("BULLISH", "LONG", "BUY")
+    toxic = vpin_toxicity is not None and float(vpin_toxicity) >= VPIN_TOXIC_VETO
+    ofi_opposed = False
+    if ofi_imbalance is not None:
+        ofi_v = float(ofi_imbalance)
+        ofi_opposed = (
+            (ofi_v <= -abs(ofi_flip_threshold)) if is_bull else (ofi_v >= abs(ofi_flip_threshold))
+        )
+
+    if toxic and ofi_opposed:
+        return {
+            "action": "FLATTEN_TOXIC_REVERSAL" if not in_profit else "LOCK_PROFIT_TIGHT",
+            "tighten_factor": 0.25,
+            "reason": f"Causal VPIN {vpin_toxicity:.2f} >= {VPIN_TOXIC_VETO:.2f} with opposing OFI {ofi_imbalance:+.2f}.",
+        }
+    if toxic or ofi_opposed:
+        return {
+            "action": "TIGHTEN_STOP",
+            "tighten_factor": 0.50,
+            "reason": (
+                f"Toxic flow VPIN {vpin_toxicity:.2f} >= {VPIN_TOXIC_VETO:.2f}."
+                if toxic
+                else f"Order flow imbalance reversed ({ofi_imbalance:+.2f})."
+            ),
+        }
+    return {
+        "action": "HOLD",
+        "tighten_factor": 1.0,
+        "reason": "Order flow and toxicity remain within normal envelope.",
+    }

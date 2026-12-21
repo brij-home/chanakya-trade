@@ -31,15 +31,97 @@ _REGIME_CACHE: BoundedTTLCache = BoundedTTLCache(
 _STATE_LOCK = threading.RLock()
 _HYSTERESIS_TRACKER: dict[str, dict[str, Any]] = {}
 
-# Canonical GG4 sleeve routing (SSOT: config/constants.py GG4_INDEX_SLEEVES)
+# Canonical GG4 + orthogonal SHADOW carry sleeve routing (SSOT: config/constants.py & quant_policy.py)
 _SLEEVES_BY_REGIME: dict[str, tuple[str, ...]] = {
-    "TREND": ("S1_0DTE_BO_EMA", "S2_PM_PB_CR"),
-    "BREAKOUT_TRANSITION": ("S1_0DTE_BO_EMA",),
+    "TREND": ("S1_0DTE_BO_EMA", "S2_PM_PB_CR", "GAMMA_BLAST_30M_CARRY"),
+    "BREAKOUT_TRANSITION": ("S1_0DTE_BO_EMA", "GAMMA_BLAST_30M_CARRY"),
     "BALANCE": ("S3_0DTE_GEX_FLY", "S4_0DTE_CONDOR_COMB"),
     "EXHAUSTION": ("S3_0DTE_GEX_FLY",),
     "SHOCK_EVENT": ("S2_PM_PB_CR",),
     "UNAVAILABLE": (),
 }
+
+
+def canonical_regime_bucket(raw_regime: Optional[str]) -> str:
+    """Map diverse regime labels onto one canonical contextual bucket for CB/bandit lookups."""
+    u = str(raw_regime or "").upper().strip()
+    if not u or u in ("UNAVAILABLE", "UNKNOWN"):
+        return "UNKNOWN"
+    if any(k in u for k in ("SHOCK", "CRASH", "EXTREME", "TAIL", "EVENT")):
+        return "SHOCK"
+    if "EXHAUST" in u:
+        return "EXHAUSTION"
+    if any(k in u for k in ("TREND", "BREAKOUT", "EXPANSION", "ACCUMULATION", "DISTRIBUTION")):
+        return "TREND"
+    return "BALANCE"
+
+
+def _compute_soft_regime_probs(
+    *,
+    active_state: RegimeStateName,
+    adx_14: Optional[float] = None,
+    chop_index: Optional[float] = None,
+    net_gex_regime: Optional[str] = None,
+    live_vix: Optional[float] = None,
+    bocpd_break: bool = False,
+    event_shield_active: bool = False,
+) -> dict[str, float]:
+    """Compute smooth continuous regime probabilities (TREND, BALANCE, SHOCK) summing to 1.0."""
+    if active_state == "UNAVAILABLE":
+        return {}
+    if event_shield_active:
+        return {"TREND": 0.05, "BALANCE": 0.05, "SHOCK": 0.90}
+
+    p_trend = 0.0
+    p_bal = 0.0
+    p_shock = 0.0
+    if adx_14 is not None:
+        t_sig = max(
+            0.0,
+            min(
+                1.0, (float(adx_14) - ADX_CHOP_MAX) / max(1.0, ADX_STRONG_TREND_MIN - ADX_CHOP_MAX)
+            ),
+        )
+        p_trend += 1.2 * t_sig
+        p_bal += 1.2 * (1.0 - t_sig)
+    if chop_index is not None:
+        c_sig = max(
+            0.0,
+            min(
+                1.0,
+                (CHOP_SEVERE_MIN - float(chop_index))
+                / max(1.0, CHOP_SEVERE_MIN - CHOP_TRENDING_MAX),
+            ),
+        )
+        p_trend += 1.0 * c_sig
+        p_bal += 1.0 * (1.0 - c_sig)
+    gex_u = str(net_gex_regime or "").upper()
+    if gex_u == "NEGATIVE":
+        p_trend += 0.7
+    elif gex_u == "POSITIVE":
+        p_bal += 0.7
+    if bocpd_break:
+        p_trend += 0.6
+        p_shock += 0.3
+    if live_vix is not None and live_vix > 0:
+        if live_vix > VIX_ELEVATED_MAX:
+            p_shock += 2.0
+        elif live_vix > 17.5:
+            p_shock += 0.6 * ((float(live_vix) - 17.5) / max(1.0, VIX_ELEVATED_MAX - 17.5))
+    # Fallback anchor strictly from active discrete state when continuous metrics are sparse
+    if (p_trend + p_bal + p_shock) <= 1e-6:
+        if active_state in ("TREND", "BREAKOUT_TRANSITION"):
+            p_trend = 1.0
+        elif active_state == "SHOCK_EVENT":
+            p_shock = 1.0
+        else:
+            p_bal = 1.0
+    tot = p_trend + p_bal + p_shock
+    return {
+        "TREND": round(p_trend / tot, 3),
+        "BALANCE": round(p_bal / tot, 3),
+        "SHOCK": round(p_shock / tot, 3),
+    }
 
 
 @dataclass(frozen=True)
@@ -54,6 +136,11 @@ class UnifiedRegimeSnapshot:
     allow_counter_trend_fade: bool
     allow_breakout_chase: bool
     reason: str
+    regime_probs: dict[str, float] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.regime_probs is None:
+            object.__setattr__(self, "regime_probs", {})
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -190,6 +277,15 @@ def update_unified_regime_state(
     prefer_spread = bool(
         active_state in ("SHOCK_EVENT", "EXHAUSTION") or (live_vix is not None and live_vix >= 17.5)
     )
+    soft_probs = _compute_soft_regime_probs(
+        active_state=active_state,
+        adx_14=adx_14,
+        chop_index=chop_index,
+        net_gex_regime=net_gex_regime,
+        live_vix=live_vix,
+        bocpd_break=bocpd_break,
+        event_shield_active=event_shield_active,
+    )
     snap = UnifiedRegimeSnapshot(
         symbol=clean,
         state=active_state,
@@ -201,6 +297,7 @@ def update_unified_regime_state(
         allow_counter_trend_fade=active_state in ("BALANCE", "EXHAUSTION"),
         allow_breakout_chase=active_state in ("TREND", "BREAKOUT_TRANSITION"),
         reason=reason,
+        regime_probs=soft_probs,
     )
     _REGIME_CACHE.set(clean, snap)
     return snap

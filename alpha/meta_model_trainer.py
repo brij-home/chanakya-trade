@@ -260,9 +260,9 @@ def _compute_sleeve_priors(
     prior_strength: float,
     *,
     halflife_trades: float = 25.0,
-    ewma_weight: float = 0.50,
+    ewma_weight: float = 0.0,
 ) -> dict[str, float]:
-    """Compute Beta-Binomial sleeve priors blending expanding mean and EWMA recency."""
+    """Compute expanding Beta-Binomial sleeve priors (zero streak-chasing EWMA by default)."""
     priors: dict[str, float] = {}
     decay = 0.5 ** (1.0 / max(5.0, float(halflife_trades)))
     lam = min(1.0, max(0.0, float(ewma_weight)))
@@ -283,7 +283,7 @@ def _fit_fold_calibrated_bundle(
     sleeves_tr: Sequence[str],
     runtime_profile: RuntimeProfile,
     *,
-    prior_strength: float = 30.0,
+    prior_strength: float = 45.0,
 ) -> dict[str, Any]:
     """Fit per-sleeve priors, stratified ensemble, and inner-OOF regularized logit-shrinkage weights."""
     p_glob = float(_clip_prob(np.mean(y_tr)))

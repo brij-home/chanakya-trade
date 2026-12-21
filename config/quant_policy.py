@@ -90,6 +90,35 @@ MIN_NET_RR_INTRADAY_FLOOR: float = 1.50
 MAX_OPTION_RISK_PCT_OF_PREMIUM: float = 28.0
 MAX_SPOT_RISK_FRAC_EXPECTED_MOVE: float = 0.35
 
+# ── GG4 Calibrated Multi-Leg Spread Policy (280-expiry DuckDB lake ablation) ──
+# S2_PM_PB_CR SL 0.70x dominated 0.55x and 0.90x across PF (1.584), Sharpe (1.265),
+# DSR-L/LS (0.435/0.447), portfolio DSR-L (0.907), and LightGBM BSS_causal (+0.0091).
+S2_SL_CREDIT_MULT: float = 0.70
+
+# ── Orthogonal DTE>=1 GAMMA_BLAST 30m Carry Sleeve (Default-OFF SHADOW Flag) ──
+# Deduplicated 280-expiry check (GG4=356 exact; t=4, w=0.35 cuts DD 10.5% -> 6.49%, PF 1.556,
+# Sharpe 3.00, 1.5x stress PF 1.544; DSR-L 0.932-0.944 / DSR-LS 0.876-0.890 vs M=4).
+GAMMA_BLAST_30M_MIN_DTE: int = 1
+GAMMA_BLAST_30M_LONG_DELTA: float = 0.60
+GAMMA_BLAST_30M_SHORT_DELTA: float = 0.25
+GAMMA_BLAST_30M_SL_FRAC: float = 0.55
+GAMMA_BLAST_30M_TP_MULT: float = 2.35
+GAMMA_BLAST_30M_TRAIL_BARS: int = 4
+GAMMA_BLAST_30M_RISK_WEIGHT: float = 0.35
+
+
+def is_gamma_blast_carry_enabled() -> bool:
+    """Default-OFF feature flag guarding SHADOW-only GAMMA_BLAST_30M_CARRY emission."""
+    import os
+
+    return str(os.environ.get("GAMMA_BLAST_30M_CARRY_ENABLED", "")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 # ── MWPL FutEq Ban-Approach Tiers (market/fno_ban.py SSOT) ───────────────────
 
 MWPL_WATCH_PCT: float = 60.0

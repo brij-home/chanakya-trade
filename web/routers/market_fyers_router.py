@@ -18,29 +18,28 @@ from fastapi import APIRouter, HTTPException, Request
 
 logger = logging.getLogger("chanakya.web.routers.market_data")
 router = APIRouter(tags=["Market Intelligence", "Market Data"])
+from web.routers.broker_status_helpers import (
+    extract_funds_summary,
+    extract_profile_field,
+    mask_email as _mask_email,
+    resolve_flattrade_ws_telemetry,
+    resolve_fyers_ws_telemetry,
+)
 from web.routers.market_flow_router import _reject_unmanaged_broker_mutation
 
 
 @router.get("/api/market/fyers/status", tags=["Broker Diagnostics"])
 async def get_fyers_status_endpoint():
-    """
-    Returns Fyers API v3 institutional integration status:
-    authentication, profile, funds, websocket connectivity, and role assignment.
-    """
+    """Returns Fyers API v3 status: auth, profile, funds, WS connectivity, and roles."""
     from brokers.session import get_all_brokers, get_data_broker_key, get_execution_broker_key
     from market.websocket import ws_manager
 
-    all_brokers = get_all_brokers()
-    fyers = all_brokers.get("fyers")
+    fyers = get_all_brokers().get("fyers")
     if not fyers:
-        return {
-            "connected": False,
-            "error": "Fyers broker not registered or session not active",
-        }
+        return {"connected": False, "error": "Fyers broker not registered or session not active"}
 
     is_auth = False
-    profile = {}
-    funds = {}
+    profile, funds = {}, {}
     try:
         is_auth = fyers.is_authenticated()
         if is_auth:
@@ -49,52 +48,32 @@ async def get_fyers_status_endpoint():
     except Exception as e:
         logger.debug("Fyers diagnostics error: %s", e)
 
+    ws_connected, cached_ticks_count, telemetry_source = resolve_fyers_ws_telemetry(ws_manager)
     return {
         "connected": True,
         "authenticated": is_auth,
+        "telemetry_source": telemetry_source,
         "roles": {
             "is_data_primary": get_data_broker_key() == "fyers",
             "is_execution_primary": get_execution_broker_key() == "fyers",
         },
-        "websocket": {
-            "connected": bool(ws_manager.connected),
-            "cached_ticks_count": len(ws_manager.get_all_ticks()),
-        },
+        "websocket": {"connected": ws_connected, "cached_ticks_count": cached_ticks_count},
         "profile": {
-            "name": getattr(profile, "name", "")
-            if hasattr(profile, "name")
-            else (profile.get("name", "") if isinstance(profile, dict) else ""),
-            "fy_id": getattr(profile, "user_id", "")
-            if hasattr(profile, "user_id")
-            else (profile.get("fy_id", "") if isinstance(profile, dict) else ""),
-            "email": getattr(profile, "email", "")
-            if hasattr(profile, "email")
-            else (profile.get("email", "") if isinstance(profile, dict) else ""),
+            "name": extract_profile_field(profile, "name"),
+            "fy_id": extract_profile_field(profile, "user_id", "fy_id"),
+            "email": _mask_email(extract_profile_field(profile, "email")),
         },
-        "funds": {
-            "available_cash": getattr(funds, "available_cash", 0.0)
-            if hasattr(funds, "available_cash")
-            else (funds.get("available_cash", 0.0) if isinstance(funds, dict) else 0.0),
-            "used_margin": getattr(funds, "used_margin", 0.0)
-            if hasattr(funds, "used_margin")
-            else (funds.get("used_margin", 0.0) if isinstance(funds, dict) else 0.0),
-            "total_balance": getattr(funds, "total_balance", 0.0)
-            if hasattr(funds, "total_balance")
-            else (funds.get("total_balance", 0.0) if isinstance(funds, dict) else 0.0),
-        },
+        "funds": extract_funds_summary(funds),
     }
 
 
 @router.get("/api/flattrade/status", tags=["Flattrade Integration"])
 async def get_flattrade_status_endpoint():
-    """
-    Returns Flattrade Pi Connect institutional integration status:
-    authentication, profile, funds, and role assignment.
-    """
+    """Returns Flattrade Pi Connect status: auth, profile, funds, and roles."""
     from brokers.session import get_all_brokers, get_data_broker_key, get_execution_broker_key
+    from market.streaming import market_streams
 
-    all_brokers = get_all_brokers()
-    flattrade = all_brokers.get("flattrade")
+    flattrade = get_all_brokers().get("flattrade")
     if not flattrade:
         try:
             from brokers.flattrade import FlattradeAPI
@@ -114,8 +93,7 @@ async def get_flattrade_status_endpoint():
         }
 
     is_auth = False
-    profile = {}
-    funds = {}
+    profile, funds = {}, {}
     try:
         is_auth = flattrade.is_authenticated()
         if is_auth:
@@ -124,51 +102,25 @@ async def get_flattrade_status_endpoint():
     except Exception as e:
         logger.debug("Flattrade diagnostics error: %s", e)
 
-    from market.streaming import market_streams
-
-    stream_status = market_streams.status("flattrade")
-    ws_sock = getattr(getattr(flattrade, "_ws", None), "sock", None)
-    ws_connected = bool(ws_sock and getattr(ws_sock, "connected", False))
-    subscriptions = list(getattr(flattrade, "_subscriptions", set()))
-
+    ws_payload, telemetry_source = resolve_flattrade_ws_telemetry(
+        flattrade, market_streams.status("flattrade")
+    )
     return {
         "connected": True,
         "authenticated": is_auth,
+        "telemetry_source": telemetry_source,
         "roles": {
             "is_data_primary": get_data_broker_key() == "flattrade",
             "is_execution_primary": get_execution_broker_key() == "flattrade",
         },
-        "websocket": {
-            "connected": ws_connected,
-            "state": stream_status.state,
-            "subscriptions_count": len(subscriptions),
-            "last_event_at": stream_status.last_event_at,
-            "dropped_events": stream_status.dropped_events,
-            "subscriptions": subscriptions[:50],
-        },
+        "websocket": ws_payload,
         "profile": {
-            "name": getattr(profile, "name", "")
-            if hasattr(profile, "name")
-            else (profile.get("name", "") if isinstance(profile, dict) else ""),
-            "user_id": getattr(profile, "user_id", "")
-            if hasattr(profile, "user_id")
-            else (profile.get("user_id", "") if isinstance(profile, dict) else ""),
+            "name": extract_profile_field(profile, "name"),
+            "user_id": extract_profile_field(profile, "user_id"),
             "account_id": getattr(flattrade, "account_id", ""),
-            "email": getattr(profile, "email", "")
-            if hasattr(profile, "email")
-            else (profile.get("email", "") if isinstance(profile, dict) else ""),
+            "email": _mask_email(extract_profile_field(profile, "email")),
         },
-        "funds": {
-            "available_cash": getattr(funds, "available_cash", 0.0)
-            if hasattr(funds, "available_cash")
-            else (funds.get("available_cash", 0.0) if isinstance(funds, dict) else 0.0),
-            "used_margin": getattr(funds, "used_margin", 0.0)
-            if hasattr(funds, "used_margin")
-            else (funds.get("used_margin", 0.0) if isinstance(funds, dict) else 0.0),
-            "total_balance": getattr(funds, "total_balance", 0.0)
-            if hasattr(funds, "total_balance")
-            else (funds.get("total_balance", 0.0) if isinstance(funds, dict) else 0.0),
-        },
+        "funds": extract_funds_summary(funds),
     }
 
 

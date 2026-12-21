@@ -360,12 +360,40 @@ def allocate_portfolio_sleeves(
     )
 
 
+def compute_drawdown_heat_scalar(drawdown_pct: float) -> float:
+    """Progressive portfolio-level drawdown throttle (never widens risk during drawdown)."""
+    dd = abs(float(drawdown_pct or 0.0))
+    if dd >= 8.0:
+        return 0.0
+    if dd >= 5.0:
+        return 0.25
+    if dd >= 3.0:
+        return 0.50
+    return 1.0
+
+
+def compute_effective_edge_to_cost_ratio(
+    expected_move_rs: float,
+    estimated_cost_rs: float,
+    *,
+    realized_slippage_bps: Optional[float] = None,
+    baseline_slippage_bps: float = 12.0,
+) -> float:
+    """Adjust expected-move-to-cost ratio using live realized slippage telemetry (online TCO loop)."""
+    if expected_move_rs <= 0 or estimated_cost_rs <= 0:
+        return 0.0
+    mult = 1.0
+    if realized_slippage_bps is not None and baseline_slippage_bps > 0:
+        mult = max(0.75, min(3.0, float(realized_slippage_bps) / float(baseline_slippage_bps)))
+    return round(float(expected_move_rs) / max(1e-6, float(estimated_cost_rs) * mult), 3)
+
+
 def build_live_portfolio_allocation_snapshot(
     *,
     total_capital_inr: float = 500_000.0,
     is_expiry_day: bool = False,
 ) -> dict[str, Any]:
-    """Read-only diagnostic snapshot combining latest MTM state and default F&O sleeves."""
+    """Read-only diagnostic snapshot combining latest MTM state and real promoted F&O sleeves."""
     curr_mtm = 0.0
     hw_mtm = 0.0
     try:
@@ -390,43 +418,66 @@ def build_live_portfolio_allocation_snapshot(
     except Exception as exc:
         logger.debug("[portfolio_allocator] Regime lookup fell back to default: %s", exc)
 
-    # Diagnostic reference sleeves (fail closed when zero live sleeve evidence exists)
+    from config.quant_policy import GAMMA_BLAST_30M_RISK_WEIGHT, is_gamma_blast_carry_enabled
+
+    # Pull honest persisted GG4 sleeve promotion states (fail-closed if artifact missing)
+    promoted_set: set[str] = set()
+    try:
+        from alpha.meta_model import load_persisted_meta_artifact
+
+        art = load_persisted_meta_artifact()
+        if art is not None:
+            promoted_set = {str(s).upper() for s in (art.promoted_sleeves or ())}
+    except Exception as exc:
+        logger.debug("[portfolio_allocator] Persisted meta artifact lookup skipped: %s", exc)
+
+    gb_on = is_gamma_blast_carry_enabled()
     ref_sleeves = [
         SleeveBudgetInput(
-            sleeve_id="VRP_OPTIONS",
+            sleeve_id="S1_0DTE_BO_EMA",
+            realized_vol_pct=18.0,
+            half_kelly_fraction=0.06,
+            cost_gate_passed=("S1_0DTE_BO_EMA" in promoted_set),
+            recommended_lots=1 if "S1_0DTE_BO_EMA" in promoted_set else 0,
+            instrument_class="OPTIONS",
+            correlation_group="0DTE_DIRECTIONAL",
+        ),
+        SleeveBudgetInput(
+            sleeve_id="S2_PM_PB_CR",
+            realized_vol_pct=14.0,
+            half_kelly_fraction=0.05,
+            cost_gate_passed=("S2_PM_PB_CR" in promoted_set),
+            recommended_lots=1 if "S2_PM_PB_CR" in promoted_set else 0,
+            instrument_class="OPTIONS",
+            correlation_group="INDEX_CREDIT_PULLBACK",
+        ),
+        SleeveBudgetInput(
+            sleeve_id="S3_0DTE_GEX_FLY",
             realized_vol_pct=14.0,
             half_kelly_fraction=0.06,
-            cost_gate_passed=True,
-            recommended_lots=1,
+            cost_gate_passed=("S3_0DTE_GEX_FLY" in promoted_set),
+            recommended_lots=1 if "S3_0DTE_GEX_FLY" in promoted_set else 0,
             instrument_class="OPTIONS",
-            correlation_group="INDEX_VOL",
+            correlation_group="0DTE_THETA",
         ),
         SleeveBudgetInput(
-            sleeve_id="TREND_OPTIONS",
-            realized_vol_pct=18.0,
+            sleeve_id="S4_0DTE_CONDOR_COMB",
+            realized_vol_pct=15.0,
             half_kelly_fraction=0.05,
-            cost_gate_passed=True,
-            recommended_lots=1,
+            cost_gate_passed=("S4_0DTE_CONDOR_COMB" in promoted_set),
+            recommended_lots=1 if "S4_0DTE_CONDOR_COMB" in promoted_set else 0,
             instrument_class="OPTIONS",
-            correlation_group="INDEX_DIRECTIONAL",
+            correlation_group="0DTE_THETA",
         ),
         SleeveBudgetInput(
-            sleeve_id="DISPERSION",
-            realized_vol_pct=16.0,
-            half_kelly_fraction=0.04,
-            cost_gate_passed=True,
-            recommended_lots=1,
+            sleeve_id="GAMMA_BLAST_30M_CARRY",
+            realized_vol_pct=20.0,
+            half_kelly_fraction=0.05 * GAMMA_BLAST_30M_RISK_WEIGHT,
+            cost_gate_passed=gb_on,
+            recommended_lots=1 if gb_on else 0,
             instrument_class="OPTIONS",
-            correlation_group="INDEX_VOL",
-        ),
-        SleeveBudgetInput(
-            sleeve_id="TREND_FUTURES_RESEARCH",
-            realized_vol_pct=18.0,
-            half_kelly_fraction=0.05,
-            cost_gate_passed=True,
-            recommended_lots=1,
-            instrument_class="FUTURES",
-            correlation_group="INDEX_DIRECTIONAL",
+            correlation_group="DTE1PLUS_CARRY",
+            strategy_regime_affinity=GAMMA_BLAST_30M_RISK_WEIGHT,
         ),
     ]
     return allocate_portfolio_sleeves(

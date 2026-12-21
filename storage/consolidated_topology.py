@@ -84,6 +84,34 @@ def resolve_store_path(store_key: str, legacy_filename: str) -> Path:
     return app_data_path(legacy_filename)
 
 
+def get_component_schema_version(
+    conn: object,
+    *,
+    component: str,
+    fallback_user_version: bool = False,
+) -> int:
+    """Read a component's schema version from ``_schema_migrations``.
+
+    When ``fallback_user_version`` is True (legacy single-component DBs only),
+    falls back to ``PRAGMA user_version`` if ``_schema_migrations`` or the row is absent.
+    For consolidated multi-component DBs keep it False so missing component rows fail closed as 0.
+    """
+    has_table = conn.execute(  # type: ignore[attr-defined]
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_schema_migrations'"
+    ).fetchone()
+    if has_table:
+        row = conn.execute(  # type: ignore[attr-defined]
+            "SELECT version FROM _schema_migrations WHERE component = ?",
+            (component,),
+        ).fetchone()
+        if row is not None and row[0] is not None:
+            return int(row[0])
+    if fallback_user_version:
+        uv_row = conn.execute("PRAGMA user_version").fetchone()  # type: ignore[attr-defined]
+        return int(uv_row[0] or 0) if uv_row else 0
+    return 0
+
+
 def apply_component_migrations(
     conn: object,
     *,

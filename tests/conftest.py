@@ -396,10 +396,14 @@ def pytest_unconfigure(config: pytest.Config) -> None:
         except Exception:
             pass
     elif not worker_id:
+        import time
+
+        cutoff = time.time() - 600.0
         for _gw_dir in _TEST_DATA_DIR.parent.glob(".pytest_trading_platform_gw*"):
             try:
-                shutil.rmtree(_gw_dir, ignore_errors=True)
-            except Exception:
+                if _gw_dir.stat().st_mtime < cutoff:
+                    shutil.rmtree(_gw_dir, ignore_errors=True)
+            except OSError:
                 pass
 
 

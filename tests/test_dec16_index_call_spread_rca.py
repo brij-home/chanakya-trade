@@ -270,12 +270,18 @@ def test_scrutiny_ev_uses_mandated_spread_rr_instead_of_naked_option():
 
 def test_gex_regime_coherent_when_spot_below_zero_gamma_flip():
     """If net_gex > 0 overall but spot < gex_flip_strike, regime must be NEGATIVE_GAMMA_ACCELERATION."""
+    from datetime import datetime, timedelta
+    from config.constants import IST
+
     spot = 25842.65
+    # Keep expiry at a deterministic +7d horizon so the fixture never decays with wall-clock date
+    # (authored on 2026-12-16 targeting 2026-12-22, ~6 DTE).
+    future_exp = (datetime.now(IST).date() + timedelta(days=7)).isoformat()
     # Heavy Put Wall at 25800 pulls cumulative GEX negative up to 26000+, while far Calls push total net_gex >= 0
     chain = [
-        {"strike": 25800.0, "option_type": "PE", "oi": 200000, "iv": 14.0, "expiry": "2026-12-22"},
-        {"strike": 26000.0, "option_type": "CE", "oi": 150000, "iv": 14.0, "expiry": "2026-12-22"},
-        {"strike": 26200.0, "option_type": "CE", "oi": 180000, "iv": 14.0, "expiry": "2026-12-22"},
+        {"strike": 25800.0, "option_type": "PE", "oi": 200000, "iv": 14.0, "expiry": future_exp},
+        {"strike": 26000.0, "option_type": "CE", "oi": 150000, "iv": 14.0, "expiry": future_exp},
+        {"strike": 26200.0, "option_type": "CE", "oi": 180000, "iv": 14.0, "expiry": future_exp},
     ]
     gex = compute_chain_gex(chain, spot=spot, underlying="NIFTY", lot_size=65)
     assert gex["gex_flip_strike"] > spot
