@@ -186,16 +186,21 @@ def get_macro_drivers_state() -> dict[str, MacroDriverState]:
         from market.gift_nifty import get_gift_nifty
 
         gn = get_gift_nifty()
-        if gn and gn.status == "OK":
-            gap_pct = gn.implied_gap_pct or 0.0
-            imp = _get_driver_impulse_level("gift_nifty", gap_pct)
+        if gn and float(getattr(gn, "ltp", 0.0) or 0.0) > 0:
+            raw_gap = getattr(gn, "implied_gap_pct", None)
+            chg_pct = (
+                float(raw_gap)
+                if raw_gap is not None
+                else float(getattr(gn, "change_pct", 0.0) or 0.0)
+            )
+            imp = _get_driver_impulse_level("gift_nifty", chg_pct)
             drivers["gift_nifty"] = MacroDriverState(
                 key="gift_nifty",
-                name="GIFT Nifty Basis Lead",
-                ltp=gn.gift_price,
-                change_pct=gap_pct,
+                name="GIFT Nifty Lead",
+                ltp=float(gn.ltp),
+                change_pct=chg_pct,
                 impulse_level=imp,
-                as_of=gn.as_of or now_str,
+                as_of=now_str,
             )
     except Exception as e_gn:
         logger.debug(f"[IntermarketTransmission] GIFT Nifty driver note: {e_gn}")

@@ -389,10 +389,18 @@ async def trigger_full_system_resync(universe: str = "NIFTY500"):
 
 @router.get("/api/provider_health", tags=["Observability"])
 async def get_provider_health():
-    """P3-A Provider Health: Data source freshness and stale-rate monitoring."""
+    """P3-A Provider Health: Unified Control + Compute data source freshness & stale-rate monitoring."""
+    from engine.compute_telemetry import merge_provider_health, read_fresh_compute_telemetry
     from engine.observability import get_registry
 
-    return get_registry().get_provider_health()
+    local_health = get_registry().get_provider_health()
+    comp_tel = await asyncio.to_thread(read_fresh_compute_telemetry)
+    if isinstance(comp_tel, dict) and isinstance(comp_tel.get("provider_health"), dict):
+        merged = merge_provider_health(local_health, comp_tel["provider_health"])
+        if isinstance(merged, dict):
+            merged.setdefault("telemetry_source", "SPLIT_CONTROL_PLUS_COMPUTE")
+        return merged
+    return local_health
 
 
 @router.get("/api/correlation_ids", tags=["Observability"])

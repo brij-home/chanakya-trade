@@ -130,6 +130,7 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             has_structural_sweep=has_sweep,
             direction=str(getattr(alert, "direction", "") or "").upper(),
             has_flow_confirmation=has_flow,
+            symbol=clean_sym,
         )
         if not is_elig:
             if is_test_runner and getattr(regime, "regime", "") == "UNAVAILABLE":

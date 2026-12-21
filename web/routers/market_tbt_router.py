@@ -94,13 +94,28 @@ async def get_fyers_50_depth_endpoint(symbol: str):
     )
     from market.fyers_tbt_manager import fyers_tbt_manager
 
+    from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS
+
+    _raw_up = str(symbol or "").strip().upper()
+    _clean_tbt = _raw_up.split(":")[-1].strip()
+    if _raw_up.startswith(("BSE:", "BFO:")) or _clean_tbt in BSE_INDEX_OPTION_ROOTS:
+        return {
+            "status": "ok",
+            "data": {
+                "symbol": _clean_tbt,
+                "status": "UNSUPPORTED_EXCHANGE",
+                "fallback_depth": "WS_DEPTH_5",
+                "message": "Fyers 50-depth TBT supports NSE/NFO only; use 5-level WS depth for BSE/BFO.",
+                "bids": [],
+                "asks": [],
+                "bid_walls": [],
+                "ask_walls": [],
+            },
+        }
     if is_broker_ws_delegated_to_compute():
         bridged = await asyncio.to_thread(get_bridged_tbt_depth, symbol)
         if bridged:
             return {"status": "ok", "data": bridged}
-        from config.constants import FNO_INDEX_ROOTS
-
-        _clean_tbt = symbol.split(":")[-1].strip().upper()
         if _clean_tbt not in FNO_INDEX_ROOTS:
             await asyncio.to_thread(
                 enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": [symbol]}

@@ -985,6 +985,7 @@ def is_detector_eligible_for_regime(
     sector_rs_lagging: bool = False,
     has_flow_confirmation: bool = False,
     time_horizon: str = "INTRADAY",
+    symbol: str = "",
 ) -> tuple[bool, str]:
     """Evaluates if a specific detector is eligible under the current regime (backward-compatible wrapper)."""
     ok, reason, _, _ = evaluate_regime_adaptation(
@@ -997,5 +998,6 @@ def is_detector_eligible_for_regime(
         sector_rs_lagging=sector_rs_lagging,
         has_flow_confirmation=has_flow_confirmation,
         time_horizon=time_horizon,
+        symbol=symbol,
     )
     return ok, reason
