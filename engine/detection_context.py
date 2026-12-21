@@ -57,6 +57,8 @@ class DetectionContext:
     timestamp: datetime = field(default_factory=lambda: datetime.now(IST))
     environment: str = "LIVE"
     extra_metrics: dict[str, Any] = field(default_factory=dict)
+    prev_day_high: Optional[float] = None
+    prev_day_low: Optional[float] = None
 
     @property
     def is_index(self) -> bool:
@@ -753,8 +755,16 @@ def register_default_detectors() -> None:
                 vwap=ctx.vwap,
                 day_high=ctx.day_high,
                 day_low=ctx.day_low,
-                prev_day_high=ctx.prev_day_high,
-                prev_day_low=ctx.prev_day_low,
+                prev_day_high=(
+                    ctx.prev_day_high
+                    if ctx.prev_day_high is not None
+                    else ctx.extra_metrics.get("prev_day_high")
+                ),
+                prev_day_low=(
+                    ctx.prev_day_low
+                    if ctx.prev_day_low is not None
+                    else ctx.extra_metrics.get("prev_day_low")
+                ),
                 ohlcv_5m=ctx.candles_5m,
                 ref_time=ctx.timestamp,
             )

@@ -773,6 +773,7 @@ def evaluate_regime_adaptation(
     sector_rs_lagging: bool = False,
     has_flow_confirmation: bool = False,
     time_horizon: str = "INTRADAY",
+    symbol: str = "",
 ) -> tuple[bool, str, float, Optional[str]]:
     """Evaluate detector eligibility + adaptive size scaling & execution vehicle override across 6 directional regimes."""
     if getattr(regime, "data_status", "AVAILABLE") != "AVAILABLE" or regime.regime == "UNAVAILABLE":
@@ -896,15 +897,29 @@ def evaluate_regime_adaptation(
                         None,
                     )
             elif atype in ("SQUEEZE_BREAKDOWN", "INTRADAY_BREAKDOWN_SPARK"):
+                from config.constants import FNO_INDEX_ROOTS
+
+                clean_sym_u = (
+                    str(symbol or "").upper().replace("NSE:", "").replace("BSE:", "").strip()
+                )
+                is_idx_root = clean_sym_u in FNO_INDEX_ROOTS
                 rvol_floor = 1.60 if sector_rs_lagging else 2.20
                 if not has_structural_sweep and rvol < rvol_floor:
-                    tag = (
-                        "Lagging Relative Strength Sector" if sector_rs_lagging else "General Stock"
+                    if is_idx_root:
+                        tag = "Index Underlying"
+                    elif sector_rs_lagging:
+                        tag = "Lagging Relative Strength Sector"
+                    else:
+                        tag = "General Stock"
+                    rvol_note = (
+                        "RVOL unavailable on zero-volume spot index"
+                        if (is_idx_root and rvol <= 0.0)
+                        else f"got {rvol:.2f}x"
                     )
                     return (
                         False,
                         f"Suppressed by Regime Governor: {regime.regime} active ({tag}). "
-                        f"Short breakdown requires RVOL >= {rvol_floor:.2f}x (got {rvol:.2f}x) or verified SMC sweep to avoid bear traps.",
+                        f"Short breakdown requires RVOL >= {rvol_floor:.2f}x ({rvol_note}) or verified SMC sweep to avoid bear traps.",
                         0.0,
                         None,
                     )
@@ -970,6 +985,7 @@ def is_detector_eligible_for_regime(
     sector_rs_lagging: bool = False,
     has_flow_confirmation: bool = False,
     time_horizon: str = "INTRADAY",
+    symbol: str = "",
 ) -> tuple[bool, str]:
     """Evaluates if a specific detector is eligible under the current regime (backward-compatible wrapper)."""
     ok, reason, _, _ = evaluate_regime_adaptation(
@@ -982,5 +998,6 @@ def is_detector_eligible_for_regime(
         sector_rs_lagging=sector_rs_lagging,
         has_flow_confirmation=has_flow_confirmation,
         time_horizon=time_horizon,
+        symbol=symbol,
     )
     return ok, reason

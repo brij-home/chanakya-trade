@@ -282,7 +282,7 @@ def test_participant_oi_returns_explicit_unavailable_when_archive_missing(monkey
     assert summary.status == "UNAVAILABLE"
     assert summary.provenance == "UNAVAILABLE"
     assert summary.as_of_date == ""
-    assert summary.fii_index_long_ratio == 0.0
+    assert summary.fii_index_long_ratio is None
 
 
 def test_stock_fno_catalysts_pead_delivery_mwpl_and_signal_policy_ban_gate(monkeypatch):

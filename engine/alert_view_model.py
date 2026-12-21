@@ -317,6 +317,9 @@ from engine.alert_view_models.formatting import (  # noqa: E402,F401
     strip_provenance_and_icons,
     wrap_expandable_blockquote,
 )
+from engine.alert_view_models.desktop_vm import (  # noqa: E402,F401
+    build_alert_view_model,
+)
 from engine.alert_view_models.hedge_plan_vm import (  # noqa: E402,F401
     format_runway_progress_bar,
     humanize_decisive_action,
@@ -352,4 +355,5 @@ __all__ = [
     "wrap_expandable_blockquote",
     "humanize_decisive_action",
     "format_runway_progress_bar",
+    "build_alert_view_model",
 ]

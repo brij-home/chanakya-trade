@@ -428,7 +428,7 @@ def generate_quantitative_fallback(
             )
             guidance = f"Long MCX {sym} near ₹{ltp:,.1f}; SL below ₹{sl:,.1f}; book 50% at ₹{t1:,.1f} and trail on 5m candle."
         return result_cls(
-            status="APPROVED",
+            status="QUANT_VERIFIED",
             score=score,
             logic_confirmation=logic,
             trap_risk_warning=trap,
@@ -461,7 +461,7 @@ def generate_quantitative_fallback(
             )
             guidance = f"Long {sym} near ₹{ltp:.4f}; SL ₹{sl:.4f}; T1 ₹{t1:.4f}; close 50% at T1 and trail tightly."
         return result_cls(
-            status="APPROVED",
+            status="QUANT_VERIFIED",
             score=score,
             logic_confirmation=logic,
             trap_risk_warning=trap,
@@ -513,7 +513,7 @@ def generate_quantitative_fallback(
             )
 
         return result_cls(
-            status="APPROVED",
+            status="QUANT_VERIFIED",
             score=score,
             logic_confirmation=logic,
             trap_risk_warning=trap,
@@ -631,7 +631,7 @@ def generate_quantitative_fallback(
         logic = f"⚡ NARROW CPR TREND RUNWAY: {reg_dict.get('rationale', '')} {logic}"
 
     return result_cls(
-        status="APPROVED",
+        status="QUANT_VERIFIED",
         score=score,
         logic_confirmation=logic,
         trap_risk_warning=trap,

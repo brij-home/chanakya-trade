@@ -1111,9 +1111,41 @@ def run_eod_alert_postmortems(
                 or getattr(alert, "ltp", 0.0)
                 or 0.0
             )
-            sl_p = float(
-                getattr(alert, "initial_stop_loss", None) or getattr(alert, "stop_loss", 0.0) or 0.0
+            _plan_d = getattr(alert, "actionable_plan", None)
+            _plan_d = _plan_d if isinstance(_plan_d, dict) else {}
+            _opt_pd = (
+                _plan_d.get("option_plan") if isinstance(_plan_d.get("option_plan"), dict) else {}
             )
+            is_long = _is_payoff_long(alert)
+
+            # Resolve initial (pre-trail) SL strictly on the loss side of entry_p.
+            # Prevents trailed +0.2% BE stops from collapsing the R denominator and creating -18R/+32R outliers.
+            _sl_candidates = (
+                _opt_pd.get("initial_sl_premium"),
+                _plan_d.get("initial_invalidation_stop"),
+                getattr(alert, "initial_stop_loss", None),
+                getattr(alert, "stop_loss", None),
+            )
+            sl_p = 0.0
+            for _cand in _sl_candidates:
+                try:
+                    _cf = float(_cand or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if _cf <= 0:
+                    continue
+                _on_loss_side = (_cf < entry_p) if is_long else (_cf > entry_p)
+                _min_risk_frac = 0.03 if is_opt_ep else 0.0025
+                if _on_loss_side and abs(entry_p - _cf) >= (entry_p * _min_risk_frac):
+                    sl_p = _cf
+                    break
+            if sl_p <= 0:
+                logger.debug(
+                    f"[AlertPostMortem] Skipping episodic R-multiple for {alert_id}: "
+                    f"no valid pre-trail initial stop-loss on loss side of entry {entry_p}."
+                )
+                continue
+
             t1_p = float(
                 getattr(alert, "target_level", 0.0) or getattr(alert, "target_1", 0.0) or 0.0
             )
@@ -1126,12 +1158,10 @@ def run_eod_alert_postmortems(
                 or entry_p
             )
             is_inv = getattr(alert, "is_invalidated", False)
-            if is_inv and sl_p > 0 and not _is_non_sl_expiry_invalidation(alert):
-                cur_p = sl_p
+            # Never clamp invalidated exits to exact sl_p — preserve real observed slippage/gap-through.
 
             direction = str(getattr(alert, "direction", "BULLISH")).upper()
-            is_long = _is_payoff_long(alert)
-            risk = abs(entry_p - sl_p) if sl_p > 0 and sl_p != entry_p else (entry_p * 0.015)
+            risk = abs(entry_p - sl_p)
             realized_r = round(
                 ((cur_p - entry_p) if is_long else (entry_p - cur_p)) / max(0.01, risk),
                 2,
@@ -1142,7 +1172,7 @@ def run_eod_alert_postmortems(
                 "TARGET" in str(m) for m in milestones
             )
 
-            if t1_reached or realized_r > 0.3:
+            if (t1_reached and realized_r > 0.0) or realized_r > 0.3:
                 outcome_str = "WIN"
             elif is_inv or realized_r < -0.3:
                 outcome_str = "LOSS"
@@ -1151,10 +1181,7 @@ def run_eod_alert_postmortems(
 
             mfe_r = float(getattr(alert, "peak_mfe_r", 0.0) or 0.0)
             mae_r = float(getattr(alert, "peak_mae_r", 0.0) or 0.0)
-            if mfe_r == 0.0 and outcome_str == "WIN":
-                mfe_r = max(1.5, realized_r)
-            if mae_r == 0.0 and outcome_str == "LOSS":
-                mae_r = max(1.0, abs(realized_r))
+            # Never fabricate mfe_r or mae_r when excursion telemetry was not observed.
 
             if outcome_str == "WIN" and mae_r <= 0.30:
                 grade = "A+"
@@ -1236,10 +1263,13 @@ def run_eod_alert_postmortems(
                 vix_regime=vix_reg_str,
                 day_archetype=day_arch,
                 vpin_regime=vpin_reg_str,
-                holding_duration_mins=float(getattr(alert, "holding_duration_mins", 45) or 45),
+                holding_duration_mins=float(getattr(alert, "holding_duration_mins", 0.0) or 0.0),
                 exit_reason=exit_reason,
                 win_loss=outcome_str,
                 narrative=f"[{grade}] {lesson}",
+                provenance="ALERT_FORWARD_PATH",
+                order_id=None,
+                reconciled_digest=None,
             )
             mem_store.record_episode(episode)
             episodic_ingested += 1

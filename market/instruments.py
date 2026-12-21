@@ -325,7 +325,7 @@ CORPORATE_ALIASES: dict[str, str] = {
     "INFOSYS": "INFY",  # Infosys Ltd
     "BANK": "BANKNIFTY",  # Nifty Bank colloquially referred to as BANK in indices/sector snapshots
     "BAJAJFINANCE": "BAJFINANCE",  # Bajaj Finance Ltd
-    "BAJAJFINSERV": "BAJFINSV",  # Bajaj Finserv Ltd
+    "BAJAJFINSERV": "BAJAJFINSV",  # Bajaj Finserv Ltd
     "HUL": "HINDUNILVR",  # Hindustan Unilever Ltd
     "AIRTEL": "BHARTIARTL",  # Bharti Airtel Ltd
     "BHARTI": "BHARTIARTL",

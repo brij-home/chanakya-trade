@@ -611,7 +611,10 @@ def _ws_quotes(
                     clean = inst.split(":")[-1].strip().upper()
                     tick = mstock_ws.get_tick(inst) or mstock_ws.get_tick(clean)
                     if tick and market_active and getattr(tick, "timestamp", 0) > 0:
-                        if (time.time() - tick.timestamp) > 30.0:
+                        _tk_ts = float(tick.timestamp)
+                        if _tk_ts > 1e11:
+                            _tk_ts /= 1000.0
+                        if (time.time() - _tk_ts) > 30.0:
                             tick = None
                     if not tick or getattr(tick, "ltp", 0.0) <= 0:
                         c_tick = ws_manager.get_tick(
@@ -680,8 +683,9 @@ def _ws_quotes(
 
                 if len(result) >= len(instruments):
                     return result
-            except Exception:
-                return {}
+            except Exception as e_ms:
+                logger.debug("[quotes] mStock WS batch fallback: %s", e_ms)
+                return result
 
         # 3. Kotak Neo WebSocket
         if broker_key == "kotak":
@@ -782,8 +786,9 @@ def _ws_quotes(
 
                 if len(result) >= len(instruments):
                     return result
-            except Exception:
-                return {}
+            except Exception as e_ms:
+                logger.debug("[quotes] mStock WS batch fallback: %s", e_ms)
+                return result
 
         # 4. Flattrade WebSocket (Zero-brokerage institutional secondary feed)
         if broker_key == "flattrade":
@@ -1317,22 +1322,40 @@ def get_quote(
                             asks = depth_obj.get("asks", [])
                             bid_p = float(bids[0]["price"]) if bids else None
                             ask_p = float(asks[0]["price"]) if asks else None
-                            q = Quote(
-                                symbol=m_inst,
-                                last_price=ltp,
-                                open=None,
-                                high=None,
-                                low=None,
-                                close=None,
-                                volume=0,
-                                change=0.0,
-                                change_pct=0.0,
-                                bid=bid_p,
-                                ask=ask_p,
-                                vwap=None,
-                                source="STREAM",
+                            _tbt_raw_ts = depth_obj.get("timestamp") or depth_obj.get("received_at")
+                            _tbt_exch_iso = None
+                            if isinstance(_tbt_raw_ts, (int, float)) and _tbt_raw_ts > 0:
+                                _ts_s = (
+                                    float(_tbt_raw_ts) / 1000.0
+                                    if _tbt_raw_ts > 1e11
+                                    else float(_tbt_raw_ts)
+                                )
+                                _tbt_exch_iso = datetime.fromtimestamp(
+                                    _ts_s, tz=timezone.utc
+                                ).isoformat()
+                            q = _enrich_quote(
+                                Quote(
+                                    symbol=m_inst,
+                                    last_price=ltp,
+                                    open=None,
+                                    high=None,
+                                    low=None,
+                                    close=None,
+                                    volume=0,
+                                    change=0.0,
+                                    change_pct=0.0,
+                                    bid=bid_p,
+                                    ask=ask_p,
+                                    vwap=None,
+                                    source="STREAM",
+                                    provider="FYERS_TBT_50",
+                                    data_state="LIVE",
+                                    exchange_timestamp=_tbt_exch_iso,
+                                ),
+                                instrument=m_inst,
                                 provider="FYERS_TBT_50",
-                                data_state="LIVE",
+                                source="STREAM",
+                                correlation_id=None,
                             )
                             result[m_inst] = q
                             with _quote_cache_lock:

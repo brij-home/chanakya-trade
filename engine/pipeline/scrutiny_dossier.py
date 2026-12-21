@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime, time as dtime
 import logging
 import time
-from typing import Any
+from typing import Any, Optional
 
 from config.constants import IST
 
@@ -114,12 +114,22 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
         risk_pts = abs(opt_e - opt_s)
         reward_pts = abs(opt_t - opt_e)
 
-    rr_val = round(reward_pts / risk_pts, 2) if risk_pts > 0 else 2.5
+    rr_val: Optional[float] = round(reward_pts / risk_pts, 2) if risk_pts > 0 else None
 
     # 1. 🦅 EAGLE (direction-symmetric macro alignment)
     nifty_c = flags.get("nifty_change_pct")
     if nifty_c is None:
         nifty_c = metrics.get("nifty_change_pct")
+    if nifty_c is None:
+        try:
+            from engine.market_matrix import get_market_matrix
+
+            _n_stats = get_market_matrix().get_quant_stats("NIFTY")
+            _n_pct = _n_stats.get("day_chg_pct") if isinstance(_n_stats, dict) else None
+            if _n_pct is not None:
+                nifty_c = round(float(_n_pct), 2)
+        except Exception as e_mm_n:
+            logger.debug("[scrutiny_dossier] RAM NIFTY day_chg_pct skipped: %s", e_mm_n)
     raw_dir = str(
         getattr(alert, "direction", "")
         or (alert.get("direction", "") if isinstance(alert, dict) else "")
@@ -182,24 +192,31 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
     chase_pct = (
         round(((ltp / trigger) - 1.0) * 100.0, 2) if (trigger > 0 and ltp >= trigger) else 0.0
     )
-    sniper_confirmed = (rr_val >= 2.0 or flags.get("staged_rr_scaleout", False)) and no_chase_ok
+    sniper_confirmed = (
+        rr_val is not None and (rr_val >= 2.0 or flags.get("staged_rr_scaleout", False))
+    ) and no_chase_ok
 
-    # Mathematical Expected Value (EV) Gate
+    # Mathematical Expected Value (EV) Gate — strictly calibrated only (no assumed win-rate floor)
     # EV = (P_win * Payoff_R) - ((1 - P_win) * 1.0) - Friction_drag
     alert_type = str(getattr(alert, "alert_type", "") or "")
-    p_win = 0.60
+    p_win: Optional[float] = None
     cb_summary: dict[str, Any] = {}
     try:
         from engine.detector_circuit_breaker import detector_circuit_breaker
 
         cb_m = detector_circuit_breaker.get_metrics(alert_type)
         cb_summary = cb_m.to_dict()
-        if cb_m.sample_count >= 5:
-            p_win = max(0.40, min(0.85, cb_m.win_rate))
+        if (
+            getattr(cb_m, "calibration_status", "UNCALIBRATED") == "CALIBRATED"
+            and cb_m.sample_count >= 5
+            and cb_m.win_rate is not None
+            and 0.0 <= float(cb_m.win_rate) <= 1.0
+        ):
+            p_win = float(cb_m.win_rate)
     except Exception as e_suppressed:
         logger.debug(f"[engine.alert_scrutiny] Non-fatal exception suppressed: {e_suppressed}")
 
-    # Friction drag (bid-ask slippage + STT/exchange transaction fees)
+    # Friction drag (bid-ask slippage + statutory STT/exchange transaction fees)
     is_fno = bool(
         getattr(alert, "contract_symbol", None)
         or getattr(alert, "option_type", None)
@@ -207,7 +224,43 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
         or "GAMMA" in alert_type
     )
     friction_drag = 0.15 if is_fno else 0.08
-    ev_r = round((p_win * rr_val) - ((1.0 - p_win) * 1.0) - friction_drag, 2)
+    friction_source = "ESTIMATED_DEFAULT"
+    try:
+        _lot = int(getattr(alert, "lot_size", 0) or metrics.get("lot_size") or 0)
+        if _lot <= 0 and is_fno:
+            from market.instruments import get_fno_lot_size
+
+            _sym_l = str(
+                getattr(alert, "symbol", "")
+                or (alert.get("symbol", "") if isinstance(alert, dict) else "")
+                or ""
+            ).upper()
+            _exp_l = getattr(alert, "expiry_date", None) or metrics.get("expiry_date")
+            if _sym_l:
+                _lot = int(get_fno_lot_size(_sym_l, expiry_date=_exp_l) or 0)
+        _ent = float(opt_e if (is_fno and opt_e > 0) else (trigger or ltp or 0.0))
+        _risk = float(risk_pts or 0.0)
+        if _ent > 0 and _risk > 0 and _lot > 0:
+            from engine.charges import calculate_roundtrip_charges
+
+            _, _, _total_chg = calculate_roundtrip_charges(
+                entry_price=_ent,
+                exit_price=_ent,
+                quantity=_lot,
+                segment="OPTIONS" if is_fno else "EQUITY_INTRADAY",
+            )
+            _total_inr = float(_total_chg or 0.0)
+            if _total_inr > 0:
+                friction_drag = round(_total_inr / (_risk * _lot), 3)
+                friction_source = "ENGINE_CHARGES"
+    except Exception as e_chg:
+        logger.debug("[scrutiny_dossier] Charges friction fallback: %s", e_chg)
+
+    ev_r: Optional[float] = (
+        round((p_win * rr_val) - ((1.0 - p_win) * 1.0) - friction_drag, 2)
+        if (p_win is not None and rr_val is not None)
+        else None
+    )
 
     # 5. 🐆 CHEETAH
     cheetah_mandate = (
@@ -402,14 +455,15 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
         "sniper": {
             "seat": "🎯 SNIPER",
             "status": "LASER_ENTRY"
-            if (sniper_confirmed and ev_r >= 0.85)
+            if (sniper_confirmed and ev_r is not None and ev_r >= 0.85)
             else ("MODERATE_EV" if sniper_confirmed else "STANDARD"),
             "rr_ratio": rr_val,
             "chase_pct": chase_pct,
             "no_chase_passed": no_chase_ok,
             "expected_value_r": ev_r,
-            "p_win_est": round(p_win, 2),
+            "p_win_est": round(p_win, 2) if p_win is not None else None,
             "friction_drag_r": friction_drag,
+            "friction_source": friction_source,
         },
         "cheetah": {
             "seat": "🐆 CHEETAH",

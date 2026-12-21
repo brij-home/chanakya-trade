@@ -229,9 +229,11 @@ class ComputeWorkerRunner:
                 logger.debug("[worker_runner] Telemetry IPC server skipped: %s", e_ipc)
                 status["telemetry_ipc"] = False
 
+            import time as _t_init
+
             last_wal_ckpt_date: Optional[str] = None
-            last_maint_ts: float = 0.0
-            last_mem_trim_ts: float = 0.0
+            last_maint_ts: float = _t_init.monotonic()
+            last_mem_trim_ts: float = _t_init.monotonic()
 
             def _maybe_periodic_maintenance() -> None:
                 nonlocal last_maint_ts, last_mem_trim_ts
@@ -301,14 +303,29 @@ class ComputeWorkerRunner:
             def _telemetry_loop() -> None:
                 while not self._stop_event.wait(timeout=2.0):
                     try:
-                        drain_and_execute_compute_commands()
                         publish_compute_telemetry_snapshot()
+                    except Exception as exc_pub:
+                        logger.warning(
+                            "[worker_runner] Telemetry publish iteration error: %s",
+                            exc_pub,
+                        )
+                    try:
+                        drain_and_execute_compute_commands()
+                    except Exception as exc_cmd:
+                        logger.warning(
+                            "[worker_runner] Compute command drain error: %s",
+                            exc_cmd,
+                        )
+
+            def _maintenance_loop() -> None:
+                while not self._stop_event.wait(timeout=60.0):
+                    try:
                         _maybe_periodic_maintenance()
                         _maybe_eod_wal_checkpoint()
-                    except Exception as exc_loop:
+                    except Exception as exc_maint:
                         logger.warning(
-                            "[worker_runner] Telemetry loop iteration error: %s",
-                            exc_loop,
+                            "[worker_runner] Maintenance loop iteration error: %s",
+                            exc_maint,
                         )
 
             t_tel = threading.Thread(
@@ -317,6 +334,12 @@ class ComputeWorkerRunner:
                 name="Compute-TelemetryPublisher",
             )
             t_tel.start()
+            t_maint = threading.Thread(
+                target=_maintenance_loop,
+                daemon=True,
+                name="Compute-Maintenance",
+            )
+            t_maint.start()
             status["telemetry_publisher"] = True
         except Exception as e_tel:
             logger.debug(f"[worker_runner] Telemetry publisher note: {e_tel}")

@@ -94,13 +94,32 @@ async def get_fyers_50_depth_endpoint(symbol: str):
     )
     from market.fyers_tbt_manager import fyers_tbt_manager
 
+    from config.constants import BSE_INDEX_OPTION_ROOTS, FNO_INDEX_ROOTS
+
+    _raw_up = str(symbol or "").strip().upper()
+    _clean_tbt = _raw_up.split(":")[-1].strip()
+    if _raw_up.startswith(("BSE:", "BFO:")) or _clean_tbt in BSE_INDEX_OPTION_ROOTS:
+        return {
+            "status": "ok",
+            "data": {
+                "symbol": _clean_tbt,
+                "status": "UNSUPPORTED_EXCHANGE",
+                "fallback_depth": "WS_DEPTH_5",
+                "message": "Fyers 50-depth TBT supports NSE/NFO only; use 5-level WS depth for BSE/BFO.",
+                "bids": [],
+                "asks": [],
+                "bid_walls": [],
+                "ask_walls": [],
+            },
+        }
     if is_broker_ws_delegated_to_compute():
         bridged = await asyncio.to_thread(get_bridged_tbt_depth, symbol)
         if bridged:
             return {"status": "ok", "data": bridged}
-        await asyncio.to_thread(
-            enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": [symbol]}
-        )
+        if _clean_tbt not in FNO_INDEX_ROOTS:
+            await asyncio.to_thread(
+                enqueue_compute_command_if_delegated, "tbt_subscribe", {"symbols": [symbol]}
+            )
         data = await asyncio.to_thread(fyers_tbt_manager.get_50_depth, symbol)
         return {"status": "ok", "data": data}
     # Auto-subscribe so subsequent queries stay warm
@@ -259,10 +278,23 @@ async def post_fyers_tbt_focus_endpoint(req: dict[str, Any]):
 
 @router.get("/api/fyers/rate-gate-status", tags=["Fyers Prime Rate Gate"])
 async def get_fyers_rate_gate_status_endpoint():
-    """Returns real-time Fyers sliding-window rate limit consumption (req/sec, req/min, daily budget)."""
+    """Returns real-time Fyers sliding-window rate limit consumption (merged Control+Compute)."""
+    from config.runtime_profile import get_process_role
     from market.fyers_rate_gate import get_fyers_rate_gate
 
     diag = get_fyers_rate_gate().get_diagnostics()
+    if get_process_role() == "control":
+        try:
+            from engine.compute_telemetry import (
+                merge_rate_gate_diagnostics,
+                read_fresh_compute_telemetry,
+            )
+
+            comp = read_fresh_compute_telemetry()
+            if isinstance(comp, dict) and comp.get("rate_gate"):
+                diag = merge_rate_gate_diagnostics(diag, comp.get("rate_gate"))
+        except Exception as e_rg:
+            logger.debug("[RateGateStatus] Compute telemetry merge skipped: %s", e_rg)
     return {"status": "ok", "data": diag}
 
 

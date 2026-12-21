@@ -304,7 +304,11 @@ def get_vix_regime_multiplier(vix: Optional[float] = None) -> tuple[float, str]:
 # =============================================================================
 
 
-def resolve_segment_profile(symbol: str) -> tuple[str, int, bool]:
+def resolve_segment_profile(
+    symbol: str,
+    *,
+    expiry_date: Optional[Any] = None,
+) -> tuple[str, int, bool]:
     """
     Resolves the market segment, lot size, and F&O status for a symbol.
     Returns: (segment_name, lot_size, is_fno)
@@ -328,9 +332,9 @@ def resolve_segment_profile(symbol: str) -> tuple[str, int, bool]:
 
     # 3. Index Derivative check
     if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
-        from engine.position_sizer import get_lot_size
+        from market.instruments import get_fno_lot_size
 
-        lot = get_lot_size(symbol)
+        lot = get_fno_lot_size(clean, expiry_date=expiry_date)
         if lot <= 1:
             lot = STANDARD_LOT_SIZES.get(clean, 65)
         return "INDEX_DERIVATIVE", lot, True
@@ -342,13 +346,19 @@ def resolve_segment_profile(symbol: str) -> tuple[str, int, bool]:
     m = re.match(r"^([A-Z0-9_\-]+?)(?:\d{2}[A-Z]{3}|\d+(?:CE|PE)|FUT|$)", cleaned_und)
     und = m.group(1).rstrip("-") if m and m.group(1) else cleaned_und
 
-    from engine.position_sizer import get_lot_size
+    from market.instruments import get_fno_lot_size
 
-    master_lot = get_lot_size(symbol)
+    master_lot = get_fno_lot_size(symbol, expiry_date=expiry_date)
     if master_lot > 1:
         return "STOCK_FNO", master_lot, True
     if und in STANDARD_LOT_SIZES:
-        return "STOCK_FNO", STANDARD_LOT_SIZES[und], True
+        from market.rule_schedule import effective_lot_size
+
+        return (
+            "STOCK_FNO",
+            effective_lot_size(und, expiry_date=expiry_date, default_lot=STANDARD_LOT_SIZES[und]),
+            True,
+        )
 
     return "EQUITY_CASH", 1, False
 

@@ -370,9 +370,9 @@ def _parse_nse_index_deriv_limit_csv(
         if not sym:
             continue
         rec: dict[str, Any] = {
-            "intraday_net_cr": 5000.0,
-            "eod_net_cr": 1500.0,
-            "gross_cr": 10000.0,
+            "intraday_net_cr": None,
+            "eod_net_cr": None,
+            "gross_cr": None,
         }
         for key, col in (
             ("intraday_net_cr", intraday_net_col),
@@ -717,9 +717,11 @@ def fetch_and_record_nse_mwpl_limits(
             chosen_banned = (
                 list(existing.banned_symbols) if has_authoritative_ban else derived_banned
             )
-            merged_mwpl_util = dict(parsed_util)
-            if existing and existing.mwpl_utilization:
-                merged_mwpl_util.update(existing.mwpl_utilization)
+            # Seed from existing cache only for symbols absent from fresh official combineoi CSV.
+            merged_mwpl_util = (
+                dict(existing.mwpl_utilization) if (existing and existing.mwpl_utilization) else {}
+            )
+            merged_mwpl_util.update(parsed_util)
             # Preserve a newer authoritative fo_secban.csv date rather than regressing to prior-EOD combineoi date.
             chosen_date = (
                 existing_date
@@ -730,7 +732,9 @@ def fetch_and_record_nse_mwpl_limits(
                 banned_symbols=chosen_banned,
                 mwpl_map=merged_mwpl_util,
                 as_of_date=chosen_date,
-                source=existing.provenance if has_authoritative_ban else "NSE_OFFICIAL",
+                source="NSE_OFFICIAL"
+                if parsed_util
+                else (existing.provenance if has_authoritative_ban else "NSE_OFFICIAL"),
                 mwpl_limits_map=limits,
             )
         except Exception as exc:

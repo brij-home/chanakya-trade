@@ -277,8 +277,9 @@ def test_circuit_breaker_scratches_cooldown_and_tier1_pullback_adaptation(tmp_pa
         _mock_dt.now.return_value = ref_day
         _mock_dt.fromisoformat.side_effect = datetime.fromisoformat
         m_cool = cb.get_metrics("AM_DETECTOR")
-    assert m_cool.status == "PROBATION"
-    assert m_cool.confidence_multiplier == 0.65
+    # 5 consecutive structural losses MUST remain strictly HALTED (no timer auto-downgrade)
+    assert m_cool.status == "HALTED"
+    assert m_cool.confidence_multiplier == 0.0
 
     # Tier-1 chasing climax adapts cleanly into PRIMED LIMIT_ON_PULLBACK inside scrutinize_alert
     auditor = AlertScrutinyAuditor()

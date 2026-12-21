@@ -78,7 +78,7 @@ export const AlertTableRow = memo(function AlertTableRow({
 
   const expiryInfo = useMemo(() => formatExpiryDetails(alert), [alert])
   const fmtP = (v) => v !== null && v !== undefined && !isNaN(v) ? (Number(v) >= 500 ? Number(v).toFixed(1) : Number(v).toFixed(2)) : '—'
-  const conviction = alert.confidence || 85
+  const conviction = alert.confidence != null && alert.confidence > 0 ? alert.confidence : null
   const convictionTier = alert.metrics?.conviction_tier || plan.conviction_tier || null
   const executionMandate = plan.execution_style_mandate || alert.metrics?.execution_style_mandate || null
   const confluenceAlignment = alert.confluence_alignment || alert.metadata?.confluence_alignment || null
@@ -86,8 +86,8 @@ export const AlertTableRow = memo(function AlertTableRow({
   const physicalRisk = alert.physical_delivery_risk || alert.metadata?.physical_delivery_risk || null
   const stagnationWarning = alert.stagnation_warning || alert.metadata?.stagnation_warning || null
 
-  const isWideSpread = Boolean(alert.metrics?.liquidity_warning || plan.execution_ticket?.liquidity_warning || alert.extra_metrics?.bid_ask_spread_pct > 2.0)
-  const spreadPct = alert.extra_metrics?.bid_ask_spread_pct || null
+  const spreadPct = alert.vm?.spread_pct ?? alert.bid_ask_spread_pct ?? alert.metrics?.bid_ask_spread_pct ?? alert.metrics?.liquidity?.bid_ask_spread_pct ?? null
+  const isWideSpread = Boolean(alert.metrics?.liquidity_warning || plan.execution_ticket?.liquidity_warning || (spreadPct != null && spreadPct > 2.0))
 
   const rollRec = alert.strike_roll_recommendation || alert._rollRecommendation || null
   const isStrikeRollEligible = Boolean(rollRec && !isExpired && !isInvalidated)
@@ -240,9 +240,9 @@ export const AlertTableRow = memo(function AlertTableRow({
                   {isT2Hit ? '🏁 T2 ' : 'T2 '}{currSym}{fmtP(t2Num)}
                 </span>
               )}
-              {(alert.actionable_plan?.trade_plan?.rr_ratio || alert.metrics?.rr_ratio) && (
+              {(alert.vm?.t1_rr ?? alert.actionable_plan?.trade_plan?.rr_ratio ?? alert.metrics?.rr_ratio) != null && (
                 <span className="text-muted font-sans font-bold text-[10px]">
-                  R:R 1:{(alert.actionable_plan?.trade_plan?.rr_ratio || alert.metrics?.rr_ratio || 0).toFixed(1)}
+                  R:R 1:{Number(alert.vm?.t1_rr ?? alert.actionable_plan?.trade_plan?.rr_ratio ?? alert.metrics?.rr_ratio).toFixed(1)}
                 </span>
               )}
             </div>
@@ -254,7 +254,7 @@ export const AlertTableRow = memo(function AlertTableRow({
           <div className="flex flex-col gap-1">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="font-bold text-[11px] text-slate-900 dark:text-zinc-200">
-                {conviction}%
+                {conviction != null ? `${conviction}%` : '—'}
               </span>
 
               {convictionTier === 'APEX_CONFLUENCE' && (

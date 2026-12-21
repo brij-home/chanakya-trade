@@ -224,7 +224,7 @@ class TestScanPipelineStallPrevention:
             np.log(s_close / s_close.shift(1).clip(lower=1e-6))
             .rolling(20, min_periods=5)
             .std()
-            .mul(np.sqrt(75.0 * 252.0) * 100.0)
+            .mul(np.sqrt(78.0 * 252.0) * 100.0)
             .fillna(15.0)
             .to_numpy()
         )

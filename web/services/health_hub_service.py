@@ -407,10 +407,19 @@ async def build_health_hub_response(
             )
 
     _t_hh = time.time()
+    _hh_timings: dict[str, float] = {}
+
+    def _timed_run(label: str, fn, *args, **kwargs):
+        _ts = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _hh_timings[label] = time.perf_counter() - _ts
+
     logger.info("[HealthHub] Starting health-hub data aggregation")
 
-    cb_diag = get_fyers_circuit_breaker().get_diagnostics()
-    rate_gate_diag = get_fyers_rate_gate().get_diagnostics()
+    cb_diag = _timed_run("cb_diag", get_fyers_circuit_breaker().get_diagnostics)
+    rate_gate_diag = _timed_run("rate_gate_diag", get_fyers_rate_gate().get_diagnostics)
     compute_snap = None
     try:
         from config.runtime_profile import get_process_role
@@ -423,7 +432,7 @@ async def build_health_hub_response(
                 read_fresh_compute_telemetry,
             )
 
-            compute_snap = read_fresh_compute_telemetry()
+            compute_snap = _timed_run("compute_telemetry", read_fresh_compute_telemetry)
             if compute_snap:
                 cb_diag = merge_circuit_breaker_diagnostics(
                     cb_diag, compute_snap.get("circuit_breaker")
@@ -435,14 +444,6 @@ async def build_health_hub_response(
         logger.debug(f"[HealthHub] Compute telemetry load skipped: {e_csnap}")
 
     loop = asyncio.get_running_loop()
-    _hh_timings: dict[str, float] = {}
-
-    def _timed_run(label: str, fn, *args, **kwargs):
-        _ts = time.perf_counter()
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _hh_timings[label] = time.perf_counter() - _ts
 
     _hub_exec = _get_health_hub_executor()
     (
@@ -498,7 +499,7 @@ async def build_health_hub_response(
         ),
     )
     obs_reg = get_registry()
-    provider_health = obs_reg.get_provider_health()
+    provider_health = _timed_run("provider_health", obs_reg.get_provider_health)
     if compute_snap and isinstance(compute_snap.get("market_dynamics"), dict):
         comp_md = compute_snap.get("market_dynamics")
         if (
@@ -511,14 +512,17 @@ async def build_health_hub_response(
         try:
             from engine.compute_telemetry import merge_provider_health
 
-            provider_health = merge_provider_health(
-                provider_health, compute_snap.get("provider_health")
+            provider_health = _timed_run(
+                "merge_provider_health",
+                merge_provider_health,
+                provider_health,
+                compute_snap.get("provider_health"),
             )
         except Exception as e_mph:
             logger.debug(f"[HealthHub] Provider health merge skipped: {e_mph}")
-    slo_report = obs_reg.get_slo_report()
-    telem_summary = get_telemetry_summary()
-    code_prov_dict = code_prov.to_dict()
+    slo_report = _timed_run("slo_report", obs_reg.get_slo_report)
+    telem_summary = _timed_run("telemetry_summary", get_telemetry_summary)
+    code_prov_dict = _timed_run("code_prov_dict", code_prov.to_dict)
     if since_boot:
         since_ts = code_prov.boot_timestamp
     elif since_today:

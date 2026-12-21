@@ -178,12 +178,20 @@ def build_security_360_dossier(
             # with tests/legacy providers that return {"price": number}.
             if isinstance(q, dict):
                 quote_obj = q.get(f"{canon.exchange}:{canon.symbol}") or q.get(canon.symbol)
-                fetched = (
-                    float(getattr(quote_obj, "last_price", 0.0) or 0.0)
-                    if quote_obj is not None
-                    else float(q.get("price", 0.0) or 0.0)
-                )
+                if quote_obj is not None:
+                    q_state = str(getattr(quote_obj, "data_state", "") or "").upper()
+                    q_age = getattr(quote_obj, "age_seconds", None)
+                    if q_state == "UNAVAILABLE":
+                        raise ValueError(f"Quote marked UNAVAILABLE for {canon.symbol}")
+                    if isinstance(q_age, (int, float)) and q_age < -5.0:
+                        raise ValueError(f"Quote timestamp is in the future (age={q_age:.1f}s)")
+                    fetched = float(getattr(quote_obj, "last_price", 0.0) or 0.0)
+                else:
+                    fetched = float(q.get("price", 0.0) or 0.0)
             else:
+                q_state = str(getattr(q, "data_state", "") or "").upper()
+                if q_state == "UNAVAILABLE":
+                    raise ValueError(f"Quote marked UNAVAILABLE for {canon.symbol}")
                 fetched = float(getattr(q, "last_price", 0.0) or 0.0)
             if fetched <= 0:
                 raise ValueError(f"Quote returned non-positive price: {fetched}")

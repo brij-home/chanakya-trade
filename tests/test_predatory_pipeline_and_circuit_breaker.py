@@ -187,8 +187,8 @@ def test_detector_circuit_breaker_halts_degraded_detector(tmp_path):
         engine.detector_circuit_breaker.detector_circuit_breaker = orig_cb
 
 
-def test_mathematical_expected_value_and_sniper_stamping():
-    """Verify that compile_predatory_pipeline_dossier computes EV and stamps expected_value_r."""
+def test_mathematical_expected_value_and_sniper_stamping(monkeypatch):
+    """Verify compile_predatory_pipeline_dossier returns None when UNCALIBRATED and real EV when CALIBRATED."""
     auditor = AlertScrutinyAuditor()
     mock_alert = SimpleNamespace(
         alert_id="aa-squeeze-reliance-20261012",
@@ -203,9 +203,39 @@ def test_mathematical_expected_value_and_sniper_stamping():
         is_live=True,
         metrics={},
     )
-
     flags = {"no_chase": True, "staged_rr_scaleout": False}
-    dossier = auditor.compile_predatory_pipeline_dossier(mock_alert, flags)
+
+    import engine.detector_circuit_breaker as dcb_mod
+
+    class _UncalCB:
+        def get_metrics(self, _atype):
+            return SimpleNamespace(
+                sample_count=0,
+                win_rate=0.0,
+                calibration_status="UNCALIBRATED",
+                to_dict=lambda: {"sample_count": 0, "calibration_status": "UNCALIBRATED"},
+            )
+
+    monkeypatch.setattr(dcb_mod, "detector_circuit_breaker", _UncalCB())
+    dossier_uncal = auditor.compile_predatory_pipeline_dossier(mock_alert, dict(flags))
+    assert dossier_uncal["expected_value_r"] is None
+    assert dossier_uncal["sniper"]["p_win_est"] is None
+
+    class _CalCB:
+        def get_metrics(self, _atype):
+            return SimpleNamespace(
+                sample_count=30,
+                win_rate=0.60,
+                calibration_status="CALIBRATED",
+                to_dict=lambda: {
+                    "sample_count": 30,
+                    "win_rate": 0.60,
+                    "calibration_status": "CALIBRATED",
+                },
+            )
+
+    monkeypatch.setattr(dcb_mod, "detector_circuit_breaker", _CalCB())
+    dossier = auditor.compile_predatory_pipeline_dossier(mock_alert, dict(flags))
 
     assert "expected_value_r" in dossier
     assert "sniper" in dossier

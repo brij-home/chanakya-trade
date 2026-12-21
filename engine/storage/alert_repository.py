@@ -888,14 +888,23 @@ class AlertOutbox:
         outbox_id: str,
         error: str,
         worker_id: Optional[str] = None,
+        terminal_status: Optional[str] = None,
     ) -> None:
-        """Record a dispatch failure with FAILED_RETRY or terminal FAILED."""
+        """Record a dispatch failure with FAILED_RETRY, terminal FAILED, or explicit terminal_status."""
         with self._io_lock:
-            self._store.mark_outbox_failed(
-                outbox_id=outbox_id,
-                error=error,
-                worker_id=worker_id,
-            )
+            try:
+                self._store.mark_outbox_failed(
+                    outbox_id=outbox_id,
+                    error=error,
+                    worker_id=worker_id,
+                    terminal_status=terminal_status,
+                )
+            except TypeError:
+                self._store.mark_outbox_failed(
+                    outbox_id=outbox_id,
+                    error=error,
+                    worker_id=worker_id,
+                )
             self._sync_file_unlocked()
 
     def get_pending_entries(self, channel: Optional[str] = None) -> list[dict[str, Any]]:

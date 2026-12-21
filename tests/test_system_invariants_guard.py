@@ -474,7 +474,9 @@ def test_ssot_canonicalization_and_no_stale_stt_or_direct_yfinance_in_backtester
 
     # 4. BSE/BFO indices in market/order_book.py must never call NSE-only resolve_tradable_tbt_symbol
     ob_src = (REPO_ROOT / "market" / "order_book.py").read_text(encoding="utf-8")
-    assert 'if canonical in ("SENSEX", "BANKEX", "BSESN"):' in ob_src
+    assert "resolve_tradable_tbt_symbol" not in ob_src
+    assert "resolve_active_future" in ob_src
+    assert "_BSE_PROXY_INDEX_ROOTS" in ob_src
 
 
 def test_phase2_consolidation_and_detector_registry_completeness() -> None:

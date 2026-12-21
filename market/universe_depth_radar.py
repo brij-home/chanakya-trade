@@ -110,8 +110,11 @@ _BG_RADAR_REFRESH_KEYS: set[str] = set()
 
 def clear_radar_cache() -> int:
     """Hermetically purge the in-memory Universe Depth Radar cache for test isolation."""
+    global _ACTIVE_RADAR_SYMBOLS_CACHE
     with _BG_RADAR_LOCK:
         _BG_RADAR_REFRESH_KEYS.clear()
+    with _ACTIVE_RADAR_SYMBOLS_LOCK:
+        _ACTIVE_RADAR_SYMBOLS_CACHE = (0.0, [])
     return _radar_ttl_cache.clear()
 
 
@@ -232,13 +235,24 @@ def _get_active_fno_stock_symbols() -> list[str]:
     return list(res)
 
 
+_ACTIVE_RADAR_SYMBOLS_CACHE: tuple[float, list[str]] = (0.0, [])
+_ACTIVE_RADAR_SYMBOLS_LOCK = threading.Lock()
+
+
 def _get_active_radar_symbols() -> list[str]:
-    """Retrieve symbols from active alerts in auto_alerts.json."""
+    """Retrieve symbols from active alerts via alert_repository (15s RAM cache)."""
+    global _ACTIVE_RADAR_SYMBOLS_CACHE
+    now = time.time()
+    with _ACTIVE_RADAR_SYMBOLS_LOCK:
+        ts, cached = _ACTIVE_RADAR_SYMBOLS_CACHE
+        if ts > 0.0 and (now - ts) < 15.0:
+            return list(cached)
+
     active_syms: list[str] = []
     try:
-        from engine.storage.alert_repository import AlertRepository
+        from engine.storage.alert_repository import alert_repository
 
-        alerts, _ = AlertRepository.load_alerts()
+        alerts = alert_repository.load()
         for a in alerts:
             status = getattr(a, "status", "")
             sym = getattr(a, "canonical_symbol", "") or getattr(a, "symbol", "")
@@ -249,7 +263,11 @@ def _get_active_radar_symbols() -> list[str]:
                     active_syms.append(clean)
     except Exception as e:
         logger.debug(f"[universe_depth_radar] Alert symbol resolution: {e}")
-    return active_syms[:15]
+
+    result = active_syms[:15]
+    with _ACTIVE_RADAR_SYMBOLS_LOCK:
+        _ACTIVE_RADAR_SYMBOLS_CACHE = (now, result)
+    return list(result)
 
 
 def _build_l2_decision_intel(
@@ -992,9 +1010,10 @@ def get_universe_depth_radar(
         idx, cand = item
         return _process_candidate(cand, idx=idx)
 
-    from engine.shared_executors import get_scan_executor
-
-    computed = list(get_scan_executor().map(_worker, indexed_candidates))
+    # All multi-symbol depth-radar sweeps are pure RAM lookups (effective_allow_rest is only True
+    # for len(candidates) <= 1). Execute inline so _bg_refresh_radar() running inside CT-Scan
+    # never self-deadlocks via nested get_scan_executor().map().
+    computed = [_worker(item) for item in indexed_candidates]
 
     rows = [r for r in computed if r is not None]
 

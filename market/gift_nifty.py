@@ -63,8 +63,8 @@ class GiftNiftySnapshot:
         )
 
 
-# yfinance tickers to try in order
-_YF_TICKERS = ["^NSEI", "NIFTY.NS", "^BSESN"]
+# yfinance tickers to try in order (NIFTY.NS is invalid on Yahoo Finance and always 404s)
+_YF_TICKERS = ["^NSEI", "^BSESN"]
 
 
 def get_gift_nifty(

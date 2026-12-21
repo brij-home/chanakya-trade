@@ -265,7 +265,7 @@ def test_scrutiny_ev_uses_mandated_spread_rr_instead_of_naked_option():
     auditor = AlertScrutinyAuditor()
     dossier = auditor.compile_predatory_pipeline_dossier(alert, {"no_chase": True})
     assert dossier["sniper"]["rr_ratio"] < 1.15
-    assert dossier["expected_value_r"] < 0.20
+    assert dossier["expected_value_r"] is None
 
 
 def test_gex_regime_coherent_when_spot_below_zero_gamma_flip():

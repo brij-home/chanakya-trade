@@ -549,3 +549,98 @@ def test_sensex_resolves_bse_future_in_depth_radar(monkeypatch):
     assert "BSE:SENSEX26DECFUT" in syms
     assert "SENSEX" not in syms
     assert all("depth_tier" in r for r in rows)
+
+
+def test_ipc_telemetry_cached_coalesces_concurrent_calls(monkeypatch):
+    """fetch_telemetry_via_ipc_cached must coalesce bursts into one pipe round-trip per TTL."""
+    import concurrent.futures
+    import time
+    from engine import telemetry_ipc
+
+    telemetry_ipc.reset_ipc_cache()
+    calls = [0]
+
+    def _fake_fetch(*, timeout_sec=0.15, address=None, family=None):
+        calls[0] += 1
+        time.sleep(0.02)
+        return {"ts": time.time(), "pid": 1234, "tbt_books": {}}
+
+    monkeypatch.setattr(telemetry_ipc, "fetch_telemetry_via_ipc", _fake_fetch)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(
+            pool.map(
+                lambda _: telemetry_ipc.fetch_telemetry_via_ipc_cached(
+                    ttl_sec=0.5, neg_ttl_sec=0.5, address="pipe_a", family="AF_PIPE"
+                ),
+                range(16),
+            )
+        )
+    assert calls[0] == 1
+    assert all(r and r["pid"] == 1234 for r in results)
+
+    # Negative backoff: unreachable pipe must not hammer on every lookup inside neg_ttl_sec
+    calls[0] = 0
+    monkeypatch.setattr(
+        telemetry_ipc,
+        "fetch_telemetry_via_ipc",
+        lambda **_: calls.__setitem__(0, calls[0] + 1) or None,
+    )
+    assert (
+        telemetry_ipc.fetch_telemetry_via_ipc_cached(
+            neg_ttl_sec=0.5, address="pipe_dead", family="AF_PIPE"
+        )
+        is None
+    )
+    assert (
+        telemetry_ipc.fetch_telemetry_via_ipc_cached(
+            neg_ttl_sec=0.5, address="pipe_dead", family="AF_PIPE"
+        )
+        is None
+    )
+    assert calls[0] == 1
+
+
+def test_active_radar_symbols_uses_alert_repository_load_and_caches(monkeypatch):
+    """_get_active_radar_symbols must call alert_repository.load() (not dead load_alerts) and cache 15s."""
+    from types import SimpleNamespace
+    from engine.storage import alert_repository as ar_mod
+    from market import universe_depth_radar as udr
+
+    udr.clear_radar_cache()
+    calls = [0]
+
+    def _fake_load():
+        calls[0] += 1
+        return [
+            SimpleNamespace(
+                status="VALID_UNTRIGGERED",
+                canonical_symbol="NSE:RELIANCE26DECFUT",
+                symbol="RELIANCE",
+            ),
+            SimpleNamespace(status="INVALIDATED", canonical_symbol="NSE:TCS26DECFUT", symbol="TCS"),
+            SimpleNamespace(status="TRIGGERED", canonical_symbol="", symbol="INFY"),
+        ]
+
+    monkeypatch.setattr(ar_mod.alert_repository, "load", _fake_load)
+    first = udr._get_active_radar_symbols()
+    second = udr._get_active_radar_symbols()
+    assert first == ["NSE:RELIANCE26DECFUT", "INFY"]
+    assert second == first
+    assert calls[0] == 1
+
+
+def test_depth_radar_does_not_nest_scan_executor_map(monkeypatch):
+    """Multi-symbol depth radar runs inline so _bg_refresh_radar cannot self-deadlock on CT-Scan."""
+    from engine import shared_executors
+    from market import universe_depth_radar as udr
+
+    udr.clear_radar_cache()
+
+    def _fail_scan_executor(*_args, **_kwargs):
+        raise AssertionError("get_scan_executor() must not be called inside depth-radar fan-out")
+
+    monkeypatch.setattr(shared_executors, "get_scan_executor", _fail_scan_executor)
+    rows = udr.get_universe_depth_radar(
+        segment="INDICES", limit=10, allow_rest_fallback=False, _skip_swr=True
+    )
+    assert len(rows) > 0

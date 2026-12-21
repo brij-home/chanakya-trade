@@ -75,7 +75,7 @@ export const AlertTriageCard = memo(function AlertTriageCard({
   const expiryInfo = useMemo(() => formatExpiryDetails(alert), [alert])
   const fmt = (v) => v !== null && v !== undefined && !isNaN(v) ? Number(v).toLocaleString('en-IN', { maximumFractionDigits: 1 }) : '—'
   const fmtP = (v) => v !== null && v !== undefined && !isNaN(v) ? (Number(v) >= 500 ? Number(v).toFixed(1) : Number(v).toFixed(2)) : '—'
-  const conviction = alert.confidence || 85
+  const conviction = alert.confidence != null && alert.confidence > 0 ? alert.confidence : null
   const convictionTier = alert.metrics?.conviction_tier || plan.conviction_tier || null
   const executionMandate = plan.execution_style_mandate || alert.metrics?.execution_style_mandate || null
   const confluenceAlignment = alert.confluence_alignment || alert.metadata?.confluence_alignment || null
@@ -97,7 +97,7 @@ export const AlertTriageCard = memo(function AlertTriageCard({
       t2Num ? `Target 2 (+4R): ${currSym}${fmtP(t2Num)}` : '',
       t3Num ? `Runner (+6R+): ${currSym}${fmtP(t3Num)}` : '',
       (levels?.no_chase_boundary || alert.no_chase_boundary) ? `No-Chase: ${currSym}${fmtP(levels?.no_chase_boundary || alert.no_chase_boundary)}` : '',
-      `Horizon: ${horizonInfo?.label || 'INTRADAY'} | Conviction: ${conviction}%`,
+      `Horizon: ${horizonInfo?.label || 'INTRADAY'} | Conviction: ${conviction != null ? `${conviction}%` : '—'}`,
     ].filter(Boolean).join('\n')
 
     navigator.clipboard?.writeText(parts)
@@ -367,7 +367,7 @@ export const AlertTriageCard = memo(function AlertTriageCard({
         )}
 
         {/* Liquidity Spread Warning */}
-        {(alert.metrics?.liquidity_warning || plan.execution_ticket?.liquidity_warning || alert.extra_metrics?.bid_ask_spread_pct > 1.5) && (
+        {(alert.metrics?.liquidity_warning || plan.execution_ticket?.liquidity_warning || ((alert.vm?.spread_pct ?? alert.bid_ask_spread_pct ?? alert.metrics?.bid_ask_spread_pct ?? 0) > 1.5)) && (
           <span
             className="text-[10px] px-2 py-0.5 rounded font-black bg-amber-500/25 text-amber-300 border border-amber-500/50 shadow-xs whitespace-nowrap animate-pulse"
             title={alert.metrics?.liquidity_warning || 'Wide Bid-Ask Spread (>1.5%) · Limit execution strictly mandated'}
@@ -377,7 +377,7 @@ export const AlertTriageCard = memo(function AlertTriageCard({
         )}
 
         {/* Order Book Depth Wall Trap */}
-        {(alert.metrics?.order_book_wall_trap || alert.metrics?.ask_wall_trap || alert.extra_metrics?.order_book_wall_trap) && (
+        {(alert.metrics?.order_book_wall_trap || alert.metrics?.ask_wall_trap || alert.metrics?.tbt_depth_audit?.fortress_ask) && (
           <span
             className="text-[10px] px-2 py-0.5 rounded font-black bg-rose-500/25 text-rose-200 border border-rose-500/50 shadow-xs whitespace-nowrap"
             title="Heavy Ask Depth Wall Detected · Institutional sell orders clustering overhead · Reversal risk elevated"
@@ -451,7 +451,7 @@ export const AlertTriageCard = memo(function AlertTriageCard({
               Trail SL {currSym}{fmtP(alert.trailing_stop)}
             </span>
           )}
-          <span className="text-muted font-sans font-semibold">· {conviction}% Conv</span>
+          <span className="text-muted font-sans font-semibold">· {conviction != null ? `${conviction}%` : '—'} Conv</span>
         </div>
 
         {/* Action CTAs */}

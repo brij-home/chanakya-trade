@@ -81,8 +81,20 @@ export default function AutoAlertCardDrawers({
           <span className="truncate flex-1 font-sans" title={alert.execution_friction_badge}>
             {alert.execution_friction_badge}
             {alert.estimated_slippage_bps ? ` · Est. Slippage: ${alert.estimated_slippage_bps} bps` : ''}
-            {alert.order_book_depth_imbalance !== undefined && alert.order_book_depth_imbalance !== null ? ` · Depth Imbalance: ${alert.order_book_depth_imbalance > 0 ? '+' : ''}${alert.order_book_depth_imbalance}` : ''}
+            {(alert.vm?.depth_imbalance ?? alert.order_book_depth_imbalance) !== undefined && (alert.vm?.depth_imbalance ?? alert.order_book_depth_imbalance) !== null ? ` · Depth Imbalance${alert.vm?.depth_source && alert.vm.depth_source !== 'NONE' ? ` (${alert.vm.depth_source})` : ''}: ${(alert.vm?.depth_imbalance ?? alert.order_book_depth_imbalance) > 0 ? '+' : ''}${alert.vm?.depth_imbalance ?? alert.order_book_depth_imbalance}` : ''}
           </span>
+        </div>
+      )}
+
+      {/* ── Server-Authoritative Data-Quality Warnings (from alert.vm) ── */}
+      {Array.isArray(alert.vm?.data_warnings) && alert.vm.data_warnings.length > 0 && !isInvalidated && (
+        <div className="flex items-center gap-1.5 flex-wrap px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800/70 border border-slate-300 dark:border-slate-600/50 text-[10px] font-mono text-slate-700 dark:text-slate-300">
+          <span className="font-bold text-amber-700 dark:text-amber-300">Data Warnings:</span>
+          {alert.vm.data_warnings.map((w) => (
+            <span key={w} className="px-1.5 py-px rounded bg-amber-500/15 text-amber-800 dark:text-amber-200 border border-amber-500/30">
+              {w.replace(/_/g, ' ')}
+            </span>
+          ))}
         </div>
       )}
 

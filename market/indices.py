@@ -412,33 +412,49 @@ def _market_posture(nifty: IndexSnapshot, vix: IndexSnapshot) -> tuple[str, str]
 
 
 def get_vix() -> float:
-    """Quick India VIX level (uses URGENT priority on REST fallback to bypass scanner shedding)."""
+    """Quick India VIX level (fresh <=30s LIVE quote; bypasses stale/degraded cache via URGENT REST)."""
     from market.quotes import get_quote
 
     sym = INDEX_INSTRUMENTS["VIX"]
+
+    def _extract_valid(q_map: Any) -> float:
+        vix_quote = (
+            (q_map.get(sym) or q_map.get("INDIAVIX") or q_map.get("NSE:INDIAVIX-INDEX"))
+            if isinstance(q_map, dict)
+            else None
+        )
+        if not vix_quote or float(getattr(vix_quote, "last_price", 0.0) or 0.0) <= 0.0:
+            return 0.0
+        _ds = str(getattr(vix_quote, "data_state", "") or "").upper()
+        if _ds in ("DEGRADED", "STALE", "UNAVAILABLE", "OFF_MARKET"):
+            return 0.0
+        _age = getattr(vix_quote, "age_seconds", None)
+        if _age is not None:
+            try:
+                _age_f = float(_age)
+                if _age_f < 0.0 or _age_f > 30.0:
+                    return 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        return float(vix_quote.last_price)
+
     try:
         q = get_quote([sym], priority="URGENT")
     except TypeError:
         q = get_quote([sym])
-    vix_quote = (
-        (q.get(sym) or q.get("INDIAVIX") or q.get("NSE:INDIAVIX-INDEX"))
-        if isinstance(q, dict)
-        else None
-    )
-    if not vix_quote or float(getattr(vix_quote, "last_price", 0.0) or 0.0) <= 0.0:
-        return 0.0
-    _ds = str(getattr(vix_quote, "data_state", "") or "").upper()
-    if _ds in ("DEGRADED", "STALE", "UNAVAILABLE"):
-        return 0.0
-    _age = getattr(vix_quote, "age_seconds", None)
-    if _age is not None:
+    val = _extract_valid(q)
+    if val > 0.0:
+        return val
+
+    # Cached/WS quote was missing, stale (>30s), or DEGRADED/OFF_MARKET — retry once bypassing cache.
+    try:
+        q_fresh = get_quote([sym], bypass_cache=True, priority="URGENT")
+    except TypeError:
         try:
-            _age_f = float(_age)
-            if _age_f < 0.0 or _age_f > 30.0:
-                return 0.0
-        except (TypeError, ValueError):
+            q_fresh = get_quote([sym], bypass_cache=True)
+        except TypeError:
             return 0.0
-    return float(vix_quote.last_price)
+    return _extract_valid(q_fresh)
 
 
 # ── Index Futures Snapshot ───────────────────────────────────────────────────

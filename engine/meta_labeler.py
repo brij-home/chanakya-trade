@@ -723,7 +723,8 @@ def train_purged_meta_model(
         imp_arr = np.where(v_mask, arr, f_means)
         f_stds = np.std(imp_arr, axis=0)
         f_stds = np.where(f_stds > 1e-6, f_stds, 1.0)
-        return f_means, f_stds, (imp_arr - f_means) / f_stds
+        # Clip extreme heavy-tail outliers (e.g. tod_rvol / delta_cvd_slope spikes) to [-5, +5] sigma
+        return f_means, f_stds, np.clip((imp_arr - f_means) / f_stds, -5.0, 5.0)
 
     # Chronological Purged & Embargoed Walk-Forward OOS Brier Validation (per-fold imputation & scaling)
     splits = max(2, min(n_splits, n // 10))
@@ -1153,10 +1154,21 @@ def evaluate_meta_promotion_gate(
         return False, f"OOS Brier {m.oos_brier_score:.4f} >= threshold {max_brier:.2f}"
     total = max(1, m.win_count + m.loss_count)
     win_p = m.win_count / float(total)
+    # Require strictly positive Brier Skill Score vs naive constant base-rate predictor p*(1-p)
+    baseline_brier = win_p * (1.0 - win_p)
+    if baseline_brier > 0 and float(m.oos_brier_score) >= baseline_brier:
+        return (
+            False,
+            f"Negative/zero Brier Skill Score: OOS Brier {m.oos_brier_score:.4f} >= constant baseline {baseline_brier:.4f}",
+        )
     exp_r = (win_p * float(m.avg_win_r)) - ((1.0 - win_p) * abs(float(m.avg_loss_r)))
     if exp_r <= min_expectancy_r:
         return False, f"Expected net R {exp_r:+.3f}R <= threshold +{min_expectancy_r:.2f}R"
-    return True, f"Meta promotion cleared (E={exp_r:+.3f}R, Brier={m.oos_brier_score:.4f})"
+    bss = 1.0 - (float(m.oos_brier_score) / baseline_brier) if baseline_brier > 0 else 0.0
+    return (
+        True,
+        f"Meta promotion cleared (E={exp_r:+.3f}R, Brier={m.oos_brier_score:.4f}, BSS={bss:+.3f})",
+    )
 
 
 stage_telemetry_store = StageTelemetryStore()

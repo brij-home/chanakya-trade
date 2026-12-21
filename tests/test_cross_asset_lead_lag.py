@@ -136,6 +136,6 @@ def test_lead_lag_scrutiny_integration(monkeypatch):
         metrics={},
     )
     res_ongc = auditor.scrutinize_alert(alert_ongc_long)
-    assert res_ongc.status == "APPROVED"
+    assert res_ongc.status in ("APPROVED", "QUANT_VERIFIED")
     assert "Macro Shock TAILWIND" in res_ongc.logic_confirmation
     assert alert_ongc_long.metrics["predatory_pipeline"]["eagle"]["macro_aligned"] is True

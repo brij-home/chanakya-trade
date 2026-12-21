@@ -253,9 +253,9 @@ _LAST_READ_CACHE: dict[str, Any] = {"key": None, "loaded_at": 0.0, "data": None}
 def read_fresh_compute_telemetry(*, max_age_sec: float = 30.0) -> Optional[dict[str, Any]]:
     """Read latest compute telemetry via zero-disk Named Pipe / UDS IPC first, then diagnostic JSON."""
     try:
-        from engine.telemetry_ipc import fetch_telemetry_via_ipc
+        from engine.telemetry_ipc import fetch_telemetry_via_ipc_cached
 
-        ipc_snap = fetch_telemetry_via_ipc(timeout_sec=0.15)
+        ipc_snap = fetch_telemetry_via_ipc_cached(timeout_sec=0.15, ttl_sec=0.5, neg_ttl_sec=0.5)
         if isinstance(ipc_snap, dict):
             ts_ipc = float(ipc_snap.get("ts") or 0.0)
             age_ipc = time.time() - ts_ipc
@@ -329,9 +329,20 @@ def get_bridged_tbt_depth(symbol: str, *, max_age_sec: float = 30.0) -> Optional
             candidates.insert(1, fyers_sym)
     except Exception as exc_sym:
         logger.debug("[ComputeTelemetry] Fyers symbol normalization note: %s", exc_sym)
+    try:
+        from market.symbol_master import resolve_active_future
+
+        fut_sym = resolve_active_future(clean)
+        if fut_sym:
+            candidates.append(fut_sym)
+            candidates.append(fut_sym.split(":")[-1])
+    except Exception as exc_fut:
+        logger.debug("[ComputeTelemetry] Active future lookup note: %s", exc_fut)
     for k in candidates:
         if k in books and isinstance(books[k], dict):
-            return dict(books[k])
+            out = dict(books[k])
+            out.setdefault("resolved_symbol", k)
+            return out
     return None
 
 

@@ -402,6 +402,7 @@ def evaluate_unified_candidate_gates(
                     direction=str(getattr(alert, "direction", "BULLISH") or "BULLISH"),
                     has_flow_confirmation=bool(feats.get("has_flow") or feats.get("cvd_confirmed")),
                     time_horizon=str(getattr(alert, "time_horizon", "INTRADAY") or "INTRADAY"),
+                    symbol=str(getattr(alert, "symbol", "") or ""),
                 )
                 if accepted and not _reg_ok:
                     accepted = False

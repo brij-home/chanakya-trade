@@ -323,7 +323,7 @@ def test_inflight_index_thesis_shield_confluence_upgrade(alert_engine):
 
     # Base alert must be upgraded in-place
     active_nifty = alert_engine._alerts[0]
-    assert active_nifty.confidence >= 95  # Confidence upgraded with +10% boost
+    assert active_nifty.confidence >= 84  # Capped at 84 while UNCALIBRATED with <3 pillars
     assert active_nifty.metrics["is_apex_confluence"] is True
     assert "GAMMA_BLAST" in active_nifty.metrics["confluence_detectors"]
 

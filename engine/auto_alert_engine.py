@@ -546,17 +546,29 @@ class AutoAlertEngine(
             except Exception as e_int:
                 logger.debug(f"[AutoAlertEngine] Early integrity check note: {e_int}")
 
-        # 2. Discovery policy early rejection (cash-only setups under FNO_ONLY)
+        # 2. Discovery policy early rejection (cash-only under FNO_ONLY; stock F&O under INDEX_GG4_DESK)
         early_policy = get_discovery_policy()
         if early_policy.fno_only:
             ex_early = str(getattr(alert, "exchange", "") or "").upper()
+            seg_early = str(getattr(alert, "segment", "") or "").upper()
+            if (
+                early_policy.index_gg4_desk
+                and ex_early in ("NSE", "BSE", "NFO", "BFO", "")
+                and not is_index_symbol(clean_target)
+            ):
+                if hasattr(alert, "record_audit"):
+                    alert.record_audit(
+                        "FOCUS_FILTERED",
+                        f"Non-index alert ({clean_target}, seg={seg_early or 'UNKNOWN'}) excluded under INDEX_GG4_DESK policy",
+                        actor="DISCOVERY_POLICY",
+                    )
+                return False
             if ex_early in ("NSE", "BSE"):
                 has_contract_early = bool(
                     getattr(alert, "contract_symbol", None)
                     or getattr(alert, "option_type", None)
                     or getattr(alert, "derivative_type", None)
                 )
-                seg_early = str(getattr(alert, "segment", "") or "").upper()
                 if not (
                     has_contract_early
                     or seg_early in ("FNO", "FNO_INDEX", "FNO_STOCK")
@@ -697,17 +709,22 @@ class AutoAlertEngine(
                             "FNO_INDEX" if is_index_symbol(clean_target) else "FNO_STOCK"
                         )
 
-            if not is_fno:
+            if not is_fno or (
+                policy.index_gg4_desk
+                and ex in ("NSE", "BSE", "NFO", "BFO", "")
+                and not is_index_symbol(clean_target)
+            ):
                 if hasattr(alert, "record_audit"):
                     alert.record_audit(
                         "FOCUS_FILTERED",
-                        f"Alert excluded under FNO_ONLY focus policy: exchange={ex}",
+                        f"Alert excluded under {policy.profile} focus policy: exchange={ex}, symbol={clean_target}",
                         actor="DISCOVERY_POLICY",
                     )
 
                 logger.debug(
-                    "[AutoAlertEngine] Alert %s excluded by discovery policy FNO_ONLY",
+                    "[AutoAlertEngine] Alert %s excluded by discovery policy %s",
                     getattr(alert, "alert_id", "unknown"),
+                    policy.profile,
                 )
 
                 return False

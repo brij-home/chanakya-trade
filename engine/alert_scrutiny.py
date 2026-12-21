@@ -320,7 +320,9 @@ class AlertScrutinyAuditor:
             return self.verify_tier1_sanity(alert)
         return False, failure_reason_t1, {}
 
-    def scrutinize_alert(self, alert: Any, timeout: float = 4.5) -> ScrutinyResult:
+    def scrutinize_alert(
+        self, alert: Any, timeout: float = 4.5, *, bypass_cache: bool = False
+    ) -> ScrutinyResult:
         """Runs comprehensive Tier-1 and Tier-2 scrutiny with TTL cache and quant fallback."""
         sym = getattr(alert, "symbol", "") or (
             alert.get("symbol", "") if isinstance(alert, dict) else ""
@@ -398,7 +400,10 @@ class AlertScrutinyAuditor:
                     self._cache[family_key] = (now, res)
                     if "_PRIMED" in atype:
                         for repl in ("_BREAKOUT", "_BREAKDOWN", ""):
-                            k_rep = f"{canonical_sym}:{atype.replace('_PRIMED', repl)}:{direction}:{contract or 'SPOT'}:{strike or '0'}"
+                            k_rep = (
+                                f"{canonical_sym}:{atype.replace('_PRIMED', repl)}:{direction}:"
+                                f"{contract or 'SPOT'}:{strike or '0'}:px{_px_bucket}:{_vix_band}:s{_slot_15m}"
+                            )
                             self._cache[k_rep] = (now, res)
                 if alert_id_key:
                     self._cache[alert_id_key] = (now, res)
@@ -439,38 +444,41 @@ class AlertScrutinyAuditor:
                 )
             )
 
-        with self._cache_lock:
-            if cache_key in self._cache:
-                ts, cached_res = self._cache[cache_key]
-                if (now - ts) < self._cache_ttl:
-                    return cached_res
-            if family_key in self._cache:
-                ts, cached_res = self._cache[family_key]
-                if (now - ts) < self._cache_ttl:
-                    _trig_cur = float(
-                        getattr(alert, "trigger_level", None) or getattr(alert, "ltp", 0.0) or 0.0
-                    )
-                    _sl_cur = float(getattr(alert, "stop_loss", 0.0) or 0.0)
-                    _t1_cur = float(getattr(alert, "target_level", 0.0) or 0.0)
-                    _cached_sig = getattr(cached_res, "_spec_anchor", None)
-                    _drift_ok = True
-                    if isinstance(_cached_sig, tuple) and len(_cached_sig) == 3:
-                        _c_trig, _c_sl, _c_t1 = _cached_sig
-                        if _c_trig > 0 and abs(_trig_cur - _c_trig) / _c_trig > 0.10:
-                            _drift_ok = False
-                        elif _c_sl > 0 and abs(_sl_cur - _c_sl) / _c_sl > 0.10:
-                            _drift_ok = False
-                        elif _c_t1 > 0 and abs(_t1_cur - _c_t1) / _c_t1 > 0.10:
-                            _drift_ok = False
-                    if _drift_ok:
-                        logger.info(
-                            f"[AlertScrutiny] Instant speculative pre-scrutiny cache hit for {canonical_sym} {atype} ({cached_res.status})"
-                        )
+        if not bypass_cache:
+            with self._cache_lock:
+                if cache_key in self._cache:
+                    ts, cached_res = self._cache[cache_key]
+                    if (now - ts) < self._cache_ttl:
                         return cached_res
-            if alert_id_key and alert_id_key in self._cache:
-                ts, cached_res = self._cache[alert_id_key]
-                if (now - ts) < self._cache_ttl:
-                    return cached_res
+                if family_key in self._cache:
+                    ts, cached_res = self._cache[family_key]
+                    if (now - ts) < self._cache_ttl:
+                        _trig_cur = float(
+                            getattr(alert, "trigger_level", None)
+                            or getattr(alert, "ltp", 0.0)
+                            or 0.0
+                        )
+                        _sl_cur = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+                        _t1_cur = float(getattr(alert, "target_level", 0.0) or 0.0)
+                        _cached_sig = getattr(cached_res, "_spec_anchor", None)
+                        _drift_ok = True
+                        if isinstance(_cached_sig, tuple) and len(_cached_sig) == 3:
+                            _c_trig, _c_sl, _c_t1 = _cached_sig
+                            if _c_trig > 0 and abs(_trig_cur - _c_trig) / _c_trig > 0.10:
+                                _drift_ok = False
+                            elif _c_sl > 0 and abs(_sl_cur - _c_sl) / _c_sl > 0.10:
+                                _drift_ok = False
+                            elif _c_t1 > 0 and abs(_t1_cur - _c_t1) / _c_t1 > 0.10:
+                                _drift_ok = False
+                        if _drift_ok:
+                            logger.info(
+                                f"[AlertScrutiny] Instant speculative pre-scrutiny cache hit for {canonical_sym} {atype} ({cached_res.status})"
+                            )
+                            return cached_res
+                if alert_id_key and alert_id_key in self._cache:
+                    ts, cached_res = self._cache[alert_id_key]
+                    if (now - ts) < self._cache_ttl:
+                        return cached_res
 
         pred_dossier = self.compile_predatory_pipeline_dossier(alert, flags)
         flags["predatory_pipeline"] = pred_dossier
@@ -608,11 +616,15 @@ class AlertScrutinyAuditor:
                 )
             )
 
-        ev_r = float(pred_dossier.get("expected_value_r") or 0.0)
-        if confidence >= 85 and ev_r >= 1.5:
+        ev_raw = pred_dossier.get("expected_value_r")
+        cb_info = pred_dossier.get("circuit_breaker") or {}
+        is_cb_calibrated = (
+            isinstance(cb_info, dict) and cb_info.get("calibration_status") == "CALIBRATED"
+        )
+        if ev_raw is not None and is_cb_calibrated and confidence >= 85 and float(ev_raw) >= 1.5:
             logger.info(
                 f"[AlertScrutiny] Zero-Token High-Conviction Fast Track: {canonical_sym} ({atype}) "
-                f"confidence {confidence:.0f} >= 85, EV {ev_r:.1f}R. Approved quantitatively."
+                f"confidence {confidence:.0f} >= 85, calibrated EV {float(ev_raw):.1f}R. Approved quantitatively."
             )
             quant_high = self._generate_quantitative_fallback(alert, flags)
             quant_high.status = "APPROVED"
@@ -630,7 +642,12 @@ class AlertScrutinyAuditor:
             except Exception as e:
                 logger.debug(f"[AlertScrutinyAuditor] Fast-LLM execution exception: {e}")
 
-        return _commit_cache(self._generate_quantitative_fallback(alert, flags))
+        fb_res = self._generate_quantitative_fallback(alert, flags)
+        # Never poison the 180s TTL cache when LLM was intentionally skipped (timeout <= 0),
+        # otherwise follow-up async enrichment hits the stale fallback and never calls FAST_LLM.
+        if timeout is None or timeout > 0:
+            return _commit_cache(fb_res)
+        return fb_res
 
     def _compute_regime_scrutiny_threshold(self, alert: Any) -> int:
         """Computes the adaptive minimum scrutiny score based on the current market regime."""
@@ -795,8 +812,12 @@ class AlertScrutinyAuditor:
 
         data = self._defensive_parse_scrutiny_json(raw_text)
 
-        verdict = str(data.get("verdict", "APPROVED")).upper()
-        score = int(data.get("score", 80))
+        verdict = str(data.get("verdict") or "REJECTED").upper()
+        try:
+            score_raw = data.get("score")
+            score = int(score_raw) if score_raw is not None else 0
+        except (TypeError, ValueError):
+            score = 0
         logic = str(data.get("logic_confirmation", "")).strip()
         trap = str(data.get("trap_risk_warning", "")).strip()
         guidance = str(data.get("actionable_guidance", "")).strip()

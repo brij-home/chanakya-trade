@@ -47,6 +47,17 @@ class TickArchive:
         self._lock = threading.Lock()
         self.dropped_events = 0
 
+    def get_diagnostics(self) -> dict[str, int | bool]:
+        """Expose bounded archive health including dropped event telemetry."""
+        return {
+            "running": bool(self._running),
+            "queue_depth": int(self._queue.qsize()),
+            "max_queue_size": int(self._queue.maxsize),
+            "dropped_events": int(self.dropped_events),
+            "retention_days": int(_retention_days()),
+            "max_rows": int(_DEFAULT_MAX_TICKS),
+        }
+
     def record(self, event: MarketDataEvent) -> None:
         self._ensure_started()
         try:

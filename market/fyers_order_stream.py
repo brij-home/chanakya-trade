@@ -391,9 +391,14 @@ class FyersOrderStreamManager:
                             status=str(payload.get("status") or ""),
                             filled_quantity=int(payload.get("filledQty") or 0),
                             remaining_quantity=int(payload.get("remainingQuantity") or 0),
-                            average_price=float(
-                                payload.get("tradedPrice") or payload.get("limitPrice") or 0.0
-                            ),
+                            average_price=float(payload.get("tradedPrice") or 0.0),
+                            account_id=str(
+                                payload.get("clientId")
+                                or payload.get("accountId")
+                                or getattr(self, "_account_id", "")
+                                or ""
+                            )
+                            or None,
                             provenance="FYERS_ORDER_SOCKET",
                             seq=bus.next_seq(),
                         )

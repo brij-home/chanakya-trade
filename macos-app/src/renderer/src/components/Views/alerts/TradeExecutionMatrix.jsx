@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react'
-import { resolveAlertLifecycle, resolveAlertProvenance, computeExecutionLevels, formatAlertTriggerTime, INDEX_LOT_SIZES } from './alertHelpers'
+import { resolveAlertLifecycle, resolveAlertProvenance, computeExecutionLevels, formatAlertTriggerTime, getCanonicalLotSize } from './alertHelpers'
 
 export function TradeExecutionMatrix({
   alert,
@@ -27,7 +27,7 @@ export function TradeExecutionMatrix({
   const isCrypto = (alert?.exchange || '').toUpperCase() === 'CRYPTO' || (alert?.exchange || '').toUpperCase() === 'BINANCE' || (alert?.segment || '').toUpperCase() === 'CRYPTO'
   const currSym = isCrypto ? '$' : '₹'
   const cleanSym = String(alert?.symbol || '').replace(/^(NSE|BSE|NFO|MCX|BFO|CDS|CRYPTO|BINANCE):/, '').trim().toUpperCase()
-  const lotSize = alert?.lot_size || alert?.metrics?.lot_size || optPlan?.lot_size || hedgedSpread?.lot_size || INDEX_LOT_SIZES[cleanSym] || null
+  const lotSize = alert?.vm?.lot_size || getCanonicalLotSize(cleanSym, alert?.lot_size || alert?.metrics?.lot_size || optPlan?.lot_size || hedgedSpread?.lot_size, alert?.expiry_date || optPlan?.expiry_date) || null
 
   const formatNum = (val) => {
     if (val === null || val === undefined || isNaN(val)) return '—'
@@ -567,7 +567,7 @@ export function TradeExecutionMatrix({
               {isNeutralSpread ? '🛑 Max Loss (Capped)' : isSLHit ? '🛑 SL Breached' : isTrailedInProfit ? '🛡️ Trailed SL' : '🛑 Invalidation SL'}
             </span>
             <span className={`font-bold ${isSLHit ? 'text-rose-100 bg-rose-600/80 px-1 rounded' : isTrailedInProfit ? 'text-cyan-900 bg-cyan-100 dark:text-cyan-300 dark:bg-cyan-500/20 px-1 rounded' : 'text-rose-700 dark:text-rose-400'}`}>
-              {isSLHit ? 'BREACHED' : isTrailedInProfit ? '🔒 PROFIT LOCKED' : isNeutralSpread ? 'CAPPED' : levels?.sl_pct ? `-${levels?.sl_pct}%` : '—'}
+              {isSLHit ? 'BREACHED' : isTrailedInProfit ? (alert?.vm?.locked_r != null ? `🔒 +${alert.vm.locked_r}R LOCKED` : '🔒 PROFIT LOCKED') : isNeutralSpread ? 'CAPPED' : levels?.sl_pct ? (isUpward ? `-${levels.sl_pct}%` : `+${levels.sl_pct}% risk`) : '—'}
             </span>
           </div>
           <div className={`text-xs font-black mt-0.5 ${isSLHit ? 'text-white' : isTrailedInProfit ? 'text-cyan-900 dark:text-cyan-200' : 'text-rose-900 dark:text-rose-300'}`}>
@@ -628,12 +628,12 @@ export function TradeExecutionMatrix({
               title={
                 levels.spot_no_chase_boundary
                   ? `No-Chase Option Limit: ${currSym}${formatNum(levels.no_chase_boundary)} (Underlying Spot Max: ${currSym}${formatNum(levels.spot_no_chase_boundary)})`
-                  : 'No-Chase Maximum Entry Limit'
+                  : (isUpward ? 'No-Chase Maximum Entry Limit' : 'No-Chase Minimum Entry Floor')
               }
             >
               🛑 NoChase {currSym}{formatNum(levels.no_chase_boundary)}
               {levels.spot_no_chase_boundary && (
-                <span className="text-[9px] text-zinc-500 dark:text-zinc-400 ml-1 font-normal hidden xl:inline" title="Underlying Spot Breakout Ceiling">
+                <span className="text-[9px] text-zinc-500 dark:text-zinc-400 ml-1 font-normal hidden xl:inline" title={isUpward ? 'Underlying Spot Breakout Ceiling' : 'Underlying Spot Breakdown Floor'}>
                   (Spot {currSym}{formatNum(levels.spot_no_chase_boundary)})
                 </span>
               )}
@@ -1145,7 +1145,7 @@ export function TradeExecutionMatrix({
             </button>
           </div>
           <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30 uppercase tracking-wider">
-            {isNeutralSpread ? 'Delta-Neutral Theta Harvest' : isPureDebitSpread ? 'Defined-Risk Debit Spread' : isOptionSell ? 'Short Option Decay' : isLongHorizon ? 'Multi-Quarter Compounding' : isSwingMid ? 'Positional Stage-2 Markup' : 'Directional Asymmetric Convexity'}
+            {isNeutralSpread ? 'Delta-Neutral Theta Harvest' : isPureDebitSpread ? 'Defined-Risk Debit Spread' : (isOptionSell && isDerivative) ? 'Short Option Decay' : isLongHorizon ? 'Multi-Quarter Compounding' : isSwingMid ? 'Positional Stage-2 Markup' : 'Directional Asymmetric Convexity'}
           </span>
         </div>
 
@@ -1220,11 +1220,11 @@ export function TradeExecutionMatrix({
                 ) : levels?.entry ? (
                   isLongHorizon ? (
                     <>
-                      Accumulate {cleanSym} near <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>{levels?.entry_range ? ` (${levels.entry_range})` : ''}. Max chase ceiling: <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
+                      Accumulate {cleanSym} near <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>{levels?.entry_range ? ` (${levels.entry_range})` : ''}. {isUpward ? 'Max chase ceiling:' : 'Max chase floor:'} <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
                     </>
                   ) : (
                     <>
-                      Enter {isDerivative ? `${cleanSym} ${alert.strike || ''} ${alert.option_type || ''}` : cleanSym} at <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>. Max chase ceiling: <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
+                      Enter {isDerivative ? `${cleanSym} ${alert.strike || ''} ${alert.option_type || ''}` : cleanSym} at <span className="font-bold text-slate-900 dark:text-white">₹{formatNum(levels.entry)}</span>. {isUpward ? 'Max chase ceiling:' : 'Max chase floor:'} <span className="font-bold text-amber-800 dark:text-amber-300">₹{formatNum(noChaseLimit || levels.entry)}</span>.
                     </>
                   )
                 ) : (
@@ -1314,7 +1314,7 @@ export function TradeExecutionMatrix({
                 )}
               </div>
               <div className="text-[10px] text-cyan-800 dark:text-cyan-300/80 font-mono pt-1 border-t border-border/30 dark:border-white/5">
-                {isLongHorizon ? 'Ride routine 15%–20% corrections' : 'Max upside capture on trending expansion'}
+                {isLongHorizon ? 'Ride routine 15%–20% corrections' : (isUpward ? 'Max upside capture on trending expansion' : 'Max downside capture on trending breakdown')}
               </div>
             </div>
 
@@ -1341,7 +1341,7 @@ export function TradeExecutionMatrix({
                   </>
                 ) : levels?.sl ? (
                   <>
-                    If price closes below <span className="font-bold text-rose-800 dark:text-rose-300">₹{formatNum(levels.sl)}</span>, close position immediately. Zero hesitation, zero averaging down.
+                    If price closes {isUpward ? 'below' : 'above'} <span className="font-bold text-rose-800 dark:text-rose-300">₹{formatNum(levels.sl)}</span>, close position immediately. Zero hesitation, zero averaging down.
                   </>
                 ) : (
                   <>
@@ -1431,7 +1431,7 @@ export function TradeExecutionMatrix({
         <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/25 flex items-center justify-between text-[11px] text-amber-900 dark:text-amber-200 flex-wrap gap-1">
           <div className="flex items-center gap-1.5 font-bold">
             <span>⏳</span>
-            <span>WAIT FOR PULLBACK: Price is +{extendedPct}% past base entry. Institutional accumulation floor: {structuralFloor50 ? `Rising 50-SMA ₹${formatNum(structuralFloor50)}` : 'Rising 50-Day Moving Average'}.</span>
+            <span>WAIT FOR PULLBACK: Price is {isUpward ? '+' : '-'}{extendedPct}% past base entry. Institutional {isUpward ? `accumulation floor: ${structuralFloor50 ? `Rising 50-SMA ₹${formatNum(structuralFloor50)}` : 'Rising 50-Day Moving Average'}` : `distribution ceiling: ${structuralFloor50 ? `Falling 50-SMA ₹${formatNum(structuralFloor50)}` : 'Falling 50-Day Moving Average'}`}.</span>
           </div>
           {pyramidRule && (
             <div className="text-[11px] text-cyan-800 dark:text-cyan-300 font-semibold" title={pyramidRule}>

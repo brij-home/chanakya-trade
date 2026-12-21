@@ -1,5 +1,5 @@
 ﻿import { create } from 'zustand'
-import { isTestOrSimAlert, isAlertActive, INDEX_LOT_SIZES, parseAlertTimestampMs } from '../components/Views/alerts/alertHelpers'
+import { isTestOrSimAlert, isAlertActive, getCanonicalLotSize, parseAlertTimestampMs } from '../components/Views/alerts/alertHelpers'
 import { getBaseUrl, useChatStore } from './chatStore'
 import { createVisibilityInterval } from '../utils/visibilityPoll'
 
@@ -212,8 +212,18 @@ export function normalizeNotification(rawPayload) {
 
   const isOption = Boolean(optType || payload.contract_symbol?.endsWith('PE') || payload.contract_symbol?.endsWith('CE') || payload.derivative_type === 'OPTION' || payload.derivative_type === 'OPTIONS')
   const rawLtp = payload.ltp ? Number(String(payload.ltp).replace(/[^0-9.-]/g, '')) : null
-  const isSpotLeak = isOption && rawLtp != null && (rawLtp > 5000 || (spotNum && Math.abs(rawLtp - spotNum) < 10))
-  let premiumNum = payload.option_premium ? Number(payload.option_premium) : (payload.premium ? Number(payload.premium) : (isSpotLeak ? null : rawLtp))
+  const isSpotLeak = isOption && rawLtp != null && (
+    rawLtp > 5000 ||
+    (spotNum != null && spotNum > 0 && Math.abs(rawLtp - spotNum) / spotNum < 0.005)
+  )
+  // Never copy underlying index/equity spot LTP into option_premium when the alert has no option contract.
+  let premiumNum = isOption
+    ? (payload.option_premium != null && Number(payload.option_premium) > 0
+        ? Number(payload.option_premium)
+        : (payload.premium != null && Number(payload.premium) > 0
+            ? Number(payload.premium)
+            : (isSpotLeak ? null : rawLtp)))
+    : null
   const ltpNum = isSpotLeak ? null : rawLtp
 
   const parseN = (val) => {
@@ -231,7 +241,7 @@ export function normalizeNotification(rawPayload) {
 
   // Robust Text Fallbacks for missing levels
   if (condorCorridor || text.includes('CONDOR') || text.includes('Iron Condor') || payload.alert_type === 'DEFINED_RISK_NEUTRAL') {
-    const effLot = payload.lot_size || payload.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+    const effLot = getCanonicalLotSize(cleanSym, payload.lot_size || payload.metrics?.lot_size, payload.expiry_date || optPlan?.expiry_date) || 1
     const credMatch = text.match(/(?:Credit|collects)\s*₹?([0-9,.]+)/i)
     const rawCredit = credMatch ? parseN(credMatch[1]) : (payload.metrics?.net_credit || payload.hedged_spread?.net_cashflow || parseN(payload.entry_price) || parseN(payload.entry) || null)
     if (rawCredit != null) {
@@ -323,10 +333,10 @@ export function normalizeNotification(rawPayload) {
     target_2: payload.target_2 != null ? payload.target_2 : t2Num,
     target_3: payload.target_3 != null ? payload.target_3 : t3Num,
     underlying_spot: payload.underlying_spot != null ? payload.underlying_spot : spotNum,
-    option_premium: payload.option_premium != null ? payload.option_premium : premiumNum,
+    option_premium: payload.option_premium != null ? payload.option_premium : (isOption ? premiumNum : null),
     hedged_spread: payload.hedged_spread || plan.hedged_spread || payload.metrics?.hedged_spread || null,
     derivative_type: payload.derivative_type || (isOption ? 'OPTION' : (condorCorridor ? 'SPREAD' : null)),
-    initial_entry_premium: payload.initial_entry_premium || entryNum,
+    initial_entry_premium: payload.initial_entry_premium != null ? payload.initial_entry_premium : (isOption ? entryNum : null),
     initial_stop_loss: payload.initial_stop_loss || slNum,
     condor_corridor: condorCorridor,
     profit_corridor: condorCorridor,

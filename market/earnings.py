@@ -36,6 +36,7 @@ logger = logging.getLogger("market.earnings")
 
 
 from dataclasses import dataclass
+from config.constants import now_ist
 from datetime import date, datetime
 from typing import Optional
 
@@ -153,7 +154,7 @@ _NIFTY50_EARNINGS_MONTHS = {
 
 def _current_quarter() -> str:
     """Get current FY quarter label (e.g. 'Q4FY26')."""
-    today = date.today()
+    today = now_ist().date()
     month = today.month
     year = today.year
 
@@ -177,7 +178,7 @@ def _current_quarter() -> str:
 
 def is_earnings_season() -> bool:
     """Check if we're currently in an earnings reporting window."""
-    today = date.today()
+    today = now_ist().date()
     month = today.month
     day = today.day
     # Earnings season: roughly 10th of Jan/Apr/Jul/Oct to end of following month
@@ -220,7 +221,7 @@ def get_earnings_calendar(
     Only returns genuinely future events.  Past dates from NSE (previous
     quarter) are discarded and replaced with the next expected date.
     """
-    today = date.today()
+    today = now_ist().date()
     quarter = _current_quarter()
     target_symbols = symbols or list(_NIFTY50_EARNINGS_MONTHS.keys())
 

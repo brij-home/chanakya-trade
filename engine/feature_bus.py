@@ -75,6 +75,7 @@ def compute_causal_bar_microstructure(
     df_bars: pd.DataFrame,
     *,
     atr_series: Optional[pd.Series] = None,
+    bars_per_day: Optional[float] = None,
 ) -> dict[str, np.ndarray]:
     """
     Canonical causal bar-level microstructure & regime feature arrays (SSOT shared
@@ -133,7 +134,20 @@ def compute_causal_bar_microstructure(
 
     rv20 = np.full(n_bars, 15.0, dtype=np.float64)
     if n_bars > 5:
-        scale_rv = np.sqrt(75.0 * 252.0) * 100.0
+        _bpd = float(bars_per_day) if (bars_per_day and bars_per_day > 0) else 75.0
+        if bars_per_day is None and isinstance(df_bars.index, pd.DatetimeIndex) and n_bars >= 2:
+            try:
+                _diffs = df_bars.index.to_series().diff().dt.total_seconds().dropna()
+                _pos = _diffs[(_diffs >= 30.0) & (_diffs <= 7200.0)]
+                if len(_pos) > 0:
+                    _bar_min = float(_pos.median()) / 60.0
+                    from datetime import date as _date
+
+                    _sess_min = 390.0 if df_bars.index[-1].date() >= _date(2026, 12, 7) else 375.0
+                    _bpd = max(1.0, _sess_min / _bar_min)
+            except Exception as _e_bpd:
+                logger.debug("[feature_bus] Dynamic bars_per_day fallback: %s", _e_bpd)
+        scale_rv = np.sqrt(_bpd * 252.0) * 100.0
         prev_c = np.maximum(1e-6, c_arr[:-1])
         with np.errstate(divide="ignore", invalid="ignore"):
             lr = np.where(c_arr[1:] > 0.0, np.log(c_arr[1:] / prev_c), np.nan)
@@ -292,7 +306,7 @@ def compute_shared_features(
 
             if is_index_symbol(clean):
                 aug_df, flow_prov, _ = resolve_index_flow_dataframe(
-                    clean, df_intraday, timeframe="5m", allow_rest_futures=False
+                    clean, df_intraday, timeframe=tf_norm, allow_rest_futures=False
                 )
                 if aug_df is not None and "volume" in aug_df.columns:
                     fut_v = aug_df["volume"].astype(float).clip(lower=0.0)
@@ -423,14 +437,12 @@ def compute_shared_features(
     # same (hour, minute) volume baseline when multi-day intraday timestamps exist.
     tod_rvol = vol_ratio
     tod_median_val: Optional[float] = None
-    if hasattr(df_intraday.index, "time") and hasattr(df_intraday.index, "date") and len(vol) >= 2:
+    if isinstance(idx_norm, pd.DatetimeIndex) and len(vol) >= 2:
         try:
-            cur_ts = df_intraday.index[-1]
+            cur_ts = idx_norm[-1]
             cur_date = cur_ts.date()
             cur_time = cur_ts.time()
-            same_tod = vol[
-                (df_intraday.index.time == cur_time) & (df_intraday.index.date < cur_date)
-            ]
+            same_tod = vol[(idx_norm.time == cur_time) & (idx_norm.date < cur_date)]
             same_tod_pos = same_tod[same_tod > 0]
             if len(same_tod_pos) >= 1:
                 tod_base = float(same_tod_pos.median())

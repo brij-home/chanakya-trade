@@ -487,5 +487,5 @@ def test_hot_dataclasses_use_slots_and_scrutiny_fallback_delegates():
         summary = "Strong momentum"
 
     res = auditor._generate_quantitative_fallback(_DummyAlert(), {"rr_valid": True})
-    assert res.status == "APPROVED"
+    assert res.status == "QUANT_VERIFIED"
     assert res.auditor_model == "QUANT_FALLBACK"

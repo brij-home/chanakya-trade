@@ -241,8 +241,7 @@ class OptionsChainManager:
             pcr_oi: Optional[float] = None
             if total_ce_oi > 0:
                 pcr_oi = round(total_pe_oi / total_ce_oi, 3)
-            elif total_pe_oi > 0:
-                pcr_oi = 999.0
+            # When total_ce_oi == 0, leave pcr_oi as None (never emit synthetic 999.0 sentinel).
 
             atm_iv: Optional[float] = None
             if spot > 0:
@@ -516,6 +515,47 @@ class OptionsChainManager:
             inputs = extract_surface_inputs_from_chain(chain, spot)
             if not inputs or not inputs.get("near_atm_iv"):
                 return
+            # For priority benchmark indices, cache the next-expiry chain for 15 min
+            # so every refresh keeps true 2-tenor constant-30D/7D variance interpolation
+            # and term-structure slope without exhausting Fyers Data rate limits.
+            if inputs.get("next_atm_iv") is None and clean in _DEFAULT_INDEX_SUBSCRIPTIONS:
+                _next_cache = getattr(self, "_last_next_exp_chain", None)
+                if _next_cache is None:
+                    _next_cache = {}
+                    self._last_next_exp_chain = _next_cache
+                _now_ep = time.time()
+                _cached_pair = _next_cache.get(clean)
+                _cached_next_chain = (
+                    _cached_pair[1]
+                    if (_cached_pair and (_now_ep - float(_cached_pair[0])) < 900.0)
+                    else None
+                )
+                if _cached_next_chain is None:
+                    _next_cache[clean] = (_now_ep, [])
+                    try:
+                        from market.options import get_expiries, get_options_chain
+
+                        _exps = get_expiries(clean) or []
+                        _near_exp = str(inputs.get("near_expiry") or "")
+                        _next_exp = next(
+                            (str(e)[:10] for e in _exps if str(e)[:10] > _near_exp),
+                            None,
+                        )
+                        if _next_exp:
+                            _fetched_next = get_options_chain(
+                                symbol, expiry=_next_exp, strikecount=12
+                            )
+                            if _fetched_next:
+                                _cached_next_chain = list(_fetched_next)
+                                _next_cache[clean] = (_now_ep, _cached_next_chain)
+                    except Exception as exc_ne:
+                        logger.debug("[OCM] Next-expiry IV fetch skipped for %s: %s", clean, exc_ne)
+                if _cached_next_chain:
+                    _m_inputs = extract_surface_inputs_from_chain(
+                        list(chain) + list(_cached_next_chain), spot
+                    )
+                    if _m_inputs and _m_inputs.get("near_atm_iv"):
+                        inputs = _m_inputs
             snap = build_iv_surface_snapshot(
                 symbol=clean,
                 near_atm_iv=inputs.get("near_atm_iv"),

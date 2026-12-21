@@ -255,3 +255,55 @@ def fetch_telemetry_via_ipc(
     ) as exc:
         logger.debug("[telemetry_ipc] IPC fetch unavailable (%s): %s", addr, exc)
     return None
+
+
+_IPC_CACHE_LOCK = threading.Lock()
+_IPC_CACHE_MAX_KEYS = 16
+# key=(addr, fam) -> (expires_at_mono, snapshot_or_none)
+_IPC_CACHE: dict[tuple[str, str], tuple[float, Optional[dict[str, Any]]]] = {}
+
+
+def reset_ipc_cache() -> int:
+    """Clear cached IPC telemetry snapshots (test isolation & explicit invalidation)."""
+    with _IPC_CACHE_LOCK:
+        cleared = len(_IPC_CACHE)
+        _IPC_CACHE.clear()
+        return cleared
+
+
+def reset_all() -> int:
+    """Uniform test-isolation reset hook."""
+    return reset_ipc_cache()
+
+
+def fetch_telemetry_via_ipc_cached(
+    *,
+    timeout_sec: float = 0.15,
+    ttl_sec: float = 0.5,
+    neg_ttl_sec: float = 0.5,
+    address: Optional[str] = None,
+    family: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Single-flight TTL-cached wrapper around fetch_telemetry_via_ipc().
+
+    Prevents fan-out endpoints (e.g., 80-symbol L2 Depth Radar calling TBT/depth-5 lookups
+    per symbol) from issuing hundreds of concurrent Windows Named Pipe CreateFile connects
+    against the single-threaded TelemetryIPCServer.
+    """
+    default_addr, default_fam = get_ipc_endpoint()
+    addr = address or default_addr
+    fam = family or default_fam
+    key = (addr, fam)
+    now_m = time.monotonic()
+
+    with _IPC_CACHE_LOCK:
+        cached = _IPC_CACHE.get(key)
+        if cached is not None and now_m < cached[0]:
+            return cached[1]
+
+        snap = fetch_telemetry_via_ipc(timeout_sec=timeout_sec, address=addr, family=fam)
+        ttl = max(0.05, float(ttl_sec if snap is not None else neg_ttl_sec))
+        if len(_IPC_CACHE) >= _IPC_CACHE_MAX_KEYS and key not in _IPC_CACHE:
+            _IPC_CACHE.pop(next(iter(_IPC_CACHE)), None)
+        _IPC_CACHE[key] = (time.monotonic() + ttl, snap)
+        return snap

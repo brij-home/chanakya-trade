@@ -227,7 +227,7 @@ def evaluate_strike_revolving(
     try:
         from analysis.options import compute_greeks
 
-        exp_str = cur_exp or (date.today().isoformat())
+        exp_str = cur_exp or datetime.now(IST).date().isoformat()
         g_cur = compute_greeks(
             spot=spot,
             strike=cur_strike,
@@ -345,7 +345,9 @@ def evaluate_strike_revolving(
                 try:
                     from analysis.options import compute_greeks
 
-                    exp_cand = getattr(cand, "expiry", cur_exp) or date.today().isoformat()
+                    exp_cand = (
+                        getattr(cand, "expiry", cur_exp) or datetime.now(IST).date().isoformat()
+                    )
                     g_cand = compute_greeks(
                         spot=spot,
                         strike=target_strike,

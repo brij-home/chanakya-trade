@@ -71,15 +71,15 @@ class ParticipantRecord:
 @dataclass
 class ParticipantOISummary:
     as_of_date: str
-    fii_index_long_ratio: float  # 0.0 to 1.0 (e.g. 0.35 = 35% Long)
-    fii_net_index_futures: int  # Net contracts (Long - Short)
-    fii_net_stock_futures: int
-    pro_net_index_futures: int
-    client_net_index_futures: int
-    dii_net_index_futures: int
-    fii_index_pcr: float  # Put Long / Call Long
-    pro_index_pcr: float
-    client_index_pcr: float
+    fii_index_long_ratio: Optional[float]  # 0.0 to 1.0 (None when UNAVAILABLE)
+    fii_net_index_futures: Optional[int]  # Net contracts (Long - Short)
+    fii_net_stock_futures: Optional[int]
+    pro_net_index_futures: Optional[int]
+    client_net_index_futures: Optional[int]
+    dii_net_index_futures: Optional[int]
+    fii_index_pcr: Optional[float]  # Put Long / Call Long
+    pro_index_pcr: Optional[float]
+    client_index_pcr: Optional[float]
     market_bias: str  # "STRONGLY_BULLISH" | "BULLISH" | "NEUTRAL" | "BEARISH" | "STRONGLY_BEARISH" | "SHORT_SQUEEZE_COILING"
     divergence_notes: list[str] = field(default_factory=list)
     records: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -101,16 +101,16 @@ def unavailable_participant_oi_summary(
     """Fail-closed empty ParticipantOISummary without fabricated positioning figures."""
     return ParticipantOISummary(
         as_of_date="",
-        fii_index_long_ratio=0.0,
-        fii_net_index_futures=0,
-        fii_net_stock_futures=0,
-        pro_net_index_futures=0,
-        client_net_index_futures=0,
-        dii_net_index_futures=0,
-        fii_index_pcr=0.0,
-        pro_index_pcr=0.0,
-        client_index_pcr=0.0,
-        market_bias="NEUTRAL",
+        fii_index_long_ratio=None,
+        fii_net_index_futures=None,
+        fii_net_stock_futures=None,
+        pro_net_index_futures=None,
+        client_net_index_futures=None,
+        dii_net_index_futures=None,
+        fii_index_pcr=None,
+        pro_index_pcr=None,
+        client_index_pcr=None,
+        market_bias="UNAVAILABLE",
         divergence_notes=[reason],
         records={},
         provenance="UNAVAILABLE",
@@ -316,6 +316,7 @@ def get_latest_participant_oi(force_refresh: bool = False) -> ParticipantOISumma
                     if age_seconds < 21600:
                         with open(CACHE_FILE, "r", encoding="utf-8") as f:
                             data = json.load(f)
+                            data["provenance"] = "CACHED_EOD"
                             return ParticipantOISummary(**data)
                 except Exception as e_suppressed:
                     logger.debug(

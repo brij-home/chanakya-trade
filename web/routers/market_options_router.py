@@ -136,7 +136,24 @@ async def post_options_optimize_spreads_endpoint(req: dict[str, Any]):
     lot_size = int(req.get("lot_size", 0) or 0)
     if lot_size <= 0:
         try:
-            lot_size = int(get_lot_size(underlying) or 0)
+            from datetime import datetime as _dt_m, timedelta as _td_m
+            from config.constants import IST as _IST_M
+            from market.rule_schedule import effective_lot_size
+
+            _req_exp = req.get("expiry_date")
+            if not _req_exp and req.get("dte_days") is not None:
+                try:
+                    _req_exp = (
+                        _dt_m.now(_IST_M).date() + _td_m(days=max(0, int(req["dte_days"])))
+                    ).isoformat()
+                except (TypeError, ValueError):
+                    _req_exp = None
+            _base_lot = int(get_lot_size(underlying) or 0)
+            lot_size = int(
+                effective_lot_size(underlying, expiry_date=_req_exp, default_lot=_base_lot)
+                if _base_lot > 0
+                else 0
+            )
         except Exception as e_lot:
             raise HTTPException(
                 status_code=422,

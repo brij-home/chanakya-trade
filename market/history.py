@@ -272,10 +272,15 @@ def get_ohlcv(
                 )
                 if not master_df.empty and age_master < ttl_limit and master_bar_fresh:
                     _df_memory_cache.move_to_end(norm_intraday_key)
-                    # Slice for requested days with timezone-aware compatibility
-                    cutoff_dt = pd.Timestamp(now_ts - days * 86400, unit="s")
+                    # Slice for requested days with IST/tz-aware compatibility (avoid naive-UTC vs naive-IST skew)
                     if getattr(master_df.index, "tz", None) is not None:
-                        cutoff_dt = cutoff_dt.tz_localize("UTC").tz_convert(master_df.index.tz)
+                        cutoff_dt = pd.Timestamp(
+                            now_ts - days * 86400, unit="s", tz="UTC"
+                        ).tz_convert(master_df.index.tz)
+                    else:
+                        cutoff_dt = pd.Timestamp.fromtimestamp(
+                            now_ts - days * 86400, tz=IST_ZONE
+                        ).tz_localize(None)
                     try:
                         sliced = master_df.loc[master_df.index >= cutoff_dt]
                     except Exception:
@@ -323,6 +328,7 @@ def get_ohlcv(
                 swr_candidate = inject_live_tick(
                     swr_candidate, symbol=symbol, exchange=exchange, interval=kite_interval
                 )
+            swr_candidate.attrs["is_stale_swr"] = True
             return swr_candidate
 
     to_date = effective_to or datetime.now(IST_ZONE).replace(tzinfo=None)

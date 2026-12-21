@@ -399,12 +399,11 @@ def check_sebi_physical_settlement_risk(
     }
 
 
-def get_lot_size(symbol: str) -> int:
+def get_lot_size(symbol: str, expiry_date: Optional[Any] = None) -> int:
     """Resolve exact derivative lot size from the instrument master when available.
 
-    The static underlying map is retained for research sizing and cash instruments,
-    but an exact option/future contract must use its own active master row because
-    lot sizes can change across contract transitions.
+    Applies effective-dated Jan 2027+ revisions (`SENSEX=25` + 35 NSE stocks) when `expiry_date`
+    is supplied (or embedded in an exact dated contract symbol).
     """
     if not symbol:
         return 1
@@ -460,10 +459,21 @@ def get_lot_size(symbol: str) -> int:
     except Exception as e_suppressed:
         logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
 
-    # 2. Extract underlying and resolve from canonical lot sizes
+    # 2. Extract underlying and resolve from canonical lot sizes (+ effective-dated Jan 2027+ revisions)
     und = extract_underlying_symbol(symbol)
     if und and und in _F_AND_O_LOT_SIZES:
-        return _F_AND_O_LOT_SIZES[und]
+        try:
+            from market.rule_schedule import effective_lot_size
+
+            return int(
+                effective_lot_size(
+                    symbol if expiry_date is None else und,
+                    expiry_date=expiry_date,
+                    default_lot=_F_AND_O_LOT_SIZES[und],
+                )
+            )
+        except Exception:
+            return _F_AND_O_LOT_SIZES[und]
 
     return 1
 
@@ -1848,12 +1858,13 @@ def calculate_episodic_kelly_position_size(
             day_archetype=day_archetype,
             vpin_regime=vpin_regime,
             top_k=60,
+            verified_only=True,
         )
         sample_size = analogies.sample_size
         if sample_size >= 3:
             win_rate = analogies.win_rate_pct
-            avg_mfe = max(0.5, analogies.avg_mfe_r)
-            avg_mae = max(0.2, analogies.avg_mae_r)
+            avg_mfe = float(analogies.avg_mfe_r or 0.0)
+            avg_mae = float(analogies.avg_mae_r or 0.0)
             calib = analogies.confidence_calibration
             heuristic = analogies.heuristic_recommendation
     except Exception as e_mem:

@@ -131,7 +131,8 @@ def calibrate_alert_confidence(
                 try:
                     from market.instruments import get_fno_lot_size
 
-                    lot_sz = max(1, int(get_fno_lot_size(sym_c) or 1))
+                    _exp_cc = _alert_field(alert, "expiry_date", None) or metrics.get("expiry_date")
+                    lot_sz = max(1, int(get_fno_lot_size(sym_c, expiry_date=_exp_cc) or 1))
                 except Exception as e_lot:
                     logger.debug(f"[ConfidenceCalibrator] Lot lookup skipped for {sym_c}: {e_lot}")
 

@@ -305,6 +305,33 @@ class EngineEarlyWarningCommitMixin:
 
                 self._save()
 
+            # Retry F&O contract enrichment once after PRIMED->IGNITED if an earlier attempt
+            # was held (e.g. transient STALE_SNAPSHOT) so active F&O alerts don't stay uncontracted.
+            if (
+                not getattr(alert, "contract_symbol", None)
+                and not getattr(alert, "strike", None)
+                and (
+                    str(getattr(alert, "exchange", "") or "").upper() in ("NFO", "BFO")
+                    or str(getattr(alert, "segment", "") or "").upper()
+                    in ("FNO", "FNO_INDEX", "FNO_STOCK")
+                )
+            ):
+                try:
+                    self._enrich_fno_contract_if_applicable(alert)
+                    if getattr(alert, "contract_symbol", None):
+                        from engine.pipeline.record_stages import (
+                            populate_position_sizing_and_no_chase,
+                        )
+
+                        clean_tgt = self._clean_sym(alert.symbol)
+                        populate_position_sizing_and_no_chase(alert, clean_target=clean_tgt)
+                        with self._lock:
+                            self._save()
+                except Exception as _e_retry_enr:
+                    logger.debug(
+                        f"[AutoAlertEngine] Ignition F&O enrichment retry note for {alert.symbol}: {_e_retry_enr}"
+                    )
+
             self._dispatch(alert)
 
             ignited_alerts.append(alert)

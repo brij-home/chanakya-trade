@@ -469,11 +469,14 @@ def query_historical_events(
                     )
                     data["priority"] = ev_prio
 
+                ev_type_upper = (data.get("event_type") or "").upper()
+                if not target_type and ev_type_upper == "GG4_DECISION_TRACE":
+                    continue
                 if target_prio and ev_prio != target_prio:
                     continue
                 if target_comp and target_comp not in (data.get("component") or "").lower():
                     continue
-                if target_type and (data.get("event_type") or "").upper() != target_type:
+                if target_type and ev_type_upper != target_type:
                     continue
 
                 results.append(data)

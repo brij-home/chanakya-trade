@@ -316,6 +316,13 @@ def _isolate_fyers_rate_gate_and_circuit_breaker():
                 ms._BREADTH_CACHE_TS = 0.0
             except Exception:
                 pass
+        if "engine.telemetry_ipc" in sys.modules:
+            try:
+                from engine.telemetry_ipc import reset_all as _reset_ipc_cache
+
+                _reset_ipc_cache()
+            except Exception:
+                pass
         if "market.fyers_tbt_manager" in sys.modules:
             try:
                 from market.fyers_tbt_manager import FyersTbtManager, fyers_tbt_manager

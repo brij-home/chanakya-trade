@@ -35,7 +35,6 @@ import logging
 logger = logging.getLogger("engine.backtest_cache")
 
 
-from datetime import date
 from typing import Any
 
 from config.paths import app_data_path
@@ -73,11 +72,13 @@ def save_result(strategy_key: str, result, symbol: str, period: str) -> None:
     period : str
         The period string (e.g. ``"1y"``).
     """
+    from config.constants import now_ist
+
     cache = _load()
     cache[strategy_key] = {
         "symbol": symbol,
         "period": period,
-        "run_date": str(date.today()),
+        "run_date": str(now_ist().date()),
         "start_date": getattr(result, "start_date", ""),
         "end_date": getattr(result, "end_date", ""),
         "total_return": round(getattr(result, "total_return", 0.0), 2),

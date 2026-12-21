@@ -189,8 +189,10 @@ def _cors_origins() -> list[str]:
 
 # ── GZip compression (50-80% bandwidth reduction on JSON payloads) ────────────
 from fastapi.middleware.gzip import GZipMiddleware
+from web.response_contract import ApiContractHeadersMiddleware
 
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(ApiContractHeadersMiddleware)
 
 # ── Auth router ──────────────────────────────────────────────────
 app.include_router(auth_router)

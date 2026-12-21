@@ -130,6 +130,7 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             has_structural_sweep=has_sweep,
             direction=str(getattr(alert, "direction", "") or "").upper(),
             has_flow_confirmation=has_flow,
+            symbol=clean_sym,
         )
         if not is_elig:
             if is_test_runner and getattr(regime, "regime", "") == "UNAVAILABLE":
@@ -729,8 +730,24 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             bocpd_break=bool(_m_d.get("bocpd_break", False)),
             event_shield_active=bool(_m_d.get("event_shield_active", False)),
         )
+        _dte_raw = _m_d.get("dte") if _m_d.get("dte") is not None else _m_d.get("dte_days")
+        if _dte_raw is None:
+            _exp_raw = (
+                getattr(alert, "expiry_date", None) or _m_d.get("expiry_date") or _m_d.get("expiry")
+            )
+            if _exp_raw:
+                try:
+                    from datetime import date as _date_cls, datetime as _dt_cls
+                    from config.constants import IST as _IST_CB
+
+                    _exp_d = _date_cls.fromisoformat(str(_exp_raw).strip()[:10])
+                    _dte_raw = max(0, (_exp_d - _dt_cls.now(_IST_CB).date()).days)
+                except (ValueError, TypeError):
+                    _dte_raw = None
         _cb_ctx = evaluate_contextual_confidence(
-            alert_type=atype, regime=_u_snap.state, dte=_m_d.get("dte") or _m_d.get("dte_days")
+            alert_type=atype,
+            regime=_u_snap.state,
+            dte=int(_dte_raw) if _dte_raw is not None else None,
         )
         if isinstance(alert.metrics, dict):
             alert.metrics["unified_regime"] = _u_snap.to_dict()

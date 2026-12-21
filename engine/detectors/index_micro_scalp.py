@@ -143,16 +143,23 @@ def detect_index_micro_scalp(
         else (100.0 if clean_sym in ("BANKNIFTY", "SENSEX", "BANKEX") else 50.0)
     )
 
-    # Resolve lot size
+    # Resolve lot size (effective-dated via active chain expiry)
+    _exp_hint = None
+    if chain:
+        _exp_hint = getattr(chain[0], "expiry", None) or (
+            chain[0].get("expiry") if isinstance(chain[0], dict) else None
+        )
     try:
-        from engine.position_sizer import get_lot_size
+        from market.instruments import get_fno_lot_size
 
-        lot_sz = get_lot_size(clean_sym) or 1
+        lot_sz = get_fno_lot_size(clean_sym, expiry_date=_exp_hint) or 1
     except Exception:
-        lot_sz = (
-            65
-            if clean_sym == "NIFTY"
-            else (30 if clean_sym == "BANKNIFTY" else (20 if clean_sym == "SENSEX" else 1))
+        from market.rule_schedule import effective_lot_size
+
+        lot_sz = effective_lot_size(
+            clean_sym,
+            expiry_date=_exp_hint,
+            default_lot=(65 if clean_sym == "NIFTY" else (30 if clean_sym == "BANKNIFTY" else 1)),
         )
 
     # Collect liquid ATM & 1-to-2 strike ITM contracts

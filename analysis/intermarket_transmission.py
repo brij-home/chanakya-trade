@@ -76,6 +76,9 @@ SECTOR_TRANSMISSION_MAP: dict[str, tuple[str, str, float, Optional[str], float]]
     "NIFTY": ("INDEX", "gift_nifty", 0.92, "us_vix", -0.60),
     "BANKNIFTY": ("INDEX", "gift_nifty", 0.88, "us10y", -0.45),
     "FINNIFTY": ("INDEX", "gift_nifty", 0.86, "us10y", -0.45),
+    "SENSEX": ("INDEX", "gift_nifty", 0.90, "us_vix", -0.58),
+    "MIDCPNIFTY": ("INDEX", "gift_nifty", 0.78, "us_vix", -0.52),
+    "BANKEX": ("INDEX", "gift_nifty", 0.86, "us10y", -0.45),
 }
 
 
@@ -183,16 +186,21 @@ def get_macro_drivers_state() -> dict[str, MacroDriverState]:
         from market.gift_nifty import get_gift_nifty
 
         gn = get_gift_nifty()
-        if gn and gn.status == "OK":
-            gap_pct = gn.implied_gap_pct or 0.0
-            imp = _get_driver_impulse_level("gift_nifty", gap_pct)
+        if gn and float(getattr(gn, "ltp", 0.0) or 0.0) > 0:
+            raw_gap = getattr(gn, "implied_gap_pct", None)
+            chg_pct = (
+                float(raw_gap)
+                if raw_gap is not None
+                else float(getattr(gn, "change_pct", 0.0) or 0.0)
+            )
+            imp = _get_driver_impulse_level("gift_nifty", chg_pct)
             drivers["gift_nifty"] = MacroDriverState(
                 key="gift_nifty",
-                name="GIFT Nifty Basis Lead",
-                ltp=gn.gift_price,
-                change_pct=gap_pct,
+                name="GIFT Nifty Lead",
+                ltp=float(gn.ltp),
+                change_pct=chg_pct,
                 impulse_level=imp,
-                as_of=gn.as_of or now_str,
+                as_of=now_str,
             )
     except Exception as e_gn:
         logger.debug(f"[IntermarketTransmission] GIFT Nifty driver note: {e_gn}")
@@ -244,6 +252,12 @@ def compute_symbol_transmission(
     raw_sec = (sec_beta * sec_chg * 15.0) if sec_driver else 0.0
     net_score = max(-100.0, min(100.0, round(raw_prim + raw_sec, 1)))
 
+    # Identify actual dominant driver for truthful commentary (avoid blaming 0.00% primary when secondary drove score)
+    if sec_driver and abs(raw_sec) > abs(raw_prim):
+        dom_name, dom_chg = sec_driver, sec_chg
+    else:
+        dom_name, dom_chg = prim_driver, prim_chg
+
     # Direction and guidance
     is_active = abs(net_score) >= 30.0
     falsification: Optional[str] = None
@@ -251,17 +265,17 @@ def compute_symbol_transmission(
     if net_score >= 35.0:
         direction = "BULLISH_TAILWIND"
         guidance = (
-            f"Strong macro tailwind from {prim_driver.upper()} ({prim_chg:+.2f}%). "
+            f"Strong macro tailwind from {dom_name.upper()} ({dom_chg:+.2f}%). "
             f"Favors upside continuation; lower probability of false breakouts."
         )
     elif net_score <= -35.0:
         direction = "BEARISH_HEADWIND"
         guidance = (
-            f"Pronounced macro headwind from {prim_driver.upper()} ({prim_chg:+.2f}%). "
+            f"Pronounced macro headwind from {dom_name.upper()} ({dom_chg:+.2f}%). "
             f"VETO aggressive longs or demand limit-order retest discounts."
         )
         falsification = (
-            f"Cross-asset macro resistance: {prim_driver.upper()} impulse ({prim_chg:+.2f}%) "
+            f"Cross-asset macro resistance: {dom_name.upper()} impulse ({dom_chg:+.2f}%) "
             f"creates {abs(net_score):.0f}pts adverse sector drag."
         )
     else:

@@ -51,7 +51,9 @@ def get_event_strategies(
     """
     Scan upcoming events and generate strategy recommendations.
     """
-    today = date.today()
+    from config.constants import now_ist
+
+    today = now_ist().date()
     strategies: list[EventStrategy] = []
 
     # ── Expiry strategies ────────────────────────────────────

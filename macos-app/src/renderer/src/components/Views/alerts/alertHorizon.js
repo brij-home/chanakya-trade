@@ -168,13 +168,19 @@ export function isAlertActive(a) {
  */
 function _resolveIntradayCutoffStr(alert, exch = 'NSE') {
   if (exch === 'MCX') return '23:15'
+  const vmCutoff = alert?.vm?.intraday_cutoff_ist
+  if (vmCutoff && typeof vmCutoff === 'string' && /^\d{2}:\d{2}$/.test(vmCutoff)) {
+    return vmCutoff
+  }
   const explicit = alert?.session_close_ist || alert?.market_close_ist
   if (explicit && typeof explicit === 'string') {
     const m = explicit.match(/(\d{2}:\d{2})/)
     if (m) return m[1]
   }
   const istDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
-  const isDeriv = exch === 'NFO' || exch === 'BFO' || Boolean(alert?.contract_symbol || alert?.option_type || alert?.strike)
+  const isDeriv = typeof alert?.vm?.is_derivative === 'boolean'
+    ? alert.vm.is_derivative
+    : Boolean(alert?.contract_symbol || alert?.option_type || alert?.strike)
   if (isDeriv && istDate >= '2026-12-07') return '15:30'
   return '15:15'
 }

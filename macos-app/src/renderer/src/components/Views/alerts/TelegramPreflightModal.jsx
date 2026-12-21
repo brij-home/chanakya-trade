@@ -126,7 +126,11 @@ export function TelegramPreflightModal({ alert, onConfirm, onCancel, sending, se
         {/* Scrutiny Status badge */}
         <div className={`flex items-center gap-2 p-2 rounded-lg border ${statusBg}`}>
           <span className={`text-[10px] font-black uppercase tracking-wider ${statusColor}`}>
-            {scrutinyStatus === 'APPROVED' ? '🛡️ AI APPROVED' : scrutinyStatus === 'QUANT_VERIFIED' ? '⚡ QUANT VERIFIED' : `⚠️ ${scrutinyStatus}`}
+            {(scrutinyStatus === 'APPROVED' && !String(scrutiny?.auditor_model || '').toUpperCase().includes('FALLBACK'))
+              ? '🛡️ AI APPROVED'
+              : (scrutinyStatus === 'QUANT_VERIFIED' || (scrutinyStatus === 'APPROVED' && String(scrutiny?.auditor_model || '').toUpperCase().includes('FALLBACK')))
+              ? '⚡ QUANT VERIFIED'
+              : `⚠️ ${scrutinyStatus}`}
           </span>
           {scrutiny?.auditor_model && (
             <span className="text-[10px] font-mono text-muted ml-auto">{scrutiny.auditor_model}</span>

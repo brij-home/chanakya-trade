@@ -163,7 +163,8 @@ class VwapSessionCache:
 
         if not is_market_hours:
             if val > 0:
-                return float("inf")
+                # Bounded 24h off-market TTL (never float("inf") so partial outages can heal next session)
+                return 86400.0
             if is_weekday and now_ist.time() < open_t:
                 open_dt = now_ist.replace(
                     hour=open_t.hour, minute=open_t.minute, second=0, microsecond=0

@@ -63,9 +63,17 @@ async def get_auto_alerts(
     )
 
     def _encode_payload(alts):
-        return json.dumps(
-            {"status": "ok", "data": [a.to_dict() for a in alts]}, default=str
-        ).encode("utf-8")
+        from engine.alert_view_models.desktop_vm import build_alert_view_model
+
+        out = []
+        for a in alts:
+            d = a.to_dict()
+            try:
+                d["vm"] = build_alert_view_model(d)
+            except Exception as exc_vm:
+                logger.debug(f"[AlertsAPI] VM attach skipped for {d.get('alert_id')}: {exc_vm}")
+            out.append(d)
+        return json.dumps({"status": "ok", "data": out}, default=str).encode("utf-8")
 
     loop = asyncio.get_running_loop()
     raw_bytes = await loop.run_in_executor(_alerts_router_serializer_pool, _encode_payload, alerts)

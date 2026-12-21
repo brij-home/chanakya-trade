@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Literal, Optional
 
 
-DataState = Literal["LIVE", "DELAYED", "EOD", "DEGRADED", "UNAVAILABLE"]
+DataState = Literal["LIVE", "DELAYED", "EOD", "OFF_MARKET", "DEGRADED", "UNAVAILABLE"]
 DataSource = Literal["STREAM", "REST", "EOD_SNAPSHOT", "FALLBACK", "CACHE", "SYNTHETIC"]
 CoverageState = Literal[
     "COMPLETE_TO_WATERMARK",
@@ -156,7 +156,7 @@ def classify_data_state(*, source: DataSource, provider: str, price: float) -> D
     if prov in {"yfinance", "yahoo", "cache", "unknown"}:
         return "DELAYED" if source != "CACHE" else "DEGRADED"
     if source in ("STREAM", "REST"):
-        if prov in VERIFIED_LIVE_PROVIDERS or any(vp in prov for vp in VERIFIED_LIVE_PROVIDERS):
+        if prov in VERIFIED_LIVE_PROVIDERS:
             return "LIVE"
         return "DEGRADED"
     return "DEGRADED"

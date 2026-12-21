@@ -285,12 +285,29 @@ def analyze_order_book_catalyst(
         ttm_rev_cr = ledger_entry["ttm_revenue_cr"]
         mcap_cr = ledger_entry["market_cap_cr"]
     else:
-        # Default estimation baseline for non-catalogued companies
-        name = clean_sym
-        sector = "Capital Goods / Infrastructure"
-        order_book_cr = 2500.0
-        ttm_rev_cr = 2000.0
-        mcap_cr = 5000.0
+        # Honest UNAVAILABLE for non-catalogued companies — never invent balance-sheet ratios.
+        contract_item = (
+            parse_contract_announcement_text(latest_announcement_text, annual_revenue_cr=0.0)
+            if latest_announcement_text
+            else None
+        )
+        return OrderBookReport(
+            symbol=clean_sym,
+            company_name=clean_sym,
+            sector="UNKNOWN",
+            current_order_book_cr=0.0,
+            ttm_revenue_cr=0.0,
+            market_cap_cr=0.0,
+            book_to_bill_ratio=0.0,
+            book_to_mcap_ratio=0.0,
+            revenue_runway_years=0.0,
+            operating_leverage_tier="UNAVAILABLE",
+            catalyst_verdict="UNAVAILABLE",
+            latest_contract=contract_item,
+            insights=[
+                f"No verified order-book ledger entry for {clean_sym}; refusing synthetic baseline estimates."
+            ],
+        )
 
     # 1. Parse announcement if provided
     contract_item = None

@@ -219,7 +219,7 @@ export const PredatoryPipelineDrawer = memo(function PredatoryPipelineDrawer({
             </span>
           </div>
           <p className="text-[11px] text-zinc-300 leading-tight">
-            RVOL: <span className="font-mono font-bold text-zinc-100">{elephant.rvol ? `${Number(elephant.rvol).toFixed(1)}x` : '2.0x+'}</span> · POC Clear: <span className="font-mono text-emerald-300">YES</span>
+            RVOL: <span className="font-mono font-bold text-zinc-100">{elephant.rvol != null && Number(elephant.rvol) > 0 ? `${Number(elephant.rvol).toFixed(1)}x` : '—'}</span> · POC Clear: <span className={`font-mono ${elephant.poc_clear === true ? 'text-emerald-300' : elephant.poc_clear === false ? 'text-rose-300' : 'text-zinc-400'}`}>{elephant.poc_clear === true ? 'YES' : elephant.poc_clear === false ? 'NO' : '—'}</span>
           </p>
           <p className="text-[11px] text-zinc-400 leading-tight">
             Structure: <span className="font-mono text-zinc-200">{elephant.has_order_block ? 'Order Block' : elephant.has_fair_value_gap ? 'FVG Liquidity' : 'Volume Expansion'}</span>
@@ -294,25 +294,25 @@ export const PredatoryPipelineDrawer = memo(function PredatoryPipelineDrawer({
               <div className="p-1 rounded bg-panel/80 border border-border/30">
                 <span className="text-[10px] text-muted block uppercase">Win Rate</span>
                 <span className="font-bold text-text">
-                  {cb.win_rate !== undefined ? `${(cb.win_rate * 100).toFixed(0)}%` : '50%'}
+                  {cb.win_rate != null && (cb.sample_count ?? 1) > 0 ? `${(Number(cb.win_rate) * 100).toFixed(0)}%` : '—'}
                 </span>
               </div>
               <div className="p-1 rounded bg-panel/80 border border-border/30">
                 <span className="text-[10px] text-muted block uppercase">Payoff R</span>
                 <span className="font-bold text-zinc-200">
-                  {cb.payoff_ratio || '2.0'}R
+                  {cb.payoff_ratio != null && Number(cb.payoff_ratio) > 0 ? `${Number(cb.payoff_ratio).toFixed(2)}R` : '—'}
                 </span>
               </div>
               <div className="p-1 rounded bg-panel/80 border border-border/30">
                 <span className="text-[10px] text-muted block uppercase">Expectancy</span>
-                <span className="font-bold text-emerald-400">
-                  {cb.expectancy !== undefined ? `${cb.expectancy > 0 ? '+' : ''}${cb.expectancy.toFixed(2)}` : '+0.50'}
+                <span className={`font-bold ${cb.expectancy != null && cb.expectancy > 0 ? 'text-emerald-400' : cb.expectancy != null && cb.expectancy < 0 ? 'text-rose-400' : 'text-zinc-400'}`}>
+                  {cb.expectancy != null && (cb.sample_count ?? 1) > 0 ? `${Number(cb.expectancy) > 0 ? '+' : ''}${Number(cb.expectancy).toFixed(2)}` : '—'}
                 </span>
               </div>
               <div className="p-1 rounded bg-panel/80 border border-border/30">
                 <span className="text-[10px] text-muted block uppercase">Half-Kelly</span>
                 <span className="font-bold text-sky-400">
-                  {cb.half_kelly !== undefined ? `${(cb.half_kelly * 100).toFixed(1)}%` : '12.5%'}
+                  {cb.half_kelly != null && (cb.sample_count ?? 1) > 0 ? `${(Number(cb.half_kelly) * 100).toFixed(1)}%` : '—'}
                 </span>
               </div>
             </div>

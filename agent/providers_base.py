@@ -61,9 +61,9 @@ OPENROUTER_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3.
 CEREBRAS_DEFAULT_MODEL = "gpt-oss-120b,qwen-3.8-27b"
 SAMBANOVA_DEFAULT_MODEL = "gpt-oss-120b,gemma-4-31B-it,GLM-5.3"
 GITHUB_DEFAULT_MODEL = "gpt-6-luna"
-DEEPINFRA_DEFAULT_MODEL = "meta-llama/Meta-Llama-3.3-70B-Instruct"
-TOGETHER_DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
-CLOUDFLARE_DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct"
+DEEPINFRA_DEFAULT_MODEL = "openai/gpt-oss-120b"
+TOGETHER_DEFAULT_MODEL = "openai/gpt-oss-120b"
+CLOUDFLARE_DEFAULT_MODEL = "@cf/openai/gpt-oss-120b"
 
 MAX_TOOL_ROUNDS = 10
 

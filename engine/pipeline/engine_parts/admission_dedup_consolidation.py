@@ -301,8 +301,11 @@ class EngineAdmissionDedupConsolidationMixin:
 
                     existing_same_thesis.metrics["conviction_tier"] = "APEX_CONFLUENCE"
 
-                    boosted_conf = min(
-                        98, max(existing_same_thesis.confidence, alert.confidence) + 10
+                    from engine.pipeline.record_stages import cap_apex_confluence_confidence
+
+                    boosted_conf = cap_apex_confluence_confidence(
+                        existing_same_thesis,
+                        max(existing_same_thesis.confidence, alert.confidence) + 10,
                     )
 
                     existing_same_thesis.confidence = boosted_conf
@@ -343,6 +346,12 @@ class EngineAdmissionDedupConsolidationMixin:
                         from web.sse import event_bus
 
                         upgrade_payload = existing_same_thesis.to_dict()
+                        try:
+                            from engine.alert_view_models.desktop_vm import build_alert_view_model
+
+                            upgrade_payload["vm"] = build_alert_view_model(upgrade_payload)
+                        except Exception as exc_vm_u:
+                            logger.debug(f"[AutoAlertEngine] Upgrade VM attach skipped: {exc_vm_u}")
                         upgrade_payload.setdefault(
                             "segment", classify_alert_segment(existing_same_thesis)
                         )

@@ -619,3 +619,43 @@ def ingest_broker_executions(
         raise
 
     return recorded_fills
+
+
+def sync_closed_live_fill_to_detector_cb(
+    *,
+    order_id: str,
+    alert_id: str,
+    alert_type: str,
+    realized_r: float,
+    symbol: Optional[str] = None,
+) -> bool:
+    """Safely forward a reconciled live broker fill outcome to DetectorCircuitBreaker.
+
+    Strictly refuses non-LIVE order IDs, non-finite R values, or unverified orders
+    (delegates full SQLite orders_ledger + execution_fills verification to
+    `detector_circuit_breaker.record_reconciled_fill_outcome`).
+    """
+    clean_oid = str(order_id or "").strip()
+    if not clean_oid.startswith("LIVE-"):
+        return False
+    if not math.isfinite(float(realized_r)):
+        return False
+    try:
+        from engine.detector_circuit_breaker import detector_circuit_breaker
+
+        detector_circuit_breaker.record_reconciled_fill_outcome(
+            alert_id=alert_id,
+            order_id=clean_oid,
+            realized_r=float(realized_r),
+            alert_type=alert_type,
+            symbol=symbol,
+        )
+        return True
+    except Exception as exc_cb:
+        logger.warning(
+            "[order_lifecycle] Reconciled fill calibration sync rejected for %s (%s): %s",
+            clean_oid,
+            alert_id,
+            exc_cb,
+        )
+        return False

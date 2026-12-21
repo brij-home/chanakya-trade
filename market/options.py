@@ -584,8 +584,9 @@ def enrich_options_chain_deltas(
         .strip()
     )
     from datetime import date
+    from config.constants import now_ist
 
-    today_str = date.today().isoformat()
+    today_str = now_ist().date().isoformat()
 
     with _BASELINE_LOCK:
         global _BASELINE_DATE
@@ -703,7 +704,9 @@ def enrich_options_chain_deltas(
 
                 vec_targets: list[tuple[Any, float, float, float, bool]] = []
                 scalar_targets: list[Any] = []
-                today_d = date.today()
+                from config.constants import now_ist as _opt_now_ist
+
+                today_d = _opt_now_ist().date()
                 exp_t_cache: dict[str, float] = {}
 
                 for c in chain:

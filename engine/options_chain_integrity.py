@@ -117,19 +117,26 @@ def validate_options_chain(
     from market.clock_sync import exchange_now_utc
 
     now_utc = exchange_now_utc()
+    issues: list[str] = []
 
-    # Parse chain timestamp
+    # Parse chain timestamp (catch tz-naive TypeError as well as ValueError)
     if chain_timestamp_utc:
         try:
             ts = datetime.fromisoformat(chain_timestamp_utc.replace("Z", "+00:00"))
-            age_seconds = (now_utc - ts).total_seconds()
-        except ValueError:
+            if ts.tzinfo is None:
+                issues.append("NAIVE_CHAIN_TIMESTAMP: timezone required")
+                age_seconds = MAX_CHAIN_AGE_SECONDS + 1
+            else:
+                age_seconds = (now_utc - ts).total_seconds()
+                if age_seconds < -5.0:
+                    issues.append(f"FUTURE_CHAIN_TIMESTAMP: age={age_seconds:.1f}s")
+                    age_seconds = MAX_CHAIN_AGE_SECONDS + 1
+        except (ValueError, TypeError):
             age_seconds = MAX_CHAIN_AGE_SECONDS + 1  # force stale
     else:
-        age_seconds = 0.0  # fresh (caller is responsible for accuracy)
+        age_seconds = 0.0  # caller omitted timestamp; age not externally verified
 
     as_of = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    issues: list[str] = []
     gate_results: dict[str, bool] = {}
     strike_checks: list[OptionStrikeIntegrityCheck] = []
 
@@ -192,13 +199,20 @@ def validate_options_chain(
             f"minimum {MIN_STRIKES_REQUIRED} required"
         )
 
-    # Gate 4: Underlying coherence (spot must be within 3% of any stated underlying)
-    gate_results["underlying_coherent"] = underlying_price > 0
+    # Gate 4: Underlying coherence (must be finite and positive)
+    import math as _math
+
+    gate_results["underlying_coherent"] = (
+        isinstance(underlying_price, (int, float))
+        and _math.isfinite(float(underlying_price))
+        and float(underlying_price) > 0
+    )
     if not gate_results["underlying_coherent"]:
-        issues.append("INVALID_UNDERLYING_PRICE: must be positive")
+        issues.append("INVALID_UNDERLYING_PRICE: must be finite and positive")
 
     # Per-strike validation
     flagged = 0
+    seen_strike_sides: set[tuple[float, str]] = set()
     for row in chain_rows:
         strike = float(row.get("strike", 0.0))
         opt_type = str(row.get("option_type", "CE")).upper()
@@ -209,6 +223,11 @@ def validate_options_chain(
         volume = int(row.get("volume", 0))
 
         row_issues: list[str] = []
+        if (strike, opt_type) in seen_strike_sides:
+            row_issues.append(f"DUPLICATE_CONTRACT: ({strike}, {opt_type})")
+        else:
+            seen_strike_sides.add((strike, opt_type))
+
         spread_pct = _compute_spread_pct(bid, ask)
 
         if spread_pct is None:
@@ -217,13 +236,13 @@ def validate_options_chain(
             row_issues.append(f"WIDE_SPREAD: {spread_pct:.1%} > {MAX_SPREAD_PCT:.1%} threshold")
 
         if iv_pct is not None:
-            if not (MIN_IV_PCT <= iv_pct <= MAX_IV_PCT):
-                row_issues.append(
-                    f"IV_ANOMALY: {iv_pct:.1f}% outside [{MIN_IV_PCT}, {MAX_IV_PCT}]%"
-                )
+            if not _math.isfinite(float(iv_pct)) or not (MIN_IV_PCT <= float(iv_pct) <= MAX_IV_PCT):
+                row_issues.append(f"IV_ANOMALY: {iv_pct}% outside [{MIN_IV_PCT}, {MAX_IV_PCT}]%")
 
         if oi < MIN_OI:
             row_issues.append(f"NEGATIVE_OI: {oi}")
+        if volume < 0:
+            row_issues.append(f"NEGATIVE_VOLUME: {volume}")
 
         is_valid = len(row_issues) == 0
         if not is_valid:

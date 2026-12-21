@@ -540,6 +540,11 @@ async def api_reconciliation(broker: Optional[str] = None):
     result["broker_account_id"] = broker_account_id
     result["broker_snapshot_at"] = snapshot_at
     result["correlation_id"] = correlation_id
+    from web.response_contract import API_SCHEMA_VERSION, normalize_api_status, to_iso_ist
+
+    result["as_of"] = to_iso_ist(result.get("timestamp")) or to_iso_ist(snapshot_at)
+    result["canonical_status"] = normalize_api_status(result.get("status"))
+    result["schema_version"] = API_SCHEMA_VERSION
     try:
         from engine.order_lifecycle import record_reconciliation_log
 

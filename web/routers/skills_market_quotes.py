@@ -199,16 +199,11 @@ async def skill_history(req: HistoryRequest):
             # If already timezone-aware, convert to UTC epoch seconds
             if getattr(ts, "tzinfo", None) is not None:
                 return int(ts.astimezone(timezone.utc).timestamp())
-            # For Indian domestic exchanges (NSE, BSE, NFO, MCX, CDS):
-            if exch in ("NSE", "BSE", "NFO", "MCX", "CDS"):
-                # If hour is < 9 (e.g. 03:45), the bar timestamp was stored in raw UTC (03:45 UTC = 09:15 IST)
-                if ts.hour < 9:
-                    aware_utc = ts.replace(tzinfo=timezone.utc)
-                    return int(aware_utc.timestamp())
-                # Otherwise, it represents exchange local IST (e.g. 09:15 IST)
+            # Naive timestamps from ensure_tz_naive_index(tz_convert="Asia/Kolkata") are IST
+            # for Indian domestic exchanges and UTC for 24x7 global crypto.
+            if exch in ("NSE", "BSE", "NFO", "BFO", "MCX", "CDS"):
                 aware_ist = ts.replace(tzinfo=ist_zone)
                 return int(aware_ist.timestamp())
-            # For continuous 24x7 global crypto:
             aware_utc = ts.replace(tzinfo=timezone.utc)
             return int(aware_utc.timestamp())
 
@@ -477,10 +472,25 @@ async def skill_history(req: HistoryRequest):
                             }
                         )
 
+        _mkt_open = bool(is_market_open(req.exchange.upper()))
+        _fresh_sec = 0.0
+        _prov_source = "HISTORICAL_EOD"
+        if is_intraday and len(df) > 0:
+            try:
+                _last_bar_ts = df.index[-1]
+                _last_ep = (
+                    float(_last_bar_ts.timestamp())
+                    if getattr(_last_bar_ts, "tzinfo", None) is not None
+                    else float(_last_bar_ts.replace(tzinfo=IST_ZONE).timestamp())
+                )
+                _fresh_sec = max(0.0, round(datetime.now(timezone.utc).timestamp() - _last_ep, 1))
+            except Exception:
+                _fresh_sec = 0.0
+            _prov_source = "LIVE_TICK" if (_mkt_open and _fresh_sec <= 900.0) else "FALLBACK_CACHE"
         prov = create_provenance(
-            source="LIVE_TICK" if is_intraday else "HISTORICAL_EOD",
-            freshness_seconds=0.0,
-            completeness=100.0,
+            source=_prov_source,
+            freshness_seconds=_fresh_sec,
+            completeness=100.0 if len(candles) > 0 else 0.0,
         )
 
         return _ok(

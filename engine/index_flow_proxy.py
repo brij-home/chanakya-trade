@@ -33,19 +33,18 @@ logger = logging.getLogger("engine.index_flow_proxy")
 
 
 def resolve_front_month_index_future(symbol: str) -> str:
-    """Resolve spot index symbol (NSE or BSE) to active near-month Index Future without failing closed incorrectly."""
+    """Resolve spot index symbol (NSE or BSE) to active near-month Index Future via canonical SSOT."""
     clean = canonical_alert_symbol(symbol).upper()
     if not (is_index_symbol(clean) or clean == "NIFTYNXT50"):
         return ""
     try:
-        from market.fyers_tbt_manager import _resolve_index_future
+        from market.symbol_master import resolve_active_future
 
-        nse_fut = _resolve_index_future(clean)
-        if nse_fut:
-            return nse_fut
-    except Exception as e_nse:
-        logger.debug(f"[IndexFlowProxy] NSE future resolution skipped for {clean}: {e_nse}")
-
+        ssot_fut = resolve_active_future(clean)
+        if ssot_fut:
+            return ssot_fut
+    except Exception as e_ssot:
+        logger.debug(f"[IndexFlowProxy] SSOT future resolution skipped for {clean}: {e_ssot}")
     try:
         from config.constants import IST
         from datetime import datetime

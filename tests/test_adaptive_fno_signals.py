@@ -567,7 +567,7 @@ def test_midday_breakout_with_order_flow_passes_at_140_rvol():
             advances=1200, declines=800, unchanged=50, ad_ratio=1.5, verdict="ADVANCE"
         )
         res = auditor.scrutinize_alert(alert)
-        assert res.status in ("APPROVED", "HELD_FOR_CONFIRMATION")
+        assert res.status in ("APPROVED", "QUANT_VERIFIED", "HELD_FOR_CONFIRMATION")
         assert "Midday False Breakout Trap" not in str(res.rejection_reason or "")
 
 
@@ -627,5 +627,5 @@ def test_market_breadth_overridden_by_price_momentum_and_order_flow():
         patch.dict(os.environ, {"ENFORCE_TEST_BREADTH": "1"}),
     ):
         res = auditor.scrutinize_alert(alert)
-        assert res.status in ("APPROVED", "HELD_FOR_CONFIRMATION")
+        assert res.status in ("APPROVED", "QUANT_VERIFIED", "HELD_FOR_CONFIRMATION")
         assert "Market Breadth Liquidation Veto" not in str(res.rejection_reason or "")

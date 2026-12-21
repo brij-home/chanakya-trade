@@ -591,6 +591,15 @@ def validate_tbt_and_l2_depth_gate(
         if depth and depth.get("status") != "UNAVAILABLE":
             obi_50 = float(depth.get("obi_50", 0.0) or 0.0)
             ltp_d = float(depth.get("ltp", 0.0) or 0.0)
+            depth_status = str(depth.get("status") or "ACTIVE").upper()
+            depth_transport = str(depth.get("transport") or "").upper()
+            is_5l_depth = (
+                depth_status in ("DATA_SOCKET_5L", "L2_FALLBACK")
+                or depth_transport == "DATA_SOCKET_5L"
+                or int(depth.get("depth_levels") or 0) == 5
+            )
+            obi_label = "OBI-5" if is_5l_depth else "OBI-50"
+            book_label = "5-depth DataSocket book" if is_5l_depth else "50-depth book"
             is_opt_contract_book = bool(
                 depth_sym_used
                 and (
@@ -598,11 +607,23 @@ def validate_tbt_and_l2_depth_gate(
                     or (contract_sym and depth_sym_used == str(contract_sym).upper())
                 )
             )
+            eff_obi_limit_buy = (
+                -0.50
+                if (is_5l_depth and is_opt_contract_book)
+                else (-0.35 if is_5l_depth else obi_limit_buy)
+            )
+            eff_obi_limit_sell = (
+                0.50
+                if (is_5l_depth and is_opt_contract_book)
+                else (0.35 if is_5l_depth else obi_limit_sell)
+            )
             eff_bull_depth = (is_bull_setup and not is_bear_setup) or is_opt_contract_book
             eff_bear_depth = (is_bear_setup and not is_bull_setup) and not is_opt_contract_book
             if hasattr(alert, "metrics") and isinstance(alert.metrics, dict):
                 alert.metrics["tbt_depth_audit"] = {
                     "obi_50": obi_50,
+                    "depth_levels": 5 if is_5l_depth else 50,
+                    "transport": depth_transport or depth_status,
                     "density_score": float(depth.get("density_score", 0.0) or 0.0),
                     "fortress_ask": bool(depth.get("fortress_ask_wall_confirmed")),
                     "fortress_bid": bool(depth.get("fortress_bid_wall_confirmed")),
@@ -625,11 +646,11 @@ def validate_tbt_and_l2_depth_gate(
                         "TBT L3 Fortress Ask Wall Veto: Confirmed immovable institutional ask wall blocking upside.",
                         flags,
                     )
-                if obi_50 <= obi_limit_buy:
+                if obi_50 <= eff_obi_limit_buy:
                     flags["adverse_tbt_imbalance"] = True
                     return (
                         False,
-                        f"TBT Order Book Imbalance Veto: Severe ask pressure overhead (OBI-50: {obi_50:+.2f} <= {obi_limit_buy:+.2f}). Heavy institutional supply on 50-depth book.",
+                        f"TBT Order Book Imbalance Veto: Severe ask pressure overhead ({obi_label}: {obi_50:+.2f} <= {eff_obi_limit_buy:+.2f}). Heavy institutional supply on {book_label}.",
                         flags,
                     )
                 ask_walls = depth.get("ask_walls", [])
@@ -660,11 +681,11 @@ def validate_tbt_and_l2_depth_gate(
                         "TBT L3 Fortress Bid Wall Veto: Confirmed immovable institutional bid wall blocking downside.",
                         flags,
                     )
-                if obi_50 >= obi_limit_sell:
+                if obi_50 >= eff_obi_limit_sell:
                     flags["adverse_tbt_imbalance"] = True
                     return (
                         False,
-                        f"TBT Order Book Imbalance Veto: Severe bid absorption beneath (OBI-50: {obi_50:+.2f} >= {obi_limit_sell:+.2f}). Heavy institutional demand on 50-depth book.",
+                        f"TBT Order Book Imbalance Veto: Severe bid absorption beneath ({obi_label}: {obi_50:+.2f} >= {eff_obi_limit_sell:+.2f}). Heavy institutional demand on {book_label}.",
                         flags,
                     )
                 bid_walls = depth.get("bid_walls", [])

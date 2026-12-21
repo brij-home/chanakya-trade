@@ -405,6 +405,25 @@ class EngineAdmissionScrutinyMixin:
                 "INDEX_MICRO_SCALP",
                 "MTF_OTE_STOCH_SCALP",
                 "SMT_SWEEP",
+                "FNO_STOCK_MICRO_SCALP",
+                "DEFINED_RISK_NEUTRAL",
+                "GAMMA_UNPIN",
+                "ORDER_FLOW_DIVERGENCE",
+                "ORDER_BOOK_THRUST",
+                "TREND_DAY_PULLBACK",
+                "INITIAL_BALANCE",
+                "BREAKOUT_RETEST",
+                "INSTITUTIONAL_REVERSAL",
+                "CHART_PATTERN",
+                "LIQUIDITY_INVERSION",
+                "STRAT_SCALP",
+                "DARVAS_BOX",
+                "AFTERNOON_THRUST",
+                "TURTLE_SOUP",
+                "PREDATOR_LIQUIDITY_SWEEP",
+                "SWING_INFLECTION",
+                "INDEX_POSITIONAL",
+                "PAIRS_ARBITRAGE",
                 # ── Commodity & currency: macro-aware AI scrutiny filters session noise ───
                 "COMMODITY_MOMENTUM",
                 "CURRENCY_BREAKOUT",
@@ -423,7 +442,18 @@ class EngineAdmissionScrutinyMixin:
                     return False
                 if not isinstance(alert.metrics, dict):
                     alert.metrics = {}
-                alert.metrics["scrutiny"] = scrutiny.to_dict()
+                _scr_dict = scrutiny.to_dict()
+                if str(_scr_dict.get("auditor_model") or "") == "QUANT_FALLBACK":
+                    if _scrutiny_timeout <= 0.0:
+                        _fb_reason = (
+                            "ASYNC_DEFERRED_OR_BUDGET_EXHAUSTED"
+                            if _needs_async_ai
+                            else "LLM_COOLDOWN_ACTIVE"
+                        )
+                    else:
+                        _fb_reason = "LLM_TIMEOUT_OR_ERROR"
+                    _scr_dict["fallback_reason"] = _fb_reason
+                alert.metrics["scrutiny"] = _scr_dict
                 if _needs_async_ai and getattr(scrutiny, "auditor_model", "") != "FAST_LLM":
                     self._async_enrich_scrutiny(alert)
 
@@ -498,7 +528,22 @@ class EngineAdmissionScrutinyMixin:
                     alert.bid_ask_spread_pct = round((depth_book.spread / ref_px) * 100.0, 2)
 
                 if alert.order_book_depth_imbalance is None:
-                    alert.order_book_depth_imbalance = depth_book.obi(5)
+                    _tbt_audit = (
+                        (alert.metrics or {}).get("tbt_depth_audit")
+                        if isinstance(getattr(alert, "metrics", None), dict)
+                        else None
+                    )
+                    if (
+                        isinstance(_tbt_audit, dict)
+                        and str(_tbt_audit.get("tbt_status") or "").upper() == "LIVE"
+                        and _tbt_audit.get("obi_50") is not None
+                    ):
+                        try:
+                            alert.order_book_depth_imbalance = round(float(_tbt_audit["obi_50"]), 4)
+                        except (TypeError, ValueError):
+                            alert.order_book_depth_imbalance = depth_book.obi(5)
+                    else:
+                        alert.order_book_depth_imbalance = depth_book.obi(5)
 
                 if alert.estimated_slippage_bps is None:
                     sweep = depth_book.simulate_sweep(
@@ -780,7 +825,13 @@ class EngineAdmissionScrutinyMixin:
                 except Exception as e_qsv2:
                     logger.debug(f"[AutoAlertEngine] quant_shadow_v2 telemetry skipped: {e_qsv2}")
             except Exception as e_enrich:
-                logger.debug(f"[AutoAlertEngine] Signal enrichment non-fatal note: {e_enrich}")
+                logger.warning(
+                    "[AutoAlertEngine] Signal enrichment/unified gate failed closed for %s (%s): %s",
+                    alert.symbol,
+                    alert.alert_type,
+                    e_enrich,
+                )
+                return False
         if "is_sim" in locals():
             state.is_sim = locals()["is_sim"]
         return None

@@ -579,8 +579,12 @@ class DetectorCircuitBreaker:
             or (today_realized_r <= -3.0 and today_loss_count >= 3)
         )
 
-        # Independent protective risk-state evaluation (with 90m intraday cooldown -> PROBATION, never HEALTHY)
-        if _halt_triggered and (not _cooldown_elapsed or today_realized_r <= -4.5):
+        # Independent protective risk-state evaluation.
+        # 5+ consecutive structural losses or <= -4.5R daily drawdown stay strictly HALTED
+        # (never auto-downgraded to PROBATION by an intraday cooldown timer).
+        if _halt_triggered and (
+            _structural_today_consec >= 5 or not _cooldown_elapsed or today_realized_r <= -4.5
+        ):
             status: DetectorStatus = "HALTED"
             risk_state: Literal["NORMAL", "PROBATION", "HALTED"] = "HALTED"
             multiplier = 0.0

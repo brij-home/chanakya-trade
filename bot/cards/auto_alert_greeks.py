@@ -276,8 +276,8 @@ def _aa_render_greeks_and_metrics(state: Any) -> Optional[str]:
     is_mcx_eta = _ex_eta == "MCX" or _seg_eta == "COMMODITY" or _sym_clean_eta in COMMODITY_SYMBOLS
     if (
         not eta_val
-        or (is_crypto and "15:15" in str(eta_val))
-        or (is_mcx_eta and "15:15" in str(eta_val))
+        or (is_crypto and ("15:15" in str(eta_val) or "15:30" in str(eta_val)))
+        or (is_mcx_eta and ("15:15" in str(eta_val) or "15:30" in str(eta_val)))
     ):
         if is_crypto:
             eta_val = "24h Rolling"

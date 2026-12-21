@@ -5,7 +5,7 @@
 import { INDEX_LOT_SIZES, getCanonicalLotSize } from '../../../data/fnoMetadata'
 import { resolveSpreadClassification } from './alertSegments'
 
-export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) {
+export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum, options = {}) {
   const dirStr = String(alert.direction || alert.metrics?.direction || '').toUpperCase()
   const plan = alert.actionable_plan || {}
   const tradePlan = plan.trade_plan || {}
@@ -57,20 +57,30 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     isPureDebitSpread,
   } = resolveSpreadClassification(alert)
 
+  const isPureOption = alert.alert_type === 'OPTIONS_MOMENTUM' || alert.alert_type === 'OPTION_WRITE'
+  const hasOptionMeta = Boolean(
+    isPureOption ||
+    optType ||
+    (rawContract && (rawContract.endsWith('CE') || rawContract.endsWith('PE'))) ||
+    (optPlan && Number(optPlan.entry_premium) > 0) ||
+    alert.derivative_type === 'OPTION' ||
+    isNeutralSpread ||
+    isPureDebitSpread ||
+    Boolean(spreadObj)
+  )
+
   const resolvedIsDerivative = typeof isDerivative === 'boolean'
     ? isDerivative
     : Boolean(
-        alert.is_derivative ||
-        optType ||
-        rawContract ||
-        alert.derivative_type === 'SPREAD' ||
-        alert.derivative_type === 'OPTION' ||
-        isNeutralSpread ||
-        Boolean(alert.hedged_spread) ||
-        alert.segment === 'FNO_INDEX' ||
-        alert.segment === 'FNO_STOCK' ||
-        alert.segment === 'FNO'
+        alert.alert_type !== 'LEVEL_ARMED_TRIGGER' && (
+          alert.is_derivative ||
+          hasOptionMeta ||
+          alert.derivative_type === 'SPREAD' ||
+          alert.derivative_type === 'FUT' ||
+          rawContract?.toUpperCase().includes('FUT')
+        )
       )
+  const useOptionScaleGuards = resolvedIsDerivative && hasOptionMeta
 
   const effectiveSpot = (spotNum && Number(spotNum) > 0)
     ? Number(spotNum)
@@ -99,10 +109,9 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
   }
 
   let entry = null
-  const isPureOption = alert.alert_type === 'OPTIONS_MOMENTUM' || alert.alert_type === 'OPTION_WRITE'
 
   if (isNeutralSpread) {
-    const effLot = alert.lot_size || alert.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+    const effLot = getCanonicalLotSize(cleanSym, alert.lot_size || alert.metrics?.lot_size, alert.expiry_date || optPlan?.expiry_date) || 1
     const rawCredit = alert.actionable_plan?.entry_price || alert.metrics?.net_credit || alert.hedged_spread?.net_cashflow || alert.actionable_plan?.net_credit || alert.net_credit || alert.credit || alert.entry
     if (rawCredit != null) {
       const parsedCredit = parseCleanNumber(rawCredit)
@@ -123,11 +132,11 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
         }
       }
     }
-  } else if (resolvedIsDerivative) {
+  } else if (useOptionScaleGuards) {
     if (optPlan?.entry_premium && parseCleanNumber(optPlan.entry_premium) > 0) {
       entry = parseCleanNumber(optPlan.entry_premium)
     } else if (isPureDebitSpread && spreadObj) {
-      const effLot = alert.lot_size || alert.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+      const effLot = getCanonicalLotSize(cleanSym, alert.lot_size || alert.metrics?.lot_size, alert.expiry_date || optPlan?.expiry_date) || 1
       if (spreadObj.net_debit_per_unit && parseCleanNumber(spreadObj.net_debit_per_unit) > 0) {
         entry = parseCleanNumber(spreadObj.net_debit_per_unit)
       } else if (Array.isArray(spreadObj.legs) && spreadObj.legs.length >= 2 && spreadObj.legs[0]?.premium != null && spreadObj.legs[1]?.premium != null) {
@@ -214,7 +223,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
 
   let sl = null
   if (isNeutralSpread) {
-    const effLot = alert.lot_size || alert.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+    const effLot = getCanonicalLotSize(cleanSym, alert.lot_size || alert.metrics?.lot_size, alert.expiry_date || optPlan?.expiry_date) || 1
     const rawLoss = alert.actionable_plan?.stop_loss || alert.metrics?.max_loss || alert.hedged_spread?.max_loss || alert.actionable_plan?.max_loss || alert.max_loss || alert.sl
     if (rawLoss != null) {
       const parsedLoss = parseCleanNumber(rawLoss)
@@ -235,7 +244,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
         }
       }
     }
-  } else if (resolvedIsDerivative) {
+  } else if (useOptionScaleGuards) {
     if (optPlan?.sl_premium && parseCleanNumber(optPlan.sl_premium) > 0) {
       sl = parseCleanNumber(optPlan.sl_premium)
     } else if (plan.stop_loss && parseCleanNumber(plan.stop_loss) > 0 && !isSpotScale(parseCleanNumber(plan.stop_loss))) {
@@ -295,7 +304,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
       t1 = parseCleanNumber(plan.target_1)
     } else if (alert.t1 && parseCleanNumber(alert.t1) > 0) {
       const parsedT1 = parseCleanNumber(alert.t1)
-      const effLot = alert.lot_size || alert.metrics?.lot_size || INDEX_LOT_SIZES[cleanSym] || 1
+      const effLot = getCanonicalLotSize(cleanSym, alert.lot_size || alert.metrics?.lot_size, alert.expiry_date || optPlan?.expiry_date) || 1
       t1 = (parsedT1 > 1000 && effLot > 1) ? Math.round((parsedT1 / effLot) * 100) / 100 : parsedT1
     } else if (entry) {
       t1 = Math.round(entry * 0.5 * 100) / 100
@@ -304,7 +313,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     if (entry && t1 && t1 > entry) {
       t1 = Math.round(entry * 0.5 * 100) / 100
     }
-  } else if (resolvedIsDerivative) {
+  } else if (useOptionScaleGuards) {
     if (optPlan?.t1_premium && parseCleanNumber(optPlan.t1_premium) > 0) {
       t1 = parseCleanNumber(optPlan.t1_premium)
     } else if (plan.target_1 && parseCleanNumber(plan.target_1) > 0 && !isSpotScale(parseCleanNumber(plan.target_1))) {
@@ -343,29 +352,32 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     const t1Match = `${alert.headline || ''} ${alert.summary || ''}`.match(/(?:T1(?:\s*\([^)]+\))?|Target 1)\s*₹?([0-9,.]+)/i)
     if (t1Match) {
       const v = parseCleanNumber(t1Match[1])
-      if (v && v > 0 && (!resolvedIsDerivative || (!isSpotScale(v) && (!entry || v <= entry * 4.0)))) {
+      if (v && v > 0 && (!useOptionScaleGuards || (!isSpotScale(v) && (!entry || v <= entry * 4.0)))) {
         t1 = v
       }
     }
   }
 
   const act = String(tradePlan.action || alert?.actionable_plan?.action || '').toUpperCase()
-  let isOptionSell = isNeutralSpread || (resolvedIsDerivative && (
-    act === 'WRITE' ||
-    alert.alert_type === 'OPTION_WRITE' ||
-    (act === 'SELL' && !act.includes('BUY') && !(optType && act.includes(optType))) ||
-    (sl && entry && t1 && sl > entry && t1 < entry)
-  ))
-  if (resolvedIsDerivative && !isNeutralSpread && sl && entry && t1 && sl < entry && t1 > entry) {
+  let isOptionSell = typeof options?.isOptionSell === 'boolean'
+    ? options.isOptionSell
+    : (isNeutralSpread || (useOptionScaleGuards && (
+        act === 'WRITE' ||
+        alert.alert_type === 'OPTION_WRITE' ||
+        (act === 'SELL' && !act.includes('BUY') && !(optType && act.includes(optType))) ||
+        (sl && entry && t1 && sl > entry && t1 < entry)
+      )))
+  if (typeof options?.isOptionSell !== 'boolean' && useOptionScaleGuards && !isNeutralSpread && sl && entry && t1 && sl < entry && t1 > entry) {
     isOptionSell = false
   }
 
   if (!t1 || isNaN(t1) || t1 <= 0) {
-    if (!resolvedIsDerivative) {
+    if (!useOptionScaleGuards) {
       if (tradePlan.target_1) t1 = parseCleanNumber(tradePlan.target_1)
       else if (plan.target_1) t1 = parseCleanNumber(plan.target_1)
       else if (alert.t1) t1 = parseCleanNumber(alert.t1)
       else if (alert.target_1) t1 = parseCleanNumber(alert.target_1)
+      else if (alert.metrics?.target_1) t1 = parseCleanNumber(alert.metrics.target_1)
       else if (alert.target_level) t1 = parseCleanNumber(alert.target_level)
       else if (entry) {
         t1 = isBull ? entry * 1.03 : entry * 0.97
@@ -399,7 +411,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     if (entry && t2 && t2 > entry) {
       t2 = Math.round(entry * 0.2 * 100) / 100
     }
-  } else if (resolvedIsDerivative) {
+  } else if (useOptionScaleGuards) {
     if (optPlan?.t2_premium && parseCleanNumber(optPlan.t2_premium) > 0) {
       t2 = parseCleanNumber(optPlan.t2_premium)
     } else if (plan.target_2 && parseCleanNumber(plan.target_2) > 0 && !isSpotScale(parseCleanNumber(plan.target_2))) {
@@ -423,20 +435,22 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     t2 = parseCleanNumber(alert.target_2)
   } else if (alert.t2) {
     t2 = parseCleanNumber(alert.t2)
+  } else if (alert.metrics?.target_2) {
+    t2 = parseCleanNumber(alert.metrics.target_2)
   }
 
   if (!t2 || isNaN(t2) || t2 <= 0) {
     const t2Match = `${alert.headline || ''} ${alert.summary || ''}`.match(/(?:T2(?:\s*\([^)]+\))?|Target 2)\s*₹?([0-9,.]+)/i)
     if (t2Match) {
       const v = parseCleanNumber(t2Match[1])
-      if (v && v > 0 && (!resolvedIsDerivative || (!isSpotScale(v) && (!entry || v <= entry * 6.0)))) {
+      if (v && v > 0 && (!useOptionScaleGuards || (!isSpotScale(v) && (!entry || v <= entry * 6.0)))) {
         t2 = v
       }
     }
   }
 
   if ((!t2 || isNaN(t2) || t2 <= 0) && entry) {
-    if (resolvedIsDerivative) {
+    if (useOptionScaleGuards) {
       const optRisk = (sl && Math.abs(entry - sl) > 0) ? Math.abs(entry - sl) : (entry * 0.25)
       t2 = isOptionSell
         ? Math.max(0.05, Math.round((entry - optRisk * 2.5) * 100) / 100)
@@ -450,7 +464,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
   let t3 = null
   if (isNeutralSpread) {
     t3 = plan.target_3 != null ? parseCleanNumber(plan.target_3) : 0
-  } else if (resolvedIsDerivative) {
+  } else if (useOptionScaleGuards) {
     if (optPlan?.t3_premium && parseCleanNumber(optPlan.t3_premium) > 0) {
       t3 = parseCleanNumber(optPlan.t3_premium)
     } else if (plan.target_3 && parseCleanNumber(plan.target_3) > 0 && !isSpotScale(parseCleanNumber(plan.target_3))) {
@@ -474,27 +488,29 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     t3 = parseCleanNumber(alert.t3)
   } else if (alert.target_3) {
     t3 = parseCleanNumber(alert.target_3)
+  } else if (alert.metrics?.target_3) {
+    t3 = parseCleanNumber(alert.metrics.target_3)
   }
 
   if (!isNeutralSpread && (!t3 || isNaN(t3) || t3 <= 0)) {
     const t3Match = `${alert.headline || ''} ${alert.summary || ''}`.match(/(?:Runner|T3(?:\s*\([^)]+\))?|Target 3)\s*₹?([0-9,.]+)/i)
     if (t3Match) {
       const v = parseCleanNumber(t3Match[1])
-      if (v && v > 0 && (!resolvedIsDerivative || (!isSpotScale(v) && (!entry || v <= entry * 10.0)))) {
+      if (v && v > 0 && (!useOptionScaleGuards || (!isSpotScale(v) && (!entry || v <= entry * 10.0)))) {
         t3 = v
       }
     }
   }
 
   if (!isNeutralSpread && (!t3 || isNaN(t3) || t3 <= 0) && entry) {
-    if (resolvedIsDerivative) {
+    if (useOptionScaleGuards) {
       const optRisk = (sl && Math.abs(entry - sl) > 0) ? Math.abs(entry - sl) : (entry * 0.25)
       t3 = isOptionSell
         ? Math.max(0.05, Math.round((entry - optRisk * 3.5) * 100) / 100)
         : Math.round((entry + optRisk * 5.0) * 100) / 100
     } else if (t2) {
       const spread2 = Math.abs(t2 - entry)
-      t3 = isBull ? t2 + spread2 * 0.8 : t2 - spread2 * 0.8
+      t3 = isUpwardPayoff ? t2 + spread2 * 0.8 : t2 - spread2 * 0.8
     }
   }
 
@@ -541,6 +557,21 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     (alert.headline && (alert.headline.includes('TRAIL STOP-LOSS') || alert.headline.includes('LOCKING')))
   )
 
+  // Invariant 14.1 Universal Scale Separation Guarantee (MUST run BEFORE directional clamp!):
+  // Genuine option targets must never be contaminated with spot equity prices or exceed 4.0x entry.
+  if (useOptionScaleGuards && entry && entry > 0 && !isNeutralSpread) {
+    const optRisk = (sl && Math.abs(entry - sl) > 0) ? Math.abs(entry - sl) : (entry * 0.25)
+    if (t1 && (isSpotScale(t1) || t1 > entry * 4.0 || (entry < 200 && t1 > 800))) {
+      t1 = isUpwardPayoff ? Math.round((entry + optRisk * 2.0) * 100) / 100 : Math.max(0.05, Math.round((entry - optRisk * 1.5) * 100) / 100)
+    }
+    if (t2 && (isSpotScale(t2) || t2 > entry * 6.0 || (entry < 200 && t2 > 1200))) {
+      t2 = isUpwardPayoff ? Math.round((entry + optRisk * 3.5) * 100) / 100 : Math.max(0.05, Math.round((entry - optRisk * 2.5) * 100) / 100)
+    }
+    if (t3 && (isSpotScale(t3) || t3 > entry * 8.0 || (entry < 200 && t3 > 1600))) {
+      t3 = isUpwardPayoff ? Math.round((entry + optRisk * 5.0) * 100) / 100 : Math.max(0.05, Math.round((entry - optRisk * 3.5) * 100) / 100)
+    }
+  }
+
   if (entry && !isNeutralSpread) {
     if (isUpwardPayoff) {
       if (sl && sl >= entry && !isTrailed) {
@@ -566,21 +597,6 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
     } else {
       if (t2 >= t1) t2 = t1 - Math.abs(entry - t1) * 0.5
       if (t3 !== null && t3 >= t2) t3 = t2 - Math.abs(t1 - t2) * 0.8
-    }
-  }
-
-  // Invariant 14.1 Universal Scale Separation Guarantee:
-  // Option targets must never be contaminated with spot equity prices or exceed 4.0x entry
-  if (resolvedIsDerivative && entry && entry > 0 && !isNeutralSpread) {
-    const optRisk = (sl && Math.abs(entry - sl) > 0) ? Math.abs(entry - sl) : (entry * 0.25)
-    if (t1 && (isSpotScale(t1) || t1 > entry * 4.0 || (entry < 200 && t1 > 800))) {
-      t1 = isOptionSell ? Math.max(0.05, Math.round((entry - optRisk * 1.5) * 100) / 100) : Math.round((entry + optRisk * 2.0) * 100) / 100
-    }
-    if (t2 && (isSpotScale(t2) || t2 > entry * 6.0 || (entry < 200 && t2 > 1200))) {
-      t2 = isOptionSell ? Math.max(0.05, Math.round((entry - optRisk * 2.5) * 100) / 100) : Math.round((entry + optRisk * 3.5) * 100) / 100
-    }
-    if (t3 && (isSpotScale(t3) || t3 > entry * 8.0 || (entry < 200 && t3 > 1600))) {
-      t3 = isOptionSell ? Math.max(0.05, Math.round((entry - optRisk * 3.5) * 100) / 100) : Math.round((entry + optRisk * 5.0) * 100) / 100
     }
   }
 
@@ -623,7 +639,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
   }
 
   let no_chase_boundary = null
-  if (isDerivative && !isNeutralSpread) {
+  if (useOptionScaleGuards && !isNeutralSpread) {
     const isSpotDenominated = Boolean(
       rawNoChase && entry && (
         rawNoChase > entry * 1.35 ||
@@ -646,7 +662,7 @@ export function computeExecutionLevels(alert, isDerivative, spotNum, optLtpNum) 
       no_chase_boundary = isUpwardPayoff ? Math.round(entry * 1.05 * 10) / 10 : Math.round(entry * 0.95 * 10) / 10
     }
   } else {
-    no_chase_boundary = (rawNoChase && rawNoChase > 0) ? rawNoChase : (entry ? (isBull ? entry * 1.02 : entry * 0.98) : null)
+    no_chase_boundary = (rawNoChase && rawNoChase > 0) ? rawNoChase : (entry ? (isUpwardPayoff ? entry * 1.02 : entry * 0.98) : null)
   }
 
   if (no_chase_boundary && entry && !isNeutralSpread) {

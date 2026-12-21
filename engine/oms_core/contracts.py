@@ -86,7 +86,7 @@ def is_valid_order_transition(current_status: Any, target_status: Any) -> bool:
     curr_rank = _ORDER_TRANSITION_RANK.get(curr, -1)
     tgt_rank = _ORDER_TRANSITION_RANK.get(tgt, -1)
     if curr_rank < 0 or tgt_rank < 0:
-        return True
+        return False
     return tgt_rank >= curr_rank
 
 
@@ -168,7 +168,9 @@ def _row_to_intent(d: dict) -> OrderIntent:
         created_at=d.get("created_at"),
         updated_at=d.get("updated_at"),
         filled_quantity=int(d.get("filled_quantity", 0) or 0),
-        average_fill_price=float(d["average_fill_price"]) if d.get("average_fill_price") else None,
+        average_fill_price=(
+            float(d["average_fill_price"]) if d.get("average_fill_price") is not None else None
+        ),
         last_sync_at=d.get("last_sync_at"),
         parent_order_id=d.get("parent_order_id"),
         slice_index=d.get("slice_index"),
@@ -214,7 +216,9 @@ def _intent_from_ledger_row(row: sqlite3.Row | dict[str, Any], expected_hash: st
         created_at=d["created_at"],
         updated_at=d["updated_at"],
         filled_quantity=int(d.get("filled_quantity", 0) or 0),
-        average_fill_price=float(d["average_fill_price"]) if d.get("average_fill_price") else None,
+        average_fill_price=(
+            float(d["average_fill_price"]) if d.get("average_fill_price") is not None else None
+        ),
         last_sync_at=d.get("last_sync_at"),
         parent_order_id=d.get("parent_order_id"),
         slice_index=d.get("slice_index"),

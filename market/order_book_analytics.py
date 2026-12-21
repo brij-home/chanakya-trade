@@ -25,7 +25,6 @@ def resolve_option_greeks(symbol: str, ltp: float = 0.0) -> Optional[dict[str, A
     Uses Black-Scholes analytical formulas with underlying spot resolution.
     """
     import re
-    from datetime import date
 
     clean = canonical_symbol(symbol)
     match = re.search(r"(\d+(?:\.\d+)?)\s*(CE|PE)$", clean)
@@ -61,7 +60,9 @@ def resolve_option_greeks(symbol: str, ltp: float = 0.0) -> Optional[dict[str, A
         except Exception as e_suppressed:
             logger.debug(f"[market.order_book] Spot quote lookup suppressed: {e_suppressed}")
 
-        today = date.today()
+        from config.constants import now_ist
+
+        today = now_ist().date()
         exp_d = get_active_derivative_expiry(clean, ref_date=today)
         exp_date = exp_d.isoformat()
         days_to_thu = max(0, (exp_d - today).days)

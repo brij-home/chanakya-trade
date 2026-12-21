@@ -1352,7 +1352,37 @@ def run_detector_tournament(
                         _gex_num_v = 0.0
                         _pcr_v = 1.0
                         _sk_v = 0.0
-                        _dte_v = 4.0
+                        _dte_v: Optional[float] = None
+                        try:
+                            if isinstance(df.index, pd.DatetimeIndex):
+                                _bar_dt = df.index[sig_i]
+                                _bar_date = (
+                                    _bar_dt.tz_convert("Asia/Kolkata").date()
+                                    if _bar_dt.tzinfo is not None
+                                    else _bar_dt.date()
+                                )
+                                from market.rule_schedule import (
+                                    monthly_expiry as _rs_monthly,
+                                    weekly_expiry as _rs_weekly,
+                                )
+                                from config.constants import FNO_INDEX_ROOTS as _IDX_ROOTS
+
+                                _sym_u = str(sym).upper().strip()
+                                _exch_u = "BSE" if _sym_u in ("SENSEX", "BANKEX") else "NSE"
+                                if _sym_u in ("NIFTY", "SENSEX"):
+                                    _cand_exp = _rs_weekly(
+                                        _bar_date, symbol=_sym_u, exchange=_exch_u
+                                    )
+                                elif _sym_u in _IDX_ROOTS:
+                                    _cand_exp = _rs_monthly(
+                                        _bar_date, symbol=_sym_u, exchange=_exch_u
+                                    )
+                                else:
+                                    _cand_exp = _rs_monthly(_bar_date, exchange=_exch_u)
+                                if _cand_exp is not None:
+                                    _dte_v = float(max(0, (_cand_exp - _bar_date).days))
+                        except Exception:
+                            _dte_v = None
                         if _chain_ts_arr is not None and isinstance(df.index, pd.DatetimeIndex):
                             _bar_ns = int(
                                 df.index[sig_i].tz_localize(None).value
@@ -1387,23 +1417,34 @@ def run_detector_tournament(
                                     "index_ad_ratio": round(1.0 + 0.4 * float(np.tanh(_htf_v)), 4),
                                     "pct_above_vwap": round(pct_above_vw, 2),
                                     "delta_cvd_slope": round(cvd_slope * _sign_d, 4),
-                                    "obi_5_persistence": round(_ofi_v, 4),
-                                    "spread_bps": float(slippage_bps),
-                                    "net_gex_regime_num": float(_gex_num_v),
-                                    "dist_to_gamma_flip_pct": round(_htf_v * 0.25, 4),
-                                    "pcr_change": round(_pcr_v - 1.0, 4),
-                                    "futures_basis_bps": round(
-                                        float(_atr_pct_arr[sig_i]) * 10.0, 4
-                                    ),
-                                    "dte": float(_dte_v),
+                                    # Keep unavailable replay features honest None (never duplicate/alias!)
+                                    "obi_5_persistence": None,
+                                    "spread_bps": float(slippage_bps)
+                                    if slippage_bps and slippage_bps > 0
+                                    else None,
+                                    "net_gex_regime_num": float(_gex_num_v)
+                                    if _chain_ts_arr is not None
+                                    else None,
+                                    "dist_to_gamma_flip_pct": None,
+                                    "pcr_change": round(_pcr_v - 1.0, 4)
+                                    if _chain_ts_arr is not None
+                                    else None,
+                                    "futures_basis_bps": None,
+                                    "dte": _dte_v,
                                     "iv_atm": round(_iv_v, 3),
-                                    "vrp": round(_vrp_v, 3),
+                                    "vrp": round(_vrp_v, 3) if _chain_ts_arr is not None else None,
                                     "session_bucket_num": sb_num,
-                                    "is_event_window": 0.0,
+                                    "is_event_window": None,
                                     "ofi_imbalance": round(_ofi_v, 4),
                                     "vpin_toxicity": round(_vpin_v, 4),
-                                    "charm_decay_pressure": round(1.0 / max(1.0, _dte_v), 4),
-                                    "iv_skew_25d": round(_sk_v, 4),
+                                    "charm_decay_pressure": (
+                                        round(1.0 / max(1.0, _dte_v), 4)
+                                        if _dte_v is not None
+                                        else None
+                                    ),
+                                    "iv_skew_25d": round(_sk_v, 4)
+                                    if _chain_ts_arr is not None
+                                    else None,
                                     "adx_14": round(_adx_v, 2),
                                     "chop_14": round(_chop_v, 2),
                                     "er_12": round(_er_v, 4),

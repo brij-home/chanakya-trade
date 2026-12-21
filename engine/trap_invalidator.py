@@ -356,8 +356,26 @@ def audit_trade_for_traps(
             if nearby_strikes:
                 nearby_strikes.sort(key=lambda x: x[1], reverse=True)
                 top_strike, top_oi, c_oi, p_oi = nearby_strikes[0]
+                # Normalize 0DTE pinning threshold by contract lot size (default 500k shares/units when unknown)
+                _pin_thresh = 500000
+                try:
+                    from market.instruments import get_fno_lot_size
+
+                    _exp_hint_t = None
+                    if chain:
+                        _c0t = chain[0]
+                        _exp_hint_t = getattr(_c0t, "expiry", None) or (
+                            _c0t.get("expiry") if isinstance(_c0t, dict) else None
+                        )
+                    _lot_t = int(get_fno_lot_size(clean_sym, expiry_date=_exp_hint_t) or 0)
+                    if _lot_t > 1:
+                        _pin_thresh = max(100000, _lot_t * 5000)
+                except Exception as e_lot_t:
+                    logger.debug(
+                        "[trap_invalidator] Lot-normalized pin threshold fallback: %s", e_lot_t
+                    )
                 # Heavy strike pinning if combined OI is high and balance between calls & puts is tight
-                if top_oi > 500000 and c_oi and p_oi:
+                if top_oi > _pin_thresh and c_oi and p_oi:
                     oi_balance = min(c_oi, p_oi) / max(1, max(c_oi, p_oi))
                     if oi_balance >= 0.70:  # Balanced strangle pinning
                         trap_score += 30

@@ -170,7 +170,7 @@ def test_tier2_deterministic_fallback(auditor: AlertScrutinyAuditor):
     ):
         result = auditor.scrutinize_alert(alert)
 
-    assert result.status == "APPROVED"
+    assert result.status == "QUANT_VERIFIED"
     assert result.score >= 80
     assert result.auditor_model == "QUANT_FALLBACK"
     assert "structural pivot holds" in result.logic_confirmation
@@ -411,7 +411,7 @@ def test_tier2_quant_fallback_long_put_guidance(auditor):
         environment="LIVE",
     )
     result = auditor._generate_quantitative_fallback(alert, {"level_coherence": True})
-    assert result.status == "APPROVED"
+    assert result.status == "QUANT_VERIFIED"
     assert "Buy PE" in result.actionable_guidance
     assert "Rs.36.0" in result.actionable_guidance or "₹36.0" in result.actionable_guidance
     assert "Short near" not in result.actionable_guidance
@@ -442,13 +442,13 @@ def test_scrutiny_ttl_cache(auditor):
     # First call - populates cache
     with patch.object(auditor, "_execute_fast_llm_scrutiny", return_value=None) as mock_llm:
         res1 = auditor.scrutinize_alert(alert)
-        assert res1.status == "APPROVED"
+        assert res1.status == "QUANT_VERIFIED"
         assert mock_llm.call_count == 1
 
     # Second call - returns from cache without calling LLM
     with patch.object(auditor, "_execute_fast_llm_scrutiny") as mock_llm2:
         res2 = auditor.scrutinize_alert(alert)
-        assert res2.status == "APPROVED"
+        assert res2.status == "QUANT_VERIFIED"
         assert res2.score == res1.score
         assert mock_llm2.call_count == 0
 

@@ -470,10 +470,21 @@ class OutboxWorker:
                 processed += 1
             except Exception as e:
                 if "Pre-dispatch revalidation held" in str(e):
-                    logger.info(f"[OutboxWorker] Held {outbox_id}: {e}")
+                    logger.info(f"[OutboxWorker] Held {outbox_id} (non-retryable): {e}")
+                    try:
+                        self.store.mark_outbox_failed(
+                            outbox_id,
+                            error=str(e),
+                            worker_id=self.worker_id,
+                            terminal_status="SUPPRESSED_BY_GATE",
+                        )
+                    except TypeError:
+                        self.store.mark_outbox_failed(
+                            outbox_id, error=str(e), worker_id=self.worker_id
+                        )
                 else:
                     logger.error(f"[OutboxWorker] Delivery error for {outbox_id}: {e}")
-                self.store.mark_outbox_failed(outbox_id, error=str(e), worker_id=self.worker_id)
+                    self.store.mark_outbox_failed(outbox_id, error=str(e), worker_id=self.worker_id)
 
         return processed
 

@@ -23,7 +23,7 @@ def test_colloquial_and_commercial_alias_resolution():
     cases = {
         "INFOSYS": "INFY",
         "BAJAJFINANCE": "BAJFINANCE",
-        "BAJAJFINSERV": "BAJFINSV",
+        "BAJAJFINSERV": "BAJAJFINSV",
         "HUL": "HINDUNILVR",
         "AIRTEL": "BHARTIARTL",
         "BHARTI": "BHARTIARTL",
