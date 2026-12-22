@@ -1,25 +1,25 @@
 import { useEffect, useState, useCallback, useRef, lazy, Suspense } from 'react'
 import { DEFAULT_SIDECAR_PORT, useChatStore, getBaseUrl } from './store/chatStore'
+import { useWorkspaceStore } from './store/workspaceStore'
 import { useSSEStream } from './hooks/useSSEStream'
 import { useMarketClock } from './hooks/useMarketClock'
 import ActivityBar from './components/Shell/ActivityBar'
-import ContextBar, { MarketClock, HorizonSwitcher } from './components/Shell/ContextBar'
+import TopStatusStrip from './components/Shell/TopStatusStrip'
+import WorkspaceShell from './components/Shell/WorkspaceShell'
+import KillSwitchModal from './components/Modals/KillSwitchModal'
 import Sidebar from './components/Sidebar'
 import ChatArea from './components/Chat/ChatArea'
 import InputBar from './components/Input/InputBar'
 import SettingsPanel from './components/Sidebar/SettingsPanel'
 import SetupScreen from './components/SetupScreen'
 import ActivityHUD from './components/Common/ActivityHUD'
-import ModeBanner from './components/Common/ModeBanner'
 import LiveTickerRibbon from './components/Common/LiveTickerRibbon'
 import ToastContainer from './components/Toast/ToastContainer'
 import HotkeyPanel from './components/UI/HotkeyPanel'
 import ErrorBoundary from './components/ErrorBoundary'
 import { useToastStore } from './hooks/useToast'
-import NotificationBell from './components/Notifications/NotificationBell'
 import NotificationDetailModal from './components/Notifications/NotificationDetailModal'
 import { useNotificationStore } from './store/notificationStore'
-import SystemHealthPill from './components/Common/SystemHealthPill'
 import OpsDrawer from './components/Common/OpsDrawer'
 import BrokerPanel from './components/Sidebar/BrokerPanel'
 import { createVisibilityInterval } from './utils/visibilityPoll'
@@ -128,8 +128,15 @@ export default function App() {
   const selectedSymbol = useChatStore((s) => s.selectedSymbol)
   const setSelectedSymbol = useChatStore((s) => s.setSelectedSymbol)
   const { theme, toggle: toggleTheme } = useTheme()
+  useMarketClock()
   const [pilotSafety, setPilotSafety] = useState(null)
+  const [unknownFreezeCount, setUnknownFreezeCount] = useState(0)
   const unreadAlertCount = useNotificationStore((s) => s.unreadCount)
+  const focusMode = useWorkspaceStore((s) => s.focusMode)
+  const toggleFocusMode = useWorkspaceStore((s) => s.toggleFocusMode)
+  const toggleBottomDrawer = useWorkspaceStore((s) => s.toggleBottomDrawer)
+  const killSwitchModalOpen = useWorkspaceStore((s) => s.killSwitchModalOpen)
+  const setKillSwitchModalOpen = useWorkspaceStore((s) => s.setKillSwitchModalOpen)
 
   // System status SSE URL — connects when port is known
   const systemStreamUrl = port ? `${getBaseUrl(port)}/api/system/stream` : null
@@ -591,7 +598,7 @@ export default function App() {
     fetchMode()
   }, [port]) // eslint-disable-line
 
-  // ── Pilot guardrail visibility ────────────────────────────────────────────
+  // ── Pilot guardrail & UNKNOWN_FREEZE visibility ───────────────────────────
   useEffect(() => {
     if (!port && port !== 0) return
     const fetchPilotSafety = () =>
@@ -599,8 +606,17 @@ export default function App() {
         .then((res) => (res.ok ? res.json() : null))
         .then(setPilotSafety)
         .catch(() => setPilotSafety(null))
+    const fetchFreezeCount = () =>
+      fetch(`${getBaseUrl(port)}/api/orders/summary`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((sum) => setUnknownFreezeCount(Number(sum?.unknown_freeze || 0)))
+        .catch(() => {})
     fetchPilotSafety()
-    return createVisibilityInterval(fetchPilotSafety, 15000)
+    fetchFreezeCount()
+    return createVisibilityInterval(() => {
+      fetchPilotSafety()
+      fetchFreezeCount()
+    }, 15000)
   }, [port])
 
   const handleOpenOrderTicket = useCallback((ticketData) => {
@@ -622,8 +638,13 @@ export default function App() {
         return
       }
 
-      // Institutional trader shortcuts: Shift+B / Shift+S (stage BUY / SELL order ticket for active symbol)
+      // Institutional trader shortcuts: Shift+B / Shift+S / Shift+F (Focus Mode)
       if (!isInput && !e.metaKey && !e.ctrlKey) {
+        if (e.shiftKey && (e.key === 'F' || e.key === 'f')) {
+          e.preventDefault()
+          toggleFocusMode()
+          return
+        }
         if (e.shiftKey && (e.key === 'B' || e.key === 'b')) {
           e.preventDefault()
           handleOpenOrderTicket({ symbol: ctxSymbol || 'NIFTY', side: 'BUY' })
@@ -655,6 +676,7 @@ export default function App() {
           '8': () => setActiveView('journal'),
           '9': () => setActiveView('backtest'),
           'b': () => setActiveView('backtest'),
+          'j': () => toggleBottomDrawer(),
           'n': () => createSession(),
           'k': () => setIsCommandPaletteOpen((v) => !v),
           'o': () => setIsTopOppsOpen((v) => !v),
@@ -671,7 +693,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [createSession, setActiveView, handleOpenOrderTicket, ctxSymbol])
+  }, [createSession, setActiveView, handleOpenOrderTicket, ctxSymbol, toggleFocusMode, toggleBottomDrawer])
 
   // Global listener for opening order ticket from toasts or external triggers
   useEffect(() => {
@@ -705,120 +727,27 @@ export default function App() {
   }
 
   const isCopilot = activeView === 'copilot'
-  const showContextBar = ['terminal', 'debate', 'options'].includes(activeView)
 
   return (
-    <div className="flex flex-col h-full" style={{ background: 'var(--color-surface)' }}>
+    <div className="flex flex-col h-full" style={{ background: 'var(--surface-base)' }}>
 
-      {/* ── P0-A: Persistent Mode Banner ───────────────────────────── */}
-      <ModeBanner mode={appMode} loading={modeLoading} pilotSafety={pilotSafety?.profile} />
+      {/* ── Unified Slim Top Status Strip (Mode + Nav + Index/VIX + Schedule + WS + Brokers + Kill-Switch) ── */}
+      <TopStatusStrip
+        appMode={appMode}
+        modeLoading={modeLoading}
+        pilotSafety={pilotSafety?.profile}
+        unknownFreezeCount={unknownFreezeCount}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+        onOpenOrderTicket={() => handleOpenOrderTicket()}
+        onOpenBrokers={() => setIsBrokerPanelOpen(true)}
+        onOpenOpsDrawer={() => setIsOpsDrawerOpen((v) => !v)}
+        onOpenOpsDeck={() => setActiveView('ops')}
+      />
 
-      {/* ── Tier 1: Top Navigation Bar ──────────────────────────────────── */}
-      <div
-        className="drag relative z-40 flex items-center justify-between flex-shrink-0 px-3 gap-2 border-b"
-        style={{
-          height: '42px',
-          background: 'var(--color-panel)',
-          borderColor: 'var(--color-border)',
-          backdropFilter: 'blur(12px)',
-        }}
-      >
-        {/* Brand */}
-        <div className="flex items-center gap-2 flex-shrink-0">
-          <span
-            className="text-base font-black font-ui hidden sm:inline"
-            style={{ color: 'var(--color-text-dim)', letterSpacing: '0.02em' }}
-          >
-            ChanakyaTrade
-          </span>
-        </div>
-
-        {/* Center: Workspace tabs */}
-        <div
-          className="no-drag flex items-center p-1 rounded-xl gap-0.5 text-xs"
-          style={{ background: 'var(--color-elevated)', border: '1px solid var(--color-border)' }}
-        >
-          <WorkspaceTab id="terminal"   icon="📊" label="Terminal"   active={activeView === 'terminal'}   color="gold"     onClick={() => document.startViewTransition?.(() => setActiveView('terminal'))   ?? setActiveView('terminal')} shortcut="^1" />
-          <WorkspaceTab id="charts"     icon="📈" label="Charts"     active={activeView === 'charts'}     color="cyan"     onClick={() => document.startViewTransition?.(() => setActiveView('charts'))     ?? setActiveView('charts')} shortcut="^C" />
-          <WorkspaceTab id="live_radar" icon="🌊" label="Live Radar" active={activeView === 'live_radar'} color="cyan"     onClick={() => document.startViewTransition?.(() => setActiveView('live_radar')) ?? setActiveView('live_radar')} shortcut="^⇧L" />
-          <WorkspaceTab id="scanner"    icon="🎯" label="Inflection" active={activeView === 'scanner'}    color="amber"    onClick={() => document.startViewTransition?.(() => setActiveView('scanner'))    ?? setActiveView('scanner')} shortcut="^0" />
-          <WorkspaceTab id="debate"     icon="⚔️" label="Debate"     active={activeView === 'debate'}     color="emerald"  onClick={() => document.startViewTransition?.(() => setActiveView('debate'))     ?? setActiveView('debate')} shortcut="^2" />
-          <WorkspaceTab id="options"    icon="⚡" label="Options"    active={activeView === 'options'}    color="violet"   onClick={() => document.startViewTransition?.(() => setActiveView('options'))    ?? setActiveView('options')} shortcut="^3" />
-          <WorkspaceTab id="copilot"    icon="💬" label="Copilot"    active={activeView === 'copilot'}    color="sapphire" onClick={() => document.startViewTransition?.(() => setActiveView('copilot'))    ?? setActiveView('copilot')} shortcut="^4" />
-        </div>
-
-        {/* Right: Status cluster */}
-        <div className="no-drag flex items-center gap-1.5">
-          <HorizonSwitcher />
-          <MarketClock />
-
-          {/* Quick action: Opportunities Radar */}
-          <button
-            type="button"
-            onClick={() => setIsTopOppsOpen(true)}
-            className="hidden sm:flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer"
-            style={{
-              background: 'rgba(245,166,35,0.12)',
-              border: '1px solid rgba(245,166,35,0.35)',
-              color: 'var(--color-gold)',
-            }}
-            title="Opportunity Radar (Ctrl+O)"
-          >
-            🎯 <span className="hidden md:inline">Radar</span>
-          </button>
-
-          {/* Quick action: Order */}
-          <button
-            type="button"
-            onClick={() => handleOpenOrderTicket()}
-            className="hidden sm:flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer"
-            style={{
-              background: 'rgba(0,214,143,0.12)',
-              border: '1px solid rgba(0,214,143,0.35)',
-              color: 'var(--color-emerald)',
-            }}
-            title="Order Ticket (Ctrl+T)"
-          >
-            ⚡ <span className="hidden md:inline">Order</span>
-          </button>
-
-          {/* Search */}
-          <button
-            type="button"
-            onClick={() => setIsCommandPaletteOpen(true)}
-            className="hidden lg:flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer"
-            style={{
-              background: 'var(--color-elevated)',
-              border: '1px solid var(--color-border)',
-              color: 'var(--color-muted)',
-            }}
-            title="Command Palette (Ctrl+K)"
-          >
-            <span>🔍</span>
-            <span>Search…</span>
-            <kbd
-              className="text-[9px] px-1.5 py-0.5 rounded font-mono font-bold"
-              style={{ background: 'var(--color-panel)', border: '1px solid var(--color-border)', color: 'var(--color-gold)' }}
-            >
-              ^K
-            </kbd>
-          </button>
-
-          {/* Institutional Real-Time Notification Bell */}
-          <NotificationBell onOpenOrderTicket={handleOpenOrderTicket} />
-
-          <ThemeToggle theme={theme} toggle={toggleTheme} />
-          <BrokerStatusPill onOpenBrokers={() => setIsBrokerPanelOpen(true)} />
-          <SystemHealthPill
-            onOpenDrawer={() => setIsOpsDrawerOpen((v) => !v)}
-            onOpenOpsDeck={() => setActiveView('ops')}
-          />
-        </div>
-      </div>
-
-
-      {/* ── Tier 2: Persistent Multi-Asset Live Ticker Ribbon ─────────── */}
-      <div className="px-2 py-0.5 bg-surface border-b border-border/30 flex-shrink-0 overflow-hidden">
+      {/* ── Compact Single-Line Live Ticker Strip (hidden only in Focus Mode) ── */}
+      {!focusMode && (
         <LiveTickerRibbon
           selectedSymbol={selectedSymbol || ctxSymbol}
           onSelectSymbol={(sym) => {
@@ -828,105 +757,85 @@ export default function App() {
             }
           }}
         />
-      </div>
-
-      {/* ── Tier 3: Context Bar (view-specific) ─────────────────────────── */}
-      {showContextBar && (
-        <ContextBar
-          selectedSymbol={selectedSymbol || ctxSymbol}
-          onSymbolChange={handleSymbolChange}
-          timeframe={ctxTimeframe}
-          onTimeframeChange={setCtxTimeframe}
-          layoutMode={ctxLayout}
-          onLayoutChange={setCtxLayout}
-        />
       )}
 
-      {/* ── Main Content Area ────────────────────────────────────────────── */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      {/* ── 3-Zone Resizable / Collapsible Workspace Shell ──────────────────── */}
+      <WorkspaceShell
+        leftRail={<ActivityBar alertCount={unreadAlertCount} />}
+        sidebar={isCopilot ? <Sidebar /> : null}
+      >
+        <ErrorBoundary key={activeView} title="Workspace View">
+          <Suspense fallback={<ViewLoader label={`Loading ${activeView}...`} />}>
+            {activeView === 'terminal' && (
+              <TerminalView
+                onOpenOrderTicket={handleOpenOrderTicket}
+                externalSymbol={selectedSymbol || ctxSymbol}
+                onSymbolChange={handleSymbolChange}
+                externalTimeframe={ctxTimeframe}
+                onTimeframeChange={setCtxTimeframe}
+                externalLayout={ctxLayout}
+                onLayoutChange={setCtxLayout}
+              />
+            )}
 
-        {/* Left Activity Bar — always present */}
-        <ActivityBar alertCount={unreadAlertCount} />
+            {activeView === 'charts' && (
+              <ChartStudioView
+                onOpenOrderTicket={handleOpenOrderTicket}
+                initialSymbol={selectedSymbol || ctxSymbol}
+                initialTimeframe={ctxTimeframe}
+              />
+            )}
 
-        {/* Copilot Sidebar */}
-        {isCopilot && <Sidebar />}
+            {activeView === 'scanner' && (
+              <InflectionScannerView
+                onOpenOrderTicket={handleOpenOrderTicket}
+                onNavigateToTerminal={(sym) => {
+                  handleSymbolChange(sym)
+                  setActiveView('terminal')
+                }}
+                onNavigateToDebate={() => {
+                  setActiveView('debate')
+                }}
+              />
+            )}
 
-        {/* View Container */}
-        <div className="workspace-content flex flex-col flex-1 min-h-0 overflow-hidden">
-          <ErrorBoundary key={activeView} title="Workspace View">
-            <Suspense fallback={<ViewLoader label={`Loading ${activeView}...`} />}>
-              {activeView === 'terminal' && (
-                <TerminalView
-                  onOpenOrderTicket={handleOpenOrderTicket}
-                  externalSymbol={selectedSymbol || ctxSymbol}
-                  onSymbolChange={handleSymbolChange}
-                  externalTimeframe={ctxTimeframe}
-                  onTimeframeChange={setCtxTimeframe}
-                  externalLayout={ctxLayout}
-                  onLayoutChange={setCtxLayout}
-                />
-              )}
+            {activeView === 'live_radar' && (
+              <LiveRadarView onOpenOrderTicket={handleOpenOrderTicket} />
+            )}
 
-              {activeView === 'charts' && (
-                <ChartStudioView
-                  onOpenOrderTicket={handleOpenOrderTicket}
-                  initialSymbol={selectedSymbol || ctxSymbol}
-                  initialTimeframe={ctxTimeframe}
-                />
-              )}
+            {activeView === 'debate' && (
+              <DebateArenaView
+                onOpenOrderTicket={handleOpenOrderTicket}
+                externalSymbol={selectedSymbol || ctxSymbol}
+                onSymbolChange={handleSymbolChange}
+              />
+            )}
 
-              {activeView === 'scanner' && (
-                <InflectionScannerView
-                  onOpenOrderTicket={handleOpenOrderTicket}
-                  onNavigateToTerminal={(sym) => {
-                    handleSymbolChange(sym)
-                    setActiveView('terminal')
-                  }}
-                  onNavigateToDebate={(sym) => {
-                    setActiveView('debate')
-                  }}
-                />
-              )}
+            {activeView === 'options' && (
+              <OptionsDeskView
+                onOpenOrderTicket={handleOpenOrderTicket}
+                selectedSymbol={selectedSymbol || ctxSymbol}
+                onSelectSymbol={handleSymbolChange}
+              />
+            )}
 
-              {activeView === 'live_radar' && (
-                <LiveRadarView onOpenOrderTicket={handleOpenOrderTicket} />
-              )}
+            {activeView === 'copilot' && (
+              <>
+                <ChatArea />
+                <InputBar />
+              </>
+            )}
 
-              {activeView === 'debate' && (
-                <DebateArenaView
-                  onOpenOrderTicket={handleOpenOrderTicket}
-                  externalSymbol={selectedSymbol || ctxSymbol}
-                  onSymbolChange={handleSymbolChange}
-                />
-              )}
-
-              {activeView === 'options' && (
-                <OptionsDeskView
-                  onOpenOrderTicket={handleOpenOrderTicket}
-                  selectedSymbol={selectedSymbol || ctxSymbol}
-                  onSelectSymbol={handleSymbolChange}
-                />
-              )}
-
-              {activeView === 'copilot' && (
-                <>
-                  <ChatArea />
-                  <InputBar />
-                </>
-              )}
-
-              {activeView === 'overview'   && <OverviewView />}
-              {activeView === 'portfolio'  && <PortfolioView onOpenOrderTicket={handleOpenOrderTicket} />}
-              {activeView === 'journal'    && <JournalView />}
-              {activeView === 'alerts'     && <AlertsView onOpenOrderTicket={handleOpenOrderTicket} />}
-              {activeView === 'backtest'   && <BacktestStudioView onOpenOrderTicket={handleOpenOrderTicket} />}
-              {activeView === 'ops'        && <OpsDeckView onOpenOrderTicket={handleOpenOrderTicket} />}
-              {activeView === 'settings'   && <SettingsPanel onClose={() => setActiveView('terminal')} />}
-            </Suspense>
-
-          </ErrorBoundary>
-        </div>
-      </div>
+            {activeView === 'overview'   && <OverviewView />}
+            {activeView === 'portfolio'  && <PortfolioView onOpenOrderTicket={handleOpenOrderTicket} />}
+            {activeView === 'journal'    && <JournalView />}
+            {activeView === 'alerts'     && <AlertsView onOpenOrderTicket={handleOpenOrderTicket} />}
+            {activeView === 'backtest'   && <BacktestStudioView onOpenOrderTicket={handleOpenOrderTicket} />}
+            {activeView === 'ops'        && <OpsDeckView onOpenOrderTicket={handleOpenOrderTicket} />}
+            {activeView === 'settings'   && <SettingsPanel onClose={() => setActiveView('terminal')} />}
+          </Suspense>
+        </ErrorBoundary>
+      </WorkspaceShell>
 
       {/* ── Global Modals (Lazy Loaded on Demand) ────────────────────────── */}
       <Suspense fallback={null}>
@@ -992,217 +901,15 @@ export default function App() {
 
       {isBrokerPanelOpen && <BrokerPanel onClose={() => setIsBrokerPanelOpen(false)} />}
 
+      {/* ── Two-Step Emergency Flatten / Kill-Switch Modal ───────────────── */}
+      <KillSwitchModal
+        isOpen={killSwitchModalOpen}
+        onClose={() => setKillSwitchModalOpen(false)}
+      />
+
       {/* ── Toast Notifications ──────────────────────────────────────────── */}
       <ToastContainer />
     </div>
 
-  )
-}
-
-/* ── WorkspaceTab ───────────────────────────────────────────────────────── */
-function WorkspaceTab({ icon, label, active, color, onClick, shortcut }) {
-  const colorMap = {
-    gold:     { bg: 'var(--color-gold)',    text: '#000', ring: 'rgba(245,166,35,0.4)' },
-    cyan:     { bg: 'var(--color-cyan)',    text: '#000', ring: 'rgba(0,223,224,0.4)' },
-    amber:    { bg: 'var(--color-gold)',    text: '#000', ring: 'rgba(245,166,35,0.4)' },
-    emerald:  { bg: 'var(--color-emerald)', text: '#000', ring: 'rgba(0,214,143,0.4)' },
-    violet:   { bg: 'var(--color-violet)',  text: '#fff', ring: 'rgba(157,125,255,0.4)' },
-    sapphire: { bg: 'var(--color-sapphire)',text: '#fff', ring: 'rgba(77,155,255,0.4)' },
-  }
-  const c = colorMap[color] || colorMap.gold
-
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-semibold transition-all cursor-pointer text-xs"
-      style={
-        active
-          ? { background: c.bg, color: c.text, fontWeight: 800, boxShadow: `0 1px 6px ${c.ring}` }
-          : { color: 'var(--color-muted)' }
-      }
-      title={`${label} (${shortcut})`}
-      onMouseEnter={(e) => { if (!active) e.currentTarget.style.color = 'var(--color-text)' }}
-      onMouseLeave={(e) => { if (!active) e.currentTarget.style.color = 'var(--color-muted)' }}
-    >
-      <span className="text-sm leading-none">{icon}</span>
-      <span className="hidden md:inline text-xs">{label}</span>
-    </button>
-  )
-}
-
-/* ── ThemeToggle ────────────────────────────────────────────────────────── */
-function ThemeToggle({ theme, toggle }) {
-  const isDark = theme === 'dark'
-  return (
-    <button
-      type="button"
-      onClick={toggle}
-      className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer"
-      style={{
-        background: 'var(--color-elevated)',
-        border: '1px solid var(--color-border)',
-        color: 'var(--color-muted)',
-      }}
-      title={`Theme: ${isDark ? 'Dark' : 'Light'} — Click to toggle`}
-    >
-      <span className="text-sm">{isDark ? '🌙' : '☀️'}</span>
-      <span className="hidden sm:inline text-[11px]">{isDark ? 'Dark' : 'Light'}</span>
-    </button>
-  )
-}
-
-/* ── BrokerStatusPill ──────────────────────────────────────────────────── */
-function BrokerStatusPill({ onOpenBrokers }) {
-  const brokerStatuses = useChatStore((s) => s.brokerStatuses)
-  const brokerStatusReady = useChatStore((s) => s.brokerStatusReady)
-
-  const fyers = brokerStatuses?.fyers
-  const connectedList = Object.entries(brokerStatuses || {}).filter(([, b]) => b?.authenticated)
-  const isFyersLive = !!fyers?.authenticated
-  const primaryEntry = isFyersLive
-    ? ['fyers', fyers]
-    : connectedList[0] || null
-
-  const label = primaryEntry
-    ? (primaryEntry[0] === 'fyers' ? 'FYERS' : primaryEntry[0].toUpperCase())
-    : (fyers?.configured ? 'FYERS' : (brokerStatusReady ? 'NO BROKER' : 'BROKER…'))
-
-  const isConnected = !!primaryEntry
-  const isConfiguredOnly = !isConnected && !!fyers?.configured
-  const color = isConnected
-    ? 'var(--color-emerald)'
-    : isConfiguredOnly
-      ? 'var(--color-gold)'
-      : 'var(--color-muted)'
-  const bg = isConnected
-    ? 'rgba(0, 214, 143, 0.12)'
-    : isConfiguredOnly
-      ? 'rgba(245, 166, 35, 0.14)'
-      : 'var(--color-panel)'
-  const border = isConnected
-    ? 'rgba(0, 214, 143, 0.35)'
-    : isConfiguredOnly
-      ? 'rgba(245, 166, 35, 0.35)'
-      : 'var(--color-border)'
-
-  const title = isConnected
-    ? `${label} Connected (${primaryEntry[1]?.role || 'both'}) — Click to manage brokers`
-    : isConfiguredOnly
-      ? 'Fyers configured but not authenticated — Click to connect'
-      : 'No broker connected — Click to connect Fyers or standby broker'
-
-  return (
-    <button
-      type="button"
-      onClick={onOpenBrokers}
-      className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-mono font-bold transition-all cursor-pointer border hover:brightness-110"
-      style={{ background: bg, borderColor: border, color }}
-      title={title}
-      data-testid="broker-status-pill"
-    >
-      <span
-        className="w-2 h-2 rounded-full flex-shrink-0"
-        style={{
-          background: color,
-          boxShadow: isConnected ? '0 0 6px rgba(0,214,143,0.7)' : 'none',
-        }}
-      />
-      <span>{label}</span>
-    </button>
-  )
-}
-
-/* ── StatusDot ──────────────────────────────────────────────────────────── */
-function StatusDot() {
-  const { port, sidecarError } = useChatStore()
-  const connected = !!port && !sidecarError
-
-  return (
-    <div
-      className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-ui"
-      style={{ background: 'var(--color-panel)', border: '1px solid var(--color-border)' }}
-      title={sidecarError ? `Error: ${sidecarError}` : connected ? 'API Connected' : 'Connecting…'}
-    >
-      <span
-        className="w-2 h-2 rounded-full transition-all"
-        style={{
-          background: connected ? 'var(--color-emerald)' : 'var(--color-rose)',
-          boxShadow: connected ? '0 0 6px rgba(0,214,143,0.7)' : '0 0 6px rgba(255,79,123,0.5)',
-        }}
-      />
-      <span className="text-muted text-[11px]">
-        {sidecarError ? 'Offline' : connected ? 'Live' : 'Starting…'}
-      </span>
-    </div>
-  )
-}
-
-/* ── HotkeyReference ────────────────────────────────────────────────────── */
-function HotkeyReference({ onClose }) {
-  const hotkeys = [
-    { key: '/ ', desc: 'Focus symbol search (in Terminal)' },
-    { key: '^K', desc: 'Command palette' },
-    { key: '^O', desc: 'Opportunity radar' },
-    { key: '^T', desc: 'Order ticket' },
-    { key: '^N', desc: 'New AI session' },
-    { key: '^1', desc: 'Terminal view' },
-    { key: '^2', desc: 'Debate Arena' },
-    { key: '^3', desc: 'Options & GEX Desk' },
-    { key: '^4', desc: 'AI Copilot' },
-    { key: '^5', desc: 'Market Overview' },
-    { key: '^6', desc: 'Portfolio Doctor' },
-    { key: '^7', desc: 'Alerts Manager' },
-    { key: '^8', desc: 'Trade Journal' },
-    { key: '^M', desc: 'OpsDeck & Health Hub' },
-    { key: '5 ', desc: '5m timeframe' },
-
-    { key: '1 ', desc: '15m timeframe' },
-    { key: 'D ', desc: '1D timeframe' },
-    { key: 'Esc', desc: 'Close active modal' },
-    { key: '? ', desc: 'This hotkey reference' },
-  ]
-
-  return (
-    <div
-      className="fixed inset-0 z-[150] flex items-center justify-center bg-black/35 dark:bg-black/80 backdrop-blur-md animate-slide-up-fade"
-      onClick={onClose}
-    >
-      <div
-        className="modal-container p-6 w-[480px] max-h-[80vh] overflow-y-auto"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-lg font-bold" style={{ color: 'var(--color-text)' }}>
-            ⌨️ Keyboard Shortcuts
-          </h2>
-          <button
-            onClick={onClose}
-            className="w-7 h-7 flex items-center justify-center rounded-lg text-xs font-bold cursor-pointer transition-colors"
-            style={{ background: 'var(--color-elevated)', color: 'var(--color-muted)' }}
-          >
-            ✕
-          </button>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          {hotkeys.map(({ key, desc }) => (
-            <div key={key + desc} className="flex items-center gap-3">
-              <kbd
-                className="flex-shrink-0 text-[11px] px-2 py-1 rounded-lg font-mono font-bold min-w-[40px] text-center"
-                style={{
-                  background: 'var(--color-elevated)',
-                  border: '1px solid var(--color-border)',
-                  color: 'var(--color-gold)',
-                }}
-              >
-                {key.trim()}
-              </kbd>
-              <span className="text-xs" style={{ color: 'var(--color-muted)' }}>{desc}</span>
-            </div>
-          ))}
-        </div>
-        <p className="text-[10px] text-muted text-center mt-4">Press ? or Esc to close</p>
-      </div>
-    </div>
   )
 }

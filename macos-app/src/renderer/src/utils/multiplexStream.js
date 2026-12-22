@@ -3,25 +3,93 @@
  *
  * Replaces 4-5 concurrent HTTP/1.1 EventSource connections with one multiplexed
  * WebSocket carrying `tickers`, `alerts`, `system`, and dynamic `dom:<sym>` channels
- * with monotonic sequence IDs for gap-free reconnect replay.
+ * with monotonic sequence IDs for gap-free reconnect replay and reactive WS health
+ * telemetry stored in `useWsHealthStore` (zero tick-row re-renders).
  */
 
+import { create } from 'zustand'
 import { getBaseUrl } from '../store/chatStore'
+import { useClientErrorStore } from '../store/clientErrorStore'
 
 const MIN_RETRY_MS = 1000
 const MAX_RETRY_MS = 30000
 const CB_MAX_FAILURES = 5
 const CB_COOLDOWN_MS = 10 * 60 * 1000 // 10 minutes per institutional WebSocket circuit-breaker standard
+const HEALTH_FLUSH_INTERVAL_MS = 1000
 
 const _channelListeners = new Map() // channel -> Set<{ onMessage, onOpen, onError, onDegraded }>
 const _lastSeqByChannel = new Map() // channel -> number
 let _socket = null
 let _activeBaseUrl = null
 let _retryTimer = null
+let _healthTimer = null
 let _retryDelay = MIN_RETRY_MS
 let _wsDisabled = false
 let _consecutiveFailures = 0
 let _circuitOpenUntil = 0
+
+// High-frequency counters buffered in module scope and flushed at 1 Hz to avoid re-renders
+let _framesInWindow = 0
+let _windowStartMs = Date.now()
+let _lastFrameAt = null
+let _seqGapCount = 0
+let _retryCount = 0
+let _msgPerSec = 0
+
+export const useWsHealthStore = create(() => ({
+  readyState: 3, // WebSocket.CLOSED
+  lastFrameAt: null,
+  msgPerSec: 0,
+  seqGapCount: 0,
+  retryCount: 0,
+  circuitOpenUntil: 0,
+  subscribedChannels: [],
+}))
+
+function _flushWsHealth(force = false) {
+  const now = Date.now()
+  const elapsedSec = Math.max(0.25, (now - _windowStartMs) / 1000)
+  if (force || elapsedSec >= 0.9) {
+    _msgPerSec = Math.round((_framesInWindow / elapsedSec) * 10) / 10
+    _framesInWindow = 0
+    _windowStartMs = now
+  }
+  const readyState = _socket ? _socket.readyState : 3
+  const subscribedChannels = Array.from(_channelListeners.keys())
+  const prev = useWsHealthStore.getState()
+  if (
+    prev.readyState !== readyState ||
+    prev.lastFrameAt !== _lastFrameAt ||
+    prev.msgPerSec !== _msgPerSec ||
+    prev.seqGapCount !== _seqGapCount ||
+    prev.retryCount !== _retryCount ||
+    prev.circuitOpenUntil !== _circuitOpenUntil ||
+    prev.subscribedChannels.length !== subscribedChannels.length ||
+    prev.subscribedChannels.some((c, i) => c !== subscribedChannels[i])
+  ) {
+    useWsHealthStore.setState({
+      readyState,
+      lastFrameAt: _lastFrameAt,
+      msgPerSec: _msgPerSec,
+      seqGapCount: _seqGapCount,
+      retryCount: _retryCount,
+      circuitOpenUntil: _circuitOpenUntil,
+      subscribedChannels,
+    })
+  }
+}
+
+function _ensureHealthTimer() {
+  if (_healthTimer || typeof setInterval === 'undefined') return
+  _healthTimer = setInterval(() => _flushWsHealth(false), HEALTH_FLUSH_INTERVAL_MS)
+}
+
+function _stopHealthTimer() {
+  if (_healthTimer) {
+    clearInterval(_healthTimer)
+    _healthTimer = null
+  }
+}
 
 export function isMultiplexCircuitOpen() {
   return Date.now() < _circuitOpenUntil
@@ -56,6 +124,14 @@ function _sendControl(payload) {
 
 function _notifyDegraded(reason) {
   console.warn(`[multiplexStream] Circuit OPEN (DEGRADED) for ${CB_COOLDOWN_MS / 60000}m: ${reason}`)
+  useClientErrorStore.getState().recordClientError({
+    component: 'WS_MULTIPLEX',
+    eventType: 'CIRCUIT_OPEN',
+    priority: 'P1',
+    reason: `WebSocket circuit breaker OPEN (10m cooldown): ${reason}`,
+    actionTaken: 'Falling back to HTTP polling',
+  })
+  _flushWsHealth(true)
   for (const set of _channelListeners.values()) {
     for (const sub of set) {
       try {
@@ -72,6 +148,7 @@ function _scheduleReconnectOrTrip(reason) {
   if (_channelListeners.size === 0 || _wsDisabled) return
   if (_retryTimer) clearTimeout(_retryTimer)
   _consecutiveFailures += 1
+  _retryCount += 1
   if (_consecutiveFailures >= CB_MAX_FAILURES) {
     _circuitOpenUntil = Date.now() + CB_COOLDOWN_MS
     _retryDelay = MIN_RETRY_MS
@@ -83,7 +160,14 @@ function _scheduleReconnectOrTrip(reason) {
     }, CB_COOLDOWN_MS)
     return
   }
-  // Bounded negative jitter (75%-100% of delay) avoids thundering herd without exceeding base retry deadline
+  useClientErrorStore.getState().recordClientError({
+    component: 'WS_MULTIPLEX',
+    eventType: 'DISCONNECT',
+    priority: 'P2',
+    reason: reason || 'WebSocket disconnected unexpectedly',
+    actionTaken: `Reconnecting (attempt ${_consecutiveFailures}/${CB_MAX_FAILURES})`,
+  })
+  _flushWsHealth(true)
   const delayMs = Math.max(100, Math.floor(_retryDelay * (0.75 + Math.random() * 0.25)))
   _retryTimer = setTimeout(() => {
     _retryDelay = Math.min(_retryDelay * 2, MAX_RETRY_MS)
@@ -96,6 +180,7 @@ function _cleanupSocket() {
     clearTimeout(_retryTimer)
     _retryTimer = null
   }
+  _stopHealthTimer()
   if (_socket) {
     const old = _socket
     _socket = null
@@ -105,8 +190,11 @@ function _cleanupSocket() {
       old.onerror = null
       old.onclose = null
       old.close()
-    } catch (_) {}
+    } catch {
+      // ignore close errors during teardown
+    }
   }
+  _flushWsHealth(true)
 }
 
 function _connectIfNeeded(baseUrl) {
@@ -127,6 +215,8 @@ function _connectIfNeeded(baseUrl) {
   try {
     const ws = new WebSocket(_toWsUrl(baseUrl, channels, initLastSeq))
     _socket = ws
+    _ensureHealthTimer()
+    _flushWsHealth(true)
 
     ws.onopen = () => {
       _retryDelay = MIN_RETRY_MS
@@ -141,6 +231,7 @@ function _connectIfNeeded(baseUrl) {
       if (Object.keys(lastSeqObj).length > 0) {
         _sendControl({ action: 'subscribe', channels: Array.from(_channelListeners.keys()), last_seq: lastSeqObj })
       }
+      _flushWsHealth(true)
       for (const set of _channelListeners.values()) {
         for (const sub of set) {
           try {
@@ -159,20 +250,39 @@ function _connectIfNeeded(baseUrl) {
         frame = JSON.parse(event.data)
       } catch (err) {
         console.debug('[multiplexStream] malformed JSON frame:', err)
+        useClientErrorStore.getState().recordClientError({
+          component: 'WS_MULTIPLEX',
+          eventType: 'MALFORMED_FRAME',
+          priority: 'P3',
+          reason: err?.message || 'Malformed JSON frame received',
+        })
         return
       }
       const channel = frame?.channel
       if (!channel) return
+      _framesInWindow += 1
+      _lastFrameAt = Date.now()
       if (typeof frame.seq === 'number' && frame.seq > 0) {
         const prev = _lastSeqByChannel.get(channel) || 0
-        // Reset sequence cursor on backend restart (any lower monotonic counter)
+        if (prev > 0 && frame.seq > prev + 1 && channel === 'alerts') {
+          // Track monotonic sequence gaps on replay-backed alerts channel
+          _seqGapCount += frame.seq - prev - 1
+          useClientErrorStore.getState().recordClientError({
+            component: 'WS_MULTIPLEX',
+            eventType: 'SEQ_GAP',
+            priority: 'P2',
+            reason: `Sequence gap on channel '${channel}': jumped ${prev} → ${frame.seq}`,
+          })
+          _flushWsHealth(true)
+        }
         if (frame.seq !== prev) {
-          if (frame.seq > prev || frame.seq < prev) {
-            _lastSeqByChannel.set(channel, frame.seq)
-          }
+          _lastSeqByChannel.set(channel, frame.seq)
         }
       }
-      if (frame?.data?.type === 'ping') return
+      if (frame?.data?.type === 'ping') {
+        useClientErrorStore.getState().recordHeartbeat(channel, frame.seq ?? null)
+        return
+      }
 
       const listeners = _channelListeners.get(channel)
       if (!listeners) return
@@ -187,6 +297,7 @@ function _connectIfNeeded(baseUrl) {
     }
 
     ws.onerror = (err) => {
+      _flushWsHealth(true)
       for (const set of _channelListeners.values()) {
         for (const sub of set) {
           try {
@@ -241,7 +352,10 @@ export function subscribeMultiplexChannel(channel, port, callbacks = {}) {
     }
     try {
       entry.onOpen?.()
-    } catch (_) {}
+    } catch {
+      // listener error isolated
+    }
+    _flushWsHealth(true)
   } else {
     _connectIfNeeded(baseUrl)
   }
@@ -256,6 +370,8 @@ export function subscribeMultiplexChannel(channel, port, callbacks = {}) {
     }
     if (_channelListeners.size === 0) {
       _cleanupSocket()
+    } else {
+      _flushWsHealth(true)
     }
   }
 }
@@ -267,5 +383,20 @@ export function resetMultiplexStreamForTests() {
   _consecutiveFailures = 0
   _circuitOpenUntil = 0
   _retryDelay = MIN_RETRY_MS
+  _framesInWindow = 0
+  _windowStartMs = Date.now()
+  _lastFrameAt = null
+  _seqGapCount = 0
+  _retryCount = 0
+  _msgPerSec = 0
   _cleanupSocket()
+  useWsHealthStore.setState({
+    readyState: 3,
+    lastFrameAt: null,
+    msgPerSec: 0,
+    seqGapCount: 0,
+    retryCount: 0,
+    circuitOpenUntil: 0,
+    subscribedChannels: [],
+  })
 }

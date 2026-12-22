@@ -1,6 +1,7 @@
-import React, { memo, useState, useMemo, useRef } from 'react'
+import React, { memo, useState, useMemo, useRef, useEffect } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useLiveSpot } from './LiveSpotsContext'
+import { useSymbolFlashRef } from '../../../hooks/useRealtimeMarket'
 import { getAlertStyle, AUTO_TYPE_STYLE, formatExpiryDetails, resolveAlertLifecycle, isTestOrSimAlert } from './alertHelpers'
 
 /**
@@ -32,6 +33,11 @@ export const AlertTableRow = memo(function AlertTableRow({
   const liveContractByClean = useLiveSpot(cleanContract)
   const liveContractByFull = useLiveSpot(rawContract && rawContract !== cleanContract ? rawContract : null)
   const liveContract = liveContractByClean ?? liveContractByFull
+  const ltpFlashRef = useSymbolFlashRef(cleanContract || cleanSym)
+
+  const quoteUpdatedAtMs = liveContract?._updatedAtMs ?? liveSpot?._updatedAtMs ?? null
+  const quoteAgeSec = quoteUpdatedAtMs ? Math.max(0, Math.round((Date.now() - quoteUpdatedAtMs) / 1000)) : null
+  const isFeedLagging = quoteAgeSec != null && quoteAgeSec > 15
 
   const style = getAlertStyle(alert.alert_type)
 
@@ -105,14 +111,17 @@ export const AlertTableRow = memo(function AlertTableRow({
           isSelected
             ? 'bg-surface border-l-4 border-l-gold border-gold/40'
             : isSLHit
-            ? 'bg-rose-500/5 hover:bg-rose-500/10 opacity-80'
-            : isExpired || isInvalidated
-            ? 'bg-panel/40 opacity-70'
-            : 'bg-panel'
+              ? 'bg-rose-500/5 hover:bg-rose-500/10 opacity-80'
+              : isExpired || isInvalidated
+                ? 'bg-panel/40 opacity-70'
+                : isFeedLagging
+                  ? 'bg-panel opacity-70'
+                  : 'bg-panel'
         }`}
+        data-stale={isFeedLagging ? 'true' : 'false'}
       >
         {/* Col 1: Stage / Status */}
-        <td className="py-2.5 px-3 whitespace-nowrap">
+        <td className="density-cell whitespace-nowrap">
           <div className="flex items-center gap-1.5">
             <span className="text-sm">{stagePill?.icon || style.icon}</span>
             {stagePill ? (
@@ -183,16 +192,24 @@ export const AlertTableRow = memo(function AlertTableRow({
         </td>
 
         {/* Col 4: Live Price (LTP) & Return Pill */}
-        <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+        <td className="density-cell whitespace-nowrap tabular-nums">
           <div className="flex items-center gap-2">
-            <span className={`text-sm font-black font-mono leading-none ${
-              isDerivative
-                ? (liveContract?.flash === 'up' ? 'text-emerald-600 dark:text-emerald-400' : liveContract?.flash === 'down' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-800 dark:text-gold')
-                : (liveSpot?.flash === 'up' ? 'text-emerald-600 dark:text-emerald-400' : liveSpot?.flash === 'down' ? 'text-rose-600 dark:text-rose-400' : 'text-text')
-            }`}>
+            <span
+              ref={ltpFlashRef}
+              className={`tick-flash-target px-1 rounded text-sm font-black font-mono leading-none ${
+                isDerivative
+                  ? 'text-amber-800 dark:text-gold'
+                  : 'text-text'
+              }`}
+            >
               {currSym}{fmtP(currentPrice)}
               {isDerivative && liveContract?.ltp ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 animate-pulse ml-1 align-middle" /> : null}
             </span>
+            {isFeedLagging && (
+              <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-rose-500/15 text-rose-400 border border-rose-500/30">
+                {quoteAgeSec}s
+              </span>
+            )}
 
             {liveReturnPct !== null && (
               <span className={`px-2 py-0.5 rounded text-[11px] font-black font-mono border whitespace-nowrap ${
@@ -438,7 +455,24 @@ export const AlertTableView = memo(function AlertTableView({
 }) {
   const [sortField, setSortField] = useState('TIME')
   const [sortAsc, setSortAsc] = useState(false)
+  const [focusedIndex, setFocusedIndex] = useState(-1)
+  const [chipUnderlying, setChipUnderlying] = useState('ALL')
+  const [chipDte, setChipDte] = useState('ALL') // ALL | 0DTE | WEEKLY | MONTHLY
+  const [chipStrategy, setChipStrategy] = useState('ALL')
+  const [chipStatus, setChipStatus] = useState('ALL')
+  const [containerHeight, setContainerHeight] = useState(640)
   const tableScrollRef = useRef(null)
+
+  useEffect(() => {
+    const el = tableScrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect?.height
+      if (typeof h === 'number' && h > 100) setContainerHeight(Math.round(h))
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   // Unify alerts input (handles both raw alerts array and { alert, history } array)
   const alertList = useMemo(() => {
@@ -448,19 +482,61 @@ export const AlertTableView = memo(function AlertTableView({
     return alerts
   }, [items, alerts])
 
+  const underlyingChips = useMemo(() => {
+    const counts = new Map()
+    for (const a of alertList) {
+      const sym = String(a.symbol || '').toUpperCase().trim()
+      if (sym) counts.set(sym, (counts.get(sym) || 0) + 1)
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([sym]) => sym)
+  }, [alertList])
+
+  const strategyChips = useMemo(() => {
+    const set = new Set()
+    for (const a of alertList) {
+      if (a.alert_type) set.add(String(a.alert_type).toUpperCase())
+    }
+    return Array.from(set).slice(0, 5)
+  }, [alertList])
+
+  const chipFilteredAlerts = useMemo(() => {
+    return alertList.filter((a) => {
+      if (chipUnderlying !== 'ALL' && String(a.symbol || '').toUpperCase().trim() !== chipUnderlying) {
+        return false
+      }
+      if (chipDte !== 'ALL') {
+        const expType = String(a.expiry_type || '').toUpperCase()
+        const isZeroDte = a.dte_days === 0 || a.dte === 0 || expType === '0DTE'
+        if (chipDte === '0DTE' && !isZeroDte) return false
+        if (chipDte === 'WEEKLY' && expType !== 'WEEKLY') return false
+        if (chipDte === 'MONTHLY' && expType !== 'MONTHLY') return false
+      }
+      if (chipStrategy !== 'ALL' && String(a.alert_type || '').toUpperCase() !== chipStrategy) {
+        return false
+      }
+      if (chipStatus !== 'ALL') {
+        const st = String(a.stage || 'ACTIVE').toUpperCase()
+        if (chipStatus === 'ACTIVE' && (st === 'INVALIDATED' || st === 'EXPIRED' || a.is_invalidated)) return false
+        if (chipStatus === 'INVALIDATED' && st !== 'INVALIDATED' && !a.is_invalidated) return false
+      }
+      return true
+    })
+  }, [alertList, chipUnderlying, chipDte, chipStrategy, chipStatus])
+
   const handleSort = (field) => {
     if (sortField === field) {
       setSortAsc((prev) => !prev)
     } else {
       setSortField(field)
-      // For numerical metrics like Conviction, LTP, RR, default to descending (highest first)
-      // For alphabetical like Symbol, Stage, default to ascending (A-Z)
       setSortAsc(field === 'SYMBOL' || field === 'STAGE')
     }
   }
 
   const sortedAlerts = useMemo(() => {
-    return [...alertList].sort((a, b) => {
+    return [...chipFilteredAlerts].sort((a, b) => {
       let valA, valB
 
       switch (sortField) {
@@ -495,7 +571,27 @@ export const AlertTableView = memo(function AlertTableView({
         }
       }
     })
-  }, [alertList, sortField, sortAsc])
+  }, [chipFilteredAlerts, sortField, sortAsc])
+
+  // Keyboard navigation (↑/↓/Enter/Space) ignored while typing in inputs
+  const handleTableKeyDown = (e) => {
+    const tag = e.target?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return
+    if (sortedAlerts.length === 0) return
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setFocusedIndex((prev) => Math.min(sortedAlerts.length - 1, prev + 1))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setFocusedIndex((prev) => Math.max(0, prev <= 0 ? 0 : prev - 1))
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      const target = sortedAlerts[focusedIndex >= 0 ? focusedIndex : 0]
+      if (!target) return
+      e.preventDefault()
+      if (e.key === 'Enter' && onSelectAlert) onSelectAlert(target)
+      else if (e.key === ' ' && onTrade) onTrade(target)
+    }
+  }
 
   const shouldVirtualize = sortedAlerts.length > 40
   const rowVirtualizer = useVirtualizer({
@@ -525,8 +621,75 @@ export const AlertTableView = memo(function AlertTableView({
   return (
     <div
       ref={tableScrollRef}
-      className={`w-full overflow-x-auto rounded-xl border border-border/50 bg-panel shadow-md ${shouldVirtualize ? 'max-h-[72vh] overflow-y-auto' : ''}`}
+      tabIndex={0}
+      onKeyDown={handleTableKeyDown}
+      data-table-height={containerHeight}
+      className={`w-full overflow-x-auto rounded-xl border border-border/50 bg-panel shadow-md outline-none focus:ring-1 focus:ring-amber/50 ${shouldVirtualize ? 'max-h-[72vh] overflow-y-auto' : ''}`}
     >
+      {/* Instant filter chips */}
+      {alertList.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 border-b border-border/40 bg-surface/60 text-[10px] font-mono">
+          {underlyingChips.length > 1 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setChipUnderlying('ALL')}
+                className={`px-1.5 py-0.5 rounded border cursor-pointer ${chipUnderlying === 'ALL' ? 'bg-amber text-black font-bold border-amber' : 'border-border/50 text-muted hover:text-text'}`}
+              >
+                ALL SYM
+              </button>
+              {underlyingChips.map((sym) => (
+                <button
+                  key={sym}
+                  type="button"
+                  onClick={() => setChipUnderlying((cur) => (cur === sym ? 'ALL' : sym))}
+                  className={`px-1.5 py-0.5 rounded border cursor-pointer ${chipUnderlying === sym ? 'bg-amber text-black font-bold border-amber' : 'border-border/50 text-muted hover:text-text'}`}
+                >
+                  {sym}
+                </button>
+              ))}
+              <span className="opacity-25 px-0.5">|</span>
+            </>
+          )}
+          {['ALL', '0DTE', 'WEEKLY', 'MONTHLY'].map((d) => (
+            <button
+              key={d}
+              type="button"
+              onClick={() => setChipDte(d)}
+              className={`px-1.5 py-0.5 rounded border cursor-pointer ${chipDte === d ? 'bg-cyan-500/20 text-cyan-300 font-bold border-cyan-500/40' : 'border-border/50 text-muted hover:text-text'}`}
+            >
+              {d === 'ALL' ? 'ALL DTE' : d}
+            </button>
+          ))}
+          {strategyChips.length > 1 && (
+            <>
+              <span className="opacity-25 px-0.5">|</span>
+              {strategyChips.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setChipStrategy((cur) => (cur === st ? 'ALL' : st))}
+                  className={`px-1.5 py-0.5 rounded border cursor-pointer ${chipStrategy === st ? 'bg-violet-500/20 text-violet-300 font-bold border-violet-500/40' : 'border-border/50 text-muted hover:text-text'}`}
+                >
+                  {st.replace(/_/g, ' ')}
+                </button>
+              ))}
+            </>
+          )}
+          <span className="opacity-25 px-0.5">|</span>
+          {['ALL', 'ACTIVE', 'INVALIDATED'].map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => setChipStatus(s)}
+              className={`px-1.5 py-0.5 rounded border cursor-pointer ${chipStatus === s ? 'bg-emerald-500/20 text-emerald-300 font-bold border-emerald-500/40' : 'border-border/50 text-muted hover:text-text'}`}
+            >
+              {s}
+            </button>
+          ))}
+          <span className="ml-auto text-muted hidden sm:inline">↑/↓ select • ↵ inspect • Space trade</span>
+        </div>
+      )}
       <table className="w-full border-collapse text-left">
         <thead>
           <tr className="bg-surface/90 border-b border-border text-[11px] font-black uppercase text-muted tracking-wider">
@@ -577,9 +740,10 @@ export const AlertTableView = memo(function AlertTableView({
               <td colSpan={8} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
             </tr>
           )}
-          {(shouldVirtualize ? virtualItems.map((vi) => sortedAlerts[vi.index]) : sortedAlerts).map((alt) => {
+          {(shouldVirtualize ? virtualItems.map((vi) => sortedAlerts[vi.index]) : sortedAlerts).map((alt, idx) => {
             const key = alt.alert_id || alt.id || alt.symbol
-            const isSelected = selectedAlertId === key
+            const absIdx = shouldVirtualize ? virtualItems[idx].index : idx
+            const isSelected = selectedAlertId === key || focusedIndex === absIdx
 
             return (
               <AlertTableRow

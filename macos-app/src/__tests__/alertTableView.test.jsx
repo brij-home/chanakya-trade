@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import React from 'react'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, within } from '@testing-library/react'
 import { AlertTableView } from '../renderer/src/components/Views/alerts/AlertTableView'
 
 vi.mock('../renderer/src/components/Views/alerts/LiveSpotsContext', () => ({
@@ -86,16 +86,17 @@ describe('AlertTableView Component', () => {
   it('renders contract symbols, strikes, and weekly/monthly expiry badges', () => {
     render(<AlertTableView alerts={mockAlerts} onTrade={() => {}} />)
 
-    // Symbol & strike
-    expect(screen.getByText('NIFTY')).toBeInTheDocument()
-    expect(screen.getByText(/25,000/)).toBeInTheDocument()
-    expect(screen.getByText('CE')).toBeInTheDocument()
-    expect(screen.getByText(/⚡W/)).toBeInTheDocument()
+    // Symbol & strike (scoped to table body so filter chips do not collide)
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('NIFTY')).toBeInTheDocument()
+    expect(within(table).getByText(/25,000/)).toBeInTheDocument()
+    expect(within(table).getByText('CE')).toBeInTheDocument()
+    expect(within(table).getByText(/⚡W/)).toBeInTheDocument()
 
-    expect(screen.getByText('BANKNIFTY')).toBeInTheDocument()
-    expect(screen.getByText(/54,000/)).toBeInTheDocument()
-    expect(screen.getByText('PE')).toBeInTheDocument()
-    expect(screen.getByText(/📅M/)).toBeInTheDocument()
+    expect(within(table).getByText('BANKNIFTY')).toBeInTheDocument()
+    expect(within(table).getByText(/54,000/)).toBeInTheDocument()
+    expect(within(table).getByText('PE')).toBeInTheDocument()
+    expect(within(table).getByText(/📅M/)).toBeInTheDocument()
   })
 
   it('renders direction pills with proper color and text', () => {

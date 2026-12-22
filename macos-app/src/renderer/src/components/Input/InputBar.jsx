@@ -392,12 +392,18 @@ export default function InputBar() {
   const streamCancel      = useChatStore((s) => s.streamCancel)
   const activeStreamId    = useChatStore((s) => s.activeStreamId)
   const setPendingContext = useChatStore((s) => s.setPendingContext)
-  const {
-    addUserMessage, addResponse, addError, isLoading,
-    startStreamingMessage, updateStreamingMessage, finalizeStreamingMessage,
-    setStreamCancel, setActiveStreamId,
-    startActivity, updateActivity, stopActivity,
-  } = useChatStore()
+  const addUserMessage = useChatStore((s) => s.addUserMessage)
+  const addResponse = useChatStore((s) => s.addResponse)
+  const addError = useChatStore((s) => s.addError)
+  const isLoading = useChatStore((s) => s.isLoading)
+  const startStreamingMessage = useChatStore((s) => s.startStreamingMessage)
+  const updateStreamingMessage = useChatStore((s) => s.updateStreamingMessage)
+  const finalizeStreamingMessage = useChatStore((s) => s.finalizeStreamingMessage)
+  const setStreamCancel = useChatStore((s) => s.setStreamCancel)
+  const setActiveStreamId = useChatStore((s) => s.setActiveStreamId)
+  const startActivity = useChatStore((s) => s.startActivity)
+  const updateActivity = useChatStore((s) => s.updateActivity)
+  const stopActivity = useChatStore((s) => s.stopActivity)
 
   // True when an analysis is actively streaming — input stays active in "context mode"
   const isStreaming = isLoading && !!streamCancel

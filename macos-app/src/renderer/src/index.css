@@ -352,11 +352,75 @@
   :root.light .bg-sky-950\/30 { background-color: rgba(2, 132, 199, 0.12) !important; }
   :root.light .bg-purple-950\/30 { background-color: rgba(124, 58, 237, 0.12) !important; }
 
-  /* ── Number & mono elements ───────────────────────────────────────────── */
+  /* ── Number & mono elements (global tabular numerals) ─────────────────── */
+  .font-mono, code, pre, kbd,
+  .price, .number, [data-number], td, th {
+    font-variant-numeric: tabular-nums;
+  }
+
   .font-mono, code, pre, kbd,
   .price, .number, [data-number] {
     font-family: 'JetBrains Mono', 'Fira Code', Menlo, monospace;
-    font-feature-settings: 'zero', 'calt', 'liga';
+    font-feature-settings: 'zero', 'calt', 'liga', 'tnum';
+  }
+
+  /* ── Phase 2 Low-Glare Semantic Tokens & Density Reactivity ───────────── */
+  :root,
+  :root.dark {
+    --surface-base:      #080c12;
+    --surface-raised:    #0d131d;
+    --surface-overlay:   #121926;
+    --surface-inset:     #06090e;
+    --border-hairline:   rgba(255, 255, 255, 0.065);
+    --border-strong:     rgba(255, 255, 255, 0.14);
+    --tone-profit:       #10b981;
+    --tone-loss:         #f43f5e;
+    --tone-warn:         #f59e0b;
+    --tone-info:         #38bdf8;
+    --tone-deriv:        #a78bfa;
+
+    /* Density defaults: Compact (09:15 IST live) */
+    --density:           compact;
+    --density-row-h:     26px;
+    --density-cell-px:   6px;
+    --density-cell-py:   3px;
+    --density-card-pad:  8px;
+    --density-gap:       6px;
+    --density-font-data: 11px;
+    --status-strip-h:    32px;
+    --ticker-strip-h:    26px;
+  }
+
+  :root.light {
+    --surface-base:      #f8fafc;
+    --surface-raised:    #ffffff;
+    --surface-overlay:   #f1f5f9;
+    --surface-inset:     #eef2f6;
+    --border-hairline:   rgba(15, 23, 42, 0.09);
+    --border-strong:     rgba(15, 23, 42, 0.18);
+    --tone-profit:       #059669;
+    --tone-loss:         #e11d48;
+    --tone-warn:         #d97706;
+    --tone-info:         #0284c7;
+    --tone-deriv:        #7c3aed;
+  }
+
+  :where([data-density="compact"]) {
+    --density-row-h:     26px;
+    --density-cell-px:   6px;
+    --density-cell-py:   3px;
+    --density-card-pad:  8px;
+    --density-gap:       6px;
+    --density-font-data: 11px;
+  }
+
+  :where([data-density="analyst"]) {
+    --density-row-h:     34px;
+    --density-cell-px:   10px;
+    --density-cell-py:   6px;
+    --density-card-pad:  12px;
+    --density-gap:       10px;
+    --density-font-data: 12px;
   }
 }
 
@@ -1193,7 +1257,56 @@
     font-weight: 600;
     color: var(--color-text);
     text-align: right;
-    tabular-nums: ;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Resizable workspace split handles */
+  .splitter-handle-y {
+    height: 4px;
+    cursor: row-resize;
+    background: var(--border-hairline);
+    transition: background-color 0.12s ease;
+    touch-action: none;
+  }
+  .splitter-handle-y:hover,
+  .splitter-handle-y[data-dragging="true"] {
+    background: var(--tone-warn);
+  }
+
+  .splitter-handle-x {
+    width: 4px;
+    cursor: col-resize;
+    background: var(--border-hairline);
+    transition: background-color 0.12s ease;
+    touch-action: none;
+  }
+  .splitter-handle-x:hover,
+  .splitter-handle-x[data-dragging="true"] {
+    background: var(--tone-warn);
+  }
+
+  .density-cell {
+    padding: var(--density-cell-py) var(--density-cell-px);
+    font-size: var(--density-font-data);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .density-card {
+    padding: var(--density-card-pad);
+    gap: var(--density-gap);
+  }
+
+  /* Zero-re-render DOM-ref tick flash styling (anti-ghosting dataset.flash) */
+  .tick-flash-target {
+    transition: background-color 180ms ease-out, color 180ms ease-out;
+  }
+  .tick-flash-target[data-flash="up"] {
+    background-color: rgba(16, 185, 129, 0.24) !important;
+    color: var(--tone-profit) !important;
+  }
+  .tick-flash-target[data-flash="down"] {
+    background-color: rgba(244, 63, 94, 0.24) !important;
+    color: var(--tone-loss) !important;
   }
 
   /* Signal badge — used for BUY/SELL/HOLD/STRONG_BUY verdicts */

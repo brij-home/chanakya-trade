@@ -27,7 +27,11 @@ export const QUICK_COMMANDS = [
 ]
 
 export default function Sidebar() {
-  const { isLoading, brokerStatuses, port, activeView, setActiveView } = useChatStore()
+  const isLoading = useChatStore((s) => s.isLoading)
+  const brokerStatuses = useChatStore((s) => s.brokerStatuses)
+  const port = useChatStore((s) => s.port)
+  const activeView = useChatStore((s) => s.activeView)
+  const setActiveView = useChatStore((s) => s.setActiveView)
   const sessions = useChatStore((s) => s.sessions)
   const activeSessionId = useChatStore((s) => s.activeSessionId)
   const createSession = useChatStore((s) => s.createSession)

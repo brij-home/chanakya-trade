@@ -597,8 +597,11 @@ from web.services.portfolio_service import (
     _BROKER_SESSION_FILES as _BROKER_SESSION_FILES,
 )
 
+from web.routers.orders_ledger_router import router as orders_ledger_router
+
 app.include_router(alerts_router)
 app.include_router(market_router)
+app.include_router(orders_ledger_router)
 app.include_router(orders_router)
 app.include_router(crypto_router)
 app.include_router(onboarding_router)

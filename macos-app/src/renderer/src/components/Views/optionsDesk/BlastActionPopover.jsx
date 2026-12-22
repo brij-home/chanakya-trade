@@ -62,25 +62,46 @@ export default function BlastActionPopover({
         <div>
           <span className="text-[11px] uppercase tracking-wider text-muted block font-semibold">Entry Zone</span>
           <span className="font-extrabold text-emerald-600 dark:text-emerald-400 text-xs">
-            {blastData.entry_range || `₹${blastData.bid} – ₹${blastData.ask}`}
+            {blastData.entry_range || 'UNAVAILABLE'}
           </span>
         </div>
         <div>
           <span className="text-[11px] uppercase tracking-wider text-muted block font-semibold">Invalidation SL</span>
           <span className="font-extrabold text-rose-600 dark:text-rose-400 text-xs">
-            ₹{blastData.stop_loss || '—'} <span className="text-[11px] font-normal opacity-75">({blastData.stop_loss_pct || '-25%'})</span>
+            {blastData.stop_loss != null ? (
+              <>
+                ₹{blastData.stop_loss}{' '}
+                {blastData.stop_loss_pct && <span className="text-[11px] font-normal opacity-75">({blastData.stop_loss_pct})</span>}
+              </>
+            ) : (
+              'UNAVAILABLE'
+            )}
           </span>
         </div>
         <div>
           <span className="text-[11px] uppercase tracking-wider text-muted block font-semibold">Target 1 (1.5R Scalp)</span>
           <span className="font-extrabold text-cyan-700 dark:text-cyan-300 text-xs">
-            ₹{blastData.target_1 || '—'} <span className="text-[11px] font-normal opacity-75">({blastData.target_1_pct || '+35%'})</span>
+            {blastData.target_1 != null ? (
+              <>
+                ₹{blastData.target_1}{' '}
+                {blastData.target_1_pct && <span className="text-[11px] font-normal opacity-75">({blastData.target_1_pct})</span>}
+              </>
+            ) : (
+              'UNAVAILABLE'
+            )}
           </span>
         </div>
         <div>
           <span className="text-[11px] uppercase tracking-wider text-muted block font-semibold">Target 2 (2.5R Runner)</span>
           <span className="font-extrabold text-amber-700 dark:text-amber text-xs">
-            ₹{blastData.target_2 || '—'} <span className="text-[11px] font-normal opacity-75">({blastData.target_2_pct || '+65%'})</span>
+            {blastData.target_2 != null ? (
+              <>
+                ₹{blastData.target_2}{' '}
+                {blastData.target_2_pct && <span className="text-[11px] font-normal opacity-75">({blastData.target_2_pct})</span>}
+              </>
+            ) : (
+              'UNAVAILABLE'
+            )}
           </span>
         </div>
       </div>
@@ -89,15 +110,15 @@ export default function BlastActionPopover({
       <div className="space-y-1.5 text-[10px] mb-2.5 bg-surface/90 dark:bg-black/30 p-2.5 rounded-xl border border-border/60 font-ui leading-tight">
         <div className="flex items-start gap-1.5">
           <span className="text-emerald-600 dark:text-emerald-400 font-bold shrink-0">🟢 BUY:</span>
-          <span className="text-text/90">{blastData.when_to_buy || `Enter on Ask/Retest while Spot holds support`}</span>
+          <span className="text-text/90">{blastData.when_to_buy || 'UNAVAILABLE — missing server blueprint'}</span>
         </div>
         <div className="flex items-start gap-1.5">
           <span className="text-amber-600 dark:text-amber font-bold shrink-0">🟡 WAIT:</span>
-          <span className="text-text/80">{blastData.when_to_wait || `DO NOT CHASE if premium spiked > 15%`}</span>
+          <span className="text-text/80">{blastData.when_to_wait || 'UNAVAILABLE — verify live bid/ask spread before entry'}</span>
         </div>
         <div className="flex items-start gap-1.5">
           <span className="text-cyan-600 dark:text-cyan-400 font-bold shrink-0">💰 PROFIT:</span>
-          <span className="text-text/90 font-semibold">{blastData.profit_rule || `Take 50% off at T1 and trail SL to Cost`}</span>
+          <span className="text-text/90 font-semibold">{blastData.profit_rule || 'UNAVAILABLE — missing server exit rule'}</span>
         </div>
       </div>
 
@@ -106,18 +127,18 @@ export default function BlastActionPopover({
         <button
           onClick={() => {
             const rawPrice = Number(blastData.ask || blastData.bid || blastData.premium || 0)
-            const resolvedLotSize = getCanonicalLotSize(underlying, blastData.lot_size)
+            const resolvedLotSize = getCanonicalLotSize(underlying, blastData.lot_size, blastData.expiry || blastData.expiry_date)
             const cleanSym = String(blastData.contract || `${underlying} ${blastData.strike} ${blastData.option_type}`).replace(/\s+/g, ' ').trim()
             onOpenOrderTicket &&
               onOpenOrderTicket({
                 symbol: cleanSym,
                 exchange: resolvedExchange === 'BSE' ? 'BFO' : 'NFO',
-                price: rawPrice > 0 ? rawPrice : 100.0,
+                price: rawPrice > 0 ? rawPrice : '',
                 orderType: 'BUY',
                 side: 'BUY',
                 action: 'BUY',
-                stopLoss: Number(blastData.stop_loss || (rawPrice * 0.75).toFixed(2)),
-                target: Number(blastData.target_1 || (rawPrice * 1.35).toFixed(2)),
+                stopLoss: blastData.stop_loss != null && Number(blastData.stop_loss) > 0 ? Number(blastData.stop_loss) : '',
+                target: blastData.target_1 != null && Number(blastData.target_1) > 0 ? Number(blastData.target_1) : '',
                 lotSize: resolvedLotSize,
                 qty: resolvedLotSize,
                 product: 'NRML',

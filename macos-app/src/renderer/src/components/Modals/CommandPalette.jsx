@@ -1,54 +1,174 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { useChatStore, getActiveSymbol } from '../../store/chatStore'
+import { useWorkspaceStore } from '../../store/workspaceStore'
+import { useWsHealthStore } from '../../utils/multiplexStream'
+import { useClientErrorStore } from '../../store/clientErrorStore'
 import { fuzzySearchUniverse, saveRecentSearch, getSymbolExchange } from '../../data/universeData'
 
+const VIEW_COMMANDS = [
+  { id: 'v-terminal', type: 'command', prefix: '>', label: 'View: Terminal', desc: 'Switch to Strategic Quant Terminal (^1)', actionKey: 'view:terminal', keywords: 'terminal cockpit' },
+  { id: 'v-charts', type: 'command', prefix: '>', label: 'View: Chart Studio', desc: 'Full-viewport candlestick charts (^C)', actionKey: 'view:charts', keywords: 'chart studio candles' },
+  { id: 'v-options', type: 'command', prefix: '>', label: 'View: Options & GEX Desk', desc: '0DTE / Spreads / Greeks chain (^3)', actionKey: 'view:options', keywords: 'options gex chain 0dte' },
+  { id: 'v-alerts', type: 'command', prefix: '>', label: 'View: Alerts Manager', desc: 'Active scanner alerts & matrix (^7)', actionKey: 'view:alerts', keywords: 'alerts scanner signals' },
+  { id: 'v-radar', type: 'command', prefix: '>', label: 'View: Live F&O Radar', desc: 'Screener v3, L2 depth, TBT 50D (^⇧L)', actionKey: 'view:live_radar', keywords: 'radar live tbt screener' },
+  { id: 'v-scanner', type: 'command', prefix: '>', label: 'View: Inflection Scanner', desc: 'Swing & multibagger radar (^0)', actionKey: 'view:scanner', keywords: 'inflection scanner' },
+  { id: 'v-debate', type: 'command', prefix: '>', label: 'View: Debate Arena', desc: 'Multi-agent bull/bear council (^2)', actionKey: 'view:debate', keywords: 'debate arena' },
+  { id: 'v-portfolio', type: 'command', prefix: '>', label: 'View: Portfolio Doctor', desc: 'Positions, holdings & Greeks (^6)', actionKey: 'view:portfolio', keywords: 'portfolio positions' },
+  { id: 'v-ops', type: 'command', prefix: '>', label: 'View: OpsDeck & Health Hub', desc: 'SRE telemetry & incidents (^M)', actionKey: 'view:ops', keywords: 'ops health diagnostics' },
+  { id: 'v-exec-drawer', type: 'command', prefix: '>', label: 'Layout: Toggle Execution Drawer', desc: 'Open/close bottom Orders/Spreads/SQLite Ledger (^J)', actionKey: 'layout:bottom-drawer', keywords: 'layout drawer ledger orders' },
+  { id: 'v-diag-drawer', type: 'command', prefix: '>', label: 'Layout: Toggle Right Diagnostics Drawer', desc: 'Open/close right Inspector/Diagnostics pane', actionKey: 'layout:right-drawer', keywords: 'layout right inspector diagnostics' },
+  { id: 'v-reset-layout', type: 'command', prefix: '>', label: 'Layout: Reset Workspace Preset', desc: 'Restore default 3-zone Compact layout', actionKey: 'layout:reset', keywords: 'layout reset preset default' },
+]
+
+const TOGGLE_COMMANDS = [
+  { id: 't-compact', type: 'command', prefix: '@', label: 'Density: Compact (09:15 IST live)', desc: 'Tight tabular rows & minimal padding', actionKey: 'density:compact', keywords: 'compact density tight' },
+  { id: 't-analyst', type: 'command', prefix: '@', label: 'Density: Analyst', desc: 'Roomier rows for post-market analysis', actionKey: 'density:analyst', keywords: 'analyst density spacious' },
+  { id: 't-focus', type: 'command', prefix: '@', label: 'Focus Mode: Toggle', desc: 'Hide ticker ribbon & side/bottom drawers (Shift+F)', actionKey: 'toggle:focus', keywords: 'focus maximize zen' },
+  { id: 't-rail', type: 'command', prefix: '@', label: 'Left Rail: Toggle Collapse', desc: 'Collapse/expand primary icon rail', actionKey: 'toggle:rail', keywords: 'rail sidebar collapse' },
+]
+
+const DIAG_COMMANDS = [
+  { id: 'd-ws', type: 'command', prefix: '!', label: 'Diagnostics: WebSocket Multiplex Status', desc: 'Open right diagnostics drawer showing live WS health', actionKey: 'diag:ws', keywords: 'ws websocket stream health latency' },
+  { id: 'd-ops', type: 'command', prefix: '!', label: 'Diagnostics: Open OpsDeck Incidents', desc: 'Jump to OpsDeck & unified backend/client errors', actionKey: 'view:ops', keywords: 'ops incidents errors logs' },
+  { id: 'd-kill', type: 'command', prefix: '!', label: 'Safety: Emergency Flatten / Kill-Switch', desc: 'Open two-step FLATTEN confirmation modal', actionKey: 'diag:kill', keywords: 'kill flatten emergency stop' },
+  { id: 'd-clear-client', type: 'command', prefix: '!', label: 'Diagnostics: Clear Client Stream Errors', desc: 'Reset deduplicated client-side WS error counters', actionKey: 'diag:clear-errors', keywords: 'clear reset errors client' },
+]
+
+const ALL_PREFIX_COMMANDS = [...VIEW_COMMANDS, ...TOGGLE_COMMANDS, ...DIAG_COMMANDS]
+
+/**
+ * CommandPalette — Action-first Ctrl/Cmd+K launcher.
+ *   Enter       -> Jump to symbol in active view (NO accidental LLM call)
+ *   Shift+Enter -> Stage Order Ticket
+ *   Alt+Enter   -> Explicitly send to Copilot / AI Debate
+ *   Prefixes: `>` views & layouts | `@` density/focus toggles | `!` broker/WS/kill-switch diagnostics
+ */
 export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [categoryFilter, setCategoryFilter] = useState('all')
   const sendDraft = useChatStore((s) => s.sendDraft)
   const setActiveView = useChatStore((s) => s.setActiveView)
+  const setSelectedSymbol = useChatStore((s) => s.setSelectedSymbol)
   const messages = useChatStore((s) => s.messages)
   const activeSymbol = getActiveSymbol(messages)
   const inputRef = useRef(null)
 
-  // Focus input on open
+  const wsHealth = useWsHealthStore((s) => s.msgPerSec)
+  const wsGaps = useWsHealthStore((s) => s.seqGapCount)
+  const wsState = useWsHealthStore((s) => s.readyState)
+  const clientErrTotal = useClientErrorStore((s) => s.errors.length)
+
   useEffect(() => {
     if (isOpen) {
       setQuery('')
       setSelectedIndex(0)
       setCategoryFilter('all')
-      setTimeout(() => inputRef.current?.focus(), 50)
+      const t = setTimeout(() => inputRef.current?.focus(), 40)
+      return () => clearTimeout(t)
     }
   }, [isOpen])
 
+  const trimmed = query.trim()
+  const activePrefix =
+    trimmed.startsWith('>') ? '>' : trimmed.startsWith('@') ? '@' : trimmed.startsWith('!') ? '!' : null
+
+  const results = useMemo(() => {
+    if (activePrefix) {
+      const needle = trimmed.slice(1).trim().toLowerCase()
+      return ALL_PREFIX_COMMANDS.filter((c) => {
+        if (c.prefix !== activePrefix) return false
+        if (!needle) return true
+        return (
+          c.label.toLowerCase().includes(needle) ||
+          c.desc.toLowerCase().includes(needle) ||
+          c.keywords.includes(needle)
+        )
+      })
+    }
+    const base = fuzzySearchUniverse(query, activeSymbol, 14, categoryFilter)
+    if (!trimmed && categoryFilter === 'all') {
+      return [...base, ...VIEW_COMMANDS.slice(0, 3), ...TOGGLE_COMMANDS.slice(0, 2)]
+    }
+    return base
+  }, [query, trimmed, activePrefix, activeSymbol, categoryFilter])
+
   if (!isOpen) return null
 
-  // Search universe data with category filter
-  const results = fuzzySearchUniverse(query, activeSymbol, 14, categoryFilter)
   const selectedItem = results[selectedIndex] || results[0]
 
-  const executeQuery = (text) => {
-    const cleanText = (text || query).trim()
-    if (!cleanText) return
-    if (cleanText.toLowerCase() === 'scanner' || cleanText.toLowerCase() === 'radar') {
-      setActiveView('scanner')
-      onClose()
-      return
+  const runCommandAction = (actionKey) => {
+    const ws = useWorkspaceStore.getState()
+    if (actionKey.startsWith('view:')) {
+      setActiveView(actionKey.slice(5))
+    } else if (actionKey === 'layout:bottom-drawer') {
+      ws.toggleBottomDrawer()
+    } else if (actionKey === 'layout:right-drawer') {
+      ws.toggleRightDrawer('diagnostics')
+    } else if (actionKey === 'layout:reset') {
+      ws.resetWorkspaceLayout()
+    } else if (actionKey === 'density:compact') {
+      ws.setDensity('compact')
+    } else if (actionKey === 'density:analyst') {
+      ws.setDensity('analyst')
+    } else if (actionKey === 'toggle:focus') {
+      ws.toggleFocusMode()
+    } else if (actionKey === 'toggle:rail') {
+      ws.toggleLeftRail()
+    } else if (actionKey === 'diag:ws') {
+      ws.setRightDrawerOpen(true)
+      ws.toggleRightDrawer('diagnostics')
+    } else if (actionKey === 'diag:kill') {
+      ws.setKillSwitchModalOpen(true)
+    } else if (actionKey === 'diag:clear-errors') {
+      useClientErrorStore.getState().clearClientErrors()
     }
-    saveRecentSearch({
-      text: cleanText,
-      symbol: activeSymbol || null,
-      label: cleanText,
-      icon: '⚡',
-    })
-    sendDraft(cleanText)
     onClose()
   }
 
-  const selectItem = (item) => {
-    const exch = item.exchange || (item.symbol ? getSymbolExchange(item.symbol) : 'NSE')
-    const cmdToRun = item.command || (item.symbol ? `analyze ${item.symbol}${exch !== 'NSE' ? ' ' + exch : ''}` : item.text || item.label)
+  const executeSymbolAction = (item, modifier = 'jump') => {
+    const sym = String(item.symbol || '').trim().toUpperCase()
+    const exch = item.exchange || (sym ? getSymbolExchange(sym) : 'NSE')
+    if (modifier === 'ticket') {
+      if (onOpenOrderTicket) {
+        onOpenOrderTicket({ symbol: sym, action: 'BUY', exchange: exch })
+      }
+      onClose()
+      return
+    }
+    if (modifier === 'ai') {
+      saveRecentSearch({
+        text: `analyze ${sym}`,
+        symbol: sym,
+        label: `${sym} (${item.name || item.sector || exch})`,
+        icon: '⚔️',
+      })
+      sendDraft(`analyze ${sym}${exch !== 'NSE' ? ' ' + exch : ''}`)
+      onClose()
+      return
+    }
+    // Default Enter: Jump directly to symbol in active view — ZERO accidental LLM call
+    saveRecentSearch({
+      text: sym,
+      symbol: sym,
+      label: `${sym} (${item.name || item.sector || exch})`,
+      icon: '→',
+    })
+    setSelectedSymbol(sym)
+    onClose()
+  }
+
+  const selectItem = (item, modifier = 'jump') => {
+    if (!item) return
+    if (item.type === 'command' && item.actionKey) {
+      runCommandAction(item.actionKey)
+      return
+    }
+    if (item.type === 'symbol' && item.symbol) {
+      executeSymbolAction(item, modifier)
+      return
+    }
+    const cmdToRun = item.command || item.text || item.label
     if (cmdToRun === 'scanner') {
       setActiveView('scanner')
       onClose()
@@ -56,29 +176,32 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
     }
     saveRecentSearch({
       text: cmdToRun,
-      symbol: item.symbol || null,
-      label: item.symbol ? `${item.symbol} (${item.name || item.sector})` : (item.label || item.name),
-      icon: item.icon || '🔍',
+      symbol: null,
+      label: item.label || item.name,
+      icon: item.icon || '⚡',
     })
     sendDraft(cmdToRun)
     onClose()
   }
 
-  const handleFormSubmit = (e) => {
+  const handleFormSubmit = (e, modifier = 'jump') => {
     if (e) {
       e.preventDefault()
       e.stopPropagation()
     }
-    const cleanQuery = query.trim()
     const item = results[selectedIndex]
     if (item && selectedIndex >= 0 && selectedIndex < results.length) {
-      selectItem(item)
-    } else if (cleanQuery) {
-      executeQuery(cleanQuery)
+      selectItem(item, modifier)
+    } else if (trimmed) {
+      if (modifier === 'ai') {
+        sendDraft(trimmed)
+      } else {
+        setSelectedSymbol(trimmed.toUpperCase())
+      }
+      onClose()
     }
   }
 
-  // Keyboard navigation handler
   const handleKeyDown = (e) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault()
@@ -90,11 +213,12 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
       e.preventDefault()
       const item = results[selectedIndex]
       if (item) {
-        setQuery(item.command || item.symbol || item.text || item.label || '')
+        setQuery(item.symbol || item.command || item.label || '')
       }
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      handleFormSubmit()
+      const mod = e.shiftKey ? 'ticket' : e.altKey ? 'ai' : 'jump'
+      handleFormSubmit(e, mod)
     } else if (e.key === 'Escape') {
       onClose()
     }
@@ -113,23 +237,27 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-16 bg-black/30 dark:bg-black/65 backdrop-blur-md p-3 sm:p-4 select-none animate-fade-slide"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-16 bg-black/40 dark:bg-black/70 backdrop-blur-md p-3 sm:p-4 select-none animate-fade-slide"
       onClick={onClose}
     >
       <div
         className="bg-panel border border-border/80 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl font-ui flex flex-col"
         onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Action-first command palette"
       >
-        {/* Search Bar Form */}
         <form
-          onSubmit={handleFormSubmit}
-          className="flex items-center gap-2.5 px-4 py-3.5 border-b border-border/60 bg-panel/40"
+          onSubmit={(e) => handleFormSubmit(e, 'jump')}
+          className="flex items-center gap-2.5 px-4 py-3 border-b border-border/60 bg-panel/40"
         >
-          <span className="text-amber text-base flex-shrink-0">🔍</span>
+          <span className="text-amber text-sm font-mono font-bold flex-shrink-0">
+            {activePrefix || '⌘'}
+          </span>
           <input
             ref={inputRef}
             type="text"
-            placeholder="OmniSearch: Stock, index, ETF, MCX commodity, council, persona... (e.g. RELIANCE, NIFTY, breakout, kedia)"
+            placeholder="Symbol (↵ jump, ⇧↵ ticket, ⌥↵ AI) • > views/layouts • @ density/focus • ! diagnostics"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value)
@@ -137,44 +265,50 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
             }}
             onKeyDown={handleKeyDown}
             className="w-full bg-transparent border-none outline-none text-text text-sm font-ui placeholder:text-muted"
+            data-testid="command-palette-input"
           />
-          {query.trim() ? (
-            <button
-              type="submit"
-              onMouseDown={(e) => {
-                e.preventDefault()
-                e.stopPropagation()
-              }}
-              onClick={handleFormSubmit}
-              className="px-2.5 py-1 rounded-lg bg-amber hover:bg-amber-light active:scale-95 text-black font-ui font-bold text-xs cursor-pointer transition-all shadow-xs flex-shrink-0 flex items-center gap-1"
-              title="Execute command immediately"
-            >
-              <span>Send</span>
-              <span>↵</span>
-            </button>
-          ) : (
-            <kbd className="hidden sm:inline text-[10px] bg-panel border border-border px-1.5 py-0.5 rounded text-muted flex-shrink-0">
-              ESC
-            </kbd>
-          )}
+          <kbd className="hidden sm:inline text-[10px] bg-panel border border-border px-1.5 py-0.5 rounded text-muted flex-shrink-0">
+            ESC
+          </kbd>
         </form>
 
-        {/* Category Filter Pills */}
         <div className="flex items-center gap-1 px-3 py-1.5 border-b border-border/40 bg-surface/50 overflow-x-auto no-scrollbar">
+          {[
+            { p: '>', label: '> Views' },
+            { p: '@', label: '@ Density' },
+            { p: '!', label: '! Diag' },
+          ].map(({ p, label }) => (
+            <button
+              key={p}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setQuery(p)
+                setSelectedIndex(0)
+                inputRef.current?.focus()
+              }}
+              className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold whitespace-nowrap cursor-pointer border ${
+                activePrefix === p
+                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                  : 'bg-panel text-cyan-400/90 border-border/40 hover:text-text'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+          <span className="opacity-25 px-1">|</span>
           {categories.map((cat) => (
             <button
               key={cat.id}
               type="button"
-              onMouseDown={(e) => {
-                e.preventDefault()
-                e.stopPropagation()
-              }}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
+                if (activePrefix) setQuery('')
                 setCategoryFilter(cat.id)
                 setSelectedIndex(0)
               }}
               className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-bold tracking-tight whitespace-nowrap cursor-pointer transition-all ${
-                categoryFilter === cat.id
+                !activePrefix && categoryFilter === cat.id
                   ? 'bg-amber text-black font-black shadow-xs'
                   : 'bg-panel text-muted hover:text-text border border-border/40'
               }`}
@@ -184,238 +318,127 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
           ))}
         </div>
 
-        {/* Main 2-Column Split: Results List (Left) + Intel Preview (Right) */}
-        <div className="grid grid-cols-1 md:grid-cols-12 min-h-[340px] max-h-[460px] overflow-hidden">
-          {/* Results List (7 cols on md) */}
+        <div className="grid grid-cols-1 md:grid-cols-12 min-h-[320px] max-h-[440px] overflow-hidden">
           <div className="md:col-span-7 overflow-y-auto p-2 space-y-0.5 border-r border-border/40">
             {results.map((item, idx) => {
               const isSelected = selectedIndex === idx
               const isStock = item.type === 'symbol'
-              const isCouncil = item.type === 'council'
-              const isPersona = item.type === 'persona'
+              const isCmd = item.type === 'command'
               const stockType = item.stockType || item.category
 
               return (
                 <button
-                  key={idx}
+                  key={item.id || `${item.symbol || item.label}-${idx}`}
                   type="button"
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onMouseDown={(e) => {
                     e.preventDefault()
                     e.stopPropagation()
                   }}
-                  onClick={() => selectItem(item)}
+                  onClick={(e) => selectItem(item, e.shiftKey ? 'ticket' : e.altKey ? 'ai' : 'jump')}
                   className={`w-full flex items-center justify-between p-2 rounded-xl text-left text-xs transition-all cursor-pointer ${
                     isSelected ? 'bg-amber/15 text-text border border-amber/40 shadow-xs' : 'text-text hover:bg-panel/60 border border-transparent'
                   }`}
                 >
                   <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <div
-                      className={`w-6 h-6 rounded-lg flex items-center justify-center text-xs flex-shrink-0 border ${
-                        isSelected ? 'bg-amber/20 border-amber/50 text-amber' : 'bg-surface border-border/70'
-                      }`}
-                    >
-                      {item.icon || (isStock ? '🏢' : isCouncil ? '🏛️' : isPersona ? '🧠' : '⚡')}
-                    </div>
-
+                    <span className="w-6 h-6 rounded-lg flex items-center justify-center text-[11px] font-mono font-bold flex-shrink-0 border bg-surface border-border/70 text-amber">
+                      {isCmd ? item.prefix : item.icon || (isStock ? '→' : '⚡')}
+                    </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold text-xs text-text font-mono truncate">
-                          {isStock ? item.symbol : (item.label || item.name || item.text)}
+                          {isStock ? item.symbol : item.label || item.name || item.text}
                         </span>
-
                         {isStock && item.sector && (
-                          <span className="text-[11px] px-1.5 py-0.2 rounded font-mono font-bold bg-surface border border-border/60 text-muted">
+                          <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-surface border border-border/60 text-muted">
                             {item.sector}
                           </span>
                         )}
-
                         {isStock && stockType === 'index' && (
-                          <span className="text-[11px] px-1.5 py-0.2 rounded font-mono font-bold bg-emerald-500/15 border border-emerald-500/30 text-emerald-400">
-                            INDEX
-                          </span>
-                        )}
-
-                        {isStock && stockType === 'etf' && (
-                          <span className="text-[11px] px-1.5 py-0.2 rounded font-mono font-bold bg-sky-500/15 border border-sky-500/30 text-sky-400">
-                            ETF
-                          </span>
-                        )}
-
-                        {isStock && stockType === 'commodity' && (
-                          <span className="text-[11px] px-1.5 py-0.2 rounded font-mono font-bold bg-amber-500/15 border border-amber-500/30 text-amber">
-                            MCX
-                          </span>
-                        )}
-
-                        {isStock && stockType === 'currency' && (
-                          <span className="text-[11px] px-1.5 py-0.2 rounded font-mono font-bold bg-violet-500/15 border border-violet-500/30 text-violet-400">
-                            FOREX
-                          </span>
+                          <span className="text-[10px] px-1 rounded font-mono bg-emerald-500/15 text-emerald-400">INDEX</span>
                         )}
                       </div>
-
-                      {item.name && isStock && (
-                        <p className="text-[10px] text-muted truncate mt-0.5">{item.name}</p>
+                      {(isStock ? item.name : item.desc) && (
+                        <p className="text-[10px] text-muted truncate mt-0.5">{isStock ? item.name : item.desc}</p>
                       )}
                     </div>
                   </div>
-
-                  <code className="text-[11px] text-amber bg-panel px-1.5 py-0.5 rounded font-mono border border-border/50 flex-shrink-0 ml-2 hidden sm:inline-block">
-                    {item.command || item.text || (item.symbol ? `analyze ${item.symbol}` : '')}
+                  <code className="text-[10px] text-amber bg-panel px-1.5 py-0.5 rounded font-mono border border-border/50 flex-shrink-0 ml-2 hidden sm:inline-block">
+                    {isStock ? '↵ Jump' : isCmd ? item.prefix : 'Run'}
                   </code>
                 </button>
               )
             })}
-
-            {results.length === 0 && query.trim() && (
-              <div className="p-3 text-center">
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                  }}
-                  onClick={() => executeQuery(query.trim())}
-                  className="w-full flex items-center justify-between p-3 rounded-xl bg-amber/15 hover:bg-amber/25 border border-amber/40 text-left transition-all cursor-pointer group shadow-sm"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-lg">⚡</span>
-                    <div>
-                      <p className="text-xs font-semibold text-text group-hover:text-amber">
-                        Execute Custom Prompt or Command
-                      </p>
-                      <p className="text-xs font-mono text-amber font-bold">{query.trim()}</p>
-                    </div>
-                  </div>
-                  <span className="text-xs font-bold bg-amber text-black px-2.5 py-1 rounded-lg">Execute ↵</span>
-                </button>
+            {results.length === 0 && (
+              <div className="p-4 text-center text-xs font-mono text-muted">
+                No matching symbols or commands. Try <span className="text-amber">&gt;</span>, <span className="text-amber">@</span>, or <span className="text-amber">!</span>.
               </div>
             )}
           </div>
 
-          {/* Intel Preview & Action Suite (5 cols on md) */}
           <div className="hidden md:flex md:col-span-5 bg-surface/50 p-4 flex-col justify-between overflow-y-auto">
             {selectedItem ? (
-              <div className="space-y-3.5">
-                <div className="flex items-start justify-between border-b border-border/40 pb-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-xl">{selectedItem.icon || '🏢'}</span>
-                      <h3 className="text-base font-black font-mono text-text">
-                        {selectedItem.symbol || selectedItem.label || selectedItem.name}
-                      </h3>
-                    </div>
-                    <p className="text-xs text-muted mt-0.5 font-ui">
-                      {selectedItem.name || selectedItem.desc || selectedItem.sector || 'NSE Segment'}
-                    </p>
-                  </div>
-
-                  {selectedItem.sector && (
-                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-panel border border-border text-amber">
-                      {selectedItem.sector}
-                    </span>
-                  )}
+              <div className="space-y-3">
+                <div className="border-b border-border/40 pb-2">
+                  <h3 className="text-base font-black font-mono text-text">
+                    {selectedItem.symbol || selectedItem.label || selectedItem.name}
+                  </h3>
+                  <p className="text-xs text-muted mt-0.5">
+                    {selectedItem.name || selectedItem.desc || selectedItem.sector || 'Action'}
+                  </p>
                 </div>
 
-                {/* Quantitative Details */}
-                <div className="space-y-2 text-xs font-mono">
-                  {selectedItem.lotSize && (
-                    <div className="flex justify-between py-1 border-b border-border/20">
-                      <span className="text-muted font-ui">Contract Lot Size:</span>
-                      <span className="font-bold text-text">{selectedItem.lotSize} Units</span>
-                    </div>
-                  )}
-                  {selectedItem.members && (
-                    <div className="flex justify-between py-1 border-b border-border/20">
-                      <span className="text-muted font-ui">Council Specialist Minds:</span>
-                      <span className="font-bold text-emerald-400">{selectedItem.members.length} Personas</span>
-                    </div>
-                  )}
-                  {selectedItem.desc && (
-                    <div className="py-1">
-                      <span className="text-muted font-ui block mb-1">Architecture:</span>
-                      <p className="text-[11px] text-text/80 font-ui leading-relaxed bg-panel p-2 rounded-lg border border-border/40">
-                        {selectedItem.desc}
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                {/* 1-Click Action Suite */}
-                <div className="space-y-1.5 pt-2">
-                  <span className="text-[10px] uppercase font-bold text-muted block">Instant Triggers</span>
-
-                  {selectedItem.type === 'symbol' && (
-                    <>
-                      <button
-                        onClick={() => {
-                          const exch = selectedItem.exchange || getSymbolExchange(selectedItem.symbol)
-                          if (onOpenOrderTicket) {
-                            onOpenOrderTicket({ symbol: selectedItem.symbol, action: 'BUY', exchange: exch })
-                          }
-                          onClose()
-                        }}
-                        className="w-full py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-xs flex items-center justify-between cursor-pointer transition-all shadow-xs"
-                      >
-                        <span>⚡ Stage Order Ticket</span>
-                        <span className="font-mono text-[10px]">BUY</span>
-                      </button>
-
-                      <button
-                        onClick={() => {
-                          const exch = selectedItem.exchange || getSymbolExchange(selectedItem.symbol)
-                          sendDraft(`analyze ${selectedItem.symbol}${exch !== 'NSE' ? ' ' + exch : ''}`)
-                          onClose()
-                        }}
-                        className="w-full py-1.5 px-3 rounded-lg bg-elevated hover:bg-elevated/80 border border-border text-text font-bold text-xs flex items-center justify-between cursor-pointer transition-all"
-                      >
-                        <span>⚔️ Multi-Agent Debate</span>
-                        <span className="text-amber">→</span>
-                      </button>
-
-                      <button
-                        onClick={() => {
-                          const exch = selectedItem.exchange || getSymbolExchange(selectedItem.symbol)
-                          sendDraft(`backtest ${selectedItem.symbol}${exch !== 'NSE' ? ' ' + exch : ''}`)
-                          onClose()
-                        }}
-                        className="w-full py-1.5 px-3 rounded-lg bg-elevated hover:bg-elevated/80 border border-border text-text font-bold text-xs flex items-center justify-between cursor-pointer transition-all"
-                      >
-                        <span>🧪 Quantitative Backtest</span>
-                        <span className="text-cyan-400">→</span>
-                      </button>
-                    </>
-                  )}
-
-                  {selectedItem.type !== 'symbol' && (
+                {selectedItem.type === 'symbol' && (
+                  <div className="space-y-1.5">
                     <button
-                      onClick={() => selectItem(selectedItem)}
-                      className="w-full py-2 px-3 rounded-lg bg-amber hover:bg-amber-light text-black font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-xs"
+                      type="button"
+                      onClick={() => executeSymbolAction(selectedItem, 'jump')}
+                      className="w-full py-1.5 px-3 rounded-lg bg-amber hover:brightness-110 text-black font-extrabold text-xs flex items-center justify-between cursor-pointer"
                     >
-                      <span>⚡ Execute Prompt</span>
+                      <span>Jump in Active View</span>
+                      <span className="font-mono text-[10px]">↵</span>
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => executeSymbolAction(selectedItem, 'ticket')}
+                      className="w-full py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-xs flex items-center justify-between cursor-pointer"
+                    >
+                      <span>Stage Order Ticket</span>
+                      <span className="font-mono text-[10px]">⇧↵</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => executeSymbolAction(selectedItem, 'ai')}
+                      className="w-full py-1.5 px-3 rounded-lg bg-elevated hover:bg-elevated/80 border border-border text-text font-bold text-xs flex items-center justify-between cursor-pointer"
+                    >
+                      <span>Send to AI Copilot / Debate</span>
+                      <span className="font-mono text-[10px] text-amber">⌥↵</span>
+                    </button>
+                  </div>
+                )}
+
+                {selectedItem.type === 'command' && (
+                  <button
+                    type="button"
+                    onClick={() => runCommandAction(selectedItem.actionKey)}
+                    className="w-full py-2 px-3 rounded-lg bg-amber text-black font-extrabold text-xs cursor-pointer"
+                  >
+                    Run Command ↵
+                  </button>
+                )}
+
+                <div className="rounded-lg border border-border/50 bg-panel p-2 text-[10px] font-mono text-muted space-y-1">
+                  <div className="flex justify-between"><span>WS State</span><span className="text-text">{['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][wsState] || wsState}</span></div>
+                  <div className="flex justify-between"><span>Throughput / Gaps</span><span className="text-text">{wsHealth}/s • {wsGaps} gaps</span></div>
+                  <div className="flex justify-between"><span>Client Error Groups</span><span className="text-text">{clientErrTotal}</span></div>
                 </div>
               </div>
-            ) : (
-              <div className="flex flex-col items-center justify-center h-full text-center text-muted">
-                <span className="text-2xl mb-1">🔍</span>
-                <p className="text-xs">Select any item to preview institutional intel</p>
-              </div>
-            )}
+            ) : null}
 
-            <div className="pt-3 border-t border-border/40 text-[10px] text-muted font-ui">
-              <span>Press <kbd className="bg-panel px-1 rounded border border-border text-text">↵ Enter</kbd> to launch</span>
+            <div className="pt-3 border-t border-border/40 text-[10px] text-muted font-mono">
+              ↵ Jump (no LLM) • ⇧↵ Ticket • ⌥↵ AI
             </div>
           </div>
-        </div>
-
-        {/* Footer */}
-        <div className="px-4 py-2 border-t border-border/40 bg-panel/40 flex items-center justify-between text-[10px] text-muted font-ui">
-          <span>Navigate with <kbd className="bg-panel px-1 rounded border border-border">↑</kbd> <kbd className="bg-panel px-1 rounded border border-border">↓</kbd></span>
-          <span>Complete with <kbd className="bg-panel px-1 rounded border border-border">Tab</kbd></span>
-          <span>Execute with <kbd className="bg-panel px-1 rounded border border-border">↵ Enter</kbd></span>
         </div>
       </div>
     </div>

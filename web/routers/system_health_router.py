@@ -296,6 +296,167 @@ async def api_market_dynamics(symbol: Optional[str] = None):
     return JSONResponse(await asyncio.to_thread(_do))
 
 
+@router.get("/api/market/schedule", tags=["Market"])
+async def api_market_schedule(as_of: Optional[str] = None):
+    """Authoritative effective-dated NSE/BSE/MCX session & square-off windows from market.rule_schedule."""
+
+    def _build_schedule() -> dict[str, Any]:
+        from config.constants import IST
+        from market.rule_schedule import (
+            JAN_2027_LOT_EFFECTIVE_DATE,
+            JAN_2027_LOT_REVISIONS,
+            bot_mis_squareoff_buffer_cutoff,
+            cas_phase,
+            cash_continuous_close,
+            cds_close,
+            closing_vwap_window,
+            derivative_close,
+            fno_preopen_phase,
+            fyers_mis_auto_squareoff,
+            intraday_entry_cutoff,
+            is_cas_derivative_dispersion_window,
+            is_cas_order_transition_active,
+            is_cas_window,
+            is_expiring_index_contract,
+            mcx_close,
+        )
+
+        if as_of:
+            raw_as_of = as_of.strip().replace("Z", "+00:00")
+            # Tolerate unencoded '+' decoded as space in query string (e.g. '...T15:35:00 05:30')
+            if "T" in raw_as_of and " " in raw_as_of:
+                raw_as_of = raw_as_of.replace(" ", "+", 1)
+            parsed = datetime.fromisoformat(raw_as_of)
+            now_ist = (
+                parsed.replace(tzinfo=IST) if parsed.tzinfo is None else parsed.astimezone(IST)
+            )
+        else:
+            now_ist = datetime.now(IST)
+
+        today = now_ist.date()
+        is_weekday = today.weekday() < 5
+        t_str = lambda val: val.strftime("%H:%M")  # noqa: E731
+
+        cash_close = cash_continuous_close(today, cas_eligible=True)
+        cash_non_cas_close = cash_continuous_close(today, cas_eligible=False)
+        deriv_exp_close = derivative_close(today, expiring_index=True)
+        deriv_non_exp_close = derivative_close(today, expiring_index=False)
+
+        cas_start_str = "15:30" if today >= datetime(2026, 12, 7).date() else "15:15"
+        cas_end_str = "15:40" if today >= datetime(2026, 12, 7).date() else "15:25"
+        cas_active = is_weekday and is_cas_window(now_ist)
+        cas_dispersion = is_weekday and is_cas_derivative_dispersion_window(now_ist)
+        cur_cas_phase = cas_phase(now_ist) if is_weekday else "CLOSED"
+
+        expiry_today = {
+            idx: is_expiring_index_contract(idx, today)
+            for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+        }
+        any_index_expiry_today = is_weekday and any(expiry_today.values())
+        vwap_active = is_weekday and closing_vwap_window(now_ist, is_expiry=any_index_expiry_today)
+
+        hhmm = now_ist.hour * 100 + now_ist.minute
+        mcx_close_t = mcx_close(today)
+        mcx_close_str = t_str(mcx_close_t)
+        mcx_close_hhmm = mcx_close_t.hour * 100 + mcx_close_t.minute
+        preopen_info = fno_preopen_phase(now_ist, instrument_type="FUT")
+        if not is_weekday:
+            active_phase = "CLOSED_WEEKEND"
+        elif hhmm < 900:
+            active_phase = "PRE_MARKET"
+        elif 900 <= hhmm < 915:
+            active_phase = "PRE_OPEN"
+        elif vwap_active:
+            active_phase = "EXPIRY_VWAP"
+        elif hhmm < (cash_close.hour * 100 + cash_close.minute):
+            active_phase = "CASH_CONTINUOUS"
+        elif cas_active:
+            active_phase = "CAS_AUCTION"
+        elif hhmm < (deriv_non_exp_close.hour * 100 + deriv_non_exp_close.minute):
+            active_phase = "DERIV_TAIL"
+        elif hhmm < mcx_close_hhmm:
+            active_phase = "MCX_ONLY"
+        else:
+            active_phase = "CLOSED"
+
+        fyers_mis_deriv = fyers_mis_auto_squareoff(today, is_derivative=True, is_fno_stock=False)
+        fyers_mis_eq = fyers_mis_auto_squareoff(today, is_derivative=False, is_fno_stock=False)
+        bot_mis_deriv = bot_mis_squareoff_buffer_cutoff(
+            today, is_derivative=True, is_fno_stock=False
+        )
+        bot_mis_eq = bot_mis_squareoff_buffer_cutoff(today, is_derivative=False, is_fno_stock=False)
+
+        return {
+            "status": "OK",
+            "as_of_ist": now_ist.isoformat(),
+            "date_ist": today.isoformat(),
+            "is_weekday": is_weekday,
+            "active_phase": active_phase,
+            "windows": {
+                "equity_cash_continuous": {"open": "09:15", "close": t_str(cash_non_cas_close)},
+                "fno_stock_cas": {
+                    "open": cas_start_str,
+                    "close": cas_end_str,
+                    "matching_end": "15:45" if today >= datetime(2026, 12, 7).date() else "15:30",
+                    "active": cas_active,
+                    "dispersion_window_active": cas_dispersion,
+                    "phase": cur_cas_phase,
+                    "phase2_order_transition_active": is_cas_order_transition_active(today),
+                    "phase2_effective_date": "2027-02-08",
+                },
+                "expiring_index_fno": {"open": "09:15", "close": t_str(deriv_exp_close)},
+                "expiry_settlement_vwap": {
+                    "open": "15:00",
+                    "close": "15:30",
+                    "active": vwap_active,
+                },
+                "non_expiring_index_fno": {"open": "09:15", "close": t_str(deriv_non_exp_close)},
+                "stock_fno": {"open": "09:15", "close": t_str(deriv_non_exp_close)},
+                "mcx": {
+                    "open": "09:00",
+                    "close": mcx_close_str,
+                    "squareoff_cutoff": "23:15",
+                    "us_dst_summer_close": "23:30",
+                    "us_std_winter_close": "23:55",
+                },
+                "cds": {"open": "09:00", "close": t_str(cds_close(today))},
+                "fno_preopen": preopen_info,
+            },
+            "cutoffs_ist": {
+                "intraday_entry_cash": t_str(intraday_entry_cutoff(today, is_derivative=False)),
+                "intraday_entry_expiring_index": t_str(
+                    intraday_entry_cutoff(today, is_derivative=True, expiring_index=True)
+                ),
+                "intraday_entry_non_expiring_fno": t_str(
+                    intraday_entry_cutoff(today, is_derivative=True, expiring_index=False)
+                ),
+                "broker_mis_auto_squareoff": {
+                    "fyers": {
+                        "derivatives": t_str(fyers_mis_deriv),
+                        "equity_cash": t_str(fyers_mis_eq),
+                    },
+                    "internal_bot_buffer": {
+                        "derivatives": t_str(bot_mis_deriv),
+                        "equity_cash": t_str(bot_mis_eq),
+                    },
+                },
+            },
+            "expiry_today": expiry_today,
+            "any_index_expiry_today": any_index_expiry_today,
+            "lot_revisions": {
+                "effective_date": JAN_2027_LOT_EFFECTIVE_DATE.isoformat(),
+                "sensex_current": 20,
+                "sensex_jan2027_plus": JAN_2027_LOT_REVISIONS["SENSEX"],
+                "revised_symbols_count": len(JAN_2027_LOT_REVISIONS),
+            },
+        }
+
+    try:
+        return JSONResponse(await asyncio.to_thread(_build_schedule))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid as_of timestamp: {exc}") from exc
+
+
 @router.get("/api/mode", tags=["System"])
 async def api_mode():
     """Server-authoritative operating mode (OBSERVE->DEMO, SIMULATE->PAPER, EXECUTE->LIVE)."""
