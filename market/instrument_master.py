@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -38,8 +39,14 @@ def _get_pool() -> SQLiteConnectionPool:
     global _POOL
     from engine.db_pool import close_sqlite_pool, get_sqlite_pool
 
-    current_path = str(_db_path().resolve())
+    db_p = _db_path()
+    raw_path = os.path.abspath(os.fspath(db_p))
     with _POOL_LOCK:
+        if _POOL is not None and not _POOL._closed and _POOL.db_path == raw_path:
+            return _POOL
+        path = Path(raw_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        current_path = str(path.resolve())
         if _POOL is not None and _POOL.db_path != current_path and not _POOL._closed:
             close_sqlite_pool(_POOL.db_path)
         _POOL = get_sqlite_pool(current_path, max_conns=16)

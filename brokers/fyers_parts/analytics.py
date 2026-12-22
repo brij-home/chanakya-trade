@@ -406,7 +406,9 @@ class FyersAnalyticsMixin:
                         "ltp": ltp,
                         "change": chg,
                         "change_pct": chg_pct,
-                        "status": "BULLISH" if chg_pct > 0 else "BEARISH",
+                        "status": (
+                            "BULLISH" if chg_pct > 0 else ("BEARISH" if chg_pct < 0 else "NEUTRAL")
+                        ),
                     }
                 )
 

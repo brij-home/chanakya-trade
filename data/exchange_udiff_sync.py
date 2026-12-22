@@ -319,13 +319,37 @@ def parse_udiff_fo_bhavcopy(
     out["open"] = _to_numeric_safe(df["OpnPric"])
     out["high"] = _to_numeric_safe(df["HghPric"])
     out["low"] = _to_numeric_safe(df["LwPric"])
-    out["close"] = _to_numeric_safe(df["ClsPric"])
-    out["official_close"] = out["close"]
+    raw_close = _to_numeric_safe(df["ClsPric"])
     settlement = _to_numeric_safe(df["SttlmPric"]) if "SttlmPric" in df.columns else np.nan
     out["settlement_price"] = settlement
     # Populate expiry_settlement_price strictly on contract expiry session; keep distinct from official_close
     is_exp_day = out["expiry_date"] == expected.isoformat()
     out["expiry_settlement_price"] = np.where(is_exp_day, settlement, np.nan)
+
+    # BSE UDiFF populates ClsPric/SttlmPric with underlying spot on option expiry day (e.g. SENSEX 83367.37
+    # when option high=168.95). Detect spot-in-close unambiguously and substitute LastPric or exact intrinsic payoff.
+    is_bfo_opt = (out["exchange"] == "BFO") & (out["instrument"] == "OPT") & is_exp_day
+    spot_in_close = (
+        is_bfo_opt & (out["high"] > 0) & (raw_close > out["high"] * 2.0) & (out["strike"] > 0)
+    )
+    if spot_in_close.any():
+        intrinsic = np.where(
+            out["option_type"] == "CE",
+            np.maximum(0.0, raw_close - out["strike"]),
+            np.maximum(0.0, out["strike"] - raw_close),
+        )
+        if "LastPric" in df.columns:
+            last_px = _to_numeric_safe(df["LastPric"])
+            use_last = (
+                spot_in_close & last_px.notna() & (last_px >= 0.0) & (last_px <= out["high"] * 1.1)
+            )
+            fixed_close = np.where(use_last, last_px, np.where(spot_in_close, intrinsic, raw_close))
+        else:
+            fixed_close = np.where(spot_in_close, intrinsic, raw_close)
+        out["close"] = pd.Series(fixed_close, index=df.index, dtype=float)
+    else:
+        out["close"] = raw_close
+    out["official_close"] = out["close"]
     out["volume"] = _to_numeric_safe(df["TtlTradgVol"]) if "TtlTradgVol" in df.columns else 0.0
     out["oi"] = _to_numeric_safe(df["OpnIntrst"]) if "OpnIntrst" in df.columns else np.nan
     out["chg_in_oi"] = (

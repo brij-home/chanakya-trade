@@ -60,12 +60,9 @@ def _update_order_status_monotonic(
             clauses = ["status = ?", "updated_at = ?"]
             params: list[Any] = [tgt_status, now_iso]
 
-            if broker_order_id is not _UNSET:
-                if broker_order_id is None:
-                    clauses.append("broker_order_id = NULL")
-                else:
-                    clauses.append("broker_order_id = COALESCE(broker_order_id, ?)")
-                    params.append(broker_order_id)
+            if broker_order_id is not _UNSET and broker_order_id is not None:
+                clauses.append("broker_order_id = COALESCE(broker_order_id, ?)")
+                params.append(broker_order_id)
 
             if rejection_reason is not _UNSET:
                 clauses.append("rejection_reason = ?")
@@ -347,11 +344,17 @@ def cancel_order_intent(order_id: str) -> dict[str, Any]:
         )
 
     final_status = "CANCELLED" if confirmed_cancel else "CANCEL_PENDING"
+    now_cancel_iso = datetime.now(timezone.utc).isoformat()
     with ol_facade()._get_orders_pool().transaction() as conn:
-        conn.execute(
+        cur_c = conn.execute(
             "UPDATE orders_ledger SET status=?, updated_at=? WHERE order_id=? AND status='CANCEL_PENDING'",
-            (final_status, datetime.now(timezone.utc).isoformat(), order["order_id"]),
+            (final_status, now_cancel_iso, order["order_id"]),
         )
+        if confirmed_cancel and cur_c.rowcount == 1:
+            conn.execute(
+                "UPDATE account_risk_reservations SET status = 'RELEASED', updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'",
+                (now_cancel_iso, order["order_id"]),
+            )
     ol_facade()._record_order_event(
         order["order_id"],
         "CANCEL_CONFIRMED" if confirmed_cancel else "CANCEL_REQUESTED",

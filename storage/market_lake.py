@@ -266,6 +266,44 @@ class DuckDBMarketLake:
         self.mode: Literal["LIVE", "RESEARCH"] = "RESEARCH" if raw_mode == "RESEARCH" else "LIVE"
         self._seq_lock = threading.Lock()
         self._last_seq = 0
+        self._duckdb_lock = threading.Lock()
+        self._duckdb_conns: dict[tuple[int, str], duckdb.DuckDBPyConnection] = {}
+
+    def _get_duckdb(
+        self, *, mode: Optional[Literal["LIVE", "RESEARCH"]] = None
+    ) -> duckdb.DuckDBPyConnection:
+        """Return a reused thread-local in-memory DuckDB connection with dead-thread cleanup."""
+        eff_mode: Literal["LIVE", "RESEARCH"] = mode or self.mode
+        key = (threading.get_ident(), eff_mode)
+        con = self._duckdb_conns.get(key)
+        if con is not None:
+            return con
+        with self._duckdb_lock:
+            con = self._duckdb_conns.get(key)
+            if con is not None:
+                return con
+            if len(self._duckdb_conns) >= 16:
+                alive = {t.ident for t in threading.enumerate() if t.ident is not None}
+                for dead_key in [k for k in list(self._duckdb_conns) if k[0] not in alive]:
+                    dead_con = self._duckdb_conns.pop(dead_key, None)
+                    if dead_con is not None:
+                        try:
+                            dead_con.close()
+                        except Exception as exc_dc:
+                            logger.debug("[MarketLake] Dead DuckDB close note: %s", exc_dc)
+            con = self._open_duckdb(mode=eff_mode)
+            self._duckdb_conns[key] = con
+            return con
+
+    def close_connections(self) -> None:
+        """Close all cached thread-local DuckDB connections."""
+        with self._duckdb_lock:
+            for con in list(self._duckdb_conns.values()):
+                try:
+                    con.close()
+                except Exception as exc_cc:
+                    logger.debug("[MarketLake] DuckDB close note: %s", exc_cc)
+            self._duckdb_conns.clear()
 
     def _open_duckdb(
         self, *, mode: Optional[Literal["LIVE", "RESEARCH"]] = None
@@ -650,8 +688,7 @@ class DuckDBMarketLake:
         exch_part = f"exchange={exchange.upper().strip()}" if exchange else "exchange=*"
         inst_part = f"instrument={instrument.upper().strip()}" if instrument else "instrument=*"
         pattern = ds_dir / exch_part / inst_part / "year=*" / "month=*" / "*.parquet"
-        matches = list(ds_dir.glob(f"{exch_part}/{inst_part}/year=*/month=*/*.parquet"))
-        if not matches:
+        if next(ds_dir.glob(f"{exch_part}/{inst_part}/year=*/month=*/*.parquet"), None) is None:
             return None
         return str(pattern).replace("\\", "/")
 
@@ -694,14 +731,29 @@ class DuckDBMarketLake:
             return ts.to_pydatetime()
 
         if start_ts is not None:
+            s_dt = _to_naive_ist_dt(start_ts)
+            clauses.append(
+                "(CAST(year AS INTEGER) > ? OR (CAST(year AS INTEGER) = ? AND CAST(month AS INTEGER) >= ?))"
+            )
+            params.extend([s_dt.year, s_dt.year, s_dt.month])
             clauses.append("ts >= ?")
-            params.append(_to_naive_ist_dt(start_ts))
+            params.append(s_dt)
         if end_ts is not None:
+            e_dt = _to_naive_ist_dt(end_ts)
+            clauses.append(
+                "(CAST(year AS INTEGER) < ? OR (CAST(year AS INTEGER) = ? AND CAST(month AS INTEGER) <= ?))"
+            )
+            params.extend([e_dt.year, e_dt.year, e_dt.month])
             clauses.append("ts <= ?")
-            params.append(_to_naive_ist_dt(end_ts))
+            params.append(e_dt)
         if as_of_ts is not None:
+            a_dt = _to_naive_ist_dt(as_of_ts)
+            clauses.append(
+                "(CAST(year AS INTEGER) < ? OR (CAST(year AS INTEGER) = ? AND CAST(month AS INTEGER) <= ?))"
+            )
+            params.extend([a_dt.year, a_dt.year, a_dt.month])
             clauses.append("ts <= ?")
-            params.append(_to_naive_ist_dt(as_of_ts))
+            params.append(a_dt)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_glob = glob_str.replace("'", "''")
@@ -739,11 +791,8 @@ class DuckDBMarketLake:
             WHERE _rn = 1
             ORDER BY ts ASC
         """
-        con = self._open_duckdb()
-        try:
-            df = con.execute(sql, params).df()
-        finally:
-            con.close()
+        con = self._get_duckdb()
+        df = con.execute(sql, params).df()
         if not df.empty and "_rn" in df.columns:
             df = df.drop(columns=["_rn"])
         return df
@@ -773,8 +822,11 @@ class DuckDBMarketLake:
             clauses.append("expiry_date = ?")
             params.append(str(expiry_date)[:10])
         if as_of_ts is not None:
+            ts_val = pd.Timestamp(as_of_ts)
+            if ts_val.tzinfo is not None:
+                ts_val = ts_val.tz_convert("Asia/Kolkata").tz_localize(None)
             clauses.append("ts <= ?")
-            params.append(pd.Timestamp(as_of_ts).tz_localize(None).to_pydatetime())
+            params.append(ts_val.to_pydatetime())
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_glob = glob_str.replace("'", "''")
@@ -790,11 +842,8 @@ class DuckDBMarketLake:
             WHERE _rn = 1
             ORDER BY ts ASC
         """
-        con = self._open_duckdb()
-        try:
-            return con.execute(sql, params).df()
-        finally:
-            con.close()
+        con = self._get_duckdb()
+        return con.execute(sql, params).df()
 
     def migrate_sqlite_eod_to_parquet(
         self,

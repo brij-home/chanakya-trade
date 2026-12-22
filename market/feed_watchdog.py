@@ -330,9 +330,13 @@ def has_recent_divergence_veto(
     with _WATCHDOG_CACHE_LOCK:
         ts, report = _LAST_WATCHDOG_REPORT
     if report and (time.monotonic() - ts) <= divergence_veto_ttl_sec:
-        return (
-            report.get("standby_provider") == sec_norm
-            and report.get("status") == "DIVERGENCE_WARNING"
+        if report.get("standby_provider") != sec_norm:
+            return False
+        if report.get("status") == "DIVERGENCE_WARNING":
+            return True
+        return any(
+            isinstance(c, dict) and c.get("status") == "DIVERGENCE_WARNING"
+            for c in (report.get("comparisons") or [])
         )
     return False
 

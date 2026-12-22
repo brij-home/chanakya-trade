@@ -249,7 +249,11 @@ def _ensure_session_watchdog() -> None:
 def _try_auto_restore_sessions() -> None:
     """Attempt to restore persisted broker sessions (Fyers, mStock, Shoonya, etc.)."""
     global _brokers, _primary_key, _data_key, _exec_key, _last_auto_restore_attempt
-    if os.environ.get("CHANAKYA_TESTING") == "1":
+    if (
+        os.environ.get("CHANAKYA_TESTING") == "1"
+        or "PYTEST_CURRENT_TEST" in os.environ
+        or os.environ.get("DEPLOY_MODE") == "test"
+    ):
         return
 
     _ensure_session_watchdog()
@@ -583,12 +587,23 @@ def get_execution_broker() -> BrokerAPI:
     apply_env_broker_roles(force=False)
     if _exec_key and _exec_key in _brokers:
         return _brokers[_exec_key]
-    # Explicit role validation: if primary was registered as data-only, refuse execution fallback
+    # Explicit role validation: never silently fall back to an unrelated/alternate broker
     if _primary_key and _data_key == _primary_key and not _exec_key:
         raise RuntimeError(
             f"Execution broker not available: Primary broker '{_primary_key}' is configured for role 'data' only."
         )
-    return get_broker()
+    if _exec_key and _exec_key not in _brokers:
+        raise RuntimeError(
+            f"Execution broker '{_exec_key}' is configured but not authenticated/connected."
+        )
+    if _primary_key and _primary_key in _brokers:
+        prim = _brokers[_primary_key]
+        if prim.is_authenticated():
+            return prim
+        raise RuntimeError(
+            f"Execution broker not available: Primary broker '{_primary_key}' is not authenticated."
+        )
+    raise RuntimeError("Execution broker not available: No authenticated execution broker.")
 
 
 def get_execution_broker_key() -> str:

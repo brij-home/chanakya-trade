@@ -268,7 +268,8 @@ def _resolve_default_tick(price: float, symbol: str = "") -> float:
         try:
             from market.rule_schedule import effective_option_tick_size
 
-            opt_tick = effective_option_tick_size(clean_sym, underlying_price=price)
+            # Do NOT pass option premium `price` as `underlying_price` (NSE/FAOP/70382).
+            opt_tick = effective_option_tick_size(clean_sym, underlying_price=None)
             if opt_tick is not None and opt_tick > 0:
                 return float(opt_tick)
         except Exception as exc_opt_tk:
@@ -458,6 +459,16 @@ def to_fyers_symbol(instrument: str) -> str:
         ):
             return f"NSE:{sym_upper}"
         return _resolve_currency_contract(sym_base)
+
+    # Flattrade Noren derivative tsyms (e.g. NIFTY29DEC26P25350 / NIFTY29DEC26F) must never
+    # fall through to resolve_fyers_equity_symbol() and gain a bogus '-EQ' cash suffix.
+    if re.match(r"^[A-Z0-9&-]+?\d{2}[A-Z]{3}\d{2}(?:[CP]\d+(?:\.\d+)?|F)$", sym_upper):
+        _noren_venue = "BSE" if sym_upper.startswith(("SENSEX", "BANKEX")) else exch_upper
+        if _noren_venue in ("NFO", "NSE"):
+            _noren_venue = "NSE"
+        elif _noren_venue in ("BFO", "BSE"):
+            _noren_venue = "BSE"
+        return f"{_noren_venue}:{sym_upper}"
 
     if any(sym_upper.endswith(suffix) for suffix in ("FUT", "CE", "PE")) and any(
         c.isdigit() for c in sym_upper

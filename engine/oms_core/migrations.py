@@ -116,11 +116,11 @@ def _migrate_orders_v1(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_risk_res_acc_sym ON account_risk_reservations(account_id, symbol, status)"
     )
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idemp ON orders_ledger(idempotency_key)"
-    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders_ledger(status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_parent ON orders_ledger(parent_order_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_acc_mode_parent_created ON orders_ledger(account_id, mode, parent_order_id, created_at, status)"
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS multi_leg_spreads (
@@ -212,7 +212,11 @@ def _migrate_orders_v1(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE execution_fills ADD COLUMN updated_at TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_account ON execution_fills(account_id)")
     conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_account_broker_trade ON execution_fills(account_id, broker_name, broker_trade_id)"
+        "CREATE INDEX IF NOT EXISTS idx_fills_account_symbol ON execution_fills(account_id, symbol)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_order_id ON execution_fills(order_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fills_account_seq_time ON execution_fills(account_id, sequence_num, fill_time)"
     )
 
 

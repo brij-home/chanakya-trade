@@ -775,7 +775,11 @@ def evaluate_mwpl_risk_tier(
     *,
     futeq_util_pct: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Classify proactive pre-ban MWPL tier (WATCH >=75%, IMMINENT >=85%, BANNED >=95%)."""
+    """Classify proactive pre-ban MWPL tier (WATCH >=MWPL_WATCH_PCT/60%, IMMINENT >=85%, BANNED >=95%)."""
+    try:
+        from config.quant_policy import MWPL_WATCH_PCT as _mwpl_watch_pct
+    except Exception:
+        _mwpl_watch_pct = 60.0
     clean = canonical_symbol(symbol).upper()
     if clean in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
         return {
@@ -812,7 +816,7 @@ def evaluate_mwpl_risk_tier(
             "lot_scale": 0.50,
             "allow_fresh_entry": True,
         }
-    if util >= 75.0:
+    if util >= _mwpl_watch_pct:
         return {
             "symbol": clean,
             "tier": "ELEVATED_MWPL_WATCH",

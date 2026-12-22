@@ -2659,11 +2659,11 @@ def compute_chain_gex(
         from config.constants import RISK_FREE_RATE
         from market.option_pricing_kernel import black_scholes_greeks_raw
 
-        sigma = max(0.08, min(2.5, iv / 100.0)) if iv > 0 else 0.15
+        sigma = max(0.08, min(2.5, iv / 100.0)) if iv > 0 else 0.0
         r = RISK_FREE_RATE  # Canonical RBI risk-free rate SSOT
 
         kernel_g = None
-        if spot > 0 and strike > 0:
+        if spot > 0 and strike > 0 and sigma > 0:
             try:
                 kernel_g = black_scholes_greeks_raw(
                     spot,

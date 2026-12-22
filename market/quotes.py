@@ -33,6 +33,15 @@ _FUT_PATTERN = re.compile(
     r"^(?:NFO:|NSE:)?([A-Za-z&]+?)(?:\d{2}[A-Z]{3})?FUT(?:URES)?$",
     re.IGNORECASE,
 )
+# Flattrade Noren derivative formats: NIFTY29DEC26P25350 / NIFTY29DEC26F (must never route to yfinance)
+_NOREN_OPTION_PATTERN = re.compile(
+    r"^[A-Z0-9&-]+?\d{2}[A-Z]{3}\d{2}[CP]\d+(?:\.\d+)?$",
+    re.IGNORECASE,
+)
+_NOREN_FUT_PATTERN = re.compile(
+    r"^[A-Z0-9&-]+?\d{2}[A-Z]{3}\d{2}F$",
+    re.IGNORECASE,
+)
 
 import logging
 
@@ -1159,6 +1168,8 @@ def is_yf_eligible(inst: str) -> bool:
         or _OPTION_PATTERN.match(clean)
         or _OPTION_PATTERN.match(clean_deriv)
         or _FUT_PATTERN.match(clean)
+        or _NOREN_OPTION_PATTERN.match(clean)
+        or _NOREN_FUT_PATTERN.match(clean)
     ):
         return False
     return True

@@ -126,30 +126,42 @@ _HOLIDAYS_CATALOG: dict[date, HolidayRule] = {
         date(2026, 11, 24), "Guru Nanak Jayanti", mcx_status="EVENING_ONLY"
     ),
     date(2026, 12, 25): HolidayRule(date(2026, 12, 25), "Christmas", mcx_status="CLOSED"),
-    # ── 2027 ──────────────────────────────────────────────────────────────────
+    # ── 2027 (Official NSE/BSE 2027 Trading Holiday Circular, issued 22 Dec 2026) ──
     date(2027, 1, 26): HolidayRule(date(2027, 1, 26), "Republic Day", mcx_status="CLOSED"),
-    date(2027, 3, 8): HolidayRule(date(2027, 3, 8), "Mahashivratri", mcx_status="EVENING_ONLY"),
-    date(2027, 3, 23): HolidayRule(date(2027, 3, 23), "Holi", mcx_status="EVENING_ONLY"),
+    date(2027, 3, 6): HolidayRule(date(2027, 3, 6), "Mahashivratri", mcx_status="EVENING_ONLY"),
+    date(2027, 3, 10): HolidayRule(
+        date(2027, 3, 10), "Id-Ul-Fitr (Ramzan Id)", mcx_status="EVENING_ONLY"
+    ),
+    date(2027, 3, 22): HolidayRule(date(2027, 3, 22), "Holi", mcx_status="EVENING_ONLY"),
     date(2027, 3, 26): HolidayRule(date(2027, 3, 26), "Good Friday", mcx_status="CLOSED"),
     date(2027, 4, 14): HolidayRule(
         date(2027, 4, 14), "Dr. Baba Saheb Ambedkar Jayanti", mcx_status="EVENING_ONLY"
     ),
+    date(2027, 4, 15): HolidayRule(date(2027, 4, 15), "Shri Ram Navami", mcx_status="EVENING_ONLY"),
+    date(2027, 4, 19): HolidayRule(
+        date(2027, 4, 19), "Shri Mahavir Jayanti", mcx_status="EVENING_ONLY"
+    ),
     date(2027, 5, 1): HolidayRule(date(2027, 5, 1), "Maharashtra Day", mcx_status="EVENING_ONLY"),
+    date(2027, 5, 17): HolidayRule(date(2027, 5, 17), "Bakri Id", mcx_status="EVENING_ONLY"),
+    date(2027, 6, 16): HolidayRule(date(2027, 6, 16), "Muharram", mcx_status="EVENING_ONLY"),
     date(2027, 8, 15): HolidayRule(date(2027, 8, 15), "Independence Day", mcx_status="CLOSED"),
     date(2027, 9, 4): HolidayRule(date(2027, 9, 4), "Ganesh Chaturthi", mcx_status="EVENING_ONLY"),
     date(2027, 10, 2): HolidayRule(
         date(2027, 10, 2), "Mahatma Gandhi Jayanti", mcx_status="CLOSED"
     ),
-    date(2027, 10, 10): HolidayRule(date(2027, 10, 10), "Dussehra", mcx_status="EVENING_ONLY"),
+    date(2027, 10, 9): HolidayRule(date(2027, 10, 9), "Dussehra", mcx_status="EVENING_ONLY"),
     date(2027, 10, 29): HolidayRule(
         date(2027, 10, 29),
         "Diwali Laxmi Pujan (Muhurat Trading)",
-        is_equity_closed=False,
+        is_equity_closed=True,
         mcx_status="SPECIAL",
         special_session=(dtime(18, 15), dtime(19, 15)),
     ),
+    date(2027, 10, 30): HolidayRule(
+        date(2027, 10, 30), "Diwali Balipratipada", mcx_status="EVENING_ONLY"
+    ),
     date(2027, 11, 14): HolidayRule(
-        date(2027, 11, 14), "Guru Nanak Jayanti", mcx_status="EVENING_ONLY"
+        date(2027, 11, 14), "Prakash Gurpurb Sri Guru Nanak Dev", mcx_status="EVENING_ONLY"
     ),
     date(2027, 12, 25): HolidayRule(date(2027, 12, 25), "Christmas", mcx_status="CLOSED"),
 }
@@ -162,7 +174,7 @@ def get_equity_holiday_iso_list() -> list[str]:
 
 def get_holiday_calendar_status(year: int) -> dict[str, Any]:
     """Return provenance status for a given year's exchange holiday calendar."""
-    verified_years = {2025, 2026}
+    verified_years = {2025, 2026, 2027}
     entries = [d for d in _HOLIDAYS_CATALOG if d.year == year]
     return {
         "year": year,

@@ -254,13 +254,14 @@ def _get_orders_db() -> Generator[sqlite3.Connection, None, None]:
 
 
 def close_orders_db() -> None:
-    """Close all pooled connections for orders and clear schema-init cache."""
+    """Release pooled reference for orders without tearing down shared consolidated oms.db pool."""
     global _ORDERS_POOL
     from engine.db_pool import close_sqlite_pool
 
     with _ORDERS_POOL_LOCK:
         if _ORDERS_POOL is not None:
-            close_sqlite_pool(_ORDERS_POOL.db_path)
+            if Path(_ORDERS_POOL.db_path).name != "oms.db":
+                close_sqlite_pool(_ORDERS_POOL.db_path)
             _ORDERS_POOL = None
     clear_schema_ready_cache()
 

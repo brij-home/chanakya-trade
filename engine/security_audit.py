@@ -62,14 +62,21 @@ def _get_audit_db() -> Generator[sqlite3.Connection, None, None]:
         yield conn
 
 
+@contextmanager
+def _get_audit_read_db() -> Generator[sqlite3.Connection, None, None]:
+    with _get_audit_pool().acquire() as conn:
+        yield conn
+
+
 def close_audit_db() -> None:
-    """Close all pooled connections for audit."""
+    """Release pooled reference for audit without tearing down shared consolidated oms.db pool."""
     global _AUDIT_POOL
     from engine.db_pool import close_sqlite_pool
 
     with _AUDIT_POOL_LOCK:
         if _AUDIT_POOL is not None:
-            close_sqlite_pool(_AUDIT_POOL.db_path)
+            if Path(_AUDIT_POOL.db_path).name != "oms.db":
+                close_sqlite_pool(_AUDIT_POOL.db_path)
             _AUDIT_POOL = None
 
 
@@ -172,7 +179,7 @@ def record_audit_event(
 def get_audit_logs(limit: int = 50, event_type: Optional[str] = None) -> list[dict[str, Any]]:
     """Retrieve recent audit logs."""
     _init_audit_db()
-    with _get_audit_db() as conn:
+    with _get_audit_read_db() as conn:
         conn.row_factory = sqlite3.Row
         if event_type:
             cursor = conn.execute(
@@ -190,7 +197,7 @@ def get_audit_logs(limit: int = 50, event_type: Optional[str] = None) -> list[di
 def verify_audit_integrity() -> dict[str, Any]:
     """Verify hash chain integrity across all audit records."""
     _init_audit_db()
-    with _get_audit_db() as conn:
+    with _get_audit_read_db() as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute("SELECT * FROM security_audit_log ORDER BY id ASC")
         rows = cursor.fetchall()

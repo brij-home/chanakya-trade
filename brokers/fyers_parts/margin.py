@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import logging
+import os
 from typing import Any
 
 from brokers.fyers_parts import transport as _tr
@@ -175,11 +176,16 @@ class FyersMarginMixin:
                     "is_sufficient": False,
                 }
 
+            _exch = "BSE" if sym_upper.startswith(("BSE:", "BFO:")) else "NSE"
+            _fyers_plan = os.environ.get("FYERS_PLAN", "PRIME").strip().upper() or "PRIME"
             costs = calculate_transaction_charges(
                 price=Decimal(str(round(exec_price, 2))),
                 quantity=p["qty"],
                 segment=seg,
                 side=p["side"],
+                exchange=_exch,
+                broker="fyers",
+                broker_plan=_fyers_plan,
             )
             total_brokerage += costs.brokerage
             total_stt += costs.stt

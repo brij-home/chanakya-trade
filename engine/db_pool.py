@@ -22,6 +22,18 @@ logger = logging.getLogger("chanakya.db_pool")
 
 _POOL_REGISTRY_LOCK = threading.Lock()
 _SHARED_POOLS: dict[str, "SQLiteConnectionPool"] = {}
+_RESOLVED_PATH_CACHE: dict[str, str] = {}
+
+
+def _resolve_pool_key(db_path: Union[str, os.PathLike[str]]) -> str:
+    raw = os.path.abspath(os.fspath(db_path))
+    cached = _RESOLVED_PATH_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    resolved = str(Path(raw).resolve())
+    with _POOL_REGISTRY_LOCK:
+        _RESOLVED_PATH_CACHE[raw] = resolved
+    return resolved
 
 
 class SQLiteConnectionPool:
@@ -416,7 +428,7 @@ def get_sqlite_pool(
     incremental_vacuum: bool = True,
 ) -> SQLiteConnectionPool:
     """Return a shared, thread-safe bounded SQLiteConnectionPool keyed by resolved path."""
-    resolved = str(Path(db_path).resolve())
+    resolved = _resolve_pool_key(db_path)
     with _POOL_REGISTRY_LOCK:
         pool = _SHARED_POOLS.get(resolved)
         if pool is None or pool._closed:
@@ -436,7 +448,7 @@ def get_sqlite_pool(
 
 def close_sqlite_pool(db_path: Union[str, os.PathLike[str]]) -> None:
     """Close and evict a specific shared SQLiteConnectionPool by path."""
-    resolved = str(Path(db_path).resolve())
+    resolved = _resolve_pool_key(db_path)
     with _POOL_REGISTRY_LOCK:
         pool = _SHARED_POOLS.pop(resolved, None)
         if pool is not None:
@@ -455,6 +467,7 @@ def close_all_sqlite_pools() -> None:
             except Exception as exc:
                 logger.debug(f"[engine.db_pool] Error closing shared pool {pool.db_path}: {exc}")
         _SHARED_POOLS.clear()
+        _RESOLVED_PATH_CACHE.clear()
 
 
 def migrate_runtime_databases_to_wal(
