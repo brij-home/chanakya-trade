@@ -1,5 +1,6 @@
 import Badge from '../../Common/Badge'
 import { formatPct } from '../../../utils/formatINR'
+import { useOverlayRegistration } from '../../../hooks/useOverlayRegistration'
 
 export default function ScannerDecisionMatrixDrawer({
   isDrawerOpen,
@@ -23,12 +24,18 @@ export default function ScannerDecisionMatrixDrawer({
   onOpenOrderTicket,
   getTicker,
 }) {
+  const { zIndex } = useOverlayRegistration(
+    'scanner_decision_drawer',
+    isDrawerOpen,
+    () => setIsDrawerOpen(false)
+  )
   if (!isDrawerOpen) return null
   return (
     <>
         {isDrawerOpen && (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/30 dark:bg-black/65 backdrop-blur-sm animate-in fade-in duration-150"
+      className="fixed inset-0 flex justify-end bg-black/30 dark:bg-black/65 backdrop-blur-sm animate-in fade-in duration-150"
+      style={{ zIndex }}
       onClick={() => setIsDrawerOpen(false)}
     >
       <div

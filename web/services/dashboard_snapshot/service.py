@@ -311,12 +311,64 @@ def _compute_dashboard_snapshot_sync(req: Optional[DashboardSnapshotRequest] = N
 
             cur_vwap = get_computed_vwap(setup_sym, exchange=exch)
 
+        # Fetch options snapshot and OHLCV history concurrently with a strict bounded deadline
+        # so broker throttling/timeouts never push dashboard_snapshot past the UI 15s cutoff.
         pcr_val = None
         max_pain_val = None
-        try:
-            from market.options import get_options_snapshot
+        df = None
+        tf_clean = str(tf).lower()
+        inv = (
+            "15m"
+            if "15" in tf_clean
+            else (
+                "5m"
+                if "5" in tf_clean
+                else (
+                    "1h"
+                    if "1h" in tf_clean or "hour" in tf_clean
+                    else (
+                        "1w"
+                        if "w" in tf_clean
+                        else (
+                            "1m"
+                            if "m" in tf_clean and "15" not in tf_clean and "5" not in tf_clean
+                            else "1d"
+                        )
+                    )
+                )
+            )
+        )
+        d_count = 15 if inv in ["5m", "15m"] else (90 if inv == "1h" else 365)
 
-            opt_snap = get_options_snapshot(setup_sym)
+        def _fetch_opt_snap():
+            try:
+                from market.options import get_options_snapshot
+
+                return get_options_snapshot(setup_sym)
+            except Exception as e_suppressed:
+                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+                return None
+
+        def _fetch_hist():
+            try:
+                return get_historical_data(setup_sym, interval=inv, days=d_count, exchange=exch)
+            except Exception as e_suppressed:
+                logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+                return None
+
+        _io_exec = get_io_executor()
+        _fut_opt = _io_exec.submit(_fetch_opt_snap)
+        _fut_hist = _io_exec.submit(_fetch_hist)
+        _done_data, _pending_data = concurrent.futures.wait([_fut_opt, _fut_hist], timeout=4.5)
+        if _pending_data:
+            logger.info(
+                "[dashboard_snapshot] Bounded 4.5s data deadline reached for %s (%d pending); continuing with partial data.",
+                setup_sym,
+                len(_pending_data),
+            )
+
+        if _fut_opt in _done_data:
+            opt_snap = _fut_opt.result()
             if opt_snap and opt_snap[0]:
                 chain = opt_snap[0]
                 ce_oi = sum(
@@ -354,8 +406,9 @@ def _compute_dashboard_snapshot_sync(req: Optional[DashboardSnapshotRequest] = N
                         loss_by_strike[s] = total_loss
                     if loss_by_strike:
                         max_pain_val = min(loss_by_strike, key=loss_by_strike.get)
-        except Exception as e_suppressed:
-            logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
+
+        if _fut_hist in _done_data:
+            df = _fut_hist.result()
 
         # Upsert active symbol into watchlist so frontend always gets live price
         # (handles non-standard symbols like MCX commodities that may not be in the fixed list)
@@ -380,36 +433,6 @@ def _compute_dashboard_snapshot_sync(req: Optional[DashboardSnapshotRequest] = N
             }
         else:
             watchlist.append(active_entry)
-
-        # Fetch OHLCV data for setup_sym
-        df = None
-        tf_clean = str(tf).lower()
-        inv = (
-            "15m"
-            if "15" in tf_clean
-            else (
-                "5m"
-                if "5" in tf_clean
-                else (
-                    "1h"
-                    if "1h" in tf_clean or "hour" in tf_clean
-                    else (
-                        "1w"
-                        if "w" in tf_clean
-                        else (
-                            "1m"
-                            if "m" in tf_clean and "15" not in tf_clean and "5" not in tf_clean
-                            else "1d"
-                        )
-                    )
-                )
-            )
-        )
-        d_count = 15 if inv in ["5m", "15m"] else (90 if inv == "1h" else 365)
-        try:
-            df = get_historical_data(setup_sym, interval=inv, days=d_count, exchange=exch)
-        except Exception as e_suppressed:
-            logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 
         if not cur_ltp or cur_ltp <= 0:
             if df is not None and not df.empty and "close" in df.columns:

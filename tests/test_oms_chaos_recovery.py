@@ -102,6 +102,7 @@ def test_oms_chaos_dropped_ack_freeze_and_recovery(monkeypatch):
             execute_order_intent("LIVE-FROZEN-1")
 
     mock_broker = MagicMock()
+    mock_broker.user_id = "FYERS_CHAOS_1"
     mock_broker.get_orders.return_value = [
         SimpleNamespace(
             order_id="BRK-FROZEN-1",
@@ -132,6 +133,7 @@ def test_oms_chaos_incremental_partial_fill_polling():
         filled_quantity=25,
     )
     mock_broker = MagicMock()
+    mock_broker.user_id = "FYERS_CHAOS_1"
     mock_broker.get_orders.return_value = [
         SimpleNamespace(
             order_id="BRK-PART-POLL-1",

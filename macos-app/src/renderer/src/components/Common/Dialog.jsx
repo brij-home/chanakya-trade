@@ -1,11 +1,12 @@
 import React, { useEffect, useRef } from 'react'
+import { useOverlayStore } from '../../store/overlayStore'
 
 /**
  * Accessible Modal Dialog conforming to WAI-ARIA 1.2 and WCAG 2.2 AA.
  *
  * Features:
  * - Proper role="dialog", aria-modal="true", and labelledby bindings
- * - Escape key dismiss listener with event cleanup
+ * - LIFO Escape key dismiss respecting overlayStore stack order
  * - Background scroll lock while open
  * - Focus preservation and accessible dismiss triggers
  */
@@ -20,14 +21,20 @@ export default function Dialog({
   className = '',
   ariaLabelledBy = 'dialog-title',
   ariaDescribedBy = 'dialog-description',
+  overlayId = null,
 }) {
   const dialogRef = useRef(null)
+  const localIdRef = useRef(overlayId || `dialog-${Math.random().toString(36).slice(2, 8)}`)
+  const resolvedId = overlayId || localIdRef.current
 
   useEffect(() => {
     if (!isOpen) return
 
+    const store = useOverlayStore.getState()
+    store.openOverlay('dialog', { title }, resolvedId)
+
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && useOverlayStore.getState().isTopOverlay(resolvedId)) {
         e.preventDefault()
         onClose?.()
       }
@@ -39,12 +46,15 @@ export default function Dialog({
     window.addEventListener('keydown', handleKeyDown)
 
     return () => {
+      useOverlayStore.getState().closeOverlay(resolvedId)
       document.body.style.overflow = originalOverflow
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [isOpen, onClose])
+  }, [isOpen, onClose, resolvedId, title])
 
   if (!isOpen) return null
+
+  const zIndex = useOverlayStore.getState().getOverlayZIndex(resolvedId)
 
   const sizeClasses = {
     sm: 'max-w-md',
@@ -56,7 +66,8 @@ export default function Dialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
+      className="fixed inset-0 flex items-center justify-center p-4 sm:p-6"
+      style={{ zIndex }}
       role="presentation"
     >
       {/* Backdrop */}

@@ -202,6 +202,7 @@ def run_select_and_risk(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
             if not any(s in v_bot for s in signals):
                 return False
     else:
+        mtf_15m_pe = getattr(getattr(eagle, "multi_tf", None), "trend_15m", "") if eagle else ""
         mtf_5m = getattr(getattr(eagle, "multi_tf", None), "trend_5m", "") if eagle else ""
         has_exh = bool(
             st.cvd_divergence_status == "BEARISH_EXHAUSTION"
@@ -209,7 +210,7 @@ def run_select_and_risk(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
         )
         if (
             dmi_model == "TRIPLE_BULLISH_CONFIRMED"
-            and (mtf_5m == "BULLISH" or obv_div == "BULLISH_DIVERGENCE")
+            and (mtf_15m_pe == "BULLISH" or mtf_5m == "BULLISH" or obv_div == "BULLISH_DIVERGENCE")
             and not has_exh
         ):
             return False
@@ -224,20 +225,24 @@ def run_select_and_risk(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
         is_institutional_thrust=st.is_institutional_thrust,
     )
 
-    is_open_drive = (
-        (not spec.is_bullish)
-        and (curr_time <= dtime(9, 45))
-        and any(
-            s in signals
-            for s in (
-                "DAY_LOW_BREAKDOWN",
-                "VWAP_BREAKDOWN",
-                "CAMARILLA_L4_BREAKDOWN",
-                "INSTITUTIONAL_EXPANSION_BREAKDOWN",
-                "PDH_SUPPLY_REJECTION",
-            )
+    _open_drive_sigs = (
+        (
+            "DAY_HIGH_BREAKOUT",
+            "VWAP_BREAKOUT",
+            "CAMARILLA_H4_BREAKOUT",
+            "INSTITUTIONAL_EXPANSION_BREAKOUT",
+            "PDL_DEMAND_REJECTION",
+        )
+        if spec.is_bullish
+        else (
+            "DAY_LOW_BREAKDOWN",
+            "VWAP_BREAKDOWN",
+            "CAMARILLA_L4_BREAKDOWN",
+            "INSTITUTIONAL_EXPANSION_BREAKDOWN",
+            "PDH_SUPPLY_REJECTION",
         )
     )
+    is_open_drive = (curr_time <= dtime(9, 45)) and any(s in signals for s in _open_drive_sigs)
     prox_tuple = (
         ("CAMARILLA_H4_PROXIMITY", "DAY_HIGH_PROXIMITY")
         if spec.is_bullish

@@ -7,7 +7,7 @@
  * `if (symbol === '...')` guards in individual components.
  */
 
-import { getSymbolExchange as _getSymbolExchange } from '../data/universeData'
+import { resolveExchangeFast } from '../data/dataLoaders'
 
 /**
  * Strip exchange prefixes, parenthetical suffixes, and normalise spacing.
@@ -40,7 +40,7 @@ export function cleanSymbol(s) {
  */
 export function resolveExchange(symbol) {
   if (!symbol) return 'NSE'
-  return _getSymbolExchange(cleanSymbol(symbol))
+  return resolveExchangeFast(cleanSymbol(symbol))
 }
 
 /**

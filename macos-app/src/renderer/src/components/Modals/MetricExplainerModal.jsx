@@ -1,21 +1,10 @@
-import { useEffect } from 'react'
-import { useInspectorStore } from '../../store/inspectorStore'
 import { useChatStore } from '../../store/chatStore'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 export default function MetricExplainerModal() {
   const { isOpen, activeMetric, contextData, closeInspector } = useInspectorStore()
   const sendDraft = useChatStore((s) => s.sendDraft)
-
-  // Keyboard shortcut: Escape to close
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape' && isOpen) {
-        closeInspector()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, closeInspector])
+  const { zIndex } = useOverlayRegistration('metric_explainer', Boolean(isOpen && activeMetric), closeInspector)
 
   if (!isOpen || !activeMetric) return null
 
@@ -29,7 +18,8 @@ export default function MetricExplainerModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-sm select-none animate-in fade-in duration-200"
+      className="fixed inset-0 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-sm select-none animate-in fade-in duration-200"
+      style={{ zIndex }}
       onClick={closeInspector}
     >
       <div

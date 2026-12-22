@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from 'react'
 import { ShieldAlert, X, AlertTriangle, Loader2 } from 'lucide-react'
 import { getBaseUrl, useChatStore } from '../../store/chatStore'
 import { useToastStore } from '../../hooks/useToast'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 /**
  * KillSwitchModal — Two-step fail-closed emergency flatten confirmation modal.
@@ -21,6 +22,7 @@ export default function KillSwitchModal({ isOpen, onClose }) {
   const [killswitchState, setKillswitchState] = useState(null)
   const [errorMsg, setErrorMsg] = useState(null)
   const inputRef = useRef(null)
+  const { zIndex } = useOverlayRegistration('kill_switch', isOpen, onClose, { minZIndex: 180 })
 
   useEffect(() => {
     if (!isOpen) return
@@ -49,18 +51,10 @@ export default function KillSwitchModal({ isOpen, onClose }) {
       })
       .finally(() => setLoadingStatus(false))
 
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose?.()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
     return () => {
       clearTimeout(timer)
-      window.removeEventListener('keydown', onKeyDown)
     }
-  }, [isOpen, port, onClose])
+  }, [isOpen, port])
 
   if (!isOpen) return null
 
@@ -100,7 +94,8 @@ export default function KillSwitchModal({ isOpen, onClose }) {
 
   return (
     <div
-      className="fixed inset-0 z-[180] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className="fixed inset-0 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      style={{ zIndex }}
       onClick={onClose}
       data-testid="kill-switch-modal-backdrop"
     >

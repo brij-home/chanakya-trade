@@ -96,6 +96,8 @@ class UnifiedFlattradeRateGate:
         self._total_timeouts: int = 0
         self._last_hist_dispatch_ts: float = 0.0
         self._cooldown_until: float = 0.0
+        self._aimd_scale: float = 1.0
+        self._aimd_last_recover: float = 0.0
 
     def reset_state(self) -> None:
         """Reset all in-memory windows, cooldowns, and waiters (for clean test isolation)."""
@@ -107,15 +109,30 @@ class UnifiedFlattradeRateGate:
             self._waiters.clear()
             self._cooldown_until = 0.0
             self._last_hist_dispatch_ts = 0.0
+            self._aimd_scale = 1.0
+            self._aimd_last_recover = 0.0
             self._counter = itertools.count()
 
     def notify_rate_limited(self, cooldown_sec: float = 2.0) -> None:
-        """Apply shared backoff across callers when Flattrade returns HTTP 429 / throttle."""
-        bounded = max(0.5, min(float(cooldown_sec or 2.0), 15.0))
+        """Apply shared AIMD backoff across callers when Flattrade returns HTTP 429 / throttle."""
+        bounded = max(0.5, min(float(cooldown_sec or 2.0), 65.0))
         with self._lock:
-            target = time.time() + bounded
+            now = time.time()
+            target = now + bounded
             if target > self._cooldown_until:
                 self._cooldown_until = target
+            self._aimd_scale = max(0.35, round(self._aimd_scale * 0.6, 3))
+            self._aimd_last_recover = now
+
+    def record_success(self) -> None:
+        """Gradually recover AIMD pacing scale after sustained clean responses."""
+        with self._lock:
+            if self._aimd_scale >= 1.0:
+                return
+            now = time.time()
+            if now >= self._cooldown_until and (now - self._aimd_last_recover) >= 15.0:
+                self._aimd_scale = min(1.0, round(self._aimd_scale + 0.1, 3))
+                self._aimd_last_recover = now
 
     def _purge_stale(self, now: float) -> None:
         cutoff_min = now - 60.0
@@ -140,19 +157,22 @@ class UnifiedFlattradeRateGate:
                 oldest_hist = self._hist_window[0]
                 sleep_hist = max(0.0, (oldest_hist + 1.0) - now + 0.005)
 
-        # 2. Per-second rolling ceiling
+        eff_per_sec = max(1.0, self._max_per_sec * self._aimd_scale)
+        eff_per_min = max(10.0, self._max_per_min * self._aimd_scale)
+
+        # 2. Per-second rolling ceiling (AIMD-scaled)
         sec_cutoff = now - 1.0
         reqs_last_sec = sum(1 for t, _ in self._sliding_window if t >= sec_cutoff)
         sleep_sec = 0.0
-        if reqs_last_sec >= self._max_per_sec:
+        if reqs_last_sec >= eff_per_sec:
             for t, _ in self._sliding_window:
                 if t >= sec_cutoff:
                     sleep_sec = max(sleep_sec, (t + 1.0) - now + 0.005)
                     break
 
-        # 3. Per-minute rolling ceiling
+        # 3. Per-minute rolling ceiling (AIMD-scaled)
         sleep_min = 0.0
-        if len(self._sliding_window) >= self._max_per_min:
+        if len(self._sliding_window) >= eff_per_min:
             oldest_min = self._sliding_window[0][0]
             sleep_min = max(sleep_min, (oldest_min + 60.0) - now + 0.01)
 

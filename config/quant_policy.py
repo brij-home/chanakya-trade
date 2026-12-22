@@ -89,6 +89,67 @@ MIN_NET_RR_ASYMMETRIC: float = 3.0
 MIN_NET_RR_INTRADAY_FLOOR: float = 1.50
 MAX_OPTION_RISK_PCT_OF_PREMIUM: float = 28.0
 MAX_SPOT_RISK_FRAC_EXPECTED_MOVE: float = 0.35
+BENCHMARK_HEADWIND_VETO_PCT: float = 0.50
+
+# ── Canonical OI-PCR Interpretation Bands (Single Source for agent/ & engine/) ─
+PCR_EXTREME_CALL_HEAVY: float = 0.55
+PCR_CALL_WRITING_MAX: float = 0.85
+PCR_PUT_WRITING_MIN: float = 1.15
+PCR_EXTREME_PUT_HEAVY: float = 1.50
+
+
+def interpret_oi_pcr(
+    pcr: Optional[float],
+    *,
+    is_index: bool = True,
+) -> tuple[str, int, str, str]:
+    """Single-source OI Put-Call Ratio interpretation (eliminates sign inversions).
+
+    Returns ``(regime_label, score_bias, verdict, explanation)`` where:
+      - ``score_bias`` is in [-25, +25]
+      - ``verdict`` is one of ``BULLISH``, ``BEARISH``, ``NEUTRAL``, ``UNAVAILABLE``
+    Note: Public OI cannot prove dealer inventory direction; labels represent
+    standard Indian F&O put/call writing pressure bands with extreme-zone caution.
+    """
+    if pcr is None or pcr <= 0:
+        return ("UNAVAILABLE", 0, "UNAVAILABLE", "OI PCR unavailable or zero.")
+    val = float(pcr)
+    scope = "index" if is_index else "stock"
+    if val >= PCR_EXTREME_PUT_HEAVY:
+        return (
+            "EXTREME_PUT_HEAVY",
+            10,
+            "BULLISH",
+            f"PCR {val:.2f} (heavy {scope} put base; bullish floor with overbought exhaustion caution)",
+        )
+    if val >= PCR_PUT_WRITING_MIN:
+        return (
+            "PUT_WRITING_SUPPORT",
+            20,
+            "BULLISH",
+            f"PCR {val:.2f} (healthy {scope} put-writing support)",
+        )
+    if val <= PCR_EXTREME_CALL_HEAVY:
+        return (
+            "EXTREME_CALL_HEAVY",
+            -10,
+            "BEARISH",
+            f"PCR {val:.2f} (heavy {scope} call overhang; bearish pressure with short-covering snapback risk)",
+        )
+    if val <= PCR_CALL_WRITING_MAX:
+        return (
+            "CALL_WRITING_PRESSURE",
+            -20,
+            "BEARISH",
+            f"PCR {val:.2f} (call-writing resistance overhead)",
+        )
+    return (
+        "BALANCED_OI",
+        0,
+        "NEUTRAL",
+        f"PCR {val:.2f} (balanced {scope} put/call OI)",
+    )
+
 
 # ── GG4 Calibrated Multi-Leg Spread Policy (280-expiry DuckDB lake ablation) ──
 # S2_PM_PB_CR SL 0.70x dominated 0.55x and 0.90x across PF (1.584), Sharpe (1.265),

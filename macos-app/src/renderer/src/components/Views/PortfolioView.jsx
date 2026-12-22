@@ -3,6 +3,7 @@ import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
 import UnavailableState from '../Common/UnavailableState'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 const money = (value) => `₹${Number(value || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
 
@@ -56,6 +57,11 @@ export default function PortfolioView({ onOpenOrderTicket }) {
 
   // Lifecycle Audit Modal State
   const [selectedLifecycle, setSelectedLifecycle] = useState(null)
+  const { zIndex: lifecycleZ } = useOverlayRegistration(
+    'portfolio_lifecycle',
+    Boolean(selectedLifecycle),
+    () => setSelectedLifecycle(null)
+  )
   const [lifecycleLoading, setLifecycleLoading] = useState(false)
   const [squareOffStatus, setSquareOffStatus] = useState(null)
 
@@ -211,9 +217,29 @@ export default function PortfolioView({ onOpenOrderTicket }) {
     }
   }
 
-  // Handle Square Off in Paper Sandbox
+  // Handle Square Off in Paper Sandbox (inline non-blocking 2-click confirmation)
+  const confirmSquareOffRef = useRef({ symbol: null, ts: 0 })
   const handleSquareOffPaper = async (symbol) => {
-    if (!window.confirm(`Are you sure you want to square off the paper position in ${symbol}?`)) return
+    const now = Date.now()
+    if (
+      confirmSquareOffRef.current.symbol !== symbol ||
+      now - confirmSquareOffRef.current.ts > 6000
+    ) {
+      confirmSquareOffRef.current = { symbol, ts: now }
+      setSquareOffStatus({
+        loading: false,
+        symbol,
+        msg: `Click Square Off again within 6s to confirm closing ${symbol}.`,
+      })
+      setTimeout(() => {
+        if (confirmSquareOffRef.current.symbol === symbol && Date.now() - confirmSquareOffRef.current.ts >= 5900) {
+          confirmSquareOffRef.current = { symbol: null, ts: 0 }
+          setSquareOffStatus((prev) => (prev?.symbol === symbol && !prev?.success && !prev?.error ? null : prev))
+        }
+      }, 6100)
+      return
+    }
+    confirmSquareOffRef.current = { symbol: null, ts: 0 }
     try {
       setSquareOffStatus({ loading: true, symbol })
       await callRef.current('/api/paper/square-off', { symbol })
@@ -669,7 +695,11 @@ export default function PortfolioView({ onOpenOrderTicket }) {
 
           {/* Institutional Lifecycle & Trailing SL Audit Modal */}
           {selectedLifecycle && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/30 dark:bg-black/65 backdrop-blur-sm animate-fadeIn">
+            <div
+              className="fixed inset-0 flex items-center justify-center p-4 bg-black/30 dark:bg-black/65 backdrop-blur-sm animate-fadeIn"
+              style={{ zIndex: lifecycleZ }}
+              onClick={() => setSelectedLifecycle(null)}
+            >
               <div
                 className="w-full max-w-xl rounded-2xl p-5 border border-border shadow-2xl space-y-4"
                 style={{ background: 'var(--color-panel)' }}

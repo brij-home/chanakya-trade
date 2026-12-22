@@ -826,9 +826,17 @@ def register_default_detectors() -> None:
         return None
 
     def _institutional_reversal_adapter(ctx: DetectionContext):
-        df = ctx.candles_15m if ctx.candles_15m is not None else ctx.candles_daily
-        tf = "15m" if ctx.candles_15m is not None else "day"
-        if df is not None and len(df) >= 25 and ctx.ltp > 0:
+        # Prefer 15m when >= 25 bars exist, else fall back to 5m intraday so sharp
+        # afternoon V-reversals are detected promptly instead of waiting 6+ hours.
+        if ctx.candles_15m is not None and len(ctx.candles_15m) >= 25:
+            df, tf = ctx.candles_15m, "15m"
+        elif ctx.candles_5m is not None and len(ctx.candles_5m) >= 25:
+            df, tf = ctx.candles_5m, "5m"
+        elif ctx.candles_daily is not None and len(ctx.candles_daily) >= 25:
+            df, tf = ctx.candles_daily, "day"
+        else:
+            return None
+        if ctx.ltp > 0:
             return detect_institutional_reversals(
                 symbol=ctx.canonical_symbol,
                 df=df,
@@ -896,7 +904,8 @@ def register_default_detectors() -> None:
         univ = ctx.extra_metrics.get("universe") if isinstance(ctx.extra_metrics, dict) else None
         if not univ or ctx.is_index:
             return None
-        if str(ctx.extra_metrics.get("bias", "")).upper() == "BEARISH":
+        bias = str(ctx.extra_metrics.get("bias", "")).upper()
+        if bias == "BEARISH":
             return detect_bearish_fno_swing_setups(
                 universe=str(univ),
                 symbols_override=[ctx.canonical_symbol],
@@ -905,11 +914,28 @@ def register_default_detectors() -> None:
                 else None,
                 exchange=ctx.exchange,
             )
-        return detect_swing_inflection_setups(
+        if bias == "BULLISH":
+            return detect_swing_inflection_setups(
+                universe=str(univ),
+                session_dt=ctx.timestamp,
+                exchange=ctx.exchange,
+            )
+        bull_res = detect_swing_inflection_setups(
             universe=str(univ),
             session_dt=ctx.timestamp,
             exchange=ctx.exchange,
         )
+        bear_res = detect_bearish_fno_swing_setups(
+            universe=str(univ),
+            symbols_override=[ctx.canonical_symbol],
+            ohlcv_map={ctx.canonical_symbol: ctx.candles_daily}
+            if ctx.candles_daily is not None
+            else None,
+            exchange=ctx.exchange,
+        )
+        if isinstance(bull_res, list) and isinstance(bear_res, list):
+            return bull_res + bear_res
+        return bull_res or bear_res
 
     def _fno_micro_scalp_adapter(ctx: DetectionContext):
         if ctx.segment == "FNO_STOCK" and not ctx.is_index and ctx.option_chain and ctx.ltp > 0:

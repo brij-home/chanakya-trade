@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useAPI } from '../../hooks/useAPI'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 const SEGMENTS = [
   {
@@ -76,6 +77,7 @@ function normalizeSegs(list) {
 
 export default function AlertRoutingModal({ isOpen, onClose, onSaveSuccess }) {
   const { call } = useAPI()
+  const { zIndex } = useOverlayRegistration('alert_routing', isOpen, onClose)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveSuccess, setSaveSuccess] = useState(false)
@@ -226,7 +228,8 @@ export default function AlertRoutingModal({ isOpen, onClose, onSaveSuccess }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-sm select-none animate-in fade-in duration-200"
+      className="fixed inset-0 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-sm select-none animate-in fade-in duration-200"
+      style={{ zIndex }}
       onClick={onClose}
     >
       <div

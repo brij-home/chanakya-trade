@@ -99,6 +99,12 @@ RESOURCES_REGISTRY: list[dict[str, Any]] = [
         "description": "Read-only quantitative graduation scorecard across OMS, reconciliation, TCO slippage, SEBI preflight, and telemetry.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "chanakya://analytics/edge-playbook",
+        "name": "Empirical Trader Edge Playbook & Tier Governance",
+        "description": "Read-only detector tiers (CORE_EDGE/PROBATION/SHADOW_QUARANTINE), midday chop shield status, reverse-payoff warnings, and slippage tax audit.",
+        "mimeType": "application/json",
+    },
 ]
 
 PROMPTS_REGISTRY: dict[str, dict[str, Any]] = {

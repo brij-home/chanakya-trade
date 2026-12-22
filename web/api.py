@@ -46,7 +46,6 @@ Register these redirect URIs in your broker developer consoles:
 
 from __future__ import annotations
 
-from typing import Any
 import logging
 import os
 import socket
@@ -150,19 +149,7 @@ from web.background_tasks import (
 
 _deploy_mode = os.environ.get("DEPLOY_MODE", "")
 _is_hosted = _deploy_mode not in ("", "desktop", "local", "test")
-try:
-    import orjson as _orjson_mod
-    from starlette.responses import Response as _StarletteResponse
-
-    class _FastJSONResponse(_StarletteResponse):
-        """High-throughput ORJSON response without FastAPI's deprecated ORJSONResponse warning."""
-
-        media_type = "application/json"
-
-        def render(self, content: Any) -> bytes:
-            return _orjson_mod.dumps(content, default=str)
-except ImportError:
-    _FastJSONResponse = JSONResponse  # type: ignore[misc,assignment]
+from web.fast_json import FastJSONResponse as _FastJSONResponse
 
 app = FastAPI(
     title="ChanakyaTrade",

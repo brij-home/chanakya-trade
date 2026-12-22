@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, memo, useCallback } from 'react'
 import { createChart, ColorType, CandlestickSeries, HistogramSeries, LineSeries } from 'lightweight-charts'
 import { useAPI } from '../../hooks/useAPI'
 import { useSymbolTicker } from '../../hooks/useRealtimeMarket'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 // Timezone formatters for Indian Exchange Sessions (Asia/Kolkata)
 const formatCrosshairTime = (time) => {
@@ -100,6 +101,11 @@ function CandlestickChartComponent({
   })
 
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const { zIndex: fullscreenZ } = useOverlayRegistration(
+    'chart_fullscreen',
+    isFullscreen,
+    () => setIsFullscreen(false)
+  )
 
   const getIsDark = () =>
     typeof document !== 'undefined' &&
@@ -1157,7 +1163,8 @@ function CandlestickChartComponent({
       <>
         {chartContent}
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 dark:bg-black/85 backdrop-blur-md p-2 sm:p-4 animate-in fade-in duration-200"
+          className="fixed inset-0 flex items-center justify-center bg-black/40 dark:bg-black/85 backdrop-blur-md p-2 sm:p-4 animate-in fade-in duration-200"
+          style={{ zIndex: fullscreenZ }}
           onClick={() => setIsFullscreen(false)}
         >
           <div

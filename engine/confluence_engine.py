@@ -81,6 +81,7 @@ def evaluate_confluence(
     day_high: Optional[float] = None,
     day_low: Optional[float] = None,
     atr_5m: Optional[float] = None,
+    resolve_options: bool = True,
 ) -> ConfluenceReport:
     """
     Evaluates multi-factor confluence score (0 to 100) for a given symbol and bias.
@@ -127,10 +128,8 @@ def evaluate_confluence(
             f1_score = -5.0
             f1_status = "OPPOSING"
             f1_desc = f"Counter-trend Gap Up (+{gap_val:.2f}%)."
-    factors.append(
-        ConfluenceFactor("Pre-Open Imbalance", max(0.0, f1_score), 15.0, f1_status, f1_desc)
-    )
-    total_score += max(0.0, f1_score)
+    factors.append(ConfluenceFactor("Pre-Open Imbalance", f1_score, 15.0, f1_status, f1_desc))
+    total_score += f1_score
 
     # ── Factor 2: Time-of-Day Relative Volume Acceleration (20 Pts) ──
     f2_score = 0.0
@@ -360,6 +359,7 @@ def evaluate_confluence(
         day_low=day_low,
         atr_5m=atr_5m,
         prefer_options=True,
+        resolve_options=resolve_options,
     )
 
     verdict_str = "HIGH CONVICTION QUALIFIED" if is_qualified else "UNCONFIRMED SETUP"

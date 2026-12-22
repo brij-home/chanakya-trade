@@ -291,6 +291,8 @@ class AutoAlert:
     signal_ref: Optional[str] = None
     r_multiple: Optional[float] = None
     pnl_pct: Optional[float] = None
+    peak_mfe_r: float = 0.0
+    peak_mae_r: float = 0.0
     stage_history: list[dict[str, Any]] = field(default_factory=list)
 
     def record_stage_transition(
@@ -669,6 +671,40 @@ class AutoAlert:
                     logger.debug(
                         f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
                     )
+            elif (
+                is_opt_init
+                and self.actionable_plan
+                and (
+                    self.actionable_plan.get("initial_sl")
+                    or self.actionable_plan.get("initial_stop_loss")
+                    or self.actionable_plan.get("stop_loss")
+                )
+            ):
+                _plan_sl_raw = (
+                    self.actionable_plan.get("initial_sl")
+                    or self.actionable_plan.get("initial_stop_loss")
+                    or (
+                        None
+                        if (self.stop_loss is not None and self.stop_loss > 0)
+                        else self.actionable_plan.get("stop_loss")
+                    )
+                )
+                _plan_sl_parsed = None
+                if _plan_sl_raw is not None:
+                    try:
+                        _cand_psl = float(
+                            str(_plan_sl_raw).replace("₹", "").replace(",", "").strip()
+                        )
+                        if _cand_psl > 0 and (
+                            not self.option_premium or _cand_psl <= (self.option_premium * 3.5)
+                        ):
+                            _plan_sl_parsed = _cand_psl
+                    except (ValueError, TypeError):
+                        _plan_sl_parsed = None
+                if _plan_sl_parsed is not None:
+                    self.initial_stop_loss = _plan_sl_parsed
+                elif self.stop_loss is not None and self.stop_loss > 0:
+                    self.initial_stop_loss = float(self.stop_loss)
             elif is_opt_init and self.stop_loss is not None and self.stop_loss > 0:
                 self.initial_stop_loss = float(self.stop_loss)
             elif self.actionable_plan and self.actionable_plan.get("invalidation_stop"):
@@ -3405,6 +3441,17 @@ class AutoAlert:
         if self.is_do_not_miss:
             d["do_not_miss_label"] = "🌟 DO NOT MISS"
         d["execution_style_mandate"] = self.execution_style_mandate
+        try:
+            from engine.edge_playbook import get_detector_playbook_badge
+
+            _pb_badge = get_detector_playbook_badge(self.alert_type)
+            d["playbook_tier"] = _pb_badge["tier"]
+            d["playbook_size_mult"] = _pb_badge["size_multiplier"]
+            d["playbook_oos_exp_r"] = _pb_badge["oos_expectancy_r"]
+        except Exception:
+            d["playbook_tier"] = "UNRATED"
+            d["playbook_size_mult"] = 1.0
+            d["playbook_oos_exp_r"] = None
         _profile = classify_instrument_profile(self)
         _raw_seg = str(d.get("segment") or "").upper()
         d["segment"] = _raw_seg if _raw_seg in CANONICAL_SEGMENTS else _profile.segment

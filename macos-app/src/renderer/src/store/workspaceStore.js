@@ -93,6 +93,12 @@ applyDensityToDocument(initial.density)
 export const useWorkspaceStore = create((set, get) => ({
   ...initial,
   killSwitchModalOpen: false,
+  discoveryPolicy: null,
+
+  setDiscoveryPolicy: (policy) => {
+    const normalized = typeof policy === 'string' ? policy : (policy && typeof policy === 'object' ? policy.profile || null : null)
+    set({ discoveryPolicy: normalized })
+  },
 
   setDensity: (density) => {
     const next = density === 'analyst' ? 'analyst' : 'compact'
@@ -172,6 +178,46 @@ export const useWorkspaceStore = create((set, get) => ({
   setFocusMode: (val) => set({ focusMode: Boolean(val) }),
 
   setKillSwitchModalOpen: (open) => set({ killSwitchModalOpen: Boolean(open) }),
+
+  applyPreset: (presetId) => {
+    let next = null
+    if (presetId === 'live_scalp') {
+      next = {
+        density: 'compact',
+        leftRailCollapsed: false,
+        bottomDrawerOpen: false,
+        rightDrawerOpen: false,
+        focusMode: false,
+      }
+    } else if (presetId === 'gamma_alerts') {
+      next = {
+        density: 'compact',
+        leftRailCollapsed: false,
+        bottomDrawerOpen: false,
+        rightDrawerOpen: true,
+        rightDrawerTab: 'inspector',
+        focusMode: false,
+      }
+    } else if (presetId === 'eod_review') {
+      next = {
+        density: 'analyst',
+        leftRailCollapsed: false,
+        bottomDrawerOpen: true,
+        bottomDrawerTab: 'pnl',
+        rightDrawerOpen: true,
+        rightDrawerTab: 'diagnostics',
+        focusMode: false,
+      }
+    }
+    if (!next) return null
+    applyDensityToDocument(next.density)
+    set((s) => {
+      const merged = { ...s, ...next }
+      persistWorkspace(merged)
+      return next
+    })
+    return presetId
+  },
 
   resetWorkspaceLayout: () => {
     applyDensityToDocument(DEFAULT_STATE.density)

@@ -159,7 +159,14 @@ def vectorized_compute_gex(
             resolved_lot = 1
 
     now = datetime.now(timezone.utc)
-    default_t_years = 4.0 / 365.25
+    _exp_is_idx = str(underlying or "").upper().split(":", 1)[-1].strip() in (
+        "NIFTY",
+        "BANKNIFTY",
+        "FINNIFTY",
+        "MIDCPNIFTY",
+        "SENSEX",
+        "BANKEX",
+    )
 
     # Extract raw arrays from heterogeneous objects (dicts or objects)
     strikes_list: list[float] = []
@@ -187,9 +194,11 @@ def vectorized_compute_gex(
 
         if strike <= 0 or oi <= 0 or opt_type not in ("CE", "PE"):
             continue
+        if iv <= 0 and gamma_val <= 0:
+            continue
 
         # Parse expiry date into t_years anchored to settlement close from market.rule_schedule
-        t_years = default_t_years
+        t_years: float | None = None
         if exp_str:
             from config.constants import IST
             from market.rule_schedule import derivative_close
@@ -198,7 +207,7 @@ def vectorized_compute_gex(
             for fmt in ("%Y-%m-%d", "%d%b%y", "%d%b%Y", "%d-%b-%Y"):
                 try:
                     exp_naive = datetime.strptime(exp_str.strip().upper(), fmt)
-                    exp_close = derivative_close(exp_naive.date(), expiring_index=True)
+                    exp_close = derivative_close(exp_naive.date(), expiring_index=_exp_is_idx)
                     exp_dt = exp_naive.replace(
                         hour=exp_close.hour, minute=exp_close.minute, tzinfo=IST
                     )
@@ -207,13 +216,15 @@ def vectorized_compute_gex(
                     break
                 except Exception as e_exp:
                     logger.debug(f"[vectorized_greeks] Expiry parse error for {exp_str!r}: {e_exp}")
+        if t_years is None and gamma_val <= 0:
+            continue
 
         strikes_list.append(strike)
         is_call_list.append(opt_type == "CE")
         oi_list.append(oi)
         iv_list.append(iv)
         gamma_list.append(gamma_val)
-        t_years_list.append(t_years)
+        t_years_list.append(t_years if t_years is not None else np.nan)
 
     n_contracts = len(strikes_list)
     if n_contracts == 0:
@@ -227,8 +238,8 @@ def vectorized_compute_gex(
     gamma_arr = np.array(gamma_list, dtype=np.float64)
     t_years_arr = np.array(t_years_list, dtype=np.float64)
 
-    # Determine implied volatility in decimal (default 15% if 0)
-    sigmas_arr = np.where(iv_arr > 0, np.clip(iv_arr / 100.0, 0.08, 2.5), 0.15)
+    # Determine implied volatility in decimal (strictly use sourced IV; 0.0 when only broker gamma provided)
+    sigmas_arr = np.where(iv_arr > 0, np.clip(iv_arr / 100.0, 0.08, 2.5), np.nan)
     r = RISK_FREE_RATE
 
     # Compute vectorized Greeks for the entire chain
@@ -241,8 +252,9 @@ def vectorized_compute_gex(
         is_call=is_call_arr,
     )
 
-    # Use broker gamma if provided and positive; otherwise use Black-Scholes gamma
-    effective_gamma = np.where(gamma_arr > 0, gamma_arr, greeks["gamma"])
+    # Use broker gamma if provided and positive; otherwise use finite Black-Scholes gamma
+    bs_gamma = np.where(np.isfinite(greeks["gamma"]), greeks["gamma"], 0.0)
+    effective_gamma = np.where(gamma_arr > 0, gamma_arr, bs_gamma)
 
     # Notional Rupee Gamma Exposure
     notional_gamma = effective_gamma * (spot**2) * 0.01 * oi_arr * resolved_lot
@@ -250,7 +262,7 @@ def vectorized_compute_gex(
     # Dealer Delta Exposure (DEX in Crores)
     # Dealer is net short customer options: dealer_delta = -option_delta
     # (negative for calls where delta in [0, 1]; positive for puts where delta in [-1, 0])
-    delta_arr = greeks["delta"]
+    delta_arr = np.where(np.isfinite(greeks["delta"]), greeks["delta"], 0.0)
     dealer_delta = -delta_arr
     dex_cr = (dealer_delta * spot * oi_arr * resolved_lot) / 1e7
 
@@ -258,21 +270,23 @@ def vectorized_compute_gex(
     call_mask = is_call_arr
     put_mask = ~is_call_arr
 
-    total_call_gex = float(np.sum(notional_gamma[call_mask]))
-    total_put_gex = float(np.sum(notional_gamma[put_mask]))
+    total_call_gex = float(np.nansum(notional_gamma[call_mask]))
+    total_put_gex = float(np.nansum(notional_gamma[put_mask]))
     net_gex = total_call_gex - total_put_gex
 
-    total_call_dex = float(np.sum(dex_cr[call_mask]))
-    total_put_dex = float(np.sum(dex_cr[put_mask]))
+    total_call_dex = float(np.nansum(dex_cr[call_mask]))
+    total_put_dex = float(np.nansum(dex_cr[put_mask]))
     net_dex = total_call_dex + total_put_dex
 
     # Dealer Vanna & Charm Exposure in Crores (assuming dealers are net short customer OI)
     # Net Vanna > 0 indicates falling IV forces dealer buying (bullish squeeze tailwind)
     # Net Charm > 0 indicates passing time on expiry forces dealer buying (pin/drift tailwind)
-    vanna_cr = (-greeks["vanna"] * spot * oi_arr * resolved_lot) / 1e7
-    charm_cr = (-greeks["charm"] * spot * oi_arr * resolved_lot) / 1e7
-    net_vanna_cr = float(np.sum(vanna_cr))
-    net_charm_cr = float(np.sum(charm_cr))
+    vanna_safe = np.where(np.isfinite(greeks["vanna"]), greeks["vanna"], 0.0)
+    charm_safe = np.where(np.isfinite(greeks["charm"]), greeks["charm"], 0.0)
+    vanna_cr = (-vanna_safe * spot * oi_arr * resolved_lot) / 1e7
+    charm_cr = (-charm_safe * spot * oi_arr * resolved_lot) / 1e7
+    net_vanna_cr = float(np.nansum(vanna_cr))
+    net_charm_cr = float(np.nansum(charm_cr))
 
     # Fast strike aggregation
     strike_gex: dict[float, float] = defaultdict(float)

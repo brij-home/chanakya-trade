@@ -2894,6 +2894,7 @@ def test_alert_ignition_refreshes_timestamp_and_premium(tmp_path, monkeypatch):
         strike=680.0,
         option_type="CE",
         contract_symbol="HDFCBANK680CE",
+        expiry_date="2027-01-25",
         option_premium=24.70,
         metrics={"volume": 5000000, "oi": 5000000},
         created_at=earlier_str,
@@ -2918,6 +2919,7 @@ def test_alert_ignition_refreshes_timestamp_and_premium(tmp_path, monkeypatch):
         strike=680.0,
         option_type="CE",
         contract_symbol="HDFCBANK680CE",
+        expiry_date="2027-01-25",
         option_premium=22.10,
         underlying_spot=693.80,
         metrics={"volume": 5000000, "oi": 5000000},
@@ -2964,6 +2966,7 @@ def test_symbol_consolidation_respects_session_date(tmp_path, monkeypatch):
     monkeypatch.setattr("engine.auto_alert_engine.datetime", _MockYestDt)
     monkeypatch.setattr("engine.session_runway.datetime", _MockYestDt)
     monkeypatch.setattr("engine.market_dynamics_governor.datetime", _MockYestDt)
+    monkeypatch.setattr("engine.signal_policy.datetime", _MockYestDt)
     engine = AutoAlertEngine(max_buffer=20)
     engine.clear_alerts()
 
@@ -2993,6 +2996,7 @@ def test_symbol_consolidation_respects_session_date(tmp_path, monkeypatch):
     monkeypatch.setattr("engine.auto_alert_engine.datetime", _MockTodayDt)
     monkeypatch.setattr("engine.session_runway.datetime", _MockTodayDt)
     monkeypatch.setattr("engine.market_dynamics_governor.datetime", _MockTodayDt)
+    monkeypatch.setattr("engine.signal_policy.datetime", _MockTodayDt)
 
     # Today's fresh trade for HDFCBANK (different strike or same)
     today_alert = AutoAlert(
@@ -3160,7 +3164,8 @@ def test_offmarket_intraday_suppressed_while_swing_allowed(tmp_path, monkeypatch
         stop_loss=8.0,
         underlying_spot=150.0,
         option_type="PE",
-        contract_symbol="TATASTEEL26DEC300PE",
+        contract_symbol="TATASTEEL27JAN300PE",
+        expiry_date="2027-01-25",
         metrics={
             "rvol": 2.5,
             "has_flow": True,
@@ -3270,6 +3275,7 @@ def test_gamma_blast_and_options_momentum_unified_consolidation(tmp_path, monkey
         strike=680.0,
         option_type="CE",
         contract_symbol="HDFCBANK680CE",
+        expiry_date="2027-01-25",
         option_premium=22.1,
         metrics={"volume": 5000000, "oi": 5000000},
         created_at=now_str,
@@ -3293,6 +3299,7 @@ def test_gamma_blast_and_options_momentum_unified_consolidation(tmp_path, monkey
         strike=690.0,
         option_type="CE",
         contract_symbol="HDFCBANK690CE",
+        expiry_date="2027-01-25",
         option_premium=17.5,
         metrics={"volume": 5000000, "oi": 5000000},
         created_at=now_str,
@@ -3945,6 +3952,7 @@ def test_signal_once_ignited_suppresses_duplicate_telegram_card(monkeypatch, tmp
         stop_loss=32.0,
         option_type="CE",
         strike=1300.0,
+        expiry_date="2027-01-25",
         confidence=88,
         is_live=True,
         environment="LIVE",
@@ -3970,6 +3978,7 @@ def test_signal_once_ignited_suppresses_duplicate_telegram_card(monkeypatch, tmp
         stop_loss=32.0,
         option_type="CE",
         strike=1300.0,
+        expiry_date="2027-01-25",
         confidence=88,
         is_live=True,
         environment="LIVE",
@@ -4248,6 +4257,7 @@ def test_scan_gamma_blasts_anti_storm_pacing_and_indices_only(tmp_path, monkeypa
                     stop_loss=40.0,
                     strike=1000.0,
                     option_type="CE",
+                    expiry_date="2027-01-25",
                     confidence=conf_map[clean],
                     metrics={"vol_oi_ratio": vol_map[clean]},
                     is_live=True,

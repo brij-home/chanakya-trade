@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 _REPO_LEGACY_EOD_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "eod_bars.db"
 DEFAULT_EOD_DB_PATH = app_data_path("eod_bars.db")
 
-_store_lock = threading.Lock()
+_store_lock = threading.RLock()
 _local_connections: dict[int, sqlite3.Connection] = {}
 
 # ── L1 In-Memory Process Caches ──────────────────────────────────────
@@ -83,20 +83,35 @@ def _get_db_path() -> Path:
 
 
 def _get_connection() -> sqlite3.Connection:
-    """Thread-local SQLite connection with WAL journal mode."""
+    """Thread-local SQLite connection with WAL journal mode and dead-thread eviction."""
     tid = threading.get_ident()
     conn = _local_connections.get(tid)
     if conn is None:
-        from engine.db_pool import open_sqlite_connection
+        with _store_lock:
+            conn = _local_connections.get(tid)
+            if conn is None:
+                # Reclaim connections leaked by exited transient worker threads
+                if len(_local_connections) >= 16:
+                    alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+                    for dead_tid in [k for k in list(_local_connections) if k not in alive_tids]:
+                        dead_conn = _local_connections.pop(dead_tid, None)
+                        if dead_conn is not None:
+                            try:
+                                dead_conn.close()
+                            except Exception as exc_dc:
+                                logger.debug(
+                                    "[eod_store] Dead thread connection close note: %s", exc_dc
+                                )
+                from engine.db_pool import open_sqlite_connection
 
-        db_path = _get_db_path()
-        conn = open_sqlite_connection(
-            db_path,
-            timeout_sec=30.0,
-            check_same_thread=False,
-            page_cache_kb=8000,
-        )
-        _local_connections[tid] = conn
+                db_path = _get_db_path()
+                conn = open_sqlite_connection(
+                    db_path,
+                    timeout_sec=30.0,
+                    check_same_thread=False,
+                    page_cache_kb=8000,
+                )
+                _local_connections[tid] = conn
     return conn
 
 
@@ -117,6 +132,11 @@ def reset_store_connections() -> None:
                 logger.warning(f"[eod_store] Error closing connection for thread {tid}: {e}")
         _local_connections.clear()
     clear_l1_caches()
+
+
+def reset_all() -> None:
+    """Uniform hermetic singleton reset hook."""
+    reset_store_connections()
 
 
 def init_eod_store() -> None:

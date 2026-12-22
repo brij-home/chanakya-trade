@@ -145,6 +145,7 @@ def test_deterministic_asymmetric_alert_id(monkeypatch):
         when_to_buy="Buy on volume",
         when_to_wait="Wait if above 7500",
         ltp=7450.0,
+        expiry_date="2027-01-25",
     )
 
     class MockRadar:

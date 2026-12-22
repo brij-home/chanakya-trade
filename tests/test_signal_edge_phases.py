@@ -989,7 +989,7 @@ def test_phase6_runway_neutral_spread_obi_and_coherence_rca_regressions(monkeypa
             return 0.85
 
     monkeypatch.setattr(
-        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol", lambda s: "NSE:INFY26DEC1500PE"
+        "market.fyers_tbt_manager.resolve_tradable_tbt_symbol", lambda s: "NSE:INFY27JAN1500PE"
     )
     monkeypatch.setattr("market.order_book.get_depth_book", lambda s: _MockBook())
     pe_alert = AutoAlert(
@@ -1002,7 +1002,8 @@ def test_phase6_runway_neutral_spread_obi_and_coherence_rca_regressions(monkeypa
         direction="BEARISH",
         derivative_type="OPTION",
         option_type="PE",
-        contract_symbol="NSE:INFY26DEC1500PE",
+        contract_symbol="NSE:INFY27JAN1500PE",
+        expiry_date="2027-01-25",
         headline="INFY 1500 PE Momentum",
         summary="Bearish Put Breakout",
         ltp=42.0,

@@ -200,6 +200,26 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
             </span>
           )}
 
+          {/* Empirical Edge Playbook Tier Badge */}
+          {alert.playbook_tier && alert.playbook_tier !== 'UNRATED' && (
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded font-black font-mono whitespace-nowrap border hidden sm:inline ${
+                alert.playbook_tier === 'CORE_EDGE'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                  : alert.playbook_tier === 'SHADOW_QUARANTINE'
+                  ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                  : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+              }`}
+              title={`Edge Playbook tier: ${alert.playbook_tier} · Size ${alert.playbook_size_mult ?? 1}×${alert.playbook_oos_exp_r != null ? ` · OOS ${Number(alert.playbook_oos_exp_r) >= 0 ? '+' : ''}${Number(alert.playbook_oos_exp_r).toFixed(3)}R` : ''}`}
+            >
+              {alert.playbook_tier === 'CORE_EDGE'
+                ? 'CORE'
+                : alert.playbook_tier === 'SHADOW_QUARANTINE'
+                ? 'SHADOW 0×'
+                : `PROB ${alert.playbook_size_mult ?? 0.5}×`}
+            </span>
+          )}
+
           {/* Options Liquidity Watchdog Badge */}
           {isDerivative && (alert.liquidity_status || alert.bid_ask_spread_pct !== null || alert.metrics?.liquidity) && (
             (() => {
@@ -304,7 +324,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
             <span
               className={`text-[10px] px-2 py-0.5 rounded font-black uppercase whitespace-nowrap border hidden lg:inline ${
                 alert.metrics.tiger_mandate.mandate === 'MOMENTUM_EXPANSION'
-                  ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-500/25 dark:text-amber-300 dark:border-amber-500/50 animate-pulse'
+                  ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-500/25 dark:text-amber-300 dark:border-amber-500/50'
                   : 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/30'
               }`}
               title={`🐅 Tiger Stalker: ${alert.metrics.tiger_mandate.mandate} · ${alert.metrics.tiger_mandate.reason || 'Momentum expansion active'}`}
@@ -342,7 +362,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
 
           {(alert.metrics?.free_roll_locked || alert.metrics?.predatory_pipeline?.cheetah?.status === 'FREE_ROLL_ACTIVE') && (
             <span
-              className="text-[10px] px-2 py-0.5 rounded font-black uppercase whitespace-nowrap bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/25 dark:text-emerald-300 dark:border-emerald-500/50 animate-pulse hidden sm:inline"
+              className="text-[10px] px-2 py-0.5 rounded font-black uppercase whitespace-nowrap bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/25 dark:text-emerald-300 dark:border-emerald-500/50 hidden sm:inline"
               title="🐆 Cheetah Free-Roll: Stop ratcheted to cost/breakeven. Zero downside risk."
             >
               🐆 FREE-ROLL
@@ -395,7 +415,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
           </span>
         )}
 
-        <span className={`inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse flex-shrink-0 ${triggerTimeInfo ? '' : 'ml-auto'}`} title="Live quote feed active" />
+        <span className={`inline-block w-2 h-2 rounded-full bg-emerald-500 flex-shrink-0 ${triggerTimeInfo ? '' : 'ml-auto'}`} title="Live quote feed active" />
       </div>
 
       {/* ── Row 2: Live Price levels + Key Execution Milestones + Instant CTAs ─── */}
@@ -417,12 +437,12 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
         ) : isDerivative && (premiumNum || entryNum) ? (
           <span className={`text-xs font-mono tabular-nums px-2 py-0.5 rounded transition-all duration-200 whitespace-nowrap font-black border border-border/40 ${flashClass || 'bg-panel'}`}>
             {isPureDebitSpread ? 'Debit ' : 'Prem '}<span className="text-gold font-black">{currSym}{fmtP(premiumNum || entryNum)}</span>
-            {liveContract?.ltp && !isTerminal ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse ml-1 align-middle" /> : null}
+            {liveContract?.ltp && !isTerminal ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 ml-1 align-middle" /> : null}
           </span>
         ) : (currentPrice || spotNum || entryNum) ? (
           <span className={`text-xs font-mono tabular-nums px-2 py-0.5 rounded transition-all duration-200 whitespace-nowrap font-black border border-border/40 ${flashClass || 'bg-panel'}`}>
             LTP <span className="text-text font-black">{currSym}{fmt(currentPrice || spotNum || entryNum)}</span>
-            {liveSpot?.ltp && !isTerminal ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse ml-1 align-middle" /> : null}
+            {liveSpot?.ltp && !isTerminal ? <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 ml-1 align-middle" /> : null}
           </span>
         ) : null}
 
@@ -588,7 +608,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
                   })
                 }
               }}
-              className="btn btn-xs text-[10px] px-2 py-0.5 font-bold flex-shrink-0 text-amber-800 hover:text-amber-950 bg-amber-100 hover:bg-amber-200 border border-amber-300 dark:text-amber-300 dark:hover:text-amber-100 dark:bg-amber-500/20 dark:hover:bg-amber-500/30 dark:border-amber-500/40 dark:hover:border-amber-500/60 transition-all rounded animate-pulse"
+              className="btn btn-xs text-[10px] px-2 py-0.5 font-bold flex-shrink-0 text-amber-800 hover:text-amber-950 bg-amber-100 hover:bg-amber-200 border border-amber-300 dark:text-amber-300 dark:hover:text-amber-100 dark:bg-amber-500/20 dark:hover:bg-amber-500/30 dark:border-amber-500/40 dark:hover:border-amber-500/60 transition-all rounded"
               title={`Roll Strike: ${alert.strike_roll_recommendation?.reason || 'Lock in deep ITM gains and roll to liquid ATM strike'}`}
             >🔄 Roll Strike</button>
           )}
@@ -606,7 +626,7 @@ export const AlertCompactRow = memo(function AlertCompactRow({ alert, onSendTele
             }}
             className={`btn btn-xs text-[10px] px-2.5 py-0.5 font-black flex-shrink-0 transition-all rounded shadow-sm ${
               isScratchDirective
-                ? 'text-slate-950 bg-amber-500 hover:bg-amber-400 border border-amber-400/80 animate-pulse'
+                ? 'text-slate-950 bg-amber-500 hover:bg-amber-400 border border-amber-400/80'
                 : 'text-slate-950 bg-emerald-500 hover:bg-emerald-400 border border-emerald-400/80'
             }`}
             title={isScratchDirective ? 'Velocity Stagnation Scratch: Close / square off position near CMP' : '1-Click Trade: Open pre-populated Order Ticket'}

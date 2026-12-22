@@ -260,6 +260,39 @@ class DeepAnalyzer:
         if self.verbose:
             console.print(f"\n[dim]{scorecard.summary()}[/dim]")
 
+        # ── Risk Gate (pre-LLM hard limits, matching MultiAgentAnalyzer) ──
+        try:
+            from engine.risk_gate import compute_allowed_actions
+            from engine.risk_gate_context import format_risk_gate_for_llm
+
+            rg_ltp = 0.0
+            for r in reports:
+                if r.analyst == "Technical" and not r.error and isinstance(r.data, dict):
+                    rg_ltp = float(r.data.get("ltp", 0.0) or r.data.get("close", 0.0) or 0.0)
+                    break
+            rg_dir = (
+                "BEARISH"
+                if "SELL" in str(scorecard.verdict).upper()
+                else ("BULLISH" if "BUY" in str(scorecard.verdict).upper() else "BOTH")
+            )
+            allowed = compute_allowed_actions(
+                symbol,
+                exchange,
+                prices={symbol: rg_ltp} if rg_ltp > 0 else None,
+                direction=rg_dir,  # type: ignore[arg-type]
+            )
+            if not allowed.allowed:
+                return (
+                    f"[RISK GATE BLOCKED — {symbol}]\n\n"
+                    f"{format_risk_gate_for_llm(allowed)}\n\n"
+                    f"Reason: {allowed.block_reason}"
+                )
+        except Exception as exc_rg:
+            return (
+                f"[RISK GATE BLOCKED — {symbol}]\n\n"
+                f"Risk gate evaluation failed: {exc_rg}. No recommendation permitted."
+            )
+
         # ── Phase 2: Debate (reuse MultiAgentAnalyzer's debate) ──
         if self.verbose:
             console.print()

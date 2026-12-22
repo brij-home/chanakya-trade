@@ -277,13 +277,16 @@ class FyersMarketDataMixin:
                     high_price = float(v.get("high_price", 0.0) or 0.0)
                     low_price = float(v.get("low_price", 0.0) or 0.0)
                     prev_close = float(v.get("prev_close_price", 0.0) or 0.0)
-                    ch = float(v.get("ch", 0.0) or 0.0)
-                    chp = float(v.get("chp", 0.0) or 0.0)
-
-                    intraday_range = high_price - low_price
-                    if intraday_range > 0.5 and open_price > 0 and abs(ch) < intraday_range * 0.05:
-                        ch = round(last_price - open_price, 2)
-                        chp = round((ch / open_price * 100), 2) if open_price else 0.0
+                    raw_ch = v.get("ch")
+                    raw_chp = v.get("chp")
+                    if raw_ch is None and prev_close > 0:
+                        ch = round(last_price - prev_close, 2)
+                        chp = round((ch / prev_close) * 100.0, 2)
+                    else:
+                        ch = float(raw_ch or 0.0)
+                        chp = float(raw_chp or 0.0)
+                        if raw_chp is None and prev_close > 0:
+                            chp = round((ch / prev_close) * 100.0, 2)
 
                     def _opt_float(val: Any) -> Optional[float]:
                         if val is None or val == "":

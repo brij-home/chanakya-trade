@@ -3,6 +3,7 @@ import { useChatStore, getActiveSymbol } from '../../store/chatStore'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import { useWsHealthStore } from '../../utils/multiplexStream'
 import { useClientErrorStore } from '../../store/clientErrorStore'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 import { fuzzySearchUniverse, saveRecentSearch, getSymbolExchange } from '../../data/universeData'
 
 const VIEW_COMMANDS = [
@@ -58,6 +59,7 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
   const wsGaps = useWsHealthStore((s) => s.seqGapCount)
   const wsState = useWsHealthStore((s) => s.readyState)
   const clientErrTotal = useClientErrorStore((s) => s.errors.length)
+  const { zIndex } = useOverlayRegistration('command_palette', isOpen, onClose, { handleEscape: false })
 
   useEffect(() => {
     if (isOpen) {
@@ -237,7 +239,8 @@ export default function CommandPalette({ isOpen, onClose, onOpenOrderTicket }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-16 bg-black/40 dark:bg-black/70 backdrop-blur-md p-3 sm:p-4 select-none animate-fade-slide"
+      className="fixed inset-0 flex items-start justify-center pt-16 bg-black/40 dark:bg-black/70 backdrop-blur-md p-3 sm:p-4 select-none animate-fade-slide"
+      style={{ zIndex }}
       onClick={onClose}
     >
       <div

@@ -70,11 +70,13 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
         else None
     )
     dir_str = str(direction or "").upper()
-    type_str = str(
-        getattr(alert, "alert_type", "")
-        or (alert.get("alert_type", "") if isinstance(alert, dict) else "")
+    opt_side_str = str(
+        getattr(alert, "option_type", "")
+        or (alert.get("option_type", "") if isinstance(alert, dict) else "")
     ).upper()
-    if dir_str in ("BULLISH", "BUY") or "CALL" in type_str or "CE" in type_str:
+    _is_bull_roc = dir_str in ("BULLISH", "BUY", "LONG") or opt_side_str == "CE"
+    _is_bear_roc = dir_str in ("BEARISH", "SELL", "SHORT") or opt_side_str == "PE"
+    if _is_bull_roc and not _is_bear_roc:
         if (
             roc_dict
             and roc_dict.get("is_accelerating_down")
@@ -93,7 +95,7 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                 f"Option premium liquidation veto (premium velocity {float(prem_vel):.1f} pts/min)",
                 flags,
             )
-    elif dir_str in ("BEARISH", "SELL") or "PUT" in type_str or "PE" in type_str:
+    elif _is_bear_roc and not _is_bull_roc:
         if (
             roc_dict
             and roc_dict.get("is_accelerating_up")
@@ -497,7 +499,5 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
     )
     if not _ok:
         return False, _msg, flags
-
-    return True, "", flags
 
     return True, "", flags

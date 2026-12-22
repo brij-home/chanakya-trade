@@ -588,7 +588,18 @@ def get_cached_screener_alignment(
 
     fut_bias = str(ctx.get("fut_oi_bias") or "").upper()
     opt_flow = str(ctx.get("opt_flow_bias") or "").upper()
-    is_bull = str(direction or "").upper() in ("BULLISH", "BUY", "LONG")
+    dir_up = str(direction or "").upper()
+    is_bull = dir_up in ("BULLISH", "BUY", "LONG")
+    is_bear = dir_up in ("BEARISH", "SELL", "SHORT")
+    if not is_bull and not is_bear:
+        return {
+            "provenance": ctx.get("provenance"),
+            "conf_delta": 0,
+            "fut_oi_bias": fut_bias or None,
+            "opt_flow_bias": opt_flow or None,
+            "hot_contract_match": False,
+            "matched_screens": ctx.get("matched_screens", []),
+        }
     conf_delta = 0
 
     if fut_bias:
@@ -597,7 +608,7 @@ def get_cached_screener_alignment(
                 conf_delta += 3
             elif fut_bias == "SHORT_BUILDUP":
                 conf_delta -= 4
-        else:
+        elif is_bear:
             if fut_bias in ("SHORT_BUILDUP", "LONG_UNWINDING"):
                 conf_delta += 3
             elif fut_bias == "LONG_BUILDUP":
@@ -616,11 +627,11 @@ def get_cached_screener_alignment(
             "CALL_OPEN_DRIVE",
         )
     ) or (
-        not is_bull
+        is_bear
         and opt_flow
         in (
-            "SHORT_COVERING",
             "PUT_SHORT_COV",
+            "LONG_UNWINDING",
             "PUT_LONG_BUILDUP",
             "CALL_WRITING_WALL",
             "CALL_WRITING_CAP",

@@ -202,14 +202,12 @@ def sync_execution_orders() -> dict[str, Any]:
                 WHERE mode = 'EXECUTE'
                   AND broker_order_id IS NULL
                   AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE')
-                  AND (account_id IS NULL OR account_id = '' OR account_id = 'LIVE_ACCOUNT' OR account_id = ?)
+                  AND account_id = ?
                 """,
                 (broker_acct,),
             ).fetchall()
         else:
-            pending_tag_rows = conn.execute(
-                "SELECT * FROM orders_ledger WHERE mode = 'EXECUTE' AND broker_order_id IS NULL AND status IN ('SUBMITTING', 'UNKNOWN_FREEZE')"
-            ).fetchall()
+            pending_tag_rows = []
         for p_row in pending_tag_rows:
             p_oid = str(p_row["order_id"])
             matched_tag_order = by_tag.get(p_oid) or by_tag.get(
@@ -233,18 +231,13 @@ def sync_execution_orders() -> dict[str, Any]:
                     SELECT * FROM orders_ledger
                     WHERE mode = 'EXECUTE'
                       AND broker_order_id IS NOT NULL
-                      AND (account_id IS NULL OR account_id = '' OR account_id = 'LIVE_ACCOUNT' OR account_id = ?)
+                      AND account_id = ?
                     """,
                     (broker_acct,),
                 ).fetchall()
             ]
         else:
-            known_rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM orders_ledger WHERE mode = 'EXECUTE' AND broker_order_id IS NOT NULL"
-                ).fetchall()
-            ]
+            known_rows = []
 
     known_ids = {str(row["broker_order_id"]) for row in known_rows}
     parent_ids_to_sync: set[str] = set()

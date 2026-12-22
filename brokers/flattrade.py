@@ -267,7 +267,24 @@ _FLATTRADE_RESOLVED_CACHE: BoundedTTLCache[str, Any] = BoundedTTLCache(
     name="flattrade_resolved",
 )
 _FLATTRADE_FUT_TSYM_CACHE: dict[tuple[str, str, str], tuple[str, float]] = {}
+_FLATTRADE_OC_NEG_CACHE: dict[tuple[str, str, str], tuple[float, int, str]] = {}
+_REJECTED_TOKEN_SIG: dict[str, tuple[int, int, str]] = {}
 _CACHE_LOCK = threading.Lock()
+
+
+def _encode_jdata_form(body: dict[str, Any], token: str = "") -> str:
+    """Encode Noren jData form body while escaping JSON delimiters (&, +, %, #) and token."""
+    jdata_safe = (
+        json.dumps(body, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("+", "\\u002b")
+        .replace("%", "\\u0025")
+        .replace("#", "\\u0023")
+    )
+    raw = f"jData={jdata_safe}"
+    if token:
+        raw += f"&jKey={quote(token, safe='')}"
+    return raw
 
 
 def _put_resolved_cache_locked(key: str, value: Any) -> None:
@@ -307,16 +324,25 @@ _GLOBAL_FT_AUTH_BACKOFF_UNTIL: float = 0.0
 _GLOBAL_FT_AUTH_LAST_ERROR: str = ""
 _GLOBAL_FT_AUTH_LAST_WARN_TS: float = 0.0
 
+from brokers.auth_backoff import (  # noqa: E402
+    AuthBackoffStore as _AuthBackoffStore,
+    compute_jittered_backoff as _compute_jittered_backoff,
+    parse_retry_after_sec as _parse_retry_after_sec,
+)
+
+_FT_AUTH_BACKOFF = _AuthBackoffStore("flattrade")
+
 
 def _reset_auth_backoff() -> None:
     global _GLOBAL_FT_AUTH_BACKOFF_UNTIL, _GLOBAL_FT_AUTH_LAST_ERROR, _GLOBAL_FT_AUTH_LAST_WARN_TS
     _GLOBAL_FT_AUTH_BACKOFF_UNTIL = 0.0
     _GLOBAL_FT_AUTH_LAST_ERROR = ""
     _GLOBAL_FT_AUTH_LAST_WARN_TS = 0.0
+    _FT_AUTH_BACKOFF.reset()
 
 
 def _get_ft_auth_backoff_remaining() -> float:
-    return max(0.0, _GLOBAL_FT_AUTH_BACKOFF_UNTIL - time.time())
+    return max(0.0, _GLOBAL_FT_AUTH_BACKOFF_UNTIL - time.time(), _FT_AUTH_BACKOFF.remaining())
 
 
 def _record_ft_auth_failure(err_str: str) -> None:
@@ -327,8 +353,12 @@ def _record_ft_auth_failure(err_str: str) -> None:
         tok in upper
         for tok in ("INVALID_IP", "INVALID_SESSION", "TIMED OUT", "TIMEOUT", "CONNECTION")
     )
-    cooldown = 300.0 if is_slow_or_block else 60.0
-    _GLOBAL_FT_AUTH_BACKOFF_UNTIL = time.time() + cooldown
+    base_cd = 300.0 if is_slow_or_block else 60.0
+    rem = _FT_AUTH_BACKOFF.record_failure(
+        err_str,
+        cooldown_sec=_compute_jittered_backoff(base_cd, 1, max_sec=600.0, max_exp=1),
+    )
+    _GLOBAL_FT_AUTH_BACKOFF_UNTIL = max(_GLOBAL_FT_AUTH_BACKOFF_UNTIL, time.time() + rem)
 
 
 def _today_ist() -> str:
@@ -475,10 +505,11 @@ class FlattradeAPI(BrokerAPI):
         from market.http_pool import get_cached_ssl_context
 
         self._client = httpx.Client(
-            timeout=httpx.Timeout(10.0, connect=5.0),
+            timeout=httpx.Timeout(10.0, connect=3.05),
             verify=get_cached_ssl_context(),
         )
         self._ws = None
+        self._ws_connected: bool = False
         self._ws_thread: Optional[threading.Thread] = None
         self._ws_stop = threading.Event()
         self._ws_wake = threading.Event()
@@ -529,9 +560,18 @@ class FlattradeAPI(BrokerAPI):
         try:
             if not self.token_file.exists():
                 return False
+            st = self.token_file.stat()
+            tf_key = str(self.token_file)
+            today_str = _today_ist()
+            rej = _REJECTED_TOKEN_SIG.get(tf_key)
+            if rej == (st.st_mtime_ns, st.st_size, today_str):
+                self._token = ""
+                self._token_date = ""
+                self._token_updated_at = None
+                return False
             data = json.loads(self.token_file.read_text(encoding="utf-8"))
             token_date = data.get("token_date", "")
-            if data.get("token") and token_date == _today_ist():
+            if data.get("token") and token_date == today_str:
                 parsed_updated_at: Optional[datetime] = None
                 raw_upd = data.get("updated_at")
                 if isinstance(raw_upd, str) and raw_upd.strip():
@@ -540,6 +580,7 @@ class FlattradeAPI(BrokerAPI):
                     except ValueError:
                         parsed_updated_at = None
                 if self._is_past_daily_cutoff(parsed_updated_at):
+                    _REJECTED_TOKEN_SIG[tf_key] = (st.st_mtime_ns, st.st_size, today_str)
                     log.info(
                         "[Flattrade] Cached token pre-dates 06:30 IST daily reset; requiring fresh session."
                     )
@@ -547,6 +588,7 @@ class FlattradeAPI(BrokerAPI):
                     self._token_date = ""
                     self._token_updated_at = None
                     return False
+                _REJECTED_TOKEN_SIG.pop(tf_key, None)
                 self._token = data["token"]
                 self._token_date = token_date
                 self._token_updated_at = parsed_updated_at
@@ -655,9 +697,13 @@ class FlattradeAPI(BrokerAPI):
         ):
             now = time.time()
             with _GLOBAL_FT_AUTH_LOCK:
-                if (self._token and self._token_date == _today_ist()) or self._load_token():
+                if (
+                    self._token
+                    and self._token_date == _today_ist()
+                    and not self._is_past_daily_cutoff(getattr(self, "_token_updated_at", None))
+                ) or self._load_token():
                     return True
-                rem = _GLOBAL_FT_AUTH_BACKOFF_UNTIL - now
+                rem = _get_ft_auth_backoff_remaining()
                 if rem > 0:
                     global _GLOBAL_FT_AUTH_LAST_WARN_TS
                     if now - _GLOBAL_FT_AUTH_LAST_WARN_TS >= 120.0:
@@ -672,7 +718,8 @@ class FlattradeAPI(BrokerAPI):
                     return bool(self._token and self._token_date == _today_ist())
                 except Exception as e_login:
                     err_str = str(e_login)
-                    _record_ft_auth_failure(err_str)
+                    if _get_ft_auth_backoff_remaining() <= 0:
+                        _record_ft_auth_failure(err_str)
                     log.warning(f"[Flattrade] Headless auto-login attempt failed: {err_str}")
                     return False
         return False
@@ -691,8 +738,30 @@ class FlattradeAPI(BrokerAPI):
         """
         Executes a 100% headless automated login using User ID, Password, TOTP,
         API Key, and API Secret via Flattrade's auth API.
+        Protected by in-process + cross-process locks and persisted auth backoff.
         """
+        from config.paths import app_data_path
+        from engine.file_lock import file_lock
+
         self._ensure_credentials()
+        with _GLOBAL_FT_AUTH_LOCK, file_lock(app_data_path("flattrade_auth_login"), timeout_s=15.0):
+            force_refresh = bool(kwargs.get("force_refresh", False))
+            if not force_refresh and self._load_token():
+                profile = self._user_profile or self.get_profile()
+                _reset_auth_backoff()
+                return profile
+            rem = _get_ft_auth_backoff_remaining()
+            if not force_refresh and rem > 0:
+                raise RuntimeError(
+                    f"Flattrade auto-login in cooldown ({rem:.0f}s remaining): {_GLOBAL_FT_AUTH_LAST_ERROR}"
+                )
+            try:
+                return self._complete_login_locked(**kwargs)
+            except Exception as e_login:
+                _record_ft_auth_failure(str(e_login))
+                raise
+
+    def _complete_login_locked(self, **kwargs) -> UserProfile:
         user_id = (kwargs.get("user_id") or self.user_id).strip().upper()
         password = kwargs.get("password") or self._password
         totp_secret = kwargs.get("totp_secret") or self._totp_secret
@@ -836,8 +905,8 @@ class FlattradeAPI(BrokerAPI):
         self._account_id = ""
         self._user_profile = None
         try:
-            if TOKEN_FILE.exists():
-                TOKEN_FILE.unlink()
+            if self.token_file.exists():
+                self.token_file.unlink()
         except OSError as e_suppressed:
             logger.debug(f"[brokers.flattrade] Non-fatal token file unlink error: {e_suppressed}")
         if hasattr(self, "_client") and self._client is not None:
@@ -860,16 +929,6 @@ class FlattradeAPI(BrokerAPI):
 
         body = dict(payload)
         body.setdefault("uid", self.user_id)
-        # Flattrade expects literal JSON delimiters in jData, while '&'/'+'/'%'/'#' in symbols
-        # (e.g. M&M) must be JSON-escaped (\u0026) so form encoding does not split parameters.
-        jdata_safe = (
-            json.dumps(body, separators=(",", ":"))
-            .replace("&", "\\u0026")
-            .replace("+", "\\u002b")
-            .replace("%", "\\u0025")
-            .replace("#", "\\u0023")
-        )
-        raw_body = f"jData={jdata_safe}"
         used_token = ""
         if authenticated:
             if not self._token:
@@ -878,7 +937,7 @@ class FlattradeAPI(BrokerAPI):
                         f"[Flattrade] Broker unauthenticated for {endpoint}. Please log in."
                     )
             used_token = self._token
-            raw_body += f"&jKey={quote(used_token, safe='')}"
+        raw_body = _encode_jdata_form(body, used_token if authenticated else "")
 
         # Rate Governor pacing (fail-closed outside explicit ORDER priority to prevent 429 storms)
         gate = None
@@ -893,15 +952,16 @@ class FlattradeAPI(BrokerAPI):
                 "PositionBook",
                 "OrderBook",
                 "TradeBook",
+                "SingleOrdHist",
                 "Holdings",
                 "Limits",
             ):
                 category = FlattradeCallCategory.URGENT_QUOTE
             elif endpoint in ("GetQuotes", "Touchline"):
                 category = FlattradeCallCategory.SCANNER_QUOTE
-            elif endpoint in ("GetTPSeries", "TPSeries"):
+            elif endpoint in ("GetTPSeries", "TPSeries", "EODChartData"):
                 category = FlattradeCallCategory.HISTORICAL
-            elif endpoint in ("GetSecurityInfo", "SearchScrip"):
+            elif endpoint in ("GetSecurityInfo", "SearchScrip", "GetOptionChain"):
                 category = FlattradeCallCategory.DEPTH
 
             gate = get_flattrade_rate_gate()
@@ -917,21 +977,67 @@ class FlattradeAPI(BrokerAPI):
                 gate_timeout = 12.0
             acquired = gate.acquire(category=category, timeout=gate_timeout)
         except Exception as e_gate:
-            log.debug(f"[Flattrade] Rate gate bypass notice: {e_gate}")
-            acquired = True
+            log.warning(f"[Flattrade] Rate gate error for {endpoint} (failing closed): {e_gate}")
+            acquired = False
+            category = None
 
         if not acquired:
-            msg = f"[Flattrade] Rate gate wait timed out for {endpoint} ({category.name})"
+            cat_lbl = category.name if category is not None else "RATE_GATE_UNAVAILABLE"
+            msg = f"[Flattrade] Rate gate wait timed out/failed for {endpoint} ({cat_lbl})"
             log.warning(msg)
             raise TimeoutError(msg)
 
-        response = self._client.post(
-            f"{self.api_url}{endpoint}",
-            content=raw_body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        is_order_mutation = endpoint in (
+            "PlaceOrder",
+            "ModifyOrder",
+            "CancelOrder",
+            "ExitSnoOrder",
+            "Logout",
         )
-        if response.status_code == 429 and gate is not None:
-            gate.notify_rate_limited(2.0)
+        req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        response = None
+        for attempt in range(2):
+            try:
+                response = self._client.post(
+                    f"{self.api_url}{endpoint}",
+                    content=raw_body,
+                    headers=req_headers,
+                )
+            except (httpx.ConnectTimeout, httpx.ConnectError) as exc_conn:
+                if not is_order_mutation and attempt == 0:
+                    delay_s = _compute_jittered_backoff(
+                        0.45, 1, max_sec=1.0, max_exp=0, jitter_frac=0.5
+                    )
+                    log.debug(
+                        "[Flattrade] Transient connect failure on %s (%s); retrying once in %.2fs",
+                        endpoint,
+                        exc_conn,
+                        delay_s,
+                    )
+                    time.sleep(delay_s)
+                    continue
+                raise
+            if response.status_code == 429:
+                retry_hint = _parse_retry_after_sec(response, min_sec=1.5, max_sec=65.0)
+                if gate is not None:
+                    gate.notify_rate_limited(retry_hint if retry_hint is not None else 4.0)
+                break
+            if not is_order_mutation and attempt == 0 and response.status_code in (502, 503, 504):
+                delay_s = _compute_jittered_backoff(
+                    0.45, 1, max_sec=1.2, max_exp=0, jitter_frac=0.5
+                )
+                log.debug(
+                    "[Flattrade] Transient HTTP %s on %s; retrying once in %.2fs",
+                    response.status_code,
+                    endpoint,
+                    delay_s,
+                )
+                time.sleep(delay_s)
+                continue
+            break
+        assert response is not None
+        if response.status_code < 400 and gate is not None and hasattr(gate, "record_success"):
+            gate.record_success()
         if endpoint == "SearchScrip" and response.status_code == 404:
             return {"stat": "Ok", "values": []}
 
@@ -945,11 +1051,11 @@ class FlattradeAPI(BrokerAPI):
                     if not (self._load_token() and self._token != used_token):
                         self.complete_login()
             body["uid"] = self.user_id
-            retry_raw = f"jData={json.dumps(body, separators=(',', ':'))}&jKey={self._token}"
+            retry_raw = _encode_jdata_form(body, self._token)
             r2 = self._client.post(
                 f"{self.api_url}{endpoint}",
                 content=retry_raw,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                headers=req_headers,
             )
             r2.raise_for_status()
             res2 = r2.json()
@@ -1744,30 +1850,42 @@ class FlattradeAPI(BrokerAPI):
                 return []
             fut_tsym = anchor_tsym
         else:
-            # Nearest/default chain: resolve front future anchor in one cached SearchScrip call
+            # Nearest/default chain: resolve front future anchor in one cached SearchScrip call.
+            # Supports both NFO (NIFTY29DEC26F) and BFO (SENSEX26DECFUT / BANKEX26DECFUT) strictly
+            # anchored to the exact root so NIFTY never silently picks NIFTYNXT50 and SENSEX never
+            # picks SENSEX50.
             cache_k = (exch, clean_sym, _today_ist())
             now_mono = time.monotonic()
             with _CACHE_LOCK:
                 cached_fut = _FLATTRADE_FUT_TSYM_CACHE.get(cache_k)
             if cached_fut and (now_mono - cached_fut[1]) < _FUT_TSYM_TTL_SEC:
                 fut_tsym = cached_fut[0]
+                if not fut_tsym:
+                    return []
             else:
+                fut_tsym = ""
                 try:
                     search_res = self._post("SearchScrip", {"exch": exch, "stext": clean_sym})
                     vals = search_res.get("values", [])
-                    pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(\d{{2}})?F$")
-                    matching_futures = [v for v in vals if pat.match(v.get("tsym", ""))]
+                    pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(?:\d{{2}}F|FUT)$")
+                    matching_futures = [
+                        v for v in vals if pat.match(str(v.get("tsym", "")).upper().strip())
+                    ]
                     if matching_futures:
-                        fut_tsym = matching_futures[0].get("tsym")
-                    else:
-                        fut_vals = [v for v in vals if str(v.get("tsym", "")).endswith("F")]
-                        fut_tsym = fut_vals[0].get("tsym") if fut_vals else clean_sym
-                    if not fut_tsym:
-                        fut_tsym = clean_sym
-                    with _CACHE_LOCK:
-                        _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
+                        fut_tsym = str(matching_futures[0].get("tsym") or "").strip()
+                        with _CACHE_LOCK:
+                            _FLATTRADE_FUT_TSYM_CACHE[cache_k] = (fut_tsym, now_mono)
                 except Exception as e_suppressed:
                     logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
+                if not fut_tsym:
+                    with _CACHE_LOCK:
+                        _FLATTRADE_FUT_TSYM_CACHE[cache_k] = ("", now_mono)
+                    log.warning(
+                        "[Flattrade] No exact-root future anchor found for %s on %s; skipping GetOptionChain to prevent wrong-underlying or 400 loop.",
+                        clean_sym,
+                        exch,
+                    )
+                    return []
 
             spot_price = self._resolve_option_chain_spot(
                 clean_sym,
@@ -1796,7 +1914,43 @@ class FlattradeAPI(BrokerAPI):
             payload["exd"] = target_exp_d.strftime("%d-%b-%Y").upper()
         elif expiry:
             payload["exd"] = expiry
-        result = self._post("GetOptionChain", payload)
+        neg_key = (exch, clean_sym, str(payload.get("exd") or "nearest"))
+        now_neg = time.monotonic()
+        with _CACHE_LOCK:
+            neg_entry = _FLATTRADE_OC_NEG_CACHE.get(neg_key)
+        if neg_entry and now_neg < neg_entry[0]:
+            log.debug(
+                "[Flattrade] Skipping GetOptionChain for %s (%s): negative-cached for %.0fs (%s)",
+                clean_sym,
+                exch,
+                neg_entry[0] - now_neg,
+                neg_entry[2],
+            )
+            return []
+
+        try:
+            result = self._post("GetOptionChain", payload)
+        except httpx.HTTPStatusError as exc_http:
+            status_code = exc_http.response.status_code if exc_http.response is not None else 0
+            if 400 <= status_code < 500 and status_code not in (401, 408, 429):
+                with _CACHE_LOCK:
+                    prev_entry = _FLATTRADE_OC_NEG_CACHE.get(neg_key)
+                    hits = (prev_entry[1] + 1) if prev_entry else 1
+                    ttl = min(180.0 * (2 ** min(hits - 1, 3)), 900.0)
+                    msg = f"HTTP {status_code} ({fut_tsym})"
+                    _FLATTRADE_OC_NEG_CACHE[neg_key] = (time.monotonic() + ttl, hits, msg)
+                log.warning(
+                    "[Flattrade] GetOptionChain rejected %s (%s, tsym=%s) with HTTP %s; negative-cached %.0fs.",
+                    clean_sym,
+                    exch,
+                    fut_tsym,
+                    status_code,
+                    ttl,
+                )
+                return []
+            raise
+        with _CACHE_LOCK:
+            _FLATTRADE_OC_NEG_CACHE.pop(neg_key, None)
         rows = self._rows(result, "values")
         if not rows:
             return []
@@ -1921,6 +2075,17 @@ class FlattradeAPI(BrokerAPI):
     # ── Orders & Execution ───────────────────────────────────────────────
 
     def place_order(self, order: OrderRequest) -> OrderResponse:
+        prod_u = str(order.product or "").upper().strip()
+        if prod_u in ("CO", "BO"):
+            raise ValueError(
+                f"Flattrade Pi Connect v2 does not permit {prod_u} orders under SEBI retail compliance."
+            )
+        exch_u = str(order.exchange or "").upper().strip()
+        val_u = str(order.validity or "DAY").upper().strip()
+        if exch_u == "MCX" and val_u == "IOC":
+            raise ValueError(
+                "Flattrade Pi Connect v2 blocks IOC validity on MCX commodity contracts."
+            )
         resolved = self._resolve_instrument(f"{order.exchange}:{order.symbol}")
         payload: dict[str, Any] = {
             "actid": self.account_id,
@@ -2141,6 +2306,7 @@ class FlattradeAPI(BrokerAPI):
                 elif msg_type in {"ak", "ck"}:
                     stat = str(msg.get("s", "")).upper()
                     if stat == "OK":
+                        self._ws_connected = True
                         log.info("[Flattrade] WebSocket connection acknowledged and authenticated.")
                         sub_lock = getattr(self, "_sub_lock", None)
                         if sub_lock is not None:
@@ -2157,6 +2323,7 @@ class FlattradeAPI(BrokerAPI):
                         if depth_subs_snap:
                             self._send_subscription_batches(ws, depth_subs_snap, task="d")
                     else:
+                        self._ws_connected = False
                         log.warning(
                             f"[Flattrade] WebSocket authentication rejected ({msg}). "
                             "Invalidating cached session token and closing socket."
@@ -2216,6 +2383,7 @@ class FlattradeAPI(BrokerAPI):
             _hb_stop.set()
 
         def _on_close(ws, close_status_code, close_msg):
+            self._ws_connected = False
             _stop_heartbeat()
             log.info(f"[Flattrade] WebSocket closed: code={close_status_code}, msg={close_msg}")
             if close_status_code == 1008:
@@ -2468,6 +2636,7 @@ class FlattradeAPI(BrokerAPI):
             self.subscribe(instruments)
 
     def stop_websocket(self) -> None:
+        self._ws_connected = False
         self._ws_stop.set()
         wake_evt = getattr(self, "_ws_wake", None)
         if wake_evt is not None:

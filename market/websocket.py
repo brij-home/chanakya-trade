@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -223,9 +224,16 @@ def _to_ws_symbol(instrument: str) -> str:
             logger.debug(f"[market.websocket] Non-fatal exception suppressed: {e_suppressed}")
 
         # Already in Fyers format (has -EQ, -INDEX, FUT, options, etc.)
-        if sym_upper.endswith(
-            ("-EQ", "-INDEX", "-BE", "-SM", "-BZ", "-GB", "FUT", "CE", "PE")
-        ) or exch_upper in ("MCX", "CDS"):
+        # Also guard Flattrade Noren option/future tsyms (e.g. NIFTY29DEC26P25350 / NIFTY29DEC26F)
+        # so they are never corrupted into invalid cash-equity '-EQ' symbols.
+        _is_noren_deriv = bool(
+            re.match(r"^[A-Z0-9&-]+?\d{2}[A-Z]{3}\d{2}(?:[CP]\d+(?:\.\d+)?|F)$", sym_upper)
+        )
+        if (
+            sym_upper.endswith(("-EQ", "-INDEX", "-BE", "-SM", "-BZ", "-GB", "FUT", "CE", "PE"))
+            or _is_noren_deriv
+            or exch_upper in ("MCX", "CDS")
+        ):
             if (
                 exch_upper in ("BSE", "BFO")
                 and sym_upper.endswith(("FUT", "CE", "PE"))

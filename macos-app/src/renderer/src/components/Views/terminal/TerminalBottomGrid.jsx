@@ -182,7 +182,7 @@ export default function TerminalBottomGrid({
                   {tfItem.tf}
                 </span>
                 <div>
-                  <span className="font-semibold text-text text-xs block">{tfItem.signal || 'Analysis Pending'}</span>
+                  <span className="font-semibold text-text text-xs block">{tfItem.signal || 'Unavailable'}</span>
                   <span className="text-[10px] text-muted">{tfItem.key_level || '—'}</span>
                 </div>
               </div>

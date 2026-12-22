@@ -141,11 +141,20 @@ def run_command(
         reader_thread.join(timeout=timeout)
 
         if reader_thread.is_alive():
-            proc.kill()
             try:
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+                else:
+                    proc.kill()
                 proc.wait(timeout=5)
-            except Exception:
-                pass
+            except Exception as exc_kill:
+                logger.debug(f"[shift_left_check] Process tree cleanup note: {exc_kill}")
             duration = time.perf_counter() - start
             print(f"  ❌ TIMEOUT ({duration:.2f}s exceeded {timeout}s limit): {title}", flush=True)
             return (
@@ -983,11 +992,13 @@ def main() -> int:
                 str(worker_count),
                 "--dist",
                 "loadscope",
+                "-o",
+                "faulthandler_timeout=45",
                 "--maxfail=15",
                 "-q",
                 "--tb=line",
             ],
-            timeout=max(480.0, float(len(all_test_files)) * 10.0),
+            timeout=min(600.0, max(300.0, float(len(all_test_files)) * 1.5)),
             stream=True,
             env_overrides=ci_test_env,
         )

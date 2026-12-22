@@ -812,6 +812,8 @@ def evaluate_regime_adaptation(
             "BOTTOM_REVERSAL",
             "SMC_SWEEP",
             "INSTITUTIONAL_REVERSAL",
+            "INSTITUTIONAL_BOTTOM_REVERSAL",
+            "INSTITUTIONAL_TOP_REVERSAL",
             "LIQUIDITY_INVERSION",
             "TURTLE_SOUP_SWEEP",
         )

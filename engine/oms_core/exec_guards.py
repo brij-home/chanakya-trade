@@ -312,7 +312,8 @@ def _prepare_live_pretrade_context(
                 "No timestamped fresh quote was available for live pre-trade validation."
             )
 
-        _funds = ol_facade().get_cached_broker_funds(_ctx_broker, max_age=5.0)
+        # Live EXECUTE pretrade always fetches fresh uncached broker funds (max_age=0.0)
+        _funds = ol_facade().get_cached_broker_funds(_ctx_broker, max_age=0.0)
         _available_cash = (
             _funds.available_cash
             if hasattr(_funds, "available_cash")

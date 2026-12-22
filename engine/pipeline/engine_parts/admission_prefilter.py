@@ -323,6 +323,7 @@ class EngineAdmissionPrefilterMixin:
                     alert.details = {}
                 if "_raw_base_confidence" not in alert.details and alert.confidence is not None:
                     alert.details["_raw_base_confidence"] = int(alert.confidence)
+                alert.details["_cb_multiplier"] = float(multiplier)
 
                 if multiplier != 1.0:
                     orig_conf = int(alert.details.get("_raw_base_confidence", alert.confidence))

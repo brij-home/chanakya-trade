@@ -547,11 +547,17 @@ def generate_quantitative_fallback(
             is_pe_trade = "PUT" in action or direction == "BEARISH"
 
         if is_pe_trade:
+            from config.quant_policy import BENCHMARK_HEADWIND_VETO_PCT
+
             n_chg_pe = flags.get("nifty_change_pct")
             if n_chg_pe is None and isinstance(metrics, dict):
                 n_chg_pe = metrics.get("nifty_change_pct")
             is_decoupler_pe = flags.get("decoupler_status") == "VERIFIED_DECOUPLER"
-            if n_chg_pe is not None and float(n_chg_pe) >= 0.35 and not is_decoupler_pe:
+            if (
+                n_chg_pe is not None
+                and float(n_chg_pe) >= BENCHMARK_HEADWIND_VETO_PCT
+                and not is_decoupler_pe
+            ):
                 return result_cls(
                     status="REJECTED",
                     score=40,
@@ -572,12 +578,22 @@ def generate_quantitative_fallback(
             logic = f"Quant-validated {opt_lbl} Call momentum: bullish momentum holds with favorable 1:{rr:.1f} R:R premium expansion asymmetry."
             trap = f"Watch for overhead resistance or IV crush near target ₹{t1:,.1f}{friday_warning}; scale 50% profit at T1 and trail SL to breakeven."
             guidance = f"Buy CE near ₹{ltp:,.1f}{anchor_note}; strictly invalidate if option premium drops below ₹{sl:,.1f}."
+    elif direction in ("NEUTRAL", "RANGE_BOUND", "SIDEWAYS", "DELTA_NEUTRAL"):
+        logic = f"Quant-validated neutral {sym} structure: defined-risk corridor with 1:{rr:.1f} payoff symmetry."
+        trap = "Monitor wing-breach risk on sudden directional expansion or realized volatility spike beyond breakevens."
+        guidance = f"Manage defined-risk {sym} structure around pre-defined max loss and profit-target bands."
     elif direction in ("BEARISH", "SHORT", "SELL"):
+        from config.quant_policy import BENCHMARK_HEADWIND_VETO_PCT
+
         n_chg_short = flags.get("nifty_change_pct")
         if n_chg_short is None and isinstance(metrics, dict):
             n_chg_short = metrics.get("nifty_change_pct")
         is_decoupler_short = flags.get("decoupler_status") == "VERIFIED_DECOUPLER"
-        if n_chg_short is not None and float(n_chg_short) >= 0.35 and not is_decoupler_short:
+        if (
+            n_chg_short is not None
+            and float(n_chg_short) >= BENCHMARK_HEADWIND_VETO_PCT
+            and not is_decoupler_short
+        ):
             return result_cls(
                 status="REJECTED",
                 score=40,
@@ -595,11 +611,17 @@ def generate_quantitative_fallback(
             f"Short near ₹{ltp:,.1f}; invalidate trade immediately if price reclaims ₹{sl:,.1f}."
         )
     else:
+        from config.quant_policy import BENCHMARK_HEADWIND_VETO_PCT
+
         n_chg_fb = flags.get("nifty_change_pct")
         if n_chg_fb is None and isinstance(metrics, dict):
             n_chg_fb = metrics.get("nifty_change_pct")
         is_decoupler_fb = flags.get("decoupler_status") == "VERIFIED_DECOUPLER"
-        if n_chg_fb is not None and float(n_chg_fb) <= -0.50 and not is_decoupler_fb:
+        if (
+            n_chg_fb is not None
+            and float(n_chg_fb) <= -BENCHMARK_HEADWIND_VETO_PCT
+            and not is_decoupler_fb
+        ):
             return result_cls(
                 status="REJECTED",
                 score=40,

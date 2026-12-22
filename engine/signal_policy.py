@@ -1418,6 +1418,8 @@ def evaluate_candidate_policy(
                         "BOTTOM_REVERSAL",
                         "SMC_SWEEP",
                         "INSTITUTIONAL_REVERSAL",
+                        "INSTITUTIONAL_BOTTOM_REVERSAL",
+                        "INSTITUTIONAL_TOP_REVERSAL",
                         "LIQUIDITY_INVERSION",
                         "TURTLE_SOUP_SWEEP",
                     )
@@ -1509,6 +1511,106 @@ def evaluate_candidate_policy(
             logger.debug(f"[SignalPolicy] Index tide evaluation note: {e_tide}")
 
     # ─────────────────────────────────────────────────────────────────────────
+    # Phase B2b: Midday Chop Shield (11:30–13:15 IST from quant_policy SSOT)
+    # Empirical basis: 2-mo 11:30 slot PF=0.56 (-33.66R); recent 12:30-13:30 PF=0.05.
+    # Exempts CORE_EDGE structural reversals, armed triggers, and neutral spreads.
+    # ─────────────────────────────────────────────────────────────────────────
+    if (
+        not is_comm_or_crypto
+        and not skip_empirical_filters
+        and ctx.segment == "FNO_INDEX"
+        and str(getattr(alert, "time_horizon", "") or "INTRADAY").upper() == "INTRADAY"
+    ):
+        from config.quant_policy import MIDDAY_LULL_END_HHMM, MIDDAY_LULL_START_HHMM
+
+        _b2b_ts = getattr(alert, "triggered_at", None) or getattr(alert, "created_at", None)
+        _b2b_hhmm: Optional[int] = None
+        if _b2b_ts and len(str(_b2b_ts)) >= 16:
+            _s_ts = str(_b2b_ts)
+            if _s_ts[11:13].isdigit() and _s_ts[14:16].isdigit():
+                _b2b_hhmm = int(_s_ts[11:13]) * 100 + int(_s_ts[14:16])
+        _b2b_exempt = str(detector_slug or "").upper() in (
+            "TOP_REVERSAL",
+            "BOTTOM_REVERSAL",
+            "INSTITUTIONAL_REVERSAL",
+            "INSTITUTIONAL_BOTTOM_REVERSAL",
+            "INSTITUTIONAL_TOP_REVERSAL",
+            "SMT_SWEEP",
+            "LIQUIDITY_INVERSION",
+            "TURTLE_SOUP_SWEEP",
+            "GAME_THEORY_TRAP_FADE",
+            "LEVEL_ARMED_TRIGGER",
+            "DEFINED_RISK_NEUTRAL",
+            "IRON_CONDOR",
+            "SHORT_STRADDLE",
+            "SHORT_STRANGLE",
+            "CREDIT_SPREAD",
+        )
+        if (
+            _b2b_hhmm is not None
+            and MIDDAY_LULL_START_HHMM <= _b2b_hhmm < MIDDAY_LULL_END_HHMM
+            and not _b2b_exempt
+        ):
+            _b2b_tod_rvol = float(
+                ctx.feature_snapshot.get("tod_rvol") or ctx.feature_snapshot.get("rvol") or 0.0
+            )
+            _b2b_arch = str(ctx.feature_snapshot.get("day_archetype") or "").upper()
+            _b2b_conf = float(getattr(alert, "confidence", 0) or 0)
+            if _b2b_arch == "TREND_DAY" or _b2b_tod_rvol >= 1.5 or _b2b_conf >= 88:
+                gate_verdicts.append(
+                    GateVerdict(
+                        gate_name="MIDDAY_CHOP_SHIELD",
+                        category="CONTEXT",
+                        status="ADAPT",
+                        reason=(
+                            f"Midday lull ({MIDDAY_LULL_START_HHMM:04d}-{MIDDAY_LULL_END_HHMM:04d} IST): "
+                            f"trend/volume confirmed (tod_rvol={_b2b_tod_rvol:.2f}, arch={_b2b_arch or 'UNKNOWN'}, conf={_b2b_conf:.0f}); "
+                            "capping size at 0.50x."
+                        ),
+                        evidence={
+                            "hhmm": _b2b_hhmm,
+                            "tod_rvol": _b2b_tod_rvol,
+                            "day_archetype": _b2b_arch,
+                            "size_multiplier": 0.50,
+                        },
+                        is_safety_gate=False,
+                    )
+                )
+            else:
+                blocking = GateVerdict(
+                    gate_name="MIDDAY_CHOP_SHIELD",
+                    category="CONTEXT",
+                    status="REJECT",
+                    reason=(
+                        f"Midday chop shield ({MIDDAY_LULL_START_HHMM:04d}-{MIDDAY_LULL_END_HHMM:04d} IST): "
+                        "suppressing non-reversal index momentum setup without trend expansion "
+                        "(requires TREND_DAY, tod_rvol >= 1.5, or confidence >= 88)."
+                    ),
+                    evidence={
+                        "hhmm": _b2b_hhmm,
+                        "tod_rvol": _b2b_tod_rvol,
+                        "day_archetype": _b2b_arch,
+                        "detector": detector_slug,
+                    },
+                    is_safety_gate=False,
+                    veto_code=PolicyVetoCode.QUALITY_GATE_VETO.value,
+                )
+                gate_verdicts.append(blocking)
+                latency = (time.perf_counter() - t0) * 1000.0
+                return _build_result(
+                    "REJECT",
+                    "SHADOW_ONLY",
+                    "REJECTED",
+                    "VETOED",
+                    gate_verdicts,
+                    blocking,
+                    ctx,
+                    now_str,
+                    latency,
+                    cache_key,
+                )
+
+    # ─────────────────────────────────────────────────────────────────────────
 
     # Phase B3: Institutional Sector Support Gate
 
@@ -1592,7 +1694,7 @@ def evaluate_candidate_policy(
                         is_sector_support = bool(
                             quad in ("LAGGING", "WEAKENING")
                             or rs_intra <= -0.20
-                            or align in ("HEADWIND", "NEUTRAL")
+                            or align in ("HEADWIND", "SEVERE_HEADWIND")
                         )
 
                         if not is_sector_support and quad == "LEADING" and rs_intra > 0.50:
@@ -1673,9 +1775,23 @@ def evaluate_candidate_policy(
                 if is_monthly_physical_expiry_week(
                     str(exp_date_val) if exp_date_val else None, symbol=clean_sym, ref_dt=now_dt
                 ):
-                    pref_veh = getattr(alert, "preferred_vehicle", "") or ""
-
-                    is_spread = "SPREAD" in pref_veh or "SPREAD" in getattr(alert, "action", "")
+                    pref_veh = str(getattr(alert, "preferred_vehicle", "") or "").upper()
+                    _ap = getattr(alert, "actionable_plan", None) or {}
+                    _ap_veh = (
+                        str(_ap.get("preferred_vehicle", "") or "").upper()
+                        if isinstance(_ap, dict)
+                        else ""
+                    )
+                    _ap_act = (
+                        str(_ap.get("action", "") or "").upper() if isinstance(_ap, dict) else ""
+                    )
+                    _deriv_t = str(getattr(alert, "derivative_type", "") or "").upper()
+                    is_spread = (
+                        _deriv_t == "SPREAD"
+                        or "SPREAD" in pref_veh
+                        or "SPREAD" in _ap_veh
+                        or "SPREAD" in _ap_act
+                    )
 
                     metrics_m = getattr(alert, "metrics", {}) or {}
 

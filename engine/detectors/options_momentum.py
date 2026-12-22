@@ -146,7 +146,7 @@ def detect_options_momentum_breakouts(
         logger.debug(f"[OptionsBreakout] NIFTY benchmark fetch error: {e_nifty}")
 
     is_nifty_markdown = (
-        nifty_change is not None and nifty_change <= -0.30 and nifty_below_vwap is not False
+        nifty_change is not None and nifty_change <= -0.25 and nifty_below_vwap is True
     )
     is_nifty_markup = (
         nifty_change is not None and nifty_change >= 0.25 and nifty_below_vwap is False
@@ -1320,7 +1320,7 @@ def detect_options_momentum_breakouts(
                             is_sector_support = bool(
                                 quad in ("LAGGING", "WEAKENING")
                                 or rs_intra <= -0.20
-                                or align in ("HEADWIND", "NEUTRAL")
+                                or align in ("HEADWIND", "SEVERE_HEADWIND")
                                 or intra_align
                                 in ("HEADWIND", "INTRADAY_HEADWIND", "SEVERE_INTRADAY_HEADWIND")
                             )
@@ -1623,6 +1623,9 @@ def detect_options_momentum_breakouts(
                                 flow_bonus += 10
                             if _obv.divergence == "BEARISH_DIVERGENCE":
                                 flow_bonus += 8
+                            elif _obv.divergence == "BULLISH_DIVERGENCE":
+                                flow_bonus -= 15
+                                mandate_spread_afternoon = True
 
                         _vsa = analyse_vsa(df_5m, symbol=clean_sym, is_intraday=True)
                         vsa_sig_status = _vsa.vsa_signal
@@ -2003,7 +2006,9 @@ def detect_options_momentum_breakouts(
                 from market.rule_schedule import intraday_squareoff_cutoff
 
                 _sqoff_om_str = intraday_squareoff_cutoff(
-                    now_dt.date(), is_derivative=True, expiring_index=is_idx
+                    now_dt.date(),
+                    is_derivative=True,
+                    expiring_index=bool(is_idx and is_zero_dte_pm),
                 ).strftime("%H:%M")
                 dte_pm_tag = (
                     f" ⚠️ 0DTE AFTERNOON: Accelerated theta decay active. Deep ATM/ITM only; mandatory square-off by {_sqoff_om_str} IST."

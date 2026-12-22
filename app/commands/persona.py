@@ -63,6 +63,14 @@ def _cmd_persona_list() -> None:
         "lynch": "PEG <1.0, explainable business, low institutional ownership",
         "soros": "Reflexivity, FII flows, INR trend, boom-bust regime",
         "munger": "Inversion, management incentives, accounting quality",
+        "forensic": "Beneish M <= -1.78, Altman Z'' > 2.60, Piotroski F >= 7",
+        "minervini": "8-pt Trend Template, Stage 2 Markup, VCP contraction",
+        "wyckoff": "Accumulation Spring, Effort vs Result, SOS/LPS",
+        "oneil": "CAN SLIM, RS > 80, accelerating EPS, base breakouts",
+        "taleb": "Convexity, fat-tail protection, defined-risk spreads",
+        "kedia": "SMILE framework, Indian small/midcap multibaggers",
+        "simons": "Statistical anomalies, order flow delta, positive EV",
+        "smc": "Liquidity sweeps, CHoCH/BOS, unmitigated OBs & FVGs",
     }
 
     for persona in list_personas():

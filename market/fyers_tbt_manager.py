@@ -1757,9 +1757,36 @@ class FyersTbtManager:
             else ("BEARISH_PRESSURE" if micro_price_skew_bps <= -0.25 else "BALANCED")
         )
 
+        # Compute executed volume delta if depth packet carries cumulative volume
+        exec_qty_delta: Optional[int] = None
+        _cum_vol_raw = (
+            getattr(depth, "vol_traded_today", None)
+            or getattr(depth, "vtt", None)
+            or getattr(depth, "volume", None)
+        )
+        if _cum_vol_raw is not None:
+            try:
+                _cum_vol = int(_cum_vol_raw)
+                if _cum_vol >= 0:
+                    _wh = self._wall_history.setdefault(
+                        symbol, {"active_walls": {}, "recent_fleeing": []}
+                    )
+                    _prev_vol = _wh.get("last_cum_vol")
+                    _wh["last_cum_vol"] = _cum_vol
+                    if _prev_vol is not None and _cum_vol >= int(_prev_vol):
+                        exec_qty_delta = _cum_vol - int(_prev_vol)
+            except (TypeError, ValueError):
+                exec_qty_delta = None
+
         # Audit wall durability, resting absorption, and fleeing/spoof behavior
         wall_audit = self._audit_wall_durability(
-            symbol, ref_px, bid_walls, ask_walls, bids=bids, asks=asks
+            symbol,
+            ref_px,
+            bid_walls,
+            ask_walls,
+            bids=bids,
+            asks=asks,
+            executed_qty_since_last=exec_qty_delta,
         )
 
         return {
@@ -1947,22 +1974,30 @@ class FyersTbtManager:
                     event_kind = "LIQUIDITY_WITHDRAWN"
 
                 if event_kind == "LIQUIDITY_WITHDRAWN":
-                    flee_evt = {
-                        "side": rec["side"],
-                        "price": rec["price"],
-                        "qty": peak_q,
-                        "consumed_qty": consumed_q,
-                        "canceled_qty": canceled_q,
-                        "cancel_ratio": cancel_ratio,
-                        "event_type": event_kind,
-                        "timestamp": now,
-                        "duration": rec.get("duration", 0.0),
-                    }
-                    state["recent_fleeing"].append(flee_evt)
-                    logger.info(
-                        f"[TbtManager] LIQUIDITY_WITHDRAWN on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
-                        f"(cancel_ratio={cancel_ratio}) at distance {rec.get('distance_pct', 0):.2f}%"
+                    # When fill attribution is unavailable (executed_qty_since_last is None),
+                    # require at least 2.0s wall persistence before flagging a fleeing spoof
+                    # so single-frame book flicker never triggers false rugpull vetoes.
+                    _unattributed_flicker = (
+                        executed_qty_since_last is None
+                        and float(rec.get("duration", 0.0) or 0.0) < 2.0
                     )
+                    if not _unattributed_flicker:
+                        flee_evt = {
+                            "side": rec["side"],
+                            "price": rec["price"],
+                            "qty": peak_q,
+                            "consumed_qty": consumed_q,
+                            "canceled_qty": canceled_q,
+                            "cancel_ratio": cancel_ratio,
+                            "event_type": event_kind,
+                            "timestamp": now,
+                            "duration": rec.get("duration", 0.0),
+                        }
+                        state["recent_fleeing"].append(flee_evt)
+                        logger.info(
+                            f"[TbtManager] LIQUIDITY_WITHDRAWN on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
+                            f"(cancel_ratio={cancel_ratio}) at distance {rec.get('distance_pct', 0):.2f}%"
+                        )
                 else:
                     logger.debug(
                         f"[TbtManager] ABSORBED_BY_FILL on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
@@ -1970,9 +2005,9 @@ class FyersTbtManager:
                     )
             del active[k]
 
-        # Prune events older than 45s
+        # Prune events older than 20s (prevents stale fleeing walls from blocking new impulses)
         state["recent_fleeing"] = [
-            e for e in state["recent_fleeing"] if (now - e["timestamp"]) <= 45.0
+            e for e in state["recent_fleeing"] if (now - e["timestamp"]) <= 20.0
         ]
 
         # Identify confirmed fortress walls (persisting >= 15.0s with fortress/strong conviction)

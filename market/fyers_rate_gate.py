@@ -224,16 +224,12 @@ class UnifiedFyersRateGate:
         max_per_day: Optional[float] = None,
     ) -> None:
         self._quota_file = _QUOTA_FILE
-        if (
-            UnifiedFyersRateGate._last_instance is not None
-            and UnifiedFyersRateGate._last_instance is not self
-        ):
+        prev_inst = UnifiedFyersRateGate._last_instance
+        if prev_inst is not None and prev_inst is not self:
             try:
-                if (
-                    getattr(UnifiedFyersRateGate._last_instance, "_quota_file", None)
-                    == self._quota_file
-                ):
-                    UnifiedFyersRateGate._last_instance.flush_quota()
+                if getattr(prev_inst, "_quota_file", None) == self._quota_file:
+                    prev_inst.flush_quota()
+                    prev_inst.close()
             except Exception as e:
                 logger.warning(f"Error flushing previous rate gate instance quota: {e}")
         UnifiedFyersRateGate._last_instance = self
@@ -354,9 +350,20 @@ class UnifiedFyersRateGate:
         self._last_429_ts: float = 0.0
         self._caller_counts: dict[str, int] = {}
         self._quota_dirty: bool = False
+        self._last_disk_sync_mono: float = 0.0
+        self._last_disk_mtime_ns: int = 0
+        self._persist_stop_event = threading.Event()
         self._load_daily_quota()
         self._start_quota_persistence_loop()
-        atexit.register(self.flush_quota)
+        if not getattr(UnifiedFyersRateGate, "_atexit_registered", False):
+            UnifiedFyersRateGate._atexit_registered = True
+            atexit.register(
+                lambda: (
+                    UnifiedFyersRateGate._last_instance.flush_quota()
+                    if UnifiedFyersRateGate._last_instance is not None
+                    else None
+                )
+            )
 
     @property
     def _waiters(self) -> _SplitWaitersProxy:
@@ -601,11 +608,11 @@ class UnifiedFyersRateGate:
         self._save_daily_quota()
 
     def _start_quota_persistence_loop(self) -> None:
-        """Persist daily quota to disk every 30s in background to eliminate ~1M sync disk writes per session."""
+        """Persist daily quota to disk every 30s in background until closed."""
+        stop_event = self._persist_stop_event
 
         def _loop():
-            while True:
-                time.sleep(30.0)
+            while not stop_event.wait(30.0):
                 try:
                     needs_flush = False
                     with self._lock:
@@ -619,6 +626,12 @@ class UnifiedFyersRateGate:
 
         t = threading.Thread(target=_loop, daemon=True, name="FyersRateGate-QuotaPersist")
         t.start()
+
+    def close(self) -> None:
+        """Stop the background quota persistence loop for this rate gate instance."""
+        ev = getattr(self, "_persist_stop_event", None)
+        if ev is not None:
+            ev.set()
 
     def flush_quota(self) -> None:
         """Synchronously persist quota to disk if dirty (without holding _lock across disk I/O)."""
@@ -667,6 +680,18 @@ class UnifiedFyersRateGate:
                         self._aimd_scale_tx = min(self._aimd_scale_tx, 0.35)
                     elif self._daily_429_strikes_tx == 1:
                         self._aimd_scale_tx = min(self._aimd_scale_tx, 0.5)
+                    now_wall = time.time()
+                    now_me = _mono_epoch()
+                    disk_cd_d = float(data.get("cooldown_until_wall_data") or 0.0)
+                    if disk_cd_d > now_wall:
+                        self._cooldown_until = max(
+                            self._cooldown_until, now_me + (disk_cd_d - now_wall)
+                        )
+                    disk_cd_tx = float(data.get("cooldown_until_wall_tx") or 0.0)
+                    if disk_cd_tx > now_wall:
+                        self._cooldown_until_tx = max(
+                            self._cooldown_until_tx, now_me + (disk_cd_tx - now_wall)
+                        )
                     if "data_requests" in data and "tx_requests" in data:
                         self._daily_data_requests = int(data.get("data_requests", 0) or 0)
                         self._daily_tx_requests = int(data.get("tx_requests", 0) or 0)
@@ -711,6 +736,10 @@ class UnifiedFyersRateGate:
     def _snapshot_daily_quota_locked(self) -> tuple[Path, dict[str, Any]]:
         """Capture quota counters into an immutable dict while _lock is held (no disk I/O)."""
         q_file = getattr(self, "_quota_file", _QUOTA_FILE)
+        now_wall = time.time()
+        now_me = _mono_epoch()
+        rem_cd_d = max(0.0, self._cooldown_until - now_me)
+        rem_cd_tx = max(0.0, self._cooldown_until_tx - now_me)
         payload = {
             "date": self._today_str,
             "requests": self._daily_requests,
@@ -722,6 +751,8 @@ class UnifiedFyersRateGate:
             "strike_events": list(self._strike_events[-20:]),
             "minute_shield_active_data": self._minute_shield_active_data,
             "minute_shield_active_tx": self._minute_shield_active_tx,
+            "cooldown_until_wall_data": round(now_wall + rem_cd_d, 3) if rem_cd_d > 0 else 0.0,
+            "cooldown_until_wall_tx": round(now_wall + rem_cd_tx, 3) if rem_cd_tx > 0 else 0.0,
             "by_category": {c.name: int(cnt) for c, cnt in self._daily_by_category.items()},
             "last_updated": datetime.now(IST).isoformat(),
         }
@@ -746,6 +777,50 @@ class UnifiedFyersRateGate:
                     tmp_path.replace(q_file)
         except Exception as e_suppressed:
             logger.debug(f"[market.fyers_rate_gate] Non-fatal exception suppressed: {e_suppressed}")
+
+    def _sync_cross_process_cooldowns_locked(self, now_me: float) -> None:
+        """Cheaply merge sibling-process 429 cooldowns & shields from disk (<=1 Hz, mtime-gated)."""
+        q_file = getattr(self, "_quota_file", _QUOTA_FILE)
+        if "PYTEST_CURRENT_TEST" in os.environ and q_file == _QUOTA_FILE:
+            return
+        now_mono = time.monotonic()
+        if (now_mono - getattr(self, "_last_disk_sync_mono", 0.0)) < 1.0:
+            return
+        self._last_disk_sync_mono = now_mono
+        try:
+            st = q_file.stat()
+        except OSError:
+            return
+        if st.st_mtime_ns == getattr(self, "_last_disk_mtime_ns", 0):
+            return
+        try:
+            data = json.loads(q_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        self._last_disk_mtime_ns = st.st_mtime_ns
+        if not isinstance(data, dict) or data.get("date") != self._today_str:
+            return
+        now_wall = time.time()
+        disk_cd_d = float(data.get("cooldown_until_wall_data") or 0.0)
+        if disk_cd_d > now_wall:
+            self._cooldown_until = max(self._cooldown_until, now_me + (disk_cd_d - now_wall))
+        disk_cd_tx = float(data.get("cooldown_until_wall_tx") or 0.0)
+        if disk_cd_tx > now_wall:
+            self._cooldown_until_tx = max(self._cooldown_until_tx, now_me + (disk_cd_tx - now_wall))
+        self._daily_429_strikes_data = max(
+            self._daily_429_strikes_data, int(data.get("daily_429_strikes_data", 0) or 0)
+        )
+        self._daily_429_strikes_tx = max(
+            self._daily_429_strikes_tx, int(data.get("daily_429_strikes_tx", 0) or 0)
+        )
+        self._daily_429_strikes = max(
+            self._daily_429_strikes,
+            self._daily_429_strikes_data + self._daily_429_strikes_tx,
+        )
+        if data.get("minute_shield_active_data") or self._daily_429_strikes_data >= 3:
+            self._minute_shield_active_data = True
+        if data.get("minute_shield_active_tx") or self._daily_429_strikes_tx >= 3:
+            self._minute_shield_active_tx = True
 
     def _save_daily_quota(self) -> None:
         """Atomically persist daily counters and per-tier breakdown to disk."""
@@ -1376,6 +1451,7 @@ class UnifiedFyersRateGate:
         with self._lock:
             rollover_snap = self._check_and_rollover_day(persist=True)
             now = start_wait
+            self._sync_cross_process_cooldowns_locked(now)
             self._purge_stale_timestamps(now)
 
             shed_reason = self._should_shed_category_locked(category, now)

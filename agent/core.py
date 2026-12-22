@@ -500,8 +500,16 @@ def get_fast_provider(
             fast_prov,
             fast_model,
             os.environ.get("AI_PROVIDER", ""),
+            os.environ.get("AI_DEEP_PROVIDER", ""),
+            os.environ.get("AI_DEEP_MODEL", ""),
             os.environ.get("GROQ_MODEL", ""),
             os.environ.get("GEMINI_MODEL", ""),
+            os.environ.get("NVIDIA_MODEL", ""),
+            os.environ.get("OPENROUTER_MODEL", ""),
+            os.environ.get("OPENAI_MODEL", ""),
+            os.environ.get("ANTHROPIC_MODEL", ""),
+            bool(os.environ.get("GROQ_API_KEY")),
+            bool(os.environ.get("GEMINI_API_KEY")),
             id(registry) if registry is not None else 0,
         )
         if _fast_provider_cache is not None and _fast_provider_cache[0] == cache_key:

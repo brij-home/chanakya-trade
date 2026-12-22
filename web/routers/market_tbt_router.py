@@ -290,7 +290,7 @@ async def get_fyers_rate_gate_status_endpoint():
                 read_fresh_compute_telemetry,
             )
 
-            comp = read_fresh_compute_telemetry()
+            comp = await asyncio.to_thread(read_fresh_compute_telemetry)
             if isinstance(comp, dict) and comp.get("rate_gate"):
                 diag = merge_rate_gate_diagnostics(diag, comp.get("rate_gate"))
         except Exception as e_rg:

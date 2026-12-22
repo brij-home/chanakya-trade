@@ -1104,7 +1104,14 @@ def calculate_trade_plan(
         elif remaining_session_mins < 45:
             session_clock_note = "⏰ Late-Day Warning: Less than 45 mins to market close. Beware of intraday square-off volatility."
         else:
-            session_clock_note = f"✓ Ample Session Runway: {remaining_session_mins} mins remaining until 15:15 IST square-off."
+            from market.rule_schedule import intraday_squareoff_cutoff
+
+            _sq_lbl = (
+                "23:15"
+                if is_mcx
+                else intraday_squareoff_cutoff(now.date(), expiring_index=False).strftime("%H:%M")
+            )
+            session_clock_note = f"✓ Ample Session Runway: {remaining_session_mins} mins remaining until {_sq_lbl} IST square-off."
     else:
         mkt_st = get_market_status("MCX" if is_mcx else "NSE")
         session_clock_note = f"{mkt_st.get('label', '🌙 Market Closed')}: ETA projections calibrated for the upcoming market session."
@@ -1714,9 +1721,33 @@ def calculate_option_execution_plan(
                     # For lower-premium options (LTP < 350, like Nifty weekly/ATM ₹80-₹200):
                     # A standard 2.0R scale-out (+30% to +50%) represents 30-60 points.
                     if "MIDCPNIFTY" in clean_contract:
-                        t1_max_prem = round(min(option_ltp * 1.12, option_ltp + 36.0), 2)
-                        t2_max_prem = round(min(option_ltp * 1.20, option_ltp + 58.0), 2)
-                        t3_max_prem = round(min(option_ltp * 1.32, option_ltp + 90.0), 2)
+                        if option_ltp < 300.0:
+                            # Ensure asymmetric payoff floor so MIDCPNIFTY < ₹300 options can clear 1.5R–1.8R at T1
+                            t1_max_prem = round(
+                                min(
+                                    max(option_ltp * 1.24, option_ltp + (1.8 * opt_risk)),
+                                    option_ltp + 42.0,
+                                ),
+                                2,
+                            )
+                            t2_max_prem = round(
+                                min(
+                                    max(option_ltp * 1.40, t1_max_prem + (1.2 * opt_risk)),
+                                    option_ltp + 68.0,
+                                ),
+                                2,
+                            )
+                            t3_max_prem = round(
+                                min(
+                                    max(option_ltp * 1.60, t2_max_prem + (1.8 * opt_risk)),
+                                    option_ltp + 100.0,
+                                ),
+                                2,
+                            )
+                        else:
+                            t1_max_prem = round(min(option_ltp * 1.12, option_ltp + 36.0), 2)
+                            t2_max_prem = round(min(option_ltp * 1.20, option_ltp + 58.0), 2)
+                            t3_max_prem = round(min(option_ltp * 1.32, option_ltp + 90.0), 2)
                     elif option_ltp >= 350:
                         t1_max_prem = round(option_ltp * 1.20, 2)
                         t2_max_prem = round(option_ltp * 1.35, 2)

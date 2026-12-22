@@ -18,6 +18,7 @@ import SmartSearchBox from '../Common/SmartSearchBox'
 import { parseSearchQuery, matchesSmartSearchAlert } from '../../utils/smartSearchParser'
 import MoversAutopsyPanel from './MoversAutopsyPanel'
 import AlertRoutingModal from '../Modals/AlertRoutingModal'
+import ManualAlertsTab from './alerts/ManualAlertsTab'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 import { isScheduleMarketOpen, useMarketScheduleStore } from '../../hooks/useMarketSchedule'
 
@@ -61,8 +62,8 @@ import DepthLadderWidget from '../Widgets/DepthLadderWidget'
 
 import { isAllOrEmpty, normalizeToSet, mergeAlertsInPlace } from './alerts/alertsMergeUtils'
 import AutoAlertCard from './alerts/AutoAlertCard'
+import EdgePlaybookPanel from './alerts/EdgePlaybookPanel'
 import InstitutionalTradeInspector from './alerts/InstitutionalTradeInspector'
-import { ManualAlertCard, CreateAlertPanel } from './alerts/ManualAlertComponents'
 import VirtualizedCardList from '../UI/VirtualizedCardList'
 
 // Institutional active validation check re-exported from canonical alertHelpers
@@ -1073,7 +1074,7 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
   // Clear single lockout manually if institutional reclaim spotted
   const handleClearLockout = useCallback(async (symbol) => {
     try {
-      await callRef.current('/skills/alerts/auto/clear_lockout', { symbol })
+      await callRef.current('/skills/alerts/auto/lockouts/clear', { symbol })
       // SSE broadcasts lockout cleared — no REST re-fetch needed.
     } catch (err) {
       console.error('Failed to clear lockout:', err)
@@ -1883,6 +1884,14 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
             }`}
           >
             🔬 Movers Autopsy
+          </button>
+          <button
+            onClick={() => setActiveTab('playbook')}
+            className={`px-3 py-1 text-xs font-bold rounded-lg transition-all ${
+              activeTab === 'playbook' ? 'bg-emerald-500 text-panel font-black shadow-sm' : 'text-muted hover:text-text'
+            }`}
+          >
+            🎯 Edge Playbook
           </button>
         </div>
       </header>
@@ -2852,49 +2861,29 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
 
       {/* ── TAB 2: Manual Price Alerts ──────────────────────────────── */}
       {activeTab === 'manual' && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-muted">
-              {alerts.length} user-defined price alert{alerts.length === 1 ? '' : 's'} · monitored continuously
-            </p>
-            <button onClick={() => setShowCreate((v) => !v)} className="btn btn-sm btn-gold">
-              + New Alert
-            </button>
-          </div>
-
-          {showCreate && (
-            <CreateAlertPanel onClose={() => setShowCreate(false)} onCreate={createAlert} creating={creating} />
-          )}
-
-          {loading ? (
-            <UnavailableState title="Loading alerts" reason="Checking your active alerts." size="md" />
-          ) : error ? (
-            <UnavailableState title="Alerts unavailable" reason={error} onRetry={loadAlerts} size="md" />
-          ) : alerts.length === 0 ? (
-            <UnavailableState
-              title="No active price alerts"
-              reason="Create a price alert to monitor a level from your connected market-data feed."
-              size="lg"
-            />
-          ) : (
-            <div className="space-y-2">
-              {alerts.map((alert) => (
-                <ManualAlertCard
-                  key={alert.id || alert.alert_id || alert.symbol}
-                  alert={alert}
-                  onRemove={removeAlert}
-                  onAnalyze={handleAnalyze}
-                  removing={removing === alert.id}
-                />
-              ))}
-            </div>
-          )}
-        </div>
+        <ManualAlertsTab
+          alerts={alerts}
+          showCreate={showCreate}
+          setShowCreate={setShowCreate}
+          createAlert={createAlert}
+          creating={creating}
+          loading={loading}
+          error={error}
+          loadAlerts={loadAlerts}
+          removeAlert={removeAlert}
+          handleAnalyze={handleAnalyze}
+          removing={removing}
+        />
       )}
 
       {/* ── TAB 3: Daily Movers Autopsy & Precursor Radar ───────────── */}
       {activeTab === 'movers' && (
         <MoversAutopsyPanel onOpenOrderTicket={onOpenOrderTicket} />
+      )}
+
+      {/* ── TAB 4: Empirical Trader Edge Playbook ───────────────────── */}
+      {activeTab === 'playbook' && (
+        <EdgePlaybookPanel />
       )}
     </div>
 

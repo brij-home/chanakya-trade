@@ -64,13 +64,23 @@ export default defineConfig({
     },
     build: {
       target: 'esnext',
+      minify: 'esbuild',
       chunkSizeWarningLimit: 1000,
       rollupOptions: {
         output: {
-          manualChunks: {
-            'vendor-react': ['react', 'react-dom'],
-            'vendor-charts': ['lightweight-charts'],
-            'vendor-icons': ['lucide-react'],
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined
+            const norm = id.replace(/\\/g, '/')
+            if (norm.includes('/lightweight-charts/')) return 'vendor-charts'
+            if (norm.includes('/lucide-react/')) return 'vendor-icons'
+            if (
+              norm.includes('/react/') ||
+              norm.includes('/react-dom/') ||
+              norm.includes('/scheduler/')
+            ) {
+              return 'vendor-react'
+            }
+            return undefined
           },
         },
       },

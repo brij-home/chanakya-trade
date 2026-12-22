@@ -13,7 +13,7 @@ import logging
 import sys
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from market.ticker_stream import compute_ribbon_tickers as _compute_live_tickers_sync
@@ -94,6 +94,8 @@ async def skill_dashboard_snapshot(req: Optional[DashboardSnapshotRequest] = Non
         if isinstance(payload, dict) and "status" in payload and "data" in payload:
             return payload
         return _ok(payload)
+    except HTTPException:
+        raise
     except Exception as e:
         raise _err(str(e))
 

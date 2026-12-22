@@ -210,6 +210,13 @@ class RiskLimits:
         with get_sqlite_pool(self._db, max_conns=4, timeout=30.0).transaction() as conn:
             yield conn
 
+    @contextmanager
+    def _read_connect(self) -> Generator[sqlite3.Connection, None, None]:
+        from engine.db_pool import get_sqlite_pool
+
+        with get_sqlite_pool(self._db, max_conns=4, timeout=30.0).acquire() as conn:
+            yield conn
+
     def _today(self) -> str:
         try:
             from config.constants import now_ist
@@ -234,7 +241,7 @@ class RiskLimits:
         if mode:
             query += " AND mode = ?"
             params.append(mode)
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(query, tuple(params)).fetchone()
         return float(row[0]) if row else 0.0
 
@@ -247,7 +254,7 @@ class RiskLimits:
         if mode:
             query += " AND mode = ?"
             params.append(mode)
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(query, tuple(params)).fetchone()
         return int(row[0]) if row else 0
 
@@ -262,7 +269,7 @@ class RiskLimits:
         if mode:
             query += " AND mode = ?"
             params.append(mode)
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(query, tuple(params)).fetchone()
         return int(row[0]) if row else 0
 
@@ -279,7 +286,7 @@ class RiskLimits:
             query += " AND mode = ?"
             params.append(mode)
         query += " ORDER BY id DESC"
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
         streak = 0
         for (pnl,) in rows:

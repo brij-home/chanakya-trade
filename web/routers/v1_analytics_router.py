@@ -107,12 +107,14 @@ def _evaluate_confluence_radar_sync(min_score: float, top_n: int, universe: str)
         low = float(getattr(q, "low", ltp) or ltp)
 
         direction = "BULLISH" if (chg >= 0 and ltp >= vwap * 0.999) else "BEARISH"
-        rvol = float(
-            getattr(q, "rvol", 0.0)
-            or getattr(q, "tod_rvol", 0.0)
-            or (1.8 if abs(chg) >= 1.5 else 1.2)
-        )
-        gap = float(getattr(q, "pre_open_gap_pct", 0.0) or getattr(q, "gap_pct", 0.0) or 0.0)
+        raw_rvol = getattr(q, "rvol", None)
+        if not raw_rvol:
+            raw_rvol = getattr(q, "tod_rvol", None)
+        rvol = float(raw_rvol) if raw_rvol and float(raw_rvol) > 0 else None
+        raw_gap = getattr(q, "pre_open_gap_pct", None)
+        if raw_gap is None:
+            raw_gap = getattr(q, "gap_pct", None)
+        gap = float(raw_gap) if raw_gap is not None else None
         sec_q = getattr(q, "sector_quadrant", None)
         rep = evaluate_confluence(
             symbol=clean_s,
@@ -125,6 +127,7 @@ def _evaluate_confluence_radar_sync(min_score: float, top_n: int, universe: str)
             sector_quadrant=sec_q,
             day_high=high,
             day_low=low,
+            resolve_options=False,
         )
         if rep.total_score >= min_score or not min_score:
             results.append(
@@ -224,12 +227,14 @@ async def get_symbol_confluence(symbol: str, direction: Optional[str] = None):
             if direction
             else ("BULLISH" if (chg >= 0 and ltp >= vwap * 0.999) else "BEARISH")
         )
-        rvol = float(
-            getattr(q, "rvol", 0.0)
-            or getattr(q, "tod_rvol", 0.0)
-            or (1.8 if abs(chg) >= 1.5 else 1.2)
-        )
-        gap = float(getattr(q, "pre_open_gap_pct", 0.0) or getattr(q, "gap_pct", 0.0) or 0.0)
+        raw_rvol = getattr(q, "rvol", None)
+        if not raw_rvol:
+            raw_rvol = getattr(q, "tod_rvol", None)
+        rvol = float(raw_rvol) if raw_rvol and float(raw_rvol) > 0 else None
+        raw_gap = getattr(q, "pre_open_gap_pct", None)
+        if raw_gap is None:
+            raw_gap = getattr(q, "gap_pct", None)
+        gap = float(raw_gap) if raw_gap is not None else None
         sec_q = getattr(q, "sector_quadrant", None)
         rep = await asyncio.to_thread(
             evaluate_confluence,
@@ -529,3 +534,19 @@ async def post_position_sizing(req: _Request):
         return {"status": "success", "data": res.as_dict()}
     except Exception as exc:
         raise _HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/api/v1/analytics/edge-playbook", tags=["Analysis", "Calibration"])
+async def get_edge_playbook():
+    """
+    Empirical Trader Edge Playbook derived strictly from workspace walk-forward
+    tournament reports, detector_performance.json, alerts.db, and oms.db TCO logs.
+    """
+    try:
+        from engine.edge_playbook import build_edge_playbook
+
+        playbook = await asyncio.to_thread(build_edge_playbook)
+        return {"status": "success", "data": playbook}
+    except Exception as exc:
+        logger.error(f"[API] Failed to build edge playbook: {exc}", exc_info=True)
+        raise _HTTPException(status_code=500, detail=str(exc))

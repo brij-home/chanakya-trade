@@ -1440,23 +1440,31 @@ def get_market_session_state(
 
 
 @lru_cache(maxsize=1024)
+def _get_fno_lot_size_dated(clean: str, eff_expiry: date) -> int:
+    base_lot = STANDARD_LOT_SIZES.get(clean, 1)
+    from market.rule_schedule import effective_lot_size
+
+    return effective_lot_size(clean, expiry_date=eff_expiry, default_lot=base_lot)
+
+
 def get_fno_lot_size(symbol: str, expiry_date: Optional[date] = None) -> int:
     """
     Return the canonical institutional F&O contract lot size for a symbol or derivative ticker.
     Parses derivative contract underlying and expiry when a full contract ticker is passed,
     and applies effective-dated contract revisions on top of STANDARD_LOT_SIZES (SSOT).
+    When no expiry is provided, uses the current IST session date so effective-dated transitions
+    (e.g., Jan 1, 2027 SENSEX 20 -> 25 and stock F&O revisions) activate without stale caching.
     Falls back to 1 for equities without F&O contracts.
     """
     parsed = parse_derivative_contract(symbol)
     base_symbol = parsed.underlying if parsed is not None and parsed.underlying else symbol
     eff_expiry = expiry_date or (parsed.expiry_date if parsed is not None else None)
     clean = canonical_symbol(base_symbol)
-    base_lot = STANDARD_LOT_SIZES.get(clean, 1)
-    if eff_expiry is not None:
-        from market.rule_schedule import effective_lot_size
+    if eff_expiry is None:
+        from config.constants import IST
 
-        return effective_lot_size(clean, expiry_date=eff_expiry, default_lot=base_lot)
-    return base_lot
+        eff_expiry = datetime.now(IST).date()
+    return _get_fno_lot_size_dated(clean, eff_expiry)
 
 
 # Effective-dated NSE/BSE F&O exclusions (contracts cease after final allowed expiry;

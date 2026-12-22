@@ -2576,6 +2576,16 @@ def send_push(
                 "[TelegramPush] Network call skipped during test execution (CHANAKYA_TESTING=1)"
             )
             return True
+        if not _ALLOW_TEST_DISPATCH:
+            _head_u = "\n".join(str(payload.get("text") or "").splitlines()[:3]).upper()
+            if any(
+                tag in _head_u
+                for tag in ("[TEST]", "[SYNTHETIC]", "[DEMO]", "[MOCK]", "SYNTHETIC_TEST")
+            ):
+                logger.warning(
+                    "[TelegramPush] Blocked explicit synthetic/test payload from production channel."
+                )
+                return False
         try:
             import httpx
 

@@ -1,6 +1,7 @@
 import React from 'react'
 import { useNotificationStore } from '../../store/notificationStore'
 import { useChatStore } from '../../store/chatStore'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 // Visual R:R breakdown bar
 function RRMiniBar({ sl, entry, t1, t2, t3 }) {
@@ -38,6 +39,7 @@ export default function NotificationDetailModal({ onOpenOrderTicket }) {
 
   const setSelectedSymbol = useChatStore((s) => s.setSelectedSymbol)
   const setActiveView = useChatStore((s) => s.setActiveView)
+  const { zIndex } = useOverlayRegistration('notification_detail', Boolean(selected), () => setSelected(null))
 
   if (!selected) return null
 
@@ -93,7 +95,8 @@ export default function NotificationDetailModal({ onOpenOrderTicket }) {
 
   return (
     <div
-      className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-md"
+      className="fixed inset-0 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-md"
+      style={{ zIndex }}
       onClick={(e) => {
         if (e.target === e.currentTarget) setSelected(null)
       }}

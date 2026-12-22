@@ -183,6 +183,44 @@ def run_nightly_post_market_chain(
     except Exception as exc_aci:
         logger.debug("[NightlyChain] Stage 3d (ACI sync) skipped: %s", exc_aci)
 
+    # ── Stage 3e: Refresh Empirical Edge Playbook Snapshot ────────────────
+    try:
+        from engine.edge_playbook import build_edge_playbook, invalidate_edge_playbook_cache
+
+        invalidate_edge_playbook_cache()
+        pb = build_edge_playbook(force_refresh=True)
+        rev_names = [f["detector"] for f in pb.get("reverse_payoff_flags") or []]
+        tco_a = pb.get("execution_tco_audit") or {}
+        result["stage3e_edge_playbook_summary"] = {
+            "core_edge_count": len((pb.get("tiers") or {}).get("CORE_EDGE") or []),
+            "quarantined_count": len((pb.get("tiers") or {}).get("SHADOW_QUARANTINE") or []),
+            "reverse_payoff_flags": rev_names,
+            "cohort_shadow_trades_gg4": tco_a.get("cohort_shadow_trades_gg4"),
+            "mfe_blindspot_pct": (pb.get("window_and_episode_audit") or {}).get(
+                "mfe_blindspot_pct"
+            ),
+            "blockers_count": len(pb.get("live_readiness_blockers") or []),
+        }
+        try:
+            from engine.calibration_runner import calibration_runner
+
+            if calibration_runner.is_calibration_stale():
+                logger.info(
+                    "[NightlyChain] Stage 3e note: walk-forward tournament calibration is stale; run calibration when ready."
+                )
+        except Exception as exc_cal:
+            logger.debug("[NightlyChain] Calibration staleness check skipped: %s", exc_cal)
+        logger.info(
+            "[NightlyChain] Stage 3e complete — CORE=%d, QUARANTINED=%d, rev_flags=%s, cohort=%s/%s",
+            result["stage3e_edge_playbook_summary"]["core_edge_count"],
+            result["stage3e_edge_playbook_summary"]["quarantined_count"],
+            rev_names or "none",
+            tco_a.get("cohort_shadow_trades_gg4"),
+            tco_a.get("shadow_parity_target"),
+        )
+    except Exception as exc_pb:
+        logger.debug("[NightlyChain] Stage 3e (edge playbook refresh) skipped: %s", exc_pb)
+
     # ── Stage 3b: Historical Parquet Warehouse EOD & Intraday Ingestion ──
     try:
         from engine.historical_warehouse import historical_warehouse

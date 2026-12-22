@@ -499,19 +499,19 @@ export function TradeExecutionMatrix({
               {lifecycle.stagePill.label}
             </span>
           ) : isSLHit ? (
-            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 dark:bg-rose-500/25 dark:text-rose-300 dark:border-rose-500/50 animate-pulse">
+            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 dark:bg-rose-500/25 dark:text-rose-300 dark:border-rose-500/50">
               🛑 STOP LOSS HIT
             </span>
           ) : isT3Hit ? (
-            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/25 dark:text-purple-200 dark:border-purple-400/50 animate-pulse">
+            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/25 dark:text-purple-200 dark:border-purple-400/50">
               🚀 ALL TARGETS HIT
             </span>
           ) : isT2Hit ? (
-            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-800 border border-cyan-300 dark:bg-cyan-500/25 dark:text-cyan-200 dark:border-cyan-400/50 animate-pulse">
+            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-800 border border-cyan-300 dark:bg-cyan-500/25 dark:text-cyan-200 dark:border-cyan-400/50">
               🏁 T2 HIT · RUNNER ACTIVE
             </span>
           ) : isT1Hit ? (
-            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/25 dark:text-emerald-200 dark:border-emerald-400/50 animate-pulse">
+            <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/25 dark:text-emerald-200 dark:border-emerald-400/50">
               🎯 T1 HIT · 50% BOOKED · SL RISK-FREE
             </span>
           ) : currentPrice && levels?.entry ? (
@@ -557,7 +557,7 @@ export function TradeExecutionMatrix({
         {/* 1. STOP LOSS */}
         <div className={`p-1.5 rounded-lg transition-all ${
           isSLHit
-            ? 'bg-rose-500/25 border-2 border-rose-500 ring-2 ring-rose-500/40 shadow-[0_0_12px_rgba(244,63,94,0.3)] animate-pulse'
+            ? 'bg-rose-500/25 border-2 border-rose-500 ring-2 ring-rose-500/40 shadow-[0_0_12px_rgba(244,63,94,0.3)]'
             : isTrailedInProfit
             ? 'bg-cyan-50/80 dark:bg-cyan-500/10 border border-cyan-300 dark:border-cyan-500/35 shadow-xs'
             : 'bg-rose-50/80 dark:bg-rose-500/5 border border-rose-200 dark:border-rose-500/20'
@@ -644,7 +644,7 @@ export function TradeExecutionMatrix({
         {/* 3. TARGET 1 */}
         <div className={`p-1.5 rounded-lg transition-all ${
           isT1Hit
-            ? 'bg-emerald-500/25 border-2 border-emerald-400 ring-2 ring-emerald-500/40 shadow-[0_0_12px_rgba(16,185,129,0.3)] animate-pulse'
+            ? 'bg-emerald-500/25 border-2 border-emerald-400 ring-2 ring-emerald-500/40 shadow-[0_0_12px_rgba(16,185,129,0.3)]'
             : activeStage === 'T1'
             ? 'bg-emerald-50/80 dark:bg-emerald-500/10 border border-emerald-300 dark:border-emerald-500/40'
             : 'bg-emerald-50/50 dark:bg-emerald-500/5 border border-emerald-200 dark:border-emerald-500/20'
@@ -677,7 +677,7 @@ export function TradeExecutionMatrix({
         {/* 4. TARGET 2 */}
         <div className={`p-1.5 rounded-lg transition-all ${
           isT2Hit
-            ? 'bg-cyan-500/25 border-2 border-cyan-400 ring-2 ring-cyan-500/40 shadow-[0_0_12px_rgba(6,182,212,0.3)] animate-pulse'
+            ? 'bg-cyan-500/25 border-2 border-cyan-400 ring-2 ring-cyan-500/40 shadow-[0_0_12px_rgba(6,182,212,0.3)]'
             : activeStage === 'T2'
             ? 'bg-cyan-50/80 dark:bg-cyan-500/10 border border-cyan-300 dark:border-cyan-500/40'
             : 'bg-cyan-50/50 dark:bg-cyan-500/5 border border-cyan-200 dark:border-cyan-500/20'
@@ -710,7 +710,7 @@ export function TradeExecutionMatrix({
         {/* 5. TARGET 3 */}
         <div className={`p-1.5 rounded-lg transition-all col-span-2 sm:col-span-1 ${
           isT3Hit
-            ? 'bg-purple-500/30 border-2 border-purple-400 ring-2 ring-purple-500/60 shadow-[0_0_16px_rgba(168,85,247,0.4)] animate-pulse'
+            ? 'bg-purple-500/30 border-2 border-purple-400 ring-2 ring-purple-500/60 shadow-[0_0_16px_rgba(168,85,247,0.4)]'
             : activeStage === 'T3'
             ? 'bg-purple-50/80 dark:bg-purple-500/10 border border-purple-300 dark:border-purple-500/40'
             : 'bg-purple-50/50 dark:bg-purple-500/5 border border-purple-200 dark:border-purple-500/20'
@@ -799,13 +799,13 @@ export function TradeExecutionMatrix({
           <div
             className={`absolute top-0 bottom-0 w-2.5 -ml-1 rounded-full shadow-[0_0_6px_rgba(255,255,255,0.9)] border ${
               isSLHit
-                ? 'bg-rose-500 border-rose-200 ring-1 ring-rose-400 animate-pulse'
+                ? 'bg-rose-500 border-rose-200 ring-1 ring-rose-400'
                 : isT3Hit
-                ? 'bg-purple-400 border-purple-100 ring-1 ring-purple-300 animate-pulse'
+                ? 'bg-purple-400 border-purple-100 ring-1 ring-purple-300'
                 : isT2Hit
-                ? 'bg-cyan-400 border-cyan-100 ring-1 ring-cyan-300 animate-pulse'
+                ? 'bg-cyan-400 border-cyan-100 ring-1 ring-cyan-300'
                 : isT1Hit
-                ? 'bg-emerald-400 border-emerald-100 ring-1 ring-emerald-300 animate-pulse'
+                ? 'bg-emerald-400 border-emerald-100 ring-1 ring-emerald-300'
                 : 'bg-amber-400 border-amber-100'
             }`}
             style={{ left: `${progressPct}%` }}

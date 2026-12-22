@@ -106,7 +106,7 @@ export default function AlertsCard({ data }) {
                     <span
                       className={`text-[10px] px-1 py-0.2 rounded font-mono font-bold border ${
                         a.metrics.tiger_mandate.mandate === 'MOMENTUM_EXPANSION'
-                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse'
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                           : a.metrics.tiger_mandate.mandate === 'TURTLE_SOUP_RANGE_FADE'
                           ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
                           : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
@@ -120,7 +120,7 @@ export default function AlertsCard({ data }) {
                     <span
                       className={`text-[10px] px-1 py-0.2 rounded font-mono font-bold border ${
                         (a.metrics?.cheetah_mandate || a.metrics?.predatory_pipeline?.cheetah?.mandate) === 'CHEETAH_POUNCE_MOMENTUM'
-                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse'
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                           : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                       }`}
                       title={`Cheetah mandate: ${a.metrics?.cheetah_mandate || a.metrics?.predatory_pipeline?.cheetah?.mandate}`}
@@ -135,13 +135,13 @@ export default function AlertsCard({ data }) {
                   ) : isDisqualified ? (
                     <span className="text-[10px] font-ui text-slate-300 font-bold bg-slate-500/20 px-1.5 py-0.5 rounded border border-slate-500/40">🚫 CANCELLED</span>
                   ) : isInvalidated ? (
-                    <span className="text-[10px] font-ui text-rose-300 font-bold bg-rose-500/20 px-1.5 py-0.5 rounded border border-rose-500/40 animate-pulse">🛑 SL HIT</span>
+                    <span className="text-[10px] font-ui text-rose-300 font-bold bg-rose-500/20 px-1.5 py-0.5 rounded border border-rose-500/40">🛑 SL HIT</span>
                   ) : isT3Hit ? (
-                    <span className="text-[10px] font-ui text-purple-200 font-bold bg-purple-500/20 px-1.5 py-0.5 rounded border border-purple-400/40 animate-pulse">🚀 T3 HIT</span>
+                    <span className="text-[10px] font-ui text-purple-200 font-bold bg-purple-500/20 px-1.5 py-0.5 rounded border border-purple-400/40">🚀 T3 HIT</span>
                   ) : isT2Hit ? (
-                    <span className="text-[10px] font-ui text-cyan-200 font-bold bg-cyan-500/20 px-1.5 py-0.5 rounded border border-cyan-400/40 animate-pulse">🏁 T2 HIT</span>
+                    <span className="text-[10px] font-ui text-cyan-200 font-bold bg-cyan-500/20 px-1.5 py-0.5 rounded border border-cyan-400/40">🏁 T2 HIT</span>
                   ) : isT1Hit ? (
-                    <span className="text-[10px] font-ui text-emerald-200 font-bold bg-emerald-500/20 px-1.5 py-0.5 rounded border border-emerald-400/40 animate-pulse">🎯 T1 HIT</span>
+                    <span className="text-[10px] font-ui text-emerald-200 font-bold bg-emerald-500/20 px-1.5 py-0.5 rounded border border-emerald-400/40">🎯 T1 HIT</span>
                   ) : (
                     <span className={`text-[10px] font-ui ${triggered ? 'text-green font-semibold' : 'text-muted'}`}>
                       {triggered ? '✓ triggered' : '● active'}

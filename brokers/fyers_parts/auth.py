@@ -7,9 +7,12 @@ import logging
 import time
 from typing import Optional
 
+from brokers.auth_backoff import compute_jittered_backoff, parse_retry_after_sec
 from brokers.base import UserProfile
 from brokers.fyers_parts import transport as _tr
 from brokers.fyers_parts.session_client import _sdk, _token_file
+from config.paths import app_data_path
+from engine.file_lock import file_lock
 
 logger = logging.getLogger("brokers.fyers")
 
@@ -62,15 +65,19 @@ class FyersAuthMixin:
         }
 
         MAX_ATTEMPTS = 2
+        auth_timeout = (3.05, 10.0)
+        self._last_auth_retry_after_sec: Optional[float] = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 r1 = _req.post(
                     f"{BASE_VAGATOR}/send_login_otp",
                     json={"fy_id": self._fy_id, "app_id": "2"},
                     headers=headers,
-                    timeout=15,
+                    timeout=auth_timeout,
                 )
                 if r1.status_code != 200:
+                    if r1.status_code == 429:
+                        self._last_auth_retry_after_sec = parse_retry_after_sec(r1)
                     raise RuntimeError(
                         f"Fyers auto-login step 1 failed (HTTP {r1.status_code}): {r1.text}"
                     )
@@ -89,9 +96,11 @@ class FyersAuthMixin:
                     f"{BASE_VAGATOR}/verify_otp",
                     json={"request_key": request_key, "otp": totp},
                     headers=headers,
-                    timeout=15,
+                    timeout=auth_timeout,
                 )
                 if r2.status_code != 200:
+                    if r2.status_code == 429:
+                        self._last_auth_retry_after_sec = parse_retry_after_sec(r2)
                     raise RuntimeError(
                         f"Fyers auto-login step 2 (TOTP) failed (HTTP {r2.status_code}): {r2.text}"
                     )
@@ -110,9 +119,11 @@ class FyersAuthMixin:
                         "identifier": self._pin,
                     },
                     headers=headers,
-                    timeout=15,
+                    timeout=auth_timeout,
                 )
                 if r3.status_code != 200:
+                    if r3.status_code == 429:
+                        self._last_auth_retry_after_sec = parse_retry_after_sec(r3)
                     raise RuntimeError(
                         f"Fyers auto-login step 3 (PIN) failed (HTTP {r3.status_code}): {r3.text}"
                     )
@@ -141,9 +152,11 @@ class FyersAuthMixin:
                         "Authorization": f"Bearer {intermediate_token}",
                         "Content-Type": "application/json",
                     },
-                    timeout=15,
+                    timeout=auth_timeout,
                 )
                 if r4.status_code not in (200, 308):
+                    if r4.status_code == 429:
+                        self._last_auth_retry_after_sec = parse_retry_after_sec(r4)
                     raise RuntimeError(
                         f"Fyers auto-login step 4 (token) failed (HTTP {r4.status_code}): {r4.text}"
                     )
@@ -169,11 +182,12 @@ class FyersAuthMixin:
                         "code": auth_code,
                     },
                     headers=headers,
-                    timeout=15,
+                    timeout=auth_timeout,
                 )
                 if r5.status_code != 200:
                     err_text = r5.text
                     if r5.status_code == 429 or _tr._is_fyers_rate_limit_error(None, err_text):
+                        self._last_auth_retry_after_sec = parse_retry_after_sec(r5)
                         raise RuntimeError(
                             f"Fyers auto-login step 5 rate limited (HTTP {r5.status_code}): {err_text}"
                         )
@@ -217,94 +231,113 @@ class FyersAuthMixin:
         cb = _tr._facade_circuit_breaker()
         with _tr._GLOBAL_FYERS_AUTH_LOCK:
             if self._fy_id and self._totp_secret and self._pin and not auth_code:
-                backoff_rem = _tr._get_auth_backoff_remaining()
-                if backoff_rem > 0:
-                    now = time.time()
-                    if now - _tr._GLOBAL_AUTH_LAST_WARNING_TS >= 30.0:
-                        _tr._GLOBAL_AUTH_LAST_WARNING_TS = now
-                        logger.warning(
-                            f"[FyersAPI] Headless auto-login suppressed by active backoff ({backoff_rem:.1f}s remaining). "
-                            f"Last error: {_tr._GLOBAL_AUTH_LAST_ERROR or 'rate limit'}"
-                        )
-                    raise RuntimeError(
-                        f"Fyers auto-login in cooldown ({backoff_rem:.1f}s remaining): {_tr._GLOBAL_AUTH_LAST_ERROR}"
-                    )
-
-                skip_reuse = force_refresh or bool(
-                    getattr(_tr._FYERS_AUTH_RECOVERY_TLS, "in_recovery", False)
-                )
-                if not skip_reuse:
-                    if self._access_token and not self._is_token_expired(self._token_ts):
-                        profile = self.get_profile()
-                        _tr._reset_auth_backoff()
-                        cb.record_auth_success()
-                        return profile
-
-                    self._load_token()
-                    if self._access_token and not self._is_token_expired(self._token_ts):
-                        profile = self.get_profile()
-                        _tr._reset_auth_backoff()
-                        cb.record_auth_success()
-                        return profile
-                try:
-                    _tr._GLOBAL_AUTH_LAST_ATTEMPT_TS = time.time()
-                    token = self._auto_login_totp()
-                    self._access_token = token
-                    self._token_ts = time.time()
-                    self._fyers = None
-                    self._save_token(token)
-                    try:
-                        cb_tripped = cb.is_tripped(consume_probe=False)
-                    except TypeError:
-                        cb_tripped = cb.is_tripped()
-                    if (
-                        cb_tripped
-                        and not cb._daily_quota_exhausted
-                        and "token invalid or expired" in cb._trip_reason.lower()
-                    ):
-                        cb.record_auth_success()
-
-                    profile = self.get_profile()
-                    _tr._reset_auth_backoff()
-                    try:
-                        cb.record_auth_success()
-                    except Exception as e_cb:
-                        logger.debug(
-                            f"[brokers.fyers] Error recording circuit breaker auth success: {e_cb}"
-                        )
-                    try:
-                        from web.api import _invalidate_auth_cache
-
-                        _invalidate_auth_cache("fyers")
-                    except Exception as e_ac:
-                        logger.debug(f"[brokers.fyers] Error invalidating web auth cache: {e_ac}")
-                    return profile
-                except Exception as e:
-                    _tr._GLOBAL_AUTH_FAILURE_COUNT += 1
-                    _tr._GLOBAL_AUTH_LAST_ERROR = str(e)
-                    is_429 = _tr._is_fyers_rate_limit_error(None, str(e))
-                    if is_429:
-                        backoff_duration = min(
-                            300.0 * (2 ** min(max(0, _tr._GLOBAL_AUTH_FAILURE_COUNT - 1), 2)),
-                            1200.0,
-                        )
-                        _tr._GLOBAL_AUTH_BACKOFF_UNTIL = time.time() + backoff_duration
-                        try:
-                            cb.record_failure(
-                                status_code=429 if "429" in str(e) else -360,
-                                error_message=f"Fyers Headless Auth Throttled: {e}",
-                                is_429=True,
-                                retry_after_sec=backoff_duration,
-                                count_rate_gate_strike=False,
+                with file_lock(app_data_path("fyers_auth_login"), timeout_s=15.0):
+                    backoff_rem = _tr._get_auth_backoff_remaining()
+                    if backoff_rem > 0:
+                        now = time.time()
+                        if now - _tr._GLOBAL_AUTH_LAST_WARNING_TS >= 30.0:
+                            _tr._GLOBAL_AUTH_LAST_WARNING_TS = now
+                            logger.warning(
+                                f"[FyersAPI] Headless auto-login suppressed by active backoff ({backoff_rem:.1f}s remaining). "
+                                f"Last error: {_tr._GLOBAL_AUTH_LAST_ERROR or 'rate limit'}"
                             )
-                        except Exception as e_cb:
-                            logger.debug(f"[brokers.fyers] Error tripping circuit breaker: {e_cb}")
-                    else:
-                        backoff_duration = min(
-                            15.0 * (2 ** min(_tr._GLOBAL_AUTH_FAILURE_COUNT, 3)), 120.0
+                        raise RuntimeError(
+                            f"Fyers auto-login in cooldown ({backoff_rem:.1f}s remaining): {_tr._GLOBAL_AUTH_LAST_ERROR}"
                         )
-                        _tr._GLOBAL_AUTH_BACKOFF_UNTIL = time.time() + backoff_duration
-                    raise
+
+                    skip_reuse = force_refresh or bool(
+                        getattr(_tr._FYERS_AUTH_RECOVERY_TLS, "in_recovery", False)
+                    )
+                    if not skip_reuse:
+                        if self._access_token and not self._is_token_expired(self._token_ts):
+                            profile = self.get_profile()
+                            _tr._reset_auth_backoff()
+                            cb.record_auth_success()
+                            return profile
+
+                        self._load_token()
+                        if self._access_token and not self._is_token_expired(self._token_ts):
+                            profile = self.get_profile()
+                            _tr._reset_auth_backoff()
+                            cb.record_auth_success()
+                            return profile
+                    try:
+                        _tr._GLOBAL_AUTH_LAST_ATTEMPT_TS = time.time()
+                        _tr._FYERS_AUTH_BACKOFF.mark_attempt()
+                        self._last_auth_retry_after_sec = None
+                        token = self._auto_login_totp()
+                        self._access_token = token
+                        self._token_ts = time.time()
+                        self._fyers = None
+                        self._save_token(token)
+                        try:
+                            cb_tripped = cb.is_tripped(consume_probe=False)
+                        except TypeError:
+                            cb_tripped = cb.is_tripped()
+                        if (
+                            cb_tripped
+                            and not cb._daily_quota_exhausted
+                            and "token invalid or expired" in cb._trip_reason.lower()
+                        ):
+                            cb.record_auth_success()
+
+                        profile = self.get_profile()
+                        _tr._reset_auth_backoff()
+                        try:
+                            cb.record_auth_success()
+                        except Exception as e_cb:
+                            logger.debug(
+                                f"[brokers.fyers] Error recording circuit breaker auth success: {e_cb}"
+                            )
+                        try:
+                            from web.api import _invalidate_auth_cache
+
+                            _invalidate_auth_cache("fyers")
+                        except Exception as e_ac:
+                            logger.debug(
+                                f"[brokers.fyers] Error invalidating web auth cache: {e_ac}"
+                            )
+                        return profile
+                    except Exception as e:
+                        is_429 = _tr._is_fyers_rate_limit_error(None, str(e))
+                        next_failures = _tr._GLOBAL_AUTH_FAILURE_COUNT + 1
+                        hinted = getattr(self, "_last_auth_retry_after_sec", None)
+                        if is_429:
+                            exp_cd = compute_jittered_backoff(
+                                300.0,
+                                next_failures,
+                                max_sec=1200.0,
+                                max_exp=2,
+                                jitter_frac=0.15,
+                            )
+                            backoff_duration = max(exp_cd, float(hinted)) if hinted else exp_cd
+                            _tr._record_auth_failure(
+                                str(e),
+                                cooldown_sec=backoff_duration,
+                                status_code=429 if "429" in str(e) else -360,
+                            )
+                            try:
+                                cb.record_failure(
+                                    status_code=429 if "429" in str(e) else -360,
+                                    error_message=f"Fyers Headless Auth Throttled: {e}",
+                                    is_429=True,
+                                    retry_after_sec=backoff_duration,
+                                    count_rate_gate_strike=False,
+                                )
+                            except Exception as e_cb:
+                                logger.debug(
+                                    f"[brokers.fyers] Error tripping circuit breaker: {e_cb}"
+                                )
+                        else:
+                            backoff_duration = compute_jittered_backoff(
+                                30.0,
+                                next_failures,
+                                max_sec=180.0,
+                                max_exp=3,
+                                jitter_frac=0.15,
+                            )
+                            _tr._record_auth_failure(str(e), cooldown_sec=backoff_duration)
+                        raise
 
             fyersModel = _sdk()
             session = fyersModel.SessionModel(

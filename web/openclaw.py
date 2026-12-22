@@ -842,9 +842,8 @@ MANIFEST: dict = {
             "path": "/skills/persona",
             "method": "POST",
             "description": (
-                "Run a single named investor persona analysis on a stock. "
-                "Personas available: buffett, jhunjhunwala, lynch, soros, munger. "
-                "Each persona uses its own investment philosophy to evaluate the stock. "
+                "Run a single named investor/quant persona analysis on a stock. "
+                "Supports all 13 canonical personas plus F&O desk lenses. "
                 "Uses deterministic rule-based fallback if no LLM is configured."
             ),
             "input_schema": {
@@ -852,8 +851,22 @@ MANIFEST: dict = {
                 "properties": {
                     "persona_id": {
                         "type": "string",
-                        "description": "Persona ID: buffett, jhunjhunwala, lynch, soros, or munger",
-                        "enum": ["buffett", "jhunjhunwala", "lynch", "soros", "munger"],
+                        "description": "Canonical Persona ID",
+                        "enum": [
+                            "buffett",
+                            "munger",
+                            "lynch",
+                            "jhunjhunwala",
+                            "kedia",
+                            "minervini",
+                            "wyckoff",
+                            "oneil",
+                            "taleb",
+                            "simons",
+                            "smc",
+                            "forensic",
+                            "soros",
+                        ],
                     },
                     "symbol": {
                         "type": "string",
@@ -877,8 +890,7 @@ MANIFEST: dict = {
             "path": "/skills/debate",
             "method": "POST",
             "description": (
-                "Run all 5 named investor personas on a stock and return consensus. "
-                "Personas: Buffett, Jhunjhunwala, Lynch, Soros, Munger. "
+                "Run all 13 named investor/quant personas on a stock and return consensus. "
                 "Returns individual signals + consensus verdict + dissent summary. "
                 "Uses deterministic fallback if no LLM configured."
             ),
@@ -981,7 +993,7 @@ MANIFEST: dict = {
                     "council": {
                         "type": "string",
                         "default": "breakout",
-                        "description": "Council preset ('breakout', 'options_sniper', 'multibagger', 'macro_regime', 'core_value')",
+                        "description": "Council preset ('fno_desk', 'breakout', 'options_sniper', 'multibagger', 'macro_regime', 'core_value', 'commodity_macro', 'currency_macro')",
                     },
                     "exchange": {"type": "string", "default": "NSE"},
                 },

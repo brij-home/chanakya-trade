@@ -280,8 +280,8 @@ class FyersGttAndSmartMixin:
         try:
             from market.instruments import resolve_canonical_instrument
 
-            inst = resolve_canonical_instrument(raw_upper, exchange=exch_upper or None)
-            if inst is not None and str(getattr(inst, "segment", "")).upper() == "BFO":
+            inst = resolve_canonical_instrument(raw_upper)
+            if inst is not None and str(getattr(inst, "exchange", "")).upper() == "BFO":
                 return True
         except Exception as exc:
             logger.debug(

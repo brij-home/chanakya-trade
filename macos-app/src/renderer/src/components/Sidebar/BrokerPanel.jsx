@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useChatStore, DEFAULT_SIDECAR_PORT } from '../../store/chatStore'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 const BROKERS = [
   {
@@ -96,6 +97,7 @@ const BROKERS = [
 ]
 
 export default function BrokerPanel({ onClose }) {
+  const { zIndex } = useOverlayRegistration('broker_panel', true, onClose)
   const port              = useChatStore((s) => s.port)
   const brokerStatuses    = useChatStore((s) => s.brokerStatuses)
   const setBrokerStatuses = useChatStore((s) => s.setBrokerStatuses)
@@ -184,7 +186,7 @@ export default function BrokerPanel({ onClose }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 dark:bg-black/65 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 flex items-center justify-center bg-black/30 dark:bg-black/65 backdrop-blur-sm" style={{ zIndex }} onClick={onClose}>
     <div className="w-[480px] max-h-[80vh] flex flex-col bg-panel border border-border rounded-xl shadow-2xl"
          onClick={(e) => e.stopPropagation()}>
 

@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from web.fast_json import FastJSONResponse as JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from engine.shared_executors import get_scan_executor
@@ -295,7 +295,7 @@ async def get_data_sync_status():
         try:
             from engine.compute_telemetry import read_fresh_compute_telemetry
 
-            comp_tel = read_fresh_compute_telemetry()
+            comp_tel = await asyncio.to_thread(read_fresh_compute_telemetry)
             comp_sync = comp_tel.get("sync_status") if isinstance(comp_tel, dict) else None
             if isinstance(comp_sync, dict):
                 return JSONResponse({**comp_sync, "telemetry_source": "SPLIT_COMPUTE"})

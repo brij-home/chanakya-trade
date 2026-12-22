@@ -355,16 +355,16 @@ def evaluate_gamma_side(
             vol_oi_ratio >= (0.80 if is_opening_drive else 1.4) or volume >= min_turnover_vol
         )
 
-        # Strict VWAP alignment + sweep bypass (PE retains extra opening-drive guard)
+        # Strict VWAP alignment + symmetric opening-drive sweep guard
+        _sweep_vwap_allowed = (not is_index) or (now_dt.hour > 9 or now_dt.minute >= 45)
         if is_ce:
             spot_vwap_ok = spot >= (effective_vwap * (1.0 if is_index else 0.998))
-            if own_sweep and not spot_vwap_ok:
+            if own_sweep and not spot_vwap_ok and _sweep_vwap_allowed:
                 spot_vwap_ok = True
         else:
             spot_vwap_ok = spot <= (effective_vwap * (1.0 if is_index else 1.002))
-            if own_sweep and not spot_vwap_ok:
-                if not is_index or (now_dt.hour > 9 or now_dt.minute >= 45):
-                    spot_vwap_ok = True
+            if own_sweep and not spot_vwap_ok and _sweep_vwap_allowed:
+                spot_vwap_ok = True
 
         # VWAP overextension filter (dynamic cap on momentum/flush)
         ext_pct = (
@@ -568,7 +568,10 @@ def evaluate_gamma_side(
             if opt_plan and opt_plan.get("option_rr"):
                 rr_str = opt_plan["option_rr"]
             elif opt_plan and opt_plan.get("t1_premium") and opt_plan.get("sl_premium"):
-                rr_str = f"1:{round(max(0.5, opt_plan['t1_premium'] - opt_ltp) / max(0.5, opt_ltp - opt_plan['sl_premium']), 2)}"
+                _raw_rr_val = (opt_plan["t1_premium"] - opt_ltp) / max(
+                    0.05, opt_ltp - opt_plan["sl_premium"]
+                )
+                rr_str = f"1:{round(max(0.0, _raw_rr_val), 2)}"
             elif tp:
                 rr_str = f"1:{tp.rr_t1}"
             else:
@@ -663,6 +666,25 @@ def evaluate_gamma_side(
 
         is_authentic_opt = bool(opt_ltp and opt_ltp > 0.0)
         alert_env = "LIVE" if is_authentic_opt else "TEST"
+
+        # Hard post-option-conversion R:R gate: never emit sub-1.25:1 option setups
+        # even when smc_bypass overrides spot-level asymmetry.
+        if (
+            is_authentic_opt
+            and opt_ltp > 0.0
+            and sl_premium is not None
+            and target_premium is not None
+        ):
+            _opt_risk_chk = opt_ltp - float(sl_premium)
+            _opt_rew_chk = float(target_premium) - opt_ltp
+            _opt_rr_chk = (_opt_rew_chk / _opt_risk_chk) if _opt_risk_chk > 0.05 else 0.0
+            if _opt_rr_chk < 1.25:
+                logger.info(
+                    f"{tag} Sub-minimum option R:R veto for {contract_sym}: "
+                    f"entry=₹{opt_ltp:.2f} sl=₹{float(sl_premium):.2f} t1=₹{float(target_premium):.2f} "
+                    f"(R:R 1:{_opt_rr_chk:.2f} < 1:1.25)"
+                )
+                continue
 
         runner_strike_info = None
         otm_cands = [

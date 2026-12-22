@@ -489,9 +489,7 @@ def _eval_breakout_thrust_and_accumulation(spec: DirectionSpec, st: DirectionalE
                 is_15m_opp and not (st.is_explosive_momentum or is_squeeze_unwind)
             ):
                 mom_ok = st.is_breakout_momentum or (
-                    ohlcv is not None
-                    and len(ohlcv) >= 3
-                    and (spec.is_bullish or st.cand_pchange >= -2.0)
+                    ohlcv is not None and len(ohlcv) >= 3 and st.cand_pchange >= -2.0
                 )
                 if (spec.is_bullish or not wick_trap) and mom_ok:
                     st.signals.append(brk_sig)
@@ -980,7 +978,6 @@ def _apply_post_pattern_filters(spec: DirectionSpec, st: DirectionalEvalState) -
                 if spec.is_bullish
                 else {
                     "DAY_LOW_BREAKDOWN",
-                    "TREND_PULLBACK_RECLAIM",
                     "TREND_PULLBACK_REJECTION",
                     "VWAP_REJECTION",
                     "VWAP_BREAKDOWN",

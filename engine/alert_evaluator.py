@@ -402,6 +402,66 @@ def evaluate_alert_invalidation(
                                     f"without reaching +0.5R expansion. Exited {exit_mode_desc} to prevent theta decay."
                                 )
 
+    # Track real-time MFE/MAE excursion on EVERY price check (including trades that
+    # later stop out before reaching any milestone — prevents 97% MFE=0 blind spot).
+    if (
+        current_ltp is not None
+        and current_ltp > 0
+        and getattr(alert, "has_triggered", True)
+        and str(getattr(alert, "stage", "") or "").upper()
+        not in ("EARLY_WARNING", "STALK", "PRIMED", "RADAR")
+    ):
+        try:
+            _exc_is_opt = is_alert_option_premium_level(alert)
+            if _exc_is_opt:
+                from engine.alert_expiry import is_option_seller as _is_opt_sell_exc
+
+                _exc_long = not _is_opt_sell_exc(alert)
+                _exc_entry = float(
+                    getattr(alert, "initial_entry_premium", None)
+                    or getattr(alert, "trigger_level", None)
+                    or getattr(alert, "option_premium", None)
+                    or 0.0
+                )
+            else:
+                _exc_long = str(getattr(alert, "direction", "BULLISH") or "").upper() in (
+                    "BULLISH",
+                    "LONG",
+                    "BUY",
+                )
+                _exc_entry = float(
+                    getattr(alert, "trigger_level", None)
+                    or getattr(alert, "entry_price", None)
+                    or 0.0
+                )
+            _exc_sl_raw = getattr(alert, "initial_stop_loss", None) or getattr(
+                alert, "stop_loss", None
+            )
+            _exc_sl = float(_exc_sl_raw or 0.0)
+            _exc_unit_ok = (
+                _exc_entry > 0
+                and _exc_sl > 0
+                and (not _exc_is_opt or _exc_sl <= _exc_entry * 3.5)
+                and ((_exc_sl < _exc_entry) if _exc_long else (_exc_sl > _exc_entry))
+            )
+            if _exc_unit_ok:
+                _exc_risk = abs(_exc_entry - _exc_sl)
+                if _exc_risk >= (_exc_entry * (0.03 if _exc_is_opt else 0.002)):
+                    _exc_r = (
+                        (float(current_ltp) - _exc_entry)
+                        if _exc_long
+                        else (_exc_entry - float(current_ltp))
+                    ) / _exc_risk
+                    if -5.0 <= _exc_r <= 25.0:
+                        if _exc_r > float(getattr(alert, "peak_mfe_r", 0.0) or 0.0):
+                            alert.peak_mfe_r = round(_exc_r, 2)
+                        if _exc_r < 0 and abs(_exc_r) > float(
+                            getattr(alert, "peak_mae_r", 0.0) or 0.0
+                        ):
+                            alert.peak_mae_r = round(abs(_exc_r), 2)
+        except (TypeError, ValueError) as e_exc_track:
+            logger.debug("[AlertEvaluator] Excursion tracking skipped: %s", e_exc_track)
+
     # 1. Stop-Loss Invalidation
     if alert.stop_loss and alert.stop_loss > 0:
         if is_option:
@@ -567,9 +627,14 @@ def evaluate_alert_invalidation(
                     alert.stop_loss = opt_entry
 
                 init_sl_val = getattr(alert, "initial_stop_loss", None)
+                init_sl_same_unit = (
+                    init_sl_val is not None
+                    and init_sl_val > 0
+                    and (opt_entry <= 0 or init_sl_val <= opt_entry * 4.0)
+                )
                 is_ratcheted = (
                     (opt_entry > 0 and alert.stop_loss >= opt_entry - 0.5)
-                    or (init_sl_val is not None and alert.stop_loss > init_sl_val + 0.05)
+                    or (init_sl_same_unit and alert.stop_loss > init_sl_val + 0.05)
                     or has_hit_target
                 )
 
@@ -584,9 +649,12 @@ def evaluate_alert_invalidation(
                         else "Put"
                     )
                     if is_ratcheted:
-                        init_sl_str = (
-                            f" · original initial SL was ₹{init_sl_val:,.1f}" if init_sl_val else ""
-                        )
+                        if init_sl_same_unit:
+                            init_sl_str = f" · original initial SL was ₹{init_sl_val:,.1f}"
+                        elif init_sl_val is not None and init_sl_val > 0:
+                            init_sl_str = f" · original spot SL was ₹{init_sl_val:,.1f}"
+                        else:
+                            init_sl_str = ""
                         # Honest Runner P&L Badge: determine whether exit is genuine profit,
                         # scratch/breakeven, or a loss (tightened risk curtailed loss before initial SL).
                         runner_pnl = current_ltp - opt_entry if opt_entry > 0 else None
@@ -2189,8 +2257,8 @@ def evaluate_alert_targets_and_trailing(
         )
 
     # 5. Trailing Stop Ratchet Higher (Dynamic Trail)
-    # Never ratchet dynamically while underwater or before +1.15R (options) / +0.80R (equity/fut) or T1/BE lock
-    _min_trail_r = 1.15 if (is_option and is_bullish) else 0.80
+    # Never ratchet dynamically while underwater or before +1.00R (options) / +0.80R (equity/fut) or T1/BE lock
+    _min_trail_r = 1.00 if (is_option and is_bullish) else 0.80
     _has_trail_milestone = any(
         m in achieved
         for m in (
@@ -2225,17 +2293,25 @@ def evaluate_alert_targets_and_trailing(
             # Prevents large unrealized gains (+1.8R to +4R) from round-tripping back to mere Breakeven.
             guaranteed_floor = alert.trailing_stop
             if r_multiple >= 3.5:
-                # Up 3.5R+: lock in at least +2.0R (T1 level profit guaranteed)
-                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 2.0), 2))
+                # Up 3.5R+: lock in at least +2.25R (exceeds T1 guaranteed profit)
+                guaranteed_floor = max(
+                    guaranteed_floor,
+                    round(entry + (initial_risk * (2.25 if is_option else 2.0)), 2),
+                )
             elif r_multiple >= 2.5:
-                # Up 2.5R+: lock in at least +1.0R (50% risk unit permanently locked)
-                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 1.0), 2))
+                # Up 2.5R+: lock in at least +1.4R (options) / +1.0R (cash) permanently locked
+                guaranteed_floor = max(
+                    guaranteed_floor, round(entry + (initial_risk * (1.4 if is_option else 1.0)), 2)
+                )
             elif r_multiple >= 1.8:
-                # Up 1.8R+: lock in at least +0.5R
-                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.5), 2))
+                # Up 1.8R+: lock in at least +0.85R (options) / +0.5R (cash)
+                guaranteed_floor = max(
+                    guaranteed_floor,
+                    round(entry + (initial_risk * (0.85 if is_option else 0.5)), 2),
+                )
             elif r_multiple >= 1.55 and is_option:
-                # Option up 1.55R+: lock in at least +0.25R hard profit floor without choking +1.0R..+1.5R waves
-                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.25), 2))
+                # Option up 1.55R+: lock in at least +0.45R hard profit floor to prevent 80-90% giveback
+                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.45), 2))
 
             higher_trail = round(max(guaranteed_floor, current_ltp - trail_dist), 2)
             iceberg_stop, iceberg_note = resolve_iceberg_trailing_anchor(
@@ -2346,7 +2422,7 @@ def evaluate_alert_targets_and_trailing(
         cur_trail = getattr(alert, "trailing_stop", None) or stop
 
         de_risk_thresh = 0.50 if is_option else 0.65
-        be_lock_thresh = 1.15 if (is_option and is_bullish) else 0.80
+        be_lock_thresh = 1.00 if (is_option and is_bullish) else 0.80
         _is_spread_only = False
         if is_option:
             try:

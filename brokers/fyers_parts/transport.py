@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, Optional
 
+from brokers.auth_backoff import AuthBackoffStore
 from brokers.fyers_parts._facade import get_fyers_facade
 from market.fyers_circuit_breaker import CircuitPlane, get_fyers_circuit_breaker
 from market.fyers_rate_gate import (
@@ -18,6 +19,8 @@ from market.fyers_rate_gate import (
 )
 
 logger = logging.getLogger("brokers.fyers")
+
+_FYERS_AUTH_BACKOFF = AuthBackoffStore("fyers")
 
 _GLOBAL_FYERS_AUTH_LOCK = threading.RLock()
 _GLOBAL_QUOTES_V2_LOCK = threading.Lock()
@@ -118,7 +121,22 @@ def _push_screener_backoff(delay_sec: float = 1.5) -> None:
 
 def _get_auth_backoff_remaining() -> float:
     now = time.time()
-    return max(0.0, _GLOBAL_AUTH_BACKOFF_UNTIL - now)
+    mem_rem = max(0.0, _GLOBAL_AUTH_BACKOFF_UNTIL - now)
+    disk_rem = _FYERS_AUTH_BACKOFF.remaining()
+    return max(mem_rem, disk_rem)
+
+
+def _record_auth_failure(
+    error: str, *, cooldown_sec: float, status_code: Optional[int] = None
+) -> float:
+    global _GLOBAL_AUTH_BACKOFF_UNTIL, _GLOBAL_AUTH_FAILURE_COUNT, _GLOBAL_AUTH_LAST_ERROR
+    _GLOBAL_AUTH_FAILURE_COUNT += 1
+    _GLOBAL_AUTH_LAST_ERROR = str(error)
+    rem = _FYERS_AUTH_BACKOFF.record_failure(
+        error, cooldown_sec=cooldown_sec, status_code=status_code
+    )
+    _GLOBAL_AUTH_BACKOFF_UNTIL = max(_GLOBAL_AUTH_BACKOFF_UNTIL, time.time() + rem)
+    return rem
 
 
 def _reset_auth_backoff() -> None:
@@ -126,6 +144,18 @@ def _reset_auth_backoff() -> None:
     _GLOBAL_AUTH_BACKOFF_UNTIL = 0.0
     _GLOBAL_AUTH_FAILURE_COUNT = 0
     _GLOBAL_AUTH_LAST_ERROR = ""
+    _FYERS_AUTH_BACKOFF.reset()
+
+
+def get_fyers_auth_backoff_snapshot() -> dict[str, Any]:
+    snap = _FYERS_AUTH_BACKOFF.snapshot()
+    mem_rem = max(0.0, _GLOBAL_AUTH_BACKOFF_UNTIL - time.time())
+    if mem_rem > snap["remaining_sec"]:
+        snap["active"] = True
+        snap["remaining_sec"] = round(mem_rem, 1)
+        snap["last_error"] = snap["last_error"] or _GLOBAL_AUTH_LAST_ERROR
+        snap["failure_count"] = max(snap["failure_count"], _GLOBAL_AUTH_FAILURE_COUNT)
+    return snap
 
 
 class FyersRateLimiter:

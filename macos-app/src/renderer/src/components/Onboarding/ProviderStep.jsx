@@ -38,7 +38,7 @@ const PROVIDERS = [
     name: 'OpenAI',
     badge: 'API',
     badgeColor: 'bg-green/20 text-green',
-    desc: 'GPT-4o and compatible endpoints',
+    desc: 'GPT-6 Luna and compatible endpoints',
     keyEnv: 'OPENAI_API_KEY',
     keyLabel: 'OpenAI API key',
     needsKey: true,
@@ -52,7 +52,7 @@ const PROVIDERS = [
     keyEnv: null,
     keyLabel: null,
     needsKey: false,
-    setupHint: 'Requires: brew install ollama && ollama pull llama3.1',
+    setupHint: 'Requires: brew install ollama && ollama pull llama3.3',
   },
 ]
 
@@ -287,7 +287,7 @@ function SetupRunner({ provider, base, onComplete, saved }) {
         // Step 4: Pull model
         const recheck = await callSetup('check')
         if (!recheck.models || recheck.models.length === 0) {
-          setSteps(prev => [...prev, { label: 'Downloading llama3.1 (~4GB)...', status: 'running', output: 'This may take a few minutes' }])
+          setSteps(prev => [...prev, { label: 'Downloading llama3.3 (~4GB)...', status: 'running', output: 'This may take a few minutes' }])
           const pull = await callSetup('pull_model')
           setSteps(prev => prev.map((s, i) => i === prev.length - 1 ? { ...s, status: pull.ok ? 'done' : 'error', output: pull.ok ? 'Model ready' : pull.error } : s))
           if (!pull.ok) { setRunning(false); return }

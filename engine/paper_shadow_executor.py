@@ -536,6 +536,22 @@ class PaperShadowExecutor:
             return None
         arrival_px, fill_px = sim
 
+        # Penny-option slippage tax guard: single-leg directional long options under ₹25
+        # suffer 20–150 bps tick-spread drag (₹0.05 tick on ₹3.30 = 151 bps). Multi-leg
+        # protective wings are exempted via _maybe_execute_spread_entry above.
+        if segment == "OPTIONS" and side == "BUY":
+            from engine.edge_playbook import MIN_DIRECTIONAL_OPTION_PREMIUM
+
+            if fill_px < MIN_DIRECTIONAL_OPTION_PREMIUM:
+                logger.info(
+                    "[PaperShadowExecutor] Skipped penny-option directional long %s (%s) @ ₹%.2f (< ₹%.0f min premium floor).",
+                    trade_sym,
+                    aid,
+                    fill_px,
+                    MIN_DIRECTIONAL_OPTION_PREMIUM,
+                )
+                return None
+
         from engine.order_lifecycle import record_execution_tco
 
         acct = self._resolve_account_id()

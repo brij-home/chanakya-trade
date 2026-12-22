@@ -516,7 +516,7 @@ class OpenAIProvider(LLMProvider):
                 if rem_budget is not None and rem_budget <= 0.4:
                     raise TimeoutError("LLM deadline budget exhausted before OpenAI request")
                 req_timeout = (
-                    min(25.0, max(1.5, rem_budget - 0.4)) if rem_budget is not None else 25.0
+                    min(18.0, max(1.5, rem_budget - 0.4)) if rem_budget is not None else 18.0
                 )
                 client_idx, client = self._get_active_client()
                 try:
@@ -649,7 +649,7 @@ class OpenAIProvider(LLMProvider):
                 if rem_budget is not None and rem_budget <= 0.4:
                     raise TimeoutError("LLM deadline budget exhausted before OpenAI stream request")
                 req_timeout = (
-                    min(25.0, max(1.5, rem_budget - 0.4)) if rem_budget is not None else 25.0
+                    min(18.0, max(1.5, rem_budget - 0.4)) if rem_budget is not None else 18.0
                 )
                 client_idx, client = self._get_active_client()
                 try:

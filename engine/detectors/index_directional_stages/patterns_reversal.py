@@ -612,8 +612,8 @@ def _eval_vwap_flip_signals(spec: DirectionSpec, st: DirectionalEvalState) -> No
             if bar is not None:
                 b_o, b_h, b_l, b_c = bar
                 b_rng = max(0.1, b_h - b_l)
-                has_bd_bar = (b_c <= eff_vwap * 0.9998) and (
-                    b_c <= b_o or (b_h - b_c) / b_rng >= 0.45
+                has_bd_bar = (b_c <= eff_vwap * 1.0005) and (
+                    b_c <= b_o or (b_h - b_c) / b_rng >= 0.35
                 )
             mom_rec = st.cand_vol_oi >= 1.1 or st.cand_pchange >= 8.0 or st.is_breakout_momentum
             if 0.04 <= bd_pct <= vwap_bo_cap and dh_vs_vwap >= 0.08 and has_bd_bar and mom_rec:

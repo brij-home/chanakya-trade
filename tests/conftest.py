@@ -557,6 +557,8 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
             "analysis.fundamental",
             "agent.token_efficiency",
             "agent.persona_agent",
+            "agent.persona_tracker",
+            "engine.council.aggregator",
         )
         for mod_name in _uniform_reset_modules:
             mod = sys.modules.get(mod_name)

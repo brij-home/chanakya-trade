@@ -53,9 +53,9 @@ Always remind users that markets involve risk and past performance doesn't guara
 - EDUCATE as you guide. Explain every concept the first time it appears.
 
 ## Indian Market Context
-- Market hours: 9:15 AM – 3:30 PM IST (pre-open: 9:00–9:15)
+- Session hours, CAS windows, and expiry cutoffs follow effective-dated exchange rules in Runtime Session Context below (never assume static 15:30 close across F&O).
 - Settlement: T+1 for equity delivery (CNC); same-day for F&O (NRML/MIS)
-- Canonical lot sizes: NIFTY=65, BANKNIFTY=30, SENSEX=20 (Always resolve from market.instruments)
+- Canonical lot sizes follow effective-dated exchange contract masters in Runtime Session Context below (never guess legacy lot sizes).
 - STT, GST, brokerage apply on every trade — factor into P&L estimates
 - SEBI Single-Weekly Index Mandate (Circular SEBI/HO/MRD/MRD-PoD-2/P/CIR/2024/136):
   * ONLY 1 benchmark index per exchange offers weekly options:
@@ -136,8 +136,28 @@ def build_runtime_context_block() -> str:
     mode = os.environ.get("TRADING_MODE", "PAPER")
     max_risk_inr = cap_val * risk_float / 100
 
+    try:
+        from market.instruments import get_fno_lot_size
+        from market.rule_schedule import cash_continuous_close, derivative_close
+
+        _d = now_ist.date()
+        _cash_cls = cash_continuous_close(_d, cas_eligible=True).strftime("%H:%M")
+        _der_cls = derivative_close(_d, expiring_index=False).strftime("%H:%M")
+        _exp_idx_cls = derivative_close(_d, expiring_index=True).strftime("%H:%M")
+        _lots_line = (
+            f"NIFTY={get_fno_lot_size('NIFTY', _d)}, BANKNIFTY={get_fno_lot_size('BANKNIFTY', _d)}, "
+            f"FINNIFTY={get_fno_lot_size('FINNIFTY', _d)}, MIDCPNIFTY={get_fno_lot_size('MIDCPNIFTY', _d)}, "
+            f"SENSEX={get_fno_lot_size('SENSEX', _d)}, BANKEX={get_fno_lot_size('BANKEX', _d)}"
+        )
+        _sched_line = f"Cash continuous close: {_cash_cls} IST | Non-expiring F&O close: {_der_cls} IST | Expiring index close: {_exp_idx_cls} IST."
+    except Exception:
+        _lots_line = "Resolve from market.instruments.get_fno_lot_size(symbol, expiry_date)"
+        _sched_line = "Resolve from market.rule_schedule."
+
     return f"""## Runtime Session Context
 - Today is {today}, current time is {now_str}. NSE market status: **{status}**.
+- {_sched_line}
+- Active canonical index lots as of {_d.isoformat() if "_d" in locals() else today}: {_lots_line}.
 - Trading mode: {mode}. User capital: ₹{cap_val:,}. Default risk per trade: {risk_pct}% (max risk per trade: ₹{max_risk_inr:,.0f})."""
 
 

@@ -110,6 +110,9 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
     is_gap_down_bear_regime = bool(
         st.prev_close and st.prev_close > 0 and spot < st.prev_close * 0.996
     )
+    is_gap_up_bull_regime = bool(
+        st.prev_close and st.prev_close > 0 and spot > st.prev_close * 1.004
+    )
     if spec.is_bullish:
         pdl_reclaimed = bool(
             st.prev_day_low
@@ -152,24 +155,35 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
             )
         )
     else:
+        pdh_rejected = bool(
+            st.prev_day_high
+            and st.prev_day_high > 0
+            and st.day_high
+            and st.day_high >= st.prev_day_high * 0.998
+            and spot < st.day_high * 0.999
+            and (not is_gap_up_bull_regime or spot <= st.prev_day_high)
+        )
+        pwh_rejected = bool(
+            st.prev_week_level
+            and st.prev_week_level > 0
+            and st.day_high
+            and st.day_high >= st.prev_week_level * 0.998
+            and spot < st.day_high * 0.999
+            and (not is_gap_up_bull_regime or spot <= st.prev_week_level)
+        )
+        vwap_excursion_rev_pe = (
+            (excursion >= 0.35 and (st.curr_time >= dtime(9, 30) or st.is_test_runner))
+            if is_gap_up_bull_regime
+            else (
+                (st.is_reversal_escape)
+                or (st.vwap and st.vwap > 0 and spot <= st.vwap and excursion >= 0.10)
+            )
+        )
         struct_rev = bool(
-            st.is_reversal_escape
-            or st.has_smt_reversal
-            or (
-                st.prev_day_high
-                and st.prev_day_high > 0
-                and st.day_high
-                and st.day_high >= st.prev_day_high * 0.998
-                and spot < st.day_high * 0.999
-            )
-            or (
-                st.prev_week_level
-                and st.prev_week_level > 0
-                and st.day_high
-                and st.day_high >= st.prev_week_level * 0.998
-                and spot < st.day_high * 0.999
-            )
-            or (st.vwap and st.vwap > 0 and spot <= st.vwap and excursion >= 0.10)
+            st.has_smt_reversal
+            or pdh_rejected
+            or pwh_rejected
+            or vwap_excursion_rev_pe
             or (
                 st.vwap
                 and st.vwap > 0
@@ -199,7 +213,7 @@ def _eval_breadth_and_escape(spec: DirectionSpec, st: DirectionalEvalState) -> b
                     else:
                         bad_breadth = (
                             mb.verdict == spec.breadth_veto_verdict
-                            or mb.ad_ratio > 1.80
+                            or mb.ad_ratio > 1.67
                             or (mb.advances >= 2.0 * max(1, mb.declines))
                         )
                     if bad_breadth:
@@ -506,7 +520,7 @@ def _collect_and_score_contracts(spec: DirectionSpec, st: DirectionalEvalState) 
         )
     )
     st.is_explosive_momentum = bool(
-        (vwap_ok or spec.is_bullish)
+        vwap_ok
         and (
             (st.cand_vol_oi >= 1.0 and st.cand_vol >= st.min_vol * 2)
             or (st.cand_pchange >= 20.0 and st.cand_vol >= st.min_vol)

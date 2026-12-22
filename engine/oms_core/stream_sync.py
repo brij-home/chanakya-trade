@@ -69,10 +69,10 @@ def _apply_fyers_stream_order_update_core(message: Any) -> dict[str, Any]:
                 return {"updated": False, "reason": "ORDER_NOT_IN_LEDGER"}
 
             row_account = str(row["account_id"] or "").strip()
-            if row_account and msg_account and row_account.upper() != msg_account.upper():
+            if row_account and (not msg_account or row_account.upper() != msg_account.upper()):
                 conn.rollback()
                 logger.warning(
-                    "[order_lifecycle] Ignoring OrderSocket update due to account mismatch: row=%s msg=%s",
+                    "[order_lifecycle] Ignoring OrderSocket update due to account mismatch/missing id: row=%s msg=%s",
                     row_account,
                     msg_account,
                 )
@@ -412,7 +412,7 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
                     ):
                         cand_acct = str(cand["account_id"] or "").strip()
                         msg_acct = str(payload.get("clientId") or payload.get("fyId") or "").strip()
-                        if cand_acct and msg_acct and cand_acct != msg_acct:
+                        if cand_acct and (not msg_acct or cand_acct.upper() != msg_acct.upper()):
                             return {"recorded": False, "reason": "ACCOUNT_MISMATCH"}
                         conn.execute(
                             "UPDATE orders_ledger SET broker_order_id = ?, updated_at = ? WHERE order_id = ?",
@@ -430,7 +430,7 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
     if row is not None:
         row_acct = str(row["account_id"] or "").strip()
         msg_acct = str(payload.get("clientId") or payload.get("fyId") or "").strip()
-        if row_acct and msg_acct and row_acct.upper() != msg_acct.upper():
+        if row_acct and (not msg_acct or row_acct.upper() != msg_acct.upper()):
             return {"recorded": False, "reason": "ACCOUNT_MISMATCH"}
     if row is None:
         ol_facade()._buffer_early_fyers_trade(broker_order_id, payload)
@@ -470,6 +470,42 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
         if str(raw_side).upper() in ("1", "BUY")
         else ("SELL" if str(raw_side).upper() in ("-1", "SELL") else str(row["side"] or "BUY"))
     )
+    import os as _os_chg
+
+    _fill_charges = 0.0
+    try:
+        from decimal import Decimal as _Dec_chg
+        from engine.charges import calculate_transaction_charges
+
+        _row_exch = str(row["exchange"] or "NSE").upper()
+        _chg_exch = "BSE" if _row_exch in ("BSE", "BFO") else "NSE"
+        _row_seg = str(row["segment"] or "EQUITY_INTRADAY").upper()
+        if _row_seg in ("OPT", "OPTION", "OPTIONS", "NFO_OPT", "BFO_OPT"):
+            _chg_seg = "OPTIONS"
+        elif _row_seg in ("FUT", "FUTURE", "FUTURES", "NFO_FUT", "BFO_FUT"):
+            _chg_seg = "FUTURES"
+        elif str(row["product"] or "MIS").upper() == "CNC":
+            _chg_seg = "EQUITY_DELIVERY"
+        else:
+            _chg_seg = "EQUITY_INTRADAY"
+        _fyers_plan = _os_chg.environ.get("FYERS_PLAN", "PRIME").strip().upper() or "PRIME"
+        _chg_res = calculate_transaction_charges(
+            price=_Dec_chg(str(round(float(trade_px), 4))),
+            quantity=int(traded_qty),
+            segment=_chg_seg,
+            side=side,
+            exchange=_chg_exch,
+            broker="fyers",
+            broker_plan=_fyers_plan,
+        )
+        _fill_charges = float(_chg_res.total_charges)
+    except Exception as exc_chg:
+        logger.warning(
+            "[order_lifecycle] Failed to compute OrderSocket fill charges for %s: %s",
+            row["order_id"],
+            exc_chg,
+        )
+
     fill_res = ol_facade().record_execution_fill(
         account_id=account_id,
         broker_name="fyers",
@@ -484,6 +520,7 @@ def apply_fyers_stream_trade_fill(message: Any) -> dict[str, Any]:
         fill_price=trade_px,
         fill_time=fill_time_str,
         product=str(row["product"] or "MIS"),
+        charges=_fill_charges,
     )
     prot_res = ol_facade().reconcile_fill_driven_protection(str(row["order_id"]))
     return {"recorded": True, "fill": fill_res, "protection": prot_res}
@@ -727,7 +764,7 @@ def reconcile_fill_driven_protection(
         payload={
             "verified_filled_qty": verified_qty,
             "protection_status": prot_status,
-            "protected_quantity": verified_qty,
+            "protected_quantity": protected_qty_val,
             "stop_loss": sl_val,
             "target": tgt_val if tgt_val > 0 else None,
         },
@@ -736,7 +773,7 @@ def reconcile_fill_driven_protection(
         "status": prot_status,
         "order_id": order_id,
         "verified_filled_qty": verified_qty,
-        "protected_quantity": verified_qty,
+        "protected_quantity": protected_qty_val,
         "gtt_order_id": gtt_id,
     }
 

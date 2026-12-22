@@ -185,40 +185,27 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
     : ''
 
   return (
-    <div className="flex items-center gap-1">
-      <button
-        type="button"
-        onClick={onOpenDrawer}
-        onDoubleClick={onOpenOpsDeck}
-        className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer border shadow-sm group hover:brightness-110"
+    <button
+      type="button"
+      onClick={onOpenDrawer}
+      onDoubleClick={onOpenOpsDeck}
+      className="flex items-center gap-1.5 px-2 h-6 rounded border text-[10px] font-mono font-bold transition-all cursor-pointer hover:brightness-110"
+      style={{
+        background: badgeBg,
+        borderColor: badgeBorder,
+        color: badgeColor,
+      }}
+      title={`OpsDeck Health Status: ${overall}\nP0 Critical: ${p0Count} | P1 High: ${p1Count} | Breaker: ${cbState}${reasonsTooltip}${routingTooltip}\n• Click to open Ops Drawer\n• Double-click for full OpsDeck`}
+    >
+      <span
+        className={`w-1.5 h-1.5 rounded-full ${overall === 'CRITICAL' ? 'animate-pulse' : ''}`}
         style={{
-          background: badgeBg,
-          borderColor: badgeBorder,
-          color: badgeColor,
+          background: badgeColor,
+          boxShadow: overall === 'CRITICAL' ? `0 0 6px ${badgeColor}` : 'none',
         }}
-        title={`OpsDeck Health Status: ${overall}\nP0 Critical: ${p0Count} | P1 High: ${p1Count} | Breaker: ${cbState}${reasonsTooltip}${routingTooltip}\n• Click to open Ops Drawer\n• Double-click for full OpsDeck`}
-      >
-        <span
-          className={`w-2 h-2 rounded-full ${overall !== 'HEALTHY' ? 'animate-pulse' : ''}`}
-          style={{
-            background: badgeColor,
-            boxShadow: `0 0 6px ${badgeColor}`,
-          }}
-        />
-        <span className="tracking-wide">{label}</span>
-        {subText && <span className="text-[10px] opacity-80">{subText}</span>}
-      </button>
-
-      {/* Quick link button to full OpsDeck */}
-      <button
-        type="button"
-        onClick={onOpenOpsDeck}
-        className="hidden xl:flex items-center justify-center w-6 h-6 rounded-lg text-xs transition-colors hover:bg-elevated text-muted hover:text-text cursor-pointer"
-        title="Open Full OpsDeck Workspace (^M)"
-        aria-label="Open OpsDeck"
-      >
-        🛠️
-      </button>
-    </div>
+      />
+      <span className="tracking-wide">{label}</span>
+      {subText && <span className="text-[10px] opacity-80">{subText}</span>}
+    </button>
   )
 }

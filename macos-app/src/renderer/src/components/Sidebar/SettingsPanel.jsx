@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useChatStore } from '../../store/chatStore'
 import BrokerPanel from './BrokerPanel'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 const SECTIONS = [
   {
@@ -13,19 +14,19 @@ const SECTIONS = [
         options: ['anthropic', 'openai', 'gemini', 'ollama', 'openrouter'],
         placeholder: 'anthropic',
       },
-      { key: 'AI_MODEL', label: 'Deep model', type: 'text', placeholder: 'claude-sonnet-4-5' },
+      { key: 'AI_MODEL', label: 'Deep model', type: 'text', placeholder: 'claude-sonnet-5-5' },
       {
         key: 'AI_FAST_PROVIDER',
         label: 'Fast provider',
         type: 'select',
-        options: ['', 'anthropic', 'openai', 'gemini', 'ollama', 'openrouter'],
+        options: ['', 'anthropic', 'openai', 'gemini', 'groq', 'nvidia', 'ollama', 'openrouter'],
         placeholder: '(same as provider)',
       },
-      { key: 'AI_FAST_MODEL', label: 'Fast model', type: 'text', placeholder: 'claude-haiku-3-5' },
+      { key: 'AI_FAST_MODEL', label: 'Fast model', type: 'text', placeholder: 'claude-haiku-5-5' },
       { key: 'ANTHROPIC_API_KEY', label: 'Anthropic API key', type: 'password', placeholder: 'sk-ant-...' },
       { key: 'OPENAI_API_KEY', label: 'OpenAI API key', type: 'password', placeholder: 'sk-...' },
       { key: 'OPENAI_BASE_URL', label: 'OpenAI base URL', type: 'text', placeholder: 'https://openrouter.ai/api/v1' },
-      { key: 'OPENAI_MODEL', label: 'OpenAI model', type: 'text', placeholder: 'gpt-4o' },
+      { key: 'OPENAI_MODEL', label: 'OpenAI model', type: 'text', placeholder: 'gpt-6-luna' },
       { key: 'GEMINI_API_KEY', label: 'Gemini API key', type: 'password', placeholder: 'AIza...' },
     ],
   },
@@ -71,6 +72,7 @@ export default function SettingsPanel({ onClose }) {
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState(null)
   const [showBrokers, setShowBrokers] = useState(false)
+  const { zIndex } = useOverlayRegistration('settings_panel', true, onClose)
 
   useEffect(() => {
     fetch(`${base}/skills/settings`)
@@ -122,7 +124,8 @@ export default function SettingsPanel({ onClose }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 dark:bg-black/65 backdrop-blur-sm"
+      className="fixed inset-0 flex items-center justify-center bg-black/30 dark:bg-black/65 backdrop-blur-sm"
+      style={{ zIndex }}
       onClick={onClose}
     >
       <div

@@ -246,7 +246,23 @@ def test_tournament_unaliasing_session_probation_and_adaptive_gate(monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr("engine.detector_tournament.load_tournament_report", lambda: rep)
         mp.setattr("engine.meta_labeler.load_meta_model", lambda: None)
-        ug = evaluate_unified_candidate_gates(strong_pm, budget_lots=4)
+        ug_naked = evaluate_unified_candidate_gates(strong_pm, budget_lots=4)
+    # Naked longs on negative-EV detectors remain strictly quarantined
+    assert ug_naked.accepted is False
+    assert ug_naked.shadow_quarantined is True
+
+    # Defined-risk spreads qualify for 0.50x ADAPTIVE_PROBATION
+    spread_pm = AutoAlert(
+        **{
+            **strong_pm.__dict__,
+            "alert_id": "aa-orb-pm-spread-20261203",
+            "derivative_type": "SPREAD",
+        }
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr("engine.detector_tournament.load_tournament_report", lambda: rep)
+        mp.setattr("engine.meta_labeler.load_meta_model", lambda: None)
+        ug = evaluate_unified_candidate_gates(spread_pm, budget_lots=4)
     assert ug.accepted is True
     assert ug.shadow_quarantined is False
     assert ug.recommended_lots == 2

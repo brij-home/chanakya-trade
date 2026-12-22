@@ -354,7 +354,7 @@ class HistoricalWarehouse:
         # The segment is already durable. Row counting is best-effort: a locked
         # or unreadable file must never turn a successful write into an error.
         try:
-            total = len(self._frame(symbol, interval))
+            total = self.count_bars(symbol, interval)
         except Exception as e_count:
             logger.warning(
                 f"[HistoricalWarehouse] Row count unavailable for {symbol} "
@@ -523,10 +523,6 @@ class HistoricalWarehouse:
             df.index = df.index.tz_convert("Asia/Kolkata").tz_localize(None)
 
         norm_inv = str(interval).lower()
-        if norm_inv not in _DAILY_INTERVALS and not df.empty:
-            mask = df.index.hour < 9
-            if mask.any():
-                df.index = df.index.where(~mask, df.index + pd.Timedelta(hours=5, minutes=30))
 
         if from_date or to_date:
             start = from_date.replace(tzinfo=None) if from_date else df.index[0]
@@ -564,15 +560,25 @@ class HistoricalWarehouse:
         try:
             import pyarrow.parquet as pq
 
-            return int(sum(pq.read_metadata(f).num_rows for f in files))
-        except Exception:
+            if len(files) == 1:
+                return int(pq.read_metadata(files[0]).num_rows)
+            # Multiple unmerged segments can share timestamps; deduplicate via load_bars().
+            df = self.load_bars(symbol, interval=interval)
+            return int(len(df)) if df is not None else 0
+        except Exception as exc_cnt:
+            logger.debug(
+                "[HistoricalWarehouse] Metadata count fallback for %s %s: %s",
+                symbol,
+                interval,
+                exc_cnt,
+            )
             df = self.load_bars(symbol, interval=interval)
             return int(len(df)) if df is not None else 0
 
     def has_bars(self, symbol: str, interval: str = "day", min_bars: int = 10) -> bool:
         """Checks if a valid dataset exists locally for the given symbol and interval."""
         try:
-            return len(self.load_bars(symbol, interval=interval)) >= min_bars
+            return self.count_bars(symbol, interval=interval) >= min_bars
         except Exception as e_check:
             logger.debug(
                 f"[HistoricalWarehouse] has_bars check failed for {symbol} {interval}: {e_check}"

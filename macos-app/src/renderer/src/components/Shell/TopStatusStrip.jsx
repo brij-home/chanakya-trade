@@ -1,32 +1,29 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
-  Activity,
-  BarChart3,
-  Bot,
-  CandlestickChart,
-  Compass,
+  Keyboard,
   Maximize2,
   Minimize2,
   Moon,
+  MoreHorizontal,
   PanelBottom,
   PanelLeft,
   PanelRight,
-  Radar,
   Rows3,
   Search,
+  Settings,
   ShieldAlert,
   Sun,
-  Swords,
   Ticket,
   Wifi,
   WifiOff,
-  Zap,
+  Wrench,
 } from 'lucide-react'
 import { useChatStore } from '../../store/chatStore'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import { useMarketMeta, useSymbolTicker, useSymbolFlashRef } from '../../hooks/useRealtimeMarket'
 import { useWsHealthStore } from '../../utils/multiplexStream'
 import { formatCountdownFromSchedule, useMarketSchedule } from '../../hooks/useMarketSchedule'
+import { ALL_VIEW_META } from './ActivityBar'
 import NotificationBell from '../Notifications/NotificationBell'
 import SystemHealthPill from '../Common/SystemHealthPill'
 
@@ -37,16 +34,6 @@ const MODE_META = {
   UNKNOWN: { label: 'UNKNOWN', color: '#fb7185', bg: 'rgba(244, 63, 94, 0.22)', border: 'rgba(244, 63, 94, 0.65)', edge: '#f43f5e' },
   UNKNOWN_FREEZE: { label: 'FREEZE', color: '#fff', bg: '#e11d48', border: '#fb7185', edge: '#f43f5e' },
 }
-
-const NAV_TABS = [
-  { id: 'terminal', label: 'Terminal', shortcut: '^1', Icon: BarChart3 },
-  { id: 'charts', label: 'Charts', shortcut: '^C', Icon: CandlestickChart },
-  { id: 'live_radar', label: 'Radar', shortcut: '^⇧L', Icon: Radar },
-  { id: 'scanner', label: 'Scan', shortcut: '^0', Icon: Compass },
-  { id: 'debate', label: 'Debate', shortcut: '^2', Icon: Swords },
-  { id: 'options', label: 'Options', shortcut: '^3', Icon: Zap },
-  { id: 'copilot', label: 'Copilot', shortcut: '^4', Icon: Bot },
-]
 
 function formatTokenTtl(seconds) {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null
@@ -91,7 +78,7 @@ function StatusStripClock() {
       style={{ background: 'var(--surface-inset)', borderColor: 'var(--border-hairline)' }}
       title={
         schedule
-          ? `Phase: ${schedule.active_phase} | Cash: ${schedule.windows?.equity_cash_continuous?.open}-${schedule.windows?.equity_cash_continuous?.close} | CAS: ${schedule.windows?.fno_stock_cas?.open}-${schedule.windows?.fno_stock_cas?.close} | F&O: ${schedule.windows?.non_expiring_index_fno?.close} | Exp Idx: ${schedule.windows?.expiring_index_fno?.close} | MCX: ${schedule.windows?.mcx?.close} | Fyers MIS: ${schedule.cutoffs_ist?.broker_mis_auto_squareoff?.fyers?.derivatives}`
+          ? `Phase: ${schedule.active_phase} | Cash: ${schedule.windows?.equity_cash_continuous?.open}-${schedule.windows?.equity_cash_continuous?.close} | CAS: ${schedule.windows?.fno_stock_cas?.open}-${schedule.windows?.fno_stock_cas?.close} | F&O: ${schedule.windows?.non_expiring_index_fno?.close} | Exp Idx: ${schedule.windows?.expiring_index_fno?.close} | MCX: ${schedule.windows?.mcx?.close}`
           : 'Market schedule unavailable'
       }
       data-testid="status-strip-clock"
@@ -215,6 +202,32 @@ function DualBrokerPills({ onOpenBrokers }) {
   )
 }
 
+function MenuAction({ Icon, label, shortcut, active, onClick }) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className="w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded text-[11px] font-ui transition-colors hover:bg-white/10 cursor-pointer text-left"
+      style={{ color: active ? 'var(--tone-warn)' : 'var(--color-text)' }}
+    >
+      <span className="flex items-center gap-2">
+        <Icon className="w-3.5 h-3.5 opacity-80" />
+        <span>{label}</span>
+      </span>
+      {shortcut && (
+        <span className="text-[9px] font-mono" style={{ color: 'var(--color-muted)' }}>
+          {shortcut}
+        </span>
+      )}
+    </button>
+  )
+}
+
+/**
+ * TopStatusStrip — Single slim status, breadcrumb, search & workspace menu bar.
+ * Route navigation lives exclusively in ActivityBar (zero duplicate nav tabs).
+ */
 export default function TopStatusStrip({
   appMode,
   modeLoading,
@@ -227,6 +240,7 @@ export default function TopStatusStrip({
   onOpenBrokers,
   onOpenOpsDrawer,
   onOpenOpsDeck,
+  onOpenHotkeys,
 }) {
   const activeView = useChatStore((s) => s.activeView)
   const setActiveView = useChatStore((s) => s.setActiveView)
@@ -241,17 +255,38 @@ export default function TopStatusStrip({
   const toggleBottomDrawer = useWorkspaceStore((s) => s.toggleBottomDrawer)
   const rightDrawerOpen = useWorkspaceStore((s) => s.rightDrawerOpen)
   const toggleRightDrawer = useWorkspaceStore((s) => s.toggleRightDrawer)
+  const applyPreset = useWorkspaceStore((s) => s.applyPreset)
   const setKillSwitchModalOpen = useWorkspaceStore((s) => s.setKillSwitchModalOpen)
+  const discoveryPolicy = useWorkspaceStore((s) => s.discoveryPolicy)
+
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuRef = useRef(null)
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onDocClick = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false)
+      }
+    }
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    window.addEventListener('keydown', onEsc)
+    return () => {
+      document.removeEventListener('mousedown', onDocClick)
+      window.removeEventListener('keydown', onEsc)
+    }
+  }, [menuOpen])
 
   const effectiveModeKey = unknownFreezeCount > 0 ? 'UNKNOWN_FREEZE' : modeLoading ? 'UNKNOWN' : appMode in MODE_META ? appMode : 'UNKNOWN'
   const modeCfg = MODE_META[effectiveModeKey]
+  const viewMeta = ALL_VIEW_META[activeView] || { label: activeView || 'Workspace', shortcut: '' }
 
-  const switchView = (id) => {
-    if (document.startViewTransition) {
-      document.startViewTransition(() => setActiveView(id))
-    } else {
-      setActiveView(id)
-    }
+  const runMenuAction = (fn) => {
+    setMenuOpen(false)
+    fn?.()
   }
 
   return (
@@ -274,15 +309,15 @@ export default function TopStatusStrip({
           borderColor: 'var(--border-hairline)',
         }}
       >
-        {/* Left: Mode badge + Left Rail Toggle + Workspace Tabs */}
-        <div className="no-drag flex items-center gap-1.5 min-w-0">
+        {/* Left: Rail Toggle + Mode Badge + Active View Breadcrumb */}
+        <div className="no-drag flex items-center gap-2 min-w-0">
           <span className="sr-only">ChanakyaTrade</span>
           <button
             type="button"
             onClick={toggleLeftRail}
             className="p-1 rounded hover:bg-white/10 cursor-pointer flex-shrink-0"
             style={{ color: leftRailCollapsed ? 'var(--color-muted)' : 'var(--color-text-dim)' }}
-            title="Toggle left navigation rail"
+            title="Toggle navigation rail"
             aria-label="Toggle left rail"
           >
             <PanelLeft className="w-3.5 h-3.5" />
@@ -305,31 +340,48 @@ export default function TopStatusStrip({
             {unknownFreezeCount > 0 && <span>({unknownFreezeCount})</span>}
           </span>
 
-          <nav className="flex items-center gap-0.5 overflow-x-auto no-scrollbar" aria-label="Workspace views">
-            {NAV_TABS.map(({ id, label, shortcut, Icon }) => {
-              const active = activeView === id
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => switchView(id)}
-                  className="flex items-center gap-1 px-2 h-6 rounded text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap flex-shrink-0"
-                  style={
-                    active
-                      ? { background: 'var(--tone-warn)', color: '#000', fontWeight: 800 }
-                      : { color: 'var(--color-muted)' }
-                  }
-                  title={`${label} (${shortcut})`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">{label}</span>
-                </button>
-              )
-            })}
-          </nav>
+          <div className="hidden sm:flex items-center gap-1.5 min-w-0" data-testid="active-view-breadcrumb">
+            <span className="opacity-25 text-[10px]">/</span>
+            <span className="font-mono text-[11px] font-bold tracking-wide uppercase truncate" style={{ color: 'var(--color-text)' }}>
+              {viewMeta.label}
+            </span>
+            {discoveryPolicy && (
+              <span
+                className="hidden lg:inline-flex items-center px-1.5 py-0 rounded border font-mono text-[9px] font-bold uppercase tracking-wider"
+                style={{
+                  background: 'var(--surface-inset)',
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--tone-info)',
+                }}
+                title={`Active discovery scope policy: ${discoveryPolicy}`}
+              >
+                {discoveryPolicy}
+              </span>
+            )}
+          </div>
         </div>
 
-        {/* Right: Telemetry, Clock, WS, Brokers, Kill-Switch, Controls */}
+        {/* Center: Compact Global Command Search */}
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          className="no-drag hidden md:flex items-center gap-2 px-2.5 h-6 min-w-[170px] max-w-[260px] flex-1 rounded border text-[11px] font-ui cursor-pointer transition-colors hover:border-white/25"
+          style={{
+            background: 'var(--surface-inset)',
+            borderColor: 'var(--border-hairline)',
+            color: 'var(--color-muted)',
+          }}
+          title="Command Palette (Ctrl+K)"
+          aria-label="Open command palette"
+        >
+          <Search className="w-3 h-3 flex-shrink-0" />
+          <span className="truncate flex-1 text-left">Jump to symbol or command...</span>
+          <kbd className="text-[9px] font-mono px-1 rounded border" style={{ borderColor: 'var(--border-hairline)' }}>
+            ⌘K
+          </kbd>
+        </button>
+
+        {/* Right: Telemetry, Clock, WS, Brokers, Kill, Ticket, Density, Bell, Health, Workspace Menu */}
         <div className="no-drag flex items-center gap-1 flex-shrink-0">
           <IndexAndVixSlot />
           <StatusStripClock />
@@ -371,10 +423,10 @@ export default function TopStatusStrip({
           <button
             type="button"
             onClick={onOpenCommandPalette}
-            className="flex items-center justify-center w-6 h-6 rounded border cursor-pointer"
+            className="flex md:hidden items-center justify-center w-6 h-6 rounded border cursor-pointer"
             style={{ background: 'var(--surface-inset)', borderColor: 'var(--border-hairline)', color: 'var(--color-muted)' }}
             title="Command Palette (Ctrl+K)"
-            aria-label="Open command palette"
+            aria-label="Open command palette mobile"
           >
             <Search className="w-3.5 h-3.5" />
           </button>
@@ -384,73 +436,126 @@ export default function TopStatusStrip({
             onClick={toggleDensity}
             className="flex items-center gap-1 px-1.5 h-6 rounded border font-mono text-[10px] font-bold cursor-pointer"
             style={{ background: 'var(--surface-inset)', borderColor: 'var(--border-hairline)', color: 'var(--color-text-dim)' }}
-            title={`Density: ${density.toUpperCase()} — Click to switch Compact (09:15 live) / Analyst`}
+            title={`Density: ${density.toUpperCase()} — Click to switch Compact / Analyst`}
             data-testid="density-toggle-btn"
           >
             <Rows3 className="w-3 h-3" />
             <span>{density === 'compact' ? 'CMP' : 'ANL'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => toggleBottomDrawer()}
-            className="flex items-center justify-center w-6 h-6 rounded border cursor-pointer"
-            style={{
-              background: bottomDrawerOpen ? 'rgba(245,158,11,0.16)' : 'var(--surface-inset)',
-              borderColor: bottomDrawerOpen ? 'rgba(245,158,11,0.45)' : 'var(--border-hairline)',
-              color: bottomDrawerOpen ? 'var(--tone-warn)' : 'var(--color-muted)',
-            }}
-            title="Toggle Execution & Ledger Drawer (Ctrl+J)"
-            aria-label="Toggle execution drawer"
-          >
-            <PanelBottom className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => toggleRightDrawer()}
-            className="hidden sm:flex items-center justify-center w-6 h-6 rounded border cursor-pointer"
-            style={{
-              background: rightDrawerOpen ? 'rgba(56,189,248,0.16)' : 'var(--surface-inset)',
-              borderColor: rightDrawerOpen ? 'rgba(56,189,248,0.45)' : 'var(--border-hairline)',
-              color: rightDrawerOpen ? 'var(--tone-info)' : 'var(--color-muted)',
-            }}
-            title="Toggle Diagnostics & Inspector Drawer"
-            aria-label="Toggle diagnostics drawer"
-          >
-            <PanelRight className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleFocusMode}
-            className="flex items-center justify-center w-6 h-6 rounded border cursor-pointer"
-            style={{
-              background: focusMode ? 'rgba(245,158,11,0.20)' : 'var(--surface-inset)',
-              borderColor: focusMode ? 'var(--tone-warn)' : 'var(--border-hairline)',
-              color: focusMode ? 'var(--tone-warn)' : 'var(--color-muted)',
-            }}
-            title={`Focus Mode (${focusMode ? 'ON' : 'OFF'}) — Shift+F`}
-            aria-label="Toggle focus mode"
-            data-testid="focus-mode-btn"
-          >
-            {focusMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </button>
-
           <NotificationBell onOpenOrderTicket={onOpenOrderTicket} />
 
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="flex items-center justify-center w-6 h-6 rounded border cursor-pointer"
-            style={{ background: 'var(--surface-inset)', borderColor: 'var(--border-hairline)', color: 'var(--color-muted)' }}
-            title={`Theme: ${theme === 'dark' ? 'Dark' : 'Light'}`}
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-          </button>
-
           <SystemHealthPill onOpenDrawer={onOpenOpsDrawer} onOpenOpsDeck={onOpenOpsDeck} />
+
+          {/* Unified Workspace Overflow Menu (replaces scattered utility icons) */}
+          <div className="relative" ref={menuRef}>
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              className="flex items-center justify-center w-6 h-6 rounded border cursor-pointer transition-colors hover:bg-white/10"
+              style={{
+                background: menuOpen ? 'var(--surface-overlay)' : 'var(--surface-inset)',
+                borderColor: menuOpen ? 'var(--border-strong)' : 'var(--border-hairline)',
+                color: menuOpen ? 'var(--color-text)' : 'var(--color-muted)',
+              }}
+              title="Workspace menu (Drawers, Focus, Theme, Hotkeys)"
+              aria-label="Workspace menu"
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+              data-testid="workspace-menu-btn"
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            </button>
+
+            {menuOpen && (
+              <div
+                role="menu"
+                data-testid="workspace-menu-popover"
+                className="absolute right-0 mt-1.5 w-52 rounded-lg border p-1 z-[120]"
+                style={{
+                  background: 'var(--surface-overlay)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: 'var(--shadow-float)',
+                }}
+              >
+                <div className="px-2.5 py-1 text-[9px] font-mono uppercase tracking-wider" style={{ color: 'var(--color-text-dim)' }}>
+                  Trader Presets
+                </div>
+                <MenuAction
+                  Icon={Rows3}
+                  label="09:15 Live Scalp"
+                  shortcut="Compact"
+                  onClick={() => runMenuAction(() => { applyPreset('live_scalp'); setActiveView('options') })}
+                />
+                <MenuAction
+                  Icon={PanelRight}
+                  label="Gamma & Alerts"
+                  shortcut="Inspect"
+                  onClick={() => runMenuAction(() => { applyPreset('gamma_alerts'); setActiveView('alerts') })}
+                />
+                <MenuAction
+                  Icon={PanelBottom}
+                  label="EOD Review"
+                  shortcut="Analyst"
+                  onClick={() => runMenuAction(() => { applyPreset('eod_review'); setActiveView('debate') })}
+                />
+
+                <div className="h-px my-1" style={{ background: 'var(--border-hairline)' }} />
+                <div className="px-2.5 py-1 text-[9px] font-mono uppercase tracking-wider" style={{ color: 'var(--color-text-dim)' }}>
+                  Layout
+                </div>
+                <MenuAction
+                  Icon={focusMode ? Minimize2 : Maximize2}
+                  label={focusMode ? 'Exit Focus Mode' : 'Focus Mode'}
+                  shortcut="Shift+F"
+                  active={focusMode}
+                  onClick={() => runMenuAction(toggleFocusMode)}
+                />
+                <MenuAction
+                  Icon={PanelBottom}
+                  label={bottomDrawerOpen ? 'Hide Execution Drawer' : 'Execution Drawer'}
+                  shortcut="Ctrl+J"
+                  active={bottomDrawerOpen}
+                  onClick={() => runMenuAction(() => toggleBottomDrawer())}
+                />
+                <MenuAction
+                  Icon={PanelRight}
+                  label={rightDrawerOpen ? 'Hide Inspector Drawer' : 'Inspector Drawer'}
+                  active={rightDrawerOpen}
+                  onClick={() => runMenuAction(() => toggleRightDrawer())}
+                />
+
+                <div className="h-px my-1" style={{ background: 'var(--border-hairline)' }} />
+                <div className="px-2.5 py-1 text-[9px] font-mono uppercase tracking-wider" style={{ color: 'var(--color-text-dim)' }}>
+                  Preferences &amp; System
+                </div>
+                <MenuAction
+                  Icon={theme === 'dark' ? Sun : Moon}
+                  label={theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
+                  onClick={() => runMenuAction(onToggleTheme)}
+                />
+                {onOpenHotkeys && (
+                  <MenuAction
+                    Icon={Keyboard}
+                    label="Keyboard Shortcuts"
+                    shortcut="?"
+                    onClick={() => runMenuAction(onOpenHotkeys)}
+                  />
+                )}
+                <MenuAction
+                  Icon={Wrench}
+                  label="Open OpsDeck"
+                  shortcut="Ctrl+M"
+                  onClick={() => runMenuAction(onOpenOpsDeck)}
+                />
+                <MenuAction
+                  Icon={Settings}
+                  label="Settings & Brokers"
+                  onClick={() => runMenuAction(() => setActiveView('settings'))}
+                />
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </header>

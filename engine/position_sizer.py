@@ -1311,6 +1311,7 @@ def calculate_position_size_for_alert(
     committed_exposure_lots: int = 0,
     expiry_date: Optional[Any] = None,
     account_id: Optional[str] = None,
+    event_lot_scale: Optional[float] = None,
 ) -> PositionSizeResult:
     """
     Detector-aware and conviction-tier-calibrated position sizing.
@@ -1375,6 +1376,35 @@ def calculate_position_size_for_alert(
     is_index = _clean_base_sym in INDEX_SYMBOLS or any(
         idx in symbol.upper() for idx in INDEX_SYMBOLS
     )
+    mwpl_note = ""
+    if is_fno and not is_index and _clean_base_sym:
+        try:
+            from market.fno_ban import evaluate_mwpl_risk_tier
+
+            _mwpl_info = evaluate_mwpl_risk_tier(_clean_base_sym)
+            _mwpl_tier = str(_mwpl_info.get("tier") or "")
+            _mwpl_scale = float(_mwpl_info.get("lot_scale", 1.0) or 1.0)
+            if _mwpl_tier == "BANNED":
+                combined_multiplier = 0.0
+                mwpl_note = f" | [MWPL BANNED] Fresh lot sizing zeroed for {_clean_base_sym}."
+            elif _mwpl_tier in ("IMMINENT_BAN_RISK", "ELEVATED_MWPL_WATCH") and _mwpl_scale < 1.0:
+                combined_multiplier = round(combined_multiplier * _mwpl_scale, 2)
+                mwpl_note = (
+                    f" | [MWPL {_mwpl_tier}] Applied {_mwpl_scale:.2f}x pre-ban scale "
+                    f"(util={_mwpl_info.get('mwpl_utilization_pct')}%)."
+                )
+        except Exception as e_mwpl:
+            logger.debug(f"[engine.position_sizer] MWPL risk tier lookup skipped: {e_mwpl}")
+    if mwpl_note:
+        base.notes = f"{base.notes}{mwpl_note}"
+    if event_lot_scale is not None:
+        try:
+            _ev_scale = max(0.0, min(1.0, float(event_lot_scale)))
+            if _ev_scale < 1.0:
+                combined_multiplier = round(combined_multiplier * _ev_scale, 2)
+                base.notes = f"{base.notes} | [Event Shield] Applied {_ev_scale:.2f}x lot scale."
+        except (TypeError, ValueError) as exc_ev:
+            logger.debug(f"[engine.position_sizer] Invalid event_lot_scale ignored: {exc_ev}")
     if not is_physical_expiry_week and is_fno and not is_index and expiry_date is not None:
         try:
             from datetime import date, datetime
