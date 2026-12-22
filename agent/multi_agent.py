@@ -680,19 +680,23 @@ class OptionsAnalyst(BaseAnalyst):
             data: dict[str, Any] = {}
             has_data = False  # track if we got any real options data
 
-            # PCR
+            # PCR (Single-source interpretation via config.quant_policy)
             pcr_result = self.registry.execute("get_pcr", {"underlying": symbol})
             if isinstance(pcr_result, dict) and "error" not in pcr_result and "pcr" in pcr_result:
                 pcr = pcr_result["pcr"]
                 if pcr is not None and pcr > 0:
+                    from config.quant_policy import interpret_oi_pcr
+                    from config.constants import FNO_INDEX_ROOTS
+
                     data["pcr"] = pcr
                     has_data = True
-                    if pcr > 1.2:
-                        points.append(f"PCR: {pcr:.2f} (bearish — heavy put writing)")
-                    elif pcr < 0.8:
-                        points.append(f"PCR: {pcr:.2f} (bullish — heavy call writing)")
-                    else:
-                        points.append(f"PCR: {pcr:.2f} (neutral)")
+                    pcr_regime, pcr_bias, pcr_verdict, pcr_note = interpret_oi_pcr(
+                        pcr, is_index=(clean_sym in FNO_INDEX_ROOTS)
+                    )
+                    data["pcr_regime"] = pcr_regime
+                    data["pcr_bias"] = pcr_bias
+                    data["pcr_verdict"] = pcr_verdict
+                    points.append(pcr_note)
                 else:
                     data["pcr"] = None
 
@@ -753,15 +757,11 @@ class OptionsAnalyst(BaseAnalyst):
                     },
                 )
 
-            # Derive verdict from PCR
+            # Derive verdict from canonical PCR regime
             pcr_val = data.get("pcr")
-            if pcr_val is not None:
-                if pcr_val > 1.2:
-                    verdict, score = "BEARISH", -40
-                elif pcr_val < 0.8:
-                    verdict, score = "BULLISH", 40
-                else:
-                    verdict, score = "NEUTRAL", 0
+            if pcr_val is not None and data.get("pcr_verdict") in ("BULLISH", "BEARISH", "NEUTRAL"):
+                verdict = data["pcr_verdict"]
+                score = float(data.get("pcr_bias", 0)) * 2.0
             else:
                 verdict, score = "NEUTRAL", 0
 
@@ -1234,18 +1234,22 @@ class SentimentAnalyst(BaseAnalyst):
             except Exception as e_suppressed:
                 logger.debug(f"[agent.multi_agent] Non-fatal exception suppressed: {e_suppressed}")
 
-            # PCR for the symbol (options sentiment)
+            # PCR for the symbol (canonical OI-PCR interpretation via config.quant_policy)
             try:
                 pcr_result = self.registry.execute("get_pcr", {"underlying": symbol})
                 if isinstance(pcr_result, dict):
                     pcr = pcr_result.get("pcr")
                     data["pcr"] = pcr
-                    if pcr and pcr > 1.3:
-                        points.append(f"PCR: {pcr:.2f} (bearish sentiment)")
-                        score -= 15
-                    elif pcr and pcr < 0.7:
-                        points.append(f"PCR: {pcr:.2f} (bullish sentiment)")
-                        score += 15
+                    if pcr is not None and pcr > 0:
+                        from config.quant_policy import interpret_oi_pcr
+                        from config.constants import FNO_INDEX_ROOTS
+
+                        clean_s = symbol.upper().replace("NSE:", "").replace(".NS", "").strip()
+                        _, pcr_bias, _, pcr_note = interpret_oi_pcr(
+                            pcr, is_index=(clean_s in FNO_INDEX_ROOTS)
+                        )
+                        points.append(pcr_note)
+                        score += float(pcr_bias) * 0.75
             except Exception as e_suppressed:
                 logger.debug(f"[agent.multi_agent] Non-fatal exception suppressed: {e_suppressed}")
 
@@ -1597,11 +1601,24 @@ class MultiAgentAnalyzer:
         if isinstance(prime_context, dict) and prime_context:
             try:
                 parts: list[str] = []
+                if isinstance(prime_context.get("screener_v3"), dict):
+                    sc = prime_context["screener_v3"]
+                    parts.append(
+                        f"screener_v3=score:{sc.get('score')},dir:{sc.get('direction')},oi_bias:{sc.get('fut_oi_bias')},chg5m:{sc.get('chg_5m_pct')}%"
+                    )
                 if prime_context.get("futures_basis"):
                     parts.append(f"futures_basis={prime_context['futures_basis']}")
+                elif prime_context.get("near_future") is not None:
+                    parts.append(
+                        f"futures_contracts={prime_context.get('futures_contracts')},near_future={prime_context['near_future']}"
+                    )
                 if prime_context.get("tbt_depth") or prime_context.get("l2_depth"):
                     parts.append(
                         f"depth={prime_context.get('tbt_depth') or prime_context.get('l2_depth')}"
+                    )
+                elif prime_context.get("depth_status"):
+                    parts.append(
+                        f"depth_status={prime_context['depth_status']},obi_50={prime_context.get('obi_50')},spread={prime_context.get('spread')}"
                     )
                 if prime_context.get("cas_quote"):
                     parts.append(f"cas={prime_context['cas_quote']}")
@@ -1647,13 +1664,58 @@ class MultiAgentAnalyzer:
         if self.verbose:
             console.print(f"\n[dim]{scorecard.summary()}[/dim]")
 
-        # ── Risk Gate (#174) — pre-LLM hard limits ────────────
+        # ── Risk Gate (#174) — pre-LLM hard limits (grounded in live context) ──
         risk_gate_context = ""
         try:
             from engine.risk_gate import compute_allowed_actions
             from engine.risk_gate_context import format_risk_gate_for_llm
 
-            allowed = compute_allowed_actions(symbol, exchange)
+            rg_ltp = float(getattr(ctx, "ltp", 0.0) or 0.0)
+            if rg_ltp <= 0.0:
+                for _rep in reports:
+                    _rd = getattr(_rep, "data", None)
+                    if isinstance(_rd, dict):
+                        _cand = float(_rd.get("ltp") or _rd.get("close") or _rd.get("price") or 0.0)
+                        if _cand > 0.0:
+                            rg_ltp = _cand
+                            break
+            rg_prices = {symbol: rg_ltp} if rg_ltp > 0.0 else None
+
+            rg_vix: float | None = None
+            for _rep in reports:
+                if getattr(_rep, "analyst", "") == "Risk Manager" and isinstance(
+                    getattr(_rep, "data", None), dict
+                ):
+                    _rv = _rep.data.get("vix")
+                    if _rv is not None and float(_rv) > 0:
+                        rg_vix = float(_rv)
+                    break
+
+            rg_capital: float | None = None
+            for _rep in reports:
+                if getattr(_rep, "analyst", "") == "Risk Manager" and isinstance(
+                    getattr(_rep, "data", None), dict
+                ):
+                    _rc = _rep.data.get("capital")
+                    if _rc is not None and float(_rc) > 0:
+                        rg_capital = float(_rc)
+                    break
+
+            sc_verdict = str(getattr(scorecard, "verdict", "") or "").upper()
+            rg_dir = (
+                "BEARISH"
+                if "SELL" in sc_verdict
+                else ("BULLISH" if "BUY" in sc_verdict else "BOTH")
+            )
+
+            allowed = compute_allowed_actions(
+                symbol,
+                exchange,
+                capital=rg_capital,
+                prices=rg_prices,
+                vix=rg_vix,
+                direction=rg_dir,  # type: ignore[arg-type]
+            )
             risk_gate_context = format_risk_gate_for_llm(allowed)
             if self.verbose:
                 gate_style = "red" if not allowed.allowed else "dim green"
@@ -2073,6 +2135,7 @@ class MultiAgentAnalyzer:
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
                 "enable_tools": False,
+                "cache_mode": "off",
             }
             if max_tokens is not None:
                 kwargs["max_tokens"] = max_tokens
@@ -2166,9 +2229,10 @@ class MultiAgentAnalyzer:
 
             tgt1 = round(ltp + (2.0 * risk), 2)
             tgt1_pct = round((2.0 * risk / ltp) * 100, 2) if ltp else 0.0
-            tgt2 = round(ltp + (3.5 * risk), 2)
-            tgt2_pct = round((3.5 * risk / ltp) * 100, 2) if ltp else 0.0
-            rr_str = "1:2.0 (Target 1) / 1:3.5 (Target 2)"
+            tgt2 = round(ltp + (4.0 * risk), 2)
+            tgt2_pct = round((4.0 * risk / ltp) * 100, 2) if ltp else 0.0
+            runner = round(ltp + (6.0 * risk), 2)
+            rr_str = "1:2.0 (T1) / 1:4.0 (T2) / 1:6.0+ (Runner)"
             pos_str = "Volatility Risk-Parity (1.5% capital risk budget)"
 
         elif v_label in ("STRONG_SELL", "SELL"):
@@ -2188,9 +2252,10 @@ class MultiAgentAnalyzer:
 
             tgt1 = round(ltp - (2.0 * risk), 2)
             tgt1_pct = round((2.0 * risk / ltp) * 100, 2) if ltp else 0.0
-            tgt2 = round(ltp - (3.5 * risk), 2)
-            tgt2_pct = round((3.5 * risk / ltp) * 100, 2) if ltp else 0.0
-            rr_str = "1:2.0 (Target 1) / 1:3.5 (Target 2)"
+            tgt2 = round(ltp - (4.0 * risk), 2)
+            tgt2_pct = round((4.0 * risk / ltp) * 100, 2) if ltp else 0.0
+            runner = round(ltp - (6.0 * risk), 2)
+            rr_str = "1:2.0 (T1) / 1:4.0 (T2) / 1:6.0+ (Runner)"
             pos_str = "Defensive Sizing (0.5% - 1.0% capital allocation)"
 
         else:  # HOLD / NEUTRAL
@@ -2219,9 +2284,12 @@ class MultiAgentAnalyzer:
                 f"Target 1  : ₹{tgt1:,.2f} ({'+' if v_label in ('BUY', 'STRONG_BUY') else '-'}{tgt1_pct:.2f}% | 2.0R)"
                 if ltp
                 else f"Target 1  : ₹{tgt1:,.2f} (2.0R)",
-                f"Target 2  : ₹{tgt2:,.2f} ({'+' if v_label in ('BUY', 'STRONG_BUY') else '-'}{tgt2_pct:.2f}% | 3.5R)"
+                f"Target 2  : ₹{tgt2:,.2f} ({'+' if v_label in ('BUY', 'STRONG_BUY') else '-'}{tgt2_pct:.2f}% | 4.0R)"
                 if ltp
-                else f"Target 2  : ₹{tgt2:,.2f} (3.5R)",
+                else f"Target 2  : ₹{tgt2:,.2f} (4.0R)",
+                f"Runner    : ₹{runner:,.2f} (6.0R+)"
+                if ltp
+                else "Runner    : Trailing 20-EMA (6.0R+)",
                 f"R:R Ratio : {rr_str}",
                 f"Position  : {pos_str}",
             ]
@@ -2498,12 +2566,14 @@ class MultiAgentAnalyzer:
         bull_rebuttal_prompt = BULL_REBUTTAL_PROMPT.format(
             symbol=symbol,
             exchange=exchange,
+            analyst_data=analyst_context,
             bull_case=bull_argument,
             bear_case=bear_argument,
         )
         bear_rebuttal_prompt = BEAR_REBUTTAL_PROMPT.format(
             symbol=symbol,
             exchange=exchange,
+            analyst_data=analyst_context,
             bear_case=bear_argument,
             bull_case=bull_argument,
         )
@@ -2609,13 +2679,18 @@ class MultiAgentAnalyzer:
                 }
             )
 
-        # Extract winner from facilitator
+        # Extract winner from facilitator (supports honest NEUTRAL / NO_TRADE)
         winner = ""
         for line in facilitator_summary.splitlines():
-            if "WINNER:" in line.upper():
-                if "BULL" in line.upper():
+            upper_line = line.upper()
+            if "WINNER:" in upper_line:
+                if "NO_TRADE" in upper_line or "NO TRADE" in upper_line:
+                    winner = "NO_TRADE"
+                elif "NEUTRAL" in upper_line:
+                    winner = "NEUTRAL"
+                elif "BULL" in upper_line:
                     winner = "BULL"
-                elif "BEAR" in line.upper():
+                elif "BEAR" in upper_line:
                     winner = "BEAR"
                 break
 

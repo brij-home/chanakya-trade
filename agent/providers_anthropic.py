@@ -133,9 +133,11 @@ class AnthropicProvider(LLMProvider):
 
     @staticmethod
     def _build_anthropic_cached_payload(
-        system_prompt: str, tools: list[dict] | None
+        system_prompt: str, tools: list[dict] | None, cache_mode: str = "auto"
     ) -> tuple[str | list[dict], list[dict] | None]:
-        """Attach Anthropic ephemeral cache_control breakpoints to static system & tools prefix."""
+        """Attach Anthropic ephemeral cache_control breakpoints unless cache_mode == 'off'."""
+        if str(cache_mode or "auto").strip().lower() == "off":
+            return system_prompt, tools
         cached_system: str | list[dict] = (
             [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
             if system_prompt
@@ -153,9 +155,15 @@ class AnthropicProvider(LLMProvider):
         tools,
         max_tokens: int | None = None,
         response_schema: Any = None,
+        cache_mode: str | None = None,
     ):
+        eff_cache_mode = (
+            cache_mode
+            or getattr(self, "cache_mode", None)
+            or os.environ.get("ANTHROPIC_CACHE_MODE", "auto")
+        )
         cached_system, cached_tools = self._build_anthropic_cached_payload(
-            self.system_prompt, tools
+            self.system_prompt, tools, cache_mode=eff_cache_mode
         )
         # Preserve byte-stable KV/prompt-cache prefixes by default; legacy mid-loop
         # rewriting requires explicit opt-in via LLM_LEGACY_MIDLOOP_MASK=1.
@@ -180,14 +188,21 @@ class AnthropicProvider(LLMProvider):
                 tcs.append({"id": blk.id, "name": blk.name, "input": blk.input})
         return "".join(text_parts), tcs
 
-    def _stream_round(self, messages, tools, max_tokens: int | None = None):
+    def _stream_round(
+        self, messages, tools, max_tokens: int | None = None, cache_mode: str | None = None
+    ):
         text = ""
         tcs: list[dict] = []
         cur_tool: dict = {}
         cur_json = ""
         in_tool = False
+        eff_cache_mode = (
+            cache_mode
+            or getattr(self, "cache_mode", None)
+            or os.environ.get("ANTHROPIC_CACHE_MODE", "auto")
+        )
         cached_system, cached_tools = self._build_anthropic_cached_payload(
-            self.system_prompt, tools
+            self.system_prompt, tools, cache_mode=eff_cache_mode
         )
         # Preserve byte-stable KV/prompt-cache prefixes by default; legacy mid-loop
         # rewriting requires explicit opt-in via LLM_LEGACY_MIDLOOP_MASK=1.
@@ -197,6 +212,7 @@ class AnthropicProvider(LLMProvider):
         with self._client.messages.stream(
             model=self.model,
             max_tokens=max_tokens or 4096,
+            timeout=18.0,
             system=cached_system,
             tools=cached_tools,
             messages=trimmed_messages,

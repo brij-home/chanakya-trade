@@ -60,7 +60,7 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
     )
     key = raw_key.split(",")[0].strip() if raw_key else ""
     if not key or _is_placeholder(key):
-        return ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        return ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
 
     try:
         from google import genai
@@ -75,10 +75,10 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
 
         if discovered:
             preferred_order = [
-                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
+                "gemini-3.8-flash",
             ]
             ranked = [p for p in preferred_order if p in discovered]
             for d in discovered:

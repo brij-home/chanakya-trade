@@ -241,7 +241,11 @@ def _auto_detect_provider() -> str:
             v = get_credential(k, required=False)
         return bool(v and v.strip() and not _is_placeholder(v))
 
-    # Gemini native key is high-priority institutional multimodal engine
+    # Low-latency Groq primary when configured (with Gemini/Anthropic/OpenAI fallback)
+    if _has_key("GROQ_API_KEY"):
+        return PROVIDER_GROQ
+
+    # Gemini native key is high-priority multimodal fallback engine
     if _has_key("GEMINI_API_KEY") or _has_key("GEMINI_API_KEYS") or _has_key("GOOGLE_API_KEY"):
         return PROVIDER_GEMINI
 
@@ -250,8 +254,6 @@ def _auto_detect_provider() -> str:
         return PROVIDER_ANTHROPIC
     if _has_key("OPENAI_API_KEY"):
         return PROVIDER_OPENAI
-    if _has_key("GROQ_API_KEY"):
-        return PROVIDER_GROQ
     if _has_key("DEEPSEEK_API_KEY"):
         return PROVIDER_DEEPSEEK
     if _has_key("NVIDIA_API_KEY"):

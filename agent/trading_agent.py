@@ -368,7 +368,7 @@ class TradingAgent:
             "\n  [bold]Switch provider:[/bold]\n"
             "    [cyan]provider setup[/cyan]               → guided wizard (saves to keychain)\n"
             "    [cyan]provider gemini[/cyan]              → switch directly (also saves)\n"
-            "    [cyan]provider anthropic claude-opus-4-5[/cyan]  → switch + override model\n"
+            "    [cyan]provider anthropic claude-sonnet-5-5[/cyan]  → switch + override model\n"
             "\n  [bold]Custom endpoint[/bold] (OpenRouter, Groq, etc.):\n"
             "    [cyan]credentials set OPENAI_BASE_URL[/cyan]  → set the base URL\n"
             "    [cyan]credentials set OPENAI_API_KEY[/cyan]   → set the API key\n"

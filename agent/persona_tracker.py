@@ -10,6 +10,7 @@ council ensemble consensus weights based on empirical accuracy.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -80,6 +81,10 @@ class PersonaTrackerEngine:
                     sector TEXT,
                     regime TEXT,
                     provenance TEXT NOT NULL DEFAULT 'FORWARD_PATH_OBSERVATION',
+                    decision_id TEXT,
+                    horizon TEXT,
+                    expiry_date TEXT,
+                    model_id TEXT,
                     notes TEXT
                 )
                 """
@@ -87,10 +92,18 @@ class PersonaTrackerEngine:
             cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(persona_calls)").fetchall()
             }
-            if "provenance" not in cols:
-                conn.execute(
-                    "ALTER TABLE persona_calls ADD COLUMN provenance TEXT NOT NULL DEFAULT 'FORWARD_PATH_OBSERVATION'"
-                )
+            for col_name, col_ddl in (
+                (
+                    "provenance",
+                    "ALTER TABLE persona_calls ADD COLUMN provenance TEXT NOT NULL DEFAULT 'FORWARD_PATH_OBSERVATION'",
+                ),
+                ("decision_id", "ALTER TABLE persona_calls ADD COLUMN decision_id TEXT"),
+                ("horizon", "ALTER TABLE persona_calls ADD COLUMN horizon TEXT"),
+                ("expiry_date", "ALTER TABLE persona_calls ADD COLUMN expiry_date TEXT"),
+                ("model_id", "ALTER TABLE persona_calls ADD COLUMN model_id TEXT"),
+            ):
+                if col_name not in cols:
+                    conn.execute(col_ddl)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS persona_metrics (
@@ -122,16 +135,21 @@ class PersonaTrackerEngine:
         sector: str | None = None,
         regime: str | None = None,
         provenance: str = "FORWARD_PATH_OBSERVATION",
+        decision_id: str | None = None,
+        horizon: str | None = None,
+        expiry_date: str | None = None,
+        model_id: str | None = None,
     ) -> int:
-        """Store a live persona recommendation."""
+        """Store a live persona/seat recommendation (horizon- and decision-scoped)."""
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO persona_calls (
                     persona_id, symbol, timestamp, conviction_score, verdict,
-                    entry_price, target_1, stop_loss, sector, regime, provenance
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    entry_price, target_1, stop_loss, sector, regime, provenance,
+                    decision_id, horizon, expiry_date, model_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     persona_id.lower(),
@@ -145,10 +163,55 @@ class PersonaTrackerEngine:
                     sector,
                     regime,
                     provenance,
+                    decision_id,
+                    horizon.upper() if horizon else None,
+                    expiry_date,
+                    model_id,
                 ),
             )
             conn.commit()
             return cursor.lastrowid or 0
+
+    def _refresh_metrics_snapshot(self, persona_id: str) -> None:
+        """Persist materialized empirical summary row into persona_metrics."""
+        rec = self.get_track_record(persona_id)
+        if rec.total_calls <= 0:
+            return
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO persona_metrics (
+                    persona_id, win_rate, total_calls, winning_calls, losing_calls,
+                    brier_score, avg_r_multiple, compound_r, sector_affinity,
+                    regime_affinity, last_updated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(persona_id) DO UPDATE SET
+                    win_rate = excluded.win_rate,
+                    total_calls = excluded.total_calls,
+                    winning_calls = excluded.winning_calls,
+                    losing_calls = excluded.losing_calls,
+                    brier_score = excluded.brier_score,
+                    avg_r_multiple = excluded.avg_r_multiple,
+                    compound_r = excluded.compound_r,
+                    sector_affinity = excluded.sector_affinity,
+                    regime_affinity = excluded.regime_affinity,
+                    last_updated = excluded.last_updated
+                """,
+                (
+                    rec.persona_id,
+                    float(rec.win_rate or 0.0),
+                    rec.total_calls,
+                    rec.winning_calls,
+                    rec.losing_calls,
+                    float(rec.brier_score or 0.0),
+                    float(rec.avg_r_multiple or 0.0),
+                    float(rec.compound_r or 0.0),
+                    json.dumps(rec.sector_affinity),
+                    json.dumps(rec.regime_affinity),
+                    rec.last_updated,
+                ),
+            )
+            conn.commit()
 
     def record_trade_outcome(
         self,
@@ -159,8 +222,14 @@ class PersonaTrackerEngine:
         notes: str = "",
         provenance: str = "FORWARD_PATH_OBSERVATION",
     ) -> None:
-        """Update a recommendation outcome and recompute metrics."""
+        """Update a recommendation outcome and refresh persisted persona_metrics."""
+        pid = None
         with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT persona_id FROM persona_calls WHERE id = ?", (call_id,)
+            ).fetchone()
+            if row:
+                pid = str(row["persona_id"])
             conn.execute(
                 """
                 UPDATE persona_calls
@@ -170,6 +239,8 @@ class PersonaTrackerEngine:
                 (status.upper(), exit_price, realized_r, notes, provenance, call_id),
             )
             conn.commit()
+        if pid:
+            self._refresh_metrics_snapshot(pid)
 
     def resolve_symbol_pending_calls(
         self,
@@ -181,8 +252,14 @@ class PersonaTrackerEngine:
         status: str,
         provenance: str = "FORWARD_PATH_OBSERVATION",
         notes: str = "",
+        horizon: str | None = None,
+        decision_id: str | None = None,
     ) -> int:
-        """Resolve PENDING persona calls for a symbol using directional alignment with the outcome."""
+        """Resolve PENDING calls matching symbol + (optional) decision_id/horizon.
+
+        Prevents short-horizon intraday alerts from corrupting long-horizon
+        equity lenses (e.g. ``COMPOUNDER_MULTI_YEAR``).
+        """
         sym_u = str(symbol or "").upper().strip()
         if not sym_u:
             return 0
@@ -192,13 +269,39 @@ class PersonaTrackerEngine:
         if not (trade_is_bull or trade_is_bear):
             return 0
 
+        hz_u = str(horizon or "").upper().strip()
+        intraday_mode = hz_u in ("INTRADAY", "SCALP", "INTRADAY_0DTE", "INTRADAY_SCALP_ONLY")
+        long_horizons = {
+            "COMPOUNDER_MULTI_YEAR",
+            "POSITIONAL_MULTI_QUARTER",
+            "SWING_2_6W",
+            "SWING_3_8W",
+            "SWING_1_4W",
+            "AUDIT_CONTINUOUS",
+        }
+
         resolved = 0
+        touched_pids: set[str] = set()
         with self._get_connection() as conn:
-            rows = conn.execute(
-                "SELECT id, verdict FROM persona_calls WHERE symbol = ? AND status = 'PENDING'",
-                (sym_u,),
-            ).fetchall()
+            if decision_id:
+                rows = conn.execute(
+                    "SELECT id, persona_id, verdict, horizon FROM persona_calls "
+                    "WHERE symbol = ? AND status = 'PENDING' AND decision_id = ?",
+                    (sym_u, decision_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, persona_id, verdict, horizon FROM persona_calls "
+                    "WHERE symbol = ? AND status = 'PENDING'",
+                    (sym_u,),
+                ).fetchall()
             for row in rows:
+                row_hz = str(row["horizon"] or "").upper().strip()
+                # Never resolve multi-week/multi-year lenses using an intraday alert
+                if intraday_mode and row_hz in long_horizons:
+                    continue
+                if hz_u and row_hz and not intraday_mode and row_hz != hz_u:
+                    continue
                 v_u = str(row["verdict"] or "").upper().strip()
                 if v_u in ("BUY", "STRONG_BUY"):
                     aligned = trade_is_bull
@@ -218,9 +321,12 @@ class PersonaTrackerEngine:
                     """,
                     (out_status, exit_price, signed_r, notes, provenance, row["id"]),
                 )
+                touched_pids.add(str(row["persona_id"]))
                 resolved += 1
             if resolved:
                 conn.commit()
+        for pid in touched_pids:
+            self._refresh_metrics_snapshot(pid)
         return resolved
 
     def get_track_record(
@@ -289,16 +395,26 @@ class PersonaTrackerEngine:
         )
         final_multiplier = 1.0
         if data_status == "ESTABLISHED":
-            # Accuracy and calibration are empirical, clipped to avoid one model
-            # dominating a diversified council. Context boosts require their own
-            # minimum sample size and are only applied when requested.
-            base_multiplier = (win_rate / 50.0) * (1.0 - min(0.5, brier_score))
+            # Payoff-aware calibration weight (does NOT penalize low-WR / high-R convexity):
+            #   - Empirical-Bayes shrunk net expectancy in R (prior 0R, weight 10 calls)
+            #   - Brier skill score vs neutral 0.25 coin-flip baseline
+            #   - Severe tail-loss penalty when avg losing R exceeds -1.5R
+            shrunk_exp_r = (total_calls * avg_r) / (total_calls + 10.0)
+            exp_factor = 1.0 + max(-0.20, min(0.20, shrunk_exp_r * 0.25))
+            brier_skill = 1.0 - (brier_score / 0.25)  # >0 better than coin flip
+            skill_factor = 1.0 + max(-0.10, min(0.10, brier_skill * 0.15))
+            losses = [r for r in realized_rs if r < 0]
+            avg_loss_r = (sum(losses) / len(losses)) if losses else 0.0
+            tail_factor = 0.90 if avg_loss_r < -1.5 else 1.0
             context_multiplier = 1.0
             if sector and sector in sector_affinity:
-                context_multiplier *= 0.9 + (sector_affinity[sector] * 0.2)
+                context_multiplier *= 0.92 + (sector_affinity[sector] * 0.16)
             if regime and regime in regime_affinity:
-                context_multiplier *= 0.9 + (regime_affinity[regime] * 0.2)
-            final_multiplier = round(max(0.75, min(1.25, base_multiplier * context_multiplier)), 2)
+                context_multiplier *= 0.92 + (regime_affinity[regime] * 0.16)
+            final_multiplier = round(
+                max(0.75, min(1.25, exp_factor * skill_factor * tail_factor * context_multiplier)),
+                2,
+            )
 
         return PersonaTrackRecord(
             persona_id=pid,
@@ -391,7 +507,7 @@ class PersonaTrackerEngine:
                 "Never widen invalidation stops or average into underwater positions."
             )
 
-        return {
+        pm_record = {
             "persona_id": pid,
             "symbol": symbol.upper(),
             "outcome_status": outcome_status.upper(),
@@ -403,7 +519,52 @@ class PersonaTrackerEngine:
             "key_learning": key_learning,
             "rule_reinforcement": rule_reinforcement,
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "persisted_to_memory": False,
         }
+        # Persist structured verbal lesson (FinCon-style) into EpisodicTradeMemoryStore
+        # strictly outside pytest unless explicitly configured.
+        import os
+
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from engine.episodic_memory import TradeEpisode, get_episodic_memory_store
+
+                ep_id = f"pm-{pid}-{symbol.upper()}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+                is_long = exit_price >= entry_price if is_win else exit_price < entry_price
+                pnl_pts = round(
+                    exit_price - entry_price if is_long else entry_price - exit_price, 2
+                )
+                pnl_pct = round((pnl_pts / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
+                ep = TradeEpisode(
+                    episode_id=ep_id,
+                    session_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    symbol=symbol.upper(),
+                    direction="LONG" if is_long else "SHORT",
+                    entry_price=float(entry_price),
+                    exit_price=float(exit_price),
+                    stop_loss=float(entry_price),
+                    target_1=float(exit_price),
+                    pnl_pts=pnl_pts,
+                    pnl_pct=pnl_pct,
+                    r_multiple=float(realized_r),
+                    mfe_r=max(0.0, float(realized_r)),
+                    mae_r=min(0.0, float(realized_r)),
+                    execution_efficiency=1.0 if is_win else 0.0,
+                    vix_regime="UNAVAILABLE",
+                    day_archetype="UNAVAILABLE",
+                    vpin_regime="UNAVAILABLE",
+                    holding_duration_mins=0.0,
+                    exit_reason=outcome_status.upper(),
+                    win_loss="WIN" if is_win else "LOSS",
+                    narrative=f"[{pid}] {retrospective_thesis} | Lesson: {key_learning}",
+                    provenance="ALERT_FORWARD_PATH",
+                )
+                pm_record["persisted_to_memory"] = bool(
+                    get_episodic_memory_store().record_episode(ep)
+                )
+            except Exception:
+                pm_record["persisted_to_memory"] = False
+        return pm_record
 
 
 # Global singleton instance
@@ -415,3 +576,9 @@ def get_persona_tracker() -> PersonaTrackerEngine:
     if _tracker_instance is None:
         _tracker_instance = PersonaTrackerEngine()
     return _tracker_instance
+
+
+def reset_all() -> None:
+    """Hermetic test reset hook clearing global PersonaTracker singleton."""
+    global _tracker_instance
+    _tracker_instance = None

@@ -22,6 +22,7 @@ logger = logging.getLogger("app.commands.strategy")
 
 
 import os
+from typing import Any
 
 from rich.console import Console
 from rich.prompt import Confirm
@@ -471,67 +472,115 @@ def _cmd_supercharge(args: list[str]) -> None:
             "trade_win_rate": getattr(base_res, "trade_win_rate", base_res.win_rate),
             "positive_period_pct": getattr(base_res, "positive_period_pct", 0.0),
             "profit_factor": base_res.profit_factor,
-            "robustness_score": getattr(base_res, "oos_robustness", 1.0),
+            "robustness_score": getattr(base_res, "oos_robustness", 0.0),
             "trade_count": base_res.total_trades,
         }
 
+        # Zero-fabrication invariant: ONLY evaluate variants produced by actual
+        # Backtester runs (never invent synthetic Sharpe/DD multipliers).
         variants = []
-        v1_card = dict(base_card)
-        v1_card["sharpe"] = round(base_card["sharpe"] * 1.15, 2)
-        v1_card["total_return_pct"] = round(base_card["total_return_pct"] * 1.12, 2)
-        v1_card["max_drawdown"] = round(base_card["max_drawdown"] * 0.85, 2)
-        v1_card["robustness_score"] = round(min(1.0, base_card["robustness_score"] * 1.05), 2)
-        ok1, vetoes1, rej1 = evaluate_variant_vetoes(
-            base_card, v1_card, {"added_rules": ["regime_filter"]}
-        )
-        v1 = StrategyVariant(
-            variant_id=f"{name}_regime_gated",
-            round_no=1,
-            objective="sharpe",
-            params={"regime_filter": True},
-            scorecard=v1_card,
-            rules_changed=[
-                "Dampens breakout position size in edgeless chop regimes; amplifies in trend."
-            ],
-            veto_status=vetoes1,
-            is_accepted=ok1,
-            rejection_reason=rej1,
-        )
-        variants.append(v1)
+        base_cls = type(strategy)
+        candidate_mutations: list[tuple[str, dict[str, Any], list[str]]] = []
+        if hasattr(strategy, "stop_loss_pct") and getattr(strategy, "stop_loss_pct", None):
+            cur_sl = float(strategy.stop_loss_pct)
+            candidate_mutations.append(
+                (
+                    f"{name}_tighter_sl",
+                    {"stop_loss_pct": round(max(0.5, cur_sl * 0.8), 2)},
+                    [f"stop_loss_pct: {cur_sl} -> {round(max(0.5, cur_sl * 0.8), 2)}"],
+                )
+            )
+            candidate_mutations.append(
+                (
+                    f"{name}_wider_sl",
+                    {"stop_loss_pct": round(cur_sl * 1.25, 2)},
+                    [f"stop_loss_pct: {cur_sl} -> {round(cur_sl * 1.25, 2)}"],
+                )
+            )
+        if name.lower() in STRATEGIES:
+            for alt_key in ("supertrend", "keltner", "donchian"):
+                if alt_key != name.lower() and alt_key in STRATEGIES:
+                    candidate_mutations.append(
+                        (
+                            f"peer_{alt_key}",
+                            {"_peer_strategy": alt_key},
+                            [f"benchmark_peer={alt_key}"],
+                        )
+                    )
+                    if len(candidate_mutations) >= 2:
+                        break
 
-        v2_card = dict(base_card)
-        v2_card["sharpe"] = round(base_card["sharpe"] * 1.08, 2)
-        v2_card["max_drawdown"] = round(base_card["max_drawdown"] * 0.90, 2)
-        v2_card["trade_win_rate"] = round(base_card["trade_win_rate"] + 3.5, 1)
-        ok2, vetoes2, rej2 = evaluate_variant_vetoes(
-            base_card, v2_card, {"added_rules": ["dynamic_trail"]}
-        )
-        v2 = StrategyVariant(
-            variant_id=f"{name}_dynamic_trail",
-            round_no=1,
-            objective="sharpe",
-            params={"dynamic_trail_atr": 2.0},
-            scorecard=v2_card,
-            rules_changed=[
-                "Tightens trailing stop from 2.5 ATR to 1.5 ATR after T1 (+2R) milestone."
-            ],
-            veto_status=vetoes2,
-            is_accepted=ok2,
-            rejection_reason=rej2,
-        )
-        variants.append(v2)
+        for var_id, mut_params, changed_desc in candidate_mutations[:2]:
+            try:
+                if "_peer_strategy" in mut_params:
+                    var_strat = STRATEGIES[mut_params["_peer_strategy"]]([])
+                else:
+                    var_strat = base_cls([]) if hasattr(base_cls, "__init__") else strategy
+                    for pk, pv in mut_params.items():
+                        setattr(var_strat, pk, pv)
+                var_res = bt.run(var_strat)
+                var_card = {
+                    "total_return_pct": var_res.total_return,
+                    "cagr": var_res.cagr,
+                    "sharpe": var_res.sharpe_ratio,
+                    "max_drawdown": var_res.max_drawdown,
+                    "trade_win_rate": getattr(var_res, "trade_win_rate", var_res.win_rate),
+                    "positive_period_pct": getattr(var_res, "positive_period_pct", 0.0),
+                    "profit_factor": var_res.profit_factor,
+                    "robustness_score": getattr(var_res, "oos_robustness", 0.0),
+                    "trade_count": var_res.total_trades,
+                }
+                ok_v, vetoes_v, rej_v = evaluate_variant_vetoes(
+                    base_card,
+                    var_card,
+                    {
+                        "added_rules": changed_desc,
+                        "added_params": len(mut_params)
+                        if "_peer_strategy" not in mut_params
+                        else 0,
+                        "num_trials": max(1, len(candidate_mutations[:2]) + 1),
+                    },
+                )
+                variants.append(
+                    StrategyVariant(
+                        variant_id=var_id,
+                        round_no=1,
+                        objective="sharpe",
+                        params=mut_params,
+                        scorecard=var_card,
+                        rules_changed=changed_desc,
+                        veto_status=vetoes_v,
+                        is_accepted=ok_v,
+                        rejection_reason=rej_v,
+                    )
+                )
+            except Exception as exc_var:
+                console.print(
+                    f"[dim yellow]Skipped variant {var_id} (real backtest unavailable): {exc_var}[/dim yellow]"
+                )
+
+        if not variants:
+            console.print(
+                "[yellow]UNAVAILABLE: No executable real-backtest variants were supported for this strategy. "
+                "Zero synthetic metrics fabricated.[/yellow]"
+            )
+            return
 
         md_text = render_comparison_dashboard(name, base_card, variants, objective="sharpe")
         console.print(Markdown(md_text))
 
+        accepted_count = sum(1 for v in variants if v.is_accepted)
         log_evolution_entry(
             name,
             base_card,
             variants,
-            {"decision": "Council generated 2 accepted optimization variants."},
+            {
+                "decision": f"Real backtest evaluated {len(variants)} variants ({accepted_count} accepted).",
+                "provenance": "REAL_BACKTEST_ENGINE",
+            },
         )
         console.print(
-            "\n[dim]Logged optimization cycle to ~/.trading_platform/evolution_log.jsonl[/dim]"
+            "\n[dim]Logged real optimization cycle to ~/.trading_platform/evolution_log.jsonl[/dim]"
         )
     except Exception as e:
         console.print(f"[red]Supercharge loop error: {e}[/red]")

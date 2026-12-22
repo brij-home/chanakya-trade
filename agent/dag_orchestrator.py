@@ -3,6 +3,11 @@ agent/dag_orchestrator.py
 ──────────────────────────
 DAG-based analyst swarm orchestration.
 
+.. deprecated:: Dec 2026
+   Superseded for live F&O council decisions by ``engine.council``
+   (canonical ``EvidencePacket`` + 6 orthogonal F&O Desk seats + heterogeneous
+   adaptive debate). Retained for backward compatibility with existing DAG tests.
+
 Instead of the fixed 7-analyst team, define custom analyst configurations:
   - Which analysts to include
   - Optional dependencies between analysts (analyst B can see A's results)

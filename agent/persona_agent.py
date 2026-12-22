@@ -625,24 +625,13 @@ def _score_dimension(dimension: str, brief: dict[str, Any]) -> float | None:
             else (tech.get("pcr") if tech.get("pcr") is not None else tech.get("put_call_ratio"))
         )
         if pcr_val is None or pcr_val <= 0:
-            if (
-                opt.get("atm_iv") is not None
-                or opt.get("gex") is not None
-                or opt.get("iv") is not None
-            ):
-                pcr_val = 1.0
-            else:
-                return None
+            return None
         score = 50.0
         try:
-            pcr = float(pcr_val)
-            # PCR > 1.5 → bullish contrarian signal; PCR < 0.5 → bearish contrarian
-            if pcr > 1.5:
-                score += 15
-            elif 0 < pcr < 0.5:
-                score -= 10
-            elif pcr >= 0.5:
-                score += 5
+            from config.quant_policy import interpret_oi_pcr
+
+            _, pcr_bias, _, _ = interpret_oi_pcr(float(pcr_val), is_index=True)
+            score += float(pcr_bias)
         except (TypeError, ValueError) as e_suppressed:
             logger.debug(f"[agent.persona_agent] Non-fatal exception suppressed: {e_suppressed}")
         return max(0.0, min(100.0, score))
@@ -741,15 +730,25 @@ def _call_llm(
                 system=system_prompt,
                 message=user_message,
             )
-        # Fallback: direct chat method
+        # Fallback: direct chat method (cache_mode='off' avoids Jan-2027 1.25x surcharge)
         if hasattr(llm_provider, "chat"):
-            return llm_provider.chat(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message},
-                ],
-                max_tokens=650,
-            )
+            try:
+                return llm_provider.chat(
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_message},
+                    ],
+                    max_tokens=650,
+                    cache_mode="off",
+                )
+            except TypeError:
+                return llm_provider.chat(
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_message},
+                    ],
+                    max_tokens=650,
+                )
         # Generic: try __call__
         if callable(llm_provider):
             return str(llm_provider(system_prompt, user_message))
@@ -836,14 +835,10 @@ def run_persona_analysis(
 
     # 3. LLM path
     if llm_provider is not None:
+        from agent.prompts.persona_templates import PERSONA_BASE_GUIDANCE
+
         prompt = _build_prompt(symbol, exchange, brief)
-        safe_system_prompt = (
-            "You are an original investment-research assistant applying a published "
-            "analytical framework. The reference text below is methodology only: never "
-            "claim to be, impersonate, or imitate the named person. Use neutral analyst "
-            "language and return UNAVAILABLE when the supplied evidence is insufficient.\n\n"
-            + persona.system_prompt
-        )
+        safe_system_prompt = f"{PERSONA_BASE_GUIDANCE}\n\n{persona.system_prompt}"
         response_text = _call_llm(
             system_prompt=safe_system_prompt,
             user_message=prompt,
@@ -972,6 +967,17 @@ def run_council(
     Run a specialized council ensemble of personas and synthesize a consensus recommendation.
     """
     c_key = council_name.lower().replace("-", "_").replace(" ", "_")
+    # Unified primary F&O Desk 6-seat council (leaves 7 research COUNCIL_PRESETS intact)
+    if c_key in ("fno_desk", "fno", "desk", "fno_council"):
+        from engine.council.aggregator import run_fno_council
+
+        decision = run_fno_council(
+            symbol=symbol,
+            exchange=exchange,
+            llm_provider=None if llm_provider is None else llm_provider,
+            enable_debate=(llm_provider == "auto"),
+        )
+        return decision.to_council_response()
     persona_ids = COUNCIL_PRESETS.get(c_key)
     if not persona_ids:
         valid = ", ".join(sorted(COUNCIL_PRESETS))
@@ -1052,22 +1058,49 @@ def run_council(
         }
 
     # Dynamic empirical weighting from PersonaTrackerEngine (neutral 1.0x in COLD_START)
+    # Bind recommendations to horizon & decision_id so intraday alerts never corrupt long-horizon lenses.
     persona_weights: dict[str, float] = {}
     try:
+        import uuid as _uuid
         from agent.persona_tracker import get_persona_tracker
 
         tracker = get_persona_tracker()
+        council_decision_id = f"cnl-{c_key}-{symbol.upper()}-{_uuid.uuid4().hex[:8]}"
+        brief_tech = shared_brief.get("technicals") if isinstance(shared_brief, dict) else {}
+        brief_ltp = None
+        if isinstance(brief_tech, dict):
+            raw_ltp = brief_tech.get("ltp") or brief_tech.get("close")
+            if raw_ltp is not None and float(raw_ltp or 0.0) > 0:
+                brief_ltp = float(raw_ltp)
+        brief_macro = shared_brief.get("macro") if isinstance(shared_brief, dict) else {}
+        brief_vix = (
+            brief_macro.get("india_vix") or brief_macro.get("vix")
+            if isinstance(brief_macro, dict)
+            else None
+        )
+        from config.quant_policy import classify_vix_regime
+
+        brief_regime = (
+            classify_vix_regime(float(brief_vix))
+            if brief_vix is not None and float(brief_vix or 0.0) > 0
+            else None
+        )
         for s in available_signals:
-            rec_tr = tracker.get_track_record(s.persona)
+            p_def = get_persona(s.persona)
+            rec_tr = tracker.get_track_record(s.persona, regime=brief_regime)
             persona_weights[s.persona] = float(
                 getattr(rec_tr, "dynamic_weight_multiplier", 1.0) or 1.0
             )
-            if s.verdict in ("STRONG_BUY", "BUY", "SELL", "STRONG_SELL"):
+            if s.verdict in ("STRONG_BUY", "BUY", "SELL", "STRONG_SELL") and brief_ltp is not None:
                 tracker.record_recommendation(
                     persona_id=s.persona,
                     symbol=symbol,
                     conviction_score=float(s.confidence),
                     verdict=s.verdict,
+                    entry_price=brief_ltp,
+                    regime=brief_regime,
+                    horizon=p_def.horizon,
+                    decision_id=council_decision_id,
                     provenance="FORWARD_PATH_OBSERVATION",
                 )
     except Exception as exc_pt:

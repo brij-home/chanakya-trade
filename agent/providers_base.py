@@ -24,7 +24,7 @@ console = Console(legacy_windows=False)
 ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
 OPENAI_DEFAULT_MODEL = "gpt-6-luna"
 GEMINI_DEFAULT_MODEL = (
-    "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest"
+    "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-3.8-flash"
 )
 OLLAMA_DEFAULT_MODEL = "llama3.3"
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3.5-bolt-e4b"
