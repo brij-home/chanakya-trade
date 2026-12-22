@@ -395,8 +395,8 @@ def _compute_trinity_0dte_neutral_context(
         ltp=ltp,
         underlying_spot=ltp,
         trigger_level=ltp,
-        target_level=round(upper_be, 2),
-        stop_loss=round(lower_be, 2),
+        target_level=round(net_credit_pts * (1.0 - tp_frac), 2),
+        stop_loss=round(net_credit_pts * (1.0 + sl_frac), 2),
         lot_size=eff_qty,
         metrics={
             "strategy": strat_choice,
@@ -942,8 +942,8 @@ def detect_defined_risk_neutral(
         ltp=ltp,
         underlying_spot=ltp,
         trigger_level=ltp,
-        target_level=round(upper_be, 2),
-        stop_loss=round(lower_be, 2),
+        target_level=round(t1_profit / eff_lot, 2),
+        stop_loss=round(spread.max_loss / eff_lot, 2),
         lot_size=lot_size,
         metrics={
             "strategy": "IRON_CONDOR",

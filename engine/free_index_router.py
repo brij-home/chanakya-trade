@@ -40,6 +40,7 @@ class FreeIndexRouter:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._dispatched_free_setups: set[str] = set()
         self._dispatched_free_milestones: set[str] = set()
         self._dispatch_cooldowns: dict[str, float] = {}
         self._suppress_warn_ts: dict[str, float] = {}
@@ -313,11 +314,46 @@ class FreeIndexRouter:
 
         aid = str(getattr(alert, "alert_id", "") or getattr(alert, "id", "") or "")
         symbol = str(getattr(alert, "symbol", "") or "")
-        stage = str(getattr(alert, "stage", "") or "")
+        stage = str(getattr(alert, "stage", "") or "").upper().strip()
+        status_u = str(getattr(alert, "status", "") or "").upper().strip()
 
-        # Anti-flood & deduplication for the Free Channel
+        # Hard gate: never dispatch cancelled, vetoed, rejected, invalidated, or expired setups
+        # as fresh Free Channel entries (prevents scrutiny-race leaks to Telegram).
+        _terminal_entry_states = frozenset(
+            {"CANCELLED", "VETOED", "REJECTED", "INVALIDATED", "EXPIRED"}
+        )
+        if not is_milestone and (
+            stage in _terminal_entry_states
+            or status_u in (_terminal_entry_states | {"ARCHIVED"})
+            or bool(getattr(alert, "is_invalidated", False))
+            or bool(getattr(alert, "vetoed", False))
+        ):
+            self.last_skip_reason = f"POLICY_FILTER:TERMINAL_OR_VETOED:{aid}:{stage or status_u}"
+            logger.info(
+                "[FreeIndexRouter] Blocked non-milestone dispatch for %s (%s): stage=%s status=%s",
+                symbol,
+                aid,
+                stage,
+                status_u,
+            )
+            return False
+
+        # Anti-flood & strict idempotent deduplication for the Free Channel
         now_ts = time.time()
         with self._lock:
+            if not is_milestone:
+                dispatched_ch = getattr(alert, "dispatched_channels", []) or []
+                if aid and (
+                    aid in self._dispatched_free_setups or "free_telegram" in dispatched_ch
+                ):
+                    self.last_skip_reason = f"POLICY_FILTER:DUPLICATE_SETUP:{aid}"
+                    logger.debug(
+                        "[FreeIndexRouter] Suppressed duplicate setup dispatch for %s (%s)",
+                        symbol,
+                        aid,
+                    )
+                    return False
+
             # Pacing check for free channel
             pacing_key = f"PACING:{symbol}"
             last_pacing = self._dispatch_cooldowns.get(pacing_key, 0.0)
@@ -331,7 +367,9 @@ class FreeIndexRouter:
             # Milestone dedup and zero ghost lifecycle check (Invariant 19)
             if is_milestone:
                 dispatched_ch = getattr(alert, "dispatched_channels", []) or []
-                if "free_telegram" not in dispatched_ch:
+                if "free_telegram" not in dispatched_ch and (
+                    not aid or aid not in self._dispatched_free_setups
+                ):
                     logger.debug(
                         f"[FreeIndexRouter] Suppressed milestone {stage} for {aid}: "
                         f"Original setup was never dispatched to Free Channel."
@@ -344,6 +382,8 @@ class FreeIndexRouter:
                     return False
                 self._dispatched_free_milestones.add(m_key)
             else:
+                if aid:
+                    self._dispatched_free_setups.add(aid)
                 self._dispatch_cooldowns[pacing_key] = now_ts
 
         # Render message using dedicated Free Index Template

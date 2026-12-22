@@ -150,7 +150,7 @@ def _fetch_locomotive_polarization(ad_ratio: Optional[float]) -> tuple[bool, str
                 changes.append(chg)
         if len(changes) >= 2:
             avg_chg = sum(changes) / len(changes)
-            if ad_ratio < 0.85 and avg_chg > 0.10:
+            if ad_ratio < 0.80 and avg_chg > 0.25:
                 detail = (
                     f"Locomotive Trap: Heavyweights (HDFC/RELIANCE/ICICI) avg {avg_chg:+.2f}% "
                     f"masking broad market liquidation (A/D {ad_ratio:.2f})."
@@ -524,7 +524,7 @@ def evaluate_index_tide_gate(
     # 2. BULLISH Setup into Bearish Benchmark Tide Check
     elif canonical_dir in ("BULLISH", "BUY", "LONG"):
         # Benchmark is liquidating with negative change and trading firmly below VWAP
-        is_bench_bearish = (b_chg <= -0.35) and (b_vwap > 0 and b_ltp <= b_vwap * 0.9990)
+        is_bench_bearish = (b_chg <= -0.25) and (b_vwap > 0 and b_ltp <= b_vwap * 0.9990)
         if is_bench_bearish:
             reason = (
                 f"Index Tide Veto: Benchmark {bench_sym} is falling ({b_chg:.2f}%, below VWAP ₹{b_vwap:,.1f}); "

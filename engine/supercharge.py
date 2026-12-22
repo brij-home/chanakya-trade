@@ -154,6 +154,7 @@ class StrategyVariant:
     )  # seat -> "CLEARED" or "VETOED: reason"
     is_accepted: bool = False
     rejection_reason: Optional[str] = None
+    white_box_manifest: bool = True  # SEBI 2026 auditability flag for deterministic rules
 
 
 class EvolutionLog:
@@ -192,27 +193,36 @@ def evaluate_variant_vetoes(
     params: dict[str, Any],
 ) -> tuple[bool, dict[str, str], Optional[str]]:
     """
-    Evaluate the 4 binding vetoes against a candidate variant:
-      1. Risk: Max drawdown worse by > 25% relative, or largest loss significantly worse.
-      2. Backtest Integrity: Robustness score < 0.35 (severe out-of-sample breakdown).
-      3. Execution: Trade count excessively high (> 50 trades/day triggering rate limit risk).
-      4. Simplicity: More than 3 new parameters added without >= 15% Sharpe improvement.
+    Evaluate the 4 binding vetoes against a candidate variant (synced with docstrings):
+      1. Risk: Max drawdown worse by > 25% relative (when > 10% abs) or > 15% blowup, or CVaR_95 degrades > 20%.
+      2. Backtest Integrity: Robustness score < 0.35, DSR prob < 0.45 (n_trials >= 4), or PBO > 0.40.
+      3. Execution: > 50 trades/day (when period_days/trades_per_day supplied) or raw > 1000 trades.
+      4. Simplicity: > 2 added free parameters (or added_rules fallback) without >= 10% Sharpe gain.
     """
     veto_status = {}
 
     # 1. Risk Veto
     base_dd = abs(baseline_scorecard.get("max_drawdown", 10.0))
     var_dd = abs(variant_scorecard.get("max_drawdown", 10.0))
-    if var_dd > base_dd * 1.35 and var_dd > 15.0:
+    base_cvar = baseline_scorecard.get("cvar_95")
+    var_cvar = variant_scorecard.get("cvar_95")
+    cvar_breach = (
+        base_cvar is not None
+        and var_cvar is not None
+        and abs(float(base_cvar)) > 0
+        and abs(float(var_cvar)) > abs(float(base_cvar)) * 1.20
+    )
+    if (base_dd > 0 and var_dd > base_dd * 1.25 and var_dd > 15.0) or cvar_breach:
         veto_status["Risk"] = (
             f"VETOED: Max drawdown increased from {base_dd:.1f}% to {var_dd:.1f}% (ruin risk)."
         )
     else:
         veto_status["Risk"] = "CLEARED"
 
-    # 2. Backtest Integrity Veto (Out-of-sample robustness + Multiple-Testing Deflated Sharpe guard)
+    # 2. Backtest Integrity Veto (OOS robustness + DSR + Probability of Backtest Overfitting)
     rob = variant_scorecard.get("robustness_score", 0.5)
     dsr_prob = variant_scorecard.get("deflated_sharpe_prob")
+    pbo_val = variant_scorecard.get("pbo")
     n_trials = int(params.get("num_trials") or 1)
     if rob < 0.35:
         veto_status["Backtest Integrity"] = (
@@ -222,22 +232,43 @@ def evaluate_variant_vetoes(
         veto_status["Backtest Integrity"] = (
             f"VETOED: Deflated Sharpe probability {float(dsr_prob):.2f} < 0.45 across {n_trials} trials (selection bias risk)."
         )
+    elif pbo_val is not None and float(pbo_val) > 0.40:
+        veto_status["Backtest Integrity"] = (
+            f"VETOED: Probability of Backtest Overfitting {float(pbo_val):.2f} > 0.40."
+        )
     else:
         veto_status["Backtest Integrity"] = "CLEARED"
 
-    # 3. Execution Veto
-    tc = variant_scorecard.get("trade_count", 0)
-    if tc > 1000:
+    # 3. Execution Veto (window-normalized trades/day when available)
+    tc = int(variant_scorecard.get("trade_count", 0) or 0)
+    tpd = variant_scorecard.get("trades_per_day")
+    if tpd is None and params.get("period_days"):
+        try:
+            pd_val = max(1.0, float(params["period_days"]))
+            tpd = tc / pd_val
+        except (TypeError, ValueError):
+            tpd = None
+    if tpd is not None and float(tpd) > 50.0:
+        veto_status["Execution"] = (
+            f"VETOED: {float(tpd):.1f} trades/day exceeds broker rate-limit capacity (>50/day)."
+        )
+    elif tpd is None and tc > 1000:
         veto_status["Execution"] = f"VETOED: {tc} trades exceeds broker rate-limit capacity."
     else:
         veto_status["Execution"] = "CLEARED"
 
-    # 4. Simplicity Veto
+    # 4. Simplicity Veto (counts actual free tunable parameters when provided)
     base_sharpe = baseline_scorecard.get("sharpe", 1.0)
     var_sharpe = variant_scorecard.get("sharpe", 1.0)
-    if len(params.get("added_rules", [])) > 2 and var_sharpe < base_sharpe * 1.10:
+    raw_added_params = params.get("added_params")
+    complexity_count = (
+        int(raw_added_params)
+        if raw_added_params is not None
+        else len(params.get("added_rules", []))
+    )
+    if complexity_count > 2 and var_sharpe < base_sharpe * 1.10:
         veto_status["Simplicity & Robustness"] = (
-            "VETOED: Added rule complexity without >= 10% Sharpe gain."
+            f"VETOED: Added {complexity_count} parameters/rules without >= 10% Sharpe gain."
         )
     else:
         veto_status["Simplicity & Robustness"] = "CLEARED"
@@ -464,7 +495,8 @@ def evaluate_multi_payoff_supercharge_round(
             "structure": st_name,
             "detector": detector,
             "symbol": symbol,
-            "added_rules": [],
+            "added_rules": [] if st_name == "NAKED_LONG" else [f"payoff_structure={st_name}"],
+            "added_params": 0 if st_name == "NAKED_LONG" else 1,
             "num_trials": num_trials,
         }
         accepted, veto_map, rej_reason = evaluate_variant_vetoes(baseline_card, sc, params)

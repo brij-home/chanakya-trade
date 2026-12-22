@@ -666,11 +666,24 @@ class AlertScrutinyAuditor:
             return 70
 
         try:
+            from config.quant_policy import VIX_COMPRESSED_MAX, VIX_ELEVATED_MAX
             from market.indices import get_vix
 
             v_raw = get_vix()
             vix_val = float(v_raw.ltp if hasattr(v_raw, "ltp") else v_raw)
-            return 75 if vix_val < 12.5 else 70
+            if vix_val <= 0:
+                return 75
+            if vix_val < VIX_COMPRESSED_MAX or vix_val > VIX_ELEVATED_MAX:
+                return 75
+            try:
+                from config.constants import now_ist
+                from market.rule_schedule import is_cas_derivative_dispersion_window
+
+                if is_cas_derivative_dispersion_window(now_ist()):
+                    return 75
+            except Exception as exc_cas:
+                logger.debug("[AlertScrutiny] CAS dispersion check skipped: %s", exc_cas)
+            return 70
         except Exception:
             return 70
 

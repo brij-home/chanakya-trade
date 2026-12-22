@@ -637,9 +637,21 @@ class LiveCandleWeaver:
             self._last_tick_price.pop(sym, None)
             self._last_tick_sign.pop(sym, None)
             self._running_cvd.pop(sym, None)
-            for dk in [
-                dk for dk in self._df_cache._store if isinstance(dk, tuple) and dk[0] == sym
-            ]:
+            _df_lock = getattr(self._df_cache, "_lock", None)
+            if _df_lock is not None:
+                with _df_lock:
+                    _stale_dks = [
+                        dk
+                        for dk in list(self._df_cache._store)
+                        if isinstance(dk, tuple) and dk[0] == sym
+                    ]
+            else:
+                _stale_dks = [
+                    dk
+                    for dk in list(self._df_cache._store)
+                    if isinstance(dk, tuple) and dk[0] == sym
+                ]
+            for dk in _stale_dks:
                 self._df_cache.invalidate(dk)
 
     def clear(self, *, preserve_volume_dates: bool = False) -> None:

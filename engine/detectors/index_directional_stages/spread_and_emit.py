@@ -567,7 +567,11 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
     entry_min = round(max(0.5, opt_ltp * 0.96), 1) if opt_ltp > 0 else spot
     entry_max = round(opt_ltp * 1.015, 1) if opt_ltp > 0 else spot
     entry_range_str = f"₹{entry_min:,.1f} – ₹{entry_max:,.1f}"
-    no_chase_lvl = round(opt_ltp * 1.035, 1) if opt_ltp > 0 else round(spot * 1.003, 1)
+    no_chase_lvl = (
+        round(opt_ltp * 1.035, 1)
+        if opt_ltp > 0
+        else round(spot * (1.003 if spec.is_bullish else 0.997), 1)
+    )
 
     pb_plan = None
     vpin_val: Optional[float] = None

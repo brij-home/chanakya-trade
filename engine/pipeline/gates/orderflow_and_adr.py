@@ -122,7 +122,7 @@ def run_orderflow_and_adr_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str,
                         )
                 # Bearish equity / Put option into surging sector momentum:
                 elif (direction in ("BEARISH", "SHORT", "SELL") or is_put_opt) and not is_call_opt:
-                    if sec_rs_f >= 1.2:
+                    if sec_rs_f >= 1.0:
                         flags["sector_aligned"] = False
                         return (
                             False,

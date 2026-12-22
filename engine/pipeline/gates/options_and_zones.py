@@ -446,7 +446,7 @@ def run_options_and_zones_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str,
                     )
                 )
                 or (
-                    float(flags.get("ad_ratio", 1.0) or 1.0) >= 2.0
+                    float(flags.get("ad_ratio", 1.0) or 1.0) >= 2.22
                     and (
                         direction in ("BULLISH", "LONG", "BUY")
                         or getattr(alert, "option_type", "") == "CE"

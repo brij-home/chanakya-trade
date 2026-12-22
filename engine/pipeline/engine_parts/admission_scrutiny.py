@@ -414,6 +414,8 @@ class EngineAdmissionScrutinyMixin:
                 "INITIAL_BALANCE",
                 "BREAKOUT_RETEST",
                 "INSTITUTIONAL_REVERSAL",
+                "INSTITUTIONAL_BOTTOM_REVERSAL",
+                "INSTITUTIONAL_TOP_REVERSAL",
                 "CHART_PATTERN",
                 "LIQUIDITY_INVERSION",
                 "STRAT_SCALP",
@@ -627,10 +629,10 @@ class EngineAdmissionScrutinyMixin:
                     ) or fyers_tbt_manager._depth_cache.get(alert.symbol)
 
                 if l3_snap and isinstance(l3_snap, dict):
-                    if not alert.extra_metrics:
-                        alert.extra_metrics = {}
+                    if not isinstance(alert.metrics, dict):
+                        alert.metrics = {}
 
-                    alert.extra_metrics["l3_microstructure"] = {
+                    alert.metrics["l3_microstructure"] = {
                         "status": l3_snap.get("status", "LIVE"),
                         "obi_50": l3_snap.get("obi_50", 0.0),
                         "density_score": l3_snap.get("density_score", 0.0),
@@ -718,6 +720,27 @@ class EngineAdmissionScrutinyMixin:
                                 },
                             )
                     alert.details["unified_gate"] = ug.to_dict()
+                    # Enforce unified gate vehicle & sizing outputs onto the alert
+                    if ug.recommended_vehicle and not getattr(alert, "preferred_vehicle", None):
+                        alert.preferred_vehicle = str(ug.recommended_vehicle)
+                    if isinstance(alert.metrics, dict):
+                        if ug.regime_size_multiplier is not None:
+                            alert.metrics["regime_size_multiplier"] = float(
+                                ug.regime_size_multiplier
+                            )
+                        if ug.recommended_lots is not None:
+                            alert.metrics["recommended_lots"] = int(ug.recommended_lots)
+                    if isinstance(alert.actionable_plan, dict):
+                        if ug.recommended_vehicle and not alert.actionable_plan.get(
+                            "preferred_vehicle"
+                        ):
+                            alert.actionable_plan["preferred_vehicle"] = str(ug.recommended_vehicle)
+                        if ug.regime_size_multiplier is not None:
+                            alert.actionable_plan["regime_size_multiplier"] = float(
+                                ug.regime_size_multiplier
+                            )
+                        if ug.recommended_lots is not None:
+                            alert.actionable_plan["recommended_lots"] = int(ug.recommended_lots)
                     if isinstance(alert.metrics, dict):
                         alert.metrics["tournament_governance"] = ug.tournament_governance
                         if ug.abstain_recommended:
@@ -800,6 +823,30 @@ class EngineAdmissionScrutinyMixin:
                 except Exception as e_ur:
                     logger.debug(f"[AutoAlertEngine] Unified regime state skipped: {e_ur}")
                 try:
+                    _m_ev = alert.metrics if isinstance(alert.metrics, dict) else {}
+                    _ev_lvl = str(_m_ev.get("event_shield_level") or "").upper()
+                    if _ev_lvl == "BLOCK_FRESH_ENTRY":
+                        logger.info(
+                            "[AutoAlertEngine] Event risk shield blocked %s (%s): %s",
+                            alert.symbol,
+                            alert.alert_type,
+                            _ev_lvl,
+                        )
+                        return False
+                    _ev_scale = _m_ev.get("event_lot_scale")
+                    if _ev_scale is not None and 0.0 <= float(_ev_scale) < 1.0:
+                        _cur_ev_sm = float(_m_ev.get("size_multiplier", 1.0) or 1.0)
+                        _m_ev["size_multiplier"] = min(_cur_ev_sm, float(_ev_scale))
+                        if isinstance(alert.actionable_plan, dict):
+                            _ap_ev_sm = float(
+                                alert.actionable_plan.get("size_multiplier", 1.0) or 1.0
+                            )
+                            alert.actionable_plan["size_multiplier"] = min(
+                                _ap_ev_sm, float(_ev_scale)
+                            )
+                except (TypeError, ValueError) as exc_ev_g:
+                    logger.debug("[AutoAlertEngine] Event shield sizing gate note: %s", exc_ev_g)
+                try:
                     from engine.dynamic_risk import evaluate_intraday_drawdown_throttle
 
                     _m_dd = alert.metrics if isinstance(alert.metrics, dict) else {}
@@ -816,6 +863,23 @@ class EngineAdmissionScrutinyMixin:
                             same_strike_stops=int(_m_dd.get("same_strike_stops") or 0),
                         )
                         _m_dd["drawdown_throttle"] = _dd_res
+                        _dd_action = str(_dd_res.get("action") or "").upper()
+                        if _dd_action in ("BLOCK_REENTRY", "STAND_DOWN", "HALT", "BLOCK"):
+                            logger.info(
+                                "[AutoAlertEngine] Drawdown throttle blocked %s (%s): %s",
+                                alert.symbol,
+                                alert.alert_type,
+                                _dd_res.get("reason") or _dd_action,
+                            )
+                            return False
+                        if _dd_action == "HALF_SIZE":
+                            _cur_sm = float(_m_dd.get("size_multiplier", 1.0) or 1.0)
+                            _m_dd["size_multiplier"] = min(_cur_sm, 0.5)
+                            if isinstance(alert.actionable_plan, dict):
+                                _ap_sm = float(
+                                    alert.actionable_plan.get("size_multiplier", 1.0) or 1.0
+                                )
+                                alert.actionable_plan["size_multiplier"] = min(_ap_sm, 0.5)
                 except Exception as e_dd:
                     logger.debug(f"[AutoAlertEngine] Drawdown throttle check skipped: {e_dd}")
                 try:

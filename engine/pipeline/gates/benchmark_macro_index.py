@@ -230,10 +230,13 @@ def run_benchmark_macro_index_gates(ctx: Tier1Context) -> tuple[bool, str, dict[
                 )
             )
 
-            # Counter-benchmark short trap: Nifty is green (>= +0.05%) and holding above VWAP
+            # Counter-benchmark short trap: Nifty is green (>= +0.15%) and holding above VWAP without active pullback
             if is_index_bearish and not is_index_bullish:
-                nifty_bullish = (n_chg_f >= 0.05) and (
-                    n_ltp >= n_vwap if (n_ltp > 0 and n_vwap > 0) else True
+                n_pullback = float(metrics_dict.get("nifty_pullback_from_high", 0.0) or 0.0)
+                nifty_bullish = (
+                    (n_chg_f >= 0.15)
+                    and (n_ltp >= n_vwap if (n_ltp > 0 and n_vwap > 0) else True)
+                    and (n_pullback < 0.25)
                 )
                 if clean_sym != "NIFTY":
                     if nifty_bullish and not bearish_decoupled:

@@ -107,10 +107,13 @@ def validate_l2_l3_resting_wall_gate(
         try:
             from market.fyers_tbt_manager import fyers_tbt_manager
 
-            with fyers_tbt_manager._depth_lock:
-                l3_data = fyers_tbt_manager._depth_cache.get(
-                    clean_sym
-                ) or fyers_tbt_manager._depth_cache.get(sym)
+            for _cand in (clean_sym, sym):
+                if not _cand:
+                    continue
+                _d_pub = fyers_tbt_manager.get_50_depth(_cand, allow_rest_fallback=False)
+                if isinstance(_d_pub, dict) and _d_pub.get("status") not in (None, "UNAVAILABLE"):
+                    l3_data = _d_pub
+                    break
         except Exception as e:
             logger.debug(f"[AlertScrutiny] Depth cache lookup suppressed: {e}")
 
@@ -622,7 +625,9 @@ def validate_tbt_and_l2_depth_gate(
             if hasattr(alert, "metrics") and isinstance(alert.metrics, dict):
                 alert.metrics["tbt_depth_audit"] = {
                     "obi_50": obi_50,
+                    "obi_5": obi_50 if is_5l_depth else None,
                     "depth_levels": 5 if is_5l_depth else 50,
+                    "depth_capability": "L2_5_DEPTH_ONLY" if is_5l_depth else "TBT_50_DEPTH",
                     "transport": depth_transport or depth_status,
                     "density_score": float(depth.get("density_score", 0.0) or 0.0),
                     "fortress_ask": bool(depth.get("fortress_ask_wall_confirmed")),
@@ -989,11 +994,29 @@ def validate_market_breadth_alignment_gate(
                                 float(
                                     metrics_dict.get("rvol", 0.0)
                                     or metrics_dict.get("rvol_val", 0.0)
+                                    or metrics_dict.get("bar_rvol", 0.0)
+                                    or metrics_dict.get("tod_rvol", 0.0)
                                     or 0.0
                                 )
-                                >= 1.6
+                                >= 1.5
                             )
                             or (metrics_dict.get("day_low_breakdown") is True)
+                            or (
+                                getattr(alert, "alert_type", "")
+                                in (
+                                    "INITIAL_BALANCE_BREAKDOWN",
+                                    "INTRADAY_BREAKDOWN_SPARK",
+                                    "OPTIONS_MOMENTUM",
+                                )
+                            )
+                            or (
+                                getattr(alert, "strategy", "")
+                                in (
+                                    "INITIAL_BALANCE_BREAKDOWN",
+                                    "INTRADAY_BREAKDOWN_SPARK",
+                                    "OPTIONS_MOMENTUM",
+                                )
+                            )
                             or (float(metrics_dict.get("day_change_pct", 0.0) or 0.0) <= -0.80)
                         )
                         is_equity_decoupled = bool(
@@ -1103,10 +1126,15 @@ def validate_sector_rrg_alignment_gate(
                     opt_side = getattr(alert, "option_type", "")
                     is_call_side = is_bullish_direction(direction, opt_side)
                     is_put_side = is_bearish_direction(direction, opt_side)
+                    _sec_rs_val = float(metrics_dict.get("sector_rs", 0.0) or 0.0)
                     is_decoupled = bool(
                         metrics_dict.get("is_decoupler") is True
                         or flags.get("decoupler_status") == "VERIFIED_DECOUPLER"
-                        or float(metrics_dict.get("sector_rs", 0.0) or 0.0) >= 1.5
+                        or (
+                            _sec_rs_val >= 1.5
+                            if is_call_side
+                            else (_sec_rs_val <= -1.5 if is_put_side else False)
+                        )
                     )
                     if (
                         is_call_side

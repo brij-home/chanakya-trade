@@ -1,11 +1,11 @@
 # engine/council_arbitrator.py
 # Multi-Agent Council Pre-Screening Arbitrator
 #
-# Runs a 10-minute interval arbitration panel that:
-#   1. Collects all fresh IGNITED alerts generated in the last 10 minutes.
-#   2. Scores each setup deterministically via a multi-factor supremacy matrix.
-#   3. Selects Top 2-3 Setups of the Day (SOTD) - highest absolute conviction.
-#   4. Stamps winners with council_rank in actionable_plan.
+# Runs a 60-second interval arbitration panel that:
+#   1. Collects fresh active alerts from the last 15 minutes (900s).
+#   2. Evaluates F&O Desk hard vetoes (detector breaker HALTED, FutEq ban, toxic VPIN).
+#   3. Scores surviving setups deterministically via a multi-factor matrix.
+#   4. Selects Top 2-3 Setups of the Day (SOTD) and stamps council_rank.
 #
 # Scoring Matrix (deterministic, zero tokens):
 #   - Base confidence (0-100): 40% weight
@@ -110,6 +110,29 @@ def _score_alert(alert: object, nifty_posture: str = "NEUTRAL") -> float:
         ):
             entry_bonus = 5.0  # Non-FOMO limit pullback execution
 
+        # ── Hard F&O Desk Vetoes (never crown HALTED / banned / toxic setups as SOTD) ──
+        try:
+            from engine.detector_circuit_breaker import detector_circuit_breaker
+
+            cb_m = detector_circuit_breaker.get_metrics(alert_type)
+            cb_st = str(getattr(cb_m, "status", "") or "").upper()
+            if cb_st == "HALTED":
+                return -1.0
+            cb_mult = float(getattr(cb_m, "confidence_multiplier", 1.0) or 1.0)
+        except Exception:
+            cb_mult = 1.0
+
+        from config.quant_policy import MWPL_BAN_ENTRY_PCT, VPIN_TOXIC_VETO
+
+        vpin_val = metrics.get("vpin") or metrics.get("causal_vpin")
+        if vpin_val is not None and float(vpin_val) >= VPIN_TOXIC_VETO:
+            return -1.0
+        mwpl_val = metrics.get("futeq_mwpl_pct") or metrics.get("mwpl_pct")
+        if mwpl_val is not None and float(mwpl_val) >= MWPL_BAN_ENTRY_PCT:
+            return -1.0
+        if metrics.get("in_fno_ban") is True:
+            return -1.0
+
         score = (
             conf * 0.35
             + rr * 10.0 * 0.25
@@ -120,7 +143,7 @@ def _score_alert(alert: object, nifty_posture: str = "NEUTRAL") -> float:
             + regime_penalty
             + rr_bonus
             + entry_bonus
-        )
+        ) * min(1.0, max(0.5, cb_mult))
         return round(max(10.0, min(100.0, score)), 2)
     except Exception:
         return 50.0
@@ -192,6 +215,8 @@ def run_council_arbitration(engine: object) -> list:
         logger.debug(f"[engine.council_arbitrator] Non-fatal exception suppressed: {e_suppressed}")
 
     scored = [(a, _score_alert(a, nifty_posture)) for a in candidates]
+    # Exclude hard-vetoed alerts (score < 0) from SOTD winners
+    scored = [(a, s) for a, s in scored if s >= 0.0]
     scored.sort(key=lambda x: x[1], reverse=True)
     winners = scored[:_SOTD_COUNT]
 

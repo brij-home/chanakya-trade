@@ -238,32 +238,32 @@ def evaluate_unified_candidate_gates(
         and (is_live_mode or is_live_signal)
     ):
         exp_val = t_gov_info.get("net_expectancy_r")
-        conf_val = float(getattr(alert, "confidence", 0) or 0)
-        m_dict = feats if isinstance(feats, dict) else {}
-        rvol_val = float(m_dict.get("rvol") or m_dict.get("tod_rvol") or 0.0)
+        oos_trades = int(t_gov_info.get("trades") or 0)
         is_spread_setup = bool(
             deriv_t == "SPREAD"
             or "SPREAD" in atype
             or "SPREAD" in str(getattr(alert, "instrument_type", "") or "").upper()
         )
-        hbcm_d = m_dict.get("hbcm") if isinstance(m_dict.get("hbcm"), dict) else {}
-        has_strong_confluence = bool(
-            conf_val >= 88
-            and rvol_val >= 1.8
-            and (
-                hbcm_d.get("confluence_pass") is True
-                or m_dict.get("three_pillar_aligned") is True
-                or m_dict.get("cvd_confirmed") is True
-            )
+        # Strict empirical quarantine: statistically proven negative-EV detectors
+        # (trades >= 50 and OOS net_exp < -0.10R) must never sneak through as naked longs.
+        # Only mildly negative defined-risk spreads (>= -0.15R) or small-sample unverified
+        # entries qualify for 0.50x ADAPTIVE_PROBATION.
+        proven_negative_naked = bool(
+            not is_spread_setup
+            and isinstance(exp_val, (int, float))
+            and oos_trades >= 50
+            and float(exp_val) < -0.10
         )
-        mild_negative = (exp_val is None) or (float(exp_val) > -0.30)
-        if mild_negative and (is_spread_setup or has_strong_confluence):
+        mild_spread_eligible = bool(
+            is_spread_setup and ((exp_val is None) or (float(exp_val) >= -0.15))
+        )
+        if not proven_negative_naked and mild_spread_eligible:
             lots = max(1, int(round(budget_lots * 0.50)))
             shadow_quarantined = False
             exp_txt = f" (OOS net_exp={exp_val:+.2f}R)" if isinstance(exp_val, (int, float)) else ""
             reason = (
                 f"Policy ACCEPTED (Adaptive PROBATION 0.50x on {t_family or atype}{exp_txt}: "
-                f"{'defined-risk spread' if is_spread_setup else 'high-conviction multi-pillar confluence'})"
+                f"defined-risk spread)"
             )
             if isinstance(metrics, dict):
                 metrics["tournament_adaptation"] = "ADAPTIVE_PROBATION_REDUCED_SIZE"

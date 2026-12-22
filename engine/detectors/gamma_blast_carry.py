@@ -182,10 +182,13 @@ def detect_gamma_blast_30m_carry(
         session_date=ref_dt.date(),
         variant=("CE" if bull_hit else "PE"),
     )
+    _carry_exch = "BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO"
     return AutoAlert(
         alert_id=alert_id,
         symbol=clean_sym,
+        exchange=_carry_exch,
         alert_type="GAMMA_BLAST_30M_CARRY",
+        stage="SHADOW",
         direction=direction,
         segment="FNO_INDEX",
         headline=(
@@ -202,7 +205,7 @@ def detect_gamma_blast_30m_carry(
         stop_loss=sl_prem,
         target_level=tp_prem,
         confidence=78,
-        timestamp=ref_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
+        created_at=ref_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
         actionable_plan={
             "action": f"SHADOW_{strat_name}",
             "preferred_vehicle": "DEFINED_RISK_SPREAD",

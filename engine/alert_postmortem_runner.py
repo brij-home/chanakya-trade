@@ -971,30 +971,97 @@ def run_eod_alert_postmortems(
 
             exchange = getattr(alert, "exchange", "NSE")
 
-            # 1. Resolve R-multiple
+            # 1. Resolve R-multiple using strictly same-unit stop-loss anchor
+            _plan_map = getattr(alert, "actionable_plan", None)
+            _plan_map = _plan_map if isinstance(_plan_map, dict) else {}
+            _opt_pmap = (
+                _plan_map.get("option_plan")
+                if isinstance(_plan_map.get("option_plan"), dict)
+                else {}
+            )
+
+            def _parse_sl_num(val: Any) -> float:
+                if val is None or isinstance(val, bool):
+                    return 0.0
+                try:
+                    return float(str(val).replace("₹", "").replace(",", "").strip())
+                except (TypeError, ValueError):
+                    return 0.0
+
+            def _pick_same_unit_sl(ref_entry: float, require_loss_side: bool = False) -> float:
+                _is_long_payoff = (
+                    _is_payoff_long(alert)
+                    if is_opt
+                    else (getattr(alert, "direction", "BULLISH") in ("BULLISH", "LONG", "BUY"))
+                )
+                _cands = (
+                    _opt_pmap.get("initial_sl_premium"),
+                    _plan_map.get("initial_invalidation_stop"),
+                    getattr(alert, "initial_stop_loss", None),
+                    _plan_map.get("stop_loss"),
+                    getattr(alert, "tactical_sl", None),
+                    getattr(alert, "stop_loss", None),
+                )
+                for _c in _cands:
+                    _cf = _parse_sl_num(_c)
+                    if _cf <= 0:
+                        continue
+                    # Reject spot-coordinate stops (> 3.5x option entry) when evaluating option premium
+                    if is_opt and ref_entry > 0 and _cf > (3.5 * ref_entry):
+                        continue
+                    if require_loss_side and ref_entry > 0:
+                        _on_loss = (_cf < ref_entry) if _is_long_payoff else (_cf > ref_entry)
+                        if not _on_loss or abs(ref_entry - _cf) < (
+                            ref_entry * (0.03 if is_opt else 0.0025)
+                        ):
+                            continue
+                    return _cf
+                return 0.0
+
             r_mult = getattr(alert, "r_multiple", None)
-            if r_mult is None or r_mult == 0.0:
-                sl = float(
-                    getattr(alert, "initial_stop_loss", None)
-                    or getattr(alert, "stop_loss", 0.0)
-                    or 0.0
+            _init_sl_raw = _parse_sl_num(getattr(alert, "initial_stop_loss", None))
+            _sl_unit_corrupted = bool(is_opt and entry > 0 and _init_sl_raw > (3.5 * entry))
+            if r_mult is None or r_mult == 0.0 or _sl_unit_corrupted:
+                sl = _pick_same_unit_sl(entry, require_loss_side=True) or _pick_same_unit_sl(entry)
+                if sl > 0 and sl != entry:
+                    risk = abs(entry - sl)
+                    is_bull = (
+                        _is_payoff_long(alert)
+                        if is_opt
+                        else (getattr(alert, "direction", "BULLISH") in ("BULLISH", "LONG", "BUY"))
+                    )
+                    # For profitable trailing exits, prefer observed live/option_premium over stop
+                    _eff_exit = exit_price
+                    if is_opt and getattr(alert, "option_premium", None):
+                        _op = _parse_sl_num(getattr(alert, "option_premium", None))
+                        if _op > 0 and _op <= (3.5 * entry):
+                            _eff_exit = _op
+                    r_mult = round(
+                        ((_eff_exit - entry) if is_bull else (entry - _eff_exit)) / max(0.01, risk),
+                        2,
+                    )
+                elif r_mult is None:
+                    r_mult = 0.0
+
+            _inv_reason_l = str(getattr(alert, "invalidation_reason", "") or "").lower()
+            is_profitable_trailing_exit = bool(
+                is_invalidated
+                and r_mult is not None
+                and float(r_mult) >= 0.3
+                and any(
+                    k in _inv_reason_l
+                    for k in ("trailing", "runner", "profit secured", "breakeven")
                 )
-                risk = abs(entry - sl) if sl > 0 and sl != entry else (entry * 0.015)
-                is_bull = (
-                    getattr(alert, "direction", "BULLISH") in ("BULLISH", "LONG", "BUY")
-                    or getattr(alert, "option_type", "") == "CE"
-                )
-                r_mult = round(
-                    ((exit_price - entry) if is_bull else (entry - exit_price)) / max(0.01, risk),
-                    2,
-                )
+            )
 
             # 2. Conduct forensic invalidation post-mortem ONLY if genuine adverse invalidation
-            # Normal session square-offs (SESSION_CLOSE_EXIT, TIME_STOP_EXIT) with r_mult >= -0.2 are clean flat closes, NOT invalidations!
+            # Normal session square-offs (SESSION_CLOSE_EXIT, TIME_STOP_EXIT) with r_mult >= -0.2
+            # and profitable trailing runner exits are NOT invalidations!
             pm = None
-            should_run_invalidation_pm = is_invalidated or (
+            should_run_invalidation_pm = (is_invalidated and not is_profitable_trailing_exit) or (
                 not target_hit
                 and not is_session_exit
+                and not is_profitable_trailing_exit
                 and (r_mult is not None and float(r_mult) <= -0.5)
             )
 
@@ -1007,7 +1074,9 @@ def run_eod_alert_postmortems(
                 report["post_mortems_conducted"] += 1
 
             # 3. Determine clean outcome label
-            if is_invalidated or (r_mult is not None and float(r_mult) <= -0.5):
+            if is_profitable_trailing_exit:
+                outcome_label = "WIN_TRAILING_STOP"
+            elif is_invalidated or (r_mult is not None and float(r_mult) <= -0.5):
                 outcome_label = "STOPPED_OUT"
             elif target_hit or (r_mult is not None and float(r_mult) >= 0.3):
                 outcome_label = "PROFIT_TARGET"
@@ -1096,6 +1165,38 @@ def run_eod_alert_postmortems(
             if not has_trig or is_dq or not clean_sym:
                 continue
 
+            _atype_ep = str(getattr(alert, "alert_type", "") or "").upper()
+            _dir_ep = str(getattr(alert, "direction", "") or "").upper()
+            # Never divide spot drift by a tight breakeven boundary on neutral multi-leg
+            # spreads (Iron Condor / Strangle / Credit Spread) — that turns 1% spot moves
+            # into fake -8R losses. Use bounded spread max_loss if recorded, else skip.
+            if _dir_ep == "NEUTRAL" or _atype_ep in (
+                "DEFINED_RISK_NEUTRAL",
+                "IRON_CONDOR",
+                "SHORT_STRADDLE",
+                "SHORT_STRANGLE",
+                "CREDIT_SPREAD",
+            ):
+                _ep_plan = getattr(alert, "actionable_plan", None) or {}
+                _ep_spread = (
+                    _ep_plan.get("hedged_spread")
+                    if isinstance(_ep_plan, dict)
+                    and isinstance(_ep_plan.get("hedged_spread"), dict)
+                    else None
+                )
+                _sp_max_loss = float(
+                    (_ep_spread or {}).get("max_loss")
+                    or (_ep_plan.get("max_loss") if isinstance(_ep_plan, dict) else 0.0)
+                    or 0.0
+                )
+                if _sp_max_loss <= 0:
+                    logger.debug(
+                        "[AlertPostMortem] Skipping neutral spread episodic spot-R for %s "
+                        "(no bounded max_loss available; avoids breakeven-distance distortion).",
+                        alert_id,
+                    )
+                    continue
+
             is_opt_ep = is_alert_option_premium_level(alert)
             entry_p = float(
                 (
@@ -1124,15 +1225,19 @@ def run_eod_alert_postmortems(
                 _opt_pd.get("initial_sl_premium"),
                 _plan_d.get("initial_invalidation_stop"),
                 getattr(alert, "initial_stop_loss", None),
+                _plan_d.get("stop_loss"),
+                getattr(alert, "tactical_sl", None),
                 getattr(alert, "stop_loss", None),
             )
             sl_p = 0.0
             for _cand in _sl_candidates:
                 try:
-                    _cf = float(_cand or 0.0)
+                    _cf = float(str(_cand or 0.0).replace("₹", "").replace(",", "").strip())
                 except (TypeError, ValueError):
                     continue
                 if _cf <= 0:
+                    continue
+                if is_opt_ep and entry_p > 0 and _cf > (3.5 * entry_p):
                     continue
                 _on_loss_side = (_cf < entry_p) if is_long else (_cf > entry_p)
                 _min_risk_frac = 0.03 if is_opt_ep else 0.0025
@@ -1203,8 +1308,40 @@ def run_eod_alert_postmortems(
             _metrics_map = getattr(alert, "metrics", None)
             _metrics_d = _metrics_map if isinstance(_metrics_map, dict) else {}
             _raw_arch = getattr(dl, "day_archetype", None) if dl else None
-            if not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN"):
+            if not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN", "FORMING"):
                 _raw_arch = _metrics_d.get("day_archetype") or _metrics_d.get("regime")
+            if (not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN", "FORMING")) and hasattr(
+                daily_levels_store, "get_initial_balance"
+            ):
+                try:
+                    _ib = daily_levels_store.get_initial_balance(clean_sym)
+                    _ib_arch = getattr(_ib, "day_archetype", None) if _ib else None
+                    if _ib_arch and str(_ib_arch).upper() not in ("", "UNKNOWN", "FORMING"):
+                        _raw_arch = _ib_arch
+                except Exception as exc_ib_arch:
+                    logger.debug("[AlertPostMortem] IB archetype lookup skipped: %s", exc_ib_arch)
+            if (not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN", "FORMING")) and dl:
+                try:
+                    _d_hi = float(getattr(dl, "day_high", 0.0) or getattr(dl, "high", 0.0) or 0.0)
+                    _d_lo = float(getattr(dl, "day_low", 0.0) or getattr(dl, "low", 0.0) or 0.0)
+                    _d_op = float(getattr(dl, "day_open", 0.0) or getattr(dl, "open", 0.0) or 0.0)
+                    _d_cl = float(
+                        getattr(dl, "day_close", 0.0) or getattr(dl, "close", 0.0) or cur_p
+                    )
+                    if _d_hi > _d_lo > 0 and _d_op > 0:
+                        _rng = _d_hi - _d_lo
+                        _body = abs(_d_cl - _d_op) / _rng
+                        _rng_pct = (_rng / _d_op) * 100.0
+                        if _body >= 0.65 and _rng_pct >= 0.9:
+                            _raw_arch = "TREND_DAY"
+                        elif _rng_pct >= 1.2:
+                            _raw_arch = "NORMAL_VARIATION_DAY"
+                        else:
+                            _raw_arch = "NORMAL_DAY"
+                except (TypeError, ValueError) as exc_dl_arch:
+                    logger.debug(
+                        "[AlertPostMortem] Daily-level archetype parse skipped: %s", exc_dl_arch
+                    )
             day_arch = str(_raw_arch or "UNAVAILABLE").upper()
 
             _raw_vix_reg = getattr(alert, "regime", None) or _metrics_d.get("vix_regime")
@@ -1245,6 +1382,32 @@ def run_eod_alert_postmortems(
                 else ("STOPPED_OUT" if outcome_str == "LOSS" else "BREAKEVEN_EXIT")
             )
 
+            _hold_mins = float(getattr(alert, "holding_duration_mins", 0.0) or 0.0)
+            if _hold_mins <= 0.0:
+                _t_start_raw = getattr(alert, "triggered_at", None) or getattr(
+                    alert, "created_at", None
+                )
+                _t_end_raw = (
+                    getattr(alert, "closed_at", None)
+                    or getattr(alert, "invalidated_at", None)
+                    or getattr(alert, "updated_at", None)
+                )
+                if _t_start_raw and _t_end_raw:
+                    try:
+                        _s_str = str(_t_start_raw).replace(" IST", "+05:30").replace("Z", "+00:00")
+                        _e_str = str(_t_end_raw).replace(" IST", "+05:30").replace("Z", "+00:00")
+                        _dt_s = datetime.fromisoformat(_s_str)
+                        _dt_e = datetime.fromisoformat(_e_str)
+                        if _dt_s.tzinfo is None:
+                            _dt_s = _dt_s.replace(tzinfo=IST)
+                        if _dt_e.tzinfo is None:
+                            _dt_e = _dt_e.replace(tzinfo=IST)
+                        _diff_m = (_dt_e - _dt_s).total_seconds() / 60.0
+                        if 0.0 < _diff_m <= 480.0:
+                            _hold_mins = round(_diff_m, 1)
+                    except (TypeError, ValueError) as exc_hm:
+                        logger.debug("[AlertPostMortem] Hold-minutes parse skipped: %s", exc_hm)
+
             episode = TradeEpisode(
                 episode_id=alert_id,
                 session_date=today_date,
@@ -1263,7 +1426,7 @@ def run_eod_alert_postmortems(
                 vix_regime=vix_reg_str,
                 day_archetype=day_arch,
                 vpin_regime=vpin_reg_str,
-                holding_duration_mins=float(getattr(alert, "holding_duration_mins", 0.0) or 0.0),
+                holding_duration_mins=_hold_mins,
                 exit_reason=exit_reason,
                 win_loss=outcome_str,
                 narrative=f"[{grade}] {lesson}",
@@ -1288,6 +1451,7 @@ def run_eod_alert_postmortems(
                         status=exit_reason,
                         provenance="FORWARD_PATH_OBSERVATION",
                         notes=f"PostMortem EOD {alert_id}",
+                        horizon="INTRADAY",
                     )
                 except Exception as exc_pt_res:
                     logger.debug(f"[AlertPostMortem] Persona outcome sync skipped: {exc_pt_res}")

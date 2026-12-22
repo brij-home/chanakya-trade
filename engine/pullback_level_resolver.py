@@ -196,6 +196,7 @@ def resolve_pullback_entry(
     df_5m: Optional[Any] = None,
     gex_context: Optional[dict[str, Any]] = None,
     require_listed_contract: bool = True,
+    resolve_options: bool = True,
 ) -> PullbackLevelPlan:
     """
     Computes an institutional limit entry plan for a trending asset.
@@ -450,14 +451,18 @@ def resolve_pullback_entry(
     opt_t2 = None
 
     try:
-        resolved_opt = resolve_option_contract(
-            symbol=clean_sym,
-            spot=effective_spot,
-            direction="BULLISH" if is_bull else "BEARISH",
-            underlying_sl=stop_loss,
-            underlying_target=target_1,
-            prefer_options=prefer_options or is_index,
-            require_listed_contract=require_listed_contract,
+        resolved_opt = (
+            resolve_option_contract(
+                symbol=clean_sym,
+                spot=effective_spot,
+                direction="BULLISH" if is_bull else "BEARISH",
+                underlying_sl=stop_loss,
+                underlying_target=target_1,
+                prefer_options=prefer_options or is_index,
+                require_listed_contract=require_listed_contract,
+            )
+            if resolve_options
+            else None
         )
         if (
             resolved_opt
