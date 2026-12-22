@@ -218,6 +218,7 @@ class DashboardSnapshotRequest(InstrumentBaseRequest):
     symbol: str = "NIFTY"
     exchange: str = "NSE"
     timeframe: Optional[str] = "15m"
+    force_refresh: bool = False
 
 
 class PortfolioHealthRequest(BaseModel):

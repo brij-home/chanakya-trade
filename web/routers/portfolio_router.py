@@ -437,7 +437,7 @@ async def api_get_volatility_surface(
 ):
     """Calibrate Hagan's SABR (2002) Volatility Surface and flag strike mispricings."""
     _call_require_localhost(request)
-    from fastapi.responses import JSONResponse
+    from web.fast_json import FastJSONResponse as JSONResponse
     from analysis.vol_surface import analyze_volatility_surface
     from market.instruments import canonical_symbol
 
@@ -494,7 +494,7 @@ async def api_get_warehouse_stats(request: Request):
     from engine.tick_warehouse import get_tick_warehouse
 
     wh = get_tick_warehouse()
-    return await asyncio.to_thread(wh.get_storage_stats)
+    return await asyncio.to_thread(wh.get_storage_stats, max_cache_sec=30.0)
 
 
 @router.post("/api/warehouse/purge")

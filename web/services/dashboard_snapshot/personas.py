@@ -69,17 +69,17 @@ def build_personas_and_councils(
         above50 = c_now > sma50
         minervini_conf = 68 if above50 else 42
         minervini_verdict = "ABOVE 50-DMA" if above50 else "BELOW 50-DMA"
-        minervini_thesis = f"{setup_sym} trading {'above' if above50 else 'below'} 50-DMA (Rs. {sma50:.1f}). Full Minervini template screening pending."
+        minervini_thesis = f"{setup_sym} trading {'above' if above50 else 'below'} 50-DMA (Rs. {sma50:.1f}). Full Minervini template screening unavailable."
         minervini_metric = f"50-DMA: Rs. {sma50:.1f}"
     else:
-        minervini_conf = 50
-        minervini_verdict = "N/A (NON-EQUITY)" if not is_equity else "SCREENING PENDING"
+        minervini_conf = None
+        minervini_verdict = "N/A (NON-EQUITY)" if not is_equity else "UNAVAILABLE"
         minervini_thesis = (
             f"Minervini momentum rules evaluate equity trend templates; {setup_sym} is evaluated via macro regime."
             if not is_equity
             else f"Sufficient historical bars required to verify Minervini template for {setup_sym}."
         )
-        minervini_metric = "Trend: Pending"
+        minervini_metric = "Trend: Unavailable"
 
     # 2. Kedia: SMILE Framework
     if mb_score is not None:
@@ -89,17 +89,15 @@ def build_personas_and_councils(
             if mb_score >= 70
             else ("SMILE ACCUMULATE" if mb_score >= 50 else "SMILE WATCHLIST")
         )
-        kedia_thesis = f"Vijay Kedia SMILE scan on {setup_sym}: Multibagger composite score {mb_score}/100 with Stage {stage_str}."
+        kedia_thesis = f"SMILE framework scan on {setup_sym}: Multibagger composite score {mb_score}/100 with Stage {stage_str}."
         kedia_metric = f"SMILE Score: {mb_score}/100"
     elif is_equity:
-        kedia_conf = 45
-        kedia_verdict = "SMILE PENDING"
-        kedia_thesis = (
-            f"Vijay Kedia SMILE disclosures pending fundamental verification for {setup_sym}."
-        )
-        kedia_metric = "SMILE: Pending"
+        kedia_conf = None
+        kedia_verdict = "UNAVAILABLE"
+        kedia_thesis = f"SMILE disclosures unavailable for {setup_sym}."
+        kedia_metric = "SMILE: Unavailable"
     else:
-        kedia_conf = 50
+        kedia_conf = None
         kedia_verdict = "N/A (NON-EQUITY)"
         kedia_thesis = (
             f"SMILE framework applies strictly to domestic corporate equities, not {setup_sym}."
@@ -111,11 +109,11 @@ def build_personas_and_councils(
     if vol_pct is not None:
         taleb_conf = max(40, min(95, int(88 - (vol_pct * 8))))
         taleb_verdict = "POSITIVE CONVEXITY" if vol_pct <= 2.8 else "HIGH VOLATILITY (SPREADS ONLY)"
-        taleb_thesis = f"Nassim Taleb convexity model on {setup_sym}: Realized ATR(14, 1D (Daily)) volatility is {vol_pct:.2f}%. Mandates strictly defined-risk spread structures to neutralize downside tail risk."
+        taleb_thesis = f"Convexity model on {setup_sym}: Realized ATR(14, 1D (Daily)) volatility is {vol_pct:.2f}%. Mandates strictly defined-risk spread structures to neutralize downside tail risk."
         taleb_metric = f"ATR Vol: {vol_pct:.2f}% | Tail Risk: Defined"
     else:
-        taleb_conf = 50
-        taleb_verdict = "VOLATILITY PENDING"
+        taleb_conf = None
+        taleb_verdict = "UNAVAILABLE"
         taleb_thesis = f"Insufficient daily OHLCV bars to compute ATR volatility for {setup_sym}."
         taleb_metric = "ATR Vol: Unavailable"
 
@@ -151,12 +149,12 @@ def build_personas_and_councils(
         oneil_thesis = f"William O'Neil CAN SLIM scan on {setup_sym}: Sales growth {sg_val:+.1f}%, Profit growth {pg_val:+.1f}%."
         oneil_metric = f"Sales: {sg_val:+.1f}% | Profit: {pg_val:+.1f}%"
     elif is_equity:
-        oneil_conf = 45
-        oneil_verdict = "EARNINGS PENDING"
-        oneil_thesis = f"Quarterly sales and profit filings pending verification for {setup_sym}."
-        oneil_metric = "CAN SLIM: Pending"
+        oneil_conf = None
+        oneil_verdict = "UNAVAILABLE"
+        oneil_thesis = f"Quarterly sales and profit filings unavailable for {setup_sym}."
+        oneil_metric = "CAN SLIM: Unavailable"
     else:
-        oneil_conf = 50
+        oneil_conf = None
         oneil_verdict = "N/A (NON-EQUITY)"
         oneil_thesis = (
             f"CAN SLIM quarterly earnings growth applies to corporate equities, not {setup_sym}."
@@ -186,12 +184,12 @@ def build_personas_and_councils(
             f"Z-Score: {z_score_price:+.2f}σ | EV: +{(2.1 if z_score_price < 0 else 1.2):.1f}R"
         )
     else:
-        simons_conf = 50
-        simons_verdict = "Z-SCORE PENDING"
+        simons_conf = None
+        simons_verdict = "UNAVAILABLE"
         simons_thesis = (
             f"20-day OHLCV series required to compute mean reversion Z-score for {setup_sym}."
         )
-        simons_metric = "Z-Score: —"
+        simons_metric = "Z-Score: Unavailable"
 
     # 7. SMC: ICT Order Blocks & Liquidity Sweeps
     active_d = getattr(ms_report, "active_demand_zones", []) if ms_report else []
@@ -224,16 +222,14 @@ def build_personas_and_councils(
         jh_thesis = f"Multibagger screen on {setup_sym}: Classifies in {stage_str} with {minervini_passed or 0}/8 Minervini criteria passed. Topline sales growth at {sg:+.1f}%."
         jh_metric = f"Score: {mb_score}/100 | Stage: {stage_str}"
     elif is_equity:
-        jh_conf = 45
-        jh_verdict = "WATCHLIST"
-        jh_thesis = f"Awaiting comprehensive multibagger screening disclosures for {setup_sym}."
-        jh_metric = "Screening: In Progress"
+        jh_conf = None
+        jh_verdict = "UNAVAILABLE"
+        jh_thesis = f"Multibagger screening disclosures unavailable for {setup_sym}."
+        jh_metric = "Screening: Unavailable"
     else:
-        jh_conf = 55
-        jh_verdict = "ASSET CLASS DIVERSIFICATION"
-        jh_thesis = (
-            f"Macro allocation in {setup_sym} based on sector rotation and commodities/forex trend."
-        )
+        jh_conf = None
+        jh_verdict = "N/A (NON-EQUITY)"
+        jh_thesis = f"Equity growth framework does not apply to non-equity asset {setup_sym}."
         jh_metric = f"Regime: {structure_dir}"
 
     # 9. Buffett: RoE + Low Debt/Equity + Forensic Health
@@ -258,14 +254,14 @@ def build_personas_and_councils(
         buffett_thesis = f"Owner earnings evaluation for {setup_sym}: Return on equity stands at {roe_val:.1f}% with Debt-to-Equity of {de_val:.2f}."
         buffett_metric = f"ROE: {roe_val:.1f}% | D/E: {de_val:.2f}"
     elif is_equity:
-        buffett_conf = 40
-        buffett_verdict = "AWAITING FINANCIALS"
+        buffett_conf = None
+        buffett_verdict = "UNAVAILABLE"
         buffett_thesis = (
-            f"Balance sheet disclosures and return on equity pending verification for {setup_sym}."
+            f"Balance sheet disclosures and return on equity unavailable for {setup_sym}."
         )
         buffett_metric = "ROE: — | D/E: —"
     else:
-        buffett_conf = 50
+        buffett_conf = None
         buffett_verdict = "N/A (NON-EQUITY)"
         buffett_thesis = f"Corporate moat and balance sheet metrics do not apply to index/commodity/forex asset {setup_sym}."
         buffett_metric = "Moat: Non-Corporate Asset"
@@ -284,17 +280,20 @@ def build_personas_and_councils(
             if (m_score < -1.78 and f_score >= 5)
             else ("GREY ZONE" if f_score >= 4 else "RED FLAG / CAUTION")
         )
-        z_zone = getattr(forensic_rep, "distress_zone", "SAFE") if forensic_rep else "SAFE"
-        forensic_thesis = f"Forensic audit on {setup_sym}: Beneish M-Score of {m_score:.2f} ({'Safe Zone' if m_score < -1.78 else 'Manipulation Risk'}), Piotroski F-Score of {f_score}/9, and Altman Z'' of {z_score if z_score is not None else 0:.2f} ({z_zone})."
+        z_zone = (
+            getattr(forensic_rep, "distress_zone", "UNAVAILABLE") if forensic_rep else "UNAVAILABLE"
+        )
+        z_disp = f"{z_score:.2f}" if z_score is not None else "Unavailable"
+        forensic_thesis = f"Forensic audit on {setup_sym}: Beneish M-Score of {m_score:.2f} ({'Safe Zone' if m_score < -1.78 else 'Manipulation Risk'}), Piotroski F-Score of {f_score}/9, and Altman Z'' of {z_disp} ({z_zone})."
         forensic_metric = f"Beneish M: {m_score:.2f} | F-Score: {f_score}/9"
     elif is_equity:
-        forensic_conf = 50
-        forensic_verdict = "AUDIT PENDING"
-        forensic_thesis = f"Forensic working capital accruals and earnings manipulation model pending data for {setup_sym}."
+        forensic_conf = None
+        forensic_verdict = "UNAVAILABLE"
+        forensic_thesis = f"Forensic working capital accruals and earnings manipulation model unavailable for {setup_sym}."
         forensic_metric = "Beneish M: — | F-Score: —"
     else:
-        forensic_conf = 50
-        forensic_verdict = "NOT APPLICABLE"
+        forensic_conf = None
+        forensic_verdict = "N/A (NON-EQUITY)"
         forensic_thesis = f"Forensic corporate accounting audits apply strictly to listed corporate equities; {setup_sym} is an index/macro contract."
         forensic_metric = "Forensic: N/A"
 
@@ -322,12 +321,12 @@ def build_personas_and_councils(
         lynch_thesis = f"Peter Lynch GARP framework on {setup_sym}: Trading at {pe_val:.1f}x P/E with {profit_growth_val:+.1f}% profit growth, yielding implied PEG of {peg_val:.2f}."
         lynch_metric = f"P/E: {pe_val:.1f} | Implied PEG: {peg_val:.2f}"
     elif is_equity:
-        lynch_conf = 40
-        lynch_verdict = "PEG UNAVAILABLE"
+        lynch_conf = None
+        lynch_verdict = "UNAVAILABLE"
         lynch_thesis = f"P/E ratio or earnings growth history unavailable to compute PEG ratio for {setup_sym}."
         lynch_metric = "P/E: — | PEG: —"
     else:
-        lynch_conf = 50
+        lynch_conf = None
         lynch_verdict = "N/A (NON-EQUITY)"
         lynch_thesis = f"GARP growth and price-to-earnings metrics apply strictly to corporate equities, not {setup_sym}."
         lynch_metric = "P/E: N/A"
@@ -336,7 +335,11 @@ def build_personas_and_councils(
     if roce_val is not None and de_val is not None:
         f_sc = f_score if f_score is not None else 5
         munger_conf = max(
-            30, min(96, int((roce_val * 2.0) + (f_sc * 4) + (10 if de_val < 0.5 else -10)))
+            30,
+            min(
+                96,
+                int((roce_val * 2.0) + (f_sc * 4) + (10 if de_val < 0.5 else -10)),
+            ),
         )
         munger_verdict = (
             "COMPOUNDER"
@@ -346,15 +349,42 @@ def build_personas_and_councils(
         munger_thesis = f"Inversion analysis on {setup_sym}: Capital return efficiency at {roce_val:.1f}% ROCE with leverage {'defensible' if de_val < 0.8 else 'elevated'}."
         munger_metric = f"ROCE: {roce_val:.1f}% | Health: {f_sc}/9"
     elif is_equity:
-        munger_conf = 40
-        munger_verdict = "ROCE PENDING"
-        munger_thesis = f"Return on capital employed and balance sheet solvency pending verification for {setup_sym}."
+        munger_conf = None
+        munger_verdict = "UNAVAILABLE"
+        munger_thesis = (
+            f"Return on capital employed and balance sheet solvency unavailable for {setup_sym}."
+        )
         munger_metric = "ROCE: — | Health: —"
     else:
-        munger_conf = 50
+        munger_conf = None
         munger_verdict = "N/A (NON-EQUITY)"
         munger_thesis = f"Inversion solvency principles evaluate businesses; {setup_sym} is evaluated via macro dynamics."
         munger_metric = "ROCE: N/A"
+
+    # Honest format helpers — never substitute 0 / 0.00 for missing metrics
+    def _fmt_pct(v):
+        return f"{v:.1f}%" if v is not None else "Unavailable"
+
+    def _fmt_spct(v):
+        return f"{v:+.1f}%" if v is not None else "Unavailable"
+
+    def _fmt_num2(v):
+        return f"{v:.2f}" if v is not None else "Unavailable"
+
+    def _fmt_fsc(v):
+        return f"{v}/9" if v is not None else "Unavailable"
+
+    def _fmt_mb(v):
+        return f"{v}/100" if v is not None else "Unavailable"
+
+    def _fmt_tt(v):
+        return f"{v}/8" if v is not None else "Unavailable"
+
+    def _fmt_pe(v):
+        return f"{v:.1f}x" if v is not None else "Unavailable"
+
+    def _fmt_m(v):
+        return f"{v:.2f} ({'Safe' if v < -1.78 else 'Caution'})" if v is not None else "Unavailable"
 
     personas = [
         {
@@ -372,14 +402,14 @@ def build_personas_and_councils(
             "confidence": minervini_conf,
             "accent": "amber",
             "checklist": [
-                f"Trend Template: {minervini_passed or 0}/8 Passed",
+                f"Trend Template: {_fmt_tt(minervini_passed)}",
                 f"Weinstein Stage: {stage_str}",
                 f"VCP Consolidation: {'Tight' if vcp_detected else 'Developing'}",
                 f"20D Relative Volume: {rvol_val:.1f}x",
             ],
             "metrics": {
                 "Stage": stage_str,
-                "Rules": f"{minervini_passed or 0}/8",
+                "Rules": _fmt_tt(minervini_passed),
                 "VCP": "Detected" if vcp_detected else "Developing",
                 "RVOL": f"{rvol_val:.1f}x",
             },
@@ -399,16 +429,16 @@ def build_personas_and_councils(
             "confidence": kedia_conf,
             "accent": "emerald",
             "checklist": [
-                f"Multibagger Score: {mb_score or 0}/100",
-                f"Topline Growth: {sales_growth_val or 0:+.1f}%",
-                f"Balance Sheet Solvency: D/E {de_val or 0:.2f}",
-                f"Forensic Quality: F-Score {f_score or 0}/9",
+                f"Multibagger Score: {_fmt_mb(mb_score)}",
+                f"Topline Growth: {_fmt_spct(sales_growth_val)}",
+                f"Balance Sheet Solvency: D/E {_fmt_num2(de_val)}",
+                f"Forensic Quality: F-Score {_fmt_fsc(f_score)}",
             ],
             "metrics": {
-                "Score": f"{mb_score or 0}/100",
-                "Growth": f"{sales_growth_val or 0:+.1f}%",
-                "D/E": f"{de_val or 0:.2f}",
-                "Forensic": f"{f_score or 0}/9",
+                "Score": _fmt_mb(mb_score),
+                "Growth": _fmt_spct(sales_growth_val),
+                "D/E": _fmt_num2(de_val),
+                "Forensic": _fmt_fsc(f_score),
             },
         },
         {
@@ -416,7 +446,7 @@ def build_personas_and_councils(
             "name": "Nassim Nicholas Taleb",
             "title": "Antifragile Convexity & Spreads",
             "avatar": "quant",
-            "icon": "🛡️ï¸",
+            "icon": "🛡️",
             "style": "Asymmetric Quant",
             "verdict": taleb_verdict,
             "horizon": "1-2 Expiries (Options)",
@@ -426,13 +456,13 @@ def build_personas_and_councils(
             "confidence": taleb_conf,
             "accent": "cyan",
             "checklist": [
-                f"Realized ATR Volatility: {f'{vol_pct:.2f}%' if vol_pct is not None else 'Pending'}",
+                f"Realized ATR Volatility: {f'{vol_pct:.2f}%' if vol_pct is not None else 'Unavailable'}",
                 "Defined-Risk Options Spread Mandate",
                 "Zero Unhedged Short Gamma Exposure",
                 "Positive Convexity Tail Skew Capture",
             ],
             "metrics": {
-                "ATR Vol": f"{vol_pct:.2f}%" if vol_pct is not None else "Pending",
+                "ATR Vol": f"{vol_pct:.2f}%" if vol_pct is not None else "Unavailable",
                 "Max Loss": "Strictly Capped",
                 "Payoff": "Defined-Risk",
                 "Tail Hedge": "Active",
@@ -480,16 +510,16 @@ def build_personas_and_councils(
             "confidence": oneil_conf,
             "accent": "emerald",
             "checklist": [
-                f"Quarterly Sales Growth: {sales_growth_val or 0:+.1f}%",
-                f"Quarterly Profit Growth: {profit_growth_val or 0:+.1f}%",
+                f"Quarterly Sales Growth: {_fmt_spct(sales_growth_val)}",
+                f"Quarterly Profit Growth: {_fmt_spct(profit_growth_val)}",
                 f"Price Structure: {structure_dir}",
-                f"Multibagger Rank: {mb_score or 0}/100",
+                f"Multibagger Rank: {_fmt_mb(mb_score)}",
             ],
             "metrics": {
-                "Sales": f"{sales_growth_val or 0:+.1f}%",
-                "Profit": f"{profit_growth_val or 0:+.1f}%",
+                "Sales": _fmt_spct(sales_growth_val),
+                "Profit": _fmt_spct(profit_growth_val),
                 "Structure": structure_dir,
-                "Rank": f"{mb_score or 0}/100",
+                "Rank": _fmt_mb(mb_score),
             },
         },
         {
@@ -508,13 +538,13 @@ def build_personas_and_councils(
             "accent": "purple",
             "checklist": [
                 simons_metric,
-                f"Realized ATR: {f'Rs. {atr_val:.2f}' if atr_val is not None else 'Pending'}",
+                f"Realized ATR: {f'Rs. {atr_val:.2f}' if atr_val is not None else 'Unavailable'}",
                 f"Regime Direction: {structure_dir}",
                 "Kelly Risk-Parity Lot Quantization",
             ],
             "metrics": {
                 "Metric": simons_metric.split("|")[0].strip(),
-                "ATR": f"Rs. {atr_val:.2f}" if atr_val is not None else "Pending",
+                "ATR": f"Rs. {atr_val:.2f}" if atr_val is not None else "Unavailable",
                 "Regime": structure_dir,
                 "Edge": "Quantitative",
             },
@@ -561,16 +591,16 @@ def build_personas_and_councils(
             "confidence": jh_conf,
             "accent": "amber",
             "checklist": [
-                f"Multibagger Score: {mb_score or 0}/100",
-                f"Sales Growth: {sales_growth_val or 0:+.1f}%",
-                f"Minervini Criteria: {minervini_passed or 0}/8",
-                "Indian Supercycle Tailwind: Verified",
+                f"Multibagger Score: {_fmt_mb(mb_score)}",
+                f"Sales Growth: {_fmt_spct(sales_growth_val)}",
+                f"Minervini Criteria: {_fmt_tt(minervini_passed)}",
+                "Indian Supercycle Tailwind: Context Only",
             ],
             "metrics": {
-                "Score": f"{mb_score or 0}/100",
+                "Score": _fmt_mb(mb_score),
                 "Stage": stage_str,
-                "Sales": f"{sales_growth_val or 0:+.1f}%",
-                "Conviction": f"{jh_conf}%",
+                "Sales": _fmt_spct(sales_growth_val),
+                "Conviction": f"{jh_conf}%" if jh_conf is not None else "Unavailable",
             },
         },
         {
@@ -588,16 +618,18 @@ def build_personas_and_councils(
             "confidence": buffett_conf,
             "accent": "blue",
             "checklist": [
-                f"Return on Equity: {roe_val or 0:.1f}%",
-                f"Debt-to-Equity: {de_val or 0:.2f}",
-                f"Forensic Health: F-Score {f_score or 0}/9",
-                "Durable Competitive Advantage: Audited",
+                f"Return on Equity: {_fmt_pct(roe_val)}",
+                f"Debt-to-Equity: {_fmt_num2(de_val)}",
+                f"Forensic Health: F-Score {_fmt_fsc(f_score)}",
+                "Durable Competitive Advantage: Audited"
+                if roe_val is not None
+                else "Durable Competitive Advantage: Unavailable",
             ],
             "metrics": {
-                "ROE": f"{roe_val or 0:.1f}%",
-                "D/E": f"{de_val or 0:.2f}",
-                "F-Score": f"{f_score or 0}/9",
-                "Moat": "Evaluated",
+                "ROE": _fmt_pct(roe_val),
+                "D/E": _fmt_num2(de_val),
+                "F-Score": _fmt_fsc(f_score),
+                "Moat": "Evaluated" if roe_val is not None else "Unavailable",
             },
         },
         {
@@ -615,15 +647,17 @@ def build_personas_and_councils(
             "confidence": forensic_conf,
             "accent": "emerald",
             "checklist": [
-                f"Beneish M-Score: {m_score or 0:.2f} ({'Safe' if m_score and m_score < -1.78 else 'Caution'})",
-                f"Piotroski F-Score: {f_score or 0}/9",
-                f"Altman Z'' Score: {z_score or 0:.2f}",
-                "Revenue Recognition & Accruals: Screened",
+                f"Beneish M-Score: {_fmt_m(m_score)}",
+                f"Piotroski F-Score: {_fmt_fsc(f_score)}",
+                f"Altman Z'' Score: {_fmt_num2(z_score)}",
+                "Revenue Recognition & Accruals: Screened"
+                if m_score is not None
+                else "Revenue Recognition & Accruals: Unavailable",
             ],
             "metrics": {
-                "Beneish M": f"{m_score or 0:.2f}",
-                "Piotroski F": f"{f_score or 0}/9",
-                "Altman Z": f"{z_score or 0:.2f}",
+                "Beneish M": _fmt_num2(m_score),
+                "Piotroski F": _fmt_fsc(f_score),
+                "Altman Z": _fmt_num2(z_score),
                 "Verdict": forensic_verdict,
             },
         },
@@ -669,14 +703,16 @@ def build_personas_and_councils(
             "confidence": lynch_conf,
             "accent": "cyan",
             "checklist": [
-                f"Price-to-Earnings (P/E): {pe_val or 0:.1f}x",
-                f"Profit Growth: {profit_growth_val or 0:+.1f}%",
+                f"Price-to-Earnings (P/E): {_fmt_pe(pe_val)}",
+                f"Profit Growth: {_fmt_spct(profit_growth_val)}",
                 f"Implied PEG: {peg_val if pe_val and profit_growth_val and profit_growth_val > 0 else '—'}",
-                "Fast-Growing Stalwart Category: Screened",
+                "Fast-Growing Stalwart Category: Screened"
+                if pe_val is not None
+                else "Fast-Growing Stalwart Category: Unavailable",
             ],
             "metrics": {
-                "P/E": f"{pe_val or 0:.1f}x",
-                "Profit Growth": f"{profit_growth_val or 0:+.1f}%",
+                "P/E": _fmt_pe(pe_val),
+                "Profit Growth": _fmt_spct(profit_growth_val),
                 "PEG": f"{peg_val if pe_val and profit_growth_val and profit_growth_val > 0 else '—'}",
                 "Category": lynch_verdict.split(" ")[0],
             },
@@ -696,99 +732,25 @@ def build_personas_and_councils(
             "confidence": munger_conf,
             "accent": "rose",
             "checklist": [
-                f"ROCE Efficiency: {roce_val or 0:.1f}%",
-                f"Debt-to-Equity Leverage: {de_val or 0:.2f}",
-                f"Piotroski Health: {f_score or 0}/9",
-                "Zero-Leverage Sanity Filter: Audited",
+                f"ROCE Efficiency: {_fmt_pct(roce_val)}",
+                f"Debt-to-Equity Leverage: {_fmt_num2(de_val)}",
+                f"Piotroski Health: {_fmt_fsc(f_score)}",
+                "Zero-Leverage Sanity Filter: Audited"
+                if de_val is not None
+                else "Zero-Leverage Sanity Filter: Unavailable",
             ],
             "metrics": {
-                "ROCE": f"{roce_val or 0:.1f}%",
-                "D/E": f"{de_val or 0:.2f}",
-                "F-Score": f"{f_score or 0}/9",
-                "Solvency": "Evaluated",
+                "ROCE": _fmt_pct(roce_val),
+                "D/E": _fmt_num2(de_val),
+                "F-Score": _fmt_fsc(f_score),
+                "Solvency": "Evaluated" if de_val is not None else "Unavailable",
             },
         },
     ]
 
-    # Dynamically compute the 5 Councils from member persona evaluations
-    council_specs = [
-        {
-            "id": "breakout",
-            "name": "Breakout Council",
-            "icon": "🚀",
-            "desc": "Minervini + Wyckoff + O'Neil + Forensic Auditor",
-            "badge": "MOMENTUM",
-            "members": ["minervini", "wyckoff", "oneil", "forensic"],
-        },
-        {
-            "id": "options_sniper",
-            "name": "Options Sniper",
-            "icon": "🎯",
-            "desc": "SMC + Taleb + Simons",
-            "badge": "DEFINED-RISK",
-            "members": ["smc", "taleb", "simons"],
-        },
-        {
-            "id": "multibagger",
-            "name": "Multibagger Hub",
-            "icon": "💎",
-            "desc": "Kedia + Buffett + Munger + Jhunjhunwala + Forensic",
-            "badge": "COMPOUNDER",
-            "members": ["kedia", "buffett", "munger", "jhunjhunwala", "forensic"],
-        },
-        {
-            "id": "macro_regime",
-            "name": "Macro Regime",
-            "icon": "🐂",
-            "desc": "Soros + Jhunjhunwala + Simons + Forensic",
-            "badge": "INSTITUTIONAL",
-            "members": ["soros", "jhunjhunwala", "simons", "forensic"],
-        },
-        {
-            "id": "core_value",
-            "name": "Core Value Moat",
-            "icon": "🐂",
-            "desc": "Buffett + Munger + Lynch + Forensic",
-            "badge": "DEFENSIVE",
-            "members": ["buffett", "munger", "lynch", "forensic"],
-        },
-    ]
-    persona_lookup = {p["id"]: p for p in personas}
-    councils = []
-    for c in council_specs:
-        confs = [
-            persona_lookup[m]["confidence"]
-            for m in c["members"]
-            if m in persona_lookup and persona_lookup[m].get("confidence") is not None
-        ]
-        c_score = int(sum(confs) / len(confs)) if confs else 50
-        if c_score >= 75:
-            c_verdict = "BULLISH CONFLUENCE"
-        elif c_score >= 60:
-            c_verdict = "MODERATE CONFLUENCE"
-        elif c_score >= 45:
-            c_verdict = "NEUTRAL / BALANCED"
-        else:
-            c_verdict = "CAUTION / BEARISH BIAS"
+    from web.services.dashboard_snapshot.councils import build_councils
 
-        member_summaries = [
-            f"{persona_lookup[m]['name']}: {persona_lookup[m]['verdict']}"
-            for m in c["members"]
-            if m in persona_lookup
-        ]
-        c_thesis = (
-            f"{c['name']} quantitative confluence on {setup_sym}: Conviction score {c_score}/100 ({c_verdict}). "
-            + "Specialist inputs: "
-            + "; ".join(member_summaries)
-            + "."
-        )
-        councils.append(
-            {
-                **c,
-                "score": c_score,
-                "verdict": c_verdict,
-                "thesis": c_thesis,
-            }
-        )
+    persona_lookup = {p["id"]: p for p in personas}
+    councils = build_councils(setup_sym, persona_lookup)
 
     return personas, councils, persona_lookup

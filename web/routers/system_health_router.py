@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from web.fast_json import FastJSONResponse as JSONResponse
 
 from web.services.auth_oauth_service import _has_mstock
 from web.services.health_hub_service import (

@@ -28,7 +28,19 @@ def compute_fyers_token_expiry_meta(token_path: Optional[Path] = None) -> dict[s
         "token_expires_at_ist": None,
         "token_ttl_seconds": None,
         "token_expired": None,
+        "auth_backoff_active": False,
+        "auth_backoff_remaining_sec": 0.0,
+        "auth_last_error": "",
     }
+    try:
+        from brokers.fyers_parts.transport import get_fyers_auth_backoff_snapshot
+
+        snap = get_fyers_auth_backoff_snapshot()
+        base["auth_backoff_active"] = bool(snap.get("active"))
+        base["auth_backoff_remaining_sec"] = float(snap.get("remaining_sec") or 0.0)
+        base["auth_last_error"] = str(snap.get("last_error") or "")
+    except Exception as exc_ab:
+        logger.debug("Fyers auth backoff snapshot skipped: %s", exc_ab)
     if not path.exists():
         return base
     try:

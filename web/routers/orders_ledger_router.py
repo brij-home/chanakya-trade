@@ -6,7 +6,8 @@ import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, Query
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
+from web.fast_json import FastJSONResponse as JSONResponse
 
 from web.services.orders_ledger_service import (
     MAX_EXPORT_ROWS,

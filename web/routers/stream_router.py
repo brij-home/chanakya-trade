@@ -40,6 +40,7 @@ logger = logging.getLogger("chanakya.web.stream")
 
 router = APIRouter()
 
+_MAX_PRICE_POLL_SYMBOLS = 200
 _price_poll_symbols: set[str] = set()
 _price_poll_task = None
 
@@ -78,7 +79,9 @@ async def stream_prices(symbols: str = ""):
     if symbols:
         for sym in symbols.split(","):
             sym = sym.strip()
-            if sym:
+            if sym and (
+                sym in _price_poll_symbols or len(_price_poll_symbols) < _MAX_PRICE_POLL_SYMBOLS
+            ):
                 _price_poll_symbols.add(sym)
 
     if _price_poll_task is None or _price_poll_task.done():

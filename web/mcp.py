@@ -128,6 +128,10 @@ class MCPServer:
             return self.registry.execute("get_portfolio_sleeve_allocation", {})
         if uri == "chanakya://system/graduation":
             return self.registry.execute("get_live_graduation_scorecard", {})
+        if uri == "chanakya://analytics/edge-playbook":
+            from engine.edge_playbook import build_edge_playbook
+
+            return build_edge_playbook()
         if uri == "chanakya://portfolio/reconciliation":
             from brokers.session import get_execution_broker
             from engine.order_lifecycle import get_internal_ledger_snapshot

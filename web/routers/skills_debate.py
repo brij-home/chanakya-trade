@@ -403,6 +403,34 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
 
         now_time = datetime.now(IST_ZONE).strftime("%H:%M:%S IST")
 
+        # Unified 6-seat F&O Desk Council snapshot (zero LLM tokens, fail-honest)
+        fno_council_payload = None
+        try:
+            from engine.council.aggregator import run_fno_council
+
+            _d_res = run_fno_council(
+                symbol=sym,
+                exchange=exch,
+                direction_hint=verdict_bias if entry_px is not None else "NEUTRAL",
+                overrides={
+                    "ltp": round(ltp, 2),
+                    "ltp_provenance": "LIVE_QUOTE" if market_status == "OPEN" else "EOD_OR_LAST",
+                    "structure_score": int(ms_structure_score)
+                    if ms_structure_score is not None
+                    else None,
+                    "structure_regime": getattr(ms, "regime", "UNAVAILABLE")
+                    if ms
+                    else "UNAVAILABLE",
+                    "stop_loss": round(sl_px, 2) if sl_px is not None else None,
+                    "net_rr": rr_ratio,
+                },
+                enable_debate=False,
+                allow_network=True,
+            )
+            fno_council_payload = _d_res.to_council_response()
+        except Exception as exc_fc:
+            logger.debug("[skills_debate] F&O 6-seat council enrichment skipped: %s", exc_fc)
+
         payload = {
             "symbol": sym,
             "exchange": exch,
@@ -414,6 +442,7 @@ def _debate_snapshot_sync(req: Optional[DebateSnapshotRequest] = None):
             "bull_case": bull_case,
             "bear_case": bear_case,
             "facilitator_consensus": consensus,
+            "fno_council": fno_council_payload,
             "market_status": market_status,
             "timestamp": now_time,
         }

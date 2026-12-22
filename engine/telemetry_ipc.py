@@ -169,41 +169,45 @@ class TelemetryIPCServer:
         logger.info("[telemetry_ipc] Listening on %s (%s)", self.address, self.family)
         return True
 
+    def _handle_client(self, conn: Any) -> None:
+        try:
+            with conn:
+                if not conn.poll(_SERVER_RECV_TIMEOUT_SEC):
+                    logger.debug("[telemetry_ipc] Client request timed out")
+                    return
+                req = _decode_json_frame(conn.recv_bytes(_MAX_IPC_PAYLOAD_BYTES))
+                if req is None:
+                    conn.send_bytes(_encode_json_frame({"ok": False, "error": "invalid_request"}))
+                elif req.get("op") == "ping":
+                    conn.send_bytes(
+                        _encode_json_frame({"ok": True, "ts": time.time(), "pid": os.getpid()})
+                    )
+                else:
+                    snap = self._snapshot_provider()
+                    conn.send_bytes(_encode_json_frame({"ok": True, "snapshot": snap}))
+        except (
+            multiprocessing.AuthenticationError,
+            OSError,
+            EOFError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc_cli:
+            logger.debug("[telemetry_ipc] Client exchange note: %s", exc_cli)
+
     def _serve_loop(self) -> None:
-        while not self._stop_event.is_set() and self._listener is not None:
-            try:
-                conn = self._listener.accept()
-            except (multiprocessing.AuthenticationError, OSError, EOFError) as exc_acc:
-                if self._stop_event.is_set():
-                    break
-                logger.warning("[telemetry_ipc] Rejected/failed IPC accept: %s", exc_acc)
-                time.sleep(0.05)
-                continue
-            try:
-                with conn:
-                    if not conn.poll(_SERVER_RECV_TIMEOUT_SEC):
-                        logger.debug("[telemetry_ipc] Client request timed out")
-                        continue
-                    req = _decode_json_frame(conn.recv_bytes(_MAX_IPC_PAYLOAD_BYTES))
-                    if req is None:
-                        conn.send_bytes(
-                            _encode_json_frame({"ok": False, "error": "invalid_request"})
-                        )
-                    elif req.get("op") == "ping":
-                        conn.send_bytes(
-                            _encode_json_frame({"ok": True, "ts": time.time(), "pid": os.getpid()})
-                        )
-                    else:
-                        snap = self._snapshot_provider()
-                        conn.send_bytes(_encode_json_frame({"ok": True, "snapshot": snap}))
-            except (
-                multiprocessing.AuthenticationError,
-                OSError,
-                EOFError,
-                ValueError,
-                json.JSONDecodeError,
-            ) as exc_cli:
-                logger.debug("[telemetry_ipc] Client exchange note: %s", exc_cli)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="TelemetryIPC-Req") as pool:
+            while not self._stop_event.is_set() and self._listener is not None:
+                try:
+                    conn = self._listener.accept()
+                except (multiprocessing.AuthenticationError, OSError, EOFError) as exc_acc:
+                    if self._stop_event.is_set():
+                        break
+                    logger.warning("[telemetry_ipc] Rejected/failed IPC accept: %s", exc_acc)
+                    time.sleep(0.05)
+                    continue
+                pool.submit(self._handle_client, conn)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -276,6 +280,9 @@ def reset_all() -> int:
     return reset_ipc_cache()
 
 
+_IPC_INFLIGHT: dict[tuple[str, str], threading.Event] = {}
+
+
 def fetch_telemetry_via_ipc_cached(
     *,
     timeout_sec: float = 0.15,
@@ -286,9 +293,8 @@ def fetch_telemetry_via_ipc_cached(
 ) -> Optional[dict[str, Any]]:
     """Single-flight TTL-cached wrapper around fetch_telemetry_via_ipc().
 
-    Prevents fan-out endpoints (e.g., 80-symbol L2 Depth Radar calling TBT/depth-5 lookups
-    per symbol) from issuing hundreds of concurrent Windows Named Pipe CreateFile connects
-    against the single-threaded TelemetryIPCServer.
+    Releases _IPC_CACHE_LOCK before Named Pipe I/O so concurrent callers coalesce
+    without stalling cache hits for other keys or blocking on serial lock acquisition.
     """
     default_addr, default_fam = get_ipc_endpoint()
     addr = address or default_addr
@@ -296,14 +302,37 @@ def fetch_telemetry_via_ipc_cached(
     key = (addr, fam)
     now_m = time.monotonic()
 
+    is_leader = False
+    wait_ev: Optional[threading.Event] = None
     with _IPC_CACHE_LOCK:
         cached = _IPC_CACHE.get(key)
         if cached is not None and now_m < cached[0]:
             return cached[1]
+        wait_ev = _IPC_INFLIGHT.get(key)
+        if wait_ev is None:
+            wait_ev = threading.Event()
+            _IPC_INFLIGHT[key] = wait_ev
+            is_leader = True
 
+    if not is_leader and wait_ev is not None:
+        wait_ev.wait(timeout=max(0.2, float(timeout_sec) + 0.1))
+        with _IPC_CACHE_LOCK:
+            cached = _IPC_CACHE.get(key)
+            if cached is not None:
+                return cached[1]
+        return None
+
+    snap: Optional[dict[str, Any]] = None
+    try:
         snap = fetch_telemetry_via_ipc(timeout_sec=timeout_sec, address=addr, family=fam)
         ttl = max(0.05, float(ttl_sec if snap is not None else neg_ttl_sec))
-        if len(_IPC_CACHE) >= _IPC_CACHE_MAX_KEYS and key not in _IPC_CACHE:
-            _IPC_CACHE.pop(next(iter(_IPC_CACHE)), None)
-        _IPC_CACHE[key] = (time.monotonic() + ttl, snap)
+        with _IPC_CACHE_LOCK:
+            if len(_IPC_CACHE) >= _IPC_CACHE_MAX_KEYS and key not in _IPC_CACHE:
+                _IPC_CACHE.pop(next(iter(_IPC_CACHE)), None)
+            _IPC_CACHE[key] = (time.monotonic() + ttl, snap)
         return snap
+    finally:
+        with _IPC_CACHE_LOCK:
+            ev = _IPC_INFLIGHT.pop(key, None)
+            if ev is not None:
+                ev.set()

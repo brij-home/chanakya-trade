@@ -215,6 +215,14 @@ def build_context_and_assemble_payload(
             or (q_src in ("STREAM", "REST") and q_prov not in ("yfinance", "disk_cache", None))
         )
 
+        valid_persona_confs = [
+            float(p["confidence"])
+            for p in persona_lookup.values()
+            if isinstance(p, dict)
+            and isinstance(p.get("confidence"), (int, float))
+            and not isinstance(p.get("confidence"), bool)
+        ]
+
         automated_setup = {
             "symbol": f"{setup_sym} ({exch})",
             "action": action_type,
@@ -253,12 +261,8 @@ def build_context_and_assemble_payload(
                     )
                     + (
                         10
-                        if persona_lookup
-                        and (
-                            sum(p.get("confidence", 0) for p in persona_lookup.values())
-                            / max(len(persona_lookup), 1)
-                        )
-                        >= 65
+                        if valid_persona_confs
+                        and (sum(valid_persona_confs) / len(valid_persona_confs)) >= 65
                         else 0
                     )
                     + (15 if rr_val >= 2.5 else (8 if rr_val >= 2.0 else 0))
