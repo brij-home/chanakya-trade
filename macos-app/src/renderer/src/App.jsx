@@ -7,10 +7,6 @@ import ActivityBar from './components/Shell/ActivityBar'
 import TopStatusStrip from './components/Shell/TopStatusStrip'
 import WorkspaceShell from './components/Shell/WorkspaceShell'
 import KillSwitchModal from './components/Modals/KillSwitchModal'
-import Sidebar from './components/Sidebar'
-import ChatArea from './components/Chat/ChatArea'
-import InputBar from './components/Input/InputBar'
-import SettingsPanel from './components/Sidebar/SettingsPanel'
 import SetupScreen from './components/SetupScreen'
 import ActivityHUD from './components/Common/ActivityHUD'
 import LiveTickerRibbon from './components/Common/LiveTickerRibbon'
@@ -18,13 +14,21 @@ import ToastContainer from './components/Toast/ToastContainer'
 import HotkeyPanel from './components/UI/HotkeyPanel'
 import ErrorBoundary from './components/ErrorBoundary'
 import { useToastStore } from './hooks/useToast'
-import NotificationDetailModal from './components/Notifications/NotificationDetailModal'
 import { useNotificationStore } from './store/notificationStore'
-import OpsDrawer from './components/Common/OpsDrawer'
-import BrokerPanel from './components/Sidebar/BrokerPanel'
+import { useInspectorStore } from './store/inspectorStore'
+import { useOverlayStore } from './store/overlayStore'
 import { createVisibilityInterval } from './utils/visibilityPoll'
-import { isMultiplexWebSocketSupported, subscribeMultiplexChannel } from './utils/multiplexStream'
+import { isMultiplexWebSocketSupported, subscribeMultiplexChannel, useWsHealthStore } from './utils/multiplexStream'
 import { syncTradingHolidaysFromBackend } from './components/Views/alerts/alertHorizon'
+
+// ── Lazy-loaded Copilot & Non-Shell Drawers (Code-Split Chunks) ─────────────
+const ChatArea = lazy(() => import('./components/Chat/ChatArea'))
+const InputBar = lazy(() => import('./components/Input/InputBar'))
+const SettingsPanel = lazy(() => import('./components/Sidebar/SettingsPanel'))
+const OpsDrawer = lazy(() => import('./components/Common/OpsDrawer'))
+const BrokerPanel = lazy(() => import('./components/Sidebar/BrokerPanel'))
+const Sidebar = lazy(() => import('./components/Sidebar'))
+const NotificationDetailModal = lazy(() => import('./components/Notifications/NotificationDetailModal'))
 
 // ── Lazy-loaded Workspace Views (Code-Split Chunks) ─────────────────────────
 const TerminalView = lazy(() => import('./components/Views/TerminalView'))
@@ -132,11 +136,14 @@ export default function App() {
   const [pilotSafety, setPilotSafety] = useState(null)
   const [unknownFreezeCount, setUnknownFreezeCount] = useState(0)
   const unreadAlertCount = useNotificationStore((s) => s.unreadCount)
+  const hasSelectedNotification = useNotificationStore((s) => !!s.selectedNotification)
+  const isInspectorOpen = useInspectorStore((s) => s.isOpen)
   const focusMode = useWorkspaceStore((s) => s.focusMode)
   const toggleFocusMode = useWorkspaceStore((s) => s.toggleFocusMode)
   const toggleBottomDrawer = useWorkspaceStore((s) => s.toggleBottomDrawer)
   const killSwitchModalOpen = useWorkspaceStore((s) => s.killSwitchModalOpen)
   const setKillSwitchModalOpen = useWorkspaceStore((s) => s.setKillSwitchModalOpen)
+  const setDiscoveryPolicy = useWorkspaceStore((s) => s.setDiscoveryPolicy)
 
   // System status SSE URL — connects when port is known
   const systemStreamUrl = port ? `${getBaseUrl(port)}/api/system/stream` : null
@@ -187,6 +194,9 @@ export default function App() {
       setSectorDrilldown({ isOpen: false, sector: null })
       setIsOrderTicketOpen(false)
       setIsOpsDrawerOpen(false)
+      setIsBrokerPanelOpen(false)
+      setShowHotkeyRef(false)
+      useOverlayStore.getState().closeAll()
     }
 
     window.addEventListener('open-sector-drilldown', onOpenSector)
@@ -268,10 +278,13 @@ export default function App() {
     window.electronAPI?.onSidecarError(({ message, details }) => {
       clearTimeout(safetyTimer)
       setSidecarError(message)
-      if (setupPhase !== 'ready') {
-        setSetupPhase('error')
-        setSetupData({ message, details })
-      }
+      setSetupPhase((prev) => {
+        if (prev !== 'ready') {
+          setSetupData({ message, details })
+          return 'error'
+        }
+        return prev
+      })
     })
 
     window.electronAPI?.getPort?.()?.then(async (p) => {
@@ -307,6 +320,7 @@ export default function App() {
     if (payload.type === 'system_status') {
       if (payload.broker_statuses) setBrokerStatuses(payload.broker_statuses)
       if (payload.mode) setAppMode(payload.mode)
+      if (payload.discovery_policy) setDiscoveryPolicy(payload.discovery_policy)
       if (payload.pilot !== undefined) setPilotSafety(payload.pilot)
       if (Array.isArray(payload.trading_holidays)) {
         syncTradingHolidaysFromBackend(payload.trading_holidays)
@@ -322,7 +336,7 @@ export default function App() {
     if (payload.type === 'fyers_circuit_breaker_tripped') {
       window.dispatchEvent(new CustomEvent('fyers-circuit-breaker-tripped', { detail: payload }))
       useToastStore.getState().addToast({
-        title: '🚨 Fyers Circuit Breaker Tripped',
+        title: 'Fyers Circuit Breaker Tripped',
         message: `${payload.reason || 'Rate limit / network lockout'}. Cooldown: ${payload.cooldown_seconds || 60}s`,
         type: 'error',
         duration: 8000,
@@ -334,7 +348,7 @@ export default function App() {
     if (payload.type === 'fyers_circuit_breaker_recovered') {
       window.dispatchEvent(new CustomEvent('fyers-circuit-breaker-recovered', { detail: payload }))
       useToastStore.getState().addToast({
-        title: '⚡ Fyers Circuit Breaker Recovered',
+        title: 'Fyers Circuit Breaker Recovered',
         message: 'Fyers API returned to normal CLOSED operating state.',
         type: 'success',
         duration: 5000,
@@ -347,7 +361,7 @@ export default function App() {
       const inc = payload.incident
       if (inc && (inc.priority === 'P0' || inc.priority === 'P1')) {
         useToastStore.getState().addToast({
-          title: `${inc.priority === 'P0' ? '🚨 P0 CRITICAL' : '⚠️ P1 HIGH'}: ${inc.component || 'System'}`,
+          title: `${inc.priority === 'P0' ? 'P0 CRITICAL' : 'P1 HIGH'}: ${inc.component || 'System'}`,
           message: inc.reason || inc.action_taken || 'System anomaly detected',
           type: inc.priority === 'P0' ? 'error' : 'warning',
           duration: 7000,
@@ -356,10 +370,11 @@ export default function App() {
       }
       return
     }
-  }, [setBrokerStatuses, setAppMode])
+  }, [setBrokerStatuses, setAppMode, setDiscoveryPolicy])
 
 
-  const useWsMultiplex = isMultiplexWebSocketSupported()
+  const wsCircuitOpenUntil = useWsHealthStore((s) => s.circuitOpenUntil)
+  const useWsMultiplex = isMultiplexWebSocketSupported() && Date.now() >= wsCircuitOpenUntil
 
   useSSEStream(systemStreamUrl, {
     onMessage: handleSystemMessage,
@@ -452,11 +467,24 @@ export default function App() {
     if (activeView === 'alerts') return
 
     const isTest = payload.environment === 'TEST' || payload.is_live === false
-    const isInvalidated = payload.is_invalidated === true || payload.stage === 'INVALIDATED'
-    const isTarget = payload.is_target === true || payload.stage === 'T1_ACHIEVED' || payload.stage === 'TARGET_ACHIEVED' || payload.target_achieved === true
-    const isTrail = payload.is_trail === true || payload.stage === 'TRAILING_UPDATE'
+    const stage = String(payload.stage || '').toUpperCase()
+    const isInvalidated = payload.is_invalidated === true || stage === 'INVALIDATED'
+    const isTarget = payload.is_target === true || stage === 'T1_ACHIEVED' || stage === 'T2_ACHIEVED' || stage === 'TARGET_ACHIEVED' || payload.target_achieved === true
+    const isIgnited = stage === 'IGNITED'
+    const isSpreadAction = stage === 'SPREAD_SHORT_STRIKE_TOUCH' || stage === 'SPREAD_PROFIT_70'
+    const isGamma = payload.alert_type === 'GAMMA_BLAST'
+    const isCircuit = payload.alert_type === 'CIRCUIT_WARNING'
+    const isUnknownFreeze = stage === 'UNKNOWN_FREEZE' || payload.status === 'UNKNOWN_FREEZE'
+
+    // Toast discipline: only pop up actionable / critical events.
+    // Routine updates (EARLY_WARNING, TRAILING_UPDATE, passive ACTIVE, TEST noise) stay in Bell/NotificationStore.
+    const isActionableToast = isInvalidated || isTarget || isIgnited || isSpreadAction || isGamma || isCircuit || isUnknownFreeze
+    if (!isActionableToast || (isTest && !isUnknownFreeze && !isInvalidated)) {
+      return
+    }
+
     const isOffMarket = payload.environment === 'EOD_SCAN' || payload.environment === 'OFF-MARKET' || (payload.environment !== 'LIVE' && payload.market_status === 'SESSION_CLOSED')
-    const envBadge = isTest ? '🧪 [TEST]' : (isOffMarket ? '🌙 [OFF-MARKET/EOD]' : '🟢 [REAL/LIVE]')
+    const envBadge = isTest ? '[TEST]' : (isOffMarket ? '[EOD]' : '[LIVE]')
 
     const now = Date.now()
 
@@ -476,8 +504,8 @@ export default function App() {
       }
     }
 
-    // Burst rate limiter: enforce at least 2.5s between toast popups (critical invalidations bypass)
-    if (!isInvalidated && now - lastToastTimeRef.current < 2500) {
+    // Burst rate limiter: enforce at least 2.5s between toast popups (critical invalidations/freeze bypass)
+    if (!isInvalidated && !isUnknownFreeze && now - lastToastTimeRef.current < 2500) {
       return
     }
     lastToastTimeRef.current = now
@@ -489,22 +517,20 @@ export default function App() {
     }
 
     let headline = payload.headline || `${payload.symbol} ${payload.alert_type || 'Alert'}`
-    if (!headline.includes('[TEST]') && !headline.includes('[REAL/LIVE]')) {
-      if (isInvalidated) {
-        headline = `⚠️ ${envBadge} VIEW INVALIDATED: ${payload.symbol}`
+    if (!headline.includes('[TEST]') && !headline.includes('[LIVE]') && !headline.includes('[REAL/LIVE]')) {
+      if (isUnknownFreeze) {
+        headline = `${envBadge} UNKNOWN_FREEZE: ${payload.symbol}`
+      } else if (isInvalidated) {
+        headline = `${envBadge} INVALIDATED: ${payload.symbol}`
       } else if (isTarget) {
-        headline = `🎯 ${envBadge} TARGET ACHIEVED: ${payload.symbol}`
-      } else if (isTrail) {
-        headline = `📈 ${envBadge} TRAILING STOP: ${payload.symbol}`
+        headline = `${envBadge} TARGET HIT: ${payload.symbol}`
       } else {
         headline = `${envBadge} ${headline}`
       }
     }
 
-    const decision = payload.trailing_decision ? `⚡ ${payload.trailing_decision}: ` : ''
+    const decision = payload.trailing_decision ? `${payload.trailing_decision}: ` : ''
     const summary = payload.invalidation_reason || payload.trailing_rationale || payload.summary || payload.description || payload.message || ''
-    const isGamma = payload.alert_type === 'GAMMA_BLAST'
-    const isCircuit = payload.alert_type === 'CIRCUIT_WARNING'
 
     const rawTime = payload.timestamp || payload.invalidated_at || payload.triggered_at || payload.created_at || ''
     let timeStr = ''
@@ -515,11 +541,11 @@ export default function App() {
     }
 
     useToastStore.getState().addToast({
-      type: isInvalidated ? 'error' : isTarget ? 'trade' : isTrail ? 'info' : isGamma ? 'trade' : isCircuit ? 'warning' : 'info',
+      type: (isInvalidated || isUnknownFreeze) ? 'error' : (isTarget || isGamma || isIgnited) ? 'trade' : isCircuit ? 'warning' : 'info',
       title: headline,
       message: `${decision}${summary}`,
       timestamp: timeStr,
-      duration: isInvalidated ? 5500 : (isTarget ? 4800 : 3800),
+      duration: (isInvalidated || isUnknownFreeze) ? 5500 : (isTarget ? 4800 : 3800),
       alert: payload,
       maxQueue: 2,
     })
@@ -586,6 +612,7 @@ export default function App() {
         if (res.ok) {
           const data = await res.json()
           setAppMode(data.mode || 'UNKNOWN')
+          setDiscoveryPolicy(data.discovery_policy || null)
         } else {
           setAppMode('UNKNOWN')
         }
@@ -735,7 +762,7 @@ export default function App() {
       <TopStatusStrip
         appMode={appMode}
         modeLoading={modeLoading}
-        pilotSafety={pilotSafety?.profile}
+        pilotSafety={pilotSafety}
         unknownFreezeCount={unknownFreezeCount}
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -744,6 +771,7 @@ export default function App() {
         onOpenBrokers={() => setIsBrokerPanelOpen(true)}
         onOpenOpsDrawer={() => setIsOpsDrawerOpen((v) => !v)}
         onOpenOpsDeck={() => setActiveView('ops')}
+        onOpenHotkeys={() => setShowHotkeyRef(true)}
       />
 
       {/* ── Compact Single-Line Live Ticker Strip (hidden only in Focus Mode) ── */}
@@ -762,7 +790,15 @@ export default function App() {
       {/* ── 3-Zone Resizable / Collapsible Workspace Shell ──────────────────── */}
       <WorkspaceShell
         leftRail={<ActivityBar alertCount={unreadAlertCount} />}
-        sidebar={isCopilot ? <Sidebar /> : null}
+        sidebar={
+          isCopilot ? (
+            <ErrorBoundary title="Sidebar">
+              <Suspense fallback={null}>
+                <Sidebar />
+              </Suspense>
+            </ErrorBoundary>
+          ) : null
+        }
       >
         <ErrorBoundary key={activeView} title="Workspace View">
           <Suspense fallback={<ViewLoader label={`Loading ${activeView}...`} />}>
@@ -838,49 +874,71 @@ export default function App() {
       </WorkspaceShell>
 
       {/* ── Global Modals (Lazy Loaded on Demand) ────────────────────────── */}
-      <Suspense fallback={null}>
+      {isCommandPaletteOpen && (
         <ErrorBoundary title="Command Palette">
-          <CommandPalette
-            isOpen={isCommandPaletteOpen}
-            onClose={() => setIsCommandPaletteOpen(false)}
-            onOpenOrderTicket={(data) => { setIsCommandPaletteOpen(false); handleOpenOrderTicket(data) }}
-          />
+          <Suspense fallback={null}>
+            <CommandPalette
+              isOpen={isCommandPaletteOpen}
+              onClose={() => setIsCommandPaletteOpen(false)}
+              onOpenOrderTicket={(data) => { setIsCommandPaletteOpen(false); handleOpenOrderTicket(data) }}
+            />
+          </Suspense>
         </ErrorBoundary>
+      )}
 
+      {isOrderTicketOpen && (
         <ErrorBoundary title="Order Ticket">
-          <OrderTicketModal
-            isOpen={isOrderTicketOpen}
-            onClose={() => setIsOrderTicketOpen(false)}
-            initialData={orderTicketData}
-            appMode={appMode}
-          />
+          <Suspense fallback={null}>
+            <OrderTicketModal
+              isOpen={isOrderTicketOpen}
+              onClose={() => setIsOrderTicketOpen(false)}
+              initialData={orderTicketData}
+              appMode={appMode}
+            />
+          </Suspense>
         </ErrorBoundary>
+      )}
 
+      {isTopOppsOpen && (
         <ErrorBoundary title="Opportunities Radar">
-          <TopOpportunitiesModal
-            isOpen={isTopOppsOpen}
-            onClose={() => setIsTopOppsOpen(false)}
-            onOpenOrderTicket={handleOpenOrderTicket}
-          />
+          <Suspense fallback={null}>
+            <TopOpportunitiesModal
+              isOpen={isTopOppsOpen}
+              onClose={() => setIsTopOppsOpen(false)}
+              onOpenOrderTicket={handleOpenOrderTicket}
+            />
+          </Suspense>
         </ErrorBoundary>
+      )}
 
+      {sectorDrilldown.isOpen && (
         <ErrorBoundary title="Sector Drilldown">
-          <SectorDrilldownModal
-            isOpen={sectorDrilldown.isOpen}
-            sector={sectorDrilldown.sector}
-            onClose={() => setSectorDrilldown({ isOpen: false, sector: null })}
-            onOpenOrderTicket={handleOpenOrderTicket}
-          />
+          <Suspense fallback={null}>
+            <SectorDrilldownModal
+              isOpen={sectorDrilldown.isOpen}
+              sector={sectorDrilldown.sector}
+              onClose={() => setSectorDrilldown({ isOpen: false, sector: null })}
+              onOpenOrderTicket={handleOpenOrderTicket}
+            />
+          </Suspense>
         </ErrorBoundary>
+      )}
 
+      {isInspectorOpen && (
         <ErrorBoundary title="Metric Explainer">
-          <MetricExplainerModal />
+          <Suspense fallback={null}>
+            <MetricExplainerModal />
+          </Suspense>
         </ErrorBoundary>
+      )}
 
+      {hasSelectedNotification && (
         <ErrorBoundary title="Notification Details">
-          <NotificationDetailModal onOpenOrderTicket={handleOpenOrderTicket} />
+          <Suspense fallback={null}>
+            <NotificationDetailModal onOpenOrderTicket={handleOpenOrderTicket} />
+          </Suspense>
         </ErrorBoundary>
-      </Suspense>
+      )}
 
       <ErrorBoundary title="Activity Monitor">
         <ActivityHUD />
@@ -889,17 +947,29 @@ export default function App() {
       {/* ── Hotkey Reference Overlay (premium panel) ─────────────────────── */}
       <HotkeyPanel open={showHotkeyRef} onClose={() => setShowHotkeyRef(false)} />
 
-      {/* ── Operations & Health Triage Drawer ─────────────────────────────── */}
-      <OpsDrawer
-        isOpen={isOpsDrawerOpen}
-        onClose={() => setIsOpsDrawerOpen(false)}
-        onOpenOpsDeck={() => {
-          setIsOpsDrawerOpen(false)
-          setActiveView('ops')
-        }}
-      />
+      {/* ── Operations & Health Triage Drawer (lazy-loaded on open) ──────── */}
+      {isOpsDrawerOpen && (
+        <ErrorBoundary title="Ops Drawer">
+          <Suspense fallback={null}>
+            <OpsDrawer
+              isOpen={isOpsDrawerOpen}
+              onClose={() => setIsOpsDrawerOpen(false)}
+              onOpenOpsDeck={() => {
+                setIsOpsDrawerOpen(false)
+                setActiveView('ops')
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      {isBrokerPanelOpen && <BrokerPanel onClose={() => setIsBrokerPanelOpen(false)} />}
+      {isBrokerPanelOpen && (
+        <ErrorBoundary title="Broker Panel">
+          <Suspense fallback={null}>
+            <BrokerPanel onClose={() => setIsBrokerPanelOpen(false)} />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       {/* ── Two-Step Emergency Flatten / Kill-Switch Modal ───────────────── */}
       <KillSwitchModal

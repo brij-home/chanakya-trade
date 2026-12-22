@@ -1,4 +1,4 @@
-import { resolveInstrument } from './universeData'
+import { getCachedInstrument } from './dataLoaders'
 
 /**
  * Effective-dated Jan 2027+ F&O lot size revisions (primary sources:
@@ -122,7 +122,7 @@ export function getCanonicalLotSize(underlying, serverLotSize = null, expiryDate
   }
 
   if (CANONICAL_INDEX_LOTS[clean]) return CANONICAL_INDEX_LOTS[clean]
-  const inst = resolveInstrument(clean)
+  const inst = getCachedInstrument(clean)
   if (inst?.lotSize && Number(inst.lotSize) > 0) return Number(inst.lotSize)
   return 1
 }

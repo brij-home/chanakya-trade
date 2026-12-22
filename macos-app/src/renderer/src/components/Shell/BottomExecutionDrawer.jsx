@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Download, RefreshCw, Search, X, ChevronLeft, ChevronRight } from 'lucide-react'
 import { getBaseUrl, useChatStore } from '../../store/chatStore'
 import { useWorkspaceStore } from '../../store/workspaceStore'
+import { inspectInDrawer } from '../../store/overlayStore'
 import { createVisibilityInterval } from '../../utils/visibilityPoll'
 
 const DRAWER_TABS = [
@@ -459,7 +460,32 @@ export default function BottomExecutionDrawer() {
                 </thead>
                 <tbody>
                   {orders.map((o) => (
-                    <tr key={o.order_id} className="border-b hover:bg-white/5" style={{ borderColor: 'var(--border-hairline)' }}>
+                    <tr
+                      key={o.order_id}
+                      onClick={() =>
+                        inspectInDrawer(
+                          {
+                            kind: 'order',
+                            title: `${o.symbol || 'ORDER'} · ${o.side || '—'}`,
+                            subtitle: `${o.status || 'UNKNOWN'} (${o.mode || '—'})`,
+                            data: {
+                              order_id: o.order_id,
+                              broker_order_id: o.broker_order_id || '—',
+                              quantity: o.quantity,
+                              filled_qty: o.filled_quantity ?? 0,
+                              price: o.price ?? '—',
+                              avg_fill: o.average_fill_price ?? '—',
+                              updated_at: o.updated_at || '—',
+                              reason: o.rejection_reason || o.rejection_code || '—',
+                            },
+                          },
+                          { workspaceStore: useWorkspaceStore }
+                        )
+                      }
+                      className="border-b hover:bg-white/5 cursor-pointer"
+                      style={{ borderColor: 'var(--border-hairline)' }}
+                      title="Click to inspect order details in right drawer"
+                    >
                       <td className="density-cell whitespace-nowrap" style={{ color: 'var(--color-muted)' }}>
                         {o.updated_at ? String(o.updated_at).slice(11, 19) : '—'}
                       </td>

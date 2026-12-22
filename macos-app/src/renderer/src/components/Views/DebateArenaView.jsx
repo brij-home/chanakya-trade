@@ -4,15 +4,24 @@ import { useAPI } from '../../hooks/useAPI'
 import { getSymbolExchange } from '../../data/universeData'
 
 const COUNCIL_MODES = [
-  { id: 'debate', name: 'Bull vs Bear Debate', icon: '⚔️', desc: 'Adversarial Thesis & Anti-Thesis' },
-  { id: 'breakout', name: 'Breakout Council', icon: '🚀', desc: 'Minervini + Wyckoff + O\'Neil + Forensic' },
+  { id: 'debate', name: 'Bull vs Bear Debate', icon: '⚔️', desc: 'Adversarial Thesis + 6-Seat F&O Council' },
+  { id: 'fno_desk', name: 'F&O Desk (6-Seat)', icon: '⚖️', desc: 'Live F&O Council (CAS, IV/VRP, MWPL, Red-Team)' },
+  { id: 'breakout', name: 'Breakout Council', icon: '🚀', desc: 'Minervini + Wyckoff + O\'Neil + Forensic (Research)' },
   { id: 'options_sniper', name: 'Options Sniper', icon: '🎯', desc: 'SMC + Taleb + Simons' },
   { id: 'multibagger', name: 'Multibagger Hub', icon: '💎', desc: 'Kedia + Buffett + Munger + Jhunjhunwala' },
   { id: 'macro_regime', name: 'Macro Regime', icon: '🌐', desc: 'Soros + Jhunjhunwala + Simons + Forensic' },
   { id: 'core_value', name: 'Core Value', icon: '🏛️', desc: 'Buffett + Munger + Lynch + Forensic' },
+  { id: 'commodity_macro', name: 'Commodity Macro', icon: '🛢️', desc: 'Soros + Taleb + Simons + SMC (Research)' },
+  { id: 'currency_macro', name: 'Currency Macro', icon: '💱', desc: 'Soros + Simons + Forensic (Research)' },
 ]
 
 const PERSONA_NAMES = {
+  structure_timing: 'Structure & Timing',
+  volatility_payoff: 'Volatility & Payoff',
+  microstructure_execution: 'Microstructure & Execution',
+  macro_event: 'Macro & Event Shield',
+  calibration_memory: 'Calibration & Memory',
+  red_team_critic: "Red-Team / Devil's Advocate",
   buffett: 'Warren Buffett',
   munger: 'Charlie Munger',
   lynch: 'Peter Lynch',
@@ -34,14 +43,19 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
   const [symbol, setSymbolState] = useState(externalSymbol || 'RELIANCE')
   const [inputSymbol, setInputSymbol] = useState('')
   const [selectedCouncil, setSelectedCouncil] = useState('debate')
-  const [data, setData] = useState(null)
-  const [councilData, setCouncilData] = useState(null)
+  const [debateBySymbol, setDebateBySymbol] = useState({})
+  const [councilByKey, setCouncilByKey] = useState({})
   const [loading, setLoading] = useState(false)
   const [isStreaming, setIsStreaming] = useState(false)
   const [streamingSteps, setStreamingSteps] = useState([])
   const [expandedMember, setExpandedMember] = useState(null)
   const [error, setError] = useState(null)
   const abortRef = useRef(null)
+
+  const councilKey = `${symbol}::${selectedCouncil}`
+  const data = debateBySymbol[symbol] || null
+  const councilData = councilByKey[councilKey] || null
+  const hasActiveResult = selectedCouncil === 'debate' ? Boolean(data) : Boolean(councilData)
 
   useEffect(() => {
     if (externalSymbol && externalSymbol !== symbol) {
@@ -51,6 +65,8 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
 
   const setSymbol = (sym) => {
     setSymbolState(sym)
+    setError(null)
+    setExpandedMember(null)
     onSymbolChange?.(sym)
   }
 
@@ -121,14 +137,14 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
         const res = await call('/skills/debate_snapshot', { symbol: targetSymbol, exchange: targetExchange }, callOpts)
         const snapshot = res?.data ?? res
         if (snapshot) {
-          setData(snapshot)
+          setDebateBySymbol((prev) => ({ ...prev, [targetSymbol]: snapshot }))
           setError(null)
         }
       } else {
         const res = await call('/skills/persona/council', { symbol: targetSymbol, council: targetCouncil, exchange: targetExchange }, callOpts)
         const cSnapshot = res?.data ?? res
         if (cSnapshot) {
-          setCouncilData(cSnapshot)
+          setCouncilByKey((prev) => ({ ...prev, [`${targetSymbol}::${targetCouncil}`]: cSnapshot }))
           setError(null)
         }
       }
@@ -203,6 +219,11 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
   const councilVerdict = councilData?.consensus_verdict || 'UNAVAILABLE'
   const isCouncilBuy = councilVerdict.includes('BUY')
   const isCouncilSell = councilVerdict.includes('SELL')
+  const isCouncilUnavailable = councilVerdict === 'UNAVAILABLE'
+  const availMemberCount = councilData?.available_member_count
+  const totalMemberCount = councilData?.member_count ?? councilSignals.length
+  const councilHardVetoes = Array.isArray(councilData?.hard_vetoes) ? councilData.hard_vetoes : []
+  const sizingMatrix = councilData?.sizing_matrix || null
 
   return (
     <div className="flex-1 overflow-y-auto p-2.5 sm:p-3.5 font-ui relative" style={{ background: 'var(--color-surface)', color: 'var(--color-text)' }}>
@@ -220,7 +241,7 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
               )}
             </h1>
           </div>
-          <span className="text-[10px] text-muted hidden md:inline">• Multi-Agent Intelligence Hub (13 Specialists)</span>
+          <span className="text-[10px] text-muted hidden md:inline">• F&O Desk 6-Seat Council & 13 Research Lenses</span>
         </div>
 
         {/* Quick Tickers & Action */}
@@ -245,8 +266,8 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
             onClick={startLiveDebate}
             disabled={isStreaming}
             className={`btn btn-sm py-1 px-3 text-xs font-bold transition-all cursor-pointer ${
-              !data && !councilData && !isStreaming
-                ? 'btn-emerald shadow-md ring-1 ring-emerald-400/50 animate-pulse'
+              !hasActiveResult && !isStreaming
+                ? 'btn-emerald shadow-md ring-1 ring-emerald-400/50'
                 : 'btn-emerald'
             }`}
             title={`Run live multi-agent analysis for ${symbol}`}
@@ -264,7 +285,11 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
           return (
             <button
               key={mode.id}
-              onClick={() => setSelectedCouncil(mode.id)}
+              onClick={() => {
+                setSelectedCouncil(mode.id)
+                setError(null)
+                setExpandedMember(null)
+              }}
               className={`tab-item whitespace-nowrap text-xs py-1 px-2.5 ${isActive ? 'active' : ''}`}
             >
               <span>{mode.icon}</span>
@@ -305,7 +330,6 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
           <div className="flex flex-wrap items-center justify-between gap-3" style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '12px' }}>
             <div className="flex items-center gap-2.5">
               <span className="relative flex h-3 w-3">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full" style={{ background: 'var(--color-gold)', opacity: 0.75 }} />
                 <span className="relative inline-flex rounded-full h-3 w-3" style={{ background: 'var(--color-gold)' }} />
               </span>
               <div>
@@ -372,7 +396,7 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
                       }}
                     >
                       {isActive && !isDone ? (
-                        <span className="w-2 h-2 rounded-full animate-ping" style={{ background: 'var(--color-gold)' }} />
+                        <span className="w-2 h-2 rounded-full" style={{ background: 'var(--color-gold)' }} />
                       ) : (
                         <span>{isDone ? '✓' : stage.icon}</span>
                       )}
@@ -441,13 +465,13 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
         </div>
       </div> : loading ? (
         <div className="mx-auto my-3 max-w-md rounded-xl border border-amber/40 bg-panel px-4 py-3 text-center text-xs text-amber flex items-center justify-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-amber animate-ping" />
+          <span className="w-2 h-2 rounded-full bg-amber" />
           <span>Synthesizing multi-agent specialist consensus for {symbol}...</span>
         </div>
       ) : null}
 
-      {/* Standby State when no analysis has been run yet */}
-      {!data && !councilData && !loading && !isStreaming ? (
+      {/* Standby State when no analysis has been run yet for the selected (symbol, council) */}
+      {!hasActiveResult && !loading && !isStreaming ? (
         <div className="flex flex-col items-center justify-center h-80 rounded-2xl border border-dashed border-border bg-panel/50 text-center p-6 my-4 shadow-sm font-ui">
           <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-2xl mb-3 shadow-inner">
             ⚔️
@@ -598,39 +622,98 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
               </h2>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {totalMemberCount > 0 && availMemberCount != null && (
+                <span className="px-2.5 py-1 rounded-xl text-[10px] font-mono font-bold border border-border/70 bg-elevated text-muted">
+                  {availMemberCount}/{totalMemberCount} seats active
+                </span>
+              )}
+              {councilData?.cas_phase && councilData.cas_phase !== 'NONE' && councilData.cas_phase !== 'UNKNOWN' && (
+                <span className="px-2 py-1 rounded-xl text-[10px] font-mono font-bold border border-amber/40 bg-amber/10 text-amber">
+                  CAS: {councilData.cas_phase}
+                </span>
+              )}
+              {councilData?.disagreement_entropy != null && (
+                <span className="px-2 py-1 rounded-xl text-[10px] font-mono border border-border/60 bg-surface text-muted">
+                  Entropy: {Number(councilData.disagreement_entropy).toFixed(2)}
+                </span>
+              )}
               <span className={`px-3 py-1 rounded-xl text-xs uppercase font-extrabold ${
-                isCouncilBuy ? 'bg-emerald-500 text-black' : isCouncilSell ? 'bg-rose-500 text-white' : 'bg-amber text-black'
+                isCouncilBuy
+                  ? 'bg-emerald-500 text-black'
+                  : isCouncilSell
+                  ? 'bg-rose-500 text-white'
+                  : isCouncilUnavailable
+                  ? 'bg-elevated text-muted border border-border'
+                  : 'bg-amber text-black'
               }`}>
                 {councilVerdict}
               </span>
             </div>
           </div>
 
+          {/* Honest coverage / veto / sizing strip for F&O Desk & multi-seat councils */}
+          {(councilHardVetoes.length > 0 || (availMemberCount != null && totalMemberCount > 0 && availMemberCount < totalMemberCount) || (sizingMatrix && sizingMatrix.status === 'AVAILABLE')) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl text-[11px] font-mono bg-surface/70 border border-border/60">
+              <div className="flex flex-wrap items-center gap-2">
+                {councilHardVetoes.length > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-400 font-bold">
+                    VETO: {councilHardVetoes.join(', ')}
+                  </span>
+                )}
+                {availMemberCount != null && totalMemberCount > 0 && availMemberCount < totalMemberCount && (
+                  <span className="text-muted">
+                    {totalMemberCount - availMemberCount} seat(s) returned UNAVAILABLE — missing live/off-market or uncalibrated inputs (no fabricated scores).
+                  </span>
+                )}
+              </div>
+              {sizingMatrix && sizingMatrix.status === 'AVAILABLE' && (
+                <div className="flex flex-wrap items-center gap-2 text-muted">
+                  <span>Mandate: <strong className="text-text">{sizingMatrix.vehicle_mandate}</strong></span>
+                  <span>Base: <strong className="text-text">{sizingMatrix.base_qty} lot(s)</strong></span>
+                  <span>Max: <strong className="text-amber">{sizingMatrix.risk_gate_max_qty}</strong></span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Members Breakdown Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {councilSignals.map((sig) => {
               const pid = sig.persona?.toLowerCase() || ''
-              const pName = PERSONA_NAMES[pid] || sig.persona
+              const pName = PERSONA_NAMES[pid] || sig.name || sig.persona
               const isSigBuy = sig.verdict?.includes('BUY')
               const isSigSell = sig.verdict?.includes('SELL')
+              const isSigUnavail = sig.verdict === 'UNAVAILABLE'
               const isExpanded = expandedMember === pid
 
               const verdictColor = isSigBuy
                 ? { bg: 'rgba(0,214,143,0.12)', border: 'rgba(0,214,143,0.35)', text: 'var(--color-emerald)' }
                 : isSigSell
                 ? { bg: 'rgba(255,79,123,0.12)', border: 'rgba(255,79,123,0.35)', text: 'var(--color-rose)' }
+                : isSigUnavail
+                ? { bg: 'rgba(148,163,184,0.10)', border: 'rgba(148,163,184,0.30)', text: 'var(--color-muted)' }
                 : { bg: 'rgba(245,166,35,0.12)', border: 'rgba(245,166,35,0.35)', text: 'var(--color-gold)' }
 
               const PERSONA_ICONS = {
+                structure_timing: '⏱️', volatility_payoff: '📐', microstructure_execution: '🔬',
+                macro_event: '🛡️', calibration_memory: '🧠', red_team_critic: '🚩',
                 buffett: '🏛️', munger: '🔭', lynch: '🎯', jhunjhunwala: '🦁',
                 kedia: '💡', minervini: '🚀', wyckoff: '📊', oneil: '📈',
                 taleb: '🌊', simons: '🤖', smc: '🎪', forensic: '🔍', soros: '🌐',
               }
 
               return (
-                <div key={pid} className="persona-card-container" style={{ height: '160px' }}>
-                  <div className="persona-card-inner">
+                <div
+                  key={pid}
+                  className="persona-card-container cursor-pointer"
+                  style={{ height: '160px' }}
+                  onClick={() => setExpandedMember(isExpanded ? null : pid)}
+                >
+                  <div
+                    className="persona-card-inner"
+                    style={isExpanded ? { transform: 'rotateY(180deg)' } : undefined}
+                  >
 
                     {/* FRONT: Identity + Verdict + Confidence */}
                     <div
@@ -643,7 +726,7 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
                           <div>
                             <div className="font-black text-xs" style={{ color: 'var(--color-text)' }}>{pName}</div>
                             <div className="text-[11px] mt-0.5 font-mono" style={{ color: 'var(--color-muted)' }}>
-                              {sig.confidence}% confidence
+                              {isSigUnavail ? 'No verified data' : `${sig.confidence}% confidence`}
                             </div>
                           </div>
                         </div>
@@ -660,7 +743,7 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
                         <div className="h-1 rounded-full overflow-hidden" style={{ background: 'var(--color-border)' }}>
                           <div
                             className="h-full rounded-full transition-all"
-                            style={{ width: `${sig.confidence || 0}%`, background: verdictColor.text }}
+                            style={{ width: isSigUnavail ? '0%' : `${sig.confidence || 0}%`, background: verdictColor.text }}
                           />
                         </div>
                       </div>
@@ -672,7 +755,7 @@ export default function DebateArenaView({ onOpenOrderTicket, externalSymbol, onS
                       )}
 
                       <div className="text-[10px] mt-2 text-center" style={{ color: 'var(--color-muted)' }}>
-                        Hover to see full analysis ↻
+                        Hover or click to see full analysis ↻
                       </div>
                     </div>
 

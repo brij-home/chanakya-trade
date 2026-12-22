@@ -6,6 +6,7 @@ import { normalizeStatusDiagnostics } from '../../utils/opsDiagnostics'
 import { fetchJsonWithEtag } from '../../utils/etagFetch'
 import { useClientErrorStore } from '../../store/clientErrorStore'
 import { useWsHealthStore } from '../../utils/multiplexStream'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 /**
  * OpsDrawer — Slide-out triage and operations drawer.
@@ -19,6 +20,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
   const heartbeats = useClientErrorStore((s) => s.heartbeats)
   const clearClientErrors = useClientErrorStore((s) => s.clearClientErrors)
   const wsHealth = useWsHealthStore((s) => s)
+  const { zIndex } = useOverlayRegistration('ops_drawer', isOpen, onClose, { minZIndex: 160 })
 
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -81,17 +83,7 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
     }
   }, [isOpen, fetchHubData])
 
-  // Close on Escape key
-  useEffect(() => {
-    if (!isOpen) return
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
+  // Escape handled by useOverlayRegistration LIFO stack
 
   // Actions
   const handleResetBreaker = async () => {
@@ -181,7 +173,8 @@ export default function OpsDrawer({ isOpen, onClose, onOpenOpsDeck }) {
 
   return (
     <div
-      className="fixed inset-0 z-[160] flex justify-end bg-black/40 backdrop-blur-sm transition-opacity animate-fade-in"
+      className="fixed inset-0 flex justify-end bg-black/40 backdrop-blur-sm transition-opacity animate-fade-in"
+      style={{ zIndex }}
       onClick={onClose}
       role="dialog"
       aria-modal="true"

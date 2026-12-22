@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useAPI } from '../../hooks/useAPI'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 /**
  * DefinedRiskOptimizerModal
@@ -28,6 +29,7 @@ export default function DefinedRiskOptimizerModal({
   onSimulateStrategy,
 }) {
   const { call } = useAPI()
+  const { zIndex } = useOverlayRegistration('defined_risk_optimizer', isOpen, onClose)
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
@@ -78,7 +80,8 @@ export default function DefinedRiskOptimizerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 dark:bg-black/75 backdrop-blur-sm p-3 sm:p-6 animate-in fade-in duration-200"
+      className="fixed inset-0 flex items-center justify-center bg-black/45 dark:bg-black/75 backdrop-blur-sm p-3 sm:p-6 animate-in fade-in duration-200"
+      style={{ zIndex }}
       onClick={onClose}
     >
       <div

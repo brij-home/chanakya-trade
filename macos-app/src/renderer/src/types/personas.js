@@ -26,7 +26,7 @@
  */
 
 /**
- * @typedef {'breakout' | 'options_sniper' | 'multibagger' | 'macro_regime' | 'core_value'} CouncilId
+ * @typedef {'fno_desk' | 'breakout' | 'options_sniper' | 'multibagger' | 'macro_regime' | 'core_value' | 'commodity_macro' | 'currency_macro'} CouncilId
  */
 
 /**

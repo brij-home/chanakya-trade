@@ -5,6 +5,7 @@ import SpreadRiskPreview from './SpreadRiskPreview'
 import { useMarketSchedule } from '../../hooks/useMarketSchedule'
 import { INDIAN_UNIVERSE } from '../../data/universeData'
 import { playOrderFillSound, playWarningTone } from '../../utils/audioFeedback'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 function createOrderIntentKey() {
   if (globalThis.crypto?.randomUUID) return `ORDER-${globalThis.crypto.randomUUID()}`
@@ -64,6 +65,7 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
   const [isExtendedChase, setIsExtendedChase] = useState(false)
   const [optimalEntryZone, setOptimalEntryZone] = useState(null)
   const [showDomLadder, setShowDomLadder] = useState(false)
+  const { zIndex } = useOverlayRegistration('order_ticket', isOpen, onClose, { minZIndex: 100 })
 
   const misCutoffLabel = (() => {
     const isDeriv =
@@ -168,7 +170,7 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
           const validSL = rawSL != null && rawSL !== '' && Number(rawSL) < p && Number(rawSL) > 0
           setStopLoss(validSL ? Number(rawSL) : '')
 
-          const isAbnormalTgt = (resolvedLot > 1 || p < 500) && Number(rawTgt) > p * 3.5
+          const isAbnormalTgt = (resolvedLot > 1 || p < 500) && Number(rawTgt) > p * 6.5
           const validTgt = rawTgt != null && rawTgt !== '' && Number(rawTgt) > p && !isAbnormalTgt
           setTarget(validTgt ? Number(rawTgt) : '')
         } else {
@@ -201,18 +203,7 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
     }
   }, [isOpen, initialData])
 
-  // Escape key handler for accessibility
-  useEffect(() => {
-    if (!isOpen) return
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, onClose])
+  // Escape key handling managed by useOverlayRegistration LIFO stack
 
   // Auto-calculate position size based on risk percentage
   useEffect(() => {
@@ -428,6 +419,7 @@ export default function OrderTicketModal({ isOpen, onClose, initialData = {}, ap
   return (
     <div
       className="modal-backdrop"
+      style={{ zIndex }}
       onClick={onClose}
       role="presentation"
     >

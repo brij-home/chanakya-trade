@@ -1,54 +1,71 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, lazy, Suspense } from 'react'
 import { useChatStore } from '../../store/chatStore'
-import QuoteCard          from '../Cards/QuoteCard'
-import AnalysisCard       from '../Cards/AnalysisCard'
-import StreamingAnalysisCard from '../Cards/StreamingAnalysisCard'
-import BacktestCard       from '../Cards/BacktestCard'
-import FlowsCard          from '../Cards/FlowsCard'
-import MorningBriefCard   from '../Cards/MorningBriefCard'
-import HoldingsCard       from '../Cards/HoldingsCard'
-import MarkdownCard       from '../Cards/MarkdownCard'
-import ErrorCard          from '../Cards/ErrorCard'
-import FundsCard          from '../Cards/FundsCard'
-import ProfileCard        from '../Cards/ProfileCard'
-import OrdersCard         from '../Cards/OrdersCard'
-import AlertsCard         from '../Cards/AlertsCard'
-import OICard             from '../Cards/OICard'
-import PatternsCard       from '../Cards/PatternsCard'
-import GreeksCard         from '../Cards/GreeksCard'
-import ScanCard           from '../Cards/ScanCard'
-import DealsCard          from '../Cards/DealsCard'
-import IVSmileCard        from '../Cards/IVSmileCard'
-import GEXCard            from '../Cards/GEXCard'
-import DeltaHedgeCard     from '../Cards/DeltaHedgeCard'
-import RiskReportCard     from '../Cards/RiskReportCard'
-import WalkForwardCard    from '../Cards/WalkForwardCard'
-import WhatIfCard         from '../Cards/WhatIfCard'
-import StrategyCard       from '../Cards/StrategyCard'
-import DriftCard          from '../Cards/DriftCard'
-import PairsCard          from '../Cards/PairsCard'
-import MemoryCard         from '../Cards/MemoryCard'
-import AuditCard          from '../Cards/AuditCard'
-import TelegramCard       from '../Cards/TelegramCard'
-import ProviderCard       from '../Cards/ProviderCard'
-import PayoffSimulatorCard from '../Cards/PayoffSimulatorCard'
-import RRGCard            from '../Cards/RRGCard'
-import ForensicCard       from '../Cards/ForensicCard'
-import PositionSizerCard  from '../Cards/PositionSizerCard'
-import FunnelCard         from '../Cards/FunnelCard'
-import MarketStructureCard from '../Cards/MarketStructureCard'
-import MultibaggerCard from '../Cards/MultibaggerCard'
-import PositionTrackerCard from '../Cards/PositionTrackerCard'
-import HighConvictionCard from '../Cards/HighConvictionCard'
-import BigMoveCard from '../Cards/BigMoveCard'
-import CouncilCard from '../Cards/CouncilCard'
-import PersonaCard from '../Cards/PersonaCard'
-import DefinedRiskSpreadCard from '../Cards/DefinedRiskSpreadCard'
-import MagicTrendCard from '../Cards/MagicTrendCard'
-import ThematicBasketsCard from '../Cards/ThematicBasketsCard'
-import PortfolioDoctorCard from '../Cards/PortfolioDoctorCard'
-import GlobalMacroCard from '../Cards/GlobalMacroCard'
+import ErrorCard from '../Cards/ErrorCard'
 import ErrorBoundary from '../ErrorBoundary'
+
+// ── Lazy-loaded card registry (split out of eager entry chunk) ─────────────
+const QuoteCard = lazy(() => import('../Cards/QuoteCard'))
+const AnalysisCard = lazy(() => import('../Cards/AnalysisCard'))
+const StreamingAnalysisCard = lazy(() => import('../Cards/StreamingAnalysisCard'))
+const BacktestCard = lazy(() => import('../Cards/BacktestCard'))
+const FlowsCard = lazy(() => import('../Cards/FlowsCard'))
+const MorningBriefCard = lazy(() => import('../Cards/MorningBriefCard'))
+const HoldingsCard = lazy(() => import('../Cards/HoldingsCard'))
+const MarkdownCard = lazy(() => import('../Cards/MarkdownCard'))
+const FundsCard = lazy(() => import('../Cards/FundsCard'))
+const ProfileCard = lazy(() => import('../Cards/ProfileCard'))
+const OrdersCard = lazy(() => import('../Cards/OrdersCard'))
+const AlertsCard = lazy(() => import('../Cards/AlertsCard'))
+const OICard = lazy(() => import('../Cards/OICard'))
+const PatternsCard = lazy(() => import('../Cards/PatternsCard'))
+const GreeksCard = lazy(() => import('../Cards/GreeksCard'))
+const ScanCard = lazy(() => import('../Cards/ScanCard'))
+const DealsCard = lazy(() => import('../Cards/DealsCard'))
+const IVSmileCard = lazy(() => import('../Cards/IVSmileCard'))
+const GEXCard = lazy(() => import('../Cards/GEXCard'))
+const DeltaHedgeCard = lazy(() => import('../Cards/DeltaHedgeCard'))
+const RiskReportCard = lazy(() => import('../Cards/RiskReportCard'))
+const WalkForwardCard = lazy(() => import('../Cards/WalkForwardCard'))
+const WhatIfCard = lazy(() => import('../Cards/WhatIfCard'))
+const StrategyCard = lazy(() => import('../Cards/StrategyCard'))
+const DriftCard = lazy(() => import('../Cards/DriftCard'))
+const PairsCard = lazy(() => import('../Cards/PairsCard'))
+const MemoryCard = lazy(() => import('../Cards/MemoryCard'))
+const AuditCard = lazy(() => import('../Cards/AuditCard'))
+const TelegramCard = lazy(() => import('../Cards/TelegramCard'))
+const ProviderCard = lazy(() => import('../Cards/ProviderCard'))
+const PayoffSimulatorCard = lazy(() => import('../Cards/PayoffSimulatorCard'))
+const RRGCard = lazy(() => import('../Cards/RRGCard'))
+const ForensicCard = lazy(() => import('../Cards/ForensicCard'))
+const PositionSizerCard = lazy(() => import('../Cards/PositionSizerCard'))
+const FunnelCard = lazy(() => import('../Cards/FunnelCard'))
+const MarketStructureCard = lazy(() => import('../Cards/MarketStructureCard'))
+const MultibaggerCard = lazy(() => import('../Cards/MultibaggerCard'))
+const PositionTrackerCard = lazy(() => import('../Cards/PositionTrackerCard'))
+const HighConvictionCard = lazy(() => import('../Cards/HighConvictionCard'))
+const BigMoveCard = lazy(() => import('../Cards/BigMoveCard'))
+const CouncilCard = lazy(() => import('../Cards/CouncilCard'))
+const PersonaCard = lazy(() => import('../Cards/PersonaCard'))
+const DefinedRiskSpreadCard = lazy(() => import('../Cards/DefinedRiskSpreadCard'))
+const MagicTrendCard = lazy(() => import('../Cards/MagicTrendCard'))
+const ThematicBasketsCard = lazy(() => import('../Cards/ThematicBasketsCard'))
+const PortfolioDoctorCard = lazy(() => import('../Cards/PortfolioDoctorCard'))
+const GlobalMacroCard = lazy(() => import('../Cards/GlobalMacroCard'))
+
+function CardSkeleton({ label = 'Loading card...' }) {
+  return (
+    <div
+      className="rounded-xl border px-3.5 py-2.5 text-[11px] font-mono animate-pulse"
+      style={{
+        background: 'var(--surface-panel, var(--color-panel))',
+        borderColor: 'var(--border-subtle, var(--color-border))',
+        color: 'var(--color-muted)',
+      }}
+    >
+      {label}
+    </div>
+  )
+}
 
 function renderCardContent(cardType, data) {
   switch (cardType) {
@@ -243,7 +260,9 @@ export default function Message({ message }) {
   return (
     <div className="group">
       <ErrorBoundary title={cardType ? `${cardType.toUpperCase()} Card` : 'Message Content'}>
-        {renderCardContent(cardType, data)}
+        <Suspense fallback={<CardSkeleton label={cardType ? `Loading ${cardType}...` : 'Loading card...'} />}>
+          {renderCardContent(cardType, data)}
+        </Suspense>
       </ErrorBoundary>
       <MessageActions text={text} onRerun={handleRerun} />
     </div>

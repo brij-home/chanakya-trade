@@ -1,11 +1,16 @@
 import React from 'react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest'
 import { render, screen, fireEvent, act } from '@testing-library/react'
 import Tooltip, { HelpHint, InfoBadge } from '../renderer/src/components/UI/Tooltip'
 import { METRIC_ENCYCLOPEDIA } from '../renderer/src/data/metricEncyclopedia'
+import { loadMetricEncyclopedia } from '../renderer/src/data/dataLoaders'
 import { useInspectorStore } from '../renderer/src/store/inspectorStore'
 
 describe('Plain-English Financial & Technical Term Tooltips & Decision Guidance', () => {
+  beforeAll(async () => {
+    await loadMetricEncyclopedia()
+  })
+
   beforeEach(() => {
     vi.useFakeTimers()
     useInspectorStore.setState({ isOpen: false, activeMetric: null, contextData: null })

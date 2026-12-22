@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import Tooltip, { InfoBadge } from '../UI/Tooltip'
 import { useChatStore } from '../../store/chatStore'
+import { useOverlayStore } from '../../store/overlayStore'
+import { useWorkspaceStore } from '../../store/workspaceStore'
 
 const VERDICT_STYLES = {
   STRONG_BUY: 'bg-emerald-500 text-black font-extrabold shadow-emerald-500/20 shadow-lg',
@@ -12,14 +14,23 @@ const VERDICT_STYLES = {
 }
 
 const COUNCIL_ICONS = {
+  fno_desk: '⚖️',
   breakout: '🚀',
   options_sniper: '🎯',
   multibagger: '💎',
   macro_regime: '🌐',
   core_value: '🏛️',
+  commodity_macro: '🛢️',
+  currency_macro: '💱',
 }
 
 const PERSONA_NAMES = {
+  structure_timing: 'Structure & Timing',
+  volatility_payoff: 'Volatility & Payoff',
+  microstructure_execution: 'Microstructure & Execution',
+  macro_event: 'Macro & Event Shield',
+  calibration_memory: 'Calibration & Memory',
+  red_team_critic: "Red-Team / Devil's Advocate",
   buffett: 'Warren Buffett',
   munger: 'Charlie Munger',
   lynch: 'Peter Lynch',
@@ -89,8 +100,71 @@ export default function CouncilCard({ data }) {
           <span className="text-[10px] text-muted block mt-1 font-mono">
             Conviction: <strong className="text-text">{hasConsensusScore ? `${consensusScore}/100` : 'Unavailable'}</strong>
           </span>
+          <button
+            type="button"
+            onClick={() => {
+              useOverlayStore.getState().setDetail({
+                kind: 'council',
+                title: `${symbol} · ${council.toUpperCase()}`,
+                subtitle: `${consensusVerdict} (${hasConsensusScore ? `${consensusScore}/100` : 'N/A'})`,
+                data: {
+                  symbol,
+                  exchange,
+                  council,
+                  verdict: consensusVerdict,
+                  conviction: hasConsensusScore ? consensusScore : 'UNAVAILABLE',
+                  cas_phase: d.cas_phase || '—',
+                  lot_size: d.resolved_lot_size ?? '—',
+                  depth_capability: d.depth_capability || '—',
+                  entropy: d.disagreement_entropy ?? '—',
+                  hard_vetoes: Array.isArray(d.hard_vetoes) && d.hard_vetoes.length > 0 ? d.hard_vetoes.join(', ') : 'None',
+                  members: signals.length,
+                },
+              })
+              useWorkspaceStore.getState().setRightDrawerOpen(true)
+              if (useWorkspaceStore.getState().rightDrawerTab !== 'inspector') {
+                useWorkspaceStore.getState().toggleRightDrawer('inspector')
+              }
+            }}
+            className="mt-1 px-2 py-0.5 rounded border text-[9px] font-mono font-bold text-muted hover:text-text hover:bg-white/5 cursor-pointer"
+            style={{ borderColor: 'var(--border-hairline)' }}
+            title="Inspect council decision in right drawer"
+          >
+            Inspect
+          </button>
         </div>
       </div>
+
+      {/* F&O Desk Metadata Strip (only when provided by unified backend) */}
+      {(d.cas_phase || d.resolved_lot_size != null || d.disagreement_entropy != null || (d.hard_vetoes && d.hard_vetoes.length > 0)) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+          {d.cas_phase && (
+            <span className="px-2 py-0.5 rounded bg-surface border border-border/60 text-muted">
+              CAS: <strong className="text-text">{d.cas_phase}</strong>
+            </span>
+          )}
+          {d.resolved_lot_size != null && (
+            <span className="px-2 py-0.5 rounded bg-surface border border-border/60 text-muted">
+              Lot: <strong className="text-text">{d.resolved_lot_size}</strong>
+            </span>
+          )}
+          {d.depth_capability && (
+            <span className="px-2 py-0.5 rounded bg-surface border border-border/60 text-muted">
+              Depth: <strong className="text-text">{d.depth_capability}</strong>
+            </span>
+          )}
+          {d.disagreement_entropy != null && (
+            <span className={`px-2 py-0.5 rounded border ${Number(d.disagreement_entropy) >= 0.7 ? 'bg-rose-500/10 border-rose-500/30 text-rose-300' : 'bg-surface border-border/60 text-muted'}`}>
+              Disagreement: <strong>{Number(d.disagreement_entropy).toFixed(2)}</strong>
+            </span>
+          )}
+          {d.hard_vetoes && d.hard_vetoes.length > 0 && (
+            <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 font-bold">
+              VETOS: {d.hard_vetoes.join(', ')}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Conviction Progress Bar */}
       {hasConsensusScore && <div className="space-y-1.5">

@@ -1,4 +1,5 @@
 import { useEffect, useCallback } from 'react'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 const SECTIONS = [
   {
@@ -77,9 +78,10 @@ function Kbd({ children }) {
 }
 
 export default function HotkeyPanel({ open, onClose }) {
+  const { zIndex } = useOverlayRegistration('hotkey_panel', open, onClose)
   const handleKey = useCallback(
     (e) => {
-      if (e.key === 'Escape' || e.key === '?') {
+      if (e.key === '?') {
         e.preventDefault()
         onClose()
       }
@@ -99,7 +101,8 @@ export default function HotkeyPanel({ open, onClose }) {
   return (
     /* Backdrop */
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/35 dark:bg-black/75 backdrop-blur-md"
+      className="fixed inset-0 flex items-center justify-center bg-black/35 dark:bg-black/75 backdrop-blur-md"
+      style={{ zIndex }}
       onClick={onClose}
     >
       {/* Panel */}

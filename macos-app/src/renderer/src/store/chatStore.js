@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { getSymbolExchange } from '../data/universeData'
+import { resolveExchangeFast } from '../data/dataLoaders'
 
 export const DEFAULT_SIDECAR_PORT = 8765
 
@@ -372,7 +372,7 @@ export const useChatStore = create((set, get) => ({
   // Streaming support — used by analyze SSE
   startStreamingMessage: (id, symbol, exchange) => set((s) => {
     const sym = symbol ? String(symbol).toUpperCase().trim() : symbol
-    const resolvedExch = (!exchange || exchange === 'NSE') ? getSymbolExchange(sym) : exchange
+    const resolvedExch = (!exchange || exchange === 'NSE') ? resolveExchangeFast(sym) : exchange
     const newMessages = [...s.messages, {
       id,
       role: 'assistant',

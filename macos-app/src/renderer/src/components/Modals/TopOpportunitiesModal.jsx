@@ -3,6 +3,7 @@ import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
 import { useEnsureMarketStream, useMarketStore } from '../../hooks/useRealtimeMarket'
 import { getSymbolExchange } from '../../data/universeData'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 export default function TopOpportunitiesModal({ isOpen, onClose, onOpenOrderTicket }) {
   const [data, setData] = useState(null)
@@ -14,6 +15,7 @@ export default function TopOpportunitiesModal({ isOpen, onClose, onOpenOrderTick
   useEnsureMarketStream()
   const getTicker = useCallback((sym) => useMarketStore.getState().getTicker(sym), [])
   const sendDraft = useChatStore((s) => s.sendDraft)
+  const { zIndex } = useOverlayRegistration('top_opportunities', isOpen, onClose)
 
   // Fetch taxonomy categories on mount
   useEffect(() => {
@@ -54,18 +56,13 @@ export default function TopOpportunitiesModal({ isOpen, onClose, onOpenOrderTick
     }
   }, [isOpen, universe])
 
-  // ESC or close-all-modals event to close
+  // close-all-modals event to close (Escape handled by useOverlayRegistration LIFO stack)
   useEffect(() => {
-    function onKeyDown(e) {
-      if (isOpen && e.key === 'Escape') onClose()
-    }
     function handleCloseAll() {
       if (isOpen) onClose()
     }
-    window.addEventListener('keydown', onKeyDown)
     window.addEventListener('close-all-modals', handleCloseAll)
     return () => {
-      window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('close-all-modals', handleCloseAll)
     }
   }, [isOpen, onClose])
@@ -100,7 +97,8 @@ export default function TopOpportunitiesModal({ isOpen, onClose, onOpenOrderTick
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/30 dark:bg-black/65 backdrop-blur-md animate-in fade-in duration-200 select-none"
+      className="fixed inset-0 flex items-center justify-center p-4 bg-black/30 dark:bg-black/65 backdrop-blur-md animate-in fade-in duration-200 select-none"
+      style={{ zIndex }}
       onClick={onClose}
     >
       <div

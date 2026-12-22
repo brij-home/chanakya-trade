@@ -73,12 +73,15 @@ def test_fleeing_bid_wall_spoof_detection():
     )
     mgr._handle_depth_update(sym, proto_1)
 
-    # First call stamps the active wall
+    # First call stamps the active wall; age it past 2.0s unattributed flicker guard
     res_1 = mgr.get_50_depth(sym)
     assert res_1["has_bid_wall"] is True
     assert res_1["fleeing_bid_wall_detected"] is False
+    for rec in mgr._wall_history[sym]["active_walls"].values():
+        rec["first_seen"] -= 3.0
+        rec["duration"] = 3.0
 
-    # Step 2: In the very next tick, the 15,000 wall at 2498.0 vanishes! (Spoof fled)
+    # Step 2: In the next tick, the 15,000 wall at 2498.0 vanishes! (Spoof fled)
     proto_2 = MockProtoDepth(
         bid_prices=[2499.5, 2499.0, 2498.0],
         bid_qtys=[500, 500, 100],  # Vanished down to 100

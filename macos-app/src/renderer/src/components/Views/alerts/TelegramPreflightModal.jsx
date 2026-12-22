@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react'
 import { convictionEmoji } from './alertHelpers'
+import { useOverlayRegistration } from '../../../hooks/useOverlayRegistration'
 
 export function TelegramPreflightModal({ alert, onConfirm, onCancel, sending, sentOk, sentError, callRef }) {
+  const { zIndex } = useOverlayRegistration('telegram_preflight', Boolean(alert), onCancel)
   const [destMode, setDestMode] = useState('DEFAULT')
   const [customChannel, setCustomChannel] = useState(() => {
     try {
@@ -70,15 +72,10 @@ export function TelegramPreflightModal({ alert, onConfirm, onCancel, sending, se
     }
     fetchDest()
 
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') onCancel()
-    }
-    window.addEventListener('keydown', handleKeyDown)
     return () => {
       active = false
-      window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [callRef, alert, onCancel, customChannel])
+  }, [callRef, alert, customChannel])
 
   if (!alert) return null
 
@@ -107,7 +104,8 @@ export function TelegramPreflightModal({ alert, onConfirm, onCancel, sending, se
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-md"
+      className="fixed inset-0 flex items-center justify-center p-4 bg-black/35 dark:bg-black/75 backdrop-blur-md"
+      style={{ zIndex }}
       onClick={(e) => { if (e.target === e.currentTarget) onCancel() }}
     >
       <div className="w-full max-w-md rounded-2xl border border-sky-500/30 bg-elevated shadow-2xl space-y-3 p-4 animate-slide-up-fade">

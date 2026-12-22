@@ -51,7 +51,7 @@ def test_trend_day_continuation_zero_ghost_r_multiple():
     last_ltp = float(df_5m["close"].iloc[-1])
     test_dt = datetime(2026, 10, 22, 11, 30, tzinfo=IST)
 
-    with patch("os.environ.get", return_value="1"):
+    with patch.dict(os.environ, {"CHANAKYA_TESTING": "1"}, clear=False):
         alert = detect_trend_day_pullback(
             symbol="INFY",
             df_5m=df_5m,
@@ -264,13 +264,19 @@ def test_eod_sweep_squares_off_intraday_positions():
         assert "15:15 IST cutoff reached" in alert_intraday.archive_reason
 
 
-def test_intraday_spark_1400_cutoff():
+def test_intraday_spark_1400_cutoff(monkeypatch):
     """Verify intraday spark detector does not scan after 14:00 IST."""
     from engine.detectors.intraday_spark import detect_intraday_mover_sparks
 
+    monkeypatch.setenv("CHANAKYA_TESTING", "0")
+    monkeypatch.setenv("DEPLOY_MODE", "prod")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     with (
-        patch("engine.detectors.intraday_spark.os.environ.get", return_value="0"),
         patch("engine.auto_alert_engine.datetime") as mock_aae_dt,
+        patch(
+            "market.quotes.get_quote",
+            side_effect=AssertionError("Must not call get_quote after 14:00 IST"),
+        ),
     ):
         # Simulate 14:05 IST
         mock_aae_dt.now.return_value = datetime(2026, 10, 28, 14, 5, tzinfo=IST)

@@ -132,7 +132,7 @@ def test_llm_defaults_migrated_off_gpt4o_and_gemini36():
     assert GITHUB_DEFAULT_MODEL != "gpt-4o"
     assert ANTHROPIC_DEFAULT_MODEL == "claude-sonnet-5-5"
     models = discover_available_gemini_models(api_key="")
-    assert models[0] == "gemini-3.8-flash"
+    assert models[0] == "gemini-3.5-flash-lite"
 
 
 def test_mcp_initialize_mints_server_session_id():
@@ -286,14 +286,13 @@ def test_feed_watchdog_flags_timestamp_skew():
 
 
 def test_holiday_calendar_status_marks_2027_provisional():
-    """Wave 15C: 2027 holidays must explicitly report PROVISIONAL until exchange circular."""
+    """Wave 15C + Dec 22, 2026 update: 2026 and 2027 calendars are official per NSE/BSE circulars."""
     from market.calendar import get_holiday_calendar_status
 
     s2026 = get_holiday_calendar_status(2026)
     s2027 = get_holiday_calendar_status(2027)
     assert s2026["status"] == "OFFICIAL" and s2026["verified"] is True
-    assert s2027["status"] == "PROVISIONAL_AWAITING_EXCHANGE_CIRCULAR"
-    assert s2027["verified"] is False
+    assert s2027["status"] == "OFFICIAL" and s2027["verified"] is True
 
 
 def test_wave15cd_csp_and_circuit_breakers_and_llm_budgets():

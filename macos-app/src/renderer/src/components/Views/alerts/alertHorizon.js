@@ -22,7 +22,7 @@ export const NSE_TRADING_HOLIDAYS = new Set([
 ])
 
 /**
- * Sync trading holidays from backend `/api/system/status` (`market/calendar.py` SSOT),
+ * Sync trading holidays from backend `system_status` SSE payload (`market/calendar.py` SSOT),
  * preserving static seed data as offline fallback before the first server snapshot.
  */
 export function syncTradingHolidaysFromBackend(holidays) {

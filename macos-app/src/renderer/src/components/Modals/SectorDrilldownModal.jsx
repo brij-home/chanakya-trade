@@ -3,6 +3,7 @@ import { useAPI } from '../../hooks/useAPI'
 import { useChatStore } from '../../store/chatStore'
 import { useEnsureMarketStream, useMarketStore } from '../../hooks/useRealtimeMarket'
 import Tooltip, { InfoBadge } from '../UI/Tooltip'
+import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 const QUADRANT_CONFIG = {
   LEADING:   { label: 'Leading',   bg: 'bg-green/15 text-green border-green/30',  icon: '🚀', desc: 'Outperforming NIFTY with strong momentum.' },
@@ -49,6 +50,7 @@ export default function SectorDrilldownModal({ isOpen, sector, onClose, onOpenOr
   useEnsureMarketStream()
   const getTicker = useCallback((sym) => useMarketStore.getState().getTicker(sym), [])
   const sendDraft = useChatStore((s) => s.sendDraft)
+  const { zIndex } = useOverlayRegistration('sector_drilldown', isOpen, onClose)
 
   const fetchSectorDrilldown = async (secName, forceRefresh = false) => {
     if (!secName) return
@@ -78,18 +80,13 @@ export default function SectorDrilldownModal({ isOpen, sector, onClose, onOpenOr
     }
   }, [isOpen, sector])
 
-  // Close on ESC or close-all-modals
+  // close-all-modals event (Escape handled by useOverlayRegistration LIFO stack)
   useEffect(() => {
-    function onKeyDown(e) {
-      if (isOpen && e.key === 'Escape') onClose()
-    }
     function handleCloseAll() {
       if (isOpen) onClose()
     }
-    window.addEventListener('keydown', onKeyDown)
     window.addEventListener('close-all-modals', handleCloseAll)
     return () => {
-      window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('close-all-modals', handleCloseAll)
     }
   }, [isOpen, onClose])
@@ -157,7 +154,8 @@ export default function SectorDrilldownModal({ isOpen, sector, onClose, onOpenOr
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35 dark:bg-black/80 backdrop-blur-md animate-in fade-in duration-200 select-none"
+      className="fixed inset-0 flex items-center justify-center p-4 bg-black/35 dark:bg-black/80 backdrop-blur-md animate-in fade-in duration-200 select-none"
+      style={{ zIndex }}
       onClick={onClose}
     >
       <div

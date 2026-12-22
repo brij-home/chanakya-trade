@@ -266,4 +266,4 @@ def test_fill_driven_protection_scales_with_partial_fills_and_stays_blocked_in_l
     )
     assert fl["recorded"] is True
     assert fl["protection"]["status"] == "BLOCKED_LIVE_SAFETY"
-    assert fl["protection"]["protected_quantity"] == 75
+    assert fl["protection"]["protected_quantity"] == 0

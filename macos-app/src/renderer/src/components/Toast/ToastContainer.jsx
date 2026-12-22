@@ -4,16 +4,17 @@ import { useNotificationStore } from '../../store/notificationStore'
 import { useChatStore } from '../../store/chatStore'
 
 const STAGE_CONFIG = {
-  INVALIDATED: { label: 'INVALIDATED', bg: 'bg-rose-500/20', text: 'text-rose-400', border: 'border-rose-500/40', icon: '❌' },
-  TARGET_ACHIEVED: { label: 'TARGET HIT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/40', icon: '🎯' },
-  T1_ACHIEVED: { label: 'T1 HIT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/40', icon: '🎯' },
-  T2_ACHIEVED: { label: 'T2 HIT', bg: 'bg-cyan-500/20', text: 'text-cyan-400', border: 'border-cyan-500/40', icon: '🚀' },
-  TRAILING_UPDATE: { label: 'TRAILING STOP', bg: 'bg-blue-500/20', text: 'text-blue-400', border: 'border-blue-500/40', icon: '📈' },
-  IGNITED: { label: 'IGNITED', bg: 'bg-amber-500/20', text: 'text-amber-400', border: 'border-amber-500/40', icon: '🔥' },
-  EARLY_WARNING: { label: 'EARLY WARNING', bg: 'bg-amber-500/15', text: 'text-amber-300', border: 'border-amber-500/30', icon: '⏳' },
-  SPREAD_SHORT_STRIKE_TOUCH: { label: 'SPREAD TOUCH', bg: 'bg-purple-500/20', text: 'text-purple-400', border: 'border-purple-500/40', icon: '⚡' },
-  SPREAD_PROFIT_70: { label: '70% MAX PROFIT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/40', icon: '💰' },
-  ACTIVE: { label: 'ACTIVE', bg: 'bg-emerald-500/15', text: 'text-emerald-400', border: 'border-emerald-500/30', icon: '🟢' },
+  INVALIDATED: { label: 'INVALIDATED', bg: 'bg-rose-500/20', text: 'text-rose-400', border: 'border-rose-500/40' },
+  TARGET_ACHIEVED: { label: 'TARGET HIT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/40' },
+  T1_ACHIEVED: { label: 'T1 HIT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/40' },
+  T2_ACHIEVED: { label: 'T2 HIT', bg: 'bg-cyan-500/20', text: 'text-cyan-400', border: 'border-cyan-500/40' },
+  TRAILING_UPDATE: { label: 'TRAILING STOP', bg: 'bg-blue-500/20', text: 'text-blue-400', border: 'border-blue-500/40' },
+  IGNITED: { label: 'IGNITED', bg: 'bg-amber-500/20', text: 'text-amber-400', border: 'border-amber-500/40' },
+  EARLY_WARNING: { label: 'EARLY WARN', bg: 'bg-amber-500/15', text: 'text-amber-300', border: 'border-amber-500/30' },
+  SPREAD_SHORT_STRIKE_TOUCH: { label: 'SPREAD TOUCH', bg: 'bg-purple-500/20', text: 'text-purple-400', border: 'border-purple-500/40' },
+  SPREAD_PROFIT_70: { label: '70% PROFIT', bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/40' },
+  UNKNOWN_FREEZE: { label: 'FREEZE', bg: 'bg-rose-600/30', text: 'text-rose-200', border: 'border-rose-500/60' },
+  ACTIVE: { label: 'ACTIVE', bg: 'bg-emerald-500/15', text: 'text-emerald-400', border: 'border-emerald-500/30' },
 }
 
 function fmtPrice(val) {
@@ -127,7 +128,7 @@ function ToastItem({ toast }) {
   if (!cleanHeadline) cleanHeadline = alert?.alert_type?.replace(/_/g, ' ') || 'Trade Alert'
 
   const summaryText = alert?.trailing_decision
-    ? `⚡ ${alert.trailing_decision}: ${alert.trailing_rationale || alert.summary || ''}`
+    ? `${alert.trailing_decision}: ${alert.trailing_rationale || alert.summary || ''}`
     : (alert?.invalidation_reason || alert?.trailing_rationale || alert?.summary || toast.message || '')
 
   // ── Action Handlers ──────────────────────────────────────────────────────
@@ -193,11 +194,8 @@ function ToastItem({ toast }) {
       {/* Content Body */}
       {isAlertToast ? (
         <div className="flex-1 min-w-0 pr-1">
-          {/* Line 1: Icon + Symbol + Contract + Action Tag + Stage Tag */}
+          {/* Line 1: Symbol + Contract + Action Tag + Stage Tag */}
           <div className="flex items-center gap-1.5 leading-none">
-            <span className="text-[12px] flex-shrink-0" role="img" aria-label="stage">
-              {stageStyle.icon || '⚡'}
-            </span>
             <span className="text-[11px] font-black font-mono text-text tracking-wide truncate max-w-[110px]">
               {symbol}
             </span>
@@ -272,19 +270,19 @@ function ToastItem({ toast }) {
         {isAlertToast && !isInvalidated && rawStage !== 'RUNNER_EXIT' && (
           <button
             onClick={handleTrade}
-            className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition-colors flex items-center gap-0.5 cursor-pointer"
+            className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition-colors cursor-pointer"
             title="Open Order Ticket"
           >
-            ⚡ Ticket
+            Ticket
           </button>
         )}
         {isAlertToast && (isInvalidated || rawStage === 'RUNNER_EXIT') && (
           <button
             onClick={handleViewDetails}
-            className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-surface hover:bg-elevated text-text border border-border/70 transition-colors flex items-center gap-0.5 cursor-pointer"
+            className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-surface hover:bg-elevated text-text border border-border/70 transition-colors cursor-pointer"
             title="View Details"
           >
-            🔍 Details
+            Details
           </button>
         )}
         <button

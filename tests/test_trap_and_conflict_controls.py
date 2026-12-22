@@ -215,7 +215,7 @@ def test_gamma_blast_sweep_requires_actual_bounce():
 def test_index_macro_confluence_vetoes_secondary_index_put_when_nifty_is_green():
     """
     Validates that a Put setup on a secondary index (e.g. MIDCPNIFTY) is vetoed by Tier-1
-    Scrutiny when the primary benchmark (NIFTY 50) is green (+0.08%) and holding above VWAP.
+    Scrutiny when the primary benchmark (NIFTY 50) is green (+0.18%) and holding above VWAP.
     """
     from engine.alert_scrutiny import alert_scrutiny_auditor
 
@@ -233,13 +233,14 @@ def test_index_macro_confluence_vetoes_secondary_index_put_when_nifty_is_green()
         option_type="PE",
         strike=12500,
         ltp=85.0,
+        underlying_spot=12500.0,
         trigger_level=85.0,
         stop_loss=60.0,
         target_level=145.0,
         is_live=True,
         environment="LIVE",
         metrics={
-            "nifty_change_pct": 0.08,
+            "nifty_change_pct": 0.18,
             "vwap": 12520.0,
             "rvol": 3.0,
         },

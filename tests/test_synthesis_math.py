@@ -96,8 +96,8 @@ class TestSynthesisMath:
 
         # Target 1 must be strictly Entry + 2.0 * Risk = 11991 + 2 * (11991 - 11794.67) = 12383.66
         assert "₹12,383.66" in synthesis
-        # Target 2 must be strictly Entry + 3.5 * Risk = 11991 + 3.5 * (11991 - 11794.67) = 12678.15 / 12678.16
-        assert "₹12,678.15" in synthesis or "₹12,678.16" in synthesis
+        # Target 2 must be strictly Entry + 4.0 * Risk = 11991 + 4.0 * (11991 - 11794.67) = 12776.32
+        assert "₹12,776.32" in synthesis
 
         # Ensure the flawed values are NOT present
         assert "11,999.67 (2R)" not in synthesis
@@ -131,8 +131,8 @@ class TestSynthesisMath:
         assert "₹2,560.00" in synthesis
         # Target 1 must be Entry - 2.0 * 60 = 2380.00
         assert "₹2,380.00" in synthesis
-        # Target 2 must be Entry - 3.5 * 60 = 2290.00
-        assert "₹2,290.00" in synthesis
+        # Target 2 must be Entry - 4.0 * 60 = 2260.00
+        assert "₹2,260.00" in synthesis
 
     def test_rangebound_hold_does_not_generate_fake_buy(self):
         """

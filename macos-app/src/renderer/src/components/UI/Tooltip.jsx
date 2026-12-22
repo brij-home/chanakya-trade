@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useInspectorStore } from '../../store/inspectorStore'
-import { METRIC_ENCYCLOPEDIA } from '../../data/metricEncyclopedia'
+import { getCachedMetricEncyclopedia, loadMetricEncyclopedia } from '../../data/dataLoaders'
 
 /**
  * Modern Institutional Tooltip Component
@@ -20,12 +20,22 @@ export default function Tooltip({
 }) {
   const [isVisible, setIsVisible] = useState(false)
   const [rect, setRect] = useState(null)
+  const [, setDictVersion] = useState(0)
   const containerRef = useRef(null)
+  const mountedRef = useRef(true)
   const openInspector = useInspectorStore((s) => s.openInspector)
   const timeoutRef = useRef(null)
 
-  // Auto-populate from METRIC_ENCYCLOPEDIA if metricKey provided
-  const meta = (metricKey && METRIC_ENCYCLOPEDIA[metricKey]) || {}
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Auto-populate from cached METRIC_ENCYCLOPEDIA if metricKey provided
+  const cachedDict = getCachedMetricEncyclopedia()
+  const meta = (metricKey && cachedDict?.[metricKey]) || {}
   const displayTitle = title || meta.title
   const displayContent = content || meta.explanation
   const displayFormula = formula || meta.formula
@@ -33,8 +43,19 @@ export default function Tooltip({
   const displayCategory = meta.category
   const displayThresholds = meta.thresholds
 
+  const ensureEncyclopediaLoaded = () => {
+    if (metricKey && !getCachedMetricEncyclopedia()) {
+      loadMetricEncyclopedia()
+        .then(() => {
+          if (mountedRef.current) setDictVersion((v) => v + 1)
+        })
+        .catch(() => {})
+    }
+  }
+
   const handleMouseEnter = (e) => {
     const el = e.currentTarget
+    ensureEncyclopediaLoaded()
     timeoutRef.current = setTimeout(() => {
       if (el) {
         setRect(el.getBoundingClientRect())

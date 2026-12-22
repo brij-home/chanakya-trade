@@ -1,79 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, Info, X } from 'lucide-react'
 import { useWorkspaceStore, clampBottomDrawerHeight, clampRightDrawerWidth } from '../../store/workspaceStore'
 import BottomExecutionDrawer from './BottomExecutionDrawer'
+import DetailDrawer from './DetailDrawer'
 
 function RightInspectorDrawer() {
-  const rightTab = useWorkspaceStore((s) => s.rightDrawerTab)
-  const toggleRightDrawer = useWorkspaceStore((s) => s.toggleRightDrawer)
-  const setRightOpen = useWorkspaceStore((s) => s.setRightDrawerOpen)
-  const density = useWorkspaceStore((s) => s.density)
-
-  return (
-    <aside
-      className="flex flex-col h-full min-h-0 overflow-hidden border-l font-ui"
-      style={{ background: 'var(--surface-raised)', borderColor: 'var(--border-hairline)' }}
-      aria-label="Diagnostics and inspector drawer"
-      data-testid="right-inspector-drawer"
-    >
-      <div
-        className="flex items-center justify-between px-2 border-b flex-shrink-0"
-        style={{ height: '28px', borderColor: 'var(--border-hairline)', background: 'var(--surface-overlay)' }}
-      >
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => toggleRightDrawer('diagnostics')}
-            className="flex items-center gap-1 px-2 h-6 rounded text-[11px] font-mono font-semibold cursor-pointer"
-            style={rightTab === 'diagnostics' ? { color: 'var(--tone-info)' } : { color: 'var(--color-muted)' }}
-          >
-            <Activity className="w-3 h-3" />
-            <span>Diagnostics</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => toggleRightDrawer('inspector')}
-            className="flex items-center gap-1 px-2 h-6 rounded text-[11px] font-mono font-semibold cursor-pointer"
-            style={rightTab === 'inspector' ? { color: 'var(--tone-info)' } : { color: 'var(--color-muted)' }}
-          >
-            <Info className="w-3 h-3" />
-            <span>Inspector</span>
-          </button>
-        </div>
-        <button
-          type="button"
-          onClick={() => setRightOpen(false)}
-          className="p-1 rounded hover:bg-white/10 cursor-pointer"
-          style={{ color: 'var(--color-muted)' }}
-          aria-label="Close right drawer"
-        >
-          <X className="w-3 h-3" />
-        </button>
-      </div>
-      <div className="flex-1 min-h-0 overflow-auto p-3 text-xs space-y-2" style={{ color: 'var(--color-muted)' }}>
-        {rightTab === 'diagnostics' ? (
-          <>
-            <div className="font-mono text-[10px] uppercase tracking-wider" style={{ color: 'var(--color-text-dim)' }}>
-              Workspace Telemetry
-            </div>
-            <div className="rounded border p-2 font-mono text-[11px] space-y-1" style={{ background: 'var(--surface-inset)', borderColor: 'var(--border-hairline)' }}>
-              <div className="flex justify-between"><span>Density</span><span className="font-bold uppercase">{density}</span></div>
-              <div className="flex justify-between"><span>Layout</span><span>3-Zone CSS Grid</span></div>
-              <div className="flex justify-between"><span>Focus Toggle</span><span>Shift+F</span></div>
-              <div className="flex justify-between"><span>Exec Drawer</span><span>Ctrl+J</span></div>
-            </div>
-            <p className="text-[11px] leading-relaxed">
-              Raw JSON payloads, heartbeat streams, and client WS error counters dock here in Phase 3.
-            </p>
-          </>
-        ) : (
-          <p className="text-[11px] leading-relaxed">
-            Select a strike, alert, or order row to inspect Greeks, spread legs, and provenance details.
-          </p>
-        )}
-      </div>
-    </aside>
-  )
+  return <DetailDrawer />
 }
 
 /**

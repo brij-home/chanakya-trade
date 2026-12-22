@@ -99,10 +99,8 @@ class TestFyersQuoteChange:
         assert q.change_pct == -0.11
 
     def test_after_close_rollover_uses_open_fallback(self):
-        """After close prev_close rolls to today's close → ch ≈ 0 → fallback to open-based."""
+        """Truthfulness invariant: preserve exchange ch/chp instead of overwriting with last - open."""
         f = _make_fyers()
-        # After close: prev_close_price = today's close ≈ lp
-        # ch = -0.10 (lp - new_prev_close), very small vs range of 17.3
         resp = _fyers_tick_response(
             "NSE:RELIANCE-EQ",
             lp=1304.6,
@@ -115,9 +113,8 @@ class TestFyersQuoteChange:
         )
         quotes = self._get_quote(f, "NSE:RELIANCE-EQ", resp)
         q = quotes["NSE:RELIANCE-EQ"]
-        # Fallback: change = lp - open = 1304.6 - 1295.0 = 9.6
-        assert q.change == pytest.approx(9.6, abs=0.01)
-        assert q.change_pct == pytest.approx((9.6 / 1295.0) * 100, abs=0.01)
+        assert q.change == pytest.approx(-0.10, abs=0.01)
+        assert q.change_pct == pytest.approx(-0.01, abs=0.01)
 
     def test_genuinely_flat_day_not_triggered(self):
         """If the stock barely moved (tiny range), don't apply rollover fix."""

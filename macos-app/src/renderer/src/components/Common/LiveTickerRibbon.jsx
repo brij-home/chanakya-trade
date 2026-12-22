@@ -25,7 +25,7 @@ const StreamAgeBadge = memo(function StreamAgeBadge({ connectionState, lastUpdat
   if (!isStreaming) {
     return (
       <div className="flex items-center gap-1" title="Connecting to live stream...">
-        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: 'var(--tone-warn)' }} />
+        <span className="h-1.5 w-1.5 rounded-full" style={{ background: 'var(--tone-warn)' }} />
         <span className="text-[10px] font-bold tracking-wider font-mono uppercase hidden sm:inline" style={{ color: 'var(--tone-warn)' }}>
           WAIT
         </span>
@@ -46,7 +46,7 @@ const StreamAgeBadge = memo(function StreamAgeBadge({ connectionState, lastUpdat
   if (tickAgeSec > 3) {
     return (
       <div className="flex items-center gap-1" title={`Stream Delayed • Last tick ${tickAgeSec}s ago`}>
-        <span className="h-1.5 w-1.5 rounded-full animate-pulse" style={{ background: 'var(--tone-warn)' }} />
+        <span className="h-1.5 w-1.5 rounded-full" style={{ background: 'var(--tone-warn)' }} />
         <span className="text-[10px] font-bold font-mono uppercase hidden sm:inline" style={{ color: 'var(--tone-warn)' }}>
           {tickAgeSec}s
         </span>
@@ -181,7 +181,7 @@ export default function LiveTickerRibbon({
         style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
       >
         {loading ? (
-          <span className="text-[10px] font-mono animate-pulse px-1" style={{ color: 'var(--color-muted)' }}>
+          <span className="text-[10px] font-mono px-1" style={{ color: 'var(--color-muted)' }}>
             Connecting live multi-asset stream...
           </span>
         ) : (

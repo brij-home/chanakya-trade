@@ -1,7 +1,9 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, lazy, Suspense } from 'react'
 import { useNotificationStore } from '../../store/notificationStore'
 import { useAPI } from '../../hooks/useAPI'
-import NotificationDropdown from './NotificationDropdown'
+import ErrorBoundary from '../ErrorBoundary'
+
+const NotificationDropdown = lazy(() => import('./NotificationDropdown'))
 
 /**
  * NotificationBell — institutional top-navigation bell icon with unread count badge
@@ -76,14 +78,20 @@ export default function NotificationBell({ onOpenOrderTicket }) {
         )}
       </button>
 
-      {/* Dropdown Menu */}
-      <NotificationDropdown
-        isOpen={isDropdownOpen}
-        onClose={() => setDropdownOpen(false)}
-        onOpenOrderTicket={onOpenOrderTicket}
-        onRefresh={() => fetchAlerts(callRef.current, true)}
-        isLoading={isLoading}
-      />
+      {/* Dropdown Menu (lazy-loaded on open) */}
+      {isDropdownOpen && (
+        <ErrorBoundary title="Notifications Dropdown">
+          <Suspense fallback={null}>
+            <NotificationDropdown
+              isOpen={isDropdownOpen}
+              onClose={() => setDropdownOpen(false)}
+              onOpenOrderTicket={onOpenOrderTicket}
+              onRefresh={() => fetchAlerts(callRef.current, true)}
+              isLoading={isLoading}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </div>
   )
 }

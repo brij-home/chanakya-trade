@@ -282,7 +282,8 @@ def test_fno_only_ingestion_rejects_cash_desk_and_keeps_derivative_contracts(
         stop_loss=18,
         target_level=26,
         option_type="CE",
-        contract_symbol="SBIN26DEC800CE",
+        contract_symbol="SBIN27JAN800CE",
+        expiry_date="2027-01-25",
         metrics={
             "volume": 1_500_000,
             "oi": 1_500_000,

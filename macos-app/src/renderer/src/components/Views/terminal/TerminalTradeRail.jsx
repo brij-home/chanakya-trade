@@ -399,7 +399,7 @@ export default function TerminalTradeRail({
               const levels = [
                 { label: 'Breakeven Level', price: breakevenPrice, note: isShortSetup ? '−0.2% buffer' : '+0.2% buffer', color: 'var(--color-cyan)' },
                 { label: '2R Scale-Out', price: setup.target_1, note: isShortSetup ? 'Cover 50% qty' : 'Sell 50% qty', color: 'var(--color-emerald)' },
-                { label: 'Chandelier Trail', price: chandelierPrice, note: atrProxy != null ? `3× ATR (₹${atrProxy.toFixed(0)})` : '3× ATR (pending)', color: 'var(--color-gold)' },
+                { label: 'Chandelier Trail', price: chandelierPrice, note: atrProxy != null ? `3× ATR (₹${atrProxy.toFixed(0)})` : '3× ATR (unavailable)', color: 'var(--color-gold)' },
                 { label: '3.5R Final Exit', price: setup.target_2, note: isShortSetup ? 'Full cover exit' : 'Full exit', color: 'var(--color-emerald)' },
               ]
               return (

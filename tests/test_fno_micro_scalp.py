@@ -89,7 +89,7 @@ def test_fno_micro_scalp_opening_catalyst_bullish():
     assert "Micro Scalp" in a.headline
 
 
-def test_fno_micro_scalp_suppressed_during_midday_chop():
+def test_fno_micro_scalp_suppressed_during_midday_chop(monkeypatch):
     """Verify that single-stock micro-scalp breakouts are suppressed during 11:15–13:15 IST midday lull."""
     # 12:15 IST (midday lull)
     ref_dt = datetime(2026, 11, 14, 12, 15, tzinfo=IST)
@@ -99,10 +99,10 @@ def test_fno_micro_scalp_suppressed_during_midday_chop():
         _make_mock_contract("APOLLOHOSP8500CE", 8500.0, "CE", 170.0, vol=500, oi=1200),
     ]
 
-    with (
-        patch("engine.position_sizer.get_lot_size", return_value=125),
-        patch("engine.detectors.index_micro_scalp.os.environ.get", return_value="0"),
-    ):
+    monkeypatch.setenv("CHANAKYA_TESTING", "0")
+    monkeypatch.setenv("DEPLOY_MODE", "prod")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    with patch("engine.position_sizer.get_lot_size", return_value=125):
         alerts = detect_fno_micro_scalp(
             underlying="APOLLOHOSP",
             spot=spot,

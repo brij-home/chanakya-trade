@@ -210,6 +210,26 @@ const AutoAlertCard = memo(function AutoAlertCard({
                 </div>
               )}
 
+              {/* Empirical Edge Playbook Tier Badge */}
+              {alert.playbook_tier && alert.playbook_tier !== 'UNRATED' && (
+                <span
+                  className={`text-[10px] px-1 py-px rounded font-black font-mono whitespace-nowrap border ${
+                    alert.playbook_tier === 'CORE_EDGE'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+                      : alert.playbook_tier === 'SHADOW_QUARANTINE'
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/35'
+                      : 'bg-amber-500/20 text-amber-300 border-amber-500/35'
+                  }`}
+                  title={`Edge Playbook tier: ${alert.playbook_tier} · Size ${alert.playbook_size_mult ?? 1}×${alert.playbook_oos_exp_r != null ? ` · OOS ${Number(alert.playbook_oos_exp_r) >= 0 ? '+' : ''}${Number(alert.playbook_oos_exp_r).toFixed(3)}R` : ''}`}
+                >
+                  {alert.playbook_tier === 'CORE_EDGE'
+                    ? 'CORE'
+                    : alert.playbook_tier === 'SHADOW_QUARANTINE'
+                    ? 'SHADOW 0×'
+                    : `PROB ${alert.playbook_size_mult ?? 0.5}×`}
+                </span>
+              )}
+
               {/* Order Flow & Broker Depth Feed Status */}
               {isTest ? (
                 <span className="text-[10px] px-1 py-px rounded font-black bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap" title="Simulated test environment">

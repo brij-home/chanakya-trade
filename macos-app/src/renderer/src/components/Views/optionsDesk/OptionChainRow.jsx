@@ -242,7 +242,7 @@ const OptionChainRow = memo(function OptionChainRow({
                   }}
                   className={`text-[9px] tracking-wider uppercase px-1 py-0.5 rounded font-black cursor-pointer shadow-xs border ${
                     isMarketOpen
-                      ? 'bg-cyan-400 text-slate-950 animate-pulse border-cyan-300/40'
+                      ? 'bg-cyan-400 text-slate-950 border-cyan-300/40'
                       : 'bg-cyan-950 text-cyan-300 border-cyan-700/60'
                   }`}
                   title={isMarketOpen ? 'Click to view Actionable Profit Roadmap' : 'Pre-market Watch: Settled prior session levels (Opens 09:15 IST)'}
@@ -322,7 +322,7 @@ const OptionChainRow = memo(function OptionChainRow({
                   }}
                   className={`text-[9px] tracking-wider uppercase px-1 py-0.5 rounded font-black cursor-pointer shadow-xs border ${
                     isMarketOpen
-                      ? 'bg-cyan-400 text-slate-950 animate-pulse border-cyan-300/40'
+                      ? 'bg-cyan-400 text-slate-950 border-cyan-300/40'
                       : 'bg-cyan-950 text-cyan-300 border-cyan-700/60'
                   }`}
                   title={isMarketOpen ? 'Click to view Actionable Profit Roadmap' : 'Pre-market Watch: Settled prior session levels (Opens 09:15 IST)'}
@@ -431,7 +431,7 @@ const OptionChainRow = memo(function OptionChainRow({
                   }}
                   className={`text-[9px] tracking-wider uppercase px-1 py-0.5 rounded font-black cursor-pointer shadow-xs border ${
                     isMarketOpen
-                      ? 'bg-rose-500 text-white animate-pulse border-rose-400/40'
+                      ? 'bg-rose-500 text-white border-rose-400/40'
                       : 'bg-rose-950 text-rose-300 border-rose-700/60'
                   }`}
                   title={isMarketOpen ? 'Click to view Actionable Profit Roadmap' : 'Pre-market Watch: Settled prior session levels (Opens 09:15 IST)'}
@@ -533,7 +533,7 @@ const OptionChainRow = memo(function OptionChainRow({
                   }}
                   className={`text-[9px] tracking-wider uppercase px-1 py-0.5 rounded font-black cursor-pointer shadow-xs border ${
                     isMarketOpen
-                      ? 'bg-rose-500 text-white animate-pulse border-rose-400/40'
+                      ? 'bg-rose-500 text-white border-rose-400/40'
                       : 'bg-rose-950 text-rose-300 border-rose-700/60'
                   }`}
                   title={isMarketOpen ? 'Click to view Actionable Profit Roadmap' : 'Pre-market Watch: Settled prior session levels (Opens 09:15 IST)'}
