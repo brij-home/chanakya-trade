@@ -34,7 +34,7 @@
     "@babel/parser": "^7.29.8",
     "@babel/traverse": "^7.29.8",
     "@biomejs/biome": "^2.5.13",
-    "@testing-library/jest-dom": "^7.0.1",
+    "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@vitejs/plugin-react": "^4.7.0",
     "@vitest/ui": "^5.0.5",
