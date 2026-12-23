@@ -486,7 +486,9 @@ def validate_statutory_friction_expectancy(
                 for _cand in _lot_candidates:
                     if not _cand:
                         continue
-                    _l = get_fno_lot_size(str(_cand))
+                    _l = get_fno_lot_size(
+                        str(_cand), expiry_date=getattr(alert, "expiry_date", None)
+                    )
                     if _l and _l > 1:
                         resolved_lot = _l
                         break

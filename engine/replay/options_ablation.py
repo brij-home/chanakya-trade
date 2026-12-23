@@ -134,6 +134,7 @@ def run_staged_detector_ablation(
     max_vpin: float = 0.85,
     min_er: float = 0.20,
     event_elevated_mask: Optional[Sequence[bool]] = None,
+    expiry_date: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Evaluate marginal causal filter lift across 4 staged feature ablations with Purged WF + DSR.
 
@@ -150,7 +151,7 @@ def run_staged_detector_ablation(
         try:
             from market.instruments import get_fno_lot_size
 
-            eff_qty = int(get_fno_lot_size(str(symbol)) or 0)
+            eff_qty = int(get_fno_lot_size(str(symbol), expiry_date=expiry_date) or 0)
         except Exception as exc_lot:
             logger.debug("[OptionsReplay] Lot resolution skipped for %s: %s", symbol, exc_lot)
             eff_qty = 0

@@ -321,7 +321,7 @@ def resolve_segment_profile(
     ):
         from engine.position_sizer import get_lot_size
 
-        lot = get_lot_size(symbol)
+        lot = get_lot_size(symbol, expiry_date=expiry_date)
         if lot <= 1:
             lot = STANDARD_LOT_SIZES.get(clean, 1)
         return "COMMODITY_MCX", lot, True
