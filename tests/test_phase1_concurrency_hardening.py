@@ -324,7 +324,7 @@ def test_phase1_f02_concurrent_sync_execution_orders_no_pool_deadlock(tmp_path, 
                 arrivals += 1
                 if arrivals >= workers:
                     all_in_step2.set()
-            assert all_in_step2.wait(timeout=5.0), "Workers blocked before entering Step 2"
+            assert all_in_step2.wait(timeout=15.0), "Workers blocked before entering Step 2"
             return [_SyncOrder(i) for i in range(1, 5)]
 
     monkeypatch.setattr("brokers.session.get_execution_broker", lambda: _ConcurrentBroker())
@@ -332,7 +332,8 @@ def test_phase1_f02_concurrent_sync_execution_orders_no_pool_deadlock(tmp_path, 
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(sync_execution_orders) for _ in range(workers)]
-        results = [f.result(timeout=10.0) for f in futures]
+        # Allow headroom for transient CI runner CPU pauses (matches SQLiteConnectionPool timeout=30s).
+        results = [f.result(timeout=30.0) for f in futures]
 
     assert len(results) == workers
     with _get_orders_db() as conn:

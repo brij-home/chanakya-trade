@@ -43,7 +43,8 @@ _REPO_LEGACY_EOD_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "eo
 DEFAULT_EOD_DB_PATH = app_data_path("eod_bars.db")
 
 _store_lock = threading.RLock()
-_local_connections: dict[int, sqlite3.Connection] = {}
+_thread_local = threading.local()
+_conn_generation = 0
 
 # ── L1 In-Memory Process Caches ──────────────────────────────────────
 _L1_MAX_ITEMS = max(64, int(os.environ.get("CHANAKYA_EOD_L1_MAX_ITEMS", "256")))
@@ -82,36 +83,49 @@ def _get_db_path() -> Path:
     return canonical
 
 
-def _get_connection() -> sqlite3.Connection:
-    """Thread-local SQLite connection with WAL journal mode and dead-thread eviction."""
-    tid = threading.get_ident()
-    conn = _local_connections.get(tid)
-    if conn is None:
-        with _store_lock:
-            conn = _local_connections.get(tid)
-            if conn is None:
-                # Reclaim connections leaked by exited transient worker threads
-                if len(_local_connections) >= 16:
-                    alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
-                    for dead_tid in [k for k in list(_local_connections) if k not in alive_tids]:
-                        dead_conn = _local_connections.pop(dead_tid, None)
-                        if dead_conn is not None:
-                            try:
-                                dead_conn.close()
-                            except Exception as exc_dc:
-                                logger.debug(
-                                    "[eod_store] Dead thread connection close note: %s", exc_dc
-                                )
-                from engine.db_pool import open_sqlite_connection
+def _close_thread_local_connection() -> None:
+    """Close only the calling thread's cached SQLite connection (never cross-thread)."""
+    conn: Optional[sqlite3.Connection] = getattr(_thread_local, "conn", None)
+    _thread_local.conn = None
+    _thread_local.db_path = None
+    _thread_local.gen = -1
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception as exc:
+            logger.debug("[eod_store] Thread-local connection close note: %s", exc)
 
-                db_path = _get_db_path()
-                conn = open_sqlite_connection(
-                    db_path,
-                    timeout_sec=30.0,
-                    check_same_thread=False,
-                    page_cache_kb=8000,
-                )
-                _local_connections[tid] = conn
+
+def _get_connection() -> sqlite3.Connection:
+    """Thread-local SQLite connection with WAL journal mode and generation-based refresh.
+
+    Uses ``threading.local()`` with ``check_same_thread=True`` so exited transient
+    threads release their own connection naturally without unsafe cross-thread
+    ``conn.close()`` calls (which can SIGSEGV active readers in SQLite).
+    """
+    db_path = _get_db_path()
+    db_key = os.path.abspath(os.fspath(db_path))
+    gen = _conn_generation
+    conn: Optional[sqlite3.Connection] = getattr(_thread_local, "conn", None)
+    if (
+        conn is None
+        or getattr(_thread_local, "gen", -1) != gen
+        or getattr(_thread_local, "db_path", None) != db_key
+    ):
+        _close_thread_local_connection()
+        from engine.db_pool import open_sqlite_connection
+
+        # Serialize connection creation / initial PRAGMA setup across threads on fresh DBs.
+        with _store_lock:
+            conn = open_sqlite_connection(
+                db_path,
+                timeout_sec=30.0,
+                check_same_thread=True,
+                page_cache_kb=8000,
+            )
+        _thread_local.conn = conn
+        _thread_local.db_path = db_key
+        _thread_local.gen = gen
     return conn
 
 
@@ -123,14 +137,11 @@ def _clean_eod_symbol(symbol: str) -> str:
 
 
 def reset_store_connections() -> None:
-    """Closes all cached connections and clears L1 caches (useful for testing or connection refresh)."""
+    """Invalidate cached connections safely (closes current thread immediately) and clear L1 caches."""
+    global _conn_generation
     with _store_lock:
-        for tid, conn in list(_local_connections.items()):
-            try:
-                conn.close()
-            except Exception as e:
-                logger.warning(f"[eod_store] Error closing connection for thread {tid}: {e}")
-        _local_connections.clear()
+        _conn_generation += 1
+    _close_thread_local_connection()
     clear_l1_caches()
 
 
