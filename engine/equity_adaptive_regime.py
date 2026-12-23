@@ -208,7 +208,11 @@ def get_equity_time_of_day_phase(dt: Optional[datetime] = None) -> tuple[str, bo
         return "MIDDAY_CHOP", True
     elif dtime(13, 15) <= t < dtime(15, 0):
         return "AFTERNOON_EXPANSION", False
-    elif dtime(15, 0) <= t <= max(dtime(15, 30), cas_start):
+    elif (
+        dtime(15, 0)
+        <= t
+        <= max(cash_continuous_close(now_dt.date(), cas_eligible=False), cas_start)
+    ):
         return "CLOSING_AUCTION", False
     return "OFF_MARKET", False
 

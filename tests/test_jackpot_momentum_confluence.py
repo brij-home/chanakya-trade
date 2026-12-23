@@ -207,7 +207,23 @@ class TestJackpotMomentumConfluence:
 
         assert "JACKPOT MOMENTUM IGNITION" in jackpot_alert.headline
         assert jackpot_alert.confidence >= 80
-        assert jackpot_alert.is_do_not_miss is True
+        # Off-market / no-broker runs lack verified L2/VOI/live-option telemetry, so DNM stays fail-closed False.
+        plan = jackpot_alert.actionable_plan or {}
+        metrics = jackpot_alert.metrics or {}
+        mtscm_tier = str(
+            (
+                ((metrics.get("quality_gate_verdict") or {}).get("metrics") or {}).get("mtscm")
+                or {}
+            ).get("tier")
+            or ""
+        ).upper()
+        if (plan.get("option_plan") or {}).get("is_estimated") or mtscm_tier in (
+            "INSUFFICIENT_TELEMETRY",
+            "DEFENSIVE_VETO",
+        ):
+            assert jackpot_alert.is_do_not_miss is False
+        else:
+            assert jackpot_alert.is_do_not_miss is True
 
         # Verify formatting for Telegram
         tg_text = render_auto_alert(jackpot_alert)

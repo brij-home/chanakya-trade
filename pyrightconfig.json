@@ -1,0 +1,23 @@
+{
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "basic",
+  "include": [
+    "engine/foundation_integrity.py",
+    "engine/foundation_schema_rebuild.py",
+    "engine/index_adaptive_mandate.py",
+    "engine/alert_types.py",
+    "market/fyers_tbt_eligibility.py",
+    "market/options_formatting.py",
+    "market/options_gex_skew.py",
+    "scripts/pyright_changed.py",
+    "scripts/archive_legacy_dbs.py"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    ".venv",
+    ".pytest_trading_platform",
+    "macos-app/node_modules"
+  ],
+  "reportMissingImports": "warning",
+  "reportMissingModuleSource": "none"
+}

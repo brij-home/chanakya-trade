@@ -767,3 +767,22 @@ async def get_system_regime():
         return payload
 
     return JSONResponse(await asyncio.to_thread(_compute))
+
+
+@router.get("/api/system/foundation-integrity", tags=["System"])
+async def get_foundation_integrity(request: Request) -> JSONResponse:
+    """Read-only Foundation Integrity Sentinel verdict across L1–L6 (30s cached, zero mutations)."""
+    from engine.foundation_integrity import run_foundation_integrity_audit
+    from market.single_flight_cache import BoundedTTLCache
+
+    cache = getattr(get_foundation_integrity, "_cache", None)
+    if cache is None:
+        cache = BoundedTTLCache(ttl_seconds=30.0, max_size=2, name="foundation_integrity_api")
+        get_foundation_integrity._cache = cache  # type: ignore[attr-defined]
+    refresh = request.query_params.get("refresh") in ("1", "true")
+    cached = None if refresh else cache.get("latest")
+    if isinstance(cached, dict):
+        return JSONResponse(cached)
+    report = await asyncio.to_thread(run_foundation_integrity_audit)
+    cache.set("latest", report)
+    return JSONResponse(report)

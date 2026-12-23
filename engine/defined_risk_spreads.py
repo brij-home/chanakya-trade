@@ -124,11 +124,11 @@ class DefinedRiskSpread:
         }
 
 
-def _get_lot_size(symbol: str) -> int:
+def _get_lot_size(symbol: str, expiry_date: Optional[Any] = None) -> int:
     try:
         from market.instruments import get_fno_lot_size
 
-        ls = get_fno_lot_size(symbol)
+        ls = get_fno_lot_size(symbol, expiry_date=expiry_date)
         if ls and ls > 0:
             return ls
     except Exception as e_suppressed:
@@ -766,7 +766,7 @@ def build_defined_risk_spread(
     if lot_size is not None and int(lot_size) > 0:
         lots = int(lot_size)
     else:
-        _base_lot = _get_lot_size(sym)
+        _base_lot = _get_lot_size(sym, expiry_date=expiry_date)
         try:
             from market.rule_schedule import effective_lot_size
 

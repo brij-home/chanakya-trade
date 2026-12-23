@@ -163,6 +163,16 @@ def detect_smt_sweep(
         dist_to_dh_pct = (day_high - spot) / max(1.0, day_high) * 100.0
         # Testing or swept day high (within 0.28% of Day High)
         is_near_high = -0.15 <= dist_to_dh_pct <= 0.28
+        # Opening-discovery integrity (09:20-09:45 IST): a 10-25m intraday high is NOT yet an
+        # established institutional liquidity pool unless anchored to PDH or CPR confluence.
+        if is_near_high and not is_test_env and curr_t < dtime(9, 45):
+            _near_pdh = bool(
+                prev_day_high
+                and prev_day_high > 0
+                and abs(spot - float(prev_day_high)) / max(1.0, float(prev_day_high)) <= 0.0035
+            )
+            if not (_near_pdh or cpr_bear.has_confluence):
+                is_near_high = False
         if cpr_bear.is_vetoed:
             is_near_high = False
 
@@ -237,8 +247,25 @@ def detect_smt_sweep(
                             if clean_sym == "NIFTY"
                             else (10.0 if clean_sym in ("BANKNIFTY", "SENSEX") else 1.0)
                         )
-                        sl_spot = round(day_high + tick_step * 2.0, 1)
-                        risk_pts = max(15.0, sl_spot - spot)
+                        try:
+                            from engine.alert_scrutiny import (
+                                get_dynamic_index_min_sl_floor,
+                            )
+
+                            _min_sl_floor = float(
+                                get_dynamic_index_min_sl_floor(clean_sym, spot=spot) or 15.0
+                            )
+                        except Exception:
+                            _min_sl_floor = (
+                                20.0
+                                if clean_sym == "NIFTY"
+                                else (45.0 if clean_sym in ("BANKNIFTY", "SENSEX") else 12.0)
+                            )
+                        _raw_sl_spot = round(day_high + tick_step * 2.0, 1)
+                        # Enforce dynamic volatility floor so SMT_SWEEP stops are never killed
+                        # by our own Sub-Noise Spot Trap gate (e.g. 4.0 pts < 16.4 pts NIFTY floor).
+                        sl_spot = round(max(_raw_sl_spot, spot + _min_sl_floor * 0.85), 1)
+                        risk_pts = max(_min_sl_floor * 0.85, sl_spot - spot)
 
                         # Option SL pegged to ~15-20% risk or derived from spot delta
                         opt_sl = round(max(0.5, pe_ltp * 0.82), 1)
@@ -276,6 +303,7 @@ def detect_smt_sweep(
                             direction="BEARISH",
                             stage="IGNITED",
                             entry_type="MOMENTUM_STOP_LIMIT",
+                            setup_style="REVERSAL",
                             ltp=pe_ltp,
                             trigger_level=trigger_p,
                             stop_loss=opt_sl,
@@ -338,7 +366,6 @@ def detect_smt_sweep(
                                 "invalidation_spot": sl_spot,
                                 "ad_ratio": ad_ratio,
                                 "is_locomotive_polarized": is_loco,
-                                "is_institutional_thrust": True,
                                 "smart_money_score": 92
                                 + (3 if cpr_bear.confluence_tag == "CPR_TOP_CONFLUENCE" else 0),
                                 "cpr": cpr_bear.cpr_data,
@@ -360,7 +387,7 @@ def detect_smt_sweep(
                                         max(spot, day_high or spot),
                                         min(spot, day_high or spot),
                                     ),
-                                    htf_target=t1_spot,
+                                    htf_target=t2_spot,
                                     df_ltf=ohlcv_5m,
                                     ltp=spot,
                                 )
@@ -381,6 +408,16 @@ def detect_smt_sweep(
         dist_to_dl_pct = (spot - day_low) / max(1.0, day_low) * 100.0
         # Testing or swept day low (within 0.28% of Day Low)
         is_near_low = -0.15 <= dist_to_dl_pct <= 0.28
+        # Opening-discovery integrity (09:20-09:45 IST): a 10-25m intraday low is NOT yet an
+        # established institutional liquidity pool unless anchored to PDL or CPR confluence.
+        if is_near_low and not is_test_env and curr_t < dtime(9, 45):
+            _near_pdl = bool(
+                prev_day_low
+                and prev_day_low > 0
+                and abs(spot - float(prev_day_low)) / max(1.0, float(prev_day_low)) <= 0.0035
+            )
+            if not (_near_pdl or cpr_bull.has_confluence):
+                is_near_low = False
         if cpr_bull.is_vetoed:
             is_near_low = False
 
@@ -457,8 +494,25 @@ def detect_smt_sweep(
                             if clean_sym == "NIFTY"
                             else (10.0 if clean_sym in ("BANKNIFTY", "SENSEX") else 1.0)
                         )
-                        sl_spot = round(day_low - tick_step * 2.0, 1)
-                        risk_pts = max(15.0, spot - sl_spot)
+                        try:
+                            from engine.alert_scrutiny import (
+                                get_dynamic_index_min_sl_floor,
+                            )
+
+                            _min_sl_floor_b = float(
+                                get_dynamic_index_min_sl_floor(clean_sym, spot=spot) or 15.0
+                            )
+                        except Exception:
+                            _min_sl_floor_b = (
+                                20.0
+                                if clean_sym == "NIFTY"
+                                else (45.0 if clean_sym in ("BANKNIFTY", "SENSEX") else 12.0)
+                            )
+                        _raw_sl_spot_b = round(day_low - tick_step * 2.0, 1)
+                        # Enforce dynamic volatility floor so SMT_SWEEP stops are never killed
+                        # by our own Sub-Noise Spot Trap gate (e.g. 4.0 pts < 16.4 pts NIFTY floor).
+                        sl_spot = round(min(_raw_sl_spot_b, spot - _min_sl_floor_b * 0.85), 1)
+                        risk_pts = max(_min_sl_floor_b * 0.85, spot - sl_spot)
 
                         opt_sl = round(max(0.5, ce_ltp * 0.82), 1)
                         opt_risk = max(2.0, ce_ltp - opt_sl)
@@ -489,6 +543,7 @@ def detect_smt_sweep(
                             direction="BULLISH",
                             stage="IGNITED",
                             entry_type="MOMENTUM_STOP_LIMIT",
+                            setup_style="REVERSAL",
                             ltp=ce_ltp,
                             trigger_level=trigger_p,
                             stop_loss=opt_sl,
@@ -550,7 +605,6 @@ def detect_smt_sweep(
                                 "spot_at_sweep": spot,
                                 "invalidation_spot": sl_spot,
                                 "ad_ratio": ad_ratio,
-                                "is_institutional_thrust": True,
                                 "smart_money_score": 90
                                 + (3 if cpr_bull.confluence_tag == "CPR_BOTTOM_CONFLUENCE" else 0),
                                 "cpr": cpr_bull.cpr_data,
@@ -572,7 +626,7 @@ def detect_smt_sweep(
                                         max(spot, day_low or spot),
                                         min(spot, day_low or spot),
                                     ),
-                                    htf_target=t1_spot,
+                                    htf_target=t2_spot,
                                     df_ltf=ohlcv_5m,
                                     ltp=spot,
                                 )

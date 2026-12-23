@@ -270,7 +270,7 @@ async def skill_insider_radar(symbol: Optional[str] = None):
 
 @router.get("/multibagger/institutional_edge_radar")
 @router.post("/multibagger/institutional_edge_radar")
-def skill_institutional_edge_radar(symbol: Optional[str] = None):
+async def skill_institutional_edge_radar(symbol: Optional[str] = None):
     """Unified Master Institutional Edge Matrix combining all 6 pillars into a single conviction ranker."""
     try:
         from analysis.institutional_convergence import (
@@ -279,10 +279,10 @@ def skill_institutional_edge_radar(symbol: Optional[str] = None):
         )
 
         if symbol:
-            rep = evaluate_master_institutional_convergence(symbol)
+            rep = await asyncio.to_thread(evaluate_master_institutional_convergence, symbol)
             return _ok({"institutional_edge": rep.to_dict()})
 
-        radar = scan_master_institutional_radar()
+        radar = await asyncio.to_thread(scan_master_institutional_radar)
         return _ok({"institutional_edge_radar": [r.to_dict() for r in radar], "count": len(radar)})
     except Exception as e:
         raise _err(str(e))

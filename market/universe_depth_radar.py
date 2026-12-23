@@ -762,10 +762,17 @@ def get_universe_depth_radar(
         logger.debug(f"[universe_depth_radar] Auto-subscribe error: {e_sub}")
 
     # Auto-subscribe eligible candidate futures/equities to Fyers TBT Scout pool ONLY when free slots remain
+    # (Skip on control plane where WS/TBT ownership is delegated to compute worker.)
     if nse_open:
         global _last_radar_tbt_warm_ts
         now_tbt_w = time.time()
-        if (now_tbt_w - _last_radar_tbt_warm_ts) >= 30.0:
+        try:
+            from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+            _tbt_delegated = bool(is_broker_ws_delegated_to_compute())
+        except Exception:
+            _tbt_delegated = False
+        if not _tbt_delegated and (now_tbt_w - _last_radar_tbt_warm_ts) >= 30.0:
             try:
                 from market.fyers_tbt_manager import (
                     MAX_TBT_SYMBOLS,

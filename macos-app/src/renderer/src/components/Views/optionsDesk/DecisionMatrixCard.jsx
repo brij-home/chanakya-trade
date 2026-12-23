@@ -69,7 +69,9 @@ export default function DecisionMatrixCard({
         <div className="text-right">
           <span className="text-[11px] text-muted block font-mono">ALGORITHMIC VERDICT</span>
           <span className={`text-xs font-bold font-mono px-2 py-0.5 rounded border ${
-            decisionMatrix.bias.includes('BULL')
+            decisionMatrix.type === 'STAND_DOWN'
+              ? 'bg-slate-500/15 border-slate-500/30 text-slate-400'
+              : decisionMatrix.bias.includes('BULL')
               ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
               : decisionMatrix.bias.includes('BEAR')
               ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-400'
@@ -123,12 +125,26 @@ export default function DecisionMatrixCard({
             <span>1. GEX REGIME</span>
             <HelpHint metricKey="gex" size="xs" />
           </div>
-          <span className={decisionMatrix.isPosGamma ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
-            {decisionMatrix.isPosGamma ? '+GEX PINNING' : '-GEX EXPANSION'}
+          <span className={
+            decisionMatrix.isTransitionZone
+              ? 'text-amber font-bold'
+              : decisionMatrix.isPosGamma
+              ? 'text-emerald-600 dark:text-emerald-400 font-bold'
+              : 'text-rose-600 dark:text-rose-400 font-bold'
+          }>
+            {decisionMatrix.isTransitionZone
+              ? 'TRANSITION'
+              : decisionMatrix.isPosGamma
+              ? '+GEX PINNING'
+              : '-GEX EXPANSION'}
           </span>
         </div>
         <div className="text-xs font-bold text-text">
-          {decisionMatrix.isPosGamma ? 'Long Gamma (Pinning)' : 'Short Gamma (Breakout)'}
+          {decisionMatrix.isTransitionZone
+            ? 'Near Flip (±0.15%)'
+            : decisionMatrix.isPosGamma
+            ? 'Long Gamma (Pinning)'
+            : 'Short Gamma (Breakout)'}
         </div>
         <div className="text-[11px] text-muted flex justify-between pt-0.5">
           <span>Flip: {data?.zero_gamma ? `₹${Number(data.zero_gamma).toLocaleString('en-IN')}` : '—'}</span>
@@ -221,8 +237,8 @@ export default function DecisionMatrixCard({
         <div className="text-xs font-bold text-text flex items-center justify-between gap-1">
           <span>±{decisionMatrix.expected1DMove} pts (±{decisionMatrix.expected1DMovePct}%)</span>
           {atmStraddle && (
-            <span className="text-[10.5px] font-mono text-indigo-400" title="ATM Straddle price (market-implied expiry move)">
-              Strad: ₹{atmStraddle.price.toFixed(0)} (±{atmStraddle.pct}%)
+            <span className="text-[10.5px] font-mono text-indigo-400" title={`ATM Straddle price (${decisionMatrix.dteDays || '—'}-DTE expiry-implied move)`}>
+              {decisionMatrix.dteDays ? `${decisionMatrix.dteDays}D ` : ''}Strad: ₹{atmStraddle.price.toFixed(0)} (±{atmStraddle.pct}%)
             </span>
           )}
         </div>
@@ -288,9 +304,14 @@ export default function DecisionMatrixCard({
           ) : (
             <button
               disabled
-              className="px-3 py-1.5 rounded-lg bg-surface border border-border/60 text-muted font-mono text-xs opacity-60 cursor-not-allowed flex items-center gap-1.5"
+              className="px-3 py-1.5 rounded-lg bg-surface border border-border/60 text-muted font-mono text-xs opacity-70 cursor-not-allowed flex items-center gap-1.5"
             >
-              <span>🔒</span> {dataState === 'BROKER_REQUIRED' ? 'Broker Required' : 'Awaiting Legs'}
+              <span>{decisionMatrix.type === 'STAND_DOWN' ? '⏸' : '🔒'}</span>{' '}
+              {dataState === 'BROKER_REQUIRED'
+                ? 'Broker Required'
+                : decisionMatrix.type === 'STAND_DOWN'
+                ? 'Stand Down — No Edge'
+                : 'Awaiting Legs'}
             </button>
           )}
 
@@ -372,6 +393,22 @@ export default function DecisionMatrixCard({
             <span className="text-muted text-[11px] block">R:R Ratio</span>
             <span className="text-cyan-400 font-bold font-mono">{decisionMatrix.riskReward}</span>
           </div>
+          {decisionMatrix.expectedValuePts != null && (
+            <div>
+              <span className="text-muted text-[11px] block" title="Pre-cost expected value per unit using BS win probability">EV (pre-cost)</span>
+              <span className={`font-bold font-mono ${decisionMatrix.expectedValuePts > 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {decisionMatrix.expectedValuePts >= 0 ? '+' : ''}{decisionMatrix.expectedValuePts} pts
+              </span>
+            </div>
+          )}
+          {data?.estimated_2leg_charges_rs != null && (
+            <div>
+              <span className="text-muted text-[11px] block" title="Estimated statutory roundtrip charges (Apr 2026 STT, brokerage, GST, txn, stamp) for 1-lot 2-leg ATM spread">Est. Charges (2L)</span>
+              <span className="font-bold font-mono text-amber">
+                ₹{Math.round(Number(data.estimated_2leg_charges_rs)).toLocaleString('en-IN')}
+              </span>
+            </div>
+          )}
           <div>
             <span className="text-muted text-[11px] block">Breakeven</span>
             <span className="text-text font-bold font-mono">{decisionMatrix.breakeven}</span>

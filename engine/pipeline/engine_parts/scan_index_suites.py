@@ -436,6 +436,28 @@ class EngineScanIndexSuitesMixin:
 
                 local_alerts.extend(alerts)
 
+                # Reuse identical RAM bars/VWAP/chain for symmetric conditional WATCH trigger
+                if vwap_val and vwap_val > 0 and df_5m is not None and len(df_5m) >= 4:
+                    try:
+                        from engine.detectors.round_strike_sweep_reclaim import (
+                            detect_round_strike_sweep_reclaim,
+                        )
+
+                        local_alerts.extend(
+                            detect_round_strike_sweep_reclaim(
+                                underlying=sym,
+                                spot=spot,
+                                vwap=vwap_val,
+                                ohlcv_5m=df_5m,
+                                chain=chain,
+                                ref_time=now_dt,
+                            )
+                        )
+                    except Exception as e_rs:
+                        logger.debug(
+                            f"[AutoAlertEngine] Round-strike sweep watch skipped for {sym}: {e_rs}"
+                        )
+
             except Exception as e:
                 logger.debug(f"[AutoAlertEngine] SMT sweep scan error for {sym}: {e}")
 

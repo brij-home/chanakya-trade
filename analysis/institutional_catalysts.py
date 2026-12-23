@@ -151,8 +151,8 @@ CANONICAL_INSTITUTIONAL_CATALYSTS: dict[str, dict[str, Any]] = {
         "dii_holding": 24.6,
         "dii_qoq": 1.8,
     },
-    "HBLPOWER": {
-        "name": "HBL Power Systems Ltd",
+    "HBLENGINE": {
+        "name": "HBL Engineering Ltd",
         "credit": CreditRatingProfile(
             agency="CARE",
             current_rating="CARE A+",
@@ -217,8 +217,8 @@ CANONICAL_INSTITUTIONAL_CATALYSTS: dict[str, dict[str, Any]] = {
         "dii_holding": 13.8,
         "dii_qoq": 0.9,
     },
-    "GMRINFRA": {
-        "name": "GMR Airports Infrastructure Ltd",
+    "GMRAIRPORT": {
+        "name": "GMR Airports Ltd",
         "credit": CreditRatingProfile(
             agency="CRISIL",
             current_rating="CRISIL A",

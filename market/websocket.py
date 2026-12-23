@@ -591,10 +591,11 @@ class WebSocketManager:
 
         # Do not run packet-silence zombie checks during pre-open (08:55-09:15 IST) or when none
         # of the subscribed exchanges (e.g. NSE/BSE during evening MCX hours) are streaming ticks.
+        now = time.time()
         if not self._has_active_streaming_for_subscriptions(sub_snapshot):
+            self._last_streaming_inactive_at = now
             return True
 
-        now = time.time()
         silence_sec = now - self._last_packet_at if self._last_packet_at > 0 else 0.0
         # Adaptive zombie threshold: 15s during active NSE/BSE/F&O peak session,
         # 30s during sparse evening MCX-only or off-market hours.
@@ -611,7 +612,15 @@ class WebSocketManager:
         except Exception as exc_eq:
             logger.debug(f"[WebSocket] Equity market-open check skipped: {exc_eq}")
         _zombie_threshold = 15.0 if (mkt_open and eq_active) else 30.0
-        if self._last_packet_at > 0 and silence_sec > _zombie_threshold:
+        # Guard session-open transitions (e.g. 08:59->09:00 MCX open, 09:14->09:15 NSE open):
+        # never treat prior off-market quiet time as an active-session stall.
+        _last_inactive = float(getattr(self, "_last_streaming_inactive_at", 0.0) or 0.0)
+        _active_elapsed = (now - _last_inactive) if _last_inactive > 0 else silence_sec
+        if (
+            self._last_packet_at > 0
+            and silence_sec > _zombie_threshold
+            and _active_elapsed > _zombie_threshold
+        ):
             logger.warning(
                 f"[WebSocket] 🚨 Zombie WebSocket detected: 0 packets received for {silence_sec:.1f}s "
                 f"during active market session ({sub_count} subscriptions). Triggering proactive reconnect."

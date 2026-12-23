@@ -158,7 +158,17 @@ def select_optimal_index_payoff(
         chosen = "BEAR_PUT_SPREAD" if is_bear else "BULL_CALL_SPREAD"
         mandate = "HEDGED_SPREAD_MANDATORY" if mandate_spread else "SPREAD_PREFERRED"
         free_roll_r = None
-        rationale = f"Elevated IV or capped-momentum breakout regime -> defined-risk {chosen}."
+        _vix_lbl = f"India VIX {float(vix):.1f}" if vix is not None else "VIX unavailable"
+        if vix is not None and float(vix) >= 17.0:
+            rationale = (
+                f"Elevated IV ({_vix_lbl}) -> defined-risk {chosen} reduces vega/theta drag."
+            )
+        elif mandate_spread:
+            rationale = (
+                f"Risk-governor spread mandate ({_vix_lbl}) -> defined-risk {chosen} caps max loss."
+            )
+        else:
+            rationale = f"Capped-momentum breakout regime ({_vix_lbl}) -> defined-risk {chosen}."
 
     spread_payload: Optional[dict[str, Any]] = None
     prov = "UNAVAILABLE"

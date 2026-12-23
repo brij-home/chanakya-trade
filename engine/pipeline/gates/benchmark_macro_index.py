@@ -308,8 +308,10 @@ def run_benchmark_macro_index_gates(ctx: Tier1Context) -> tuple[bool, str, dict[
                     act_str = str(
                         act_plan.get("action", "") if isinstance(act_plan, dict) else ""
                     ).upper()
-                    if "SPREAD" not in act_str:
+                    pref_vehicle = str(getattr(alert, "preferred_vehicle", "") or "").upper()
+                    if "SPREAD" not in act_str and pref_vehicle != "SPREAD_ONLY":
                         flags["heavyweight_confluence_valid"] = False
+                        flags["mandate_defined_risk_spread"] = True
                         return (
                             False,
                             f"Locomotive Tug-of-War Veto: {pol.summary} Naked directional options in low-vol chop (VIX {vix_val:.1f}) suffer rapid theta decay; mandate defined-risk spread.",
@@ -397,12 +399,44 @@ def run_benchmark_macro_index_gates(ctx: Tier1Context) -> tuple[bool, str, dict[
                         or (metrics_dict or {}).get("is_explosive_momentum")
                         or ((metrics_dict or {}).get("roc_momentum") or {}).get("is_accelerating")
                     )
-                    if is_thrust_or_momentum:
+                    # Leader-led VWAP acceptance override (RCA 2026-12-23 SENSEX +432 pt rally):
+                    # When spot is clearly accepting >= 0.15% on the aligned side of VWAP AND
+                    # at least 2 heavyweight leaders align (with <= 1 opposing), downgrade to
+                    # conditional/reduced-size instead of hard-killing the entire move.
+                    _u_sp_hb = float(
+                        getattr(alert, "underlying_spot", 0.0)
+                        or (metrics_dict or {}).get("spot")
+                        or 0.0
+                    )
+                    _u_vw_hb = float((metrics_dict or {}).get("vwap") or 0.0)
+                    _vwap_accepted_hb = bool(
+                        _u_sp_hb > 0
+                        and _u_vw_hb > 0
+                        and (
+                            (_u_sp_hb >= _u_vw_hb * 1.0015)
+                            if is_index_bullish
+                            else (_u_sp_hb <= _u_vw_hb * 0.9985)
+                        )
+                    )
+                    _aligned_cnt_hb = int(
+                        hbcm_meta.get("bullish_count" if is_index_bullish else "bearish_count") or 0
+                    )
+                    _opposed_cnt_hb = int(
+                        hbcm_meta.get("bearish_count" if is_index_bullish else "bullish_count") or 0
+                    )
+                    is_leader_vwap_pass = bool(
+                        _vwap_accepted_hb and _aligned_cnt_hb >= 2 and _opposed_cnt_hb <= 1
+                    )
+                    if is_thrust_or_momentum or is_leader_vwap_pass:
                         logger.info(
                             f"[AlertScrutiny] Heavyweight breadth override for {clean_sym} ({alert.direction}): "
-                            f"Order-flow thrust / ROC acceleration confirmed institutional breakout."
+                            f"{'Order-flow thrust / ROC acceleration' if is_thrust_or_momentum else f'Leader-led VWAP acceptance ({_aligned_cnt_hb} aligned, {_opposed_cnt_hb} opposed)'} confirmed."
                         )
                         flags["heavyweight_confluence_valid"] = True
+                        if is_leader_vwap_pass and not is_thrust_or_momentum:
+                            flags["hbcm_leader_reduced_size"] = True
+                            if isinstance(metrics_dict, dict):
+                                metrics_dict["hbcm_leader_reduced_size"] = True
                     else:
                         flags["heavyweight_confluence_valid"] = False
                         rej_msg = (
@@ -424,12 +458,48 @@ def run_benchmark_macro_index_gates(ctx: Tier1Context) -> tuple[bool, str, dict[
                         clean_sym, target_dir, allow_weighted_fallback=_is_thrust
                     )
                     if hbcm_eval.total_heavyweights > 0 and not hbcm_eval.confluence_pass:
-                        if _is_thrust:
+                        _u_sp_hb2 = float(
+                            getattr(alert, "underlying_spot", 0.0)
+                            or (metrics_dict or {}).get("spot")
+                            or 0.0
+                        )
+                        _u_vw_hb2 = float((metrics_dict or {}).get("vwap") or 0.0)
+                        _vwap_ok_hb2 = bool(
+                            _u_sp_hb2 > 0
+                            and _u_vw_hb2 > 0
+                            and (
+                                (_u_sp_hb2 >= _u_vw_hb2 * 1.0015)
+                                if is_index_bullish
+                                else (_u_sp_hb2 <= _u_vw_hb2 * 0.9985)
+                            )
+                        )
+                        _al_hb2 = int(
+                            getattr(
+                                hbcm_eval,
+                                "bullish_count" if is_index_bullish else "bearish_count",
+                                0,
+                            )
+                            or 0
+                        )
+                        _op_hb2 = int(
+                            getattr(
+                                hbcm_eval,
+                                "bearish_count" if is_index_bullish else "bullish_count",
+                                0,
+                            )
+                            or 0
+                        )
+                        _leader_vwap_ok2 = bool(_vwap_ok_hb2 and _al_hb2 >= 2 and _op_hb2 <= 1)
+                        if _is_thrust or _leader_vwap_ok2:
                             logger.info(
                                 f"[AlertScrutiny] Heavyweight breadth override for {clean_sym} ({target_dir}): "
-                                f"Thrust / momentum active."
+                                f"{'Thrust / momentum active' if _is_thrust else f'Leader-led VWAP acceptance ({_al_hb2} aligned, {_op_hb2} opposed)'}."
                             )
                             flags["heavyweight_confluence_valid"] = True
+                            if _leader_vwap_ok2 and not _is_thrust:
+                                flags["hbcm_leader_reduced_size"] = True
+                                if isinstance(metrics_dict, dict):
+                                    metrics_dict["hbcm_leader_reduced_size"] = True
                         else:
                             flags["heavyweight_confluence_valid"] = False
                             return (

@@ -112,8 +112,12 @@ class DynamicCalibrationContext:
 # ── Helper Evaluators ─────────────────────────────────────────────────────────
 
 
-def get_intraday_phase(dt: Optional[datetime] = None) -> str:
-    """Classify the current IST time into one of the 6 canonical intraday session phases."""
+def get_intraday_phase(dt: Optional[datetime] = None, *, is_expiry_session: bool = False) -> str:
+    """Classify the current IST time into canonical intraday session phases.
+
+    Only emits `EXPIRY_0DTE_GAMMA_UNPIN` when explicit `is_expiry_session=True`
+    is supplied (never by clock alone per SAFETY_CONTRACTS.md).
+    """
     if dt is None:
         dt = datetime.now(IST)
     elif dt.tzinfo is None:
@@ -138,7 +142,7 @@ def get_intraday_phase(dt: Optional[datetime] = None) -> str:
     if t < dtime(14, 45):
         return "AFTERNOON_TREND_IGNITION"
     if t < sq_cutoff:
-        return "EXPIRY_0DTE_GAMMA_UNPIN"
+        return "EXPIRY_0DTE_GAMMA_UNPIN" if is_expiry_session else "LATE_SESSION_EXTENSION"
     if t < deriv_close:
         return "SESSION_MOC_HARDBOARD_CUTOFF"
     return "OFF_MARKET_POSTCLOSE"
@@ -360,9 +364,9 @@ class MarketDynamicsGovernor:
             elif _t_mcx < dtime(22, 30):
                 phase = "AFTERNOON_TREND_IGNITION"
             else:
-                phase = "EXPIRY_0DTE_GAMMA_UNPIN"
+                phase = "LATE_SESSION_EXTENSION"
         else:
-            phase = get_intraday_phase(as_of_time)
+            phase = get_intraday_phase(as_of_time, is_expiry_session=False)
 
         # 2. Evaluate Volatility Regime
         vix_val = vix_override if vix_override is not None else self._fetch_live_vix()
@@ -400,7 +404,7 @@ class MarketDynamicsGovernor:
             base_rvol = 3.0  # High hurdle during midday to prevent false breakouts
         elif phase == "AFTERNOON_TREND_IGNITION":
             base_rvol = 2.0
-        elif phase == "EXPIRY_0DTE_GAMMA_UNPIN":
+        elif phase in ("EXPIRY_0DTE_GAMMA_UNPIN", "LATE_SESSION_EXTENSION"):
             base_rvol = 2.2
         else:
             base_rvol = 2.0

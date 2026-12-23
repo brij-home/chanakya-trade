@@ -318,11 +318,19 @@ def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path:
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         if "trade_episodes" in tbls:
-            for ep_id, win_loss, r_mult, vix_reg in conn.execute(
-                """
-                SELECT episode_id, win_loss, r_multiple, vix_regime
+            ep_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(trade_episodes)").fetchall()
+            }
+            where_parts = ["r_multiple IS NOT NULL", "ABS(r_multiple) <= 10.0"]
+            if "provenance" in ep_cols:
+                where_parts.append("COALESCE(provenance, '') != 'CORRUPTED_TRAILED_SL'")
+            arch_sel = "day_archetype" if "day_archetype" in ep_cols else "'UNAVAILABLE'"
+            where_sql = " AND ".join(where_parts)
+            for ep_id, win_loss, r_mult, vix_reg, day_arch in conn.execute(
+                f"""
+                SELECT episode_id, win_loss, r_multiple, vix_regime, {arch_sel}
                 FROM trade_episodes
-                WHERE r_multiple IS NOT NULL
+                WHERE {where_sql}
                 ORDER BY created_at DESC
                 LIMIT 200
                 """
@@ -333,7 +341,7 @@ def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path:
                             str(ep_id),
                             str(win_loss or "").upper(),
                             float(r_mult or 0.0),
-                            str(vix_reg or "GLOBAL").upper(),
+                            f"{str(vix_reg or 'UNAVAILABLE').upper()}|{str(day_arch or 'UNAVAILABLE').upper()}",
                         )
                     )
 
@@ -341,12 +349,27 @@ def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path:
         return 0
 
     applied = 0
-    for ep_id, win_loss, r_mult, vix_reg in reversed(rows):
+    for ep_id, win_loss, r_mult, reg_pair in reversed(rows):
         covered = bool(win_loss == "WIN" or r_mult > 0.0)
+        vix_part, _, arch_part = reg_pair.partition("|")
+        vol_bucket = (
+            "VOLATILE"
+            if ("ELEVATED" in vix_part or "HIGH" in vix_part or "EXTREME" in vix_part)
+            else ("UNAVAILABLE" if vix_part in ("", "UNAVAILABLE") else "BALANCED")
+        )
+        arch_bucket = (
+            "TREND"
+            if "TREND" in arch_part
+            else (
+                "CHOP"
+                if any(k in arch_part for k in ("NORMAL", "BALANCE", "VARIATION"))
+                else "GLOBAL"
+            )
+        )
         bucket = (
-            "HIGH_VOL"
-            if ("ELEVATED" in vix_reg or "HIGH" in vix_reg or "EXTREME" in vix_reg)
-            else "GLOBAL"
+            f"{vol_bucket}|{arch_bucket}"
+            if (vol_bucket != "UNAVAILABLE" and arch_bucket != "GLOBAL")
+            else (vol_bucket if vol_bucket != "UNAVAILABLE" else arch_bucket)
         )
         update_aci_coverage(was_covered=covered, regime=bucket, path=aci_state_path)
         seen_ids.add(ep_id)

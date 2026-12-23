@@ -267,16 +267,18 @@ def audit_trade_for_traps(
         if pdl > 0:
             barriers.append(("PDL", pdl))
 
-        # Central Pivot Range (CPR)
+        # Central Pivot Range (CPR) — normalize Top/Bottom because bc > tc when close < (H+L)/2
         cpr = getattr(daily_levels, "cpr", None)
         if isinstance(cpr, dict):
             tc = float(cpr.get("tc", 0.0) or 0.0)
             bc = float(cpr.get("bc", 0.0) or 0.0)
+            cpr_top = float(cpr.get("top", 0.0) or (max(tc, bc) if tc > 0 and bc > 0 else 0.0))
+            cpr_btm = float(cpr.get("bottom", 0.0) or (min(tc, bc) if tc > 0 and bc > 0 else 0.0))
             pivot = float(cpr.get("pivot", 0.0) or 0.0)
-            if tc > 0:
-                barriers.append(("CPR_TC", tc))
-            if bc > 0:
-                barriers.append(("CPR_BC", bc))
+            if cpr_top > 0:
+                barriers.append(("CPR_TOP", cpr_top))
+            if cpr_btm > 0:
+                barriers.append(("CPR_BOTTOM", cpr_btm))
             if pivot > 0:
                 barriers.append(("CPR_PIVOT", pivot))
 

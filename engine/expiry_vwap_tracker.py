@@ -16,7 +16,7 @@ VWAP observations are absent. Never fabricates settlement estimates.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, time
+from datetime import datetime
 from typing import Any, Optional, Sequence
 
 from config.constants import IST
@@ -164,7 +164,7 @@ def compute_indicative_expiry_vwap(
 
     return ExpiryVWAPSnapshot(
         underlying=clean,
-        status="ACTIVE" if time(15, 0) <= t <= time(15, 30) else "SETTLED_WINDOW",
+        status="ACTIVE" if closing_vwap_window(ref, is_expiry=True) else "SETTLED_WINDOW",
         as_of_ist=ref.strftime("%Y-%m-%d %H:%M:%S IST"),
         is_expiry=is_expiry,
         live_spot=spot_val,

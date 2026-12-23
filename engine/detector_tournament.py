@@ -750,14 +750,25 @@ def _classify_tournament_governance(
     min_promote_expectancy_r: float = 0.15,
     max_promote_brier: float = 0.20,
     quarantine_floor_r: float = -0.12,
+    trades: int = 0,
+    deflated_sharpe_z: Optional[float] = None,
 ) -> str:
-    """Graduated Bandit governance replacing hair-trigger binary quarantines."""
+    """Graduated Bandit governance with statistical negative-EV quarantine override."""
     if not is_calibrated:
         return "UNCALIBRATED"
     brier_ok = oos_brier is None or float(oos_brier) < max_promote_brier
     if net_exp is not None and float(net_exp) > min_promote_expectancy_r and brier_ok:
         return "PROMOTED_SHADOW"
     if net_exp is not None and float(net_exp) <= float(quarantine_floor_r):
+        return "SHADOW_QUARANTINE"
+    # High-sample statistically negative expectancy (e.g., n>=200, exp<=-0.05R, DSR<=-2.5)
+    if (
+        net_exp is not None
+        and trades >= 200
+        and float(net_exp) <= -0.05
+        and deflated_sharpe_z is not None
+        and float(deflated_sharpe_z) <= -2.5
+    ):
         return "SHADOW_QUARANTINE"
     if net_exp is not None and float(net_exp) <= 0.0:
         return "PROBATION"
@@ -821,7 +832,8 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             dsr_z = round(t_stat - z_max_exp, 4)
             dsr_method = "APPROX_TSTAT_HURDLE"
 
-        if gov == "SHADOW_QUARANTINE":
+        stat_negative_quarantine = trades >= 200 and net_e <= -0.05 and dsr_z <= -2.5
+        if gov == "SHADOW_QUARANTINE" or stat_negative_quarantine:
             weight = 0.0
             stage = "SHADOW_QUARANTINE"
         elif gov == "PROMOTED_SHADOW":
@@ -2018,6 +2030,7 @@ TOURNAMENT_FAMILY_ALIASES: dict[str, str] = {
     "TREND_DAY_PULLBACK": "VWAP_PULLBACK",
     "FAILED_SWEEP_REVERSAL": "FAILED_SWEEP_REVERSAL",
     "SMC_SWEEP": "FAILED_SWEEP_REVERSAL",
+    "SMT_SWEEP": "FAILED_SWEEP_REVERSAL",  # Single-symbol sweep proxy until paired sibling-bar tournament exists
     "INSTITUTIONAL_SWEEP": "FAILED_SWEEP_REVERSAL",
     "LEVEL_ARMED_TRIGGER": "LEVEL_ARMED_TRIGGER",
     "INDEX_CALL_SETUP": "LEVEL_ARMED_TRIGGER",
@@ -2085,6 +2098,21 @@ def get_tournament_governance_status(
     )
     eff_stage = str(entry.get("bandit_stage") or "NORMAL")
     net_exp_val = entry.get("net_expectancy_r")
+    _entry_trades = int(entry.get("trades") or 0)
+    _entry_dsr = entry.get("deflated_sharpe_z")
+    # Runtime statistical negative-EV quarantine upgrade (applies immediately without mutating saved JSON)
+    if (
+        base_gov == "PROBATION"
+        and _entry_trades >= 200
+        and net_exp_val is not None
+        and float(net_exp_val) <= -0.05
+        and _entry_dsr is not None
+        and float(_entry_dsr) <= -2.5
+    ):
+        base_gov = "SHADOW_QUARANTINE"
+        eff_gov = "SHADOW_QUARANTINE"
+        eff_weight = 0.0
+        eff_stage = "SHADOW_QUARANTINE"
 
     # Condition SHADOW_QUARANTINE on active session bucket / defined-risk structure when data exists
     if base_gov == "SHADOW_QUARANTINE":

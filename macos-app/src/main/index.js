@@ -1,5 +1,5 @@
 import { app, BrowserWindow, shell, ipcMain, Tray, nativeImage, globalShortcut } from 'electron'
-import { join, resolve } from 'path'
+import { join } from 'path'
 import { existsSync } from 'fs'
 import { spawn } from 'child_process'
 import { ensurePythonEnv, VENV_PATH } from './pythonBootstrap.js'

@@ -209,19 +209,23 @@ def test_predatory_reversal_interception_logic():
         stop_loss=118.0,
         confidence=95,
         underlying_spot=22540.0,
-        contract_symbol="NIFTY2026100822600PE",
+        contract_symbol="NIFTY26DEC22600PE",
         strike=22600.0,
         option_type="PE",
         option_premium=158.0,
         metrics={
             "signals": ["PDH_SUPPLY_REJECTION", "VWAP_BREAKDOWN"],
             "is_institutional_thrust": True,
+            "rvol": 2.0,
             "spot": 22540.0,
         },
     )
 
-    # Record the reversal alert
-    res = engine.record_alert(put_alert)
+    # Record the reversal alert (patch contract lot lookup so test does not depend on live broker master)
+    from unittest.mock import patch
+
+    with patch("engine.position_sizer.get_lot_size", return_value=65):
+        res = engine.record_alert(put_alert)
     assert res is True, "Reversal alert should be accepted"
 
     # Assert that prior call alert was invalidated

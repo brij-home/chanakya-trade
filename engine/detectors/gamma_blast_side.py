@@ -547,7 +547,7 @@ def evaluate_gamma_side(
                 )
 
             mkt_status = get_market_status(opt_exchange)
-            lot_sz = get_lot_size(underlying)
+            lot_sz = get_lot_size(underlying, expiry_date=exp_date)
             opt_plan = (
                 calculate_option_execution_plan(
                     trade_plan=tp,

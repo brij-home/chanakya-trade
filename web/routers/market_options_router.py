@@ -167,7 +167,24 @@ async def post_options_optimize_spreads_endpoint(req: dict[str, Any]):
 
     regime = str(req.get("regime", "NEUTRAL")).upper()
     dte_days = int(req.get("dte_days", 5) or 5)
-    iv_atm = float(req.get("iv_atm", 15.0) or 15.0)
+    _raw_iv = req.get("iv_atm")
+    iv_atm: Optional[float] = (
+        float(_raw_iv) if (_raw_iv not in (None, "") and float(_raw_iv) > 0) else None
+    )
+    if iv_atm is None:
+        try:
+            from market.indices import get_vix
+
+            _live_vix = get_vix()
+            if _live_vix is not None and float(_live_vix) > 0:
+                iv_atm = float(_live_vix)
+        except Exception as e_vix:
+            logger.debug(f"[optimize_spreads] Live VIX lookup unavailable: {e_vix}")
+    if iv_atm is None or iv_atm <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Live iv_atm / India VIX unavailable; supply explicit iv_atm > 0.",
+        )
     strike_step = req.get("strike_step")
     chain = req.get("chain")
 

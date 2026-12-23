@@ -131,7 +131,7 @@ def detect_gamma_blast_30m_carry(
 
     direction = "BULLISH" if bull_hit else "BEARISH"
     strat_name = "BULL_CALL_SPREAD" if bull_hit else "BEAR_PUT_SPREAD"
-    lot_sz = max(1, int(get_lot_size(clean_sym) or 1))
+    lot_sz = max(1, int(get_lot_size(clean_sym, expiry_date=exp_d) or 1))
     eff_lots = max(1, int(num_lots))
     spread = build_defined_risk_spread(
         underlying=clean_sym,

@@ -909,9 +909,10 @@ def clamp_stock_future_cas_price_band(
     if reference_price <= 0 or price <= 0 or not is_stock_future_symbol(symbol, segment):
         return float(price), False
 
-    from datetime import date as dt_date, time as dtime
+    from datetime import date as dt_date
 
     from config.constants import IST
+    from market.rule_schedule import is_cas_full_window
 
     now_ist = ref_dt or datetime.now(IST)
     if now_ist.tzinfo is None:
@@ -921,7 +922,7 @@ def clamp_stock_future_cas_price_band(
 
     if now_ist.date() < dt_date(2026, 12, 7):
         return float(price), False
-    if not (dtime(15, 30) <= now_ist.time() <= dtime(15, 45)):
+    if not is_cas_full_window(now_ist):
         return float(price), False
 
     eff_tick = float(tick_size) if tick_size and tick_size > 0 else 0.05

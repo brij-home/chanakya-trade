@@ -201,7 +201,7 @@ def detect_preopen_bias(
     try:
         from engine.position_sizer import get_lot_size
 
-        lot_sz = get_lot_size(underlying) or 1
+        lot_sz = get_lot_size(underlying, expiry_date=exp_date) or 1
     except Exception:
         lot_sz = 1
 

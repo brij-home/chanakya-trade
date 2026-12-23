@@ -2304,38 +2304,43 @@ class AsymmetricOpportunityRadar:
         else:
             try:
                 from analysis.sector_rotation import STOCK_SECTOR_MAP
+                from market.indices import INDEX_INSTRUMENTS
                 from market.quotes import get_quote
 
                 sec_name = sector_name or STOCK_SECTOR_MAP.get(clean_sym)
                 if sec_name:
-                    sec_q = None
-                    if quotes_map:
-                        sec_q = quotes_map.get(f"NSE:{sec_name}") or quotes_map.get(sec_name)
-                    if not sec_q:
-                        sec_q = get_quote(f"NSE:{sec_name}", ws_only=True) or get_quote(
-                            sec_name, ws_only=True
+                    sec_sym = INDEX_INSTRUMENTS.get(sec_name.upper().strip(), "")
+                    if not sec_sym:
+                        logger.debug(
+                            f"[AsymmetricRadar] No canonical index symbol for sector '{sec_name}' ({clean_sym})"
                         )
-                    if not sec_q:
-                        sec_q = get_quote(f"NSE:{sec_name}") or get_quote(sec_name)
-                    if isinstance(sec_q, dict) and "change_pct" not in sec_q and "ltp" not in sec_q:
-                        sec_q = (
-                            sec_q.get(f"NSE:{sec_name}")
-                            or sec_q.get(sec_name)
-                            or next(iter(sec_q.values()), None)
+                    else:
+                        sec_q = None
+                        if quotes_map:
+                            sec_q = quotes_map.get(sec_sym)
+                        if not sec_q:
+                            sec_q = get_quote(sec_sym, ws_only=True)
+                        if not sec_q:
+                            sec_q = get_quote(sec_sym)
+                        if (
+                            isinstance(sec_q, dict)
+                            and "change_pct" not in sec_q
+                            and "ltp" not in sec_q
+                        ):
+                            sec_q = sec_q.get(sec_sym) or next(iter(sec_q.values()), None)
+                        sec_chg = (
+                            getattr(sec_q, "change_pct", None)
+                            if not isinstance(sec_q, dict)
+                            else sec_q.get("change_pct")
                         )
-                    sec_chg = (
-                        getattr(sec_q, "change_pct", None)
-                        if not isinstance(sec_q, dict)
-                        else sec_q.get("change_pct")
-                    )
-                    if sec_chg is not None:
-                        sec_chg = float(sec_chg)
-                        if direction == "BULLISH" and sec_chg >= 0.25:
-                            sec_score = 25
-                            sec_label = f"Sector Tailwinds ({sec_name} +{sec_chg:.2f}%)"
-                        elif direction == "BEARISH" and sec_chg <= -0.25:
-                            sec_score = 25
-                            sec_label = f"Sector Breakdown ({sec_name} {sec_chg:.2f}%)"
+                        if sec_chg is not None:
+                            sec_chg = float(sec_chg)
+                            if direction == "BULLISH" and sec_chg >= 0.25:
+                                sec_score = 25
+                                sec_label = f"Sector Tailwinds ({sec_name} +{sec_chg:.2f}%)"
+                            elif direction == "BEARISH" and sec_chg <= -0.25:
+                                sec_score = 25
+                                sec_label = f"Sector Breakdown ({sec_name} {sec_chg:.2f}%)"
             except Exception as e_sec:
                 logger.debug(
                     f"[AsymmetricRadar] Error computing sector RS for {clean_sym}: {e_sec}"
@@ -2532,8 +2537,15 @@ class AsymmetricOpportunityRadar:
                 from market.quotes import get_quote
 
                 from analysis.sector_rotation import STOCK_SECTOR_MAP
+                from market.indices import INDEX_INSTRUMENTS
 
-                unique_sectors = [f"NSE:{s}" for s in set(STOCK_SECTOR_MAP.values()) if s]
+                unique_sectors = list(
+                    dict.fromkeys(
+                        INDEX_INSTRUMENTS[s.upper().strip()]
+                        for s in STOCK_SECTOR_MAP.values()
+                        if s and s.upper().strip() in INDEX_INSTRUMENTS
+                    )
+                )
                 formatted_syms = [
                     (
                         f"CRYPTO:{s}"

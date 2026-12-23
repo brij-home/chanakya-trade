@@ -178,9 +178,9 @@ class DetectorCircuitBreaker:
         if provenance not in CALIBRATABLE_OUTCOME_PROVENANCE:
             raise ValueError("Outcome provenance is not eligible for detector calibration.")
         normalized_r = float(realized_r)
-        if normalized_r > 0 and outcome != "WIN":
+        if normalized_r > 0.15 and outcome != "WIN":
             raise ValueError("Positive realized_r must be recorded as WIN.")
-        if normalized_r < 0 and outcome != "LOSS":
+        if normalized_r < -0.15 and outcome != "LOSS":
             raise ValueError("Negative realized_r must be recorded as LOSS.")
         if normalized_r == 0:
             outcome = "FLAT"
@@ -603,7 +603,10 @@ class DetectorCircuitBreaker:
             risk_state = "PROBATION"
             multiplier = 0.75
         elif not has_verified_performance_provenance and (
-            today_consecutive_losses >= 2 or (expectancy < -0.55 and count >= 10)
+            today_consecutive_losses >= 2
+            or (expectancy < -0.55 and count >= 10)
+            or (count >= 12 and expectancy < 0.0)
+            or (count >= 8 and 0.0 < payoff_ratio < 0.70 and expectancy < 0.20)
         ):
             status = "PROBATION"
             risk_state = "PROBATION"

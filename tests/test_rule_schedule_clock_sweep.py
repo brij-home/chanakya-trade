@@ -40,7 +40,9 @@ def test_session_runway_and_dynamics_governor_extend_cleanly_after_dec7():
     phase, rem = get_current_session_phase(dt_post)
     assert phase == "SESSION_RUNWAY_EXHAUSTION"
     assert rem == 10
-    assert get_intraday_phase(dt_post) == "EXPIRY_0DTE_GAMMA_UNPIN"
+    # 2026-12-07 is Monday (non-expiry day): must NOT label clock-only window as 0DTE!
+    assert get_intraday_phase(dt_post) == "LATE_SESSION_EXTENSION"
+    assert get_intraday_phase(dt_post, is_expiry_session=True) == "EXPIRY_0DTE_GAMMA_UNPIN"
 
     ok_fno, _ = is_session_runway_sufficient(
         "GAMMA_BLAST",

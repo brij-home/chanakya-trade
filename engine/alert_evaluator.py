@@ -370,15 +370,22 @@ def evaluate_alert_invalidation(
                         ((peak_high - ref_entry) / ref_entry) * 100.0 if ref_entry > 0 else 0.0
                     )
                     if max_gain_pct < 12.0:
-                        rvol = float((getattr(alert, "metrics", {}) or {}).get("rvol", 1.0) or 1.0)
+                        _rv_ae = (getattr(alert, "metrics", {}) or {}).get("rvol")
+                        rvol = float(_rv_ae) if _rv_ae not in (None, "") else None
                         drawdown_pct = ((ref_entry - current_ltp) / ref_entry) * 100.0
                         # Adaptive Time-Stop:
-                        # 1. Fast cut at 30m+ if fading >= 8% on dead volume (rvol < 0.75)
-                        # 2. Grace extension to 75m in morning (<13:00 IST) if rvol >= 1.25 and drawdown <= 4%
+                        # 1. Fast cut at 30m+ if fading >= 8% on dead volume (verified rvol < 0.75)
+                        # 2. Grace extension to 75m in morning (<13:00 IST) if verified rvol >= 1.25 and drawdown <= 4%
                         # 3. Standard 45m check otherwise
-                        is_dead_fade = not is_opt_sell and drawdown_pct >= 8.0 and rvol < 0.75
+                        is_dead_fade = (
+                            not is_opt_sell
+                            and drawdown_pct >= 8.0
+                            and rvol is not None
+                            and rvol < 0.75
+                        )
                         is_morning_healthy_coil = (
                             now_ist.hour < 13
+                            and rvol is not None
                             and rvol >= 1.25
                             and drawdown_pct <= 4.0
                             and elapsed_sec < 4500
@@ -2299,19 +2306,19 @@ def evaluate_alert_targets_and_trailing(
                     round(entry + (initial_risk * (2.25 if is_option else 2.0)), 2),
                 )
             elif r_multiple >= 2.5:
-                # Up 2.5R+: lock in at least +1.4R (options) / +1.0R (cash) permanently locked
+                # Up 2.5R+: lock in at least +1.5R (options) / +1.0R (cash) permanently locked
                 guaranteed_floor = max(
-                    guaranteed_floor, round(entry + (initial_risk * (1.4 if is_option else 1.0)), 2)
+                    guaranteed_floor, round(entry + (initial_risk * (1.5 if is_option else 1.0)), 2)
                 )
             elif r_multiple >= 1.8:
-                # Up 1.8R+: lock in at least +0.85R (options) / +0.5R (cash)
+                # Up 1.8R+: lock in at least +0.9R (options) / +0.5R (cash)
                 guaranteed_floor = max(
                     guaranteed_floor,
-                    round(entry + (initial_risk * (0.85 if is_option else 0.5)), 2),
+                    round(entry + (initial_risk * (0.9 if is_option else 0.5)), 2),
                 )
-            elif r_multiple >= 1.55 and is_option:
-                # Option up 1.55R+: lock in at least +0.45R hard profit floor to prevent 80-90% giveback
-                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.45), 2))
+            elif r_multiple >= 1.50 and is_option:
+                # Option up 1.50R+: lock in at least +0.50R hard profit floor to prevent 80-90% giveback
+                guaranteed_floor = max(guaranteed_floor, round(entry + (initial_risk * 0.50), 2))
 
             higher_trail = round(max(guaranteed_floor, current_ltp - trail_dist), 2)
             iceberg_stop, iceberg_note = resolve_iceberg_trailing_anchor(
@@ -2422,7 +2429,7 @@ def evaluate_alert_targets_and_trailing(
         cur_trail = getattr(alert, "trailing_stop", None) or stop
 
         de_risk_thresh = 0.50 if is_option else 0.65
-        be_lock_thresh = 1.00 if (is_option and is_bullish) else 0.80
+        be_lock_thresh = 1.15 if (is_option and is_bullish) else 0.80
         _is_spread_only = False
         if is_option:
             try:
@@ -2975,7 +2982,11 @@ def evaluate_alert_targets_and_trailing(
         and "T1_ACHIEVED" not in achieved
         and "T2_ACHIEVED" not in achieved
         and "TARGET_ACHIEVED" not in achieved
-        and (r_multiple >= (0.25 if is_option else 0.35) or pnl_pct >= (2.5 if is_option else 3.0))
+        and (
+            (r_multiple >= 0.55 and pnl_pct >= 8.0)
+            if is_option
+            else (r_multiple >= 0.35 or pnl_pct >= 3.0)
+        )
     ):
         is_test_runner = (
             (getattr(alert, "environment", "LIVE") == "TEST")

@@ -240,7 +240,10 @@ def render_fno_alert(
         f"🏷️ <b>Ref:</b> <code>{sig_ref}</code></blockquote>"
     )
     if getattr(d, "is_do_not_miss", False):
-        msg = f"🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n{msg}"
+        from bot.cards.envelope_guard import resolve_card_dnm_allowed
+
+        if resolve_card_dnm_allowed(data, fallback_flag=True):
+            msg = f"🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n{msg}"
     return msg
 
 
@@ -318,7 +321,10 @@ def render_equity_alert(data: EquityAlertData | dict[str, Any], in_market: bool 
         f"🏷️ <b>Ref:</b> <code>{sig_ref}</code></blockquote>"
     )
     if getattr(d, "is_do_not_miss", False):
-        msg = f"🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n{msg}"
+        from bot.cards.envelope_guard import resolve_card_dnm_allowed
+
+        if resolve_card_dnm_allowed(data, fallback_flag=True):
+            msg = f"🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n{msg}"
     return msg
 
 

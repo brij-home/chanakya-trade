@@ -54,14 +54,14 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
     if pref_veh_banner == "SPREAD_ONLY":
         m_reason = (
             _hp_chk.get("mandate_reason") if isinstance(_hp_chk, dict) else None
-        ) or "Defined Risk / Zero Theta & Gamma Pin Defense"
+        ) or "Defined Risk / Reduced Theta Drag"
         verdict_line = f"🛡️ <b>EXECUTION REGIME:</b> <code>HEDGED SPREAD MANDATED</code> <i>({m_reason} · DO NOT BUY NAKED)</i>\n"
         plan_str = (verdict_line + plan_str) if plan_str else verdict_line.strip()
     elif rv:
         verdict_line = (
             "⚡ <b>EXECUTION REGIME:</b> <code>MARKET FAVORS NAKED</code> <i>(High Gamma Convexity)</i>\n"
             if rv == "MARKET_FAVORS_NAKED"
-            else "🛡️ <b>EXECUTION REGIME:</b> <code>DYNAMIC SPREAD RECOMMENDED</code> <i>(Defined Risk / Zero Theta Bleed)</i>\n"
+            else "🛡️ <b>EXECUTION REGIME:</b> <code>DYNAMIC SPREAD RECOMMENDED</code> <i>(Defined Risk / Reduced Theta Drag)</i>\n"
         )
         plan_str = (verdict_line + plan_str) if plan_str else verdict_line.strip()
 

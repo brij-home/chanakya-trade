@@ -8,11 +8,24 @@ import re
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from enum import StrEnum
 from typing import Any, Optional
 
 from config.constants import IST_ZONE as IST
 from config.taxonomy import CANONICAL_SEGMENTS, classify_instrument_profile, is_crypto_alert
+from engine.alert_types import (  # noqa: F401
+    PULLBACK_ABSORPTION_ALERT_TYPES,
+    STAGE_COMPLETED,
+    STAGE_EARLY_WARNING,
+    STAGE_EXPIRED,
+    STAGE_IGNITED,
+    STAGE_INVALIDATED,
+    STAGE_PRIMED,
+    STAGE_STALK,
+    ActionableBlueprint,
+    AlertStage,
+    is_pullback_or_absorption_setup,
+    parse_alert_epoch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,203 +41,7 @@ INDEX_WEEKLY_EXPIRY_WEEKDAY: dict[str, int] = {
     "SENSEX": expiry_weekday("BSE", datetime.now(IST).date()),
 }
 
-# ── Interception Pipeline Stages ───────────────────────────────────────────
-
-
-class AlertStage(StrEnum):
-    """Canonical AutoAlert lifecycle & interception pipeline stages."""
-
-    STALK = "STALK"  # Radar tracking & coiling base identified
-    PRIMED = "PRIMED"  # High-frequency surveillance (within ±0.35% of trigger)
-    EARLY_WARNING = "EARLY_WARNING"  # Backward-compatible early warning
-    IGNITED = "IGNITED"  # Trigger level crossed with micro-confirmation
-    INVALIDATED = "INVALIDATED"  # Stop-loss breached or setup structure broken
-    EXPIRED = "EXPIRED"  # Session or TTL expired
-    COMPLETED = "COMPLETED"  # Final profit targets or runner exited
-
-
-STAGE_STALK: str = AlertStage.STALK
-STAGE_PRIMED: str = AlertStage.PRIMED
-STAGE_EARLY_WARNING: str = AlertStage.EARLY_WARNING
-STAGE_IGNITED: str = AlertStage.IGNITED
-STAGE_INVALIDATED: str = AlertStage.INVALIDATED
-STAGE_EXPIRED: str = AlertStage.EXPIRED
-STAGE_COMPLETED: str = AlertStage.COMPLETED
-
-PULLBACK_ABSORPTION_ALERT_TYPES: frozenset[str] = frozenset(
-    {
-        "TREND_DAY_PULLBACK",
-        "TREND-PULLBACK",
-        "SMC_OB_RETEST",
-        "SMC_ORDERBLOCK_RETEST",
-        "PRE_INFLECTION_DRYUP",
-        "TURTLE_SOUP",
-        "TURTLE_SOUP_RETEST",
-        "TURTLE_SOUP_SWEEP",
-        "LIQUIDITY_SWEEP",
-        "SMT_SWEEP",
-        "SMC_SPRING_SWEEP",
-        "PREDATOR_SWEEP",
-        "SWING_INFLECTION",
-        "PATTERN_COILING",
-        "PULLBACK_RETEST",
-        "BREAKOUT_RETEST",
-        "VWAP_BOUNCE",
-        "TREND_PULLBACK_BOUNCE",
-        "LIMIT_ON_PULLBACK",
-        "LIMIT_ON_RETEST",
-        "MTF_OTE_STOCH_SCALP",
-    }
-)
-
-
-def is_pullback_or_absorption_setup(alert_or_type: Any) -> bool:
-    """
-    Returns True if the alert or setup represents a pullback, structural retest,
-    or low-volume accumulation/absorption setup rather than an aggressive momentum breakout chase.
-    """
-    if not alert_or_type:
-        return False
-
-    if isinstance(alert_or_type, str):
-        val = alert_or_type.upper().replace(" ", "_")
-        return val in PULLBACK_ABSORPTION_ALERT_TYPES or any(
-            k in val for k in ("PULLBACK", "RETEST", "DRYUP", "ABSORPTION", "COILING")
-        )
-
-    atype = str(getattr(alert_or_type, "alert_type", "") or "").upper()
-    if atype in PULLBACK_ABSORPTION_ALERT_TYPES or any(
-        k in atype for k in ("PULLBACK", "RETEST", "DRYUP", "ABSORPTION", "COILING")
-    ):
-        return True
-
-    plan = getattr(alert_or_type, "actionable_plan", None) or {}
-    entry_style = str(
-        getattr(alert_or_type, "entry_type", "")
-        or plan.get("entry_type", "")
-        or plan.get("setup_style", "")
-        or plan.get("action", "")
-        or ""
-    ).upper()
-    if any(
-        k in entry_style
-        for k in ("PULLBACK", "RETEST", "LIMIT_ON_PULLBACK", "LIMIT_ON_RETEST", "DRYUP")
-    ):
-        return True
-
-    m = getattr(alert_or_type, "metrics", None) or {}
-    if (
-        m.get("is_pullback")
-        or m.get("is_retest")
-        or m.get("is_volume_dryup")
-        or (m.get("vol_dryup_ratio") is not None and float(m.get("vol_dryup_ratio") or 0.0) <= 0.85)
-        or (
-            m.get("pullback_vol_ratio") is not None
-            and float(m.get("pullback_vol_ratio") or 0.0) <= 1.25
-        )
-    ):
-        return True
-
-    return False
-
-
-@dataclass
-class ActionableBlueprint:
-    """
-    Institutional Single Source of Truth (SSOT) Actionable Blueprint (Invariants 12 & 20).
-    Every trade setup, radar candidate, or alert must provide this complete actionable contract:
-    Exact Entry Zone, Invalidation Stop-Loss, Target 1 (+2R Scale 50% & SL to Breakeven),
-    Target 2 (+4R Extension), Runner (+6R+), R:R >= 1:3.0, and explicit NO CHASE boundary.
-    """
-
-    action: str  # "BUY" | "SELL" | "BUY_CALL" | "BUY_PUT" | "BEAR_PUT_SPREAD" | "BULL_CALL_SPREAD"
-    entry_range: str  # e.g. "₹2,450.0 – ₹2,470.0"
-    trigger_level: float
-    invalidation_stop: float
-    target_1: float  # +2R Scale 50% & SL to Breakeven
-    target_2: float  # +4R Extension
-    runner_target: Optional[float] = None  # +6R Runner
-    risk_reward: str = (
-        "1:2.0"  # Calibrated institutional standard (1:2.0 directional, 1:1.5 spreads)
-    )
-    no_chase_boundary: Optional[float] = None
-    execution_style: str = (
-        "BREAKOUT_STOP"  # "BREAKOUT_STOP" | "LIMIT_ON_PULLBACK" | "DEFINED_RISK_SPREAD"
-    )
-    lot_size: int = 1
-    when_to_buy: str = ""
-    when_to_wait: str = ""
-    profit_rule: str = ""
-    segment: str = "EQUITY"
-    contract: Optional[str] = None
-    strike: Optional[float] = None
-    option_type: Optional[str] = None
-    expiry_date: Optional[str] = None
-    hedged_spread: Optional[dict[str, Any]] = None
-    tactical_sl: Optional[str] = None  # e.g. "₹120.00 (1m candle CLOSE)"
-    structural_spot_sl: Optional[str] = None  # e.g. "24,820.0 Spot breach"
-    disaster_stop_floor: Optional[str] = None  # e.g. "-32% (₹95.00 hard exit)"
-    dual_invalidation: Optional[dict[str, Any]] = None
-    execution_friction_badge: Optional[str] = None  # e.g. "⚠️ WIDE SPREAD — USE STRICT LIMIT"
-    bid_ask_spread_pct: Optional[float] = None
-    estimated_slippage_bps: Optional[float] = None
-    order_book_depth_imbalance: Optional[float] = None
-    extra_details: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serializes blueprint to a dictionary with complete backward compatibility."""
-        curr = "$" if self.segment == "CRYPTO" else "₹"
-        d = {
-            "action": self.action,
-            "entry_range": self.entry_range,
-            "trigger_level": self.trigger_level,
-            "stop_loss": f"{curr}{self.invalidation_stop:,.2f}",
-            "invalidation_stop": self.invalidation_stop,
-            "initial_invalidation_stop": self.invalidation_stop,
-            "target": f"{curr}{self.target_1:,.2f}",
-            "target_1": f"{curr}{self.target_1:,.2f}",
-            "target_2": f"{curr}{self.target_2:,.2f}",
-            "runner_target": f"{curr}{self.runner_target:,.2f}" if self.runner_target else None,
-            "risk_reward": self.risk_reward,
-            "no_chase_boundary": self.no_chase_boundary,
-            "execution_style_mandate": self.execution_style,
-            "lot_size": self.lot_size,
-            "when_to_buy": self.when_to_buy,
-            "when_to_wait": self.when_to_wait,
-            "profit_rule": self.profit_rule,
-            "segment": self.segment,
-            "contract": self.contract,
-            "strike": self.strike,
-            "option_type": self.option_type,
-            "expiry_date": self.expiry_date,
-            "hedged_spread": self.hedged_spread,
-            "tactical_sl": self.tactical_sl,
-            "structural_spot_sl": self.structural_spot_sl,
-            "disaster_stop_floor": self.disaster_stop_floor,
-            "dual_invalidation": self.dual_invalidation,
-            "execution_friction_badge": self.execution_friction_badge,
-            "bid_ask_spread_pct": self.bid_ask_spread_pct,
-            "estimated_slippage_bps": self.estimated_slippage_bps,
-            "order_book_depth_imbalance": self.order_book_depth_imbalance,
-        }
-        if self.extra_details:
-            d.update(self.extra_details)
-        return d
-
-
-def parse_alert_epoch(raw: Any) -> float:
-    """Parse an alert timestamp string into Unix epoch seconds (0.0 if empty/invalid)."""
-    if not raw:
-        return 0.0
-    try:
-        clean = str(raw).replace(" IST", "").strip()
-        if clean.endswith("Z"):
-            return datetime.fromisoformat(clean.replace("Z", "+00:00")).timestamp()
-        if "+" in clean[10:] or ("-" in clean[10:] and clean.rfind("-") > 10):
-            return datetime.fromisoformat(clean).timestamp()
-        return datetime.fromisoformat(clean.replace(" ", "T")[:19]).replace(tzinfo=IST).timestamp()
-    except Exception:
-        return 0.0
+# Core stage/blueprint/parsing types are re-exported from engine.alert_types above.
 
 
 @dataclass
@@ -796,6 +613,7 @@ class AutoAlert:
         if self.structural_spot_sl is None:
             spot_anchor = (
                 (self.metrics or {}).get("spot_invalidation_anchor")
+                or (self.metrics or {}).get("invalidation_spot")
                 or (self.actionable_plan or {}).get("spot_invalidation_anchor")
                 or (self.actionable_plan or {}).get("underlying_sl")
             )
@@ -803,7 +621,13 @@ class AutoAlert:
                 try:
                     m_sp = re.findall(r"[\d.]+", str(spot_anchor).replace(",", ""))
                     if m_sp:
-                        self.structural_spot_sl = float(m_sp[0])
+                        parsed_anchor = float(m_sp[0])
+                        if parsed_anchor > 0:
+                            self.structural_spot_sl = parsed_anchor
+                            if isinstance(self.metrics, dict) and not self.metrics.get(
+                                "spot_invalidation_anchor"
+                            ):
+                                self.metrics["spot_invalidation_anchor"] = parsed_anchor
                 except Exception as e_suppressed:
                     logger.debug(
                         f"[engine.alert_model] Non-fatal exception suppressed: {e_suppressed}"
@@ -3211,8 +3035,39 @@ class AutoAlert:
 
     @property
     def risk_reward_ratio(self) -> float:
-        """Calculates effective Risk:Reward ratio based on targets and stop loss."""
+        """Calculates effective Risk:Reward ratio matching the executed vehicle (spread vs naked)."""
         plan = self.actionable_plan if isinstance(self.actionable_plan, dict) else {}
+        metrics = self.metrics if isinstance(self.metrics, dict) else {}
+        # Coordinate Consistency: When a defined-risk spread is mandated or is the active vehicle,
+        # report the spread's capped payoff R:R — NEVER the uncapped naked option runner string.
+        spread_obj = (
+            plan.get("hedged_spread")
+            or metrics.get("hedged_spread")
+            or plan.get("hedge_plan")
+            or metrics.get("hedge_plan")
+        )
+        spread_active = isinstance(spread_obj, dict) and (
+            self.execution_style_mandate == "HEDGED_SPREAD_MANDATORY"
+            or str(plan.get("preferred_vehicle") or "").upper()
+            in ("SPREAD_ONLY", "DEFINED_RISK_SPREAD", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD")
+            or str(plan.get("instrument_type") or "").upper() in ("OPTION_SPREAD", "SPREAD")
+        )
+        if spread_active and isinstance(spread_obj, dict):
+            sp_rr_raw = spread_obj.get("risk_reward_ratio")
+            if sp_rr_raw is not None:
+                try:
+                    sp_rr_f = float(sp_rr_raw)
+                    if sp_rr_f > 0:
+                        return round(sp_rr_f, 2)
+                except (TypeError, ValueError) as exc_sprr:
+                    logger.debug(f"[alert_model] Non-numeric spread risk_reward_ratio: {exc_sprr}")
+            try:
+                sp_max_p = float(spread_obj.get("max_profit") or 0.0)
+                sp_max_l = float(spread_obj.get("max_loss") or 0.0)
+                if sp_max_p > 0 and sp_max_l > 0:
+                    return round(sp_max_p / sp_max_l, 2)
+            except (TypeError, ValueError) as exc_sppl:
+                logger.debug(f"[alert_model] Spread max_profit/max_loss parse failed: {exc_sppl}")
         if plan.get("risk_reward"):
             try:
                 import re
@@ -3329,9 +3184,47 @@ class AutoAlert:
             if not has_spread:
                 return False
 
-        tier_match = (
-            self.conviction_tier in ("APEX_CONFLUENCE", "DO_NOT_MISS") or self.confidence >= 85
-        )
+        # Hard disqualification on explicit downgrade, veto flags, abstention, or broken telemetry
+        tier_u = str(self.conviction_tier or "").upper()
+        if tier_u in ("DEFINED_RISK_ONLY", "LOW_CONVICTION", "REJECTED"):
+            return False
+        if bool(metrics.get("conformal_abstain")):
+            return False
+        trap_d = metrics.get("trap_audit")
+        if isinstance(trap_d, dict) and trap_d.get("is_trap"):
+            if (
+                str(trap_d.get("recommended_action") or "").upper() == "HARD_VETO"
+                or str(trap_d.get("severity") or "").upper() == "CRITICAL_INVALIDATION"
+            ):
+                return False
+        exh_d = metrics.get("exhaustion_radar")
+        if isinstance(exh_d, dict) and exh_d.get("is_exhausted"):
+            if (
+                str(exh_d.get("recommended_action") or "").upper() == "HARD_VETO"
+                or str(exh_d.get("severity") or "").upper() == "CRITICAL_VETO"
+            ):
+                return False
+        qg_d = metrics.get("quality_gate_verdict")
+        if isinstance(qg_d, dict):
+            if qg_d.get("is_vetoed"):
+                return False
+            mtscm_d = (qg_d.get("metrics") or {}).get("mtscm")
+            if isinstance(mtscm_d, dict) and str(mtscm_d.get("tier") or "").upper() in (
+                "INSUFFICIENT_TELEMETRY",
+                "DEFENSIVE_VETO",
+            ):
+                return False
+        cb_d = metrics.get("circuit_breaker")
+        if isinstance(cb_d, dict):
+            try:
+                cb_n = int(cb_d.get("sample_count") or 0)
+                cb_pr = cb_d.get("payoff_ratio")
+                if cb_n >= 10 and cb_pr is not None and float(cb_pr) < 1.0:
+                    return False
+            except (TypeError, ValueError) as exc_cb:
+                logger.debug(f"[AutoAlert] Non-numeric circuit_breaker payoff_ratio: {exc_cb}")
+
+        tier_match = tier_u in ("APEX_CONFLUENCE", "DO_NOT_MISS") or self.confidence >= 85
         rr = self.risk_reward_ratio or 0.0
         return tier_match and rr >= 2.5
 

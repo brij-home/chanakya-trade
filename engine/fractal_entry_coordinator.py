@@ -349,19 +349,27 @@ def coordinate_fractal_entry(
     macro_reward_pts = max(1.0, abs(htf_target - entry_price))
     rr = macro_reward_pts / micro_risk_pts
 
-    # 3-Tier Multi-Horizon Scale Blueprint
+    # 3-Tier Multi-Horizon Scale Blueprint (strictly monotonic ordering; never invent targets)
     if is_bullish:
         target_1 = entry_price + (2.0 * micro_risk_pts)
         target_2 = entry_price + (4.0 * micro_risk_pts)
+        runner_extends = htf_target > target_2
     else:
         target_1 = entry_price - (2.0 * micro_risk_pts)
         target_2 = entry_price - (4.0 * micro_risk_pts)
+        runner_extends = htf_target < target_2
 
-    scale_out_plan = {
-        "Target_1 (+2.0R)": f"₹{target_1:.2f} (Scale 50% & Move Stop-Loss to Breakeven ₹{entry_price:.2f})",
-        "Target_2 (+4.0R)": f"₹{target_2:.2f} (Scale 30% & Trail SL behind 15m structural pivot)",
-        "Target_Runner": f"₹{htf_target:.2f} (Trail remaining 20% to HTF liquidity target)",
-    }
+    if runner_extends:
+        scale_out_plan = {
+            "Target_1 (+2.0R)": f"₹{target_1:.2f} (Scale 50% & Move Stop-Loss to Breakeven ₹{entry_price:.2f})",
+            "Target_2 (+4.0R)": f"₹{target_2:.2f} (Scale 30% & Trail SL behind 15m structural pivot)",
+            "Target_Runner": f"₹{htf_target:.2f} (Trail remaining 20% to HTF liquidity target)",
+        }
+    else:
+        scale_out_plan = {
+            "Target_1 (+2.0R)": f"₹{target_1:.2f} (Scale 50% & Move Stop-Loss to Breakeven ₹{entry_price:.2f})",
+            "Target_HTF_Cap": f"₹{htf_target:.2f} (HTF liquidity target lies ahead of +4.0R; cap final exit here)",
+        }
 
     summary = (
         f"Fractal Inception {direction.upper()} [{entry_type}]: Entry ₹{entry_price:.2f}, "

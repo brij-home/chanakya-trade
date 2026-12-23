@@ -83,7 +83,7 @@ def calculate_cpr(
     Uses institutional 90-day empirical calibration percentiles.
     """
     if high <= 0 or low <= 0 or close <= 0:
-        return CPRMetrics(0.0, 0.0, 0.0, 0.0, 0.0, "AVERAGE")
+        return CPRMetrics(0.0, 0.0, 0.0, 0.0, 0.0, "UNAVAILABLE")
 
     pivot = round((high + low + close) / 3.0, 2)
     raw_bc = (high + low) / 2.0
@@ -102,9 +102,9 @@ def calculate_cpr(
     )
 
     # Degenerate CPR Protection: If high == low (missing prior range or flat line),
-    # it is an invalid/degenerate CPR, NOT a primed narrow CPR!
+    # it is an invalid/degenerate CPR, NOT a primed narrow CPR or synthetic AVERAGE!
     if abs(high - low) <= 0.01:
-        cpr_type = "AVERAGE"
+        cpr_type = "UNAVAILABLE"
     elif width_pct <= narrow_threshold:
         cpr_type = "NARROW"
     elif width_pct >= wide_threshold:
@@ -137,10 +137,9 @@ def evaluate_symbol_session_regime(
     Evaluates intraday regime shift by comparing session range against ADR and CPR width.
     """
     clean_sym = symbol.upper()
-    is_index = any(
-        idx in clean_sym
-        for idx in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
-    )
+    from config.constants import FNO_INDEX_ROOTS
+
+    is_index = any(idx in clean_sym for idx in FNO_INDEX_ROOTS)
 
     cpr = calculate_cpr(prev_high, prev_low, prev_close, is_index=is_index, symbol=clean_sym)
 
@@ -149,8 +148,8 @@ def evaluate_symbol_session_regime(
     from engine.index_calibration import get_calibrated_adr
 
     calib_adr = get_calibrated_adr(clean_sym)
-    adr_pts = float(adr_5d or calib_adr or max(1.0, prev_high - prev_low))
-    adr_exhaustion_pct = round((session_range / adr_pts) * 100.0, 1) if adr_pts > 0 else 50.0
+    adr_pts = float(adr_5d or calib_adr or max(0.0, prev_high - prev_low))
+    adr_exhaustion_pct = round((session_range / adr_pts) * 100.0, 1) if adr_pts > 0 else 0.0
 
     now_dt = ref_time
     if now_dt is None:
@@ -339,7 +338,7 @@ def check_alert_session_regime(
     if ltp <= 0 or high <= 0 or low <= 0 or prev_h <= 0 or prev_l <= 0 or prev_c <= 0 or adr <= 0:
         return None
 
-    return evaluate_symbol_session_regime(
+    res = evaluate_symbol_session_regime(
         symbol=underlying_sym or sym,
         current_high=high,
         current_low=low,
@@ -350,3 +349,39 @@ def check_alert_session_regime(
         adr_5d=adr,
         ref_time=ref_time,
     )
+    # SSOT CPR consistency: if daily_levels already attached a canonical CPR dict,
+    # reuse its pivot/TC/BC/width/classification so one alert never contradicts itself.
+    existing_cpr = metrics.get("cpr")
+    if isinstance(existing_cpr, dict):
+        try:
+            _ep = float(existing_cpr.get("pivot") or 0.0)
+            _etc = float(existing_cpr.get("tc") or existing_cpr.get("top_central") or 0.0)
+            _ebc = float(existing_cpr.get("bc") or existing_cpr.get("bottom_central") or 0.0)
+            _ewp = float(existing_cpr.get("width_pct") or existing_cpr.get("cpr_width_pct") or 0.0)
+            if _ep > 0 and _etc > 0 and _ebc > 0 and _ewp > 0:
+                _bc_lo, _tc_hi = min(_ebc, _etc), max(_ebc, _etc)
+                _etype = str(
+                    metrics.get("cpr_type")
+                    or existing_cpr.get("cpr_type")
+                    or (
+                        "NARROW"
+                        if existing_cpr.get("is_narrow")
+                        else ("WIDE" if existing_cpr.get("is_wide") else "")
+                    )
+                    or res.cpr.cpr_type
+                ).upper()
+                res.cpr = CPRMetrics(
+                    pivot=round(_ep, 2),
+                    bottom_central=round(_bc_lo, 2),
+                    top_central=round(_tc_hi, 2),
+                    cpr_width_pts=round(abs(_tc_hi - _bc_lo), 2),
+                    cpr_width_pct=round(_ewp, 3),
+                    cpr_type=_etype,
+                )
+        except (TypeError, ValueError) as exc_cpr_sync:
+            logger.debug(
+                "[session_regime_sentinel] Existing CPR reuse skipped for %s: %s",
+                underlying_sym or sym,
+                exc_cpr_sync,
+            )
+    return res

@@ -834,10 +834,19 @@ class WsSubscriptionManager:
                         del self._purposes[p_sym]
                         sanitized_needed = True
 
-            if sanitized_needed:
+            delegated_to_compute = False
+            try:
+                from config.runtime_profile import is_broker_ws_delegated_to_compute
+
+                delegated_to_compute = bool(is_broker_ws_delegated_to_compute())
+            except Exception as e_role:
+                logger.debug(f"[WsSubManager] Process role check skipped: {e_role}")
+
+            if sanitized_needed and not delegated_to_compute:
                 self._save_to_disk()
             if (
-                not os.environ.get("PYTEST_CURRENT_TEST")
+                not delegated_to_compute
+                and not os.environ.get("PYTEST_CURRENT_TEST")
                 and os.environ.get("CHANAKYA_TESTING") != "1"
             ):
                 self.cleanse_closed_session_derivatives()

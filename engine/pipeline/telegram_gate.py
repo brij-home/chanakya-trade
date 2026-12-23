@@ -90,6 +90,40 @@ def evaluate_telegram_apex_gate(
         )
         return False, q_reason
 
+    # 0c. Canonical DecisionEnvelope coherence & hard-veto gate (fail closed on fresh alerts)
+    if not is_terminal_or_milestone and not (
+        os.environ.get("CHANAKYA_TESTING") == "1" or os.environ.get("DEPLOY_MODE") == "test"
+    ):
+        _ms_tg = set(getattr(alert, "achieved_milestones", None) or [])
+        if alert_stage_u == "CANCELLED" or "SETUP_DISQUALIFIED" in _ms_tg:
+            return False, f"Alert already cancelled/disqualified (stage={alert_stage_u})"
+        try:
+            from engine.contracts.decision_envelope import build_envelope_from_alert
+
+            _raw_env_d = (
+                alert.to_dict()
+                if hasattr(alert, "to_dict")
+                else (alert if isinstance(alert, dict) else None)
+            )
+            if isinstance(_raw_env_d, dict):
+                _env_tg = build_envelope_from_alert(_raw_env_d)
+                _p0_viols = [v for v in _env_tg.validate() if v.severity == "P0"]
+                if _p0_viols:
+                    _codes = ", ".join(v.code for v in _p0_viols)
+                    return False, f"DecisionEnvelope P0 Coherence Veto: {_codes}"
+                if _env_tg.governance.verdict == "BLOCKED":
+                    _v_reasons = ", ".join(_env_tg.governance.veto_reasons) or "HARD_VETO"
+                    return False, f"DecisionEnvelope Hard Veto Blocked: {_v_reasons}"
+                if _env_tg.governance.conformal_abstain and str(
+                    metrics_d.get("tournament_governance") or ""
+                ).upper() in ("PROBATION", "SHADOW_QUARANTINE"):
+                    return (
+                        False,
+                        f"Conformal Abstain + {metrics_d.get('tournament_governance')} suppressed from Telegram",
+                    )
+        except Exception as _e_env:
+            logger.debug(f"[TelegramGate] DecisionEnvelope coherence check skipped: {_e_env}")
+
     if is_unverified:
         is_explicit_test_runner = (os.environ.get("CHANAKYA_TESTING") == "1") or (
             os.environ.get("DEPLOY_MODE") == "test"
@@ -149,6 +183,7 @@ def evaluate_telegram_apex_gate(
                 "INDEX_PUT_SETUP",
                 "INDEX_MICRO_SCALP",
                 "MTF_OTE_STOCH_SCALP",
+                "ROUND_STRIKE_SWEEP_RECLAIM",
                 "INTRADAY_BREAKDOWN_SPARK",
                 "INTRADAY_BREAKOUT_SPARK",
                 "SMC_ORDERBLOCK_RETEST",
@@ -166,16 +201,20 @@ def evaluate_telegram_apex_gate(
                 74
                 if alert_type == "MTF_OTE_STOCH_SCALP"
                 else (
-                    85
-                    if alert_type
-                    in (
-                        "INDEX_CONTAGION",
-                        "SMT_SWEEP",
-                        "INDEX_CALL_SETUP",
-                        "INDEX_PUT_SETUP",
-                        "INDEX_MICRO_SCALP",
+                    76
+                    if alert_type == "ROUND_STRIKE_SWEEP_RECLAIM"
+                    else (
+                        85
+                        if alert_type
+                        in (
+                            "INDEX_CONTAGION",
+                            "SMT_SWEEP",
+                            "INDEX_CALL_SETUP",
+                            "INDEX_PUT_SETUP",
+                            "INDEX_MICRO_SCALP",
+                        )
+                        else (82 if alert_type in _early_warn_whitelist else 90)
                     )
-                    else (82 if alert_type in _early_warn_whitelist else 90)
                 )
             )
 

@@ -302,21 +302,42 @@ def _fit_gbdt_isotonic_bundle(
 
 
 def normalize_conformal_regime_bucket(regime: Optional[str]) -> str:
-    """Map regime_governor discrete/6-state labels onto canonical conformal quantile buckets."""
+    """Map regime labels (or `SLEEVE|REGIME`) onto canonical conformal quantile buckets."""
     raw = str(regime or "GLOBAL").upper().strip()
+    if "|" in raw:
+        prefix, _, tail = raw.partition("|")
+        norm_tail = normalize_conformal_regime_bucket(tail)
+        clean_prefix = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in prefix.strip())
+        if clean_prefix and clean_prefix not in ("GLOBAL", "UNAVAILABLE", "UNKNOWN"):
+            return f"{clean_prefix}|{norm_tail}"
+        return norm_tail
     if raw in (
         "TREND",
+        "TREND_DAY",
         "TREND_EXPANSION",
         "BULL_TREND",
         "BEAR_TREND",
         "INSTITUTIONAL_ACCUMULATION",
         "INSTITUTIONAL_DISTRIBUTION",
+        "BREAKOUT_TRANSITION",
     ):
         return "TREND"
-    if raw in ("CHOP", "BALANCED_CHOP", "CHOP_MEAN_REV", "SIDEWAYS"):
+    if raw in (
+        "CHOP",
+        "BALANCED_CHOP",
+        "CHOP_MEAN_REV",
+        "SIDEWAYS",
+        "RANGE",
+        "NORMAL_DAY",
+    ):
         return "CHOP"
     if raw in (
         "VOLATILE",
+        "HIGH_VOL",
+        "ELEVATED",
+        "INFLATED_IV",
+        "TAIL_RISK",
+        "SHOCK_EVENT",
         "VOLATILITY_EXPANSION_EXPIRY",
         "VOL_SHOCK_EXPIRY",
         "MACRO_SHOCK",
@@ -324,7 +345,7 @@ def normalize_conformal_regime_bucket(regime: Optional[str]) -> str:
         "BEAR_REVERSAL",
     ):
         return "VOLATILE"
-    if raw in ("BALANCED", "NORMAL"):
+    if raw in ("BALANCED", "NORMAL", "NORMAL_VOL", "NORMAL_IV", "ULTRA_LOW_IV"):
         return "BALANCED"
     return "GLOBAL"
 
@@ -383,13 +404,15 @@ def update_aci_coverage(
     was_covered: bool,
     *,
     regime: str = "GLOBAL",
+    sleeve: Optional[str] = None,
     path: Optional[Path] = None,
     gamma: float = 0.05,
     target_alpha: float = 0.20,
 ) -> AdaptiveConformalState:
     """Update online ACI miscoverage level: alpha_{t+1} = clip(alpha_t + gamma * (alpha - err_t))."""
     state = load_aci_state(path)
-    bucket = normalize_conformal_regime_bucket(regime)
+    raw_key = f"{sleeve}|{regime}" if (sleeve and str(sleeve).strip()) else regime
+    bucket = normalize_conformal_regime_bucket(raw_key)
     err_t = 0.0 if was_covered else 1.0
     for key in {bucket, "GLOBAL"}:
         cur_a = float(state.alpha_by_regime.get(key, target_alpha))

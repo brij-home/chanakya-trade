@@ -219,22 +219,28 @@ def test_domestic_tick_impulse_spike_tracker():
     tick1 = {"symbol": "NSE:NIFTY", "ltp": 25000.0, "timestamp": now - 5.0}
     tick2 = {"symbol": "NSE:NIFTY", "ltp": 25050.0, "timestamp": now}
 
-    # First tick stores in history
-    engine._on_domestic_tick(tick1)
-    history = engine._domestic_tick_history["NIFTY"]
-    assert len(history) == 1
-    assert history[0] == (now - 5.0, 25000.0)
+    # Pre-open / closed session ticks must not trigger impulse history or fast scans
+    with patch("market.calendar.is_market_open", return_value=False):
+        engine._on_domestic_tick(tick1)
+        assert len(engine._domestic_tick_history["NIFTY"]) == 0
 
-    # Mock _scan_single_domestic_symbol so it doesn't run full background network queries
-    with patch.object(engine, "_scan_single_domestic_symbol"):
-        engine._on_domestic_tick(tick2)
+    # Active continuous session: first tick stores in history
+    with patch("market.calendar.is_market_open", return_value=True):
+        engine._on_domestic_tick(tick1)
+        history = engine._domestic_tick_history["NIFTY"]
+        assert len(history) == 1
+        assert history[0] == (now - 5.0, 25000.0)
 
-        # Delta is (25050 - 25000) / 25000 * 100 = 0.20% in 5s (threshold for index is 0.15%)
-        # Cooldown should be recorded
-        assert engine._domestic_last_surge_eval.get("NIFTY") == now
+        # Mock _scan_single_domestic_symbol so it doesn't run full background network queries
+        with patch.object(engine, "_scan_single_domestic_symbol"):
+            engine._on_domestic_tick(tick2)
 
-        # Subsequent tick within cooldown (e.g. 10s later) must NOT trigger another scan
-        tick3 = {"symbol": "NSE:NIFTY", "ltp": 25100.0, "timestamp": now + 10.0}
-        engine._on_domestic_tick(tick3)
-        # last surge eval should still be unchanged or preserved
-        assert engine._domestic_last_surge_eval.get("NIFTY") == now
+            # Delta is (25050 - 25000) / 25000 * 100 = 0.20% in 5s (threshold for index is 0.15%)
+            # Cooldown should be recorded
+            assert engine._domestic_last_surge_eval.get("NIFTY") == now
+
+            # Subsequent tick within cooldown (e.g. 10s later) must NOT trigger another scan
+            tick3 = {"symbol": "NSE:NIFTY", "ltp": 25100.0, "timestamp": now + 10.0}
+            engine._on_domestic_tick(tick3)
+            # last surge eval should still be unchanged or preserved
+            assert engine._domestic_last_surge_eval.get("NIFTY") == now

@@ -523,8 +523,9 @@ export default function OptionsDeskView({
         dataState,
         optionsChain,
         brokerNote,
+        convictionScore,
       }),
-    [spot, maxPain, callWallStrike, putWallStrike, pcr, atmIVDisplay, dteDays, data?.zero_gamma, underlying, dataState, optionsChain, brokerNote]
+    [spot, maxPain, callWallStrike, putWallStrike, pcr, atmIVDisplay, dteDays, data?.zero_gamma, underlying, dataState, optionsChain, brokerNote, convictionScore]
   )
 
   return (

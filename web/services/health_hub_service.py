@@ -39,6 +39,7 @@ def _get_health_hub_executor() -> ThreadPoolExecutor:
 
 
 from web.services.auth_oauth_service import _has_flattrade
+from web.services.health_hub_readiness import merge_readiness_with_compute
 from web.services.portfolio_service import compute_status_sync
 
 logger = logging.getLogger("chanakya.web.health_hub")
@@ -97,7 +98,7 @@ def collect_telemetry_red_sync(win_sec: float, is_test: bool) -> dict[str, Any]:
     return {
         "red": obs.get_red_metrics_report(window_seconds=win_sec),
         "slos": obs.get_slo_report(window_seconds=win_sec),
-        "readiness": obs.get_readiness(),
+        "readiness": merge_readiness_with_compute(obs, obs.get_readiness()),
         "memory_pressure": mem_snap,
         "runtime_profile": rp_summary,
         "cusum_drift": cusum_wd.get_status_report(),

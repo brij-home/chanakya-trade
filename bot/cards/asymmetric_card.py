@@ -452,7 +452,7 @@ def render_asymmetric_alert(
 
         hedge_line = (
             f"\n• <b>🛡️ Hedged Spread (Preferred):</b> <code>{h_strat}</code>{spread_exp_tag}{legs_summary}"
-            f"{cost_str}{profit_str}{rr_tag} [~70% Margin Relief · Zero Theta Bleed]"
+            f"{cost_str}{profit_str}{rr_tag} [Defined Risk · Reduced Theta Drag]"
         )
 
     # ── Futures Preferred execution line (PURGED: Zero Futures Invariant) ────
@@ -498,11 +498,13 @@ def render_asymmetric_alert(
         if raw_rr not in (None, "", "N/A")
         else 0.0
     )
-    is_dnm = bool(
+    from bot.cards.envelope_guard import resolve_card_dnm_allowed
+
+    _dnm_fallback = bool(
         data.get("is_do_not_miss")
         or metrics.get("is_do_not_miss")
         or (not is_neutral and float(score or 0) >= 85 and _rr_num >= 2.5)
     )
-    if is_dnm:
+    if _dnm_fallback and resolve_card_dnm_allowed(data, fallback_flag=_dnm_fallback):
         msg = f"🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>\n{msg}"
     return msg

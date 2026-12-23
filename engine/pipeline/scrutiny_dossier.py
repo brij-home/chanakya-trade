@@ -330,7 +330,12 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
             if reg_obj:
                 regime_shift = reg_obj.to_dict()
                 flags["session_regime"] = regime_shift
-                metrics["session_regime"] = regime_shift
+                # SSOT contract: metrics["session_regime"] is strictly the string label;
+                # full structured dict lives in metrics["session_regime_detail"].
+                metrics["session_regime"] = reg_obj.regime
+                metrics["session_regime_detail"] = regime_shift
+                if not metrics.get("cpr_type") and getattr(reg_obj, "cpr", None) is not None:
+                    metrics["cpr_type"] = reg_obj.cpr.cpr_type
         except Exception as e_reg:
             logger.debug(f"[Pipeline] Session regime check non-fatal: {e_reg}")
 
@@ -683,18 +688,26 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
             smc_features.append("MSS_STRUCTURE_SHIFT")
         cpr_d = metrics.get("cpr_data") or metrics.get("cpr")
         u_spot_m = float(metrics.get("spot") or getattr(alert, "underlying_spot", 0.0) or 0.0)
-        if isinstance(cpr_d, dict) and u_spot_m > 0 and cpr_d.get("bc") and cpr_d.get("tc"):
-            bc_v = float(cpr_d["bc"])
-            tc_v = float(cpr_d["tc"])
+        if (
+            isinstance(cpr_d, dict)
+            and u_spot_m > 0
+            and (
+                (cpr_d.get("top") and cpr_d.get("bottom")) or (cpr_d.get("bc") and cpr_d.get("tc"))
+            )
+        ):
+            _raw_bc = float(cpr_d.get("bc") or 0.0)
+            _raw_tc = float(cpr_d.get("tc") or 0.0)
+            cpr_top_v = float(cpr_d.get("top") or max(_raw_bc, _raw_tc))
+            cpr_btm_v = float(cpr_d.get("bottom") or min(_raw_bc, _raw_tc))
             cpr_pos = (
                 "ABOVE_CPR"
-                if u_spot_m > tc_v
-                else ("BELOW_CPR" if u_spot_m < bc_v else "INSIDE_CPR")
+                if u_spot_m > cpr_top_v
+                else ("BELOW_CPR" if u_spot_m < cpr_btm_v else "INSIDE_CPR")
             )
             cpr_pct = (
-                ((u_spot_m - bc_v) / bc_v * 100.0)
-                if u_spot_m < bc_v
-                else (((u_spot_m - tc_v) / tc_v * 100.0) if u_spot_m > tc_v else 0.0)
+                ((u_spot_m - cpr_btm_v) / cpr_btm_v * 100.0)
+                if u_spot_m < cpr_btm_v
+                else (((u_spot_m - cpr_top_v) / cpr_top_v * 100.0) if u_spot_m > cpr_top_v else 0.0)
             )
             smc_features.append(
                 f"CPR_{metrics.get('cpr_type', 'NORMAL')}: {cpr_pos} ({cpr_pct:+.2f}%)"
@@ -736,12 +749,59 @@ STRICT OUTPUT CONSTRAINT: Keep the entire JSON response compact and strictly und
     else:
         deriv_summary = "Cash Equity / Futures Order Flow"
 
-    # 4. Floor Risk & Asymmetry Vector
+    # 4. Floor Risk & Asymmetry Vector (grounded spot/VWAP/RVOL/veto facts to prevent hallucinations)
     risk_summary = f"Payoff R:R {rr_str} | Invalidation Distance: ₹{risk_pts:,.2f} ({((risk_pts / ltp) * 100.0) if ltp > 0 else 0.0:.2f}%)"
+    fact_items: list[str] = []
+    if isinstance(metrics, dict):
+        _u_spot = float(metrics.get("spot") or getattr(alert, "underlying_spot", 0.0) or 0.0)
+        _u_vwap = float(metrics.get("vwap") or 0.0)
+        if _u_spot > 0 and _u_vwap > 0:
+            _sv_pts = _u_spot - _u_vwap
+            _sv_side = "ABOVE" if _sv_pts >= 0 else "BELOW"
+            fact_items.append(
+                f"Spot ₹{_u_spot:,.1f} is {_sv_pts:+.1f} pts {_sv_side} VWAP ₹{_u_vwap:,.1f}"
+            )
+        _rv_raw = metrics.get("rvol")
+        if _rv_raw is not None:
+            try:
+                _rv_f = float(_rv_raw)
+                fact_items.append(
+                    f"RVOL {_rv_f:.2f}x (UNAVAILABLE/EARLY_SESSION — not confirmed absorption)"
+                    if _rv_f < 0.15
+                    else f"RVOL {_rv_f:.2f}x"
+                )
+            except (TypeError, ValueError) as exc_rvol:
+                logger.debug("[ScrutinyDossier] Invalid rvol metric %r: %s", _rv_raw, exc_rvol)
+        if metrics.get("htf_bias"):
+            fact_items.append(f"HTF Bias: {metrics['htf_bias']}")
+        if metrics.get("invalidation_spot"):
+            fact_items.append(
+                f"Spot Invalidation Anchor: ₹{float(metrics['invalidation_spot']):,.1f}"
+            )
+        if metrics.get("obi") is not None:
+            fact_items.append(f"OBI: {float(metrics['obi']):+.2f}")
+        if metrics.get("er_12") is not None:
+            fact_items.append(f"Efficiency ER12: {float(metrics['er_12']):.2f}")
+        if metrics.get("conformal_abstain"):
+            fact_items.append("CONFORMAL_ABSTAIN=TRUE")
+        _ta = metrics.get("trap_audit")
+        if isinstance(_ta, dict) and _ta.get("is_trap"):
+            fact_items.append(
+                f"TRAP_AUDIT={_ta.get('recommended_action')} ({_ta.get('trap_type')})"
+            )
+        _er = metrics.get("exhaustion_radar")
+        if isinstance(_er, dict) and _er.get("is_exhausted"):
+            fact_items.append(
+                f"EXHAUSTION={_er.get('recommended_action')} ({_er.get('trap_type')})"
+            )
+        _hs = act_plan.get("hedged_spread") or metrics.get("hedged_spread")
+        if isinstance(_hs, dict) and _hs.get("risk_reward_ratio") is not None:
+            fact_items.append(f"SPREAD_RR={float(_hs['risk_reward_ratio']):.2f}:1")
+    grounding_facts = " | ".join(fact_items) if fact_items else "No extra intraday facts attached"
 
     # ── Unified Floor Council Scrutiny Prompt ─────────────────────────────
     return f"""You are the Unified Floor Council (Chief Risk Officer, SMC Liquidity Hunter, and Derivatives Architect) at an institutional quant trading desk.
-Perform a strict pre-dispatch scrutiny of this real-time Indian market trade setup:
+Perform a strict pre-dispatch scrutiny of this real-time Indian market trade setup. Use ONLY the verified facts below; NEVER contradict Spot-vs-VWAP position, CPR position, RVOL availability, or active HARD_VETO/CONFORMAL_ABSTAIN flags:
 
 SYMBOL: {sym} | CONTRACT: {contract or sym} | ACTION: {trade_desc} | DIRECTION: {direction} | TYPE: {alert_type}
 HORIZON: {time_horizon} | SETUP STYLE: {setup_style}
@@ -754,6 +814,7 @@ PRE-COMPUTED FLOOR DOSSIER:
 • SMC LIQUIDITY & STRUCTURE: {smc_summary}
 • DERIVATIVES ARCHITECTURE: {deriv_summary}
 • RISK ASYMMETRY: {risk_summary}
+• VERIFIED FACTS (IMMUTABLE): {grounding_facts}
 
 Perform 3 Institutional Council Tests:
 1. ORDER FLOW & TRAP CHECK: Does this setup represent genuine institutional expansion, or a retail trap into supply/demand?

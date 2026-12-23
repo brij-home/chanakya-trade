@@ -661,7 +661,7 @@ def yf_get_quote(symbol: str, exchange: str = "NSE") -> Quote:
             with _dead_ticker_lock:
                 if ticker not in _DEAD_TICKER_CACHE:  # first detection — log it
                     logger.warning(
-                        "yfinance_symbol_delisted",
+                        f"yfinance_symbol_delisted: {ticker} (symbol={symbol}, ttl_hours=6)",
                         extra={"ticker": ticker, "symbol": symbol, "ttl_hours": 6},
                     )
                 _DEAD_TICKER_CACHE[ticker] = now

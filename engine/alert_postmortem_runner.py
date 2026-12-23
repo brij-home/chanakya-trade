@@ -1309,7 +1309,11 @@ def run_eod_alert_postmortems(
             _metrics_d = _metrics_map if isinstance(_metrics_map, dict) else {}
             _raw_arch = getattr(dl, "day_archetype", None) if dl else None
             if not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN", "FORMING"):
-                _raw_arch = _metrics_d.get("day_archetype") or _metrics_d.get("regime")
+                _ur_state = _metrics_d.get("unified_regime_state")
+                if _ur_state and str(_ur_state).upper() not in ("", "UNAVAILABLE", "UNKNOWN"):
+                    _raw_arch = str(_ur_state).upper()
+                else:
+                    _raw_arch = _metrics_d.get("day_archetype") or _metrics_d.get("regime")
             if (not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN", "FORMING")) and hasattr(
                 daily_levels_store, "get_initial_balance"
             ):

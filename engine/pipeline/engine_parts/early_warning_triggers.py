@@ -311,18 +311,23 @@ class EngineEarlyWarningTriggersMixin:
 
                     alert.metrics["obi_at_ignition"] = current_obi
 
-                    rvol = float((alert.metrics or {}).get("rvol", 1.0) or 1.0)
+                    _rv_ew = (alert.metrics or {}).get("rvol")
+                    rvol = float(_rv_ew) if _rv_ew not in (None, "") else None
 
-                    is_bullish_blocked = is_payoff_up and current_obi <= -0.45 and rvol < 1.30
+                    is_bullish_blocked = (
+                        is_payoff_up and current_obi <= -0.45 and (rvol is None or rvol < 1.30)
+                    )
 
-                    is_bearish_blocked = (not is_payoff_up) and current_obi >= 0.45 and rvol < 1.30
+                    is_bearish_blocked = (
+                        (not is_payoff_up) and current_obi >= 0.45 and (rvol is None or rvol < 1.30)
+                    )
 
                     if is_bullish_blocked or is_bearish_blocked:
                         wall_side = "Ask Wall (Supply)" if is_payoff_up else "Bid Wall (Demand)"
 
                         logger.info(
                             f"[AutoAlertEngine] 🛡️ Ignition held by Microstructure OBI for {alert.symbol}: "
-                            f"Severe adverse {wall_side} (OBI={current_obi:+.2f}, RVOL={rvol:.2f}x). "
+                            f"Severe adverse {wall_side} (OBI={current_obi:+.2f}, RVOL={f'{rvol:.2f}x' if rvol is not None else 'UNAVAILABLE'}). "
                             f"Awaiting aggressive market absorption before entry."
                         )
 

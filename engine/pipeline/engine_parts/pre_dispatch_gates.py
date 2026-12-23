@@ -323,7 +323,13 @@ class EnginePreDispatchGatesMixin:
                 report.get("profit_booking_plan") or "Scale 50% at Target 1, trail SL to breakeven"
             ).strip()
 
-            rr_val = float(report.get("risk_reward_ratio") or 2.0)
+            _raw_rr = report.get("risk_reward_ratio")
+            if _raw_rr not in (None, "") and float(_raw_rr) > 0:
+                rr_val = float(_raw_rr)
+            elif entry_val > 0 and sl_val > 0 and t1_val > 0 and abs(entry_val - sl_val) > 1e-6:
+                rr_val = abs(t1_val - entry_val) / abs(entry_val - sl_val)
+            else:
+                rr_val = 0.0
 
             sector = str(report.get("sector") or "").strip()
 
@@ -331,7 +337,8 @@ class EnginePreDispatchGatesMixin:
 
             squeeze_fired = bool(report.get("squeeze_fired", False))
 
-            rvol = float(report.get("rvol") or 1.0)
+            _raw_rv = report.get("rvol")
+            rvol = float(_raw_rv) if _raw_rv not in (None, "") else None
 
             exch = str(report.get("exchange") or "NSE").strip().upper()
 
@@ -377,7 +384,13 @@ class EnginePreDispatchGatesMixin:
                 or "Scale 50% at Target 1, trail SL to breakeven"
             ).strip()
 
-            rr_val = float(getattr(report, "risk_reward_ratio", 2.0) or 2.0)
+            _raw_rr_obj = getattr(report, "risk_reward_ratio", None)
+            if _raw_rr_obj not in (None, "") and float(_raw_rr_obj) > 0:
+                rr_val = float(_raw_rr_obj)
+            elif entry_val > 0 and sl_val > 0 and t1_val > 0 and abs(entry_val - sl_val) > 1e-6:
+                rr_val = abs(t1_val - entry_val) / abs(entry_val - sl_val)
+            else:
+                rr_val = 0.0
 
             sector = str(getattr(report, "sector", "") or "").strip()
 
@@ -385,7 +398,8 @@ class EnginePreDispatchGatesMixin:
 
             squeeze_fired = bool(getattr(report, "squeeze_fired", False))
 
-            rvol = float(getattr(report, "rvol", 1.0) or 1.0)
+            _raw_rv_obj = getattr(report, "rvol", None)
+            rvol = float(_raw_rv_obj) if _raw_rv_obj not in (None, "") else None
 
             exch = str(getattr(report, "exchange", "NSE") or "NSE").strip().upper()
 

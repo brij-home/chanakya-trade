@@ -240,13 +240,13 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                 sig_tags = (
                     set(metrics.get("signals", []) or []) if isinstance(metrics, dict) else set()
                 )
-                has_squeeze_or_thrust = bool(
-                    (isinstance(metrics, dict) and metrics.get("is_institutional_thrust"))
-                    or (
+                has_squeeze_unwind = bool(
+                    sig_tags & {"SHORT_SQUEEZE_UNWIND", "LONG_UNWINDING_FLUSH"}
+                )
+                has_thrust_tag = bool(
+                    (
                         sig_tags
                         & {
-                            "SHORT_SQUEEZE_UNWIND",
-                            "LONG_UNWINDING_FLUSH",
                             "DAY_HIGH_BREAKOUT",
                             "DAY_LOW_BREAKDOWN",
                             "CAMARILLA_H4_BREAKOUT",
@@ -255,13 +255,15 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                             "INSTITUTIONAL_EXPANSION_BREAKDOWN",
                         }
                     )
+                    and rvol_val >= 1.8
                 )
                 is_spark_or_breakout = (
                     "SPARK" in atype
                     or "BREAKOUT" in atype
                     or "BREAKDOWN" in atype
                     or "ORB" in atype
-                    or has_squeeze_or_thrust
+                    or has_squeeze_unwind
+                    or has_thrust_tag
                 )
                 has_wick_veto = bool(
                     set(getattr(trap_audit, "flags", []) or [])
@@ -270,12 +272,14 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                 if (
                     trap_audit.trap_type == "RESISTANCE_COLLISION"
                     and not has_wick_veto
-                    and ((is_spark_or_breakout and rvol_val >= 1.8) or has_squeeze_or_thrust)
+                    and ((is_spark_or_breakout and rvol_val >= 1.8) or has_squeeze_unwind)
                 ):
                     flags["adversarial_trap_warning"] = True
                     if isinstance(metrics, dict):
                         metrics["trap_audit"] = trap_audit.to_dict()
                 else:
+                    if isinstance(metrics, dict):
+                        metrics["trap_audit"] = trap_audit.to_dict()
                     flags["trap_invalidation_clean"] = False
                     return (
                         False,
@@ -444,28 +448,25 @@ def run_traps_exhaustion_friction_gates(ctx: Tier1Context) -> tuple[bool, str, d
                 in ("OPTION_SPREAD", "SPREAD")
                 or "SPREAD" in str(getattr(alert, "headline", "") or "").upper()
             )
-            # If collision is structural but breakout/thrust/squeeze-unwind is aggressive, or trade is a defined-risk hedged spread, punch through
+            spread_obj_ex = (
+                (getattr(alert, "actionable_plan", {}) or {}).get("hedged_spread")
+                or (metrics.get("hedged_spread") if isinstance(metrics, dict) else None)
+                or (getattr(alert, "actionable_plan", {}) or {}).get("hedge_plan")
+            )
+            spread_rr_ok = False
+            if isinstance(spread_obj_ex, dict):
+                try:
+                    _sr = float(spread_obj_ex.get("risk_reward_ratio") or 0.0)
+                    if _sr <= 0:
+                        _mp = float(spread_obj_ex.get("max_profit") or 0.0)
+                        _ml = float(spread_obj_ex.get("max_loss") or 0.0)
+                        _sr = (_mp / _ml) if (_mp > 0 and _ml > 0) else 0.0
+                    spread_rr_ok = _sr >= 1.25
+                except (TypeError, ValueError):
+                    spread_rr_ok = False
+            # Allow bypass only when a viable spread (R:R >= 1.25) monetizes capped range OR verified volume thrust (RVOL >= 1.8) clears the wall.
             if exhaustion_verdict.trap_type == "CHOKED_HEADROOM" and (
-                is_hedged_spread
-                or (
-                    is_spark_or_breakout
-                    and (
-                        rvol_val >= 1.8
-                        or (isinstance(metrics, dict) and metrics.get("is_institutional_thrust"))
-                        or "REVERSAL" in atype
-                        or any(
-                            tok in s
-                            for s in sig_list
-                            for tok in (
-                                "REJECTION",
-                                "BREAKDOWN",
-                                "BREAKOUT",
-                                "THRUST",
-                                "UNWIND",
-                            )
-                        )
-                    )
-                )
+                (is_hedged_spread and spread_rr_ok) or (is_spark_or_breakout and rvol_val >= 1.8)
             ):
                 flags["exhaustion_warning"] = True
             else:

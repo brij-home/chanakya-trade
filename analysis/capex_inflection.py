@@ -15,7 +15,7 @@ Institutional Rationale:
 Provides:
   - analyze_capex_inflection(symbol, ...)
   - scan_capex_inflection_universe()
-  - Canonical Indian capex inflection champions (DIXON, KAYNES, HBLPOWER, APLAPOLLO, PREMIERENE, etc.)
+  - Canonical Indian capex inflection champions (DIXON, KAYNES, HBLENGINE, APLAPOLLO, PREMIERENE, etc.)
 """
 
 from __future__ import annotations
@@ -90,8 +90,8 @@ CANONICAL_CAPEX_TITANS: dict[str, dict[str, Any]] = {
         "inflection_tier": "CAPEX_INFLECTION_TITAN",
         "conviction_score": 96,
     },
-    "HBLPOWER": {
-        "name": "HBL Power Systems Ltd",
+    "HBLENGINE": {
+        "name": "HBL Engineering Ltd",
         "sector": "Defense, Railway Signalling (Kavach) & Batteries",
         "gross_block_cr": 950.0,
         "cwip_cr": 180.0,

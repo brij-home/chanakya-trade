@@ -380,7 +380,7 @@ STOCK_SECTOR_MAP: dict[str, str] = {
     "GRASIM": "INFRA",
     "AMBUJACEM": "INFRA",
     "CONCOR": "INFRA",
-    "GMRINFRA": "INFRA",
+    "GMRAIRPORT": "INFRA",
     "BHEL": "INFRA",
     "SIEMENS": "INFRA",
     "ABB": "INFRA",

@@ -478,7 +478,8 @@ class EngineAdmissionDedupLockoutMixin:
 
                         is_locked_by_hysteresis = alert_age_secs < min_reversal_wait
 
-                        incoming_rvol = float((alert.metrics or {}).get("rvol", 1.0) or 1.0)
+                        _rv_in = (alert.metrics or {}).get("rvol")
+                        incoming_rvol = float(_rv_in) if _rv_in not in (None, "") else 0.0
 
                         is_explosive_choch = has_reversal and incoming_rvol >= 2.0
 

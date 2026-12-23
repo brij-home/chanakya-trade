@@ -356,7 +356,7 @@ def _aa_render_option_plan_b(state: Any) -> Optional[str]:
             else f"• <b>T1:</b> <code>{tgt}</code>{tgt2_str}{tgt3_str}\n"
         )
         _sp_nc_inline = f" | 🛑 <b>No-Chase:</b> <i>above ₹{_sp_nc:,.1f} net debit</i>"
-        _sp_rule_str = f"\n• <b>Execution:</b> <i>Atomic combo limit @ ₹{_sp_deb:,.1f} net debit — exit both legs on SL or spot breach.</i>"
+        _sp_rule_str = f"\n• <b>Execution:</b> <i>Manual/sequential limits (buy hedge leg first or confirm fill before short leg; broker lacks native atomic combo) targeting ₹{_sp_deb:,.1f} net debit — exit both legs on SL or spot breach.</i>"
         _sp_wait_str = ""
         plan_str = (
             f"{exp_line}"

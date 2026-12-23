@@ -995,8 +995,14 @@ def get_ohlcv(
                                 logger.debug(
                                     f"[market.history] Secondary broker ({sec_key}) history failed: {e_sec_hist}"
                                 )
-                elif getattr(broker, "_is_mock", False):
-                    # Mock broker: use yfinance
+                elif getattr(broker, "_is_mock", False) and kite_interval not in (
+                    "5s",
+                    "10s",
+                    "15s",
+                    "30s",
+                    "45s",
+                ):
+                    # Mock broker: use yfinance (never for sub-minute seconds intervals)
                     raw = _yfinance_fallback(symbol, exchange, kite_interval, from_date, to_date)
                     provider_name = "yfinance"
             except Exception as e_flight:
