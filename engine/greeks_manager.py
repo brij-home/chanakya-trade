@@ -672,7 +672,7 @@ def build_commodity_option_chain_synthetic(
     from engine.position_sizer import get_lot_size
 
     vol = iv if iv is not None else base_iv_map.get(sym, 0.30)
-    lot_size = get_lot_size(sym)
+    lot_size = get_lot_size(sym, expiry_date=expiry_date)
     if lot_size <= 1:
         lot_size = STANDARD_LOT_SIZES.get(sym, 1)
 

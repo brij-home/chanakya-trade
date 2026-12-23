@@ -566,16 +566,19 @@ def _check_warehouse_footprint(root: Path, issues: list[IntegrityIssue]) -> dict
     wh = root / "warehouse"
     if not wh.exists():
         return {"status": "MISSING"}
-    files = [f for f in wh.rglob("*") if f.is_file()]
+    all_files = [f for f in wh.rglob("*") if f.is_file()]
+    files = [f for f in all_files if f.suffix.lower() == ".parquet"]
+    lock_count = sum(1 for f in all_files if f.suffix.lower() == ".lock")
     tot_mb = round(sum(f.stat().st_size for f in files) / (1024 * 1024), 1)
     if len(files) >= WAREHOUSE_FILE_WARN_COUNT:
+        lock_note = f" (+{lock_count} persistent lock sidecars)" if lock_count else ""
         issues.append(
             IntegrityIssue(
                 code="WAREHOUSE_SMALL_FILE_BLOAT",
                 severity="P2",
                 layer="L5_PROVENANCE_METRICS",
                 message=(
-                    f"warehouse/ contains {len(files)} files ({tot_mb} MB); "
+                    f"warehouse/ contains {len(files)} parquet files{lock_note} ({tot_mb} MB); "
                     "compact into partitioned Parquet via scripts/compact_lake.py."
                 ),
                 count=len(files),

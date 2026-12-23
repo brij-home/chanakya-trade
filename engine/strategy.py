@@ -33,7 +33,7 @@ logger = logging.getLogger("engine.strategy")
 
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from analysis.options import PayoffLeg, payoff as calc_payoff, StrategyPayoff
 
@@ -475,11 +475,11 @@ def get_atm_data(symbol: str, spot: float) -> tuple[float, float, float, int]:
     return round(approx, 2), round(approx, 2), atm, lot
 
 
-def _default_lot(symbol: str) -> int:
+def _default_lot(symbol: str, expiry_date: Optional[Any] = None) -> int:
     try:
         from market.instruments import get_fno_lot_size
 
-        ls = get_fno_lot_size(symbol)
+        ls = get_fno_lot_size(symbol, expiry_date=expiry_date)
         if ls and ls > 1:
             return ls
     except Exception as e_suppressed:

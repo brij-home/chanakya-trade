@@ -326,7 +326,14 @@ class OptionsChainManager:
                 if (now_epoch - snap_sec) > max_age_sec:
                     continue
                 sub = df_snap[df_snap["timestamp"] == latest_ms]
-                lot_sz = get_fno_lot_size(clean)
+                _snap_exp = None
+                if "expiry" in sub.columns:
+                    _exps = [
+                        str(x).strip() for x in sub["expiry"].dropna().tolist() if str(x).strip()
+                    ]
+                    if _exps:
+                        _snap_exp = min(_exps)
+                lot_sz = get_fno_lot_size(clean, expiry_date=_snap_exp)
                 contracts: list[OptionsContract] = []
                 snap_spot = 0.0
                 for row in sub.to_dict("records"):

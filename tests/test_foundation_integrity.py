@@ -931,3 +931,25 @@ def test_phase2_cache_only_vix_feature_bus_no_fake_rsi_and_sensex_lot_expiry() -
     )
     assert pos_dec.lot_size == 20
     assert pos_jan.lot_size == 25
+
+
+def test_wave5_warehouse_lock_exclusion_and_remaining_lot_callers(tmp_path: Path) -> None:
+    from engine.dynamic_risk import resolve_segment_profile
+    from engine.foundation_integrity import WAREHOUSE_FILE_WARN_COUNT
+    from engine.strategy import _default_lot
+
+    # 1. Persistent compact.lock sidecars must NOT inflate WAREHOUSE_SMALL_FILE_BLOAT parquet counts
+    root = _mk_clean_data_root(tmp_path)
+    wh = root / "warehouse" / "5m"
+    wh.mkdir(parents=True, exist_ok=True)
+    for i in range(WAREHOUSE_FILE_WARN_COUNT):
+        (wh / f"sym_{i}.lock").write_bytes(b"")
+    (wh / "NIFTY.parquet").write_bytes(b"PAR1")
+    report = run_foundation_integrity_audit(root)
+    assert not any(i["code"] == "WAREHOUSE_SMALL_FILE_BLOAT" for i in report["issues"])
+
+    # 2. Remaining sizing/strategy helpers honour Jan-2027 SENSEX lot transition (20 -> 25)
+    assert resolve_segment_profile("SENSEX", expiry_date="2026-12-31")[1] == 20
+    assert resolve_segment_profile("SENSEX", expiry_date="2027-01-07")[1] == 25
+    assert _default_lot("SENSEX", expiry_date="2026-12-31") == 20
+    assert _default_lot("SENSEX", expiry_date="2027-01-07") == 25
