@@ -234,3 +234,37 @@ def test_get_latest_expected_trading_date_holiday_alignment():
     # Case 4: Weekend (Saturday 2026-10-24) -> rolls back to Friday 2026-10-23
     dt_weekend = datetime(2026, 10, 24, 11, 0, tzinfo=IST)
     assert get_latest_expected_trading_date(ref_dt=dt_weekend) == "2026-10-23"
+
+
+def test_eod_store_thread_local_connections_no_cross_thread_close():
+    """Verify concurrent reads across >16 threads + resets never close another thread's connection."""
+    import concurrent.futures
+
+    from engine.eod_store import _get_connection, reset_store_connections
+
+    df_trent = _generate_synthetic_df("TEST_TL", days=60, base_price=200.0, daily_volume=500000)
+    save_ohlcv_batch({"TEST_TL": df_trent})
+    # Force SQLite reads on workers instead of L1 cache hits
+    conn_before = _get_connection()
+
+    def _worker_read(_idx: int) -> int:
+        from engine.eod_store import clear_l1_caches
+
+        clear_l1_caches()
+        df = get_cached_ohlcv("TEST_TL", days=30)
+        assert df is not None and len(df) == 30
+        return len(df)
+
+    # First wave creates >16 transient threads; second wave reads while main calls reset_store_connections.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(_worker_read, range(24)))
+    assert results == [30] * 24
+
+    reset_store_connections()
+    conn_after = _get_connection()
+    assert conn_after is not conn_before
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_worker_read, i) for i in range(16)]
+        reset_store_connections()
+        assert all(f.result(timeout=15.0) == 30 for f in futs)

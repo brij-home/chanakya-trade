@@ -96,7 +96,8 @@ def test_eod_store_l1_caps_and_vectorized_save(tmp_path: Path, monkeypatch) -> N
     from engine import eod_store
 
     monkeypatch.setenv("CHANAKYA_EOD_DB_PATH", str(tmp_path / "eod.db"))
-    eod_store.clear_l1_caches()
+    eod_store.reset_store_connections()
+    eod_store.init_eod_store()
     monkeypatch.setattr(eod_store, "_L1_MAX_ITEMS", 5)
 
     fund_batch = {f"SYM{i}": {"pe": float(10 + i)} for i in range(8)}
@@ -120,7 +121,7 @@ def test_eod_store_l1_caps_and_vectorized_save(tmp_path: Path, monkeypatch) -> N
     )
     saved = eod_store.save_ohlcv_batch({"RELIANCE": ohlcv_df})
     assert saved == 3
-    eod_store.clear_l1_caches()
+    eod_store.reset_store_connections()
 
 
 def test_enrich_options_chain_deltas_vectorized() -> None:

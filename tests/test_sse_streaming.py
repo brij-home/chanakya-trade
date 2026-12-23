@@ -368,16 +368,23 @@ class TestSSEEndpoints:
 
     @pytest.fixture(autouse=True)
     def _reset_event_bus(self):
-        """Reset the module-level event_bus between tests."""
+        """Reset module-level event_bus buffers while preserving its threading lock."""
+        import threading
         from collections import defaultdict
 
         from web import sse as _sse_mod
 
-        _sse_mod.event_bus._channels = defaultdict(list)
-        _sse_mod.event_bus._lock = None
+        def _reset() -> None:
+            if getattr(_sse_mod.event_bus, "_lock", None) is None:
+                _sse_mod.event_bus._lock = threading.Lock()
+            with _sse_mod.event_bus._lock:
+                _sse_mod.event_bus._channels = defaultdict(list)
+                _sse_mod.event_bus._replay.clear()
+                _sse_mod.event_bus._seq = 0
+
+        _reset()
         yield
-        _sse_mod.event_bus._channels = defaultdict(list)
-        _sse_mod.event_bus._lock = None
+        _reset()
 
     # ── Fast: route registration checks (no HTTP connection) ─────────────
 
@@ -556,3 +563,11 @@ class TestSSEEndpoints:
         data_line = next(l for l in lines if l.startswith("data: "))
         parsed = json.loads(data_line[len("data: ") :])
         assert parsed["symbol"] == "INFY"
+
+    def test_reset_event_bus_preserves_threading_lock(self):
+        """Fixture reset must never poison web.sse.event_bus._lock with None."""
+        from web import sse as _sse_mod
+
+        assert _sse_mod.event_bus._lock is not None
+        _sse_mod.event_bus.publish_sync("system", {"status": "ok"})
+        assert _sse_mod.event_bus._seq >= 1
