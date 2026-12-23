@@ -55,8 +55,15 @@ def _aligned_base_epoch(num_bars: int) -> float:
     return now_aligned - (num_bars * 300.0)
 
 
-def test_market_matrix_quant_stats_velocity_and_baseline_seed() -> None:
+def test_market_matrix_quant_stats_velocity_and_baseline_seed(monkeypatch) -> None:
     """Verify MarketMatrix exposes baselines, OI chg, bar RVOL, and protects fresher WS LTP."""
+    from datetime import datetime
+    from config.constants import IST
+
+    # Freeze to a mid-bucket midday IST timestamp so 5m boundary / midnight rollovers cannot flake RVOL.
+    fixed_ts = datetime(2026, 12, 23, 11, 2, 0, tzinfo=IST).timestamp()
+    monkeypatch.setattr(time, "time", lambda: fixed_ts)
+
     matrix = MarketMatrix()
     bars = [
         (100.0, 101.0, 99.5, 100.5, 1000),
@@ -68,7 +75,7 @@ def test_market_matrix_quant_stats_velocity_and_baseline_seed() -> None:
     ]
     _seed_5m_bars(matrix.candle_weaver, "RELIANCE", bars, base_epoch=_aligned_base_epoch(len(bars)))
 
-    now_ts = time.time()
+    now_ts = fixed_ts
     matrix.on_tick(
         {
             "symbol": "NSE:RELIANCE-EQ",
